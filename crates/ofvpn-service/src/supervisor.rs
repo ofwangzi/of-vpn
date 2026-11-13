@@ -484,7 +484,9 @@ mod tests {
                 ],
                 "final": "r"
             },
-            "route": {"final": "proxy", "rule_set": [{"type": "local", "tag": "g", "format": "binary", "path": "/opt/ofvpn/rules/geoip-cn.srs"}]},
+            "route": {"final": "proxy",
+                      "rules": [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}],
+                      "rule_set": [{"type": "local", "tag": "g", "format": "binary", "path": "/opt/ofvpn/rules/geoip-cn.srs"}]},
             "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090", "secret": "a".repeat(64)},
                              "cache_file": {"enabled": true, "path": "cache.db"}}
         })

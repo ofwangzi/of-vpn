@@ -120,20 +120,22 @@ include raw links.
     = DoH 1.1.1.1 detoured via `proxy` (8.8.8.8 can be configured via `GenOptions::remote_dns`).
   * Node server names are pinned to IPs ahead of time (client `nodepin`): on every subscription
     import / refresh (and at start-up when pins are missing or older than a day) the client
-    resolves them through foreign JSON DoH addressed by IP (`https://1.1.1.1/dns-query`, then
-    `https://8.8.8.8/resolve`; never plain port 53; sinkhole/private/fake-IP answers rejected).
-    Pinned nodes are generated with `server` = IP and no resolver; TLS SNI and the WS Host header
-    keep the name. Pins are stored in the secret store (node information) and used for at most
-    7 days. Only names that could not be resolved that way keep
-    `domain_resolver: dns-bootstrap` (DoH to the CN resolver, direct) as the fallback. It cannot
-    go through the tunnel it is building (loop); no DNS rule points at it, so app queries never
-    reach it. `direct` resolves via `dns-cn`;
+    resolves them through foreign DoH addressed by IP (RFC 8484 wire format, ten endpoints of
+    Cloudflare, Google, OpenDNS, AdGuard and DNS.SB tried in order, unreachable ones skipped for
+    the run; never plain port 53, never a mainland resolver; sinkhole/private/fake-IP answers
+    rejected). Before every connect, names still without a pin are tried again. Pinned nodes are
+    generated with `server` = IP and no resolver; TLS SNI and the WS Host header keep the name.
+    Pins are stored in the secret store (node information); a pin is kept when re-resolution
+    fails (an old IP is at worst unreachable, TLS still checks the name). A node that was never
+    pinned is skipped; if none is left, connecting is refused with a clear message — there is no
+    `dns-bootstrap` / CN fallback any more. `direct` resolves via `dns-cn`;
     `route.default_domain_resolver = dns-remote`, so anything else fails closed into the tunnel.
   * `killswitch::audit_dns` enforces this on every config (direct servers only behind a
     geosite-cn-only rule or as node/`direct` resolvers; final/default resolver proxied; LAN/PTR
     answered locally; no DNS section = system resolver = violation).
-* Route: sniff → hijack-dns → `ip_is_private` direct → app pre-rules (own CF speed test) →
-  **user rules** → rule_set geosite-cn/geoip-cn direct (system rule 国内直连, switchable) →
+* Route: sniff → hijack-dns → `ip_is_private` direct → app pre-rules (own CF speed test, minus
+  public DNS ranges) → public DoH/DoT (`rules::PUBLIC_DNS_NETS` ports 443/853 and
+  `PUBLIC_DOH_HOSTS`) → proxy → **user rules** → rule_set geosite-cn/geoip-cn direct (system rule 国内直连, switchable) →
   final proxy / isp-exit. `auto_detect_interface: true`.
 * User routing rules (P0-1, `rules`, `settings.routing` = `{ cnDirect, rules[] }`):
   * kinds: domain, domain suffix, domain keyword, IP/CIDR, process name, process path; actions
@@ -144,17 +146,34 @@ include raw links.
   * domain rules are mirrored into DNS rules (after LAN/PTR NXDOMAIN, before geosite-cn):
     直连 → `dns-cn`, 走代理 → fakeip / `dns-remote` (a proxied CN domain is never resolved
     outside), 拦截 → NXDOMAIN.
+  * Which resolver a name that goes `direct` uses (review round 2): the `direct` outbound
+    resolves through `dns-remote` (the tunnel). Only names whose DNS goes to `dns-cn` anyway get
+    a route `resolve` via `dns-cn` with the identical matcher right before their direct rule
+    (geosite-cn, user direct domain rules). So a process rule (`chrome.exe → 直连`) only changes
+    that process's traffic: its lookups still come back as fake IPs / through the tunnel, other
+    apps' DNS is untouched, and nothing extra reaches 223.5.5.5. Apps' plain DNS is hijacked
+    before any user rule; their DoH/DoT is forced into the tunnel by the system rule above.
+  * IP/CIDR rules also match connections made by name (fake-IP or proxy requests): right before
+    the first enabled IP rule, `{ "action": "resolve", "server": "dns-remote" }` gives later
+    rules the real addresses (as Clash does), resolved through the tunnel — never `dns-cn`. A
+    走代理 CIDR therefore wins over the later CN split.
+  * LAN-only names (`.lan`, `.local`, `home.arpa`, …) are answered NXDOMAIN locally before any
+    user rule, so domain rules for them are refused with an explanation (use the IP).
   * Rules shipped with subscriptions are never imported (only nodes).
   * Validation (settings `patched`, again in `generate`, Chinese errors "第 N 条规则：…"):
     normalized values, no duplicates, ≤ 500 rules. Leak guards for 直连 rules: no CIDR broader
-    than /8 (v4) or /16 (v6), nothing overlapping fake-IP / TUN ranges, no public DNS IPs
-    (1.1.1.1, 8.8.8.8, …), no suffix / domain / keyword matching public DoH hosts, no generic
-    one-label suffixes (com, net, …), keywords ≥ 3 chars; rules naming ofVPN's own processes
-    (sing-box.exe, ofvpn*.exe) are refused. Node servers and internal DNS servers are dialed by
+    than /8 (v4) or /16 (v6), nothing overlapping fake-IP / TUN ranges or any public DNS
+    provider range (`PUBLIC_DNS_NETS`: Cloudflare incl. its DoH addresses inside 104.16.0.0/12,
+    Google, Quad9, OpenDNS, AdGuard, DNS.SB, NextDNS, …, AliDNS, DNSPod, 114, Baidu), no suffix /
+    domain / keyword matching public DoH hosts, no generic one-label suffixes (com, net, …),
+    keywords ≥ 3 chars, no processes that resolve for others (svchost.exe, dnscrypt-proxy.exe,
+    cloudflared.exe, …); rules naming ofVPN's own processes (sing-box.exe, ofvpn*.exe) are
+    refused. The UI keeps the same lists (a Rust test checks they match). Node servers and internal DNS servers are dialed by
     sing-box itself and never pass route rules; app DNS is hijacked before any user rule.
   * `killswitch::audit_routes` re-checks every config in the service: no catch-all / inverted /
-    logical direct rule, the same CIDR / DoH / keyword guards; `audit_dns` allows the direct
-    resolver only for names with an identical direct route rule.
+    logical direct rule, the same CIDR / DoH / keyword / process guards; `audit_dns` allows the
+    direct resolver only for names with an identical direct route rule (DNS rules and route
+    `resolve` actions), never as the `direct` outbound's resolver.
 * Rule sets are **local binary .srs**, bundled with the app; no runtime download. Source:
   `SagerNet/sing-geosite` and `SagerNet/sing-geoip`, branch `rule-set`, pinned commits + sha256 in
   `scripts/assets.lock`. Updating = bump commit + hash in the lock file and rebuild.

@@ -9,12 +9,13 @@
 //! * DNS: LAN suffixes and PTR → NXDOMAIN locally, CN (geosite-cn) → 223.5.5.5 DoH direct,
 //!   other A/AAAA → fakeip, everything else → remote DoH detoured via `proxy`. Node server names
 //!   are normally pinned to IPs beforehand (client `nodepin`: foreign DoH by IP on subscription
-//!   update; `GenOptions::pinned_ips`, SNI / WS Host keep the name); only unpinned names are
-//!   resolved by `dns-bootstrap` (direct CN DoH, used only as the nodes' `domain_resolver`);
-//!   `default_domain_resolver` is the proxied `dns-remote`. See `killswitch::audit_dns`.
-//!   User domain rules are mirrored into DNS rules (after LAN/PTR, before geosite-cn).
+//!   update and before connecting; `GenOptions::pinned_ips`, SNI / WS Host keep the name). A node
+//!   whose name is not pinned is skipped: sing-box never resolves a node name (it could only
+//!   do so outside the tunnel). `default_domain_resolver` is the proxied `dns-remote`. See
+//!   `killswitch::audit_dns`. User domain rules are mirrored into DNS rules (after LAN/PTR,
+//!   before geosite-cn).
 //! * route: sniff, hijack-dns (or, with hijack off, DNS packets → `proxy`; never direct),
-//!   private → direct, app pre_rules, user rules (`rules`, in order),
+//!   private → direct, app pre_rules, public DoH/DoT → proxy, user rules (`rules`, in order),
 //!   geosite-cn/geoip-cn (local .srs) → direct unless 国内直连 is off (global mode),
 //!   final → `proxy` (or `isp-exit`) — never `direct`.
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
@@ -38,8 +39,9 @@ const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP];
 
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
-pub const DNS_BOOTSTRAP: &str = "dns-bootstrap";
 pub const DNS_FAKEIP: &str = "dns-fakeip";
+/// Warning text (after "node 'x': skipped: ") for a node whose server name has no pin.
+pub const UNPINNED: &str = "server name not resolved through foreign encrypted DNS";
 /// LAN-only suffixes (and reverse zones) that must never be sent to a public resolver.
 pub const PRIVATE_DNS_SUFFIXES: &[&str] = &["lan", "local", "localhost", "internal", "home.arpa", "in-addr.arpa", "ip6.arpa"];
 
@@ -92,7 +94,7 @@ pub struct GenOptions {
     pub insecure_sources: BTreeSet<String>,
     /// Node server name → IP resolved earlier through a foreign DoH (by IP, see the client's
     /// `nodepin`). A pinned node is generated with the IP as `server`; TLS SNI / WS Host keep the
-    /// name. Unpinned names fall back to `dns-bootstrap` (CN DoH) at connect time.
+    /// name. A node whose server name is not pinned is skipped (no resolver outside the tunnel).
     pub pinned_ips: BTreeMap<String, IpAddr>,
     /// TUN inbound (default). At least one of `tun` / `mixed_port`.
     pub tun: bool,
@@ -209,9 +211,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         "type": "selector", "tag": TAG_PROXY, "outbounds": selector_members, "default": TAG_AUTO,
         "interrupt_exist_connections": true,
     }));
-    // `direct` only carries private, CN-split and app-internal (IP-addressed) traffic; if it ever
-    // has to resolve a name, the CN resolver matches where that traffic goes.
-    outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT, "domain_resolver": { "server": DNS_CN } }));
+    // A name that reaches `direct` without an earlier `resolve` (process rules, IP rules) is
+    // resolved through the tunnel: a "chrome.exe → 直连" rule must not hand every name the
+    // browser looks up to the CN resolver. CN-split / user direct-domain names are resolved by
+    // the CN resolver explicitly (`resolve` with the same matcher, see below and `rules`).
+    outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT, "domain_resolver": { "server": DNS_REMOTE } }));
 
     let mut final_out = TAG_PROXY;
     if let Some(isp) = opts.isp_exit.as_ref().filter(|i| i.enabled) {
@@ -234,11 +238,18 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "ip_is_private": true, "outbound": TAG_DIRECT }),
     ];
     route_rules.extend(opts.pre_rules.iter().cloned());
+    // System rule: apps' own encrypted DNS (DoH / DoT to public resolvers, foreign or mainland)
+    // always goes through the tunnel — before user rules and before the CN split, which would
+    // otherwise send e.g. 223.5.5.5:443 direct.
+    route_rules.push(json!({ "ip_cidr": rules::PUBLIC_DNS_NETS, "port": [443, 853], "outbound": TAG_PROXY }));
+    route_rules.push(json!({ "domain_suffix": rules::PUBLIC_DOH_HOSTS, "outbound": TAG_PROXY }));
     // User rules (validated again here: a bad table never reaches the core), then the
     // switchable system rule 国内直连. Off = global mode; final never changes.
     let routing = rules::validate(&opts.routing).map_err(Error::Invalid)?;
-    route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT));
+    route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_REMOTE, DNS_CN));
     if routing.cn_direct {
+        // CN names are resolved where their DNS goes (dns-cn), then sent direct
+        route_rules.push(json!({ "rule_set": ["geosite-cn"], "action": "resolve", "server": DNS_CN }));
         route_rules.push(json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }));
     }
     let mut dns_rules = vec![
@@ -296,10 +307,6 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "type": "https", "tag": DNS_REMOTE, "server": opts.remote_dns, "detour": TAG_PROXY }),
         // Direct by design, only for domains the CN split rule matches (they go direct anyway).
         json!({ "type": "https", "tag": DNS_CN, "server": opts.cn_dns }),
-        // Direct by design, only as `domain_resolver` of node outbounds: a node's own server
-        // name cannot be resolved through the tunnel it is about to build (that would loop).
-        // DNS rules never point here, so no app query can reach it.
-        json!({ "type": "https", "tag": DNS_BOOTSTRAP, "server": opts.cn_dns }),
     ];
     if opts.fakeip {
         dns_servers.push(json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }));
@@ -412,15 +419,15 @@ fn transport_json(ob: &mut Value, t: &Transport, pinned_host: Option<&str>) {
 
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
     let pin = if n.server.parse::<IpAddr>().is_ok() { None } else { opts.pinned_ips.get(&n.server.to_ascii_lowercase()) };
+    if pin.is_none() && n.server.parse::<IpAddr>().is_err() {
+        // Never let sing-box resolve a node name: its only option would be a resolver outside
+        // the tunnel (the tunnel does not exist yet). The client pins names via foreign DoH.
+        return Err(Error::Unsupported(UNPINNED.into()));
+    }
     let pinned_host = pin.map(|_| n.server.as_str());
-    let base = |ty: &str| match pin {
-        // IP: nothing to resolve at connect time (no domain_resolver needed)
-        Some(ip) => json!({ "type": ty, "tag": n.name, "server": ip.to_string(), "server_port": n.port }),
-        None => json!({
-            "type": ty, "tag": n.name, "server": n.server, "server_port": n.port,
-            "domain_resolver": { "server": DNS_BOOTSTRAP },
-        }),
-    };
+    let server = pin.map(|ip| ip.to_string()).unwrap_or_else(|| n.server.clone());
+    // an IP either way: nothing to resolve at connect time (no domain_resolver)
+    let base = |ty: &str| json!({ "type": ty, "tag": n.name, "server": server, "server_port": n.port });
     match &n.kind {
         NodeKind::Vless { uuid, flow, security, transport } => {
             let mut ob = base("vless");
