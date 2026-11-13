@@ -152,6 +152,18 @@ fn quit_app(app: AppHandle, c: State<'_, Ctl>) {
     app.exit(0);
 }
 
+/// 安装/修复核心服务: UAC prompt + wait, off the UI thread.
+#[tauri::command]
+async fn repair_service(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.repair_service()).await.map_err(task_err)?
+}
+/// 恢复系统代理 after another program changed it while connected.
+#[tauri::command]
+fn restore_system_proxy(c: State<'_, Ctl>) -> R<()> {
+    c.reassert_system_proxy()
+}
+
 #[tauri::command]
 fn get_chrome() -> chrome::Chrome {
     chrome::chrome_info()
@@ -260,7 +272,9 @@ fn main() {
             open_main,
             hide_window,
             quit_app,
-            get_chrome
+            get_chrome,
+            repair_service,
+            restore_system_proxy
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

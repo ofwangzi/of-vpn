@@ -643,6 +643,26 @@ mod tests {
         s3.stop();
         assert!(!sup(dir.join("core-ok")).restore_protection(), "nothing to restore after Stop");
 
+        // P0-2 system proxy only (no TUN): never armed; switching TUN → proxy-only keeps the
+        // filters until the new core runs, then removes them and the marker
+        let mut proxy_only = cfg.clone();
+        proxy_only["inbounds"] = json!([{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}]);
+        let s = sup(dir.join("core-ok"));
+        s.start(proxy_only.clone()).unwrap();
+        assert!(!s.kill_switch_armed() && s.status().running && !s.status().protected);
+        assert!(!dir.join("work").join(PROTECT_MARKER).exists());
+        s.start(cfg.clone()).unwrap();
+        assert!(s.kill_switch_armed());
+        s.fw.lock().unwrap().log.clear();
+        s.start(proxy_only.clone()).unwrap();
+        assert_eq!(s.fw.lock().unwrap().log, vec!["disarm"], "disarmed only after the new core runs");
+        assert!(!s.kill_switch_armed() && !dir.join("work").join(PROTECT_MARKER).exists());
+        // a non-loopback proxy listener is refused outright
+        let mut open = proxy_only.clone();
+        open["inbounds"][0]["listen"] = json!("0.0.0.0");
+        assert!(s.start(open).is_err());
+        s.stop();
+
         // a config the core rejects: not connected, so nothing stays blocked
         let s = sup(dir.join("core-bad"));
         assert!(s.start(cfg).is_err());

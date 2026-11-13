@@ -1,6 +1,7 @@
 use super::*;
 use ofvpn_core::secrets::FileStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::sysproxy::ProxyBackend as _;
 
 #[derive(Default)]
 struct Sink {
@@ -271,13 +272,18 @@ fn full_client_configs_validate() {
         {"id": "r7", "kind": "processPath", "value": "C:\\Program Files\\Tool\\tool.exe", "action": "proxy"},
         {"id": "r8", "kind": "domain", "value": "disabled.example", "action": "direct", "enabled": false}
     ]);
+    // P0-2: one sample per takeover mode (plain = default TUN), plus the other DNS policy corner
     let variants = [
-        ("plain", false, None),
-        ("isp", true, None),
-        ("rules", false, Some(json!({"cnDirect": true, "rules": rules.clone()}))),
-        ("global", true, Some(json!({"cnDirect": false, "rules": rules}))),
+        ("plain", false, None, None),
+        ("isp", true, None, None),
+        ("rules", false, Some(json!({"cnDirect": true, "rules": rules.clone()})), None),
+        ("global", true, Some(json!({"cnDirect": false, "rules": rules.clone()})), None),
+        ("tun", false, None, Some(json!({"traffic": {"mode": "tun", "proxyPort": 17890}}))),
+        ("proxy", false, None, Some(json!({"traffic": {"mode": "proxy", "proxyPort": 17890}}))),
+        ("both", false, Some(json!({"cnDirect": true, "rules": rules})), Some(json!({"traffic": {"mode": "both", "proxyPort": 17890}}))),
+        ("dns-alt", false, None, Some(json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}}))),
     ];
-    for (variant, isp, routing) in variants {
+    for (variant, isp, routing, extra) in variants {
         let d = tmp(&format!("full-{variant}"));
         let (mut ctl, _, svc) = mk(&d);
         // plain: node names pinned through (fake) foreign DoH, except one that "fails" → bootstrap
@@ -312,6 +318,9 @@ fn full_client_configs_validate() {
             ctl.set_settings(&json!({ "routing": r })).unwrap();
             let bad = json!({"routing": {"rules": [{"id": "x", "kind": "domainSuffix", "value": "dns.google", "action": "direct"}]}});
             assert!(ctl.set_settings(&bad).is_err(), "DoH resolver direct refused");
+        }
+        if let Some(x) = &extra {
+            ctl.set_settings(x).unwrap();
         }
         let st = ctl.state();
         if routing.is_some() {
@@ -372,6 +381,22 @@ fn full_client_configs_validate() {
             assert!(rr.contains(&json!({ "domain": ["www.baidu.com"], "outbound": final_out })));
             assert!(rr.contains(&json!({ "process_path": ["C:\\Program Files\\Tool\\tool.exe"], "outbound": final_out })));
             assert!(!s.contains("disabled.example"));
+        }
+        let types: Vec<&str> = cfg["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap()).collect();
+        let want: &[&str] = match variant {
+            "proxy" => &["mixed"],
+            "both" => &["tun", "mixed"],
+            _ => &["tun"],
+        };
+        assert_eq!(types, want, "{variant}");
+        if let Some(m) = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "mixed") {
+            assert_eq!(m["listen"], "127.0.0.1");
+        }
+        if variant == "dns-alt" {
+            assert!(!s.contains("dns-fakeip") && s.contains("9.9.9.9") && s.contains("1.12.12.12"));
+            assert_eq!(rr[1], json!({"protocol": "dns", "outbound": "proxy"}));
+        } else {
+            assert_eq!(rr[1], json!({"protocol": "dns", "action": "hijack-dns"}), "{variant}: hijack on by default");
         }
         if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
             std::fs::create_dir_all(&dir).unwrap();
@@ -461,4 +486,223 @@ fn unpinnable_nodes_refuse_to_connect() {
     let t = sink.toasts.lock().unwrap();
     assert!(t.iter().any(|x| x.title == nodepin::ALL_UNRESOLVED), "{t:?}");
     assert_eq!(ofvpn_core::user_error::classify_core(nodepin::ALL_UNRESOLVED).code, "NODE_DNS_FAILED");
+}
+
+// ── P0-2: takeover modes, system proxy, service repair ──
+
+/// Fake service that "runs" the core: real validation, then a fake clash API on the configured
+/// loopback address so the controller reaches "on".
+struct RunningSvc {
+    rules: PathBuf,
+    started: Mutex<Vec<Value>>,
+    status: Mutex<CoreStatus>,
+    install: Mutex<Result<(), String>>,
+    installs: AtomicUsize,
+}
+impl CoreBackend for RunningSvc {
+    fn call(&self, req: &Request) -> Result<Response, String> {
+        Ok(match req {
+            Request::Ping => Response::Pong { service_version: "test".into() },
+            Request::Start { config } => {
+                ofvpn_service::supervisor::validate_config(config, &self.rules)?;
+                self.started.lock().unwrap().push(config.clone());
+                fake_clash(config["experimental"]["clash_api"]["external_controller"].as_str().unwrap());
+                let st = CoreStatus { running: true, wanted: true, ..Default::default() };
+                *self.status.lock().unwrap() = st.clone();
+                Response::Status(st)
+            }
+            Request::Stop => {
+                *self.status.lock().unwrap() = CoreStatus::default();
+                Response::Status(CoreStatus::default())
+            }
+            _ => Response::Status(self.status.lock().unwrap().clone()),
+        })
+    }
+    fn install(&self) -> Result<(), String> {
+        self.installs.fetch_add(1, Ordering::SeqCst);
+        self.install.lock().unwrap().clone()
+    }
+}
+
+fn fake_clash(addr: &str) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind(addr).unwrap();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = r#"{"version":"1.14.4","now":null,"history":[]}"#;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn wait_for(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..250 {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timeout: {what}");
+}
+
+#[test]
+fn takeover_modes_drive_the_system_proxy() {
+    use crate::sysproxy::{MemoryBackend, ProxyState, SysProxy, AUTO_DETECT, DIRECT};
+    let d = tmp("takeover");
+    let sink = Arc::new(Sink::default());
+    let svc = Arc::new(RunningSvc {
+        rules: d.join("install").join("rules"),
+        started: Mutex::new(vec![]),
+        status: Mutex::new(CoreStatus::default()),
+        install: Mutex::new(Ok(())),
+        installs: AtomicUsize::new(0),
+    });
+    let mut ctl = Ctl::new(
+        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
+        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        svc.clone(),
+        sink.clone(),
+    );
+    let users = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
+    let sys = Arc::new(MemoryBackend(Mutex::new(users.clone())));
+    ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), d.join("cfg").join("sysproxy-backup.json")));
+    ctl.import(YAML, false, None).unwrap();
+    let inbounds = |c: &Value| c["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let last = || svc.started.lock().unwrap().last().cloned().unwrap();
+
+    // default TUN: no system proxy touched
+    ctl.connect();
+    wait_for("tun on", || ctl.state().conn == "on");
+    assert_eq!(inbounds(&last()), ["tun"]);
+    assert_eq!(ctl.state().applied_mode.as_deref(), Some("tun"));
+    assert_eq!(sys.read().unwrap(), users);
+    // TUN without the kill switch armed → protection lost
+    ctl.probe_service();
+    assert!(ctl.state().protection_lost);
+    ctl.disconnect();
+
+    // 仅系统代理
+    let port = free_port();
+    ctl.set_settings(&json!({"traffic": {"mode": "proxy", "proxyPort": port}})).unwrap();
+    ctl.connect();
+    wait_for("proxy on", || ctl.state().conn == "on");
+    let c = last();
+    assert_eq!(inbounds(&c), ["mixed"]);
+    assert_eq!(c["inbounds"][0]["listen"], "127.0.0.1");
+    assert_eq!(c["inbounds"][0]["listen_port"], port);
+    assert_eq!(sys.read().unwrap(), ProxyState::ours(port), "system proxy → loopback listener");
+    let st = ctl.state();
+    assert_eq!(st.applied_mode.as_deref(), Some("proxy"));
+    // no kill switch by design → never reported as lost
+    ctl.probe_service();
+    assert!(!ctl.state().protection_lost);
+    // drift guard: another program takes the system proxy → banner + toast, 恢复 re-applies
+    sys.write(&ProxyState { flags: DIRECT, ..Default::default() }).unwrap();
+    ctl.probe_service();
+    assert!(ctl.state().proxy_drift);
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "系统代理被其他程序改掉了"));
+    ctl.reassert_system_proxy().unwrap();
+    assert!(!ctl.state().proxy_drift);
+    assert_eq!(sys.read().unwrap(), ProxyState::ours(port));
+
+    // switch to TUN while connected: the user's own settings come back
+    ctl.set_settings(&json!({"traffic": {"mode": "tun", "proxyPort": port}})).unwrap();
+    wait_for("tun reapplied", || ctl.state().applied_mode.as_deref() == Some("tun"));
+    assert_eq!(inbounds(&last()), ["tun"]);
+    assert_eq!(sys.read().unwrap(), users);
+    // both: TUN + proxy; disconnect restores
+    ctl.set_settings(&json!({"traffic": {"mode": "both", "proxyPort": port}})).unwrap();
+    wait_for("both reapplied", || ctl.state().applied_mode.as_deref() == Some("both"));
+    assert_eq!(inbounds(&last()), ["tun", "mixed"]);
+    assert_eq!(sys.read().unwrap(), ProxyState::ours(port));
+    ctl.disconnect();
+    assert_eq!(sys.read().unwrap(), users, "explicit disconnect restores the user's proxy settings");
+    assert!(ctl.state().applied_mode.is_none());
+
+    // port already taken by someone else → refused before anything starts
+    let hold = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = hold.local_addr().unwrap().port();
+    ctl.set_settings(&json!({"traffic": {"mode": "proxy", "proxyPort": busy}})).unwrap();
+    let n = svc.started.lock().unwrap().len();
+    ctl.connect();
+    wait_for("refused", || ctl.state().conn == "off" && sink.toasts.lock().unwrap().iter().any(|t| t.tone == "bad"));
+    assert_eq!(svc.started.lock().unwrap().len(), n);
+    let t = sink.toasts.lock().unwrap();
+    assert_eq!(t.iter().rev().find(|t| t.tone == "bad").unwrap().title, ofvpn_core::user_error::msg("PROXY_PORT_IN_USE"));
+    assert_eq!(sys.read().unwrap(), users);
+    drop(hold);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn dns_policy_reaches_the_config() {
+    let d = tmp("dnspolicy");
+    let (ctl, _, svc) = mk(&d);
+    ctl.import(YAML, false, None).unwrap();
+    ctl.set_settings(&json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}})).unwrap();
+    ctl.connect();
+    wait_for("started", || !svc.started.lock().unwrap().is_empty());
+    let c = svc.started.lock().unwrap()[0].clone();
+    let server = |tag: &str| c["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == tag).cloned();
+    assert_eq!(server("dns-remote").unwrap()["server"], "9.9.9.9");
+    assert_eq!(server("dns-cn").unwrap()["server"], "1.12.12.12");
+    assert!(server("dns-fakeip").is_none());
+    assert_eq!(c["route"]["rules"][1], json!({"protocol": "dns", "outbound": "proxy"}), "hijack off: into the tunnel, never direct");
+    assert!(ofvpn_core::killswitch::audit(&c).is_empty());
+    // leaking / free-form choices can't even be saved
+    assert!(ctl.set_settings(&json!({"dns": {"remote": "alidns", "cn": "alidns", "fakeip": true, "hijack": true}})).is_err());
+    assert!(ctl.set_settings(&json!({"dns": {"remote": "8.8.4.4", "cn": "alidns", "fakeip": true, "hijack": true}})).is_err());
+}
+
+#[test]
+fn repair_service_reports_uac_denied_and_failure() {
+    let d = tmp("repair");
+    let sink = Arc::new(Sink::default());
+    let svc = Arc::new(RunningSvc {
+        rules: d.join("install").join("rules"),
+        started: Mutex::new(vec![]),
+        status: Mutex::new(CoreStatus::default()),
+        install: Mutex::new(Err("需要管理员授权才能安装或修复 ofVPN 核心服务（UAC 被拒绝）".into())),
+        installs: AtomicUsize::new(0),
+    });
+    let ctl = Ctl::new(
+        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
+        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        svc.clone(),
+        sink.clone(),
+    );
+    let e = ctl.repair_service().unwrap_err();
+    assert_eq!(e.code, "SERVICE_INSTALL_DENIED");
+    assert!(e.msg.contains("什么都没改"), "{}", e.msg);
+    assert_eq!(ctl.state().service_repair, "idle");
+    *svc.install.lock().unwrap() = Err("核心服务安装失败（退出码 5）".into());
+    assert_eq!(ctl.repair_service().unwrap_err().code, "SERVICE_INSTALL_FAILED");
+    *svc.install.lock().unwrap() = Ok(());
+    ctl.repair_service().unwrap();
+    assert_eq!(ctl.state().service, "ok");
+    assert_eq!(svc.installs.load(Ordering::SeqCst), 3);
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "核心服务已安装好"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A system proxy left behind by a crash is restored at the next start (core not running).
+#[test]
+fn stale_system_proxy_is_restored_on_start() {
+    use crate::sysproxy::{MemoryBackend, ProxyState, SysProxy, DIRECT};
+    let d = tmp("staleproxy");
+    let (mut ctl, _, _) = mk(&d);
+    let sys = Arc::new(MemoryBackend(Mutex::new(ProxyState { flags: DIRECT, ..Default::default() })));
+    let path = d.join("cfg").join("sysproxy-backup.json");
+    SysProxy::new(Box::new(sys.clone()), path.clone()).apply(17890).unwrap(); // "previous run"
+    ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), path.clone()));
+    ctl.spawn_scheduler();
+    wait_for("restored", || !path.exists());
+    assert_eq!(sys.read().unwrap(), ProxyState { flags: DIRECT, ..Default::default() });
 }

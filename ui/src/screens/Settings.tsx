@@ -11,6 +11,7 @@ import { Check } from './Nodes';
 import { Tip } from '../ui/shared';
 import { Panel, Row, VersionStatus } from '../ui/Win';
 import { summary } from './rulesModel';
+import { DnsPanel, ServicePanel, TrafficPanel } from './TrafficPanels';
 
 const MASK = '••••••••••••••••';
 /** Our own subscription URL: masked by default; "显示" fetches it from the secret store (DecryptedText). */
@@ -62,6 +63,9 @@ export default function Settings() {
         </Row>
       </Panel>
 
+      <TrafficPanel />
+      <DnsPanel />
+
       <Panel title="外观">
         <Row label={<Tip content="浅色、深色，或跟着系统走"><span>主题</span></Tip>}>
           <RubberSegment items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]}
@@ -82,6 +86,8 @@ export default function Settings() {
           <Tip content="断开并清掉这台电脑上保存的内容"><HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '本地数据已清除', tone: 'warn' }); }}>清除本地数据</HoldButton></Tip>
         </div>
       </Panel>
+
+      <ServicePanel />
 
       <Panel title="关于">
         <Row label={<Tip content="连接组件是否在运行"><span>版本</span></Tip>}><span className="text-[13px]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span></Row>

@@ -209,6 +209,56 @@ include raw links.
   * fail closed: if the filters cannot be installed, Start fails and the core is not started.
   It is always on (no separate setting yet).
 
+## Traffic takeover and DNS policy (P0-2, `traffic`, client `sysproxy`)
+
+* Settings `traffic = { mode: tun | proxy | both, proxyPort }` (default **tun**, port 17890,
+  ≥ 1024) and `dns = { remote, cn, fakeip, hijack }` (preset ids only; defaults cloudflare /
+  alidns / on / on). Invalid sections on disk fall back to these defaults; `set_settings`
+  refuses anything else. Changing either while connected reapplies the config.
+* Generator: `tun` → TUN inbound as before; `proxy` / `both` → a `mixed` inbound on
+  `127.0.0.1:<port>` (HTTP + SOCKS). `killswitch::audit_inbounds` (also run by the service)
+  allows only `tun` + at most one `mixed`, ≤ 1 TUN which keeps `auto_route` + `strict_route`, an
+  explicit loopback IP literal as `listen` (127.0.0.0/8 or ::1; not `0.0.0.0`, `::`, a LAN
+  address, a host name or a missing key), a valid port, and never `set_system_proxy` (the
+  SYSTEM core must not touch per-user settings). Verified with sing-box 1.14.4: the proxy-only
+  sample listens on 127.0.0.1:17890 only.
+* System proxy (client, per user, WinINet per-connection options of the default/LAN
+  connection): set to `127.0.0.1:<port>` only after the clash API answers; auto-detect (WPAD) and
+  PAC are switched off (both take precedence over a manual proxy); bypass = localhost, 127.*,
+  10.*, 172.16–31.*, 192.168.*, 169.254.*, [::1], *.local, <local> (LAN is direct in the core
+  too). The previous settings are written to `%APPDATA%\ofVPN\sysproxy-backup.json` **before**
+  the change and never overwritten while it exists. Restored on explicit disconnect / quit, when
+  switching to TUN only, and at the next start if a crash left it set (unless the service still
+  runs a wanted core); restore only writes back while the current settings are still ours, so
+  another program's proxy is left alone. A failure to set it fails the connect
+  (SYSPROXY_FAILED). The port is checked free before connecting (PROXY_PORT_IN_USE) unless our
+  running core holds it. Drift guard: while connected the 5 s probe compares the settings; a
+  change shows a toast and a 「系统代理被其他程序改掉了 · 恢复」 banner (`restore_system_proxy`).
+* WFP in proxy-only mode: **not armed** (the service arms only configs with a TUN inbound and,
+  when switching TUN → proxy-only, disarms only after the new core runs; the persisted marker is
+  removed). Reason: apps that ignore the system proxy (and all UDP) never enter the core, so a
+  kill switch that blocks them only while the core restarts would protect nothing and suggest
+  protection that does not exist. Proxy-aware apps still fail closed: the system proxy keeps
+  pointing at the dead loopback port until the user disconnects. `protection_lost` is not
+  reported for proxy-only. The UI says all this before the mode can be chosen (confirm dialog)
+  and while it is in use (red note in settings, banner on home / tray).
+* DNS: `remote` ∈ Cloudflare 1.1.1.1 / Google 8.8.8.8 / Quad9 9.9.9.9 (DoH by IP, via `proxy`);
+  `cn` ∈ AliDNS 223.5.5.5 / DNSPod 1.12.12.12 (DoH by IP, direct, only for geosite-cn and user
+  direct domain rules — see P0-1). `fakeip` off → A/AAAA answered by `dns-remote` through the
+  tunnel (no fakeip server emitted). `hijack` off → route rule 2 is `{protocol: dns, outbound:
+  proxy}`: DNS packets travel through the tunnel as ordinary traffic, never direct.
+  `audit_dns_routing` requires `sniff` first and the DNS rule (hijack-dns or a tunnel outbound)
+  before any rule that can send traffic direct; `audit_dns` keeps the resolver invariants. The
+  generator refuses servers outside the presets; every preset × fakeip × hijack × mode
+  combination passes the audit (integration test). In proxy-only mode apps that ignore the
+  proxy resolve on their own; the UI says so.
+* 安装/修复核心服务 (Settings → 核心服务): UAC-elevated `ofvpn-service.exe install --user-sid`,
+  now idempotent — creates the service or repairs an existing one (binary path, auto start,
+  LocalSystem, recovery actions, owner SID) and starts it if it is not running (a running
+  service, and so a connection, is not interrupted). Errors: UAC declined (ERROR_CANCELLED →
+  SERVICE_INSTALL_DENIED, "nothing was changed"), installer missing / could not start / exit code
+  / timeout (SERVICE_INSTALL_FAILED), each a red toast.
+
 ## Cloudflare optimized IPs (`cfip`)
 
 * Ranges: bundled `crates/ofvpn-core/assets/cf-ips-v4.txt` (copy of https://www.cloudflare.com/ips-v4,
@@ -382,3 +432,12 @@ switched live:
 9. CF speed test bypass rule (process_path match of the installed exe path), real upload to the
    subscription server only with 同步到订阅 on + upload key.
 10. `npx tauri build` → msi / nsis (WiX/NSIS), WebView2 bootstrapper, code signing.
+11. P0-2 takeover modes: 仅系统代理 — WinINet settings set / restored (Edge, Chrome, a WinHTTP
+    app), WPAD/PAC switched off and given back, bypass list, drift banner when another proxy
+    tool changes the settings, crash → restored at next start; port in use; 两者都开; switching
+    modes while connected (WFP disarmed only after the proxy-only core runs).
+12. `netstat -ano | findstr 17890` shows only 127.0.0.1; another LAN host cannot connect.
+13. DNS presets (Quad9 / DNSPod), fake IP off, hijack off (DNS packets through the tunnel, no
+    plain DNS to the router in a capture).
+14. 安装/修复核心服务: fresh install, repair of a stopped / misconfigured service, UAC 「否」 →
+    SERVICE_INSTALL_DENIED message, repair while connected (no disconnect).

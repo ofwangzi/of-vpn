@@ -35,6 +35,8 @@
     "allow-clipboard-dismiss",
     "allow-hide-window",
     "allow-quit-app",
-    "allow-get-chrome"
+    "allow-get-chrome",
+    "allow-repair-service",
+    "allow-restore-system-proxy"
   ]
 }

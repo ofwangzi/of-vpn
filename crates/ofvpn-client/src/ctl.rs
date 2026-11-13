@@ -19,6 +19,8 @@ use ofvpn_core::clash::ClashClient;
 use ofvpn_core::ipc::{self, CoreStatus, Request, Response};
 use ofvpn_core::secrets::{keys, Secret, SecretStore};
 use ofvpn_core::singbox::{generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
+use ofvpn_core::traffic::{Mode, TrafficSettings};
+use crate::sysproxy::SysProxy;
 use ofvpn_core::subscription::{self, Format, ParseReport, UserInfo};
 use ofvpn_core::user_error::{self, UserError};
 use ofvpn_core::version::CoreVersion;
@@ -53,6 +55,9 @@ fn now_ms() -> u64 {
 fn logged(u: UserError) -> UserError {
     log::warn!("{}: {}", u.code, u.detail);
     u
+}
+fn ue_core(raw: &str) -> UserError {
+    logged(user_error::classify_core(raw))
 }
 fn ue(raw: &str) -> UserError {
     logged(user_error::classify(raw))
@@ -190,7 +195,14 @@ pub struct AppState {
     pub has_upload_key: bool,
     pub service: String,
     /// Connected (or down) but the service's kill switch is not armed / the service is gone.
+    /// Only for takeover modes with TUN (system proxy only has no kill switch by design).
     pub protection_lost: bool,
+    /// Takeover mode of the running core ("tun" | "proxy" | "both"); None while off.
+    pub applied_mode: Option<String>,
+    /// System proxy modes: another program changed the system proxy while connected.
+    pub proxy_drift: bool,
+    /// "idle" | "running" — 安装/修复核心服务 in progress (UAC prompt open).
+    pub service_repair: String,
     pub core_version: String,
     pub pinned_core_version: String,
     pub app_version: String,
@@ -248,6 +260,10 @@ struct Inner {
     clip_offer: Option<String>,
     last_cfg_warnings: Vec<String>,
     pins: nodepin::Pins,
+    /// Takeover of the running core (set when it is up, cleared on disconnect).
+    applied: Option<TrafficSettings>,
+    proxy_drift: bool,
+    repairing: bool,
 }
 
 #[derive(Clone)]
@@ -260,6 +276,8 @@ pub struct Ctl {
     /// Node name → IP. None = foreign DoH ([`nodepin::DohResolver`], fresh per run); unit tests
     /// inject a fake (no network).
     pin_resolver: Option<PinResolver>,
+    /// Current user's system proxy (P0-2 takeover modes with a system proxy).
+    sysproxy: Arc<SysProxy>,
 }
 
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
@@ -274,6 +292,14 @@ fn mask_url(u: &str) -> String {
             }
         }
         Err(_) => "••••••••".into(),
+    }
+}
+
+fn mode_id(m: Mode) -> &'static str {
+    match m {
+        Mode::Tun => "tun",
+        Mode::Proxy => "proxy",
+        Mode::Both => "both",
     }
 }
 
@@ -361,6 +387,7 @@ fn build_preview(fmt: Option<Format>, r: &ParseReport, is_url: bool) -> Preview 
 impl Ctl {
     pub fn new(paths: Paths, secrets: Secrets, backend: Arc<dyn CoreBackend>, sink: Arc<dyn EventSink>) -> Ctl {
         let settings = Settings::load(&paths.config_dir.join("settings.json"));
+        let paths_cfg = paths.config_dir.clone();
         let stats = Stats::load(&paths.config_dir.join("stats.json"));
         let ctl = Ctl {
             inner: Arc::new(Mutex::new(Inner {
@@ -376,6 +403,7 @@ impl Ctl {
             secrets: Arc::new(secrets),
             paths: Arc::new(paths),
             pin_resolver: if cfg!(test) { Some(Arc::new(|_: &str| Some(std::net::IpAddr::from([198, 51, 100, 77])))) } else { None },
+            sysproxy: Arc::new(SysProxy::platform(paths_cfg.join("sysproxy-backup.json"))),
         };
         ctl.load_cached();
         ctl
@@ -435,6 +463,11 @@ impl Ctl {
     #[cfg(test)]
     pub(crate) fn set_pin_resolver(&mut self, r: PinResolver) {
         self.pin_resolver = Some(r);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sysproxy(&mut self, p: SysProxy) {
+        self.sysproxy = Arc::new(p);
     }
 
     /// Node server names (all sources, also disabled ones), lower case, without IP literals.
@@ -625,6 +658,9 @@ impl Ctl {
             has_upload_key: self.secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some(),
             service: g.service.clone(),
             protection_lost: g.protection_lost,
+            applied_mode: g.applied.as_ref().map(|t| mode_id(t.mode).to_string()),
+            proxy_drift: g.proxy_drift,
+            service_repair: if g.repairing { "running" } else { "idle" }.into(),
             core_version: g.settings.core_version.clone(),
             pinned_core_version: ofvpn_core::PINNED_SING_BOX_VERSION.into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
@@ -966,7 +1002,9 @@ impl Ctl {
         let reapply =
             old.core_version != new.core_version || old.cf_mode != new.cf_mode
             || old.cf_names != new.cf_names
-            || old.routing != new.routing;
+            || old.routing != new.routing
+            || old.traffic != new.traffic
+            || old.dns != new.dns;
         if reapply {
             self.after_sources_changed();
         } else {
@@ -1063,7 +1101,7 @@ impl Ctl {
 
     // ── config ──
 
-    fn build_config(&self, listen: &str) -> Result<(Value, Vec<String>), String> {
+    fn build_config(&self, listen: &str) -> Result<(Value, Vec<String>, TrafficSettings), String> {
         let g = self.lock();
         let core = CoreVersion::parse(&g.settings.core_version).ok_or("内核版本设置无效")?;
         let nodes = Self::all_nodes(&g);
@@ -1111,6 +1149,16 @@ impl Ctl {
             "outbound": "direct",
         }));
         o.routing = g.settings.routing.clone();
+        // P0-2 takeover + DNS policy: preset ids only (validated on save, enforced by the generator
+        // and audited by the service)
+        let traffic = g.settings.traffic.clone();
+        o.tun = traffic.mode.tun();
+        o.mixed_port = traffic.mode.system_proxy().then_some(traffic.proxy_port);
+        let dns = &g.settings.dns;
+        o.remote_dns = ofvpn_core::traffic::remote_preset(&dns.remote).ok_or("远端 DNS 设置无效")?.server.into();
+        o.cn_dns = ofvpn_core::traffic::cn_preset(&dns.cn).ok_or("国内 DNS 设置无效")?.server.into();
+        o.fakeip = dns.fakeip;
+        o.dns_hijack = dns.hijack;
         drop(g);
         // Unpinned names are skipped by the generator; with nothing left, say why (no CN fallback).
         let unpinned = |n: &Node| n.server.parse::<std::net::IpAddr>().is_err() && !o.pinned_ips.contains_key(&n.server.to_ascii_lowercase());
@@ -1122,7 +1170,7 @@ impl Ctl {
         if !v.is_empty() {
             return Err(format!("断网保护检查未通过：{}", v.join("; ")));
         }
-        Ok((gen.config, gen.warnings))
+        Ok((gen.config, gen.warnings, traffic))
     }
 
     fn free_port() -> u16 {
@@ -1203,7 +1251,15 @@ impl Ctl {
         self.pin_missing();
         let port = Self::free_port();
         let listen = format!("127.0.0.1:{port}");
-        let (config, warnings) = self.build_config(&listen)?;
+        let (config, warnings, traffic) = self.build_config(&listen)?;
+        // The loopback proxy port must be free — unless it is held by our own running core with
+        // the same port (reapply while connected).
+        if traffic.mode.system_proxy() {
+            let ours = self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy() && a.proxy_port == traffic.proxy_port);
+            if !ours && std::net::TcpListener::bind(("127.0.0.1", traffic.proxy_port)).is_err() {
+                return Err(format!("proxy port in use: {}", traffic.proxy_port));
+            }
+        }
         let new_warn = {
             let mut g = self.lock();
             let changed = g.last_cfg_warnings != warnings;
@@ -1247,13 +1303,36 @@ impl Ctl {
         if self.aborted(epoch) {
             return Err("cancelled".into());
         }
+        // System proxy only once the listener answers (never point apps at a dead port first).
+        // Failing to set it fails the connect: "connected" must mean traffic is taken over.
+        if traffic.mode.system_proxy() {
+            if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
+                if !self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy()) {
+                    let _ = self.sysproxy.restore();
+                }
+                return Err(format!("system proxy: {e}"));
+            }
+        } else if self.sysproxy.pending() {
+            // switched to TUN only: give the user's own proxy settings back
+            if let Err(e) = self.sysproxy.restore() {
+                log::warn!("system proxy not restored: {e}");
+            }
+        }
         let gen = {
             let mut g = self.lock();
             if g.gen != epoch || g.conn == "off" {
+                // disconnected while starting: undo a system proxy this attempt just set
+                let ours = g.applied.is_some();
+                drop(g);
+                if traffic.mode.system_proxy() && !ours {
+                    self.restore_system_proxy();
+                }
                 return Err("cancelled".into());
             }
             g.clash = Some(clash.clone());
             g.conn = "on".into();
+            g.applied = Some(traffic.clone());
+            g.proxy_drift = false;
             if g.since.is_none() {
                 g.since = Some(now_ms());
             }
@@ -1299,10 +1378,86 @@ impl Ctl {
             g.active = None;
             g.exit_ip = None;
             g.clash = None;
+            g.applied = None;
+            g.proxy_drift = false;
         }
         let _ = self.backend.call(&Request::Stop);
+        self.restore_system_proxy();
         self.save_stats();
         self.emit();
+    }
+
+    /// Gives the user's own system proxy settings back (explicit disconnect / quit / stale
+    /// leftover). Kept while connected or down: proxy-aware apps then fail closed on the dead port.
+    fn restore_system_proxy(&self) {
+        match self.sysproxy.restore() {
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("system proxy not restored: {e}");
+                self.toast(
+                    "没能还原系统代理",
+                    Some("请在 Windows 设置 → 网络和 Internet → 代理 里关闭「使用代理服务器」。".into()),
+                    "warn",
+                );
+            }
+        }
+    }
+
+    /// 恢复系统代理: the system proxy was changed by another program while connected — point it
+    /// back at ofVPN (the user's original settings stay saved for disconnect).
+    pub fn reassert_system_proxy(&self) -> Result<(), UserError> {
+        let port = {
+            let g = self.lock();
+            match &g.applied {
+                Some(a) if a.mode.system_proxy() && matches!(g.conn.as_str(), "on" | "down") => a.proxy_port,
+                _ => return Err(code("CANNOT_CHANGE", "system proxy not in use")),
+            }
+        };
+        self.sysproxy.apply(port).map_err(|e| ue_core(&format!("system proxy: {e}")))?;
+        self.lock().proxy_drift = false;
+        self.emit();
+        Ok(())
+    }
+
+    /// 安装/修复核心服务 (Windows: UAC prompt). Blocking; run it off the UI thread.
+    pub fn repair_service(&self) -> Result<(), UserError> {
+        {
+            let mut g = self.lock();
+            if g.repairing {
+                return Ok(());
+            }
+            g.repairing = true;
+        }
+        self.emit();
+        let r = self.backend.install().and_then(|_| {
+            for _ in 0..20 {
+                if matches!(self.backend.call(&Request::Ping), Ok(Response::Pong { .. })) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err("核心服务没有响应".into())
+        });
+        {
+            let mut g = self.lock();
+            g.repairing = false;
+            if r.is_ok() {
+                g.service = "ok".into();
+            }
+        }
+        match r {
+            Ok(()) => {
+                self.toast("核心服务已安装好", Some("可以连接了。".into()), "ok");
+                self.emit();
+                Ok(())
+            }
+            Err(e) => {
+                self.emit();
+                let u = user_error::classify_core(&e);
+                log::warn!("repair_service {}: {}", u.code, u.detail);
+                Err(u)
+            }
+        }
     }
 
     fn save_stats(&self) {
@@ -1674,8 +1829,15 @@ impl Ctl {
         let new = if ok { "ok" } else { "missing" };
         // While connected: is the layer-2 kill switch really armed? (service crashed and not yet
         // restarted, or could not re-arm → warn; never silently)
-        let connected = matches!(self.lock().conn.as_str(), "on" | "down");
+        let (connected, applied) = {
+            let g = self.lock();
+            (matches!(g.conn.as_str(), "on" | "down"), g.applied.clone())
+        };
+        // System proxy only: no kill switch exists, so it cannot be "lost". Unknown (not yet
+        // applied) counts as TUN: warn rather than stay silent.
+        let tun_expected = applied.as_ref().is_none_or(|a| a.mode.tun());
         let lost = connected
+            && tun_expected
             && match self.backend.call(&Request::Status) {
                 Ok(Response::Status(st)) => st.wanted && !st.protected,
                 _ => true,
@@ -1689,6 +1851,23 @@ impl Ctl {
             g.protection_lost = lost;
             (c, became, rec)
         };
+        // drift guard: another program took the system proxy over while we are connected
+        let drift = connected
+            && applied.as_ref().is_some_and(|a| a.mode.system_proxy() && !self.sysproxy.is_applied(a.proxy_port));
+        let (drift_changed, new_drift) = {
+            let mut g = self.lock();
+            let r = (g.proxy_drift != drift, drift && !g.proxy_drift);
+            g.proxy_drift = drift;
+            r
+        };
+        if new_drift {
+            self.toast(
+                "系统代理被其他程序改掉了",
+                Some("走系统代理的应用现在可能不经过 ofVPN。点横幅里的「恢复」重新接管。".into()),
+                "warn",
+            );
+        }
+        let changed = changed || drift_changed;
         if became_lost {
             self.toast(
                 "断网保护已失效",
@@ -1705,6 +1884,17 @@ impl Ctl {
 
     pub fn spawn_scheduler(&self) {
         self.spawn_repin_if_stale();
+        // A system proxy left over by a crash / kill: restore it unless the service still runs a
+        // core that wants to be connected (then it keeps working, and the next disconnect restores).
+        if self.sysproxy.pending() && self.lock().conn == "off" {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                let core_up = matches!(me.backend.call(&Request::Status), Ok(Response::Status(st)) if st.wanted && st.running);
+                if !core_up && me.lock().conn == "off" {
+                    me.restore_system_proxy();
+                }
+            });
+        }
         // service status for the UI (版本 · 服务正常 / 服务未运行): at start, then every 30 s
         let probe = self.clone();
         std::thread::spawn(move || loop {

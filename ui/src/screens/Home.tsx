@@ -9,7 +9,7 @@ import { WorldMap, MAP_GLOW } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
 import { SourceGroupedList } from '../ui/Subs';
 import { useApp } from '../store';
-import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, Tip } from '../ui/shared';
+import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, Tip } from '../ui/shared';
 import { OrbBubble, OrbLive, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
 import { MsPill } from '../ui/Win';
 import { RowSpinner } from './Nodes';
@@ -123,6 +123,8 @@ export default function Home() {
     <div className="flex flex-col gap-4">
       <MapHeader />
       <ProtectionBanner />
+      <ProxyDriftBanner />
+      <ProxyOnlyBanner />
       <DownBanner />
 
       <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>

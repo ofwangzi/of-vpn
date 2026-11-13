@@ -3,6 +3,7 @@
 
 use ofvpn_core::cfip::CfSelection;
 use ofvpn_core::rules::Routing;
+use ofvpn_core::traffic::{DnsSettings, TrafficSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -124,6 +125,10 @@ pub struct Settings {
     /// User routing rules + the 国内直连 switch (P0-1). Only ever set by the user; rules shipped
     /// with subscriptions are never merged in.
     pub routing: Routing,
+    /// Takeover mode (TUN / system proxy / both) and the loopback proxy port (P0-2).
+    pub traffic: TrafficSettings,
+    /// DNS policy: remote / CN resolver presets, fake IP, hijack (P0-2). Presets only.
+    pub dns: DnsSettings,
 }
 
 fn default_ui_style() -> String { "win11".into() }
@@ -147,17 +152,36 @@ impl Default for Settings {
             sources: Vec::new(),
             clipboard_seen: None,
             routing: Routing::default(),
+            traffic: TrafficSettings::default(),
+            dns: DnsSettings::default(),
         }
     }
 }
 
 /// Fields the UI may change through `set_settings`.
-const PATCHABLE: &[&str] = &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing"];
+const PATCHABLE: &[&str] =
+    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
-        let mut s: Settings =
-            std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut raw: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // An invalid takeover / DNS section (hand-edited, newer version) falls back to the safe
+        // defaults (TUN, hijack on) instead of resetting every other setting.
+        if let Some(o) = raw.as_object_mut() {
+            let bad_traffic = o.get("traffic").is_some_and(|t| {
+                serde_json::from_value::<TrafficSettings>(t.clone()).map_or(true, |t| ofvpn_core::traffic::validate_traffic(&t).is_err())
+            });
+            if bad_traffic {
+                o.remove("traffic");
+            }
+            let bad_dns = o.get("dns").is_some_and(|d| {
+                serde_json::from_value::<DnsSettings>(d.clone()).map_or(true, |d| ofvpn_core::traffic::validate_dns(&d).is_err())
+            });
+            if bad_dns {
+                o.remove("dns");
+            }
+        }
+        let mut s: Settings = serde_json::from_value(raw).unwrap_or_default();
         // The core is pinned at build time (scripts/assets.lock, verified by the service); the
         // config is always generated for exactly that version, whatever an old settings file says.
         s.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
@@ -213,6 +237,8 @@ impl Settings {
         let mut s = s;
         // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
         s.routing = ofvpn_core::rules::validate(&s.routing)?;
+        ofvpn_core::traffic::validate_traffic(&s.traffic)?;
+        ofvpn_core::traffic::validate_dns(&s.dns)?;
         Ok(s)
     }
 
@@ -270,6 +296,33 @@ mod tests {
         assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert_eq!(no_style.ui_style, "win11");
+    }
+
+    #[test]
+    fn traffic_and_dns_settings() {
+        use ofvpn_core::traffic::Mode;
+        let s = Settings::default();
+        assert_eq!(s.traffic.mode, Mode::Tun, "TUN by default");
+        assert!(s.dns.hijack && s.dns.fakeip);
+        let p = s.patched(&json!({"traffic": {"mode": "proxy", "proxyPort": 20808}})).unwrap();
+        assert_eq!(p.traffic.mode, Mode::Proxy);
+        assert_eq!(p.traffic.proxy_port, 20808);
+        assert!(s.patched(&json!({"traffic": {"mode": "proxy", "proxyPort": 80}})).is_err());
+        assert!(s.patched(&json!({"traffic": {"mode": "off"}})).is_err());
+        let p = s.patched(&json!({"dns": {"remote": "google", "cn": "dnspod", "fakeip": false, "hijack": false}})).unwrap();
+        assert_eq!((p.dns.remote.as_str(), p.dns.cn.as_str(), p.dns.fakeip, p.dns.hijack), ("google", "dnspod", false, false));
+        assert!(s.patched(&json!({"dns": {"remote": "9.9.9.11"}})).is_err(), "presets only");
+        assert!(s.patched(&json!({"dns": {"remote": "alidns"}})).is_err(), "a CN resolver can't be the remote one");
+        // a broken section on disk falls back to the defaults, the rest is kept
+        let d = std::env::temp_dir().join(format!("ofvpn-settings-p02-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.json");
+        std::fs::write(&f, r#"{"theme":"dark","traffic":{"mode":"wfp"},"dns":{"remote":"1.2.3.4","cn":"alidns"}}"#).unwrap();
+        let l = Settings::load(&f);
+        assert_eq!(l.theme, "dark");
+        assert_eq!(l.traffic, TrafficSettings::default());
+        assert_eq!(l.dns, DnsSettings::default());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

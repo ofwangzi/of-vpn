@@ -60,7 +60,7 @@ pub const REMOTE_DNS: &[DnsPreset] = &[
 ];
 
 /// Resolvers used outside the tunnel, only for names that go direct anyway (国内直连 / user
-/// direct rules) and for unpinned node names (`dns-bootstrap`). Mainland DoH.
+/// direct domain rules). Never for node names (client `nodepin`) or anything else. Mainland DoH.
 pub const CN_DNS: &[DnsPreset] = &[
     DnsPreset { id: "alidns", label: "阿里 DNS（223.5.5.5）", server: "223.5.5.5" },
     DnsPreset { id: "dnspod", label: "腾讯 DNSPod（1.12.12.12）", server: "1.12.12.12" },
@@ -157,5 +157,20 @@ mod tests {
             assert!(p.server.parse::<std::net::IpAddr>().is_ok(), "{}: DoH by IP", p.id);
         }
         assert!(REMOTE_DNS.iter().all(|r| !is_cn_server(r.server)));
+    }
+
+    /// The UI keeps the same presets (ui/src/screens/trafficModel.ts).
+    #[test]
+    fn ui_presets_match() {
+        let ts = include_str!("../../../ui/src/screens/trafficModel.ts");
+        for p in REMOTE_DNS.iter().chain(CN_DNS) {
+            let line = format!("{{ id: '{}', label: '{}', server: '{}' }}", p.id, p.label, p.server);
+            assert!(ts.contains(&line), "UI preset missing / different: {line}");
+        }
+        assert_eq!(ts.matches("{ id: '").count(), REMOTE_DNS.len() + CN_DNS.len(), "no extra UI presets");
+        assert!(ts.contains(&format!("DEFAULT_PROXY_PORT = {DEFAULT_PROXY_PORT};")));
+        assert!(ts.contains(&format!("MIN_PROXY_PORT = {MIN_PROXY_PORT};")));
+        let d = DnsSettings::default();
+        assert!(ts.contains(&format!("DEFAULT_DNS: DnsSettings = {{ remote: '{}', cn: '{}', fakeip: true, hijack: true }}", d.remote, d.cn)));
     }
 }

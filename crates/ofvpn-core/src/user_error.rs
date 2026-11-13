@@ -59,8 +59,18 @@ const ERRORS: &[ErrorSpec] = &[
     },
     ErrorSpec { code: "SERVICE_NOT_RUNNING", msg: "连接组件没在运行" },
     ErrorSpec { code: "SERVICE_IPC", msg: "连接组件出了点问题，请再试一次" },
-    ErrorSpec { code: "SERVICE_INSTALL_DENIED", msg: "需要你允许安装连接组件" },
-    ErrorSpec { code: "SERVICE_INSTALL_FAILED", msg: "连接组件没能安装，请再试一次" },
+    ErrorSpec {
+        code: "SERVICE_INSTALL_DENIED",
+        msg: "没有得到管理员授权，核心服务没有安装或修复，电脑上什么都没改。需要时再点「安装/修复核心服务」，并在 Windows 弹窗里选「是」",
+    },
+    ErrorSpec {
+        code: "SERVICE_INSTALL_FAILED",
+        msg: "核心服务没能安装或修复。请再点一次「安装/修复核心服务」；还不行请重新安装 ofVPN",
+    },
+    ErrorSpec { code: "PROXY_PORT_IN_USE", msg: "本机代理端口被别的程序占用了，请在「流量接管」里换一个端口再连接" },
+    ErrorSpec {
+        code: "SYSPROXY_FAILED", msg: "没能设置 Windows 系统代理，已停止连接。可以改用「虚拟网卡」模式"
+    },
     ErrorSpec {
         code: "WIN_ACCOUNT", msg: "没能读取当前 Windows 账户信息，请用自己的账户登录后再试"
     },
@@ -239,6 +249,12 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     }
     if l.contains("内核版本设置无效") || l.contains("bad coreversion") {
         return "SETTINGS_CORRUPT";
+    }
+    if l.contains("proxy port in use") {
+        return "PROXY_PORT_IN_USE";
+    }
+    if l.contains("system proxy") {
+        return "SYSPROXY_FAILED";
     }
     if l.contains("管理员授权") {
         return "SERVICE_INSTALL_DENIED";
@@ -450,6 +466,11 @@ mod tests {
         assert_eq!(classify("invalid input: ofVPN service not reachable (NotFound)").code, "SERVICE_NOT_RUNNING");
         assert_eq!(classify("核心服务没有响应").code, "SERVICE_NOT_RUNNING");
         assert_eq!(classify("invalid input: ipc message too large").code, "SERVICE_IPC");
+        assert_eq!(classify_core("proxy port in use: 17890").code, "PROXY_PORT_IN_USE");
+        assert_eq!(classify_core("system proxy: system proxy write failed (5)").code, "SYSPROXY_FAILED");
+        assert_eq!(classify_core("需要管理员授权才能安装或修复 ofVPN 核心服务（UAC 被拒绝）").code, "SERVICE_INSTALL_DENIED");
+        assert_eq!(classify_core("核心服务安装失败（退出码 1）").code, "SERVICE_INSTALL_FAILED");
+        assert_eq!(classify_core("核心服务安装失败（超时）").code, "SERVICE_INSTALL_FAILED");
         assert_eq!(classify("invalid input: service closed connection").code, "SERVICE_IPC");
         assert_eq!(classify("OpenProcessToken failed").code, "WIN_ACCOUNT");
         assert_eq!(classify("GetTokenInformation failed").code, "WIN_ACCOUNT");

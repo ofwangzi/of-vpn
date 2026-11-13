@@ -149,8 +149,14 @@ fn ensure_recovery() {
     }
 }
 
+/// Install or repair (idempotent, run elevated by the client's 安装/修复核心服务): creates the
+/// service, or brings an existing one back to the expected configuration — this executable,
+/// auto start, LocalSystem, recovery actions, owner SID — and starts it if it is not running.
+/// A running service is left running (an active connection is not interrupted).
 pub fn install(user_sid: &str) -> windows_service::Result<()> {
-    assert!(valid_sid(user_sid), "invalid --user-sid");
+    if !valid_sid(user_sid) {
+        return Err(windows_service::Error::Winapi(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid --user-sid")));
+    }
     let mgr = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -167,11 +173,21 @@ pub fn install(user_sid: &str) -> windows_service::Result<()> {
         account_name: None, // LocalSystem (TUN needs it)
         account_password: None,
     };
-    let svc = mgr.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
+    let svc = match mgr.open_service(SERVICE_NAME, access) {
+        Ok(svc) => {
+            svc.change_config(&info)?; // repair
+            svc
+        }
+        Err(_) => mgr.create_service(&info, access)?,
+    };
     svc.set_description("Runs the official sing-box core for ofVPN (TUN). Controlled only by the installing user.")?;
     configure_recovery(&svc)?;
     write_owner_sid(user_sid).map_err(windows_service::Error::Winapi)?;
-    let _ = svc.start::<&str>(&[]);
+    let state = svc.query_status().map(|s| s.current_state).unwrap_or(ServiceState::Stopped);
+    if state != ServiceState::Running && state != ServiceState::StartPending {
+        svc.start::<&str>(&[])?;
+    }
     Ok(())
 }
 
