@@ -113,6 +113,11 @@ pub fn set_autostart(_enable: bool) -> Result<(), String> {
 /// whether to *offer* an import; the content is never logged or sent to the UI.
 #[cfg(windows)]
 pub fn read_clipboard_text() -> Option<String> {
+    // Tests and dev builds can inject clipboard text without touching the real clipboard.
+    // Unset in production, so the Windows clipboard path below is unchanged.
+    if let Some(p) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        return std::fs::read_to_string(p).ok();
+    }
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
