@@ -317,6 +317,14 @@ mod tests {
         json!({
             "inbounds": [{"type": "tun", "auto_route": true, "strict_route": true}],
             "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["auto"], "default": "auto"}],
+            "dns": {
+                "servers": [{"type": "https", "tag": "r", "server": "1.1.1.1", "detour": "proxy"}],
+                "rules": [
+                    {"domain_suffix": ofvpn_core::singbox::PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN"},
+                    {"query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN"}
+                ],
+                "final": "r"
+            },
             "route": {"final": "proxy", "rule_set": [{"type": "local", "tag": "g", "format": "binary", "path": "/opt/ofvpn/rules/geoip-cn.srs"}]},
             "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090", "secret": "a".repeat(64)},
                              "cache_file": {"enabled": true, "path": "cache.db"}}
