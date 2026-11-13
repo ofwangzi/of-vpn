@@ -14,15 +14,19 @@ export function ispFromForm(f: IspForm, enabled: boolean): IspSettings {
 
 export type IspToggle =
   | { kind: 'warn'; title: string; description?: string }
-  | { kind: 'save'; isp: IspSettings };
+  | { kind: 'save'; isp: IspSettings }
+  | { kind: 'none' };
 
 /**
  * Decide what flipping the 「启用固定出口」 switch does. Turning it on saves the values that are
  * in the form right now (the form stays editable while the switch is off, so a fresh install can
- * fill it in first). Turning it off keeps the address but sets enabled=false.
+ * fill it in first). Turning it off sends the saved settings with enabled=false and ignores the form.
  */
-export function decideIspToggle(on: boolean, f: IspForm, hasOwn: boolean): IspToggle {
+export function decideIspToggle(on: boolean, f: IspForm, hasOwn: boolean, saved: IspSettings | null): IspToggle {
+  // Off: only `enabled` changes; the SAVED address is kept. Half-edited or invalid form values
+  // (e.g. port "abc" -> NaN -> null) must neither overwrite it nor block turning the switch off.
+  if (!on) return saved ? { kind: 'save', isp: { ...saved, enabled: false } } : { kind: 'none' };
   if (on && !hasOwn) return { kind: 'warn', title: '需要自己的订阅', description: '固定出口只接在你自己的线路后面' };
   if (on && !ispFormValid(f)) return { kind: 'warn', title: '先在下方填写地址和端口' };
-  return { kind: 'save', isp: ispFromForm(f, on) };
+  return { kind: 'save', isp: ispFromForm(f, true) };
 }
