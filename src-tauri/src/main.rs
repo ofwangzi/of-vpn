@@ -3,8 +3,10 @@
 //! `visibility`). The elevated part is the separate `ofvpn-service` Windows service.
 //!
 //! NEEDS REAL-WINDOWS / WEBVIEW2 TESTING: tray icon + tray card positioning, transparent tray
-//! window, drag region, autostart `--tray`, clipboard, UAC service install.
+//! window, drag region, autostart `--tray`, clipboard, UAC service install, Mica/accent/Snap Layouts.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod chrome;
 
 use ofvpn_client::ctl::{AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg};
 use ofvpn_client::settings::IspSettings;
@@ -92,8 +94,12 @@ fn run_test(c: State<'_, Ctl>) {
     c.run_test()
 }
 #[tauri::command]
-fn set_settings(c: State<'_, Ctl>, patch: Value) -> R<()> {
-    c.set_settings(&patch)
+fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
+    c.set_settings(&patch)?;
+    if patch.get("theme").is_some() {
+        chrome::apply_for_theme(&app, &chrome::theme_of(&c.state().settings));
+    }
+    Ok(())
 }
 #[tauri::command]
 fn save_isp(c: State<'_, Ctl>, isp: IspSettings, password: Option<String>) -> R<()> {
@@ -136,6 +142,11 @@ fn hide_window(w: WebviewWindow) {
 fn quit_app(app: AppHandle, c: State<'_, Ctl>) {
     c.shutdown();
     app.exit(0);
+}
+
+#[tauri::command]
+fn get_chrome() -> chrome::Chrome {
+    chrome::chrome_info()
 }
 
 fn show_main(app: &AppHandle) {
@@ -240,7 +251,8 @@ fn main() {
             clipboard_dismiss,
             open_main,
             hide_window,
-            quit_app
+            quit_app,
+            get_chrome
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -249,7 +261,9 @@ fn main() {
             let backend = Arc::new(IpcBackend { install_dir: p.install_dir.clone() });
             let ctl = Ctl::new(p, s, backend, Arc::new(Sink(handle.clone())));
             ctl.spawn_scheduler();
+            let theme = chrome::theme_of(&ctl.state().settings);
             app.manage(ctl);
+            chrome::install(&handle, &theme);
 
             let open = MenuItem::with_id(app, "open", "打开 ofVPN", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出（断开连接）", true, None::<&str>)?;
@@ -282,6 +296,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|w, e| match e {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } if w.label() == "main" => {
+                chrome::on_main_resized(w);
+            }
             // closing the main window keeps the app (and the connection) in the tray
             WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
                 api.prevent_close();

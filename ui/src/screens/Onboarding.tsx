@@ -39,28 +39,28 @@ export default function Onboarding() {
       <div className="relative z-10 flex h-full flex-col items-center justify-center gap-5">
         <div className="flex flex-col items-center gap-1.5">
           <OrbStatic size={40} mode={mode} state="on" />
-          <div className="text-[22px] font-semibold tracking-[-0.02em]">ofVPN</div>
-          <div className="text-[12.5px] text-[var(--muted)]">A space for what if.</div>
+          <div className="display-title">ofVPN</div>
+          <div className="text-[12px] text-[var(--muted)]">A space for what if.</div>
         </div>
         <Stepper initialStep={step} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
-          theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={16} frame
+          theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={8} frame
           accentColor={t.text} width={460} backButtonText="上一步" nextButtonText="下一步" completeButtonText="开始使用"
           nextButtonProps={{ disabled: nextDisabled, style: nextDisabled ? { opacity: 0.4, pointerEvents: 'none' } : undefined }}>
           <Step title="粘贴订阅">
             <div className="flex flex-col gap-2 pb-1">
-              <div className="text-[15px] font-semibold">粘贴订阅地址</div>
+              <div className="text-[20px] font-semibold">粘贴订阅地址</div>
               <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">自己的订阅，或别人的订阅地址、分享链接、Clash YAML 都可以。识别到剪贴板里的链接会先问你，不会自动导入。</div>
               <textarea value={input} onChange={e => { setInput(e.target.value); setRes(null); }} spellCheck={false} rows={2} placeholder="https://… 或 vmess://… 或 proxies:"
-                className="mono scroll-thin min-h-9 resize-none rounded-lg border border-[var(--line2)] bg-[var(--bg)] px-3 py-2 text-[12.5px] text-[var(--text)] outline-none" />
+                className="fld mono scroll-thin min-h-9 resize-none px-3 py-2 text-[14px] text-[var(--text)] outline-none" />
               {isUrl && <Check label="这是我自己的 ofVPN 订阅" checked={own} onChange={setOwn} />}
               <div className="text-[11.5px] leading-relaxed text-[var(--muted)]">别人的订阅只导入节点，规则和 DNS 用 ofVPN 自己的，不会回落直连。</div>
             </div>
           </Step>
           <Step title="校验令牌">
             <div className="flex flex-col gap-2 pb-1">
-              <div className="text-[15px] font-semibold">校验订阅令牌</div>
+              <div className="text-[20px] font-semibold">校验订阅令牌</div>
               <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">令牌只保存在本机，用于从订阅接口拉取节点，不会上传到任何地方。</div>
-              <div className="flex h-9 items-center gap-3 rounded-lg border border-[var(--line2)] bg-[var(--bg)] px-3">
+              <div className="flex h-9 items-center gap-3 rounded-[4px] border border-[var(--line2)] bg-[var(--bg)] px-3">
                 <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{masked}</span>
                 <span className="shrink-0 text-[12px] text-[var(--muted)]">{busy ? '正在拉取…' : err ? '' : pv ? `${pv.format} · ${pv.ok} 个节点` : ''}</span>
               </div>
@@ -69,7 +69,7 @@ export default function Onboarding() {
           </Step>
           <Step title="完成导入">
             <div className="flex flex-col gap-2 pb-1">
-              <div className="text-[15px] font-semibold">{busy ? '正在导入…' : res ? `已导入 ${res.ok} 个节点` : '导入失败'}</div>
+              <div className="text-[20px] font-semibold">{busy ? '正在导入…' : res ? `已导入 ${res.ok} 个节点` : '导入失败'}</div>
               {res && <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">
                 {res.protos.map(([p, n]) => `${p} ${n}`).join(' · ')}
                 {res.skipped.length > 0 && `。已跳过 ${res.skipped.length} 个（${[...new Set(res.skipped)].join('、')}）`}

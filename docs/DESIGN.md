@@ -158,9 +158,10 @@ the ACL'd pipe; the service stores it in its ACL'd ProgramData directory only wh
 * `ui/src/backend/`: `tauri.ts` (production) and `mock.ts` (fake fixtures + demo hooks). Vite
   aliases `@backend` by `VITE_BACKEND`; production `dist` contains no mock data, no DemoPanel and
   no `window.__app` (checked by grep). Mock builds go to `dist-mock` (screenshots, design review).
-* Windows: `main` (undecorated, close → hide to tray, drag region + real min/max/close) and `tray`
-  (transparent card near the tray icon, hides on blur; quick switch = fastest usable own node per
-  group). `--tray` starts hidden in the tray.
+* Windows: `main` (undecorated, Mica on Windows 11 with a solid fallback on Windows 10, close →
+  hide to tray, 32 px drag region + 46×32 caption buttons, Snap Layouts overlay on maximize) and
+  `tray` (transparent card near the tray icon, hides on blur; quick switch = fastest usable own
+  node per group). `--tray` starts hidden in the tray. See **Windows 11 适配**.
 * One WebGL Orb (home header) paused when the window is hidden (`visibility` event and
   `document.hidden`); `prefers-reduced-motion` → static snapshot.
 * Capabilities: `main` = event listen/unlisten, window minimize/toggle-maximize/start-dragging and
@@ -170,6 +171,53 @@ the ACL'd pipe; the service stores it in its ACL'd ProgramData directory only wh
   `dist` contains no fetched URLs (only XML namespaces and library error-message strings).
 * The speed test of CF IPs runs in the app process; a route rule `{process_path: [ofvpn.exe],
   ip_cidr: CF ranges, port: 443} → direct` lets it bypass TUN (nothing else may use `direct`).
+
+
+## Windows 11 适配
+
+The UI keeps ofVPN's existing layout, warm palette and brand, but the window chrome and
+controls follow Windows 11 / Fluent so the app no longer feels like a foreign (mac/iOS-like)
+surface on the desktop.
+
+* **Backdrop.** On Windows 11 (NT build ≥ 22000) the main window is transparent and uses
+  Tauri's window effects (`Effect::Mica` / `MicaDark` / `MicaLight`, which call
+  `window_vibrancy::apply_mica`). The page background is a semi-transparent tint of the
+  existing dark/light tokens so Mica shows through. Theme follows the user's setting
+  (`system` / `light` / `dark`) via `window.set_theme`. On Windows 10 the same window stays
+  visually **solid** (`backdrop: "solid"`); we do not fall back to Acrylic/Blur. Corner
+  preference is `DWMWCP_ROUND` (8 px). The tray card stays a compact flyout (not Mica).
+* **Title bar.** Custom caption buttons on the right, **46×32** logical pixels, close hover
+  `#C42B1C`. A `data-tauri-drag-region` spans the top 32 px minus the buttons and the sidebar.
+  No macOS traffic lights. The restore glyph is shown when the window is maximized.
+* **Snap Layouts.** Frameless WebView2 windows do not receive `WM_NCHITTEST` for HTML
+  buttons (the Chromium child HWND eats the hit-test), so a 46×32 transparent native child
+  HWND is placed over the maximize button and always returns `HTMAXBUTTON`. Hover is
+  forwarded as the `snap-hover` event; a click still toggles maximize. The overlay is
+  repositioned on resize and DPI change. **This has not been verified on a real Windows 11
+  machine** (see testing list). If the OS flyout does not appear, the overlay is the first
+  thing to re-check. There is no supported CSS/Tauri API that can produce `HTMAXBUTTON`.
+* **Typography.** Font stack `"Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui`
+  (no CDN / no bundled web fonts). Type ramp: caption 12 / body 14 / subtitle 20 / title 28.
+* **Radius and depth.** Controls 4 px, cards and the window 8 px. Shadows are the short
+  Fluent pair (2 px + 8 px), not heavy drop shadows. Liquid-glass distortion and map/sidebar
+  glows are reduced; the sidebar selection is a flat 4 px fill like NavigationView, not a
+  glass pill. Status semantics stay green (`--ok`) / red (`--bad`).
+* **Accent.** The backend reads the Windows accent from the registry
+  (`HKCU\...\Explorer\Accent\AccentPalette` indices 3 and 5, falling back to DWM
+  `AccentColor` ABGR, then `#0067C0` / `#4CC2FF`). `get_chrome` exposes `{ backdrop,
+  accentLight, accentDark }`; the UI sets `--accent-light` / `--accent-dark` and `--accent`
+  follows the theme. Registry / `WM_SETTINGCHANGE` / `WM_DWMCOLORIZATIONCOLORCHANGED` refresh
+  the values. Mock builds use the same defaults and simulate Mica against the desk background.
+  The real Windows device subscription token is still used only on Simon's machine (see below).
+* **Controls.** Fluent toggles (accent track when on), 4 px buttons, inputs with a 2 px
+  accent underline on focus, 2 px `:focus-visible` rings, overlay scrollbars, Fluent
+  tooltips, and a native-looking right-click menu. The browser context menu and text
+  selection are disabled on chrome (nav, bars, labels); inputs, `[data-selectable]` and
+  `[data-copy]` stay selectable / offer 复制.
+* **Accessibility.** `prefers-reduced-motion` disables decorative animation. `forced-colors`
+  (Windows high contrast) maps tokens to system keywords and drops backdrop-filter and
+  shadows. Caption buttons and the snap overlay use logical CSS pixels × `scale_factor`
+  (DPI-safe).
 
 ## Real subscription token (security advisor, mandatory)
 
@@ -206,8 +254,13 @@ the ACL'd pipe; the service stores it in its ACL'd ProgramData directory only wh
    focus, clipboard clear after 30 s, ExcludeClipboardContentFromMonitorProcessing.
 6. Tray: icon click positioning on multi-monitor / taskbar top/left / 125–200 % DPI; blur-hide;
    `--tray` autostart (registry Run key).
-7. WebView2: transparent tray window, backdrop-filter/SVG glass rendering, WebGL Orb pause on
-   hide/minimize, reduced motion, light/dark following the system theme.
-8. CF speed test bypass rule (process_path match of the installed exe path), real upload to the
+7. WebView2: transparent tray window, Mica on the main window (Win11) vs solid (Win10), system
+   accent (light/dark and live change), 8 px rounded corners, backdrop-filter/SVG glass
+   rendering, WebGL Orb pause on hide/minimize, reduced motion, forced-colors / high contrast,
+   light/dark following the system theme.
+8. Caption buttons and Snap Layouts: 46×32 hit targets at 100/125/150/200 % DPI, multi-monitor;
+   hovering maximize shows the OS snap flyout; click still maximizes/restores; close hover is
+   `#C42B1C`; dragging the 32 px caption (except the buttons) moves the window.
+9. CF speed test bypass rule (process_path match of the installed exe path), real upload to the
    subscription server only with 同步到订阅 on + upload key.
-9. `npx tauri build` → msi / nsis (WiX/NSIS), WebView2 bootstrapper, code signing.
+10. `npx tauri build` → msi / nsis (WiX/NSIS), WebView2 bootstrapper, code signing.

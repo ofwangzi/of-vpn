@@ -1,20 +1,39 @@
 @import "tailwindcss";
 
 :root {
-  font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont,
-    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  /* Fluent type ramp: caption 12 / body 14 / subtitle 20 / title 28 */
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  -webkit-text-size-adjust: 100%;
+  --fs-caption: 12px;
+  --fs-body: 14px;
+  --fs-subtitle: 20px;
+  --fs-title: 28px;
+  --r-ctrl: 4px;
+  --r-card: 8px;
+  --accent-light: #0067C0;
+  --accent-dark: #4CC2FF;
+  --accent: var(--accent-light);
+  --accent-ink: #ffffff;
+  --shadow: 0 2px 4px rgba(0, 0, 0, 0.06), 0 8px 16px rgba(0, 0, 0, 0.08);
 }
+
 html, body, #root { margin: 0; height: 100%; }
 body { background: var(--desk); color: var(--text); }
+/* Chrome (nav, bars, labels) is not selectable; inputs and [data-selectable] still are. */
+body, .theme-dark, .theme-light { user-select: none; -webkit-user-select: none; }
+input, textarea, [data-selectable], [contenteditable="true"] { user-select: text; -webkit-user-select: text; }
 
 .theme-dark {
   --desk: #0d0e11; --bg: #16171C; --sidebar: #121318; --surface: #1E2028; --elevated: #252830;
   --line: rgba(243,240,232,0.08); --line2: rgba(243,240,232,0.14); --text: #F3F0E8; --muted: #8E8C86;
   --ok: #5ECF8A; --ok-bg: rgba(94,207,138,0.13); --bad: #E85D6A; --bad-bg: rgba(232,93,106,0.12);
   --warn: #E2D48A; --track: #2A2C34; --track-on: #F3F0E8; --hover: rgba(243,240,232,0.05); --sel: rgba(243,240,232,0.08);
+  --accent: var(--accent-dark);
+  --accent-ink: #003A6B;
+  --shadow: 0 2px 4px rgba(0, 0, 0, 0.28), 0 8px 16px rgba(0, 0, 0, 0.32);
   color-scheme: dark;
 }
 .theme-light {
@@ -22,18 +41,179 @@ body { background: var(--desk); color: var(--text); }
   --line: rgba(26,25,22,0.08); --line2: rgba(26,25,22,0.14); --text: #1A1916; --muted: #6F6D66;
   --ok: #1F8A4C; --ok-bg: rgba(31,138,76,0.11); --bad: #C4474A; --bad-bg: rgba(196,71,74,0.09);
   --warn: #B0892E; --track: #D9D4C8; --track-on: #1A1916; --hover: rgba(26,25,22,0.04); --sel: rgba(26,25,22,0.06);
+  --accent: var(--accent-light);
+  --accent-ink: #ffffff;
+  --shadow: 0 2px 4px rgba(0, 0, 0, 0.04), 0 8px 16px rgba(0, 0, 0, 0.06);
   color-scheme: light;
+}
+
+/* Mica: let the system backdrop show through a tinted, semi-transparent chrome. */
+html[data-backdrop="mica"] body { background: transparent; }
+html[data-backdrop="mica"].theme-dark {
+  --desk: transparent;
+  --bg: color-mix(in srgb, #16171C 72%, transparent);
+  --sidebar: color-mix(in srgb, #121318 60%, transparent);
+  --surface: color-mix(in srgb, #1E2028 88%, transparent);
+  --elevated: color-mix(in srgb, #252830 92%, transparent);
+}
+html[data-backdrop="mica"].theme-light {
+  --desk: transparent;
+  --bg: color-mix(in srgb, #F5F2E8 78%, transparent);
+  --sidebar: color-mix(in srgb, #EFEBE0 70%, transparent);
+  --surface: color-mix(in srgb, #FFFCF6 90%, transparent);
+  --elevated: color-mix(in srgb, #FFFFFF 94%, transparent);
 }
 
 .tnum { font-variant-numeric: tabular-nums; }
 .mono { font-family: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, "SFMono-Regular", Menlo, monospace; }
 
-.scroll-thin { scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+.page-title { font-size: var(--fs-subtitle); font-weight: 600; letter-spacing: -0.01em; line-height: 1.2; }
+.display-title { font-size: var(--fs-title); font-weight: 600; letter-spacing: -0.02em; line-height: 1.15; }
 
-/* 通知卡：可滑动的浮层用磨砂玻璃（同 Glass Surface 的降级材质：模糊 + 饱和 + 边缘高光），不做位移折射，避免拖动时重算 */
-.glass-toast [role=status] { backdrop-filter: blur(18px) saturate(1.6); -webkit-backdrop-filter: blur(18px) saturate(1.6);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), inset 0 0 0 1px rgba(255,255,255,0.08), 0 12px 32px -12px rgba(0,0,0,0.45) !important; }
-.theme-light .glass-toast [role=status] { box-shadow: inset 0 1px 0 rgba(255,255,255,0.9), inset 0 0 0 1px rgba(26,25,22,0.08), 0 12px 32px -14px rgba(40,30,10,0.3) !important; }
+/* Overlay scrollbars: thin, trackless, thicken slightly on hover (Win11-like). */
+.scroll-thin { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--text) 28%, transparent) transparent; }
+.scroll-thin::-webkit-scrollbar { width: 12px; height: 12px; }
+.scroll-thin::-webkit-scrollbar-track { background: transparent; }
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+  border: 4px solid transparent;
+  background-clip: padding-box;
+  border-radius: 8px;
+}
+.scroll-thin:hover::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text) 38%, transparent);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+/* Focus-visible: 2px accent ring. Mouse users keep no outline. */
+:focus { outline: none; }
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+button:focus-visible, [role="button"]:focus-visible, [role="switch"]:focus-visible, [role="menuitem"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Fluent inputs: 4px corners, accent underline on focus. */
+.fld, input[type="text"], input[type="password"], input[type="number"], textarea {
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--line2);
+  border-bottom-width: 1px;
+  background: var(--bg);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.fld:focus, input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, textarea:focus {
+  border-color: var(--line2);
+  border-bottom-color: var(--accent);
+  border-bottom-width: 2px;
+  box-shadow: none;
+  outline: none;
+}
+
+/* Fluent buttons: 4px, subtle fill; accent variant for primary actions. */
+.btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid var(--line2);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  transition: background 120ms ease, filter 120ms ease;
+}
+.btn:hover { background: var(--elevated); }
+.btn:disabled { opacity: 0.4; }
+.btn-accent {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--r-ctrl);
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 14px;
+  font-weight: 500;
+}
+.btn-accent:hover { filter: brightness(1.08); }
+
+/* Fluent toggle (40×20 default, 48×24 lg). Track uses system accent when on. */
+.fluent-switch {
+  position: relative;
+  display: inline-block;
+  width: 40px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--line2);
+  border-radius: 999px;
+  background: var(--track);
+  cursor: pointer;
+  vertical-align: middle;
+  flex-shrink: 0;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+.fluent-switch[data-on] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.fluent-switch:disabled { opacity: 0.4; cursor: not-allowed; }
+.fluent-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--elevated);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 160ms cubic-bezier(.2,.8,.2,1), background 160ms ease;
+  pointer-events: none;
+}
+.fluent-switch[data-on] .fluent-switch-thumb {
+  transform: translateX(20px);
+  background: #fff;
+}
+.fluent-switch[data-size="lg"] { width: 48px; height: 24px; }
+.fluent-switch[data-size="lg"] .fluent-switch-thumb { width: 18px; height: 18px; }
+.fluent-switch[data-size="lg"][data-on] .fluent-switch-thumb { transform: translateX(24px); }
+
+/* Native-looking context menu (Win11 flyout). */
+.ctx-menu {
+  position: fixed;
+  z-index: 80;
+  min-width: 168px;
+  padding: 4px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--line2);
+  background: var(--elevated);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 14px;
+}
+.ctx-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--r-ctrl);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ctx-menu button:hover, .ctx-menu button[data-active] { background: var(--hover); }
+
+/* Fluent tooltip surface (used by WarmTooltip via props + this hint class). */
+.fluent-tip { font-size: var(--fs-caption); }
+
+.glass-toast [role=status] { backdrop-filter: blur(18px) saturate(1.2); -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), 0 8px 24px -12px rgba(0,0,0,0.35) !important; }
+.theme-light .glass-toast [role=status] { box-shadow: inset 0 1px 0 rgba(255,255,255,0.8), 0 8px 24px -14px rgba(40,30,10,0.22) !important; }
 
 /* 世界地图：弧线绘制 / 连接中流动 / 出口脉冲 */
 @keyframes map-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
@@ -46,4 +226,36 @@ body { background: var(--desk); color: var(--text); }
 @media (prefers-reduced-motion: reduce) {
   .map-arc-draw, .map-arc-flow, .map-ping { animation: none !important; }
   .pg-anim { animation: none !important; transition: none !important; }
+  .fluent-switch, .fluent-switch-thumb, .btn, .btn-accent, .fld,
+  input, textarea { transition: none !important; }
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
+}
+
+/* Windows high contrast (forced-colors). Keep structure; drop decorative glass/shadow. */
+@media (forced-colors: active) {
+  :root, .theme-dark, .theme-light {
+    --bg: Canvas;
+    --desk: Canvas;
+    --sidebar: Canvas;
+    --surface: Canvas;
+    --elevated: Canvas;
+    --text: CanvasText;
+    --muted: GrayText;
+    --line: ButtonBorder;
+    --line2: ButtonBorder;
+    --hover: Highlight;
+    --sel: Highlight;
+    --accent: Highlight;
+    --accent-ink: HighlightText;
+    --ok: Highlight;
+    --bad: LinkText;
+    --track: ButtonFace;
+    --shadow: none;
+  }
+  * { box-shadow: none !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+  .fluent-switch { border: 1px solid ButtonText; background: ButtonFace; forced-color-adjust: none; }
+  .fluent-switch[data-on] { background: Highlight; border-color: Highlight; }
+  .fluent-switch-thumb { background: ButtonText; }
+  .fluent-switch[data-on] .fluent-switch-thumb { background: HighlightText; }
+  .btn, .btn-accent, .fld, input, textarea, .ctx-menu { border: 1px solid ButtonBorder; }
 }

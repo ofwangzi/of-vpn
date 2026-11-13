@@ -225,6 +225,12 @@
           "markdownDescription": "Enables the disconnect command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_chrome command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-chrome",
+          "markdownDescription": "Enables the get_chrome command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_state command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-state",
@@ -391,6 +397,12 @@
           "type": "string",
           "const": "deny-disconnect",
           "markdownDescription": "Denies the disconnect command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_chrome command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-chrome",
+          "markdownDescription": "Denies the get_chrome command without any pre-configured scope."
         },
         {
           "description": "Denies the get_state command without any pre-configured scope.",

@@ -1,7 +1,14 @@
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
-import type { Api, AppState, Demo, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
+import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
+
+const MOCK_CHROME: Chrome = { backdrop: 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' };
+if (typeof document !== 'undefined') {
+  document.documentElement.dataset.backdrop = 'mica';
+  document.documentElement.style.setProperty('--accent-light', MOCK_CHROME.accentLight);
+  document.documentElement.style.setProperty('--accent-dark', MOCK_CHROME.accentDark);
+}
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -208,6 +215,7 @@ export const api: Api = {
   minimize: async () => {},
   toggleMaximize: async () => {},
   startDrag: async () => {},
+  getChrome: async () => MOCK_CHROME,
   on(ev: string, cb: L) {
     (listeners[ev] ??= new Set()).add(cb);
     return () => listeners[ev].delete(cb);

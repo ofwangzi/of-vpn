@@ -31,7 +31,11 @@ export interface Hour { h: number; up: number; down: number; latSum: number; lat
 export interface Failover { at: number; from: string; to: string; why: string }
 export interface Stats { hours: Hour[]; groupSecs: Record<string, number>; failover: Failover[] }
 
-export interface Events { state: AppState; toast: ToastMsg; traffic: { up: number; down: number }; visibility: boolean }
+export interface Chrome { backdrop: 'mica' | 'solid'; accentLight: string; accentDark: string }
+export interface Events {
+  state: AppState; toast: ToastMsg; traffic: { up: number; down: number }; visibility: boolean;
+  chrome: Chrome; 'snap-hover': boolean; maximized: boolean;
+}
 
 export interface Api {
   readonly kind: 'tauri' | 'mock';
@@ -63,6 +67,7 @@ export interface Api {
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   startDrag(): Promise<void>;
+  getChrome(): Promise<Chrome>;
   on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
 }
 

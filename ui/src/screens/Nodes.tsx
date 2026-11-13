@@ -15,7 +15,7 @@ export function Check({ label, checked, onChange }: { label: string; checked: bo
   const { t } = useApp();
   return (
     <SpringCheck label={label} checked={checked} onChange={onChange} strike="none" doneOpacity={1}
-      boxSize={20} boxRadius={6} fontSize={13.5} bounce={0.16} color={t.text} fillColor={t.text} checkColor={t.bg} />
+      boxSize={20} boxRadius={4} fontSize={14} bounce={0.16} color={t.text} fillColor="var(--accent)" checkColor="#fff" />
   );
 }
 
@@ -48,13 +48,13 @@ export default function Nodes() {
       {conn === 'down' && <DownBanner />}
 
       <div className="flex flex-wrap items-center gap-3">
-        <RubberSegment items={[...groups, '来源']} value={group} onChange={v => setGroup(v as Group | '来源')} equalSlots={false} size="sm" radius={9} inset={3}
+        <RubberSegment items={[...groups, '来源']} value={group} onChange={v => setGroup(v as Group | '来源')} equalSlots={false} size="sm" radius={4} inset={3}
           stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text}
           aria-label="节点分组" />
-        <CallChip name="测速" argument={hasOwn ? '更新优选 IP' : '节点延迟'} icon="search" status={test} expectedMs={5800} size={32} radius={10} showTimer shake={5}
+        <CallChip name="测速" argument={hasOwn ? '更新优选 IP' : '节点延迟'} icon="search" status={test} expectedMs={5800} size={32} radius={4} showTimer shake={5}
           onRetry={runTest} surfaceColor={t.surface} color={t.text} doneColor={t.ok} errorColor={t.bad} progressColor={t.text} progressOpacity={0.08} />
         {test !== 'running' && <button onClick={runTest}
-          className="h-8 rounded-[10px] border border-[var(--line2)] bg-[var(--surface)] px-3 text-[12.5px] font-medium hover:bg-[var(--elevated)] disabled:opacity-50">
+          className="btn h-8 text-[12px] disabled:opacity-50">
           {test === 'done' ? '重新测速' : '测速并更新优选 IP'}
         </button>}
         {hasOwn && <div className="ml-auto"><Check label="同步到订阅" checked={syncSub} onChange={setSyncSub} /></div>}
@@ -71,8 +71,8 @@ export default function Nodes() {
               const on = n.id === nodeId;
               return (
                 <button key={n.id} onClick={() => !n.skipped && setNodeId(n.id)} disabled={n.skipped} title={n.skipped ? (n.skipReason ?? '已跳过') : undefined}
-                  className={`flex h-9 items-center gap-2 rounded-[9px] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
-                  <span className="text-[13.5px] font-medium">{n.city}</span>
+                  className={`flex h-9 items-center gap-2 rounded-[4px] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${n.skipped ? 'cursor-not-allowed' : ''}`} data-copy={n.city} data-copy-label="复制节点名称">
+                  <span className="text-[14px] font-medium">{n.city}</span>
                   <span className="text-[11px] text-[var(--muted)]">{n.group}</span>
                   {on && conn === 'on' && <span className="text-[11px] text-[var(--ok)]">· 使用中</span>}
                   {n.skipped ? <span className="ml-auto flex items-center gap-2"><span className="truncate text-[11px] text-[var(--muted)]">{n.skipReason}</span><span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">已跳过</span></span> :

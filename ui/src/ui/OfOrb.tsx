@@ -113,7 +113,7 @@ export function OrbBubble({ msg, compact = false, glass = false }: { msg: Return
   }
   return (
     <div role="status" aria-live="polite"
-      className={`pg-anim relative inline-flex max-w-full items-center rounded-[10px] rounded-tl-[4px] border border-[var(--line2)] bg-[var(--elevated)] shadow-[0_6px_18px_-10px_rgba(0,0,0,0.35)] transition-[opacity,transform] duration-200 ease-out ${compact ? 'px-2.5 py-1 text-[12px]' : 'px-3 py-1.5 text-[12.5px]'}`}
+      className={`pg-anim relative inline-flex max-w-full items-center rounded-[8px] border border-[var(--line2)] bg-[var(--elevated)] transition-[opacity,transform] duration-200 ease-out ${compact ? 'px-2.5 py-1 text-[12px]' : 'px-3 py-1.5 text-[12px]'}`}
       style={{ ...motion, transformOrigin: 'top left', color }}>
       <span className="whitespace-normal">{shown.text}</span>
     </div>

@@ -19,11 +19,11 @@ function Tile({ label, children, sub }: { label: ReactNode; children: ReactNode;
   return (
     <SpotlightCard theme={mode} intensity={0.08} spotlightSize={160} softness={0.8} shape="circle" borderGlow={0.35}
       proximity={48} smoothing={0.3} ambient={false} flare={false} grain={0}
-      className="rounded-xl! p-0! h-[78px]"
+      className="rounded-[8px]! p-0! h-[78px]"
       style={{ ['--spotlight-card-surface' as string]: t.surface, ['--spotlight-card-border' as string]: t.line, ['--spotlight-card-shadow' as string]: 'none' }}>
       <div className="relative z-[2] flex h-full flex-col justify-center gap-1 px-4">
         <div className="text-[12px] text-[var(--muted)]">{label}</div>
-        <div className="flex min-w-0 items-baseline gap-1.5 text-[19px] leading-tight font-semibold tracking-[-0.01em]">{children}</div>
+        <div className="flex min-w-0 items-baseline gap-1.5 text-[20px] leading-tight font-semibold tracking-[-0.01em]">{children}</div>
         {sub}
       </div>
     </SpotlightCard>
@@ -52,10 +52,10 @@ function MapHeader() {
   const d = mode === 'dark';
   const caption = conn === 'on' ? `${node.city} · ${node.group} · 出口 ${node.exit}` : conn === 'down' ? '等待可用节点，期间流量保持阻断' : conn === 'connecting' ? `正在连接 ${node.city} · ${node.group}` : '打开右侧开关即可连接';
   return (
-    <div ref={ref} className="relative overflow-hidden rounded-[14px] border border-[var(--line)] bg-[var(--surface)]" style={{ height: 204 }}>
+    <div ref={ref} className="relative overflow-hidden rounded-[8px] border border-[var(--line)] bg-[var(--surface)]" style={{ height: 204 }}>
       {/* 光球的颜色铺在胶囊下面，让它从玻璃边缘折射出来 */}
-      <div aria-hidden="true" className="pg-anim absolute transition-[background] duration-300" style={{ left: -40, bottom: -70, width: 360, height: 210, borderRadius: '50%', filter: 'blur(28px)',
-        background: `radial-gradient(closest-side, rgba(${rgb},${d ? 0.5 : 0.42}), rgba(${rgb},0.12) 65%, transparent)` }} />
+      <div aria-hidden="true" className="pg-anim absolute transition-[background] duration-300" style={{ left: -40, bottom: -70, width: 360, height: 210, borderRadius: '50%', filter: 'blur(20px)',
+        background: `radial-gradient(closest-side, rgba(${rgb},${d ? 0.28 : 0.22}), rgba(${rgb},0.08) 65%, transparent)` }} />
       {w > 0 && (
         <div className="absolute top-1 left-0">
           <WorldMap width={w} state={os} mode={mode} exitGeo={node.geo} exitLabel={`${node.city} · 出口`} nodeKey={node.id} />
@@ -64,12 +64,12 @@ function MapHeader() {
       <div className="absolute left-4 z-10 max-w-[360px]" style={{ bottom: 12 + 78 + 8 }}><OrbBubble msg={speech} glass /></div>
       {w > 0 && (
         <div className="absolute right-3 bottom-3 left-3 z-10">
-          <Glass w={w - 24} h={78} r={16} tint="clear">
+          <Glass w={w - 24} h={78} r={8} tint="clear">
             <div className="flex w-full items-center gap-4 pr-3 pl-1">
               <OrbLive state={os} size={58} bg={t.surface} />
               <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <ConnStatus mark={false} size="lg" />
-                <span className="truncate text-[12.5px] text-[var(--muted)]">{caption}</span>
+                <span className="truncate text-[12px] text-[var(--muted)]">{caption}</span>
               </div>
               <ConnSwitch />
             </div>
@@ -89,7 +89,7 @@ function GlassSegment<V extends string>({ items, value, onChange }: { items: { v
     if (el) setBox({ x: el.offsetLeft, w: el.offsetWidth });
   }, [value, items.length]);
   return (
-    <div role="radiogroup" aria-label="按协议筛选" className="relative flex h-[30px] items-center rounded-[9px] bg-[var(--sel)] p-[2px] text-[12px]">
+    <div role="radiogroup" aria-label="按协议筛选" className="relative flex h-[30px] items-center rounded-[4px] bg-[var(--sel)] p-[2px] text-[12px]">
       {box.w > 0 && (
         <div className="pg-anim absolute top-[-2px] left-0 transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]" style={{ transform: `translateX(${box.x}px)` }}>
           <Glass w={box.w} h={34} r={10} tint="clear"><span /></Glass>
@@ -97,7 +97,7 @@ function GlassSegment<V extends string>({ items, value, onChange }: { items: { v
       )}
       {items.map(it => (
         <button key={it.v} ref={el => { refs.current[it.v] = el; }} role="radio" aria-checked={value === it.v} onClick={() => onChange(it.v)}
-          className={`relative z-10 h-full rounded-[8px] px-3 transition-colors duration-200 ${value === it.v ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}>
+          className={`relative z-10 h-full rounded-[4px] px-3 transition-colors duration-200 ${value === it.v ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}>
           {it.label}
         </button>
       ))}
@@ -150,7 +150,7 @@ export default function Home() {
 
       <div className="home-nodes">
         <div className="mb-1.5 flex items-center justify-between gap-3">
-          <span className="flex items-baseline gap-2"><span className="text-[13px] font-semibold">节点</span>
+          <span className="flex items-baseline gap-2"><span className="text-[14px] font-semibold">节点</span>
             <span className="text-[12px] text-[var(--muted)]">按延迟自动选择</span></span>
           <GlassSegment value={filter} onChange={setFilter}
             items={[{ v: 'all', label: '全部' }, { v: 'src', label: `来源 ${sources.filter(s => s.enabled).length}` }, ...groupsOf(nodes).map(g => ({ v: g, label: `${g} ${nodes.filter(n => n.group === g).length}` }))]} />
@@ -166,7 +166,7 @@ export default function Home() {
               const first = i === 0 || sorted[i - 1].group !== n.group;
               return (
                 <div className="flex w-full min-w-0 items-center gap-2">
-                  <span className="text-[13.5px] font-medium">{n.city}</span>
+                  <span className="text-[14px] font-medium">{n.city}</span>
                   <span className={`text-[11px] tracking-wide ${first ? 'text-[var(--text)] opacity-70' : 'text-[var(--muted)]'}`}>{n.group}</span>
                   {n.id === nodeId && live && <span className="text-[11px] text-[var(--ok)]">· 使用中</span>}
                   <span className="ml-auto">{n.skipped ? <span title={n.skipReason ?? ''} className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">已跳过</span>

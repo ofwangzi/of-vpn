@@ -34,6 +34,7 @@
     "allow-clipboard-take",
     "allow-clipboard-dismiss",
     "allow-hide-window",
-    "allow-quit-app"
+    "allow-quit-app",
+    "allow-get-chrome"
   ]
 }

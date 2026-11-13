@@ -15,8 +15,8 @@ export function Glass({ w, h, r, children, tint = 'clear', className, style }: {
   const bg = tint === 'card' ? (d ? 0.32 : 0.34) : tint === 'regular' ? (d ? 0.24 : 0.3) : (d ? 0.1 : 0.16);
   return (
     <GlassSurface width={w} height={h} borderRadius={r} renderer="svg" brightness={d ? 50 : 60} opacity={0.93}
-      blur={tint === 'card' ? 14 : 8} displace={0.35} backgroundOpacity={bg} saturation={1.5} distortionScale={-140}
-      redOffset={0} greenOffset={1} blueOffset={2} className={className} style={style}>
+      blur={tint === 'card' ? 10 : 6} displace={0.15} backgroundOpacity={bg} saturation={1.2} distortionScale={-60}
+      redOffset={0} greenOffset={0} blueOffset={0} className={className} style={style}>
       {children}
     </GlassSurface>
   );

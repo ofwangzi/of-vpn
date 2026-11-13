@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "open_main",
     "hide_window",
     "quit_app",
+    "get_chrome",
 ];
 
 fn main() {

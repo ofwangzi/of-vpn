@@ -214,17 +214,17 @@ export default function Analysis() {
   return (
     <div className="flex flex-col gap-4">
       <div className="flex h-9 items-center justify-between">
-        <h1 className="text-[15px] font-semibold">分析</h1>
+        <h1 className="page-title">分析</h1>
         <span className="text-[12px] text-[var(--muted)]">只在本机统计，不上传</span>
       </div>
       <MagicBento
-        items={items} columns={4} rowHeight={150} gap={12} radius={12} theme={mode} glowColor={t.ok}
+        items={items} columns={4} rowHeight={150} gap={12} radius={8} theme={mode} glowColor={t.ok}
         textAutoHide={false} enableBorderGlow enableSpotlight spotlightRadius={220} enableStars={false} particleCount={0}
         enableTilt={false} enableMagnetism={false} clickEffect={false} intro={false}
         style={{
           ['--mb-surface' as string]: t.surface, ['--mb-edge' as string]: t.line, ['--mb-highlight' as string]: 'transparent',
           ['--mb-shadow' as string]: 'none', ['--mb-ink' as string]: t.text, ['--mb-muted' as string]: t.muted, ['--mb-line' as string]: t.line,
-          ['--mb-glow-alpha' as string]: dark ? 0.32 : 0.24, ['--mb-spot-alpha' as string]: dark ? 0.035 : 0.025,
+          ['--mb-glow-alpha' as string]: dark ? 0.16 : 0.12, ['--mb-spot-alpha' as string]: dark ? 0.02 : 0.015,
           ['--mb-pad' as string]: '16px',
         }}
       />

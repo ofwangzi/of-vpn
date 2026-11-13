@@ -35,6 +35,7 @@ export const api: Api = {
   minimize: () => win().minimize(),
   toggleMaximize: () => win().toggleMaximize(),
   startDrag: () => win().startDragging(),
+  getChrome: () => invoke('get_chrome'),
   on(ev: string, cb: (x: never) => void) {
     // window-scoped listener: `visibility` is emitted to this window only; state/toast/traffic are broadcast
     let un: (() => void) | undefined;

@@ -48,10 +48,10 @@ export default function Tray() {
   const P = { background: plate, boxShadow: `inset 0 0 0 1px ${plateLine}` };
   return (
     // 托盘卡片整体是液态玻璃；里面的文字都放在实底内板上（内板不是玻璃，不叠玻璃）
-    <GlassSurface width={340} height="auto" borderRadius={16} renderer="svg" brightness={dark ? 48 : 62} opacity={0.93}
-      blur={16} displace={0.3} backgroundOpacity={dark ? 0.3 : 0.32} saturation={1.6} distortionScale={-80}
+    <GlassSurface width={340} height="auto" borderRadius={8} renderer="svg" brightness={dark ? 48 : 62} opacity={0.93}
+      blur={12} displace={0.12} backgroundOpacity={dark ? 0.3 : 0.32} saturation={1.2} distortionScale={-40}
       redOffset={0} greenOffset={0} blueOffset={0} className="tray-card"
-      style={{ boxShadow: dark ? '0 24px 60px -20px rgba(0,0,0,0.7)' : '0 24px 60px -24px rgba(40,30,10,0.35)' }}>
+      style={{ boxShadow: 'var(--shadow)' }}>
       <div className="flex h-full w-full flex-col gap-2.5 p-1.5 text-[var(--text)]">
         <div className="flex items-center gap-2 px-1">
           <div className="flex min-w-0 flex-col gap-1 py-1">
@@ -60,7 +60,7 @@ export default function Tray() {
           </div>
           <div className="ml-auto"><ConnSwitch /></div>
         </div>
-        <div className="overflow-hidden rounded-[10px]" style={P}>
+        <div className="overflow-hidden rounded-[8px]" style={P}>
           <div className="relative h-[66px] overflow-hidden">
             <div className="absolute left-0" style={{ top: -6 }}>
               <WorldMap width={328} state={os} mode={mode} exitGeo={node.geo} exitLabel={node.city} nodeKey={node.id} dotR={0.85} />
@@ -69,18 +69,18 @@ export default function Tray() {
         </div>
         {speech && <OrbBubble msg={speech} compact />}
         {conn === 'down' && <DownBanner compact />}
-        <div className="rounded-[10px] px-3 py-1" style={P}>
+        <div className="rounded-[8px] px-3 py-1" style={P}>
           <InfoRow k="当前节点">{conn === 'down' ? '—' : `${node.city} · ${node.group}`}</InfoRow>
           <InfoRow k="延迟">{live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} fontWeight={600} /></span> : '—'}</InfoRow>
           <InfoRow k="出口 IP"><span className="tnum">{live ? node.exit : '—'}</span></InfoRow>
         </div>
-        <div className="rounded-[10px] px-1.5 pt-1.5 pb-1" style={P}>
+        <div className="rounded-[8px] px-1.5 pt-1.5 pb-1" style={P}>
           <div className="mb-0.5 px-1.5 text-[11.5px] text-[var(--muted)]">快速切换</div>
           <NodeGlideList options={opts} value={nodeId} onChange={setNodeId} accentColor={t.ok}
             highlightColor={dark ? 'rgba(243,240,232,0.08)' : 'rgba(26,25,22,0.06)'} textColor={t.text} />
         </div>
         <button onClick={() => (IS_MOCK || view !== 'tray' ? setView('main') : api.openMain())}
-          className="h-9 shrink-0 rounded-[10px] text-[13px] font-semibold hover:brightness-110" style={P}>打开主窗口</button>
+          className="btn h-9 shrink-0 font-semibold" style={P}>打开主窗口</button>
       </div>
     </GlassSurface>
   );

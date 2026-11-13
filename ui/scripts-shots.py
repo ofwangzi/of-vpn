@@ -48,5 +48,18 @@ with sync_playwright() as p:
     if want("x-10"): go(page, "theme=light&conn=off"); snap("x-10-home-light-disconnected")
     if want("x-11"): go(page, "theme=dark&conn=on&service=down"); snap("x-11-home-dark-service-down")
     if want("x-12"): go(page, "theme=light&conn=on&page=settings&service=down"); scroll(page, "关于"); snap("x-12-settings-about-service-down-light")
+
+    # Windows 11 Fluent set (keep older v4/v5/x shots for comparison)
+    if want("w11-01"): go(page, "theme=dark&conn=on"); snap("w11-01-home-dark")
+    if want("w11-02"): go(page, "theme=light&conn=on"); snap("w11-02-home-light")
+    if want("w11-03"): go(page, "theme=dark&conn=on&page=nodes"); snap("w11-03-nodes-dark")
+    if want("w11-04"): go(page, "theme=dark&conn=on&page=settings"); snap("w11-04-settings-dark")
+    if want("w11-05"): go(page, "theme=dark&conn=on&view=tray"); snap("w11-05-tray-dark")
+    if want("w11-06"):
+        go(page, "theme=dark&conn=on")
+        loc = page.locator(".caption-buttons")
+        loc.screenshot(path=OUT + "w11-06-titlebar-closeup.png")
+        print("saved", "w11-06-titlebar-closeup")
+    if want("w11-07"): go(page, "theme=light&conn=on&page=settings"); snap("w11-07-settings-light")
     br.close()
 print("ERRORS:", errs)
