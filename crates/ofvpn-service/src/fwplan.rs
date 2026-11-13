@@ -149,6 +149,12 @@ pub fn tun_nets(config: &Value) -> Vec<Net> {
         .collect()
 }
 
+/// True when the config has a TUN inbound (the kill switch applies). A "system proxy only"
+/// config has none and is never armed (see `Supervisor::start`).
+pub fn has_tun(config: &Value) -> bool {
+    config["inbounds"].as_array().into_iter().flatten().any(|i| i["type"] == "tun")
+}
+
 /// True when the config sends private/LAN destinations direct while the core runs.
 pub fn config_allows_lan(config: &Value) -> bool {
     config["route"]["rules"]

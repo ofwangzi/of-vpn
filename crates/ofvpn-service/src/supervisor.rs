@@ -119,8 +119,8 @@ fn plain_relative_file(p: &str) -> bool {
         && matches!(path.components().next(), Some(std::path::Component::Normal(_)))
 }
 
-/// Structural checks beyond the kill-switch audit. The service only runs configs whose sole
-/// inbound is TUN, whose clash_api is loopback with a secret, and which cannot make the
+/// Structural checks beyond the kill-switch audit. The service only runs configs whose inbounds
+/// are TUN and/or one loopback mixed listener, whose clash_api is loopback with a secret, and which cannot make the
 /// SYSTEM-privileged core touch files outside its directories.
 pub fn validate_config(config: &Value, rules_dir: &Path) -> Result<(), String> {
     let v = killswitch::audit(config);
@@ -132,9 +132,14 @@ pub fn validate_config(config: &Value, rules_dir: &Path) -> Result<(), String> {
     if !bad.is_empty() {
         return Err(format!("forbidden keys: {}", bad.join(", ")));
     }
+    // Inbounds: "TUN", "TUN + loopback mixed" or "loopback mixed" only (types, loopback
+    // listen and strict_route are enforced by killswitch::audit above; re-checked here).
     let inbounds = config["inbounds"].as_array().ok_or("no inbounds")?;
-    if inbounds.len() != 1 || inbounds[0]["type"] != "tun" {
-        return Err("exactly one tun inbound is allowed".into());
+    if inbounds.is_empty() || inbounds.len() > 2 || inbounds.iter().any(|i| i["type"] != "tun" && i["type"] != "mixed") {
+        return Err("only a tun inbound and/or one loopback mixed inbound are allowed".into());
+    }
+    if inbounds.iter().filter(|i| i["type"] == "mixed").count() > 1 {
+        return Err("at most one mixed inbound is allowed".into());
     }
     for ob in config["outbounds"].as_array().ok_or("no outbounds")? {
         let ty = ob["type"].as_str().unwrap_or("");
@@ -274,14 +279,24 @@ impl Supervisor {
         // Arm before the core (re)starts: from here on, only sing-box itself, the tunnel,
         // loopback, DHCP/NDP (and LAN minus DNS ports if the config routes it direct) may pass.
         // Fail closed: no kill switch, no connection.
-        let plan = fwplan::plan_for(&config, &self.cfg.singbox);
-        if let Err(e) = self.arm(plan) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(format!("kill switch (firewall) could not be enabled: {e}"));
+        // System proxy only (no TUN inbound): no kernel-level kill switch by design — apps that
+        // ignore the proxy go direct even while the core runs, so blocking them only while it
+        // restarts would protect nothing; proxy-aware apps fail closed on the dead loopback port.
+        // An armed plan from a previous TUN config is removed only AFTER the new core runs.
+        let tun = fwplan::has_tun(&config);
+        if tun {
+            let plan = fwplan::plan_for(&config, &self.cfg.singbox);
+            if let Err(e) = self.arm(plan) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(format!("kill switch (firewall) could not be enabled: {e}"));
+            }
         }
         // Switch cores WITHOUT disarming: the armed firewall keeps blocking meanwhile.
         self.stop_core();
         let res = self.launch(&staged, version);
+        if res.is_ok() && !tun {
+            self.disarm();
+        }
         if let Err(e) = &res {
             if was_wanted {
                 let mut g = self.inner.lock().unwrap();

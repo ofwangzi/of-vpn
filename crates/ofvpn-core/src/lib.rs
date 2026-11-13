@@ -11,6 +11,7 @@
 //! * [`clash`] — clash_api client (status, delay tests, node selection, traffic).
 //! * [`geo`] — node name → exit city/coordinates for the map.
 //! * [`killswitch`] — kill-switch policy description (TUN strict_route + firewall plan).
+//! * [`traffic`] — takeover mode (TUN / system proxy / both) and the DNS presets (P0-2).
 //!
 //! Secrets (subscription URL/token, upload key, clash secret) are wrapped in [`secrets::Secret`],
 //! whose `Debug`/`Display` never print the value.
@@ -29,6 +30,7 @@ pub mod rules;
 pub mod secrets;
 pub mod singbox;
 pub mod subscription;
+pub mod traffic;
 pub mod upload;
 pub mod user_error;
 pub mod version;
