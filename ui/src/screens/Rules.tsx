@@ -104,8 +104,9 @@ export default function Rules() {
 
       <Panel title="系统规则（总是最先生效）">
         <Locked label="DNS 查询" hint="由 ofVPN 接管，防止 DNS 泄露" value="接管" />
-        <Locked label="局域网和本机地址" hint="打印机、路由器、NAS 等" value="直连" />
+        <Locked label="局域网和本机地址" hint="打印机、路由器、NAS 等；.lan / .local 这类局域网名字不解析，请用 IP" value="直连" />
         <Locked label="ofVPN 自己的测速" hint="只测 Cloudflare 官方地址段" value="直连" />
+        <Locked label="公共加密 DNS（DoH / DoT）" hint="1.1.1.1、8.8.8.8、阿里 DNS 等，防止应用自带 DNS 绕过" value="走代理" />
       </Panel>
 
       <Panel title={`我的规则（${rules.length}）`} right={

@@ -1,13 +1,25 @@
 use ofvpn_core::cfip::{expand, CfSelection};
 use ofvpn_core::killswitch::audit;
 use ofvpn_core::secrets::Secret;
-use ofvpn_core::singbox::{generate, GenOptions, IspExit};
+use ofvpn_core::singbox::{generate as generate_raw, GenOptions, Generated, IspExit};
 use ofvpn_core::subscription::parse_subscription;
 use ofvpn_core::version::CoreVersion;
 use ofvpn_core::{NodeKind, Transport, VlessSecurity};
 
 const PLAIN: &str = include_str!("fixtures/sub_plain.txt");
 const B64: &str = include_str!("fixtures/sub_base64.txt");
+
+/// The client pins every node name before generating (nodepin); tests do the same with a
+/// documentation IP unless a test pins explicitly. `generate_raw` = no automatic pins.
+fn generate(nodes: &[ofvpn_core::Node], o: &GenOptions) -> ofvpn_core::Result<Generated> {
+    let mut o = o.clone();
+    for n in nodes {
+        if n.server.parse::<std::net::IpAddr>().is_err() {
+            o.pinned_ips.entry(n.server.to_ascii_lowercase()).or_insert("198.51.100.99".parse().unwrap());
+        }
+    }
+    generate_raw(nodes, &o)
+}
 
 fn opts(v: &str) -> GenOptions {
     GenOptions::new(CoreVersion::parse(v).unwrap(), Secret::random_hex32(), "rules")
@@ -343,8 +355,8 @@ fn dns_goes_through_tunnel() {
         let rules = c["dns"]["rules"].as_array().unwrap();
         let to_cn: Vec<_> = rules.iter().filter(|r| r["server"] == "dns-cn").collect();
         assert_eq!(to_cn, vec![&serde_json::json!({ "rule_set": ["geosite-cn"], "server": "dns-cn" })]);
-        // no rule ever targets the bootstrap resolver
-        assert!(!rules.iter().any(|r| r["server"] == "dns-bootstrap"));
+        // there is no bootstrap resolver any more
+        assert!(!c.to_string().contains("dns-bootstrap"));
         // LAN suffixes and PTR are answered locally, before the CN rule
         let first_cn = rules.iter().position(|r| r["server"] == "dns-cn").unwrap();
         let lan = rules.iter().position(|r| r["domain_suffix"].as_array().is_some_and(|s| s.iter().any(|x| x == "home.arpa"))).unwrap();
@@ -358,18 +370,21 @@ fn dns_goes_through_tunnel() {
         for s in ["lan", "local", "localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"] {
             assert!(rules[lan]["domain_suffix"].as_array().unwrap().iter().any(|x| x == s), "{s}");
         }
-        // node outbounds resolve their own server name via the bootstrap resolver (no loop through
-        // the tunnel); isp-exit is detoured through proxy and resolved remotely
+        // node outbounds use pinned IPs (nothing resolved outside the tunnel); isp-exit is
+        // detoured through proxy and resolved remotely
         for ob in c["outbounds"].as_array().unwrap() {
             let tag = ob["tag"].as_str().unwrap();
             match ob["type"].as_str().unwrap() {
                 "urltest" | "selector" => assert!(ob["domain_resolver"].is_null()),
-                "direct" => assert_eq!(ob["domain_resolver"]["server"], "dns-cn"),
+                "direct" => assert_eq!(ob["domain_resolver"]["server"], "dns-remote", "names reaching direct are resolved in the tunnel"),
                 _ if tag == "isp-exit" => {
                     assert_eq!(ob["detour"], "proxy");
                     assert!(ob["domain_resolver"].is_null());
                 }
-                _ => assert_eq!(ob["domain_resolver"]["server"], "dns-bootstrap", "{tag}"),
+                _ => {
+                    assert!(ob["domain_resolver"].is_null(), "{tag}");
+                    assert!(ob["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok(), "{tag}");
+                }
             }
         }
     }
@@ -512,12 +527,19 @@ fn pinned_node_ips() {
     let mut o = opts("1.14.4");
     let pinned = &hosts[0];
     o.pinned_ips.insert(pinned.to_ascii_lowercase(), "198.51.100.77".parse().unwrap());
-    let g = generate(&r.nodes, &o).unwrap();
+    let g = generate_raw(&r.nodes, &o).unwrap();
     assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
     let obs = g.config["outbounds"].as_array().unwrap();
     let mut seen_pinned = false;
     for n in &r.nodes {
-        let Some(ob) = obs.iter().find(|o| o["tag"] == n.name.as_str()) else { continue };
+        let ob = obs.iter().find(|o| o["tag"] == n.name.as_str());
+        if n.server.parse::<IpAddr>().is_err() && &n.server != pinned {
+            // never pinned → left out (sing-box would have to resolve it outside the tunnel)
+            assert!(ob.is_none(), "{}", n.name);
+            assert!(g.warnings.iter().any(|w| w.contains(&n.name) && w.contains(ofvpn_core::singbox::UNPINNED)));
+            continue;
+        }
+        let Some(ob) = ob else { continue };
         if &n.server == pinned {
             seen_pinned = true;
             assert_eq!(ob["server"], "198.51.100.77");
@@ -528,9 +550,6 @@ fn pinned_node_ips() {
             if ob["transport"]["type"] == "ws" {
                 assert!(ob["transport"]["headers"]["Host"].is_string(), "WS Host kept: {ob}");
             }
-        } else if n.server.parse::<IpAddr>().is_err() {
-            assert_eq!(ob["server"], n.server.as_str());
-            assert_eq!(ob["domain_resolver"]["server"], "dns-bootstrap");
         }
     }
     assert!(seen_pinned);
@@ -793,4 +812,85 @@ fn dns_policy_options_never_leak() {
     let mut c = base;
     c["route"]["rules"].as_array_mut().unwrap().remove(0);
     assert!(audit(&c).iter().any(|x| x.contains("DNS packets") || x.contains("sniff")), "no sniff → protocol unknown");
+}
+
+// ── review round 2: process-direct DNS, IP rules for connections by name, DoH system rule ──
+
+#[test]
+fn process_direct_never_uses_the_cn_resolver_for_other_names() {
+    use ofvpn_core::rules::{RuleAction::*, RuleKind::*};
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut o = opts("1.14.4");
+    o.routing.rules = vec![
+        urule("p1", ProcessName, "chrome.exe", Direct),
+        urule("d1", DomainSuffix, "corp.example", Direct),
+        urule("i1", IpCidr, "203.0.113.0/24", Proxy),
+    ];
+    let c = generate(&nodes, &o).unwrap().config;
+    assert!(audit(&c).is_empty(), "{:?}", audit(&c));
+    let direct = c["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "direct").unwrap();
+    assert_eq!(direct["domain_resolver"]["server"], "dns-remote", "process / IP direct: resolved through the tunnel");
+    let rr = c["route"]["rules"].as_array().unwrap();
+    let pos = |v: &serde_json::Value| rr.iter().position(|r| r == v).unwrap_or_else(|| panic!("missing {v}"));
+    // dns-cn only for the names whose DNS goes there anyway: the user's direct domain + geosite-cn
+    let to_cn: Vec<&serde_json::Value> = rr.iter().filter(|r| r["server"] == "dns-cn").collect();
+    assert_eq!(to_cn, vec![
+        &serde_json::json!({ "domain_suffix": ["corp.example"], "action": "resolve", "server": "dns-cn" }),
+        &serde_json::json!({ "rule_set": ["geosite-cn"], "action": "resolve", "server": "dns-cn" }),
+    ]);
+    assert!(pos(&serde_json::json!({ "domain_suffix": ["corp.example"], "action": "resolve", "server": "dns-cn" }))
+        < pos(&serde_json::json!({ "domain_suffix": ["corp.example"], "outbound": "direct" })));
+    // IP rules see real addresses of connections made by name, resolved in the tunnel, and come
+    // before the CN split (a 走代理 CIDR is not taken over by geoip-cn)
+    let resolve = pos(&serde_json::json!({ "action": "resolve", "server": "dns-remote" }));
+    let ip = pos(&serde_json::json!({ "ip_cidr": ["203.0.113.0/24"], "outbound": "proxy" }));
+    let cn = pos(&serde_json::json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" }));
+    assert!(resolve < ip && ip < cn);
+    // apps' own DoH / DoT goes into the tunnel before user rules and the CN split
+    let doh = rr.iter().position(|r| r["ip_cidr"].as_array().is_some_and(|a| a.iter().any(|x| x == "223.5.5.0/24")) && r["outbound"] == "proxy").unwrap();
+    assert!(doh < pos(&serde_json::json!({ "process_name": ["chrome.exe"], "outbound": "direct" })) && doh < cn);
+    assert!(rr.iter().any(|r| r["domain_suffix"].as_array().is_some_and(|a| a.iter().any(|x| x == "dns.alidns.com")) && r["outbound"] == "proxy"));
+    // DNS: a process rule does not change anyone's DNS (no process matcher in dns rules)
+    assert!(!c["dns"].to_string().contains("chrome.exe"));
+}
+
+#[test]
+fn audit_catches_cn_resolver_misuse() {
+    use ofvpn_core::rules::{RuleAction::*, RuleKind::*};
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut o = opts("1.14.4");
+    o.routing.rules = vec![urule("p1", ProcessName, "chrome.exe", Direct), urule("d1", DomainSuffix, "corp.example", Direct)];
+    let base = generate(&nodes, &o).unwrap().config;
+    let leaks = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        audit(&c)
+    };
+    let direct_idx = base["outbounds"].as_array().unwrap().iter().position(|o| o["tag"] == "direct").unwrap();
+    // the old behaviour: direct resolves via dns-cn
+    let v = leaks(&|c| c["outbounds"][direct_idx]["domain_resolver"] = serde_json::json!({ "server": "dns-cn" }));
+    assert!(v.iter().any(|x| x.contains("outbound direct resolves names via dns-cn")), "{v:?}");
+    // a resolve via dns-cn for anything but geosite-cn / a user direct domain rule
+    for bad in [
+        serde_json::json!({ "action": "resolve", "server": "dns-cn" }),
+        serde_json::json!({ "process_name": ["chrome.exe"], "action": "resolve", "server": "dns-cn" }),
+        serde_json::json!({ "domain_suffix": ["other.example"], "action": "resolve", "server": "dns-cn" }),
+        serde_json::json!({ "rule_set": ["geoip-cn"], "action": "resolve", "server": "dns-cn" }),
+    ] {
+        let v = leaks(&|c| c["route"]["rules"].as_array_mut().unwrap().insert(3, bad.clone()));
+        assert!(v.iter().any(|x| x.contains("resolves names via dns-cn")), "{bad}: {v:?}");
+    }
+    // allowed: exactly the user's direct domain matcher, geosite-cn, or the tunnel's resolver
+    for ok in [
+        serde_json::json!({ "domain_suffix": ["corp.example"], "action": "resolve", "server": "dns-cn" }),
+        serde_json::json!({ "rule_set": ["geosite-cn"], "action": "resolve", "server": "dns-cn" }),
+        serde_json::json!({ "action": "resolve", "server": "dns-remote" }),
+    ] {
+        assert!(leaks(&|c| c["route"]["rules"].as_array_mut().unwrap().insert(3, ok.clone())).is_empty(), "{ok}");
+    }
+    // a direct rule for a DNS process / overlapping a public DNS range is refused by the audit too
+    let v = leaks(&|c| c["route"]["rules"].as_array_mut().unwrap().push(serde_json::json!({ "process_name": ["svchost.exe"], "outbound": "direct" })));
+    assert!(v.iter().any(|x| x.contains("svchost.exe")), "{v:?}");
+    let v = leaks(&|c| c["route"]["rules"].as_array_mut().unwrap().push(serde_json::json!({ "ip_cidr": ["104.16.0.0/12"], "outbound": "direct" })));
+    assert!(v.iter().any(|x| x.contains("104.16.0.0/12")), "{v:?}");
 }

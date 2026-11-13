@@ -12,8 +12,8 @@ OUT="$PWD/out/check"; RULES="$PWD/assets/rules"
 rm -rf "$OUT"; mkdir -p "$OUT"
 FX=crates/ofvpn-core/tests/fixtures
 for f in sub_base64 sub_plain all_protocols; do
-  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf-ips 104.16.1.1,172.64.2.2 --rules "$RULES" -o "$OUT/cli-$f.json"
-  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf none --rules "$RULES" -o "$OUT/cli-$f-nocf.json"
+  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf-ips 104.16.1.1,172.64.2.2 --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f.json"
+  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf none --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f-nocf.json"
 done
 OFVPN_DUMP_DIR="$OUT" cargo test -q -p ofvpn-client full_client_configs_validate >/dev/null
 # client configs point at the test's temp install dir; use the bundled rule sets instead

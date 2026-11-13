@@ -155,7 +155,7 @@ pub fn audit_dns_routing(config: &Value) -> Vec<String> {
 
 const DOMAIN_MATCHERS: &[&str] = &["domain", "domain_suffix", "domain_keyword"];
 /// Keys of a route rule that belong to its action, not its matcher.
-const ROUTE_ACTION_KEYS: &[&str] = &["action", "outbound", "override_address", "override_port", "network_strategy", "udp_disable_domain_unmapping", "udp_connect", "udp_timeout", "tls_fragment", "tls_record_fragment"];
+const ROUTE_ACTION_KEYS: &[&str] = &["action", "outbound", "server", "strategy", "disable_cache", "rewrite_ttl", "client_subnet", "override_address", "override_port", "network_strategy", "udp_disable_domain_unmapping", "udp_connect", "udp_timeout", "tls_fragment", "tls_record_fragment"];
 /// A rule routed `direct` must be narrowed by at least one of these (otherwise it is "everything
 /// direct", e.g. `{ "outbound": "direct" }` or `{ "network": "tcp", "outbound": "direct" }`).
 const NARROW_MATCHERS: &[&str] =
@@ -213,7 +213,9 @@ pub fn audit_routes(config: &Value) -> Vec<String> {
 /// * DNS rules whose sole matcher is `rule_set` ⊆ [`DIRECT_DNS_RULE_SETS`], or
 /// * DNS rules whose domain matcher is identical to a route rule that sends those names
 ///   `direct` (user direct rules, see `rules`), or
-/// * the `domain_resolver` of node outbounds or of `direct`.
+/// * route `resolve` actions with one of those two matchers, or
+/// * the `domain_resolver` of node outbounds (never of `direct`: process / IP rules send
+///   arbitrary names there; see review round 2 item 1).
 ///
 /// It must never be `dns.final`, `route.default_domain_resolver`, the target of any other DNS
 /// rule, or the resolver of another DNS server / non-node outbound. LAN suffixes and PTR queries
@@ -330,9 +332,26 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
     for o in &outbounds {
         let tag = o["tag"].as_str().unwrap_or("");
         if let Some(r) = resolver(o) {
-            if is_outside(&r) && !node_tags.contains(tag) && o["type"] != "direct" {
+            // `direct` included: names reaching it via process / IP rules are arbitrary
+            if is_outside(&r) && !node_tags.contains(tag) {
                 v.push(format!("outbound {tag} resolves names via {r}, outside the tunnel"));
             }
+        }
+    }
+    // route `resolve` actions: an outside resolver only for exactly the names whose DNS goes
+    // there anyway (geosite-cn, or the matcher of a user direct domain rule)
+    for r in config["route"]["rules"].as_array().into_iter().flatten().filter(|r| r["action"] == "resolve") {
+        let server = r["server"].as_str().or(config["route"]["default_domain_resolver"]["server"].as_str()).unwrap_or("");
+        if !is_outside(server) {
+            continue;
+        }
+        let m = matcher_of(r, ROUTE_ACTION_KEYS);
+        let sets: Vec<&str> = r["rule_set"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let cn_only = m.len() == 1 && !sets.is_empty() && sets.iter().all(|s| DIRECT_DNS_RULE_SETS.contains(s));
+        let user_direct =
+            !m.is_empty() && m.keys().all(|k| DOMAIN_MATCHERS.contains(&k.as_str())) && direct_route_matchers.contains(&m);
+        if !cn_only && !user_direct {
+            v.push(format!("route rule {r} resolves names via {server}, outside the tunnel"));
         }
     }
     v
