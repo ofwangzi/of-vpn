@@ -1,26 +1,41 @@
-//! Node server name → IP pinning (review 2026-11-14 item 4).
+//! Node server name → IP pinning (review 2026-11-14 item 4, round 2 item 3).
 //!
-//! Without pins, sing-box resolves every node name at each start through `dns-bootstrap`
-//! (direct DoH to the CN resolver), which hands the full node list to a CN DNS operator. Instead,
-//! whenever subscriptions are imported / refreshed, node names are resolved through foreign
-//! DNS-over-HTTPS addressed **by IP** (1.1.1.1, then 8.8.8.8 — no plain port 53, no name lookup
-//! needed to reach the resolver) and the config is generated with the IP as `server` (SNI / WS
-//! Host keep the name). Only names that cannot be resolved this way fall back to the CN DoH
-//! bootstrap at connect time. Pins are re-resolved on every refresh and used for at most
-//! [`MAX_AGE`]. The map is node information, so it lives in the secret store, never in logs.
+//! sing-box must never resolve a node name itself: the only resolver it could use for that is
+//! outside the tunnel, which would hand the node list to that DNS operator (formerly the CN DoH
+//! `dns-bootstrap`; removed). Instead, whenever subscriptions are imported / refreshed and
+//! before every connect that lacks a pin, node names are resolved through foreign
+//! DNS-over-HTTPS addressed **by IP** (RFC 8484 wire format, so every provider works; no plain
+//! port 53, no name lookup to reach the resolver; certificates verified against the IP), trying
+//! [`DOH_ENDPOINTS`] in order (an endpoint that cannot be reached is skipped for the rest of the
+//! run). The config uses the IP as `server` (SNI / WS Host keep the name).
+//!
+//! If every endpoint fails, the previous pin is kept (an old IP is at worst unreachable — TLS
+//! still verifies the name — never a leak). A node that has never been pinned is left out of the
+//! config; if no node is left, connecting is refused with a clear message. There is no fallback
+//! to a mainland or plain-text resolver. The map is node information: secret store, never logs.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// JSON DoH endpoints by IP (both serve certificates with IP SANs).
-pub const DOH_ENDPOINTS: &[&str] = &["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
-/// A pin older than this is not used (falls back to the bootstrap resolver).
-pub const MAX_AGE: u64 = 7 * 86_400;
+/// Foreign DoH by IP (RFC 8484 POST to `/dns-query` over HTTP/1.1). All verified (2026-11-14)
+/// to answer HTTP/1.1 and serve certificates with these IP SANs: Cloudflare, Google, OpenDNS
+/// (Cisco), AdGuard (non-filtering), DNS.SB — two addresses each, five operators, so one blocked
+/// provider does not stop pinning. (Quad9 answers DoH only over HTTP/2 → 505 here, not used.)
+pub const DOH_ENDPOINTS: &[&str] = &[
+    "1.1.1.1", "8.8.8.8", "208.67.222.222", "94.140.14.140", "185.222.222.222",
+    "1.0.0.1", "8.8.4.4", "208.67.220.220", "94.140.14.141", "45.11.45.11",
+];
 /// Background re-pin when the newest pin is older than this.
 pub const REFRESH_AFTER: u64 = 86_400;
 pub const MAX_HOSTS: usize = 256;
+/// Connect refused: no node name could be pinned (and none is an IP).
+pub const ALL_UNRESOLVED: &str =
+    "无法通过境外加密 DNS（1.1.1.1、8.8.8.8、9.9.9.9 等）解析节点地址，已拒绝连接，不会改用国内 DNS。请检查网络后重试。";
+const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
@@ -52,41 +67,125 @@ fn unusable(ip: &IpAddr) -> bool {
     }
 }
 
-/// First usable address of record type `qtype` (1 = A, 28 = AAAA) in a JSON DoH answer.
-pub fn parse_answer(body: &str, qtype: u64) -> Option<IpAddr> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    if v["Status"] != 0 {
-        return None;
-    }
-    v["Answer"]
-        .as_array()?
-        .iter()
-        .filter(|a| a["type"] == qtype)
-        .filter_map(|a| a["data"].as_str()?.parse::<IpAddr>().ok())
-        .find(|ip| !unusable(ip) && (qtype == 1) == ip.is_ipv4())
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
-/// Resolves one name via [`DOH_ENDPOINTS`] (A first, then AAAA). `None` = keep the name.
-pub fn resolve_doh(host: &str) -> Option<IpAddr> {
-    if host.len() > 253 || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+/// RFC 1035 query (id 0 as RFC 8484 recommends, RD set) for `host`, `qtype` 1 = A / 28 = AAAA.
+pub fn build_query(host: &str, qtype: u16) -> Option<Vec<u8>> {
+    if !valid_host(host) {
         return None;
     }
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).redirects(0).build();
-    for ep in DOH_ENDPOINTS {
-        for qtype in [1u64, 28] {
-            let r = agent
-                .get(ep)
-                .query("name", host)
-                .query("type", if qtype == 1 { "A" } else { "AAAA" })
-                .set("accept", "application/dns-json")
-                .call();
-            let Ok(r) = r else { break }; // endpoint unreachable: try the next one
-            if let Some(ip) = r.into_string().ok().as_deref().and_then(|b| parse_answer(b, qtype)) {
-                return Some(ip);
-            }
+    let mut q = vec![0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for l in host.split('.') {
+        q.push(l.len() as u8);
+        q.extend_from_slice(l.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&[0, 1]);
+    Some(q)
+}
+
+/// Skips a (possibly compressed) name at `i`; returns the index after it.
+fn skip_name(m: &[u8], mut i: usize) -> Option<usize> {
+    for _ in 0..128 {
+        let l = *m.get(i)? as usize;
+        if l == 0 {
+            return Some(i + 1);
+        }
+        if l & 0xc0 == 0xc0 {
+            m.get(i + 1)?;
+            return Some(i + 2);
+        }
+        i += 1 + l;
+    }
+    None
+}
+
+/// First usable address of type `qtype` in a DNS wire-format response (rcode 0, not truncated).
+pub fn parse_answer(m: &[u8], qtype: u16) -> Option<IpAddr> {
+    if m.len() < 12 || m[2] & 0x80 == 0 || m[2] & 0x02 != 0 || m[3] & 0x0f != 0 {
+        return None;
+    }
+    let qd = u16::from_be_bytes([m[4], m[5]]) as usize;
+    let an = u16::from_be_bytes([m[6], m[7]]) as usize;
+    let mut i = 12;
+    for _ in 0..qd {
+        i = skip_name(m, i)? + 4;
+    }
+    for _ in 0..an {
+        i = skip_name(m, i)?;
+        let h = m.get(i..i + 10)?;
+        let ty = u16::from_be_bytes([h[0], h[1]]);
+        let len = u16::from_be_bytes([h[8], h[9]]) as usize;
+        let data = m.get(i + 10..i + 10 + len)?;
+        i += 10 + len;
+        let ip = match (ty, len) {
+            (1, 4) if qtype == 1 => IpAddr::from(<[u8; 4]>::try_from(data).ok()?),
+            (28, 16) if qtype == 28 => IpAddr::from(<[u8; 16]>::try_from(data).ok()?),
+            _ => continue,
+        };
+        if !unusable(&ip) {
+            return Some(ip);
         }
     }
     None
+}
+
+/// One resolver run: endpoints that could not be reached are skipped for the remaining names.
+pub struct DohResolver {
+    endpoints: Vec<String>,
+    dead: Vec<AtomicBool>,
+    agent: ureq::Agent,
+}
+
+impl Default for DohResolver {
+    fn default() -> Self {
+        DohResolver::new(DOH_ENDPOINTS.iter().map(|ip| format!("https://{ip}/dns-query")).collect())
+    }
+}
+
+impl DohResolver {
+    pub fn new(endpoints: Vec<String>) -> Self {
+        let dead = endpoints.iter().map(|_| AtomicBool::new(false)).collect();
+        DohResolver { endpoints, dead, agent: ureq::AgentBuilder::new().timeout(TIMEOUT).redirects(0).build() }
+    }
+
+    /// A first, then AAAA, endpoint by endpoint. `None` = not resolved (never a fallback).
+    pub fn resolve(&self, host: &str) -> Option<IpAddr> {
+        for (ep, dead) in self.endpoints.iter().zip(&self.dead) {
+            if dead.load(Ordering::Relaxed) {
+                continue;
+            }
+            for qtype in [1u16, 28] {
+                let q = build_query(host, qtype)?;
+                match self.agent.post(ep).set("content-type", "application/dns-message").set("accept", "application/dns-message").send_bytes(&q) {
+                    Ok(r) => {
+                        let mut body = Vec::new();
+                        if r.into_reader().take(4096).read_to_end(&mut body).is_ok() {
+                            if let Some(ip) = parse_answer(&body, qtype) {
+                                return Some(ip);
+                            }
+                        }
+                    }
+                    Err(ureq::Error::Status(..)) => break, // reachable but refused: next endpoint
+                    Err(_) => {
+                        dead.store(true, Ordering::Relaxed); // unreachable / blocked / bad cert
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Resolves one name with a fresh [`DohResolver`] over [`DOH_ENDPOINTS`].
+pub fn resolve_doh(host: &str) -> Option<IpAddr> {
+    DohResolver::default().resolve(host)
 }
 
 /// Resolves `hosts` in parallel (bounded) with `resolve`; returns only the ones that resolved.
@@ -103,56 +202,92 @@ pub fn resolve_all(hosts: &[String], resolve: &(dyn Fn(&str) -> Option<IpAddr> +
 }
 
 /// Merges fresh results into `pins` for exactly `hosts`: resolved → new pin; not resolved →
-/// the previous pin is kept until it ages out; names no longer in any subscription are dropped.
+/// the previous pin is kept (stale beats leaking); names no longer in any subscription are dropped.
 pub fn merge(pins: &Pins, hosts: &[String], fresh: &BTreeMap<String, IpAddr>, now: u64) -> Pins {
     hosts
         .iter()
         .filter_map(|h| match fresh.get(h) {
             Some(ip) => Some((h.clone(), Pin { ip: *ip, at: now })),
-            None => pins.get(h).filter(|p| now.saturating_sub(p.at) < MAX_AGE).map(|p| (h.clone(), p.clone())),
+            None => pins.get(h).map(|p| (h.clone(), p.clone())),
         })
         .collect()
 }
 
-/// Pins usable for generation now.
-pub fn usable(pins: &Pins, now: u64) -> BTreeMap<String, IpAddr> {
-    pins.iter().filter(|(_, p)| now.saturating_sub(p.at) < MAX_AGE).map(|(h, p)| (h.clone(), p.ip)).collect()
+/// Pins usable for generation (every pin; unpinned names are left out of the config).
+pub fn usable(pins: &Pins) -> BTreeMap<String, IpAddr> {
+    pins.iter().map(|(h, p)| (h.clone(), p.ip)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn response(qtype: u16, answers: &[(u16, Vec<u8>)], rcode: u8) -> Vec<u8> {
+        let mut m = build_query("n.example.com", qtype).unwrap();
+        m[2] |= 0x80;
+        m[3] |= rcode;
+        m[7] = answers.len() as u8;
+        for (ty, data) in answers {
+            m.extend_from_slice(&[0xc0, 12]);
+            m.extend_from_slice(&ty.to_be_bytes());
+            m.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+            m.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            m.extend_from_slice(data);
+        }
+        m
+    }
+
     #[test]
-    fn parses_json_doh() {
-        let cf = r#"{"Status":0,"Answer":[{"name":"n.example.com","type":5,"data":"cdn.example.net."},{"name":"cdn.example.net","type":1,"TTL":135,"data":"203.0.113.9"}]}"#;
-        assert_eq!(parse_answer(cf, 1), Some("203.0.113.9".parse().unwrap()));
-        assert_eq!(parse_answer(cf, 28), None);
-        let v6 = r#"{"Status":0,"Answer":[{"type":28,"data":"2001:db8::5"}]}"#;
-        assert_eq!(parse_answer(v6, 28), Some("2001:db8::5".parse().unwrap()));
-        assert_eq!(parse_answer(r#"{"Status":3}"#, 1), None, "NXDOMAIN");
-        assert_eq!(parse_answer("garbage", 1), None);
+    fn builds_and_parses_wire_format() {
+        let q = build_query("n.example.com", 1).unwrap();
+        assert_eq!(&q[12..], b"\x01n\x07example\x03com\x00\x00\x01\x00\x01");
+        assert!(build_query("bad host", 1).is_none());
+        assert!(build_query("a..b", 1).is_none());
+        let cname = (5u16, vec![3, b'c', b'd', b'n', 0]);
+        let m = response(1, &[cname.clone(), (1, vec![203, 0, 113, 9])], 0);
+        assert_eq!(parse_answer(&m, 1), Some("203.0.113.9".parse().unwrap()));
+        assert_eq!(parse_answer(&m, 28), None);
+        let v6: Vec<u8> = "2001:db8::5".parse::<std::net::Ipv6Addr>().unwrap().octets().to_vec();
+        assert_eq!(parse_answer(&response(28, &[(28, v6)], 0), 28), Some("2001:db8::5".parse().unwrap()));
+        assert_eq!(parse_answer(&response(1, &[(1, vec![203, 0, 113, 9])], 3), 1), None, "NXDOMAIN");
+        assert_eq!(parse_answer(b"garbage", 1), None);
+        assert_eq!(parse_answer(&m[..m.len() - 2], 1), None, "truncated message");
         // sinkhole / poisoned / fake-IP answers are never pinned
-        for bad in ["0.0.0.0", "127.0.0.1", "10.1.2.3", "192.168.1.1", "198.18.0.5", "100.64.1.1"] {
-            let b = format!(r#"{{"Status":0,"Answer":[{{"type":1,"data":"{bad}"}}]}}"#);
-            assert_eq!(parse_answer(&b, 1), None, "{bad}");
+        for bad in [[0, 0, 0, 0], [127, 0, 0, 1], [10, 1, 2, 3], [192, 168, 1, 1], [198, 18, 0, 5], [100, 64, 1, 1]] {
+            assert_eq!(parse_answer(&response(1, &[(1, bad.to_vec())], 0), 1), None, "{bad:?}");
         }
     }
 
     #[test]
-    fn merge_and_age() {
+    fn endpoints_are_foreign_doh_by_ip() {
+        assert!(DOH_ENDPOINTS.len() >= 8);
+        for ep in DOH_ENDPOINTS {
+            let ip: IpAddr = ep.parse().unwrap();
+            assert!(!["223.5.5.5", "223.6.6.6", "119.29.29.29", "1.12.12.12", "114.114.114.114"].contains(ep), "{ip}: no mainland resolver");
+        }
+    }
+
+    #[test]
+    fn unreachable_endpoints_never_fall_back() {
+        // nothing listens there: every endpoint is marked dead, the name stays unresolved
+        let r = DohResolver::new(vec!["https://127.0.0.1:9/dns-query".into(), "https://127.0.0.1:7/dns-query".into()]);
+        assert_eq!(r.resolve("n.example.com"), None);
+        assert!(r.dead.iter().all(|d| d.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn merge_keeps_stale_pins() {
         let hosts = vec!["a.example.com".to_string(), "b.example.com".to_string()];
         let mut old = Pins::new();
         old.insert("b.example.com".into(), Pin { ip: "198.51.100.2".parse().unwrap(), at: 1000 });
         old.insert("gone.example.com".into(), Pin { ip: "198.51.100.3".parse().unwrap(), at: 1000 });
         let mut fresh = BTreeMap::new();
         fresh.insert("a.example.com".to_string(), "198.51.100.1".parse().unwrap());
-        let m = merge(&old, &hosts, &fresh, 2000);
-        assert_eq!(m.len(), 2, "b kept (not resolved this time), gone dropped");
-        assert_eq!(m["a.example.com"].at, 2000);
+        let m = merge(&old, &hosts, &fresh, 2000 + 365 * 86_400);
+        assert_eq!(m.len(), 2, "b kept however old (not resolved this time), gone dropped");
         assert_eq!(m["b.example.com"].at, 1000);
-        assert_eq!(usable(&m, 1000 + MAX_AGE).len(), 1, "b aged out");
-        assert!(merge(&old, &hosts, &BTreeMap::new(), 1000 + MAX_AGE).is_empty());
+        assert_eq!(usable(&m).len(), 2);
+        assert_eq!(merge(&old, &hosts, &BTreeMap::new(), 5000).len(), 1);
     }
 
     #[test]
@@ -162,11 +297,14 @@ mod tests {
         assert_eq!(r.len(), 40 - 11);
     }
 
-    /// Live check of the real endpoints (network): `cargo test -p ofvpn-client live_doh -- --ignored`.
+    /// Live check of every endpoint (network): `cargo test -p ofvpn-client live_doh -- --ignored`.
     #[test]
     #[ignore]
     fn live_doh() {
-        assert!(resolve_doh("example.com").is_some());
-        assert!(resolve_doh("does-not-exist.invalid").is_none());
+        for ep in DOH_ENDPOINTS {
+            let r = DohResolver::new(vec![format!("https://{ep}/dns-query")]);
+            assert!(r.resolve("example.com").is_some(), "{ep}");
+            assert!(r.resolve("does-not-exist.invalid").is_none(), "{ep}");
+        }
     }
 }

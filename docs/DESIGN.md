@@ -115,14 +115,15 @@ include raw links.
     = DoH 1.1.1.1 detoured via `proxy` (8.8.8.8 can be configured via `GenOptions::remote_dns`).
   * Node server names are pinned to IPs ahead of time (client `nodepin`): on every subscription
     import / refresh (and at start-up when pins are missing or older than a day) the client
-    resolves them through foreign JSON DoH addressed by IP (`https://1.1.1.1/dns-query`, then
-    `https://8.8.8.8/resolve`; never plain port 53; sinkhole/private/fake-IP answers rejected).
-    Pinned nodes are generated with `server` = IP and no resolver; TLS SNI and the WS Host header
-    keep the name. Pins are stored in the secret store (node information) and used for at most
-    7 days. Only names that could not be resolved that way keep
-    `domain_resolver: dns-bootstrap` (DoH to the CN resolver, direct) as the fallback. It cannot
-    go through the tunnel it is building (loop); no DNS rule points at it, so app queries never
-    reach it. `direct` resolves via `dns-cn`;
+    resolves them through foreign DoH addressed by IP (RFC 8484 wire format, ten endpoints of
+    Cloudflare, Google, OpenDNS, AdGuard and DNS.SB tried in order, unreachable ones skipped for
+    the run; never plain port 53, never a mainland resolver; sinkhole/private/fake-IP answers
+    rejected). Before every connect, names still without a pin are tried again. Pinned nodes are
+    generated with `server` = IP and no resolver; TLS SNI and the WS Host header keep the name.
+    Pins are stored in the secret store (node information); a pin is kept when re-resolution
+    fails (an old IP is at worst unreachable, TLS still checks the name). A node that was never
+    pinned is skipped; if none is left, connecting is refused with a clear message — there is no
+    `dns-bootstrap` / CN fallback any more. `direct` resolves via `dns-cn`;
     `route.default_domain_resolver = dns-remote`, so anything else fails closed into the tunnel.
   * `killswitch::audit_dns` enforces this on every config (direct servers only behind a
     geosite-cn-only rule or as node/`direct` resolvers; final/default resolver proxied; LAN/PTR
