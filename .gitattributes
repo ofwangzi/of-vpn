@@ -1,4 +1,7 @@
-# Git Bash on windows-latest runs these; CRLF breaks `set -euo pipefail`.
+# windows-latest Git uses core.autocrlf=true. CRLF in the asset lock makes
+# sha256sum -c reject the line before it compares the digest.
 *.sh text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+*.lock text eol=lf
+scripts/assets.lock text eol=lf
