@@ -354,6 +354,31 @@ switched live:
   types, loopback clash_api, rule-set paths inside the install dir, audit) **before** stopping the
   running core, so a bad config never leaves the user unprotected. Exe sha256 is checked before
   every launch (hash compiled in from `scripts/assets.lock`).
+* **Install location and file protection** (security review round 3, item 1 — the service runs as
+  LocalSystem, so a user-writable service exe / sing-box / rule set = local privilege escalation):
+  * Installer: NSIS only, `installMode: perMachine` → `%ProgramFiles%\ofVPN` (elevated). The MSI
+    target was dropped: it has no hooks for the migration / ACL / service steps below.
+  * `ofvpn-service install` (UI, via UAC) and `migrate` (installer POSTINSTALL hook,
+    `src-tauri/windows/hooks.nsh`) refuse unless their own exe is under Program Files (read from
+    HKLM `ProgramFilesDir`, not from the environment; exit code 3 →
+    `SERVICE_LOCATION_UNSAFE`). The service is always (re)pointed at that Program Files exe —
+    never at the copy that happens to run — so the service path cannot drift; `migrate` re-points
+    a service an older per-user install registered under `%LOCALAPPDATA%`, keeping its owner SID.
+  * Both reset the install dir tree (except `core-data`) to owner Administrators + protected DACL
+    `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)` and then verify it (exit code 4
+    → `SERVICE_DIR_UNSAFE`).
+  * Verification (`ofvpn_service::acl`, also before every core Start): install dir, service exe,
+    `sing-box.exe`, `rules\` and every file in it: owner SYSTEM / Administrators /
+    TrustedInstaller, and no other SID holds write / append / delete / delete-child / WRITE_DAC /
+    WRITE_OWNER / GENERIC_WRITE / GENERIC_ALL (inherit-only ACEs ignored, NULL DACL fails); every
+    parent dir: trusted owner and no other SID with delete / delete-child / WRITE_DAC /
+    WRITE_OWNER / GENERIC_ALL. A failing Start returns `install dir not protected: …` →
+    `SERVICE_DIR_UNSAFE`.
+  * No check-then-use race: Start opens `sing-box.exe` and every referenced rule set with share mode
+    FILE_SHARE_READ (no writer, no rename/delete), hashes them **through that handle** (rule sets
+    are pinned too: `assets.lock` → `OFVPN_RULE_SHA256`; unlisted or changed `.srs` is refused),
+    and holds the handles through `version`, `check`, `run` and the life of the core (restarts
+    re-hash the held handle). They are released when the core is stopped.
 * Config dir `%ProgramData%\ofVPN` with protected DACL SYSTEM + Administrators.
 * The UI shows `0.1.0 · 内核 1.14.4 ● 服务正常` / red `服务未运行` from a pipe Ping at start and every
   30 s (`Ctl::probe_service`).
@@ -362,7 +387,10 @@ switched live:
 
 ## Needs real Windows / WebView2 testing
 
-1. Service install via UAC (`ofvpn-service.exe install --user-sid`), start/stop, upgrade, uninstall.
+1. Service install via UAC (`ofvpn-service.exe install --user-sid`), start/stop, upgrade, uninstall;
+   per-machine NSIS install + `migrate` hook (ACL reset, re-pointing an old per-user service), the
+   ACL check refusing a loosened install dir, and the pinned sing-box / .srs handles (replacing
+   them while connected must fail with a sharing violation).
 2. Pipe ACL: another local user / non-elevated other session must be denied.
 3. TUN with sing-box 1.14.4: strict_route, DNS hijack, IPv6, sleep/resume, Wi-Fi switch; kill
    switch when sing-box crashes (layer 2 / WFP: kill sing-box.exe → blocked; Disconnect → restored).
@@ -381,4 +409,4 @@ switched live:
    `#C42B1C`; dragging the 32 px caption (except the buttons) moves the window.
 9. CF speed test bypass rule (process_path match of the installed exe path), real upload to the
    subscription server only with 同步到订阅 on + upload key.
-10. `npx tauri build` → msi / nsis (WiX/NSIS), WebView2 bootstrapper, code signing.
+10. `npx tauri build` → nsis (perMachine, hooks), WebView2 bootstrapper, code signing.

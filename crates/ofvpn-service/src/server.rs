@@ -65,6 +65,8 @@ mod tests {
             work_dir: std::env::temp_dir(),
             max_restarts: 0,
             rules_dir: std::env::temp_dir(),
+            rule_sha256: vec![],
+            protected_dir: None,
         });
         let mut input = Vec::new();
         input.extend(encode(&Request::Ping).unwrap());
