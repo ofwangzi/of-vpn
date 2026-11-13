@@ -1,0 +1,324 @@
+//! Cloudflare optimized-IP ("优选 IP") speedtest and node expansion.
+//!
+//! * Ranges: bundled copy of <https://www.cloudflare.com/ips-v4> (`assets/cf-ips-v4.txt`),
+//!   refreshable with [`fetch_ranges`]; the caller persists the refreshed list.
+//! * Test: sample random IPs across ranges (weighted by size) → TCP connect latency to :443 →
+//!   for the fastest candidates, a small HTTPS download pinned to that IP → top N.
+//! * Expansion: for CF-fronted nodes, add `<name>-优选N` copies with `server = IP` while keeping
+//!   SNI / Host on the original domain.
+
+use crate::error::{Error, Result};
+use crate::node::{Node, NodeKind, Transport, VlessSecurity};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const BUNDLED_RANGES_V4: &str = include_str!("../assets/cf-ips-v4.txt");
+pub const RANGES_URL: &str = "https://www.cloudflare.com/ips-v4";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr4 {
+    pub base: u32,
+    pub prefix: u8,
+}
+
+impl Cidr4 {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (ip, p) = s.trim().split_once('/')?;
+        let ip: Ipv4Addr = ip.parse().ok()?;
+        let prefix: u8 = p.parse().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let base = u32::from(ip);
+        if base & !mask != 0 {
+            return None; // host bits set
+        }
+        Some(Cidr4 { base, prefix })
+    }
+    pub fn size(&self) -> u64 {
+        1u64 << (32 - self.prefix)
+    }
+    pub fn contains(&self, ip: Ipv4Addr) -> bool {
+        let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+        u32::from(ip) & mask == self.base
+    }
+}
+
+pub fn parse_ranges(text: &str) -> Result<Vec<Cidr4>> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        out.push(Cidr4::parse(line).ok_or_else(|| Error::Parse(format!("bad CIDR {line:?}")))?);
+    }
+    if out.is_empty() {
+        return Err(Error::Parse("no ranges".into()));
+    }
+    Ok(out)
+}
+
+pub fn bundled_ranges() -> Vec<Cidr4> {
+    parse_ranges(BUNDLED_RANGES_V4).expect("bundled CF ranges are valid")
+}
+
+/// Downloads the current official list. Rejects obviously bad responses (non-CIDR lines,
+/// fewer than 5 ranges or ranges broader than /12) so a hijacked response can't widen scope.
+pub fn fetch_ranges() -> Result<(String, Vec<Cidr4>)> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).redirects(0).build();
+    let mut body = String::new();
+    agent
+        .get(RANGES_URL)
+        .call()
+        .map_err(crate::subscription::redact_ureq)?
+        .into_reader()
+        .take(64 * 1024)
+        .read_to_string(&mut body)?;
+    let ranges = parse_ranges(&body)?;
+    if ranges.len() < 5 || ranges.iter().any(|r| r.prefix < 12) {
+        return Err(Error::Invalid("unexpected Cloudflare range list".into()));
+    }
+    Ok((body, ranges))
+}
+
+pub fn in_ranges(ip: Ipv4Addr, ranges: &[Cidr4]) -> bool {
+    ranges.iter().any(|r| r.contains(ip))
+}
+
+/// Samples `n` distinct host addresses, weighted by range size, avoiding .0 and .255.
+pub fn sample_ips(ranges: &[Cidr4], n: usize, rng: &mut impl Rng) -> Vec<Ipv4Addr> {
+    let total: u64 = ranges.iter().map(Cidr4::size).sum();
+    let mut out = Vec::with_capacity(n);
+    let mut guard = 0;
+    while out.len() < n && guard < n * 50 {
+        guard += 1;
+        let mut pick = rng.gen_range(0..total);
+        let r = ranges
+            .iter()
+            .find(|r| {
+                if pick < r.size() {
+                    true
+                } else {
+                    pick -= r.size();
+                    false
+                }
+            })
+            .expect("pick < total");
+        let ip = Ipv4Addr::from(r.base + pick as u32);
+        let last = ip.octets()[3];
+        if last == 0 || last == 255 || out.contains(&ip) {
+            continue;
+        }
+        out.push(ip);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedtestOptions {
+    pub samples: usize,
+    pub port: u16,
+    pub connect_timeout_ms: u64,
+    pub tcp_attempts: u32,
+    pub concurrency: usize,
+    /// How many of the lowest-latency IPs get a download test.
+    pub download_candidates: usize,
+    /// HTTPS URL fetched with DNS pinned to the candidate IP (must be served by Cloudflare).
+    pub download_url: String,
+    pub download_timeout_ms: u64,
+    pub top: usize,
+}
+
+impl Default for SpeedtestOptions {
+    fn default() -> Self {
+        SpeedtestOptions {
+            samples: 200,
+            port: 443,
+            connect_timeout_ms: 1000,
+            tcp_attempts: 2,
+            concurrency: 32,
+            download_candidates: 15,
+            download_url: "https://speed.cloudflare.com/__down?bytes=2000000".into(),
+            download_timeout_ms: 6000,
+            top: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpResult {
+    pub ip: Ipv4Addr,
+    /// Best TCP connect time in microseconds.
+    pub latency_us: u32,
+    /// Bytes/second from the download test (None if not tested or failed).
+    pub download_bps: Option<u64>,
+}
+
+/// Best TCP connect time over `attempts` (None if all failed).
+pub fn tcp_latency(addr: SocketAddr, timeout: Duration, attempts: u32) -> Option<Duration> {
+    (0..attempts.max(1))
+        .filter_map(|_| {
+            let t = Instant::now();
+            TcpStream::connect_timeout(&addr, timeout).ok().map(|_| t.elapsed())
+        })
+        .min()
+}
+
+/// Downloads `url` with the hostname resolved to `ip`; returns bytes/sec.
+pub fn download_speed(url: &str, ip: Ipv4Addr, port: u16, timeout: Duration) -> Result<u64> {
+    let resolver = move |_netloc: &str| -> std::io::Result<Vec<SocketAddr>> { Ok(vec![SocketAddr::from((ip, port))]) };
+    let agent = ureq::AgentBuilder::new().timeout(timeout).resolver(resolver).redirects(0).build();
+    let start = Instant::now();
+    let resp = agent.get(url).call().map_err(crate::subscription::redact_ureq)?;
+    let mut reader = resp.into_reader().take(64 * 1024 * 1024);
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => total += n as u64,
+            Err(_) if total > 0 => break, // timeout mid-body: use what we got
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let secs = start.elapsed().as_secs_f64().max(0.001);
+    Ok((total as f64 / secs) as u64)
+}
+
+fn parallel<T: Send + 'static, R: Send + 'static>(
+    items: Vec<T>,
+    workers: usize,
+    f: impl Fn(T) -> Option<R> + Send + Sync + 'static,
+) -> Vec<R> {
+    let queue = Arc::new(Mutex::new(items));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let f = Arc::new(f);
+    let handles: Vec<_> = (0..workers.max(1))
+        .map(|_| {
+            let (q, o, f) = (queue.clone(), out.clone(), f.clone());
+            std::thread::spawn(move || loop {
+                let item = q.lock().unwrap().pop();
+                let Some(item) = item else { break };
+                if let Some(r) = f(item) {
+                    o.lock().unwrap().push(r);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        let _ = h.join();
+    }
+    Arc::try_unwrap(out).ok().map(|m| m.into_inner().unwrap()).unwrap_or_default()
+}
+
+/// Full speedtest. Ranking: download speed (desc) among download-tested IPs, then latency.
+pub fn speedtest(ranges: &[Cidr4], opts: &SpeedtestOptions) -> Vec<IpResult> {
+    let ips = sample_ips(ranges, opts.samples, &mut rand::thread_rng());
+    let (port, to, att) = (opts.port, Duration::from_millis(opts.connect_timeout_ms), opts.tcp_attempts);
+    let mut lat = parallel(ips, opts.concurrency, move |ip| {
+        tcp_latency(SocketAddr::from((ip, port)), to, att).map(|d| IpResult {
+            ip,
+            latency_us: d.as_micros().min(u32::MAX as u128) as u32,
+            download_bps: None,
+        })
+    });
+    lat.sort_by_key(|r| r.latency_us);
+    let candidates: Vec<IpResult> = lat.iter().take(opts.download_candidates).cloned().collect();
+    let url = opts.download_url.clone();
+    let dto = Duration::from_millis(opts.download_timeout_ms);
+    // Download tests run with low concurrency so they don't compete for bandwidth.
+    let mut tested = parallel(candidates, 1, move |mut r: IpResult| {
+        r.download_bps = download_speed(&url, r.ip, port, dto).ok();
+        Some(r)
+    });
+    tested.sort_by(|a, b| {
+        b.download_bps.unwrap_or(0).cmp(&a.download_bps.unwrap_or(0)).then(a.latency_us.cmp(&b.latency_us))
+    });
+    let mut ranked: Vec<IpResult> = tested.into_iter().filter(|r| r.download_bps.is_some()).collect();
+    // Fall back to latency-only results if downloads were blocked.
+    for r in lat {
+        if ranked.len() >= opts.top {
+            break;
+        }
+        if !ranked.iter().any(|x| x.ip == r.ip) {
+            ranked.push(r);
+        }
+    }
+    ranked.truncate(opts.top);
+    ranked
+}
+
+/// Which nodes are treated as Cloudflare-fronted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "names", rename_all = "lowercase")]
+pub enum CfSelection {
+    /// VLESS + TLS + ws/grpc with a domain server.
+    #[default]
+    Auto,
+    /// Only nodes with these exact names (must still be CF-capable).
+    Only(Vec<String>),
+    None,
+}
+
+impl CfSelection {
+    pub fn is_cf(&self, n: &Node) -> bool {
+        match self {
+            CfSelection::Auto => n.is_cf_capable() && !n.server_is_ip(),
+            CfSelection::Only(names) => n.is_cf_capable() && names.iter().any(|x| x == &n.name),
+            CfSelection::None => false,
+        }
+    }
+}
+
+/// Returns original nodes plus `<name>-优选N` copies for each CF node (N = 1..=ips.len()).
+pub fn expand(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<Node> {
+    let mut out = nodes.to_vec();
+    for n in nodes.iter().filter(|n| sel.is_cf(n)) {
+        for (i, ip) in ips.iter().enumerate() {
+            let mut c = n.clone();
+            c.name = format!("{}-优选{}", n.name, i + 1);
+            c.server = ip.to_string();
+            if let NodeKind::Vless { security, transport, .. } = &mut c.kind {
+                if let VlessSecurity::Tls { sni, .. } = security {
+                    sni.get_or_insert_with(|| n.server.clone());
+                }
+                if let Transport::Ws { host, .. } = transport {
+                    host.get_or_insert_with(|| n.server.clone());
+                }
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_ok() {
+        let r = bundled_ranges();
+        assert!(r.len() >= 10);
+        assert!(in_ranges("104.16.1.1".parse().unwrap(), &r));
+        assert!(!in_ranges("203.0.113.5".parse().unwrap(), &r));
+    }
+
+    #[test]
+    fn cidr_rejects_host_bits() {
+        assert!(Cidr4::parse("104.16.0.1/13").is_none());
+        assert!(Cidr4::parse("104.16.0.0/33").is_none());
+        assert_eq!(Cidr4::parse("104.16.0.0/13").unwrap().size(), 1 << 19);
+    }
+
+    #[test]
+    fn sampling_stays_in_range() {
+        let r = bundled_ranges();
+        let ips = sample_ips(&r, 300, &mut rand::thread_rng());
+        assert_eq!(ips.len(), 300);
+        assert!(ips.iter().all(|ip| in_ranges(*ip, &r)));
+        assert!(ips.iter().all(|ip| ip.octets()[3] != 0 && ip.octets()[3] != 255));
+    }
+}

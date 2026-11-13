@@ -1,0 +1,258 @@
+//! Secret handling.
+//!
+//! [`Secret`] wraps sensitive strings (subscription URL/token, upload key, clash secret); its
+//! `Debug`/`Display` are redacted so secrets cannot end up in logs by accident.
+//! [`SecretStore`] abstracts persistent storage:
+//! * [`FileStore`] — plaintext JSON, **tests / dev only**.
+//! * `DpapiStore` (Windows) — each value encrypted with `CryptProtectData` (current user scope)
+//!   and stored in one JSON file of base64 blobs under `%APPDATA%\ofVPN`.
+
+use crate::error::Result;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Secret(s.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+    /// 32 random bytes, hex-encoded (64 chars). Used for the clash_api secret.
+    pub fn random_hex32() -> Self {
+        use rand::RngCore;
+        let mut b = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut b);
+        Secret(hex::encode(b))
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// Well-known secret keys.
+pub mod keys {
+    pub const SUBSCRIPTION_URL: &str = "subscription_url";
+    pub const UPLOAD_KEY: &str = "upload_key";
+    pub const CLASH_SECRET: &str = "clash_secret";
+}
+
+pub trait SecretStore {
+    fn get(&self, key: &str) -> Result<Option<Secret>>;
+    fn set(&self, key: &str, value: &Secret) -> Result<()>;
+    fn delete(&self, key: &str) -> Result<()>;
+
+    /// Returns the clash secret, generating + persisting a random one on first use.
+    fn clash_secret(&self) -> Result<Secret> {
+        if let Some(s) = self.get(keys::CLASH_SECRET)? {
+            return Ok(s);
+        }
+        let s = Secret::random_hex32();
+        self.set(keys::CLASH_SECRET, &s)?;
+        Ok(s)
+    }
+}
+
+/// Map of key → encoded value stored as JSON with atomic replace.
+fn read_map(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(serde_json::from_slice(&b)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(map)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Plaintext file store — for tests and development only. Do not ship.
+pub struct FileStore {
+    path: PathBuf,
+}
+
+impl FileStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        FileStore { path: path.into() }
+    }
+}
+
+impl SecretStore for FileStore {
+    fn get(&self, key: &str) -> Result<Option<Secret>> {
+        Ok(read_map(&self.path)?.get(key).cloned().map(Secret))
+    }
+    fn set(&self, key: &str, value: &Secret) -> Result<()> {
+        let mut m = read_map(&self.path)?;
+        m.insert(key.into(), value.0.clone());
+        write_map(&self.path, &m)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        let mut m = read_map(&self.path)?;
+        m.remove(key);
+        write_map(&self.path, &m)
+    }
+}
+
+#[cfg(windows)]
+pub use dpapi::DpapiStore;
+
+#[cfg(windows)]
+mod dpapi {
+    use super::*;
+    use crate::error::Error;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    const ENTROPY: &[u8] = b"ofVPN-secret-store-v1";
+
+    /// DPAPI-protected store (CurrentUser scope). Note: the elevated core service runs as a
+    /// different account, so secrets are read by the UI process and passed to the service over
+    /// the local IPC channel, or the service uses its own store (see docs/DESIGN.md).
+    pub struct DpapiStore {
+        path: PathBuf,
+    }
+
+    impl DpapiStore {
+        pub fn new(path: impl Into<PathBuf>) -> Self {
+            DpapiStore { path: path.into() }
+        }
+        /// `%APPDATA%\ofVPN\secrets.dpapi.json`
+        pub fn default_location() -> Result<Self> {
+            let base = std::env::var_os("APPDATA").ok_or_else(|| Error::Secret("APPDATA not set".into()))?;
+            Ok(Self::new(PathBuf::from(base).join("ofVPN").join("secrets.dpapi.json")))
+        }
+    }
+
+    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
+    }
+
+    fn protect(plain: &[u8]) -> Result<Vec<u8>> {
+        let input = blob(plain);
+        let entropy = blob(ENTROPY);
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        // SAFETY: all pointers are valid for the duration of the call; out is freed with LocalFree.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                &entropy,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Secret("CryptProtectData failed".into()));
+        }
+        let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+        unsafe { LocalFree(out.pbData as _) };
+        Ok(v)
+    }
+
+    fn unprotect(cipher: &[u8]) -> Result<Vec<u8>> {
+        let input = blob(cipher);
+        let entropy = blob(ENTROPY);
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        // SAFETY: as above.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                &entropy,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Secret("CryptUnprotectData failed".into()));
+        }
+        let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+        unsafe { LocalFree(out.pbData as _) };
+        Ok(v)
+    }
+
+    impl SecretStore for DpapiStore {
+        fn get(&self, key: &str) -> Result<Option<Secret>> {
+            let m = read_map(&self.path)?;
+            let Some(enc) = m.get(key) else { return Ok(None) };
+            let raw = STANDARD.decode(enc).map_err(|_| Error::Secret("corrupt entry".into()))?;
+            let plain = unprotect(&raw)?;
+            Ok(Some(Secret(String::from_utf8(plain).map_err(|_| Error::Secret("corrupt entry".into()))?)))
+        }
+        fn set(&self, key: &str, value: &Secret) -> Result<()> {
+            let mut m = read_map(&self.path)?;
+            m.insert(key.into(), STANDARD.encode(protect(value.0.as_bytes())?));
+            write_map(&self.path, &m)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            let mut m = read_map(&self.path)?;
+            m.remove(key);
+            write_map(&self.path, &m)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacted() {
+        let s = Secret::new("topsecret-value");
+        assert_eq!(format!("{s:?}"), "Secret(***)");
+        assert_eq!(format!("{s}"), "***");
+    }
+
+    #[test]
+    fn random_secret_is_64_hex() {
+        let a = Secret::random_hex32();
+        assert_eq!(a.expose().len(), 64);
+        assert!(a.expose().chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, Secret::random_hex32());
+    }
+
+    #[test]
+    fn file_store_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-test-{}", std::process::id()));
+        let store = FileStore::new(dir.join("s.json"));
+        assert!(store.get("k").unwrap().is_none());
+        store.set("k", &Secret::new("v")).unwrap();
+        assert_eq!(store.get("k").unwrap().unwrap().expose(), "v");
+        let c1 = store.clash_secret().unwrap();
+        assert_eq!(store.clash_secret().unwrap(), c1);
+        store.delete("k").unwrap();
+        assert!(store.get("k").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
