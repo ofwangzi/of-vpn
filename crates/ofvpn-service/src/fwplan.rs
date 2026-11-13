@@ -1,0 +1,343 @@
+//! Kill switch layer 2: the firewall rule set, computed without any OS calls so it can be unit
+//! tested everywhere. [`crate::wfp`] (Windows only) turns a [`Plan`] into WFP filters.
+//!
+//! While the user wants to be connected, every outbound (and inbound) connection is blocked
+//! except:
+//! * loopback;
+//! * the pinned `sing-box.exe` itself (by WFP app id) — it must reach the nodes directly;
+//! * traffic whose local address is inside the TUN subnets from the config (that is traffic
+//!   already inside the tunnel; matching the address instead of the interface LUID keeps working
+//!   across core restarts, which recreate the adapter with a new LUID);
+//! * DHCP (v4 68→67, v6 546→547) and IPv6 link-local / NDP (`fe80::/10`, `ff02::/16`, ICMPv6),
+//!   so the physical link keeps its address while the core restarts;
+//! * LAN ranges, only when the config itself routes private addresses direct
+//!   (`ip_is_private → direct`), i.e. the same LAN policy as while the core runs.
+//!
+//! The rules stay armed through core crashes and restarts and after the restart budget is used
+//! up; they are removed only by an explicit Stop (user disconnect) or when the service stops.
+
+use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+
+pub const WEIGHT_PERMIT: u8 = 10;
+pub const WEIGHT_BLOCK: u8 = 0;
+
+pub const PROTO_UDP: u8 = 17;
+pub const PROTO_ICMPV6: u8 = 58;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6,
+}
+
+/// An address prefix, normalized to its network address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Net {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+impl Net {
+    pub fn new(addr: IpAddr, prefix: u8) -> Option<Net> {
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return None;
+        }
+        let addr = match addr {
+            IpAddr::V4(a) => {
+                let m = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+                IpAddr::V4(Ipv4Addr::from(u32::from(a) & m))
+            }
+            IpAddr::V6(a) => {
+                let m = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+                IpAddr::V6(Ipv6Addr::from(u128::from(a) & m))
+            }
+        };
+        Some(Net { addr, prefix })
+    }
+
+    /// `"172.19.0.1/30"` → `172.19.0.0/30`; a bare address is a host prefix.
+    pub fn parse(s: &str) -> Option<Net> {
+        let (a, p) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = a.trim().parse().ok()?;
+        let prefix = match p {
+            Some(p) => p.trim().parse().ok()?,
+            None if addr.is_ipv4() => 32,
+            None => 128,
+        };
+        Net::new(addr, prefix)
+    }
+
+    pub fn family(&self) -> Family {
+        if self.addr.is_ipv4() {
+            Family::V4
+        } else {
+            Family::V6
+        }
+    }
+
+    /// IPv4 mask in host byte order (what `FWP_V4_ADDR_AND_MASK` expects).
+    pub fn v4_mask(&self) -> u32 {
+        if self.prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix.min(32))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cond {
+    /// `FWPM_CONDITION_FLAGS` has `FWP_CONDITION_FLAG_IS_LOOPBACK`.
+    Loopback,
+    /// `FWPM_CONDITION_ALE_APP_ID` equals the app id of this executable.
+    App(PathBuf),
+    LocalAddr(Net),
+    RemoteAddr(Net),
+    Protocol(u8),
+    LocalPort(u16),
+    RemotePort(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub name: String,
+    pub family: Family,
+    pub permit: bool,
+    pub weight: u8,
+    /// ANDed. Every rule has distinct condition kinds (no OR semantics needed).
+    pub conds: Vec<Cond>,
+}
+
+/// Each rule is installed on both the ALE connect and ALE recv-accept layer of its family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub rules: Vec<Rule>,
+}
+
+/// LAN ranges permitted when the config routes private addresses direct.
+pub const LAN_V4: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"];
+pub const LAN_V6: &[&str] = &["fc00::/7", "fe80::/10", "ff00::/8"];
+/// Link-local scope that must work even with LAN blocked (NDP, router discovery, DHCPv6).
+pub const LINK_LOCAL_V6: &[&str] = &["fe80::/10", "ff02::/16"];
+
+/// TUN subnets from the config's tun inbound `address` list.
+pub fn tun_nets(config: &Value) -> Vec<Net> {
+    config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["type"] == "tun")
+        .flat_map(|i| i["address"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a.as_str().and_then(Net::parse))
+        .collect()
+}
+
+/// True when the config sends private/LAN destinations direct while the core runs.
+pub fn config_allows_lan(config: &Value) -> bool {
+    config["route"]["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["ip_is_private"] == true && r["outbound"] == "direct" && r.as_object().is_some_and(|o| o.len() == 2))
+}
+
+pub fn plan_for(config: &Value, singbox: &Path) -> Plan {
+    build(singbox, &tun_nets(config), config_allows_lan(config))
+}
+
+pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
+    let mut rules = Vec::new();
+    let permit = |name: &str, family: Family, conds: Vec<Cond>| Rule {
+        name: format!("ofVPN permit {name}"),
+        family,
+        permit: true,
+        weight: WEIGHT_PERMIT,
+        conds,
+    };
+    let net = |s: &str| Net::parse(s).expect("static prefix");
+    for f in [Family::V4, Family::V6] {
+        rules.push(permit("loopback", f, vec![Cond::Loopback]));
+        rules.push(permit("sing-box", f, vec![Cond::App(singbox.to_path_buf())]));
+    }
+    for n in tun {
+        rules.push(permit("tunnel", n.family(), vec![Cond::LocalAddr(*n)]));
+    }
+    rules.push(permit(
+        "DHCP",
+        Family::V4,
+        vec![Cond::Protocol(PROTO_UDP), Cond::LocalPort(68), Cond::RemotePort(67)],
+    ));
+    rules.push(permit(
+        "DHCPv6",
+        Family::V6,
+        vec![Cond::Protocol(PROTO_UDP), Cond::LocalPort(546), Cond::RemotePort(547)],
+    ));
+    for s in LINK_LOCAL_V6 {
+        rules.push(permit("NDP", Family::V6, vec![Cond::Protocol(PROTO_ICMPV6), Cond::RemoteAddr(net(s))]));
+    }
+    if allow_lan {
+        for s in LAN_V4.iter().chain(LAN_V6) {
+            let n = net(s);
+            rules.push(permit("LAN", n.family(), vec![Cond::RemoteAddr(n)]));
+        }
+    }
+    for f in [Family::V4, Family::V6] {
+        rules.push(Rule {
+            name: "ofVPN block everything else".into(),
+            family: f,
+            permit: false,
+            weight: WEIGHT_BLOCK,
+            conds: Vec::new(),
+        });
+    }
+    Plan { rules }
+}
+
+/// Armed/disarmed state of the layer-2 kill switch. On Windows this drives [`crate::wfp`]; on
+/// other platforms (development only) it just records the plan.
+#[derive(Default)]
+pub struct Firewall {
+    #[cfg(windows)]
+    wfp: Option<crate::wfp::Wfp>,
+    armed: Option<Plan>,
+}
+
+impl Firewall {
+    /// Installs (or atomically replaces) the block filters. Idempotent for the same plan.
+    pub fn arm(&mut self, plan: Plan) -> Result<(), String> {
+        if self.armed.as_ref() == Some(&plan) {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            if self.wfp.is_none() {
+                self.wfp = Some(crate::wfp::Wfp::open()?);
+            }
+            if let Some(w) = self.wfp.as_mut() {
+                w.apply(&plan)?;
+            }
+        }
+        self.armed = Some(plan);
+        Ok(())
+    }
+
+    /// Removes every filter. Only for explicit disconnect / service stop.
+    pub fn disarm(&mut self) {
+        #[cfg(windows)]
+        if let Some(mut w) = self.wfp.take() {
+            if let Err(e) = w.clear() {
+                log::warn!("kill switch: clearing filters: {e} (closing the dynamic session removes them)");
+            }
+            drop(w);
+        }
+        self.armed = None;
+    }
+
+    pub fn armed(&self) -> Option<&Plan> {
+        self.armed.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cfg(private_direct: bool) -> Value {
+        let mut rules = vec![json!({ "action": "sniff" }), json!({ "protocol": "dns", "action": "hijack-dns" })];
+        if private_direct {
+            rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
+        }
+        json!({
+            "inbounds": [{ "type": "tun", "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"] }],
+            "route": { "rules": rules, "final": "proxy" },
+        })
+    }
+
+    #[test]
+    fn net_parse_normalizes() {
+        assert_eq!(Net::parse("172.19.0.1/30").unwrap(), Net { addr: "172.19.0.0".parse().unwrap(), prefix: 30 });
+        assert_eq!(Net::parse("fdfe:dcba:9876::1/126").unwrap().addr, "fdfe:dcba:9876::".parse::<IpAddr>().unwrap());
+        assert_eq!(Net::parse("10.1.2.3").unwrap().prefix, 32);
+        assert_eq!(Net::parse("10.0.0.0/8").unwrap().v4_mask(), 0xff00_0000);
+        assert_eq!(Net::parse("0.0.0.0/0").unwrap().v4_mask(), 0);
+        assert!(Net::parse("10.0.0.0/33").is_none());
+        assert!(Net::parse("nope/8").is_none());
+    }
+
+    #[test]
+    fn blocks_everything_else_at_lowest_weight() {
+        let p = plan_for(&cfg(true), Path::new(r"C:\Program Files\ofVPN\sing-box.exe"));
+        let blocks: Vec<&Rule> = p.rules.iter().filter(|r| !r.permit).collect();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.iter().all(|r| r.conds.is_empty() && r.weight == WEIGHT_BLOCK));
+        assert_eq!(blocks.iter().map(|r| r.family).collect::<Vec<_>>(), vec![Family::V4, Family::V6]);
+        for r in p.rules.iter().filter(|r| r.permit) {
+            // an unconditional permit would be a hole in the kill switch
+            assert!(!r.conds.is_empty(), "{r:?}");
+            assert!(r.weight > WEIGHT_BLOCK);
+        }
+    }
+
+    #[test]
+    fn permits_loopback_core_tunnel_dhcp() {
+        let exe = Path::new(r"C:\Program Files\ofVPN\sing-box.exe");
+        let p = plan_for(&cfg(false), exe);
+        let has = |f: Family, c: &[Cond]| p.rules.iter().any(|r| r.permit && r.family == f && r.conds == c);
+        for f in [Family::V4, Family::V6] {
+            assert!(has(f, &[Cond::Loopback]));
+            assert!(has(f, &[Cond::App(exe.to_path_buf())]));
+        }
+        assert!(has(Family::V4, &[Cond::LocalAddr(Net::parse("172.19.0.0/30").unwrap())]));
+        assert!(has(Family::V6, &[Cond::LocalAddr(Net::parse("fdfe:dcba:9876::/126").unwrap())]));
+        assert!(has(Family::V4, &[Cond::Protocol(PROTO_UDP), Cond::LocalPort(68), Cond::RemotePort(67)]));
+        assert!(has(Family::V6, &[Cond::Protocol(PROTO_UDP), Cond::LocalPort(546), Cond::RemotePort(547)]));
+        // conditions within a rule never repeat a kind (WFP would OR them)
+        for r in &p.rules {
+            let kinds: Vec<_> = r.conds.iter().map(std::mem::discriminant).collect();
+            let mut d = kinds.clone();
+            d.dedup();
+            assert_eq!(kinds.len(), d.len());
+        }
+    }
+
+    #[test]
+    fn lan_follows_the_config() {
+        let exe = Path::new("sing-box.exe");
+        let lan = |p: &Plan| p.rules.iter().filter(|r| r.name.ends_with("LAN")).count();
+        assert_eq!(lan(&plan_for(&cfg(true), exe)), LAN_V4.len() + LAN_V6.len());
+        assert_eq!(lan(&plan_for(&cfg(false), exe)), 0);
+        // without LAN: no permit to any private v4 range at all
+        let p = plan_for(&cfg(false), exe);
+        assert!(!p.rules.iter().any(|r| r.permit && r.conds.iter().any(|c| matches!(c, Cond::RemoteAddr(n) if n.family() == Family::V4))));
+        // a conditional private rule (e.g. limited to one process) does not count
+        let mut c = cfg(false);
+        c["route"]["rules"].as_array_mut().unwrap().push(json!({ "ip_is_private": true, "process_name": ["x.exe"], "outbound": "direct" }));
+        assert!(!config_allows_lan(&c));
+    }
+
+    #[test]
+    fn firewall_state() {
+        let mut fw = Firewall::default();
+        assert!(fw.armed().is_none());
+        let p = plan_for(&cfg(true), Path::new("sing-box.exe"));
+        fw.arm(p.clone()).unwrap();
+        fw.arm(p.clone()).unwrap();
+        assert_eq!(fw.armed(), Some(&p));
+        fw.disarm();
+        assert!(fw.armed().is_none());
+    }
+
+    #[test]
+    fn missing_tun_means_no_tunnel_permit() {
+        let p = plan_for(&json!({}), Path::new("sing-box.exe"));
+        assert!(!p.rules.iter().any(|r| r.conds.iter().any(|c| matches!(c, Cond::LocalAddr(_)))));
+        assert!(p.rules.iter().any(|r| !r.permit));
+    }
+}

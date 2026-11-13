@@ -1,5 +1,6 @@
 //! Runs and supervises the official sing-box binary.
 
+use crate::fwplan::{self, Firewall};
 use ofvpn_core::ipc::CoreStatus;
 use ofvpn_core::killswitch;
 use serde_json::Value;
@@ -32,6 +33,9 @@ struct Inner {
 pub struct Supervisor {
     cfg: SupervisorConfig,
     inner: Arc<Mutex<Inner>>,
+    /// Kill switch layer 2. Armed from a successful Start until Stop (user disconnect or
+    /// service stop); stays armed through core crashes, restarts and an exhausted restart budget.
+    fw: Arc<Mutex<Firewall>>,
 }
 
 fn now() -> u64 {
@@ -175,6 +179,7 @@ impl Supervisor {
         Supervisor {
             cfg,
             inner: Arc::new(Mutex::new(Inner { child: None, status: CoreStatus::default(), generation: 0 })),
+            fw: Arc::new(Mutex::new(Firewall::default())),
         }
     }
 
@@ -209,11 +214,22 @@ impl Supervisor {
         // Validate before touching the running core: a rejected config must not tear down a
         // working tunnel (that would briefly un-block traffic).
         validate_config(&config, &self.cfg.rules_dir)?;
-        self.stop();
+        // Switch cores without disarming the kill switch: an armed firewall keeps blocking
+        // while the old core is replaced.
+        self.stop_core();
+        let res = self.launch(&config);
+        if res.is_err() {
+            // Nothing is running and the user is not connected: don't leave the machine offline.
+            self.fw.lock().unwrap().disarm();
+        }
+        res
+    }
+
+    fn launch(&self, config: &Value) -> Result<CoreStatus, String> {
         let version = self.verify_binary()?;
         std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| format!("work dir: {e}"))?;
         let path = self.config_path();
-        std::fs::write(&path, serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?)
+        std::fs::write(&path, serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
         let check = command(&self.cfg.singbox)
             .arg("check")
@@ -225,6 +241,14 @@ impl Supervisor {
             let _ = std::fs::remove_file(&path);
             let msg = String::from_utf8_lossy(&check.stderr);
             return Err(format!("sing-box check failed: {}", msg.lines().last().unwrap_or("").trim()));
+        }
+        // Arm before the core starts: from here on, only sing-box itself, the tunnel, loopback,
+        // DHCP/NDP (and LAN if the config routes it direct) may pass. Fail closed: no kill
+        // switch, no connection.
+        let plan = fwplan::plan_for(config, &self.cfg.singbox);
+        if let Err(e) = self.fw.lock().unwrap().arm(plan) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("kill switch (firewall) could not be enabled: {e}"));
         }
         let child = self.spawn()?;
         let gen = {
@@ -266,7 +290,8 @@ impl Supervisor {
             g.status.pid = None;
             g.status.last_error = Some(why);
             if g.status.restarts >= self.cfg.max_restarts {
-                // Stay "wanted" so the firewall kill switch (layer 2) keeps blocking; UI shows down.
+                // Stay "wanted": the firewall kill switch (layer 2, armed in start) keeps blocking
+                // until the user disconnects; the UI shows down.
                 return;
             }
             drop(g);
@@ -289,7 +314,19 @@ impl Supervisor {
         }
     }
 
+    /// User disconnect / service stop: stops the core and removes the kill-switch filters.
     pub fn stop(&self) -> CoreStatus {
+        let st = self.stop_core();
+        self.fw.lock().unwrap().disarm();
+        st
+    }
+
+    /// Whether the layer-2 kill switch is currently armed.
+    pub fn kill_switch_armed(&self) -> bool {
+        self.fw.lock().unwrap().armed().is_some()
+    }
+
+    fn stop_core(&self) -> CoreStatus {
         let mut g = self.inner.lock().unwrap();
         g.generation += 1;
         if let Some(mut c) = g.child.take() {
@@ -374,5 +411,69 @@ mod tests {
         assert!(s.verify_binary().unwrap_err().contains("mismatch"));
         assert!(s.start(good()).is_err());
         assert!(!s.status().running);
+    }
+
+    /// Kill switch lifecycle with a fake core (shell script; Unix only): armed on Start, still
+    /// armed after the core is killed and the restart budget is used up, removed only by Stop.
+    #[cfg(unix)]
+    #[test]
+    fn kill_switch_lifecycle() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ofvpn-ks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = |name: &str, check_ok: bool| {
+            let p = dir.join(name);
+            let check = if check_ok { "exit 0" } else { "echo bad >&2; exit 1" };
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\ncase \"$1\" in\n version) echo 'sing-box version 1.14.4';;\n check) {check};;\n run) exec sleep 30;;\nesac\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let sup = |bin: PathBuf| {
+            Supervisor::new(SupervisorConfig {
+                expected_sha256: sha256_file(&bin).unwrap(),
+                singbox: bin,
+                work_dir: dir.join("work"),
+                max_restarts: 0,
+                rules_dir: "/opt/ofvpn/rules".into(),
+            })
+        };
+        let mut cfg = good();
+        cfg["inbounds"][0]["address"] = json!(["172.19.0.1/30"]);
+
+        let s = sup(fake("core-ok", true));
+        assert!(!s.kill_switch_armed());
+        s.start(cfg.clone()).unwrap();
+        assert!(s.kill_switch_armed());
+        let plan = s.fw.lock().unwrap().armed().cloned().unwrap();
+        assert!(plan.rules.iter().any(|r| r.conds == vec![fwplan::Cond::App(dir.join("core-ok"))]));
+        // a rejected config leaves the running tunnel and the kill switch alone
+        let mut bad = cfg.clone();
+        bad["inbounds"][0]["strict_route"] = json!(false);
+        assert!(s.start(bad).is_err());
+        assert!(s.kill_switch_armed() && s.status().running);
+        // the core dies (budget 0 -> no restart): still wanted, still blocking
+        let pid = s.status().pid.unwrap();
+        Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
+        for _ in 0..40 {
+            if !s.status().running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!s.status().running && s.status().wanted);
+        assert!(s.kill_switch_armed());
+        // user disconnect
+        s.stop();
+        assert!(!s.kill_switch_armed());
+
+        // a config the core rejects: not connected, so nothing stays blocked
+        let s = sup(fake("core-bad", false));
+        assert!(s.start(cfg).is_err());
+        assert!(!s.kill_switch_armed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
