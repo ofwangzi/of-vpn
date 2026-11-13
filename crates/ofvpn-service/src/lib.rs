@@ -10,6 +10,7 @@
 //! * [`acl`] — install-directory protection: Program Files only, hardened + verified ACLs.
 
 pub mod acl;
+pub mod conns;
 pub mod fwplan;
 pub mod server;
 pub mod supervisor;
