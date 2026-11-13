@@ -35,16 +35,25 @@ pub fn current_user_sid() -> Result<String, String> {
     }
 }
 
-/// Runs `ofvpn-service.exe install --user-sid <me>` elevated (UAC prompt) and waits for it.
+/// 安装/修复核心服务: runs `ofvpn-service.exe install --user-sid <me>` elevated (UAC prompt)
+/// and waits for it. The service side is idempotent: it creates the service, or repairs an
+/// existing one (binary path, start type, recovery, owner SID) and starts it if stopped.
+///
+/// Errors are distinct Chinese sentences, classified by `user_error`: UAC declined (nothing was
+/// changed), installer not found / could not start, installer failed (exit code), timeout.
 #[cfg(windows)]
 pub fn install_service(install_dir: &std::path::Path) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let sid = current_user_sid()?;
+    let exe_path = install_dir.join("ofvpn-service.exe");
+    if !exe_path.is_file() {
+        return Err("核心服务安装失败（找不到 ofvpn-service.exe）".into());
+    }
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let exe = w(&install_dir.join("ofvpn-service.exe").to_string_lossy());
+    let exe = w(&exe_path.to_string_lossy());
     let params = w(&format!("install --user-sid {sid}"));
     let verb = w("runas");
     unsafe {
@@ -56,12 +65,22 @@ pub fn install_service(install_dir: &std::path::Path) -> Result<(), String> {
         info.lpParameters = params.as_ptr();
         info.nShow = SW_HIDE;
         if ShellExecuteExW(&mut info) == 0 {
-            return Err("需要管理员授权才能安装 ofVPN 核心服务".into());
+            let err = GetLastError();
+            if err == ERROR_CANCELLED {
+                return Err("需要管理员授权才能安装或修复 ofVPN 核心服务（UAC 被拒绝）".into());
+            }
+            return Err(format!("核心服务安装失败（无法启动安装程序，错误 {err}）"));
         }
-        WaitForSingleObject(info.hProcess, 120_000);
+        if info.hProcess.is_null() {
+            return Err("核心服务安装失败（没有拿到安装进程）".into());
+        }
+        let waited = WaitForSingleObject(info.hProcess, 120_000);
         let mut code = 1u32;
         GetExitCodeProcess(info.hProcess, &mut code);
         CloseHandle(info.hProcess);
+        if waited != WAIT_OBJECT_0 {
+            return Err("核心服务安装失败（超时）".into());
+        }
         if code != 0 {
             return Err(format!("核心服务安装失败（退出码 {code}）"));
         }

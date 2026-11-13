@@ -21,15 +21,22 @@ export type RuleAction = 'direct' | 'proxy' | 'reject';
 export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; enabled: boolean; note: string }
 /** cnDirect = system rule 国内直连 (off = global mode). */
 export interface Routing { cnDirect: boolean; rules: UserRule[] }
+/** P0-2 takeover mode (settings.traffic). proxyPort: loopback mixed listener (127.0.0.1 only). */
+export type TrafficMode = 'tun' | 'proxy' | 'both';
+export interface TrafficSettings { mode: TrafficMode; proxyPort: number }
+/** P0-2 DNS policy (settings.dns): preset ids only. */
+export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean }
 export interface Settings { theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
-  routing: Routing }
+  routing: Routing; traffic: TrafficSettings; dns: DnsSettings }
 export interface AppState {
   conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
   cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
   settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;
   service: 'ok' | 'missing' | 'unknown' | string; protectionLost: boolean; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
+  /** takeover of the running core; null while off */
+  appliedMode: TrafficMode | null; proxyDrift: boolean; serviceRepair: 'idle' | 'running';
 }
 export interface Preview { format: '订阅地址' | 'Clash YAML' | '分享链接' | '无法识别' | string; ok: number; protos: [string, number][];
   skipped: string[]; insecure: number; ignored: string[]; error: string | null; errorCode?: string | null; suggestedName: string | null }
@@ -76,6 +83,10 @@ export interface Api {
   toggleMaximize(): Promise<void>;
   startDrag(): Promise<void>;
   getChrome(): Promise<Chrome>;
+  /** 安装/修复核心服务 (UAC). Rejects with { code, msg } (SERVICE_INSTALL_DENIED / _FAILED). */
+  repairService(): Promise<void>;
+  /** 恢复系统代理 after another program changed it while connected. */
+  restoreSystemProxy(): Promise<void>;
   on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
 }
 

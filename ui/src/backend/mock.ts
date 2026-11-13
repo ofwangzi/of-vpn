@@ -2,6 +2,7 @@
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import { normalizeValue, validateRouting } from '../screens/rulesModel';
+import { validateDns, validateTraffic } from '../screens/trafficModel';
 import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
@@ -74,10 +75,16 @@ const state: AppState = {
       { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
       { id: 'm2', kind: 'processName', value: 'Game.exe', action: 'direct', enabled: true, note: '' },
       { id: 'm3', kind: 'domainKeyword', value: 'adserver', action: 'reject', enabled: false, note: '' },
-    ] } },
+    ] },
+    // ?mode=proxy|both, ?hijack=0
+    traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890 },
+    dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0' } },
   isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
+  appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
 };
+const syncApplied = () => { state.appliedMode = state.conn === 'on' || state.conn === 'down' ? state.settings.traffic.mode : null; if (!state.appliedMode) state.proxyDrift = false; };
+syncApplied();
 const markSkipped = () => {
   for (const n of state.nodes) {
     const s = state.sources.find(x => x.id === n.src);
@@ -196,8 +203,8 @@ export const api: Api = {
   copySourceUrl: async () => {},
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
   selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },
-  connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); push(); },
-  disconnect: async () => { state.conn = 'off'; state.since = null; push(); },
+  connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
+  disconnect: async () => { state.conn = 'off'; state.since = null; syncApplied(); push(); },
   runTest: async () => {
     state.test = 'running'; state.tested = []; push();
     const own = state.nodes.filter(n => n.src === 'own');
@@ -220,7 +227,9 @@ export const api: Api = {
         return { ...r, value: 'value' in n ? n.value : r.value, note: r.note.trim().slice(0, 100) };
       }) } };
     }
-    Object.assign(state.settings, p); push();
+    if (p.traffic) { const e = validateTraffic(p.traffic); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    if (p.dns) { const e = validateDns(p.dns); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    Object.assign(state.settings, p); syncApplied(); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
   },
   saveIsp: async (isp, pw) => { state.isp = isp; if (pw) state.ispHasPassword = true; push(); },
@@ -240,6 +249,18 @@ export const api: Api = {
   minimize: async () => {},
   toggleMaximize: async () => {},
   startDrag: async () => {},
+  repairService: async () => {
+    // ?uac=deny | fail: the two error paths of the real UAC flow
+    state.serviceRepair = 'running'; push();
+    await new Promise(r => setTimeout(r, 900));
+    state.serviceRepair = 'idle';
+    const uac = q.get('uac');
+    if (uac === 'deny') { push(); throw { code: 'SERVICE_INSTALL_DENIED', msg: '没有得到管理员授权，核心服务没有安装或修复，电脑上什么都没改。需要时再点「安装/修复核心服务」，并在 Windows 弹窗里选「是」' }; }
+    if (uac === 'fail') { push(); throw { code: 'SERVICE_INSTALL_FAILED', msg: '核心服务没能安装或修复。请再点一次「安装/修复核心服务」；还不行请重新安装 ofVPN' }; }
+    state.service = 'ok'; push();
+    toast({ title: '核心服务已安装好', description: '可以连接了。', tone: 'ok' });
+  },
+  restoreSystemProxy: async () => { state.proxyDrift = false; push(); },
   getChrome: async () => ({ backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' }),
   on(ev: string, cb: L) {
     (listeners[ev] ??= new Set()).add(cb);
@@ -250,7 +271,7 @@ export const api: Api = {
 /** mock-only demo hooks (DemoPanel / screenshot automation) */
 export const demo: Demo | null = {
   samples: SAMPLE_INPUT,
-  setConn: (c: AppState['conn']) => { state.conn = c; if (c === 'down') toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
+  setConn: (c: AppState['conn']) => { state.conn = c; syncApplied(); if (c === 'down') toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
   ispFail: () => { state.conn = 'down'; toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
   toast,
   traffic: (up: number, down: number) => emit('traffic', { up, down }),

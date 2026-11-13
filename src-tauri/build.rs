@@ -25,6 +25,8 @@ const COMMANDS: &[&str] = &[
     "hide_window",
     "quit_app",
     "get_chrome",
+    "repair_service",
+    "restore_system_proxy",
 ];
 
 fn main() {

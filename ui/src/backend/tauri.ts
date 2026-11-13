@@ -36,6 +36,8 @@ export const api: Api = {
   toggleMaximize: () => win().toggleMaximize(),
   startDrag: () => win().startDragging(),
   getChrome: () => invoke('get_chrome'),
+  repairService: () => invoke('repair_service'),
+  restoreSystemProxy: () => invoke('restore_system_proxy'),
   on(ev: string, cb: (x: never) => void) {
     // window-scoped listener: `visibility` is emitted to this window only; state/toast/traffic are broadcast
     let un: (() => void) | undefined;

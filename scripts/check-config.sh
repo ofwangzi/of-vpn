@@ -4,7 +4,9 @@
 #   - CLI configs: each fixture subscription (base64, plain, all protocols), CF auto / none
 #   - client configs: the full controller path (own source with every protocol, CF optimized
 #     IPs, opted-in third-party source with an allowed insecure node; the ISP-exit variant; a
-#     table of user rules (P0-1); and global mode = 国内直连 off + user rules + ISP exit)
+#     table of user rules (P0-1); global mode = 国内直连 off + user rules + ISP exit; one sample
+#     per takeover mode (P0-2: tun, proxy = loopback mixed only, both) and the other DNS policy
+#     corner (dns-alt: Quad9 / DNSPod, fake IP off, hijack off))
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"

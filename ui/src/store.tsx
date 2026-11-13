@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Routing, type Settings, type Stats, type UiSource, type UiStyle } from './backend';
+import { api, demo, IS_MOCK, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiSource, type UiStyle } from './backend';
+import { DEFAULT_DNS, DEFAULT_TRAFFIC } from './screens/trafficModel';
 import { AUTO_ID, DISCONNECT_ASK, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
@@ -186,9 +187,9 @@ function useStore() {
   const selectAuto = useCallback(() => setNodeId(AUTO_ID), [setNodeId]);
   const connect = useCallback(() => { call(api.connect()); }, [call]);
   const disconnect = useCallback(() => { call(api.disconnect()); }, [call]);
-  const [ask, setAsk] = useState<{ message: string; confirmLabel: string; resolve: (v: boolean) => void } | null>(null);
-  const askConfirm = useCallback((message: string, confirmLabel = '确定') => new Promise<boolean>(resolve => {
-    setAsk({ message, confirmLabel, resolve });
+  const [ask, setAsk] = useState<{ message: string; confirmLabel: string; title?: string; danger?: boolean; resolve: (v: boolean) => void } | null>(null);
+  const askConfirm = useCallback((message: string, confirmLabel = '确定', opts: { title?: string; danger?: boolean } = {}) => new Promise<boolean>(resolve => {
+    setAsk({ message, confirmLabel, ...opts, resolve });
   }), []);
   const answerAsk = useCallback((v: boolean) => setAsk(a => { a?.resolve(v); return null; }), []);
   const requestDisconnect = useCallback(async () => {
@@ -207,6 +208,12 @@ function useStore() {
     // setSettings resolves to void/null, so success is "did not throw"
     try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, '规则没有保存'), tone: 'bad' }); return false; }
   }, []);
+  /** P0-2: takeover mode / DNS policy; resolves true when the backend accepted it. */
+  const saveTraffic = useCallback(async (traffic: TrafficSettings) => (await call(api.setSettings({ traffic }), '设置没有保存')) !== undefined, [call]);
+  const saveDns = useCallback(async (dns: DnsSettings) => (await call(api.setSettings({ dns }), '设置没有保存')) !== undefined, [call]);
+  /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
+  const repairService = useCallback(async () => (await call(api.repairService(), '核心服务没能安装或修复')) !== undefined, [call]);
+  const restoreSystemProxy = useCallback(() => call(api.restoreSystemProxy()), [call]);
   const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password))) !== undefined, [call]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
   const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p)); }, [call]);
@@ -236,6 +243,8 @@ function useStore() {
     schedule: st?.settings.schedule ?? 'off', setSchedule,
     autostart: st?.settings.autostart ?? false, setAutostart,
     routing: st?.settings.routing ?? DEFAULT_ROUTING, saveRouting,
+    traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, saveTraffic, dns: st?.settings.dns ?? DEFAULT_DNS, saveDns,
+    appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, speed, visible,
     sources, patchSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,

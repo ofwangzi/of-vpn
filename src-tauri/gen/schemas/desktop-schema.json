@@ -297,10 +297,22 @@
           "markdownDescription": "Enables the remove_source command without any pre-configured scope."
         },
         {
+          "description": "Enables the repair_service command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-repair-service",
+          "markdownDescription": "Enables the repair_service command without any pre-configured scope."
+        },
+        {
           "description": "Enables the reset_config command without any pre-configured scope.",
           "type": "string",
           "const": "allow-reset-config",
           "markdownDescription": "Enables the reset_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the restore_system_proxy command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-restore-system-proxy",
+          "markdownDescription": "Enables the restore_system_proxy command without any pre-configured scope."
         },
         {
           "description": "Enables the reveal_own command without any pre-configured scope.",
@@ -471,10 +483,22 @@
           "markdownDescription": "Denies the remove_source command without any pre-configured scope."
         },
         {
+          "description": "Denies the repair_service command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-repair-service",
+          "markdownDescription": "Denies the repair_service command without any pre-configured scope."
+        },
+        {
           "description": "Denies the reset_config command without any pre-configured scope.",
           "type": "string",
           "const": "deny-reset-config",
           "markdownDescription": "Denies the reset_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the restore_system_proxy command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-restore-system-proxy",
+          "markdownDescription": "Denies the restore_system_proxy command without any pre-configured scope."
         },
         {
           "description": "Denies the reveal_own command without any pre-configured scope.",

@@ -4,6 +4,7 @@ import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
 import { DOWN_COPY } from '../copy';
+import { PROXY_ONLY_SHORT } from '../screens/trafficModel';
 import { fmtElapsed, useApp } from '../store';
 import type { ReactElement, ReactNode } from 'react';
 import { IWarn } from './icons';
@@ -85,11 +86,16 @@ export function ConfirmHost() {
   if (!ask) return null;
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-[rgba(8,9,12,0.42)] p-6">
-      <div role="dialog" aria-modal="true" aria-label="请确认" className="w-[380px] max-w-full rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--elevated)] p-5" style={{ boxShadow: 'var(--shadow)' }}>
-        <p className="text-[14px] leading-relaxed text-[var(--text)]">{ask.message}</p>
+      <div role="dialog" aria-modal="true" aria-label={ask.title ?? '请确认'} data-testid="confirm-dialog" className="w-[400px] max-w-full rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--elevated)] p-5" style={{ boxShadow: 'var(--shadow)' }}>
+        {ask.title && (
+          <div className={`mb-2 flex items-center gap-2 text-[15px] font-semibold ${ask.danger ? 'text-[var(--bad)]' : 'text-[var(--text)]'}`}>
+            {ask.danger && <IWarn />}<span>{ask.title}</span>
+          </div>
+        )}
+        <p className={`text-[14px] leading-relaxed text-[var(--text)] ${ask.danger ? 'rounded-[6px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] px-3 py-2' : ''}`}>{ask.message}</p>
         <div className="mt-4 flex justify-end gap-2">
-          <button type="button" onClick={() => answerAsk(false)} className="btn h-8 text-[12px]">取消</button>
-          <button type="button" onClick={() => answerAsk(true)} className="btn-accent h-8 text-[12px]">{ask.confirmLabel}</button>
+          <button type="button" onClick={() => answerAsk(false)} className="btn h-8 text-[12px]" data-testid="confirm-cancel">取消</button>
+          <button type="button" onClick={() => answerAsk(true)} className="btn-accent h-8 text-[12px]" data-testid="confirm-ok">{ask.confirmLabel}</button>
         </div>
       </div>
     </div>
@@ -110,6 +116,35 @@ export function ProtectionBanner({ compact = false }: { compact?: boolean }) {
       {!compact && (
         <button onClick={disconnect} className="btn shrink-0 h-7 text-[12px]">断开</button>
       )}
+    </div>
+  );
+}
+
+/** P0-2 drift guard: another program changed the system proxy while connected. */
+export function ProxyDriftBanner({ compact = false }: { compact?: boolean }) {
+  const { proxyDrift, conn, restoreSystemProxy } = useApp();
+  if (!proxyDrift || (conn !== 'on' && conn !== 'down')) return null;
+  return (
+    <div data-testid="proxy-drift" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
+      <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
+      <div className="min-w-0 flex-1">
+        <div className="font-semibold text-[var(--warn)]">系统代理被其他程序改掉了</div>
+        {!compact && <div className="mt-0.5 text-[var(--text)] opacity-80">走系统代理的应用现在可能不经过 ofVPN。</div>}
+      </div>
+      <button type="button" data-testid="proxy-restore" onClick={() => void restoreSystemProxy()} className="btn shrink-0 h-7 text-[12px]">恢复</button>
+    </div>
+  );
+}
+
+/** P0-2: connected in 仅系统代理 mode — say plainly what is not protected. */
+export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
+  const { appliedMode, setPage } = useApp();
+  if (appliedMode !== 'proxy') return null;
+  return (
+    <div data-testid="proxy-only-banner" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[13px]'}`}>
+      <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
+      <div className="min-w-0 flex-1 leading-snug">{PROXY_ONLY_SHORT}</div>
+      {!compact && <button type="button" onClick={() => setPage('settings')} className="btn shrink-0 h-7 text-[12px]">改设置</button>}
     </div>
   );
 }
