@@ -435,21 +435,49 @@ switched live:
     `SERVICE_LOCATION_UNSAFE`). The service is always (re)pointed at that Program Files exe —
     never at the copy that happens to run — so the service path cannot drift; `migrate` re-points
     a service an older per-user install registered under `%LOCALAPPDATA%`, keeping its owner SID.
+  * Old per-user installs (round 4): their `ofvpn-service.exe` has no Program Files check, so its
+    "repair" could point the service back to a user-writable dir. After re-pointing, `migrate`
+    deletes `ofvpn-service.exe` from the previously registered path and from every
+    `<ProfilesDirectory>\*\AppData\Local\ofVPN\` — only a plain file inside a user profile,
+    reached without links / junctions / short names (canonical path == path), never under
+    Program Files. The POSTINSTALL hook also offers to run the current account's old uninstaller
+    silently (`/S`, app data kept).
   * Both reset the install dir tree (except `core-data`) to owner Administrators + protected DACL
-    `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)` and then verify it (exit code 4
-    → `SERVICE_DIR_UNSAFE`).
-  * Verification (`ofvpn_service::acl`, also before every core Start): install dir, service exe,
-    `sing-box.exe`, `rules\` and every file in it: owner SYSTEM / Administrators /
-    TrustedInstaller, and no other SID holds write / append / delete / delete-child / WRITE_DAC /
-    WRITE_OWNER / GENERIC_WRITE / GENERIC_ALL (inherit-only ACEs ignored, NULL DACL fails); every
-    parent dir: trusted owner and no other SID with delete / delete-child / WRITE_DAC /
-    WRITE_OWNER / GENERIC_ALL. A failing Start returns `install dir not protected: …` →
-    `SERVICE_DIR_UNSAFE`.
+    `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`, reset the whole `core-data`
+    tree to `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (`TreeSetNamedSecurityInfoW`, reset children),
+    and then verify (exit code 4 → `SERVICE_DIR_UNSAFE`).
+  * Verification (`ofvpn_service::acl`, also before every core Start) walks the WHOLE install tree
+    (service exe, sing-box, rules, the app exe, DLLs, resources, uninstaller …; links / junctions
+    anywhere → refused): owner SYSTEM / Administrators / TrustedInstaller, and no other SID holds
+    write / append / delete / delete-child / WRITE_DAC / WRITE_OWNER / GENERIC_WRITE / GENERIC_ALL
+    (inherit-only ACEs ignored, NULL DACL fails). `core-data` and everything in it: owner and all
+    writers SYSTEM / Administrators only (not even TrustedInstaller). Every parent dir: trusted
+    owner and no other SID with delete / delete-child / WRITE_DAC / WRITE_OWNER / GENERIC_ALL. A
+    failing Start returns `install dir not protected: …` → `SERVICE_DIR_UNSAFE`.
   * No check-then-use race: Start opens `sing-box.exe` and every referenced rule set with share mode
     FILE_SHARE_READ (no writer, no rename/delete), hashes them **through that handle** (rule sets
     are pinned too: `assets.lock` → `OFVPN_RULE_SHA256`; unlisted or changed `.srs` is refused),
     and holds the handles through `version`, `check`, `run` and the life of the core (restarts
     re-hash the held handle). They are released when the core is stopped.
+  * The core is created `CREATE_SUSPENDED`, assigned to a job object with
+    `KILL_ON_JOB_CLOSE` (it dies with the service process, also on a crash, so it can never run
+    outside the service's dynamic WFP session), and only then resumed; on any failure the
+    still-suspended process is killed. The pinned handles are held throughout.
+* **Owner changes** (repair by another Windows user): `install` writes the new owner SID and, if
+  the service is running, sends user control 129. The service re-reads the owner before its next
+  pipe instance (new pipe DACL; connections already open keep running) and re-binds an armed
+  local proxy guard to the new owner (`Supervisor::set_owner`: same port, one atomic filter
+  replacement, kill switch and core untouched) — no restart, so no gap in the kill switch. If an older service does not understand the control, it is restarted only
+  when idle (no `protect.json`, no `sing-box.exe` process); otherwise `install` exits 5 →
+  `SERVICE_OWNER_BUSY` (「请先在那个账户里断开…」).
+* **Installer and the running core** (`hooks.nsh`): before files are replaced or removed
+  (install, upgrade, uninstall) the hooks refuse to continue while ofVPN is connected or the kill
+  switch is armed (`core-data\protect.json`, or `sing-box.exe` cannot be opened for writing):
+  the user disconnects first and retries, or cancels (upgrade: nothing changed; silent upgrade:
+  cancelled; uninstall: may ignore, silent uninstall proceeds). Then `sc stop ofVPNCore` and poll
+  every 0.5 s for up to 30 s until the service is STOPPED, no `ofvpn-service.exe` process is left
+  and `ofvpn-service.exe`, `sing-box.exe` and the rule sets can be opened for writing; on timeout
+  a retry / cancel prompt.
 * Config dir `%ProgramData%\ofVPN` with protected DACL SYSTEM + Administrators.
 * The UI shows `0.1.0 · 内核 1.14.4 ● 服务正常` / red `服务未运行` from a pipe Ping at start and every
   30 s (`Ctl::probe_service`).
@@ -458,7 +486,9 @@ switched live:
 
 ## Needs real Windows / WebView2 testing
 
-1. Service install via UAC (`ofvpn-service.exe install --user-sid`), start/stop, upgrade, uninstall;
+1. Service install via UAC (`ofvpn-service.exe install --user-sid`), start/stop, upgrade, uninstall
+   (connected → disconnect prompt; stop polling / timeout prompt; old per-user copy cleanup), repair
+   by a second Windows user (control 129, no restart), suspended core + job object;
    per-machine NSIS install + `migrate` hook (ACL reset, re-pointing an old per-user service), the
    ACL check refusing a loosened install dir, and the pinned sing-box / .srs handles (replacing
    them while connected must fail with a sharing violation).

@@ -126,6 +126,10 @@ pub const INSTALL_EXIT_LOCATION: u32 = 3;
 /// `ofvpn-service install|migrate` exit code: the install directory could not be protected
 /// (ACL hardening or the follow-up check failed).
 pub const INSTALL_EXIT_ACL: u32 = 4;
+/// `ofvpn-service install` exit code: the owner changed (repair by another Windows user) while
+/// the service was busy for the previous owner and could not take the change without dropping
+/// protection — disconnect there first.
+pub const INSTALL_EXIT_OWNER_BUSY: u32 = 5;
 
 #[cfg(test)]
 mod tests {
@@ -149,4 +153,3 @@ mod tests {
         assert!(read_message::<Request>(&mut &b""[..]).unwrap().is_none());
     }
 }
-

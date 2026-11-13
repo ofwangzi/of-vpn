@@ -76,6 +76,11 @@ const ERRORS: &[ErrorSpec] = &[
         code: "SERVICE_LOCATION_UNSAFE",
         msg: "ofVPN 没有装在 Program Files 里，为了安全不能安装核心服务。请用官方安装包重新安装 ofVPN（会装到 Program Files）",
     },
+    // exit code 5 (ipc::INSTALL_EXIT_OWNER_BUSY)
+    ErrorSpec {
+        code: "SERVICE_OWNER_BUSY",
+        msg: "核心服务正在为另一个 Windows 账户保持连接，现在不能交给你。请先在那个账户里断开连接（或重启电脑），再安装/修复核心服务",
+    },
     // exit code 4 (ipc::INSTALL_EXIT_ACL) or the service's "install dir not protected" refusal
     ErrorSpec {
         code: "SERVICE_DIR_UNSAFE",
@@ -183,8 +188,11 @@ pub fn is_hy2_pin_mismatch(raw: &str) -> bool {
 /// Text for a failed `ofvpn-service install` (raw detail; classified by [`classify`]).
 pub fn install_exit_message(code: u32) -> String {
     match code {
-        crate::ipc::INSTALL_EXIT_LOCATION => "核心服务安装失败：install location unsafe (not under Program Files)".into(),
+        crate::ipc::INSTALL_EXIT_LOCATION => {
+            "核心服务安装失败：install location unsafe (not under Program Files)".into()
+        }
         crate::ipc::INSTALL_EXIT_ACL => "核心服务安装失败：install dir not protected (ACL)".into(),
+        crate::ipc::INSTALL_EXIT_OWNER_BUSY => "核心服务安装失败：owner busy (another user is connected)".into(),
         c => format!("核心服务安装失败（退出码 {c}）"),
     }
 }
@@ -227,6 +235,9 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     }
     if l.contains("install dir not protected") {
         return "SERVICE_DIR_UNSAFE";
+    }
+    if l.contains("owner busy") {
+        return "SERVICE_OWNER_BUSY";
     }
     if l.contains("sha256 mismatch") || l.contains("refusing to run") {
         return "CORE_HASH_MISMATCH";
@@ -503,6 +514,7 @@ mod tests {
         assert_eq!(classify("autostart: 5").code, "AUTOSTART_FAILED");
         assert_eq!(classify(&crate::user_error::install_exit_message(3)).code, "SERVICE_LOCATION_UNSAFE");
         assert_eq!(classify(&crate::user_error::install_exit_message(4)).code, "SERVICE_DIR_UNSAFE");
+        assert_eq!(classify(&crate::user_error::install_exit_message(5)).code, "SERVICE_OWNER_BUSY");
         assert_eq!(classify(&crate::user_error::install_exit_message(1)).code, "SERVICE_INSTALL_FAILED");
         let e = classify_core(r"install dir not protected: C:\x: S-1-5-32-545 may modify it (access mask 0x1301bf)");
         assert_eq!(e.code, "SERVICE_DIR_UNSAFE");
