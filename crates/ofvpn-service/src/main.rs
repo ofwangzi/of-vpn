@@ -48,6 +48,8 @@ fn main() {
         rules_dir: req("--rules").into(),
         rule_sha256: ofvpn_service::pinned_rule_sha256(),
         protected_dir: None,
+        // dev only (no WFP on this OS): the guard rules are computed but not installed
+        owner_sid: Some(arg(&args, "--owner-sid").unwrap_or_else(|| "S-1-5-21-0-0-0-1000".into())),
     });
     let sock = req("--socket");
     eprintln!("ofvpn-service dev: listening on {sock} (core pin {})", ofvpn_service::PINNED_CORE_VERSION);

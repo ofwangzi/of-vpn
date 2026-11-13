@@ -114,7 +114,7 @@ impl Wfp {
             self.delete(&old)?;
             let mut ids = Vec::new();
             for r in &plan.rules {
-                for layer in layers(r.family) {
+                for layer in layers(r.family).into_iter().take(if r.connect_only { 1 } else { 2 }) {
                     ids.push(add_filter(self.engine, layer, r)?);
                 }
             }
@@ -154,6 +154,8 @@ struct CondStore {
     v4: Vec<Box<FWP_V4_ADDR_AND_MASK>>,
     v6: Vec<Box<FWP_V6_ADDR_AND_MASK>>,
     app_ids: Vec<*mut FWP_BYTE_BLOB>,
+    /// Self-relative security descriptors (LocalAlloc'ed) + the blobs pointing at them.
+    sds: Vec<(Box<FWP_BYTE_BLOB>, *mut c_void)>,
 }
 
 impl Drop for CondStore {
@@ -163,7 +165,36 @@ impl Drop for CondStore {
             // SAFETY: allocated by FwpmGetAppIdFromFileName0.
             unsafe { FwpmFreeMemory0(&mut p) };
         }
+        for (_, sd) in self.sds.drain(..) {
+            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe { windows_sys::Win32::Foundation::LocalFree(sd) };
+        }
     }
+}
+
+/// `FWPM_CONDITION_ALE_USER_ID` matches when an access check of the connecting process's token
+/// against this descriptor grants FWP_ACTRL_MATCH_FILTER (0x1, SDDL "CC"): i.e. the process
+/// runs as `sid` (incl. elevated / sandboxed processes of that user). The SID was validated (`S-1-5-21-…`) when the service was installed.
+fn user_cond(store: &mut CondStore, sid: &str) -> Result<FWPM_FILTER_CONDITION0, String> {
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::GetSecurityDescriptorLength;
+    if !crate::pipe::valid_sid(sid) {
+        return Err("proxy guard: invalid owner SID".into());
+    }
+    // The owner ACE decides WHO; AC / ALL RESTRICTED APP PACKAGES / RESTRICTED only satisfy the
+    // second access check that Windows runs for AppContainer / LPAC / restricted tokens (e.g. a
+    // sandboxed browser network process of the same user) — they never admit another account.
+    let sddl = wide(&format!("O:SYG:SYD:(A;;CC;;;{sid})(A;;CC;;;AC)(A;;CC;;;S-1-15-2-2)(A;;CC;;;RC)"));
+    let mut sd: *mut c_void = null_mut();
+    // SAFETY: sddl is NUL-terminated; sd is freed by CondStore.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        return Err(format!("proxy guard: bad security descriptor ({})", std::io::Error::last_os_error()));
+    }
+    let size = unsafe { GetSecurityDescriptorLength(sd) };
+    let mut blob = Box::new(FWP_BYTE_BLOB { size, data: sd as *mut u8 });
+    let p: *mut FWP_BYTE_BLOB = &mut *blob;
+    store.sds.push((blob, sd));
+    Ok(cond(FWPM_CONDITION_ALE_USER_ID, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_CONDITION_VALUE0_0 { sd: p }))
 }
 
 fn cond(field: GUID, match_type: FWP_MATCH_TYPE, ty: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0) -> FWPM_FILTER_CONDITION0 {
@@ -217,6 +248,7 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
             Cond::RemotePort(p) => {
                 cond(FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: *p })
             }
+            Cond::User(sid) => user_cond(&mut store, sid)?,
         });
     }
     let mut name = wide(&r.name);

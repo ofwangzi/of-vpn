@@ -18,11 +18,22 @@
 //!
 //! The rules stay armed through core crashes and restarts and after the restart budget is used
 //! up; they are removed only by an explicit Stop (user disconnect) or when the service stops.
+//!
+//! Local proxy guard (security review round 3, item 2), armed whenever the config has the
+//! loopback `mixed` inbound (system-proxy mode, TUN or not): connections to 127.0.0.0/8 / ::1 on
+//! the proxy port are permitted only for processes running as the installing user (owner SID,
+//! `FWPM_CONDITION_ALE_USER_ID`); everybody else — other accounts on the machine, RDP sessions,
+//! services — is blocked. Both rules sit above the loopback permit. No password is involved, so
+//! WinINet / system-proxy apps keep working without credential prompts.
 
 use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+/// Local proxy port: the owner's processes may connect …
+pub const WEIGHT_PROXY_OWNER: u8 = 16;
+/// … nobody else may (above the loopback permit).
+pub const WEIGHT_PROXY_BLOCK: u8 = 15;
 /// Loopback, the pinned core and the tunnel: above everything else (incl. the LAN DNS block).
 pub const WEIGHT_PERMIT_CORE: u8 = 14;
 /// DNS / mDNS / LLMNR ports: blocked even towards LAN while protecting (the core's own DNS goes
@@ -113,6 +124,8 @@ pub enum Cond {
     Protocol(u8),
     LocalPort(u16),
     RemotePort(u16),
+    /// `FWPM_CONDITION_ALE_USER_ID`: the connecting process runs as this user SID.
+    User(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,9 +136,12 @@ pub struct Rule {
     pub weight: u8,
     /// ANDed. Every rule has distinct condition kinds (no OR semantics needed).
     pub conds: Vec<Cond>,
+    /// Only on the ALE connect layer (the proxy guard: it is about who connects).
+    pub connect_only: bool,
 }
 
-/// Each rule is installed on both the ALE connect and ALE recv-accept layer of its family.
+/// Each rule is installed on both the ALE connect and ALE recv-accept layer of its family
+/// (unless `connect_only`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub rules: Vec<Rule>,
@@ -176,6 +192,7 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
         permit,
         weight,
         conds,
+        connect_only: false,
     };
     let core = |name: &str, family: Family, conds: Vec<Cond>| rule(name, family, true, WEIGHT_PERMIT_CORE, conds);
     let permit = |name: &str, family: Family, conds: Vec<Cond>| rule(name, family, true, WEIGHT_PERMIT, conds);
@@ -213,14 +230,67 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
     }
     for f in [Family::V4, Family::V6] {
         rules.push(Rule {
-            name: "ofVPN block everything else".into(),
+            name: BLOCK_ALL.into(),
             family: f,
             permit: false,
             weight: WEIGHT_BLOCK,
             conds: Vec::new(),
+            connect_only: false,
         });
     }
     Plan { rules }
+}
+
+/// Name of the catch-all block rule: present iff the plan is a kill switch (TUN).
+const BLOCK_ALL: &str = "ofVPN block everything else";
+
+impl Plan {
+    /// True when the plan contains the kill switch (not just the proxy guard).
+    pub fn is_kill_switch(&self) -> bool {
+        self.rules.iter().any(|r| r.name == BLOCK_ALL)
+    }
+
+    /// The same plan without proxy-guard rules.
+    pub fn without_guard(&self) -> Plan {
+        Plan { rules: self.rules.iter().filter(|r| !r.name.contains("local proxy")).cloned().collect() }
+    }
+}
+
+/// Port of the loopback `mixed` inbound (system-proxy mode), if any.
+pub fn proxy_port(config: &Value) -> Option<u16> {
+    config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|i| i["type"] == "mixed")
+        .and_then(|i| i["listen_port"].as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+}
+
+/// The local proxy guard (see the module docs): per family, permit the owner's connections to
+/// the loopback proxy port, block everyone else's. TCP and UDP (SOCKS5 UDP associate).
+pub fn proxy_guard(port: u16, owner_sid: &str) -> Vec<Rule> {
+    let mut v = Vec::new();
+    for (family, net) in [(Family::V4, "127.0.0.0/8"), (Family::V6, "::1/128")] {
+        let n = Net::parse(net).expect("static prefix");
+        v.push(Rule {
+            name: "ofVPN permit local proxy (owner)".into(),
+            family,
+            permit: true,
+            weight: WEIGHT_PROXY_OWNER,
+            conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port), Cond::User(owner_sid.to_string())],
+            connect_only: true,
+        });
+        v.push(Rule {
+            name: "ofVPN block local proxy (other users)".into(),
+            family,
+            permit: false,
+            weight: WEIGHT_PROXY_BLOCK,
+            conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port)],
+            connect_only: true,
+        });
+    }
+    v
 }
 
 /// What a restarted service needs to re-arm the same plan (persisted as JSON in the core work
@@ -452,5 +522,34 @@ mod tests {
         let p = plan_for(&json!({}), Path::new("sing-box.exe"));
         assert!(!p.rules.iter().any(|r| r.conds.iter().any(|c| matches!(c, Cond::LocalAddr(_)))));
         assert!(p.rules.iter().any(|r| !r.permit));
+    }
+
+    #[test]
+    fn proxy_guard_lets_only_the_owner_reach_the_proxy_port() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let mixed = json!({ "inbounds": [{ "type": "mixed", "listen": "127.0.0.1", "listen_port": 17890 }] });
+        assert_eq!(proxy_port(&mixed), Some(17890));
+        assert_eq!(proxy_port(&json!({ "inbounds": [{ "type": "tun" }] })), None);
+        let g = proxy_guard(17890, sid);
+        assert_eq!(g.len(), 4);
+        for f in [Family::V4, Family::V6] {
+            let permit = g.iter().find(|r| r.family == f && r.permit).unwrap();
+            let block = g.iter().find(|r| r.family == f && !r.permit).unwrap();
+            // evaluated first: owner permit, then the block, then (kill switch) loopback permit
+            assert!(permit.weight > block.weight && block.weight > WEIGHT_PERMIT_CORE);
+            assert!(permit.conds.contains(&Cond::User(sid.into())) && permit.conds.contains(&Cond::RemotePort(17890)));
+            assert!(!block.conds.iter().any(|c| matches!(c, Cond::User(_))));
+            assert!(block.conds.contains(&Cond::RemotePort(17890)));
+            assert!(permit.connect_only && block.connect_only);
+            assert!(block.conds.iter().any(|c| matches!(c, Cond::RemoteAddr(n) if n.addr.is_loopback())));
+        }
+        // a guard-only plan is not a kill switch; kill switch + guard is, and drops back cleanly
+        assert!(!Plan { rules: g.clone() }.is_kill_switch());
+        let mut both = plan_for(&cfg(true), Path::new("sing-box.exe"));
+        let ks = both.clone();
+        both.rules.extend(g);
+        assert!(both.is_kill_switch());
+        assert_eq!(both.without_guard(), ks);
+        assert_eq!(Marker::of(&both), Marker::of(&ks), "the crash marker ignores the guard");
     }
 }
