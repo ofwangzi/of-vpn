@@ -384,31 +384,99 @@ fn binary_of(raw: &str) -> Option<PathBuf> {
 /// An old per-user install keeps an `ofvpn-service.exe` in a user-writable folder whose own
 /// `install` (no Program Files check in old builds) could point the service back there. After
 /// the service has been moved to Program Files, delete such a copy so that repair entry is gone.
-/// Only a plain file named `ofvpn-service.exe` inside a user profile (`C:\Users\…`), reached
-/// without any link / junction (canonical path == path as written) and outside Program Files,
-/// is removed; anything else is left alone.
+///
+/// Everything is decided on ONE handle and the delete goes through that same handle (no
+/// check-then-delete race): opened with `FILE_FLAG_OPEN_REPARSE_POINT` (a link is opened
+/// itself, never followed) and without sharing write / delete; then it must be a plain file
+/// (no directory, no reparse point), its final path must equal the path as written (no
+/// junction / link / short name on the way), lie inside a user profile and outside Program
+/// Files; only then `FileDispositionInfo` deletes it. Anything else is left alone.
 fn disarm_old_copy(exe: &Path) {
-    let Some(profiles) = profiles_dir() else { return };
-    let profiles = profiles.canonicalize().map(|p| acl::strip_verbatim(&p)).unwrap_or(profiles);
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileAttributeTagInfo, FileDispositionInfo, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, OPEN_EXISTING, VOLUME_NAME_DOS,
+    };
     if !exe.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("ofvpn-service.exe")) {
         return;
     }
-    let Ok(meta) = std::fs::symlink_metadata(exe) else { return };
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return;
-    }
-    let Ok(canon) = exe.canonicalize().map(|p| acl::strip_verbatim(&p)) else { return };
-    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
-    if norm(&canon) != norm(exe) {
-        return; // a link / junction / short name somewhere on the way: do not follow it
-    }
+    let Some(profiles) = profiles_dir() else { return };
+    let profiles = profiles.canonicalize().map(|p| acl::strip_verbatim(&p)).unwrap_or(profiles);
     let pf = acl::program_files().ok();
-    if !acl::is_under(&canon, &profiles) || pf.is_some_and(|pf| acl::is_under(&canon, &pf)) {
-        return;
-    }
-    match std::fs::remove_file(&canon) {
-        Ok(()) => log::warn!("removed the old per-user service binary {}", canon.display()),
-        Err(e) => log::warn!("could not remove the old service binary {}: {e}", canon.display()),
+    let wpath: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: plain Win32 calls on a handle we own and close at the end.
+    unsafe {
+        let h = CreateFileW(
+            wpath.as_ptr(),
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, // nobody may write, rename or delete it while we decide
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, // no FILE_FLAG_BACKUP_SEMANTICS: directories fail to open
+            std::ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let verdict = (|| -> Result<PathBuf, String> {
+            let mut tag: FILE_ATTRIBUTE_TAG_INFO = std::mem::zeroed();
+            if GetFileInformationByHandleEx(
+                h,
+                FileAttributeTagInfo,
+                &mut tag as *mut _ as _,
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            ) == 0
+            {
+                return Err("cannot read attributes".into());
+            }
+            if tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err("not a plain file".into());
+            }
+            let mut buf = vec![0u16; 1024];
+            let n = GetFinalPathNameByHandleW(
+                h,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            );
+            if n == 0 || n as usize >= buf.len() {
+                return Err("cannot resolve its path".into());
+            }
+            let fin = acl::strip_verbatim(Path::new(&String::from_utf16_lossy(&buf[..n as usize])));
+            let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+            if norm(&fin) != norm(exe) {
+                return Err(format!("reached through a link / junction ({})", fin.display()));
+            }
+            if !acl::is_under(&fin, &profiles) || pf.as_ref().is_some_and(|pf| acl::is_under(&fin, pf)) {
+                return Err("not inside a user profile".into());
+            }
+            Ok(fin)
+        })();
+        match verdict {
+            Ok(fin) => {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: 1 as _ };
+                if SetFileInformationByHandle(
+                    h,
+                    FileDispositionInfo,
+                    &info as *const _ as _,
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                ) != 0
+                {
+                    log::warn!("removed the old per-user service binary {}", fin.display());
+                } else {
+                    log::warn!(
+                        "could not remove the old service binary {}: {}",
+                        fin.display(),
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            Err(why) => log::warn!("left {} alone: {why}", exe.display()),
+        }
+        CloseHandle(h); // the delete happens when this (only) handle closes
     }
 }
 
