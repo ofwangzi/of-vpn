@@ -34,7 +34,7 @@ pub const REFRESH_AFTER: u64 = 86_400;
 pub const MAX_HOSTS: usize = 256;
 /// Connect refused: no node name could be pinned (and none is an IP).
 pub const ALL_UNRESOLVED: &str =
-    "无法通过境外加密 DNS（1.1.1.1、8.8.8.8、9.9.9.9 等）解析节点地址，已拒绝连接，不会改用国内 DNS。请检查网络后重试。";
+    "无法通过境外加密 DNS（1.1.1.1、8.8.8.8 等）解析节点地址，已拒绝连接，不会改用国内 DNS。请检查网络后重试。";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
