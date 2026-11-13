@@ -63,7 +63,7 @@ pub fn install_service(install_dir: &std::path::Path) -> Result<(), String> {
         GetExitCodeProcess(info.hProcess, &mut code);
         CloseHandle(info.hProcess);
         if code != 0 {
-            return Err(format!("核心服务安装失败（退出码 {code}）"));
+            return Err(ofvpn_core::user_error::install_exit_message(code));
         }
     }
     Ok(())
