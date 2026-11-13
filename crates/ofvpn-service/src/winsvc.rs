@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceInfo,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
     ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -123,6 +124,31 @@ pub fn secure_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// SCM recovery: restart the service after a crash (1 s, 1 s, then 5 s; counter reset after a
+/// day), also when it stops with a non-zero exit code (`SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`).
+/// The WFP session is dynamic, so a dead service process loses its filters; the restarted
+/// service re-arms them from the persisted marker ([`Supervisor::restore_protection`]).
+pub fn configure_recovery(svc: &Service) -> windows_service::Result<()> {
+    let restart = |ms| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_millis(ms) };
+    svc.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart(1000), restart(1000), restart(5000)]),
+    })?;
+    svc.set_failure_actions_on_non_crash_failures(true)
+}
+
+/// Best effort at every service start, so installs made before recovery existed get it too.
+fn ensure_recovery() {
+    let r = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|m| m.open_service(SERVICE_NAME, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START))
+        .and_then(|svc| configure_recovery(&svc));
+    if let Err(e) = r {
+        log::warn!("service recovery options not set: {e}");
+    }
+}
+
 pub fn install(user_sid: &str) -> windows_service::Result<()> {
     assert!(valid_sid(user_sid), "invalid --user-sid");
     let mgr = ServiceManager::local_computer(
@@ -143,6 +169,7 @@ pub fn install(user_sid: &str) -> windows_service::Result<()> {
     };
     let svc = mgr.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
     svc.set_description("Runs the official sing-box core for ofVPN (TUN). Controlled only by the installing user.")?;
+    configure_recovery(&svc)?;
     write_owner_sid(user_sid).map_err(windows_service::Error::Winapi)?;
     let _ = svc.start::<&str>(&[]);
     Ok(())
@@ -199,8 +226,15 @@ fn service_main(_args: Vec<OsString>) {
             max_restarts: 5,
             rules_dir: dir.join("rules"),
         });
+        ensure_recovery();
+        // Previous service process died while protecting → filters back before anything else.
+        if sup.restore_protection() {
+            log::warn!("kill switch restored after an unexpected service exit");
+        }
         let sid = read_owner_sid()?;
         let r = serve_pipe(&sid, sup.clone(), stop.clone());
+        // Orderly Stop / Shutdown only: filters and the "should protect" marker go away.
+        // A crash never gets here, so the marker survives and the SCM restart re-arms.
         sup.stop();
         r
     };

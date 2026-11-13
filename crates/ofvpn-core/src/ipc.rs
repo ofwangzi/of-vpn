@@ -40,6 +40,10 @@ pub struct CoreStatus {
     pub core_version: Option<String>,
     /// Desired state: true between Start and Stop (used for crash-restart / kill switch).
     pub wanted: bool,
+    /// Layer-2 kill switch (WFP filters) currently armed. `wanted && !protected` = protection
+    /// lost (the UI warns). Older services don't send it (defaults to false).
+    #[serde(default)]
+    pub protected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
