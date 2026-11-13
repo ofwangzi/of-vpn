@@ -4,7 +4,7 @@ import type { RuleAction, RuleKind, Routing, UserRule } from '../backend';
 import { useApp } from '../store';
 import { StyleSwitch } from '../ui/fluent';
 import { IDown, ILock, IUp } from '../ui/icons';
-import { Tip } from '../ui/shared';
+import { SubPageHeader, Tip } from '../ui/shared';
 import { Panel, Row } from '../ui/Win';
 import { Check } from './Nodes';
 import { ACTION_LABEL, ACTIONS, KIND_HINT, KIND_LABEL, KINDS, MAX_RULES, move, newId, normalizeValue, remove, upsert, validateRouting } from './rulesModel';
@@ -97,10 +97,7 @@ export default function Rules() {
 
   return (
     <div className="flex flex-col gap-3 pb-4" data-testid="rules-page">
-      <div className="flex h-9 items-center justify-between">
-        <h1 className="page-title">分流规则</h1>
-        <button type="button" onClick={() => setPage('settings')} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">返回设置</button>
-      </div>
+      <SubPageHeader title="分流规则" onBack={() => setPage('settings')} />
       <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">
         从上往下匹配，先匹配到的生效。订阅里自带的规则不会导入，这里只有你自己加的。任何情况下都不会因为线路断了而改成直连。
       </div>

@@ -141,3 +141,18 @@ export function Tip({ content, children, side = 'top', className }: { content: R
     </WarmTooltip>
   );
 }
+
+/** 设置子页面的标题：返回按钮放在左边（右上角是窗口按钮，放右边滚动时会被压住）。 */
+export function SubPageHeader({ title, onBack, className = '' }: { title: ReactNode; onBack: () => void; className?: string }) {
+  return (
+    <div className={`flex h-9 items-center gap-2 ${className}`}>
+      <button type="button" onClick={onBack} data-testid="back-settings" aria-label="返回设置"
+        className="flex h-7 items-center gap-1 rounded-[6px] px-1.5 text-[12.5px] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">
+        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        设置
+      </button>
+      <span className="text-[var(--line2)]" aria-hidden="true">/</span>
+      <h1 className="page-title">{title}</h1>
+    </div>
+  );
+}
