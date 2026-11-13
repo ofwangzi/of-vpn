@@ -17,6 +17,10 @@ hex = "0.4"
 rand = "0.8"
 url = "2"
 
+[dev-dependencies]
+ofvpn-service = { path = "../ofvpn-service" }
+base64 = "0.22"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",

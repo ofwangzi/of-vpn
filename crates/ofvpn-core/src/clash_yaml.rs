@@ -168,12 +168,18 @@ pub fn parse(body: &str) -> Result<ParseReport> {
     let proxies =
         doc.get("proxies").and_then(Value::as_sequence).ok_or_else(|| Error::Parse("no proxies list".into()))?;
     let mut r = ParseReport::default();
+    for k in ["rules", "dns", "script", "proxy-groups", "rule-providers", "proxy-providers", "hosts", "tun"] {
+        if doc.get(k).is_some() {
+            r.ignored.push(k.to_string());
+        }
+    }
     for (i, p) in proxies.iter().enumerate() {
         match parse_proxy(p) {
             Ok(n) => r.nodes.push(n),
             Err(e) => {
                 let name = s(p, "name").map(|n| format!(" ({n})")).unwrap_or_default();
                 r.warnings.push(format!("proxy {}{name}: skipped: {e}", i + 1));
+                r.skipped.push(crate::subscription::proto_label(&s(p, "type").unwrap_or_default()));
             }
         }
     }
@@ -216,6 +222,8 @@ rules:
         let r = parse(Y).unwrap();
         assert_eq!(r.nodes.len(), 6, "{:?}", r.warnings);
         assert_eq!(r.warnings.len(), 2);
+        assert_eq!(r.skipped, vec!["SSR", "SS"]);
+        assert_eq!(r.ignored, vec!["rules", "dns"]);
         assert_eq!(r.nodes[0].group(), "REALITY");
         assert!(r.nodes[2].is_insecure());
         assert!(

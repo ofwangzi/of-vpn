@@ -16,7 +16,8 @@ use url::Url;
 /// kept in order. Used only for the own subscription.
 pub fn own_fetch_url(raw: &str) -> Option<String> {
     let mut u = Url::parse(raw).ok()?;
-    let kept: Vec<(String, String)> = u.query_pairs().filter(|(k, _)| k != "fmt").map(|(k, v)| (k.into(), v.into())).collect();
+    let kept: Vec<(String, String)> =
+        u.query_pairs().filter(|(k, _)| k != "fmt").map(|(k, v)| (k.into(), v.into())).collect();
     {
         let mut q = u.query_pairs_mut();
         q.clear();

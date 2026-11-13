@@ -40,7 +40,7 @@ pub struct CfIp {
 /// A subscription source. `id == "own"` is ofVPN's own subscription (always first, the only one
 /// eligible for ISP exit / CF optimized IPs / upload). Other sources are third-party.
 /// The URL (or inline link list) is a secret and lives in the secret store, not here.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SourceMeta {
     pub id: String,
@@ -49,6 +49,8 @@ pub struct SourceMeta {
     pub origin: String,
     /// "links" | "clash" | "ofvpn"
     pub format: String,
+    /// Disabled sources contribute no nodes.
+    pub enabled: bool,
     /// Third-party only: nodes may join automatic selection. Own source: always true.
     pub in_auto: bool,
     /// Third-party only: user allowed nodes that skip certificate verification (manual use only).
@@ -58,6 +60,25 @@ pub struct SourceMeta {
     pub skipped: usize,
     pub userinfo: Option<ofvpn_core::subscription::UserInfo>,
     pub last_error: Option<String>,
+}
+
+impl Default for SourceMeta {
+    fn default() -> Self {
+        SourceMeta {
+            id: String::new(),
+            name: String::new(),
+            origin: "url".into(),
+            format: "links".into(),
+            enabled: true,
+            in_auto: false,
+            allow_insecure: false,
+            updated_at: None,
+            node_count: 0,
+            skipped: 0,
+            userinfo: None,
+            last_error: None,
+        }
+    }
 }
 
 pub const OWN: &str = "own";

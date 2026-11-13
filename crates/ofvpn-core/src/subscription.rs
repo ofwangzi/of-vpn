@@ -22,6 +22,31 @@ const MAX_SUB_BYTES: u64 = 2 * 1024 * 1024;
 pub struct ParseReport {
     pub nodes: Vec<Node>,
     pub warnings: Vec<String>,
+    /// Short label per skipped entry (protocol display name, e.g. "WireGuard", "SSR") for the UI.
+    pub skipped: Vec<String>,
+    /// Sections of a Clash document that were present and deliberately ignored
+    /// ("rules", "dns", "script", "proxy-groups", "rule-providers", "proxy-providers").
+    pub ignored: Vec<String>,
+}
+
+/// Display name for a protocol / scheme / Clash type.
+pub fn proto_label(t: &str) -> String {
+    match t.to_ascii_lowercase().as_str() {
+        "vless" => "VLESS".into(),
+        "vmess" => "VMess".into(),
+        "trojan" => "Trojan".into(),
+        "ss" | "shadowsocks" => "SS".into(),
+        "hysteria2" | "hy2" => "Hysteria2".into(),
+        "tuic" => "TUIC".into(),
+        "wireguard" | "wg" => "WireGuard".into(),
+        "ssr" => "SSR".into(),
+        "hysteria" => "Hysteria".into(),
+        "snell" => "Snell".into(),
+        "socks5" | "socks" => "SOCKS".into(),
+        "http" | "https" => "HTTP".into(),
+        "" => "未知".into(),
+        o => o.to_string(),
+    }
 }
 
 /// `subscription-userinfo` header: `upload=…; download=…; total=…; expire=<unix>`.
@@ -143,7 +168,10 @@ pub fn parse_subscription(body: &str) -> Result<ParseReport> {
     for (i, line) in lines.iter().enumerate() {
         match parse_link(line) {
             Ok(node) => report.nodes.push(node),
-            Err(e) => report.warnings.push(format!("line {}: skipped: {e}", i + 1)),
+            Err(e) => {
+                report.warnings.push(format!("line {}: skipped: {e}", i + 1));
+                report.skipped.push(proto_label(line.split("://").next().unwrap_or("")));
+            }
         }
     }
     dedupe_names(&mut report.nodes);

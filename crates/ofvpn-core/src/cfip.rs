@@ -25,6 +25,12 @@ pub struct Cidr4 {
     pub prefix: u8,
 }
 
+impl std::fmt::Display for Cidr4 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", Ipv4Addr::from(self.base), self.prefix)
+    }
+}
+
 impl Cidr4 {
     pub fn parse(s: &str) -> Option<Self> {
         let (ip, p) = s.trim().split_once('/')?;

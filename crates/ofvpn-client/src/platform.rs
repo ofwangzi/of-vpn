@@ -149,3 +149,48 @@ pub fn read_clipboard_text() -> Option<String> {
 pub fn read_clipboard_text() -> Option<String> {
     std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE").and_then(|p| std::fs::read_to_string(p).ok())
 }
+
+/// Puts text on the clipboard, excluded from Windows clipboard history / cloud sync
+/// (`ExcludeClipboardContentFromMonitorProcessing`). NEEDS REAL-WINDOWS TESTING.
+#[cfg(windows)]
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("clipboard busy".into());
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+        if h.is_null() {
+            CloseClipboard();
+            return Err("GlobalAlloc failed".into());
+        }
+        let p = GlobalLock(h) as *mut u16;
+        std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+        GlobalUnlock(h);
+        SetClipboardData(CF_UNICODETEXT, h as _);
+        let name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing".encode_utf16().chain(Some(0)).collect();
+        let fmt = RegisterClipboardFormatW(name.as_ptr());
+        if fmt != 0 {
+            let z = GlobalAlloc(GMEM_MOVEABLE, 1);
+            if !z.is_null() {
+                SetClipboardData(fmt, z as _);
+            }
+        }
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    match std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        Some(p) => std::fs::write(p, text).map_err(|e| e.to_string()),
+        None => Err("clipboard not available on this platform build".into()),
+    }
+}

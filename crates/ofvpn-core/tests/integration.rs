@@ -280,7 +280,8 @@ fn hy2_policy_third_party() {
     let g = generate(&all, &o).unwrap();
     assert_eq!(g.node_tags, vec!["own", "ca", "pub", "ins", "tjins"]);
     assert_eq!(hy2_tls(&g, "ins")["insecure"], true);
-    let auto = g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "auto").unwrap()["outbounds"].clone();
+    let auto =
+        g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "auto").unwrap()["outbounds"].clone();
     assert_eq!(auto, serde_json::json!(["own", "ca", "pub"]));
     assert!(audit(&g.config).is_empty());
 }
