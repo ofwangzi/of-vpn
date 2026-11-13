@@ -29,6 +29,9 @@ export default function MainWindow() {
   // 玻璃选中项按实际按钮位置对齐（之前按固定 38px 步长，在非首页会错位）
   const navRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const navRef = useRef<HTMLElement | null>(null);
+  // 换页时回到顶部（之前沿用上一页的滚动位置，进子页面时标题被卷到窗口按钮底下）
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [page]);
   const [pill, setPill] = useState({ y: 0, h: 36 });
   // 固定出口是设置的子页面，侧栏仍选中「设置」
   const navPage: Page = page === 'isp' ? 'settings' : page;
@@ -87,7 +90,7 @@ export default function MainWindow() {
           </div>
         </aside>
         <main className="relative min-w-0 flex-1 overflow-hidden">
-          <div className="scroll-thin h-full overflow-y-auto px-7 pt-6 pb-6">
+          <div ref={scrollRef} className="scroll-thin h-full overflow-y-auto px-7 pt-6 pb-6">
             <FadeContent key={page} trigger="mount" effect="fade" blur={4} duration={0.22} ease="power2.out" delay={0} once>
               {page === 'home' && <Home />}
               {page === 'nodes' && <Nodes />}
