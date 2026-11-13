@@ -27,6 +27,9 @@ pub struct SupervisorConfig {
     /// Windows: install dir whose ACL ([`crate::acl::verify`]) is re-checked before every
     /// Start. None = no check (development / tests).
     pub protected_dir: Option<PathBuf>,
+    /// The installing user's SID: the only account allowed to use the local proxy port
+    /// ([`fwplan::proxy_guard`]). A config with a mixed inbound is refused without it.
+    pub owner_sid: Option<String>,
 }
 
 /// Files the core runs or loads, opened so that nobody can write, rename or delete them while
@@ -48,6 +51,47 @@ fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
         o.share_mode(0x1); // FILE_SHARE_READ: no writer, no rename/delete while we hold it
     }
     o.open(path)
+}
+
+/// Puts the core into a job object that kills it when the service process goes away (also on a
+/// crash): an orphaned sing-box would keep the local proxy port open after the service's dynamic
+/// WFP session — and with it the proxy guard and kill switch — is gone.
+#[cfg(windows)]
+fn kill_with_service(child: &Child) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // The handle is intentionally never closed: it closes when the service process exits.
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if h.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            return 0;
+        }
+        h as usize
+    });
+    if job == 0 {
+        return Err("cannot create the core job object".into());
+    }
+    // SAFETY: both handles are valid; the child handle is owned by `child`.
+    if unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) } == 0 {
+        return Err(format!("cannot attach the core to its job object ({})", std::io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 fn sha256_reader(f: &mut std::fs::File) -> std::io::Result<String> {
@@ -291,6 +335,12 @@ impl Supervisor {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("spawn core: {e}"))?;
+        #[cfg(windows)]
+        if let Err(e) = kill_with_service(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("spawn core: {e}"));
+        }
         if let Some(err) = child.stderr.take() {
             let me = self.clone();
             std::thread::spawn(move || me.consume_stderr(err));
@@ -361,19 +411,43 @@ impl Supervisor {
         // ignore the proxy go direct even while the core runs, so blocking them only while it
         // restarts would protect nothing; proxy-aware apps fail closed on the dead loopback port.
         // An armed plan from a previous TUN config is removed only AFTER the new core runs.
+        // Either way the local proxy port (mixed inbound) is guarded BEFORE the core listens:
+        // only the owner's processes may connect to it (review round 3, item 2). Fail closed.
         let tun = fwplan::has_tun(&config);
-        if tun {
-            let plan = fwplan::plan_for(&config, &self.cfg.singbox);
-            if let Err(e) = self.arm(plan) {
-                let _ = std::fs::remove_file(&staged);
-                return Err(format!("kill switch (firewall) could not be enabled: {e}"));
-            }
+        let guard = match fwplan::proxy_port(&config) {
+            Some(port) => match self.cfg.owner_sid.as_deref() {
+                Some(sid) => fwplan::proxy_guard(port, sid),
+                None => {
+                    let _ = std::fs::remove_file(&staged);
+                    return Err("local proxy guard (firewall) could not be enabled: owner unknown".into());
+                }
+            },
+            None => Vec::new(),
+        };
+        let armed = if tun {
+            let mut plan = fwplan::plan_for(&config, &self.cfg.singbox);
+            plan.rules.extend(guard.iter().cloned());
+            self.arm(plan).map_err(|e| format!("kill switch (firewall) could not be enabled: {e}"))
+        } else {
+            // keep a previous TUN kill switch (if any) until the new core runs, add the guard now
+            let mut fw = self.fw.lock().unwrap();
+            let mut plan = fw.armed().map(|p| p.without_guard()).unwrap_or(fwplan::Plan { rules: Vec::new() });
+            plan.rules.extend(guard.iter().cloned());
+            fw.arm(plan).map_err(|e| format!("local proxy guard (firewall) could not be enabled: {e}"))
+        };
+        if let Err(e) = armed {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
         }
         // Switch cores WITHOUT disarming: the armed firewall keeps blocking meanwhile.
         self.stop_core();
         let res = self.launch(&staged, version, pins);
         if res.is_ok() && !tun {
-            self.disarm();
+            // proxy only: drop the kill switch (and its crash marker), keep just the guard
+            if let Err(e) = self.fw.lock().unwrap().arm(fwplan::Plan { rules: guard }) {
+                log::warn!("firewall: dropping the kill switch failed: {e}");
+            }
+            let _ = std::fs::remove_file(self.marker_path());
         }
         if let Err(e) = &res {
             if was_wanted {
@@ -520,9 +594,14 @@ impl Supervisor {
         self.status_of(st)
     }
 
-    /// Whether the layer-2 kill switch is currently armed.
+    /// Whether the layer-2 kill switch is currently armed (the proxy guard alone does not count).
     pub fn kill_switch_armed(&self) -> bool {
-        self.fw.lock().unwrap().armed().is_some()
+        self.fw.lock().unwrap().armed().is_some_and(fwplan::Plan::is_kill_switch)
+    }
+
+    /// Whether the local proxy guard is armed.
+    pub fn proxy_guard_armed(&self) -> bool {
+        self.fw.lock().unwrap().armed().is_some_and(|p| p.rules.iter().any(|r| r.name.contains("local proxy")))
     }
 
     /// Stops only the core process; the firewall stays exactly as it is. Used when switching
@@ -627,6 +706,7 @@ mod tests {
             rules_dir: "/opt/ofvpn/rules".into(),
             rule_sha256: vec![],
             protected_dir: None,
+            owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
         });
         assert!(s.verify_binary().unwrap_err().contains("mismatch"));
         assert!(s.start(good()).is_err());
@@ -664,6 +744,7 @@ mod tests {
                 rules_dir: dir.join("rules"),
                 rule_sha256: vec![("geoip-cn.srs".into(), sha256_file(&dir.join("rules").join("geoip-cn.srs")).unwrap())],
                 protected_dir: None,
+                owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
             })
         };
         let mut cfg = good();
@@ -749,20 +830,33 @@ mod tests {
         s3.stop();
         assert!(!sup(dir.join("core-ok")).restore_protection(), "nothing to restore after Stop");
 
-        // P0-2 system proxy only (no TUN): never armed; switching TUN → proxy-only keeps the
-        // filters until the new core runs, then removes them and the marker
+        // P0-2 system proxy only (no TUN): no kill switch; switching TUN → proxy-only keeps the
+        // filters until the new core runs, then drops them and the marker. The local proxy guard
+        // (owner-only access to the port, review round 3 item 2) is armed in both modes.
         let mut proxy_only = cfg.clone();
         proxy_only["inbounds"] = json!([{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}]);
         let s = sup(dir.join("core-ok"));
         s.start(proxy_only.clone()).unwrap();
         assert!(!s.kill_switch_armed() && s.status().running && !s.status().protected);
+        assert!(s.proxy_guard_armed());
+        let armed = s.fw.lock().unwrap().armed().cloned().unwrap();
+        assert!(armed.rules.iter().all(|r| r.name.contains("local proxy")));
+        assert!(armed.rules.iter().any(|r| r.permit && r.conds.contains(&fwplan::Cond::User("S-1-5-21-1-2-3-1001".into()))));
         assert!(!dir.join("work").join(PROTECT_MARKER).exists());
+        // TUN + system proxy ("both"): kill switch and guard together
+        let mut both = cfg.clone();
+        both["inbounds"].as_array_mut().unwrap().push(json!({"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}));
+        s.start(both).unwrap();
+        assert!(s.kill_switch_armed() && s.proxy_guard_armed());
         s.start(cfg.clone()).unwrap();
-        assert!(s.kill_switch_armed());
+        assert!(s.kill_switch_armed() && !s.proxy_guard_armed(), "TUN only: no proxy port, no guard");
         s.fw.lock().unwrap().log.clear();
         s.start(proxy_only.clone()).unwrap();
-        assert_eq!(s.fw.lock().unwrap().log, vec!["disarm"], "disarmed only after the new core runs");
-        assert!(!s.kill_switch_armed() && !dir.join("work").join(PROTECT_MARKER).exists());
+        assert!(!s.fw.lock().unwrap().log.contains(&"disarm"), "never a moment without filters");
+        assert!(!s.kill_switch_armed() && s.proxy_guard_armed() && !dir.join("work").join(PROTECT_MARKER).exists());
+        // without a known owner the proxy listener is refused (fail closed)
+        let anon = Supervisor { cfg: SupervisorConfig { owner_sid: None, ..s.cfg.clone() }, ..s.clone() };
+        assert!(anon.start(proxy_only.clone()).unwrap_err().contains("local proxy guard"));
         // a non-loopback proxy listener is refused outright
         let mut open = proxy_only.clone();
         open["inbounds"][0]["listen"] = json!("0.0.0.0");

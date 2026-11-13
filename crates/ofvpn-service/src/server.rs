@@ -67,6 +67,7 @@ mod tests {
             rules_dir: std::env::temp_dir(),
             rule_sha256: vec![],
             protected_dir: None,
+            owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
         });
         let mut input = Vec::new();
         input.extend(encode(&Request::Ping).unwrap());

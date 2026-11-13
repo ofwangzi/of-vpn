@@ -239,9 +239,25 @@ include raw links.
   (SYSPROXY_FAILED). The port is checked free before connecting (PROXY_PORT_IN_USE) unless our
   running core holds it. Drift guard: while connected the 5 s probe compares the settings; a
   change shows a toast and a 「系统代理被其他程序改掉了 · 恢复」 banner (`restore_system_proxy`).
-* WFP in proxy-only mode: **not armed** (the service arms only configs with a TUN inbound and,
-  when switching TUN → proxy-only, disarms only after the new core runs; the persisted marker is
-  removed). Reason: apps that ignore the system proxy (and all UDP) never enter the core, so a
+* Local proxy guard (review round 3, item 2): the mixed port has no password; instead the
+  service arms WFP filters (ALE connect, v4 127.0.0.0/8 + v6 ::1, remote port = proxy port) in
+  every mode with a mixed inbound, BEFORE the core listens: permit when `ALE_USER_ID` matches the
+  owner SID from the install (SD `O:SYG:SYD:(A;;CC;;;<owner>)(A;;CC;;;AC)(A;;CC;;;S-1-15-2-2)
+  (A;;CC;;;RC)` — the last three only satisfy the second access check of AppContainer / LPAC /
+  restricted tokens of the same user), weight 16; block everyone else, weight 15 (above the
+  kill switch's loopback permit, 14). No owner SID or filters cannot be added → Start fails
+  (fail closed). The core runs in a kill-on-close job object, so it can never outlive the
+  service's dynamic WFP session (an orphaned core would leave the port unguarded).
+  Trade-offs: (a) random user/password on the mixed inbound was rejected for system-proxy mode:
+  WinINet has no field for proxy credentials, so every browser / app would show a 407 login
+  prompt (Chrome/Edge per session), WinHTTP services would just fail, and the password would
+  have to be shown to the user anyway; (b) per-process (app id) limits would break every
+  proxy-aware app. The user-SID guard is transparent to WinINet and keeps other Windows
+  accounts / RDP sessions / services (incl. SYSTEM) off the port; it does NOT separate processes
+  of the same user (any program of the owner can use the proxy, as with any local proxy).
+* WFP kill switch in proxy-only mode: **not armed** (the service arms the kill switch only for
+  configs with a TUN inbound and, when switching TUN → proxy-only, swaps it for the guard only
+  after the new core runs; the persisted marker is removed). Reason: apps that ignore the system proxy (and all UDP) never enter the core, so a
   kill switch that blocks them only while the core restarts would protect nothing and suggest
   protection that does not exist. Proxy-aware apps still fail closed: the system proxy keeps
   pointing at the dead loopback port until the user disconnects. `protection_lost` is not
@@ -469,7 +485,10 @@ switched live:
     app), WPAD/PAC switched off and given back, bypass list, drift banner when another proxy
     tool changes the settings, crash → restored at next start; port in use; 两者都开; switching
     modes while connected (WFP disarmed only after the proxy-only core runs).
-12. `netstat -ano | findstr 17890` shows only 127.0.0.1; another LAN host cannot connect.
+12. `netstat -ano | findstr 17890` shows only 127.0.0.1; another LAN host cannot connect; another
+    local account / RDP session (and `PsExec -s` as SYSTEM) cannot use 127.0.0.1:17890, the
+    owner's browsers (Edge, Chrome incl. its sandboxed network service) and an elevated process
+    of the owner can; `netsh wfp show filters` lists the two guard filters per family.
 13. DNS presets (Quad9 / DNSPod), fake IP off, hijack off (DNS packets through the tunnel, no
     plain DNS to the router in a capture).
 14. 安装/修复核心服务: fresh install, repair of a stopped / misconfigured service, UAC 「否」 →

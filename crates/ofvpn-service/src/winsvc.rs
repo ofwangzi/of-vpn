@@ -352,6 +352,7 @@ fn service_main(_args: Vec<OsString>) {
         if let Err(e) = acl::verify(&dir) {
             log::error!("install dir not protected, core start will be refused: {e}");
         }
+        let sid = read_owner_sid()?;
         let sup = Supervisor::new(SupervisorConfig {
             singbox: dir.join("sing-box.exe"),
             expected_sha256: PINNED_EXE_SHA256.into(),
@@ -360,13 +361,13 @@ fn service_main(_args: Vec<OsString>) {
             rules_dir: dir.join("rules"),
             rule_sha256: pinned_rule_sha256(),
             protected_dir: Some(dir.clone()),
+            owner_sid: Some(sid.clone()),
         });
         ensure_recovery();
         // Previous service process died while protecting → filters back before anything else.
         if sup.restore_protection() {
             log::warn!("kill switch restored after an unexpected service exit");
         }
-        let sid = read_owner_sid()?;
         let r = serve_pipe(&sid, sup.clone(), stop.clone());
         // Orderly Stop / Shutdown only: filters and the "should protect" marker go away.
         // A crash never gets here, so the marker survives and the SCM restart re-arms.
