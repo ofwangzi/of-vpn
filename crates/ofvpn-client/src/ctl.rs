@@ -257,8 +257,9 @@ pub struct Ctl {
     backend: Arc<dyn CoreBackend>,
     secrets: Arc<Secrets>,
     paths: Arc<Paths>,
-    /// Node name → IP through foreign DoH ([`nodepin::resolve_doh`]); no network in unit tests.
-    pin_resolver: PinResolver,
+    /// Node name → IP. None = foreign DoH ([`nodepin::DohResolver`], fresh per run); unit tests
+    /// inject a fake (no network).
+    pin_resolver: Option<PinResolver>,
 }
 
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
@@ -374,7 +375,7 @@ impl Ctl {
             backend,
             secrets: Arc::new(secrets),
             paths: Arc::new(paths),
-            pin_resolver: if cfg!(test) { Arc::new(|_: &str| None) } else { Arc::new(nodepin::resolve_doh) },
+            pin_resolver: if cfg!(test) { Some(Arc::new(|_: &str| Some(std::net::IpAddr::from([198, 51, 100, 77])))) } else { None },
         };
         ctl.load_cached();
         ctl
@@ -433,7 +434,7 @@ impl Ctl {
 
     #[cfg(test)]
     pub(crate) fn set_pin_resolver(&mut self, r: PinResolver) {
-        self.pin_resolver = r;
+        self.pin_resolver = Some(r);
     }
 
     /// Node server names (all sources, also disabled ones), lower case, without IP literals.
@@ -455,9 +456,15 @@ impl Ctl {
     fn repin(&self) -> bool {
         let (hosts, before) = {
             let g = self.lock();
-            (Self::node_hosts(&g), nodepin::usable(&g.pins, now_s()))
+            (Self::node_hosts(&g), nodepin::usable(&g.pins))
         };
-        let fresh = nodepin::resolve_all(&hosts, &*self.pin_resolver);
+        let fresh = match &self.pin_resolver {
+            Some(r) => nodepin::resolve_all(&hosts, &**r),
+            None => {
+                let doh = nodepin::DohResolver::default();
+                nodepin::resolve_all(&hosts, &|h: &str| doh.resolve(h))
+            }
+        };
         let pins = {
             let mut g = self.lock();
             g.pins = nodepin::merge(&g.pins, &hosts, &fresh, now_s());
@@ -467,7 +474,21 @@ impl Ctl {
         if let Err(e) = self.secrets.big.set(keys::NODE_IPS, &Secret::new(body)) {
             log::warn!("node pins not saved: {e}");
         }
-        nodepin::usable(&pins, now_s()) != before
+        nodepin::usable(&pins) != before
+    }
+
+    /// Before connecting: names of enabled sources without a pin are resolved now (blocking).
+    fn pin_missing(&self) {
+        let missing = {
+            let g = self.lock();
+            Self::all_nodes(&g)
+                .iter()
+                .map(|n| n.server.to_ascii_lowercase())
+                .any(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(&h))
+        };
+        if missing {
+            self.repin();
+        }
     }
 
     /// Start-up: pins missing for some node or older than a day → re-pin in the background.
@@ -1074,7 +1095,7 @@ impl Ctl {
         }
         // the UI's own Cloudflare speed test must measure the real path, not the tunnel
         let cidrs: Vec<String> = cfip::bundled_ranges().iter().map(|c| c.to_string()).collect();
-        o.pinned_ips = nodepin::usable(&g.pins, now_s());
+        o.pinned_ips = nodepin::usable(&g.pins);
         o.pre_rules.push(json!({
             "process_path": [self.paths.app_exe.to_string_lossy()],
             "ip_cidr": cidrs,
@@ -1082,6 +1103,11 @@ impl Ctl {
             "outbound": "direct",
         }));
         drop(g);
+        // Unpinned names are skipped by the generator; with nothing left, say why (no CN fallback).
+        let unpinned = |n: &Node| n.server.parse::<std::net::IpAddr>().is_err() && !o.pinned_ips.contains_key(&n.server.to_ascii_lowercase());
+        if !all.is_empty() && all.iter().all(unpinned) {
+            return Err(nodepin::ALL_UNRESOLVED.into());
+        }
         let gen = generate(&all, &o).map_err(|e| e.to_string())?;
         let v = ofvpn_core::killswitch::audit(&gen.config);
         if !v.is_empty() {
@@ -1165,6 +1191,7 @@ impl Ctl {
         if self.aborted(epoch) {
             return Err("cancelled".into());
         }
+        self.pin_missing();
         let port = Self::free_port();
         let listen = format!("127.0.0.1:{port}");
         let (config, warnings) = self.build_config(&listen)?;
