@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "tray-window",
   "description": "Tray mini card: status, connect/disconnect, quick node switch, open main window.",
-  "windows": ["tray"],
+  "windows": [
+    "tray"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -10,6 +12,7 @@
     "allow-select-node",
     "allow-connect",
     "allow-disconnect",
-    "allow-open-main"
+    "allow-open-main",
+    "allow-hide-window"
   ]
 }

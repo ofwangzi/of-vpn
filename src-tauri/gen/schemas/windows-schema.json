@@ -189,10 +189,34 @@
           "markdownDescription": "Enables the clear_subscription command without any pre-configured scope."
         },
         {
+          "description": "Enables the clipboard_check command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clipboard-check",
+          "markdownDescription": "Enables the clipboard_check command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clipboard_dismiss command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clipboard-dismiss",
+          "markdownDescription": "Enables the clipboard_dismiss command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clipboard_take command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clipboard-take",
+          "markdownDescription": "Enables the clipboard_take command without any pre-configured scope."
+        },
+        {
           "description": "Enables the connect command without any pre-configured scope.",
           "type": "string",
           "const": "allow-connect",
           "markdownDescription": "Enables the connect command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the copy_source_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-copy-source-url",
+          "markdownDescription": "Enables the copy_source_url command without any pre-configured scope."
         },
         {
           "description": "Enables the disconnect command without any pre-configured scope.",
@@ -213,6 +237,18 @@
           "markdownDescription": "Enables the get_stats command without any pre-configured scope."
         },
         {
+          "description": "Enables the hide_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-hide-window",
+          "markdownDescription": "Enables the hide_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the import_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-import-source",
+          "markdownDescription": "Enables the import_source command without any pre-configured scope."
+        },
+        {
           "description": "Enables the import_subscription command without any pre-configured scope.",
           "type": "string",
           "const": "allow-import-subscription",
@@ -225,10 +261,22 @@
           "markdownDescription": "Enables the open_main command without any pre-configured scope."
         },
         {
+          "description": "Enables the preview_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-preview-import",
+          "markdownDescription": "Enables the preview_import command without any pre-configured scope."
+        },
+        {
           "description": "Enables the quit_app command without any pre-configured scope.",
           "type": "string",
           "const": "allow-quit-app",
           "markdownDescription": "Enables the quit_app command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the refresh_sources command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-refresh-sources",
+          "markdownDescription": "Enables the refresh_sources command without any pre-configured scope."
         },
         {
           "description": "Enables the refresh_subscription command without any pre-configured scope.",
@@ -237,10 +285,22 @@
           "markdownDescription": "Enables the refresh_subscription command without any pre-configured scope."
         },
         {
+          "description": "Enables the remove_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-remove-source",
+          "markdownDescription": "Enables the remove_source command without any pre-configured scope."
+        },
+        {
           "description": "Enables the reset_config command without any pre-configured scope.",
           "type": "string",
           "const": "allow-reset-config",
           "markdownDescription": "Enables the reset_config command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the reveal_own command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reveal-own",
+          "markdownDescription": "Enables the reveal_own command without any pre-configured scope."
         },
         {
           "description": "Enables the reveal_token command without any pre-configured scope.",
@@ -279,6 +339,12 @@
           "markdownDescription": "Enables the set_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-source",
+          "markdownDescription": "Enables the set_source command without any pre-configured scope."
+        },
+        {
           "description": "Denies the clear_local_data command without any pre-configured scope.",
           "type": "string",
           "const": "deny-clear-local-data",
@@ -291,10 +357,34 @@
           "markdownDescription": "Denies the clear_subscription command without any pre-configured scope."
         },
         {
+          "description": "Denies the clipboard_check command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clipboard-check",
+          "markdownDescription": "Denies the clipboard_check command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clipboard_dismiss command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clipboard-dismiss",
+          "markdownDescription": "Denies the clipboard_dismiss command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clipboard_take command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clipboard-take",
+          "markdownDescription": "Denies the clipboard_take command without any pre-configured scope."
+        },
+        {
           "description": "Denies the connect command without any pre-configured scope.",
           "type": "string",
           "const": "deny-connect",
           "markdownDescription": "Denies the connect command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the copy_source_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-copy-source-url",
+          "markdownDescription": "Denies the copy_source_url command without any pre-configured scope."
         },
         {
           "description": "Denies the disconnect command without any pre-configured scope.",
@@ -315,6 +405,18 @@
           "markdownDescription": "Denies the get_stats command without any pre-configured scope."
         },
         {
+          "description": "Denies the hide_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-hide-window",
+          "markdownDescription": "Denies the hide_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the import_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-import-source",
+          "markdownDescription": "Denies the import_source command without any pre-configured scope."
+        },
+        {
           "description": "Denies the import_subscription command without any pre-configured scope.",
           "type": "string",
           "const": "deny-import-subscription",
@@ -327,10 +429,22 @@
           "markdownDescription": "Denies the open_main command without any pre-configured scope."
         },
         {
+          "description": "Denies the preview_import command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-preview-import",
+          "markdownDescription": "Denies the preview_import command without any pre-configured scope."
+        },
+        {
           "description": "Denies the quit_app command without any pre-configured scope.",
           "type": "string",
           "const": "deny-quit-app",
           "markdownDescription": "Denies the quit_app command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the refresh_sources command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-refresh-sources",
+          "markdownDescription": "Denies the refresh_sources command without any pre-configured scope."
         },
         {
           "description": "Denies the refresh_subscription command without any pre-configured scope.",
@@ -339,10 +453,22 @@
           "markdownDescription": "Denies the refresh_subscription command without any pre-configured scope."
         },
         {
+          "description": "Denies the remove_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-remove-source",
+          "markdownDescription": "Denies the remove_source command without any pre-configured scope."
+        },
+        {
           "description": "Denies the reset_config command without any pre-configured scope.",
           "type": "string",
           "const": "deny-reset-config",
           "markdownDescription": "Denies the reset_config command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the reveal_own command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reveal-own",
+          "markdownDescription": "Denies the reveal_own command without any pre-configured scope."
         },
         {
           "description": "Denies the reveal_token command without any pre-configured scope.",
@@ -379,6 +505,12 @@
           "type": "string",
           "const": "deny-set-settings",
           "markdownDescription": "Denies the set_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_source command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-source",
+          "markdownDescription": "Denies the set_source command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

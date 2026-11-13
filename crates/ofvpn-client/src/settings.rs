@@ -58,6 +58,8 @@ pub struct SourceMeta {
     pub updated_at: Option<u64>,
     pub node_count: usize,
     pub skipped: usize,
+    /// distinct labels of skipped entries (e.g. "WireGuard"), for display only
+    pub skipped_labels: Vec<String>,
     pub userinfo: Option<ofvpn_core::subscription::UserInfo>,
     pub last_error: Option<String>,
 }
@@ -75,6 +77,7 @@ impl Default for SourceMeta {
             updated_at: None,
             node_count: 0,
             skipped: 0,
+            skipped_labels: Vec::new(),
             userinfo: None,
             last_error: None,
         }

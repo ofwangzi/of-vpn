@@ -30,6 +30,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+fn uniq_labels(v: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in v {
+        if !out.contains(x) {
+            out.push(x.clone());
+        }
+    }
+    out.truncate(8);
+    out
+}
+
 pub fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -451,7 +462,7 @@ impl Ctl {
                 origin: m.origin.clone(),
                 count: m.node_count,
                 skipped: m.skipped,
-                skipped_labels: Vec::new(),
+                skipped_labels: m.skipped_labels.clone(),
                 updated_at: m.updated_at,
                 userinfo: m.userinfo.clone(),
                 enabled: m.enabled,
@@ -595,6 +606,7 @@ impl Ctl {
             updated_at: Some(now_s()),
             node_count: r.nodes.len(),
             skipped: r.skipped.len(),
+            skipped_labels: uniq_labels(&r.skipped),
             userinfo,
             last_error: None,
         };
@@ -652,6 +664,7 @@ impl Ctl {
                             m.format = fmt_key(fmt).into();
                             m.node_count = r.nodes.len();
                             m.skipped = r.skipped.len();
+                            m.skipped_labels = uniq_labels(&r.skipped);
                             m.updated_at = Some(now_s());
                             m.userinfo = ui.or(m.userinfo.take());
                             m.last_error = None;
