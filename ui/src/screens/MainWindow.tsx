@@ -9,7 +9,7 @@ import { MAP_GLOW } from '../ui/WorldMap';
 import { IGear, IGlobe, IHome, INodes, IStats } from '../ui/icons';
 import { Toasts } from '../ui/shared';
 import { AddSubDialog } from '../ui/Subs';
-import { WinFrame } from '../ui/Win';
+import { VersionStatus, WinFrame } from '../ui/Win';
 import { IS_MOCK } from '../backend';
 import Home from './Home';
 import Nodes from './Nodes';
@@ -26,7 +26,7 @@ const NAV: { id: Page; label: string; icon: () => React.ReactElement }[] = [
 ];
 
 export default function MainWindow() {
-  const { page, setPage, mode, conn, test, appVersion } = useApp();
+  const { page, setPage, mode, conn, test, appVersion, coreVersion, service } = useApp();
   // 玻璃选中项按实际按钮位置对齐（之前按固定 38px 步长，在非首页会错位）
   const navRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [pill, setPill] = useState({ y: 0, h: 36 });
@@ -60,7 +60,7 @@ export default function MainWindow() {
             </nav>
           </WarmTooltipGroup>
           <div className="relative mt-auto px-2 text-[11.5px] text-[var(--muted)]">
-            <div>{appVersion}</div>
+            <div><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} stacked /></div>
             {IS_MOCK && <div className="mt-0.5 opacity-70">示例数据（mock）</div>}
           </div>
         </aside>

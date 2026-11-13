@@ -46,5 +46,7 @@ with sync_playwright() as p:
     if want("x-08"): go(page, "theme=dark&conn=on&page=isp&isp=1"); snap("x-08-isp-dark")
     if want("x-09"): go(page, "theme=light&conn=on&page=settings&reveal=1", 2600); snap("x-09-settings-own-token-revealed-light")
     if want("x-10"): go(page, "theme=light&conn=off"); snap("x-10-home-light-disconnected")
+    if want("x-11"): go(page, "theme=dark&conn=on&service=down"); snap("x-11-home-dark-service-down")
+    if want("x-12"): go(page, "theme=light&conn=on&page=settings&service=down"); scroll(page, "关于"); snap("x-12-settings-about-service-down-light")
     br.close()
 print("ERRORS:", errs)

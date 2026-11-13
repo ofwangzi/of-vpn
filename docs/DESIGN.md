@@ -171,6 +171,15 @@ the ACL'd pipe; the service stores it in its ACL'd ProgramData directory only wh
 * The speed test of CF IPs runs in the app process; a route rule `{process_path: [ofvpn.exe],
   ip_cidr: CF ranges, port: 443} → direct` lets it bypass TUN (nothing else may use `direct`).
 
+## Real subscription token (security advisor, mandatory)
+
+* The real Windows device subscription link/token is entered **only in the client on Simon's own
+  Windows machine** (stored there in Credential Manager). It must never be put in this repo, in
+  CI secrets/variables, or in any cloud build environment.
+* Cloud/CI builds only produce installers and run tests with fake fixtures; they never connect to
+  real nodes or the real subscription service.
+* When verifying a token on the server, don't leave the full link in shell history or logs.
+
 ## Service / IPC hardening
 
 * Named pipe `\\.\pipe\ofvpn`, DACL `D:P(A;;GA;;;SY)(A;;GRGW;;;<installing user SID>)`; the SID is
@@ -180,6 +189,8 @@ the ACL'd pipe; the service stores it in its ACL'd ProgramData directory only wh
   running core, so a bad config never leaves the user unprotected. Exe sha256 is checked before
   every launch (hash compiled in from `scripts/assets.lock`).
 * Config dir `%ProgramData%\ofVPN` with protected DACL SYSTEM + Administrators.
+* The UI shows `0.1.0 · 内核 1.14.4 ● 服务正常` / red `服务未运行` from a pipe Ping at start and every
+  30 s (`Ctl::probe_service`).
 * "Down" state keeps the core running (traffic blocked, no direct fallback) until a node recovers
   or the user disconnects.
 

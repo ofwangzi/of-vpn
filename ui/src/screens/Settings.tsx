@@ -6,7 +6,7 @@ import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { SourceCard } from '../ui/Subs';
 import { useApp } from '../store';
 import { Check } from './Nodes';
-import { Panel, Row } from '../ui/Win';
+import { Panel, Row, VersionStatus } from '../ui/Win';
 
 const MASK = '••••••••••••••••';
 /** Our own subscription URL: masked by default; "显示" fetches it from the secret store (DecryptedText). */
@@ -74,7 +74,7 @@ export default function Settings() {
       </Panel>
 
       <Panel title="关于">
-        <Row label="版本" hint={`内核：sing-box ${coreVersion}（官方发布，sha256 已固定）`}><span className="tnum text-[13px]">{appVersion} · {service === 'ok' ? <span className="text-[var(--ok)]">服务已安装</span> : service === 'missing' ? <span className="text-[var(--warn)]">服务未安装（连接时安装）</span> : <span className="text-[var(--muted)]">服务状态未知</span>}</span></Row>
+        <Row label="版本" hint={`内核：sing-box ${coreVersion}（官方发布，sha256 已固定）`}><span className="text-[13px]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span></Row>
       </Panel>
     </div>
   );

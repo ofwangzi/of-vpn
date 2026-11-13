@@ -121,7 +121,7 @@ export default function Analysis() {
       id: 'uptime',
       content: (
         <div className="flex h-full flex-col gap-2">
-          <H>在线时长 · 稳定性</H>
+          <H>连接时长</H>
           <div className="flex items-baseline gap-1"><Counter value={Math.round((onlineSecs / 3600) * 10) / 10} decimals={1} fontSize={26} fontWeight={600} {...cnt} /><span className="text-[13px] text-[var(--muted)]">小时 已连接</span></div>
           <div className="mt-auto grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
             <span className="text-[var(--muted)]">累计在线</span><span className="tnum text-right">{Math.floor(onlineSecs / 3600)} 时 {Math.floor((onlineSecs % 3600) / 60)} 分</span>

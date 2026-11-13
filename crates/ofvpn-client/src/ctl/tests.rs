@@ -280,3 +280,12 @@ fn full_client_configs_validate() {
         }
     }
 }
+
+#[test]
+fn service_probe_status() {
+    let d = tmp("probe");
+    let (ctl, _, _) = mk(&d);
+    assert_eq!(ctl.state().service, "unknown");
+    ctl.probe_service();
+    assert_eq!(ctl.state().service, "ok", "fake service answers Ping");
+}

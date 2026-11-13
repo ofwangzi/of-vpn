@@ -57,6 +57,23 @@ export function Row({ label, hint, children }: { label: ReactNode; hint?: ReactN
   );
 }
 
+/** `0.1.0 · 内核 1.14.4 ● 服务正常` — dot/text from the real service status (ok → green, else red). */
+export function VersionStatus({ appVersion, coreVersion, service, stacked = false }: { appVersion: string; coreVersion: string; service: string; stacked?: boolean }) {
+  const ok = service === 'ok';
+  const status = (
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+      <span aria-hidden="true" className="inline-block size-[6px] shrink-0 rounded-full" style={{ background: ok ? 'var(--ok)' : 'var(--bad)' }} />
+      <span className={ok ? '' : 'text-[var(--bad)]'}>{ok ? '服务正常' : '服务未运行'}</span>
+    </span>
+  );
+  return (
+    <span className={`tnum ${stacked ? 'flex flex-col gap-0.5' : 'inline-flex items-center gap-2'}`}>
+      <span className="whitespace-nowrap">{appVersion} · 内核 {coreVersion}</span>
+      {status}
+    </span>
+  );
+}
+
 export function MsPill({ ms, dim = false }: { ms: number | null; dim?: boolean }) {
   return (
     <span className={`tnum inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full px-2 text-[11.5px] font-medium ${

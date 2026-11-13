@@ -18,15 +18,29 @@ function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
 }
 
 export default function Tray() {
-  const { t, mode, conn, test, node, nodes, nodeId, setNodeId, setView, view } = useApp();
+  const { t, mode, conn, test, node, nodes, extNodes, sources, nodeId, setNodeId, setView, view } = useApp();
   const live = conn === 'on';
   const speech = useOrbSpeech();
-  // quick switch: the fastest usable own node per group (+ the current one), max 4
-  const usable = nodes.filter(n => !n.skipped);
-  const best = [...new Set(usable.map(n => n.group))].map(g => usable.filter(n => n.group === g).sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9))[0]);
-  const cur = usable.find(n => n.id === nodeId);
-  const pickN = (cur && !best.includes(cur) ? [cur, ...best] : best).slice(0, 4);
-  const opts = pickN.map(n => ({ value: n.id, label: `${n.city} · ${n.group}`, tag: conn === 'down' || n.ms == null ? undefined : `${n.ms} ms` }));
+  // quick switch: fastest usable node per own group + per enabled third-party source (+ the current one).
+  // Each row is prefixed with its source name; third-party sources not in auto get a gray latency tag (仅手动).
+  type Row = { id: string; label: string; ms: number | null; src: string };
+  const fastest = (xs: Row[]) => [...xs].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9))[0];
+  const own = sources.find(s => s.own);
+  const ownRows: Row[] = nodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: `${n.city} · ${n.group}`, ms: n.ms, src: 'own' }));
+  const extRows: Row[] = extNodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: `${n.city} · ${n.proto}`, ms: n.ms, src: n.src }));
+  const groupsOwn = [...new Set(nodes.filter(n => !n.skipped).map(n => n.group))];
+  const best: Row[] = [
+    ...groupsOwn.map(g => fastest(ownRows.filter(r => nodes.find(n => n.id === r.id)?.group === g))),
+    ...sources.filter(s => !s.own && s.enabled).map(s => fastest(extRows.filter(r => r.src === s.id))).filter(Boolean),
+  ];
+  const cur = [...ownRows, ...extRows].find(r => r.id === nodeId);
+  const pickN = (cur && !best.some(b => b.id === cur.id) ? [cur, ...best] : best).slice(0, 6);
+  const srcOf = (id: string) => (id === 'own' ? own : sources.find(s => s.id === id));
+  const opts = pickN.map(r => {
+    const s = srcOf(r.src);
+    return { value: r.id, label: r.label, prefix: s?.name ?? '', dimTag: !!s && !s.own && !s.auto,
+      tag: conn === 'down' || r.ms == null ? undefined : `${r.ms} ms` };
+  });
   const dark = mode === 'dark';
   const os = orbStateOf(conn, test);
   const plate = dark ? 'rgba(22,23,28,0.62)' : 'rgba(255,253,248,0.68)';

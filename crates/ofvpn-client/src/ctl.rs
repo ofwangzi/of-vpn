@@ -1429,7 +1429,28 @@ impl Ctl {
     }
 
     /// Background: scheduled CF re-test and subscription refresh. Call once.
+    /// Pings the service over the pipe and updates `service` ("ok" | "missing"); emits on change.
+    pub fn probe_service(&self) {
+        let ok = matches!(self.backend.call(&Request::Ping), Ok(Response::Pong { .. }));
+        let new = if ok { "ok" } else { "missing" };
+        let changed = {
+            let mut g = self.lock();
+            let c = g.service != new;
+            g.service = new.into();
+            c
+        };
+        if changed {
+            self.emit();
+        }
+    }
+
     pub fn spawn_scheduler(&self) {
+        // service status for the UI (版本 · 服务正常 / 服务未运行): at start, then every 30 s
+        let probe = self.clone();
+        std::thread::spawn(move || loop {
+            probe.probe_service();
+            std::thread::sleep(Duration::from_secs(30));
+        });
         let me = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(600));
