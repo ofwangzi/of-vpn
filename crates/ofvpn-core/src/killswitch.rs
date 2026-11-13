@@ -5,10 +5,11 @@
 //! private/LAN and CN-direct traffic decided by route rules, and if every node is down traffic
 //! fails closed instead of going direct.
 //!
-//! Layer 2 (design, needs Windows testing): if the core process dies, Windows removes the TUN
-//! routes and traffic would flow normally. The elevated service therefore (a) restarts the
-//! core with backoff and (b) optionally installs WFP block filters while "connected" state is
-//! desired, removed only on explicit user disconnect. See docs/DESIGN.md.
+//! Layer 2 (implemented in `ofvpn-service` — `fwplan` + `wfp`; needs Windows testing): if the
+//! core process dies, Windows removes the TUN routes and traffic would flow normally. The
+//! elevated service therefore (a) restarts the core with backoff and (b) keeps WFP block filters
+//! armed while "connected" state is desired, removed only on explicit user disconnect or service
+//! stop. See docs/DESIGN.md.
 //!
 //! [`audit`] checks a generated config for kill-switch invariants (used in tests and before
 //! handing a config to the core).
