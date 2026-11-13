@@ -29,10 +29,27 @@ export default function MainWindow() {
   const { page, setPage, mode, conn, test, appVersion, coreVersion, service, uiStyle } = useApp();
   // 玻璃选中项按实际按钮位置对齐（之前按固定 38px 步长，在非首页会错位）
   const navRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const navRef = useRef<HTMLElement | null>(null);
+  // 换页时回到顶部（之前沿用上一页的滚动位置，进子页面时标题被卷到窗口按钮底下）
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => { scrollRef.current?.scrollTo({ top: 0 }); }, [page]);
   const [pill, setPill] = useState({ y: 0, h: 36 });
-  // sub-pages of 设置 (固定出口, 分流规则) keep 设置 selected
+  // 设置的子页面（固定出口、分流规则），侧栏仍选中「设置」
   const navPage: Page = page === 'isp' || page === 'rules' ? 'settings' : page;
-  useLayoutEffect(() => { const el = navRefs.current[navPage]; if (el) setPill({ y: el.offsetTop, h: el.offsetHeight }); }, [navPage]);
+  // 每个按钮外面包着 Tip（自带定位的容器），offsetTop 总是 0，选中块会一直停在「首页」；
+  // 改成相对 nav 的实际位置来量
+  useLayoutEffect(() => {
+    const measure = () => {
+      const el = navRefs.current[navPage], nav = navRef.current;
+      if (!el || !nav) return;
+      const a = el.getBoundingClientRect(), b = nav.getBoundingClientRect();
+      setPill({ y: a.top - b.top, h: a.height });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    if (navRef.current) ro.observe(navRef.current);
+    return () => ro.disconnect();
+  }, [navPage, uiStyle]);
   return (
     <WinFrame>
       <div className="flex h-full">
@@ -44,7 +61,7 @@ export default function MainWindow() {
             <Wordmark height={23} mode={mode} state={orbStateOf(conn, test)} />
           </div>
           <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>
-            <nav className="relative flex flex-col gap-0.5">
+            <nav ref={navRef} className="relative flex flex-col gap-0.5">
               {uiStyle === 'classic' ? (
                 <div className="pg-anim pointer-events-none absolute top-[-2px] left-[-2px] transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]"
                   style={{ transform: `translateY(${pill.y + (pill.h - 36) / 2}px)` }}>
@@ -74,7 +91,7 @@ export default function MainWindow() {
           </div>
         </aside>
         <main className="relative min-w-0 flex-1 overflow-hidden">
-          <div className="scroll-thin h-full overflow-y-auto px-7 pt-6 pb-6">
+          <div ref={scrollRef} className="scroll-thin h-full overflow-y-auto px-7 pt-6 pb-6">
             <FadeContent key={page} trigger="mount" effect="fade" blur={4} duration={0.22} ease="power2.out" delay={0} once>
               {page === 'home' && <Home />}
               {page === 'nodes' && <Nodes />}

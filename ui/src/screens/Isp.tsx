@@ -4,7 +4,7 @@ import { StyleSwitch } from '../ui/fluent';
 import { useApp } from '../store';
 import { ILock } from '../ui/icons';
 import { DOWN_COPY } from '../copy';
-import { DownBanner, Tip } from '../ui/shared';
+import { DownBanner, SubPageHeader, Tip } from '../ui/shared';
 import { Panel, Row } from '../ui/Win';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { decideIspToggle, ispFormValid } from './ispForm';
@@ -63,10 +63,7 @@ export default function Isp() {
           backgroundSize: '22px 22px',
           maskImage: 'linear-gradient(to bottom, transparent, #000 60%)', WebkitMaskImage: 'linear-gradient(to bottom, transparent, #000 60%)',
         }} />
-      <div className="relative flex h-9 items-center justify-between">
-        <h1 className="page-title">固定出口（高级）</h1>
-        <button type="button" onClick={() => setPage('settings')} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">返回设置</button>
-      </div>
+      <SubPageHeader className="relative" title="固定出口（高级）" onBack={() => setPage('settings')} />
       {conn === 'down' && <DownBanner />}
 
       <Panel className="relative">
