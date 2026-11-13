@@ -1,4 +1,4 @@
-import { FluentSwitch } from './fluent';
+import { StyleSwitch } from './fluent';
 import StatusMark from '../components/rb/StatusMark/StatusMark';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
@@ -12,7 +12,7 @@ export function ConnSwitch() {
   const { conn, connect, disconnect } = useApp();
   const on = conn === 'on' || conn === 'connecting';
   return (
-    <FluentSwitch
+    <StyleSwitch
       checked={on}
       onChange={v => (v ? connect() : disconnect())}
       disabled={conn === 'connecting'}
@@ -33,7 +33,7 @@ export function Shiny({ text }: { text: string }) {
 export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 'sm'; mark?: boolean }) {
   const { conn, elapsed, t, test } = useApp();
   const status = conn === 'on' ? 'done' : conn === 'connecting' ? 'running' : conn === 'down' ? 'failed' : 'pending';
-  const fs = size === 'lg' ? 'text-[20px] tracking-[-0.01em]' : size === 'md' ? 'text-[14px]' : 'text-[12px]';
+  const fs = size === 'lg' ? 'text-[length:var(--fs-status-lg)] tracking-[-0.01em]' : size === 'md' ? 'text-[length:var(--fs-body)]' : 'text-[12px]';
   return (
     <div className={`flex min-w-0 items-center gap-2 ${fs}`} role="status" aria-live="polite">
       {mark && <StatusMark status={status} size={size === 'md' ? 18 : 16} strokeWidth={2} spinDuration={1100} arcLength={0.68}

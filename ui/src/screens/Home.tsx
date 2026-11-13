@@ -15,15 +15,15 @@ import { MsPill } from '../ui/Win';
 import { RowSpinner } from './Nodes';
 
 function Tile({ label, children, sub }: { label: ReactNode; children: ReactNode; sub?: ReactNode }) {
-  const { mode, t } = useApp();
+  const { mode, t, rCard } = useApp();
   return (
     <SpotlightCard theme={mode} intensity={0.08} spotlightSize={160} softness={0.8} shape="circle" borderGlow={0.35}
       proximity={48} smoothing={0.3} ambient={false} flare={false} grain={0}
-      className="rounded-[8px]! p-0! h-[78px]"
-      style={{ ['--spotlight-card-surface' as string]: t.surface, ['--spotlight-card-border' as string]: t.line, ['--spotlight-card-shadow' as string]: 'none' }}>
+      className="p-0! h-[78px]"
+      style={{ borderRadius: rCard, ['--spotlight-card-surface' as string]: t.surface, ['--spotlight-card-border' as string]: t.line, ['--spotlight-card-shadow' as string]: 'none' }}>
       <div className="relative z-[2] flex h-full flex-col justify-center gap-1 px-4">
         <div className="text-[12px] text-[var(--muted)]">{label}</div>
-        <div className="flex min-w-0 items-baseline gap-1.5 text-[20px] leading-tight font-semibold tracking-[-0.01em]">{children}</div>
+        <div className="flex min-w-0 items-baseline gap-1.5 text-[length:var(--fs-tile)] leading-tight font-semibold tracking-[-0.01em]">{children}</div>
         {sub}
       </div>
     </SpotlightCard>
@@ -44,7 +44,7 @@ function useWidth<T extends HTMLElement>() {
 
 /** 首页顶部：点阵世界地图卡 + 浮在上面的液态玻璃状态胶囊。 */
 function MapHeader() {
-  const { conn, node, test, t, mode } = useApp();
+  const { conn, node, test, t, mode, uiStyle } = useApp();
   const speech = useOrbSpeech();
   const [ref, w] = useWidth<HTMLDivElement>();
   const os = orbStateOf(conn, test);
@@ -52,7 +52,7 @@ function MapHeader() {
   const d = mode === 'dark';
   const caption = conn === 'on' ? `${node.city} · ${node.group} · 出口 ${node.exit}` : conn === 'down' ? '等待可用节点，期间流量保持阻断' : conn === 'connecting' ? `正在连接 ${node.city} · ${node.group}` : '打开右侧开关即可连接';
   return (
-    <div ref={ref} className="relative overflow-hidden rounded-[8px] border border-[var(--line)] bg-[var(--surface)]" style={{ height: 204 }}>
+    <div ref={ref} className="relative overflow-hidden border border-[var(--line)] bg-[var(--surface)]" style={{ height: 204, borderRadius: "var(--r-map)" }}>
       {/* 光球的颜色铺在胶囊下面，让它从玻璃边缘折射出来 */}
       <div aria-hidden="true" className="pg-anim absolute transition-[background] duration-300" style={{ left: -40, bottom: -70, width: 360, height: 210, borderRadius: '50%', filter: 'blur(20px)',
         background: `radial-gradient(closest-side, rgba(${rgb},${d ? 0.28 : 0.22}), rgba(${rgb},0.08) 65%, transparent)` }} />
@@ -64,7 +64,7 @@ function MapHeader() {
       <div className="absolute left-4 z-10 max-w-[360px]" style={{ bottom: 12 + 78 + 8 }}><OrbBubble msg={speech} glass /></div>
       {w > 0 && (
         <div className="absolute right-3 bottom-3 left-3 z-10">
-          <Glass w={w - 24} h={78} r={8} tint="clear">
+          <Glass w={w - 24} h={78} r={uiStyle === 'classic' ? 16 : 8} tint="clear">
             <div className="flex w-full items-center gap-4 pr-3 pl-1">
               <OrbLive state={os} size={58} bg={t.surface} />
               <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -82,6 +82,7 @@ function MapHeader() {
 
 /** 分段切换：轨道实底，滑块是液态玻璃，切换时滑过去（300ms）。 */
 function GlassSegment<V extends string>({ items, value, onChange }: { items: { v: V; label: string }[]; value: V; onChange: (v: V) => void }) {
+  const { uiStyle } = useApp();
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [box, setBox] = useState({ x: 0, w: 0 });
   useLayoutEffect(() => {
@@ -89,15 +90,16 @@ function GlassSegment<V extends string>({ items, value, onChange }: { items: { v
     if (el) setBox({ x: el.offsetLeft, w: el.offsetWidth });
   }, [value, items.length]);
   return (
-    <div role="radiogroup" aria-label="按协议筛选" className="relative flex h-[30px] items-center rounded-[4px] bg-[var(--sel)] p-[2px] text-[12px]">
+    <div role="radiogroup" aria-label="按协议筛选" className="relative flex h-[30px] items-center bg-[var(--sel)] p-[2px] text-[12px]" style={{ borderRadius: uiStyle === "classic" ? 9 : 4 }}>
       {box.w > 0 && (
         <div className="pg-anim absolute top-[-2px] left-0 transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]" style={{ transform: `translateX(${box.x}px)` }}>
-          <Glass w={box.w} h={34} r={10} tint="clear"><span /></Glass>
+          <Glass w={box.w} h={34} r={uiStyle === 'classic' ? 10 : 8} tint="clear"><span /></Glass>
         </div>
       )}
       {items.map(it => (
         <button key={it.v} ref={el => { refs.current[it.v] = el; }} role="radio" aria-checked={value === it.v} onClick={() => onChange(it.v)}
-          className={`relative z-10 h-full rounded-[4px] px-3 transition-colors duration-200 ${value === it.v ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}>
+          style={{ borderRadius: uiStyle === "classic" ? 8 : 4 }}
+          className={`relative z-10 h-full px-3 transition-colors duration-200 ${value === it.v ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}>
           {it.label}
         </button>
       ))}
@@ -108,7 +110,7 @@ function GlassSegment<V extends string>({ items, value, onChange }: { items: { v
 const Dash = () => <span className="text-[var(--muted)]">—</span>;
 
 export default function Home() {
-  const { conn, node, speed, nodes, nodeId, setNodeId, mode, t, test, tested } = useApp();
+  const { conn, node, speed, nodes, nodeId, setNodeId, mode, t, test, tested, uiStyle } = useApp();
   const live = conn === 'on';
   const [filter, setFilter] = useState<'all' | 'src' | Group>(new URLSearchParams(location.search).get('filter') === 'src' ? 'src' : 'all');
   const { sources } = useApp();
@@ -175,7 +177,7 @@ export default function Home() {
               );
             }}
             frame={false} showGradients={false} enableArrowNavigation selectOnHover={false} animation="slide" animateOnce
-            stagger={0.04} loop={false} gap={2} radius={9} width="100%" maxHeight={330} theme={mode} accentColor={t.line}
+            stagger={0.04} loop={false} gap={2} radius={uiStyle === 'classic' ? 9 : 4} width="100%" maxHeight={330} theme={mode} accentColor={t.line}
             itemClassName="py-[7px]! pr-[10px]! pl-[10px]!"
             style={{
               ['--al-tile' as string]: 'transparent', ['--al-tile-shadow' as string]: 'none', ['--al-tile-edge' as string]: 'transparent',

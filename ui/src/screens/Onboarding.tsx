@@ -8,7 +8,7 @@ import { WinFrame } from '../ui/Win';
 import { Check } from './Nodes';
 
 export default function Onboarding() {
-  const { mode, t, setView, setPage, previewImport, importSource } = useApp();
+  const { mode, t, setView, setPage, previewImport, importSource, rCard, rCtrl } = useApp();
   const q = new URLSearchParams(location.search);
   const [step, setStep] = useState(Number(q.get('step') || 1));
   const [input, setInput] = useState(demo ? 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9' : '');
@@ -43,7 +43,7 @@ export default function Onboarding() {
           <div className="text-[12px] text-[var(--muted)]">A space for what if.</div>
         </div>
         <Stepper initialStep={step} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
-          theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={8} frame
+          theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rCard} frame
           accentColor={t.text} width={460} backButtonText="上一步" nextButtonText="下一步" completeButtonText="开始使用"
           nextButtonProps={{ disabled: nextDisabled, style: nextDisabled ? { opacity: 0.4, pointerEvents: 'none' } : undefined }}>
           <Step title="粘贴订阅">
@@ -60,7 +60,7 @@ export default function Onboarding() {
             <div className="flex flex-col gap-2 pb-1">
               <div className="text-[20px] font-semibold">校验订阅令牌</div>
               <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">令牌只保存在本机，用于从订阅接口拉取节点，不会上传到任何地方。</div>
-              <div className="flex h-9 items-center gap-3 rounded-[4px] border border-[var(--line2)] bg-[var(--bg)] px-3">
+              <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3">
                 <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{masked}</span>
                 <span className="shrink-0 text-[12px] text-[var(--muted)]">{busy ? '正在拉取…' : err ? '' : pv ? `${pv.format} · ${pv.ok} 个节点` : ''}</span>
               </div>

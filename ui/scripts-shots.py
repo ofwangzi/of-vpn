@@ -61,5 +61,13 @@ with sync_playwright() as p:
         loc.screenshot(path=OUT + "w11-06-titlebar-closeup.png")
         print("saved", "w11-06-titlebar-closeup")
     if want("w11-07"): go(page, "theme=light&conn=on&page=settings"); snap("w11-07-settings-light")
+
+    # Style switch (classic v5 vs Windows 11), live via ?style=
+    if want("sw-01"):
+        go(page, "theme=dark&conn=on&page=settings&style=win11")
+        scroll(page, "外观")
+        snap("sw-01-settings-style-dark")
+    if want("sw-02"): go(page, "theme=dark&conn=on&style=classic"); snap("sw-02-home-classic-dark")
+    if want("sw-03"): go(page, "theme=dark&conn=on&style=win11"); snap("sw-03-home-win11-dark")
     br.close()
 print("ERRORS:", errs)

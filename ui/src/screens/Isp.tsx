@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { IS_MOCK } from '../backend';
-import { FluentSwitch } from '../ui/fluent';
+import { StyleSwitch } from '../ui/fluent';
 import { useApp } from '../store';
 import { ILock } from '../ui/icons';
 import { DownBanner } from '../ui/shared';
@@ -18,7 +18,7 @@ function Field({ label, value, onChange, placeholder, type = 'text', mono = fals
 }
 
 export default function Isp() {
-  const { t, isp, setIsp, ispFail, conn, ispCfg, ispHasPassword, saveIsp, toast, sources } = useApp();
+  const { rCtrl, t, isp, setIsp, ispFail, conn, ispCfg, ispHasPassword, saveIsp, toast, sources } = useApp();
   const hasOwn = sources.some(s => s.own);
   const [proto, setProto] = useState(ispCfg?.protocol === 'http' ? 'HTTP' : 'SOCKS5');
   const [server, setServer] = useState(ispCfg?.server ?? '');
@@ -58,7 +58,7 @@ export default function Isp() {
 
       <Panel className="relative">
         <Row label="启用 ISP 出口" hint={isp ? '已启用：出口失败会立即断开并通知，不会回落直连或节点出口。' : '关闭时使用节点自身出口。'}>
-          <FluentSwitch checked={isp} onChange={v => { if (v && !hasOwn) { toast({ title: '需要自己的订阅', description: 'ISP 出口只接在自己的订阅节点后面', tone: 'warn' }); return; } if (v && !valid) { toast({ title: '先填写地址和端口', tone: 'warn' }); return; } setIsp(v); }} label="启用 ISP 出口" />
+          <StyleSwitch checked={isp} onChange={v => { if (v && !hasOwn) { toast({ title: '需要自己的订阅', description: 'ISP 出口只接在自己的订阅节点后面', tone: 'warn' }); return; } if (v && !valid) { toast({ title: '先填写地址和端口', tone: 'warn' }); return; } setIsp(v); }} label="启用 ISP 出口" />
         </Row>
         <Row label="作用范围" hint="只接在自己的订阅节点后面。第三方订阅没有这个选项，ISP 账号不会经过别人的服务器。"><span className="text-[12px] text-[var(--muted)]">仅自己的订阅</span></Row>
       </Panel>
@@ -67,7 +67,7 @@ export default function Isp() {
         <fieldset disabled={!isp} className="flex flex-col gap-3">
           <div className="flex items-center gap-3">
             <span className="text-[12px] text-[var(--muted)]">协议</span>
-            <RubberSegment items={['SOCKS5', 'HTTP']} value={proto} onChange={setProto} size="sm" radius={4} inset={3} stretch={80} squash={3} glide={75}
+            <RubberSegment items={['SOCKS5', 'HTTP']} value={proto} onChange={setProto} size="sm" radius={rCtrl} inset={3} stretch={80} squash={3} glide={75}
               trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} disabled={!isp} aria-label="协议" />
           </div>
           <div className="grid grid-cols-[1fr_120px] gap-3">
@@ -78,7 +78,7 @@ export default function Isp() {
             <Field label="用户名" value={user} onChange={setUser} />
             <Field label="密码" type="password" value={pw} onChange={setPw} placeholder={ispHasPassword ? '已保存（留空不修改）' : ''} />
           </div>
-          <div className="flex items-center gap-2 rounded-[8px] bg-[var(--sel)] px-3 py-2 text-[12px] text-[var(--muted)]">
+          <div className="flex items-center gap-2 rounded-[var(--r-card)] bg-[var(--sel)] px-3 py-2 text-[12px] text-[var(--muted)]">
             <ILock />
             <span>用户名和密码保存在 Windows 凭据管理器，不写入配置文件或日志。</span>
           </div>

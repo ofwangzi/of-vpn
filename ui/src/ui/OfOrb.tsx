@@ -89,6 +89,7 @@ export function useOrbSpeech() {
 }
 
 export function OrbBubble({ msg, compact = false, glass = false }: { msg: ReturnType<typeof useOrbSpeech>; compact?: boolean; glass?: boolean }) {
+  const { uiStyle } = useApp();
   const [shown, setShown] = useState(msg);
   const [vis, setVis] = useState(false);
   useEffect(() => {
@@ -104,7 +105,7 @@ export function OrbBubble({ msg, compact = false, glass = false }: { msg: Return
     // 浮在地图上的液态玻璃气泡（不放在玻璃胶囊里，避免玻璃叠玻璃）
     return (
       <div role="status" aria-live="polite" className="pg-anim transition-[opacity,transform] duration-200 ease-out" style={motion}>
-        <Glass w="fit-content" h="auto" r={11} tint="regular" style={{ maxWidth: 360, minHeight: 34 }}>
+        <Glass w="fit-content" h="auto" r={uiStyle === "classic" ? 11 : 8} tint="regular" style={{ maxWidth: 360, minHeight: 34 }}>
           {/* 完整显示整句，最多两行，不截断 */}
           <span className="block px-1.5 py-0.5 text-[12.5px] leading-[1.45] font-medium" style={{ color, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{shown.text}</span>
         </Glass>
@@ -113,7 +114,7 @@ export function OrbBubble({ msg, compact = false, glass = false }: { msg: Return
   }
   return (
     <div role="status" aria-live="polite"
-      className={`pg-anim relative inline-flex max-w-full items-center rounded-[8px] border border-[var(--line2)] bg-[var(--elevated)] transition-[opacity,transform] duration-200 ease-out ${compact ? 'px-2.5 py-1 text-[12px]' : 'px-3 py-1.5 text-[12px]'}`}
+      className={`pg-anim relative inline-flex max-w-full items-center border border-[var(--line2)] bg-[var(--elevated)] transition-[opacity,transform] duration-200 ease-out ${uiStyle === "classic" ? "rounded-[10px] rounded-tl-[4px] shadow-[0_6px_18px_-10px_rgba(0,0,0,0.35)]" : "rounded-[8px]"} ${compact ? 'px-2.5 py-1 text-[12px]' : 'px-3 py-1.5 text-[12px]'}`}
       style={{ ...motion, transformOrigin: 'top left', color }}>
       <span className="whitespace-normal">{shown.text}</span>
     </div>

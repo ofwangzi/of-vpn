@@ -25,6 +25,7 @@ export function DemoPanel() {
             ['页面', pages.map(([p, l]) => <B key={p} on={s.page === p && s.view === 'main'} onClick={() => { s.setView('main'); s.setPage(p); }}>{l}</B>)],
             ['连接', conns.map(([c, l]) => <B key={c} on={s.conn === c} onClick={() => (c === 'connecting' ? s.connect() : c === 'down' ? s.allDown() : s.setConn(c))}>{l}</B>)],
             ['主题', (['system', 'light', 'dark'] as const).map(m => <B key={m} on={s.themeMode === m} onClick={() => s.setThemeMode(m)}>{m === 'system' ? '跟随系统' : m === 'light' ? '浅色' : '深色'}</B>)],
+            ['界面风格', (['win11', 'classic'] as const).map(m => <B key={m} on={s.uiStyle === m} onClick={() => s.setUiStyle(m)}>{m === 'win11' ? 'Windows 11' : '经典（v5）'}</B>)],
             ['事件', [
               <B key="t" onClick={() => { s.setView('main'); s.setPage('nodes'); s.runTest(); }}>测速</B>,
               <B key="k" onClick={() => s.toast({ title: '已跳过 1 个 Hysteria2 节点', description: '只有整张证书指纹（pinSHA256），内核 1.14 不支持', tone: 'warn' })}>节点跳过</B>,

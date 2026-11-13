@@ -27,25 +27,30 @@ pub const DEFAULT_ACCENT_LIGHT: &str = "#0067C0";
 pub const DEFAULT_ACCENT_DARK: &str = "#4CC2FF";
 
 pub fn chrome_info() -> Chrome {
-    #[cfg(windows)]
-    {
-        let (light, dark) = windows_impl::accent_colors();
-        Chrome {
-            backdrop: if windows_impl::is_windows_11() { "mica" } else { "solid" },
-            accent_light: light,
-            accent_dark: dark,
+    let classic = current_style() == "classic";
+    let (light, dark, mica) = {
+        #[cfg(windows)]
+        {
+            let (l, d) = windows_impl::accent_colors();
+            (l, d, !classic && windows_impl::is_windows_11())
         }
-    }
-    #[cfg(not(windows))]
+        #[cfg(not(windows))]
+        {
+            let _ = classic;
+            (DEFAULT_ACCENT_LIGHT.to_string(), DEFAULT_ACCENT_DARK.to_string(), false)
+        }
+    };
     Chrome {
-        backdrop: "solid",
-        accent_light: DEFAULT_ACCENT_LIGHT.to_string(),
-        accent_dark: DEFAULT_ACCENT_DARK.to_string(),
+        backdrop: if mica { "mica" } else { "solid" },
+        accent_light: light,
+        accent_dark: dark,
     }
 }
 
-/// Apply Mica (Win11) or a solid backdrop, plus 8 px rounded corners and the window theme.
-pub fn apply_backdrop(win: &WebviewWindow, theme: &str) {
+/// Apply Mica (Win11 style) or a solid backdrop (classic / Win10), plus rounded corners and the window theme.
+/// Clearing or applying Mica is done live via `set_effects`; if a particular WebView2 build does not
+/// update the backdrop until the window is reopened, the UI shows a short hint.
+pub fn apply_backdrop(win: &WebviewWindow, theme: &str, style: &str) {
     let dark = match theme {
         "light" => false,
         "dark" => true,
@@ -56,10 +61,20 @@ pub fn apply_backdrop(win: &WebviewWindow, theme: &str) {
         "dark" => Some(Theme::Dark),
         _ => None,
     });
-    let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+    let classic = style == "classic";
+    if classic {
+        let c = if dark {
+            tauri::window::Color(0x16, 0x17, 0x1C, 255)
+        } else {
+            tauri::window::Color(0xF5, 0xF2, 0xE8, 255)
+        };
+        let _ = win.set_background_color(Some(c));
+    } else {
+        let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+    }
     #[cfg(windows)]
-    windows_impl::apply_backdrop(win, theme, dark);
-    let _ = dark; // used on Windows only
+    windows_impl::apply_backdrop(win, theme, classic);
+    let _ = dark;
 }
 
 pub fn emit_chrome(app: &AppHandle) {
@@ -67,11 +82,15 @@ pub fn emit_chrome(app: &AppHandle) {
     let _ = app.emit("chrome", &info);
 }
 
-pub fn apply_for_theme(app: &AppHandle, theme: &str) {
+pub fn apply_for_theme(app: &AppHandle, theme: &str, style: &str) {
+    remember_style(style);
     if let Some(w) = app.get_webview_window("main") {
-        apply_backdrop(&w, theme);
+        apply_backdrop(&w, theme, style);
         #[cfg(windows)]
-        windows_impl::position_snap_overlay(&w);
+        {
+            windows_impl::set_snap_visible(style != "classic");
+            windows_impl::position_snap_overlay(&w);
+        }
     }
     emit_chrome(app);
 }
@@ -92,11 +111,37 @@ pub fn theme_of(settings: &serde_json::Value) -> String {
     settings.get("theme").and_then(|v| v.as_str()).unwrap_or("system").to_string()
 }
 
-pub fn install(app: &AppHandle, theme: &str) {
+pub fn style_of(settings: &serde_json::Value) -> String {
+    match settings.get("uiStyle").and_then(|v| v.as_str()) {
+        Some("classic") => "classic".into(),
+        _ => "win11".into(),
+    }
+}
+
+fn remember_style(style: &str) {
+    if let Ok(mut g) = CURRENT_STYLE.lock() {
+        *g = style.to_string();
+    }
+}
+
+fn current_style() -> String {
+    match CURRENT_STYLE.lock() {
+        Ok(g) if g.as_str() == "classic" => "classic".into(),
+        _ => "win11".into(),
+    }
+}
+
+static CURRENT_STYLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()); // filled by install / apply_for_theme; empty reads as win11
+
+pub fn install(app: &AppHandle, theme: &str, style: &str) {
+    remember_style(style);
     if let Some(w) = app.get_webview_window("main") {
-        apply_backdrop(&w, theme);
+        apply_backdrop(&w, theme, style);
         #[cfg(windows)]
-        windows_impl::install_snap_overlay(app, &w);
+        {
+            windows_impl::install_snap_overlay(app, &w);
+            windows_impl::set_snap_visible(style != "classic");
+        }
         let _ = w.emit("maximized", w.is_maximized().unwrap_or(false));
     }
     emit_chrome(app);
@@ -159,7 +204,7 @@ mod windows_impl {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, RegisterClassExW, SetLayeredWindowAttributes,
-        SetWindowPos, CS_HREDRAW, CS_VREDRAW, HTMAXBUTTON, IDC_ARROW, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, WM_DESTROY,
+        SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTMAXBUTTON, IDC_ARROW, LWA_ALPHA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, WM_DESTROY,
         WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
         WM_NCHITTEST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_VISIBLE,
     };
@@ -225,17 +270,27 @@ mod windows_impl {
         (DEFAULT_ACCENT_LIGHT.to_string(), DEFAULT_ACCENT_DARK.to_string())
     }
 
-    pub fn apply_backdrop(win: &WebviewWindow, theme: &str, _dark: bool) {
+    pub fn apply_backdrop(win: &WebviewWindow, theme: &str, classic: bool) {
         if let Some(hwnd) = hwnd_of(win) {
             round_corners(hwnd);
         }
-        if is_windows_11() {
-            let effect = match theme {
-                "light" => Effect::MicaLight,
-                "dark" => Effect::MicaDark,
-                _ => Effect::Mica,
-            };
-            let _ = win.set_effects(EffectsBuilder::new().effect(effect).build());
+        if classic || !is_windows_11() {
+            let _ = win.set_effects(None);
+            return;
+        }
+        let effect = match theme {
+            "light" => Effect::MicaLight,
+            "dark" => Effect::MicaDark,
+            _ => Effect::Mica,
+        };
+        let _ = win.set_effects(EffectsBuilder::new().effect(effect).build());
+    }
+
+    pub fn set_snap_visible(on: bool) {
+        let Ok(g) = SNAP.lock() else { return };
+        let Some(s) = g.as_ref() else { return };
+        unsafe {
+            let _ = ShowWindow(s.hwnd as HWND, if on { SW_SHOW } else { SW_HIDE });
         }
     }
 

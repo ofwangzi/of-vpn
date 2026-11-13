@@ -177,7 +177,7 @@ the ACL'd pipe; the service stores it in its ACL'd ProgramData directory only wh
 
 The UI keeps ofVPN's existing layout, warm palette and brand, but the window chrome and
 controls follow Windows 11 / Fluent so the app no longer feels like a foreign (mac/iOS-like)
-surface on the desktop.
+surface on the desktop. This is the default **Windows 11** style; the previous v5 look is still available as **经典（v5）** — see **界面风格**.
 
 * **Backdrop.** On Windows 11 (NT build ≥ 22000) the main window is transparent and uses
   Tauri's window effects (`Effect::Mica` / `MicaDark` / `MicaLight`, which call
@@ -218,6 +218,41 @@ surface on the desktop.
   (Windows high contrast) maps tokens to system keywords and drops backdrop-filter and
   shadows. Caption buttons and the snap overlay use logical CSS pixels × `scale_factor`
   (DPI-safe).
+
+
+## 界面风格（经典 v5 / Windows 11）
+
+Until Simon confirms a style on a real Windows machine, both looks are kept and can be
+switched live:
+
+* **Setting.** 设置 → 外观 → 界面风格, options「经典（v5）」and「Windows 11」. Default is
+  **Windows 11**. Stored as `settings.uiStyle` (`"win11"` | `"classic"`, camelCase). A
+  missing or unknown value loads as `win11`. Changing the setting applies immediately:
+  the store sets `html.dataset.style` (and keeps `theme-*` on the root), CSS token sets
+  swap typography / radius / shadow / scrollbars / accent-underline / primary button,
+  and the native chrome is updated without a process restart.
+* **Classic (v5), as of `b4b1285`.** Heavier glass (higher displace / saturation), glass
+  nav pill, 12 px window corners and 16 px status capsule, v5 font stack and slightly
+  smaller type (page title 15 / tiles 19), SquishSwitch (52×28 connect, 38×22 compact),
+  44×32 caption buttons without a Snap Layouts overlay, solid window background (no
+  Mica). Browser text selection and the default context menu are left alone, as in v5.
+* **Windows 11, as of `5ad8598`.** The Fluent treatment described in **Windows 11 适配**:
+  Mica on Windows 11, 46×32 caption buttons and Snap Layouts overlay, Segoe ramp,
+  4/8 px radii, Fluent switches, overlay scrollbars, accent underline, no chrome
+  text-selection, custom context menu.
+* **Window chrome.** `apply_for_theme` / `install` take both theme and style.
+  Win11 style on Windows 11 applies a transparent webview + `Effect::Mica` (or
+  MicaLight / MicaDark). Classic (and Windows 10) calls `set_effects(None)` and sets an
+  opaque webview color (`#16171C` / `#F5F2E8`) so the desktop does not show through.
+  The snap overlay HWND is shown only in Win11 style (`ShowWindow` SW_SHOW / SW_HIDE).
+  `get_chrome` reports `backdrop: "solid"` when the style is classic, even on Windows 11.
+  Light / dark / system keep working in both styles.
+* **Restart hint.** Applying or clearing Mica is attempted live via `set_effects`. If a
+  particular WebView2 build does not update the backdrop until the window is reopened,
+  the 界面风格 row shows a short hint: 「切换后立即生效。若窗口背景材质看起来不对，关掉窗口再打开一次即可。」
+* **Mock.** `?style=classic` or `?style=win11` (default `win11`), same pattern as
+  `?theme=`. `getChrome` / the `chrome` event follow the current style so Mica tint is
+  not used in classic screenshots.
 
 ## Real subscription token (security advisor, mandatory)
 

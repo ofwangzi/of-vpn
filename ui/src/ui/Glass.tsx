@@ -10,13 +10,15 @@ import { useApp } from '../store';
 export function Glass({ w, h, r, children, tint = 'clear', className, style }: {
   w: number | string; h: number | string; r: number; children?: ReactNode; tint?: 'clear' | 'regular' | 'card'; className?: string; style?: CSSProperties;
 }) {
-  const { mode } = useApp();
+  const { mode, uiStyle } = useApp();
   const d = mode === 'dark';
   const bg = tint === 'card' ? (d ? 0.32 : 0.34) : tint === 'regular' ? (d ? 0.24 : 0.3) : (d ? 0.1 : 0.16);
   return (
     <GlassSurface width={w} height={h} borderRadius={r} renderer="svg" brightness={d ? 50 : 60} opacity={0.93}
-      blur={tint === 'card' ? 10 : 6} displace={0.15} backgroundOpacity={bg} saturation={1.2} distortionScale={-60}
-      redOffset={0} greenOffset={0} blueOffset={0} className={className} style={style}>
+      blur={uiStyle === 'classic' ? (tint === 'card' ? 14 : 8) : (tint === 'card' ? 10 : 6)}
+      displace={uiStyle === 'classic' ? 0.35 : 0.15} backgroundOpacity={bg}
+      saturation={uiStyle === 'classic' ? 1.5 : 1.2} distortionScale={uiStyle === 'classic' ? -140 : -60}
+      redOffset={0} greenOffset={uiStyle === 'classic' ? 1 : 0} blueOffset={uiStyle === 'classic' ? 2 : 0} className={className} style={style}>
       {children}
     </GlassSurface>
   );

@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Settings, type Stats, type UiSource } from './backend';
+import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Settings, type Stats, type UiSource, type UiStyle } from './backend';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
 
@@ -62,6 +62,11 @@ function useStore() {
   const sysDark = useSystemDark();
   const mode: Mode = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode;
   const t: Tok = TOK[mode];
+  const [styleOverride, setStyleOverride] = useState<UiStyle | null>(null);
+  const uiStyle: UiStyle = styleOverride ?? (st?.settings.uiStyle === 'classic' ? 'classic' : 'win11');
+  const win11 = uiStyle === 'win11';
+  const rCtrl = win11 ? 4 : 9;
+  const rCard = win11 ? 8 : 12;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
   const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'analysis', 'isp', 'settings'] as const, 'home'));
@@ -85,7 +90,7 @@ function useStore() {
   // ── backend subscription ──
   useEffect(() => {
     const offs = [
-      api.on('state', s => { setSt(s); setThemeOverride(null); }),
+      api.on('state', s => { setSt(s); setThemeOverride(null); setStyleOverride(null); }),
       api.on('toast', x => toast(x)),
       // clash /traffic is bytes per second → MB/s
       api.on('traffic', x => setSpeed({ up: Math.round((x.up / 1048576) * 10) / 10, down: Math.round((x.down / 1048576) * 10) / 10 })),
@@ -101,7 +106,15 @@ function useStore() {
     return () => { offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
   }, [toast]);
 
-  useEffect(() => { document.documentElement.className = `theme-${mode}`; }, [mode]);
+  useEffect(() => {
+    const el = document.documentElement;
+    el.className = `theme-${mode}`;
+    el.dataset.style = uiStyle;
+    // chrome event / getChrome will refine mica vs solid on Win10; classic is always solid.
+    if (uiStyle === 'classic') el.dataset.backdrop = 'solid';
+    else if (el.dataset.backdrop === 'solid') el.dataset.backdrop = 'mica';
+  }, [mode, uiStyle]);
+
 
   const conn: Conn = st?.conn ?? 'off';
   const since = st?.since ?? null;
@@ -159,6 +172,7 @@ function useStore() {
   const runTest = useCallback(() => { call(api.runTest(), '测速失败'); }, [call]);
   const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p), '保存设置失败'); }, [call]);
   const setThemeMode = useCallback((m: 'system' | Mode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
+  const setUiStyle = useCallback((s: UiStyle) => { setStyleOverride(s); setSettings({ uiStyle: s }); }, [setSettings]);
   const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
   const setSchedule = useCallback((v: string) => setSettings({ schedule: v as Settings['schedule'] }), [setSettings]);
@@ -186,7 +200,7 @@ function useStore() {
 
   return {
     ready: st !== null, loadErr, raw: st,
-    themeMode, setThemeMode, mode, t, view, setView, page, setPage, conn, setConn, connect, disconnect, allDown,
+    themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, conn, setConn, connect, disconnect, allDown,
     elapsed, node, nodeId, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,

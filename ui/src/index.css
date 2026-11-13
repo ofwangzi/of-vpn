@@ -13,6 +13,11 @@
   --fs-title: 28px;
   --r-ctrl: 4px;
   --r-card: 8px;
+  --r-window: 8px;
+  --r-capsule: 8px;
+  --r-map: 8px;
+  --fs-status-lg: 20px;
+  --fs-tile: 20px;
   --accent-light: #0067C0;
   --accent-dark: #4CC2FF;
   --accent: var(--accent-light);
@@ -22,8 +27,10 @@
 
 html, body, #root { margin: 0; height: 100%; }
 body { background: var(--desk); color: var(--text); }
-/* Chrome (nav, bars, labels) is not selectable; inputs and [data-selectable] still are. */
-body, .theme-dark, .theme-light { user-select: none; -webkit-user-select: none; }
+/* Chrome (nav, bars, labels) is not selectable in Windows 11 style; classic restores v5 selection. */
+html:not([data-style="classic"]) body,
+html:not([data-style="classic"]) .theme-dark,
+html:not([data-style="classic"]) .theme-light { user-select: none; -webkit-user-select: none; }
 input, textarea, [data-selectable], [contenteditable="true"] { user-select: text; -webkit-user-select: text; }
 
 .theme-dark {
@@ -45,6 +52,60 @@ input, textarea, [data-selectable], [contenteditable="true"] { user-select: text
   --accent-ink: #ffffff;
   --shadow: 0 2px 4px rgba(0, 0, 0, 0.04), 0 8px 16px rgba(0, 0, 0, 0.06);
   color-scheme: light;
+}
+
+
+/* Classic (v5) token set. Light/dark palettes stay the same; typography, radius, shadow and chrome differ. */
+html[data-style="classic"] {
+  font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont,
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  --fs-body: 13.5px;
+  --fs-subtitle: 15px;
+  --fs-title: 22px;
+  --fs-status-lg: 17px;
+  --fs-tile: 19px;
+  --r-ctrl: 10px;
+  --r-card: 12px;
+  --r-window: 12px;
+  --r-capsule: 16px;
+  --r-map: 14px;
+  --shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.55), 0 8px 24px -12px rgba(0, 0, 0, 0.35);
+}
+html[data-style="classic"].theme-dark {
+  --shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.55), 0 8px 24px -12px rgba(0, 0, 0, 0.35);
+}
+html[data-style="classic"].theme-light {
+  --shadow: 0 30px 80px -30px rgba(40, 30, 10, 0.28), 0 8px 24px -12px rgba(40, 30, 10, 0.16);
+}
+html[data-style="classic"] .scroll-thin { scrollbar-color: var(--line2) transparent; }
+html[data-style="classic"] .scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+html[data-style="classic"] .scroll-thin::-webkit-scrollbar-track { background: transparent; }
+html[data-style="classic"] .scroll-thin::-webkit-scrollbar-thumb {
+  background: var(--line2);
+  border: 0;
+  background-clip: padding-box;
+  border-radius: 8px;
+}
+html[data-style="classic"] .fld:focus,
+html[data-style="classic"] input[type="text"]:focus,
+html[data-style="classic"] input[type="password"]:focus,
+html[data-style="classic"] input[type="number"]:focus,
+html[data-style="classic"] textarea:focus {
+  border-color: var(--muted);
+  border-bottom-color: var(--muted);
+  border-bottom-width: 1px;
+}
+html[data-style="classic"] .btn-accent {
+  background: var(--text);
+  color: var(--bg);
+}
+html[data-style="classic"] .btn-accent:hover { filter: brightness(1.1); }
+html[data-style="classic"] .glass-toast [role=status] {
+  backdrop-filter: blur(18px) saturate(1.6); -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), inset 0 0 0 1px rgba(255,255,255,0.08), 0 12px 32px -12px rgba(0,0,0,0.45) !important;
+}
+html[data-style="classic"].theme-light .glass-toast [role=status] {
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.9), inset 0 0 0 1px rgba(26,25,22,0.08), 0 12px 32px -14px rgba(40,30,10,0.3) !important;
 }
 
 /* Mica: let the system backdrop show through a tinted, semi-transparent chrome. */

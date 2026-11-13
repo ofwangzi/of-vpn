@@ -21,7 +21,7 @@ export function TokenField() {
   useEffect(() => { if (new URLSearchParams(location.search).get('reveal') === '1') setShown(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   return (
-    <div className="flex h-9 items-center gap-3 rounded-[4px] border border-[var(--line2)] bg-[var(--bg)] px-3" data-selectable>
+    <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3" data-selectable>
       <span className="mono tnum min-w-0 flex-1 truncate text-[12.5px]">
         {!shown ? <span className="tracking-[0.12em] text-[var(--muted)]">{MASK}</span>
           : reduced ? token!
@@ -34,8 +34,8 @@ export function TokenField() {
 }
 
 export default function Settings() {
-  const { t, themeMode, setThemeMode, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service } = useApp();
-  const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: 4,
+  const { t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service } = useApp();
+  const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: rCtrl,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
     <div className="flex flex-col gap-3 pb-4">
@@ -51,7 +51,7 @@ export default function Settings() {
       <Panel title="行为">
         <Row label={<Check label="开机启动" checked={autostart} onChange={setAutostart} />} />
         <Row label="定时测速优选 IP" hint="只测自己订阅里的 Cloudflare 节点，只测官方 IP 段，保留前 5 个">
-          <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={4} glideDuration={200} popDuration={180} rememberPosition align="right" menuWidth={140}
+          <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={rCtrl} glideDuration={200} popDuration={180} rememberPosition align="right" menuWidth={140}
             options={[{ value: 'off', label: '关闭' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }]}
             accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel="定时测速" />
         </Row>
@@ -60,8 +60,13 @@ export default function Settings() {
       <Panel title="外观">
         <Row label="主题">
           <RubberSegment items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]}
-            value={themeMode} onChange={v => setThemeMode(v as 'light' | 'dark' | 'system')} equalSlots={false} size="sm" radius={4} inset={3}
+            value={themeMode} onChange={v => setThemeMode(v as 'light' | 'dark' | 'system')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
             stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="主题" />
+        </Row>
+        <Row label="界面风格" hint="切换后立即生效。若窗口背景材质看起来不对，关掉窗口再打开一次即可。">
+          <RubberSegment items={[{ value: 'classic', label: '经典（v5）' }, { value: 'win11', label: 'Windows 11' }]}
+            value={uiStyle} onChange={v => setUiStyle(v as 'classic' | 'win11')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
+            stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="界面风格" />
         </Row>
       </Panel>
 

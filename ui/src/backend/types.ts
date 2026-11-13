@@ -14,7 +14,8 @@ export interface UiSource {
 }
 export interface CfIp { ip: string; ms: number; mbps: number | null }
 export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }
-export interface Settings { theme: 'system' | 'light' | 'dark'; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+export type UiStyle = 'win11' | 'classic';
+export interface Settings { theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null }
 export interface AppState {
   conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;

@@ -96,6 +96,9 @@ impl SourceMeta {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub theme: String,
+    /// "win11" | "classic" — window / control language; default Windows 11. User can switch until a style is confirmed.
+    #[serde(default = "default_ui_style")]
+    pub ui_style: String,
     /// Upload optimized IPs to the subscription service. Default OFF.
     pub sync_sub: bool,
     /// "off" | "daily" | "weekly"
@@ -119,10 +122,13 @@ pub struct Settings {
     pub clipboard_seen: Option<String>,
 }
 
+fn default_ui_style() -> String { "win11".into() }
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: "system".into(),
+            ui_style: "win11".into(),
             sync_sub: false,
             schedule: "weekly".into(),
             autostart: false,
@@ -141,7 +147,7 @@ impl Default for Settings {
 }
 
 /// Fields the UI may change through `set_settings`.
-const PATCHABLE: &[&str] = &["theme", "syncSub", "schedule", "autostart", "cfMode", "cfNames"];
+const PATCHABLE: &[&str] = &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -150,6 +156,9 @@ impl Settings {
         // The core is pinned at build time (scripts/assets.lock, verified by the service); the
         // config is always generated for exactly that version, whatever an old settings file says.
         s.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
+        if s.ui_style != "classic" && s.ui_style != "win11" {
+            s.ui_style = "win11".into();
+        }
         s
     }
 
@@ -183,6 +192,9 @@ impl Settings {
         let s: Settings = serde_json::from_value(cur).map_err(|e| e.to_string())?;
         if !["system", "light", "dark"].contains(&s.theme.as_str()) {
             return Err("bad theme".into());
+        }
+        if !["win11", "classic"].contains(&s.ui_style.as_str()) {
+            return Err("bad uiStyle".into());
         }
         if !["off", "daily", "weekly"].contains(&s.schedule.as_str()) {
             return Err("bad schedule".into());
@@ -226,9 +238,15 @@ mod tests {
         assert!(!s.isp.enabled);
         let p = s.patched(&json!({"syncSub": true, "theme": "dark"})).unwrap();
         assert!(p.sync_sub);
+        assert_eq!(s.ui_style, "win11");
+        let p2 = s.patched(&json!({"uiStyle": "classic"})).unwrap();
+        assert_eq!(p2.ui_style, "classic");
         assert!(s.patched(&json!({"cfIps": []})).is_err());
         assert!(s.patched(&json!({"theme": "neon"})).is_err());
+        assert!(s.patched(&json!({"uiStyle": "fluent"})).is_err());
         assert!(s.patched(&json!({"sources": []})).is_err());
+        let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
+        assert_eq!(no_style.ui_style, "win11");
     }
 
     #[test]

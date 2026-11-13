@@ -3,18 +3,24 @@
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
 
-const MOCK_CHROME: Chrome = { backdrop: 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' };
-if (typeof document !== 'undefined') {
-  document.documentElement.dataset.backdrop = 'mica';
-  document.documentElement.style.setProperty('--accent-light', MOCK_CHROME.accentLight);
-  document.documentElement.style.setProperty('--accent-dark', MOCK_CHROME.accentDark);
-}
-
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
   const v = q.get(k) as T | null;
   return v && all.includes(v) ? v : d;
 };
+
+const MOCK_STYLE = pick('style', ['win11', 'classic'] as const, 'win11');
+const MOCK_CHROME: Chrome = {
+  backdrop: MOCK_STYLE === 'classic' ? 'solid' : 'mica',
+  accentLight: '#0067C0',
+  accentDark: '#4CC2FF',
+};
+if (typeof document !== 'undefined') {
+  document.documentElement.dataset.style = MOCK_STYLE;
+  document.documentElement.dataset.backdrop = MOCK_CHROME.backdrop;
+  document.documentElement.style.setProperty('--accent-light', MOCK_CHROME.accentLight);
+  document.documentElement.style.setProperty('--accent-dark', MOCK_CHROME.accentDark);
+}
 
 const own = (id: string, city: string, group: string, ms: number, geo: [number, number]): UiNode =>
   ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, geo, src: 'own', insecure: false, skipped: false, skipReason: null });
@@ -60,7 +66,7 @@ const state: AppState = {
   cfIps: CF.map((ip, i) => ({ ip, ms: [31, 34, 36, 39, 42][i], mbps: [88, 81, 79, 74, 70][i] })),
   prevCfIps: CF.map((ip, i) => ({ ip, ms: [34, 33, 41, 39, 47][i], mbps: null })),
   cfTestedAt: now() - 86400,
-  settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), syncSub: false, schedule: 'weekly', autostart: true,
+  settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), uiStyle: pick('style', ['win11', 'classic'] as const, 'win11'), syncSub: false, schedule: 'weekly', autostart: true,
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.4', selected: 'lax-r' },
   isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: '203.0.113.10', port: 1080, username: 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
@@ -197,7 +203,10 @@ export const api: Api = {
     state.test = 'done'; state.cfTestedAt = now(); push();
     toast({ title: '优选 IP 已更新', description: '仅测 Cloudflare 官方 IP 段，保留前 5 个', tone: 'ok' });
   },
-  setSettings: async p => { Object.assign(state.settings, p); push(); },
+  setSettings: async p => {
+    Object.assign(state.settings, p); push();
+    if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
+  },
   saveIsp: async (isp, pw) => { state.isp = isp; if (pw) state.ispHasPassword = true; push(); },
   saveUploadKey: async k => { state.hasUploadKey = !!k; push(); },
   resetConfig: async () => { push(); },
@@ -215,7 +224,7 @@ export const api: Api = {
   minimize: async () => {},
   toggleMaximize: async () => {},
   startDrag: async () => {},
-  getChrome: async () => MOCK_CHROME,
+  getChrome: async () => ({ backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' }),
   on(ev: string, cb: L) {
     (listeners[ev] ??= new Set()).add(cb);
     return () => listeners[ev].delete(cb);

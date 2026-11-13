@@ -77,7 +77,7 @@ function Spark({ data, color, w = 520, h = 92 }: { data: number[]; color: string
 }
 
 export default function Analysis() {
-  const { t, mode, stats, loadStats, cfIps, prevCfIps, cfTestedAt, visible } = useApp();
+  const { rCard, t, mode, stats, loadStats, cfIps, prevCfIps, cfTestedAt, visible } = useApp();
   // refresh while the page is visible (local file read in the backend, cheap)
   useEffect(() => { if (!visible) return; loadStats(); const h = window.setInterval(loadStats, 30000); return () => clearInterval(h); }, [visible, loadStats]);
   const { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs } = useMemo(() => derive(stats, cfIps, prevCfIps), [stats, cfIps, prevCfIps]);
@@ -95,7 +95,7 @@ export default function Analysis() {
       content: (
         <div className="flex h-full flex-col gap-2">
           <H right={
-            <RubberSegment items={['今日', '本周']} value={range} onChange={setRange} size="sm" radius={8} inset={2} stretch={80} squash={3} glide={75}
+            <RubberSegment items={['今日', '本周']} value={range} onChange={setRange} size="sm" radius={rCard} inset={2} stretch={80} squash={3} glide={75}
               trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="流量范围" />
           }>流量</H>
           <div className="flex min-h-0 flex-1 items-end gap-5">
@@ -218,7 +218,7 @@ export default function Analysis() {
         <span className="text-[12px] text-[var(--muted)]">只在本机统计，不上传</span>
       </div>
       <MagicBento
-        items={items} columns={4} rowHeight={150} gap={12} radius={8} theme={mode} glowColor={t.ok}
+        items={items} columns={4} rowHeight={150} gap={12} radius={rCard} theme={mode} glowColor={t.ok}
         textAutoHide={false} enableBorderGlow enableSpotlight spotlightRadius={220} enableStars={false} particleCount={0}
         enableTilt={false} enableMagnetism={false} clickEffect={false} intro={false}
         style={{

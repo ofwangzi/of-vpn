@@ -96,8 +96,9 @@ fn run_test(c: State<'_, Ctl>) {
 #[tauri::command]
 fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
     c.set_settings(&patch)?;
-    if patch.get("theme").is_some() {
-        chrome::apply_for_theme(&app, &chrome::theme_of(&c.state().settings));
+    if patch.get("theme").is_some() || patch.get("uiStyle").is_some() {
+        let s = c.state().settings;
+        chrome::apply_for_theme(&app, &chrome::theme_of(&s), &chrome::style_of(&s));
     }
     Ok(())
 }
@@ -261,9 +262,11 @@ fn main() {
             let backend = Arc::new(IpcBackend { install_dir: p.install_dir.clone() });
             let ctl = Ctl::new(p, s, backend, Arc::new(Sink(handle.clone())));
             ctl.spawn_scheduler();
-            let theme = chrome::theme_of(&ctl.state().settings);
+            let st = ctl.state().settings;
+            let theme = chrome::theme_of(&st);
+            let style = chrome::style_of(&st);
             app.manage(ctl);
-            chrome::install(&handle, &theme);
+            chrome::install(&handle, &theme, &style);
 
             let open = MenuItem::with_id(app, "open", "打开 ofVPN", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出（断开连接）", true, None::<&str>)?;

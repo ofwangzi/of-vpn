@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { FluentSwitch } from './fluent';
+import { StyleSwitch } from './fluent';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
 import { demo, type Preview } from '../backend';
@@ -13,11 +13,11 @@ import { ILock, IWarn } from './icons';
 /** 小标签：自己的 / 第三方 / 格式 / 不校验证书 */
 export function Tag({ tone = 'muted', children }: { tone?: 'ok' | 'bad' | 'muted' | 'text'; children: ReactNode }) {
   const c = tone === 'ok' ? 'bg-[var(--ok-bg)] text-[var(--ok)]' : tone === 'bad' ? 'bg-[var(--bad-bg)] text-[var(--bad)]' : tone === 'text' ? 'bg-[var(--text)] text-[var(--bg)]' : 'bg-[var(--sel)] text-[var(--muted)]';
-  return <span className={`inline-flex h-[18px] shrink-0 items-center rounded-[4px] px-1.5 text-[12px] font-medium whitespace-nowrap ${c}`}>{children}</span>;
+  return <span className={`inline-flex h-[18px] shrink-0 items-center rounded-[var(--r-ctrl)] px-1.5 text-[12px] font-medium whitespace-nowrap ${c}`}>{children}</span>;
 }
 
 export function MiniSwitch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
-  return <FluentSwitch checked={checked} onChange={onChange} label={label} />;
+  return <StyleSwitch checked={checked} onChange={onChange} label={label} />;
 }
 
 const Btn = ({ children, onClick, primary, disabled }: { children: ReactNode; onClick?: () => void; primary?: boolean; disabled?: boolean }) => (
@@ -29,7 +29,7 @@ const Btn = ({ children, onClick, primary, disabled }: { children: ReactNode; on
 function CredToken({ id, name }: { id: string; name: string }) {
   const { toast, copySource } = useApp();
   return (
-    <div className="flex h-9 items-center gap-2.5 rounded-[4px] border border-[var(--line2)] bg-[var(--surface)] px-3">
+    <div className="flex h-9 items-center gap-2.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--surface)] px-3">
       <span className="text-[var(--muted)]"><ILock /></span>
       <span className="mono tracking-[0.12em] text-[12.5px] text-[var(--muted)]">••••••••••••••••</span>
       <span className="truncate text-[11.5px] text-[var(--muted)]">Windows 凭据管理器 · ofVPN/{name}</span>
@@ -72,7 +72,7 @@ export function SourceCard({ s }: { s: Source }) {
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: 4,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.surface, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
-    <div className={`rounded-[8px] border border-[var(--line)] bg-[var(--bg)] px-3.5 py-3 transition-opacity duration-200 ${s.enabled ? '' : 'opacity-60'}`}>
+    <div className={`rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--bg)] px-3.5 py-3 transition-opacity duration-200 ${s.enabled ? '' : 'opacity-60'}`}>
       <div className="flex items-center gap-2">
         <span className="text-[14px] font-semibold">{s.name}</span>
         {s.own ? <Tag tone="ok">自己的</Tag> : <Tag>第三方</Tag>}
@@ -91,7 +91,7 @@ export function SourceCard({ s }: { s: Source }) {
       </div>
       <div className="mt-2.5 flex flex-col gap-2">
         {s.url ? (
-          <div className="flex h-9 items-center gap-3 rounded-[4px] border border-[var(--line2)] bg-[var(--surface)] px-3" data-copy={s.url ?? undefined} data-copy-label="复制地址">
+          <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--surface)] px-3" data-copy={s.url ?? undefined} data-copy-label="复制地址">
             <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{s.url.replace(/•+$/, '')}<span className="text-[var(--muted)]">••••••••</span></span>
           </div>
         ) : <div className="text-[11.5px] text-[var(--muted)]">粘贴导入的节点（无订阅地址，不能自动更新）</div>}
@@ -111,7 +111,7 @@ export function SourceCard({ s }: { s: Source }) {
             <span className="ml-auto"><HoldButton {...hb} doneLabel="已删除" onHold={async () => { if ((await removeSource(s.id)) !== undefined) toast({ title: `已删除 ${s.name}`, description: '凭据管理器里的令牌一并删除', tone: 'warn' }); }}>按住删除</HoldButton></span>
           </div>
           {s.allowInsecure && (
-            <div className="flex items-start gap-2 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] px-3 py-2 text-[12px] text-[var(--bad)]" role="alert">
+            <div className="flex items-start gap-2 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] px-3 py-2 text-[12px] text-[var(--bad)]" role="alert">
               <span className="mt-[1px] shrink-0"><IWarn /></span>
               <span className="text-[var(--text)] opacity-85"><b className="text-[var(--bad)]">有风险：</b>这个订阅里有 {insecureN} 个节点不校验证书，流量可能被中间人截获或篡改。开启后只能手动选用，仍不参与自动选择。</span>
             </div>
@@ -173,21 +173,21 @@ export function AddSubDialog() {
   return (
     <div className="absolute inset-0 z-50 flex items-center justify-center bg-[rgba(8,9,12,0.42)]" onClick={close}>
       <div role="dialog" aria-modal="true" aria-label="添加订阅" onClick={e => e.stopPropagation()}
-        className="w-[560px] rounded-[8px] border border-[var(--line2)] bg-[var(--elevated)] p-5" style={{ boxShadow: "var(--shadow)" }}>
+        className="w-[560px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--elevated)] p-5" style={{ boxShadow: "var(--shadow)" }}>
         <div className="flex items-center justify-between">
           <div className="text-[20px] font-semibold">添加订阅</div>
-          <button onClick={close} aria-label="关闭" className="grid h-7 w-7 place-items-center rounded-[4px] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">✕</button>
+          <button onClick={close} aria-label="关闭" className="grid h-7 w-7 place-items-center rounded-[var(--r-ctrl)] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">✕</button>
         </div>
         <div className="mt-1 text-[12.5px] text-[var(--muted)]">粘贴订阅地址、分享链接（vmess / vless / trojan / ss / hy2 / tuic，支持 base64）或 Clash / mihomo YAML。</div>
         <div className="mt-3 flex gap-1.5 text-[11.5px]">
           {demo && ([['url', '示例：订阅地址'], ['yaml', '示例：Clash YAML'], ['links', '示例：分享链接']] as const).map(([k, l]) => (
-            <button key={k} onClick={() => setText(demo!.samples[k])} className="h-6 rounded-[4px] bg-[var(--sel)] px-2 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
+            <button key={k} onClick={() => setText(demo!.samples[k])} className="h-6 rounded-[var(--r-ctrl)] bg-[var(--sel)] px-2 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
           ))}
         </div>
         <textarea value={text} onChange={e => setText(e.target.value)} spellCheck={false} placeholder="https://… 或 vmess://… 或 proxies:"
           className="fld mono scroll-thin mt-2 h-[132px] w-full resize-none px-3 py-2 text-[12px] leading-[1.55] text-[var(--text)] outline-none" />
 
-        <div className="mt-3 rounded-[8px] border border-[var(--line)] bg-[var(--surface)] px-3.5 py-3">
+        <div className="mt-3 rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] px-3.5 py-3">
           <div className="flex items-center gap-2 text-[12.5px]">
             <span className="text-[var(--muted)]">识别为</span>
             <Tag tone={recognised ? 'text' : 'muted'}>{checking ? '识别中…' : pv.error ? '无法导入' : pv.format}</Tag>
@@ -217,7 +217,7 @@ export function AddSubDialog() {
           <input value={name} maxLength={40} onChange={e => { setName(e.target.value); setNameTouched(true); }} className="fld h-8 flex-1 px-2.5 text-[14px] text-[var(--text)] outline-none" />
         </div>
 
-        <div className="mt-3 flex items-start gap-2 rounded-[8px] bg-[var(--sel)] px-3 py-2 text-[12px] leading-relaxed text-[var(--muted)]">
+        <div className="mt-3 flex items-start gap-2 rounded-[var(--r-card)] bg-[var(--sel)] px-3 py-2 text-[12px] leading-relaxed text-[var(--muted)]">
           <span className="mt-[2px] shrink-0"><ILock /></span>
           <span>只导入节点：对方的分流规则、DNS 和脚本一律忽略，继续使用 ofVPN 自己的防泄漏配置，任何时候都不会回落直连。新订阅默认不参与自动选择，令牌单独存在 Windows 凭据管理器。</span>
         </div>
@@ -269,14 +269,14 @@ export function SourceGroupedList({ compact = false }: { compact?: boolean }) {
                 {s.own ? '自动选择 · 故障切换' : (<>参与自动选择<MiniSwitch checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} label={`${s.name} 参与自动选择`} /></>)}
               </span>
             </div>
-            <div className="flex flex-col gap-0.5 rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1">
+            <div className="flex flex-col gap-0.5 rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] p-1">
               {shown.map(n => {
                 const skip = !!n.skipped;
                 const on = n.id === nodeId;
                 return (
                   <button key={n.id} disabled={skip} title={skip ? (n.skipReason ?? '已跳过') : undefined}
                     onClick={() => { if (skip) return; setNodeId(n.id); if (!s.own) toast({ title: `已手动切换到 ${s.name} · ${n.city}`, description: '第三方节点，断网保护照常生效', tone: 'ok' }); }}
-                    className={`flex h-9 items-center gap-2 rounded-[4px] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${skip ? 'cursor-not-allowed' : ''}`}>
+                    className={`flex h-9 items-center gap-2 rounded-[var(--r-ctrl)] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${skip ? 'cursor-not-allowed' : ''}`}>
                     <span className={`text-[13.5px] font-medium ${skip ? 'text-[var(--muted)]' : ''}`}>{n.city}</span>
                     <span className="text-[11px] text-[var(--muted)]">{n.proto}</span>
                     {n.insecure && <Tag tone="bad">不校验证书</Tag>}
