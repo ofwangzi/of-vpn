@@ -194,9 +194,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         "type": "selector", "tag": TAG_PROXY, "outbounds": selector_members, "default": TAG_AUTO,
         "interrupt_exist_connections": true,
     }));
-    // `direct` only carries private, CN-split and app-internal (IP-addressed) traffic; if it ever
-    // has to resolve a name, the CN resolver matches where that traffic goes.
-    outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT, "domain_resolver": { "server": DNS_CN } }));
+    // A name that reaches `direct` without an earlier `resolve` (process rules, IP rules) is
+    // resolved through the tunnel: a "chrome.exe → 直连" rule must not hand every name the
+    // browser looks up to the CN resolver. CN-split / user direct-domain names are resolved by
+    // the CN resolver explicitly (`resolve` with the same matcher, see below and `rules`).
+    outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT, "domain_resolver": { "server": DNS_REMOTE } }));
 
     let mut final_out = TAG_PROXY;
     if let Some(isp) = opts.isp_exit.as_ref().filter(|i| i.enabled) {
@@ -212,11 +214,18 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "ip_is_private": true, "outbound": TAG_DIRECT }),
     ];
     route_rules.extend(opts.pre_rules.iter().cloned());
+    // System rule: apps' own encrypted DNS (DoH / DoT to public resolvers, foreign or mainland)
+    // always goes through the tunnel — before user rules and before the CN split, which would
+    // otherwise send e.g. 223.5.5.5:443 direct.
+    route_rules.push(json!({ "ip_cidr": rules::PUBLIC_DNS_NETS, "port": [443, 853], "outbound": TAG_PROXY }));
+    route_rules.push(json!({ "domain_suffix": rules::PUBLIC_DOH_HOSTS, "outbound": TAG_PROXY }));
     // User rules (validated again here: a bad table never reaches the core), then the
     // switchable system rule 国内直连. Off = global mode; final never changes.
     let routing = rules::validate(&opts.routing).map_err(Error::Invalid)?;
-    route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT));
+    route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_REMOTE, DNS_CN));
     if routing.cn_direct {
+        // CN names are resolved where their DNS goes (dns-cn), then sent direct
+        route_rules.push(json!({ "rule_set": ["geosite-cn"], "action": "resolve", "server": DNS_CN }));
         route_rules.push(json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }));
     }
     let mut dns_rules = vec![
