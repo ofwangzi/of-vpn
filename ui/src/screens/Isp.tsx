@@ -20,7 +20,7 @@ function Field({ label, value, onChange, placeholder, type = 'text', mono = fals
 }
 
 export default function Isp() {
-  const { rCtrl, t, isp, setIsp, ispFail, conn, ispCfg, ispHasPassword, saveIsp, toast, sources, setPage } = useApp();
+  const { rCtrl, t, isp, ispFail, conn, ispCfg, ispHasPassword, saveIsp, toast, sources, setPage } = useApp();
   const hasOwn = sources.some(s => s.own);
   const [proto, setProto] = useState(ispCfg?.protocol === 'http' ? 'HTTP' : 'SOCKS5');
   const [server, setServer] = useState(ispCfg?.server ?? '');
@@ -41,9 +41,11 @@ export default function Isp() {
   // The form stays editable while the switch is off (otherwise a fresh install can never fill it in
   // and the switch can never turn on). Turning on saves what is in the form right now.
   const toggle = async (v: boolean) => {
-    if (!v) { setIsp(false); return; }
-    const d = decideIspToggle(true, form, hasOwn);
+    const d = decideIspToggle(v, form, hasOwn, ispCfg);
+    if (d.kind === 'none') return;
     if (d.kind === 'warn') { toast({ title: d.title, description: d.description, tone: 'warn' }); return; }
+    // off: saved values, password untouched; on: the form (and a newly typed password)
+    if (!v) { await saveIsp(d.isp, null); return; }
     if (await saveIsp(d.isp, pw ? pw : null)) setPw('');
   };
   const save = async () => {
