@@ -403,8 +403,13 @@ impl Ctl {
 
     fn node_skip_reason(g: &Inner, n: &Node, core: &CoreVersion) -> Option<String> {
         let m = g.settings.sources.iter().find(|m| (m.is_own() && n.is_own()) || m.id == n.source)?;
-        if n.is_insecure() && (n.is_own() || !m.allow_insecure) {
-            return Some("不校验证书，已跳过".into());
+        if let Some(why) = n.insecure_reason() {
+            if n.is_own() || !m.allow_insecure {
+                return Some(match why {
+                    ofvpn_core::Insecure::SkipVerify => "不校验证书，已跳过".into(),
+                    ofvpn_core::Insecure::Plaintext => "没有加密（VLESS 未启用 TLS/Reality），已跳过".into(),
+                });
+            }
         }
         if let ofvpn_core::NodeKind::Hysteria2 { certificate_sha256, public_key_sha256, .. } = &n.kind {
             if public_key_sha256.is_none() && certificate_sha256.is_some() && !core.supports_certificate_sha256() {

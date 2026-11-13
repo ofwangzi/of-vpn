@@ -13,7 +13,7 @@
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
 use crate::error::{Error, Result};
-use crate::node::{Node, NodeKind, Tls, Transport, VlessSecurity};
+use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
 use crate::secrets::Secret;
 use crate::version::CoreVersion;
 use serde::{Deserialize, Serialize};
@@ -129,9 +129,15 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             warnings.push(format!("node '{}': duplicate name, skipped", n.name));
             continue;
         }
-        if n.is_insecure() && (n.is_own() || !opts.insecure_sources.contains(&n.source)) {
-            warnings.push(format!("node '{}': skipped: certificate verification disabled (insecure)", n.name));
-            continue;
+        if let Some(why) = n.insecure_reason() {
+            if n.is_own() || !opts.insecure_sources.contains(&n.source) {
+                let why = match why {
+                    Insecure::SkipVerify => "certificate verification disabled (insecure)",
+                    Insecure::Plaintext => "not encrypted (VLESS without TLS/Reality; insecure)",
+                };
+                warnings.push(format!("node '{}': skipped: {why}", n.name));
+                continue;
+            }
         }
         if n.is_own() && is_unpinned_hy2(n) {
             warnings.push(format!(

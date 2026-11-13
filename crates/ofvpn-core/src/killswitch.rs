@@ -44,11 +44,13 @@ pub fn audit(config: &Value) -> Vec<String> {
             }
         }
     }
+    // Insecure = certificate verification off, or a protocol without its own encryption
+    // (VLESS) running without TLS/Reality.
     let insecure: Vec<&Value> = config["outbounds"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|o| o["tls"]["insecure"] == true)
+        .filter(|o| o["tls"]["insecure"] == true || (o["type"] == "vless" && o["tls"]["enabled"] != true))
         .map(|o| &o["tag"])
         .collect();
     for ob in config["outbounds"].as_array().into_iter().flatten() {
@@ -59,8 +61,8 @@ pub fn audit(config: &Value) -> Vec<String> {
                 v.push(format!("group {} contains direct/block", ob["tag"]));
             }
         }
-        // Insecure (skip-verify) nodes may exist only when the user allowed them for a
-        // third-party source, and must never be picked automatically.
+        // Insecure (skip-verify or plaintext) nodes may exist only when the user allowed them for
+        // a third-party source, and must never be picked automatically.
         if ob["tag"] == TAG_AUTO {
             let members = ob["outbounds"].as_array().cloned().unwrap_or_default();
             if members.iter().any(|m| insecure.contains(&m)) {
