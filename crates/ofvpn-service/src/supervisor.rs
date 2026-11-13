@@ -50,6 +50,82 @@ fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
+/// Windows: the core is created SUSPENDED (no instruction of it runs yet), put into a job
+/// object that kills it when the service process goes away — also on a crash, so an orphaned
+/// sing-box can never outlive the service's dynamic WFP session (kill switch / proxy guard) —
+/// and only then resumed. The pinned handles ([`Pins`]) are held across all of this, so the
+/// image that is mapped is the one whose hash was checked through the held handle.
+#[cfg(windows)]
+fn attach_and_resume(child: &Child) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    // The handle is intentionally never closed: it closes when the service process exits.
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if h.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            return 0;
+        }
+        h as usize
+    });
+    if job == 0 {
+        return Err("cannot create the core job object".into());
+    }
+    // SAFETY: both handles are valid; the process handle is owned by `child`.
+    if unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) } == 0 {
+        return Err(format!("cannot attach the core to its job object ({})", std::io::Error::last_os_error()));
+    }
+    // A process created suspended has exactly one (suspended) thread: resume it.
+    let pid = child.id();
+    let mut resumed = 0;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(format!("cannot list the core's threads ({})", std::io::Error::last_os_error()));
+        }
+        let mut te: THREADENTRY32 = std::mem::zeroed();
+        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snap, &mut te) != 0;
+        while more {
+            if te.th32OwnerProcessID == pid {
+                let t = OpenThread(THREAD_SUSPEND_RESUME, 0, te.th32ThreadID);
+                if !t.is_null() {
+                    if ResumeThread(t) != u32::MAX {
+                        resumed += 1;
+                    }
+                    CloseHandle(t);
+                }
+            }
+            more = Thread32Next(snap, &mut te) != 0;
+        }
+        CloseHandle(snap);
+    }
+    if resumed == 0 {
+        return Err("cannot resume the core".into());
+    }
+    Ok(())
+}
+
 fn sha256_reader(f: &mut std::fs::File) -> std::io::Result<String> {
     use std::io::{Seek, SeekFrom};
     f.seek(SeekFrom::Start(0))?;
@@ -215,7 +291,12 @@ impl Supervisor {
     pub fn new(cfg: SupervisorConfig) -> Self {
         Supervisor {
             cfg,
-            inner: Arc::new(Mutex::new(Inner { child: None, pins: None, status: CoreStatus::default(), generation: 0 })),
+            inner: Arc::new(Mutex::new(Inner {
+                child: None,
+                pins: None,
+                status: CoreStatus::default(),
+                generation: 0,
+            })),
             fw: Arc::new(Mutex::new(Firewall::default())),
         }
     }
@@ -276,7 +357,13 @@ impl Supervisor {
     }
 
     fn spawn(&self) -> Result<Child, String> {
-        let mut child = command(&self.cfg.singbox)
+        let mut cmd = command(&self.cfg.singbox);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+        }
+        let mut child = cmd
             .args(["run", "--disable-color", "-c"])
             .arg(self.config_path())
             .arg("-D")
@@ -286,6 +373,13 @@ impl Supervisor {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("spawn core: {e}"))?;
+        #[cfg(windows)]
+        if let Err(e) = attach_and_resume(&child) {
+            // still suspended (or at least never allowed to outlive us): make sure it never runs
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("spawn core: {e}"));
+        }
         if let Some(err) = child.stderr.take() {
             let me = self.clone();
             std::thread::spawn(move || me.consume_stderr(err));
@@ -645,7 +739,10 @@ mod tests {
                 work_dir: dir.join("work"),
                 max_restarts: 0,
                 rules_dir: dir.join("rules"),
-                rule_sha256: vec![("geoip-cn.srs".into(), sha256_file(&dir.join("rules").join("geoip-cn.srs")).unwrap())],
+                rule_sha256: vec![(
+                    "geoip-cn.srs".into(),
+                    sha256_file(&dir.join("rules").join("geoip-cn.srs")).unwrap(),
+                )],
                 protected_dir: None,
             })
         };
@@ -693,7 +790,14 @@ mod tests {
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
         // a config the core rejects while connected: old core keeps running, filters stay
         let pid1 = s.status().pid.unwrap();
-        let s_bad = Supervisor { cfg: SupervisorConfig { singbox: dir.join("core-bad"), expected_sha256: sha256_file(&dir.join("core-bad")).unwrap(), ..s.cfg.clone() }, ..s.clone() };
+        let s_bad = Supervisor {
+            cfg: SupervisorConfig {
+                singbox: dir.join("core-bad"),
+                expected_sha256: sha256_file(&dir.join("core-bad")).unwrap(),
+                ..s.cfg.clone()
+            },
+            ..s.clone()
+        };
         assert!(s_bad.start(cfg2.clone()).is_err());
         assert!(s.kill_switch_armed() && s.status().running && s.status().pid == Some(pid1));
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
@@ -724,7 +828,7 @@ mod tests {
         assert!(s2.kill_switch_armed() && s2.status().wanted && s2.status().running);
         assert_eq!(s2.fw.lock().unwrap().armed(), s.fw.lock().unwrap().armed());
         s.stop_core(); // the "crashed" process's core
-        // ...without a usable config: still re-armed and wanted (UI: down, blocked)
+                       // ...without a usable config: still re-armed and wanted (UI: down, blocked)
         s2.stop_core();
         let s3 = sup(dir.join("core-ok"));
         assert!(s3.restore_protection());
