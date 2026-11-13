@@ -166,8 +166,17 @@ impl Drop for CondStore {
     }
 }
 
-fn cond(field: GUID, match_type: FWP_MATCH_TYPE, ty: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0) -> FWPM_FILTER_CONDITION0 {
-    FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: match_type, conditionValue: FWP_CONDITION_VALUE0 { r#type: ty, Anonymous: value } }
+fn cond(
+    field: GUID,
+    match_type: FWP_MATCH_TYPE,
+    ty: FWP_DATA_TYPE,
+    value: FWP_CONDITION_VALUE0_0,
+) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: match_type,
+        conditionValue: FWP_CONDITION_VALUE0 { r#type: ty, Anonymous: value },
+    }
 }
 
 fn addr_cond(store: &mut CondStore, field: GUID, n: &Net) -> FWPM_FILTER_CONDITION0 {
@@ -204,7 +213,12 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
                 // SAFETY: w is NUL-terminated; blob is freed by CondStore.
                 check(unsafe { FwpmGetAppIdFromFileName0(w.as_ptr(), &mut blob) }, "FwpmGetAppIdFromFileName0")?;
                 store.app_ids.push(blob);
-                cond(FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: blob })
+                cond(
+                    FWPM_CONDITION_ALE_APP_ID,
+                    FWP_MATCH_EQUAL,
+                    FWP_BYTE_BLOB_TYPE,
+                    FWP_CONDITION_VALUE0_0 { byteBlob: blob },
+                )
             }
             Cond::LocalAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_LOCAL_ADDRESS, n),
             Cond::RemoteAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_REMOTE_ADDRESS, n),
