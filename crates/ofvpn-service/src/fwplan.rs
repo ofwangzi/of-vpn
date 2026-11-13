@@ -11,7 +11,10 @@
 //! * DHCP (v4 68→67, v6 546→547) and IPv6 link-local / NDP (`fe80::/10`, `ff02::/16`, ICMPv6),
 //!   so the physical link keeps its address while the core restarts;
 //! * LAN ranges, only when the config itself routes private addresses direct
-//!   (`ip_is_private → direct`), i.e. the same LAN policy as while the core runs.
+//!   (`ip_is_private → direct`), i.e. the same LAN policy as while the core runs — but never
+//!   remote ports 53 / 5353 / 5355 (DNS, mDNS, LLMNR): a higher-weight block rule stops plain
+//!   DNS to the router (forwarded to the ISP) and multicast name resolution while the core is
+//!   down. Loopback, sing-box.exe and the tunnel sit above that block.
 //!
 //! The rules stay armed through core crashes and restarts and after the restart budget is used
 //! up; they are removed only by an explicit Stop (user disconnect) or when the service stops.
@@ -20,8 +23,16 @@ use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+/// Loopback, the pinned core and the tunnel: above everything else (incl. the LAN DNS block).
+pub const WEIGHT_PERMIT_CORE: u8 = 14;
+/// DNS / mDNS / LLMNR ports: blocked even towards LAN while protecting (the core's own DNS goes
+/// through the tunnel; a plain query to the router would be forwarded to the ISP).
+pub const WEIGHT_BLOCK_DNS: u8 = 12;
+/// DHCP, NDP, LAN.
 pub const WEIGHT_PERMIT: u8 = 10;
 pub const WEIGHT_BLOCK: u8 = 0;
+/// Remote ports never permitted by the LAN / DHCP / NDP permits: DNS, mDNS, LLMNR.
+pub const DNS_PORTS: &[u16] = &[53, 5353, 5355];
 
 pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMPV6: u8 = 58;
@@ -153,20 +164,27 @@ pub fn plan_for(config: &Value, singbox: &Path) -> Plan {
 
 pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
     let mut rules = Vec::new();
-    let permit = |name: &str, family: Family, conds: Vec<Cond>| Rule {
-        name: format!("ofVPN permit {name}"),
+    let rule = |name: &str, family: Family, permit: bool, weight: u8, conds: Vec<Cond>| Rule {
+        name: format!("ofVPN {} {name}", if permit { "permit" } else { "block" }),
         family,
-        permit: true,
-        weight: WEIGHT_PERMIT,
+        permit,
+        weight,
         conds,
     };
+    let core = |name: &str, family: Family, conds: Vec<Cond>| rule(name, family, true, WEIGHT_PERMIT_CORE, conds);
+    let permit = |name: &str, family: Family, conds: Vec<Cond>| rule(name, family, true, WEIGHT_PERMIT, conds);
     let net = |s: &str| Net::parse(s).expect("static prefix");
     for f in [Family::V4, Family::V6] {
-        rules.push(permit("loopback", f, vec![Cond::Loopback]));
-        rules.push(permit("sing-box", f, vec![Cond::App(singbox.to_path_buf())]));
+        rules.push(core("loopback", f, vec![Cond::Loopback]));
+        rules.push(core("sing-box", f, vec![Cond::App(singbox.to_path_buf())]));
     }
     for n in tun {
-        rules.push(permit("tunnel", n.family(), vec![Cond::LocalAddr(*n)]));
+        rules.push(core("tunnel", n.family(), vec![Cond::LocalAddr(*n)]));
+    }
+    for f in [Family::V4, Family::V6] {
+        for p in DNS_PORTS {
+            rules.push(rule(&format!("DNS port {p}"), f, false, WEIGHT_BLOCK_DNS, vec![Cond::RemotePort(*p)]));
+        }
     }
     rules.push(permit(
         "DHCP",
@@ -199,6 +217,41 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
     Plan { rules }
 }
 
+/// What a restarted service needs to re-arm the same plan (persisted as JSON in the core work
+/// dir while armed; contains no secrets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    pub tun: Vec<Net>,
+    pub allow_lan: bool,
+}
+
+impl Marker {
+    pub fn of(plan: &Plan) -> Marker {
+        let tun = plan
+            .rules
+            .iter()
+            .filter(|r| r.name.ends_with("permit tunnel"))
+            .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::LocalAddr(n) = c { Some(*n) } else { None }))
+            .collect();
+        let allow_lan = plan.rules.iter().any(|r| r.name.ends_with("permit LAN"));
+        Marker { tun, allow_lan }
+    }
+
+    pub fn plan(&self, singbox: &Path) -> Plan {
+        build(singbox, &self.tun, self.allow_lan)
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({ "v": 1, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan })
+    }
+
+    /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN.
+    pub fn from_json(v: &Value) -> Marker {
+        let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).collect();
+        Marker { tun, allow_lan: v["allowLan"] == true }
+    }
+}
+
 /// Armed/disarmed state of the layer-2 kill switch. On Windows this drives [`crate::wfp`]; on
 /// other platforms (development only) it just records the plan.
 #[derive(Default)]
@@ -206,11 +259,16 @@ pub struct Firewall {
     #[cfg(windows)]
     wfp: Option<crate::wfp::Wfp>,
     armed: Option<Plan>,
+    /// Every arm/disarm, for tests that must prove the filters never went away.
+    #[cfg(test)]
+    pub log: Vec<&'static str>,
 }
 
 impl Firewall {
     /// Installs (or atomically replaces) the block filters. Idempotent for the same plan.
     pub fn arm(&mut self, plan: Plan) -> Result<(), String> {
+        #[cfg(test)]
+        self.log.push("arm");
         if self.armed.as_ref() == Some(&plan) {
             return Ok(());
         }
@@ -229,6 +287,8 @@ impl Firewall {
 
     /// Removes every filter. Only for explicit disconnect / service stop.
     pub fn disarm(&mut self) {
+        #[cfg(test)]
+        self.log.push("disarm");
         #[cfg(windows)]
         if let Some(mut w) = self.wfp.take() {
             if let Err(e) = w.clear() {
@@ -275,9 +335,10 @@ mod tests {
     fn blocks_everything_else_at_lowest_weight() {
         let p = plan_for(&cfg(true), Path::new(r"C:\Program Files\ofVPN\sing-box.exe"));
         let blocks: Vec<&Rule> = p.rules.iter().filter(|r| !r.permit).collect();
-        assert_eq!(blocks.len(), 2);
-        assert!(blocks.iter().all(|r| r.conds.is_empty() && r.weight == WEIGHT_BLOCK));
-        assert_eq!(blocks.iter().map(|r| r.family).collect::<Vec<_>>(), vec![Family::V4, Family::V6]);
+        assert_eq!(blocks.len(), 2 + 2 * DNS_PORTS.len());
+        let catch_all: Vec<&&Rule> = blocks.iter().filter(|r| r.conds.is_empty()).collect();
+        assert!(catch_all.iter().all(|r| r.weight == WEIGHT_BLOCK));
+        assert_eq!(catch_all.iter().map(|r| r.family).collect::<Vec<_>>(), vec![Family::V4, Family::V6]);
         for r in p.rules.iter().filter(|r| r.permit) {
             // an unconditional permit would be a hole in the kill switch
             assert!(!r.conds.is_empty(), "{r:?}");
@@ -320,6 +381,52 @@ mod tests {
         let mut c = cfg(false);
         c["route"]["rules"].as_array_mut().unwrap().push(json!({ "ip_is_private": true, "process_name": ["x.exe"], "outbound": "direct" }));
         assert!(!config_allows_lan(&c));
+    }
+
+    #[test]
+    fn lan_permit_never_covers_dns_ports() {
+        let exe = Path::new(r"C:\Program Files\ofVPN\sing-box.exe");
+        let p = plan_for(&cfg(true), exe);
+        for f in [Family::V4, Family::V6] {
+            for port in DNS_PORTS {
+                let b = p
+                    .rules
+                    .iter()
+                    .find(|r| !r.permit && r.family == f && r.conds == vec![Cond::RemotePort(*port)])
+                    .unwrap_or_else(|| panic!("no DNS block for {port} {f:?}"));
+                // above LAN / DHCP / NDP permits, below loopback, the core and the tunnel
+                assert!(b.weight > WEIGHT_PERMIT && b.weight < WEIGHT_PERMIT_CORE);
+            }
+        }
+        for r in p.rules.iter().filter(|r| r.permit) {
+            let core = r.conds == vec![Cond::Loopback]
+                || r.conds == vec![Cond::App(exe.to_path_buf())]
+                || r.name.ends_with("permit tunnel");
+            if core {
+                assert_eq!(r.weight, WEIGHT_PERMIT_CORE, "{r:?}");
+            } else {
+                assert!(r.weight < WEIGHT_BLOCK_DNS, "{r:?} must not override the DNS block");
+                assert!(!r.conds.iter().any(|c| matches!(c, Cond::RemotePort(p) if DNS_PORTS.contains(p))));
+            }
+        }
+        // also without LAN: the DNS block is always there
+        assert_eq!(plan_for(&cfg(false), exe).rules.iter().filter(|r| r.weight == WEIGHT_BLOCK_DNS).count(), 6);
+    }
+
+    #[test]
+    fn marker_roundtrip_restores_the_same_plan() {
+        let exe = Path::new("sing-box.exe");
+        for lan in [true, false] {
+            let p = plan_for(&cfg(lan), exe);
+            let m = Marker::of(&p);
+            assert_eq!(m.allow_lan, lan);
+            assert_eq!(m.tun.len(), 2);
+            assert_eq!(Marker::from_json(&m.to_json()).plan(exe), p);
+        }
+        // garbage marker: still a blocking plan (no tunnel, no LAN)
+        let p = Marker::from_json(&json!("junk")).plan(exe);
+        assert!(p.rules.iter().any(|r| !r.permit && r.conds.is_empty()));
+        assert!(!p.rules.iter().any(|r| r.name.ends_with("LAN") || r.name.ends_with("tunnel")));
     }
 
     #[test]

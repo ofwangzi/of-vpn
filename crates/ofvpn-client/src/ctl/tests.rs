@@ -289,3 +289,54 @@ fn service_probe_status() {
     ctl.probe_service();
     assert_eq!(ctl.state().service, "ok", "fake service answers Ping");
 }
+
+/// Kill switch health while connected: the service must report it armed; a crashed service or
+/// `wanted && !protected` shows 断网保护已失效 (state flag + toast), recovery clears it.
+#[test]
+fn protection_lost_is_reported() {
+    struct StatusSvc(Mutex<Option<CoreStatus>>);
+    impl CoreBackend for StatusSvc {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            let st = self.0.lock().unwrap().clone().ok_or("pipe gone")?;
+            Ok(match req {
+                Request::Ping => Response::Pong { service_version: "test".into() },
+                _ => Response::Status(st),
+            })
+        }
+        fn install(&self) -> Result<(), String> {
+            Err("no".into())
+        }
+    }
+    let d = tmp("protlost");
+    let sink = Arc::new(Sink::default());
+    let svc = Arc::new(StatusSvc(Mutex::new(Some(CoreStatus { wanted: true, protected: true, running: true, ..Default::default() }))));
+    let ctl = Ctl::new(
+        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
+        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        svc.clone(),
+        sink.clone(),
+    );
+    // not connected: never "lost"
+    *svc.0.lock().unwrap() = None;
+    ctl.probe_service();
+    assert!(!ctl.state().protection_lost);
+    ctl.lock().conn = "on".into();
+    *svc.0.lock().unwrap() = Some(CoreStatus { wanted: true, protected: true, running: true, ..Default::default() });
+    ctl.probe_service();
+    assert!(!ctl.state().protection_lost);
+    // filters not armed although connected
+    *svc.0.lock().unwrap() = Some(CoreStatus { wanted: true, protected: false, ..Default::default() });
+    ctl.probe_service();
+    assert!(ctl.state().protection_lost);
+    // service process gone
+    *svc.0.lock().unwrap() = None;
+    ctl.probe_service();
+    assert!(ctl.state().protection_lost && ctl.state().service == "missing");
+    // restarted service re-armed
+    *svc.0.lock().unwrap() = Some(CoreStatus { wanted: true, protected: true, ..Default::default() });
+    ctl.probe_service();
+    assert!(!ctl.state().protection_lost);
+    let titles: Vec<String> = sink.toasts.lock().unwrap().iter().map(|t| t.title.clone()).collect();
+    assert_eq!(titles, vec!["断网保护已失效".to_string(), "断网保护已恢复".to_string()], "one toast per transition");
+    let _ = std::fs::remove_dir_all(&d);
+}

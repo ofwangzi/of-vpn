@@ -211,7 +211,7 @@ function useStore() {
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, loadStats, service: st?.service ?? 'unknown', coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
+    stats, loadStats, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
     appVersion: st?.appVersion ?? '', groups: GROUPS,
   };
 }

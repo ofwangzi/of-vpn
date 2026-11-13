@@ -170,6 +170,8 @@ pub struct AppState {
     pub isp_has_password: bool,
     pub has_upload_key: bool,
     pub service: String,
+    /// Connected (or down) but the service's kill switch is not armed / the service is gone.
+    pub protection_lost: bool,
     pub core_version: String,
     pub pinned_core_version: String,
     pub app_version: String,
@@ -214,6 +216,7 @@ struct Inner {
     test: String,
     tested: Vec<String>,
     service: String,
+    protection_lost: bool,
     gen: u64,
     clash: Option<Arc<ClashClient>>,
     stats: Stats,
@@ -496,6 +499,7 @@ impl Ctl {
             isp_has_password: self.secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some(),
             has_upload_key: self.secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some(),
             service: g.service.clone(),
+            protection_lost: g.protection_lost,
             core_version: g.settings.core_version.clone(),
             pinned_core_version: ofvpn_core::PINNED_SING_BOX_VERSION.into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
@@ -1433,12 +1437,32 @@ impl Ctl {
     pub fn probe_service(&self) {
         let ok = matches!(self.backend.call(&Request::Ping), Ok(Response::Pong { .. }));
         let new = if ok { "ok" } else { "missing" };
-        let changed = {
+        // While connected: is the layer-2 kill switch really armed? (service crashed and not yet
+        // restarted, or could not re-arm → warn; never silently)
+        let connected = matches!(self.lock().conn.as_str(), "on" | "down");
+        let lost = connected
+            && match self.backend.call(&Request::Status) {
+                Ok(Response::Status(st)) => st.wanted && !st.protected,
+                _ => true,
+            };
+        let (changed, became_lost, recovered) = {
             let mut g = self.lock();
-            let c = g.service != new;
+            let c = g.service != new || g.protection_lost != lost;
+            let became = lost && !g.protection_lost;
+            let rec = !lost && g.protection_lost;
             g.service = new.into();
-            c
+            g.protection_lost = lost;
+            (c, became, rec)
         };
+        if became_lost {
+            self.toast(
+                "断网保护已失效",
+                Some("后台服务异常，节点断开时流量可能直接出去。请断开后重新连接；仍不行请修复服务。".into()),
+                "bad",
+            );
+        } else if recovered {
+            self.toast("断网保护已恢复", None, "ok");
+        }
         if changed {
             self.emit();
         }
@@ -1449,7 +1473,9 @@ impl Ctl {
         let probe = self.clone();
         std::thread::spawn(move || loop {
             probe.probe_service();
-            std::thread::sleep(Duration::from_secs(30));
+            // connected: check the kill switch often (a crashed service is restarted within ~1 s)
+            let connected = matches!(probe.lock().conn.as_str(), "on" | "down");
+            std::thread::sleep(Duration::from_secs(if connected { 5 } else { 30 }));
         });
         let me = self.clone();
         std::thread::spawn(move || loop {
