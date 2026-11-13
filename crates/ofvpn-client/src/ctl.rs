@@ -10,6 +10,7 @@
 //! * secrets (source URLs / inline bodies, upload key, ISP password, clash secret) live in the
 //!   secret store; nothing secret is logged or put in settings.json.
 
+use crate::nodepin;
 use crate::platform;
 use crate::settings::{CfIp, IspSettings, Settings, SourceMeta, OWN};
 use crate::stats::{Failover, Stats};
@@ -219,6 +220,7 @@ struct Inner {
     stats: Stats,
     clip_offer: Option<String>,
     last_cfg_warnings: Vec<String>,
+    pins: nodepin::Pins,
 }
 
 #[derive(Clone)]
@@ -228,7 +230,11 @@ pub struct Ctl {
     backend: Arc<dyn CoreBackend>,
     secrets: Arc<Secrets>,
     paths: Arc<Paths>,
+    /// Node name → IP through foreign DoH ([`nodepin::resolve_doh`]); no network in unit tests.
+    pin_resolver: PinResolver,
 }
+
+pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
 
 fn mask_url(u: &str) -> String {
     match url::Url::parse(u) {
@@ -340,6 +346,7 @@ impl Ctl {
             backend,
             secrets: Arc::new(secrets),
             paths: Arc::new(paths),
+            pin_resolver: if cfg!(test) { Arc::new(|_: &str| None) } else { Arc::new(nodepin::resolve_doh) },
         };
         ctl.load_cached();
         ctl
@@ -382,9 +389,76 @@ impl Ctl {
                 }
             }
         }
+        let pins: nodepin::Pins = self
+            .secrets
+            .big
+            .get(keys::NODE_IPS)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(s.expose()).ok())
+            .unwrap_or_default();
         let mut g = self.lock();
         g.parsed = parsed;
         g.masked = masked;
+        g.pins = pins;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pin_resolver(&mut self, r: PinResolver) {
+        self.pin_resolver = r;
+    }
+
+    /// Node server names (all sources, also disabled ones), lower case, without IP literals.
+    fn node_hosts(g: &Inner) -> Vec<String> {
+        let mut hs: Vec<String> = g
+            .parsed
+            .values()
+            .flatten()
+            .map(|n| n.server.to_ascii_lowercase())
+            .filter(|h| h.parse::<std::net::IpAddr>().is_err())
+            .collect();
+        hs.sort();
+        hs.dedup();
+        hs
+    }
+
+    /// Re-resolves every node name through foreign DoH and stores the pins. Returns whether the
+    /// usable pins changed (caller reapplies a running connection).
+    fn repin(&self) -> bool {
+        let (hosts, before) = {
+            let g = self.lock();
+            (Self::node_hosts(&g), nodepin::usable(&g.pins, now_s()))
+        };
+        let fresh = nodepin::resolve_all(&hosts, &*self.pin_resolver);
+        let pins = {
+            let mut g = self.lock();
+            g.pins = nodepin::merge(&g.pins, &hosts, &fresh, now_s());
+            g.pins.clone()
+        };
+        let body = serde_json::to_string(&pins).unwrap_or_default();
+        if let Err(e) = self.secrets.big.set(keys::NODE_IPS, &Secret::new(body)) {
+            log::warn!("node pins not saved: {e}");
+        }
+        nodepin::usable(&pins, now_s()) != before
+    }
+
+    /// Start-up: pins missing for some node or older than a day → re-pin in the background.
+    fn spawn_repin_if_stale(&self) {
+        let stale = {
+            let g = self.lock();
+            let now = now_s();
+            Self::node_hosts(&g)
+                .iter()
+                .any(|h| g.pins.get(h).is_none_or(|p| now.saturating_sub(p.at) >= nodepin::REFRESH_AFTER))
+        };
+        if stale {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                if me.repin() && matches!(me.lock().conn.as_str(), "on" | "down") {
+                    me.reapply();
+                }
+            });
+        }
     }
 
     // ── state ──
@@ -627,6 +701,7 @@ impl Ctl {
             g.settings.clone()
         };
         self.save_settings(&settings);
+        self.repin();
         self.after_sources_changed();
         Ok(preview)
     }
@@ -682,6 +757,7 @@ impl Ctl {
             };
             self.save_settings(&settings);
         }
+        self.repin();
         self.after_sources_changed();
         match errors.first() {
             Some(e) => Err(e.clone()),
@@ -893,12 +969,14 @@ impl Ctl {
         for k in [keys::UPLOAD_KEY, keys::ISP_PASSWORD, keys::CLASH_SECRET, keys::SUBSCRIPTION_URL] {
             let _ = self.secrets.small.delete(k);
         }
+        let _ = self.secrets.big.delete(keys::NODE_IPS);
         let _ = platform::set_autostart(false);
         {
             let mut g = self.lock();
             g.settings = Settings::default();
             g.parsed.clear();
             g.masked.clear();
+            g.pins.clear();
             g.stats = Stats::default();
             g.delays.clear();
         }
@@ -945,6 +1023,7 @@ impl Ctl {
         }
         // the UI's own Cloudflare speed test must measure the real path, not the tunnel
         let cidrs: Vec<String> = cfip::bundled_ranges().iter().map(|c| c.to_string()).collect();
+        o.pinned_ips = nodepin::usable(&g.pins, now_s());
         o.pre_rules.push(json!({
             "process_path": [self.paths.app_exe.to_string_lossy()],
             "ip_cidr": cidrs,
@@ -1445,6 +1524,7 @@ impl Ctl {
     }
 
     pub fn spawn_scheduler(&self) {
+        self.spawn_repin_if_stale();
         // service status for the UI (版本 · 服务正常 / 服务未运行): at start, then every 30 s
         let probe = self.clone();
         std::thread::spawn(move || loop {

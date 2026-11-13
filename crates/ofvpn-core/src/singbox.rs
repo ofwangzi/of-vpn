@@ -6,7 +6,9 @@
 //!   `direct`, optional `isp-exit` (detours through `proxy`). Groups NEVER contain `direct`.
 //! * DNS: LAN suffixes and PTR → NXDOMAIN locally, CN (geosite-cn) → 223.5.5.5 DoH direct,
 //!   other A/AAAA → fakeip, everything else → remote DoH detoured via `proxy`. Node server names
-//!   are resolved by `dns-bootstrap` (direct DoH, used only as the nodes' `domain_resolver`);
+//!   are normally pinned to IPs beforehand (client `nodepin`: foreign DoH by IP on subscription
+//!   update; `GenOptions::pinned_ips`, SNI / WS Host keep the name); only unpinned names are
+//!   resolved by `dns-bootstrap` (direct CN DoH, used only as the nodes' `domain_resolver`);
 //!   `default_domain_resolver` is the proxied `dns-remote`. See `killswitch::audit_dns`.
 //! * route: sniff, hijack-dns, private → direct, geosite-cn/geoip-cn (local .srs) → direct,
 //!   final → `proxy` (or `isp-exit`).
@@ -18,7 +20,8 @@ use crate::secrets::Secret;
 use crate::version::CoreVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::net::IpAddr;
 
 pub const TAG_PROXY: &str = "proxy";
 pub const TAG_AUTO: &str = "auto";
@@ -78,6 +81,10 @@ pub struct GenOptions {
     /// Third-party sources whose insecure (skip-verify) nodes the user explicitly allowed.
     /// Insecure nodes are otherwise skipped, and they NEVER join `auto`.
     pub insecure_sources: BTreeSet<String>,
+    /// Node server name → IP resolved earlier through a foreign DoH (by IP, see the client's
+    /// `nodepin`). A pinned node is generated with the IP as `server`; TLS SNI / WS Host keep the
+    /// name. Unpinned names fall back to `dns-bootstrap` (CN DoH) at connect time.
+    pub pinned_ips: BTreeMap<String, IpAddr>,
 }
 
 impl GenOptions {
@@ -101,6 +108,7 @@ impl GenOptions {
             pre_rules: Vec::new(),
             auto_sources: BTreeSet::new(),
             insecure_sources: BTreeSet::new(),
+            pinned_ips: BTreeMap::new(),
         }
     }
 }
@@ -303,12 +311,14 @@ fn tls_json(t: &Tls, server: &str) -> Value {
     tls
 }
 
-fn transport_json(ob: &mut Value, t: &Transport) {
+/// `pinned_host`: the node's server name when `server` was replaced by a pinned IP, so the WS
+/// Host header still names the site (CDN fronting keeps working).
+fn transport_json(ob: &mut Value, t: &Transport, pinned_host: Option<&str>) {
     match t {
         Transport::Tcp => {}
         Transport::Ws { path, host, max_early_data } => {
             let mut v = json!({ "type": "ws", "path": path });
-            if let Some(h) = host {
+            if let Some(h) = host.as_deref().or(pinned_host) {
                 v["headers"] = json!({ "Host": h });
             }
             if let Some(ed) = max_early_data {
@@ -324,11 +334,15 @@ fn transport_json(ob: &mut Value, t: &Transport) {
 }
 
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
-    let base = |ty: &str| {
-        json!({
+    let pin = if n.server.parse::<IpAddr>().is_ok() { None } else { opts.pinned_ips.get(&n.server.to_ascii_lowercase()) };
+    let pinned_host = pin.map(|_| n.server.as_str());
+    let base = |ty: &str| match pin {
+        // IP: nothing to resolve at connect time (no domain_resolver needed)
+        Some(ip) => json!({ "type": ty, "tag": n.name, "server": ip.to_string(), "server_port": n.port }),
+        None => json!({
             "type": ty, "tag": n.name, "server": n.server, "server_port": n.port,
             "domain_resolver": { "server": DNS_BOOTSTRAP },
-        })
+        }),
     };
     match &n.kind {
         NodeKind::Vless { uuid, flow, security, transport } => {
@@ -357,7 +371,7 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
                     });
                 }
             }
-            transport_json(&mut ob, transport);
+            transport_json(&mut ob, transport, pinned_host);
             Ok(ob)
         }
         NodeKind::Vmess { uuid, alter_id, cipher, tls, transport } => {
@@ -369,14 +383,14 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             if let Some(t) = tls {
                 ob["tls"] = tls_json(t, &n.server);
             }
-            transport_json(&mut ob, transport);
+            transport_json(&mut ob, transport, pinned_host);
             Ok(ob)
         }
         NodeKind::Trojan { password, tls, transport } => {
             let mut ob = base("trojan");
             ob["password"] = json!(password);
             ob["tls"] = tls_json(tls, &n.server);
-            transport_json(&mut ob, transport);
+            transport_json(&mut ob, transport, pinned_host);
             Ok(ob)
         }
         NodeKind::Shadowsocks { method, password } => {

@@ -432,3 +432,38 @@ fn audit_reports_dns_leaks() {
     })
     .is_empty());
 }
+
+/// Review item 4: node server names pinned to IPs (resolved earlier via foreign DoH) are written
+/// as IPs with SNI / WS Host kept; unpinned names still use the bootstrap resolver.
+#[test]
+fn pinned_node_ips() {
+    use std::net::IpAddr;
+    let r = parse_subscription(include_str!("fixtures/all_protocols.txt")).unwrap();
+    let hosts: Vec<String> = r.nodes.iter().filter(|n| n.server.parse::<IpAddr>().is_err()).map(|n| n.server.clone()).collect();
+    assert!(hosts.len() >= 2, "fixture has named servers");
+    let mut o = opts("1.14.4");
+    let pinned = &hosts[0];
+    o.pinned_ips.insert(pinned.to_ascii_lowercase(), "198.51.100.77".parse().unwrap());
+    let g = generate(&r.nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    let obs = g.config["outbounds"].as_array().unwrap();
+    let mut seen_pinned = false;
+    for n in &r.nodes {
+        let Some(ob) = obs.iter().find(|o| o["tag"] == n.name.as_str()) else { continue };
+        if &n.server == pinned {
+            seen_pinned = true;
+            assert_eq!(ob["server"], "198.51.100.77");
+            assert!(ob.get("domain_resolver").is_none());
+            if ob["tls"]["enabled"] == true && ob["tls"]["reality"].is_null() {
+                assert!(ob["tls"]["server_name"].as_str().is_some_and(|s| s.parse::<IpAddr>().is_err()), "SNI keeps a name: {ob}");
+            }
+            if ob["transport"]["type"] == "ws" {
+                assert!(ob["transport"]["headers"]["Host"].is_string(), "WS Host kept: {ob}");
+            }
+        } else if n.server.parse::<IpAddr>().is_err() {
+            assert_eq!(ob["server"], n.server.as_str());
+            assert_eq!(ob["domain_resolver"]["server"], "dns-bootstrap");
+        }
+    }
+    assert!(seen_pinned);
+}
