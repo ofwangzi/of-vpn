@@ -29,10 +29,12 @@ pub mod secrets;
 pub mod singbox;
 pub mod subscription;
 pub mod upload;
+pub mod user_error;
 pub mod version;
 
 pub use error::{Error, Result};
 pub use node::{Insecure, Node, NodeKind, Transport, VlessSecurity};
+pub use user_error::UserError;
 
 /// The sing-box release this client is built and tested against (must match
 /// `scripts/assets.lock`). Decided: 1.14.4 stable. Hysteria2 is pinned via

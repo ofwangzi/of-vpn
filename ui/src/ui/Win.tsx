@@ -126,7 +126,7 @@ export function VersionStatus({ appVersion, coreVersion, service, stacked = fals
   );
   return (
     <span className={`tnum ${stacked ? 'flex flex-col gap-0.5' : 'inline-flex items-center gap-2'}`}>
-      <span className="whitespace-nowrap">{appVersion} · 内核 {coreVersion}</span>
+      <span className="whitespace-nowrap">{appVersion} · 连接组件 {coreVersion}</span>
       {status}
     </span>
   );

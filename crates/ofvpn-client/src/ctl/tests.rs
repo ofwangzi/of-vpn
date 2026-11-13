@@ -22,6 +22,9 @@ impl EventSink for Sink {
 struct FakeSvc {
     rules: PathBuf,
     started: Mutex<Vec<Value>>,
+    /// Counts `Request::Stop`. A failed retry while `conn == down` must not increment this.
+    /// That regression is left for a follow-up test; this counter is the hook.
+    stops: AtomicUsize,
 }
 impl CoreBackend for FakeSvc {
     fn call(&self, req: &Request) -> Result<Response, String> {
@@ -31,6 +34,10 @@ impl CoreBackend for FakeSvc {
                 ofvpn_service::supervisor::validate_config(config, &self.rules)?;
                 self.started.lock().unwrap().push(config.clone());
                 Response::Error { message: "fake service: validated, not started".into() }
+            }
+            Request::Stop => {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Response::Status(CoreStatus::default())
             }
             _ => Response::Status(CoreStatus::default()),
         })
@@ -42,10 +49,21 @@ impl CoreBackend for FakeSvc {
 
 fn mk(dir: &std::path::Path) -> (Ctl, Arc<Sink>, Arc<FakeSvc>) {
     let sink = Arc::new(Sink::default());
-    let svc = Arc::new(FakeSvc { rules: dir.join("install").join("rules"), started: Mutex::new(vec![]) });
+    let svc = Arc::new(FakeSvc {
+        rules: dir.join("install").join("rules"),
+        started: Mutex::new(vec![]),
+        stops: AtomicUsize::new(0),
+    });
     let ctl = Ctl::new(
-        Paths { config_dir: dir.join("cfg"), install_dir: dir.join("install"), app_exe: dir.join("install").join("ofvpn.exe") },
-        Secrets { small: Box::new(FileStore::new(dir.join("small.json"))), big: Box::new(FileStore::new(dir.join("big.json"))) },
+        Paths {
+            config_dir: dir.join("cfg"),
+            install_dir: dir.join("install"),
+            app_exe: dir.join("install").join("ofvpn.exe"),
+        },
+        Secrets {
+            small: Box::new(FileStore::new(dir.join("small.json"))),
+            big: Box::new(FileStore::new(dir.join("big.json"))),
+        },
         svc.clone(),
         sink.clone(),
     );
@@ -66,7 +84,7 @@ fn links() -> String {
         "trojan://fakepw@t.example.com:443?sni=t.example.com#东京 01\n\
          trojan://fakepw@t2.example.com:443?allowInsecure=1#香港 02\n\
          hysteria2://fakepw@hy.example.com:443?sni=hy.example.com#新加坡 03\n\
-         wireguard://x@203.0.113.9:51820#WG"
+         wireguard://x@203.0.113.9:51820#WG",
     )
 }
 
@@ -93,8 +111,11 @@ fn preview_and_import_third_party() {
     assert_eq!(p.format, "Clash YAML");
     assert_eq!(p.skipped, vec!["SSR"]);
     assert_eq!(p.ignored, vec!["DNS", "分流规则"]);
-    // own must be an https URL
-    assert!(ctl.import(&links(), true, None).is_err());
+    // own must be an https URL, and the error the UI sees is the Chinese sentence only
+    let err = ctl.import(&links(), true, None).unwrap_err();
+    assert_eq!(err.code, "OWN_NEEDS_URL");
+    assert!(serde_json::to_value(&err).unwrap().get("detail").is_none());
+    assert!(!err.msg.contains("http"));
     ctl.import(&links(), false, Some("朋友分享".into())).unwrap();
     ctl.import(YAML, false, None).unwrap();
     let st = ctl.state();
@@ -109,7 +130,9 @@ fn preview_and_import_third_party() {
     assert!(sink.states.load(Ordering::SeqCst) > 0);
     // insecure node cannot be selected until allowed
     let bad = ins[0].id.clone();
-    assert!(ctl.select_node(Some(bad.clone())).is_err());
+    let err = ctl.select_node(Some(bad.clone())).unwrap_err();
+    assert_eq!(err.code, "LINE_INSECURE");
+    assert!(!err.to_string().contains("insecure"));
     let sid = st.nodes.iter().find(|n| n.id == bad).unwrap().src.clone();
     ctl.set_source(&sid, &json!({"allowInsecure": true})).unwrap();
     ctl.select_node(Some(bad)).unwrap();
@@ -177,7 +200,15 @@ fn connect_builds_service_valid_config() {
     assert_eq!(rule["outbound"], "direct");
     assert_eq!(rule["port"], json!([443]));
     assert_eq!(ctl.state().conn, "off");
-    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "连接失败"));
+    assert_eq!(svc.stops.load(Ordering::SeqCst), 1, "a failed first connect still stops the core");
+    let toasts = sink.toasts.lock().unwrap();
+    let fail = toasts.iter().find(|t| t.tone == "bad").expect("failure toast");
+    assert_eq!(fail.title, ofvpn_core::user_error::msg("CORE_START_FAILED"));
+    assert!(fail.description.is_none());
+    for t in toasts.iter() {
+        let blob = format!("{} {}", t.title, t.description.as_deref().unwrap_or(""));
+        assert!(!blob.contains("fake service") && !blob.contains("skipped:") && !blob.contains("不会回落"), "{blob}");
+    }
 }
 
 #[test]
@@ -209,7 +240,9 @@ fn mask_and_settings_patch() {
     assert!(!ctl.state().settings["syncSub"].as_bool().unwrap());
     ctl.set_settings(&json!({"syncSub": true})).unwrap();
     assert!(ctl.state().settings["syncSub"].as_bool().unwrap());
-    assert!(ctl.save_upload_key(Some("short".into())).is_err());
+    let err = ctl.save_upload_key(Some("short".into())).unwrap_err();
+    assert_eq!(err.code, "UPLOAD_KEY_FORMAT");
+    assert!(!err.msg.to_ascii_lowercase().contains("hex"));
     ctl.save_upload_key(Some("ab".repeat(32))).unwrap();
     assert!(ctl.state().has_upload_key);
 }
@@ -249,7 +282,13 @@ fn full_client_configs_validate() {
         let sid = ctl.state().sources.iter().find(|s| !s.own).unwrap().id.clone();
         ctl.set_source(&sid, &json!({"auto": true, "allowInsecure": true})).unwrap();
         if isp {
-            let cfg = IspSettings { enabled: true, protocol: "socks".into(), server: "203.0.113.10".into(), port: 1080, username: "demo".into() };
+            let cfg = IspSettings {
+                enabled: true,
+                protocol: "socks".into(),
+                server: "203.0.113.10".into(),
+                port: 1080,
+                username: "demo".into(),
+            };
             ctl.save_isp(cfg, Some("fake-isp-pw".into())).unwrap();
         }
         let st = ctl.state();

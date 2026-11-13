@@ -201,16 +201,44 @@ impl Supervisor {
     }
 
     fn spawn(&self) -> Result<Child, String> {
-        command(&self.cfg.singbox)
+        let mut child = command(&self.cfg.singbox)
             .args(["run", "--disable-color", "-c"])
             .arg(self.config_path())
             .arg("-D")
             .arg(&self.cfg.work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("spawn core: {e}"))
+            .map_err(|e| format!("spawn core: {e}"))?;
+        if let Some(err) = child.stderr.take() {
+            let me = self.clone();
+            std::thread::spawn(move || me.consume_stderr(err));
+        }
+        Ok(child)
+    }
+
+    /// Keeps a short tail only to notice a Hysteria2 pin mismatch. The raw log is not returned
+    /// to the UI; a stable marker is stored on the status for the client to classify.
+    fn consume_stderr(&self, mut err: std::process::ChildStderr) {
+        let mut acc = String::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match err.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.len() > 4096 {
+                        let drain = acc.len() - 4096;
+                        acc.drain(..drain);
+                    }
+                    if ofvpn_core::user_error::is_hy2_pin_mismatch(&acc) {
+                        let mut g = self.inner.lock().unwrap();
+                        g.status.last_error = Some("certificate public key sha256 mismatch".into());
+                    }
+                }
+            }
+        }
     }
 
     /// Connect, or switch to a new config while connected.
@@ -238,6 +266,9 @@ impl Supervisor {
         if !check.status.success() {
             let _ = std::fs::remove_file(&staged);
             let msg = String::from_utf8_lossy(&check.stderr);
+            if ofvpn_core::user_error::is_hy2_pin_mismatch(&msg) {
+                return Err("certificate public key sha256 mismatch".into());
+            }
             return Err(format!("sing-box check failed: {}", msg.lines().last().unwrap_or("").trim()));
         }
         // Arm before the core (re)starts: from here on, only sing-box itself, the tunnel,

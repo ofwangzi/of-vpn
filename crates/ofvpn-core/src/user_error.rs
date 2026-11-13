@@ -1,0 +1,475 @@
+//! User-facing errors. `code` is a stable English id, `msg` is the one Chinese sentence
+//! shown in the UI, and `detail` is for logs only.
+//!
+//! [`all`] is the whole table in one slice so a test or CI job can walk every code.
+//! Serialization (what Tauri sends) is only `code` and `msg`.
+
+use serde::ser::{Serialize, SerializeStruct, Serializer};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorSpec {
+    pub code: &'static str,
+    pub msg: &'static str,
+}
+
+/// `N` in [`LINES_SKIPPED`] is the count placeholder. [`lines_skipped`] substitutes it.
+pub const LINES_SKIPPED: &str = "LINES_SKIPPED";
+
+const ERRORS: &[ErrorSpec] = &[
+    ErrorSpec { code: "SUB_TOKEN_INVALID", msg: "订阅已失效，请联系订阅提供方" },
+    ErrorSpec { code: "SUB_TEMP_DENIED", msg: "订阅服务器暂时拒绝访问，请稍后再试" },
+    ErrorSpec { code: "SUB_NOT_FOUND", msg: "订阅链接已失效" },
+    ErrorSpec { code: "SUB_SERVER_ERROR", msg: "订阅服务器暂时出问题了，稍后再试" },
+    ErrorSpec {
+        code: "SUB_REJECTED", msg: "订阅服务器拒绝了，订阅可能已过期或链接不对。请向提供方确认"
+    },
+    ErrorSpec {
+        code: "SUB_UNREACHABLE",
+        msg: "连不上订阅服务器。请检查网络；如果需要先连 VPN 才能打开，请先连接再更新",
+    },
+    ErrorSpec { code: "SUB_URL_INCOMPLETE", msg: "链接不完整，请重新复制" },
+    ErrorSpec { code: "SUB_URL_NOT_HTTPS", msg: "请用 https 开头的链接" },
+    ErrorSpec {
+        code: "SUB_UNRECOGNIZED", msg: "没认出这是订阅内容。请确认复制的是订阅链接或线路链接"
+    },
+    ErrorSpec { code: "SUB_NOT_OFVPN", msg: "这不是 ofVPN 官方订阅，请取消勾选后再导入" },
+    ErrorSpec {
+        code: "NO_USABLE_LINES", msg: "没有能用的线路。请先导入订阅，或者打开已停用的订阅"
+    },
+    ErrorSpec {
+        code: "NO_AUTO_LINE", msg: "没有可以自动选择的线路。请手动选一条，或者在订阅里打开『参与自动选择』"
+    },
+    ErrorSpec { code: "CORE_TOO_OLD", msg: "需要更新 ofVPN 才能用这条线路" },
+    ErrorSpec {
+        code: "KILLSWITCH_AUDIT", msg: "安全检查没通过，为了保护你没有连接。请更新或重新安装 ofVPN"
+    },
+    ErrorSpec {
+        code: "CORE_HASH_MISMATCH", msg: "连接组件文件被改动或损坏，为了安全已停止。请重新安装 ofVPN"
+    },
+    ErrorSpec {
+        code: "CORE_START_FAILED", msg: "连接组件没能启动。请重启电脑后再试；还不行请导出诊断信息"
+    },
+    ErrorSpec {
+        code: "PROTECTION_PAUSED", msg: "所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。"
+    },
+    ErrorSpec { code: "SERVICE_NOT_RUNNING", msg: "连接组件没在运行" },
+    ErrorSpec { code: "SERVICE_IPC", msg: "连接组件出了点问题，请再试一次" },
+    ErrorSpec { code: "SERVICE_INSTALL_DENIED", msg: "需要你允许安装连接组件" },
+    ErrorSpec { code: "SERVICE_INSTALL_FAILED", msg: "连接组件没能安装，请再试一次" },
+    ErrorSpec {
+        code: "WIN_ACCOUNT", msg: "没能读取当前 Windows 账户信息，请用自己的账户登录后再试"
+    },
+    ErrorSpec { code: "AUTOSTART_FAILED", msg: "开机启动没设置成功，请再试一次" },
+    ErrorSpec { code: "CLIPBOARD_FAILED", msg: "复制没成功，请再点一次" },
+    ErrorSpec { code: "UPLOAD_KEY_WRONG", msg: "测速结果没能上传：上传密钥不对" },
+    ErrorSpec { code: "UPLOAD_KEY_MISSING", msg: "还没有上传密钥，请先在高级里保存" },
+    ErrorSpec { code: "UPLOAD_FAILED", msg: "上传没成功" },
+    ErrorSpec { code: "UPLOAD_KEY_FORMAT", msg: "上传密钥格式不对，请完整复制管理员给你的密钥" },
+    ErrorSpec {
+        code: "SECRET_STORE", msg: "没能把信息安全保存到本机，请重试；还不行请重启电脑"
+    },
+    ErrorSpec { code: "SETTINGS_CORRUPT", msg: "设置文件损坏了，请在设置里『恢复默认设置』" },
+    ErrorSpec { code: "SETTINGS_NOT_APPLIED", msg: "刚才的修改没生效，仍在用之前的设置" },
+    ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书已更新，请刷新订阅" },
+    ErrorSpec { code: LINES_SKIPPED, msg: "有 N 条线路这次用不了，已略过" },
+    ErrorSpec { code: "NO_SUCH_LINE", msg: "没有这条线路" },
+    ErrorSpec {
+        code: "LINE_INSECURE", msg: "这条线路不安全（无法确认对方服务器身份），已略过"
+    },
+    ErrorSpec { code: "LINE_NO_PIN", msg: "这条线路无法确认对方服务器身份，已略过" },
+    ErrorSpec { code: "NO_SUCH_SUB", msg: "没有这个订阅" },
+    ErrorSpec { code: "CANNOT_CHANGE", msg: "这项不能这样改" },
+    ErrorSpec { code: "NO_SUB_URL", msg: "没有订阅链接" },
+    ErrorSpec { code: "REFRESH_KEPT_OLD", msg: "订阅里没有能用的线路，仍用之前的" },
+    ErrorSpec { code: "OWN_NEEDS_URL", msg: "自己的订阅需要填写订阅链接" },
+    ErrorSpec { code: "EMPTY_INPUT", msg: "请先粘贴订阅链接或线路链接" },
+    ErrorSpec { code: "NO_OWN_SUB", msg: "请先导入自己的 ofVPN 订阅" },
+    ErrorSpec { code: "ISP_INPUT", msg: "请把地址和端口填完整" },
+    ErrorSpec { code: "CF_EMPTY", msg: "没有测到能用的地址，请检查网络后再试" },
+    ErrorSpec { code: "SWITCH_FAILED", msg: "没能换到这条线路，它这次用不了" },
+    ErrorSpec { code: "UNKNOWN", msg: "出了点问题，请再试一次" },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserError {
+    pub code: &'static str,
+    pub msg: String,
+    /// Log only. Never serialized to the UI.
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    General,
+    Subscription,
+    Upload,
+    Core,
+}
+
+impl UserError {
+    pub fn from_code(code: &'static str, detail: impl Into<String>) -> Self {
+        let spec = get(code).unwrap_or_else(|| get("UNKNOWN").expect("UNKNOWN"));
+        UserError { code: spec.code, msg: spec.msg.to_string(), detail: detail.into() }
+    }
+}
+
+impl std::fmt::Display for UserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl Serialize for UserError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("UserError", 2)?;
+        s.serialize_field("code", self.code)?;
+        s.serialize_field("msg", &self.msg)?;
+        s.end()
+    }
+}
+
+/// Every code, in table order. CI walks this.
+pub fn all() -> &'static [ErrorSpec] {
+    ERRORS
+}
+
+pub fn get(code: &str) -> Option<&'static ErrorSpec> {
+    ERRORS.iter().find(|e| e.code == code)
+}
+
+pub fn msg(code: &str) -> &'static str {
+    get(code).map(|e| e.msg).unwrap_or("出了点问题，请再试一次")
+}
+
+pub fn lines_skipped(n: usize) -> UserError {
+    let spec = get(LINES_SKIPPED).expect("LINES_SKIPPED");
+    UserError { code: spec.code, msg: spec.msg.replace('N', &n.to_string()), detail: format!("skipped {n}") }
+}
+
+/// True when a sing-box log line is a Hysteria2 SPKI pin mismatch.
+/// Callers must not suggest turning certificate checks off.
+pub fn is_hy2_pin_mismatch(raw: &str) -> bool {
+    let l = raw.to_ascii_lowercase();
+    l.contains("certificate public key sha256 mismatch")
+        || l.contains("certificate_public_key_sha256 mismatch")
+        || (l.contains("public key") && l.contains("sha256") && l.contains("mismatch"))
+}
+
+pub fn classify(raw: &str) -> UserError {
+    classify_kind(raw, Kind::General)
+}
+
+pub fn classify_subscription(raw: &str) -> UserError {
+    classify_kind(raw, Kind::Subscription)
+}
+
+pub fn classify_upload(raw: &str) -> UserError {
+    classify_kind(raw, Kind::Upload)
+}
+
+pub fn classify_core(raw: &str) -> UserError {
+    classify_kind(raw, Kind::Core)
+}
+
+fn classify_kind(raw: &str, kind: Kind) -> UserError {
+    let s = raw.trim();
+    let l = s.to_ascii_lowercase();
+    if let Some(spec) = ERRORS.iter().find(|e| e.msg == s) {
+        return UserError { code: spec.code, msg: spec.msg.to_string(), detail: s.to_string() };
+    }
+    if s.starts_with("有 ") && s.ends_with("条线路这次用不了，已略过") {
+        return UserError { code: LINES_SKIPPED, msg: s.to_string(), detail: s.to_string() };
+    }
+    let code = pick_code(&l, kind);
+    UserError::from_code(code, s.to_string())
+}
+
+fn pick_code(l: &str, kind: Kind) -> &'static str {
+    if is_hy2_pin_mismatch(l) {
+        return "HY2_PIN_MISMATCH";
+    }
+    if l.contains("sha256 mismatch") || l.contains("refusing to run") {
+        return "CORE_HASH_MISMATCH";
+    }
+    if l.contains("kill-switch") || l.contains("断网保护检查未通过") {
+        return "KILLSWITCH_AUDIT";
+    }
+    if l.contains("no usable nodes") || l.contains("没有可用节点") {
+        return "NO_USABLE_LINES";
+    }
+    if l.contains("no node is eligible") || l.contains("eligible for automatic") {
+        return "NO_AUTO_LINE";
+    }
+    if l.contains("pinning needs") || l.contains("needs newer sing-box") {
+        return "CORE_TOO_OLD";
+    }
+    if l.contains("openprocesstoken") || l.contains("gettokeninformation") || l.contains("convertsidtostringsidw") {
+        return "WIN_ACCOUNT";
+    }
+    if l.contains("autostart:") {
+        return "AUTOSTART_FAILED";
+    }
+    if l.contains("clipboard busy") || l.contains("globalalloc") || l.contains("clipboard not available") {
+        return "CLIPBOARD_FAILED";
+    }
+    if l.contains("secret store error")
+        || l.contains("credread")
+        || l.contains("credwrite")
+        || l.contains("cryptprotect")
+        || l.contains("cryptunprotect")
+    {
+        return "SECRET_STORE";
+    }
+    if l.contains("ofvpn service not reachable")
+        || l.contains("核心服务没有响应")
+        || l.contains("service not reachable")
+    {
+        return "SERVICE_NOT_RUNNING";
+    }
+    if l.contains("ipc message too large") || l.contains("service closed connection") || l.contains("bad request") {
+        return "SERVICE_IPC";
+    }
+    if l.contains("core exited") || l.contains("core wait error") {
+        return "PROTECTION_PAUSED";
+    }
+    if l.contains("内核版本设置无效") || l.contains("bad coreversion") {
+        return "SETTINGS_CORRUPT";
+    }
+    if l.contains("管理员授权") {
+        return "SERVICE_INSTALL_DENIED";
+    }
+    if l.contains("核心服务安装失败") || l.contains("退出码") {
+        return "SERVICE_INSTALL_FAILED";
+    }
+    if l.contains("not an ofvpn subscription") || l.contains("not ofvpn format") {
+        return "SUB_NOT_OFVPN";
+    }
+    if l.contains("subscription url is malformed") || l.contains("订阅地址格式不对") {
+        return "SUB_URL_INCOMPLETE";
+    }
+    if l.contains("must use https") || l.contains("只支持 https") {
+        return "SUB_URL_NOT_HTTPS";
+    }
+    if l.contains("neither base64") || l.contains("not utf-8") || l.contains("decoded subscription is not") {
+        return "SUB_UNRECOGNIZED";
+    }
+    if l.contains("upload key must be hex")
+        || l.contains("bad upload key")
+        || l.contains("至少 32 位十六进制")
+        || (l.contains("32") && l.contains("hex"))
+    {
+        return "UPLOAD_KEY_FORMAT";
+    }
+    if l.contains("未设置上传密钥") || l.contains("upload key missing") {
+        return "UPLOAD_KEY_MISSING";
+    }
+    if l.contains("没有自己的订阅") {
+        return "NO_OWN_SUB";
+    }
+    if kind == Kind::Upload {
+        return upload_code(l);
+    }
+    if let Some(code) = http_code(l, kind) {
+        return code;
+    }
+    if l.contains("transport error") {
+        return if kind == Kind::Core { "CORE_START_FAILED" } else { "SUB_UNREACHABLE" };
+    }
+    if kind == Kind::Core
+        || l.contains("sing-box check")
+        || l.contains("spawn core")
+        || l.contains("cannot read core")
+        || l.contains("write config")
+        || l.contains("work dir")
+        || l.contains("clash_api")
+        || l.contains("clash api")
+        || l.contains("内核没有启动")
+    {
+        return "CORE_START_FAILED";
+    }
+    if l.contains("没有这个节点") || l.contains("没有这条线路") {
+        return "NO_SUCH_LINE";
+    }
+    if l.contains("没有这个订阅") {
+        return "NO_SUCH_SUB";
+    }
+    if l.contains("没有订阅地址") || l.contains("没有订阅链接") {
+        return "NO_SUB_URL";
+    }
+    "UNKNOWN"
+}
+
+fn upload_code(l: &str) -> &'static str {
+    if let Some((code, cf)) = http_status(l) {
+        if code == 401 || (code == 403 && !cf) {
+            return "UPLOAD_KEY_WRONG";
+        }
+        return "UPLOAD_FAILED";
+    }
+    if l.contains("密钥") || l.contains("unauthorized") || l.contains("forbidden") {
+        return "UPLOAD_KEY_WRONG";
+    }
+    "UPLOAD_FAILED"
+}
+
+fn http_code(l: &str, kind: Kind) -> Option<&'static str> {
+    let (code, cf) = http_status(l)?;
+    Some(match kind {
+        Kind::Core => "CORE_START_FAILED",
+        Kind::Upload => upload_code(l),
+        Kind::Subscription | Kind::General => map_sub_http(code, cf),
+    })
+}
+
+fn map_sub_http(code: u16, cf: bool) -> &'static str {
+    if code == 401 || (code == 403 && !cf) {
+        "SUB_TOKEN_INVALID"
+    } else if code == 403 && cf {
+        "SUB_TEMP_DENIED"
+    } else if code == 404 {
+        "SUB_NOT_FOUND"
+    } else if (500..600).contains(&code) {
+        "SUB_SERVER_ERROR"
+    } else if (400..500).contains(&code) {
+        "SUB_REJECTED"
+    } else {
+        "SUB_UNREACHABLE"
+    }
+}
+
+/// `server returned HTTP 403` / `server returned HTTP 403 cf-ray` / `clash api HTTP 500`.
+fn http_status(l: &str) -> Option<(u16, bool)> {
+    let key = l
+        .find("server returned http ")
+        .map(|i| &l[i + "server returned http ".len()..])
+        .or_else(|| l.find("clash api http ").map(|i| &l[i + "clash api http ".len()..]))?;
+    let digits: String = key.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let code: u16 = digits.parse().ok()?;
+    Some((code, key.contains("cf-ray")))
+}
+
+/// Short Chinese buckets for generator warnings. The English warning stays in `detail` / logs.
+pub fn warning_bucket(warning: &str) -> &'static str {
+    let l = warning.to_ascii_lowercase();
+    if is_hy2_pin_mismatch(&l) {
+        "线路证书已更新"
+    } else if l.contains("insecure") || l.contains("certificate verification") {
+        "不安全的线路"
+    } else if l.contains("pin") || l.contains("certificate") || l.contains("1.15") {
+        "无法确认服务器身份"
+    } else if l.contains("reserved") || l.contains("duplicate") {
+        "名称不可用"
+    } else if l.contains("isp") {
+        "固定出口只能走自己的线路"
+    } else {
+        "这次用不了"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_iterable_and_plain() {
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(all().len() >= 40, "table shrunk");
+        for e in all() {
+            assert!(seen.insert(e.code), "duplicate code {}", e.code);
+            assert!(!e.msg.is_empty(), "{}", e.code);
+            assert!(!e.msg.contains("http://") && !e.msg.contains("https://"), "{}", e.code);
+            let lower = e.msg.to_ascii_lowercase();
+            for bad in [
+                "parse error:",
+                "unsupported:",
+                "http error:",
+                "io error:",
+                "json error:",
+                "secret store error:",
+                "invalid input:",
+                "password=",
+                "token=",
+            ] {
+                assert!(!lower.contains(bad), "{} msg contains {bad}", e.code);
+            }
+        }
+        assert!(get("UNKNOWN").is_some());
+        assert_eq!(msg("SUB_TOKEN_INVALID"), "订阅已失效，请联系订阅提供方");
+        assert_eq!(msg("HY2_PIN_MISMATCH"), "线路证书已更新，请刷新订阅");
+        assert!(msg("PROTECTION_PAUSED").contains("点「断开」"));
+    }
+
+    #[test]
+    fn serialize_drops_detail() {
+        let u = UserError::from_code("SUB_TOKEN_INVALID", "http error: server returned HTTP 401 token=SECRET");
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["code"], "SUB_TOKEN_INVALID");
+        assert_eq!(v["msg"], "订阅已失效，请联系订阅提供方");
+        assert!(v.get("detail").is_none());
+        let s = v.to_string();
+        assert!(!s.contains("SECRET") && !s.contains("http error") && !s.contains("token"));
+        assert_eq!(u.to_string(), u.msg);
+    }
+
+    #[test]
+    fn maps_the_approved_table() {
+        let sub = |s: &str| classify_subscription(s);
+        assert_eq!(sub("http error: server returned HTTP 401").code, "SUB_TOKEN_INVALID");
+        assert_eq!(sub("http error: server returned HTTP 403").code, "SUB_TOKEN_INVALID");
+        assert_eq!(sub("http error: server returned HTTP 403 cf-ray").code, "SUB_TEMP_DENIED");
+        assert_eq!(sub("HTTP error: server returned HTTP 403 CF-Ray").code, "SUB_TEMP_DENIED");
+        assert_eq!(sub("http error: server returned HTTP 404").code, "SUB_NOT_FOUND");
+        assert_eq!(sub("http error: server returned HTTP 503").code, "SUB_SERVER_ERROR");
+        assert_eq!(sub("http error: server returned HTTP 429").code, "SUB_REJECTED");
+        assert_eq!(sub("http error: transport error (ConnectionFailed)").code, "SUB_UNREACHABLE");
+        assert_eq!(sub("invalid input: subscription URL is malformed").code, "SUB_URL_INCOMPLETE");
+        assert_eq!(sub("invalid input: subscription URL must use https").code, "SUB_URL_NOT_HTTPS");
+        assert_eq!(sub("parse error: subscription is neither base64 nor plain links").code, "SUB_UNRECOGNIZED");
+        assert_eq!(sub("parse error: decoded subscription is not UTF-8").code, "SUB_UNRECOGNIZED");
+        assert_eq!(classify("invalid input: no usable nodes").code, "NO_USABLE_LINES");
+        assert_eq!(classify("invalid input: no node is eligible for automatic selection").code, "NO_AUTO_LINE");
+        assert_eq!(
+            classify("unsupported: certificate pinning needs sing-box >= 1.15.0, core is 1.14.4").code,
+            "CORE_TOO_OLD"
+        );
+        assert_eq!(classify("断网保护检查未通过：strict_route").code, "KILLSWITCH_AUDIT");
+        assert_eq!(classify("kill-switch audit failed: no tun inbound").code, "KILLSWITCH_AUDIT");
+        assert_eq!(classify("core binary sha256 mismatch — refusing to run").code, "CORE_HASH_MISMATCH");
+        assert_eq!(classify_core("sing-box check failed: bad json").code, "CORE_START_FAILED");
+        assert_eq!(classify_core("cannot read core binary (NotFound)").code, "CORE_START_FAILED");
+        assert_eq!(classify_core("fake service: validated, not started").code, "CORE_START_FAILED");
+        assert_eq!(classify("core exited (exit status: 1)").code, "PROTECTION_PAUSED");
+        assert_eq!(classify("core wait error: broken pipe").code, "PROTECTION_PAUSED");
+        assert_eq!(classify("invalid input: ofVPN service not reachable (NotFound)").code, "SERVICE_NOT_RUNNING");
+        assert_eq!(classify("核心服务没有响应").code, "SERVICE_NOT_RUNNING");
+        assert_eq!(classify("invalid input: ipc message too large").code, "SERVICE_IPC");
+        assert_eq!(classify("invalid input: service closed connection").code, "SERVICE_IPC");
+        assert_eq!(classify("OpenProcessToken failed").code, "WIN_ACCOUNT");
+        assert_eq!(classify("GetTokenInformation failed").code, "WIN_ACCOUNT");
+        assert_eq!(classify("ConvertSidToStringSidW failed").code, "WIN_ACCOUNT");
+        assert_eq!(classify("autostart: 5").code, "AUTOSTART_FAILED");
+        assert!(!classify("autostart: 5").msg.contains('5'));
+        assert_eq!(classify("clipboard busy").code, "CLIPBOARD_FAILED");
+        assert_eq!(classify("GlobalAlloc failed").code, "CLIPBOARD_FAILED");
+        assert_eq!(classify_upload("http error: server returned HTTP 401").code, "UPLOAD_KEY_WRONG");
+        assert_eq!(classify_upload("http error: server returned HTTP 403").code, "UPLOAD_KEY_WRONG");
+        assert_eq!(classify_upload("http error: server returned HTTP 500").code, "UPLOAD_FAILED");
+        assert_eq!(classify_upload("http error: transport error (TimedOut)").code, "UPLOAD_FAILED");
+        assert_eq!(classify("invalid input: upload key must be hex").code, "UPLOAD_KEY_FORMAT");
+        assert_eq!(classify("上传密钥应为至少 32 位十六进制").code, "UPLOAD_KEY_FORMAT");
+        assert_eq!(classify("secret store error: CredWriteW failed (5)").code, "SECRET_STORE");
+        assert!(!classify("secret store error: CredWriteW failed (5)").msg.contains("Cred"));
+        assert_eq!(classify("内核版本设置无效").code, "SETTINGS_CORRUPT");
+        assert_eq!(classify("certificate public key sha256 mismatch").code, "HY2_PIN_MISMATCH");
+        assert_eq!(classify_core("tls: certificate_public_key_sha256 mismatch").code, "HY2_PIN_MISMATCH");
+        assert!(!classify("certificate public key sha256 mismatch").msg.contains("insecure"));
+        let skip = lines_skipped(3);
+        assert_eq!(skip.code, "LINES_SKIPPED");
+        assert_eq!(skip.msg, "有 3 条线路这次用不了，已略过");
+        assert_eq!(warning_bucket("node 'a': skipped: certificate verification disabled (insecure)"), "不安全的线路");
+        assert_eq!(
+            warning_bucket("node 'a': skipped: ISP exit only chains through own nodes"),
+            "固定出口只能走自己的线路"
+        );
+    }
+}
