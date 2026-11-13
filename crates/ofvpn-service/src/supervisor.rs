@@ -193,38 +193,73 @@ impl Supervisor {
     }
 
     fn spawn(&self) -> Result<Child, String> {
-        command(&self.cfg.singbox)
+        let mut child = command(&self.cfg.singbox)
             .args(["run", "--disable-color", "-c"])
             .arg(self.config_path())
             .arg("-D")
             .arg(&self.cfg.work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("spawn core: {e}"))
+            .map_err(|e| format!("spawn core: {e}"))?;
+        if let Some(err) = child.stderr.take() {
+            let me = self.clone();
+            std::thread::spawn(move || me.consume_stderr(err));
+        }
+        Ok(child)
+    }
+
+    /// Keeps a short tail only to notice a Hysteria2 pin mismatch. The raw log is not returned
+    /// to the UI; a stable marker is stored on the status for the client to classify.
+    fn consume_stderr(&self, mut err: std::process::ChildStderr) {
+        let mut acc = String::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match err.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.len() > 4096 {
+                        let drain = acc.len() - 4096;
+                        acc.drain(..drain);
+                    }
+                    if ofvpn_core::user_error::is_hy2_pin_mismatch(&acc) {
+                        let mut g = self.inner.lock().unwrap();
+                        g.status.last_error = Some("certificate public key sha256 mismatch".into());
+                    }
+                }
+            }
+        }
     }
 
     pub fn start(&self, config: Value) -> Result<CoreStatus, String> {
-        // Validate before touching the running core: a rejected config must not tear down a
-        // working tunnel (that would briefly un-block traffic).
+        // Validate, hash-check and `sing-box check` BEFORE stopping a running core. A rejected
+        // config must not tear down a working tunnel (that would drop the pause-protection).
         validate_config(&config, &self.cfg.rules_dir)?;
-        self.stop();
         let version = self.verify_binary()?;
         std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| format!("work dir: {e}"))?;
         let path = self.config_path();
-        std::fs::write(&path, serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?)
+        let staged = self.cfg.work_dir.join("config.check.json");
+        std::fs::write(&staged, serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?)
             .map_err(|e| format!("write config: {e}"))?;
-        let check = command(&self.cfg.singbox)
-            .arg("check")
-            .arg("-c")
-            .arg(&path)
-            .output()
-            .map_err(|e| format!("sing-box check: {e}"))?;
+        let check = command(&self.cfg.singbox).arg("check").arg("-c").arg(&staged).output().map_err(|e| {
+            let _ = std::fs::remove_file(&staged);
+            format!("sing-box check: {e}")
+        })?;
         if !check.status.success() {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&staged);
             let msg = String::from_utf8_lossy(&check.stderr);
+            if ofvpn_core::user_error::is_hy2_pin_mismatch(&msg) {
+                return Err("certificate public key sha256 mismatch".into());
+            }
             return Err(format!("sing-box check failed: {}", msg.lines().last().unwrap_or("").trim()));
+        }
+        self.stop();
+        if std::fs::rename(&staged, &path).is_err() {
+            std::fs::write(&path, serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("write config: {e}"))?;
+            let _ = std::fs::remove_file(&staged);
         }
         let child = self.spawn()?;
         let gen = {

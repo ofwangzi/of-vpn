@@ -5,7 +5,8 @@ import { api, IS_MOCK } from '../backend';
 import { OrbBubble, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
 import { Wordmark } from '../ui/Wordmark';
 import { NodeGlideList } from '../ui/NodeGlideList';
-import { ConnStatus, ConnSwitch, DownBanner } from '../ui/shared';
+import { AUTO_ID } from '../copy';
+import { ConnStatus, ConnSwitch, DownBanner, Tip } from '../ui/shared';
 import { WorldMap } from '../ui/WorldMap';
 
 function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
@@ -18,29 +19,27 @@ function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
 }
 
 export default function Tray() {
-  const { t, mode, conn, test, node, nodes, extNodes, sources, nodeId, setNodeId, setView, view, uiStyle } = useApp();
+  const { t, mode, conn, test, node, nodes, extNodes, sources, selectedId, setNodeId, setView, view, uiStyle } = useApp();
   const live = conn === 'on';
   const speech = useOrbSpeech();
-  // quick switch: fastest usable node per own group + per enabled third-party source (+ the current one).
-  // Each row is prefixed with its source name; third-party sources not in auto get a gray latency tag (仅手动).
+  // quick switch: fastest lines by name, plus the manually chosen one. Protocol stays off the row.
   type Row = { id: string; label: string; ms: number | null; src: string };
-  const fastest = (xs: Row[]) => [...xs].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9))[0];
   const own = sources.find(s => s.own);
-  const ownRows: Row[] = nodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: `${n.city} · ${n.group}`, ms: n.ms, src: 'own' }));
-  const extRows: Row[] = extNodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: `${n.city} · ${n.proto}`, ms: n.ms, src: n.src }));
-  const groupsOwn = [...new Set(nodes.filter(n => !n.skipped).map(n => n.group))];
-  const best: Row[] = [
-    ...groupsOwn.map(g => fastest(ownRows.filter(r => nodes.find(n => n.id === r.id)?.group === g))),
-    ...sources.filter(s => !s.own && s.enabled).map(s => fastest(extRows.filter(r => r.src === s.id))).filter(Boolean),
-  ];
-  const cur = [...ownRows, ...extRows].find(r => r.id === nodeId);
+  const ownRows: Row[] = nodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: n.city, ms: n.ms, src: 'own' }));
+  const extRows: Row[] = extNodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: n.city, ms: n.ms, src: n.src }));
+  const ranked = [...ownRows, ...extRows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
+  const cur = ranked.find(r => r.id === selectedId);
+  const best = ranked.slice(0, 5);
   const pickN = (cur && !best.some(b => b.id === cur.id) ? [cur, ...best] : best).slice(0, 6);
   const srcOf = (id: string) => (id === 'own' ? own : sources.find(s => s.id === id));
-  const opts = pickN.map(r => {
-    const s = srcOf(r.src);
-    return { value: r.id, label: r.label, prefix: s?.name ?? '', dimTag: !!s && !s.own && !s.auto,
-      tag: conn === 'down' || r.ms == null ? undefined : `${r.ms} ms` };
-  });
+  const opts = [
+    { value: AUTO_ID, label: '自动选择（推荐）', prefix: '', dimTag: false, tag: selectedId == null ? '当前' : undefined },
+    ...pickN.map(r => {
+      const s = srcOf(r.src);
+      return { value: r.id, label: r.label, prefix: s?.name ?? '', dimTag: !!s && !s.own && !s.auto,
+        tag: conn === 'down' || r.ms == null ? undefined : `${r.ms} ms` };
+    }),
+  ];
   const dark = mode === 'dark';
   const os = orbStateOf(conn, test);
   const plate = dark ? 'rgba(22,23,28,0.62)' : 'rgba(255,253,248,0.68)';
@@ -70,17 +69,19 @@ export default function Tray() {
         {speech && <OrbBubble msg={speech} compact />}
         {conn === 'down' && <DownBanner compact />}
         <div className="rounded-[var(--r-card)] px-3 py-1" style={P}>
-          <InfoRow k="当前节点">{conn === 'down' ? '—' : `${node.city} · ${node.group}`}</InfoRow>
+          <InfoRow k="当前线路">{conn === 'down' || conn === 'off' ? '—' : node.city}</InfoRow>
           <InfoRow k="延迟">{live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} fontWeight={600} /></span> : '—'}</InfoRow>
-          <InfoRow k="出口 IP"><span className="tnum">{live ? node.exit : '—'}</span></InfoRow>
+          <InfoRow k="网站看到的 IP"><span className="tnum">{live ? node.exit : '—'}</span></InfoRow>
         </div>
         <div className="rounded-[var(--r-card)] px-1.5 pt-1.5 pb-1" style={P}>
-          <div className="mb-0.5 px-1.5 text-[11.5px] text-[var(--muted)]">快速切换</div>
-          <NodeGlideList options={opts} value={nodeId} onChange={setNodeId} accentColor={t.ok}
+          <Tip content="换一条线路，或改回自动"><div className="mb-0.5 px-1.5 text-[11.5px] text-[var(--muted)]">快速切换</div></Tip>
+          <NodeGlideList options={opts} value={selectedId ?? AUTO_ID} onChange={setNodeId} accentColor={t.ok}
             highlightColor={dark ? 'rgba(243,240,232,0.08)' : 'rgba(26,25,22,0.06)'} textColor={t.text} />
         </div>
-        <button onClick={() => (IS_MOCK || view !== 'tray' ? setView('main') : api.openMain())}
-          className="btn h-9 shrink-0 font-semibold" style={P}>打开主窗口</button>
+        <Tip content="打开完整窗口">
+          <button onClick={() => (IS_MOCK || view !== 'tray' ? setView('main') : api.openMain())}
+            className="btn h-9 w-full shrink-0 font-semibold" style={P}>打开主窗口</button>
+        </Tip>
       </div>
     </GlassSurface>
   );

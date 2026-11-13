@@ -11,6 +11,7 @@ mod chrome;
 use ofvpn_client::ctl::{AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg};
 use ofvpn_client::settings::IspSettings;
 use ofvpn_client::stats::Stats;
+use ofvpn_core::user_error::{self, UserError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -31,7 +32,13 @@ impl EventSink for Sink {
     }
 }
 
-type R<T> = Result<T, String>;
+type R<T> = Result<T, UserError>;
+
+fn task_err(e: impl std::fmt::Display) -> UserError {
+    let u = user_error::classify(&e.to_string());
+    log::warn!("task {}: {}", u.code, u.detail);
+    u
+}
 
 #[tauri::command]
 fn get_state(c: State<'_, Ctl>) -> AppState {
@@ -44,17 +51,17 @@ fn get_stats(c: State<'_, Ctl>) -> Stats {
 #[tauri::command]
 async fn preview_import(c: State<'_, Ctl>, input: String, own: bool) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.preview(&input, own)).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || c.preview(&input, own)).await.map_err(task_err)
 }
 #[tauri::command]
 async fn import_source(c: State<'_, Ctl>, input: String, own: bool, name: Option<String>) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.import(&input, own, name)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || c.import(&input, own, name)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn refresh_sources(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.refresh(id)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || c.refresh(id)).await.map_err(task_err)?
 }
 #[tauri::command]
 fn remove_source(c: State<'_, Ctl>, id: String) -> R<()> {
@@ -285,7 +292,13 @@ fn main() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = e {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        rect,
+                        ..
+                    } = e
+                    {
                         toggle_tray(tray.app_handle(), rect);
                     }
                 })
