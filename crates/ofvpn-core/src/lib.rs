@@ -34,10 +34,11 @@ pub mod version;
 pub use error::{Error, Result};
 pub use node::{Node, NodeKind, Transport, VlessSecurity};
 
-/// The sing-box release this client is built and tested against (must match the active
-/// `scripts/assets.lock`; switch with `scripts/use-core.sh`). 1.14.4 stable is the default
-/// candidate: Hysteria2 is pinned via `tls.certificate_public_key_sha256` (1.13+). The alternative
-/// 1.15.0-alpha.13 additionally supports `tls.certificate_sha256`. Final choice pending (Simon).
+/// The sing-box release this client is built and tested against (must match
+/// `scripts/assets.lock`). Decided: 1.14.4 stable. Hysteria2 is pinned via
+/// `tls.certificate_public_key_sha256` (1.13+). `tls.certificate_sha256` (full-cert pin) does not
+/// exist in 1.14, so nodes carrying only pinSHA256 are skipped with a notice (the generator keeps
+/// the version gate so a future core upgrade is a one-line change plus re-testing).
 pub const PINNED_SING_BOX_VERSION: &str = "1.14.4";
 
 #[cfg(test)]

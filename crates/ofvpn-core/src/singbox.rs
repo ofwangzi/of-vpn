@@ -1,4 +1,4 @@
-//! sing-box configuration generator (1.14.4 default core; 1.15-only fields are version-gated).
+//! sing-box configuration generator (pinned core: sing-box 1.14.4; newer-only fields are version-gated and never emitted for it).
 //!
 //! Layout of the generated config:
 //! * inbound `tun-in`: TUN with `auto_route` + `strict_route` (kill switch while the core runs).
@@ -53,7 +53,7 @@ pub struct GenOptions {
     pub urltest_tolerance: u32,
     pub tun_interface: String,
     pub tun_mtu: u32,
-    /// None = sing-box 1.15 built-in stack (the `stack` option is deprecated since 1.15).
+    /// None = omit `stack` (sing-box default). Valid on 1.14.4.
     pub tun_stack: Option<String>,
     pub isp_exit: Option<IspExit>,
     pub log_level: String,

@@ -1,10 +1,31 @@
 #!/usr/bin/env bash
-# Generates a config from the FAKE fixture subscription and validates it with the pinned
-# official sing-box binary (`sing-box check`). Requires scripts/fetch-assets.sh linux rules.
+# Generates configs from the FAKE fixtures and validates every one with the pinned official
+# sing-box binary (`sing-box check`, 1.14.4). Requires `scripts/fetch-assets.sh` (linux + rules).
+#   - CLI configs: each fixture subscription (base64, plain, all protocols), CF auto / none
+#   - client configs: the full controller path (own source with every protocol, CF optimized
+#     IPs, opted-in third-party source with an allowed insecure node; and the ISP-exit variant)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p out
-cargo run -q -p ofvpn-cli -- gen crates/ofvpn-core/tests/fixtures/sub_base64.txt \
-  --cf-ips 104.16.1.1,172.64.2.2 --rules "$PWD/assets/rules" -o out/sample-config.json
+export PATH="$HOME/.cargo/bin:$PATH"
+OUT="$PWD/out/check"; RULES="$PWD/assets/rules"
+rm -rf "$OUT"; mkdir -p "$OUT"
+FX=crates/ofvpn-core/tests/fixtures
+for f in sub_base64 sub_plain all_protocols; do
+  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf-ips 104.16.1.1,172.64.2.2 --rules "$RULES" -o "$OUT/cli-$f.json"
+  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf none --rules "$RULES" -o "$OUT/cli-$f-nocf.json"
+done
+OFVPN_DUMP_DIR="$OUT" cargo test -q -p ofvpn-client full_client_configs_validate >/dev/null
+# client configs point at the test's temp install dir; use the bundled rule sets instead
+python3 - "$OUT" "$RULES" <<'PY'
+import json, pathlib, re, sys
+out, rules = sys.argv[1:]
+for p in pathlib.Path(out).glob("client-*.json"):
+    s = re.sub(r'"[^"]*/rules/(geo(site|ip)-cn\.srs)"', lambda m: json.dumps(f"{rules}/{m.group(1)}"), p.read_text())
+    p.write_text(s)
+PY
 ./bin/sing-box version | head -1
-./bin/sing-box check -c out/sample-config.json && echo "sing-box check: OK"
+fail=0
+for c in "$OUT"/*.json; do
+  if ./bin/sing-box check -c "$c"; then echo "OK   $(basename "$c")"; else echo "FAIL $(basename "$c")"; fail=1; fi
+done
+exit $fail

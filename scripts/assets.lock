@@ -1,8 +1,8 @@
 # Pinned third-party assets. Format: <name> <url> <sha256>
-# ACTIVE core: sing-box 1.14.4 (stable; default candidate — Hy2 via certificate_public_key_sha256).
-# Alternative: scripts/assets-1.15.0-alpha.13.lock. To switch: `scripts/use-core.sh 1.15.0-alpha.13`
-# (copies that file here; the service build embeds whichever lock is active). Final choice: Simon.
-# sing-box official releases (SagerNet/sing-box), sha256 = GitHub release asset digest.
+# Core: sing-box 1.14.4 stable (decided by Simon 2026-11-13). Hy2 uses certificate_public_key_sha256 (1.13+).
+# sing-box official releases (SagerNet/sing-box). The release ships no SHA256SUMS; the sha256 below is the
+# GitHub Releases API asset `digest` (api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.4,
+# prerelease=false), re-verified 2026-11-13 and matching the downloaded files.
 sing-box-linux-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz 699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968
 sing-box-windows-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip 99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df
 # sha256 of the extracted executables (verified by fetch-assets.sh and, at runtime, by

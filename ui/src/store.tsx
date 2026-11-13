@@ -1,11 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { EXT_NODES, NODES, SOURCES, SAMPLE_INPUT, type ExtNode, type Node, type Source } from './data';
+import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Settings, type Stats, type UiSource } from './backend';
+import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
 
-export type Conn = 'off' | 'connecting' | 'on' | 'down';
+export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'analysis' | 'isp' | 'settings';
 export type View = 'main' | 'tray' | 'onboard';
-export type TestState = 'idle' | 'running' | 'done' | 'error';
+export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
 
 const q = new URLSearchParams(location.search);
@@ -13,8 +14,6 @@ const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
   const v = q.get(k) as T | null;
   return v && all.includes(v) ? v : d;
 };
-
-const DEMO_SINCE_S = 2 * 3600 + 14 * 60 + 36; // 02:14:36
 
 function useSystemDark() {
   const [dark, setDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
@@ -27,139 +26,179 @@ function useSystemDark() {
   return dark;
 }
 
+const GB = 1024 ** 3;
+export function relTime(s: number | null | undefined): string {
+  if (!s) return '从未';
+  const d = Math.max(0, Date.now() / 1000 - s);
+  if (d < 60) return '刚刚';
+  if (d < 3600) return `${Math.floor(d / 60)} 分钟前`;
+  if (d < 86400) return `${Math.floor(d / 3600)} 小时前`;
+  const t = new Date(s * 1000);
+  const hm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+  if (d < 2 * 86400) return `昨天 ${hm}`;
+  return `${t.getMonth() + 1}月${t.getDate()}日`;
+}
+const ymd = (s: number) => { const t = new Date(s * 1000); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; };
+
+function toSource(s: UiSource): Source {
+  const u = s.userinfo;
+  const used = u ? ((u.upload ?? 0) + (u.download ?? 0)) / GB : 0;
+  return {
+    id: s.id, name: s.name, own: s.own, format: s.format, url: s.masked, origin: s.origin, count: s.count, updated: relTime(s.updatedAt),
+    traffic: u?.total ? { used: Math.round(used * 10) / 10, total: Math.round((u.total / GB) * 10) / 10 } : undefined,
+    expire: u?.expire ? ymd(u.expire) : undefined,
+    enabled: s.enabled, auto: s.auto, allowInsecure: s.allowInsecure, insecureCount: s.insecureCount, lastError: s.lastError,
+    skipped: s.skipped ? `已跳过 ${s.skipped} 个${s.skippedLabels.length ? `（${s.skippedLabels.join('、')} 不支持）` : ''}` : undefined,
+  };
+}
+
+const EMPTY_NODE: Node = { id: '', city: '—', group: '—', ms: null, exit: '—', geo: [0, 0] };
+
 function useStore() {
-  const [themeMode, setThemeMode] = useState<'system' | Mode>(pick('theme', ['system', 'light', 'dark'] as const, 'system'));
+  const [st, setSt] = useState<AppState | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [themeOverride, setThemeOverride] = useState<'system' | Mode | null>(null);
+  const themeMode: 'system' | Mode = themeOverride ?? ((st?.settings.theme as 'system' | Mode | undefined) ?? 'system');
   const sysDark = useSystemDark();
   const mode: Mode = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode;
   const t: Tok = TOK[mode];
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
   const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'analysis', 'isp', 'settings'] as const, 'home'));
-  const [conn, setConn] = useState<Conn>(pick('conn', ['off', 'connecting', 'on', 'down'] as const, 'on'));
-  const [since, setSince] = useState(() => Date.now() - DEMO_SINCE_S * 1000);
-  const [nodeId, setNodeId] = useState('lax-r');
-  const [nodes, setNodes] = useState<Node[]>(NODES);
-  const [test, setTest] = useState<TestState>(pick('test', ['idle', 'running', 'done', 'error'] as const, 'idle'));
-  const [syncSub, setSyncSub] = useState(false);
-  const [weekly, setWeekly] = useState(true);
-  const [autostart, setAutostart] = useState(true);
-  const [isp, setIsp] = useState(q.get('isp') === '1');
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
-  const [speed, setSpeed] = useState({ up: 1.2, down: 8.6 });
+  const [speed, setSpeed] = useState({ up: 0, down: 0 });
+  const [visible, setVisible] = useState(!document.hidden);
   const tid = useRef(1);
-
-  // ── 多订阅 ──
-  const [sources, setSources] = useState<Source[]>(() => SOURCES.map(x => (x.id === 'xh' && q.get('insecure') === '1' ? { ...x, allowInsecure: true } : x)));
-  const [extNodes] = useState<ExtNode[]>(EXT_NODES);
-  const addQ = q.get('add') as keyof typeof SAMPLE_INPUT | null;
-  const [addOpen, setAddOpen] = useState<string | null>(addQ && addQ in SAMPLE_INPUT ? SAMPLE_INPUT[addQ] : null);
-  const [clip, setClip] = useState<string | null>(q.get('clip') === '1' ? SAMPLE_INPUT.url : null);
-  const clipSeen = useRef(new Set<string>());
-  const patchSource = useCallback((id: string, p: Partial<Source>) => setSources(ss => ss.map(x => (x.id === id ? { ...x, ...p } : x))), []);
-  // 剪贴板：只在窗口获得焦点时读一次，只弹提示，不自动导入，内容不写日志（原型里用示例链接模拟）
-  useEffect(() => {
-    const onFocus = () => {
-      const v = SAMPLE_INPUT.url; // 正式版：navigator.clipboard.readText() 一次
-      if (/^https?:\/\/\S+/.test(v) && !clipSeen.current.has(v)) { clipSeen.current.add(v); setClip(v); }
-    };
-    if (q.get('clipdemo') === '1') window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, []);
-
-  useEffect(() => {
-    document.documentElement.className = `theme-${mode}`;
-  }, [mode]);
-
-  // 1s 计时；页面隐藏时停下
-  useEffect(() => {
-    if (conn !== 'on') return;
-    let h: number | undefined;
-    const start = () => { if (!h) h = window.setInterval(() => setNow(Date.now()), 1000); };
-    const stop = () => { if (h) { clearInterval(h); h = undefined; } };
-    const vis = () => (document.hidden ? stop() : start());
-    start();
-    document.addEventListener('visibilitychange', vis);
-    return () => { stop(); document.removeEventListener('visibilitychange', vis); };
-  }, [conn]);
-
-  // 速度示例数据，每 2.5s 变一次
-  useEffect(() => {
-    if (conn !== 'on' || q.get('freeze') === '1') return;
-    const h = window.setInterval(() => {
-      if (document.hidden) return;
-      setSpeed(s => ({
-        up: Math.max(0.3, Math.round((s.up + (Math.random() - 0.5) * 0.6) * 10) / 10),
-        down: Math.max(1, Math.round((s.down + (Math.random() - 0.5) * 2.4) * 10) / 10),
-      }));
-    }, 2500);
-    return () => clearInterval(h);
-  }, [conn]);
 
   const toast = useCallback((x: Omit<Toast, 'id'>) => {
     const id = tid.current++;
     setToasts(ts => [...ts.slice(-2), { ...x, id }]);
   }, []);
   const dropToast = useCallback((id: number) => setToasts(ts => ts.filter(x => x.id !== id)), []);
-
-  const connTimer = useRef<number | undefined>(undefined);
-  const connect = useCallback(() => {
-    clearTimeout(connTimer.current);
-    setConn('connecting');
-    connTimer.current = window.setTimeout(() => {
-      setSince(Date.now());
-      setNow(Date.now());
-      setConn('on');
-    }, 1600);
+  /** run a backend call; errors become a toast (never logged with payloads) */
+  const toastRef = useRef(toast);
+  const call = useCallback(async function <T>(p: Promise<T>, errTitle = '操作失败'): Promise<T | undefined> {
+    try { return await p; } catch (e) { toastRef.current({ title: errTitle, description: String(e), tone: 'bad' }); return undefined; }
   }, []);
-  const disconnect = useCallback(() => {
-    clearTimeout(connTimer.current);
-    setConn('off');
-  }, []);
-  const allDown = useCallback(() => {
-    clearTimeout(connTimer.current);
-    setConn('down');
-    toast({ title: '所有节点不可用，已断开', description: '不会回落直连，流量已阻断', tone: 'bad' });
+
+  // ── backend subscription ──
+  useEffect(() => {
+    const offs = [
+      api.on('state', s => { setSt(s); setThemeOverride(null); }),
+      api.on('toast', x => toast(x)),
+      // clash /traffic is bytes per second → MB/s
+      api.on('traffic', x => setSpeed({ up: Math.round((x.up / 1048576) * 10) / 10, down: Math.round((x.down / 1048576) * 10) / 10 })),
+      api.on('visibility', v => setVisible(v)),
+    ];
+    api.getState().then(s => {
+      setSt(s);
+      // first run: no subscription yet → import page (unless a view was forced in the URL)
+      if (!q.get('view') && s.sources.length === 0) setView(v => (v === 'main' ? 'onboard' : v));
+    }, e => setLoadErr(String(e)));
+    const vis = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', vis);
+    return () => { offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
   }, [toast]);
 
-  const testTimer = useRef<number[]>([]);
-  const [tested, setTested] = useState<string[]>([]);
-  const runTest = useCallback(() => {
-    testTimer.current.forEach(clearTimeout);
-    testTimer.current = [];
-    setTest('running');
-    setTested([]);
-    const STEP = 480;
-    // 逐个节点测速：每行依次得到新延迟（Counter 翻动），未测到的行显示小转圈
-    NODES.forEach((n, i) => {
-      testTimer.current.push(window.setTimeout(() => {
-        setNodes(ns => ns.map(x => (x.id === n.id ? { ...x, ms: Math.max(28, Math.round(x.ms + (Math.random() - 0.55) * 14)) } : x)));
-        setTested(ts => [...ts, n.id]);
-      }, 600 + i * STEP));
-    });
-    testTimer.current.push(window.setTimeout(() => {
-      toast({ title: '已跳过 1 个 Hysteria2 节点', description: '证书指纹转换失败（hex → base64），其余节点正常', tone: 'warn' });
-    }, 2400));
-    testTimer.current.push(window.setTimeout(() => {
-      setTest('done');
-      toast({ title: '优选 IP 已更新', description: '仅测 Cloudflare 官方 IP 段，保留前 5 个', tone: 'ok' });
-    }, 600 + NODES.length * STEP + 300));
-  }, [toast]);
+  useEffect(() => { document.documentElement.className = `theme-${mode}`; }, [mode]);
 
-  const ispFail = useCallback(() => {
-    clearTimeout(connTimer.current);
-    setConn('down');
-    toast({ title: 'ISP 出口失败，已断开', description: '不会回落直连', tone: 'bad' });
-  }, [toast]);
+  const conn: Conn = st?.conn ?? 'off';
+  const since = st?.since ?? null;
 
-  const node = nodes.find(n => n.id === nodeId)!;
-  const elapsed = Math.max(0, Math.floor((now - since) / 1000));
+  // 1s timer for the elapsed clock; stopped while hidden
+  useEffect(() => {
+    if (conn !== 'on' || !visible) return;
+    setNow(Date.now());
+    const h = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(h);
+  }, [conn, visible]);
+  useEffect(() => { if (conn !== 'on') setSpeed({ up: 0, down: 0 }); }, [conn]);
+
+  // ── clipboard prompt: one read per window focus (in the backend); prompt only, never auto-import ──
+  const [clip, setClipRaw] = useState<ClipOffer | null>(null);
+  useEffect(() => {
+    if (view === 'tray') return;
+    const check = () => { api.clipboardCheck().then(o => { if (o) setClipRaw(o); }, () => {}); };
+    window.addEventListener('focus', check);
+    if (document.hasFocus() || q.get('clip') === '1') check();
+    return () => window.removeEventListener('focus', check);
+  }, [view]);
+  const [addOpen, setAddOpen] = useState<string | null>(() => {
+    const k = q.get('add') as 'yaml' | 'links' | 'url' | null;
+    return demo && k && k in demo.samples ? demo.samples[k] : null;
+  });
+  const dismissClip = useCallback(() => { setClipRaw(null); api.clipboardDismiss().catch(() => {}); }, []);
+  const takeClip = useCallback(async () => {
+    setClipRaw(null);
+    const text = await call(api.clipboardTake());
+    if (text) setAddOpen(text);
+  }, [call]);
+
+  // ── view models ──
+  const allNodes = st?.nodes ?? [];
+  const nodes: Node[] = useMemo(() => allNodes.filter(n => n.src === 'own').map(n => ({
+    id: n.id, city: n.city, group: n.group, ms: n.ms, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
+  })), [allNodes]);
+  const extNodes: ExtNode[] = useMemo(() => allNodes.filter(n => n.src !== 'own').map(n => ({
+    id: n.id, src: n.src, city: n.city, proto: n.proto, ms: n.ms, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
+  })), [allNodes]);
+  const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
+
+  const nodeId = st?.active ?? st?.selected ?? '';
+  const cur = allNodes.find(n => n.id === nodeId) ?? allNodes.find(n => n.src === 'own') ?? null;
+  const node: Node = cur
+    ? { id: cur.id, city: cur.city, group: cur.src === 'own' ? cur.group : `${sources.find(s => s.id === cur.src)?.name ?? '第三方'} · ${cur.proto}`, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
+    : EMPTY_NODE;
+  const elapsed = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
+
+  // ── actions ──
+  const setNodeId = useCallback((id: string) => { call(api.selectNode(id), '无法切换节点'); }, [call]);
+  const connect = useCallback(() => { call(api.connect(), '连接失败'); }, [call]);
+  const disconnect = useCallback(() => { call(api.disconnect(), '断开失败'); }, [call]);
+  const runTest = useCallback(() => { call(api.runTest(), '测速失败'); }, [call]);
+  const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p), '保存设置失败'); }, [call]);
+  const setThemeMode = useCallback((m: 'system' | Mode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
+  const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
+  const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
+  const setSchedule = useCallback((v: string) => setSettings({ schedule: v as Settings['schedule'] }), [setSettings]);
+  const setAutostart = useCallback((v: boolean) => setSettings({ autostart: v }), [setSettings]);
+  const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password), 'ISP 设置未保存')) !== undefined, [call]);
+  const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
+  const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p), '无法修改订阅'); }, [call]);
+  const removeSource = useCallback((id: string) => call(api.removeSource(id), '删除失败'), [call]);
+  const refreshSource = useCallback((id?: string) => call(api.refreshSources(id), '更新失败'), [call]);
+  const importSource = useCallback((input: string, own: boolean, name?: string) => api.importSource(input, own, name), []);
+  const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
+  const revealOwn = useCallback(() => api.revealOwn(), []);
+  const copySource = useCallback((id: string) => call(api.copySourceUrl(id), '复制失败'), [call]);
+  const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k), '上传密钥未保存')) !== undefined, [call]);
+  const clearSubscription = useCallback(() => call(api.clearSubscription()), [call]);
+  const resetConfig = useCallback(() => call(api.resetConfig()), [call]);
+  const clearLocalData = useCallback(() => call(api.clearLocalData()), [call]);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const loadStats = useCallback(() => { api.getStats().then(setStats, () => {}); }, []);
+
+  // mock-only demo controls (DemoPanel, screenshot automation). `demo` is null in production.
+  const setConn = useCallback((c: Conn) => demo?.setConn(c), []);
+  const allDown = useCallback(() => demo?.setConn('down'), []);
+  const ispFail = useCallback(() => demo?.ispFail(), []);
 
   return {
+    ready: st !== null, loadErr, raw: st,
     themeMode, setThemeMode, mode, t, view, setView, page, setPage, conn, setConn, connect, disconnect, allDown,
-    elapsed, node, nodeId, setNodeId, nodes, test, setTest, runTest, tested, syncSub, setSyncSub, weekly, setWeekly,
-    autostart, setAutostart, isp, setIsp, ispFail, toasts, toast, dropToast, speed,
-    sources, setSources, patchSource, extNodes, addOpen, setAddOpen, clip, setClip,
+    elapsed, node, nodeId, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, tested: st?.tested ?? [],
+    syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
+    schedule: st?.settings.schedule ?? 'off', setSchedule,
+    autostart: st?.settings.autostart ?? false, setAutostart,
+    isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
+    toasts, toast, dropToast, speed, visible,
+    sources, patchSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
+    extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip,
+    cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
+    hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
+    stats, loadStats, service: st?.service ?? 'unknown', coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
+    appVersion: st?.appVersion ?? '', groups: GROUPS,
   };
 }
 
@@ -167,7 +206,8 @@ export type Store = ReturnType<typeof useStore>;
 const Ctx = createContext<Store | null>(null);
 export function StoreProvider({ children }: { children: ReactNode }) {
   const s = useStore();
-  (window as unknown as { __app: Store }).__app = s; // 仅供截图 / 录屏自动化
+  // screenshot / recording automation hook — mock builds only (stripped from production)
+  if (IS_MOCK) (window as unknown as { __app: Store }).__app = s;
   return <Ctx.Provider value={s}>{children}</Ctx.Provider>;
 }
 export const useApp = () => useContext(Ctx)!;

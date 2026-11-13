@@ -1,5 +1,6 @@
 //! Minimal sing-box version parsing/comparison (major.minor.patch, pre-release ignored for
-//! feature gating: 1.15.0-alpha.N already ships `certificate_sha256`).
+//! feature gating). The shipped core is 1.14.4; `certificate_sha256` gating (1.15+) stays so
+//! the generator never emits a field the pinned core rejects.
 
 use std::cmp::Ordering;
 

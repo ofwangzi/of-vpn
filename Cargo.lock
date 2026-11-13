@@ -2136,12 +2136,12 @@ name = "ofvpn-app"
 version = "0.1.0"
 dependencies = [
  "log",
+ "ofvpn-client",
  "ofvpn-core",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
- "ureq",
  "windows-sys 0.59.0",
 ]
 

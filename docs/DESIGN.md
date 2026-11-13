@@ -24,7 +24,8 @@
    and stored with DPAPI. `access_control_allow_origin` is restricted to the Tauri origins; the UI
    should call the API from the Rust backend, not from the webview.
 2. **Official sing-box release only**, pinned version (`scripts/assets.lock`, currently
-   1.15.0-alpha.13), **sha256 verified** before use, both at build/bundle time
+   **sing-box 1.14.4 stable**, decided 2026-11-13; archive sha256 = GitHub Releases API asset digest,
+   since the release ships no SHA256SUMS), **sha256 verified** before use, both at build/bundle time
    (`scripts/fetch-assets.sh` fails closed) and by the service before launching the binary.
    No forks (e.g. no XHTTP builds).
 3. **Only the core is elevated**: sing-box runs under the Windows service; the UI runs as the
@@ -49,21 +50,32 @@ include raw links.
 * Node name = percent-decoded fragment (UTF-8, Chinese OK); duplicates get ` (2)`.
 * Unsupported/malformed lines are skipped with a warning.
 
-### Hysteria2 pin → `tls.certificate_sha256`
+### Hysteria2 pinning (core 1.14.4)
 
-`pinSHA256` is the hex SHA-256 of the server's DER certificate (colons optional). sing-box 1.15
-expects `certificate_sha256` as a list of **standard base64** of the raw 32-byte SHA-256 of the
-whole DER certificate (docs: `openssl x509 -outform der | openssl dgst -sha256 -binary | openssl enc -base64`;
-source: `option/tls.go` `badoption.Listable[[]byte]`, verified in `common/tls/std_client.go`
-`VerifyPinnedCertificate`, which hashes `rawCerts[0]` and replaces chain verification, so
-self-signed server certs work). This is **not** `certificate_public_key_sha256` (SPKI hash).
-If conversion fails, or the configured core is < 1.15, the node is skipped with a warning; we
-never fall back to `insecure`.
+* `pinPubSha256` = standard base64 (URL-encoded in the link) of SHA-256 over the server
+  certificate's **SubjectPublicKeyInfo**; must decode to 32 bytes (44 chars) or the node is
+  skipped. Emitted as `tls.certificate_public_key_sha256` (sing-box 1.13+). This pin replaces
+  chain, SAN/hostname and expiry checks, so our self-signed CN-only certificate works with
+  verification ON (experiment: `/workspace/hy2-pin-test/RESULTS.md`, wrong key/hash rejected).
+  Our server emits it only in the ofVPN format (`?fmt=ofvpn`, otherwise identical base64 link list).
+* `pinSHA256` = hex SHA-256 of the whole DER certificate → `tls.certificate_sha256`, which exists
+  only from sing-box 1.15. **On the pinned 1.14.4 a node with only `pinSHA256` is skipped with a
+  notice** ("证书指纹需要内核 1.15，已跳过"). The gate stays in the generator so a 1.14 config
+  never contains the field.
+* Policy, OUR subscription: Hy2 without a valid `pinPubSha256` → skipped (never insecure).
+* Policy, THIRD-PARTY subscriptions: no pin → normal CA verification (allowed);
+  `pinPubSha256` → used; only `pinSHA256` → skipped with notice; `insecure`/`skip-cert-verify`
+  → flagged red, skipped unless that subscription opted in, and never part of `auto`.
+* Tests: `crates/ofvpn-core/tests/integration.rs` (`hy2_policy_own`, `hy2_policy_third_party`,
+  `hy2_public_key_pin_on_stable`), `ofvpn-client` `full_client_configs_validate`.
 
 ## Generated sing-box config (`singbox`)
 
-* Inbound: TUN `tun-in`, `auto_route` + `strict_route`, MTU 9000, sing-box 1.15 default stack
-  (`stack` is deprecated in 1.15).
+* Inbound: TUN `tun-in`, `auto_route` + `strict_route`, MTU 9000, default stack (no `stack`
+  key). Only options valid in 1.14.4 are emitted; `scripts/check-config.sh` runs `sing-box check`
+  (1.14.4) on every sample config: CLI output for each fixture with/without CF IPs, and the full
+  client path (own source with vless-reality/ws/grpc, hysteria2, vmess, trojan, ss, tuic + CF
+  copies + an opted-in third-party source with an allowed insecure node; and the ISP-exit variant).
 * Outbounds: one per node; `auto` = urltest (gstatic generate_204, 5m, tolerance 50);
   `proxy` = selector [auto, nodes…] default auto; `direct`; optional `isp-exit`
   (socks/http, `detour: proxy`, off by default — when on, route.final = isp-exit).

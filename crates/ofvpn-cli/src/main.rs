@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   ofvpn parse <sub-file>
-//!   ofvpn gen <sub-file> [-o config.json] [--core 1.15.0] [--rules DIR] [--cf-ips a,b] [--cf auto|none|name1,name2] [--store secrets.json]
+//!   ofvpn gen <sub-file> [-o config.json] [--core 1.14.4] [--rules DIR] [--cf-ips a,b] [--cf auto|none|name1,name2] [--store secrets.json]
 //!   ofvpn fetch --store secrets.json [-o sub.txt]      (URL read from store key subscription_url)
 //!   ofvpn speedtest [--samples 200] [--top 5] [--ranges file]
 //!   ofvpn upload --base https://host --ips a,b --store secrets.json   (key from store key upload_key)

@@ -213,3 +213,70 @@ fn mask_and_settings_patch() {
     ctl.save_upload_key(Some("ab".repeat(32))).unwrap();
     assert!(ctl.state().has_upload_key);
 }
+
+/// Full client-side config (own source with every protocol + CF optimized IPs + ISP exit +
+/// an opted-in third-party source with an allowed insecure node). Validated by the real
+/// service check here; when OFVPN_DUMP_DIR is set the configs are written there so
+/// scripts/check-config.sh can run `sing-box check` (pinned 1.14.4) on them.
+#[test]
+fn full_client_configs_validate() {
+    let fixture = include_str!("../../../ofvpn-core/tests/fixtures/all_protocols.txt");
+    let pk = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc%3D";
+    let cert = "ec20fae9136d58b0f0e6ea1cd979730103a5b42b846b7c30d10ff97c124495d45"[..64].to_string();
+    let own_body = format!(
+        "{fixture}\nhysteria2://fakepw@203.0.113.5:443?sni=h2.example.com&pinSHA256={cert}#Hy2 certonly\n\
+         hysteria2://fakepw@203.0.113.6:443?sni=h3.example.com&pinPubSha256={pk}&insecure=1#Hy2 pinned+insecure"
+    );
+    for (variant, isp) in [("plain", false), ("isp", true)] {
+        let d = tmp(&format!("full-{variant}"));
+        let (ctl, _, svc) = mk(&d);
+        ctl.secrets.big.set(&key_body(OWN), &Secret::new(own_body.clone())).unwrap();
+        ctl.secrets.small.set(&key_url(OWN), &Secret::new("https://sub.example.invalid/sub/FAKE")).unwrap();
+        {
+            let mut g = ctl.lock();
+            g.settings.upsert_source(SourceMeta { id: OWN.into(), name: "ofVPN 自建".into(), ..Default::default() });
+            g.settings.cf_ips = vec![
+                CfIp { ip: "104.16.1.1".into(), ms: 30.0, mbps: None },
+                CfIp { ip: "172.64.2.2".into(), ms: 35.0, mbps: None },
+            ];
+        }
+        ctl.load_cached();
+        ctl.import(&links(), false, Some("朋友分享".into())).unwrap();
+        let sid = ctl.state().sources.iter().find(|s| !s.own).unwrap().id.clone();
+        ctl.set_source(&sid, &json!({"auto": true, "allowInsecure": true})).unwrap();
+        if isp {
+            let cfg = IspSettings { enabled: true, protocol: "socks".into(), server: "203.0.113.10".into(), port: 1080, username: "demo".into() };
+            ctl.save_isp(cfg, Some("fake-isp-pw".into())).unwrap();
+        }
+        let st = ctl.state();
+        assert!(st.nodes.iter().find(|n| n.name == "Hy2 certonly").unwrap().skipped, "pinSHA256-only skipped on 1.14");
+        assert_eq!(st.settings["coreVersion"], "1.14.4");
+        assert!(ctl.set_settings(&json!({"coreVersion": "1.15.0"})).is_err(), "core version is pinned");
+        ctl.connect();
+        for _ in 0..150 {
+            if ctl.state().conn == "off" && !svc.started.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let started = svc.started.lock().unwrap();
+        assert_eq!(started.len(), 1, "{variant}: config passed the real service validation");
+        let cfg = &started[0];
+        let s = cfg.to_string();
+        assert!(!s.contains("certificate_sha256\""), "no 1.15-only field");
+        assert!(s.contains("certificate_public_key_sha256"));
+        let obs = cfg["outbounds"].as_array().unwrap();
+        for t in ["vless", "vmess", "trojan", "shadowsocks", "tuic", "hysteria2"] {
+            assert!(obs.iter().any(|o| o["type"] == t), "{variant}: {t} generated");
+        }
+        // insecure third-party node exists (allowed) but never in auto
+        let auto = obs.iter().find(|o| o["tag"] == "auto").unwrap();
+        assert!(!auto["outbounds"].as_array().unwrap().iter().any(|t| t == "香港 02"));
+        // ISP exit: only our own nodes are generated (ISP account never goes via third parties)
+        assert_eq!(obs.iter().any(|o| o["tag"] == "香港 02"), !isp, "{variant}");
+        if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(format!("{dir}/client-{variant}.json"), serde_json::to_vec_pretty(cfg).unwrap()).unwrap();
+        }
+    }
+}

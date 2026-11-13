@@ -1,0 +1,67 @@
+// Mirrors crates/ofvpn-client/src/ctl.rs (serde camelCase). Keep in sync.
+export type Conn = 'off' | 'connecting' | 'on' | 'down';
+export type TestState = 'idle' | 'running' | 'done' | 'error';
+
+export interface UiNode {
+  id: string; name: string; city: string; group: string; proto: string; ms: number | null;
+  geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
+}
+export interface UserInfo { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null }
+export interface UiSource {
+  id: string; name: string; own: boolean; format: string; masked: string | null; origin: 'url' | 'inline' | string;
+  count: number; skipped: number; skippedLabels: string[]; updatedAt: number | null; userinfo: UserInfo | null;
+  enabled: boolean; auto: boolean; allowInsecure: boolean; insecureCount: number; lastError: string | null;
+}
+export interface CfIp { ip: string; ms: number; mbps: number | null }
+export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }
+export interface Settings { theme: 'system' | 'light' | 'dark'; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+  cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null }
+export interface AppState {
+  conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;
+  nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
+  cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
+  settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;
+  service: 'ok' | 'missing' | 'unknown' | string; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
+}
+export interface Preview { format: '订阅地址' | 'Clash YAML' | '分享链接' | '无法识别' | string; ok: number; protos: [string, number][];
+  skipped: string[]; insecure: number; ignored: string[]; error: string | null; suggestedName: string | null }
+export interface ClipOffer { kind: 'url' | 'links' | 'clash'; hint: string }
+export interface ToastMsg { title: string; description?: string; tone: 'ok' | 'warn' | 'bad' }
+export interface Hour { h: number; up: number; down: number; latSum: number; latN: number }
+export interface Failover { at: number; from: string; to: string; why: string }
+export interface Stats { hours: Hour[]; groupSecs: Record<string, number>; failover: Failover[] }
+
+export interface Events { state: AppState; toast: ToastMsg; traffic: { up: number; down: number }; visibility: boolean }
+
+export interface Api {
+  readonly kind: 'tauri' | 'mock';
+  getState(): Promise<AppState>;
+  getStats(): Promise<Stats>;
+  previewImport(input: string, own: boolean): Promise<Preview>;
+  importSource(input: string, own: boolean, name?: string): Promise<Preview>;
+  refreshSources(id?: string): Promise<void>;
+  removeSource(id: string): Promise<void>;
+  setSource(id: string, patch: Partial<{ name: string; enabled: boolean; auto: boolean; allowInsecure: boolean }>): Promise<void>;
+  revealOwn(): Promise<string>;
+  copySourceUrl(id: string): Promise<void>;
+  clearSubscription(): Promise<void>;
+  selectNode(id: string | null): Promise<void>;
+  connect(): Promise<void>;
+  disconnect(): Promise<void>;
+  runTest(): Promise<void>;
+  setSettings(patch: Partial<Settings>): Promise<void>;
+  saveIsp(isp: IspSettings, password?: string | null): Promise<void>;
+  saveUploadKey(key: string | null): Promise<void>;
+  resetConfig(): Promise<void>;
+  clearLocalData(): Promise<void>;
+  clipboardCheck(): Promise<ClipOffer | null>;
+  clipboardTake(): Promise<string | null>;
+  clipboardDismiss(): Promise<void>;
+  openMain(): Promise<void>;
+  hideWindow(): Promise<void>;
+  quitApp(): Promise<void>;
+  minimize(): Promise<void>;
+  toggleMaximize(): Promise<void>;
+  startDrag(): Promise<void>;
+  on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
+}

@@ -81,8 +81,10 @@ fn generates_safe_config() {
     let nodes = expand(&r.nodes, &CfSelection::Auto, &ips);
     assert_eq!(nodes.len(), 8);
     assert!(nodes.iter().any(|n| n.name == "CF-WS-优选1" && n.server == "104.16.1.1"));
-    let g = generate(&nodes, &opts("1.15.0")).unwrap();
-    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    let g = generate(&nodes, &opts("1.14.4")).unwrap();
+    // the fixture's Hy2 carries only pinSHA256 (full-cert pin): not supported by 1.14 → skipped
+    assert_eq!(g.warnings.len(), 1, "{:?}", g.warnings);
+    assert!(g.warnings[0].contains("美国-Hy2") && g.warnings[0].contains("1.15"));
     assert_eq!(audit(&g.config), Vec::<String>::new());
     let c = &g.config;
     let obs = c["outbounds"].as_array().unwrap();
@@ -90,10 +92,8 @@ fn generates_safe_config() {
     assert_eq!(cfws["server"], "104.16.1.1");
     assert_eq!(cfws["tls"]["server_name"], "cdn.example.com");
     assert_eq!(cfws["transport"]["headers"]["Host"], "cdn.example.com");
-    let hy = obs.iter().find(|o| o["type"] == "hysteria2").unwrap();
-    assert_eq!(hy["tls"]["certificate_sha256"][0], "7aD66RNtWLDw5uoc2HlzAQpbQrhGt8MNEP+XwhJJXUU=");
-    assert!(hy["tls"].get("insecure").is_none());
-    assert!(hy["tls"].get("certificate_public_key_sha256").is_none());
+    assert!(!obs.iter().any(|o| o["type"] == "hysteria2"));
+    assert!(!c.to_string().contains("certificate_sha256"), "1.15-only field emitted for 1.14.4");
     let auto = obs.iter().find(|o| o["tag"] == "auto").unwrap();
     assert_eq!(auto["interval"], "5m");
     assert_eq!(auto["tolerance"], 50);
@@ -124,7 +124,7 @@ fn cf_selection_only_and_none() {
 #[test]
 fn isp_exit_detours_via_proxy() {
     let r = parse_subscription(PLAIN).unwrap();
-    let mut o = opts("1.15.0");
+    let mut o = opts("1.14.4");
     o.isp_exit = Some(IspExit {
         enabled: true,
         protocol: "socks".into(),
@@ -143,7 +143,7 @@ fn isp_exit_detours_via_proxy() {
 #[test]
 fn rejects_non_loopback_clash() {
     let r = parse_subscription(PLAIN).unwrap();
-    let mut o = opts("1.15.0");
+    let mut o = opts("1.14.4");
     o.clash_listen = "0.0.0.0:9090".into();
     assert!(generate(&r.nodes, &o).is_err());
 }
@@ -158,9 +158,9 @@ fn tp(link: &str, src: &str) -> ofvpn_core::Node {
 fn own_insecure_is_never_generated() {
     let own = tp("hysteria2://pw@203.0.113.12:443?insecure=1&sni=a.example.com#x", "");
     assert!(own.is_insecure());
-    assert!(generate(std::slice::from_ref(&own), &opts("1.15.0")).is_err());
+    assert!(generate(std::slice::from_ref(&own), &opts("1.14.4")).is_err());
     let ok = tp(&format!("hysteria2://pw@203.0.113.13:443?sni=b.example.com&pinPubSha256={PK_ENC}#y"), "");
-    let g = generate(&[own, ok], &opts("1.15.0")).unwrap();
+    let g = generate(&[own, ok], &opts("1.14.4")).unwrap();
     assert!(!g.config.to_string().contains("insecure"));
     assert_eq!(g.warnings.len(), 1);
 }
@@ -174,12 +174,12 @@ fn third_party_policy() {
         g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "auto").unwrap()["outbounds"].clone()
     };
     // default: third-party selectable manually, not in auto; insecure skipped
-    let o = opts("1.15.0");
+    let o = opts("1.14.4");
     let g = generate(&[own.clone(), t1.clone(), bad.clone()], &o).unwrap();
     assert_eq!(auto_of(&g), serde_json::json!(["own"]));
     assert_eq!(g.node_tags, vec!["own", "t1"]);
     // opt-in auto + allow insecure: insecure is manual-only, audit still passes
-    let mut o = opts("1.15.0");
+    let mut o = opts("1.14.4");
     o.auto_sources.insert("src1".into());
     o.insecure_sources.insert("src1".into());
     let g = generate(&[own.clone(), t1.clone(), bad.clone()], &o).unwrap();
@@ -195,7 +195,7 @@ fn third_party_policy() {
     }
     assert!(!audit(&c).is_empty());
     // ISP exit: only own nodes
-    let mut o = opts("1.15.0");
+    let mut o = opts("1.14.4");
     o.auto_sources.insert("src1".into());
     o.isp_exit = Some(IspExit {
         enabled: true,

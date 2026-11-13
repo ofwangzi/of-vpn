@@ -108,8 +108,8 @@ pub struct Settings {
     pub cf_ips: Vec<CfIp>,
     pub prev_cf_ips: Vec<CfIp>,
     pub cf_tested_at: Option<u64>,
-    /// sing-box version the config is generated for (gates Hysteria2 pinning). Must match the
-    /// binary pinned in scripts/assets.lock.
+    /// sing-box version the config is generated for (gates Hysteria2 pinning). Always forced to
+    /// ofvpn_core::PINNED_SING_BOX_VERSION (1.14.4) on load; not user-changeable.
     pub core_version: String,
     /// Selected node tag; None = automatic (urltest).
     pub selected: Option<String>,
@@ -141,11 +141,16 @@ impl Default for Settings {
 }
 
 /// Fields the UI may change through `set_settings`.
-const PATCHABLE: &[&str] = &["theme", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "coreVersion"];
+const PATCHABLE: &[&str] = &["theme", "syncSub", "schedule", "autostart", "cfMode", "cfNames"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut s: Settings =
+            std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // The core is pinned at build time (scripts/assets.lock, verified by the service); the
+        // config is always generated for exactly that version, whatever an old settings file says.
+        s.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
+        s
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
