@@ -352,10 +352,15 @@ fn full_client_configs_validate() {
                     assert!(o["tls"]["server_name"].as_str().unwrap().parse::<std::net::IpAddr>().is_err(), "SNI stays a name");
                 }
             }
-            // the unresolved name falls back to the CN DoH bootstrap
-            assert!(nodes.iter().any(|o| o["server"].as_str().unwrap().starts_with("hy") && o["domain_resolver"]["server"] == "dns-bootstrap"));
+            // a name that could not be pinned is left out — never resolved by sing-box itself
+            assert!(!nodes.iter().any(|o| o["server"].as_str().unwrap().starts_with("hy")), "unpinned node skipped");
+            assert!(!s.contains("dns-bootstrap"), "no bootstrap resolver at all");
         } else {
-            assert!(pinned.is_empty(), "no resolver in tests → no pins");
+            assert!(pinned.is_empty(), "default test resolver pins to another IP");
+        }
+        for o in &nodes {
+            assert!(o["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok(), "{variant}: every node server is an IP");
+            assert!(o.get("domain_resolver").is_none());
         }
         let final_out = if isp { "isp-exit" } else { "proxy" };
         assert_eq!(cfg["route"]["final"], final_out, "{variant}: final never direct");
@@ -433,4 +438,27 @@ fn protection_lost_is_reported() {
     let titles: Vec<String> = sink.toasts.lock().unwrap().iter().map(|t| t.title.clone()).collect();
     assert_eq!(titles, vec!["断网保护已失效".to_string(), "断网保护已恢复".to_string()], "one toast per transition");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Round 2 item 3: if no node name can be pinned through foreign DoH, connecting is refused with
+/// a clear message — no CN / plain DNS fallback; a partly pinned list connects without the rest.
+#[test]
+fn unpinnable_nodes_refuse_to_connect() {
+    let d = tmp("nopin");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.set_pin_resolver(Arc::new(|_: &str| None));
+    ctl.import(&links(), false, Some("t".into())).unwrap();
+    let sid = ctl.state().sources[0].id.clone();
+    ctl.set_source(&sid, &json!({"auto": true})).unwrap();
+    ctl.connect();
+    for _ in 0..150 {
+        if ctl.state().conn == "off" && !sink.toasts.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(svc.started.lock().unwrap().is_empty(), "nothing handed to the service");
+    let t = sink.toasts.lock().unwrap();
+    assert!(t.iter().any(|x| x.title == nodepin::ALL_UNRESOLVED), "{t:?}");
+    assert_eq!(ofvpn_core::user_error::classify_core(nodepin::ALL_UNRESOLVED).code, "NODE_DNS_FAILED");
 }
