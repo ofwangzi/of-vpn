@@ -4,8 +4,10 @@
 //! * inbound `tun-in`: TUN with `auto_route` + `strict_route` (kill switch while the core runs).
 //! * outbounds: one per node, `auto` (urltest over all nodes), `proxy` (selector, default `auto`),
 //!   `direct`, optional `isp-exit` (detours through `proxy`). Groups NEVER contain `direct`.
-//! * DNS: fakeip for proxied A/AAAA, CN (geosite-cn) → 223.5.5.5 DoH direct, everything else →
-//!   remote DoH detoured via `proxy`.
+//! * DNS: LAN suffixes and PTR → NXDOMAIN locally, CN (geosite-cn) → 223.5.5.5 DoH direct,
+//!   other A/AAAA → fakeip, everything else → remote DoH detoured via `proxy`. Node server names
+//!   are resolved by `dns-bootstrap` (direct DoH, used only as the nodes' `domain_resolver`);
+//!   `default_domain_resolver` is the proxied `dns-remote`. See `killswitch::audit_dns`.
 //! * route: sniff, hijack-dns, private → direct, geosite-cn/geoip-cn (local .srs) → direct,
 //!   final → `proxy` (or `isp-exit`).
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
@@ -23,6 +25,13 @@ pub const TAG_AUTO: &str = "auto";
 pub const TAG_DIRECT: &str = "direct";
 pub const TAG_ISP: &str = "isp-exit";
 const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP];
+
+pub const DNS_REMOTE: &str = "dns-remote";
+pub const DNS_CN: &str = "dns-cn";
+pub const DNS_BOOTSTRAP: &str = "dns-bootstrap";
+pub const DNS_FAKEIP: &str = "dns-fakeip";
+/// LAN-only suffixes (and reverse zones) that must never be sent to a public resolver.
+pub const PRIVATE_DNS_SUFFIXES: &[&str] = &["lan", "local", "localhost", "internal", "home.arpa", "in-addr.arpa", "ip6.arpa"];
 
 /// Optional chained "ISP" exit (e.g. a residential US proxy) reached *through* the proxy group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,7 +172,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         "type": "selector", "tag": TAG_PROXY, "outbounds": selector_members, "default": TAG_AUTO,
         "interrupt_exist_connections": true,
     }));
-    outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT }));
+    // `direct` only carries private, CN-split and app-internal (IP-addressed) traffic; if it ever
+    // has to resolve a name, the CN resolver matches where that traffic goes.
+    outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT, "domain_resolver": { "server": DNS_CN } }));
 
     let mut final_out = TAG_PROXY;
     if let Some(isp) = opts.isp_exit.as_ref().filter(|i| i.enabled) {
@@ -207,16 +218,24 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         "log": { "level": opts.log_level, "timestamp": true },
         "dns": {
             "servers": [
-                { "type": "https", "tag": "dns-remote", "server": opts.remote_dns, "detour": TAG_PROXY },
-                { "type": "https", "tag": "dns-cn", "server": opts.cn_dns },
-                { "type": "fakeip", "tag": "dns-fakeip", "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }
+                { "type": "https", "tag": DNS_REMOTE, "server": opts.remote_dns, "detour": TAG_PROXY },
+                // Direct by design, only for domains the CN split rule matches (they go direct anyway).
+                { "type": "https", "tag": DNS_CN, "server": opts.cn_dns },
+                // Direct by design, only as `domain_resolver` of node outbounds: a node's own server
+                // name cannot be resolved through the tunnel it is about to build (that would loop).
+                // DNS rules never point here, so no app query can reach it.
+                { "type": "https", "tag": DNS_BOOTSTRAP, "server": opts.cn_dns },
+                { "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }
             ],
             "rules": [
-                { "domain_suffix": ["lan", "local", "localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"], "server": "dns-cn" },
-                { "rule_set": ["geosite-cn"], "server": "dns-cn" },
-                { "query_type": ["A", "AAAA"], "server": "dns-fakeip" }
+                // LAN-only names and reverse lookups never leave the machine: answer NXDOMAIN
+                // locally instead of asking a public resolver (or the proxy's).
+                { "domain_suffix": PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN" },
+                { "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" },
+                { "rule_set": ["geosite-cn"], "server": DNS_CN },
+                { "query_type": ["A", "AAAA"], "server": DNS_FAKEIP }
             ],
-            "final": "dns-remote",
+            "final": DNS_REMOTE,
         },
         "inbounds": [tun],
         "outbounds": outbounds,
@@ -228,7 +247,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             ],
             "final": final_out,
             "auto_detect_interface": true,
-            "default_domain_resolver": { "server": "dns-cn" },
+            // Anything not given an explicit resolver resolves through the tunnel (fail closed).
+            "default_domain_resolver": { "server": DNS_REMOTE },
         },
         "experimental": experimental,
     });
@@ -304,7 +324,12 @@ fn transport_json(ob: &mut Value, t: &Transport) {
 }
 
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
-    let base = |ty: &str| json!({ "type": ty, "tag": n.name, "server": n.server, "server_port": n.port });
+    let base = |ty: &str| {
+        json!({
+            "type": ty, "tag": n.name, "server": n.server, "server_port": n.port,
+            "domain_resolver": { "server": DNS_BOOTSTRAP },
+        })
+    };
     match &n.kind {
         NodeKind::Vless { uuid, flow, security, transport } => {
             let mut ob = base("vless");
