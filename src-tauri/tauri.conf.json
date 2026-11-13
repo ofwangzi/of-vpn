@@ -77,6 +77,12 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
+    "resources": {
+      "bundle-resources/sing-box.exe": "sing-box.exe",
+      "bundle-resources/ofvpn-service.exe": "ofvpn-service.exe",
+      "bundle-resources/rules/geosite-cn.srs": "rules/geosite-cn.srs",
+      "bundle-resources/rules/geoip-cn.srs": "rules/geoip-cn.srs"
+    },
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

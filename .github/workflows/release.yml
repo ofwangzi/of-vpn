@@ -1,0 +1,148 @@
+# Unsigned Windows test build. Downloads only the pinned official sing-box 1.14.4
+# archive and pinned rule-sets (sha256, fail closed). Never talks to a real node
+# or subscription endpoint, and uses only the built-in GITHUB_TOKEN.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 2026-10-16
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch pinned assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            bindir="${RUNNER_TEMP}/bin"
+            mkdir -p "$bindir"
+            printf '%s\n' '#!/bin/sh' 'exec python "$@"' > "$bindir/python3"
+            chmod +x "$bindir/python3"
+            export PATH="$bindir:$PATH"
+          fi
+          command -v sha256sum
+          command -v curl
+          command -v python3
+          bash scripts/fetch-assets.sh windows
+          bash scripts/fetch-assets.sh rules
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build ofvpn-service
+        run: cargo build --release -p ofvpn-service --target x86_64-pc-windows-msvc
+
+      - name: Stage bundle resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="src-tauri/bundle-resources"
+          mkdir -p "$dest/rules"
+          cp -f bin/sing-box.exe "$dest/sing-box.exe"
+          cp -f target/x86_64-pc-windows-msvc/release/ofvpn-service.exe "$dest/ofvpn-service.exe"
+          cp -f assets/rules/geosite-cn.srs assets/rules/geoip-cn.srs "$dest/rules/"
+          test -s "$dest/sing-box.exe"
+          test -s "$dest/ofvpn-service.exe"
+          test -s "$dest/rules/geosite-cn.srs"
+          test -s "$dest/rules/geoip-cn.srs"
+          # Re-check the pinned executable hash immediately before bundling.
+          awk '$1=="sing-box.exe" {print $3 "  src-tauri/bundle-resources/sing-box.exe"}' scripts/assets.lock | sha256sum -c --quiet -
+
+      - name: Build Tauri app
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Repo root: Tauri finds src-tauri/tauri.conf.json and ui/package.json.
+          # beforeBuildCommand runs in ui/; `npm --prefix ../ui` still resolves to ui/.
+          # Invoke the JS entry directly so this does not depend on the npm shim.
+          node ui/node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="target/x86_64-pc-windows-msvc/release/bundle"
+          mkdir -p dist
+          find "$bundle" -type f \( -name '*.msi' -o -name '*.exe' \) -print
+          find "$bundle" -type f \( -name '*.msi' -o -name '*.exe' \) -exec cp -f {} dist/ \;
+          compgen -G 'dist/*.msi' >/dev/null || { echo "no .msi produced" >&2; exit 1; }
+          python - << 'PY'
+          import hashlib, pathlib, sys
+          dist = pathlib.Path("dist")
+          need = ("sing-box.exe", "ofvpn-service.exe", "geosite-cn.srs", "geoip-cn.srs")
+          installers = [p for p in dist.iterdir() if p.suffix.lower() in {".msi", ".exe"}]
+          msis = [p for p in installers if p.suffix.lower() == ".msi"]
+          if not msis:
+              sys.exit("no .msi in dist")
+          # MSI string pool keeps file names uncompressed (UTF-16LE). NSIS compresses
+          # its script, so only the MSI is checked for the bundled names.
+          for inst in msis:
+              data = inst.read_bytes()
+              missing = [name for name in need if name.encode() not in data and name.encode("utf-16le") not in data]
+              if missing:
+                  sys.exit(f"{inst.name} is missing bundled files: {', '.join(missing)}")
+              print(f"bundled ok  {inst.name}  {inst.stat().st_size}")
+          lines = []
+          for p in sorted(installers, key=lambda x: x.name.lower()):
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {p.name}")
+              print(f"installer  {p.name}  {p.stat().st_size}")
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", newline="\n")
+          print((dist / "SHA256SUMS.txt").read_text())
+          PY
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v0.1.0"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) echo "refusing to publish non-version tag: $TAG" >&2; exit 1 ;;
+          esac
+          VER="${TAG#v}"
+          title="ofVPN ${VER}"
+          notes="unsigned test build, core sing-box 1.14.4"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$title" --notes "$notes" --prerelease
+          else
+            gh release create "$TAG" dist/* \
+              --title "$title" \
+              --notes "$notes" \
+              --prerelease
+          fi
