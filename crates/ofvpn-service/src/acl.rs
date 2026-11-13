@@ -9,7 +9,8 @@
 //!   per-user copy;
 //! * install / repair resets that directory tree to owner Administrators and a protected DACL
 //!   (SYSTEM + Administrators full control, Users read & execute, no inheritance from above,
-//!   explicit ACEs on children replaced; `core-data` stays SYSTEM/Administrators only);
+//!   explicit ACEs on children replaced; `core-data` is reset to SYSTEM/Administrators only —
+//!   it holds node credentials, so nobody else may even read it);
 //! * before installing and before every core start the service re-checks the directory, the
 //!   service exe, `sing-box.exe`, `rules\` and every file in it, plus every parent directory:
 //!   owner must be SYSTEM / Administrators / TrustedInstaller and no other SID may hold a right
@@ -72,8 +73,10 @@ pub struct SecInfo {
 pub enum Kind {
     /// Everything in the install dir except `core-data`.
     Target,
-    /// `core-data` and its entries: only SYSTEM / Administrators may own or change them
-    /// (not even TrustedInstaller — nothing but the service and admins belongs there).
+    /// `core-data` and its entries (node config with credentials, core cache): only SYSTEM /
+    /// Administrators may own them or hold ANY access to them — not even read, and not even
+    /// TrustedInstaller. The client never reads these files: it talks to the service over the
+    /// pipe only (status, start/stop); sing-box runs as a child of the service (LocalSystem).
     Private,
     /// Every parent directory of the install dir.
     Ancestor,
@@ -88,15 +91,21 @@ pub fn check(label: &str, s: &SecInfo, kind: Kind) -> Result<(), String> {
     let Some(dacl) = &s.dacl else {
         return Err(format!("{label}: no DACL (everyone has full control)"));
     };
-    let bad = if kind == Kind::Ancestor { ANCESTOR_WRITE } else { TARGET_WRITE };
+    let bad = match kind {
+        Kind::Ancestor => ANCESTOR_WRITE,
+        Kind::Target => TARGET_WRITE,
+        Kind::Private => u32::MAX, // any right at all, reading included
+    };
     for a in dacl {
-        // deny ACEs only take rights away; inherit-only ACEs do not apply to this object (the
-        // children they would apply to are checked themselves)
-        if !a.allow || a.inherit_only || trusted.contains(&a.sid.as_str()) {
+        // deny ACEs only take rights away. Inherit-only ACEs do not apply to this object (the
+        // children they would apply to are checked themselves) — except in core-data, where
+        // they would hand access to files the service creates later.
+        if !a.allow || trusted.contains(&a.sid.as_str()) || (a.inherit_only && kind != Kind::Private) {
             continue;
         }
         if a.mask & bad != 0 {
-            return Err(format!("{label}: {} may modify it (access mask 0x{:x})", a.sid, a.mask));
+            let what = if kind == Kind::Private { "may access it" } else { "may modify it" };
+            return Err(format!("{label}: {} {what} (access mask 0x{:x})", a.sid, a.mask));
         }
     }
     Ok(())
@@ -455,8 +464,8 @@ mod tests {
             dacl: Some(vec![Ace { allow: false, inherit_only: false, mask: GENERIC_ALL, sid: USERS.into() }]),
         };
         assert!(check("f", &s, Kind::Target).is_ok());
-        // core-data: SYSTEM / Administrators only — readable by nobody else is not required
-        // here, but nobody else (not even TrustedInstaller) may write or own it
+        // core-data: SYSTEM / Administrators only — nobody else (not even TrustedInstaller)
+        // may own it or hold any access, reading included
         let private = SecInfo {
             owner: SID_SYSTEM.into(),
             dacl: Some(vec![ace(SID_SYSTEM, 0x1f01ff), ace(SID_ADMINS, 0x1f01ff)]),
@@ -468,6 +477,21 @@ mod tests {
         assert!(check("core-data", &users, Kind::Private).is_err());
         let ti_owner = SecInfo { owner: SID_TRUSTED_INSTALLER.into(), dacl: Some(vec![]) };
         assert!(check("core-data", &ti_owner, Kind::Private).is_err());
+        // read-only access for Users / the installing user / Everyone: refused (credentials)
+        for (sid, mask) in [(USERS, 0x1200a9), ("S-1-5-21-1-2-3-1001", 0x1), ("S-1-1-0", 0x20000)] {
+            let r = SecInfo { owner: SID_SYSTEM.into(), dacl: Some(vec![ace(SID_SYSTEM, 0x1f01ff), ace(sid, mask)]) };
+            let e = check("core-data", &r, Kind::Private).unwrap_err();
+            assert!(e.contains("may access it"), "{e}");
+            // the same read-only ACE is fine on the install dir itself
+            assert!(check("f", &SecInfo { owner: SID_ADMINS.into(), ..r }, Kind::Target).is_ok());
+        }
+        // an inherit-only read ACE on core-data would reach files created later: refused too
+        let inh = SecInfo {
+            owner: SID_SYSTEM.into(),
+            dacl: Some(vec![Ace { allow: true, inherit_only: true, mask: 0x1200a9, sid: USERS.into() }]),
+        };
+        assert!(check("core-data", &inh, Kind::Private).is_err());
+        assert!(check("f", &SecInfo { owner: SID_ADMINS.into(), ..inh }, Kind::Target).is_ok());
     }
 
     #[test]
