@@ -10,11 +10,14 @@
 //!   update; `GenOptions::pinned_ips`, SNI / WS Host keep the name); only unpinned names are
 //!   resolved by `dns-bootstrap` (direct CN DoH, used only as the nodes' `domain_resolver`);
 //!   `default_domain_resolver` is the proxied `dns-remote`. See `killswitch::audit_dns`.
-//! * route: sniff, hijack-dns, private → direct, geosite-cn/geoip-cn (local .srs) → direct,
-//!   final → `proxy` (or `isp-exit`).
+//!   User domain rules are mirrored into DNS rules (after LAN/PTR, before geosite-cn).
+//! * route: sniff, hijack-dns, private → direct, app pre_rules, user rules (`rules`, in order),
+//!   geosite-cn/geoip-cn (local .srs) → direct unless 国内直连 is off (global mode),
+//!   final → `proxy` (or `isp-exit`) — never `direct`.
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
 use crate::error::{Error, Result};
+use crate::rules::{self, Routing};
 use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
 use crate::secrets::Secret;
 use crate::version::CoreVersion;
@@ -75,6 +78,8 @@ pub struct GenOptions {
     /// the UI's own Cloudflare speedtest bypass the tunnel). Must not reference `direct` for
     /// anything other than app-internal traffic.
     pub pre_rules: Vec<Value>,
+    /// User routing rules + the 国内直连 switch (see [`crate::rules`]).
+    pub routing: Routing,
     /// Third-party sources (by id) whose secure nodes may join `auto`. Own nodes (empty source)
     /// always may. Third-party nodes not listed here are only selectable manually.
     pub auto_sources: BTreeSet<String>,
@@ -106,6 +111,7 @@ impl GenOptions {
             log_level: "warn".into(),
             cache_file: Some("cache.db".into()),
             pre_rules: Vec::new(),
+            routing: Routing::default(),
             auto_sources: BTreeSet::new(),
             insecure_sources: BTreeSet::new(),
             pinned_ips: BTreeMap::new(),
@@ -204,7 +210,32 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "ip_is_private": true, "outbound": TAG_DIRECT }),
     ];
     route_rules.extend(opts.pre_rules.iter().cloned());
-    route_rules.push(json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }));
+    // User rules (validated again here: a bad table never reaches the core), then the
+    // switchable system rule 国内直连. Off = global mode; final never changes.
+    let routing = rules::validate(&opts.routing).map_err(Error::Invalid)?;
+    route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT));
+    if routing.cn_direct {
+        route_rules.push(json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }));
+    }
+    let mut dns_rules = vec![
+        // LAN-only names and reverse lookups never leave the machine: answer NXDOMAIN
+        // locally instead of asking a public resolver (or the proxy's).
+        json!({ "domain_suffix": PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN" }),
+        json!({ "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" }),
+    ];
+    dns_rules.extend(rules::dns_rules(&routing.rules, DNS_CN, DNS_FAKEIP, DNS_REMOTE));
+    if routing.cn_direct {
+        dns_rules.push(json!({ "rule_set": ["geosite-cn"], "server": DNS_CN }));
+    }
+    dns_rules.push(json!({ "query_type": ["A", "AAAA"], "server": DNS_FAKEIP }));
+    let rule_sets = if routing.cn_direct {
+        json!([
+            { "type": "local", "tag": "geosite-cn", "format": "binary", "path": rule_path("geosite-cn.srs") },
+            { "type": "local", "tag": "geoip-cn", "format": "binary", "path": rule_path("geoip-cn.srs") }
+        ])
+    } else {
+        json!([])
+    };
     let mut experimental = Map::new();
     experimental.insert(
         "clash_api".into(),
@@ -241,24 +272,14 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 { "type": "https", "tag": DNS_BOOTSTRAP, "server": opts.cn_dns },
                 { "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }
             ],
-            "rules": [
-                // LAN-only names and reverse lookups never leave the machine: answer NXDOMAIN
-                // locally instead of asking a public resolver (or the proxy's).
-                { "domain_suffix": PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN" },
-                { "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" },
-                { "rule_set": ["geosite-cn"], "server": DNS_CN },
-                { "query_type": ["A", "AAAA"], "server": DNS_FAKEIP }
-            ],
+            "rules": dns_rules,
             "final": DNS_REMOTE,
         },
         "inbounds": [tun],
         "outbounds": outbounds,
         "route": {
             "rules": route_rules,
-            "rule_set": [
-                { "type": "local", "tag": "geosite-cn", "format": "binary", "path": rule_path("geosite-cn.srs") },
-                { "type": "local", "tag": "geoip-cn", "format": "binary", "path": rule_path("geoip-cn.srs") }
-            ],
+            "rule_set": rule_sets,
             "final": final_out,
             "auto_detect_interface": true,
             // Anything not given an explicit resolver resolves through the tunnel (fail closed).

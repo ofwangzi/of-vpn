@@ -2,6 +2,7 @@
 //! the secret store (Credential Manager / DPAPI), never here.
 
 use ofvpn_core::cfip::CfSelection;
+use ofvpn_core::rules::Routing;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -120,6 +121,9 @@ pub struct Settings {
     pub sources: Vec<SourceMeta>,
     /// Set after the user dismissed / acted on a clipboard prompt for this content hash.
     pub clipboard_seen: Option<String>,
+    /// User routing rules + the 国内直连 switch (P0-1). Only ever set by the user; rules shipped
+    /// with subscriptions are never merged in.
+    pub routing: Routing,
 }
 
 fn default_ui_style() -> String { "win11".into() }
@@ -142,12 +146,13 @@ impl Default for Settings {
             selected: None,
             sources: Vec::new(),
             clipboard_seen: None,
+            routing: Routing::default(),
         }
     }
 }
 
 /// Fields the UI may change through `set_settings`.
-const PATCHABLE: &[&str] = &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames"];
+const PATCHABLE: &[&str] = &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -205,6 +210,9 @@ impl Settings {
         if ofvpn_core::version::CoreVersion::parse(&s.core_version).is_none() {
             return Err("bad coreVersion".into());
         }
+        let mut s = s;
+        // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
+        s.routing = ofvpn_core::rules::validate(&s.routing)?;
         Ok(s)
     }
 
@@ -245,6 +253,21 @@ mod tests {
         assert!(s.patched(&json!({"theme": "neon"})).is_err());
         assert!(s.patched(&json!({"uiStyle": "fluent"})).is_err());
         assert!(s.patched(&json!({"sources": []})).is_err());
+        // routing: normalized on save, leaking / malformed tables refused with a readable error
+        let p3 = s
+            .patched(&json!({"routing": {"cnDirect": false, "rules": [
+                {"id": "r1", "kind": "domainSuffix", "value": "*.Corp.Example", "action": "direct"}
+            ]}}))
+            .unwrap();
+        assert!(!p3.routing.cn_direct);
+        assert_eq!(p3.routing.rules[0].value, "corp.example");
+        assert!(p3.routing.rules[0].enabled);
+        let e = s
+            .patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "ipCidr", "value": "0.0.0.0/0", "action": "direct"}]}}))
+            .unwrap_err();
+        assert!(e.contains("第 1 条"), "{e}");
+        assert!(s.patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "regex", "value": "x", "action": "direct"}]}})).is_err());
+        assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert_eq!(no_style.ui_style, "win11");
     }

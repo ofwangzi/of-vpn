@@ -3,7 +3,8 @@
 # sing-box binary (`sing-box check`, 1.14.4). Requires `scripts/fetch-assets.sh` (linux + rules).
 #   - CLI configs: each fixture subscription (base64, plain, all protocols), CF auto / none
 #   - client configs: the full controller path (own source with every protocol, CF optimized
-#     IPs, opted-in third-party source with an allowed insecure node; and the ISP-exit variant)
+#     IPs, opted-in third-party source with an allowed insecure node; the ISP-exit variant; a
+#     table of user rules (P0-1); and global mode = 国内直连 off + user rules + ISP exit)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"

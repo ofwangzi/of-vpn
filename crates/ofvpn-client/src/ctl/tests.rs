@@ -260,7 +260,24 @@ fn full_client_configs_validate() {
         "{fixture}\nhysteria2://fakepw@203.0.113.5:443?sni=h2.example.com&pinSHA256={cert}#Hy2 certonly\n\
          hysteria2://fakepw@203.0.113.6:443?sni=h3.example.com&pinPubSha256={pk}&insecure=1#Hy2 pinned+insecure"
     );
-    for (variant, isp) in [("plain", false), ("isp", true)] {
+    // P0-1: a table with every rule kind / action (国内直连 on), and the same in global mode
+    let rules = json!([
+        {"id": "r1", "kind": "domainSuffix", "value": "corp.example", "action": "direct", "note": "公司内网"},
+        {"id": "r2", "kind": "domain", "value": "www.baidu.com", "action": "proxy"},
+        {"id": "r3", "kind": "domainKeyword", "value": "adserver", "action": "reject"},
+        {"id": "r4", "kind": "ipCidr", "value": "203.0.113.0/24", "action": "direct"},
+        {"id": "r5", "kind": "ipCidr", "value": "2001:db8::/32", "action": "proxy"},
+        {"id": "r6", "kind": "processName", "value": "Game.exe", "action": "direct"},
+        {"id": "r7", "kind": "processPath", "value": "C:\\Program Files\\Tool\\tool.exe", "action": "proxy"},
+        {"id": "r8", "kind": "domain", "value": "disabled.example", "action": "direct", "enabled": false}
+    ]);
+    let variants = [
+        ("plain", false, None),
+        ("isp", true, None),
+        ("rules", false, Some(json!({"cnDirect": true, "rules": rules.clone()}))),
+        ("global", true, Some(json!({"cnDirect": false, "rules": rules}))),
+    ];
+    for (variant, isp, routing) in variants {
         let d = tmp(&format!("full-{variant}"));
         let (mut ctl, _, svc) = mk(&d);
         // plain: node names pinned through (fake) foreign DoH, except one that "fails" → bootstrap
@@ -291,7 +308,15 @@ fn full_client_configs_validate() {
             };
             ctl.save_isp(cfg, Some("fake-isp-pw".into())).unwrap();
         }
+        if let Some(r) = &routing {
+            ctl.set_settings(&json!({ "routing": r })).unwrap();
+            let bad = json!({"routing": {"rules": [{"id": "x", "kind": "domainSuffix", "value": "dns.google", "action": "direct"}]}});
+            assert!(ctl.set_settings(&bad).is_err(), "DoH resolver direct refused");
+        }
         let st = ctl.state();
+        if routing.is_some() {
+            assert_eq!(st.settings["routing"]["rules"][5]["value"], "Game.exe", "stored as typed (exe case kept)");
+        }
         assert!(st.nodes.iter().find(|n| n.name == "Hy2 certonly").unwrap().skipped, "pinSHA256-only skipped on 1.14");
         assert_eq!(st.settings["coreVersion"], "1.14.4");
         assert!(ctl.set_settings(&json!({"coreVersion": "1.15.0"})).is_err(), "core version is pinned");
@@ -331,6 +356,17 @@ fn full_client_configs_validate() {
             assert!(nodes.iter().any(|o| o["server"].as_str().unwrap().starts_with("hy") && o["domain_resolver"]["server"] == "dns-bootstrap"));
         } else {
             assert!(pinned.is_empty(), "no resolver in tests → no pins");
+        }
+        let final_out = if isp { "isp-exit" } else { "proxy" };
+        assert_eq!(cfg["route"]["final"], final_out, "{variant}: final never direct");
+        let rr = cfg["route"]["rules"].as_array().unwrap();
+        let cn = json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" });
+        assert_eq!(rr.contains(&cn), variant != "global", "{variant}: 国内直连 switch");
+        if routing.is_some() {
+            assert!(rr.contains(&json!({ "process_name": ["Game.exe"], "outbound": "direct" })));
+            assert!(rr.contains(&json!({ "domain": ["www.baidu.com"], "outbound": final_out })));
+            assert!(rr.contains(&json!({ "process_path": ["C:\\Program Files\\Tool\\tool.exe"], "outbound": final_out })));
+            assert!(!s.contains("disabled.example"));
         }
         if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
             std::fs::create_dir_all(&dir).unwrap();
