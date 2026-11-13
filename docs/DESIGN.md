@@ -438,10 +438,13 @@ switched live:
   * Old per-user installs (round 4): their `ofvpn-service.exe` has no Program Files check, so its
     "repair" could point the service back to a user-writable dir. After re-pointing, `migrate`
     deletes `ofvpn-service.exe` from the previously registered path and from every
-    `<ProfilesDirectory>\*\AppData\Local\ofVPN\` — only a plain file inside a user profile,
-    reached without links / junctions / short names (canonical path == path), never under
-    Program Files. The POSTINSTALL hook also offers to run the current account's old uninstaller
-    silently (`/S`, app data kept).
+    `<ProfilesDirectory>\*\AppData\Local\ofVPN\`. Decided and deleted on one handle (round 5):
+    opened with `FILE_FLAG_OPEN_REPARSE_POINT`, sharing read only; must be a plain file (no
+    directory / reparse point), final path == path as written (no link / junction / short name),
+    inside a user profile, not under Program Files; deleted with `FileDispositionInfo` on that
+    handle. The installer never runs anything from a user-writable folder (that would run
+    user-controlled code as administrator): POSTINSTALL only tells the user to uninstall the old
+    per-user copy themselves in 「设置 → 应用」 (no prompt when silent).
   * Both reset the install dir tree (except `core-data`) to owner Administrators + protected DACL
     `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`, reset the whole `core-data`
     tree to `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` (`TreeSetNamedSecurityInfoW`, reset children),
@@ -450,8 +453,11 @@ switched live:
     (service exe, sing-box, rules, the app exe, DLLs, resources, uninstaller …; links / junctions
     anywhere → refused): owner SYSTEM / Administrators / TrustedInstaller, and no other SID holds
     write / append / delete / delete-child / WRITE_DAC / WRITE_OWNER / GENERIC_WRITE / GENERIC_ALL
-    (inherit-only ACEs ignored, NULL DACL fails). `core-data` and everything in it: owner and all
-    writers SYSTEM / Administrators only (not even TrustedInstaller). Every parent dir: trusted
+    (inherit-only ACEs ignored, NULL DACL fails). `core-data` and everything in it (node config with
+    credentials, core cache): owner SYSTEM / Administrators, and no other SID with ANY access —
+    reading included, inherit-only ACEs included (not even TrustedInstaller); the reset writes
+    exactly `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`. Nothing outside the service reads it: the client
+    gets status / errors over the pipe only, sing-box runs as the service's child (LocalSystem). Every parent dir: trusted
     owner and no other SID with delete / delete-child / WRITE_DAC / WRITE_OWNER / GENERIC_ALL. A
     failing Start returns `install dir not protected: …` → `SERVICE_DIR_UNSAFE`.
   * No check-then-use race: Start opens `sing-box.exe` and every referenced rule set with share mode
@@ -464,10 +470,16 @@ switched live:
     outside the service's dynamic WFP session), and only then resumed; on any failure the
     still-suspended process is killed. The pinned handles are held throughout.
 * **Owner changes** (repair by another Windows user): `install` writes the new owner SID and, if
-  the service is running, sends user control 129. The service re-reads the owner before its next
-  pipe instance (new pipe DACL; connections already open keep running) and re-binds an armed
-  local proxy guard to the new owner (`Supervisor::set_owner`: same port, one atomic filter
-  replacement, kill switch and core untouched) — no restart, so no gap in the kill switch. If an older service does not understand the control, it is restarted only
+  the service is running, sends user control 129. The service re-reads the owner and, because a
+  named pipe's DACL belongs to the pipe name and is fixed by its first instance, replaces the
+  whole pipe (`pipe::serve_pipe`, `conns`): every open connection is cut (cut flag checked
+  before each read / write + `CancelSynchronousIo` on its serving thread, which then closes its
+  handles), it waits until no instance is left, then creates a new FIRST instance with the new
+  DACL (retried, never joined with the old one, while an old instance is still open). Old owner:
+  disconnected and refused; new owner: can connect. An armed local proxy guard is re-bound to
+  the new owner (`Supervisor::set_owner`: same port, one atomic filter replacement, kill switch
+  and core untouched). No restart, so no gap in the kill switch. If an older service does not
+  understand the control, it is restarted only
   when idle (no `protect.json`, no `sing-box.exe` process); otherwise `install` exits 5 →
   `SERVICE_OWNER_BUSY` (「请先在那个账户里断开…」).
 * **Installer and the running core** (`hooks.nsh`): before files are replaced or removed
@@ -478,6 +490,11 @@ switched live:
   every 0.5 s for up to 30 s until the service is STOPPED, no `ofvpn-service.exe` process is left
   and `ofvpn-service.exe`, `sing-box.exe` and the rule sets can be opened for writing; on timeout
   a retry / cancel prompt.
+  * **Uninstall removes the kill switch — by design.** A silent uninstall while connected, or
+    「忽略」 in the interactive prompt, stops the service and its WFP filters go with it: from then
+    on traffic goes out directly, unprotected. Uninstalling means removing ofVPN, so no
+    protection is kept behind; the interactive prompt says so explicitly. Upgrades never do this
+    (they require disconnecting first).
 * Config dir `%ProgramData%\ofVPN` with protected DACL SYSTEM + Administrators.
 * The UI shows `0.1.0 · 内核 1.14.4 ● 服务正常` / red `服务未运行` from a pipe Ping at start and every
   30 s (`Ctl::probe_service`).
@@ -488,7 +505,10 @@ switched live:
 
 1. Service install via UAC (`ofvpn-service.exe install --user-sid`), start/stop, upgrade, uninstall
    (connected → disconnect prompt; stop polling / timeout prompt; old per-user copy cleanup), repair
-   by a second Windows user (control 129, no restart), suspended core + job object;
+   by a second Windows user (control 129, no restart: the old user's open pipe connections are
+   cut and it is refused afterwards, the new user can connect), suspended core + job object;
+   old per-user copy: installer only shows a notice (never runs its uninstaller), migrate deletes
+   its `ofvpn-service.exe` via one handle; core-data readable by SYSTEM / Administrators only;
    per-machine NSIS install + `migrate` hook (ACL reset, re-pointing an old per-user service), the
    ACL check refusing a loosened install dir, and the pinned sing-box / .srs handles (replacing
    them while connected must fail with a sharing violation).

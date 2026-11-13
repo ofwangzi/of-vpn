@@ -14,7 +14,8 @@
 ;     re-points an existing ofVPNCore service here (e.g. one an older per-user install registered
 ;     under %LOCALAPPDATA%), keeping its owner, restarts it, and deletes the old per-user copies of
 ;     ofvpn-service.exe (their unchecked "repair" could point the service back there),
-;   * offer to uninstall an older per-user copy of the app of the current account,
+;   * tell the user (never when silent) to uninstall an older per-user copy of the app of the
+;     current account themselves — nothing in a user-writable folder is ever run from here,
 ;   * remove the service on a real uninstall (not on /UPDATE).
 
 ; ---------------------------------------------------------------------------------------------
@@ -153,13 +154,15 @@ Function ${un}OfvpnReleaseCore
   ${If} $R0 = 1
     ${If} ${Silent}
       ${If} $R9 == "uninstall"
-        Goto stop_service ; unattended uninstall: removing everything is what was asked for
+        ; unattended uninstall: removing everything, the kill switch included, is what was
+        ; asked for (by design, see DESIGN.md "Installer and the running core")
+        Goto stop_service
       ${EndIf}
       StrCpy $R9 cancel
       Goto done
     ${EndIf}
     ${If} $R9 == "uninstall"
-      MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "ofVPN 现在处于连接状态（或断网保护开着）。卸载会停止连接组件，断网保护随之撤掉，之后的流量不再经过 ofVPN。$\n$\n建议先在 ofVPN 里点「断开」，再点「重试」。点「忽略」直接卸载，点「中止」取消卸载。" IDRETRY connected_check IDIGNORE stop_service
+      MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "ofVPN 现在处于连接状态（或断网保护开着）。$\n$\n卸载会移除连接组件，断网保护也会一起撤掉（这是卸载的本意，不会保留）：之后所有流量都直接走本机网络，不再经过 ofVPN，也不再被拦截。$\n$\n建议先在 ofVPN 里点「断开」，再点「重试」。点「忽略」立即卸载并撤掉断网保护，点「中止」取消卸载。" IDRETRY connected_check IDIGNORE stop_service
     ${Else}
       MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "ofVPN 现在处于连接状态（或断网保护开着）。升级需要停止连接组件，期间断网保护会撤掉，流量可能不经过 ofVPN 直接发出。$\n$\n请先在 ofVPN 里点「断开」，然后点「重试」继续升级；点「取消」放弃升级（不会改动当前版本）。升级完成后再重新连接。" IDRETRY connected_check
     ${EndIf}
@@ -229,25 +232,17 @@ FunctionEnd
     MessageBox MB_ICONEXCLAMATION|MB_OK "ofVPN 已安装，但没能设置好安装文件夹的权限（代码 $0），连接组件会拒绝启动。请重新运行安装程序。" /SD IDOK
   ${EndIf}
   ; An older per-user copy of this account (installed before installs went to Program Files):
-  ; migrate has already removed its ofvpn-service.exe; offer to run its own uninstaller silently
-  ; (it only removes its files, its per-user shortcuts and HKCU entries; settings and nodes in
-  ; the app data folder are kept because the "delete app data" option is off in silent mode).
-  ReadEnvStr $1 LOCALAPPDATA
-  ${If} $1 != ""
-  ${AndIf} ${FileExists} "$1\${PRODUCTNAME}\uninstall.exe"
-  ${AndIf} "$1\${PRODUCTNAME}" != "$INSTDIR"
-    MessageBox MB_ICONQUESTION|MB_YESNO "发现旧版 ofVPN（按用户安装在 $1\${PRODUCTNAME}）。新版已装到 $INSTDIR，旧版已不再使用。$\n$\n现在卸载旧版吗？你的设置和节点不会被删除。" /SD IDYES IDNO ofvpn_keep_old
-    ClearErrors
-    ExecWait '"$1\${PRODUCTNAME}\uninstall.exe" /S _?=$1\${PRODUCTNAME}' $2
-    ${If} ${Errors}
-    ${OrIf} $2 <> 0
-      MessageBox MB_ICONINFORMATION|MB_OK "旧版没能自动卸载（代码 $2）。请在「设置 → 应用」里手动卸载装在 $1\${PRODUCTNAME} 的 ofVPN。" /SD IDOK
-    ${Else}
-      ; run in place (_?=), so it could not delete itself / its folder
-      Delete "$1\${PRODUCTNAME}\uninstall.exe"
-      RMDir "$1\${PRODUCTNAME}"
+  ; migrate has already removed its ofvpn-service.exe (its unchecked "repair" is gone). Its
+  ; folder is user-writable, so NOTHING in it is ever run from this elevated installer (that
+  ; would run user-controlled code as administrator): the user is only told to uninstall it
+  ; themselves, from 「设置 → 应用」 (that runs it with their own rights). Skipped when silent.
+  ${IfNot} ${Silent}
+    ReadEnvStr $1 LOCALAPPDATA
+    ${If} $1 != ""
+    ${AndIf} ${FileExists} "$1\${PRODUCTNAME}\${MAINBINARYNAME}.exe"
+    ${AndIf} "$1\${PRODUCTNAME}" != "$INSTDIR"
+      MessageBox MB_ICONINFORMATION|MB_OK "发现旧版 ofVPN（按用户安装在 $1\${PRODUCTNAME}）。新版已装到 $INSTDIR，旧版已不再使用。$\n$\n请稍后在「设置 → 应用」里卸载旧版 ofVPN（安装位置是上面这个文件夹的那一个）。你的设置和节点不会受影响。"
     ${EndIf}
-    ofvpn_keep_old:
   ${EndIf}
 !macroend
 
