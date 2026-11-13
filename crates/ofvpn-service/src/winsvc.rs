@@ -30,7 +30,8 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ProgressInvokeNever, TreeSetNamedSecurityInfoW,
+    SDDL_REVISION_1, SE_FILE_OBJECT, TREE_SEC_INFO_RESET,
 };
 use windows_sys::Win32::Security::{
     GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -38,7 +39,14 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ};
 
-pub use ofvpn_core::ipc::{INSTALL_EXIT_ACL as EXIT_ACL, INSTALL_EXIT_LOCATION as EXIT_LOCATION};
+pub use ofvpn_core::ipc::{
+    INSTALL_EXIT_ACL as EXIT_ACL, INSTALL_EXIT_LOCATION as EXIT_LOCATION, INSTALL_EXIT_OWNER_BUSY as EXIT_OWNER_BUSY,
+};
+
+/// User-defined service control: "the owner SID in the registry changed, re-read it" (sent by
+/// `install` after a repair by another user). The service then serves the pipe to the new owner
+/// and moves the local proxy guard over without restarting (no window without protection).
+pub const CONTROL_RELOAD_OWNER: u32 = 129;
 
 const PARAMS_KEY: &str = r"SYSTEM\CurrentControlSet\Services\ofVPNCore\Parameters";
 
@@ -112,14 +120,20 @@ pub fn secure_dir(dir: &Path) -> std::io::Result<()> {
     let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
     let path = wide(&dir.to_string_lossy());
     let rc = if ok != 0 {
+        // TREE_SEC_INFO_RESET: also replaces explicit ACEs on existing children (cache, staged
+        // config), so the whole work dir ends up SYSTEM + Administrators only.
         unsafe {
-            SetNamedSecurityInfoW(
+            TreeSetNamedSecurityInfoW(
                 path.as_ptr(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 dacl,
+                std::ptr::null(),
+                TREE_SEC_INFO_RESET,
+                None,
+                ProgressInvokeNever,
                 std::ptr::null(),
             )
         }
@@ -164,6 +178,9 @@ pub enum InstallError {
     Location(String),
     /// The install dir could not be hardened / still fails the ACL check.
     Acl(String),
+    /// The owner changed, the running service could not be told, and it is busy (core running
+    /// or kill switch armed) so it cannot be restarted without dropping protection.
+    OwnerBusy,
     Service(windows_service::Error),
 }
 
@@ -172,6 +189,7 @@ impl InstallError {
         match self {
             InstallError::Location(_) => EXIT_LOCATION as i32,
             InstallError::Acl(_) => EXIT_ACL as i32,
+            InstallError::OwnerBusy => EXIT_OWNER_BUSY as i32,
             InstallError::Service(_) => 1,
         }
     }
@@ -182,6 +200,7 @@ impl std::fmt::Display for InstallError {
         match self {
             InstallError::Location(e) => write!(f, "refusing: ofVPN must be installed under Program Files ({e})"),
             InstallError::Acl(e) => write!(f, "refusing: install directory is not protected ({e})"),
+            InstallError::OwnerBusy => write!(f, "owner changed but the running service is busy; disconnect first"),
             InstallError::Service(e) => write!(f, "{e}"),
         }
     }
@@ -198,8 +217,8 @@ fn prepare_install_dir() -> Result<PathBuf, InstallError> {
     let exe = std::env::current_exe().map_err(|e| InstallError::Location(e.to_string()))?;
     let dir = acl::require_program_files(&exe).map_err(InstallError::Location)?;
     acl::harden(&dir).map_err(InstallError::Acl)?;
+    secure_dir(&dir.join(acl::CORE_DATA)).map_err(|e| InstallError::Acl(format!("core-data: {e}")))?;
     acl::verify(&dir).map_err(InstallError::Acl)?;
-    secure_dir(&dir.join("core-data")).map_err(|e| InstallError::Acl(format!("core-data: {e}")))?;
     Ok(dir)
 }
 
@@ -222,6 +241,7 @@ const SVC_ACCESS: ServiceAccess = ServiceAccess::CHANGE_CONFIG
     .union(ServiceAccess::START)
     .union(ServiceAccess::STOP)
     .union(ServiceAccess::QUERY_STATUS)
+    .union(ServiceAccess::USER_DEFINED_CONTROL)
     .union(ServiceAccess::QUERY_CONFIG);
 
 /// (Re)points an existing service at `exe` (and resets start type, account, …). A service that
@@ -277,12 +297,71 @@ pub fn install(user_sid: &str) -> Result<(), InstallError> {
     };
     svc.set_description("Runs the official sing-box core for ofVPN (TUN). Controlled only by the installing user.")?;
     configure_recovery(&svc)?;
+    let old_owner = read_owner_sid().ok();
     write_owner_sid(user_sid).map_err(windows_service::Error::Winapi)?;
+    let running = svc.query_status().map(|s| s.current_state == ServiceState::Running).unwrap_or(false);
+    if running && old_owner.as_deref() != Some(user_sid) {
+        apply_new_owner(&svc, &dir)?;
+    }
     let state = svc.query_status().map(|s| s.current_state).unwrap_or(ServiceState::Stopped);
     if state != ServiceState::Running && state != ServiceState::StartPending {
         svc.start::<&str>(&[])?;
     }
     Ok(())
+}
+
+/// The kill switch is armed (crash marker in core-data) or a sing-box core is running
+/// (conservative: any process with that image name).
+fn core_busy(dir: &Path) -> bool {
+    dir.join(acl::CORE_DATA).join(crate::supervisor::PROTECT_MARKER).exists() || process_running("sing-box.exe")
+}
+
+fn process_running(image: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: plain Toolhelp enumeration; the snapshot handle is closed below.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return true; // unknown → treat as busy
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = false;
+        let mut more = Process32FirstW(snap, &mut pe) != 0;
+        while more && !found {
+            let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+            found = String::from_utf16_lossy(&pe.szExeFile[..n]).eq_ignore_ascii_case(image);
+            more = Process32NextW(snap, &mut pe) != 0;
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+/// A repair by another user changed the owner of a RUNNING service: tell it to re-read the
+/// owner (pipe ACL, proxy guard — swapped atomically, see `run`). A service that does not
+/// understand the control (an older build) is restarted only if it is idle — never while a core
+/// runs or the kill switch is armed; then the repair fails with a clear message instead.
+fn apply_new_owner(svc: &Service, dir: &Path) -> Result<(), InstallError> {
+    let code = windows_service::service::UserEventCode::from_raw(CONTROL_RELOAD_OWNER).expect("128..=255");
+    match svc.notify(code) {
+        Ok(_) => Ok(()),
+        Err(e) if !core_busy(dir) => {
+            log::warn!("owner reload not understood ({e}); restarting the idle service");
+            let _ = svc.stop();
+            for _ in 0..100 {
+                if svc.query_status().map(|s| s.current_state == ServiceState::Stopped).unwrap_or(true) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        }
+        Err(_) => Err(InstallError::OwnerBusy),
+    }
 }
 
 /// `migrate` (elevated, run by the NSIS installer after copying files): harden the new
@@ -293,13 +372,100 @@ pub fn migrate() -> Result<(), InstallError> {
     let dir = prepare_install_dir()?;
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     if let Ok(svc) = mgr.open_service(SERVICE_NAME, SVC_ACCESS) {
+        let previous = svc.query_config().ok().and_then(|c| binary_of(&c.executable_path.to_string_lossy()));
         repoint(&svc, dir.join("ofvpn-service.exe"))?;
         configure_recovery(&svc)?;
         if read_owner_sid().is_ok() {
             let _ = svc.start::<&str>(&[]);
         }
+        if let Some(old) = previous {
+            disarm_old_copy(&old);
+        }
     }
+    disarm_per_user_copies();
     Ok(())
+}
+
+/// The executable of a stored lpBinaryPathName (`"C:\x\ofvpn-service.exe" run` or unquoted).
+fn binary_of(raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let path =
+        if let Some(rest) = raw.strip_prefix('"') { rest.split('"').next()? } else { raw.split(" run").next()? };
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// An old per-user install keeps an `ofvpn-service.exe` in a user-writable folder whose own
+/// `install` (no Program Files check in old builds) could point the service back there. After
+/// the service has been moved to Program Files, delete such a copy so that repair entry is gone.
+/// Only a plain file named `ofvpn-service.exe` inside a user profile (`C:\Users\…`), reached
+/// without any link / junction (canonical path == path as written) and outside Program Files,
+/// is removed; anything else is left alone.
+fn disarm_old_copy(exe: &Path) {
+    let Some(profiles) = profiles_dir() else { return };
+    let profiles = profiles.canonicalize().map(|p| acl::strip_verbatim(&p)).unwrap_or(profiles);
+    if !exe.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("ofvpn-service.exe")) {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(exe) else { return };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return;
+    }
+    let Ok(canon) = exe.canonicalize().map(|p| acl::strip_verbatim(&p)) else { return };
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    if norm(&canon) != norm(exe) {
+        return; // a link / junction / short name somewhere on the way: do not follow it
+    }
+    let pf = acl::program_files().ok();
+    if !acl::is_under(&canon, &profiles) || pf.is_some_and(|pf| acl::is_under(&canon, &pf)) {
+        return;
+    }
+    match std::fs::remove_file(&canon) {
+        Ok(()) => log::warn!("removed the old per-user service binary {}", canon.display()),
+        Err(e) => log::warn!("could not remove the old service binary {}: {e}", canon.display()),
+    }
+}
+
+/// Old per-user installs of any user on this machine (`<profile>\AppData\Local\ofVPN`).
+fn disarm_per_user_copies() {
+    let Some(profiles) = profiles_dir() else { return };
+    let Ok(entries) = std::fs::read_dir(&profiles) else { return };
+    for e in entries.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let exe = e.path().join("AppData").join("Local").join("ofVPN").join("ofvpn-service.exe");
+        if exe.exists() {
+            disarm_old_copy(&exe);
+        }
+    }
+}
+
+/// `ProfilesDirectory` from the ProfileList key (expanded), e.g. `C:\Users`.
+fn profiles_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+    let val = wide("ProfilesDirectory");
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: buffers are valid for `len` bytes; REG_EXPAND_SZ is expanded by RegGetValueW.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as _,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n]);
+    (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
 pub fn uninstall() -> Result<(), InstallError> {
@@ -319,9 +485,17 @@ pub fn run() -> windows_service::Result<()> {
 fn service_main(_args: Vec<OsString>) {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    let reload = Arc::new(AtomicBool::new(false));
+    let reload2 = reload.clone();
     let handler = move |ctl| match ctl {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             stop2.store(true, Ordering::SeqCst);
+            wake();
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::UserEvent(c) if c.to_raw() == CONTROL_RELOAD_OWNER => {
+            // the accept loop re-reads the owner before its next pipe instance
+            reload2.store(true, Ordering::SeqCst);
             wake();
             ServiceControlHandlerResult::NoError
         }
@@ -368,7 +542,26 @@ fn service_main(_args: Vec<OsString>) {
         if sup.restore_protection() {
             log::warn!("kill switch restored after an unexpected service exit");
         }
-        let r = serve_pipe(&sid, sup.clone(), stop.clone());
+        let owner = std::sync::Mutex::new(sid);
+        let current_owner = || {
+            if reload.swap(false, Ordering::SeqCst) {
+                match read_owner_sid() {
+                    Ok(s) if valid_sid(&s) => {
+                        log::warn!("owner changed by a repair; serving the new owner");
+                        // pipe DACL (next instance) + the armed proxy guard, moved atomically
+                        if let Err(e) = sup.set_owner(&s) {
+                            log::error!("owner reload: proxy guard could not be moved: {e}");
+                        }
+                        *owner.lock().unwrap() = s;
+                    }
+                    Ok(_) | Err(_) => {
+                        log::error!("owner reload: unusable owner SID in the registry, keeping the old one")
+                    }
+                }
+            }
+            owner.lock().unwrap().clone()
+        };
+        let r = serve_pipe(current_owner, sup.clone(), stop.clone());
         // Orderly Stop / Shutdown only: filters and the "should protect" marker go away.
         // A crash never gets here, so the marker survives and the SCM restart re-arms.
         sup.stop();

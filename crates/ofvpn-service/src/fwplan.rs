@@ -148,7 +148,8 @@ pub struct Plan {
 }
 
 /// LAN ranges permitted when the config routes private addresses direct.
-pub const LAN_V4: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"];
+pub const LAN_V4: &[&str] =
+    &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"];
 pub const LAN_V6: &[&str] = &["fc00::/7", "fe80::/10", "ff00::/8"];
 /// Link-local scope that must work even with LAN blocked (NDP, router discovery, DHCPv6).
 pub const LINK_LOCAL_V6: &[&str] = &["fe80::/10", "ff02::/16"];
@@ -209,11 +210,7 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
             rules.push(rule(&format!("DNS port {p}"), f, false, WEIGHT_BLOCK_DNS, vec![Cond::RemotePort(*p)]));
         }
     }
-    rules.push(permit(
-        "DHCP",
-        Family::V4,
-        vec![Cond::Protocol(PROTO_UDP), Cond::LocalPort(68), Cond::RemotePort(67)],
-    ));
+    rules.push(permit("DHCP", Family::V4, vec![Cond::Protocol(PROTO_UDP), Cond::LocalPort(68), Cond::RemotePort(67)]));
     rules.push(permit(
         "DHCPv6",
         Family::V6,
@@ -253,6 +250,24 @@ impl Plan {
     /// The same plan without proxy-guard rules.
     pub fn without_guard(&self) -> Plan {
         Plan { rules: self.rules.iter().filter(|r| !r.name.contains("local proxy")).cloned().collect() }
+    }
+
+    /// The same plan with its proxy guard (if any) bound to `owner_sid` instead (same port).
+    /// Used when a repair by another user changes the service owner while the guard is armed.
+    pub fn with_guard_owner(&self, owner_sid: &str) -> Plan {
+        let port = self
+            .rules
+            .iter()
+            .filter(|r| r.name.contains("local proxy"))
+            .find_map(|r| r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None }));
+        match port {
+            Some(port) => {
+                let mut plan = self.without_guard();
+                plan.rules.extend(proxy_guard(port, owner_sid));
+                plan
+            }
+            None => self.clone(),
+        }
     }
 }
 
@@ -452,10 +467,16 @@ mod tests {
         assert_eq!(lan(&plan_for(&cfg(false), exe)), 0);
         // without LAN: no permit to any private v4 range at all
         let p = plan_for(&cfg(false), exe);
-        assert!(!p.rules.iter().any(|r| r.permit && r.conds.iter().any(|c| matches!(c, Cond::RemoteAddr(n) if n.family() == Family::V4))));
+        assert!(!p
+            .rules
+            .iter()
+            .any(|r| r.permit && r.conds.iter().any(|c| matches!(c, Cond::RemoteAddr(n) if n.family() == Family::V4))));
         // a conditional private rule (e.g. limited to one process) does not count
         let mut c = cfg(false);
-        c["route"]["rules"].as_array_mut().unwrap().push(json!({ "ip_is_private": true, "process_name": ["x.exe"], "outbound": "direct" }));
+        c["route"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "ip_is_private": true, "process_name": ["x.exe"], "outbound": "direct" }));
         assert!(!config_allows_lan(&c));
     }
 
@@ -550,6 +571,17 @@ mod tests {
         both.rules.extend(g);
         assert!(both.is_kill_switch());
         assert_eq!(both.without_guard(), ks);
+        // owner change: same port, new SID, kill switch untouched
+        let moved = both.with_guard_owner("S-1-5-21-9-9-9-1002");
+        assert_eq!(moved.without_guard(), ks);
+        assert!(moved.rules.iter().any(|r| r.conds.contains(&Cond::User("S-1-5-21-9-9-9-1002".into()))));
+        assert!(!moved.rules.iter().any(|r| r.conds.contains(&Cond::User(sid.into()))));
+        assert!(moved
+            .rules
+            .iter()
+            .filter(|r| r.name.contains("local proxy"))
+            .all(|r| r.conds.contains(&Cond::RemotePort(17890))));
+        assert_eq!(ks.with_guard_owner("S-1-5-21-9-9-9-1002"), ks, "no guard, nothing to move");
         assert_eq!(Marker::of(&both), Marker::of(&ks), "the crash marker ignores the guard");
     }
 }

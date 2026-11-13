@@ -53,17 +53,24 @@ fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
     o.open(path)
 }
 
-/// Puts the core into a job object that kills it when the service process goes away (also on a
-/// crash): an orphaned sing-box would keep the local proxy port open after the service's dynamic
-/// WFP session — and with it the proxy guard and kill switch — is gone.
+/// Windows: the core is created SUSPENDED (no instruction of it runs yet), put into a job
+/// object that kills it when the service process goes away — also on a crash, so an orphaned
+/// sing-box can never outlive the service's dynamic WFP session (kill switch / proxy guard) —
+/// and only then resumed. The pinned handles ([`Pins`]) are held across all of this, so the
+/// image that is mapped is the one whose hash was checked through the held handle.
 #[cfg(windows)]
-fn kill_with_service(child: &Child) -> Result<(), String> {
+fn attach_and_resume(child: &Child) -> Result<(), String> {
     use std::os::windows::io::AsRawHandle;
     use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
     // The handle is intentionally never closed: it closes when the service process exits.
     static JOB: OnceLock<usize> = OnceLock::new();
     let job = *JOB.get_or_init(|| unsafe {
@@ -87,9 +94,37 @@ fn kill_with_service(child: &Child) -> Result<(), String> {
     if job == 0 {
         return Err("cannot create the core job object".into());
     }
-    // SAFETY: both handles are valid; the child handle is owned by `child`.
+    // SAFETY: both handles are valid; the process handle is owned by `child`.
     if unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) } == 0 {
         return Err(format!("cannot attach the core to its job object ({})", std::io::Error::last_os_error()));
+    }
+    // A process created suspended has exactly one (suspended) thread: resume it.
+    let pid = child.id();
+    let mut resumed = 0;
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(format!("cannot list the core's threads ({})", std::io::Error::last_os_error()));
+        }
+        let mut te: THREADENTRY32 = std::mem::zeroed();
+        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snap, &mut te) != 0;
+        while more {
+            if te.th32OwnerProcessID == pid {
+                let t = OpenThread(THREAD_SUSPEND_RESUME, 0, te.th32ThreadID);
+                if !t.is_null() {
+                    if ResumeThread(t) != u32::MAX {
+                        resumed += 1;
+                    }
+                    CloseHandle(t);
+                }
+            }
+            more = Thread32Next(snap, &mut te) != 0;
+        }
+        CloseHandle(snap);
+    }
+    if resumed == 0 {
+        return Err("cannot resume the core".into());
     }
     Ok(())
 }
@@ -124,6 +159,8 @@ pub struct Supervisor {
     /// Kill switch layer 2. Armed from a successful Start until Stop (user disconnect or
     /// service stop); stays armed through core crashes, restarts and an exhausted restart budget.
     fw: Arc<Mutex<Firewall>>,
+    /// Current owner SID (starts as `cfg.owner_sid`; changed by [`Supervisor::set_owner`]).
+    owner: Arc<Mutex<Option<String>>>,
 }
 
 /// Persisted while the kill switch is armed; removed by an orderly Stop. See [`Supervisor::restore_protection`].
@@ -213,7 +250,8 @@ pub fn validate_config(config: &Value, rules_dir: &Path) -> Result<(), String> {
     // Inbounds: "TUN", "TUN + loopback mixed" or "loopback mixed" only (types, loopback
     // listen and strict_route are enforced by killswitch::audit above; re-checked here).
     let inbounds = config["inbounds"].as_array().ok_or("no inbounds")?;
-    if inbounds.is_empty() || inbounds.len() > 2 || inbounds.iter().any(|i| i["type"] != "tun" && i["type"] != "mixed") {
+    if inbounds.is_empty() || inbounds.len() > 2 || inbounds.iter().any(|i| i["type"] != "tun" && i["type"] != "mixed")
+    {
         return Err("only a tun inbound and/or one loopback mixed inbound are allowed".into());
     }
     if inbounds.iter().filter(|i| i["type"] == "mixed").count() > 1 {
@@ -263,8 +301,14 @@ pub fn validate_config(config: &Value, rules_dir: &Path) -> Result<(), String> {
 impl Supervisor {
     pub fn new(cfg: SupervisorConfig) -> Self {
         Supervisor {
+            owner: Arc::new(Mutex::new(cfg.owner_sid.clone())),
             cfg,
-            inner: Arc::new(Mutex::new(Inner { child: None, pins: None, status: CoreStatus::default(), generation: 0 })),
+            inner: Arc::new(Mutex::new(Inner {
+                child: None,
+                pins: None,
+                status: CoreStatus::default(),
+                generation: 0,
+            })),
             fw: Arc::new(Mutex::new(Firewall::default())),
         }
     }
@@ -325,7 +369,13 @@ impl Supervisor {
     }
 
     fn spawn(&self) -> Result<Child, String> {
-        let mut child = command(&self.cfg.singbox)
+        let mut cmd = command(&self.cfg.singbox);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+        }
+        let mut child = cmd
             .args(["run", "--disable-color", "-c"])
             .arg(self.config_path())
             .arg("-D")
@@ -336,7 +386,8 @@ impl Supervisor {
             .spawn()
             .map_err(|e| format!("spawn core: {e}"))?;
         #[cfg(windows)]
-        if let Err(e) = kill_with_service(&child) {
+        if let Err(e) = attach_and_resume(&child) {
+            // still suspended (or at least never allowed to outlive us): make sure it never runs
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("spawn core: {e}"));
@@ -414,8 +465,9 @@ impl Supervisor {
         // Either way the local proxy port (mixed inbound) is guarded BEFORE the core listens:
         // only the owner's processes may connect to it (review round 3, item 2). Fail closed.
         let tun = fwplan::has_tun(&config);
+        let owner = self.owner.lock().unwrap().clone();
         let guard = match fwplan::proxy_port(&config) {
-            Some(port) => match self.cfg.owner_sid.as_deref() {
+            Some(port) => match owner.as_deref() {
                 Some(sid) => fwplan::proxy_guard(port, sid),
                 None => {
                     let _ = std::fs::remove_file(&staged);
@@ -599,6 +651,21 @@ impl Supervisor {
         self.fw.lock().unwrap().armed().is_some_and(fwplan::Plan::is_kill_switch)
     }
 
+    /// The owner changed (repair by another Windows user, service notified): later Starts guard
+    /// the proxy port for the new owner, and an armed guard is moved over at once — one atomic
+    /// filter replacement (kill switch and the running core untouched), so there is no moment
+    /// without filters and the old owner loses access to the port immediately.
+    pub fn set_owner(&self, sid: &str) -> Result<(), String> {
+        *self.owner.lock().unwrap() = Some(sid.to_string());
+        let mut fw = self.fw.lock().unwrap();
+        let Some(plan) = fw.armed().cloned() else { return Ok(()) };
+        let moved = plan.with_guard_owner(sid);
+        if moved == plan {
+            return Ok(());
+        }
+        fw.arm(moved)
+    }
+
     /// Whether the local proxy guard is armed.
     pub fn proxy_guard_armed(&self) -> bool {
         self.fw.lock().unwrap().armed().is_some_and(|p| p.rules.iter().any(|r| r.name.contains("local proxy")))
@@ -742,7 +809,10 @@ mod tests {
                 work_dir: dir.join("work"),
                 max_restarts: 0,
                 rules_dir: dir.join("rules"),
-                rule_sha256: vec![("geoip-cn.srs".into(), sha256_file(&dir.join("rules").join("geoip-cn.srs")).unwrap())],
+                rule_sha256: vec![(
+                    "geoip-cn.srs".into(),
+                    sha256_file(&dir.join("rules").join("geoip-cn.srs")).unwrap(),
+                )],
                 protected_dir: None,
                 owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
             })
@@ -791,7 +861,14 @@ mod tests {
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
         // a config the core rejects while connected: old core keeps running, filters stay
         let pid1 = s.status().pid.unwrap();
-        let s_bad = Supervisor { cfg: SupervisorConfig { singbox: dir.join("core-bad"), expected_sha256: sha256_file(&dir.join("core-bad")).unwrap(), ..s.cfg.clone() }, ..s.clone() };
+        let s_bad = Supervisor {
+            cfg: SupervisorConfig {
+                singbox: dir.join("core-bad"),
+                expected_sha256: sha256_file(&dir.join("core-bad")).unwrap(),
+                ..s.cfg.clone()
+            },
+            ..s.clone()
+        };
         assert!(s_bad.start(cfg2.clone()).is_err());
         assert!(s.kill_switch_armed() && s.status().running && s.status().pid == Some(pid1));
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
@@ -822,7 +899,7 @@ mod tests {
         assert!(s2.kill_switch_armed() && s2.status().wanted && s2.status().running);
         assert_eq!(s2.fw.lock().unwrap().armed(), s.fw.lock().unwrap().armed());
         s.stop_core(); // the "crashed" process's core
-        // ...without a usable config: still re-armed and wanted (UI: down, blocked)
+                       // ...without a usable config: still re-armed and wanted (UI: down, blocked)
         s2.stop_core();
         let s3 = sup(dir.join("core-ok"));
         assert!(s3.restore_protection());
@@ -834,18 +911,25 @@ mod tests {
         // filters until the new core runs, then drops them and the marker. The local proxy guard
         // (owner-only access to the port, review round 3 item 2) is armed in both modes.
         let mut proxy_only = cfg.clone();
-        proxy_only["inbounds"] = json!([{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}]);
+        proxy_only["inbounds"] =
+            json!([{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}]);
         let s = sup(dir.join("core-ok"));
         s.start(proxy_only.clone()).unwrap();
         assert!(!s.kill_switch_armed() && s.status().running && !s.status().protected);
         assert!(s.proxy_guard_armed());
         let armed = s.fw.lock().unwrap().armed().cloned().unwrap();
         assert!(armed.rules.iter().all(|r| r.name.contains("local proxy")));
-        assert!(armed.rules.iter().any(|r| r.permit && r.conds.contains(&fwplan::Cond::User("S-1-5-21-1-2-3-1001".into()))));
+        assert!(armed
+            .rules
+            .iter()
+            .any(|r| r.permit && r.conds.contains(&fwplan::Cond::User("S-1-5-21-1-2-3-1001".into()))));
         assert!(!dir.join("work").join(PROTECT_MARKER).exists());
         // TUN + system proxy ("both"): kill switch and guard together
         let mut both = cfg.clone();
-        both["inbounds"].as_array_mut().unwrap().push(json!({"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}));
+        both["inbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}));
         s.start(both).unwrap();
         assert!(s.kill_switch_armed() && s.proxy_guard_armed());
         s.start(cfg.clone()).unwrap();
@@ -855,7 +939,15 @@ mod tests {
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"), "never a moment without filters");
         assert!(!s.kill_switch_armed() && s.proxy_guard_armed() && !dir.join("work").join(PROTECT_MARKER).exists());
         // without a known owner the proxy listener is refused (fail closed)
-        let anon = Supervisor { cfg: SupervisorConfig { owner_sid: None, ..s.cfg.clone() }, ..s.clone() };
+        // owner change while the guard is armed: moved in place, never disarmed
+        s.fw.lock().unwrap().log.clear();
+        s.set_owner("S-1-5-21-9-9-9-1002").unwrap();
+        assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
+        let armed = s.fw.lock().unwrap().armed().cloned().unwrap();
+        assert!(armed.rules.iter().any(|r| r.conds.contains(&fwplan::Cond::User("S-1-5-21-9-9-9-1002".into()))));
+        assert!(!armed.rules.iter().any(|r| r.conds.contains(&fwplan::Cond::User("S-1-5-21-1-2-3-1001".into()))));
+        assert!(s.status().running, "the core keeps running");
+        let anon = Supervisor { owner: Arc::new(Mutex::new(None)), ..s.clone() };
         assert!(anon.start(proxy_only.clone()).unwrap_err().contains("local proxy guard"));
         // a non-loopback proxy listener is refused outright
         let mut open = proxy_only.clone();
