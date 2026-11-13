@@ -1096,7 +1096,13 @@ impl Ctl {
             });
         }
         // the UI's own Cloudflare speed test must measure the real path, not the tunnel
-        let cidrs: Vec<String> = cfip::bundled_ranges().iter().map(|c| c.to_string()).collect();
+        // minus public DNS ranges (Cloudflare's DoH lives inside its CDN ranges): the audit refuses
+        // direct routes to them, and the app has no business reaching them outside the tunnel
+        let ranges: Vec<ofvpn_core::rules::Cidr> =
+            cfip::bundled_ranges().iter().filter_map(|c| ofvpn_core::rules::Cidr::parse(&c.to_string())).collect();
+        let dns: Vec<ofvpn_core::rules::Cidr> =
+            ofvpn_core::rules::PUBLIC_DNS_NETS.iter().filter_map(|n| ofvpn_core::rules::Cidr::parse(n)).collect();
+        let cidrs: Vec<String> = ofvpn_core::rules::subtract(&ranges, &dns).iter().map(|c| c.to_string()).collect();
         o.pinned_ips = nodepin::usable(&g.pins);
         o.pre_rules.push(json!({
             "process_path": [self.paths.app_exe.to_string_lossy()],

@@ -15,7 +15,7 @@ export const KIND_HINT: Record<RuleKind, string> = {
   domain: '完全一样的域名，例如 www.example.com',
   domainSuffix: '这个域名和它所有子域名，例如 example.com',
   domainKeyword: '域名里包含这段文字，例如 example',
-  ipCidr: '一个 IP 或网段，例如 10.0.0.0/8 或 192.168.1.20',
+  ipCidr: '一个 IP 或网段，例如 10.0.0.0/8。按域名访问的连接也会先经远端 DNS（走代理）解析出 IP 再匹配',
   processName: '程序文件名，例如 WeChat.exe',
   processPath: '程序完整路径，例如 C:\\Program Files\\App\\app.exe',
 };
@@ -24,9 +24,11 @@ export const KINDS = Object.keys(KIND_LABEL) as RuleKind[];
 export const ACTIONS = Object.keys(ACTION_LABEL) as RuleAction[];
 export const MAX_RULES = 500;
 
-const PUBLIC_DNS_V4 = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112', '208.67.222.222', '208.67.220.220', '94.140.14.14', '94.140.15.15'];
-const PUBLIC_DNS_V6 = ['2606:4700:4700::1111', '2606:4700:4700::1001', '2001:4860:4860::8888', '2001:4860:4860::8844', '2620:fe::fe'];
-const DOH_HOSTS = ['cloudflare-dns.com', 'mozilla.cloudflare-dns.com', 'one.one.one.one', 'dns.google', 'dns.google.com', 'dns.quad9.net', 'doh.opendns.com', 'dns.adguard-dns.com', 'doh.cleanbrowsing.org', 'dns.nextdns.io'];
+// Same lists as rules.rs (a Rust test checks that every entry is present here).
+export const PUBLIC_DNS_NETS = ['1.1.1.0/24', '1.0.0.0/24', '104.16.248.0/23', '162.159.36.0/24', '162.159.46.0/24', '162.159.61.0/24', '172.64.41.0/24', '2606:4700:4700::/48', '2606:4700::6810:f800/120', '8.8.8.0/24', '8.8.4.0/24', '2001:4860:4860::/48', '9.9.9.0/24', '149.112.112.0/24', '2620:fe::/48', '208.67.216.0/21', '146.112.41.0/24', '2620:119:35::/48', '2620:119:53::/48', '94.140.14.0/23', '2a10:50c0::/32', '185.222.222.0/24', '45.11.45.0/24', '45.90.28.0/22', '185.228.168.0/22', '194.242.2.0/24', '76.76.2.0/24', '76.76.10.0/24', '223.5.5.0/24', '223.6.6.0/24', '2400:3200::/32', '1.12.12.0/24', '120.53.53.0/24', '119.29.29.0/24', '119.28.28.0/24', '114.114.114.0/24', '114.114.115.0/24', '180.76.76.0/24'];
+const DOH_HOSTS = ['dns.alidns.com', 'doh.pub', 'dns.pub', 'dns.sb', 'doh.sb', 'dns.mullvad.net', 'freedns.controld.com', 'dns.adguard.com', 'cloudflare-dns.com', 'mozilla.cloudflare-dns.com', 'one.one.one.one', 'dns.google', 'dns.google.com', 'dns.quad9.net', 'doh.opendns.com', 'dns.adguard-dns.com', 'doh.cleanbrowsing.org', 'dns.nextdns.io'];
+const DNS_PROCESSES = ['svchost.exe', 'system', 'dns.exe', 'dnscrypt-proxy.exe', 'cloudflared.exe', 'adguardhome.exe', 'stubby.exe', 'unbound.exe', 'coredns.exe', 'acrylicservice.exe', 'simplednscrypt.exe'];
+const PRIVATE_DNS_SUFFIXES = ['lan', 'local', 'localhost', 'internal', 'home.arpa', 'in-addr.arpa', 'ip6.arpa'];
 const TUNNEL_NETS = ['198.18.0.0/15', 'fc00::/18', '172.19.0.0/30', 'fdfe:dcba:9876::/126'];
 const GENERIC_TLDS = ['com', 'net', 'org', 'info', 'io', 'co', 'me', 'app', 'dev', 'xyz', 'top', 'biz', 'tv', 'cc', 'us', 'uk', 'jp', 'hk', 'tw', 'sg', 'de', 'arpa'];
 const RESERVED = ['sing-box.exe', 'ofvpn.exe', 'ofvpn-app.exe', 'ofvpn-service.exe'];
@@ -74,10 +76,6 @@ export function parseCidr(s: string): Cidr | null {
   if (prefix > max) return null;
   return { v6, prefix, addr: addr & mask({ v6, prefix }) };
 }
-function contains(c: Cidr, ipStr: string): boolean {
-  const ip = parseCidr(ipStr);
-  return !!ip && ip.v6 === c.v6 && (ip.addr & mask(c)) === c.addr;
-}
 function overlaps(a: Cidr, b: Cidr): boolean {
   if (a.v6 !== b.v6) return false;
   const m = mask(a.prefix < b.prefix ? a : b);
@@ -114,8 +112,8 @@ export function checkDirect(kind: RuleKind, v: string): string | null {
     const min = c.v6 ? 16 : 8;
     if (c.prefix < min) return `${v} 范围太大（短于 /${min}），相当于全部直连`;
     if (TUNNEL_NETS.some(n => overlaps(parseCidr(n)!, c))) return `${v} 与隧道内部地址（虚拟 IP / TUN）重叠`;
-    const dns = [...PUBLIC_DNS_V4, ...PUBLIC_DNS_V6].find(ip => contains(c, ip));
-    if (dns) return `${v} 包含公共 DNS ${dns}，直连会让应用的加密 DNS 绕过隧道`;
+    const dns = PUBLIC_DNS_NETS.map(n => parseCidr(n)!).find(n => overlaps(n, c));
+    if (dns) return `${v} 和公共 DNS 的地址段 ${fmtCidr(dns)} 重叠，直连会让应用的加密 DNS 绕过隧道`;
     return null;
   }
   if (kind === 'domain' || kind === 'domainSuffix' || kind === 'domainKeyword') {
@@ -123,6 +121,10 @@ export function checkDirect(kind: RuleKind, v: string): string | null {
     if (kind === 'domainSuffix' && !v.includes('.') && GENERIC_TLDS.includes(v)) return `后缀 ${v} 太宽，相当于大部分网站直连`;
     const h = DOH_HOSTS.find(h => domainMatches(kind, v, h));
     if (h) return `会匹配公共加密 DNS（${h}），直连会让应用的 DNS 绕过隧道`;
+  }
+  if (kind === 'processName' || kind === 'processPath') {
+    const name = v.split(/[\\/]/).pop() ?? v;
+    if (DNS_PROCESSES.includes(name.toLowerCase())) return `${name} 负责系统或其他程序的 DNS，直连会让所有应用的 DNS 绕过隧道`;
   }
   return null;
 }
@@ -158,6 +160,10 @@ export function normalizeValue(kind: RuleKind, action: RuleAction, raw: string):
   if (kind === 'domain' || kind === 'domainSuffix' || kind === 'domainKeyword') {
     const e = checkDomain(v, kind === 'domainKeyword');
     if (e) return { error: e };
+  }
+  if (kind === 'domain' || kind === 'domainSuffix') {
+    const sfx = PRIVATE_DNS_SUFFIXES.find(p => v === p || v.endsWith(`.${p}`));
+    if (sfx) return { error: `以 .${sfx} 结尾的局域网名字由 ofVPN 在本机直接答复「不存在」（防止发到公网 DNS），这条规则不会生效。局域网设备请用 IP 访问，局域网地址本来就直连` };
   }
   if (kind === 'processName' || kind === 'processPath') {
     const name = (v.split(/[\\/]/).pop() ?? '').toLowerCase();

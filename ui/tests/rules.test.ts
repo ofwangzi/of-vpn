@@ -54,6 +54,21 @@ test('leak guards for 直连', () => {
 const r = (id: string, value: string, extra: Partial<UserRule> = {}): UserRule =>
   ({ id, kind: 'domainSuffix', value, action: 'direct', enabled: true, note: '', ...extra });
 
+test('review round 2: provider ranges, DNS processes, LAN names', () => {
+  for (const v of ['104.16.0.0/12', '104.16.249.249', '9.9.9.10', '223.5.5.5', '1.12.12.12', '2606:4700::/32', '94.140.14.140']) {
+    assert.match(err('ipCidr', v), /公共 DNS/, v);
+  }
+  assert.match(err('domainSuffix', 'alidns.com'), /加密 DNS/);
+  assert.match(err('processName', 'svchost.exe'), /DNS/);
+  assert.match(err('processName', 'SVCHOST.EXE'), /DNS/);
+  assert.match(err('processPath', 'C:\\Windows\\System32\\svchost.exe'), /DNS/);
+  assert.equal(ok('processName', 'svchost.exe', 'proxy'), 'svchost.exe');
+  for (const v of ['nas.lan', 'printer.local', 'x.home.arpa']) {
+    for (const a of ['direct', 'proxy', 'reject'] as const) assert.match(err('domainSuffix', v, a), /局域网/, v);
+  }
+  assert.equal(ok('domainSuffix', 'lan.example'), 'lan.example');
+});
+
 test('table validation names the rule', () => {
   assert.equal(validateRouting({ cnDirect: true, rules: [r('a', 'corp.example'), r('b', 'lan.example')] }), null);
   assert.match(validateRouting({ cnDirect: true, rules: [r('a', 'corp.example'), r('b', 'CORP.example')] })!, /^第 2 条规则：和前面的规则重复/);
