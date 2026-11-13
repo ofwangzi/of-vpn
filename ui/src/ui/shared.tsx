@@ -3,22 +3,28 @@ import StatusMark from '../components/rb/StatusMark/StatusMark';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
+import { DOWN_COPY } from '../copy';
 import { fmtElapsed, useApp } from '../store';
 import type { ReactElement, ReactNode } from 'react';
 import { IWarn } from './icons';
 import { ClipPrompt } from './Subs';
 
 export function ConnSwitch() {
-  const { conn, connect, disconnect } = useApp();
-  const on = conn === 'on' || conn === 'connecting';
+  const { conn, connect, requestDisconnect } = useApp();
+  // `down` stays on: another click is disconnect, not a reconnect.
+  const on = conn === 'on' || conn === 'connecting' || conn === 'down';
   return (
-    <StyleSwitch
-      checked={on}
-      onChange={v => (v ? connect() : disconnect())}
-      disabled={conn === 'connecting'}
-      size="lg"
-      label="连接"
-    />
+    <Tip content={on ? '关掉前会先问你。断开后改用本地网络上网' : '打开后上网走线路'}>
+      <span className="inline-flex">
+        <StyleSwitch
+          checked={on}
+          onChange={v => (v ? connect() : void requestDisconnect())}
+          disabled={conn === 'connecting'}
+          size="lg"
+          label="连接"
+        />
+      </span>
+    </Tip>
   );
 }
 
@@ -49,7 +55,7 @@ export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 
       ) : conn === 'connecting' ? (
         <span className="font-semibold"><Shiny text="连接中…" /></span>
       ) : conn === 'down' ? (
-        <span className="font-semibold whitespace-nowrap text-[var(--bad)]">已断开，不会回落直连</span>
+        <span className="font-semibold leading-snug text-[var(--bad)]">{DOWN_COPY}</span>
       ) : (
         <span className="font-semibold text-[var(--muted)]">未连接</span>
       )}
@@ -58,18 +64,34 @@ export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 
 }
 
 export function DownBanner({ compact = false }: { compact?: boolean }) {
-  const { conn, connect } = useApp();
+  const { conn, connect, requestDisconnect } = useApp();
   if (conn !== 'down') return null;
   return (
     <div className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
-      <div className="min-w-0 flex-1">
-        <div className="font-semibold">所有节点不可用，已断开</div>
-        <div className="mt-0.5 text-[var(--text)] opacity-80">不会回落直连，流量已阻断，直到有可用节点。</div>
-      </div>
-      {!compact && (
+      <div className="min-w-0 flex-1 font-semibold leading-snug">{DOWN_COPY}</div>
+      <Tip content="再试一次。这期间仍然暂停上网">
         <button onClick={connect} className="btn shrink-0 h-7 text-[12px]">重试</button>
-      )}
+      </Tip>
+      <Tip content="断开后会用本地网络直接上网">
+        <button onClick={() => void requestDisconnect()} className="btn shrink-0 h-7 text-[12px]">断开</button>
+      </Tip>
+    </div>
+  );
+}
+
+export function ConfirmHost() {
+  const { ask, answerAsk } = useApp();
+  if (!ask) return null;
+  return (
+    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-[rgba(8,9,12,0.42)] p-6">
+      <div role="dialog" aria-modal="true" aria-label="请确认" className="w-[380px] max-w-full rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--elevated)] p-5" style={{ boxShadow: 'var(--shadow)' }}>
+        <p className="text-[14px] leading-relaxed text-[var(--text)]">{ask.message}</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button type="button" onClick={() => answerAsk(false)} className="btn h-8 text-[12px]">取消</button>
+          <button type="button" onClick={() => answerAsk(true)} className="btn-accent h-8 text-[12px]">{ask.confirmLabel}</button>
+        </div>
+      </div>
     </div>
   );
 }

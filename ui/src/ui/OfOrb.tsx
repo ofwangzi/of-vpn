@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import Orb from '../components/rb/Orb/Orb';
+import { DOWN_COPY } from '../copy';
 import { useApp, type Conn, type TestState } from '../store';
 import type { Mode } from '../theme';
 import { Glass } from './Glass';
@@ -68,12 +69,12 @@ export function useOrbSpeech() {
     if (!ready || !seen.current) { prev.current = { conn, nodeId: node.id, test }; seen.current = ready; return; }
     let next: { text: string; tone: 'ok' | 'bad' | 'muted' } | null = null;
     if (conn !== p.conn) {
-      if (conn === 'connecting') next = { text: '正在按延迟挑选节点…', tone: 'muted' };
-      if (conn === 'on') next = { text: `已连接 ${node.city} ${node.group}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
-      if (conn === 'down') next = { text: '节点全部失联，我已阻断流量，有可用节点会马上告诉你', tone: 'bad' };
+      if (conn === 'connecting') next = { text: '正在挑一条线路…', tone: 'muted' };
+      if (conn === 'on') next = { text: `已连接 ${node.city}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
+      if (conn === 'down') next = { text: DOWN_COPY, tone: 'bad' };
       if (conn === 'off') next = { text: '已断开连接', tone: 'muted' };
     } else if (node.id !== p.nodeId && conn === 'on') {
-      next = { text: `已切换到 ${node.city} ${node.group}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
+      next = { text: `已切换到 ${node.city}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
     } else if (test !== p.test) {
       if (test === 'running') next = { text: '正在测速，只测 Cloudflare 官方 IP 段', tone: 'muted' };
       if (test === 'done') next = { text: '优选 IP 已更新，保留前 5 个', tone: 'ok' };
