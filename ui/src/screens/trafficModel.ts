@@ -27,8 +27,13 @@ export const DEFAULT_DNS: DnsSettings = { remote: 'cloudflare', cn: 'alidns', fa
 
 /** Shown before switching to 仅系统代理, and as a banner while it is in use. */
 export const PROXY_ONLY_WARNING =
-  '「仅系统代理」只保护遵守 Windows 系统代理的应用（多数浏览器）。其他应用、游戏、UDP 和它们自己的 DNS 查询会直接用本地网络，暴露真实 IP；也没有断网保护——ofVPN 出问题时这些流量不会被拦住。';
-export const PROXY_ONLY_SHORT = '仅系统代理：不走系统代理的应用和 UDP 不受保护，也没有断网保护';
+  '「仅系统代理」只保护遵守 Windows 系统代理的应用（多数浏览器）。其他应用、游戏、UDP 和它们自己的 DNS 查询会直接用本地网络，暴露真实 IP；浏览器的 WebRTC（视频通话、网页里的实时连接）走 UDP，也会让网站看到你的真实 IP。也没有断网保护——ofVPN 出问题时这些流量不会被拦住。';
+export const PROXY_ONLY_SHORT = '仅系统代理：不走系统代理的应用、UDP 和浏览器 WebRTC 会暴露真实 IP，也没有断网保护';
+/** Onboarding (last step): what the first connection will ask for, before the user meets it. */
+export const FIRST_CONNECT_NOTE = [
+  '第一次连接时，Windows 会弹出「用户账户控制」，询问是否允许 ofVPN 安装核心服务。选「是」即可，只需要一次；选「否」不会改动电脑。',
+  '默认的「虚拟网卡」模式会添加一个名为 ofVPN 的虚拟网卡来接管全部流量，断开后自动恢复。不想用虚拟网卡，可以在「流量接管」里改成「仅系统代理」（保护范围更小）。',
+];
 export const HIJACK_OFF_ASK =
   '关闭后，ofVPN 不再替应用应答 DNS：DNS 查询会作为普通流量走代理，仍然不会直连。个别应用解析可能变慢。确定关闭？';
 export const REPAIR_ASK =

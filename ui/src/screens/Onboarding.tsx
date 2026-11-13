@@ -7,6 +7,7 @@ import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
 import { WinFrame } from '../ui/Win';
 import { Check } from './Nodes';
+import { FIRST_CONNECT_NOTE } from './trafficModel';
 
 export default function Onboarding() {
   const { mode, t, setView, setPage, previewImport, importSource, rCard } = useApp();
@@ -76,6 +77,10 @@ export default function Onboarding() {
                 {res.insecure > 0 && `${res.skipped.length ? '。' : ''}${res.insecure} 条不安全的线路默认略过`}
               </div>}
               {err && <div className="text-[12px] text-[var(--bad)]">{err}</div>}
+              {res && <div data-testid="first-connect-note" className="mt-1 flex flex-col gap-1.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3 py-2 text-[12px] leading-relaxed text-[var(--muted)]">
+                <div className="font-semibold text-[var(--text)]">第一次连接前</div>
+                {FIRST_CONNECT_NOTE.map(t => <div key={t}>{t}</div>)}
+              </div>}
             </div>
           </Step>
         </Stepper>
