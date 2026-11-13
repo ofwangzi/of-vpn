@@ -127,14 +127,22 @@ include raw links.
   * permit loopback, the pinned `sing-box.exe` (WFP app id), local addresses inside the TUN
     subnets from the config (stable across core restarts, unlike the adapter LUID), DHCP
     (v4 68→67, v6 546→547) and IPv6 link-local/NDP; LAN ranges only when the config routes
-    `ip_is_private` direct (same LAN policy as while the core runs);
+    `ip_is_private` direct (same LAN policy as while the core runs), but remote ports 53 / 5353 /
+    5355 (DNS, mDNS, LLMNR) are blocked by a higher-weight rule — only loopback, `sing-box.exe`
+    and the tunnel rank above it — so plain DNS to the router never leaks while the core is down;
   * block everything else, outbound and inbound (ALE connect + recv-accept, v4 + v6), with a hard
     block in our own sublayer (weight 0xFFFF);
   * armed before the core is spawned; kept through crashes, restarts and an exhausted restart
-    budget; a rejected config keeps the current state; a reconfigure swaps filters atomically;
-    removed only on explicit Stop (user disconnect) or service stop;
-  * dynamic WFP session: if the service process itself dies, Windows removes the filters
-    (fails open rather than leaving the PC offline after a crash/uninstall);
+    budget; a new config is checked (`sing-box check`) before the running core is touched, then
+    filters are swapped atomically and only the core is replaced (`stop_core`; `stop` = user
+    disconnect / service stop is the only path that disarms); if the new core fails to start
+    while the user was connected, the filters stay armed (UI: down);
+  * dynamic WFP session: if the service process itself dies, Windows removes the filters.
+    Mitigation: SCM recovery restarts the service (1 s, 1 s, 5 s; also on non-crash failures),
+    the armed plan is persisted as `core-data\protect.json` (removed only by an orderly Stop) and
+    the restarted service re-arms it first thing, then restarts the core from the last config.
+    The window is the service restart time (~1 s). While connected the UI polls the service
+    every 5 s and shows 「断网保护已失效」 when it is unreachable or reports the filters unarmed;
   * fail closed: if the filters cannot be installed, Start fails and the core is not started.
   It is always on (no separate setting yet).
 

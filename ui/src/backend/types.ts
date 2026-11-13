@@ -22,7 +22,7 @@ export interface AppState {
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
   cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
   settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;
-  service: 'ok' | 'missing' | 'unknown' | string; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
+  service: 'ok' | 'missing' | 'unknown' | string; protectionLost: boolean; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
 }
 export interface Preview { format: '订阅地址' | 'Clash YAML' | '分享链接' | '无法识别' | string; ok: number; protos: [string, number][];
   skipped: string[]; insecure: number; ignored: string[]; error: string | null; suggestedName: string | null }
