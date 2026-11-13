@@ -668,3 +668,129 @@ fn subscription_rules_are_not_merged() {
     assert_eq!(c["route"]["final"], "proxy");
     assert!(audit(&c).is_empty());
 }
+
+// ── P0-2: takeover modes, loopback-only system proxy listener, DNS policy ──
+
+fn gen_mode(tun: bool, port: Option<u16>) -> serde_json::Value {
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut o = opts("1.14.4");
+    o.tun = tun;
+    o.mixed_port = port;
+    generate(&nodes, &o).unwrap().config
+}
+
+#[test]
+fn takeover_modes_generate_and_pass_audit() {
+    let tun = gen_mode(true, None);
+    let types = |c: &serde_json::Value| c["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(types(&tun), ["tun"]);
+    let both = gen_mode(true, Some(17890));
+    assert_eq!(types(&both), ["tun", "mixed"]);
+    let proxy = gen_mode(false, Some(17890));
+    assert_eq!(types(&proxy), ["mixed"]);
+    let mixed = &proxy["inbounds"][0];
+    assert_eq!(mixed["listen"], "127.0.0.1");
+    assert_eq!(mixed["listen_port"], 17890);
+    assert!(mixed.get("set_system_proxy").is_none(), "the client sets the system proxy, not the SYSTEM core");
+    for c in [&tun, &both, &proxy] {
+        assert!(audit(c).is_empty(), "{:?}", audit(c));
+        assert_ne!(c["route"]["final"], "direct");
+        assert_eq!(c["route"]["rules"][1], serde_json::json!({ "protocol": "dns", "action": "hijack-dns" }));
+    }
+    // neither inbound / low port refused by the generator
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut o = opts("1.14.4");
+    o.tun = false;
+    assert!(generate(&nodes, &o).is_err());
+    o.mixed_port = Some(80);
+    assert!(generate(&nodes, &o).is_err());
+}
+
+#[test]
+fn audit_refuses_non_loopback_or_foreign_inbounds() {
+    let base = gen_mode(true, Some(17890));
+    let with = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        audit(&c)
+    };
+    for listen in ["0.0.0.0", "::", "192.168.1.5", "localhost", "", "fe80::1"] {
+        let v = with(&|c| c["inbounds"][1]["listen"] = listen.into());
+        assert!(v.iter().any(|x| x.contains("not loopback")), "{listen}: {v:?}");
+    }
+    for listen in ["127.0.0.1", "::1", "127.0.0.2", "[::1]"] {
+        assert!(with(&|c| c["inbounds"][1]["listen"] = listen.into()).is_empty(), "{listen}");
+    }
+    assert!(!with(&|c| { c["inbounds"][1].as_object_mut().unwrap().remove("listen"); }).is_empty(), "listen missing (sing-box default is all interfaces)");
+    assert!(!with(&|c| c["inbounds"][1]["set_system_proxy"] = true.into()).is_empty());
+    assert!(!with(&|c| c["inbounds"][1]["listen_port"] = 0.into()).is_empty());
+    for ty in ["socks", "http", "shadowsocks", "direct", "redirect"] {
+        let v = with(&|c| c["inbounds"].as_array_mut().unwrap().push(serde_json::json!({"type": ty, "tag": "x", "listen": "127.0.0.1", "listen_port": 1081})));
+        assert!(v.iter().any(|x| x.contains("not allowed")), "{ty}: {v:?}");
+    }
+    let v = with(&|c| { let t = c["inbounds"][0].clone(); c["inbounds"].as_array_mut().unwrap().push(t); });
+    assert!(v.iter().any(|x| x.contains("more than one tun")));
+    let v = with(&|c| c["inbounds"] = serde_json::json!([]));
+    assert!(v.iter().any(|x| x == "no inbound"));
+    // TUN, when present, keeps strict_route
+    assert!(!with(&|c| c["inbounds"][0]["strict_route"] = false.into()).is_empty());
+}
+
+#[test]
+fn dns_policy_options_never_leak() {
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let dns_server_of = |c: &serde_json::Value, tag: &str| c["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == tag).cloned();
+    // every preset combination × fakeip × hijack × mode passes the audit
+    for r in ofvpn_core::traffic::REMOTE_DNS {
+        for cn in ofvpn_core::traffic::CN_DNS {
+            for fakeip in [true, false] {
+                for hijack in [true, false] {
+                    for (tun, port) in [(true, None), (false, Some(17890)), (true, Some(17890))] {
+                        let mut o = opts("1.14.4");
+                        o.remote_dns = r.server.into();
+                        o.cn_dns = cn.server.into();
+                        o.fakeip = fakeip;
+                        o.dns_hijack = hijack;
+                        o.tun = tun;
+                        o.mixed_port = port;
+                        let c = generate(&nodes, &o).unwrap().config;
+                        assert!(audit(&c).is_empty(), "{} {} {fakeip} {hijack}: {:?}", r.id, cn.id, audit(&c));
+                        assert_eq!(dns_server_of(&c, "dns-remote").unwrap()["server"], r.server);
+                        assert_eq!(dns_server_of(&c, "dns-remote").unwrap()["detour"], "proxy");
+                        assert_eq!(dns_server_of(&c, "dns-cn").unwrap()["server"], cn.server);
+                        assert_eq!(c["dns"]["final"], "dns-remote");
+                        assert_eq!(dns_server_of(&c, "dns-fakeip").is_some(), fakeip);
+                        let dns_rule = &c["route"]["rules"][1];
+                        if hijack {
+                            assert_eq!(dns_rule["action"], "hijack-dns");
+                        } else {
+                            assert_eq!(*dns_rule, serde_json::json!({ "protocol": "dns", "outbound": "proxy" }), "hijack off: DNS packets go into the tunnel, never direct");
+                        }
+                        assert!(!c.to_string().contains("\"dns-fakeip\"") || fakeip);
+                    }
+                }
+            }
+        }
+    }
+    // free-form servers are refused (presets only)
+    for (remote, cn) in [("8.8.4.4", "223.5.5.5"), ("1.1.1.1", "8.8.8.8"), ("223.5.5.5", "223.5.5.5"), ("dns.google", "223.5.5.5")] {
+        let mut o = opts("1.14.4");
+        o.remote_dns = remote.into();
+        o.cn_dns = cn.into();
+        assert!(generate(&nodes, &o).is_err(), "{remote} / {cn}");
+    }
+    // a direct rule ahead of the DNS rule, or a DNS rule sending to direct, is refused
+    let base = gen_mode(true, None);
+    let mut c = base.clone();
+    c["route"]["rules"].as_array_mut().unwrap().insert(1, serde_json::json!({ "ip_is_private": true, "outbound": "direct" }));
+    assert!(audit(&c).iter().any(|x| x.contains("DNS packets can be routed direct")), "{:?}", audit(&c));
+    let mut c = base.clone();
+    c["route"]["rules"][1] = serde_json::json!({ "protocol": "dns", "outbound": "direct" });
+    assert!(audit(&c).iter().any(|x| x.contains("DNS packets")));
+    let mut c = base.clone();
+    c["route"]["rules"].as_array_mut().unwrap().remove(1);
+    assert!(audit(&c).iter().any(|x| x.contains("DNS packets")));
+    let mut c = base;
+    c["route"]["rules"].as_array_mut().unwrap().remove(0);
+    assert!(audit(&c).iter().any(|x| x.contains("DNS packets") || x.contains("sniff")), "no sniff → protocol unknown");
+}

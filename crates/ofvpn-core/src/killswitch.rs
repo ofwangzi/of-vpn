@@ -11,6 +11,11 @@
 //! armed while "connected" state is desired, removed only on explicit user disconnect or service
 //! stop. See docs/DESIGN.md.
 //!
+//! System proxy only (P0-2, no TUN inbound): neither layer applies. Apps that ignore the system
+//! proxy (and UDP) never enter the core, so the service does not arm WFP for such a config;
+//! proxy-aware apps fail closed on their own (the system proxy keeps pointing at the dead
+//! loopback port until the user disconnects). The UI says so before the mode can be chosen.
+//!
 //! [`audit`] checks a generated config for kill-switch invariants (used in tests and before
 //! handing a config to the core), including the DNS invariants of [`audit_dns`].
 
@@ -32,19 +37,7 @@ const DNS_ACTION_KEYS: &[&str] = &[
 
 /// Returns a list of violated invariants (empty = OK).
 pub fn audit(config: &Value) -> Vec<String> {
-    let mut v = Vec::new();
-    let tun = config["inbounds"].as_array().and_then(|a| a.iter().find(|i| i["type"] == "tun"));
-    match tun {
-        None => v.push("no tun inbound".to_string()),
-        Some(t) => {
-            if t["auto_route"] != true {
-                v.push("tun.auto_route is not true".into());
-            }
-            if t["strict_route"] != true {
-                v.push("tun.strict_route is not true".into());
-            }
-        }
-    }
+    let mut v = audit_inbounds(config);
     // Insecure = certificate verification off, or a protocol without its own encryption
     // (VLESS) running without TLS/Reality.
     let insecure: Vec<&Value> = config["outbounds"]
@@ -80,8 +73,84 @@ pub fn audit(config: &Value) -> Vec<String> {
         v.push("selector proxy missing or not defaulting to auto".into());
     }
     v.extend(audit_routes(config));
+    v.extend(audit_dns_routing(config));
     v.extend(audit_dns(config));
     v
+}
+
+/// Inbound types a config may have (P0-2): TUN and the system-proxy listener.
+const ALLOWED_INBOUNDS: &[&str] = &["tun", "mixed"];
+
+/// Inbounds: at least one; at most one TUN, which must keep `auto_route` + `strict_route`; any
+/// listening inbound binds a loopback IP literal (127.0.0.0/8 or ::1) — never 0.0.0.0, ::, a
+/// LAN address or a host name — and never asks the SYSTEM-privileged core to set a system proxy.
+/// No TUN at all = "system proxy only": allowed, but without the kernel-level kill switch (the
+/// service does not arm WFP for it; see `ofvpn-service` supervisor).
+pub fn audit_inbounds(config: &Value) -> Vec<String> {
+    let mut v = Vec::new();
+    let inbounds: Vec<&Value> = config["inbounds"].as_array().into_iter().flatten().collect();
+    if inbounds.is_empty() {
+        v.push("no inbound".to_string());
+    }
+    let tuns: Vec<&&Value> = inbounds.iter().filter(|i| i["type"] == "tun").collect();
+    if tuns.len() > 1 {
+        v.push("more than one tun inbound".into());
+    }
+    for t in &tuns {
+        if t["auto_route"] != true {
+            v.push("tun.auto_route is not true".into());
+        }
+        if t["strict_route"] != true {
+            v.push("tun.strict_route is not true".into());
+        }
+    }
+    for i in &inbounds {
+        let ty = i["type"].as_str().unwrap_or("");
+        let tag = i["tag"].as_str().unwrap_or("");
+        if !ALLOWED_INBOUNDS.contains(&ty) {
+            v.push(format!("inbound {tag} of type {ty:?} is not allowed"));
+            continue;
+        }
+        if ty == "tun" {
+            continue;
+        }
+        match i["listen"].as_str().map(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()) {
+            Some(Ok(ip)) if ip.is_loopback() => {}
+            Some(_) => v.push(format!("inbound {tag} listens on {}, not loopback", i["listen"])),
+            None => v.push(format!("inbound {tag} has no explicit loopback listen address")),
+        }
+        if !i["listen_port"].as_u64().is_some_and(|p| (1..=65535).contains(&p)) {
+            v.push(format!("inbound {tag} has no valid listen_port"));
+        }
+        if i["set_system_proxy"] == true {
+            v.push(format!("inbound {tag} asks the core to set the system proxy"));
+        }
+    }
+    v
+}
+
+/// DNS packets must never leave `direct`: the first rule that can send traffic direct has to
+/// come after a `protocol: dns` rule that either hijacks DNS (answered by sing-box's own DNS,
+/// see [`audit_dns`]) or routes it into a tunnel outbound (hijack switched off). Sniffing must
+/// come first so the protocol is known.
+pub fn audit_dns_routing(config: &Value) -> Vec<String> {
+    let outbounds: Vec<&Value> = config["outbounds"].as_array().into_iter().flatten().collect();
+    let tunnel = |tag: &str| outbounds.iter().any(|o| o["tag"] == tag && !matches!(o["type"].as_str(), Some("direct" | "block" | "dns")));
+    let mut sniffed = false;
+    for r in config["route"]["rules"].as_array().into_iter().flatten() {
+        if r["action"] == "sniff" && r.as_object().is_some_and(|o| o.len() == 1) {
+            sniffed = true;
+            continue;
+        }
+        let only_dns = r["protocol"] == "dns" && matcher_of(r, ROUTE_ACTION_KEYS).len() == 1;
+        if only_dns && sniffed && (r["action"] == "hijack-dns" || r["outbound"].as_str().is_some_and(tunnel)) {
+            return Vec::new();
+        }
+        if r["outbound"] == TAG_DIRECT {
+            return vec!["DNS packets can be routed direct before they are hijacked or sent into the tunnel".into()];
+        }
+    }
+    vec!["no sniff + protocol:dns rule (hijack-dns or a tunnel outbound) in route.rules".into()]
 }
 
 const DOMAIN_MATCHERS: &[&str] = &["domain", "domain_suffix", "domain_keyword"];

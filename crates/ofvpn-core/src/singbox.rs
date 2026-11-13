@@ -1,7 +1,9 @@
 //! sing-box configuration generator (pinned core: sing-box 1.14.4; newer-only fields are version-gated and never emitted for it).
 //!
 //! Layout of the generated config:
-//! * inbound `tun-in`: TUN with `auto_route` + `strict_route` (kill switch while the core runs).
+//! * inbounds (P0-2, see [`crate::traffic`]): `tun-in` — TUN with `auto_route` + `strict_route`
+//!   (kill switch while the core runs) — and/or `mixed-in`, an HTTP+SOCKS listener on
+//!   127.0.0.1 only, which the unprivileged client sets as the user's system proxy.
 //! * outbounds: one per node, `auto` (urltest over all nodes), `proxy` (selector, default `auto`),
 //!   `direct`, optional `isp-exit` (detours through `proxy`). Groups NEVER contain `direct`.
 //! * DNS: LAN suffixes and PTR → NXDOMAIN locally, CN (geosite-cn) → 223.5.5.5 DoH direct,
@@ -11,13 +13,15 @@
 //!   resolved by `dns-bootstrap` (direct CN DoH, used only as the nodes' `domain_resolver`);
 //!   `default_domain_resolver` is the proxied `dns-remote`. See `killswitch::audit_dns`.
 //!   User domain rules are mirrored into DNS rules (after LAN/PTR, before geosite-cn).
-//! * route: sniff, hijack-dns, private → direct, app pre_rules, user rules (`rules`, in order),
+//! * route: sniff, hijack-dns (or, with hijack off, DNS packets → `proxy`; never direct),
+//!   private → direct, app pre_rules, user rules (`rules`, in order),
 //!   geosite-cn/geoip-cn (local .srs) → direct unless 国内直连 is off (global mode),
 //!   final → `proxy` (or `isp-exit`) — never `direct`.
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
 use crate::error::{Error, Result};
 use crate::rules::{self, Routing};
+use crate::traffic;
 use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
 use crate::secrets::Secret;
 use crate::version::CoreVersion;
@@ -90,6 +94,15 @@ pub struct GenOptions {
     /// `nodepin`). A pinned node is generated with the IP as `server`; TLS SNI / WS Host keep the
     /// name. Unpinned names fall back to `dns-bootstrap` (CN DoH) at connect time.
     pub pinned_ips: BTreeMap<String, IpAddr>,
+    /// TUN inbound (default). At least one of `tun` / `mixed_port`.
+    pub tun: bool,
+    /// Loopback mixed (HTTP + SOCKS) inbound on 127.0.0.1:port for the system proxy.
+    pub mixed_port: Option<u16>,
+    /// A/AAAA → fake IPs (default). Off: answered by `dns-remote` through the tunnel.
+    pub fakeip: bool,
+    /// DNS packets are answered by sing-box (default). Off: they are routed through `proxy` as
+    /// ordinary traffic — never `direct`, not even to a LAN resolver.
+    pub dns_hijack: bool,
 }
 
 impl GenOptions {
@@ -115,6 +128,10 @@ impl GenOptions {
             auto_sources: BTreeSet::new(),
             insecure_sources: BTreeSet::new(),
             pinned_ips: BTreeMap::new(),
+            tun: true,
+            mixed_port: None,
+            fakeip: true,
+            dns_hijack: true,
         }
     }
 }
@@ -204,9 +221,16 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
 
     let rules_dir = std::path::Path::new(&opts.rules_dir);
     let rule_path = |f: &str| rules_dir.join(f).to_string_lossy().into_owned();
+    let dns_rule = if opts.dns_hijack {
+        json!({ "protocol": "dns", "action": "hijack-dns" })
+    } else {
+        // Not answered locally, but never direct either (a LAN resolver would forward to the ISP).
+        json!({ "protocol": "dns", "outbound": TAG_PROXY })
+    };
+    let fakeip_server = if opts.fakeip { DNS_FAKEIP } else { DNS_REMOTE };
     let mut route_rules = vec![
         json!({ "action": "sniff" }),
-        json!({ "protocol": "dns", "action": "hijack-dns" }),
+        dns_rule,
         json!({ "ip_is_private": true, "outbound": TAG_DIRECT }),
     ];
     route_rules.extend(opts.pre_rules.iter().cloned());
@@ -223,11 +247,13 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "domain_suffix": PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN" }),
         json!({ "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" }),
     ];
-    dns_rules.extend(rules::dns_rules(&routing.rules, DNS_CN, DNS_FAKEIP, DNS_REMOTE));
+    dns_rules.extend(rules::dns_rules(&routing.rules, DNS_CN, fakeip_server, DNS_REMOTE));
     if routing.cn_direct {
         dns_rules.push(json!({ "rule_set": ["geosite-cn"], "server": DNS_CN }));
     }
-    dns_rules.push(json!({ "query_type": ["A", "AAAA"], "server": DNS_FAKEIP }));
+    if opts.fakeip {
+        dns_rules.push(json!({ "query_type": ["A", "AAAA"], "server": DNS_FAKEIP }));
+    }
     let rule_sets = if routing.cn_direct {
         json!([
             { "type": "local", "tag": "geosite-cn", "format": "binary", "path": rule_path("geosite-cn.srs") },
@@ -247,7 +273,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         }),
     );
     if let Some(cf) = &opts.cache_file {
-        experimental.insert("cache_file".into(), json!({ "enabled": true, "path": cf, "store_fakeip": true }));
+        experimental.insert("cache_file".into(), json!({ "enabled": true, "path": cf, "store_fakeip": opts.fakeip }));
     }
 
     let mut tun = json!({
@@ -258,24 +284,35 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     if let Some(stack) = &opts.tun_stack {
         tun["stack"] = json!(stack);
     }
+    let mut inbounds = Vec::new();
+    if opts.tun {
+        inbounds.push(tun);
+    }
+    if let Some(port) = opts.mixed_port {
+        // loopback only (audited); the client, not the SYSTEM core, sets the system proxy
+        inbounds.push(json!({ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": port }));
+    }
+    let mut dns_servers = vec![
+        json!({ "type": "https", "tag": DNS_REMOTE, "server": opts.remote_dns, "detour": TAG_PROXY }),
+        // Direct by design, only for domains the CN split rule matches (they go direct anyway).
+        json!({ "type": "https", "tag": DNS_CN, "server": opts.cn_dns }),
+        // Direct by design, only as `domain_resolver` of node outbounds: a node's own server
+        // name cannot be resolved through the tunnel it is about to build (that would loop).
+        // DNS rules never point here, so no app query can reach it.
+        json!({ "type": "https", "tag": DNS_BOOTSTRAP, "server": opts.cn_dns }),
+    ];
+    if opts.fakeip {
+        dns_servers.push(json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }));
+    }
 
     let config = json!({
         "log": { "level": opts.log_level, "timestamp": true },
         "dns": {
-            "servers": [
-                { "type": "https", "tag": DNS_REMOTE, "server": opts.remote_dns, "detour": TAG_PROXY },
-                // Direct by design, only for domains the CN split rule matches (they go direct anyway).
-                { "type": "https", "tag": DNS_CN, "server": opts.cn_dns },
-                // Direct by design, only as `domain_resolver` of node outbounds: a node's own server
-                // name cannot be resolved through the tunnel it is about to build (that would loop).
-                // DNS rules never point here, so no app query can reach it.
-                { "type": "https", "tag": DNS_BOOTSTRAP, "server": opts.cn_dns },
-                { "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }
-            ],
+            "servers": dns_servers,
             "rules": dns_rules,
             "final": DNS_REMOTE,
         },
-        "inbounds": [tun],
+        "inbounds": inbounds,
         "outbounds": outbounds,
         "route": {
             "rules": route_rules,
@@ -298,6 +335,19 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
     }
     if o.clash_secret.expose().len() < 32 {
         return Err(Error::Invalid("clash secret too short".into()));
+    }
+    if !o.tun && o.mixed_port.is_none() {
+        return Err(Error::Invalid("no inbound (neither TUN nor the system proxy listener)".into()));
+    }
+    if o.mixed_port.is_some_and(|p| p < traffic::MIN_PROXY_PORT) {
+        return Err(Error::Invalid("system proxy port must be >= 1024".into()));
+    }
+    // DNS servers come from the fixed presets only (by IP: nothing to resolve to reach them)
+    if !traffic::is_remote_server(&o.remote_dns) {
+        return Err(Error::Invalid(format!("remote DNS {} is not one of the presets", o.remote_dns)));
+    }
+    if !traffic::is_cn_server(&o.cn_dns) {
+        return Err(Error::Invalid(format!("CN DNS {} is not one of the presets", o.cn_dns)));
     }
     Ok(())
 }
