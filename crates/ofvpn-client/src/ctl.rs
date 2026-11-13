@@ -943,7 +943,9 @@ impl Ctl {
         self.lock().settings = new.clone();
         self.save_settings(&new);
         let reapply =
-            old.core_version != new.core_version || old.cf_mode != new.cf_mode || old.cf_names != new.cf_names;
+            old.core_version != new.core_version || old.cf_mode != new.cf_mode
+            || old.cf_names != new.cf_names
+            || old.routing != new.routing;
         if reapply {
             self.after_sources_changed();
         } else {
@@ -1081,6 +1083,7 @@ impl Ctl {
             "port": [443],
             "outbound": "direct",
         }));
+        o.routing = g.settings.routing.clone();
         drop(g);
         let gen = generate(&all, &o).map_err(|e| e.to_string())?;
         let v = ofvpn_core::killswitch::audit(&gen.config);

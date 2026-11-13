@@ -14,6 +14,7 @@
 //! [`audit`] checks a generated config for kill-switch invariants (used in tests and before
 //! handing a config to the core), including the DNS invariants of [`audit_dns`].
 
+use crate::rules;
 use crate::singbox::{PRIVATE_DNS_SUFFIXES, TAG_AUTO, TAG_DIRECT, TAG_PROXY};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -78,7 +79,59 @@ pub fn audit(config: &Value) -> Vec<String> {
     if proxy.map(|p| p["default"] != TAG_AUTO).unwrap_or(true) {
         v.push("selector proxy missing or not defaulting to auto".into());
     }
+    v.extend(audit_routes(config));
     v.extend(audit_dns(config));
+    v
+}
+
+const DOMAIN_MATCHERS: &[&str] = &["domain", "domain_suffix", "domain_keyword"];
+/// Keys of a route rule that belong to its action, not its matcher.
+const ROUTE_ACTION_KEYS: &[&str] = &["action", "outbound", "override_address", "override_port", "network_strategy", "udp_disable_domain_unmapping", "udp_connect", "udp_timeout", "tls_fragment", "tls_record_fragment"];
+/// A rule routed `direct` must be narrowed by at least one of these (otherwise it is "everything
+/// direct", e.g. `{ "outbound": "direct" }` or `{ "network": "tcp", "outbound": "direct" }`).
+const NARROW_MATCHERS: &[&str] =
+    &["domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "process_name", "process_path", "rule_set"];
+
+fn matcher_of(r: &Value, action_keys: &[&str]) -> serde_json::Map<String, Value> {
+    r.as_object()
+        .map(|o| o.iter().filter(|(k, _)| !action_keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// Route rules may send specific traffic `direct` (LAN, CN split, user rules), but never in a
+/// way that amounts to "everything direct" or bypasses the tunnel's own DNS / fake-IP space:
+/// no catch-all, inverted or logical direct rules; CIDRs not broader than /8 (v4) or /16 (v6)
+/// and not overlapping fake-IP/TUN; no public DoH resolvers; keywords ≥ 3 characters.
+pub fn audit_routes(config: &Value) -> Vec<String> {
+    let mut v = Vec::new();
+    for r in config["route"]["rules"].as_array().into_iter().flatten() {
+        if r["outbound"] != TAG_DIRECT {
+            continue;
+        }
+        let m = matcher_of(r, ROUTE_ACTION_KEYS);
+        if r["invert"] == true || r["type"] == "logical" {
+            v.push(format!("direct route rule {r} is inverted/logical"));
+            continue;
+        }
+        if !m.keys().any(|k| NARROW_MATCHERS.contains(&k.as_str())) {
+            v.push(format!("direct route rule {r} matches too broadly (everything direct)"));
+            continue;
+        }
+        for (k, vals) in &m {
+            let vals: Vec<&str> = match vals {
+                Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+                Value::String(s) => vec![s.as_str()],
+                _ => Vec::new(),
+            };
+            for val in vals {
+                if k == "ip_cidr" && rules::Cidr::parse(val).is_none() {
+                    v.push(format!("direct route rule has invalid ip_cidr {val}"));
+                } else if let Some(e) = rules::check_direct_matcher(k, val) {
+                    v.push(format!("direct route rule {k}={val}: {e}"));
+                }
+            }
+        }
+    }
     v
 }
 
@@ -89,6 +142,8 @@ pub fn audit(config: &Value) -> Vec<String> {
 /// or it never sends queries (fakeip, hosts). Any other server (no detour, detour to `direct`,
 /// `local`, `dhcp`, legacy `address` without detour, ...) is "outside" and may only be used by
 /// * DNS rules whose sole matcher is `rule_set` ⊆ [`DIRECT_DNS_RULE_SETS`], or
+/// * DNS rules whose domain matcher is identical to a route rule that sends those names
+///   `direct` (user direct rules, see `rules`), or
 /// * the `domain_resolver` of node outbounds or of `direct`.
 ///
 /// It must never be `dns.final`, `route.default_domain_resolver`, the target of any other DNS
@@ -134,6 +189,14 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
         _ => {}
     }
 
+    let direct_route_matchers: Vec<serde_json::Map<String, Value>> = config["route"]["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["outbound"] == TAG_DIRECT)
+        .map(|r| matcher_of(r, ROUTE_ACTION_KEYS))
+        .collect();
+
     // rules: private suffix / PTR must be answered locally before anything sends them upstream
     let mut private_handled = false;
     let mut ptr_handled = false;
@@ -159,7 +222,13 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
         }
         let sets: Vec<&str> = r["rule_set"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let cn_only = only("rule_set") && !sets.is_empty() && sets.iter().all(|s| DIRECT_DNS_RULE_SETS.contains(s));
-        if !cn_only {
+        // A user's direct domain rule: the DNS rule must have exactly the matcher of a route
+        // rule that sends those names `direct` (the traffic leaves outside the tunnel anyway).
+        let m = matcher_of(r, DNS_ACTION_KEYS);
+        let user_direct = !m.is_empty()
+            && m.keys().all(|k| DOMAIN_MATCHERS.contains(&k.as_str()))
+            && direct_route_matchers.contains(&m);
+        if !cn_only && !user_direct {
             v.push(format!("dns rule {r} sends queries to {server}, outside the tunnel"));
         } else if !(private_handled && ptr_handled) {
             v.push("LAN suffixes / PTR can reach an outside resolver before being answered locally".into());

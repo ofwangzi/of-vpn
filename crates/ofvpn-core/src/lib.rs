@@ -25,6 +25,7 @@ pub mod killswitch;
 pub mod links;
 pub mod node;
 pub mod ofvpn_format;
+pub mod rules;
 pub mod secrets;
 pub mod singbox;
 pub mod subscription;

@@ -535,3 +535,136 @@ fn pinned_node_ips() {
     }
     assert!(seen_pinned);
 }
+
+fn urule(id: &str, kind: ofvpn_core::rules::RuleKind, value: &str, action: ofvpn_core::rules::RuleAction) -> ofvpn_core::rules::UserRule {
+    ofvpn_core::rules::UserRule { id: id.into(), kind, value: value.into(), action, enabled: true, note: String::new() }
+}
+
+/// P0-1: user rules are inserted after the system rules and before 国内直连, in order; domain
+/// rules are mirrored into DNS; 国内直连 off = global mode; final / groups never direct.
+#[test]
+fn user_rules_and_global_mode() {
+    use ofvpn_core::rules::{RuleAction::*, RuleKind::*, Routing};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let rules = vec![
+        urule("a", DomainSuffix, "*.Corp.Example", Direct),
+        urule("b", Domain, "www.baidu.com", Proxy),
+        urule("c", IpCidr, "10.20.0.0/16", Direct),
+        urule("d", ProcessName, "game.exe", Direct),
+        urule("e", DomainKeyword, "adserver", Reject),
+        ofvpn_core::rules::UserRule { enabled: false, ..urule("f", Domain, "off.example", Direct) },
+    ];
+    let mut o = opts("1.14.4");
+    o.routing = Routing { cn_direct: true, rules: rules.clone() };
+    let g = generate(&r.nodes, &o).unwrap();
+    let c = &g.config;
+    assert_eq!(audit(c), Vec::<String>::new());
+    let rr = c["route"]["rules"].as_array().unwrap();
+    let pos = |m: &serde_json::Value| rr.iter().position(|x| x == m).unwrap_or_else(|| panic!("{m} missing"));
+    let private = pos(&json!({ "ip_is_private": true, "outbound": "direct" }));
+    let a = pos(&json!({ "domain_suffix": ["corp.example"], "outbound": "direct" }));
+    let b = pos(&json!({ "domain": ["www.baidu.com"], "outbound": "proxy" }));
+    let cc = pos(&json!({ "ip_cidr": ["10.20.0.0/16"], "outbound": "direct" }));
+    let d = pos(&json!({ "process_name": ["game.exe"], "outbound": "direct" }));
+    let e = pos(&json!({ "domain_keyword": ["adserver"], "action": "reject" }));
+    let cn = pos(&json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" }));
+    assert!(private < a && a < b && b < cc && cc < d && d < e && e < cn, "order");
+    assert!(!c.to_string().contains("off.example"), "disabled rule not generated");
+    assert_eq!(c["route"]["final"], "proxy");
+    // DNS mirror: user direct → dns-cn, user proxy (even a CN domain) → fakeip / remote, before geosite-cn
+    let dr = c["dns"]["rules"].as_array().unwrap();
+    let dpos = |m: &serde_json::Value| dr.iter().position(|x| x == m).unwrap_or_else(|| panic!("{m} missing"));
+    let da = dpos(&json!({ "domain_suffix": ["corp.example"], "server": "dns-cn" }));
+    let db = dpos(&json!({ "domain": ["www.baidu.com"], "query_type": ["A", "AAAA"], "server": "dns-fakeip" }));
+    let db2 = dpos(&json!({ "domain": ["www.baidu.com"], "server": "dns-remote" }));
+    let de = dpos(&json!({ "domain_keyword": ["adserver"], "action": "predefined", "rcode": "NXDOMAIN" }));
+    let dcn = dpos(&json!({ "rule_set": ["geosite-cn"], "server": "dns-cn" }));
+    assert!(2 <= da && da < db && db < db2 && db2 < de && de < dcn);
+
+    // global mode: no CN split anywhere, still never direct as final or in a group
+    o.routing.cn_direct = false;
+    let g = generate(&r.nodes, &o).unwrap();
+    let c = &g.config;
+    assert_eq!(audit(c), Vec::<String>::new());
+    let s = c.to_string();
+    assert!(!s.contains("geosite-cn") && !s.contains("geoip-cn"));
+    assert_eq!(c["route"]["rule_set"], json!([]));
+    assert_eq!(c["route"]["final"], "proxy");
+    for ob in c["outbounds"].as_array().unwrap() {
+        if ob["type"] == "selector" || ob["type"] == "urltest" {
+            assert!(!ob["outbounds"].as_array().unwrap().iter().any(|m| m == "direct"));
+        }
+    }
+    // user rules still apply in global mode
+    assert!(c["route"]["rules"].as_array().unwrap().contains(&json!({ "domain_suffix": ["corp.example"], "outbound": "direct" })));
+
+    // ISP exit: a 代理 rule follows the ISP exit like final does
+    let mut o2 = opts("1.14.4");
+    o2.routing = Routing { cn_direct: true, rules: vec![urule("b", Domain, "x.example", Proxy)] };
+    o2.isp_exit = Some(IspExit { enabled: true, protocol: "socks".into(), server: "203.0.113.9".into(), port: 1080, username: None, password: None });
+    let g = generate(&r.nodes, &o2).unwrap();
+    assert!(g.config["route"]["rules"].as_array().unwrap().contains(&json!({ "domain": ["x.example"], "outbound": "isp-exit" })));
+    assert_eq!(g.config["route"]["final"], "isp-exit");
+
+    // invalid / leaking tables never produce a config
+    for bad in [urule("x", IpCidr, "0.0.0.0/0", Direct), urule("x", DomainSuffix, "dns.google", Direct), urule("x", ProcessName, "sing-box.exe", Direct)] {
+        let mut o3 = opts("1.14.4");
+        o3.routing.rules = vec![bad];
+        assert!(generate(&r.nodes, &o3).is_err());
+    }
+}
+
+/// The service-side audit refuses configs whose route rules amount to "everything direct" or
+/// leak DNS, even if they did not come from the generator.
+#[test]
+fn audit_reports_leaking_direct_routes() {
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let base = generate(&r.nodes, &opts("1.14.4")).unwrap().config;
+    let with_rule = |rule: serde_json::Value| {
+        let mut c = base.clone();
+        c["route"]["rules"].as_array_mut().unwrap().insert(3, rule);
+        audit(&c)
+    };
+    for rule in [
+        json!({ "outbound": "direct" }),
+        json!({ "network": ["tcp", "udp"], "outbound": "direct" }),
+        json!({ "port": [443], "outbound": "direct" }),
+        json!({ "ip_cidr": ["0.0.0.0/1", "128.0.0.0/1"], "outbound": "direct" }),
+        json!({ "ip_cidr": ["::/0"], "outbound": "direct" }),
+        json!({ "ip_cidr": ["198.18.0.0/15"], "outbound": "direct" }),
+        json!({ "ip_cidr": ["1.1.1.1/32"], "outbound": "direct" }),
+        json!({ "domain_suffix": ["dns.google"], "outbound": "direct" }),
+        json!({ "domain_keyword": ["e"], "outbound": "direct" }),
+        json!({ "domain": ["x.example"], "invert": true, "outbound": "direct" }),
+        json!({ "type": "logical", "mode": "or", "rules": [], "outbound": "direct" }),
+    ] {
+        assert!(!with_rule(rule.clone()).is_empty(), "{rule}");
+    }
+    // narrow direct rules are fine
+    assert!(with_rule(json!({ "domain_suffix": ["corp.example"], "outbound": "direct" })).is_empty());
+    assert!(with_rule(json!({ "ip_cidr": ["0.0.0.0/0"], "outbound": "proxy" })).is_empty());
+    // a DNS rule sending a name to the direct resolver needs a matching direct route rule
+    let mut c = base.clone();
+    c["dns"]["rules"].as_array_mut().unwrap().insert(2, json!({ "domain_suffix": ["corp.example"], "server": "dns-cn" }));
+    assert!(!audit(&c).is_empty(), "no route rule sends corp.example direct");
+    c["route"]["rules"].as_array_mut().unwrap().insert(3, json!({ "domain_suffix": ["corp.example"], "outbound": "direct" }));
+    assert!(audit(&c).is_empty(), "{:?}", audit(&c));
+    c["route"]["rules"].as_array_mut().unwrap()[3] = json!({ "domain_suffix": ["corp.example"], "outbound": "proxy" });
+    assert!(!audit(&c).is_empty(), "proxied names must not be resolved outside the tunnel");
+}
+
+/// Rules that come with a subscription are never merged: only nodes are imported, the routing
+/// table is solely the user's own.
+#[test]
+fn subscription_rules_are_not_merged() {
+    let body = format!("{PLAIN}\nDOMAIN-SUFFIX,leak.example,DIRECT\nIP-CIDR,0.0.0.0/0,DIRECT\nMATCH,DIRECT\nrules:\n  - MATCH,DIRECT\n");
+    let r = parse_subscription(&body).unwrap();
+    assert_eq!(r.nodes.len(), parse_subscription(PLAIN).unwrap().nodes.len());
+    let c = generate(&r.nodes, &opts("1.14.4")).unwrap().config;
+    let s = c.to_string();
+    assert!(!s.contains("leak.example") && !s.contains("0.0.0.0/0"));
+    assert_eq!(c["route"]["final"], "proxy");
+    assert!(audit(&c).is_empty());
+}
