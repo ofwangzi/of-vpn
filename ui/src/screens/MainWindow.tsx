@@ -28,8 +28,24 @@ export default function MainWindow() {
   const { page, setPage, mode, conn, test, appVersion, coreVersion, service, uiStyle } = useApp();
   // 玻璃选中项按实际按钮位置对齐（之前按固定 38px 步长，在非首页会错位）
   const navRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const navRef = useRef<HTMLElement | null>(null);
   const [pill, setPill] = useState({ y: 0, h: 36 });
-  useLayoutEffect(() => { const el = navRefs.current[page]; if (el) setPill({ y: el.offsetTop, h: el.offsetHeight }); }, [page]);
+  // 固定出口是设置的子页面，侧栏仍选中「设置」
+  const navPage: Page = page === 'isp' ? 'settings' : page;
+  // 每个按钮外面包着 Tip（自带定位的容器），offsetTop 总是 0，选中块会一直停在「首页」；
+  // 改成相对 nav 的实际位置来量
+  useLayoutEffect(() => {
+    const measure = () => {
+      const el = navRefs.current[navPage], nav = navRef.current;
+      if (!el || !nav) return;
+      const a = el.getBoundingClientRect(), b = nav.getBoundingClientRect();
+      setPill({ y: a.top - b.top, h: a.height });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    if (navRef.current) ro.observe(navRef.current);
+    return () => ro.disconnect();
+  }, [navPage, uiStyle]);
   return (
     <WinFrame>
       <div className="flex h-full">
@@ -41,7 +57,7 @@ export default function MainWindow() {
             <Wordmark height={23} mode={mode} state={orbStateOf(conn, test)} />
           </div>
           <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>
-            <nav className="relative flex flex-col gap-0.5">
+            <nav ref={navRef} className="relative flex flex-col gap-0.5">
               {uiStyle === 'classic' ? (
                 <div className="pg-anim pointer-events-none absolute top-[-2px] left-[-2px] transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]"
                   style={{ transform: `translateY(${pill.y + (pill.h - 36) / 2}px)` }}>
@@ -52,7 +68,7 @@ export default function MainWindow() {
                   style={{ transform: `translateY(${pill.y}px)`, height: pill.h }} />
               )}
               {NAV.map(n => {
-                const on = page === n.id;
+                const on = navPage === n.id;
                 return (
                   <Tip key={n.id} content={n.tip}>
                     <button ref={el => { navRefs.current[n.id] = el; }} onClick={() => setPage(n.id)} aria-current={on ? 'page' : undefined}
