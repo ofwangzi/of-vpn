@@ -41,9 +41,9 @@ cargo clippy --all-targets -- -D warnings
 (cd ui && npm ci && npm run build)                  # tsc -b + vite → ui/dist (Tauri backend)
 (cd ui && VITE_BACKEND=mock npx vite build)          # → ui/dist-mock (fake fixtures, demo hooks)
 (cd ui && npx vite preview --outDir dist-mock --port 4174 & python3 scripts-shots.py)  # screenshots
-# Windows cross-check from Linux (check/clippy only; the .msi must be built on Windows):
+# Windows cross-check from Linux (check/clippy only; the installer must be built on Windows):
 #   cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
-# On Windows: cd src-tauri && npx tauri build   (→ msi + nsis; needs WebView2 / WiX)
+# On Windows: cd src-tauri && npx tauri build   (→ per-machine NSIS installer, Program Files)
 scripts/fetch-assets.sh          # sing-box binaries + geosite/geoip .srs, sha256-verified
 scripts/check-config.sh          # generate configs from FAKE fixtures (CLI + full client path,
                                  # all protocols, CF, ISP exit) and run `sing-box check` 1.14.4 on each

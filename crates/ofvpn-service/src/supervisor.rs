@@ -21,10 +21,54 @@ pub struct SupervisorConfig {
     pub max_restarts: u32,
     /// Local rule-set (.srs) files must live under this directory (install dir\rules).
     pub rules_dir: PathBuf,
+    /// (file name, sha256) of the rule sets the core may load (see [`crate::pinned_rule_sha256`]).
+    /// A referenced rule set that is not listed, or whose content differs, is refused.
+    pub rule_sha256: Vec<(String, String)>,
+    /// Windows: install dir whose ACL ([`crate::acl::verify`]) is re-checked before every
+    /// Start. None = no check (development / tests).
+    pub protected_dir: Option<PathBuf>,
+}
+
+/// Files the core runs or loads, opened so that nobody can write, rename or delete them while
+/// held (Windows: share mode FILE_SHARE_READ only) and hashed THROUGH THAT HANDLE. Held from
+/// verification through `sing-box version` / `check` / `run` until the core is stopped, so the
+/// verified bytes are the executed bytes (no check-then-use race on the path).
+/// (On Unix — development only — files are just opened; there is no share-mode lock.)
+pub struct Pins {
+    core: std::fs::File,
+    _rules: Vec<std::fs::File>,
+}
+
+fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0x1); // FILE_SHARE_READ: no writer, no rename/delete while we hold it
+    }
+    o.open(path)
+}
+
+fn sha256_reader(f: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(0))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
 }
 
 struct Inner {
     child: Option<Child>,
+    /// Pins of the running (or last started) core; released by stop_core.
+    pins: Option<Pins>,
     status: CoreStatus,
     generation: u64,
 }
@@ -46,17 +90,7 @@ fn now() -> u64 {
 }
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
-    let mut h = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex::encode(h.finalize()))
+    sha256_reader(&mut std::fs::File::open(path)?)
 }
 
 fn command(bin: &Path) -> Command {
@@ -186,19 +220,60 @@ impl Supervisor {
     pub fn new(cfg: SupervisorConfig) -> Self {
         Supervisor {
             cfg,
-            inner: Arc::new(Mutex::new(Inner { child: None, status: CoreStatus::default(), generation: 0 })),
+            inner: Arc::new(Mutex::new(Inner { child: None, pins: None, status: CoreStatus::default(), generation: 0 })),
             fw: Arc::new(Mutex::new(Firewall::default())),
         }
     }
 
-    /// Verifies the binary hash and returns its `sing-box version` line.
-    pub fn verify_binary(&self) -> Result<String, String> {
-        let got = sha256_file(&self.cfg.singbox).map_err(|e| format!("cannot read core binary ({})", e.kind()))?;
-        if !got.eq_ignore_ascii_case(&self.cfg.expected_sha256) {
+    /// Opens and pins the core binary and every rule set `config` references, checking each
+    /// hash through the pinned handle. See [`Pins`].
+    pub fn pin(&self, config: &Value) -> Result<Pins, String> {
+        let mut core = open_pinned(&self.cfg.singbox).map_err(|e| format!("cannot read core binary ({})", e.kind()))?;
+        Self::check_core(&mut core, &self.cfg.expected_sha256)?;
+        let mut rules = Vec::new();
+        for rs in config["route"]["rule_set"].as_array().into_iter().flatten() {
+            let p = Path::new(rs["path"].as_str().unwrap_or(""));
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some((_, want)) = self.cfg.rule_sha256.iter().find(|(n, _)| n == name) else {
+                return Err(format!("rule set {name:?} is not a pinned rule set — refusing to run"));
+            };
+            let mut f = open_pinned(p).map_err(|e| format!("cannot read rule set {name} ({})", e.kind()))?;
+            let got = sha256_reader(&mut f).map_err(|e| format!("cannot read rule set {name} ({})", e.kind()))?;
+            if !got.eq_ignore_ascii_case(want) {
+                return Err(format!("rule set {name} sha256 mismatch — refusing to run"));
+            }
+            rules.push(f);
+        }
+        Ok(Pins { core, _rules: rules })
+    }
+
+    fn check_core(core: &mut std::fs::File, want: &str) -> Result<(), String> {
+        let got = sha256_reader(core).map_err(|e| format!("cannot read core binary ({})", e.kind()))?;
+        if !got.eq_ignore_ascii_case(want) {
             return Err("core binary sha256 mismatch — refusing to run".into());
         }
+        Ok(())
+    }
+
+    /// Pins the binary alone (no rule sets) and returns its `sing-box version` line.
+    pub fn verify_binary(&self) -> Result<String, String> {
+        let pins = self.pin(&Value::Null)?;
+        self.version(&pins)
+    }
+
+    /// `sing-box version`, run while `pins` holds the verified binary.
+    fn version(&self, _pins: &Pins) -> Result<String, String> {
         let out = command(&self.cfg.singbox).arg("version").output().map_err(|e| format!("core version: {e}"))?;
         Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string())
+    }
+
+    /// Re-checks the install-dir ACL (Windows; no-op without `protected_dir`).
+    fn check_install_dir(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(d) = &self.cfg.protected_dir {
+            crate::acl::verify(d).map_err(|e| format!("install dir not protected: {e}"))?;
+        }
+        Ok(())
     }
 
     fn config_path(&self) -> PathBuf {
@@ -258,8 +333,11 @@ impl Supervisor {
     /// status stays `wanted` (UI: down, traffic blocked). Only a failed fresh connect disarms.
     pub fn start(&self, config: Value) -> Result<CoreStatus, String> {
         validate_config(&config, &self.cfg.rules_dir)?;
+        self.check_install_dir()?;
         let was_wanted = self.inner.lock().unwrap().status.wanted || self.kill_switch_armed();
-        let version = self.verify_binary()?;
+        // From here until the core is stopped, the verified files cannot be swapped.
+        let pins = self.pin(&config)?;
+        let version = self.version(&pins)?;
         std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| format!("work dir: {e}"))?;
         let staged = self.cfg.work_dir.join("config.check.json");
         std::fs::write(&staged, serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?)
@@ -293,7 +371,7 @@ impl Supervisor {
         }
         // Switch cores WITHOUT disarming: the armed firewall keeps blocking meanwhile.
         self.stop_core();
-        let res = self.launch(&staged, version);
+        let res = self.launch(&staged, version, pins);
         if res.is_ok() && !tun {
             self.disarm();
         }
@@ -310,7 +388,7 @@ impl Supervisor {
         res
     }
 
-    fn launch(&self, staged: &Path, version: String) -> Result<CoreStatus, String> {
+    fn launch(&self, staged: &Path, version: String, pins: Pins) -> Result<CoreStatus, String> {
         let path = self.config_path();
         if let Err(e) = std::fs::rename(staged, &path) {
             let _ = std::fs::remove_file(staged);
@@ -331,6 +409,7 @@ impl Supervisor {
                 protected: false,
             };
             g.child = Some(child);
+            g.pins = Some(pins);
             g.generation
         };
         let me = self.clone();
@@ -413,7 +492,13 @@ impl Supervisor {
             if g.generation != gen || !g.status.wanted {
                 return;
             }
-            match self.verify_binary().and_then(|_| self.spawn()) {
+            // re-hash through the still-held pin (nobody could write it meanwhile)
+            let want = self.cfg.expected_sha256.clone();
+            let verified = match g.pins.as_mut() {
+                Some(p) => Self::check_core(&mut p.core, &want),
+                None => Err("core pins missing".into()),
+            };
+            match verified.and_then(|_| self.spawn()) {
                 Ok(child) => {
                     g.status.running = true;
                     g.status.pid = Some(child.id());
@@ -449,6 +534,7 @@ impl Supervisor {
             let _ = c.kill();
             let _ = c.wait();
         }
+        g.pins = None;
         let last_error = g.status.last_error.take();
         g.status = CoreStatus { last_error, core_version: g.status.core_version.clone(), ..Default::default() };
         // Config contains node credentials: don't leave it on disk while stopped.
@@ -539,6 +625,8 @@ mod tests {
             work_dir: std::env::temp_dir().join("ofvpn-sup-test"),
             max_restarts: 0,
             rules_dir: "/opt/ofvpn/rules".into(),
+            rule_sha256: vec![],
+            protected_dir: None,
         });
         assert!(s.verify_binary().unwrap_err().contains("mismatch"));
         assert!(s.start(good()).is_err());
@@ -564,17 +652,35 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
             p
         };
+        std::fs::create_dir_all(dir.join("rules")).unwrap();
+        let rule = dir.join("rules").join("geoip-cn.srs");
+        std::fs::write(&rule, b"fake rule set").unwrap();
         let sup = |bin: PathBuf| {
             Supervisor::new(SupervisorConfig {
                 expected_sha256: sha256_file(&bin).unwrap(),
                 singbox: bin,
                 work_dir: dir.join("work"),
                 max_restarts: 0,
-                rules_dir: "/opt/ofvpn/rules".into(),
+                rules_dir: dir.join("rules"),
+                rule_sha256: vec![("geoip-cn.srs".into(), sha256_file(&dir.join("rules").join("geoip-cn.srs")).unwrap())],
+                protected_dir: None,
             })
         };
         let mut cfg = good();
         cfg["inbounds"][0]["address"] = json!(["172.19.0.1/30"]);
+        cfg["route"]["rule_set"][0]["path"] = json!(rule.to_string_lossy());
+
+        // rule sets are pinned: an unlisted or modified .srs is refused before anything runs
+        let ok_bin = fake("core-ok", true);
+        let mut unlisted = cfg.clone();
+        std::fs::write(dir.join("rules").join("other.srs"), b"x").unwrap();
+        unlisted["route"]["rule_set"][0]["path"] = json!(dir.join("rules").join("other.srs").to_string_lossy());
+        assert!(sup(ok_bin.clone()).start(unlisted).unwrap_err().contains("not a pinned rule set"));
+        let s_tampered = sup(ok_bin.clone());
+        std::fs::write(&rule, b"tampered").unwrap();
+        assert!(s_tampered.start(cfg.clone()).unwrap_err().contains("rule set geoip-cn.srs sha256 mismatch"));
+        assert!(!s_tampered.kill_switch_armed());
+        std::fs::write(&rule, b"fake rule set").unwrap();
 
         fake("core-bad", false);
         let s = sup(fake("core-ok", true));

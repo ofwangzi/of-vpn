@@ -1,13 +1,20 @@
-//! Windows service entry point and install/uninstall. NEEDS REAL-WINDOWS TESTING.
+//! Windows service entry point and install/migrate/uninstall. NEEDS REAL-WINDOWS TESTING.
+//!
+//! The service runs as LocalSystem, so its files must not be writable by normal users
+//! (security review round 3, item 1; see [`crate::acl`]): `install` and `migrate` only accept
+//! an `ofvpn-service.exe` under `%ProgramFiles%` (per-machine NSIS install), harden that
+//! directory's ACL, verify it, and point the service at that exe — never at whatever copy
+//! happens to run. Exit codes for the UI: [`EXIT_LOCATION`], [`EXIT_ACL`].
 //!
 //! Install (elevated): `ofvpn-service.exe install --user-sid <SID>` — the unelevated UI passes
 //! its own user SID, so the pipe ACL names the real desktop user even when UAC elevation uses
 //! a different admin account. The SID is stored under
 //! `HKLM\SYSTEM\CurrentControlSet\Services\ofVPNCore\Parameters\OwnerSid` (admin-only).
 
+use crate::acl;
 use crate::pipe::{serve_pipe, valid_sid, wake};
 use crate::supervisor::{Supervisor, SupervisorConfig};
-use crate::{PINNED_EXE_SHA256, SERVICE_NAME};
+use crate::{pinned_rule_sha256, PINNED_EXE_SHA256, SERVICE_NAME};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +37,8 @@ use windows_sys::Win32::Security::{
     PSECURITY_DESCRIPTOR,
 };
 use windows_sys::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ};
+
+pub use ofvpn_core::ipc::{INSTALL_EXIT_ACL as EXIT_ACL, INSTALL_EXIT_LOCATION as EXIT_LOCATION};
 
 const PARAMS_KEY: &str = r"SYSTEM\CurrentControlSet\Services\ofVPNCore\Parameters";
 
@@ -149,37 +158,122 @@ fn ensure_recovery() {
     }
 }
 
-/// Install or repair (idempotent, run elevated by the client's 安装/修复核心服务): creates the
-/// service, or brings an existing one back to the expected configuration — this executable,
-/// auto start, LocalSystem, recovery actions, owner SID — and starts it if it is not running.
-/// A running service is left running (an active connection is not interrupted).
-pub fn install(user_sid: &str) -> windows_service::Result<()> {
-    if !valid_sid(user_sid) {
-        return Err(windows_service::Error::Winapi(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid --user-sid")));
+#[derive(Debug)]
+pub enum InstallError {
+    /// Not running from a directory under Program Files.
+    Location(String),
+    /// The install dir could not be hardened / still fails the ACL check.
+    Acl(String),
+    Service(windows_service::Error),
+}
+
+impl InstallError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            InstallError::Location(_) => EXIT_LOCATION as i32,
+            InstallError::Acl(_) => EXIT_ACL as i32,
+            InstallError::Service(_) => 1,
+        }
     }
-    let mgr = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )?;
-    let info = ServiceInfo {
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstallError::Location(e) => write!(f, "refusing: ofVPN must be installed under Program Files ({e})"),
+            InstallError::Acl(e) => write!(f, "refusing: install directory is not protected ({e})"),
+            InstallError::Service(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<windows_service::Error> for InstallError {
+    fn from(e: windows_service::Error) -> Self {
+        InstallError::Service(e)
+    }
+}
+
+/// Program Files check → harden the install dir → verify it. Returns the install dir.
+fn prepare_install_dir() -> Result<PathBuf, InstallError> {
+    let exe = std::env::current_exe().map_err(|e| InstallError::Location(e.to_string()))?;
+    let dir = acl::require_program_files(&exe).map_err(InstallError::Location)?;
+    acl::harden(&dir).map_err(InstallError::Acl)?;
+    acl::verify(&dir).map_err(InstallError::Acl)?;
+    secure_dir(&dir.join("core-data")).map_err(|e| InstallError::Acl(format!("core-data: {e}")))?;
+    Ok(dir)
+}
+
+fn service_info(exe: PathBuf) -> ServiceInfo {
+    ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from("ofVPN Core"),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: std::env::current_exe().map_err(windows_service::Error::Winapi)?,
+        executable_path: exe,
         launch_arguments: vec![OsString::from("run")],
         dependencies: vec![],
         account_name: None, // LocalSystem (TUN needs it)
         account_password: None,
-    };
-    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
-    let svc = match mgr.open_service(SERVICE_NAME, access) {
+    }
+}
+
+const SVC_ACCESS: ServiceAccess = ServiceAccess::CHANGE_CONFIG
+    .union(ServiceAccess::START)
+    .union(ServiceAccess::STOP)
+    .union(ServiceAccess::QUERY_STATUS)
+    .union(ServiceAccess::QUERY_CONFIG);
+
+/// (Re)points an existing service at `exe` (and resets start type, account, …). A service that
+/// is running from ANOTHER path is stopped (the caller starts it again from `exe`); one already
+/// running from `exe` is left running, so a repair never interrupts an active connection.
+fn repoint(svc: &Service, exe: PathBuf) -> windows_service::Result<()> {
+    // lpBinaryPathName as stored: `"C:\...\ofvpn-service.exe" run`
+    let want = exe.to_string_lossy().to_lowercase();
+    let same = svc
+        .query_config()
+        .map(|c| {
+            let raw = c.executable_path.to_string_lossy().to_lowercase();
+            raw == want || raw.starts_with(&format!("\"{want}\"")) || raw.starts_with(&format!("{want} "))
+        })
+        .unwrap_or(false);
+    svc.change_config(&service_info(exe))?;
+    if !same && svc.query_status()?.current_state != ServiceState::Stopped {
+        let _ = svc.stop();
+        for _ in 0..100 {
+            if svc.query_status()?.current_state == ServiceState::Stopped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
+/// Install or repair (idempotent, run elevated by the client's 安装/修复核心服务): requires this
+/// exe to be under Program Files, resets + verifies the install-dir ACL, then creates the
+/// service or brings an existing one back to the expected configuration — the Program Files
+/// exe, auto start, LocalSystem, recovery actions, owner SID — and starts it if it is not
+/// running. A service already running from this exe is left running (no disconnect).
+pub fn install(user_sid: &str) -> Result<(), InstallError> {
+    if !valid_sid(user_sid) {
+        return Err(InstallError::Service(windows_service::Error::Winapi(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid --user-sid",
+        ))));
+    }
+    let dir = prepare_install_dir()?;
+    let exe = dir.join("ofvpn-service.exe");
+    let mgr = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+    let svc = match mgr.open_service(SERVICE_NAME, SVC_ACCESS) {
         Ok(svc) => {
-            svc.change_config(&info)?; // repair
+            repoint(&svc, exe)?;
             svc
         }
-        Err(_) => mgr.create_service(&info, access)?,
+        Err(_) => mgr.create_service(&service_info(exe), SVC_ACCESS)?,
     };
     svc.set_description("Runs the official sing-box core for ofVPN (TUN). Controlled only by the installing user.")?;
     configure_recovery(&svc)?;
@@ -191,12 +285,29 @@ pub fn install(user_sid: &str) -> windows_service::Result<()> {
     Ok(())
 }
 
-pub fn uninstall() -> windows_service::Result<()> {
+/// `migrate` (elevated, run by the NSIS installer after copying files): harden the new
+/// Program Files install dir and, if an older install registered the service elsewhere (e.g. a
+/// per-user install under %LOCALAPPDATA%), re-point it here, keeping its owner SID, and
+/// restart it. Without an existing service this only hardens the directory.
+pub fn migrate() -> Result<(), InstallError> {
+    let dir = prepare_install_dir()?;
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    if let Ok(svc) = mgr.open_service(SERVICE_NAME, SVC_ACCESS) {
+        repoint(&svc, dir.join("ofvpn-service.exe"))?;
+        configure_recovery(&svc)?;
+        if read_owner_sid().is_ok() {
+            let _ = svc.start::<&str>(&[]);
+        }
+    }
+    Ok(())
+}
+
+pub fn uninstall() -> Result<(), InstallError> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let svc =
         mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS)?;
     let _ = svc.stop();
-    svc.delete()
+    Ok(svc.delete()?)
 }
 
 define_windows_service!(ffi_service_main, service_main);
@@ -235,12 +346,20 @@ fn service_main(_args: Vec<OsString>) {
         let dir = install_dir()?;
         let work = dir.join("core-data");
         secure_dir(&work)?;
+        // Running from an unprotected place (an old per-user install the installer has not
+        // migrated yet, or a tampered ACL) → every Start is refused with a clear reason (see
+        // Supervisor::check_install_dir); the pipe still serves status so the UI can explain.
+        if let Err(e) = acl::verify(&dir) {
+            log::error!("install dir not protected, core start will be refused: {e}");
+        }
         let sup = Supervisor::new(SupervisorConfig {
             singbox: dir.join("sing-box.exe"),
             expected_sha256: PINNED_EXE_SHA256.into(),
             work_dir: work,
             max_restarts: 5,
             rules_dir: dir.join("rules"),
+            rule_sha256: pinned_rule_sha256(),
+            protected_dir: Some(dir.clone()),
         });
         ensure_recovery();
         // Previous service process died while protecting → filters back before anything else.
