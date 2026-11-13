@@ -32,7 +32,7 @@ pub mod upload;
 pub mod version;
 
 pub use error::{Error, Result};
-pub use node::{Node, NodeKind, Transport, VlessSecurity};
+pub use node::{Insecure, Node, NodeKind, Transport, VlessSecurity};
 
 /// The sing-box release this client is built and tested against (must match
 /// `scripts/assets.lock`). Decided: 1.14.4 stable. Hysteria2 is pinned via

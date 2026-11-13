@@ -313,3 +313,71 @@ fn duplicate_names_are_suffixed() {
     assert_eq!(r.nodes[0].name, "A");
     assert_eq!(r.nodes[1].name, "A (2)");
 }
+
+/// VLESS without TLS/Reality is plaintext: treated like any insecure node (skipped unless the
+/// third-party source allowed insecure nodes, never in auto, never for our own subscription).
+#[test]
+fn vless_without_security_is_insecure() {
+    use ofvpn_core::Insecure;
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let one = |link: &str, source: &str| {
+        let mut n = parse_subscription(link).unwrap().nodes.remove(0);
+        n.source = source.into();
+        n
+    };
+    let missing = one(&format!("vless://{uuid}@203.0.113.50:443?type=tcp#nosec"), "src1");
+    let none = one(&format!("vless://{uuid}@203.0.113.51:443?security=none&encryption=none#none"), "src1");
+    let tls = one(&format!("vless://{uuid}@v.example.com:443?security=tls&sni=v.example.com#tls"), "src1");
+    for n in [&missing, &none] {
+        assert!(matches!(n.kind, NodeKind::Vless { security: VlessSecurity::None, .. }));
+        assert_eq!(n.insecure_reason(), Some(Insecure::Plaintext));
+        assert!(n.is_insecure());
+    }
+    assert!(!tls.is_insecure());
+    let own_ok = one(&format!("vless://{uuid}@203.0.113.52:443?security=tls&sni=o.example.com#own"), "");
+    let own_plain = one(&format!("vless://{uuid}@203.0.113.53:443#own-plain"), "");
+    let auto_of = |g: &ofvpn_core::singbox::Generated| {
+        g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "auto").unwrap()["outbounds"].clone()
+    };
+
+    // default: plaintext skipped with a clear warning (own and third-party)
+    let mut o = opts("1.14.4");
+    o.auto_sources.insert("src1".into());
+    let g = generate(&[own_ok.clone(), own_plain.clone(), missing.clone(), none.clone(), tls.clone()], &o).unwrap();
+    assert_eq!(g.node_tags, vec!["own", "tls"]);
+    assert_eq!(auto_of(&g), serde_json::json!(["own", "tls"]));
+    for name in ["own-plain", "nosec", "none"] {
+        assert!(g.warnings.iter().any(|w| w.contains(name) && w.contains("not encrypted")), "{name}: {:?}", g.warnings);
+    }
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+
+    // third-party source allowed insecure nodes: selectable manually, still never in auto;
+    // our own plaintext node stays skipped
+    o.insecure_sources.insert("src1".into());
+    let g = generate(&[own_ok.clone(), own_plain.clone(), missing.clone(), tls.clone()], &o).unwrap();
+    assert_eq!(g.node_tags, vec!["own", "nosec", "tls"]);
+    assert_eq!(auto_of(&g), serde_json::json!(["own", "tls"]));
+    let nosec = g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "nosec").unwrap();
+    assert!(nosec["tls"].is_null());
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+
+    // only plaintext nodes → nothing eligible for auto → refused
+    assert!(generate(std::slice::from_ref(&missing), &o).is_err());
+
+    // audit catches a plaintext VLESS in auto
+    let mut c = g.config.clone();
+    for ob in c["outbounds"].as_array_mut().unwrap() {
+        if ob["tag"] == "auto" {
+            ob["outbounds"] = serde_json::json!(["own", "nosec"]);
+        }
+    }
+    assert!(audit(&c).iter().any(|v| v.contains("insecure")), "{:?}", audit(&c));
+    // ... and a TLS VLESS whose tls block was disabled
+    let mut c = g.config.clone();
+    for ob in c["outbounds"].as_array_mut().unwrap() {
+        if ob["tag"] == "tls" {
+            ob["tls"]["enabled"] = serde_json::json!(false);
+        }
+    }
+    assert!(!audit(&c).is_empty());
+}
