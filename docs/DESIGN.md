@@ -429,6 +429,20 @@ switched live:
   LocalSystem, so a user-writable service exe / sing-box / rule set = local privilege escalation):
   * Installer: NSIS only, `installMode: perMachine` → `%ProgramFiles%\ofVPN` (elevated). The MSI
     target was dropped: it has no hooks for the migration / ACL / service steps below.
+  * **No custom install directory** (product decision): the installer uses a copy of Tauri's NSIS
+    template (`src-tauri/windows/installer.nsi`, from tauri-cli 2.12.4, `nsis > template`) with
+    three marked "ofVPN PATCH" changes — re-apply them on every Tauri upgrade:
+    1. no directory page; `$INSTDIR` is always `$PROGRAMFILES64\ofVPN` (64-bit Windows only);
+    2. `/D=<dir>` is refused (message, exit code 2) and the previous location from the registry
+       is not restored — only remembered for the notice below;
+    3. a previous install whose uninstall entry / location is not exactly that Program Files path
+       is migrated, not uninstalled: the reinstall page is skipped, so its uninstaller is never
+       run, and nothing else from its folder (exe, DLL) is run or deleted by the elevated
+       installer either (the folder may be user-writable). The new copy overwrites its uninstall
+       entry, product key and shortcuts; `migrate` re-points the service; POSTINSTALL tells the
+       user the old folder is unused and can be deleted by hand (not when silent). An install
+       already at the Program Files path is upgraded the normal way (its uninstaller lives in the
+       admin-only, hardened directory).
   * `ofvpn-service install` (UI, via UAC) and `migrate` (installer POSTINSTALL hook,
     `src-tauri/windows/hooks.nsh`) refuse unless their own exe is under Program Files (read from
     HKLM `ProgramFilesDir`, not from the environment; exit code 3 →
@@ -530,7 +544,9 @@ switched live:
    `#C42B1C`; dragging the 32 px caption (except the buttons) moves the window.
 9. CF speed test bypass rule (process_path match of the installed exe path), real upload to the
    subscription server only with 同步到订阅 on + upload key.
-10. `npx tauri build` → nsis (perMachine, hooks), WebView2 bootstrapper, code signing.
+10. `npx tauri build` → nsis (perMachine, custom template + hooks), WebView2 bootstrapper, code
+    signing; no directory page; `/D=` refused; migration from an install outside Program Files
+    runs nothing from the old folder (Process Monitor).
 11. P0-2 takeover modes: 仅系统代理 — WinINet settings set / restored (Edge, Chrome, a WinHTTP
     app), WPAD/PAC switched off and given back, bypass list, drift banner when another proxy
     tool changes the settings, crash → restored at next start; port in use; 两者都开; switching

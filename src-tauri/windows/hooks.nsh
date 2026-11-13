@@ -18,6 +18,10 @@
 ;     current account themselves — nothing in a user-writable folder is ever run from here,
 ;   * remove the service on a real uninstall (not on /UPDATE).
 
+; Previous install location (set by the ofVPN installer template, see installer.nsi "ofVPN
+; PATCH"): differs from $INSTDIR when an install outside Program Files is being migrated.
+Var OfvpnOldDir
+
 ; ---------------------------------------------------------------------------------------------
 ; Helpers, defined once for the installer and once ("un.") for the uninstaller.
 !macro OFVPN_DEFINE_HELPERS un
@@ -230,6 +234,15 @@ FunctionEnd
     MessageBox MB_ICONEXCLAMATION|MB_OK "ofVPN 必须安装在 Program Files 里，连接组件才能安全运行。请重新运行安装程序，使用默认安装位置。" /SD IDOK
   ${ElseIf} $0 != 0
     MessageBox MB_ICONEXCLAMATION|MB_OK "ofVPN 已安装，但没能设置好安装文件夹的权限（代码 $0），连接组件会拒绝启动。请重新运行安装程序。" /SD IDOK
+  ${EndIf}
+  ; Migrated from an install outside Program Files (e.g. an older build installed elsewhere):
+  ; nothing was run from there and nothing is deleted there (it may be user-writable — deleting
+  ; in it as administrator is as risky as running from it); it is no longer used: the shortcuts
+  ; and the uninstall entry now point here. The user removes the old folder.
+  ${IfNot} ${Silent}
+  ${AndIf} $OfvpnOldDir != ""
+  ${AndIf} $OfvpnOldDir != "$INSTDIR"
+    MessageBox MB_ICONINFORMATION|MB_OK "ofVPN 已迁移到 $INSTDIR（只能装在这里）。$\n$\n旧版位置：$OfvpnOldDir$\n旧文件夹已不再使用，安装程序没有运行也没有删除里面的任何文件。确认新版正常后，请手动删除旧文件夹。你的设置和节点不受影响。"
   ${EndIf}
   ; An older per-user copy of this account (installed before installs went to Program Files):
   ; migrate has already removed its ofvpn-service.exe (its unchecked "repair" is gone). Its
