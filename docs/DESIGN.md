@@ -106,10 +106,20 @@ include raw links.
   `proxy` = selector [auto, nodes…] default auto; `direct`; optional `isp-exit`
   (socks/http, `detour: proxy`, off by default — when on, route.final = isp-exit).
   **Groups never contain `direct`** → if all nodes fail, traffic fails closed.
-* DNS: `dns-fakeip` (198.18.0.0/15, fc00::/18) for A/AAAA not matched earlier;
-  `dns-cn` = DoH 223.5.5.5 direct for geosite-cn and local suffixes (lan, local, home.arpa…);
-  final `dns-remote` = DoH 1.1.1.1 detoured via `proxy`. `route.default_domain_resolver = dns-cn`
-  resolves proxy server domains. (8.8.8.8 can be configured via `GenOptions::remote_dns`.)
+* DNS (leak rule: a query leaves outside the tunnel only if the CN split rule matched it, or it
+  is a node's own server name):
+  * LAN suffixes (lan, local, localhost, internal, home.arpa, in-addr.arpa, ip6.arpa) and every
+    PTR query → `predefined` NXDOMAIN, answered locally, never sent to any resolver.
+  * rule_set geosite-cn → `dns-cn` = DoH 223.5.5.5, direct (that traffic is routed direct too).
+  * other A/AAAA → `dns-fakeip` (198.18.0.0/15, fc00::/18); everything else → final `dns-remote`
+    = DoH 1.1.1.1 detoured via `proxy` (8.8.8.8 can be configured via `GenOptions::remote_dns`).
+  * Node server names: each node outbound has `domain_resolver: dns-bootstrap` (DoH to the CN
+    resolver, direct). It cannot go through the tunnel it is building (loop); no DNS rule points
+    at it, so app queries never reach it. `direct` resolves via `dns-cn`;
+    `route.default_domain_resolver = dns-remote`, so anything else fails closed into the tunnel.
+  * `killswitch::audit_dns` enforces this on every config (direct servers only behind a
+    geosite-cn-only rule or as node/`direct` resolvers; final/default resolver proxied; LAN/PTR
+    answered locally; no DNS section = system resolver = violation).
 * Route: sniff → hijack-dns → `ip_is_private` direct → rule_set geosite-cn/geoip-cn direct →
   final proxy. `auto_detect_interface: true`.
 * Rule sets are **local binary .srs**, bundled with the app; no runtime download. Source:
@@ -120,7 +130,7 @@ include raw links.
 ## Kill switch (`killswitch`)
 
 * Layer 1 (implemented, verified by `killswitch::audit`): TUN strict_route, no direct in groups,
-  final never direct, no insecure TLS.
+  final never direct, no insecure TLS in `auto`, DNS only through the tunnel (see DNS above).
 * Layer 2 (to implement in the service, **needs Windows testing**): when sing-box exits
   unexpectedly the TUN routes disappear. The service restarts it with backoff and — when the user
   enabled "block traffic when disconnected unexpectedly" — installs WFP filters (block all

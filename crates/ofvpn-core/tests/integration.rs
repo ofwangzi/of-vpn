@@ -313,3 +313,122 @@ fn duplicate_names_are_suffixed() {
     assert_eq!(r.nodes[0].name, "A");
     assert_eq!(r.nodes[1].name, "A (2)");
 }
+
+fn dns_server<'a>(c: &'a serde_json::Value, tag: &str) -> &'a serde_json::Value {
+    c["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == tag).unwrap()
+}
+
+/// DNS leak fix: only CN-split names and node server names may be resolved outside the tunnel.
+#[test]
+fn dns_goes_through_tunnel() {
+    let r = parse_subscription(PLAIN).unwrap();
+    let mut o = opts("1.14.4");
+    o.isp_exit = Some(IspExit {
+        enabled: true,
+        protocol: "socks".into(),
+        server: "isp.example.net".into(),
+        port: 1080,
+        username: None,
+        password: None,
+    });
+    for o in [opts("1.14.4"), o] {
+        let g = generate(&r.nodes, &o).unwrap();
+        let c = &g.config;
+        assert_eq!(audit(c), Vec::<String>::new());
+        // final + default resolver go through the proxy
+        assert_eq!(c["dns"]["final"], "dns-remote");
+        assert_eq!(dns_server(c, "dns-remote")["detour"], "proxy");
+        assert_eq!(c["route"]["default_domain_resolver"]["server"], "dns-remote");
+        // dns-cn (direct) is only used by the geosite-cn rule
+        let rules = c["dns"]["rules"].as_array().unwrap();
+        let to_cn: Vec<_> = rules.iter().filter(|r| r["server"] == "dns-cn").collect();
+        assert_eq!(to_cn, vec![&serde_json::json!({ "rule_set": ["geosite-cn"], "server": "dns-cn" })]);
+        // no rule ever targets the bootstrap resolver
+        assert!(!rules.iter().any(|r| r["server"] == "dns-bootstrap"));
+        // LAN suffixes and PTR are answered locally, before the CN rule
+        let first_cn = rules.iter().position(|r| r["server"] == "dns-cn").unwrap();
+        let lan = rules.iter().position(|r| r["domain_suffix"].as_array().is_some_and(|s| s.iter().any(|x| x == "home.arpa"))).unwrap();
+        let ptr = rules.iter().position(|r| r["query_type"] == serde_json::json!(["PTR"])).unwrap();
+        for i in [lan, ptr] {
+            assert!(i < first_cn);
+            assert_eq!(rules[i]["action"], "predefined");
+            assert_eq!(rules[i]["rcode"], "NXDOMAIN");
+            assert!(rules[i]["server"].is_null());
+        }
+        for s in ["lan", "local", "localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"] {
+            assert!(rules[lan]["domain_suffix"].as_array().unwrap().iter().any(|x| x == s), "{s}");
+        }
+        // node outbounds resolve their own server name via the bootstrap resolver (no loop through
+        // the tunnel); isp-exit is detoured through proxy and resolved remotely
+        for ob in c["outbounds"].as_array().unwrap() {
+            let tag = ob["tag"].as_str().unwrap();
+            match ob["type"].as_str().unwrap() {
+                "urltest" | "selector" => assert!(ob["domain_resolver"].is_null()),
+                "direct" => assert_eq!(ob["domain_resolver"]["server"], "dns-cn"),
+                _ if tag == "isp-exit" => {
+                    assert_eq!(ob["detour"], "proxy");
+                    assert!(ob["domain_resolver"].is_null());
+                }
+                _ => assert_eq!(ob["domain_resolver"]["server"], "dns-bootstrap", "{tag}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn audit_reports_dns_leaks() {
+    let r = parse_subscription(PLAIN).unwrap();
+    let base = generate(&r.nodes, &opts("1.14.4")).unwrap().config;
+    assert!(audit(&base).is_empty());
+    let leaks = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        audit(&c)
+    };
+    let set_server = |c: &mut serde_json::Value, tag: &str, k: &str, v: serde_json::Value| {
+        for s in c["dns"]["servers"].as_array_mut().unwrap() {
+            if s["tag"] == tag {
+                s[k] = v.clone();
+            }
+        }
+    };
+    // the original bug: default resolver = direct CN DoH
+    assert!(!leaks(&|c| c["route"]["default_domain_resolver"] = serde_json::json!({ "server": "dns-cn" })).is_empty());
+    assert!(!leaks(&|c| c["route"]["default_domain_resolver"] = serde_json::json!("dns-bootstrap")).is_empty());
+    // the original bug: LAN suffixes sent to the public CN resolver
+    assert!(!leaks(&|c| c["dns"]["rules"][0] = serde_json::json!({ "domain_suffix": ["lan", "local", "home.arpa"], "server": "dns-cn" })).is_empty());
+    // PTR not handled locally
+    assert!(!leaks(&|c| {
+        c["dns"]["rules"].as_array_mut().unwrap().remove(1);
+    })
+    .is_empty());
+    // final outside the tunnel / unknown
+    assert!(!leaks(&|c| c["dns"]["final"] = serde_json::json!("dns-cn")).is_empty());
+    assert!(!leaks(&|c| c["dns"]["final"] = serde_json::json!("nope")).is_empty());
+    // remote server losing its detour, or detouring to direct
+    assert!(!leaks(&|c| set_server(c, "dns-remote", "detour", serde_json::Value::Null)).is_empty());
+    assert!(!leaks(&|c| set_server(c, "dns-remote", "detour", serde_json::json!("direct"))).is_empty());
+    // a catch-all rule (or anything broader than geosite-cn) routed to a direct server
+    assert!(!leaks(&|c| c["dns"]["rules"][3]["server"] = serde_json::json!("dns-cn")).is_empty());
+    assert!(!leaks(&|c| c["dns"]["rules"][2] = serde_json::json!({ "rule_set": ["geosite-cn", "geosite-geolocation-!cn"], "server": "dns-cn" })).is_empty());
+    assert!(!leaks(&|c| c["dns"]["rules"][2] = serde_json::json!({ "rule_set": ["geosite-cn"], "domain": ["x.com"], "server": "dns-bootstrap" })).is_empty());
+    // a new local/system resolver without detour
+    assert!(!leaks(&|c| {
+        c["dns"]["servers"].as_array_mut().unwrap().push(serde_json::json!({ "type": "local", "tag": "sys" }));
+        c["dns"]["final"] = serde_json::json!("sys");
+    })
+    .is_empty());
+    // a non-node outbound (isp-exit style) resolving via the direct resolver
+    assert!(!leaks(&|c| {
+        c["outbounds"].as_array_mut().unwrap().push(serde_json::json!({
+            "type": "socks", "tag": "isp-exit", "server": "isp.example.net", "server_port": 1080,
+            "detour": "proxy", "domain_resolver": { "server": "dns-cn" }
+        }));
+    })
+    .is_empty());
+    // no dns section at all = system resolver
+    assert!(!leaks(&|c| {
+        c.as_object_mut().unwrap().remove("dns");
+    })
+    .is_empty());
+}
