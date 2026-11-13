@@ -74,7 +74,18 @@ jobs:
           test -s "$dest/rules/geosite-cn.srs"
           test -s "$dest/rules/geoip-cn.srs"
           # Re-check the pinned executable hash immediately before bundling.
-          awk '$1=="sing-box.exe" {print $3 "  src-tauri/bundle-resources/sing-box.exe"}' scripts/assets.lock | sha256sum -c --quiet -
+          # Compare digests directly: sha256sum -c misparses CRLF lock lines and
+          # Windows paths, and that must not turn into a skipped check.
+          want=$(awk '$1=="sing-box.exe" {print $3}' scripts/assets.lock | tr -d '[:space:]')
+          got=$(sha256sum "$dest/sing-box.exe" | awk 'NR==1 { gsub(/\\/, "", $1); print $1 }' | tr -d '[:space:]')
+          want="${want,,}"
+          got="${got,,}"
+          if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ || "$got" != "$want" ]]; then
+            echo "SHA256 MISMATCH sing-box.exe before bundle" >&2
+            echo "expected $want" >&2
+            echo "actual   $got" >&2
+            exit 1
+          fi
 
       - name: Build Tauri app
         shell: bash
