@@ -28,6 +28,11 @@ const ERRORS: &[ErrorSpec] = &[
         msg: "连不上订阅服务器。请检查网络；如果需要先连 VPN 才能打开，请先连接再更新",
     },
     ErrorSpec { code: "SUB_URL_INCOMPLETE", msg: "链接不完整，请重新复制" },
+    // client nodepin::ALL_UNRESOLVED (exact text): no node name could be pinned via foreign DoH
+    ErrorSpec {
+        code: "NODE_DNS_FAILED",
+        msg: "无法通过境外加密 DNS（1.1.1.1、8.8.8.8 等）解析节点地址，已拒绝连接，不会改用国内 DNS。请检查网络后重试。",
+    },
     ErrorSpec { code: "SUB_URL_NOT_HTTPS", msg: "请用 https 开头的链接" },
     ErrorSpec {
         code: "SUB_UNRECOGNIZED", msg: "没认出这是订阅内容。请确认复制的是订阅链接或线路链接"
@@ -357,6 +362,8 @@ pub fn warning_bucket(warning: &str) -> &'static str {
         "不安全的线路"
     } else if l.contains("pin") || l.contains("certificate") || l.contains("1.15") {
         "无法确认服务器身份"
+    } else if l.contains("foreign encrypted dns") {
+        "境外加密 DNS 解析失败"
     } else if l.contains("reserved") || l.contains("duplicate") {
         "名称不可用"
     } else if l.contains("isp") {

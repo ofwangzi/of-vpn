@@ -7,9 +7,10 @@
 //! * DNS: LAN suffixes and PTR → NXDOMAIN locally, CN (geosite-cn) → 223.5.5.5 DoH direct,
 //!   other A/AAAA → fakeip, everything else → remote DoH detoured via `proxy`. Node server names
 //!   are normally pinned to IPs beforehand (client `nodepin`: foreign DoH by IP on subscription
-//!   update; `GenOptions::pinned_ips`, SNI / WS Host keep the name); only unpinned names are
-//!   resolved by `dns-bootstrap` (direct CN DoH, used only as the nodes' `domain_resolver`);
-//!   `default_domain_resolver` is the proxied `dns-remote`. See `killswitch::audit_dns`.
+//!   update and before connecting; `GenOptions::pinned_ips`, SNI / WS Host keep the name). A node
+//!   whose name is not pinned is skipped: sing-box never resolves a node name (it could only
+//!   do so outside the tunnel). `default_domain_resolver` is the proxied `dns-remote`. See
+//!   `killswitch::audit_dns`.
 //! * route: sniff, hijack-dns, private → direct, geosite-cn/geoip-cn (local .srs) → direct,
 //!   final → `proxy` (or `isp-exit`).
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
@@ -31,8 +32,9 @@ const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP];
 
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
-pub const DNS_BOOTSTRAP: &str = "dns-bootstrap";
 pub const DNS_FAKEIP: &str = "dns-fakeip";
+/// Warning text (after "node 'x': skipped: ") for a node whose server name has no pin.
+pub const UNPINNED: &str = "server name not resolved through foreign encrypted DNS";
 /// LAN-only suffixes (and reverse zones) that must never be sent to a public resolver.
 pub const PRIVATE_DNS_SUFFIXES: &[&str] = &["lan", "local", "localhost", "internal", "home.arpa", "in-addr.arpa", "ip6.arpa"];
 
@@ -83,7 +85,7 @@ pub struct GenOptions {
     pub insecure_sources: BTreeSet<String>,
     /// Node server name → IP resolved earlier through a foreign DoH (by IP, see the client's
     /// `nodepin`). A pinned node is generated with the IP as `server`; TLS SNI / WS Host keep the
-    /// name. Unpinned names fall back to `dns-bootstrap` (CN DoH) at connect time.
+    /// name. A node whose server name is not pinned is skipped (no resolver outside the tunnel).
     pub pinned_ips: BTreeMap<String, IpAddr>,
 }
 
@@ -235,10 +237,6 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 { "type": "https", "tag": DNS_REMOTE, "server": opts.remote_dns, "detour": TAG_PROXY },
                 // Direct by design, only for domains the CN split rule matches (they go direct anyway).
                 { "type": "https", "tag": DNS_CN, "server": opts.cn_dns },
-                // Direct by design, only as `domain_resolver` of node outbounds: a node's own server
-                // name cannot be resolved through the tunnel it is about to build (that would loop).
-                // DNS rules never point here, so no app query can reach it.
-                { "type": "https", "tag": DNS_BOOTSTRAP, "server": opts.cn_dns },
                 { "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }
             ],
             "rules": [
@@ -341,15 +339,15 @@ fn transport_json(ob: &mut Value, t: &Transport, pinned_host: Option<&str>) {
 
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
     let pin = if n.server.parse::<IpAddr>().is_ok() { None } else { opts.pinned_ips.get(&n.server.to_ascii_lowercase()) };
+    if pin.is_none() && n.server.parse::<IpAddr>().is_err() {
+        // Never let sing-box resolve a node name: its only option would be a resolver outside
+        // the tunnel (the tunnel does not exist yet). The client pins names via foreign DoH.
+        return Err(Error::Unsupported(UNPINNED.into()));
+    }
     let pinned_host = pin.map(|_| n.server.as_str());
-    let base = |ty: &str| match pin {
-        // IP: nothing to resolve at connect time (no domain_resolver needed)
-        Some(ip) => json!({ "type": ty, "tag": n.name, "server": ip.to_string(), "server_port": n.port }),
-        None => json!({
-            "type": ty, "tag": n.name, "server": n.server, "server_port": n.port,
-            "domain_resolver": { "server": DNS_BOOTSTRAP },
-        }),
-    };
+    let server = pin.map(|ip| ip.to_string()).unwrap_or_else(|| n.server.clone());
+    // an IP either way: nothing to resolve at connect time (no domain_resolver)
+    let base = |ty: &str| json!({ "type": ty, "tag": n.name, "server": server, "server_port": n.port });
     match &n.kind {
         NodeKind::Vless { uuid, flow, security, transport } => {
             let mut ob = base("vless");
