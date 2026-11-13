@@ -38,6 +38,9 @@ pub struct Supervisor {
     fw: Arc<Mutex<Firewall>>,
 }
 
+/// Persisted while the kill switch is armed; removed by an orderly Stop. See [`Supervisor::restore_protection`].
+pub const PROTECT_MARKER: &str = "protect.json";
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -210,45 +213,62 @@ impl Supervisor {
             .map_err(|e| format!("spawn core: {e}"))
     }
 
+    /// Connect, or switch to a new config while connected.
+    ///
+    /// Order (fail closed, never a window without the kill switch while the user is connected):
+    /// 1. validate, hash-check and `sing-box check` the new config BEFORE touching the running
+    ///    core — a rejected config leaves the current tunnel and filters untouched;
+    /// 2. arm (or atomically replace) the firewall plan for the new config;
+    /// 3. [`Self::stop_core`] (core only — the filters stay), then start the new core.
+    ///
+    /// If step 3 fails while the user was already connected, the filters stay armed and the
+    /// status stays `wanted` (UI: down, traffic blocked). Only a failed fresh connect disarms.
     pub fn start(&self, config: Value) -> Result<CoreStatus, String> {
-        // Validate before touching the running core: a rejected config must not tear down a
-        // working tunnel (that would briefly un-block traffic).
         validate_config(&config, &self.cfg.rules_dir)?;
-        // Switch cores without disarming the kill switch: an armed firewall keeps blocking
-        // while the old core is replaced.
+        let was_wanted = self.inner.lock().unwrap().status.wanted || self.kill_switch_armed();
+        let version = self.verify_binary()?;
+        std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| format!("work dir: {e}"))?;
+        let staged = self.cfg.work_dir.join("config.check.json");
+        std::fs::write(&staged, serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("write config: {e}"))?;
+        let check = command(&self.cfg.singbox).arg("check").arg("-c").arg(&staged).output().map_err(|e| {
+            let _ = std::fs::remove_file(&staged);
+            format!("sing-box check: {e}")
+        })?;
+        if !check.status.success() {
+            let _ = std::fs::remove_file(&staged);
+            let msg = String::from_utf8_lossy(&check.stderr);
+            return Err(format!("sing-box check failed: {}", msg.lines().last().unwrap_or("").trim()));
+        }
+        // Arm before the core (re)starts: from here on, only sing-box itself, the tunnel,
+        // loopback, DHCP/NDP (and LAN minus DNS ports if the config routes it direct) may pass.
+        // Fail closed: no kill switch, no connection.
+        let plan = fwplan::plan_for(&config, &self.cfg.singbox);
+        if let Err(e) = self.arm(plan) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!("kill switch (firewall) could not be enabled: {e}"));
+        }
+        // Switch cores WITHOUT disarming: the armed firewall keeps blocking meanwhile.
         self.stop_core();
-        let res = self.launch(&config);
-        if res.is_err() {
-            // Nothing is running and the user is not connected: don't leave the machine offline.
-            self.fw.lock().unwrap().disarm();
+        let res = self.launch(&staged, version);
+        if let Err(e) = &res {
+            if was_wanted {
+                let mut g = self.inner.lock().unwrap();
+                g.status.wanted = true;
+                g.status.last_error = Some(e.clone());
+            } else {
+                // Nothing is running and the user was not connected: don't leave the machine offline.
+                self.disarm();
+            }
         }
         res
     }
 
-    fn launch(&self, config: &Value) -> Result<CoreStatus, String> {
-        let version = self.verify_binary()?;
-        std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| format!("work dir: {e}"))?;
+    fn launch(&self, staged: &Path, version: String) -> Result<CoreStatus, String> {
         let path = self.config_path();
-        std::fs::write(&path, serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("write config: {e}"))?;
-        let check = command(&self.cfg.singbox)
-            .arg("check")
-            .arg("-c")
-            .arg(&path)
-            .output()
-            .map_err(|e| format!("sing-box check: {e}"))?;
-        if !check.status.success() {
-            let _ = std::fs::remove_file(&path);
-            let msg = String::from_utf8_lossy(&check.stderr);
-            return Err(format!("sing-box check failed: {}", msg.lines().last().unwrap_or("").trim()));
-        }
-        // Arm before the core starts: from here on, only sing-box itself, the tunnel, loopback,
-        // DHCP/NDP (and LAN if the config routes it direct) may pass. Fail closed: no kill
-        // switch, no connection.
-        let plan = fwplan::plan_for(config, &self.cfg.singbox);
-        if let Err(e) = self.fw.lock().unwrap().arm(plan) {
-            let _ = std::fs::remove_file(&path);
-            return Err(format!("kill switch (firewall) could not be enabled: {e}"));
+        if let Err(e) = std::fs::rename(staged, &path) {
+            let _ = std::fs::remove_file(staged);
+            return Err(format!("write config: {e}"));
         }
         let child = self.spawn()?;
         let gen = {
@@ -262,6 +282,7 @@ impl Supervisor {
                 last_error: None,
                 core_version: Some(version),
                 wanted: true,
+                protected: false,
             };
             g.child = Some(child);
             g.generation
@@ -269,6 +290,51 @@ impl Supervisor {
         let me = self.clone();
         std::thread::spawn(move || me.monitor(gen));
         Ok(self.status())
+    }
+
+    fn marker_path(&self) -> PathBuf {
+        self.cfg.work_dir.join(PROTECT_MARKER)
+    }
+
+    /// Arms the firewall and persists "should protect" (the plan) so a restarted service can
+    /// re-arm after a crash (the WFP session is dynamic: a dead service process loses its filters).
+    fn arm(&self, plan: fwplan::Plan) -> Result<(), String> {
+        let marker = fwplan::Marker::of(&plan).to_json();
+        self.fw.lock().unwrap().arm(plan)?;
+        if let Err(e) = std::fs::write(self.marker_path(), marker.to_string()) {
+            log::warn!("kill switch: cannot persist protect marker: {e}");
+        }
+        Ok(())
+    }
+
+    fn disarm(&self) {
+        self.fw.lock().unwrap().disarm();
+        let _ = std::fs::remove_file(self.marker_path());
+    }
+
+    /// Service start: if the previous service process died while protecting (marker present,
+    /// no orderly Stop), re-arm the same filters at once, then try to bring the tunnel back from
+    /// the last config (re-validated as usual). If that fails, stay armed + wanted: the user sees
+    /// "down", traffic stays blocked until they reconnect or disconnect.
+    pub fn restore_protection(&self) -> bool {
+        let Ok(raw) = std::fs::read(self.marker_path()) else { return false };
+        let marker = fwplan::Marker::from_json(&serde_json::from_slice(&raw).unwrap_or(Value::Null));
+        let plan = marker.plan(&self.cfg.singbox);
+        if let Err(e) = self.fw.lock().unwrap().arm(plan) {
+            log::error!("kill switch: re-arm after restart failed: {e}");
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.status.wanted = true;
+            g.status.last_error = Some("service restarted; kill switch restored".into());
+        }
+        let last = std::fs::read(self.config_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        if let Some(cfg) = last {
+            if let Err(e) = self.start(cfg) {
+                log::warn!("restore: core not restarted ({e}); staying blocked");
+            }
+        }
+        true
     }
 
     fn monitor(&self, gen: u64) {
@@ -314,11 +380,13 @@ impl Supervisor {
         }
     }
 
-    /// User disconnect / service stop: stops the core and removes the kill-switch filters.
+    /// User disconnect / orderly service stop: stops the core AND removes the kill-switch
+    /// filters (and the persisted "should protect" marker). Never call this to switch configs —
+    /// that is [`Self::start`], which only uses [`Self::stop_core`].
     pub fn stop(&self) -> CoreStatus {
         let st = self.stop_core();
-        self.fw.lock().unwrap().disarm();
-        st
+        self.disarm();
+        self.status_of(st)
     }
 
     /// Whether the layer-2 kill switch is currently armed.
@@ -326,6 +394,8 @@ impl Supervisor {
         self.fw.lock().unwrap().armed().is_some()
     }
 
+    /// Stops only the core process; the firewall stays exactly as it is. Used when switching
+    /// configs (the kill switch must keep blocking while the core is replaced).
     fn stop_core(&self) -> CoreStatus {
         let mut g = self.inner.lock().unwrap();
         g.generation += 1;
@@ -341,7 +411,13 @@ impl Supervisor {
     }
 
     pub fn status(&self) -> CoreStatus {
-        self.inner.lock().unwrap().status.clone()
+        let st = self.inner.lock().unwrap().status.clone();
+        self.status_of(st)
+    }
+
+    fn status_of(&self, mut st: CoreStatus) -> CoreStatus {
+        st.protected = self.kill_switch_armed();
+        st
     }
 }
 
@@ -452,6 +528,7 @@ mod tests {
         let mut cfg = good();
         cfg["inbounds"][0]["address"] = json!(["172.19.0.1/30"]);
 
+        fake("core-bad", false);
         let s = sup(fake("core-ok", true));
         assert!(!s.kill_switch_armed());
         s.start(cfg.clone()).unwrap();
@@ -463,6 +540,26 @@ mod tests {
         bad["inbounds"][0]["strict_route"] = json!(false);
         assert!(s.start(bad).is_err());
         assert!(s.kill_switch_armed() && s.status().running);
+        assert!(s.status().protected && s.status().wanted);
+        // switching configs while connected: the core is replaced, the filters NEVER go away
+        // (stop_core only), and the marker for a restarted service stays in place
+        let pid0 = s.status().pid.unwrap();
+        let mut cfg2 = cfg.clone();
+        cfg2["inbounds"][0]["address"] = json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"]);
+        s.fw.lock().unwrap().log.clear();
+        s.start(cfg2.clone()).unwrap();
+        assert!(s.fw.lock().unwrap().log.iter().all(|e| *e == "arm"), "{:?}", s.fw.lock().unwrap().log);
+        assert!(s.kill_switch_armed() && s.status().running && s.status().pid != Some(pid0));
+        assert!(dir.join("work").join(PROTECT_MARKER).exists());
+        // same config again (reapply): still never disarmed
+        s.start(cfg2.clone()).unwrap();
+        assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
+        // a config the core rejects while connected: old core keeps running, filters stay
+        let pid1 = s.status().pid.unwrap();
+        let s_bad = Supervisor { cfg: SupervisorConfig { singbox: dir.join("core-bad"), expected_sha256: sha256_file(&dir.join("core-bad")).unwrap(), ..s.cfg.clone() }, ..s.clone() };
+        assert!(s_bad.start(cfg2.clone()).is_err());
+        assert!(s.kill_switch_armed() && s.status().running && s.status().pid == Some(pid1));
+        assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
         // the core dies (budget 0 -> no restart): still wanted, still blocking
         let pid = s.status().pid.unwrap();
         Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap();
@@ -478,8 +575,28 @@ mod tests {
         s.stop();
         assert!(!s.kill_switch_armed());
 
+        assert!(!dir.join("work").join(PROTECT_MARKER).exists(), "orderly stop clears the marker");
+
+        // service process died while protecting: the restarted service re-arms from the marker
+        // and brings the tunnel back from the last config
+        let s = sup(dir.join("core-ok"));
+        s.start(cfg.clone()).unwrap();
+        let s2 = sup(dir.join("core-ok")); // fresh process: nothing armed in memory
+        assert!(!s2.kill_switch_armed());
+        assert!(s2.restore_protection());
+        assert!(s2.kill_switch_armed() && s2.status().wanted && s2.status().running);
+        assert_eq!(s2.fw.lock().unwrap().armed(), s.fw.lock().unwrap().armed());
+        s.stop_core(); // the "crashed" process's core
+        // ...without a usable config: still re-armed and wanted (UI: down, blocked)
+        s2.stop_core();
+        let s3 = sup(dir.join("core-ok"));
+        assert!(s3.restore_protection());
+        assert!(s3.kill_switch_armed() && s3.status().wanted && !s3.status().running && s3.status().protected);
+        s3.stop();
+        assert!(!sup(dir.join("core-ok")).restore_protection(), "nothing to restore after Stop");
+
         // a config the core rejects: not connected, so nothing stays blocked
-        let s = sup(fake("core-bad", false));
+        let s = sup(dir.join("core-bad"));
         assert!(s.start(cfg).is_err());
         assert!(!s.kill_switch_armed());
         let _ = std::fs::remove_dir_all(&dir);

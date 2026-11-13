@@ -74,6 +74,24 @@ export function DownBanner({ compact = false }: { compact?: boolean }) {
   );
 }
 
+/** The service reports the kill switch is not armed while connected (crash, failed re-arm). */
+export function ProtectionBanner({ compact = false }: { compact?: boolean }) {
+  const { protectionLost, conn, disconnect } = useApp();
+  if (!protectionLost || (conn !== 'on' && conn !== 'down')) return null;
+  return (
+    <div className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
+      <span className="mt-[1px] shrink-0"><IWarn /></span>
+      <div className="min-w-0 flex-1">
+        <div className="font-semibold">断网保护已失效</div>
+        <div className="mt-0.5 text-[var(--text)] opacity-80">后台服务异常，节点断开时流量可能直接出去。请断开后重新连接；仍不行请修复服务。</div>
+      </div>
+      {!compact && (
+        <button onClick={disconnect} className="btn shrink-0 h-7 text-[12px]">断开</button>
+      )}
+    </div>
+  );
+}
+
 export function Toasts() {
   const { toasts, dropToast, t, mode } = useApp();
   return (

@@ -5,7 +5,7 @@ import { api, IS_MOCK } from '../backend';
 import { OrbBubble, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
 import { Wordmark } from '../ui/Wordmark';
 import { NodeGlideList } from '../ui/NodeGlideList';
-import { ConnStatus, ConnSwitch, DownBanner } from '../ui/shared';
+import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner } from '../ui/shared';
 import { WorldMap } from '../ui/WorldMap';
 
 function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
@@ -68,6 +68,7 @@ export default function Tray() {
           </div>
         </div>
         {speech && <OrbBubble msg={speech} compact />}
+        <ProtectionBanner compact />
         {conn === 'down' && <DownBanner compact />}
         <div className="rounded-[var(--r-card)] px-3 py-1" style={P}>
           <InfoRow k="当前节点">{conn === 'down' ? '—' : `${node.city} · ${node.group}`}</InfoRow>
