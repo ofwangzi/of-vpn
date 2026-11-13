@@ -136,7 +136,7 @@ include raw links.
 * Route: sniff → hijack-dns → `ip_is_private` direct → app pre-rules (own CF speed test, minus
   public DNS ranges) → public DoH/DoT (`rules::PUBLIC_DNS_NETS` ports 443/853 and
   `PUBLIC_DOH_HOSTS`) → proxy → **user rules** → rule_set geosite-cn/geoip-cn direct (system rule 国内直连, switchable) →
-  final proxy / isp-exit. `auto_detect_interface: true`.
+  (only with IP rules) resolve via dns-remote + IP rules again → final proxy / isp-exit. `auto_detect_interface: true`.
 * User routing rules (P0-1, `rules`, `settings.routing` = `{ cnDirect, rules[] }`):
   * kinds: domain, domain suffix, domain keyword, IP/CIDR, process name, process path; actions
     直连 / 走代理 (= the same outbound as final, so it follows the ISP exit) / 拦截; enable flag;
@@ -153,10 +153,15 @@ include raw links.
     that process's traffic: its lookups still come back as fake IPs / through the tunnel, other
     apps' DNS is untouched, and nothing extra reaches 223.5.5.5. Apps' plain DNS is hijacked
     before any user rule; their DoH/DoT is forced into the tunnel by the system rule above.
-  * IP/CIDR rules also match connections made by name (fake-IP or proxy requests): right before
-    the first enabled IP rule, `{ "action": "resolve", "server": "dns-remote" }` gives later
-    rules the real addresses (as Clash does), resolved through the tunnel — never `dns-cn`. A
-    走代理 CIDR therefore wins over the later CN split.
+  * IP/CIDR rules, two passes (review round 3, item 3): in the user-rule pass (before the CN
+    split) they match only connections to a literal IP, in order with the other user rules. A
+    connection made by name (fake-IP or proxy request) that matched no domain rule and not the
+    CN split is then, after the CN rules, resolved with `{ "action": "resolve", "server":
+    "dns-remote" }` (the tunnel — never `dns-cn` / 223.5.5.5) and the enabled IP rules are checked
+    again against the real addresses, before `final`. So mainland sites (geosite-cn, resolved by
+    `dns-cn`) never wait for the tunnel's resolver and still open while the tunnel is down.
+    Consequence, also shown in the rule editor: an IP rule cannot take a name away from a domain
+    rule or from 国内直连 — to send a mainland site through the proxy, add a domain rule.
   * LAN-only names (`.lan`, `.local`, `home.arpa`, …) are answered NXDOMAIN locally before any
     user rule, so domain rules for them are refused with an explanation (use the IP).
   * Rules shipped with subscriptions are never imported (only nodes).
