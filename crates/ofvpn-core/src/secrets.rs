@@ -51,6 +51,8 @@ pub mod keys {
     pub const ISP_PASSWORD: &str = "isp_password";
     /// DPAPI file store only: cached raw subscription body (contains node credentials).
     pub const SUBSCRIPTION_CACHE: &str = "subscription_cache";
+    /// DPAPI file store only: node server name → pinned IP (client `nodepin`; node information).
+    pub const NODE_IPS: &str = "node_ips";
 }
 
 pub trait SecretStore {
