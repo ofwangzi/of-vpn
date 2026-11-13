@@ -37,9 +37,13 @@
    plugins exposed to the webview; **CSP enabled** (`default-src 'self'`, no `unsafe-eval`);
    **no remote content** — no CDN, no online fonts, all assets bundled.
 
-Additional rules: never set `tls.insecure` (links with `insecure=1` / `allowInsecure=1` are
-honoured as *verification on*); secrets are wrapped in `Secret` whose `Debug`/`Display` print
-`***`; HTTP errors are mapped so they never contain the subscription URL; parse warnings never
+Additional rules: **never insecure automatically** — our own nodes are never generated insecure,
+and nothing insecure is ever in `auto`. "Insecure" = TLS verification off (`insecure=1` /
+`allowInsecure=1` / `skip-cert-verify`) or no encryption at all (VLESS without TLS/Reality,
+including links with no `security`). Third-party insecure nodes are skipped unless the user opts
+in for that source, then manual-only (see Sources below); `killswitch::audit` enforces "no
+insecure outbound in `auto`" and the generator enforces the rest. Secrets are wrapped in
+`Secret` whose `Debug`/`Display` print `***`; HTTP errors are mapped so they never contain the subscription URL; parse warnings never
 include raw links.
 
 ## Subscriptions (`subscription`, `links`, `clash_yaml`)
@@ -62,7 +66,8 @@ include raw links.
 * Every source is its own group; ours (`id = "own"`, https URL only) is always first.
 * `auto` / one-click use our nodes only; a third-party source joins `auto` only when the user
   enables 参与自动选择 for it (exception: with no own source, enabled third-party sources drive auto).
-* Insecure nodes (`insecure` / `allowInsecure` / `skip-cert-verify`) are flagged red and skipped;
+* Insecure nodes (`insecure` / `allowInsecure` / `skip-cert-verify`, and plaintext VLESS without
+  TLS/Reality) are flagged red and skipped;
   per source 允许不校验证书的节点 (default off, red risk text) makes them selectable manually, but
   they are **never** in `auto` (`killswitch::audit` enforces it). Our own nodes are never insecure.
 * ISP exit, CF optimized IPs, 同步到订阅 (upload) and auto-switch apply to our nodes only. With ISP
@@ -120,7 +125,7 @@ include raw links.
 ## Kill switch (`killswitch`)
 
 * Layer 1 (implemented, verified by `killswitch::audit`): TUN strict_route, no direct in groups,
-  final never direct, no insecure TLS.
+  final never direct, no insecure (skip-verify or plaintext VLESS) outbound in `auto`.
 * Layer 2 (to implement in the service, **needs Windows testing**): when sing-box exits
   unexpectedly the TUN routes disappear. The service restarts it with backoff and — when the user
   enabled "block traffic when disconnected unexpectedly" — installs WFP filters (block all

@@ -267,6 +267,8 @@ fn parse_vless(link: &str) -> Result<Node> {
     }
     let fp = non_empty(q, "fp");
     let sni = non_empty(q, "sni").or_else(|| non_empty(q, "peer"));
+    // A missing `security` means none (VLESS default). Such a node is plaintext and therefore
+    // insecure (`Node::insecure_reason`): skipped by default, never in `auto`.
     let security = match non_empty(q, "security").as_deref().unwrap_or("none") {
         "reality" => VlessSecurity::Reality {
             sni: sni.ok_or_else(|| Error::Parse("reality requires sni".into()))?,
