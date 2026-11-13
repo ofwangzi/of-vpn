@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   ofvpn parse <sub-file>
-//!   ofvpn gen <sub-file> [-o config.json] [--core 1.14.4] [--rules DIR] [--cf-ips a,b] [--cf auto|none|name1,name2] [--store secrets.json]
+//!   ofvpn gen <sub-file> [-o config.json] [--core 1.14.4] [--rules DIR] [--cf-ips a,b] [--cf auto|none|name1,name2] [--store secrets.json] [--fake-pin IP]
 //!   ofvpn fetch --store secrets.json [-o sub.txt]      (URL read from store key subscription_url)
 //!   ofvpn speedtest [--samples 200] [--top 5] [--ranges file]
 //!   ofvpn upload --base https://host --ips a,b --store secrets.json   (key from store key upload_key)
@@ -101,7 +101,18 @@ fn run(raw: &[String]) -> Result<(), String> {
             };
             let cf_ips = ips(a.flags.get("cf-ips").map(String::as_str).unwrap_or(""))?;
             let nodes = cfip::expand(&r.nodes, &sel, &cf_ips);
-            let g = generate(&nodes, &GenOptions::new(core, secret, rules)).map_err(e)?;
+            let mut o = GenOptions::new(core, secret, rules);
+            // The app pins node names through foreign DoH before generating (unpinned nodes are
+            // skipped). Offline / test use: `--fake-pin <ip>` pins every name to that IP.
+            if let Some(ip) = a.flags.get("fake-pin") {
+                let ip: std::net::IpAddr = ip.parse().map_err(|_| "bad --fake-pin ip")?;
+                for n in &nodes {
+                    if n.server.parse::<std::net::IpAddr>().is_err() {
+                        o.pinned_ips.insert(n.server.to_ascii_lowercase(), ip);
+                    }
+                }
+            }
+            let g = generate(&nodes, &o).map_err(e)?;
             for w in r.warnings.iter().chain(&g.warnings) {
                 eprintln!("warn: {w}");
             }

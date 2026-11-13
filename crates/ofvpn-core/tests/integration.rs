@@ -1,13 +1,25 @@
 use ofvpn_core::cfip::{expand, CfSelection};
 use ofvpn_core::killswitch::audit;
 use ofvpn_core::secrets::Secret;
-use ofvpn_core::singbox::{generate, GenOptions, IspExit};
+use ofvpn_core::singbox::{generate as generate_raw, GenOptions, Generated, IspExit};
 use ofvpn_core::subscription::parse_subscription;
 use ofvpn_core::version::CoreVersion;
 use ofvpn_core::{NodeKind, Transport, VlessSecurity};
 
 const PLAIN: &str = include_str!("fixtures/sub_plain.txt");
 const B64: &str = include_str!("fixtures/sub_base64.txt");
+
+/// The client pins every node name before generating (nodepin); tests do the same with a
+/// documentation IP unless a test pins explicitly. `generate_raw` = no automatic pins.
+fn generate(nodes: &[ofvpn_core::Node], o: &GenOptions) -> ofvpn_core::Result<Generated> {
+    let mut o = o.clone();
+    for n in nodes {
+        if n.server.parse::<std::net::IpAddr>().is_err() {
+            o.pinned_ips.entry(n.server.to_ascii_lowercase()).or_insert("198.51.100.99".parse().unwrap());
+        }
+    }
+    generate_raw(nodes, &o)
+}
 
 fn opts(v: &str) -> GenOptions {
     GenOptions::new(CoreVersion::parse(v).unwrap(), Secret::random_hex32(), "rules")
@@ -343,8 +355,8 @@ fn dns_goes_through_tunnel() {
         let rules = c["dns"]["rules"].as_array().unwrap();
         let to_cn: Vec<_> = rules.iter().filter(|r| r["server"] == "dns-cn").collect();
         assert_eq!(to_cn, vec![&serde_json::json!({ "rule_set": ["geosite-cn"], "server": "dns-cn" })]);
-        // no rule ever targets the bootstrap resolver
-        assert!(!rules.iter().any(|r| r["server"] == "dns-bootstrap"));
+        // there is no bootstrap resolver any more
+        assert!(!c.to_string().contains("dns-bootstrap"));
         // LAN suffixes and PTR are answered locally, before the CN rule
         let first_cn = rules.iter().position(|r| r["server"] == "dns-cn").unwrap();
         let lan = rules.iter().position(|r| r["domain_suffix"].as_array().is_some_and(|s| s.iter().any(|x| x == "home.arpa"))).unwrap();
@@ -358,8 +370,8 @@ fn dns_goes_through_tunnel() {
         for s in ["lan", "local", "localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"] {
             assert!(rules[lan]["domain_suffix"].as_array().unwrap().iter().any(|x| x == s), "{s}");
         }
-        // node outbounds resolve their own server name via the bootstrap resolver (no loop through
-        // the tunnel); isp-exit is detoured through proxy and resolved remotely
+        // node outbounds use pinned IPs (nothing resolved outside the tunnel); isp-exit is
+        // detoured through proxy and resolved remotely
         for ob in c["outbounds"].as_array().unwrap() {
             let tag = ob["tag"].as_str().unwrap();
             match ob["type"].as_str().unwrap() {
@@ -369,7 +381,10 @@ fn dns_goes_through_tunnel() {
                     assert_eq!(ob["detour"], "proxy");
                     assert!(ob["domain_resolver"].is_null());
                 }
-                _ => assert_eq!(ob["domain_resolver"]["server"], "dns-bootstrap", "{tag}"),
+                _ => {
+                    assert!(ob["domain_resolver"].is_null(), "{tag}");
+                    assert!(ob["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok(), "{tag}");
+                }
             }
         }
     }
@@ -512,12 +527,19 @@ fn pinned_node_ips() {
     let mut o = opts("1.14.4");
     let pinned = &hosts[0];
     o.pinned_ips.insert(pinned.to_ascii_lowercase(), "198.51.100.77".parse().unwrap());
-    let g = generate(&r.nodes, &o).unwrap();
+    let g = generate_raw(&r.nodes, &o).unwrap();
     assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
     let obs = g.config["outbounds"].as_array().unwrap();
     let mut seen_pinned = false;
     for n in &r.nodes {
-        let Some(ob) = obs.iter().find(|o| o["tag"] == n.name.as_str()) else { continue };
+        let ob = obs.iter().find(|o| o["tag"] == n.name.as_str());
+        if n.server.parse::<IpAddr>().is_err() && &n.server != pinned {
+            // never pinned → left out (sing-box would have to resolve it outside the tunnel)
+            assert!(ob.is_none(), "{}", n.name);
+            assert!(g.warnings.iter().any(|w| w.contains(&n.name) && w.contains(ofvpn_core::singbox::UNPINNED)));
+            continue;
+        }
+        let Some(ob) = ob else { continue };
         if &n.server == pinned {
             seen_pinned = true;
             assert_eq!(ob["server"], "198.51.100.77");
@@ -528,9 +550,6 @@ fn pinned_node_ips() {
             if ob["transport"]["type"] == "ws" {
                 assert!(ob["transport"]["headers"]["Host"].is_string(), "WS Host kept: {ob}");
             }
-        } else if n.server.parse::<IpAddr>().is_err() {
-            assert_eq!(ob["server"], n.server.as_str());
-            assert_eq!(ob["domain_resolver"]["server"], "dns-bootstrap");
         }
     }
     assert!(seen_pinned);
