@@ -10,7 +10,20 @@
 //! Shadowrocket / mihomo outputs are unchanged; only our own source is fetched with
 //! `fmt=ofvpn`. Third-party sources are fetched exactly as given.
 
+use crate::node::NodeKind;
+use crate::subscription::{self, Format};
 use url::Url;
+
+/// Our own `?fmt=ofvpn` body is a share-link list (not Clash YAML) and its Hysteria2 links
+/// carry `pinPubSha256`. Anything else is not an ofVPN subscription.
+/// The check never includes the body in an error string.
+pub fn is_ofvpn_subscription_body(body: &str) -> bool {
+    let Ok((fmt, report)) = subscription::parse_any(body) else { return false };
+    if fmt != Format::Links {
+        return false;
+    }
+    report.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Hysteria2 { public_key_sha256: Some(_), .. }))
+}
 
 /// Returns the URL with `fmt=ofvpn` (replacing any existing `fmt`). Other query parameters are
 /// kept in order. Used only for the own subscription.
@@ -41,5 +54,17 @@ mod tests {
             "https://sub.example.com/sub/T?a=1&fmt=ofvpn"
         );
         assert!(own_fetch_url("not a url").is_none());
+    }
+
+    #[test]
+    fn own_body_needs_pin_pub_sha256() {
+        let pk = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        let ok = format!("hysteria2://fakepw@203.0.113.2:443?pinPubSha256={pk}#demo");
+        assert!(is_ofvpn_subscription_body(&ok));
+        assert!(!is_ofvpn_subscription_body("hysteria2://fakepw@203.0.113.2:443#demo"));
+        assert!(!is_ofvpn_subscription_body(
+            "proxies:\n  - { name: demo, type: ss, server: 203.0.113.1, port: 8388, cipher: aes-256-gcm, password: fakepw }\n"
+        ));
+        assert!(!is_ofvpn_subscription_body("not a subscription"));
     }
 }

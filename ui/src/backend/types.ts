@@ -25,7 +25,7 @@ export interface AppState {
   service: 'ok' | 'missing' | 'unknown' | string; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
 }
 export interface Preview { format: '订阅地址' | 'Clash YAML' | '分享链接' | '无法识别' | string; ok: number; protos: [string, number][];
-  skipped: string[]; insecure: number; ignored: string[]; error: string | null; suggestedName: string | null }
+  skipped: string[]; insecure: number; ignored: string[]; error: string | null; errorCode?: string | null; suggestedName: string | null }
 export interface ClipOffer { kind: 'url' | 'links' | 'clash'; hint: string }
 export interface ToastMsg { title: string; description?: string; tone: 'ok' | 'warn' | 'bad' }
 export interface Hour { h: number; up: number; down: number; latSum: number; latN: number }

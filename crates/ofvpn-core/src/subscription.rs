@@ -107,10 +107,22 @@ pub fn fetch(url: &Secret) -> Result<Fetched> {
 }
 
 /// Map a ureq error to a message that never contains the request URL.
+/// A 403 that carries a `cf-ray` header is marked so it can be told apart from a bad token.
 pub(crate) fn redact_ureq(e: ureq::Error) -> Error {
     match e {
-        ureq::Error::Status(code, _) => Error::Http(format!("server returned HTTP {code}")),
+        ureq::Error::Status(code, resp) => {
+            let cf = resp.header("cf-ray").map(|v| !v.trim().is_empty()).unwrap_or(false);
+            Error::Http(http_status_detail(code, cf))
+        }
         ureq::Error::Transport(t) => Error::Http(format!("transport error ({:?})", t.kind())),
+    }
+}
+
+pub(crate) fn http_status_detail(code: u16, cf_ray: bool) -> String {
+    if code == 403 && cf_ray {
+        "server returned HTTP 403 cf-ray".into()
+    } else {
+        format!("server returned HTTP {code}")
     }
 }
 

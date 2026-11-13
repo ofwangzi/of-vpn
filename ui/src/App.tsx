@@ -6,6 +6,7 @@ import Onboarding from './screens/Onboarding';
 import { DemoPanel } from './ui/DemoPanel';
 import { APP_MODE } from './ui/Win';
 import { ChromeHost } from './ui/fluent';
+import { ConfirmHost } from './ui/shared';
 import { IS_MOCK } from './backend';
 
 function Desk() {
@@ -36,5 +37,5 @@ function Desk() {
 }
 
 export default function App() {
-  return <StoreProvider><ChromeHost /><Desk /></StoreProvider>;
+  return <StoreProvider><ChromeHost /><ConfirmHost /><Desk /></StoreProvider>;
 }

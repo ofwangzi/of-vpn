@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Settings, type Stats, type UiSource, type UiStyle } from './backend';
+import { AUTO_ID, DISCONNECT_ASK, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
 
@@ -48,7 +49,7 @@ function toSource(s: UiSource): Source {
     traffic: u?.total ? { used: Math.round(used * 10) / 10, total: Math.round((u.total / GB) * 10) / 10 } : undefined,
     expire: u?.expire ? ymd(u.expire) : undefined,
     enabled: s.enabled, auto: s.auto, allowInsecure: s.allowInsecure, insecureCount: s.insecureCount, lastError: s.lastError,
-    skipped: s.skipped ? `已跳过 ${s.skipped} 个${s.skippedLabels.length ? `（${s.skippedLabels.join('、')} 不支持）` : ''}` : undefined,
+    skipped: s.skipped ? `已跳过 ${s.skipped} 条` : undefined,
   };
 }
 
@@ -83,8 +84,8 @@ function useStore() {
   const dropToast = useCallback((id: number) => setToasts(ts => ts.filter(x => x.id !== id)), []);
   /** run a backend call; errors become a toast (never logged with payloads) */
   const toastRef = useRef(toast);
-  const call = useCallback(async function <T>(p: Promise<T>, errTitle = '操作失败'): Promise<T | undefined> {
-    try { return await p; } catch (e) { toastRef.current({ title: errTitle, description: String(e), tone: 'bad' }); return undefined; }
+  const call = useCallback(async function <T>(p: Promise<T>, fallback = '出了点问题，请再试一次'): Promise<T | undefined> {
+    try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return undefined; }
   }, []);
 
   // ── backend subscription ──
@@ -100,7 +101,7 @@ function useStore() {
       setSt(s);
       // first run: no subscription yet → import page (unless a view was forced in the URL)
       if (!q.get('view') && s.sources.length === 0) setView(v => (v === 'main' ? 'onboard' : v));
-    }, e => setLoadErr(String(e)));
+    }, e => setLoadErr(userMsg(e, '暂时打不开')));
     const vis = () => setVisible(!document.hidden);
     document.addEventListener('visibilitychange', vis);
     return () => { offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
@@ -158,35 +159,58 @@ function useStore() {
   })), [allNodes]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
 
-  const nodeId = st?.active ?? st?.selected ?? '';
-  const cur = allNodes.find(n => n.id === nodeId) ?? allNodes.find(n => n.src === 'own') ?? null;
+  const selectedId = st?.selected ?? null;
+  const autoMode = selectedId == null;
+  const activeKey = st?.active ?? st?.selected ?? '';
+  const cur = allNodes.find(n => n.id === activeKey || activeKey.startsWith(`${n.id}-优选`))
+    ?? allNodes.find(n => n.src === 'own')
+    ?? null;
+  const nodeId = cur?.id ?? '';
   const node: Node = cur
-    ? { id: cur.id, city: cur.city, group: cur.src === 'own' ? cur.group : `${sources.find(s => s.id === cur.src)?.name ?? '第三方'} · ${cur.proto}`, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
+    ? { id: cur.id, city: cur.city, group: cur.group, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
     : EMPTY_NODE;
+  const manual = allNodes.find(n => n.id === selectedId);
+  const manualName = manual ? (manual.city && manual.city !== '—' ? manual.city : manual.name) : '这条线路';
   const elapsed = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
 
   // ── actions ──
-  const setNodeId = useCallback((id: string) => { call(api.selectNode(id), '无法切换节点'); }, [call]);
-  const connect = useCallback(() => { call(api.connect(), '连接失败'); }, [call]);
-  const disconnect = useCallback(() => { call(api.disconnect(), '断开失败'); }, [call]);
-  const runTest = useCallback(() => { call(api.runTest(), '测速失败'); }, [call]);
-  const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p), '保存设置失败'); }, [call]);
+  const setNodeId = useCallback((id: string) => {
+    if (id === AUTO_ID) {
+      if ((st?.selected ?? null) == null) return;
+      call(api.selectNode(null));
+      return;
+    }
+    call(api.selectNode(id));
+  }, [call, st?.selected]);
+  const selectAuto = useCallback(() => setNodeId(AUTO_ID), [setNodeId]);
+  const connect = useCallback(() => { call(api.connect()); }, [call]);
+  const disconnect = useCallback(() => { call(api.disconnect()); }, [call]);
+  const [ask, setAsk] = useState<{ message: string; confirmLabel: string; resolve: (v: boolean) => void } | null>(null);
+  const askConfirm = useCallback((message: string, confirmLabel = '确定') => new Promise<boolean>(resolve => {
+    setAsk({ message, confirmLabel, resolve });
+  }), []);
+  const answerAsk = useCallback((v: boolean) => setAsk(a => { a?.resolve(v); return null; }), []);
+  const requestDisconnect = useCallback(async () => {
+    if (await askConfirm(DISCONNECT_ASK, '断开')) disconnect();
+  }, [askConfirm, disconnect]);
+  const runTest = useCallback(() => { call(api.runTest()); }, [call]);
+  const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
   const setThemeMode = useCallback((m: 'system' | Mode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
   const setUiStyle = useCallback((s: UiStyle) => { setStyleOverride(s); setSettings({ uiStyle: s }); }, [setSettings]);
   const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
   const setSchedule = useCallback((v: string) => setSettings({ schedule: v as Settings['schedule'] }), [setSettings]);
   const setAutostart = useCallback((v: boolean) => setSettings({ autostart: v }), [setSettings]);
-  const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password), 'ISP 设置未保存')) !== undefined, [call]);
+  const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password))) !== undefined, [call]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
-  const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p), '无法修改订阅'); }, [call]);
-  const removeSource = useCallback((id: string) => call(api.removeSource(id), '删除失败'), [call]);
-  const refreshSource = useCallback((id?: string) => call(api.refreshSources(id), '更新失败'), [call]);
+  const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p)); }, [call]);
+  const removeSource = useCallback((id: string) => call(api.removeSource(id)), [call]);
+  const refreshSource = useCallback((id?: string) => call(api.refreshSources(id)), [call]);
   const importSource = useCallback((input: string, own: boolean, name?: string) => api.importSource(input, own, name), []);
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
-  const copySource = useCallback((id: string) => call(api.copySourceUrl(id), '复制失败'), [call]);
-  const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k), '上传密钥未保存')) !== undefined, [call]);
+  const copySource = useCallback((id: string) => call(api.copySourceUrl(id)), [call]);
+  const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k))) !== undefined, [call]);
   const clearSubscription = useCallback(() => call(api.clearSubscription()), [call]);
   const resetConfig = useCallback(() => call(api.resetConfig()), [call]);
   const clearLocalData = useCallback(() => call(api.clearLocalData()), [call]);
@@ -199,9 +223,9 @@ function useStore() {
   const ispFail = useCallback(() => demo?.ispFail(), []);
 
   return {
-    ready: st !== null, loadErr, raw: st,
+    ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
     themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, conn, setConn, connect, disconnect, allDown,
-    elapsed, node, nodeId, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, tested: st?.tested ?? [],
+    elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
     autostart: st?.settings.autostart ?? false, setAutostart,

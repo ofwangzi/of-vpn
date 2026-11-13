@@ -6,8 +6,8 @@ import { orbStateOf } from '../ui/OfOrb';
 import { Glass } from '../ui/Glass';
 import { Wordmark } from '../ui/Wordmark';
 import { MAP_GLOW } from '../ui/WorldMap';
-import { IGear, IGlobe, IHome, INodes, IStats } from '../ui/icons';
-import { Toasts } from '../ui/shared';
+import { IGear, IHome, INodes, IStats } from '../ui/icons';
+import { Tip, Toasts } from '../ui/shared';
 import { AddSubDialog } from '../ui/Subs';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { IS_MOCK } from '../backend';
@@ -17,12 +17,11 @@ import Analysis from './Analysis';
 import Isp from './Isp';
 import Settings from './Settings';
 
-const NAV: { id: Page; label: string; icon: () => React.ReactElement }[] = [
-  { id: 'home', label: '首页', icon: IHome },
-  { id: 'nodes', label: '节点', icon: INodes },
-  { id: 'analysis', label: '分析', icon: IStats },
-  { id: 'isp', label: 'ISP 出口', icon: IGlobe },
-  { id: 'settings', label: '设置', icon: IGear },
+const NAV: { id: Page; label: string; tip: string; icon: () => React.ReactElement }[] = [
+  { id: 'home', label: '首页', tip: '看连接状态和线路', icon: IHome },
+  { id: 'nodes', label: '线路', tip: '换一条线路，或改回自动', icon: INodes },
+  { id: 'analysis', label: '分析', tip: '看这台电脑上的用量', icon: IStats },
+  { id: 'settings', label: '设置', tip: '订阅、外观，以及高级功能', icon: IGear },
 ];
 
 export default function MainWindow() {
@@ -55,11 +54,13 @@ export default function MainWindow() {
               {NAV.map(n => {
                 const on = page === n.id;
                 return (
-                  <button key={n.id} ref={el => { navRefs.current[n.id] = el; }} onClick={() => setPage(n.id)} aria-current={on ? 'page' : undefined}
-                    className={`flex h-9 items-center gap-2.5 px-2.5 text-left transition-colors duration-150 relative ${uiStyle === 'classic' ? 'rounded-lg text-[13.5px]' : 'rounded-[4px] text-[14px]'} ${on ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}>
-                    <n.icon />
-                    <span>{n.label}</span>
-                  </button>
+                  <Tip key={n.id} content={n.tip}>
+                    <button ref={el => { navRefs.current[n.id] = el; }} onClick={() => setPage(n.id)} aria-current={on ? 'page' : undefined}
+                      className={`flex h-9 w-full items-center gap-2.5 px-2.5 text-left transition-colors duration-150 relative ${uiStyle === 'classic' ? 'rounded-lg text-[13.5px]' : 'rounded-[4px] text-[14px]'} ${on ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}>
+                      <n.icon />
+                      <span>{n.label}</span>
+                    </button>
+                  </Tip>
                 );
               })}
             </nav>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import Grainient from '../components/rb/Grainient/Grainient';
 import Stepper, { Step } from '../components/rb/Stepper/Stepper';
+import { DOWN_COPY, userMsg } from '../copy';
 import { demo, type Preview } from '../backend';
 import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
@@ -8,12 +9,12 @@ import { WinFrame } from '../ui/Win';
 import { Check } from './Nodes';
 
 export default function Onboarding() {
-  const { mode, t, setView, setPage, previewImport, importSource, rCard, rCtrl } = useApp();
+  const { mode, t, setView, setPage, previewImport, importSource, rCard } = useApp();
   const q = new URLSearchParams(location.search);
   const [step, setStep] = useState(Number(q.get('step') || 1));
   const [input, setInput] = useState(demo ? 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9' : '');
   const isUrl = /^https:\/\/\S+$/.test(input.trim());
-  const [own, setOwn] = useState(true);
+  const [own, setOwn] = useState(false);
   const asOwn = own && isUrl;
   const [pv, setPv] = useState<Preview | null>(null);
   const [res, setRes] = useState<Preview | null>(null);
@@ -22,10 +23,10 @@ export default function Onboarding() {
   // step 2: check (fetch once + real parser); step 3: import
   useEffect(() => {
     setErr(null);
-    if (step === 2) { setPv(null); setBusy(true); previewImport(input.trim(), asOwn).then(p => { setPv(p); if (p.error) setErr(p.error); }, e => setErr(String(e))).finally(() => setBusy(false)); }
-    if (step === 3 && !res) { setBusy(true); importSource(input.trim(), asOwn).then(setRes, e => setErr(String(e))).finally(() => setBusy(false)); }
+    if (step === 2) { setPv(null); setBusy(true); previewImport(input.trim(), asOwn).then(p => { setPv(p); if (p.error) setErr(p.error); }, e => setErr(userMsg(e))).finally(() => setBusy(false)); }
+    if (step === 3 && !res) { setBusy(true); importSource(input.trim(), asOwn).then(setRes, e => setErr(userMsg(e))).finally(() => setBusy(false)); }
   }, [step]); // eslint-disable-line react-hooks/exhaustive-deps
-  const masked = (() => { try { const u = new URL(input.trim()); return `${u.protocol}//${u.host}/••••••••`; } catch { return input.trim() ? '粘贴的节点内容' : ''; } })();
+  const masked = (() => { try { const u = new URL(input.trim()); return `${u.protocol}//${u.host}/••••••••`; } catch { return input.trim() ? '粘贴的线路内容' : ''; } })();
   const nextDisabled = (step === 1 && !input.trim()) || (step === 2 && (busy || !!err || !pv || pv.ok === 0)) || (step === 3 && (busy || !res));
   const light = mode === 'light';
   return (
@@ -53,27 +54,26 @@ export default function Onboarding() {
               <textarea value={input} onChange={e => { setInput(e.target.value); setRes(null); }} spellCheck={false} rows={2} placeholder="https://… 或 vmess://… 或 proxies:"
                 className="fld mono scroll-thin min-h-9 resize-none px-3 py-2 text-[14px] text-[var(--text)] outline-none" />
               {isUrl && <Check label="这是我自己的 ofVPN 订阅" checked={own} onChange={setOwn} />}
-              <div className="text-[11.5px] leading-relaxed text-[var(--muted)]">别人的订阅只导入节点，规则和 DNS 用 ofVPN 自己的，不会回落直连。</div>
+              <div className="text-[11.5px] leading-relaxed text-[var(--muted)]">别人的订阅只导入线路。{DOWN_COPY}</div>
             </div>
           </Step>
-          <Step title="校验令牌">
+          <Step title="核对订阅">
             <div className="flex flex-col gap-2 pb-1">
-              <div className="text-[20px] font-semibold">校验订阅令牌</div>
-              <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">令牌只保存在本机，用于从订阅接口拉取节点，不会上传到任何地方。</div>
+              <div className="text-[20px] font-semibold">核对订阅链接</div>
+              <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">订阅链接只保存在这台电脑上，用来拉取线路，不会上传到任何地方。</div>
               <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3">
                 <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{masked}</span>
-                <span className="shrink-0 text-[12px] text-[var(--muted)]">{busy ? '正在拉取…' : err ? '' : pv ? `${pv.format} · ${pv.ok} 个节点` : ''}</span>
+                <span className="shrink-0 text-[12px] text-[var(--muted)]">{busy ? '正在拉取…' : err ? '' : pv ? `${pv.ok} 条线路` : ''}</span>
               </div>
               {err && <div className="text-[12px] text-[var(--bad)]">{err}</div>}
             </div>
           </Step>
           <Step title="完成导入">
             <div className="flex flex-col gap-2 pb-1">
-              <div className="text-[20px] font-semibold">{busy ? '正在导入…' : res ? `已导入 ${res.ok} 个节点` : '导入失败'}</div>
+              <div className="text-[20px] font-semibold">{busy ? '正在导入…' : res ? `已导入 ${res.ok} 条线路` : '导入失败'}</div>
               {res && <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">
-                {res.protos.map(([p, n]) => `${p} ${n}`).join(' · ')}
-                {res.skipped.length > 0 && `。已跳过 ${res.skipped.length} 个（${[...new Set(res.skipped)].join('、')}）`}
-                {res.insecure > 0 && `。${res.insecure} 个不校验证书的节点默认跳过`}
+                {res.skipped.length > 0 && `有 ${res.skipped.length} 条线路这次用不了，已略过`}
+                {res.insecure > 0 && `${res.skipped.length ? '。' : ''}${res.insecure} 条不安全的线路默认略过`}
               </div>}
               {err && <div className="text-[12px] text-[var(--bad)]">{err}</div>}
             </div>

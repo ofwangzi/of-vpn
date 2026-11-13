@@ -173,7 +173,7 @@ export const api: Api = {
   previewImport: async input => mockPreview(input),
   importSource: async (input, ownSrc, name) => {
     const pv = mockPreview(input);
-    if (!pv.ok) throw new Error('没有可用节点');
+    if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
     const id = ownSrc ? 'own' : `s${Date.now()}`;
     state.sources.push({ id, name: name || (ownSrc ? 'ofVPN 自建' : '新订阅'), own: ownSrc, format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
       masked: /^https:/.test(input) ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: /^https:/.test(input) ? 'url' : 'inline', count: pv.ok,
@@ -234,8 +234,8 @@ export const api: Api = {
 /** mock-only demo hooks (DemoPanel / screenshot automation) */
 export const demo: Demo | null = {
   samples: SAMPLE_INPUT,
-  setConn: (c: AppState['conn']) => { state.conn = c; if (c === 'down') toast({ title: '所有节点不可用', description: '不会回落直连，流量已阻断', tone: 'bad' }); push(); },
-  ispFail: () => { state.conn = 'down'; toast({ title: 'ISP 出口失败，已断开', description: '不会回落直连，流量保持阻断', tone: 'bad' }); push(); },
+  setConn: (c: AppState['conn']) => { state.conn = c; if (c === 'down') toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
+  ispFail: () => { state.conn = 'down'; toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
   toast,
   traffic: (up: number, down: number) => emit('traffic', { up, down }),
 };
