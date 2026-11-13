@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-copy-source-url"
+description = "Enables the copy_source_url command without any pre-configured scope."
+commands.allow = ["copy_source_url"]
+
+[[permission]]
+identifier = "deny-copy-source-url"
+description = "Denies the copy_source_url command without any pre-configured scope."
+commands.deny = ["copy_source_url"]

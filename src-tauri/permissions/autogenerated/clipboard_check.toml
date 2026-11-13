@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clipboard-check"
+description = "Enables the clipboard_check command without any pre-configured scope."
+commands.allow = ["clipboard_check"]
+
+[[permission]]
+identifier = "deny-clipboard-check"
+description = "Denies the clipboard_check command without any pre-configured scope."
+commands.deny = ["clipboard_check"]

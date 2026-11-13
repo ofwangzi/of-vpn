@@ -1,0 +1,7 @@
+vless://11111111-2222-4333-8444-555555555555@203.0.113.1:443?security=reality&sni=www.example.com&pbk=KwCWMwCr2rwe2u9xZYhI_0jmfLegjD45pwJ-Zg0PgwA&sid=0123abcd&fp=chrome&flow=xtls-rprx-vision#R
+vless://11111111-2222-4333-8444-555555555555@cf.example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&sni=cf.example.com&fp=chrome#W
+hysteria2://fakepw@203.0.113.2:443?sni=h.example.com&pinPubSha256=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc%3D#H
+vmess://eyJhZGQiOiAidm0uZXhhbXBsZS5jb20iLCAicG9ydCI6ICI0NDMiLCAiaWQiOiAiMTExMTExMTEtMjIyMi00MzMzLTg0NDQtNTU1NTU1NTU1NTU1IiwgIm5ldCI6ICJ3cyIsICJwYXRoIjogIi92IiwgImhvc3QiOiAidm0uZXhhbXBsZS5jb20iLCAidGxzIjogInRscyIsICJwcyI6ICJWTSJ9
+trojan://fakepw@tj.example.com:443?sni=tj.example.com&type=grpc&serviceName=g#TJ
+ss://YWVzLTI1Ni1nY206ZmFrZXB3@203.0.113.3:8388#SS
+tuic://11111111-2222-4333-8444-555555555555:fakepw@203.0.113.4:443?sni=t.example.com&congestion_control=bbr&alpn=h3#TU

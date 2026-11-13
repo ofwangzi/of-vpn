@@ -1,0 +1,85 @@
+import { useEffect, useState } from 'react';
+import Grainient from '../components/rb/Grainient/Grainient';
+import Stepper, { Step } from '../components/rb/Stepper/Stepper';
+import { demo, type Preview } from '../backend';
+import { useApp } from '../store';
+import { OrbStatic } from '../ui/OfOrb';
+import { WinFrame } from '../ui/Win';
+import { Check } from './Nodes';
+
+export default function Onboarding() {
+  const { mode, t, setView, setPage, previewImport, importSource, rCard, rCtrl } = useApp();
+  const q = new URLSearchParams(location.search);
+  const [step, setStep] = useState(Number(q.get('step') || 1));
+  const [input, setInput] = useState(demo ? 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9' : '');
+  const isUrl = /^https:\/\/\S+$/.test(input.trim());
+  const [own, setOwn] = useState(true);
+  const asOwn = own && isUrl;
+  const [pv, setPv] = useState<Preview | null>(null);
+  const [res, setRes] = useState<Preview | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // step 2: check (fetch once + real parser); step 3: import
+  useEffect(() => {
+    setErr(null);
+    if (step === 2) { setPv(null); setBusy(true); previewImport(input.trim(), asOwn).then(p => { setPv(p); if (p.error) setErr(p.error); }, e => setErr(String(e))).finally(() => setBusy(false)); }
+    if (step === 3 && !res) { setBusy(true); importSource(input.trim(), asOwn).then(setRes, e => setErr(String(e))).finally(() => setBusy(false)); }
+  }, [step]); // eslint-disable-line react-hooks/exhaustive-deps
+  const masked = (() => { try { const u = new URL(input.trim()); return `${u.protocol}//${u.host}/••••••••`; } catch { return input.trim() ? '粘贴的节点内容' : ''; } })();
+  const nextDisabled = (step === 1 && !input.trim()) || (step === 2 && (busy || !!err || !pv || pv.ok === 0)) || (step === 3 && (busy || !res));
+  const light = mode === 'light';
+  return (
+    <WinFrame>
+      <div className="absolute inset-0">
+        {/* Grainient 只在首次引导出现，离开即卸载 */}
+        <Grainient lightMode={light} type="radial"
+          colors={light ? ['#F7F4EC', '#EDE6D8', '#D9CDB8', '#AEB4D6', '#EBDDB0'] : ['#16171C', '#1C1E26', '#242838', '#2E3458', '#4A4430']}
+          speed={0.35} flow={0.5} softness={1} silk={0.4} grainAmount={0.05} grainSize={1.1} interactive={false} clickSwirl={false} intro />
+      </div>
+      <div className="relative z-10 flex h-full flex-col items-center justify-center gap-5">
+        <div className="flex flex-col items-center gap-1.5">
+          <OrbStatic size={40} mode={mode} state="on" />
+          <div className="display-title">ofVPN</div>
+          <div className="text-[12px] text-[var(--muted)]">A space for what if.</div>
+        </div>
+        <Stepper initialStep={step} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
+          theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rCard} frame
+          accentColor={t.text} width={460} backButtonText="上一步" nextButtonText="下一步" completeButtonText="开始使用"
+          nextButtonProps={{ disabled: nextDisabled, style: nextDisabled ? { opacity: 0.4, pointerEvents: 'none' } : undefined }}>
+          <Step title="粘贴订阅">
+            <div className="flex flex-col gap-2 pb-1">
+              <div className="text-[20px] font-semibold">粘贴订阅地址</div>
+              <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">自己的订阅，或别人的订阅地址、分享链接、Clash YAML 都可以。识别到剪贴板里的链接会先问你，不会自动导入。</div>
+              <textarea value={input} onChange={e => { setInput(e.target.value); setRes(null); }} spellCheck={false} rows={2} placeholder="https://… 或 vmess://… 或 proxies:"
+                className="fld mono scroll-thin min-h-9 resize-none px-3 py-2 text-[14px] text-[var(--text)] outline-none" />
+              {isUrl && <Check label="这是我自己的 ofVPN 订阅" checked={own} onChange={setOwn} />}
+              <div className="text-[11.5px] leading-relaxed text-[var(--muted)]">别人的订阅只导入节点，规则和 DNS 用 ofVPN 自己的，不会回落直连。</div>
+            </div>
+          </Step>
+          <Step title="校验令牌">
+            <div className="flex flex-col gap-2 pb-1">
+              <div className="text-[20px] font-semibold">校验订阅令牌</div>
+              <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">令牌只保存在本机，用于从订阅接口拉取节点，不会上传到任何地方。</div>
+              <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3">
+                <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{masked}</span>
+                <span className="shrink-0 text-[12px] text-[var(--muted)]">{busy ? '正在拉取…' : err ? '' : pv ? `${pv.format} · ${pv.ok} 个节点` : ''}</span>
+              </div>
+              {err && <div className="text-[12px] text-[var(--bad)]">{err}</div>}
+            </div>
+          </Step>
+          <Step title="完成导入">
+            <div className="flex flex-col gap-2 pb-1">
+              <div className="text-[20px] font-semibold">{busy ? '正在导入…' : res ? `已导入 ${res.ok} 个节点` : '导入失败'}</div>
+              {res && <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">
+                {res.protos.map(([p, n]) => `${p} ${n}`).join(' · ')}
+                {res.skipped.length > 0 && `。已跳过 ${res.skipped.length} 个（${[...new Set(res.skipped)].join('、')}）`}
+                {res.insecure > 0 && `。${res.insecure} 个不校验证书的节点默认跳过`}
+              </div>}
+              {err && <div className="text-[12px] text-[var(--bad)]">{err}</div>}
+            </div>
+          </Step>
+        </Stepper>
+      </div>
+    </WinFrame>
+  );
+}

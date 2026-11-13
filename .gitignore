@@ -1,0 +1,14 @@
+/target
+# local test data / real subscriptions / generated configs — never commit
+/local/
+/testdata-local/
+*.local.json
+*.local.txt
+/out/
+config.json
+secrets.json
+*.secret
+# downloaded binaries & rule-set assets (fetched + hash-verified by scripts/)
+/bin/
+/assets/rules/*.srs
+/tmp/

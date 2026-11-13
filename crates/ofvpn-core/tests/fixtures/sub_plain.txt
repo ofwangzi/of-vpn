@@ -1,0 +1,6 @@
+vless://11111111-2222-4333-8444-555555555555@203.0.113.10:443?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=KwCWMwCr2rwe2u9xZYhI_0jmfLegjD45pwJ-Zg0PgwA&sid=0123abcd&type=tcp&flow=xtls-rprx-vision#%E7%BE%8E%E5%9B%BD-REALITY
+hysteria2://fake-password-123@203.0.113.10:443?sni=www.example.com&pinSHA256=ED:A0:FA:E9:13:6D:58:B0:F0:E6:EA:1C:D8:79:73:01:0A:5B:42:B8:46:B7:C3:0D:10:FF:97:C2:12:49:5D:45#%E7%BE%8E%E5%9B%BD-Hy2
+vless://66666666-7777-4888-9999-aaaaaaaaaaaa@cdn.example.com:443?encryption=none&security=tls&sni=cdn.example.com&fp=chrome&type=ws&host=cdn.example.com&path=%2Fws%3Fed%3D2048#CF-WS
+vless://66666666-7777-4888-9999-aaaaaaaaaaaa@cdn.example.com:443?encryption=none&security=tls&sni=cdn.example.com&alpn=h2&type=grpc&serviceName=grpc-svc#CF-gRPC
+vmess://eyJmYWtlIjoxfQ==
+hysteria2://pw@203.0.113.11:443?pinSHA256=nothex#bad-pin

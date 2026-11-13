@@ -1,0 +1,10 @@
+const P = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
+export const IHome = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1z" /></svg>;
+export const INodes = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M8 7h13M8 12h13M8 17h13" /><circle cx="4" cy="7" r="1.2" fill="currentColor" stroke="none" /><circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="4" cy="17" r="1.2" fill="currentColor" stroke="none" /></svg>;
+export const IStats = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" /></svg>;
+export const IGlobe = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.4 3.2 3.6 6.2 3.6 9s-1.2 5.8-3.6 9c-2.4-3.2-3.6-6.2-3.6-9s1.2-5.8 3.6-9z" /></svg>;
+export const IGear = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><circle cx="12" cy="12" r="3" /><path d="M12 3.5v1.7M12 18.8v1.7M4.9 6.5l1.2 1.2M17.9 16.3l1.2 1.2M3.5 12h1.7M18.8 12h1.7M4.9 17.5l1.2-1.2M17.9 7.7l1.2-1.2" /></svg>;
+export const IWarn = () => <svg viewBox="0 0 24 24" width="16" height="16" {...P}><path d="M12 4 2.8 19.5h18.4z" /><path d="M12 10v4.5M12 17.2v.1" /></svg>;
+export const ILock = () => <svg viewBox="0 0 24 24" width="14" height="14" {...P}><rect x="5" y="10.5" width="14" height="9.5" rx="2" /><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /></svg>;
+export const IUp = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 19V5M6 11l6-6 6 6" /></svg>;
+export const IDown = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 5v14M6 13l6 6 6-6" /></svg>;
