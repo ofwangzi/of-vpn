@@ -76,9 +76,19 @@ pub enum NodeKind {
     },
 }
 
+/// Why a node counts as insecure (see [`Node::insecure_reason`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Insecure {
+    /// TLS certificate verification disabled (`insecure` / `allowInsecure` / `skip-cert-verify`).
+    SkipVerify,
+    /// No encryption at all (VLESS without TLS/Reality).
+    Plaintext,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum VlessSecurity {
+    /// No TLS/Reality (also what a link without `security` means). Plaintext → insecure.
     None,
     Tls {
         sni: Option<String>,
@@ -131,18 +141,29 @@ impl Node {
         self.server.parse::<std::net::IpAddr>().is_ok()
     }
 
-    /// True if the node disables certificate verification.
-    pub fn is_insecure(&self) -> bool {
+    /// Why the node is not safe to use automatically (None = secure). Insecure nodes are skipped
+    /// unless the user allowed insecure nodes for that third-party source, never generated for
+    /// our own subscription, and never part of `auto`.
+    pub fn insecure_reason(&self) -> Option<Insecure> {
+        let skip = |b: bool| b.then_some(Insecure::SkipVerify);
         match &self.kind {
-            NodeKind::Vless { security: VlessSecurity::Tls { insecure, .. }, .. } => *insecure,
+            // VLESS has no encryption of its own: without TLS/Reality (`security` missing or
+            // `none`) the UUID and all traffic cross the network in clear text.
+            NodeKind::Vless { security: VlessSecurity::None, .. } => Some(Insecure::Plaintext),
+            NodeKind::Vless { security: VlessSecurity::Tls { insecure, .. }, .. } => skip(*insecure),
             NodeKind::Hysteria2 { insecure, certificate_sha256, public_key_sha256, .. } => {
-                *insecure && certificate_sha256.is_none() && public_key_sha256.is_none()
+                skip(*insecure && certificate_sha256.is_none() && public_key_sha256.is_none())
             }
             NodeKind::Vmess { tls: Some(t), .. } | NodeKind::Trojan { tls: t, .. } | NodeKind::Tuic { tls: t, .. } => {
-                t.insecure
+                skip(t.insecure)
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    /// True if the node disables certificate verification or is not encrypted at all.
+    pub fn is_insecure(&self) -> bool {
+        self.insecure_reason().is_some()
     }
 
     pub fn protocol(&self) -> &'static str {
