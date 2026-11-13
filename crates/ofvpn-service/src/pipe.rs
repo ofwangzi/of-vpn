@@ -4,14 +4,17 @@
 //! the user who installed the client (stored in the service's registry key at install time).
 //! Remote clients are rejected (`PIPE_REJECT_REMOTE_CLIENTS`).
 
+use crate::conns::{Conns, CutIo};
 use crate::server::serve;
 use crate::supervisor::Supervisor;
 use ofvpn_core::ipc::PIPE_NAME;
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
 };
@@ -24,6 +27,7 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 /// `S-1-5-21-…` only (digits and dashes) — prevents SDDL injection.
 pub fn valid_sid(sid: &str) -> bool {
@@ -72,14 +76,21 @@ impl Drop for PipeSd {
 
 /// Accept loop. Returns when `stop` is set (call [`wake`] after setting it).
 ///
-/// `owner` is asked for the current owner SID before every new pipe instance, so a repair by
-/// another user (new owner in the registry, service notified, see `winsvc`) takes effect for the
-/// next connection without restarting the service. Connections already accepted keep running.
+/// `owner` is asked for the current owner SID before every new pipe instance. When it changes
+/// (repair by another user, see `winsvc`): the security descriptor of a named pipe belongs to
+/// the pipe NAME and is fixed by its first instance, and connections already accepted were
+/// authorized for the old owner — so every connection is cut (cut flag + `CancelSynchronousIo`
+/// on its serving thread, which then closes its handles; see [`crate::conns`]), the loop waits
+/// until no instance of the old pipe is open any more, and only then creates a new FIRST
+/// instance with the new DACL. If the old pipe is not gone yet, creation is retried (never
+/// joined with the old descriptor). The kill switch / core are not touched by any of this.
 pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicBool>) -> io::Result<()> {
     let mut sid = owner();
     let mut sd = PipeSd::new(&sid)?;
     let name = wide(PIPE_NAME);
+    let conns: Arc<Conns<JoinHandle<()>>> = Arc::default();
     let mut first = true;
+    let mut recreating = false;
     loop {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -88,11 +99,27 @@ pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicB
         if now != sid {
             match PipeSd::new(&now) {
                 Ok(n) => {
+                    let kick = |t: &JoinHandle<()>| unsafe {
+                        // SAFETY: the JoinHandle (and its thread handle) is alive while attached.
+                        CancelSynchronousIo(t.as_raw_handle() as _);
+                    };
+                    if !conns.cut_all(kick, Duration::from_millis(50), Duration::from_secs(30)) {
+                        log::error!("pipe: {} connection(s) of the old owner still open, waiting", conns.len());
+                    }
                     sd = n;
                     sid = now;
+                    first = true;
+                    recreating = true;
                 }
                 Err(e) => log::error!("pipe: keeping the previous owner, new one unusable: {e}"),
             }
+        }
+        if recreating && !conns.is_empty() {
+            let kick = |t: &JoinHandle<()>| unsafe {
+                CancelSynchronousIo(t.as_raw_handle() as _);
+            };
+            conns.cut_all(kick, Duration::from_millis(50), Duration::from_secs(5));
+            continue;
         }
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -114,9 +141,18 @@ pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicB
             )
         };
         if h == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            if recreating {
+                // an instance of the old pipe (old DACL) is still open somewhere: never join
+                // it, retry until it is gone (stopping the service would drop the kill switch)
+                log::warn!("pipe: re-creating with the new owner failed ({e}), retrying");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            return Err(e);
         }
         first = false;
+        recreating = false;
         let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
             || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if !connected || stop.load(Ordering::SeqCst) {
@@ -126,10 +162,17 @@ pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicB
         // SAFETY: h is a valid, owned pipe handle; File takes ownership and closes it.
         let file = unsafe { File::from_raw_handle(h as _) };
         let sup = sup.clone();
-        std::thread::spawn(move || {
-            let Ok(mut w) = file.try_clone() else { return };
-            serve(&sup, &mut BufReader::new(file), &mut w);
+        let (id, cut) = conns.add();
+        let mine = conns.clone();
+        let t = std::thread::spawn(move || {
+            if let Ok(w) = file.try_clone() {
+                let mut r = BufReader::new(CutIo::new(file, cut.clone()));
+                let mut w = CutIo::new(w, cut);
+                serve(&sup, &mut r, &mut w);
+            } // both pipe handles are closed here, before the connection is unregistered
+            mine.remove(id);
         });
+        conns.attach(id, t);
     }
 }
 
