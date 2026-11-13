@@ -1,0 +1,78 @@
+// npm test -> node --experimental-strip-types --test (Node 22.6+; no extra deps)
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { checkDirect, move, normalizeValue, remove, summary, upsert, validateRouting } from '../src/screens/rulesModel.ts';
+import type { UserRule } from '../src/backend/types.ts';
+
+const ok = (k: Parameters<typeof normalizeValue>[0], v: string, a: Parameters<typeof normalizeValue>[1] = 'proxy') => {
+  const r = normalizeValue(k, a, v);
+  assert.ok('value' in r, `${k} ${v}: ${'error' in r ? r.error : ''}`);
+  return 'value' in r ? r.value : '';
+};
+const err = (k: Parameters<typeof normalizeValue>[0], v: string, a: Parameters<typeof normalizeValue>[1] = 'direct') => {
+  const r = normalizeValue(k, a, v);
+  assert.ok('error' in r, `${k} ${v} should fail`);
+  return 'error' in r ? r.error : '';
+};
+
+test('normalizes like the backend', () => {
+  assert.equal(ok('domainSuffix', ' *.Corp.Example.COM. '), 'corp.example.com');
+  assert.equal(ok('domain', 'WWW.example.com'), 'www.example.com');
+  assert.equal(ok('ipCidr', '10.1.2.3/8'), '10.0.0.0/8');
+  assert.equal(ok('ipCidr', '192.168.1.20'), '192.168.1.20/32');
+  assert.equal(ok('ipCidr', '2001:db8::1/32'), '2001:db8::/32');
+  assert.equal(ok('ipCidr', '2001:db8:0:0:1:0:0:1'), '2001:db8::1:0:0:1/128');
+  assert.equal(ok('processName', ' WeChat.exe '), 'WeChat.exe');
+  assert.equal(ok('processPath', 'C:\\Program Files\\Game\\game.exe'), 'C:\\Program Files\\Game\\game.exe');
+});
+
+test('rejects malformed values', () => {
+  err('domain', 'https://example.com/x', 'proxy');
+  err('domain', '例子.com', 'proxy');
+  err('ipCidr', '10.0.0.0/33', 'proxy');
+  err('ipCidr', '300.1.1.1', 'proxy');
+  err('processName', 'C:\\x\\a.exe', 'proxy');
+  err('processPath', 'a.exe', 'proxy');
+  assert.match(err('processName', 'Sing-Box.exe', 'proxy'), /ofVPN 自己的进程/);
+});
+
+test('leak guards for 直连', () => {
+  assert.match(err('ipCidr', '0.0.0.0/0'), /范围太大/);
+  assert.match(err('ipCidr', '::/0'), /范围太大/);
+  assert.match(err('ipCidr', '198.18.0.0/16'), /隧道内部/);
+  assert.match(err('ipCidr', '1.1.1.0/24'), /公共 DNS/);
+  assert.match(err('domainSuffix', 'google'), /dns\.google/);
+  assert.match(err('domainSuffix', 'com'), /太宽/);
+  assert.match(err('domainKeyword', 'go'), /至少 3/);
+  // the same values are fine when they go through the proxy
+  ok('ipCidr', '0.0.0.0/0', 'proxy');
+  ok('domainSuffix', 'dns.google', 'proxy');
+  assert.equal(checkDirect('ipCidr', '10.0.0.0/8'), null);
+  assert.equal(checkDirect('domainSuffix', 'cn'), null);
+});
+
+const r = (id: string, value: string, extra: Partial<UserRule> = {}): UserRule =>
+  ({ id, kind: 'domainSuffix', value, action: 'direct', enabled: true, note: '', ...extra });
+
+test('table validation names the rule', () => {
+  assert.equal(validateRouting({ cnDirect: true, rules: [r('a', 'corp.example'), r('b', 'lan.example')] }), null);
+  assert.match(validateRouting({ cnDirect: true, rules: [r('a', 'corp.example'), r('b', 'CORP.example')] })!, /^第 2 条规则：和前面的规则重复/);
+  assert.match(validateRouting({ cnDirect: false, rules: [r('a', 'corp.example'), r('a', 'x.example')] })!, /id 重复/);
+  assert.match(validateRouting({ cnDirect: true, rules: [r('a', 'dns.google')] })!, /^第 1 条规则：/);
+});
+
+test('add, edit, delete, reorder', () => {
+  let l = upsert([], r('a', 'a.example'));
+  l = upsert(l, r('b', 'b.example'));
+  l = upsert(l, r('c', 'c.example'));
+  l = upsert(l, r('b', 'b2.example', { action: 'proxy' }));
+  assert.deepEqual(l.map(x => x.value), ['a.example', 'b2.example', 'c.example']);
+  l = move(l, 2, -1);
+  assert.deepEqual(l.map(x => x.id), ['a', 'c', 'b']);
+  assert.deepEqual(move(l, 0, -1).map(x => x.id), ['a', 'c', 'b'], 'top cannot move up');
+  assert.deepEqual(move(l, 2, 1).map(x => x.id), ['a', 'c', 'b'], 'bottom cannot move down');
+  l = remove(l, 'c');
+  assert.deepEqual(l.map(x => x.id), ['a', 'b']);
+  assert.equal(summary({ cnDirect: false, rules: l }), '全局代理 · 2 条自定义规则');
+  assert.equal(summary({ cnDirect: true, rules: [] }), '国内直连 · 没有自定义规则');
+});

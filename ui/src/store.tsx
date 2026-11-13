@@ -1,11 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Settings, type Stats, type UiSource, type UiStyle } from './backend';
+import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Routing, type Settings, type Stats, type UiSource, type UiStyle } from './backend';
 import { AUTO_ID, DISCONNECT_ASK, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
 
 export type Conn = AppState['conn'];
-export type Page = 'home' | 'nodes' | 'analysis' | 'isp' | 'settings';
+export type Page = 'home' | 'nodes' | 'analysis' | 'isp' | 'settings' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
 export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
@@ -53,6 +53,7 @@ function toSource(s: UiSource): Source {
   };
 }
 
+const DEFAULT_ROUTING: Routing = { cnDirect: true, rules: [] };
 const EMPTY_NODE: Node = { id: '', city: '—', group: '—', ms: null, exit: '—', geo: [0, 0] };
 
 function useStore() {
@@ -70,7 +71,7 @@ function useStore() {
   const rCard = win11 ? 8 : 12;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'analysis', 'isp', 'settings'] as const, 'home'));
+  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
   const [speed, setSpeed] = useState({ up: 0, down: 0 });
@@ -201,6 +202,11 @@ function useStore() {
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
   const setSchedule = useCallback((v: string) => setSettings({ schedule: v as Settings['schedule'] }), [setSettings]);
   const setAutostart = useCallback((v: boolean) => setSettings({ autostart: v }), [setSettings]);
+  /** Saves the whole routing table; the backend validates again (errors become a toast). */
+  const saveRouting = useCallback(async (routing: Routing) => {
+    // setSettings resolves to void/null, so success is "did not throw"
+    try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, '规则没有保存'), tone: 'bad' }); return false; }
+  }, []);
   const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password))) !== undefined, [call]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
   const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p)); }, [call]);
@@ -229,6 +235,7 @@ function useStore() {
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
     autostart: st?.settings.autostart ?? false, setAutostart,
+    routing: st?.settings.routing ?? DEFAULT_ROUTING, saveRouting,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, speed, visible,
     sources, patchSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,

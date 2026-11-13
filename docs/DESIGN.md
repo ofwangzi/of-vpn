@@ -132,8 +132,29 @@ include raw links.
   * `killswitch::audit_dns` enforces this on every config (direct servers only behind a
     geosite-cn-only rule or as node/`direct` resolvers; final/default resolver proxied; LAN/PTR
     answered locally; no DNS section = system resolver = violation).
-* Route: sniff → hijack-dns → `ip_is_private` direct → rule_set geosite-cn/geoip-cn direct →
-  final proxy. `auto_detect_interface: true`.
+* Route: sniff → hijack-dns → `ip_is_private` direct → app pre-rules (own CF speed test) →
+  **user rules** → rule_set geosite-cn/geoip-cn direct (system rule 国内直连, switchable) →
+  final proxy / isp-exit. `auto_detect_interface: true`.
+* User routing rules (P0-1, `rules`, `settings.routing` = `{ cnDirect, rules[] }`):
+  * kinds: domain, domain suffix, domain keyword, IP/CIDR, process name, process path; actions
+    直连 / 走代理 (= the same outbound as final, so it follows the ISP exit) / 拦截; enable flag;
+    order = priority (first match wins); edited in 设置 → 分流规则 (add / edit / delete / move).
+  * 国内直连 off = global mode: the CN route and DNS rules and the rule-set declarations are
+    omitted; final stays proxy / isp-exit; groups never contain `direct` (audit unchanged).
+  * domain rules are mirrored into DNS rules (after LAN/PTR NXDOMAIN, before geosite-cn):
+    直连 → `dns-cn`, 走代理 → fakeip / `dns-remote` (a proxied CN domain is never resolved
+    outside), 拦截 → NXDOMAIN.
+  * Rules shipped with subscriptions are never imported (only nodes).
+  * Validation (settings `patched`, again in `generate`, Chinese errors "第 N 条规则：…"):
+    normalized values, no duplicates, ≤ 500 rules. Leak guards for 直连 rules: no CIDR broader
+    than /8 (v4) or /16 (v6), nothing overlapping fake-IP / TUN ranges, no public DNS IPs
+    (1.1.1.1, 8.8.8.8, …), no suffix / domain / keyword matching public DoH hosts, no generic
+    one-label suffixes (com, net, …), keywords ≥ 3 chars; rules naming ofVPN's own processes
+    (sing-box.exe, ofvpn*.exe) are refused. Node servers and internal DNS servers are dialed by
+    sing-box itself and never pass route rules; app DNS is hijacked before any user rule.
+  * `killswitch::audit_routes` re-checks every config in the service: no catch-all / inverted /
+    logical direct rule, the same CIDR / DoH / keyword guards; `audit_dns` allows the direct
+    resolver only for names with an identical direct route rule.
 * Rule sets are **local binary .srs**, bundled with the app; no runtime download. Source:
   `SagerNet/sing-geosite` and `SagerNet/sing-geoip`, branch `rule-set`, pinned commits + sha256 in
   `scripts/assets.lock`. Updating = bump commit + hash in the lock file and rebuild.

@@ -15,8 +15,15 @@ export interface UiSource {
 export interface CfIp { ip: string; ms: number; mbps: number | null }
 export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }
 export type UiStyle = 'win11' | 'classic';
+/** P0-1 routing rules (settings.routing). Order = priority; first enabled match wins. */
+export type RuleKind = 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr' | 'processName' | 'processPath';
+export type RuleAction = 'direct' | 'proxy' | 'reject';
+export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; enabled: boolean; note: string }
+/** cnDirect = system rule 国内直连 (off = global mode). */
+export interface Routing { cnDirect: boolean; rules: UserRule[] }
 export interface Settings { theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
-  cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null }
+  cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
+  routing: Routing }
 export interface AppState {
   conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];

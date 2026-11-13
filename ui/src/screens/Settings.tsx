@@ -10,6 +10,7 @@ import { DOWN_COPY } from '../copy';
 import { Check } from './Nodes';
 import { Tip } from '../ui/shared';
 import { Panel, Row, VersionStatus } from '../ui/Win';
+import { summary } from './rulesModel';
 
 const MASK = '••••••••••••••••';
 /** Our own subscription URL: masked by default; "显示" fetches it from the secret store (DecryptedText). */
@@ -37,7 +38,7 @@ export function TokenField() {
 }
 
 export default function Settings() {
-  const { t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service, syncSub, setSyncSub, hasUploadKey, runTest, test, cfIps, setPage } = useApp();
+  const { t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service, syncSub, setSyncSub, hasUploadKey, runTest, test, cfIps, setPage, routing } = useApp();
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: rCtrl,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
@@ -53,6 +54,12 @@ export default function Settings() {
 
       <Panel title="行为">
         <Row label={<Tip content="开机后在托盘里打开 ofVPN"><span><Check label="开机启动" checked={autostart} onChange={setAutostart} /></span></Tip>} />
+      </Panel>
+
+      <Panel title="分流">
+        <Row label={<Tip content="哪些网站、IP 或程序直连、走代理或拦截"><span>分流规则</span></Tip>} hint={summary(routing)}>
+          <button type="button" data-testid="open-rules" onClick={() => setPage('rules')} className="btn h-8 text-[12px]">管理</button>
+        </Row>
       </Panel>
 
       <Panel title="外观">
