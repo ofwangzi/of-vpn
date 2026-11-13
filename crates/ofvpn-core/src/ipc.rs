@@ -120,6 +120,13 @@ fn connect() -> Result<Stream> {
         .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))
 }
 
+/// `ofvpn-service install|migrate` exit code: not run from a directory under Program Files
+/// (the service runs as SYSTEM; it is only installed from the per-machine install dir).
+pub const INSTALL_EXIT_LOCATION: u32 = 3;
+/// `ofvpn-service install|migrate` exit code: the install directory could not be protected
+/// (ACL hardening or the follow-up check failed).
+pub const INSTALL_EXIT_ACL: u32 = 4;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,3 +149,4 @@ mod tests {
         assert!(read_message::<Request>(&mut &b""[..]).unwrap().is_none());
     }
 }
+

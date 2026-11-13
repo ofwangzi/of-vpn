@@ -246,12 +246,15 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     // User rules (validated again here: a bad table never reaches the core), then the
     // switchable system rule 国内直连. Off = global mode; final never changes.
     let routing = rules::validate(&opts.routing).map_err(Error::Invalid)?;
-    route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_REMOTE, DNS_CN));
+    route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_CN));
     if routing.cn_direct {
         // CN names are resolved where their DNS goes (dns-cn), then sent direct
         route_rules.push(json!({ "rule_set": ["geosite-cn"], "action": "resolve", "server": DNS_CN }));
         route_rules.push(json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }));
     }
+    // IP rules for connections made by name: only what no domain rule and no CN rule took is
+    // resolved — through the tunnel — so mainland sites still open while the tunnel is down.
+    route_rules.extend(rules::ip_rules_by_name(&routing.rules, final_out, TAG_DIRECT, DNS_REMOTE));
     let mut dns_rules = vec![
         // LAN-only names and reverse lookups never leave the machine: answer NXDOMAIN
         // locally instead of asking a public resolver (or the proxy's).

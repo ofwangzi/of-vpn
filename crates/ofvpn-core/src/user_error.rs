@@ -71,6 +71,16 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
         code: "SYSPROXY_FAILED", msg: "没能设置 Windows 系统代理，已停止连接。可以改用「虚拟网卡」模式"
     },
+    // ofvpn-service install exit code 3 (ipc::INSTALL_EXIT_LOCATION)
+    ErrorSpec {
+        code: "SERVICE_LOCATION_UNSAFE",
+        msg: "ofVPN 没有装在 Program Files 里，为了安全不能安装核心服务。请用官方安装包重新安装 ofVPN（会装到 Program Files）",
+    },
+    // exit code 4 (ipc::INSTALL_EXIT_ACL) or the service's "install dir not protected" refusal
+    ErrorSpec {
+        code: "SERVICE_DIR_UNSAFE",
+        msg: "ofVPN 安装文件夹的权限不安全，其他账户可能改动核心服务，为了安全已拒绝连接。请在「流量接管」里点「安装/修复核心服务」重新设置权限；还不行请用官方安装包重新安装 ofVPN",
+    },
     ErrorSpec {
         code: "WIN_ACCOUNT", msg: "没能读取当前 Windows 账户信息，请用自己的账户登录后再试"
     },
@@ -170,6 +180,15 @@ pub fn is_hy2_pin_mismatch(raw: &str) -> bool {
         || (l.contains("public key") && l.contains("sha256") && l.contains("mismatch"))
 }
 
+/// Text for a failed `ofvpn-service install` (raw detail; classified by [`classify`]).
+pub fn install_exit_message(code: u32) -> String {
+    match code {
+        crate::ipc::INSTALL_EXIT_LOCATION => "核心服务安装失败：install location unsafe (not under Program Files)".into(),
+        crate::ipc::INSTALL_EXIT_ACL => "核心服务安装失败：install dir not protected (ACL)".into(),
+        c => format!("核心服务安装失败（退出码 {c}）"),
+    }
+}
+
 pub fn classify(raw: &str) -> UserError {
     classify_kind(raw, Kind::General)
 }
@@ -202,6 +221,12 @@ fn classify_kind(raw: &str, kind: Kind) -> UserError {
 fn pick_code(l: &str, kind: Kind) -> &'static str {
     if is_hy2_pin_mismatch(l) {
         return "HY2_PIN_MISMATCH";
+    }
+    if l.contains("install location unsafe") {
+        return "SERVICE_LOCATION_UNSAFE";
+    }
+    if l.contains("install dir not protected") {
+        return "SERVICE_DIR_UNSAFE";
     }
     if l.contains("sha256 mismatch") || l.contains("refusing to run") {
         return "CORE_HASH_MISMATCH";
@@ -476,6 +501,12 @@ mod tests {
         assert_eq!(classify("GetTokenInformation failed").code, "WIN_ACCOUNT");
         assert_eq!(classify("ConvertSidToStringSidW failed").code, "WIN_ACCOUNT");
         assert_eq!(classify("autostart: 5").code, "AUTOSTART_FAILED");
+        assert_eq!(classify(&crate::user_error::install_exit_message(3)).code, "SERVICE_LOCATION_UNSAFE");
+        assert_eq!(classify(&crate::user_error::install_exit_message(4)).code, "SERVICE_DIR_UNSAFE");
+        assert_eq!(classify(&crate::user_error::install_exit_message(1)).code, "SERVICE_INSTALL_FAILED");
+        let e = classify_core(r"install dir not protected: C:\x: S-1-5-32-545 may modify it (access mask 0x1301bf)");
+        assert_eq!(e.code, "SERVICE_DIR_UNSAFE");
+        assert!(!e.msg.contains("S-1-5"));
         assert!(!classify("autostart: 5").msg.contains('5'));
         assert_eq!(classify("clipboard busy").code, "CLIPBOARD_FAILED");
         assert_eq!(classify("GlobalAlloc failed").code, "CLIPBOARD_FAILED");

@@ -417,24 +417,20 @@ fn matcher(r: &UserRule) -> (&'static str, Value) {
     (key, json!([r.value]))
 }
 
-/// sing-box route rules for the enabled user rules, in order. `proxy_out` is `proxy` or
-/// `isp-exit` (a 代理 rule follows the same exit as `final`).
+/// sing-box route rules for the enabled user rules, in order (first pass, placed BEFORE the CN
+/// split). `proxy_out` is `proxy` or `isp-exit` (a 代理 rule follows the same exit as `final`).
 ///
-/// * IP/CIDR rules must also match connections made by name (fake-IP or a proxy request):
-///   right before the first enabled IP rule, `resolve` through `remote_dns` (the tunnel's
-///   resolver — never the CN one) gives every later rule the real addresses, like Clash.
 /// * A direct *domain* rule resolves its own names through `cn_dns` (`resolve`, same matcher —
 ///   exactly the names its DNS mirror sends there). Everything else that ends up `direct`
 ///   (process rules, IP rules) is resolved by the `direct` outbound's resolver, which is the
 ///   tunnel's (`dns-remote`), so a process rule never sends other names to the CN resolver.
-pub fn route_rules(rules: &[UserRule], proxy_out: &str, direct_out: &str, remote_dns: &str, cn_dns: &str) -> Vec<Value> {
+/// * Nothing is resolved here: IP/CIDR rules in this pass only match connections to a literal
+///   IP. Connections made by name get a second chance in [`ip_rules_by_name`], AFTER the CN
+///   split — resolving every connection through the tunnel first would make mainland sites
+///   unreachable whenever the tunnel is down (security review round 3, item 3).
+pub fn route_rules(rules: &[UserRule], proxy_out: &str, direct_out: &str, cn_dns: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    let mut resolved = false;
     for r in rules.iter().filter(|r| r.enabled) {
-        if r.kind == RuleKind::IpCidr && !resolved {
-            out.push(json!({ "action": "resolve", "server": remote_dns }));
-            resolved = true;
-        }
         let domain = matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword);
         if domain && r.action == RuleAction::Direct {
             let (k, v) = matcher(r);
@@ -442,6 +438,23 @@ pub fn route_rules(rules: &[UserRule], proxy_out: &str, direct_out: &str, remote
         }
         out.push(route_rule(r, proxy_out, direct_out));
     }
+    out
+}
+
+/// Second pass for IP/CIDR rules, placed AFTER the CN split and before `final`: connections made
+/// by name that matched no domain rule and no 国内直连 rule are resolved through `remote_dns`
+/// (the tunnel's resolver — never the CN one, never 223.5.5.5) and the enabled IP rules are
+/// checked again, in order, against the real addresses. Empty when there is no enabled IP rule.
+///
+/// Resulting behaviour (shown in the UI hint): an IP rule cannot take a name away from a domain
+/// rule or from 国内直连 — to send a mainland site through the proxy, add a domain rule.
+pub fn ip_rules_by_name(rules: &[UserRule], proxy_out: &str, direct_out: &str, remote_dns: &str) -> Vec<Value> {
+    let ip: Vec<&UserRule> = rules.iter().filter(|r| r.enabled && r.kind == RuleKind::IpCidr).collect();
+    if ip.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![json!({ "action": "resolve", "server": remote_dns })];
+    out.extend(ip.into_iter().map(|r| route_rule(r, proxy_out, direct_out)));
     out
 }
 
@@ -630,19 +643,28 @@ mod tests {
             rule(Domain, "x.example", Proxy),
         ];
         rs[4].enabled = false;
-        let r = route_rules(&rs, "isp-exit", "direct", "dns-remote", "dns-cn");
-        assert_eq!(r.len(), 6);
+        let r = route_rules(&rs, "isp-exit", "direct", "dns-cn");
+        assert_eq!(r.len(), 5);
         // a direct domain rule resolves exactly its own names via the CN resolver
         assert_eq!(r[0], json!({ "domain_suffix": ["corp.example"], "action": "resolve", "server": "dns-cn" }));
         assert_eq!(r[1], json!({ "domain_suffix": ["corp.example"], "outbound": "direct" }));
-        // IP rules see the real address of connections made by name (resolved in the tunnel)
-        assert_eq!(r[2], json!({ "action": "resolve", "server": "dns-remote" }));
-        assert_eq!(r[3], json!({ "ip_cidr": ["10.0.0.0/8"], "outbound": "isp-exit" }));
-        assert_eq!(r[4], json!({ "process_name": ["game.exe"], "action": "reject" }));
-        // no IP rule → no resolve; one resolve however many IP rules
-        assert!(!route_rules(&rs[2..], "proxy", "direct", "dns-remote", "dns-cn").iter().any(|x| x["action"] == "resolve"));
+        // first pass: nothing is resolved (IP rules only see literal-IP destinations here)
+        assert_eq!(r[2], json!({ "ip_cidr": ["10.0.0.0/8"], "outbound": "isp-exit" }));
+        assert_eq!(r[3], json!({ "process_name": ["game.exe"], "action": "reject" }));
+        assert!(!r.iter().any(|x| x["server"] == "dns-remote"));
+        // second pass (after the CN split): resolve in the tunnel once, then the IP rules again
+        let late = ip_rules_by_name(&rs, "isp-exit", "direct", "dns-remote");
+        assert_eq!(late, vec![json!({ "action": "resolve", "server": "dns-remote" }), json!({ "ip_cidr": ["10.0.0.0/8"], "outbound": "isp-exit" })]);
+        // no IP rule → no second pass; one resolve however many IP rules, order kept
+        assert!(ip_rules_by_name(&rs[2..], "proxy", "direct", "dns-remote").is_empty());
         let two = [rule(IpCidr, "10.0.0.0/8", Proxy), rule(IpCidr, "203.0.113.0/24", Direct)];
-        assert_eq!(route_rules(&two, "proxy", "direct", "dns-remote", "dns-cn").iter().filter(|x| x["action"] == "resolve").count(), 1);
+        let late = ip_rules_by_name(&two, "proxy", "direct", "dns-remote");
+        assert_eq!(late.iter().filter(|x| x["action"] == "resolve").count(), 1);
+        assert_eq!(late[2], json!({ "ip_cidr": ["203.0.113.0/24"], "outbound": "direct" }));
+        let mut off = two.clone();
+        off[0].enabled = false;
+        off[1].enabled = false;
+        assert!(ip_rules_by_name(&off, "proxy", "direct", "dns-remote").is_empty());
         let d = dns_rules(&rs, "dns-cn", "dns-fakeip", "dns-remote");
         assert_eq!(
             d,
