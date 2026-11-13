@@ -34,6 +34,19 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # tauri-build refuses to compile if bundle.resources paths are missing.
+      # These stubs are empty and are not packaged; the release job replaces
+      # them with sha256-verified sing-box, ofvpn-service, and rule-sets.
+      - name: Stub bundle resources for compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/bundle-resources/rules
+          : > src-tauri/bundle-resources/sing-box.exe
+          : > src-tauri/bundle-resources/ofvpn-service.exe
+          : > src-tauri/bundle-resources/rules/geosite-cn.srs
+          : > src-tauri/bundle-resources/rules/geoip-cn.srs
+
       - name: cargo test
         run: cargo test --workspace --all-targets
 
