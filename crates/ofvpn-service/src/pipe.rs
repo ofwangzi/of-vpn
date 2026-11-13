@@ -38,36 +38,67 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Self-relative security descriptor for the pipe, freed on drop.
+struct PipeSd(PSECURITY_DESCRIPTOR);
+
+impl PipeSd {
+    fn new(owner_sid: &str) -> io::Result<PipeSd> {
+        if !valid_sid(owner_sid) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid owner SID"));
+        }
+        let sddl = wide(&pipe_sddl(owner_sid));
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: sddl is NUL-terminated; sd is freed with LocalFree in Drop.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PipeSd(sd))
+    }
+}
+
+impl Drop for PipeSd {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0 as _) };
+    }
+}
+
 /// Accept loop. Returns when `stop` is set (call [`wake`] after setting it).
-pub fn serve_pipe(owner_sid: &str, sup: Supervisor, stop: Arc<AtomicBool>) -> io::Result<()> {
-    if !valid_sid(owner_sid) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid owner SID"));
-    }
-    let sddl = wide(&pipe_sddl(owner_sid));
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: sddl is NUL-terminated; sd is freed with LocalFree below.
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
+///
+/// `owner` is asked for the current owner SID before every new pipe instance, so a repair by
+/// another user (new owner in the registry, service notified, see `winsvc`) takes effect for the
+/// next connection without restarting the service. Connections already accepted keep running.
+pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicBool>) -> io::Result<()> {
+    let mut sid = owner();
+    let mut sd = PipeSd::new(&sid)?;
     let name = wide(PIPE_NAME);
     let mut first = true;
-    let result = loop {
+    loop {
         if stop.load(Ordering::SeqCst) {
-            break Ok(());
+            return Ok(());
         }
+        let now = owner();
+        if now != sid {
+            match PipeSd::new(&now) {
+                Ok(n) => {
+                    sd = n;
+                    sid = now;
+                }
+                Err(e) => log::error!("pipe: keeping the previous owner, new one unusable: {e}"),
+            }
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
         let flags = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
         // SAFETY: valid name / security attributes for the duration of the call.
         let h = unsafe {
@@ -83,7 +114,7 @@ pub fn serve_pipe(owner_sid: &str, sup: Supervisor, stop: Arc<AtomicBool>) -> io
             )
         };
         if h == INVALID_HANDLE_VALUE {
-            break Err(io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
         first = false;
         let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
@@ -99,9 +130,7 @@ pub fn serve_pipe(owner_sid: &str, sup: Supervisor, stop: Arc<AtomicBool>) -> io
             let Ok(mut w) = file.try_clone() else { return };
             serve(&sup, &mut BufReader::new(file), &mut w);
         });
-    };
-    unsafe { LocalFree(sd as _) };
-    result
+    }
 }
 
 /// Unblocks a pending ConnectNamedPipe so the accept loop can observe the stop flag.
