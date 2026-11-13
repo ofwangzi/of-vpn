@@ -131,10 +131,22 @@ include raw links.
 
 * Layer 1 (implemented, verified by `killswitch::audit`): TUN strict_route, no direct in groups,
   final never direct, no insecure TLS in `auto`, DNS only through the tunnel (see DNS above).
-* Layer 2 (to implement in the service, **needs Windows testing**): when sing-box exits
-  unexpectedly the TUN routes disappear. The service restarts it with backoff and — when the user
-  enabled "block traffic when disconnected unexpectedly" — installs WFP filters (block all
-  outbound except loopback, LAN, the sing-box binary) until reconnect or explicit Disconnect.
+* Layer 2 (implemented in `ofvpn-service`: `fwplan` rule set + `wfp` backend, **needs Windows
+  testing**): when sing-box exits unexpectedly the TUN routes disappear. The service restarts it
+  with backoff, and from a successful Start until Stop it keeps WFP filters armed:
+  * permit loopback, the pinned `sing-box.exe` (WFP app id), local addresses inside the TUN
+    subnets from the config (stable across core restarts, unlike the adapter LUID), DHCP
+    (v4 68→67, v6 546→547) and IPv6 link-local/NDP; LAN ranges only when the config routes
+    `ip_is_private` direct (same LAN policy as while the core runs);
+  * block everything else, outbound and inbound (ALE connect + recv-accept, v4 + v6), with a hard
+    block in our own sublayer (weight 0xFFFF);
+  * armed before the core is spawned; kept through crashes, restarts and an exhausted restart
+    budget; a rejected config keeps the current state; a reconfigure swaps filters atomically;
+    removed only on explicit Stop (user disconnect) or service stop;
+  * dynamic WFP session: if the service process itself dies, Windows removes the filters
+    (fails open rather than leaving the PC offline after a crash/uninstall);
+  * fail closed: if the filters cannot be installed, Start fails and the core is not started.
+  It is always on (no separate setting yet).
 
 ## Cloudflare optimized IPs (`cfip`)
 
@@ -292,7 +304,7 @@ switched live:
 1. Service install via UAC (`ofvpn-service.exe install --user-sid`), start/stop, upgrade, uninstall.
 2. Pipe ACL: another local user / non-elevated other session must be denied.
 3. TUN with sing-box 1.14.4: strict_route, DNS hijack, IPv6, sleep/resume, Wi-Fi switch; kill
-   switch when sing-box crashes (layer 2 / WFP is still TODO).
+   switch when sing-box crashes (layer 2 / WFP: kill sing-box.exe → blocked; Disconnect → restored).
 4. Hysteria2 against the real server with `?fmt=ofvpn` + `pinPubSha256` (the server side is
    deployed; the client was tested only with fake certs on Linux).
 5. Credential Manager + DPAPI stores (read/write/delete, roaming profiles), clipboard read on
