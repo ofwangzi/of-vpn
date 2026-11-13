@@ -1,0 +1,82 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import { WarmTooltipGroup } from '../components/rb/WarmTooltip/WarmTooltip';
+import FadeContent from '../components/rb/FadeContent/FadeContent';
+import { useApp, type Page } from '../store';
+import { orbStateOf } from '../ui/OfOrb';
+import { Wordmark } from '../ui/Wordmark';
+import { Glass } from '../ui/Glass';
+import { MAP_GLOW } from '../ui/WorldMap';
+import { IGear, IGlobe, IHome, INodes, IStats } from '../ui/icons';
+import { Toasts } from '../ui/shared';
+import { AddSubDialog } from '../ui/Subs';
+import { WinFrame } from '../ui/Win';
+import Home from './Home';
+import Nodes from './Nodes';
+import Analysis from './Analysis';
+import Isp from './Isp';
+import Settings from './Settings';
+
+const NAV: { id: Page; label: string; icon: () => React.ReactElement }[] = [
+  { id: 'home', label: '首页', icon: IHome },
+  { id: 'nodes', label: '节点', icon: INodes },
+  { id: 'analysis', label: '分析', icon: IStats },
+  { id: 'isp', label: 'ISP 出口', icon: IGlobe },
+  { id: 'settings', label: '设置', icon: IGear },
+];
+
+export default function MainWindow() {
+  const { page, setPage, mode, conn, test } = useApp();
+  // 玻璃选中项按实际按钮位置对齐（之前按固定 38px 步长，在非首页会错位）
+  const navRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [pill, setPill] = useState({ y: 0, h: 36 });
+  useLayoutEffect(() => { const el = navRefs.current[page]; if (el) setPill({ y: el.offsetTop, h: el.offsetHeight }); }, [page]);
+  return (
+    <WinFrame>
+      <div className="flex h-full">
+        <aside className="relative flex w-[200px] shrink-0 flex-col border-r border-[var(--line)] bg-[var(--sidebar)] px-3 pt-5 pb-4">
+          {/* 侧栏顶部一层很淡的光球色，玻璃选中项从它折射 */}
+          <div aria-hidden="true" className="pg-anim pointer-events-none absolute inset-0 transition-[background] duration-300"
+            style={{ background: `radial-gradient(ellipse 120% 46% at 0% 0%, rgba(${MAP_GLOW[orbStateOf(conn, test)]},${mode === 'dark' ? 0.2 : 0.22}), transparent 70%)` }} />
+          <div className="relative mb-5 flex h-[22px] items-center px-2.5">
+            <Wordmark height={23} mode={mode} state={orbStateOf(conn, test)} />
+          </div>
+          <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>
+            <nav className="relative flex flex-col gap-0.5">
+              <div className="pg-anim pointer-events-none absolute top-[-2px] left-[-2px] transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]"
+                style={{ transform: `translateY(${pill.y + (pill.h - 36) / 2}px)` }}>
+                <Glass w={180} h={40} r={10} tint="clear"><span /></Glass>
+              </div>
+              {NAV.map(n => {
+                const on = page === n.id;
+                return (
+                  <button key={n.id} ref={el => { navRefs.current[n.id] = el; }} onClick={() => setPage(n.id)} aria-current={on ? 'page' : undefined}
+                    className={`flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] transition-colors duration-150 relative ${on ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}>
+                    <n.icon />
+                    <span>{n.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </WarmTooltipGroup>
+          <div className="relative mt-auto px-2 text-[11.5px] text-[var(--muted)]">
+            <div>0.1.0 · 签名已校验</div>
+            <div className="mt-0.5 opacity-70">原型 · 示例数据</div>
+          </div>
+        </aside>
+        <main className="relative min-w-0 flex-1 overflow-hidden">
+          <div className="scroll-thin h-full overflow-y-auto px-7 pt-6 pb-6">
+            <FadeContent key={page} trigger="mount" effect="fade" blur={4} duration={0.22} ease="power2.out" delay={0} once>
+              {page === 'home' && <Home />}
+              {page === 'nodes' && <Nodes />}
+              {page === 'analysis' && <Analysis />}
+              {page === 'isp' && <Isp />}
+              {page === 'settings' && <Settings />}
+            </FadeContent>
+          </div>
+          <Toasts />
+        </main>
+      </div>
+      <AddSubDialog />
+    </WinFrame>
+  );
+}

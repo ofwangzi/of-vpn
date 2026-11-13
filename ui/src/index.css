@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+:root {
+  font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont,
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+html, body, #root { margin: 0; height: 100%; }
+body { background: var(--desk); color: var(--text); }
+
+.theme-dark {
+  --desk: #0d0e11; --bg: #16171C; --sidebar: #121318; --surface: #1E2028; --elevated: #252830;
+  --line: rgba(243,240,232,0.08); --line2: rgba(243,240,232,0.14); --text: #F3F0E8; --muted: #8E8C86;
+  --ok: #5ECF8A; --ok-bg: rgba(94,207,138,0.13); --bad: #E85D6A; --bad-bg: rgba(232,93,106,0.12);
+  --warn: #E2D48A; --track: #2A2C34; --track-on: #F3F0E8; --hover: rgba(243,240,232,0.05); --sel: rgba(243,240,232,0.08);
+  color-scheme: dark;
+}
+.theme-light {
+  --desk: #CFC9BC; --bg: #F5F2E8; --sidebar: #EFEBE0; --surface: #FFFCF6; --elevated: #FFFFFF;
+  --line: rgba(26,25,22,0.08); --line2: rgba(26,25,22,0.14); --text: #1A1916; --muted: #6F6D66;
+  --ok: #1F8A4C; --ok-bg: rgba(31,138,76,0.11); --bad: #C4474A; --bad-bg: rgba(196,71,74,0.09);
+  --warn: #B0892E; --track: #D9D4C8; --track-on: #1A1916; --hover: rgba(26,25,22,0.04); --sel: rgba(26,25,22,0.06);
+  color-scheme: light;
+}
+
+.tnum { font-variant-numeric: tabular-nums; }
+.mono { font-family: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, "SFMono-Regular", Menlo, monospace; }
+
+.scroll-thin { scrollbar-width: thin; scrollbar-color: var(--line2) transparent; }
+
+/* 通知卡：可滑动的浮层用磨砂玻璃（同 Glass Surface 的降级材质：模糊 + 饱和 + 边缘高光），不做位移折射，避免拖动时重算 */
+.glass-toast [role=status] { backdrop-filter: blur(18px) saturate(1.6); -webkit-backdrop-filter: blur(18px) saturate(1.6);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), inset 0 0 0 1px rgba(255,255,255,0.08), 0 12px 32px -12px rgba(0,0,0,0.45) !important; }
+.theme-light .glass-toast [role=status] { box-shadow: inset 0 1px 0 rgba(255,255,255,0.9), inset 0 0 0 1px rgba(26,25,22,0.08), 0 12px 32px -14px rgba(40,30,10,0.3) !important; }
+
+/* 世界地图：弧线绘制 / 连接中流动 / 出口脉冲 */
+@keyframes map-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes map-flow { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes map-ping { 0% { transform: scale(0.6); opacity: 0.35; } 100% { transform: scale(1.6); opacity: 0; } }
+.map-arc-draw { stroke-dashoffset: 0; animation: map-draw 300ms cubic-bezier(.2,.8,.2,1) both; }
+.map-arc-flow { animation: map-flow 1.1s linear infinite; }
+.map-ping { transform-box: fill-box; transform-origin: center; animation: map-ping 1.2s ease-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .map-arc-draw, .map-arc-flow, .map-ping { animation: none !important; }
+  .pg-anim { animation: none !important; transition: none !important; }
+}

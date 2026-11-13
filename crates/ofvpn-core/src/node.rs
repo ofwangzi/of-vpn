@@ -10,6 +10,20 @@ pub struct Node {
     pub server: String,
     pub port: u16,
     pub kind: NodeKind,
+    /// Subscription source id. Empty = our own (ofVPN) subscription.
+    #[serde(default)]
+    pub source: String,
+}
+
+/// Client TLS options shared by vmess / trojan / tuic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Tls {
+    pub sni: Option<String>,
+    pub fingerprint: Option<String>,
+    pub alpn: Vec<String>,
+    /// The link asked to skip certificate verification. Such nodes are flagged, excluded from
+    /// automatic selection, and only generated when the user allowed insecure for that source.
+    pub insecure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,9 +38,41 @@ pub enum NodeKind {
     Hysteria2 {
         password: String,
         sni: Option<String>,
-        /// Base64 SHA-256 of the server's DER certificate (sing-box `tls.certificate_sha256`).
+        /// Base64 SHA-256 of the server's DER certificate (sing-box `tls.certificate_sha256`, 1.15+).
         certificate_sha256: Option<String>,
+        /// Base64 SHA-256 of the server's SPKI (`tls.certificate_public_key_sha256`, 1.13+), from
+        /// the `pinPubSha256` link parameter. Our subscription adds it only in the `?fmt=ofvpn`
+        /// output (Shadowrocket links are unchanged). Takes precedence over
+        /// `certificate_sha256`; a pinned node is never `insecure`.
+        #[serde(default)]
+        public_key_sha256: Option<String>,
         obfs_password: Option<String>,
+        #[serde(default)]
+        insecure: bool,
+    },
+    Vmess {
+        uuid: String,
+        alter_id: u32,
+        /// cipher, e.g. "auto", "aes-128-gcm", "chacha20-poly1305", "none"
+        cipher: String,
+        tls: Option<Tls>,
+        transport: Transport,
+    },
+    Trojan {
+        password: String,
+        tls: Tls,
+        transport: Transport,
+    },
+    Shadowsocks {
+        method: String,
+        password: String,
+    },
+    Tuic {
+        uuid: String,
+        password: String,
+        congestion_control: Option<String>,
+        udp_relay_mode: Option<String>,
+        tls: Tls,
     },
 }
 
@@ -34,8 +80,19 @@ pub enum NodeKind {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum VlessSecurity {
     None,
-    Tls { sni: Option<String>, fingerprint: Option<String>, alpn: Vec<String> },
-    Reality { sni: String, public_key: String, short_id: String, fingerprint: String },
+    Tls {
+        sni: Option<String>,
+        fingerprint: Option<String>,
+        alpn: Vec<String>,
+        #[serde(default)]
+        insecure: bool,
+    },
+    Reality {
+        sni: String,
+        public_key: String,
+        short_id: String,
+        fingerprint: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +111,10 @@ pub enum Transport {
 }
 
 impl Node {
+    pub fn is_own(&self) -> bool {
+        self.source.is_empty()
+    }
+
     /// Whether this node can be fronted by Cloudflare (VLESS over WS/gRPC with TLS).
     pub fn is_cf_capable(&self) -> bool {
         matches!(
@@ -68,5 +129,45 @@ impl Node {
 
     pub fn server_is_ip(&self) -> bool {
         self.server.parse::<std::net::IpAddr>().is_ok()
+    }
+
+    /// True if the node disables certificate verification.
+    pub fn is_insecure(&self) -> bool {
+        match &self.kind {
+            NodeKind::Vless { security: VlessSecurity::Tls { insecure, .. }, .. } => *insecure,
+            NodeKind::Hysteria2 { insecure, certificate_sha256, public_key_sha256, .. } => {
+                *insecure && certificate_sha256.is_none() && public_key_sha256.is_none()
+            }
+            NodeKind::Vmess { tls: Some(t), .. } | NodeKind::Trojan { tls: t, .. } | NodeKind::Tuic { tls: t, .. } => {
+                t.insecure
+            }
+            _ => false,
+        }
+    }
+
+    pub fn protocol(&self) -> &'static str {
+        match self.kind {
+            NodeKind::Vless { .. } => "vless",
+            NodeKind::Hysteria2 { .. } => "hysteria2",
+            NodeKind::Vmess { .. } => "vmess",
+            NodeKind::Trojan { .. } => "trojan",
+            NodeKind::Shadowsocks { .. } => "shadowsocks",
+            NodeKind::Tuic { .. } => "tuic",
+        }
+    }
+
+    /// UI group label.
+    pub fn group(&self) -> &'static str {
+        match &self.kind {
+            NodeKind::Vless { security: VlessSecurity::Reality { .. }, .. } => "REALITY",
+            NodeKind::Vless { transport: Transport::Ws { .. }, .. } => "CF WS",
+            NodeKind::Vless { transport: Transport::Grpc { .. }, .. } => "CF gRPC",
+            NodeKind::Vless { .. } => "VLESS",
+            NodeKind::Hysteria2 { .. } => "Hysteria2",
+            NodeKind::Vmess { .. } => "VMess",
+            NodeKind::Trojan { .. } => "Trojan",
+            NodeKind::Shadowsocks { .. } => "Shadowsocks",
+            NodeKind::Tuic { .. } => "TUIC",
+        }
     }
 }

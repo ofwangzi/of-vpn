@@ -12,6 +12,8 @@ pub struct CoreVersion {
 
 impl CoreVersion {
     pub const CERT_SHA256_MIN: CoreVersion = CoreVersion { major: 1, minor: 15, patch: 0 };
+    /// `tls.certificate_public_key_sha256` (SPKI pin) exists since 1.13.0.
+    pub const PUBKEY_SHA256_MIN: CoreVersion = CoreVersion { major: 1, minor: 13, patch: 0 };
 
     /// Parses "1.15.0", "v1.15.0-alpha.13", "sing-box version 1.15.0-alpha.13".
     pub fn parse(s: &str) -> Option<Self> {
@@ -27,6 +29,10 @@ impl CoreVersion {
             return None;
         }
         Some(CoreVersion { major, minor, patch })
+    }
+
+    pub fn supports_public_key_sha256(&self) -> bool {
+        self.cmp(&Self::PUBKEY_SHA256_MIN) != Ordering::Less
     }
 
     pub fn supports_certificate_sha256(&self) -> bool {

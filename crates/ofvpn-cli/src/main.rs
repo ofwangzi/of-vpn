@@ -11,9 +11,9 @@
 use ofvpn_core::cfip::{self, CfSelection, SpeedtestOptions};
 use ofvpn_core::secrets::{keys, FileStore, Secret, SecretStore};
 use ofvpn_core::singbox::{generate, GenOptions};
-use ofvpn_core::subscription::{fetch, parse_subscription};
+use ofvpn_core::subscription::{fetch, parse_any};
 use ofvpn_core::version::CoreVersion;
-use ofvpn_core::{NodeKind, PINNED_SING_BOX_VERSION};
+use ofvpn_core::PINNED_SING_BOX_VERSION;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
@@ -66,13 +66,19 @@ fn run(raw: &[String]) -> Result<(), String> {
     match cmd {
         "parse" => {
             let body = std::fs::read_to_string(a.pos.first().ok_or("sub file required")?).map_err(|x| x.to_string())?;
-            let r = parse_subscription(&body).map_err(e)?;
+            let (fmt, r) = parse_any(&body).map_err(e)?;
+            eprintln!("format: {fmt:?}");
             for n in &r.nodes {
-                let proto = match n.kind {
-                    NodeKind::Vless { .. } => "vless",
-                    NodeKind::Hysteria2 { .. } => "hysteria2",
-                };
-                println!("{:<24} {:<10} {}:{} cf_capable={}", n.name, proto, n.server, n.port, n.is_cf_capable());
+                println!(
+                    "{:<24} {:<11} {:<10} {}:{} cf_capable={} insecure={}",
+                    n.name,
+                    n.protocol(),
+                    n.group(),
+                    n.server,
+                    n.port,
+                    n.is_cf_capable(),
+                    n.is_insecure()
+                );
             }
             for w in &r.warnings {
                 eprintln!("warn: {w}");
@@ -80,7 +86,7 @@ fn run(raw: &[String]) -> Result<(), String> {
         }
         "gen" => {
             let body = std::fs::read_to_string(a.pos.first().ok_or("sub file required")?).map_err(|x| x.to_string())?;
-            let r = parse_subscription(&body).map_err(e)?;
+            let (_, r) = parse_any(&body).map_err(e)?;
             let core = CoreVersion::parse(a.flags.get("core").map(String::as_str).unwrap_or(PINNED_SING_BOX_VERSION))
                 .ok_or("bad --core version")?;
             let secret = match a.flags.get("store") {
@@ -112,7 +118,7 @@ fn run(raw: &[String]) -> Result<(), String> {
         }
         "fetch" => {
             let url = store(&a)?.get(keys::SUBSCRIPTION_URL).map_err(e)?.ok_or("subscription_url not in store")?;
-            let body = fetch(&url).map_err(e)?;
+            let body = fetch(&url).map_err(e)?.body;
             match a.flags.get("o") {
                 Some(p) => std::fs::write(p, body).map_err(|x| x.to_string())?,
                 None => println!("{body}"),

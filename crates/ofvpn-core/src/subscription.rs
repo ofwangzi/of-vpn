@@ -24,9 +24,47 @@ pub struct ParseReport {
     pub warnings: Vec<String>,
 }
 
+/// `subscription-userinfo` header: `upload=…; download=…; total=…; expire=<unix>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserInfo {
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+}
+
+impl UserInfo {
+    pub fn parse(h: &str) -> Option<UserInfo> {
+        let mut u = UserInfo::default();
+        for part in h.split(';') {
+            let Some((k, v)) = part.split_once('=') else { continue };
+            // some providers send floats ("1.2e9"); accept them, truncating
+            let n = v
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .or_else(|| v.trim().parse::<f64>().ok().filter(|f| *f >= 0.0).map(|f| f as u64));
+            match k.trim().to_ascii_lowercase().as_str() {
+                "upload" => u.upload = n,
+                "download" => u.download = n,
+                "total" => u.total = n,
+                "expire" => u.expire = n.filter(|e| *e > 0),
+                _ => {}
+            }
+        }
+        (u != UserInfo::default()).then_some(u)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub body: String,
+    pub userinfo: Option<UserInfo>,
+}
+
 /// Fetches a subscription over HTTPS. The URL is a secret (contains the device token) and is
 /// never included in errors or logs.
-pub fn fetch(url: &Secret) -> Result<String> {
+pub fn fetch(url: &Secret) -> Result<Fetched> {
     let parsed = Url::parse(url.expose()).map_err(|_| Error::Invalid("subscription URL is malformed".into()))?;
     if parsed.scheme() != "https" {
         return Err(Error::Invalid("subscription URL must use https".into()));
@@ -37,9 +75,10 @@ pub fn fetch(url: &Secret) -> Result<String> {
         .redirects(0)
         .build();
     let resp = agent.get(url.expose()).call().map_err(redact_ureq)?;
+    let userinfo = resp.header("subscription-userinfo").and_then(UserInfo::parse);
     let mut body = String::new();
     resp.into_reader().take(MAX_SUB_BYTES).read_to_string(&mut body)?;
-    Ok(body)
+    Ok(Fetched { body, userinfo })
 }
 
 /// Map a ureq error to a message that never contains the request URL.
@@ -66,7 +105,38 @@ pub fn decode_body(body: &str) -> Result<Vec<String>> {
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
-/// Parses a whole subscription body. Never fails for individual bad lines.
+/// Detected subscription format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// base64 or plain share links
+    Links,
+    /// Clash / mihomo YAML (`proxies:` only)
+    Clash,
+}
+
+pub fn detect_format(body: &str) -> Format {
+    let t = body.trim_start().trim_start_matches('\u{feff}');
+    if crate::clash_yaml::looks_like_clash(t) {
+        Format::Clash
+    } else {
+        Format::Links
+    }
+}
+
+/// Parses any supported subscription body: share links (base64 or plain; our own `fmt=ofvpn`
+/// output is the same link list) or Clash/mihomo YAML.
+/// sing-box JSON subscriptions are intentionally NOT supported.
+pub fn parse_any(body: &str) -> Result<(Format, ParseReport)> {
+    let f = detect_format(body);
+    let mut r = match f {
+        Format::Links => parse_subscription(body)?,
+        Format::Clash => crate::clash_yaml::parse(body)?,
+    };
+    dedupe_names(&mut r.nodes);
+    Ok((f, r))
+}
+
+/// Parses a share-link subscription body. Never fails for individual bad lines.
 pub fn parse_subscription(body: &str) -> Result<ParseReport> {
     let lines = decode_body(body)?;
     let mut report = ParseReport::default();
@@ -100,25 +170,42 @@ pub fn parse_link(link: &str) -> Result<Node> {
     match scheme.as_str() {
         "vless" => parse_vless(link),
         "hysteria2" | "hy2" => parse_hysteria2(link),
+        "vmess" => crate::links::parse_vmess(link),
+        "trojan" => crate::links::parse_trojan(link),
+        "ss" => crate::links::parse_ss(link),
+        "tuic" => crate::links::parse_tuic(link),
         "" => Err(Error::Parse("not a link".into())),
         other => Err(Error::Unsupported(format!("scheme {other}"))),
     }
 }
 
-struct Common {
-    user: String,
-    password: Option<String>,
-    server: String,
-    port: u16,
-    name: String,
-    q: HashMap<String, String>,
+pub(crate) fn alpn_of(q: &HashMap<String, String>) -> Vec<String> {
+    non_empty(q, "alpn")
+        .map(|a| a.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
 }
 
-fn decode(s: &str) -> String {
+/// `allowInsecure=1`, `insecure=1`, `allow_insecure=1` (any of the common spellings).
+pub(crate) fn insecure_flag(q: &HashMap<String, String>) -> bool {
+    ["allowInsecure", "insecure", "allow_insecure", "skip-cert-verify"]
+        .iter()
+        .any(|k| q.get(*k).map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false))
+}
+
+pub(crate) struct Common {
+    pub user: String,
+    pub password: Option<String>,
+    pub server: String,
+    pub port: u16,
+    pub name: String,
+    pub q: HashMap<String, String>,
+}
+
+pub(crate) fn decode(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
-fn common(link: &str) -> Result<Common> {
+pub(crate) fn common(link: &str) -> Result<Common> {
     let u = Url::parse(link).map_err(|e| Error::Parse(format!("bad URL ({e})")))?;
     let host = u.host_str().ok_or_else(|| Error::Parse("missing host".into()))?;
     let server = host.trim_start_matches('[').trim_end_matches(']').to_string();
@@ -132,7 +219,7 @@ fn common(link: &str) -> Result<Common> {
     Ok(Common { user, password: u.password().map(decode), server, port, name, q })
 }
 
-fn non_empty(q: &HashMap<String, String>, k: &str) -> Option<String> {
+pub(crate) fn non_empty(q: &HashMap<String, String>, k: &str) -> Option<String> {
     q.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
@@ -165,20 +252,10 @@ fn parse_vless(link: &str) -> Result<Node> {
             },
             fingerprint: fp.unwrap_or_else(|| "chrome".into()),
         },
-        "tls" => VlessSecurity::Tls {
-            sni,
-            fingerprint: fp,
-            alpn: non_empty(q, "alpn")
-                .map(|a| a.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
-                .unwrap_or_default(),
-        },
+        "tls" => VlessSecurity::Tls { sni, fingerprint: fp, alpn: alpn_of(q), insecure: insecure_flag(q) },
         "none" => VlessSecurity::None,
         other => return Err(Error::Unsupported(format!("security {other}"))),
     };
-    if q.get("allowInsecure").map(|v| v == "1" || v == "true").unwrap_or(false) {
-        // We never disable verification; the flag is ignored deliberately.
-        log::warn!("vless node {}: allowInsecure ignored", c.name);
-    }
     let transport = match non_empty(q, "type").as_deref().unwrap_or("tcp") {
         "tcp" | "raw" => {
             if let Some(h) = non_empty(q, "headerType") {
@@ -210,11 +287,12 @@ fn parse_vless(link: &str) -> Result<Node> {
         server: c.server,
         port: c.port,
         kind: NodeKind::Vless { uuid: c.user, flow, security, transport },
+        source: String::new(),
     })
 }
 
 /// "/ws?ed=2048" → ("/ws", Some(2048))
-fn split_early_data(path: &str) -> (String, Option<u32>) {
+pub(crate) fn split_early_data(path: &str) -> (String, Option<u32>) {
     if let Some((p, qs)) = path.split_once('?') {
         let mut ed = None;
         let mut rest = Vec::new();
@@ -232,7 +310,7 @@ fn split_early_data(path: &str) -> (String, Option<u32>) {
     }
 }
 
-fn validate_uuid(s: &str) -> Result<()> {
+pub(crate) fn validate_uuid(s: &str) -> Result<()> {
     let ok = s.len() == 36
         && s.chars()
             .enumerate()
@@ -251,9 +329,6 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
         Some(p) => format!("{}:{}", c.user, p),
         None => c.user.clone(),
     };
-    if q.get("insecure").map(|v| v == "1" || v == "true").unwrap_or(false) {
-        log::warn!("hysteria2 node {}: insecure=1 ignored (verification stays on)", c.name);
-    }
     let obfs_password = match non_empty(q, "obfs").as_deref() {
         None => None,
         Some("salamander") => Some(
@@ -261,16 +336,48 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
         ),
         Some(o) => return Err(Error::Unsupported(format!("hysteria2 obfs {o}"))),
     };
-    let certificate_sha256 = match non_empty(q, "pinSHA256") {
-        Some(pin) => Some(pin_to_certificate_sha256(&pin)?),
+    // Prefer pinPubSha256 (SPKI pin → certificate_public_key_sha256, sing-box 1.13+)
+    // over pinSHA256 (full-cert pin → certificate_sha256, 1.15+). Never insecure when pinned.
+    let public_key_sha256 = match non_empty(q, "pinPubSha256") {
+        Some(pin) => Some(parse_pin_pub_sha256(&pin)?),
         None => None,
     };
+    let certificate_sha256 = if public_key_sha256.is_some() {
+        None
+    } else {
+        match non_empty(q, "pinSHA256") {
+            Some(pin) => Some(pin_to_certificate_sha256(&pin)?),
+            None => None,
+        }
+    };
+    let pinned = public_key_sha256.is_some() || certificate_sha256.is_some();
     Ok(Node {
         name: c.name,
         server: c.server,
         port: c.port,
-        kind: NodeKind::Hysteria2 { password, sni: non_empty(q, "sni"), certificate_sha256, obfs_password },
+        kind: NodeKind::Hysteria2 {
+            password,
+            sni: non_empty(q, "sni"),
+            certificate_sha256,
+            public_key_sha256,
+            obfs_password,
+            insecure: if pinned { false } else { insecure_flag(q) },
+        },
+        source: String::new(),
     })
+}
+
+/// Standard base64 SHA-256 of the server SPKI DER (exactly 44 characters, 32 decoded
+/// bytes). Maps to sing-box `tls.certificate_public_key_sha256`. The error never
+/// includes the pin or any link credential.
+pub fn parse_pin_pub_sha256(pin: &str) -> Result<String> {
+    let pin = pin.trim();
+    let ok_alphabet = pin.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    let bytes = STANDARD.decode(pin).ok();
+    if pin.len() != 44 || !ok_alphabet || bytes.as_ref().map(|b| b.len()) != Some(32) {
+        return Err(Error::Parse("pinPubSha256 must be 44-char standard base64 of 32 bytes".into()));
+    }
+    Ok(pin.to_string())
 }
 
 /// Converts a Hysteria2 `pinSHA256` (hex SHA-256 of the DER certificate, optionally
@@ -283,6 +390,19 @@ pub fn pin_to_certificate_sha256(pin: &str) -> Result<String> {
         return Err(Error::Parse(format!("pinSHA256 must be 32 bytes, got {}", bytes.len())));
     }
     Ok(STANDARD.encode(bytes))
+}
+
+#[cfg(test)]
+mod userinfo_tests {
+    use super::UserInfo;
+    #[test]
+    fn parse() {
+        let u = UserInfo::parse("upload=100; download=2000; total=10737418240; expire=1893456000").unwrap();
+        assert_eq!(u.total, Some(10737418240));
+        assert_eq!(u.expire, Some(1893456000));
+        assert_eq!(UserInfo::parse("upload=1;expire=0").unwrap().expire, None);
+        assert!(UserInfo::parse("garbage").is_none());
+    }
 }
 
 #[cfg(test)]
@@ -307,5 +427,42 @@ mod tests {
         assert_eq!(pin_to_certificate_sha256(&colon.join(":")).unwrap(), b64);
         assert!(pin_to_certificate_sha256("abcd").is_err());
         assert!(pin_to_certificate_sha256("zz").is_err());
+    }
+
+    #[test]
+    fn hy2_pin_pub_sha256_preferred_over_pin_sha256() {
+        let pk = "+/8HBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        let enc = percent_encoding::utf8_percent_encode(pk, percent_encoding::NON_ALPHANUMERIC);
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let n = parse_link(&format!(
+            "hysteria2://fakepw@hy2.example.com:443?sni=www.example.com&pinSHA256={hex}&pinPubSha256={enc}&insecure=1#H"
+        ))
+        .unwrap();
+        assert_eq!(n.name, "H");
+        match &n.kind {
+            NodeKind::Hysteria2 { public_key_sha256, certificate_sha256, insecure, .. } => {
+                assert_eq!(public_key_sha256.as_deref(), Some(pk));
+                assert!(certificate_sha256.is_none(), "pinPubSha256 must win over pinSHA256");
+                assert!(!*insecure, "pinned hy2 must never be insecure");
+            }
+            k => panic!("{k:?}"),
+        }
+        // Without pinPubSha256, pinSHA256 still maps to certificate_sha256.
+        let n = parse_link(&format!("hysteria2://fakepw@hy2.example.com:443?pinSHA256={hex}#H")).unwrap();
+        match &n.kind {
+            NodeKind::Hysteria2 { public_key_sha256, certificate_sha256, .. } => {
+                assert!(public_key_sha256.is_none());
+                assert_eq!(certificate_sha256.as_deref(), Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="));
+            }
+            k => panic!("{k:?}"),
+        }
+        // Invalid pinPubSha256 is a parse error; the message must not leak the password.
+        let err = parse_link("hysteria2://fakepw@hy2.example.com:443?pinPubSha256=zz#H").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("pinPubSha256"), "{msg}");
+        assert!(!msg.contains("fakepw"), "{msg}");
+        assert!(parse_pin_pub_sha256(&pk.replace('+', "-").replace('/', "_")).is_err());
+        assert!(parse_pin_pub_sha256(pk).is_ok());
+        assert!(parse_pin_pub_sha256("AAAA").is_err());
     }
 }

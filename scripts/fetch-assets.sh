@@ -18,7 +18,18 @@ while read -r name url sha; do
       fetch "$name" "$url" "$sha" bin/sing-box-linux.tar.gz
       tar -xzf bin/sing-box-linux.tar.gz -C bin --strip-components=1 --wildcards '*/sing-box' ;;
     sing-box-windows-amd64) [[ $want == all || $want == windows ]] || continue
-      fetch "$name" "$url" "$sha" bin/sing-box-windows.zip ;;
+      fetch "$name" "$url" "$sha" bin/sing-box-windows.zip
+      python3 - <<'PY'
+import zipfile
+z = zipfile.ZipFile("bin/sing-box-windows.zip")
+n = next(x for x in z.namelist() if x.endswith("/sing-box.exe"))
+open("bin/sing-box.exe", "wb").write(z.read(n))
+PY
+      ;;
+    sing-box.exe) [[ $want == all || $want == windows ]] || continue
+      echo "$sha  bin/sing-box.exe" | sha256sum -c --quiet - || { echo "SHA256 MISMATCH sing-box.exe" >&2; exit 1; }; echo "ok  sing-box.exe" ;;
+    sing-box-linux-bin) [[ $want == all || $want == linux ]] || continue
+      echo "$sha  bin/sing-box" | sha256sum -c --quiet - || { echo "SHA256 MISMATCH sing-box" >&2; exit 1; }; echo "ok  sing-box (linux)" ;;
     *.srs) [[ $want == all || $want == rules ]] || continue
       fetch "$name" "$url" "$sha" "assets/rules/$name" ;;
   esac

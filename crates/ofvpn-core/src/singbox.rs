@@ -1,4 +1,4 @@
-//! sing-box (>= 1.15) configuration generator.
+//! sing-box configuration generator (1.14.4 default core; 1.15-only fields are version-gated).
 //!
 //! Layout of the generated config:
 //! * inbound `tun-in`: TUN with `auto_route` + `strict_route` (kill switch while the core runs).
@@ -11,12 +11,12 @@
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
 use crate::error::{Error, Result};
-use crate::node::{Node, NodeKind, Transport, VlessSecurity};
+use crate::node::{Node, NodeKind, Tls, Transport, VlessSecurity};
 use crate::secrets::Secret;
 use crate::version::CoreVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const TAG_PROXY: &str = "proxy";
 pub const TAG_AUTO: &str = "auto";
@@ -59,6 +59,16 @@ pub struct GenOptions {
     pub log_level: String,
     /// Path for sing-box cache_file (fakeip persistence). None disables cache_file.
     pub cache_file: Option<String>,
+    /// Extra route rules inserted after private→direct and before the CN rules (e.g. letting
+    /// the UI's own Cloudflare speedtest bypass the tunnel). Must not reference `direct` for
+    /// anything other than app-internal traffic.
+    pub pre_rules: Vec<Value>,
+    /// Third-party sources (by id) whose secure nodes may join `auto`. Own nodes (empty source)
+    /// always may. Third-party nodes not listed here are only selectable manually.
+    pub auto_sources: BTreeSet<String>,
+    /// Third-party sources whose insecure (skip-verify) nodes the user explicitly allowed.
+    /// Insecure nodes are otherwise skipped, and they NEVER join `auto`.
+    pub insecure_sources: BTreeSet<String>,
 }
 
 impl GenOptions {
@@ -79,6 +89,9 @@ impl GenOptions {
             isp_exit: None,
             log_level: "warn".into(),
             cache_file: Some("cache.db".into()),
+            pre_rules: Vec::new(),
+            auto_sources: BTreeSet::new(),
+            insecure_sources: BTreeSet::new(),
         }
     }
 }
@@ -95,7 +108,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     let mut warnings = Vec::new();
     let mut outbounds = Vec::new();
     let mut tags = Vec::new();
+    let mut auto_tags = Vec::new();
     let mut seen = HashSet::new();
+    let isp_on = opts.isp_exit.as_ref().is_some_and(|i| i.enabled);
     for n in nodes {
         if RESERVED.contains(&n.name.as_str()) {
             warnings.push(format!("node '{}': name is reserved, skipped", n.name));
@@ -105,9 +120,27 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             warnings.push(format!("node '{}': duplicate name, skipped", n.name));
             continue;
         }
+        if n.is_insecure() && (n.is_own() || !opts.insecure_sources.contains(&n.source)) {
+            warnings.push(format!("node '{}': skipped: certificate verification disabled (insecure)", n.name));
+            continue;
+        }
+        if n.is_own() && is_unpinned_hy2(n) {
+            warnings.push(format!(
+                "node '{}': skipped: own Hysteria2 node has no pinPubSha256/pinSHA256 (self-signed; never insecure)",
+                n.name
+            ));
+            continue;
+        }
+        if isp_on && !n.is_own() {
+            warnings.push(format!("node '{}': skipped: ISP exit only chains through own nodes", n.name));
+            continue;
+        }
         match node_outbound(n, opts) {
             Ok(ob) => {
                 tags.push(n.name.clone());
+                if !n.is_insecure() && (n.is_own() || opts.auto_sources.contains(&n.source)) {
+                    auto_tags.push(n.name.clone());
+                }
                 outbounds.push(ob);
             }
             Err(e) => warnings.push(format!("node '{}': skipped: {e}", n.name)),
@@ -116,11 +149,14 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     if tags.is_empty() {
         return Err(Error::Invalid("no usable nodes".into()));
     }
+    if auto_tags.is_empty() {
+        return Err(Error::Invalid("no node is eligible for automatic selection".into()));
+    }
 
     let mut selector_members = vec![Value::from(TAG_AUTO)];
     selector_members.extend(tags.iter().cloned().map(Value::from));
     outbounds.push(json!({
-        "type": "urltest", "tag": TAG_AUTO, "outbounds": tags,
+        "type": "urltest", "tag": TAG_AUTO, "outbounds": auto_tags,
         "url": opts.urltest_url, "interval": opts.urltest_interval, "tolerance": opts.urltest_tolerance,
     }));
     outbounds.push(json!({
@@ -135,7 +171,15 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         final_out = TAG_ISP;
     }
 
-    let rules_dir = opts.rules_dir.trim_end_matches(['/', '\\']);
+    let rules_dir = std::path::Path::new(&opts.rules_dir);
+    let rule_path = |f: &str| rules_dir.join(f).to_string_lossy().into_owned();
+    let mut route_rules = vec![
+        json!({ "action": "sniff" }),
+        json!({ "protocol": "dns", "action": "hijack-dns" }),
+        json!({ "ip_is_private": true, "outbound": TAG_DIRECT }),
+    ];
+    route_rules.extend(opts.pre_rules.iter().cloned());
+    route_rules.push(json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }));
     let mut experimental = Map::new();
     experimental.insert(
         "clash_api".into(),
@@ -177,15 +221,10 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         "inbounds": [tun],
         "outbounds": outbounds,
         "route": {
-            "rules": [
-                { "action": "sniff" },
-                { "protocol": "dns", "action": "hijack-dns" },
-                { "ip_is_private": true, "outbound": TAG_DIRECT },
-                { "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }
-            ],
+            "rules": route_rules,
             "rule_set": [
-                { "type": "local", "tag": "geosite-cn", "format": "binary", "path": format!("{rules_dir}/geosite-cn.srs") },
-                { "type": "local", "tag": "geoip-cn", "format": "binary", "path": format!("{rules_dir}/geoip-cn.srs") }
+                { "type": "local", "tag": "geosite-cn", "format": "binary", "path": rule_path("geosite-cn.srs") },
+                { "type": "local", "tag": "geoip-cn", "format": "binary", "path": rule_path("geoip-cn.srs") }
             ],
             "final": final_out,
             "auto_detect_interface": true,
@@ -224,28 +263,66 @@ fn isp_outbound(i: &IspExit) -> Result<Value> {
     Ok(ob)
 }
 
+/// Our own Hy2 servers use self-signed certificates, so a node from our subscription must be
+/// pinned. Third-party Hy2 without a pin uses normal CA verification instead.
+fn is_unpinned_hy2(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Hysteria2 { certificate_sha256: None, public_key_sha256: None, .. })
+}
+
+fn tls_json(t: &Tls, server: &str) -> Value {
+    let mut tls = json!({ "enabled": true, "server_name": t.sni.clone().unwrap_or_else(|| server.to_string()) });
+    if !t.alpn.is_empty() {
+        tls["alpn"] = json!(t.alpn);
+    }
+    if let Some(fp) = &t.fingerprint {
+        tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
+    }
+    if t.insecure {
+        tls["insecure"] = json!(true);
+    }
+    tls
+}
+
+fn transport_json(ob: &mut Value, t: &Transport) {
+    match t {
+        Transport::Tcp => {}
+        Transport::Ws { path, host, max_early_data } => {
+            let mut v = json!({ "type": "ws", "path": path });
+            if let Some(h) = host {
+                v["headers"] = json!({ "Host": h });
+            }
+            if let Some(ed) = max_early_data {
+                v["max_early_data"] = json!(ed);
+                v["early_data_header_name"] = json!("Sec-WebSocket-Protocol");
+            }
+            ob["transport"] = v;
+        }
+        Transport::Grpc { service_name } => {
+            ob["transport"] = json!({ "type": "grpc", "service_name": service_name });
+        }
+    }
+}
+
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
+    let base = |ty: &str| json!({ "type": ty, "tag": n.name, "server": n.server, "server_port": n.port });
     match &n.kind {
         NodeKind::Vless { uuid, flow, security, transport } => {
-            let mut ob = json!({
-                "type": "vless", "tag": n.name, "server": n.server, "server_port": n.port,
-                "uuid": uuid, "packet_encoding": "xudp",
-            });
+            let mut ob = base("vless");
+            ob["uuid"] = json!(uuid);
+            ob["packet_encoding"] = json!("xudp");
             if let Some(f) = flow {
                 ob["flow"] = json!(f);
             }
             match security {
                 VlessSecurity::None => {}
-                VlessSecurity::Tls { sni, fingerprint, alpn } => {
-                    let mut tls =
-                        json!({ "enabled": true, "server_name": sni.clone().unwrap_or_else(|| n.server.clone()) });
-                    if !alpn.is_empty() {
-                        tls["alpn"] = json!(alpn);
-                    }
-                    if let Some(fp) = fingerprint {
-                        tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
-                    }
-                    ob["tls"] = tls;
+                VlessSecurity::Tls { sni, fingerprint, alpn, insecure } => {
+                    let t = Tls {
+                        sni: sni.clone(),
+                        fingerprint: fingerprint.clone(),
+                        alpn: alpn.clone(),
+                        insecure: *insecure,
+                    };
+                    ob["tls"] = tls_json(&t, &n.server);
                 }
                 VlessSecurity::Reality { sni, public_key, short_id, fingerprint } => {
                     ob["tls"] = json!({
@@ -255,26 +332,53 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
                     });
                 }
             }
-            match transport {
-                Transport::Tcp => {}
-                Transport::Ws { path, host, max_early_data } => {
-                    let mut t = json!({ "type": "ws", "path": path });
-                    if let Some(h) = host {
-                        t["headers"] = json!({ "Host": h });
-                    }
-                    if let Some(ed) = max_early_data {
-                        t["max_early_data"] = json!(ed);
-                        t["early_data_header_name"] = json!("Sec-WebSocket-Protocol");
-                    }
-                    ob["transport"] = t;
-                }
-                Transport::Grpc { service_name } => {
-                    ob["transport"] = json!({ "type": "grpc", "service_name": service_name });
-                }
-            }
+            transport_json(&mut ob, transport);
             Ok(ob)
         }
-        NodeKind::Hysteria2 { password, sni, certificate_sha256, obfs_password } => {
+        NodeKind::Vmess { uuid, alter_id, cipher, tls, transport } => {
+            let mut ob = base("vmess");
+            ob["uuid"] = json!(uuid);
+            ob["security"] = json!(cipher);
+            ob["alter_id"] = json!(alter_id);
+            ob["packet_encoding"] = json!("xudp");
+            if let Some(t) = tls {
+                ob["tls"] = tls_json(t, &n.server);
+            }
+            transport_json(&mut ob, transport);
+            Ok(ob)
+        }
+        NodeKind::Trojan { password, tls, transport } => {
+            let mut ob = base("trojan");
+            ob["password"] = json!(password);
+            ob["tls"] = tls_json(tls, &n.server);
+            transport_json(&mut ob, transport);
+            Ok(ob)
+        }
+        NodeKind::Shadowsocks { method, password } => {
+            let mut ob = base("shadowsocks");
+            ob["method"] = json!(method);
+            ob["password"] = json!(password);
+            Ok(ob)
+        }
+        NodeKind::Tuic { uuid, password, congestion_control, udp_relay_mode, tls } => {
+            let mut ob = base("tuic");
+            ob["uuid"] = json!(uuid);
+            ob["password"] = json!(password);
+            if let Some(c) = congestion_control {
+                ob["congestion_control"] = json!(c);
+            }
+            if let Some(m) = udp_relay_mode {
+                ob["udp_relay_mode"] = json!(m);
+            }
+            let mut t = tls.clone();
+            if t.alpn.is_empty() {
+                t.alpn = vec!["h3".into()];
+            }
+            t.fingerprint = None; // QUIC: uTLS not applicable
+            ob["tls"] = tls_json(&t, &n.server);
+            Ok(ob)
+        }
+        NodeKind::Hysteria2 { password, sni, certificate_sha256, public_key_sha256, obfs_password, insecure } => {
             let mut tls = json!({ "enabled": true, "server_name": sni.clone().unwrap_or_else(|| n.server.clone()) });
             if let Some(pin) = certificate_sha256 {
                 if !opts.core_version.supports_certificate_sha256() {
@@ -286,10 +390,22 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
                 }
                 tls["certificate_sha256"] = json!([pin]);
             }
-            let mut ob = json!({
-                "type": "hysteria2", "tag": n.name, "server": n.server, "server_port": n.port,
-                "password": password, "tls": tls,
-            });
+            if let Some(pk) = public_key_sha256 {
+                if !opts.core_version.supports_public_key_sha256() {
+                    return Err(Error::Unsupported(format!(
+                        "public-key pinning needs sing-box >= {}, core is {}",
+                        CoreVersion::PUBKEY_SHA256_MIN,
+                        opts.core_version
+                    )));
+                }
+                tls["certificate_public_key_sha256"] = json!([pk]);
+            }
+            if *insecure && certificate_sha256.is_none() && public_key_sha256.is_none() {
+                tls["insecure"] = json!(true);
+            }
+            let mut ob = base("hysteria2");
+            ob["password"] = json!(password);
+            ob["tls"] = tls;
             if let Some(op) = obfs_password {
                 ob["obfs"] = json!({ "type": "salamander", "password": op });
             }

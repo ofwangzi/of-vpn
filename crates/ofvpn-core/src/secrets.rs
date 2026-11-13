@@ -4,6 +4,7 @@
 //! `Debug`/`Display` are redacted so secrets cannot end up in logs by accident.
 //! [`SecretStore`] abstracts persistent storage:
 //! * [`FileStore`] — plaintext JSON, **tests / dev only**.
+//! * `CredManStore` (Windows) — Windows Credential Manager, for small secrets.
 //! * `DpapiStore` (Windows) — each value encrypted with `CryptProtectData` (current user scope)
 //!   and stored in one JSON file of base64 blobs under `%APPDATA%\ofVPN`.
 
@@ -47,6 +48,9 @@ pub mod keys {
     pub const SUBSCRIPTION_URL: &str = "subscription_url";
     pub const UPLOAD_KEY: &str = "upload_key";
     pub const CLASH_SECRET: &str = "clash_secret";
+    pub const ISP_PASSWORD: &str = "isp_password";
+    /// DPAPI file store only: cached raw subscription body (contains node credentials).
+    pub const SUBSCRIPTION_CACHE: &str = "subscription_cache";
 }
 
 pub trait SecretStore {
@@ -117,7 +121,102 @@ impl SecretStore for FileStore {
 }
 
 #[cfg(windows)]
+pub use credman::CredManStore;
+#[cfg(windows)]
 pub use dpapi::DpapiStore;
+
+/// Windows Credential Manager store (generic credentials, `CRED_PERSIST_LOCAL_MACHINE`, i.e.
+/// this user on this machine, not roaming). Target names are `ofVPN/<key>`. Blobs are limited
+/// to 2560 bytes by Windows — fine for URLs, keys and passwords. Large data (subscription cache)
+/// uses [`DpapiStore`].
+#[cfg(windows)]
+mod credman {
+    use super::*;
+    use crate::error::Error;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    };
+
+    const MAX_BLOB: usize = 2560;
+
+    pub struct CredManStore {
+        prefix: String,
+    }
+
+    impl Default for CredManStore {
+        fn default() -> Self {
+            CredManStore { prefix: "ofVPN/".into() }
+        }
+    }
+
+    impl CredManStore {
+        pub fn with_prefix(prefix: impl Into<String>) -> Self {
+            CredManStore { prefix: prefix.into() }
+        }
+        fn target(&self, key: &str) -> Vec<u16> {
+            format!("{}{}", self.prefix, key).encode_utf16().chain(Some(0)).collect()
+        }
+    }
+
+    impl SecretStore for CredManStore {
+        fn get(&self, key: &str) -> Result<Option<Secret>> {
+            let target = self.target(key);
+            let mut pcred: *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: target is NUL-terminated; pcred is freed with CredFree.
+            let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut pcred) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return if err == ERROR_NOT_FOUND {
+                    Ok(None)
+                } else {
+                    Err(Error::Secret(format!("CredReadW failed ({err})")))
+                };
+            }
+            let value = unsafe {
+                let c = &*pcred;
+                let bytes = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+                CredFree(pcred as _);
+                bytes
+            };
+            String::from_utf8(value).map(|s| Some(Secret(s))).map_err(|_| Error::Secret("corrupt credential".into()))
+        }
+
+        fn set(&self, key: &str, value: &Secret) -> Result<()> {
+            let blob = value.0.as_bytes();
+            if blob.len() > MAX_BLOB {
+                return Err(Error::Secret("value too large for Credential Manager".into()));
+            }
+            let mut target = self.target(key);
+            let mut user: Vec<u16> = "ofVPN".encode_utf16().chain(Some(0)).collect();
+            // SAFETY: zeroed CREDENTIALW is a valid "empty" struct; pointers outlive the call.
+            let mut cred: CREDENTIALW = unsafe { std::mem::zeroed() };
+            cred.Type = CRED_TYPE_GENERIC;
+            cred.TargetName = target.as_mut_ptr();
+            cred.UserName = user.as_mut_ptr();
+            cred.CredentialBlobSize = blob.len() as u32;
+            cred.CredentialBlob = blob.as_ptr() as *mut u8;
+            cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            let ok = unsafe { CredWriteW(&cred, 0) };
+            if ok == 0 {
+                return Err(Error::Secret(format!("CredWriteW failed ({})", unsafe { GetLastError() })));
+            }
+            Ok(())
+        }
+
+        fn delete(&self, key: &str) -> Result<()> {
+            let target = self.target(key);
+            let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_NOT_FOUND {
+                    return Err(Error::Secret(format!("CredDeleteW failed ({err})")));
+                }
+            }
+            Ok(())
+        }
+    }
+}
 
 #[cfg(windows)]
 mod dpapi {

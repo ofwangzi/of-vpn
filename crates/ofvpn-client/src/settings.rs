@@ -1,0 +1,213 @@
+//! Non-secret, persisted app settings (`settings.json` in the app config dir). Secrets live in
+//! the secret store (Credential Manager / DPAPI), never here.
+
+use ofvpn_core::cfip::CfSelection;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IspSettings {
+    pub enabled: bool,
+    /// "socks" | "http"
+    pub protocol: String,
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+}
+
+impl Default for IspSettings {
+    fn default() -> Self {
+        IspSettings {
+            enabled: false,
+            protocol: "socks".into(),
+            server: String::new(),
+            port: 1080,
+            username: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CfIp {
+    pub ip: String,
+    pub ms: f64,
+    pub mbps: Option<f64>,
+}
+
+/// A subscription source. `id == "own"` is ofVPN's own subscription (always first, the only one
+/// eligible for ISP exit / CF optimized IPs / upload). Other sources are third-party.
+/// The URL (or inline link list) is a secret and lives in the secret store, not here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SourceMeta {
+    pub id: String,
+    pub name: String,
+    /// "url" (refreshable) | "inline" (pasted link list / YAML)
+    pub origin: String,
+    /// "links" | "clash" | "ofvpn"
+    pub format: String,
+    /// Third-party only: nodes may join automatic selection. Own source: always true.
+    pub in_auto: bool,
+    /// Third-party only: user allowed nodes that skip certificate verification (manual use only).
+    pub allow_insecure: bool,
+    pub updated_at: Option<u64>,
+    pub node_count: usize,
+    pub skipped: usize,
+    pub userinfo: Option<ofvpn_core::subscription::UserInfo>,
+    pub last_error: Option<String>,
+}
+
+pub const OWN: &str = "own";
+
+impl SourceMeta {
+    pub fn is_own(&self) -> bool {
+        self.id == OWN
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub theme: String,
+    /// Upload optimized IPs to the subscription service. Default OFF.
+    pub sync_sub: bool,
+    /// "off" | "daily" | "weekly"
+    pub schedule: String,
+    pub autostart: bool,
+    pub isp: IspSettings,
+    /// "auto" | "none" | "only"
+    pub cf_mode: String,
+    pub cf_names: Vec<String>,
+    pub cf_ips: Vec<CfIp>,
+    pub prev_cf_ips: Vec<CfIp>,
+    pub cf_tested_at: Option<u64>,
+    /// sing-box version the config is generated for (gates Hysteria2 pinning). Must match the
+    /// binary pinned in scripts/assets.lock.
+    pub core_version: String,
+    /// Selected node tag; None = automatic (urltest).
+    pub selected: Option<String>,
+    /// Own source first, then third-party sources in insertion order.
+    pub sources: Vec<SourceMeta>,
+    /// Set after the user dismissed / acted on a clipboard prompt for this content hash.
+    pub clipboard_seen: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: "system".into(),
+            sync_sub: false,
+            schedule: "weekly".into(),
+            autostart: false,
+            isp: IspSettings::default(),
+            cf_mode: "auto".into(),
+            cf_names: Vec::new(),
+            cf_ips: Vec::new(),
+            prev_cf_ips: Vec::new(),
+            cf_tested_at: None,
+            core_version: ofvpn_core::PINNED_SING_BOX_VERSION.into(),
+            selected: None,
+            sources: Vec::new(),
+            clipboard_seen: None,
+        }
+    }
+}
+
+/// Fields the UI may change through `set_settings`.
+const PATCHABLE: &[&str] = &["theme", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "coreVersion"];
+
+impl Settings {
+    pub fn load(path: &Path) -> Settings {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, path)
+    }
+
+    pub fn cf_selection(&self) -> CfSelection {
+        match self.cf_mode.as_str() {
+            "none" => CfSelection::None,
+            "only" => CfSelection::Only(self.cf_names.clone()),
+            _ => CfSelection::Auto,
+        }
+    }
+
+    /// Applies a partial JSON patch restricted to [`PATCHABLE`] keys, with validation.
+    pub fn patched(&self, patch: &Value) -> Result<Settings, String> {
+        let obj = patch.as_object().ok_or("patch must be an object")?;
+        let mut cur = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        for (k, v) in obj {
+            if !PATCHABLE.contains(&k.as_str()) {
+                return Err(format!("setting {k} is not patchable"));
+            }
+            cur[k] = v.clone();
+        }
+        let s: Settings = serde_json::from_value(cur).map_err(|e| e.to_string())?;
+        if !["system", "light", "dark"].contains(&s.theme.as_str()) {
+            return Err("bad theme".into());
+        }
+        if !["off", "daily", "weekly"].contains(&s.schedule.as_str()) {
+            return Err("bad schedule".into());
+        }
+        if !["auto", "none", "only"].contains(&s.cf_mode.as_str()) {
+            return Err("bad cfMode".into());
+        }
+        if ofvpn_core::version::CoreVersion::parse(&s.core_version).is_none() {
+            return Err("bad coreVersion".into());
+        }
+        Ok(s)
+    }
+
+    pub fn source(&self, id: &str) -> Option<&SourceMeta> {
+        self.sources.iter().find(|x| x.id == id)
+    }
+
+    pub fn source_mut(&mut self, id: &str) -> Option<&mut SourceMeta> {
+        self.sources.iter_mut().find(|x| x.id == id)
+    }
+
+    /// Inserts or replaces a source, keeping the own source first.
+    pub fn upsert_source(&mut self, m: SourceMeta) {
+        match self.sources.iter_mut().find(|x| x.id == m.id) {
+            Some(x) => *x = m,
+            None => self.sources.push(m),
+        }
+        self.sources.sort_by_key(|x| !x.is_own());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_and_patch() {
+        let s = Settings::default();
+        assert!(!s.sync_sub, "sync to subscription must default to OFF");
+        assert!(!s.isp.enabled);
+        let p = s.patched(&json!({"syncSub": true, "theme": "dark"})).unwrap();
+        assert!(p.sync_sub);
+        assert!(s.patched(&json!({"cfIps": []})).is_err());
+        assert!(s.patched(&json!({"theme": "neon"})).is_err());
+        assert!(s.patched(&json!({"sources": []})).is_err());
+    }
+
+    #[test]
+    fn own_source_first() {
+        let mut s = Settings::default();
+        s.upsert_source(SourceMeta { id: "t1".into(), ..Default::default() });
+        s.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+        assert_eq!(s.sources[0].id, OWN);
+        assert_eq!(s.sources.len(), 2);
+    }
+}

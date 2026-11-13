@@ -31,6 +31,13 @@ pub fn audit(config: &Value) -> Vec<String> {
             }
         }
     }
+    let insecure: Vec<&Value> = config["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| o["tls"]["insecure"] == true)
+        .map(|o| &o["tag"])
+        .collect();
     for ob in config["outbounds"].as_array().into_iter().flatten() {
         let ty = ob["type"].as_str().unwrap_or("");
         if ty == "urltest" || ty == "selector" {
@@ -39,8 +46,13 @@ pub fn audit(config: &Value) -> Vec<String> {
                 v.push(format!("group {} contains direct/block", ob["tag"]));
             }
         }
-        if ob["tls"]["insecure"] == true {
-            v.push(format!("outbound {} has tls.insecure", ob["tag"]));
+        // Insecure (skip-verify) nodes may exist only when the user allowed them for a
+        // third-party source, and must never be picked automatically.
+        if ob["tag"] == TAG_AUTO {
+            let members = ob["outbounds"].as_array().cloned().unwrap_or_default();
+            if members.iter().any(|m| insecure.contains(&m)) {
+                v.push("group auto contains an insecure outbound".into());
+            }
         }
     }
     let fin = config["route"]["final"].as_str().unwrap_or("");

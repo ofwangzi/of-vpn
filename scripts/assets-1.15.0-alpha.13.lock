@@ -1,0 +1,12 @@
+# ALTERNATIVE core lock (1.15.0-alpha.13). Activate with scripts/use-core.sh 1.15.0-alpha.13.
+# Pinned third-party assets. Format: <name> <url> <sha256>
+# sing-box official releases (SagerNet/sing-box), sha256 = GitHub release asset digest.
+sing-box-linux-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.15.0-alpha.13/sing-box-1.15.0-alpha.13-linux-amd64.tar.gz bfc39f643a5ecc1b702c5723ff662e61dde813f12b3af0d0cfce4f629ff74047
+sing-box-windows-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.15.0-alpha.13/sing-box-1.15.0-alpha.13-windows-amd64.zip 7cff6a39687a12d51b289bd57a203723629eb8fd42f6668601b4484456436bc9
+# sha256 of the extracted executables (verified by fetch-assets.sh and, at runtime, by
+# ofvpn-service before every launch — compiled in via crates/ofvpn-service/build.rs).
+sing-box.exe - 0cebf40f8cea3ca4ad3673c8bdd8c9865242415be7afa190981ae655100b1b86
+sing-box-linux-bin - 901e4fc6a771092319bc3d4e4c2dbee505628d98263dcc77ab3e015110fe5aa5
+# Rule sets: SagerNet/sing-geosite and SagerNet/sing-geoip, branch rule-set, pinned commits.
+geosite-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-cn.srs 54066c73eb8ecd1e02ff317d330832be641963a954daf4c936272cc8dde9f561
+geoip-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geoip/66c864fcfe1535549e0658569cb514dbd35756ba/geoip-cn.srs 29ed29ad2fee7a60dc1a94d73d6812a277e02aff46822689c8368be9caf45ed8
