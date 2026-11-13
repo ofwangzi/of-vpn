@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import SquishSwitch from '../components/rb/SquishSwitch/SquishSwitch';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
-import { detect, SAMPLE_INPUT, type Source } from '../data';
+import type { Source } from '../data';
+import { demo, type Preview } from '../backend';
 import { useApp } from '../store';
 import { Check } from '../screens/Nodes';
 import { TokenField } from '../screens/Settings';
@@ -28,14 +29,14 @@ const Btn = ({ children, onClick, primary, disabled }: { children: ReactNode; on
 );
 
 /** 第三方令牌：存在 Windows 凭据管理器，只能复制，不能在界面上显示明文。 */
-function CredToken({ name }: { name: string }) {
-  const { toast } = useApp();
+function CredToken({ id, name }: { id: string; name: string }) {
+  const { toast, copySource } = useApp();
   return (
     <div className="flex h-9 items-center gap-2.5 rounded-lg border border-[var(--line2)] bg-[var(--surface)] px-3">
       <span className="text-[var(--muted)]"><ILock /></span>
       <span className="mono tracking-[0.12em] text-[12.5px] text-[var(--muted)]">••••••••••••••••</span>
       <span className="truncate text-[11.5px] text-[var(--muted)]">Windows 凭据管理器 · ofVPN/{name}</span>
-      <button onClick={() => toast({ title: '令牌已复制', description: '30 秒后从剪贴板清除', tone: 'ok' })}
+      <button onClick={async () => { if ((await copySource(id)) !== undefined) toast({ title: '订阅地址已复制', description: '30 秒后从剪贴板清除', tone: 'ok' }); }}
         className="ml-auto shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">复制</button>
     </div>
   );
@@ -52,10 +53,25 @@ function Traffic({ s }: { s: Source }) {
   );
 }
 
+/** 上传密钥（同步到订阅用）：只写不读，存凭据管理器。 */
+function UploadKeyField() {
+  const { hasUploadKey, saveUploadKey, toast } = useApp();
+  const [v, setV] = useState('');
+  return (
+    <div className="flex w-full items-center gap-2">
+      <input type="password" value={v} onChange={e => setV(e.target.value)} placeholder={hasUploadKey ? '上传密钥已保存（重新输入可替换）' : '上传密钥（hex，至少 32 位）'} autoComplete="off" spellCheck={false}
+        className="mono h-8 min-w-0 flex-1 rounded-[9px] border border-[var(--line2)] bg-[var(--bg)] px-2.5 text-[12px] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
+      <Btn disabled={!v} onClick={async () => { if (await saveUploadKey(v.trim())) { setV(''); toast({ title: '上传密钥已保存', description: '存在 Windows 凭据管理器', tone: 'ok' }); } }}>保存</Btn>
+      {hasUploadKey && <Btn onClick={async () => { if (await saveUploadKey(null)) toast({ title: '上传密钥已删除', tone: 'warn' }); }}>删除</Btn>}
+    </div>
+  );
+}
+
 /** 设置 → 订阅：每个订阅源一张实底卡片。自己的永远第一。 */
 export function SourceCard({ s }: { s: Source }) {
-  const { t, patchSource, setSources, toast, syncSub, setSyncSub, extNodes } = useApp();
-  const insecureN = extNodes.filter(n => n.src === s.id && n.insecure).length;
+  const { t, patchSource, removeSource, refreshSource, toast, syncSub, setSyncSub, hasUploadKey } = useApp();
+  const insecureN = s.insecureCount;
+  const [busy, setBusy] = useState(false);
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: 10,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.surface, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
@@ -65,7 +81,7 @@ export function SourceCard({ s }: { s: Source }) {
         {s.own ? <Tag tone="ok">自己的</Tag> : <Tag>第三方</Tag>}
         <Tag>{s.format}</Tag>
         <div className="ml-auto flex items-center gap-2">
-          <Btn onClick={() => { patchSource(s.id, { updated: '刚刚' }); toast({ title: `${s.name} 已更新`, description: `${s.count} 个节点`, tone: 'ok' }); }}>立即更新</Btn>
+          {s.origin === 'url' && <Btn disabled={busy} onClick={async () => { setBusy(true); const r = await refreshSource(s.id); setBusy(false); if (r !== undefined) toast({ title: `${s.name} 已更新`, tone: 'ok' }); }}>{busy ? '更新中…' : '立即更新'}</Btn>}
           <MiniSwitch checked={s.enabled} onChange={v => patchSource(s.id, { enabled: v })} label={`启用 ${s.name}`} />
         </div>
       </div>
@@ -73,25 +89,29 @@ export function SourceCard({ s }: { s: Source }) {
         <span className="tnum">{s.count} 个节点</span><span>·</span><span>{s.updated}更新</span>
         {s.expire && <><span>·</span><span className="tnum">{s.expire} 到期</span></>}
         {s.skipped && <><span>·</span><span>{s.skipped}</span></>}
+        {s.lastError && <><span>·</span><span className="text-[var(--bad)]">上次更新失败：{s.lastError}</span></>}
         {s.traffic && <span className="ml-auto"><Traffic s={s} /></span>}
       </div>
       <div className="mt-2.5 flex flex-col gap-2">
-        <div className="flex h-9 items-center gap-3 rounded-lg border border-[var(--line2)] bg-[var(--surface)] px-3">
-          <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{s.url}<span className="text-[var(--muted)]">••••••••</span></span>
-        </div>
-        {s.own ? <TokenField token={s.token} /> : <CredToken name={s.id} />}
+        {s.url ? (
+          <div className="flex h-9 items-center gap-3 rounded-lg border border-[var(--line2)] bg-[var(--surface)] px-3">
+            <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{s.url.replace(/•+$/, '')}<span className="text-[var(--muted)]">••••••••</span></span>
+          </div>
+        ) : <div className="text-[11.5px] text-[var(--muted)]">粘贴导入的节点（无订阅地址，不能自动更新）</div>}
+        {s.url && (s.own ? <TokenField /> : <CredToken id={s.id} name={s.id} />)}
       </div>
       {s.own ? (
         <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-[var(--line)] pt-2.5">
-          <Check label="同步到订阅" checked={syncSub} onChange={setSyncSub} />
+          <Check label="同步到订阅" checked={syncSub} onChange={v => { if (v && !hasUploadKey) toast({ title: '还没有上传密钥', description: '先在下面填写上传密钥，否则不会上传', tone: 'warn' }); setSyncSub(v); }} />
           <span className="text-[11.5px] text-[var(--muted)]">默认关闭。优选 IP、ISP 出口、同步到订阅只作用于自己的订阅。</span>
+          {syncSub && <UploadKeyField />}
         </div>
       ) : (
         <div className="mt-2.5 flex flex-col gap-2 border-t border-[var(--line)] pt-2.5">
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
             <Check label="参与自动选择" checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} />
             <Check label="允许不校验证书的节点" checked={s.allowInsecure} onChange={v => patchSource(s.id, { allowInsecure: v })} />
-            <span className="ml-auto"><HoldButton {...hb} doneLabel="已删除" onHold={() => { setSources(ss => ss.filter(x => x.id !== s.id)); toast({ title: `已删除 ${s.name}`, description: '凭据管理器里的令牌一并删除', tone: 'warn' }); }}>按住删除</HoldButton></span>
+            <span className="ml-auto"><HoldButton {...hb} doneLabel="已删除" onHold={async () => { if ((await removeSource(s.id)) !== undefined) toast({ title: `已删除 ${s.name}`, description: '凭据管理器里的令牌一并删除', tone: 'warn' }); }}>按住删除</HoldButton></span>
           </div>
           {s.allowInsecure && (
             <div className="flex items-start gap-2 rounded-[10px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] px-3 py-2 text-[12px] text-[var(--bad)]" role="alert">
@@ -107,25 +127,52 @@ export function SourceCard({ s }: { s: Source }) {
 }
 
 /** 添加订阅：粘贴地址 / 分享链接 / Clash YAML → 识别格式 → 预览 → 导入。实底弹窗（里面有大量文字和输入框，不用玻璃）。 */
+const EMPTY_PV: Preview = { format: '无法识别', ok: 0, protos: [], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: null };
+
 export function AddSubDialog() {
-  const { addOpen, setAddOpen, setSources, toast } = useApp();
+  const { addOpen, setAddOpen, toast, previewImport, importSource, sources } = useApp();
   const [text, setText] = useState(addOpen ?? '');
   const [name, setName] = useState('');
-  useEffect(() => { if (addOpen !== null) setText(addOpen); }, [addOpen]);
-  const pv = useMemo(() => detect(text), [text]);
-  useEffect(() => { setName(pv.format === '分享链接' ? '分享的节点' : pv.format === '无法识别' ? '' : '星河机场'); }, [pv.format]);
+  const [nameTouched, setNameTouched] = useState(false);
+  const [pv, setPv] = useState<Preview>(EMPTY_PV);
+  const [checking, setChecking] = useState(false);
+  const [importing, setImporting] = useState(false);
+  // our own subscription can only be added when none exists yet; the first-run page adds it
+  const hasOwn = sources.some(s => s.own);
+  const [ownFlag, setOwnFlag] = useState(false);
+  const isUrl = /^https:\/\/\S+$/.test(text.trim());
+  const asOwn = ownFlag && isUrl && !hasOwn;
+  useEffect(() => { if (addOpen !== null) { setText(addOpen); setNameTouched(false); } }, [addOpen]);
+  // real parser (Rust), debounced; URLs are fetched once by the backend for the preview
+  const seq = useRef(0);
+  useEffect(() => {
+    if (addOpen === null) return;
+    const my = ++seq.current;
+    const v = text.trim();
+    if (!v) { setPv(EMPTY_PV); setChecking(false); return; }
+    setChecking(true);
+    const h = window.setTimeout(() => {
+      previewImport(v, asOwn).then(p => { if (seq.current === my) { setPv(p); setChecking(false); } },
+        e => { if (seq.current === my) { setPv({ ...EMPTY_PV, error: String(e) }); setChecking(false); } });
+    }, /^https?:\/\//.test(v) ? 700 : 250);
+    return () => clearTimeout(h);
+  }, [text, addOpen, previewImport, asOwn]);
+  useEffect(() => { if (!nameTouched) setName(pv.suggestedName ?? (pv.format === '分享链接' ? '分享的节点' : '')); }, [pv.suggestedName, pv.format, nameTouched]);
   if (addOpen === null) return null;
   const close = () => setAddOpen(null);
-  const doImport = () => {
-    const id = `s${Date.now()}`;
-    setSources(ss => [...ss, { id, name: name || '新订阅', own: false, format: pv.format === '分享链接' ? '分享链接' : 'Clash YAML', url: 'https://sub.new.example.invalid/s/', token: 'FAKE',
-      count: pv.ok, updated: '刚刚', enabled: true, auto: false, allowInsecure: false, skipped: pv.skipped.length ? `已跳过 ${pv.skipped.length} 个（${pv.skipped.join('、')} 不支持）` : undefined }]);
-    close();
-    toast({ title: `已导入 ${name || '新订阅'} · ${pv.ok} 个节点`, description: '默认不参与自动选择，可在设置里打开', tone: 'ok' });
-    if (pv.skipped.length) setTimeout(() => toast({ title: `已跳过 ${pv.skipped.length} 个节点`, description: `不支持的协议：${pv.skipped.join('、')}`, tone: 'warn' }), 350);
-    if (pv.insecure) setTimeout(() => toast({ title: `${pv.insecure} 个节点不校验证书，默认跳过`, description: '可在该订阅里单独允许，开启时会提示风险', tone: 'warn' }), 700);
+  const doImport = async () => {
+    setImporting(true);
+    try {
+      const r = await importSource(text.trim(), asOwn, name.trim() || undefined);
+      close();
+      toast({ title: `已导入 ${name || '新订阅'} · ${r.ok} 个节点`, description: asOwn ? '自己的订阅：自动选择、优选 IP、ISP 出口可用' : '默认不参与自动选择，可在设置里打开', tone: 'ok' });
+      if (r.skipped.length) setTimeout(() => toast({ title: `已跳过 ${r.skipped.length} 个节点`, description: `不支持：${[...new Set(r.skipped)].join('、')}`, tone: 'warn' }), 350);
+      if (r.insecure) setTimeout(() => toast({ title: `${r.insecure} 个节点不校验证书，默认跳过`, description: '可在该订阅里单独允许，开启时会提示风险', tone: 'warn' }), 700);
+    } catch (e) {
+      toast({ title: '导入失败', description: String(e), tone: 'bad' });
+    } finally { setImporting(false); }
   };
-  const recognised = pv.format !== '无法识别';
+  const recognised = pv.format !== '无法识别' && !pv.error;
   return (
     <div className="absolute inset-0 z-50 flex items-center justify-center bg-[rgba(8,9,12,0.42)]" onClick={close}>
       <div role="dialog" aria-modal="true" aria-label="添加订阅" onClick={e => e.stopPropagation()}
@@ -136,8 +183,8 @@ export function AddSubDialog() {
         </div>
         <div className="mt-1 text-[12.5px] text-[var(--muted)]">粘贴订阅地址、分享链接（vmess / vless / trojan / ss / hy2 / tuic，支持 base64）或 Clash / mihomo YAML。</div>
         <div className="mt-3 flex gap-1.5 text-[11.5px]">
-          {([['url', '示例：订阅地址'], ['yaml', '示例：Clash YAML'], ['links', '示例：分享链接']] as const).map(([k, l]) => (
-            <button key={k} onClick={() => setText(SAMPLE_INPUT[k])} className="h-6 rounded-[7px] bg-[var(--sel)] px-2 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
+          {demo && ([['url', '示例：订阅地址'], ['yaml', '示例：Clash YAML'], ['links', '示例：分享链接']] as const).map(([k, l]) => (
+            <button key={k} onClick={() => setText(demo!.samples[k])} className="h-6 rounded-[7px] bg-[var(--sel)] px-2 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
           ))}
         </div>
         <textarea value={text} onChange={e => setText(e.target.value)} spellCheck={false} placeholder="https://… 或 vmess://… 或 proxies:"
@@ -146,8 +193,9 @@ export function AddSubDialog() {
         <div className="mt-3 rounded-[10px] border border-[var(--line)] bg-[var(--surface)] px-3.5 py-3">
           <div className="flex items-center gap-2 text-[12.5px]">
             <span className="text-[var(--muted)]">识别为</span>
-            <Tag tone={recognised ? 'text' : 'muted'}>{pv.format}</Tag>
-            {pv.format === '订阅地址' && <span className="text-[11.5px] text-[var(--muted)]">已试拉取 · 返回 Clash YAML</span>}
+            <Tag tone={recognised ? 'text' : 'muted'}>{checking ? '识别中…' : pv.error ? '无法导入' : pv.format}</Tag>
+            {pv.format === '订阅地址' && !checking && !pv.error && <span className="text-[11.5px] text-[var(--muted)]">已试拉取一次</span>}
+            {pv.error && !checking && <span className="truncate text-[11.5px] text-[var(--bad)]">{pv.error}</span>}
             {recognised && <span className="ml-auto text-[13px] font-semibold tnum">将导入 {pv.ok} 个节点</span>}
           </div>
           {recognised && (
@@ -158,7 +206,7 @@ export function AddSubDialog() {
               </div>
               {(pv.skipped.length > 0 || pv.ignored.length > 0) && (
                 <div className="mt-2 flex flex-col gap-0.5 text-[11.5px] text-[var(--muted)]">
-                  {pv.skipped.length > 0 && <span><span className="text-[var(--warn)]">跳过 {pv.skipped.length} 个</span>：{pv.skipped.join('、')}（不支持的协议）</span>}
+                  {pv.skipped.length > 0 && <span><span className="text-[var(--warn)]">跳过 {pv.skipped.length} 个</span>：{[...new Set(pv.skipped)].join('、')}（不支持）</span>}
                   {pv.ignored.length > 0 && <span>忽略：对方订阅里的{pv.ignored.join('、')}</span>}
                 </div>
               )}
@@ -166,9 +214,10 @@ export function AddSubDialog() {
           )}
         </div>
 
+        {!hasOwn && isUrl && <div className="mt-3"><Check label="这是我自己的 ofVPN 订阅（固定第一位，可用优选 IP / ISP 出口 / 同步）" checked={ownFlag} onChange={setOwnFlag} /></div>}
         <div className="mt-3 flex items-center gap-3">
           <span className="shrink-0 text-[12.5px] text-[var(--muted)]">名称</span>
-          <input value={name} onChange={e => setName(e.target.value)} className="h-8 flex-1 rounded-[9px] border border-[var(--line2)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--text)] outline-none" />
+          <input value={name} maxLength={40} onChange={e => { setName(e.target.value); setNameTouched(true); }} className="h-8 flex-1 rounded-[9px] border border-[var(--line2)] bg-[var(--bg)] px-2.5 text-[12.5px] text-[var(--text)] outline-none" />
         </div>
 
         <div className="mt-3 flex items-start gap-2 rounded-[10px] bg-[var(--sel)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
@@ -178,7 +227,7 @@ export function AddSubDialog() {
 
         <div className="mt-4 flex justify-end gap-2">
           <Btn onClick={close}>取消</Btn>
-          <Btn primary disabled={!recognised || pv.ok === 0} onClick={doImport}>导入</Btn>
+          <Btn primary disabled={!recognised || pv.ok === 0 || checking || importing} onClick={doImport}>{importing ? '导入中…' : '导入'}</Btn>
         </div>
       </div>
     </div>
@@ -187,18 +236,18 @@ export function AddSubDialog() {
 
 /** 剪贴板提示：只在窗口获得焦点时读一次；液态玻璃小提示（浮层，不叠在其他玻璃上）。不自动导入。 */
 export function ClipPrompt() {
-  const { clip, setClip, setAddOpen } = useApp();
+  const { clip, dismissClip, takeClip } = useApp();
   if (!clip) return null;
   return (
     <div className="pointer-events-auto mt-2" role="status" aria-live="polite">
       <Glass w={356} h="auto" r={12} tint="card">
         <div className="flex w-full items-center gap-3 px-1.5 py-0.5">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-semibold">检测到订阅链接，要导入吗？</div>
-            <div className="mono mt-0.5 truncate text-[11px] text-[var(--muted)]">{clip.replace(/token=.*/, 'token=••••')}</div>
+            <div className="text-[13px] font-semibold">{clip.kind === 'url' ? '检测到订阅链接，要导入吗？' : clip.kind === 'clash' ? '检测到 Clash 配置，要导入节点吗？' : '检测到分享链接，要导入吗？'}</div>
+            <div className="mono mt-0.5 truncate text-[11px] text-[var(--muted)]">{clip.hint}</div>
           </div>
-          <Btn onClick={() => setClip(null)}>忽略</Btn>
-          <Btn primary onClick={() => { setAddOpen(clip); setClip(null); }}>导入</Btn>
+          <Btn onClick={dismissClip}>忽略</Btn>
+          <Btn primary onClick={takeClip}>导入</Btn>
         </div>
       </Glass>
     </div>
@@ -211,7 +260,7 @@ export function SourceGroupedList({ compact = false }: { compact?: boolean }) {
   return (
     <div className="flex flex-col gap-3">
       {sources.filter(s => s.enabled).map(s => {
-        const list = s.own ? nodes.map(n => ({ id: n.id, city: n.city, proto: n.group, ms: n.ms, insecure: false })) : extNodes.filter(n => n.src === s.id);
+        const list = s.own ? nodes.map(n => ({ id: n.id, city: n.city, proto: n.group, ms: n.ms, insecure: false, skipped: n.skipped, skipReason: n.skipReason })) : extNodes.filter(n => n.src === s.id);
         const shown = compact && s.own ? list.slice(0, 4) : list;
         return (
           <div key={s.id}>
@@ -225,15 +274,16 @@ export function SourceGroupedList({ compact = false }: { compact?: boolean }) {
             </div>
             <div className="flex flex-col gap-0.5 rounded-[12px] border border-[var(--line)] bg-[var(--surface)] p-1">
               {shown.map(n => {
-                const skip = n.insecure && !s.allowInsecure;
+                const skip = !!n.skipped;
                 const on = n.id === nodeId;
                 return (
-                  <button key={n.id} disabled={skip}
-                    onClick={() => (skip ? undefined : (setNodeId(s.own ? n.id : nodeId), !s.own && toast({ title: `已手动切换到 ${s.name} · ${n.city}`, description: '第三方节点，断网保护照常生效', tone: 'ok' })))}
+                  <button key={n.id} disabled={skip} title={skip ? (n.skipReason ?? '已跳过') : undefined}
+                    onClick={() => { if (skip) return; setNodeId(n.id); if (!s.own) toast({ title: `已手动切换到 ${s.name} · ${n.city}`, description: '第三方节点，断网保护照常生效', tone: 'ok' }); }}
                     className={`flex h-9 items-center gap-2 rounded-[9px] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${skip ? 'cursor-not-allowed' : ''}`}>
                     <span className={`text-[13.5px] font-medium ${skip ? 'text-[var(--muted)]' : ''}`}>{n.city}</span>
                     <span className="text-[11px] text-[var(--muted)]">{n.proto}</span>
                     {n.insecure && <Tag tone="bad">不校验证书</Tag>}
+                    {skip && !n.insecure && n.skipReason && <span className="truncate text-[11px] text-[var(--muted)]">{n.skipReason}</span>}
                     {on && conn === 'on' && <span className="text-[11px] text-[var(--ok)]">· 使用中</span>}
                     <span className="ml-auto flex items-center gap-2">
                       {!s.own && !skip && !s.auto && <span className="text-[11px] text-[var(--muted)]">仅手动</span>}

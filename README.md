@@ -1,15 +1,19 @@
 # ofVPN
 
-Windows VPN client: a Tauri UI (later, `src-tauri/`) on top of the **official sing-box** core.
-This repository currently contains the UI-independent core.
+Windows VPN client: Tauri v2 UI (unprivileged) + a Windows service that runs the **official
+sing-box** core. Local repository only (no remote configured; pushing needs Simon's approval).
 
 ```
-crates/ofvpn-core   library: subscription parsing, sing-box config generation, CF optimized-IP
-                    speedtest + node expansion, optional HMAC upload, secret storage, kill-switch audit
-crates/ofvpn-cli    `ofvpn` CLI for manual testing (not shipped)
-design/             UI prototype / assets (UI designer)
-docs/DESIGN.md      architecture + security requirements
-scripts/            pinned asset download (sha256-verified) and config check
+crates/ofvpn-core     subscription parsing (share links base64/plain, Clash/mihomo YAML), sing-box
+                      config generation, CF optimized IPs, HMAC upload, secrets, kill-switch audit
+crates/ofvpn-client   UI-side controller (no Tauri dependency): sources, import/preview, clipboard
+                      prompt, connect via service IPC, monitor/failover stats, CF test, scheduler
+crates/ofvpn-service  Windows service (LocalSystem) supervising sing-box.exe; named-pipe IPC
+crates/ofvpn-cli      `ofvpn` CLI for manual testing (not shipped)
+src-tauri/            Tauri shell: commands/events, main window + tray card, capabilities, CSP
+ui/                   React UI (UI设计's prototype v5, wired to the backend; mock backend for dev)
+docs/DESIGN.md        architecture, security, policies, Windows test list
+scripts/              pinned asset download (sha256-verified) and `sing-box check` of sample configs
 ```
 
 ## Pinned core
@@ -31,8 +35,15 @@ ever falls back to `insecure`. Upgrading the core later = new lock + constant + 
 ## Build & test
 
 ```bash
-cargo test
+export PATH=$HOME/.cargo/bin:$PATH
+cargo test                        # default members (src-tauri excluded: needs webkit on Linux)
 cargo clippy --all-targets -- -D warnings
+(cd ui && npm ci && npm run build)                  # tsc -b + vite → ui/dist (Tauri backend)
+(cd ui && VITE_BACKEND=mock npx vite build)          # → ui/dist-mock (fake fixtures, demo hooks)
+(cd ui && npx vite preview --outDir dist-mock --port 4174 & python3 scripts-shots.py)  # screenshots
+# Windows cross-check from Linux (check/clippy only; the .msi must be built on Windows):
+#   cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
+# On Windows: cd src-tauri && npx tauri build   (→ msi + nsis; needs WebView2 / WiX)
 scripts/fetch-assets.sh          # sing-box binaries + geosite/geoip .srs, sha256-verified
 scripts/check-config.sh          # generate configs from FAKE fixtures (CLI + full client path,
                                  # all protocols, CF, ISP exit) and run `sing-box check` 1.14.4 on each

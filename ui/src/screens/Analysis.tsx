@@ -1,29 +1,55 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import MagicBento, { type MagicBentoItem } from '../components/rb/MagicBento/MagicBento';
 import Counter from '../components/rb/Counter/Counter';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { useApp } from '../store';
 import { IDown, IUp } from '../ui/icons';
 
-// 全部为示例数据
-const LAT24 = [44, 43, 41, 40, 39, 41, 46, 52, 58, 55, 49, 47, 45, 48, 53, 61, 66, 59, 51, 47, 44, 43, 42, 42];
-const WEEK = [
-  { d: '周六', up: 0.31, down: 2.6 }, { d: '周日', up: 0.52, down: 4.9 }, { d: '周一', up: 0.38, down: 3.1 }, { d: '周二', up: 0.44, down: 3.6 },
-  { d: '周三', up: 0.29, down: 2.4 }, { d: '周四', up: 0.47, down: 4.1 }, { d: '今天', up: 0.42, down: 3.8 },
-];
-const SHARE = [
-  { g: 'REALITY', p: 46 }, { g: 'CF WS', p: 31 }, { g: 'CF gRPC', p: 15 }, { g: 'Hysteria2', p: 8 },
-];
-const FAILOVER = [
-  { at: '今天 14:02', from: '芝加哥 · REALITY', to: '洛杉矶 · REALITY', why: '3 次超时' },
-  { at: '今天 09:47', from: '东京 · Hysteria2', to: '圣何塞 · CF WS', why: '丢包 20%' },
-  { at: '昨天 22:15', from: '西雅图 · CF WS', to: '阿什本 · CF gRPC', why: '握手失败' },
-  { at: '周三 18:30', from: '迈阿密 · REALITY', to: '芝加哥 · REALITY', why: '延迟过高' },
-];
-const PREF = [
-  { ip: '198.51.100.12', ms: 31, prev: 34 }, { ip: '198.51.100.27', ms: 34, prev: 33 }, { ip: '198.51.100.33', ms: 36, prev: 41 },
-  { ip: '198.51.100.48', ms: 39, prev: 39 }, { ip: '198.51.100.61', ms: 42, prev: 47 },
-];
+import type { CfIp, Stats } from '../backend';
+
+const WD = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const GBy = 1024 ** 3;
+const pad = (n: number) => String(n).padStart(2, '0');
+function fmtAt(ms: number) {
+  const d = new Date(ms), now = new Date();
+  const day0 = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day0(now) - day0(d)) / 86400e3);
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${diff === 0 ? '今天' : diff === 1 ? '昨天' : WD[d.getDay()]} ${hm}`;
+}
+/** Derive the prototype's view data from local stats (hourly UTC buckets → local days). */
+function derive(st: Stats | null, cf: CfIp[], prev: CfIp[]) {
+  const hours = st?.hours ?? [];
+  const nowH = Math.floor(Date.now() / 3600e3);
+  const byH = new Map(hours.map(h => [h.h, h]));
+  // 24h latency (hourly averages; carry the last value over empty hours)
+  let last = 0;
+  const LAT24 = Array.from({ length: 24 }, (_, i) => {
+    const b = byH.get(nowH - 23 + i);
+    if (b && b.latN) last = Math.round(b.latSum / b.latN);
+    return last;
+  });
+  const hasLat = hours.some(h => h.latN > 0 && h.h > nowH - 24);
+  // 7 local days
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const WEEK = Array.from({ length: 7 }, (_, k) => {
+    const start = today.getTime() - (6 - k) * 86400e3, end = start + 86400e3;
+    let up = 0, down = 0;
+    for (const h of hours) { const t = h.h * 3600e3; if (t >= start && t < end) { up += h.up; down += h.down; } }
+    return { d: k === 6 ? '今天' : WD[new Date(start).getDay()], up: up / GBy, down: down / GBy };
+  });
+  const gs = Object.entries(st?.groupSecs ?? {}).sort((a, b) => b[1] - a[1]);
+  const tot = gs.reduce((a, [, v]) => a + v, 0);
+  const top = gs.slice(0, 3);
+  const rest = gs.slice(3).reduce((a, [, v]) => a + v, 0);
+  const SHARE = tot ? [...top, ...(rest ? [['其他', rest] as [string, number]] : [])].map(([g, v]) => ({ g, p: Math.round((v / tot) * 100) })) : [];
+  const weekAgo = Date.now() - 7 * 86400e3;
+  const FAILOVER = (st?.failover ?? []).slice(0, 4).map(f => ({ at: fmtAt(f.at), from: f.from, to: f.to, why: f.why }));
+  const failWeek = (st?.failover ?? []).filter(f => f.at >= weekAgo).length;
+  const pm = new Map(prev.map(x => [x.ip, Math.round(x.ms)]));
+  const PREF = cf.slice(0, 5).map(x => ({ ip: x.ip, ms: Math.round(x.ms), prev: pm.get(x.ip) ?? Math.round(x.ms) }));
+  return { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs: tot };
+}
 
 const H = ({ children, right }: { children: ReactNode; right?: ReactNode }) => (
   <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--muted)]"><span className="truncate">{children}</span>{right}</div>
@@ -51,12 +77,15 @@ function Spark({ data, color, w = 520, h = 92 }: { data: number[]; color: string
 }
 
 export default function Analysis() {
-  const { t, mode } = useApp();
+  const { t, mode, stats, loadStats, cfIps, prevCfIps, cfTestedAt, visible } = useApp();
+  // refresh while the page is visible (local file read in the backend, cheap)
+  useEffect(() => { if (!visible) return; loadStats(); const h = window.setInterval(loadStats, 30000); return () => clearInterval(h); }, [visible, loadStats]);
+  const { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs } = useMemo(() => derive(stats, cfIps, prevCfIps), [stats, cfIps, prevCfIps]);
   const [range, setRange] = useState('今日');
   const today = WEEK[WEEK.length - 1];
-  const week = useMemo(() => WEEK.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }), []);
+  const week = useMemo(() => WEEK.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }), [WEEK]);
   const tr = range === '今日' ? today : week;
-  const maxDown = Math.max(...WEEK.map(w => w.down));
+  const maxDown = Math.max(0.001, ...WEEK.map(w => w.down));
   const cnt = { locale: 'zh-CN', tabular: true, duration: 0.45, bounce: 0.12, stagger: 0.03, motionBlur: false, intro: false } as const;
   const groupColor = (i: number) => `color-mix(in srgb, ${t.text} ${[88, 62, 40, 22][i]}%, transparent)`;
 
@@ -93,11 +122,10 @@ export default function Analysis() {
       content: (
         <div className="flex h-full flex-col gap-2">
           <H>在线时长 · 稳定性</H>
-          <div className="flex items-baseline gap-1"><Counter value={99.6} decimals={1} fontSize={26} fontWeight={600} {...cnt} /><span className="text-[13px] text-[var(--muted)]">% 在线</span></div>
+          <div className="flex items-baseline gap-1"><Counter value={Math.round((onlineSecs / 3600) * 10) / 10} decimals={1} fontSize={26} fontWeight={600} {...cnt} /><span className="text-[13px] text-[var(--muted)]">小时 已连接</span></div>
           <div className="mt-auto grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
-            <span className="text-[var(--muted)]">本周在线</span><span className="tnum text-right">41 时 18 分</span>
-            <span className="text-[var(--muted)]">断开</span><span className="tnum text-right">2 次</span>
-            <span className="text-[var(--muted)]">故障切换</span><span className="tnum text-right">4 次</span>
+            <span className="text-[var(--muted)]">累计在线</span><span className="tnum text-right">{Math.floor(onlineSecs / 3600)} 时 {Math.floor((onlineSecs % 3600) / 60)} 分</span>
+            <span className="text-[var(--muted)]">7 天切换</span><span className="tnum text-right">{failWeek} 次</span>
           </div>
         </div>
       ),
@@ -108,6 +136,7 @@ export default function Analysis() {
         <div className="flex h-full flex-col gap-3">
           <H>节点使用占比 · 本周</H>
           <div className="flex h-2 w-full overflow-hidden rounded-full">
+            {SHARE.length === 0 && <span className="w-full bg-[var(--sel)]" />}
             {SHARE.map((s, i) => <span key={s.g} style={{ width: `${s.p}%`, background: groupColor(i) }} className={i ? 'ml-[2px]' : ''} />)}
           </div>
           <div className="flex flex-col gap-2.5">
@@ -122,7 +151,7 @@ export default function Analysis() {
               </div>
             ))}
           </div>
-          <div className="mt-auto text-[11.5px] leading-relaxed text-[var(--muted)]">按连接时长统计，自动选择会优先低延迟分组。</div>
+          <div className="mt-auto text-[11.5px] leading-relaxed text-[var(--muted)]">{SHARE.length ? '按连接时长统计，自动选择会优先低延迟分组。' : '连接后开始统计。'}</div>
         </div>
       ),
     },
@@ -130,11 +159,11 @@ export default function Analysis() {
       id: 'latency', colSpan: 3,
       content: (
         <div className="flex h-full flex-col gap-2">
-          <H right={<span className="tnum text-[12px]">最低 <b className="font-semibold text-[var(--text)]">{Math.min(...LAT24)}</b> · 平均 <b className="font-semibold text-[var(--text)]">{Math.round(LAT24.reduce((a, b) => a + b) / LAT24.length)}</b> · 最高 <b className="font-semibold text-[var(--text)]">{Math.max(...LAT24)}</b> ms</span>}>
+          <H right={!hasLat ? <span className="text-[12px]">暂无数据</span> : <span className="tnum text-[12px]">最低 <b className="font-semibold text-[var(--text)]">{Math.min(...LAT24.filter(Boolean))}</b> · 平均 <b className="font-semibold text-[var(--text)]">{Math.round(LAT24.filter(Boolean).reduce((a, b) => a + b, 0) / Math.max(1, LAT24.filter(Boolean).length))}</b> · 最高 <b className="font-semibold text-[var(--text)]">{Math.max(...LAT24)}</b> ms</span>}>
             延迟趋势 · 24 小时
           </H>
-          <div className="relative min-h-0 flex-1 text-[var(--text)]"><Spark data={LAT24} color={t.ok} /></div>
-          <div className="tnum flex justify-between text-[10.5px] text-[var(--muted)]"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>现在</span></div>
+          <div className="relative min-h-0 flex-1 text-[var(--text)]">{hasLat && <Spark data={LAT24} color={t.ok} />}</div>
+          <div className="tnum flex justify-between text-[10.5px] text-[var(--muted)]">{[24, 18, 12, 6].map(h => <span key={h}>{pad(new Date(Date.now() - h * 3600e3).getHours())}:00</span>)}<span>现在</span></div>
         </div>
       ),
     },
@@ -143,6 +172,7 @@ export default function Analysis() {
       content: (
         <div className="flex h-full flex-col gap-2">
           <H right={<span className="text-[11.5px]">从不回落直连</span>}>故障切换记录</H>
+          {FAILOVER.length === 0 && <div className="text-[12px] text-[var(--muted)]">还没有切换记录</div>}
           <ol className="relative flex flex-col gap-[7px] pl-4">
             <span className="absolute top-1.5 bottom-1.5 left-[3px] w-px bg-[var(--line2)]" aria-hidden="true" />
             {FAILOVER.map((f, i) => (
@@ -160,7 +190,7 @@ export default function Analysis() {
       id: 'pref', colSpan: 2,
       content: (
         <div className="flex h-full flex-col gap-2">
-          <H right={<span className="text-[11.5px]">上次测速 今天 08:00 · Cloudflare 官方段</span>}>优选 IP 测速历史 · 前 5</H>
+          <H right={<span className="text-[11.5px]">{cfTestedAt ? `上次测速 ${fmtAt(cfTestedAt * 1000)}` : '还没测速'} · Cloudflare 官方段</span>}>优选 IP 测速历史 · 前 5</H>
           <div className="flex flex-col gap-[5px]">
             {PREF.map((p, i) => {
               const d = p.ms - p.prev;
@@ -168,7 +198,7 @@ export default function Analysis() {
                 <div key={p.ip} className="grid grid-cols-[14px_118px_1fr_48px_40px] items-center gap-2 text-[12px] leading-none">
                   <span className="tnum text-[var(--muted)]">{i + 1}</span>
                   <span className="mono tnum">{p.ip}</span>
-                  <span className="h-1 rounded-full bg-[var(--sel)]"><span className="block h-1 rounded-full" style={{ width: `${(p.ms / 50) * 100}%`, background: t.ok }} /></span>
+                  <span className="h-1 rounded-full bg-[var(--sel)]"><span className="block h-1 rounded-full" style={{ width: `${Math.min(100, (p.ms / Math.max(50, ...PREF.map(x => x.ms))) * 100)}%`, background: t.ok }} /></span>
                   <span className="tnum text-right font-medium text-[var(--ok)]">{p.ms} ms</span>
                   <span className={`tnum text-right text-[11px] ${d < 0 ? 'text-[var(--ok)]' : d > 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>{d === 0 ? '持平' : `${d > 0 ? '+' : ''}${d}`}</span>
                 </div>
@@ -185,7 +215,7 @@ export default function Analysis() {
     <div className="flex flex-col gap-4">
       <div className="flex h-9 items-center justify-between">
         <h1 className="text-[15px] font-semibold">分析</h1>
-        <span className="text-[12px] text-[var(--muted)]">示例数据 · 只在本机统计，不上传</span>
+        <span className="text-[12px] text-[var(--muted)]">只在本机统计，不上传</span>
       </div>
       <MagicBento
         items={items} columns={4} rowHeight={150} gap={12} radius={12} theme={mode} glowColor={t.ok}

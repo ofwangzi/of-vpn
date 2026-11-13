@@ -1,7 +1,7 @@
 import GlassSurface from '../components/rb/GlassSurface/GlassSurface';
 import Counter from '../components/rb/Counter/Counter';
-import { NODES, TRAY_IDS } from '../data';
 import { useApp } from '../store';
+import { api, IS_MOCK } from '../backend';
 import { OrbBubble, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
 import { Wordmark } from '../ui/Wordmark';
 import { NodeGlideList } from '../ui/NodeGlideList';
@@ -18,11 +18,15 @@ function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
 }
 
 export default function Tray() {
-  const { t, mode, conn, test, node, nodes, nodeId, setNodeId, setView } = useApp();
+  const { t, mode, conn, test, node, nodes, nodeId, setNodeId, setView, view } = useApp();
   const live = conn === 'on';
   const speech = useOrbSpeech();
-  const opts = TRAY_IDS.map(id => nodes.find(n => n.id === id) ?? NODES.find(n => n.id === id)!)
-    .map(n => ({ value: n.id, label: `${n.city} · ${n.group}`, tag: conn === 'down' ? undefined : `${n.ms} ms` }));
+  // quick switch: the fastest usable own node per group (+ the current one), max 4
+  const usable = nodes.filter(n => !n.skipped);
+  const best = [...new Set(usable.map(n => n.group))].map(g => usable.filter(n => n.group === g).sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9))[0]);
+  const cur = usable.find(n => n.id === nodeId);
+  const pickN = (cur && !best.includes(cur) ? [cur, ...best] : best).slice(0, 4);
+  const opts = pickN.map(n => ({ value: n.id, label: `${n.city} · ${n.group}`, tag: conn === 'down' || n.ms == null ? undefined : `${n.ms} ms` }));
   const dark = mode === 'dark';
   const os = orbStateOf(conn, test);
   const plate = dark ? 'rgba(22,23,28,0.62)' : 'rgba(255,253,248,0.68)';
@@ -53,7 +57,7 @@ export default function Tray() {
         {conn === 'down' && <DownBanner compact />}
         <div className="rounded-[10px] px-3 py-1" style={P}>
           <InfoRow k="当前节点">{conn === 'down' ? '—' : `${node.city} · ${node.group}`}</InfoRow>
-          <InfoRow k="延迟">{live ? <span style={{ color: t.ok }}><Counter value={node.ms} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} fontWeight={600} /></span> : '—'}</InfoRow>
+          <InfoRow k="延迟">{live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} fontWeight={600} /></span> : '—'}</InfoRow>
           <InfoRow k="出口 IP"><span className="tnum">{live ? node.exit : '—'}</span></InfoRow>
         </div>
         <div className="rounded-[10px] px-1.5 pt-1.5 pb-1" style={P}>
@@ -61,7 +65,7 @@ export default function Tray() {
           <NodeGlideList options={opts} value={nodeId} onChange={setNodeId} accentColor={t.ok}
             highlightColor={dark ? 'rgba(243,240,232,0.08)' : 'rgba(26,25,22,0.06)'} textColor={t.text} />
         </div>
-        <button onClick={() => setView('main')}
+        <button onClick={() => (IS_MOCK || view !== 'tray' ? setView('main') : api.openMain())}
           className="h-9 shrink-0 rounded-[10px] text-[13px] font-semibold hover:brightness-110" style={P}>打开主窗口</button>
       </div>
     </GlassSurface>

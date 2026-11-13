@@ -21,3 +21,7 @@ export interface ExtNode {
   id: string; src: string; city: string; proto: string; ms: number | null; exit: string; geo: [number, number];
   insecure?: boolean; skipped?: boolean; skipReason?: string | null;
 }
+
+/** own node groups in display order (known groups first, then any others present) */
+export const grp = (g: string) => { const i = GROUPS.indexOf(g); return i < 0 ? GROUPS.length : i; };
+export const groupsOf = (ns: { group: string }[]) => [...new Set(ns.map(n => n.group))].sort((a, b) => grp(a) - grp(b) || a.localeCompare(b));

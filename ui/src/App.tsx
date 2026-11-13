@@ -1,12 +1,22 @@
+import { useEffect } from 'react';
 import { StoreProvider, useApp } from './store';
 import MainWindow from './screens/MainWindow';
 import Tray from './screens/Tray';
 import Onboarding from './screens/Onboarding';
 import { DemoPanel } from './ui/DemoPanel';
+import { APP_MODE } from './ui/Win';
+import { IS_MOCK } from './backend';
 
 function Desk() {
-  const { view, mode } = useApp();
+  const { view, mode, ready, loadErr } = useApp();
   const dark = mode === 'dark';
+  useEffect(() => { if (APP_MODE && view === 'tray') document.body.style.background = 'transparent'; }, [view]);
+  if (APP_MODE) {
+    if (!ready) return loadErr ? <div className="grid h-screen place-items-center p-8 text-[13px] text-[var(--bad)]">无法连接后台：{loadErr}</div> : null;
+    // tray window is transparent: only the card; main window: the frame fills the webview
+    if (view === 'tray') return <div className="flex h-screen items-end justify-center p-2.5"><Tray /></div>;
+    return view === 'onboard' ? <Onboarding /> : <MainWindow />;
+  }
   return (
     <div className="relative flex min-h-full items-center justify-center overflow-hidden p-10"
       style={{
@@ -19,7 +29,7 @@ function Desk() {
       {view === 'main' && <MainWindow />}
       {view === 'tray' && <div className="flex flex-col items-center gap-3"><Tray /><span className="text-[12px] text-[var(--muted)]">托盘卡片 · {dark ? '深色' : '浅色'}</span></div>}
       {view === 'onboard' && <Onboarding />}
-      <DemoPanel />
+      {IS_MOCK && <DemoPanel />}
     </div>
   );
 }

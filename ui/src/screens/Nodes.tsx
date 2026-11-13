@@ -3,7 +3,9 @@ import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import CallChip from '../components/rb/CallChip/CallChip';
 import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import Counter from '../components/rb/Counter/Counter';
-import { CF_PREFERRED, GROUPS, type Group } from '../data';
+import { groupsOf, type Group } from '../data';
+import { MsPill } from '../ui/Win';
+import { relTime } from '../store';
 import { useApp } from '../store';
 import { ConnStatus, DownBanner } from '../ui/shared';
 import { Panel } from '../ui/Win';
@@ -31,11 +33,14 @@ export function RowSpinner() {
 }
 
 export default function Nodes() {
-  const { t, nodes, test, runTest, tested, syncSub, setSyncSub, weekly, setWeekly, nodeId, setNodeId, conn } = useApp();
-  const [group, setGroup] = useState<Group | '来源'>(new URLSearchParams(location.search).get('group') === 'src' ? '来源' : 'CF WS');
+  const { t, nodes, test, runTest, tested, syncSub, setSyncSub, weekly, setWeekly, nodeId, setNodeId, conn, cfIps, prevCfIps, cfTestedAt, sources } = useApp();
+  const groups = groupsOf(nodes);
+  const [group, setGroup] = useState<Group | '来源'>(new URLSearchParams(location.search).get('group') === 'src' ? '来源' : (groups.includes('CF WS') ? 'CF WS' : groups[0] ?? '来源'));
+  useEffect(() => { if (group !== '来源' && groups.length && !groups.includes(group)) setGroup(groups[0]); }, [groups.join('|')]); // eslint-disable-line react-hooks/exhaustive-deps
   const list = nodes.filter(n => n.group === group);
   const cf = group === 'CF WS' || group === 'CF gRPC';
-  const prefMs = [31, 34, 36, 39, 42].map((b, i) => b + ((nodes[i].ms * 7) % 9));
+  const hasOwn = sources.some(s => s.own);
+  const prev = new Map(prevCfIps.map(x => [x.ip, x.ms]));
 
   return (
     <div className="flex flex-col gap-4">
@@ -43,16 +48,16 @@ export default function Nodes() {
       {conn === 'down' && <DownBanner />}
 
       <div className="flex flex-wrap items-center gap-3">
-        <RubberSegment items={[...GROUPS, '来源']} value={group} onChange={v => setGroup(v as Group | '来源')} equalSlots={false} size="sm" radius={9} inset={3}
+        <RubberSegment items={[...groups, '来源']} value={group} onChange={v => setGroup(v as Group | '来源')} equalSlots={false} size="sm" radius={9} inset={3}
           stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text}
           aria-label="节点分组" />
-        <CallChip name="测速" argument="更新优选 IP" icon="search" status={test} expectedMs={5800} size={32} radius={10} showTimer shake={5}
+        <CallChip name="测速" argument={hasOwn ? '更新优选 IP' : '节点延迟'} icon="search" status={test} expectedMs={5800} size={32} radius={10} showTimer shake={5}
           onRetry={runTest} surfaceColor={t.surface} color={t.text} doneColor={t.ok} errorColor={t.bad} progressColor={t.text} progressOpacity={0.08} />
         {test !== 'running' && <button onClick={runTest}
           className="h-8 rounded-[10px] border border-[var(--line2)] bg-[var(--surface)] px-3 text-[12.5px] font-medium hover:bg-[var(--elevated)] disabled:opacity-50">
           {test === 'done' ? '重新测速' : '测速并更新优选 IP'}
         </button>}
-        <div className="ml-auto"><Check label="同步到订阅" checked={syncSub} onChange={setSyncSub} /></div>
+        {hasOwn && <div className="ml-auto"><Check label="同步到订阅" checked={syncSub} onChange={setSyncSub} /></div>}
       </div>
 
       <div className="grid grid-cols-[1fr_260px] gap-4">
@@ -65,14 +70,16 @@ export default function Nodes() {
             {list.map(n => {
               const on = n.id === nodeId;
               return (
-                <button key={n.id} onClick={() => setNodeId(n.id)}
-                  className={`flex h-9 items-center gap-2 rounded-[9px] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'}`}>
+                <button key={n.id} onClick={() => !n.skipped && setNodeId(n.id)} disabled={n.skipped} title={n.skipped ? (n.skipReason ?? '已跳过') : undefined}
+                  className={`flex h-9 items-center gap-2 rounded-[9px] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
                   <span className="text-[13.5px] font-medium">{n.city}</span>
                   <span className="text-[11px] text-[var(--muted)]">{n.group}</span>
                   {on && conn === 'on' && <span className="text-[11px] text-[var(--ok)]">· 使用中</span>}
-                  {test === 'running' && !tested.includes(n.id) ? <span className="ml-auto"><RowSpinner /></span> :
+                  {n.skipped ? <span className="ml-auto flex items-center gap-2"><span className="truncate text-[11px] text-[var(--muted)]">{n.skipReason}</span><span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">已跳过</span></span> :
+                  n.ms == null ? <span className="ml-auto"><MsPill ms={null} /></span> :
+                  test === 'running' && !tested.includes(n.id) ? <span className="ml-auto"><RowSpinner /></span> :
                   <span className="tnum ml-auto inline-flex h-[20px] min-w-[56px] items-center justify-center rounded-full bg-[var(--ok-bg)] px-2 text-[11.5px] font-medium text-[var(--ok)]">
-                    <Counter value={n.ms} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} stagger={0.03} motionBlur={false} intro={false} fontSize={11.5} fontWeight={500} />
+                    <Counter value={n.ms ?? 0} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} stagger={0.03} motionBlur={false} intro={false} fontSize={11.5} fontWeight={500} />
                   </span>}
                 </button>
               );
@@ -81,15 +88,18 @@ export default function Nodes() {
         </div>}
 
         <div className="flex flex-col gap-3">
-          <Panel title="优选 IP · 前 5" right={<span className="text-[11px] text-[var(--muted)]">示例</span>}>
+          <Panel title="优选 IP · 前 5" right={<span className="text-[11px] text-[var(--muted)]">{cfTestedAt ? `${relTime(cfTestedAt)}测` : '未测速'}</span>}>
             <div className="flex flex-col">
-              {CF_PREFERRED.map((ip, i) => (
-                <div key={ip} className="flex h-7 items-center gap-2 text-[12.5px]">
+              {cfIps.length === 0 && <div className="py-1 text-[12px] text-[var(--muted)]">{hasOwn ? '还没有结果，点「测速并更新优选 IP」' : '导入自己的订阅后可用'}</div>}
+              {cfIps.slice(0, 5).map((x, i) => (
+                <div key={x.ip} className="flex h-7 items-center gap-2 text-[12.5px]">
                   <span className="tnum w-3 text-[var(--muted)]">{i + 1}</span>
-                  <span className="tnum mono text-[12px]">{ip}</span>
+                  <span className="tnum mono text-[12px]">{x.ip}</span>
+                  {prev.size > 0 && !prev.has(x.ip) && <span className="text-[10.5px] text-[var(--ok)]">新</span>}
                   <span className="tnum ml-auto text-[var(--ok)]">
-                    {test === 'idle' ? '—' : <Counter value={prefMs[i]} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} />}
+                    <Counter value={Math.round(x.ms)} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} />
                   </span>
+                  {x.mbps != null && <span className="tnum w-[58px] text-right text-[11.5px] text-[var(--muted)]">{Math.round(x.mbps)} Mbps</span>}
                 </div>
               ))}
             </div>

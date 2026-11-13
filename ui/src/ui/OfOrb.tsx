@@ -42,14 +42,14 @@ export function OrbStatic({ state, size, mode }: { state: OrbState; size: number
 
 /** 实时光球：WebGL，只在一个位置渲染；页面隐藏时 Orb 内部自动停 rAF，减弱动效时退回静态快照。 */
 export function OrbLive({ state, size, bg }: { state: OrbState; size: number; bg?: string }) {
-  const { t, mode } = useApp();
+  const { t, mode, visible } = useApp();
   const s = ORB[state];
   if (reduced()) return <OrbStatic state={state} size={size} mode={mode} />;
   return (
     <span className="relative inline-block shrink-0" style={{ width: size, height: size }} aria-hidden="true">
       <span className="absolute" style={{ inset: -size * 0.14, WebkitMaskImage: 'radial-gradient(circle closest-side, #000 80%, transparent 100%)', maskImage: 'radial-gradient(circle closest-side, #000 80%, transparent 100%)' }}>
         <Orb colors={s.colors} backgroundColor={bg ?? t.bg} speed={s.speed} forceHoverState={s.hover} hoverIntensity={s.intensity}
-          rotateOnHover followCursor={false} clickPulse={false} intro glow={TUNE.glow} bleed={TUNE.bleed} highlight={TUNE.hl} size={1} dpr={2} />
+          paused={!visible} rotateOnHover followCursor={false} clickPulse={false} intro glow={TUNE.glow} bleed={TUNE.bleed} highlight={TUNE.hl} size={1} dpr={2} />
       </span>
     </span>
   );
@@ -57,20 +57,23 @@ export function OrbLive({ state, size, bg }: { state: OrbState; size: number; bg
 
 /** 助理气泡：状态变化时冒出一句话，几秒后淡出。 */
 export function useOrbSpeech() {
-  const { conn, node, test } = useApp();
+  const { conn, node, test, ready } = useApp();
   const [msg, setMsg] = useState<{ text: string; tone: 'ok' | 'bad' | 'muted'; id: number } | null>(null);
   const prev = useRef({ conn, nodeId: node.id, test });
   const id = useRef(0);
+  const seen = useRef(false);
   useEffect(() => {
     const p = prev.current;
+    // the first backend snapshot is not a state change
+    if (!ready || !seen.current) { prev.current = { conn, nodeId: node.id, test }; seen.current = ready; return; }
     let next: { text: string; tone: 'ok' | 'bad' | 'muted' } | null = null;
     if (conn !== p.conn) {
       if (conn === 'connecting') next = { text: '正在按延迟挑选节点…', tone: 'muted' };
-      if (conn === 'on') next = { text: `已连接 ${node.city} ${node.group}，延迟 ${node.ms} ms`, tone: 'ok' };
+      if (conn === 'on') next = { text: `已连接 ${node.city} ${node.group}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
       if (conn === 'down') next = { text: '节点全部失联，我已阻断流量，有可用节点会马上告诉你', tone: 'bad' };
       if (conn === 'off') next = { text: '已断开连接', tone: 'muted' };
     } else if (node.id !== p.nodeId && conn === 'on') {
-      next = { text: `已切换到 ${node.city} ${node.group}，延迟 ${node.ms} ms`, tone: 'ok' };
+      next = { text: `已切换到 ${node.city} ${node.group}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
     } else if (test !== p.test) {
       if (test === 'running') next = { text: '正在测速，只测 Cloudflare 官方 IP 段', tone: 'muted' };
       if (test === 'done') next = { text: '优选 IP 已更新，保留前 5 个', tone: 'ok' };
@@ -81,7 +84,7 @@ export function useOrbSpeech() {
     setMsg({ ...next, id: my });
     const h = setTimeout(() => setMsg(m => (m && m.id === my ? null : m)), conn === 'down' ? 6000 : 4000);
     return () => clearTimeout(h);
-  }, [conn, node, test]);
+  }, [conn, node, test, ready]);
   return msg;
 }
 

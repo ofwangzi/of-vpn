@@ -1,7 +1,7 @@
 // Production backend: Tauri IPC only (no HTTP, no remote content).
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import type { Api } from './types';
+import type { Api, Demo } from './types';
 
 const win = () => getCurrentWebviewWindow();
 
@@ -44,4 +44,4 @@ export const api: Api = {
   },
 } as Api;
 
-export const demo = null;
+export const demo: Demo | null = null;

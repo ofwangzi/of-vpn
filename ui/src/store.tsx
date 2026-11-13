@@ -194,7 +194,7 @@ function useStore() {
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, speed, visible,
     sources, patchSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
-    extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip,
+    extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
     stats, loadStats, service: st?.service ?? 'unknown', coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',

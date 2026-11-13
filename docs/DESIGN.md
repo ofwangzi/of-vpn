@@ -4,9 +4,10 @@
 
 ```
 +------------------------- user session (unprivileged) --------------------------+
-|  Tauri UI (webview, CSP, no remote content)                                     |
-|    └─ Rust backend (ofvpn-core): fetch/parse subscription, CF speedtest,        |
-|       config generation, DPAPI secret store, clash_api client (127.0.0.1)       |
+|  Tauri UI (webview, CSP, no remote content) ── invoke/events only ──┐          |
+|    └─ Rust backend (ofvpn-client::Ctl over ofvpn-core): sources, fetch/parse,   |
+|       CF speedtest, config generation, Credential Manager + DPAPI secrets,      |
+|       clash_api client (127.0.0.1, random port + secret), monitor, scheduler    |
 +--------------------------------------│------------------------------------------+
                                        │ named pipe \\.\pipe\ofvpn (ACL: SYSTEM + the
                                        │ installing user's SID), messages: start(config) / stop / status
@@ -41,14 +42,39 @@ honoured as *verification on*); secrets are wrapped in `Secret` whose `Debug`/`D
 `***`; HTTP errors are mapped so they never contain the subscription URL; parse warnings never
 include raw links.
 
-## Subscription parsing (`subscription`)
+## Subscriptions (`subscription`, `links`, `clash_yaml`)
 
-* Body: Shadowrocket base64 (standard/URL-safe, padded or not) or plain links, one per line.
-* `vless://uuid@host:port?…#name` — `security=reality` (`pbk`, `sid`, `sni`, `fp`, `flow=xtls-rprx-vision`)
-  or `tls` (`sni`, `fp`, `alpn`); `type=tcp|ws(path,host,?ed=)|grpc(serviceName)`.
-* `hysteria2://` / `hy2://` — password, `sni`, `obfs=salamander`, `pinSHA256`.
-* Node name = percent-decoded fragment (UTF-8, Chinese OK); duplicates get ` (2)`.
-* Unsupported/malformed lines are skipped with a warning.
+* Formats (Simon, final): **share-link lists** (Shadowrocket base64 std/URL-safe, padded or not, or
+  plain lines) and **Clash/mihomo YAML**. sing-box JSON subscriptions are NOT supported.
+* Protocols: vless (reality / tls; tcp / ws / grpc), hysteria2/hy2, vmess, trojan, ss (AEAD +
+  2022; plugins rejected), tuic. Anything else (WireGuard, SSR, …) is skipped and reported
+  ("跳过 N 个").
+* Nodes only: Clash `rules`, `dns`, `script`, `proxy-groups`, `rule-providers`, `proxy-providers`,
+  `hosts`, `tun` are ignored (shown in the import preview as 忽略).
+* Our own subscription is fetched with `?fmt=ofvpn` (`ofvpn_format::own_fetch_url`): the same
+  base64 link list, hysteria2 links additionally carry `pinPubSha256`. Shadowrocket / mihomo
+  output on the server is byte-for-byte unchanged (deployed 2026-11-13 by VPN运维工程师).
+* `subscription-userinfo` (upload/download/total/expire) is parsed and shown on the source card.
+* Unsupported/malformed entries are skipped with a warning that never contains the raw link.
+
+### Sources and third-party policy (`ofvpn-client::settings::SourceMeta`)
+
+* Every source is its own group; ours (`id = "own"`, https URL only) is always first.
+* `auto` / one-click use our nodes only; a third-party source joins `auto` only when the user
+  enables 参与自动选择 for it (exception: with no own source, enabled third-party sources drive auto).
+* Insecure nodes (`insecure` / `allowInsecure` / `skip-cert-verify`) are flagged red and skipped;
+  per source 允许不校验证书的节点 (default off, red risk text) makes them selectable manually, but
+  they are **never** in `auto` (`killswitch::audit` enforces it). Our own nodes are never insecure.
+* ISP exit, CF optimized IPs, 同步到订阅 (upload) and auto-switch apply to our nodes only. With ISP
+  exit on, third-party nodes are not generated at all.
+* Secrets: each source's URL lives in the secret store (`source.<id>.url`), the cached body in the
+  DPAPI cache (`source.<id>.body`); settings.json has metadata only. UI shows masked URLs; our
+  own token can be revealed (DecryptedText); third-party URLs can only be copied (clipboard is
+  cleared 30 s later, copy marked ExcludeClipboardContentFromMonitorProcessing), never shown.
+* Clipboard prompt: on window focus the backend reads the clipboard once (CF_UNICODETEXT); if it
+  is an https URL, share links or Clash YAML not offered before (content hash, not content, is
+  remembered) the UI shows 忽略 / 导入. 导入 only opens the add dialog with the text; nothing is
+  imported automatically and the content is never logged.
 
 ### Hysteria2 pinning (core 1.14.4)
 
@@ -124,3 +150,53 @@ Cross-checked against the server's verifier. https only, no redirects.
 Keys: `subscription_url`, `upload_key`, `clash_secret`. Because DPAPI CurrentUser blobs are not
 readable by the LocalSystem service, the UI process decrypts and sends the generated config over
 the ACL'd pipe; the service stores it in its ACL'd ProgramData directory only while running.
+
+## UI (`ui/`, Tauri v2)
+
+* Prototype v5 (UI设计) kept 1:1 visually; data comes from `ofvpn-client::Ctl` through Tauri
+  commands (`src-tauri/build.rs` COMMANDS) and events `state` / `toast` / `traffic` / `visibility`.
+* `ui/src/backend/`: `tauri.ts` (production) and `mock.ts` (fake fixtures + demo hooks). Vite
+  aliases `@backend` by `VITE_BACKEND`; production `dist` contains no mock data, no DemoPanel and
+  no `window.__app` (checked by grep). Mock builds go to `dist-mock` (screenshots, design review).
+* Windows: `main` (undecorated, close → hide to tray, drag region + real min/max/close) and `tray`
+  (transparent card near the tray icon, hides on blur; quick switch = fastest usable own node per
+  group). `--tray` starts hidden in the tray.
+* One WebGL Orb (home header) paused when the window is hidden (`visibility` event and
+  `document.hidden`); `prefers-reduced-motion` → static snapshot.
+* Capabilities: `main` = event listen/unlisten, window minimize/toggle-maximize/start-dragging and
+  the app commands; `tray` = event listen + get_state/select_node/connect/disconnect/open_main/
+  hide_window. No shell/fs/http/clipboard plugins. CSP (tauri.conf.json and index.html):
+  `default-src 'self'`, `connect-src ipc: http://ipc.localhost`, no unsafe-eval, no remote origins.
+  `dist` contains no fetched URLs (only XML namespaces and library error-message strings).
+* The speed test of CF IPs runs in the app process; a route rule `{process_path: [ofvpn.exe],
+  ip_cidr: CF ranges, port: 443} → direct` lets it bypass TUN (nothing else may use `direct`).
+
+## Service / IPC hardening
+
+* Named pipe `\\.\pipe\ofvpn`, DACL `D:P(A;;GA;;;SY)(A;;GRGW;;;<installing user SID>)`; the SID is
+  validated (`S-1-5-21-…` digits only) and stored in the service's admin-only registry key.
+* Requests: Ping / Start{config} / Stop / Status. Start re-validates the config (allowed outbound
+  types, loopback clash_api, rule-set paths inside the install dir, audit) **before** stopping the
+  running core, so a bad config never leaves the user unprotected. Exe sha256 is checked before
+  every launch (hash compiled in from `scripts/assets.lock`).
+* Config dir `%ProgramData%\ofVPN` with protected DACL SYSTEM + Administrators.
+* "Down" state keeps the core running (traffic blocked, no direct fallback) until a node recovers
+  or the user disconnects.
+
+## Needs real Windows / WebView2 testing
+
+1. Service install via UAC (`ofvpn-service.exe install --user-sid`), start/stop, upgrade, uninstall.
+2. Pipe ACL: another local user / non-elevated other session must be denied.
+3. TUN with sing-box 1.14.4: strict_route, DNS hijack, IPv6, sleep/resume, Wi-Fi switch; kill
+   switch when sing-box crashes (layer 2 / WFP is still TODO).
+4. Hysteria2 against the real server with `?fmt=ofvpn` + `pinPubSha256` (the server side is
+   deployed; the client was tested only with fake certs on Linux).
+5. Credential Manager + DPAPI stores (read/write/delete, roaming profiles), clipboard read on
+   focus, clipboard clear after 30 s, ExcludeClipboardContentFromMonitorProcessing.
+6. Tray: icon click positioning on multi-monitor / taskbar top/left / 125–200 % DPI; blur-hide;
+   `--tray` autostart (registry Run key).
+7. WebView2: transparent tray window, backdrop-filter/SVG glass rendering, WebGL Orb pause on
+   hide/minimize, reduced motion, light/dark following the system theme.
+8. CF speed test bypass rule (process_path match of the installed exe path), real upload to the
+   subscription server only with 同步到订阅 on + upload key.
+9. `npx tauri build` → msi / nsis (WiX/NSIS), WebView2 bootstrapper, code signing.

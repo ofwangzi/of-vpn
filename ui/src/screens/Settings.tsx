@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import DecryptedText from '../components/rb/DecryptedText/DecryptedText';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
@@ -9,25 +9,32 @@ import { Check } from './Nodes';
 import { Panel, Row } from '../ui/Win';
 
 const MASK = '••••••••••••••••';
-export function TokenField({ token }: { token: string }) {
-  const [shown, setShown] = useState(new URLSearchParams(location.search).get('reveal') === '1');
+/** Our own subscription URL: masked by default; "显示" fetches it from the secret store (DecryptedText). */
+export function TokenField() {
+  const { revealOwn, toast } = useApp();
+  const [token, setToken] = useState<string | null>(null);
+  const shown = token !== null;
+  const setShown = async (v: boolean) => {
+    if (!v) { setToken(null); return; }
+    try { setToken(await revealOwn()); } catch (e) { toast({ title: '无法读取令牌', description: String(e), tone: 'bad' }); }
+  };
+  useEffect(() => { if (new URLSearchParams(location.search).get('reveal') === '1') setShown(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   return (
     <div className="flex h-9 items-center gap-3 rounded-lg border border-[var(--line2)] bg-[var(--bg)] px-3">
       <span className="mono tnum min-w-0 flex-1 truncate text-[12.5px]">
         {!shown ? <span className="tracking-[0.12em] text-[var(--muted)]">{MASK}</span>
-          : reduced ? token
-          : <DecryptedText text={token} animateOn="view" sequential revealDirection="start" effect="scramble" speed={32} maxIterations={8}
+          : reduced ? token!
+          : <DecryptedText text={token!} animateOn="view" sequential revealDirection="start" effect="scramble" speed={32} maxIterations={8}
               characters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" encryptedClassName="text-[var(--warn)]" />}
       </span>
-      <button onClick={() => setShown(s => !s)} className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">{shown ? '隐藏' : '显示'}</button>
+      <button onClick={() => setShown(!shown)} className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">{shown ? '隐藏' : '显示'}</button>
     </div>
   );
 }
 
 export default function Settings() {
-  const { t, themeMode, setThemeMode, autostart, setAutostart, toast, sources, setAddOpen } = useApp();
-  const [sched, setSched] = useState('weekly');
+  const { t, themeMode, setThemeMode, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service } = useApp();
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: 10,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
@@ -44,7 +51,7 @@ export default function Settings() {
       <Panel title="行为">
         <Row label={<Check label="开机启动" checked={autostart} onChange={setAutostart} />} />
         <Row label="定时测速优选 IP" hint="只测自己订阅里的 Cloudflare 节点，只测官方 IP 段，保留前 5 个">
-          <GlideSelect value={sched} onChange={setSched} size="sm" radius={10} glideDuration={200} popDuration={180} rememberPosition align="right" menuWidth={140}
+          <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={10} glideDuration={200} popDuration={180} rememberPosition align="right" menuWidth={140}
             options={[{ value: 'off', label: '关闭' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }]}
             accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel="定时测速" />
         </Row>
@@ -60,14 +67,14 @@ export default function Settings() {
 
       <Panel title="危险操作" right={<span className="text-[11.5px] text-[var(--muted)]">按住约 1.5 秒确认</span>}>
         <div className="flex flex-wrap gap-2 py-1">
-          <HoldButton {...hb} doneLabel="已清除" onHold={() => toast({ title: '订阅令牌已清除', description: '需要重新导入订阅', tone: 'warn' })}>清除订阅令牌</HoldButton>
-          <HoldButton {...hb} doneLabel="已重置" onHold={() => toast({ title: '配置已重置', tone: 'warn' })}>重置配置</HoldButton>
-          <HoldButton {...hb} doneLabel="已清除" onHold={() => toast({ title: '本地数据已清除', tone: 'warn' })}>清除本地数据</HoldButton>
+          <HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearSubscription()) !== undefined) toast({ title: '订阅令牌已清除', description: '需要重新导入订阅', tone: 'warn' }); }}>清除订阅令牌</HoldButton>
+          <HoldButton {...hb} doneLabel="已重置" onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '配置已重置', tone: 'warn' }); }}>重置配置</HoldButton>
+          <HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '本地数据已清除', tone: 'warn' }); }}>清除本地数据</HoldButton>
         </div>
       </Panel>
 
       <Panel title="关于">
-        <Row label="版本" hint="内核：sing-box（官方）"><span className="tnum text-[13px]">0.1.0 · <span className="text-[var(--ok)]">签名已校验</span></span></Row>
+        <Row label="版本" hint={`内核：sing-box ${coreVersion}（官方发布，sha256 已固定）`}><span className="tnum text-[13px]">{appVersion} · {service === 'ok' ? <span className="text-[var(--ok)]">服务已安装</span> : service === 'missing' ? <span className="text-[var(--warn)]">服务未安装（连接时安装）</span> : <span className="text-[var(--muted)]">服务状态未知</span>}</span></Row>
       </Panel>
     </div>
   );

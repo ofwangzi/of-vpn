@@ -1,7 +1,7 @@
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
-import type { Api, AppState, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
+import type { Api, AppState, Demo, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -29,12 +29,13 @@ const EXT_NODES: UiNode[] = [
   ext('fr-hk', 'fr', '香港', 'Trojan', 40, [114.2, 22.3]), ext('fr-jp', 'fr', '大阪', 'VMess', 57, [135.5, 34.7]),
   ext('fr-us', 'fr', '圣何塞', 'SS', 151, [-121.9, 37.3]),
 ];
+const GiB = 1024 ** 3;
 const now = () => Math.floor(Date.now() / 1000);
 const SOURCES: UiSource[] = [
   { id: 'own', name: 'ofVPN 自建', own: true, format: '自建订阅', masked: 'https://sub.example.invalid/s/••••••••', origin: 'url', count: 11, skipped: 0, skippedLabels: [],
     updatedAt: now() - 120, userinfo: null, enabled: true, auto: true, allowInsecure: false, insecureCount: 0, lastError: null },
   { id: 'xh', name: '星河机场', own: false, format: 'Clash YAML', masked: 'https://sub.xinghe.example.invalid/api/••••••••', origin: 'url', count: 6, skipped: 2, skippedLabels: ['WireGuard', 'SSR'],
-    updatedAt: now() - 3600, userinfo: { upload: 8.4e9, download: 120e9, total: 500e9, expire: Date.UTC(2027, 2, 1) / 1000 }, enabled: true, auto: false,
+    updatedAt: now() - 3600, userinfo: { upload: 8.4 * GiB, download: 120 * GiB, total: 500 * GiB, expire: Date.UTC(2027, 2, 1) / 1000 }, enabled: true, auto: false,
     allowInsecure: q.get('insecure') === '1', insecureCount: 2, lastError: null },
   { id: 'fr', name: '朋友分享', own: false, format: '分享链接', masked: 'https://paste.example.invalid/raw/••••••••', origin: 'url', count: 3, skipped: 0, skippedLabels: [],
     updatedAt: now() - 26 * 3600, userinfo: null, enabled: true, auto: false, allowInsecure: false, insecureCount: 0, lastError: null },
@@ -141,6 +142,15 @@ function mockPreview(text: string): Preview {
 }
 
 let clipShown = false;
+// fake traffic (bytes/s) while connected; fixed with ?freeze=1 for screenshots
+const MB = 1048576;
+let tr = { up: 1.2 * MB, down: 8.6 * MB };
+setTimeout(() => emit('traffic', tr), 50);
+if (q.get('freeze') !== '1') setInterval(() => {
+  if (state.conn !== 'on' || document.hidden) return;
+  tr = { up: Math.max(0.3 * MB, tr.up + (Math.random() - 0.5) * 0.6 * MB), down: Math.max(MB, tr.down + (Math.random() - 0.5) * 2.4 * MB) };
+  emit('traffic', tr);
+}, 2500);
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 export const api: Api = {
@@ -205,7 +215,7 @@ export const api: Api = {
 } as Api;
 
 /** mock-only demo hooks (DemoPanel / screenshot automation) */
-export const demo = {
+export const demo: Demo | null = {
   samples: SAMPLE_INPUT,
   setConn: (c: AppState['conn']) => { state.conn = c; if (c === 'down') toast({ title: '所有节点不可用', description: '不会回落直连，流量已阻断', tone: 'bad' }); push(); },
   ispFail: () => { state.conn = 'down'; toast({ title: 'ISP 出口失败，已断开', description: '不会回落直连，流量保持阻断', tone: 'bad' }); push(); },

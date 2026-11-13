@@ -27,9 +27,9 @@ export function DemoPanel() {
             ['主题', (['system', 'light', 'dark'] as const).map(m => <B key={m} on={s.themeMode === m} onClick={() => s.setThemeMode(m)}>{m === 'system' ? '跟随系统' : m === 'light' ? '浅色' : '深色'}</B>)],
             ['事件', [
               <B key="t" onClick={() => { s.setView('main'); s.setPage('nodes'); s.runTest(); }}>测速</B>,
-              <B key="k" onClick={() => s.toast({ title: '已跳过 1 个 Hysteria2 节点', description: '证书指纹转换失败（hex → base64）', tone: 'warn' })}>节点跳过</B>,
+              <B key="k" onClick={() => s.toast({ title: '已跳过 1 个 Hysteria2 节点', description: '只有整张证书指纹（pinSHA256），内核 1.14 不支持', tone: 'warn' })}>节点跳过</B>,
               <B key="i" onClick={s.ispFail}>ISP 失败</B>,
-              <B key="c" onClick={() => { s.setView('main'); s.setClip('https://sub.xinghe.example.invalid/api/v1/client/subscribe?token=••••'); }}>剪贴板</B>,
+              <B key="c" onClick={() => { s.setView('main'); s.showClip({ kind: 'url', hint: 'sub.xinghe.example.invalid' }); }}>剪贴板</B>,
               <B key="a" onClick={() => { s.setView('main'); s.setAddOpen(''); }}>添加订阅</B>,
             ]],
           ].map(([k, v]) => (

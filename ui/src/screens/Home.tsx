@@ -4,7 +4,7 @@ import Counter from '../components/rb/Counter/Counter';
 import AnimatedList from '../components/rb/AnimatedList/AnimatedList';
 import GradualBlur from '../components/rb/GradualBlur/GradualBlur';
 import { WarmTooltipGroup } from '../components/rb/WarmTooltip/WarmTooltip';
-import { GROUPS, type Group } from '../data';
+import { grp, groupsOf, type Group } from '../data';
 import { WorldMap, MAP_GLOW } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
 import { SourceGroupedList } from '../ui/Subs';
@@ -112,7 +112,7 @@ export default function Home() {
   const live = conn === 'on';
   const [filter, setFilter] = useState<'all' | 'src' | Group>(new URLSearchParams(location.search).get('filter') === 'src' ? 'src' : 'all');
   const { sources } = useApp();
-  const sorted = useMemo(() => [...nodes].filter(n => filter === 'all' || n.group === filter).sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group) || a.ms - b.ms), [nodes, filter]);
+  const sorted = useMemo(() => [...nodes].filter(n => filter === 'all' || n.group === filter).sort((a, b) => grp(a.group) - grp(b.group) || (a.ms ?? 1e9) - (b.ms ?? 1e9)), [nodes, filter]);
   const selIndex = sorted.findIndex(n => n.id === nodeId);
   const counterProps = { locale: 'zh-CN', tabular: true, duration: 0.45, bounce: 0.12, stagger: 0.03, motionBlur: false, intro: false, fontSize: 19, fontWeight: 600 } as const;
 
@@ -129,7 +129,7 @@ export default function Home() {
           <Tip content="往返时延，自动选节点的依据" className="flex! w-full">
             <div className="w-full">
               <Tile label="延迟">
-                {live ? <span style={{ color: t.ok }}><Counter value={node.ms} decimals={0} minDigits={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">ms</span>} {...counterProps} /></span> : <Dash />}
+                {live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">ms</span>} {...counterProps} /></span> : <Dash />}
               </Tile>
             </div>
           </Tip>
@@ -153,14 +153,14 @@ export default function Home() {
           <span className="flex items-baseline gap-2"><span className="text-[13px] font-semibold">节点</span>
             <span className="text-[12px] text-[var(--muted)]">按延迟自动选择</span></span>
           <GlassSegment value={filter} onChange={setFilter}
-            items={[{ v: 'all', label: '全部' }, { v: 'src', label: `来源 ${sources.filter(s => s.enabled).length}` }, ...GROUPS.map(g => ({ v: g, label: `${g} ${nodes.filter(n => n.group === g).length}` }))]} />
+            items={[{ v: 'all', label: '全部' }, { v: 'src', label: `来源 ${sources.filter(s => s.enabled).length}` }, ...groupsOf(nodes).map(g => ({ v: g, label: `${g} ${nodes.filter(n => n.group === g).length}` }))]} />
         </div>
         {filter === 'src' ? <SourceGroupedList compact /> : <div className="relative">
           <AnimatedList
             key={mode + filter}
             items={sorted.map(n => ({ id: n.id, title: n.city }))}
             initialSelectedIndex={selIndex}
-            onItemSelect={(_, i) => setNodeId(sorted[i].id)}
+            onItemSelect={(_, i) => { if (!sorted[i].skipped) setNodeId(sorted[i].id); }}
             renderItem={(_, i) => {
               const n = sorted[i];
               const first = i === 0 || sorted[i - 1].group !== n.group;
@@ -169,7 +169,8 @@ export default function Home() {
                   <span className="text-[13.5px] font-medium">{n.city}</span>
                   <span className={`text-[11px] tracking-wide ${first ? 'text-[var(--text)] opacity-70' : 'text-[var(--muted)]'}`}>{n.group}</span>
                   {n.id === nodeId && live && <span className="text-[11px] text-[var(--ok)]">· 使用中</span>}
-                  <span className="ml-auto">{test === 'running' && !tested.includes(n.id) ? <RowSpinner /> : <MsPill ms={conn === 'down' ? null : n.ms} />}</span>
+                  <span className="ml-auto">{n.skipped ? <span title={n.skipReason ?? ''} className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">已跳过</span>
+                    : test === 'running' && !tested.includes(n.id) ? <RowSpinner /> : <MsPill ms={conn === 'down' ? null : n.ms} />}</span>
                 </div>
               );
             }}

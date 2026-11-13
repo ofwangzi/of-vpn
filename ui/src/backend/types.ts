@@ -65,3 +65,12 @@ export interface Api {
   startDrag(): Promise<void>;
   on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
 }
+
+/** mock-only demo hooks (DemoPanel / screenshot automation); `null` in production */
+export interface Demo {
+  samples: { yaml: string; links: string; url: string };
+  setConn(c: Conn): void;
+  ispFail(): void;
+  toast(t: ToastMsg): void;
+  traffic(up: number, down: number): void;
+}
