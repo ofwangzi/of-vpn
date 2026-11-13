@@ -70,25 +70,29 @@ pub struct SecInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// The install dir, the service exe, sing-box.exe, rules\ and the rule sets.
+    /// Everything in the install dir except `core-data`.
     Target,
+    /// `core-data` and its entries: only SYSTEM / Administrators may own or change them
+    /// (not even TrustedInstaller — nothing but the service and admins belongs there).
+    Private,
     /// Every parent directory of the install dir.
     Ancestor,
 }
 
 /// Checks one object's owner and DACL against the policy.
 pub fn check(label: &str, s: &SecInfo, kind: Kind) -> Result<(), String> {
-    if !TRUSTED.contains(&s.owner.as_str()) {
-        return Err(format!("{label}: owned by {} (only SYSTEM / Administrators / TrustedInstaller allowed)", s.owner));
+    let trusted: &[&str] = if kind == Kind::Private { &[SID_SYSTEM, SID_ADMINS] } else { TRUSTED };
+    if !trusted.contains(&s.owner.as_str()) {
+        return Err(format!("{label}: owned by {} (only {} allowed)", s.owner, trusted.join(" / ")));
     }
     let Some(dacl) = &s.dacl else {
         return Err(format!("{label}: no DACL (everyone has full control)"));
     };
-    let bad = if kind == Kind::Target { TARGET_WRITE } else { ANCESTOR_WRITE };
+    let bad = if kind == Kind::Ancestor { ANCESTOR_WRITE } else { TARGET_WRITE };
     for a in dacl {
         // deny ACEs only take rights away; inherit-only ACEs do not apply to this object (the
         // children they would apply to are checked themselves)
-        if !a.allow || a.inherit_only || TRUSTED.contains(&a.sid.as_str()) {
+        if !a.allow || a.inherit_only || trusted.contains(&a.sid.as_str()) {
             continue;
         }
         if a.mask & bad != 0 {
@@ -116,18 +120,54 @@ pub fn strip_verbatim(p: &Path) -> PathBuf {
     }
 }
 
-/// Objects to check for an install dir: (path, kind, must exist).
-pub fn objects(dir: &Path) -> Vec<(PathBuf, Kind, bool)> {
+/// Name of the service work dir inside the install dir (node config, cache): SYSTEM +
+/// Administrators only, see [`Kind::Private`].
+pub const CORE_DATA: &str = "core-data";
+
+/// Objects to check for an install dir: (path, kind, must exist). Covers the WHOLE install tree
+/// (service exe, sing-box, rule sets, the app exe, DLLs, resources, uninstaller …): any file
+/// the installer put there could be swapped for code that SYSTEM or the user later runs.
+/// `core-data` and its entries are checked as [`Kind::Private`]; links / junctions anywhere in
+/// the tree are refused (they could point into a user-writable place).
+pub fn objects(dir: &Path) -> Result<Vec<(PathBuf, Kind, bool)>, String> {
     let mut v = vec![
         (dir.to_path_buf(), Kind::Target, true),
         (dir.join("ofvpn-service.exe"), Kind::Target, true),
         (dir.join("sing-box.exe"), Kind::Target, true),
         (dir.join("rules"), Kind::Target, true),
     ];
-    if let Ok(rd) = std::fs::read_dir(dir.join("rules")) {
-        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        files.sort();
-        v.extend(files.into_iter().map(|p| (p, Kind::Target, true)));
+    fn walk(p: &Path, kind: Kind, out: &mut Vec<(PathBuf, Kind, bool)>) -> Result<(), String> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(p)
+            .map_err(|e| format!("{}: {e}", p.display()))?
+            .map(|e| e.map(|e| e.path()).map_err(|e| format!("{}: {e}", p.display())))
+            .collect::<Result<_, _>>()?;
+        entries.sort();
+        for e in entries {
+            let m = std::fs::symlink_metadata(&e).map_err(|x| format!("{}: {x}", e.display()))?;
+            if m.file_type().is_symlink() {
+                return Err(format!("{}: links / junctions are not allowed in the install dir", e.display()));
+            }
+            let k = if kind == Kind::Target
+                && e.file_name().is_some_and(|n| n.eq_ignore_ascii_case(CORE_DATA))
+                && e.parent() == Some(p)
+            {
+                Kind::Private
+            } else {
+                kind
+            };
+            if !out.iter().any(|(q, _, _)| *q == e) {
+                out.push((e.clone(), k, false));
+            } else if let Some(x) = out.iter_mut().find(|(q, _, _)| *q == e) {
+                x.1 = k;
+            }
+            if m.is_dir() {
+                walk(&e, k, out)?;
+            }
+        }
+        Ok(())
+    }
+    if dir.is_dir() {
+        walk(dir, Kind::Target, &mut v)?;
     }
     let mut p = dir.parent();
     while let Some(a) = p {
@@ -137,7 +177,7 @@ pub fn objects(dir: &Path) -> Vec<(PathBuf, Kind, bool)> {
         v.push((a.to_path_buf(), Kind::Ancestor, true));
         p = a.parent();
     }
-    v
+    Ok(v)
 }
 
 #[cfg(windows)]
@@ -241,7 +281,12 @@ mod win {
                 None
             } else {
                 let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
-                GetAclInformation(dacl, &mut info as *mut _ as _, std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation);
+                GetAclInformation(
+                    dacl,
+                    &mut info as *mut _ as _,
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                );
                 let mut v = Vec::new();
                 for i in 0..info.AceCount {
                     let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -258,7 +303,12 @@ mod win {
                     } else {
                         format!("object-ace-type-{ty}")
                     };
-                    v.push(Ace { allow, inherit_only: (a.Header.AceFlags as u32) & INHERIT_ONLY_ACE != 0, mask: a.Mask, sid });
+                    v.push(Ace {
+                        allow,
+                        inherit_only: (a.Header.AceFlags as u32) & INHERIT_ONLY_ACE != 0,
+                        mask: a.Mask,
+                        sid,
+                    });
                 }
                 Some(v)
             };
@@ -270,7 +320,7 @@ mod win {
 
     /// Checks every protected object of `dir` (see the module docs).
     pub fn verify(dir: &Path) -> Result<(), String> {
-        for (p, kind, must) in objects(dir) {
+        for (p, kind, must) in objects(dir)? {
             if !p.exists() {
                 if must {
                     return Err(format!("{}: missing", p.display()));
@@ -289,7 +339,13 @@ mod win {
     pub fn harden(dir: &Path) -> Result<(), String> {
         unsafe {
             let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(HARDENED_SDDL).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(HARDENED_SDDL).as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
                 return Err(format!("bad SDDL ({})", std::io::Error::last_os_error()));
             }
             let mut present = 0;
@@ -348,7 +404,10 @@ mod tests {
 
     #[test]
     fn hardened_and_program_files_defaults_pass() {
-        let hardened = SecInfo { owner: SID_ADMINS.into(), dacl: Some(vec![ace(SID_SYSTEM, 0x1f01ff), ace(SID_ADMINS, 0x1f01ff), ace(USERS, 0x1200a9)]) };
+        let hardened = SecInfo {
+            owner: SID_ADMINS.into(),
+            dacl: Some(vec![ace(SID_SYSTEM, 0x1f01ff), ace(SID_ADMINS, 0x1f01ff), ace(USERS, 0x1200a9)]),
+        };
         assert!(check("dir", &hardened, Kind::Target).is_ok());
         // C:\ : Authenticated Users may create folders (AppendData) and get Modify on new
         // children (inherit-only) — fine for a parent
@@ -365,7 +424,11 @@ mod tests {
         // Program Files: TrustedInstaller owner, CREATOR OWNER inherit-only
         let pf = SecInfo {
             owner: SID_TRUSTED_INSTALLER.into(),
-            dacl: Some(vec![ace(SID_TRUSTED_INSTALLER, 0x1f01ff), Ace { allow: true, inherit_only: true, mask: GENERIC_ALL, sid: "S-1-3-0".into() }, ace(USERS, 0x1200a9)]),
+            dacl: Some(vec![
+                ace(SID_TRUSTED_INSTALLER, 0x1f01ff),
+                Ace { allow: true, inherit_only: true, mask: GENERIC_ALL, sid: "S-1-3-0".into() },
+                ace(USERS, 0x1200a9),
+            ]),
         };
         assert!(check(r"C:\Program Files", &pf, Kind::Ancestor).is_ok());
         assert!(check(r"C:\Program Files", &pf, Kind::Target).is_ok());
@@ -374,7 +437,8 @@ mod tests {
     #[test]
     fn user_writable_or_user_owned_is_refused() {
         // %LOCALAPPDATA% style: the user owns it and has full control
-        let mine = SecInfo { owner: SOMEONE.into(), dacl: Some(vec![ace(SOMEONE, 0x1f01ff), ace(SID_SYSTEM, 0x1f01ff)]) };
+        let mine =
+            SecInfo { owner: SOMEONE.into(), dacl: Some(vec![ace(SOMEONE, 0x1f01ff), ace(SID_SYSTEM, 0x1f01ff)]) };
         assert!(check("d", &mine, Kind::Target).unwrap_err().contains("owned by"));
         for mask in [0x2, 0x4, 0x40, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE, GENERIC_ALL, 0x1301bf] {
             let s = SecInfo { owner: SID_ADMINS.into(), dacl: Some(vec![ace(USERS, mask)]) };
@@ -386,8 +450,24 @@ mod tests {
         let s = SecInfo { owner: SID_SYSTEM.into(), dacl: Some(vec![ace(USERS, FILE_DELETE_CHILD)]) };
         assert!(check("p", &s, Kind::Ancestor).is_err());
         // deny ACEs never count
-        let s = SecInfo { owner: SID_ADMINS.into(), dacl: Some(vec![Ace { allow: false, inherit_only: false, mask: GENERIC_ALL, sid: USERS.into() }]) };
+        let s = SecInfo {
+            owner: SID_ADMINS.into(),
+            dacl: Some(vec![Ace { allow: false, inherit_only: false, mask: GENERIC_ALL, sid: USERS.into() }]),
+        };
         assert!(check("f", &s, Kind::Target).is_ok());
+        // core-data: SYSTEM / Administrators only — readable by nobody else is not required
+        // here, but nobody else (not even TrustedInstaller) may write or own it
+        let private = SecInfo {
+            owner: SID_SYSTEM.into(),
+            dacl: Some(vec![ace(SID_SYSTEM, 0x1f01ff), ace(SID_ADMINS, 0x1f01ff)]),
+        };
+        assert!(check("core-data", &private, Kind::Private).is_ok());
+        let ti = SecInfo { owner: SID_SYSTEM.into(), dacl: Some(vec![ace(SID_TRUSTED_INSTALLER, 0x1f01ff)]) };
+        assert!(check("core-data", &ti, Kind::Private).is_err());
+        let users = SecInfo { owner: SID_SYSTEM.into(), dacl: Some(vec![ace(USERS, 0x1200a9 | 0x2)]) };
+        assert!(check("core-data", &users, Kind::Private).is_err());
+        let ti_owner = SecInfo { owner: SID_TRUSTED_INSTALLER.into(), dacl: Some(vec![]) };
+        assert!(check("core-data", &ti_owner, Kind::Private).is_err());
     }
 
     #[test]
@@ -407,8 +487,24 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ofvpn-acl-{}", std::process::id()));
         std::fs::create_dir_all(d.join("rules")).unwrap();
         std::fs::write(d.join("rules").join("geoip-cn.srs"), b"x").unwrap();
-        let o = objects(&d);
+        std::fs::create_dir_all(d.join("core-data")).unwrap();
+        std::fs::write(d.join("core-data").join("cache.db"), b"x").unwrap();
+        std::fs::write(d.join("ofvpn.exe"), b"x").unwrap();
+        std::fs::write(d.join("WebView2Loader.dll"), b"x").unwrap();
+        let o = objects(&d).unwrap();
         let has = |p: PathBuf, k: Kind| o.iter().any(|(q, kk, _)| *q == p && *kk == k);
+        // the whole tree, not a fixed list
+        assert!(has(d.join("ofvpn.exe"), Kind::Target));
+        assert!(has(d.join("WebView2Loader.dll"), Kind::Target));
+        assert!(has(d.join("rules"), Kind::Target));
+        assert!(has(d.join("core-data"), Kind::Private));
+        assert!(has(d.join("core-data").join("cache.db"), Kind::Private));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/tmp", d.join("rules").join("evil")).unwrap();
+            assert!(objects(&d).unwrap_err().contains("links / junctions"));
+            std::fs::remove_file(d.join("rules").join("evil")).unwrap();
+        }
         assert!(has(d.clone(), Kind::Target));
         assert!(has(d.join("ofvpn-service.exe"), Kind::Target));
         assert!(has(d.join("sing-box.exe"), Kind::Target));
