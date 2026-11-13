@@ -7,6 +7,7 @@ import { DOWN_COPY } from '../copy';
 import { DownBanner, Tip } from '../ui/shared';
 import { Panel, Row } from '../ui/Win';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
+import { decideIspToggle, ispFormValid } from './ispForm';
 
 function Field({ label, value, onChange, placeholder, type = 'text', mono = false, w = '' }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string; type?: string; mono?: boolean; w?: string }) {
   return (
@@ -35,7 +36,16 @@ export default function Isp() {
     setProto(ispCfg.protocol === 'http' ? 'HTTP' : 'SOCKS5'); setServer(ispCfg.server); setPort(String(ispCfg.port)); setUser(ispCfg.username);
   }, [ispCfg]);
   const portN = Number(port);
-  const valid = server.trim() !== '' && Number.isInteger(portN) && portN > 0 && portN < 65536;
+  const form = { proto, server, port, user };
+  const valid = ispFormValid(form);
+  // The form stays editable while the switch is off (otherwise a fresh install can never fill it in
+  // and the switch can never turn on). Turning on saves what is in the form right now.
+  const toggle = async (v: boolean) => {
+    if (!v) { setIsp(false); return; }
+    const d = decideIspToggle(true, form, hasOwn);
+    if (d.kind === 'warn') { toast({ title: d.title, description: d.description, tone: 'warn' }); return; }
+    if (await saveIsp(d.isp, pw ? pw : null)) setPw('');
+  };
   const save = async () => {
     setSaving(true);
     const ok = await saveIsp({ enabled: isp, protocol: proto === 'HTTP' ? 'http' : 'socks', server: server.trim(), port: portN, username: user.trim() }, pw ? pw : null);
@@ -58,18 +68,18 @@ export default function Isp() {
       {conn === 'down' && <DownBanner />}
 
       <Panel className="relative">
-        <Row label={<Tip content={isp ? DOWN_COPY : '关掉时，网站看到的是线路自己的地址'}><span>启用固定出口</span></Tip>}>
-          <StyleSwitch checked={isp} onChange={v => { if (v && !hasOwn) { toast({ title: '需要自己的订阅', description: '固定出口只接在你自己的线路后面', tone: 'warn' }); return; } if (v && !valid) { toast({ title: '先填写地址和端口', tone: 'warn' }); return; } setIsp(v); }} label="启用固定出口" />
+        <Row label={<Tip content={isp ? DOWN_COPY : '关掉时，网站看到的是线路自己的地址。可以先填好下面的地址和端口再打开。'}><span>启用固定出口</span></Tip>}>
+          <StyleSwitch checked={isp} onChange={toggle} label="启用固定出口" />
         </Row>
         <Row label={<Tip content="只接在你自己的线路后面"><span>作用范围</span></Tip>}><span className="text-[12px] text-[var(--muted)]">仅自己的订阅</span></Row>
       </Panel>
 
-      <Panel className={`relative transition-opacity duration-200 ${isp ? '' : 'opacity-55'}`} title="手动配置">
-        <fieldset disabled={!isp} className="flex flex-col gap-3">
+      <Panel className="relative" title="手动配置">
+        <div className="flex flex-col gap-3">
           <div className="flex items-center gap-3">
             <span className="text-[12px] text-[var(--muted)]">协议</span>
             <RubberSegment items={['SOCKS5', 'HTTP']} value={proto} onChange={setProto} size="sm" radius={rCtrl} inset={3} stretch={80} squash={3} glide={75}
-              trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} disabled={!isp} aria-label="协议" />
+              trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="协议" />
           </div>
           <div className="grid grid-cols-[1fr_120px] gap-3">
             <Field label="地址" value={server} onChange={setServer} placeholder="IP 或域名" mono />
@@ -88,7 +98,7 @@ export default function Isp() {
             {IS_MOCK && <button type="button" onClick={ispFail}
               className="btn h-8 text-[var(--muted)]">演示：模拟出口失败</button>}
           </div>
-        </fieldset>
+        </div>
       </Panel>
     </div>
   );
