@@ -12,3 +12,5 @@ secrets.json
 /bin/
 /assets/rules/*.srs
 /tmp/
+# staged by the Windows release workflow next to the Tauri config; not source
+/src-tauri/bundle-resources/

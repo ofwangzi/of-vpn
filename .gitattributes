@@ -1,0 +1,4 @@
+# Git Bash on windows-latest runs these; CRLF breaks `set -euo pipefail`.
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
