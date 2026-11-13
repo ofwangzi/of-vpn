@@ -229,7 +229,11 @@ fn full_client_configs_validate() {
     );
     for (variant, isp) in [("plain", false), ("isp", true)] {
         let d = tmp(&format!("full-{variant}"));
-        let (ctl, _, svc) = mk(&d);
+        let (mut ctl, _, svc) = mk(&d);
+        // plain: node names pinned through (fake) foreign DoH, except one that "fails" → bootstrap
+        if variant == "plain" {
+            ctl.set_pin_resolver(Arc::new(|h: &str| (!h.starts_with("hy")).then(|| "198.51.100.50".parse().unwrap())));
+        }
         ctl.secrets.big.set(&key_body(OWN), &Secret::new(own_body.clone())).unwrap();
         ctl.secrets.small.set(&key_url(OWN), &Secret::new("https://sub.example.invalid/sub/FAKE")).unwrap();
         {
@@ -274,6 +278,21 @@ fn full_client_configs_validate() {
         assert!(!auto["outbounds"].as_array().unwrap().iter().any(|t| t == "香港 02"));
         // ISP exit: only our own nodes are generated (ISP account never goes via third parties)
         assert_eq!(obs.iter().any(|o| o["tag"] == "香港 02"), !isp, "{variant}");
+        let nodes: Vec<&Value> = obs.iter().filter(|o| o["server_port"].is_u64() && o["tag"] != "isp-exit").collect();
+        let pinned: Vec<&&Value> = nodes.iter().filter(|o| o["server"] == "198.51.100.50").collect();
+        if variant == "plain" {
+            assert!(!pinned.is_empty(), "pinned nodes use the IP");
+            for o in &pinned {
+                assert!(o.get("domain_resolver").is_none());
+                if o["tls"]["enabled"] == true {
+                    assert!(o["tls"]["server_name"].as_str().unwrap().parse::<std::net::IpAddr>().is_err(), "SNI stays a name");
+                }
+            }
+            // the unresolved name falls back to the CN DoH bootstrap
+            assert!(nodes.iter().any(|o| o["server"].as_str().unwrap().starts_with("hy") && o["domain_resolver"]["server"] == "dns-bootstrap"));
+        } else {
+            assert!(pinned.is_empty(), "no resolver in tests → no pins");
+        }
         if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(format!("{dir}/client-{variant}.json"), serde_json::to_vec_pretty(cfg).unwrap()).unwrap();

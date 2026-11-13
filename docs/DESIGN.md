@@ -118,9 +118,16 @@ include raw links.
   * rule_set geosite-cn → `dns-cn` = DoH 223.5.5.5, direct (that traffic is routed direct too).
   * other A/AAAA → `dns-fakeip` (198.18.0.0/15, fc00::/18); everything else → final `dns-remote`
     = DoH 1.1.1.1 detoured via `proxy` (8.8.8.8 can be configured via `GenOptions::remote_dns`).
-  * Node server names: each node outbound has `domain_resolver: dns-bootstrap` (DoH to the CN
-    resolver, direct). It cannot go through the tunnel it is building (loop); no DNS rule points
-    at it, so app queries never reach it. `direct` resolves via `dns-cn`;
+  * Node server names are pinned to IPs ahead of time (client `nodepin`): on every subscription
+    import / refresh (and at start-up when pins are missing or older than a day) the client
+    resolves them through foreign JSON DoH addressed by IP (`https://1.1.1.1/dns-query`, then
+    `https://8.8.8.8/resolve`; never plain port 53; sinkhole/private/fake-IP answers rejected).
+    Pinned nodes are generated with `server` = IP and no resolver; TLS SNI and the WS Host header
+    keep the name. Pins are stored in the secret store (node information) and used for at most
+    7 days. Only names that could not be resolved that way keep
+    `domain_resolver: dns-bootstrap` (DoH to the CN resolver, direct) as the fallback. It cannot
+    go through the tunnel it is building (loop); no DNS rule points at it, so app queries never
+    reach it. `direct` resolves via `dns-cn`;
     `route.default_domain_resolver = dns-remote`, so anything else fails closed into the tunnel.
   * `killswitch::audit_dns` enforces this on every config (direct servers only behind a
     geosite-cn-only rule or as node/`direct` resolvers; final/default resolver proxied; LAN/PTR
