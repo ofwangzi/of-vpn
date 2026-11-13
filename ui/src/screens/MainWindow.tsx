@@ -16,6 +16,7 @@ import Nodes from './Nodes';
 import Analysis from './Analysis';
 import Isp from './Isp';
 import Settings from './Settings';
+import Rules from './Rules';
 
 const NAV: { id: Page; label: string; tip: string; icon: () => React.ReactElement }[] = [
   { id: 'home', label: '首页', tip: '看连接状态和线路', icon: IHome },
@@ -29,7 +30,9 @@ export default function MainWindow() {
   // 玻璃选中项按实际按钮位置对齐（之前按固定 38px 步长，在非首页会错位）
   const navRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [pill, setPill] = useState({ y: 0, h: 36 });
-  useLayoutEffect(() => { const el = navRefs.current[page]; if (el) setPill({ y: el.offsetTop, h: el.offsetHeight }); }, [page]);
+  // sub-pages of 设置 (固定出口, 分流规则) keep 设置 selected
+  const navPage: Page = page === 'isp' || page === 'rules' ? 'settings' : page;
+  useLayoutEffect(() => { const el = navRefs.current[navPage]; if (el) setPill({ y: el.offsetTop, h: el.offsetHeight }); }, [navPage]);
   return (
     <WinFrame>
       <div className="flex h-full">
@@ -52,7 +55,7 @@ export default function MainWindow() {
                   style={{ transform: `translateY(${pill.y}px)`, height: pill.h }} />
               )}
               {NAV.map(n => {
-                const on = page === n.id;
+                const on = navPage === n.id;
                 return (
                   <Tip key={n.id} content={n.tip}>
                     <button ref={el => { navRefs.current[n.id] = el; }} onClick={() => setPage(n.id)} aria-current={on ? 'page' : undefined}
@@ -78,6 +81,7 @@ export default function MainWindow() {
               {page === 'analysis' && <Analysis />}
               {page === 'isp' && <Isp />}
               {page === 'settings' && <Settings />}
+              {page === 'rules' && <Rules />}
             </FadeContent>
           </div>
           <Toasts />

@@ -1,6 +1,7 @@
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
+import { normalizeValue, validateRouting } from '../screens/rulesModel';
 import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
@@ -67,7 +68,13 @@ const state: AppState = {
   prevCfIps: CF.map((ip, i) => ({ ip, ms: [34, 33, 41, 39, 47][i], mbps: null })),
   cfTestedAt: now() - 86400,
   settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), uiStyle: pick('style', ['win11', 'classic'] as const, 'win11'), syncSub: false, schedule: 'weekly', autostart: true,
-    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.4', selected: 'lax-r' },
+    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.4', selected: 'lax-r',
+    // ?rules=0 starts with an empty table
+    routing: { cnDirect: true, rules: q.get('rules') === '0' ? [] : [
+      { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
+      { id: 'm2', kind: 'processName', value: 'Game.exe', action: 'direct', enabled: true, note: '' },
+      { id: 'm3', kind: 'domainKeyword', value: 'adserver', action: 'reject', enabled: false, note: '' },
+    ] } },
   isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
 };
@@ -204,6 +211,15 @@ export const api: Api = {
     toast({ title: '优选 IP 已更新', description: '仅测 Cloudflare 官方 IP 段，保留前 5 个', tone: 'ok' });
   },
   setSettings: async p => {
+    // same contract as the real backend: whole table validated, stored normalized, errors in Chinese
+    if (p.routing) {
+      const e = validateRouting(p.routing);
+      if (e) throw e;
+      p = { ...p, routing: { cnDirect: p.routing.cnDirect, rules: p.routing.rules.map(r => {
+        const n = normalizeValue(r.kind, r.action, r.value);
+        return { ...r, value: 'value' in n ? n.value : r.value, note: r.note.trim().slice(0, 100) };
+      }) } };
+    }
     Object.assign(state.settings, p); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
   },
