@@ -15,7 +15,7 @@ export const KIND_HINT: Record<RuleKind, string> = {
   domain: '完全一样的域名，例如 www.example.com',
   domainSuffix: '这个域名和它所有子域名，例如 example.com',
   domainKeyword: '域名里包含这段文字，例如 example',
-  ipCidr: '一个 IP 或网段，例如 10.0.0.0/8。按域名访问的连接也会先经远端 DNS（走代理）解析出 IP 再匹配',
+  ipCidr: '一个 IP 或网段，例如 10.0.0.0/8。按域名访问的连接，只有没被域名规则和「国内直连」命中时，才经远端 DNS（走代理）解析出 IP 再匹配；想让某个国内网站走代理，请加域名规则',
   processName: '程序文件名，例如 WeChat.exe',
   processPath: '程序完整路径，例如 C:\\Program Files\\App\\app.exe',
 };

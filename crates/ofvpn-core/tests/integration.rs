@@ -714,12 +714,19 @@ fn process_direct_never_uses_the_cn_resolver_for_other_names() {
     ]);
     assert!(pos(&serde_json::json!({ "domain_suffix": ["corp.example"], "action": "resolve", "server": "dns-cn" }))
         < pos(&serde_json::json!({ "domain_suffix": ["corp.example"], "outbound": "direct" })));
-    // IP rules see real addresses of connections made by name, resolved in the tunnel, and come
-    // before the CN split (a 走代理 CIDR is not taken over by geoip-cn)
+    // Review round 3 item 3: IP rules first match literal-IP destinations before the CN split
+    // (user rules keep priority); connections by name are resolved — in the tunnel — only AFTER
+    // the domain rules and the CN split, so CN sites never wait for the tunnel's resolver.
+    let ip_rule = serde_json::json!({ "ip_cidr": ["203.0.113.0/24"], "outbound": "proxy" });
+    let ips: Vec<usize> = rr.iter().enumerate().filter(|(_, r)| **r == ip_rule).map(|(i, _)| i).collect();
+    assert_eq!(ips.len(), 2, "IP rule in both passes");
     let resolve = pos(&serde_json::json!({ "action": "resolve", "server": "dns-remote" }));
-    let ip = pos(&serde_json::json!({ "ip_cidr": ["203.0.113.0/24"], "outbound": "proxy" }));
+    let cn_resolve = pos(&serde_json::json!({ "rule_set": ["geosite-cn"], "action": "resolve", "server": "dns-cn" }));
     let cn = pos(&serde_json::json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" }));
-    assert!(resolve < ip && ip < cn);
+    assert!(ips[0] < cn_resolve && cn_resolve < cn && cn < resolve && resolve < ips[1]);
+    assert_eq!(rr.iter().filter(|r| r["action"] == "resolve" && r["server"] == "dns-remote").count(), 1);
+    assert!(rr[..cn].iter().all(|r| r["server"] != "dns-remote"), "nothing resolved remotely before the CN split");
+    assert_eq!(c["route"]["final"], "proxy");
     // apps' own DoH / DoT goes into the tunnel before user rules and the CN split
     let doh = rr.iter().position(|r| r["ip_cidr"].as_array().is_some_and(|a| a.iter().any(|x| x == "223.5.5.0/24")) && r["outbound"] == "proxy").unwrap();
     assert!(doh < pos(&serde_json::json!({ "process_name": ["chrome.exe"], "outbound": "direct" })) && doh < cn);
