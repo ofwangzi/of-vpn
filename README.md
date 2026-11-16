@@ -3,6 +3,9 @@
 Windows VPN client: Tauri v2 UI (unprivileged) + a Windows service that runs the **official
 sing-box** core. Local repository only (no remote configured; pushing needs Simon's approval).
 
+> **接手 / 评审先读 [`docs/HANDOVER.md`](docs/HANDOVER.md)**：现状、已知风险、未验证项、
+> 审查建议与构建操作手册。架构与安全设计的权威文档仍是 [`docs/DESIGN.md`](docs/DESIGN.md)。
+
 ```
 crates/ofvpn-core     subscription parsing (share links base64/plain, Clash/mihomo YAML), sing-box
                       config generation, CF optimized IPs, HMAC upload, secrets, kill-switch audit
