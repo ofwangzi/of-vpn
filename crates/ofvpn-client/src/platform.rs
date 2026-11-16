@@ -218,3 +218,19 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
         None => Err("clipboard not available on this platform build".into()),
     }
 }
+
+/// Can this machine send IPv6 traffic to the internet at all?
+///
+/// A UDP `connect` only performs a route lookup — **no packet leaves the machine** — so this
+/// answers "is there a global IPv6 route" without touching the network. A host with only a
+/// link-local / ULA address (or IPv6 switched off on the adapter) fails immediately with
+/// ENETUNREACH, which is exactly the case the tunnel must not pretend to handle: with 使用 IPv6
+/// on, mainland IPv6 destinations are sent `direct` out the physical NIC and every dial dies with
+/// "unreachable network" (seen in the field, 2026-11-16).
+pub fn has_global_ipv6() -> bool {
+    use std::net::UdpSocket;
+    // Any global unicast address works as the probe target: what matters is that a default route
+    // exists, not that this particular host answers (nothing is sent). A documentation-range
+    // address would be filtered by some stacks, so a real public resolver is used.
+    UdpSocket::bind("[::]:0").and_then(|s| s.connect("[2001:4860:4860::8888]:53")).is_ok()
+}

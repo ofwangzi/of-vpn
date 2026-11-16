@@ -5,6 +5,7 @@ import type { Source } from '../data';
 import { demo, type Preview } from '../backend';
 import { AUTO_ID, DOWN_COPY, userMsg } from '../copy';
 import { useApp } from '../store';
+import type { Tok } from '../theme';
 import { Check } from '../screens/Nodes';
 import { TokenField } from '../screens/Settings';
 import { Glass } from './Glass';
@@ -24,7 +25,7 @@ export function MiniSwitch({ checked, onChange, label }: { checked: boolean; onC
 
 const Btn = ({ children, onClick, primary, disabled }: { children: ReactNode; onClick?: () => void; primary?: boolean; disabled?: boolean }) => (
   <button onClick={onClick} disabled={disabled}
-    className={`shrink-0 ${primary ? 'btn-accent h-8 text-[12px]' : 'btn h-8 text-[12px]'}`}>{children}</button>
+    className={`shrink-0 disabled:opacity-50 ${primary ? 'btn-accent h-8 text-[12px]' : 'btn h-8 text-[12px]'}`}>{children}</button>
 );
 
 /** 第三方令牌：存在 Windows 凭据管理器，只能复制，不能在界面上显示明文。 */
@@ -67,9 +68,57 @@ export function UploadKeyField() {
 }
 
 /** 设置 → 订阅：每个订阅源一张实底卡片。自己的永远第一。 */
+/** 编辑订阅：换链接或换正文，id 与开关都不变（配置方案里的引用因此仍然有效）。
+ *  为了安全，这里不显示当前内容——只能整段替换。 */
+function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
+  const { editSource, toast } = useApp();
+  const isUrl = s.origin === 'url';
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    if (!text.trim()) return;
+    setBusy(true);
+    const ok = await editSource(s.id, isUrl ? { url: text.trim() } : { body: text });
+    setBusy(false);
+    if (ok) {
+      toast({ title: `${s.name} 已更新`, description: '线路已按新的内容重建', tone: 'ok' });
+      onClose();
+    }
+  };
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-6" role="dialog" aria-modal="true" aria-label={`编辑 ${s.name}`}
+      onKeyDown={e => { if (e.key === 'Escape') onClose(); }}>
+      <div className="w-full max-w-[540px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--surface)] p-4 shadow-[0_24px_64px_-24px_rgba(0,0,0,0.55)]">
+        <div className="text-[14px] font-semibold">编辑「{s.name}」</div>
+        <div className="mt-1 text-[12px] leading-relaxed text-[var(--muted)]">
+          {isUrl
+            ? '粘贴新的订阅链接。保存后会立刻重新拉取，线路按新内容重建；开关和配置方案里的引用保持不变。'
+            : '粘贴新的线路列表（分享链接或 Clash YAML）。保存后按新内容重建线路；开关和配置方案里的引用保持不变。'}
+          <br />为了安全，这里不显示当前内容，只能整段替换。
+        </div>
+        {isUrl ? (
+          <input autoFocus value={text} onChange={e => setText(e.target.value)} placeholder="https://…"
+            aria-label="新的订阅链接" spellCheck={false}
+            onKeyDown={e => { if (e.key === 'Enter') void save(); }}
+            className="fld mono mt-3 h-9 w-full px-2.5 text-[12.5px] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" />
+        ) : (
+          <textarea autoFocus value={text} onChange={e => setText(e.target.value)} rows={9}
+            placeholder="vless://… 或 Clash YAML" aria-label="新的线路内容" spellCheck={false}
+            className="fld mono mt-3 w-full resize-y px-2.5 py-2 text-[12.5px] leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" />
+        )}
+        <div className="mt-3 flex items-center justify-end gap-2">
+          <Btn onClick={onClose}>取消</Btn>
+          <Btn primary disabled={!text.trim() || busy} onClick={() => void save()}>{busy ? '保存中…' : '保存并更新'}</Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SourceCard({ s }: { s: Source }) {
   const { t, patchSource, removeSource, refreshSource, toast, askConfirm } = useApp();
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: 4,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.surface, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
@@ -80,6 +129,7 @@ export function SourceCard({ s }: { s: Source }) {
         <Tag>{s.format}</Tag>
         <div className="ml-auto flex items-center gap-2">
           {s.origin === 'url' && <Btn disabled={busy} onClick={async () => { setBusy(true); const r = await refreshSource(s.id); setBusy(false); if (r !== undefined) toast({ title: `${s.name} 已更新`, tone: 'ok' }); }}>{busy ? '更新中…' : '立即更新'}</Btn>}
+          <Btn onClick={() => setEditing(true)}>编辑</Btn>
           <MiniSwitch checked={s.enabled} onChange={v => patchSource(s.id, { enabled: v })} label={`启用 ${s.name}`} />
         </div>
       </div>
@@ -98,6 +148,7 @@ export function SourceCard({ s }: { s: Source }) {
         ) : <div className="text-[11.5px] text-[var(--muted)]">粘贴导入的线路（没有订阅链接，不能自动更新）</div>}
         {s.url && (s.own ? <TokenField /> : <CredToken id={s.id} name={s.id} />)}
       </div>
+      {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
       {!s.own && (
         <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-[var(--line)] pt-2.5">
           <Tip content="这条订阅的线路可以自动换线">
@@ -227,9 +278,30 @@ export function AddSubDialog() {
   );
 }
 
+/**
+ * 浮层提示上的按钮：颜色直接来自主题对象，不用 `.btn` 的 CSS 变量。
+ *
+ * 玻璃卡片里的 `backdrop-filter` 子树在换主题时不会重新解析 `var(--surface)`（Chromium 的老
+ * 问题：首帧是浅色、之后切到深色，按钮会一直停在浅色上，白字看不清）。内联颜色是绘制时求值的，
+ * 不走那条缓存路径。
+ */
+function PromptBtn({ children, onClick, primary, disabled, t }: {
+  children: ReactNode; onClick?: () => void; primary?: boolean; disabled?: boolean; t: Tok;
+}) {
+  return (
+    <button onClick={onClick} disabled={disabled}
+      className="h-8 shrink-0 rounded-[var(--r-ctrl)] px-3 text-[12px] font-medium disabled:opacity-50"
+      style={primary
+        ? { background: t.text, color: t.bg }
+        : { background: t.elevated, color: t.text, boxShadow: `inset 0 0 0 1px ${t.line}` }}>
+      {children}
+    </button>
+  );
+}
+
 /** 剪贴板提示：只在窗口获得焦点时读一次；液态玻璃小提示（浮层，不叠在其他玻璃上）。不自动导入。 */
 export function ClipPrompt() {
-  const { clip, dismissClip, takeClip } = useApp();
+  const { clip, dismissClip, takeClip, t } = useApp();
   if (!clip) return null;
   return (
     <div className="pointer-events-auto mt-2" role="status" aria-live="polite">
@@ -239,8 +311,46 @@ export function ClipPrompt() {
             <div className="text-[13px] font-semibold">{clip.kind === 'url' ? '检测到订阅链接，要导入吗？' : clip.kind === 'clash' ? '检测到配置，要导入线路吗？' : '检测到分享链接，要导入吗？'}</div>
             <div className="mono mt-0.5 truncate text-[11px] text-[var(--muted)]">{clip.hint}</div>
           </div>
-          <Btn onClick={dismissClip}>忽略</Btn>
-          <Btn primary onClick={takeClip}>导入</Btn>
+          <PromptBtn t={t} onClick={dismissClip}>忽略</PromptBtn>
+          <PromptBtn t={t} primary onClick={takeClip}>导入</PromptBtn>
+        </div>
+      </Glass>
+    </div>
+  );
+}
+
+/** 深链提示：浏览器里点了 clash:// / ofvpn:// 链接。链接来自网页，所以先问一句再导入。 */
+export function LinkPrompt() {
+  const { linkOffer, acceptLink, dismissLink, toast, t } = useApp();
+  const [busy, setBusy] = useState(false);
+  if (!linkOffer) return null;
+  const go = async () => {
+    setBusy(true);
+    const pv = await acceptLink();
+    setBusy(false);
+    if (pv) {
+      toast({
+        title: `已添加订阅${linkOffer.name ? `「${linkOffer.name}」` : ''}`,
+        description: pv.ok ? `${pv.ok} 条线路` : undefined,
+        tone: 'ok',
+      });
+    }
+  };
+  return (
+    <div className="pointer-events-auto mt-2" role="status" aria-live="polite" data-testid="link-prompt">
+      <Glass w={380} h="auto" r={12} tint="card">
+        <div className="flex w-full items-center gap-3 px-1.5 py-0.5">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-semibold">
+              {linkOffer.own ? '要用这个链接替换你自己的订阅吗？' : '要添加这个订阅吗？'}
+            </div>
+            <div className="mono mt-0.5 truncate text-[11px] text-[var(--muted)]" title={linkOffer.masked}>{linkOffer.masked}</div>
+            <div className="mt-0.5 truncate text-[11px] text-[var(--muted)]">
+              {linkOffer.host}{linkOffer.name ? ` · ${linkOffer.name}` : ''}{linkOffer.own ? ' · 自己的订阅' : ''}
+            </div>
+          </div>
+          <PromptBtn t={t} onClick={() => void dismissLink()}>忽略</PromptBtn>
+          <PromptBtn t={t} primary disabled={busy} onClick={() => void go()}>{busy ? '添加中…' : '添加'}</PromptBtn>
         </div>
       </Glass>
     </div>

@@ -117,6 +117,13 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "ISP_INPUT", msg: "请把地址和端口填完整" },
     ErrorSpec { code: "CF_EMPTY", msg: "没有测到能用的地址，请检查网络后再试" },
     ErrorSpec { code: "SWITCH_FAILED", msg: "没能换到这条线路，它这次用不了" },
+    ErrorSpec { code: "NOT_CONNECTED", msg: "还没有连接。连接后才能看这台电脑上的连接" },
+    ErrorSpec { code: "PROFILE_NAME", msg: "方案名字不能为空，也不要超过 40 个字" },
+    ErrorSpec { code: "NO_SUCH_PROFILE", msg: "没有这个方案" },
+    ErrorSpec { code: "BACKUP_INVALID", msg: "这个备份文件读不了" },
+    ErrorSpec { code: "NO_LINK", msg: "这个链接已经处理过了" },
+    ErrorSpec { code: "IMPORT_TOO_LARGE", msg: "这个订阅太大了（超过 4 MB），请用订阅链接而不是整份内容" },
+    ErrorSpec { code: "BACKUP_WRITE", msg: "备份没能写到磁盘，请检查磁盘空间" },
     ErrorSpec { code: "UNKNOWN", msg: "出了点问题，请再试一次" },
 ];
 

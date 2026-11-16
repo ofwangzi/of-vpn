@@ -13,6 +13,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -135,6 +136,10 @@ pub struct SpeedtestOptions {
     pub download_url: String,
     pub download_timeout_ms: u64,
     pub top: usize,
+    /// Set by the caller to abandon the test (the UI's 取消). Workers stop taking new IPs and the
+    /// two stages return whatever they already have; the caller discards it.
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for SpeedtestOptions {
@@ -148,6 +153,7 @@ impl Default for SpeedtestOptions {
             download_candidates: 15,
             download_url: "https://speed.cloudflare.com/__down?bytes=2000000".into(),
             download_timeout_ms: 6000,
+            cancel: None,
             top: 5,
         }
     }
@@ -176,19 +182,31 @@ pub fn tcp_latency(addr: SocketAddr, timeout: Duration, attempts: u32) -> Option
 pub fn download_speed(url: &str, ip: Ipv4Addr, port: u16, timeout: Duration) -> Result<u64> {
     let resolver = move |_netloc: &str| -> std::io::Result<Vec<SocketAddr>> { Ok(vec![SocketAddr::from((ip, port))]) };
     let agent = ureq::AgentBuilder::new().timeout(timeout).resolver(resolver).redirects(0).build();
-    let start = Instant::now();
+    // Time only the body. Starting the clock before `call()` would charge the TCP handshake and
+    // the TLS handshake (1–3 RTT) to the transfer, which understates fast nodes and makes the
+    // ranking depend on distance rather than throughput.
     let resp = agent.get(url).call().map_err(crate::subscription::redact_ureq)?;
     let mut reader = resp.into_reader().take(64 * 1024 * 1024);
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
+    let mut start: Option<Instant> = None;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => total += n as u64,
+            Ok(n) => {
+                // first byte: the response is flowing, measure from here
+                if start.is_none() {
+                    start = Some(Instant::now());
+                }
+                total += n as u64;
+            }
             Err(_) if total > 0 => break, // timeout mid-body: use what we got
             Err(e) => return Err(e.into()),
         }
     }
+    let Some(start) = start else {
+        return Err(crate::error::Error::Http("speed test returned no body".into()));
+    };
     let secs = start.elapsed().as_secs_f64().max(0.001);
     Ok((total as f64 / secs) as u64)
 }
@@ -223,7 +241,12 @@ fn parallel<T: Send + 'static, R: Send + 'static>(
 pub fn speedtest(ranges: &[Cidr4], opts: &SpeedtestOptions) -> Vec<IpResult> {
     let ips = sample_ips(ranges, opts.samples, &mut rand::thread_rng());
     let (port, to, att) = (opts.port, Duration::from_millis(opts.connect_timeout_ms), opts.tcp_attempts);
+    let stop = opts.cancel.clone();
+    let cancelled = |c: &Option<Arc<AtomicBool>>| c.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
     let mut lat = parallel(ips, opts.concurrency, move |ip| {
+        if cancelled(&stop) {
+            return None;
+        }
         tcp_latency(SocketAddr::from((ip, port)), to, att).map(|d| IpResult {
             ip,
             latency_us: d.as_micros().min(u32::MAX as u128) as u32,
@@ -234,8 +257,12 @@ pub fn speedtest(ranges: &[Cidr4], opts: &SpeedtestOptions) -> Vec<IpResult> {
     let candidates: Vec<IpResult> = lat.iter().take(opts.download_candidates).cloned().collect();
     let url = opts.download_url.clone();
     let dto = Duration::from_millis(opts.download_timeout_ms);
+    let stop = opts.cancel.clone();
     // Download tests run with low concurrency so they don't compete for bandwidth.
     let mut tested = parallel(candidates, 1, move |mut r: IpResult| {
+        if cancelled(&stop) {
+            return None;
+        }
         r.download_bps = download_speed(&url, r.ip, port, dto).ok();
         Some(r)
     });
@@ -303,6 +330,17 @@ pub fn expand(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<Node> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 取消测速: a flag that is already set makes the whole test a no-op — every worker drops its
+    /// IP before connecting, so this neither touches the network nor waits for a timeout.
+    #[test]
+    fn a_cancelled_speedtest_does_no_work() {
+        let ranges = parse_ranges("104.16.0.0/13").unwrap();
+        let opts = SpeedtestOptions { samples: 16, cancel: Some(Arc::new(AtomicBool::new(true))), ..Default::default() };
+        let t = std::time::Instant::now();
+        assert!(speedtest(&ranges, &opts).is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "must not wait for the connect timeout");
+    }
 
     #[test]
     fn bundled_ok() {

@@ -177,6 +177,24 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the accept_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-accept-link",
+          "markdownDescription": "Enables the accept_link command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the apply_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-apply-profile",
+          "markdownDescription": "Enables the apply_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the cancel_test command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-test",
+          "markdownDescription": "Enables the cancel_test command without any pre-configured scope."
+        },
+        {
           "description": "Enables the clear_local_data command without any pre-configured scope.",
           "type": "string",
           "const": "allow-clear-local-data",
@@ -207,6 +225,18 @@
           "markdownDescription": "Enables the clipboard_take command without any pre-configured scope."
         },
         {
+          "description": "Enables the close_all_connections command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-all-connections",
+          "markdownDescription": "Enables the close_all_connections command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the close_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-connection",
+          "markdownDescription": "Enables the close_connection command without any pre-configured scope."
+        },
+        {
           "description": "Enables the connect command without any pre-configured scope.",
           "type": "string",
           "const": "allow-connect",
@@ -219,16 +249,46 @@
           "markdownDescription": "Enables the copy_source_url command without any pre-configured scope."
         },
         {
+          "description": "Enables the delete_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-delete-profile",
+          "markdownDescription": "Enables the delete_profile command without any pre-configured scope."
+        },
+        {
           "description": "Enables the disconnect command without any pre-configured scope.",
           "type": "string",
           "const": "allow-disconnect",
           "markdownDescription": "Enables the disconnect command without any pre-configured scope."
         },
         {
+          "description": "Enables the dismiss_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-dismiss-link",
+          "markdownDescription": "Enables the dismiss_link command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the export_backup command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-export-backup",
+          "markdownDescription": "Enables the export_backup command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_chrome command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-chrome",
           "markdownDescription": "Enables the get_chrome command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_connections command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-connections",
+          "markdownDescription": "Enables the get_connections command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-logs",
+          "markdownDescription": "Enables the get_logs command without any pre-configured scope."
         },
         {
           "description": "Enables the get_state command without any pre-configured scope.",
@@ -247,6 +307,12 @@
           "type": "string",
           "const": "allow-hide-window",
           "markdownDescription": "Enables the hide_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the import_backup command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-import-backup",
+          "markdownDescription": "Enables the import_backup command without any pre-configured scope."
         },
         {
           "description": "Enables the import_source command without any pre-configured scope.",
@@ -297,6 +363,12 @@
           "markdownDescription": "Enables the remove_source command without any pre-configured scope."
         },
         {
+          "description": "Enables the rename_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-rename-profile",
+          "markdownDescription": "Enables the rename_profile command without any pre-configured scope."
+        },
+        {
           "description": "Enables the repair_service command without any pre-configured scope.",
           "type": "string",
           "const": "allow-repair-service",
@@ -339,6 +411,12 @@
           "markdownDescription": "Enables the save_isp command without any pre-configured scope."
         },
         {
+          "description": "Enables the save_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-profile",
+          "markdownDescription": "Enables the save_profile command without any pre-configured scope."
+        },
+        {
           "description": "Enables the save_upload_key command without any pre-configured scope.",
           "type": "string",
           "const": "allow-save-upload-key",
@@ -361,6 +439,24 @@
           "type": "string",
           "const": "allow-set-source",
           "markdownDescription": "Enables the set_source command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the accept_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-accept-link",
+          "markdownDescription": "Denies the accept_link command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the apply_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-apply-profile",
+          "markdownDescription": "Denies the apply_profile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_test command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-test",
+          "markdownDescription": "Denies the cancel_test command without any pre-configured scope."
         },
         {
           "description": "Denies the clear_local_data command without any pre-configured scope.",
@@ -393,6 +489,18 @@
           "markdownDescription": "Denies the clipboard_take command without any pre-configured scope."
         },
         {
+          "description": "Denies the close_all_connections command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-all-connections",
+          "markdownDescription": "Denies the close_all_connections command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the close_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-connection",
+          "markdownDescription": "Denies the close_connection command without any pre-configured scope."
+        },
+        {
           "description": "Denies the connect command without any pre-configured scope.",
           "type": "string",
           "const": "deny-connect",
@@ -405,16 +513,46 @@
           "markdownDescription": "Denies the copy_source_url command without any pre-configured scope."
         },
         {
+          "description": "Denies the delete_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-delete-profile",
+          "markdownDescription": "Denies the delete_profile command without any pre-configured scope."
+        },
+        {
           "description": "Denies the disconnect command without any pre-configured scope.",
           "type": "string",
           "const": "deny-disconnect",
           "markdownDescription": "Denies the disconnect command without any pre-configured scope."
         },
         {
+          "description": "Denies the dismiss_link command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-dismiss-link",
+          "markdownDescription": "Denies the dismiss_link command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the export_backup command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-export-backup",
+          "markdownDescription": "Denies the export_backup command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_chrome command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-chrome",
           "markdownDescription": "Denies the get_chrome command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_connections command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-connections",
+          "markdownDescription": "Denies the get_connections command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_logs command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-logs",
+          "markdownDescription": "Denies the get_logs command without any pre-configured scope."
         },
         {
           "description": "Denies the get_state command without any pre-configured scope.",
@@ -433,6 +571,12 @@
           "type": "string",
           "const": "deny-hide-window",
           "markdownDescription": "Denies the hide_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the import_backup command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-import-backup",
+          "markdownDescription": "Denies the import_backup command without any pre-configured scope."
         },
         {
           "description": "Denies the import_source command without any pre-configured scope.",
@@ -483,6 +627,12 @@
           "markdownDescription": "Denies the remove_source command without any pre-configured scope."
         },
         {
+          "description": "Denies the rename_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-rename-profile",
+          "markdownDescription": "Denies the rename_profile command without any pre-configured scope."
+        },
+        {
           "description": "Denies the repair_service command without any pre-configured scope.",
           "type": "string",
           "const": "deny-repair-service",
@@ -523,6 +673,12 @@
           "type": "string",
           "const": "deny-save-isp",
           "markdownDescription": "Denies the save_isp command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_profile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-profile",
+          "markdownDescription": "Denies the save_profile command without any pre-configured scope."
         },
         {
           "description": "Denies the save_upload_key command without any pre-configured scope.",

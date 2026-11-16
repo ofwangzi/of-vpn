@@ -23,6 +23,12 @@ pub fn body(ips: &[Ipv4Addr]) -> Vec<u8> {
 
 pub fn sign(key_hex: &Secret, ts: u64, nonce: &str, body: &[u8]) -> Result<String> {
     let key = hex::decode(key_hex.expose().trim()).map_err(|_| Error::Invalid("upload key must be hex".into()))?;
+    // HMAC accepts an empty (or any length) key, so an unset key produced a perfectly "valid"
+    // signature that the server could only reject as 403 — the user saw "server returned HTTP 403"
+    // instead of "the upload key is not set". The key is 32 bytes (64 hex characters).
+    if key.len() != 32 {
+        return Err(Error::Invalid("upload key must be 32 bytes of hex (64 characters)".into()));
+    }
     let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| Error::Invalid("bad upload key".into()))?;
     mac.update(format!("{ts}\n{nonce}\n").as_bytes());
     mac.update(body);
@@ -101,6 +107,15 @@ mod tests {
         let n = new_nonce();
         assert_eq!(n.len(), 32);
         assert!(n.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    /// An unset key used to sign with an empty HMAC key and fail as "HTTP 403" at the server.
+    #[test]
+    fn rejects_a_key_of_the_wrong_length() {
+        let body = br#"{"ips":["104.16.1.1"]}"#;
+        assert!(sign(&Secret::new(String::new()), 1, &"0".repeat(32), body).is_err());
+        assert!(sign(&Secret::new("ab".repeat(16)), 1, &"0".repeat(32), body).is_err());
+        assert!(sign(&Secret::new("ab".repeat(32)), 1, &"0".repeat(32), body).is_ok());
     }
 
     #[test]

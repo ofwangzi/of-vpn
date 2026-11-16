@@ -11,12 +11,14 @@ import { Check } from './Nodes';
 import { Tip } from '../ui/shared';
 import { Panel, Row, VersionStatus } from '../ui/Win';
 import { summary } from './rulesModel';
+import { ProfilesPanel } from './Profiles';
+import { BackupPanel } from './Backup';
 import { DnsPanel, ServicePanel, TrafficPanel } from './TrafficPanels';
 
 const MASK = '••••••••••••••••';
 /** Our own subscription URL: masked by default; "显示" fetches it from the secret store (DecryptedText). */
 export function TokenField() {
-  const { revealOwn, toast } = useApp();
+  const { revealOwn, copySource, toast } = useApp();
   const [token, setToken] = useState<string | null>(null);
   const shown = token !== null;
   const setShown = async (v: boolean) => {
@@ -34,12 +36,16 @@ export function TokenField() {
               characters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" encryptedClassName="text-[var(--warn)]" />}
       </span>
       <button onClick={() => setShown(!shown)} className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">{shown ? '隐藏' : '显示'}</button>
+      {/* 自己的订阅原来只能看不能一键复制（第三方那条有「复制」）：从凭据管理器取出真链接，
+          30 秒后自动从剪贴板清除，并让剪贴板提示忽略这次复制。 */}
+      <button onClick={async () => { if ((await copySource('own')) !== undefined) toast({ title: '订阅链接已复制', description: '30 秒后从剪贴板清除', tone: 'ok' }); }}
+        className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">复制</button>
     </div>
   );
 }
 
 export default function Settings() {
-  const { t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service, syncSub, setSyncSub, hasUploadKey, runTest, test, cfIps, setPage, routing } = useApp();
+  const { t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service, syncSub, setSyncSub, hasUploadKey, runTest, cancelTest, test, cfIps, setPage, routing } = useApp();
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: rCtrl,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
@@ -52,6 +58,10 @@ export default function Settings() {
           <div className="px-0.5 pt-0.5 text-[11.5px] leading-relaxed text-[var(--muted)]">自己的订阅固定在第一位。别人的订阅只导入线路。{DOWN_COPY}</div>
         </div>
       </Panel>
+
+      <ProfilesPanel />
+
+      <BackupPanel />
 
       <Panel title="行为">
         <Row label={<Tip content="开机后在托盘里打开 ofVPN"><span><Check label="开机启动" checked={autostart} onChange={setAutostart} /></span></Tip>} />
@@ -105,7 +115,7 @@ export default function Settings() {
               options={[{ value: 'off', label: '关闭' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }]}
               accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel="定时测速" />
             <Tip content="现在测一次，结果留在这台电脑上">
-              <button type="button" onClick={runTest} disabled={test === 'running'} className="btn h-8 text-[12px] disabled:opacity-50">{test === 'running' ? '测速中…' : '立即测速'}</button>
+              <button type="button" onClick={test === 'running' ? cancelTest : runTest} className="btn h-8 text-[12px]">{test === 'running' ? '取消测速' : '立即测速'}</button>
             </Tip>
           </div>
         </Row>

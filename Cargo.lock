@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "ofvpn-app"
-version = "0.1.0"
+version = "0.2.5"
 dependencies = [
  "log",
  "ofvpn-client",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "ofvpn-cli"
-version = "0.1.0"
+version = "0.2.5"
 dependencies = [
  "ofvpn-core",
  "serde_json",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "ofvpn-client"
-version = "0.1.0"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2173,11 +2173,12 @@ dependencies = [
 
 [[package]]
 name = "ofvpn-core"
-version = "0.1.0"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "hex",
  "hmac",
+ "libc",
  "log",
  "percent-encoding",
  "rand",
@@ -2193,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "ofvpn-service"
-version = "0.1.0"
+version = "0.2.5"
 dependencies = [
  "hex",
  "log",

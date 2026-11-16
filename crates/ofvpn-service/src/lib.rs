@@ -8,12 +8,16 @@
 //!   ([`pipe`]) and a 0600 Unix socket for development on Linux.
 //! * [`winsvc`] — Windows service entry, install/migrate/uninstall (needs real-Windows testing).
 //! * [`acl`] — install-directory protection: Program Files only, hardened + verified ACLs.
+//! * [`logging`] — the service's log file (`core-data\service.log`); without it every `log::`
+//!   call in this crate went nowhere.
 
 pub mod acl;
 pub mod conns;
 pub mod fwplan;
+pub mod logging;
 pub mod server;
 pub mod supervisor;
+mod policy;
 
 #[cfg(windows)]
 pub mod pipe;

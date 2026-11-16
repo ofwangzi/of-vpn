@@ -22,7 +22,8 @@
 use crate::rules;
 use crate::singbox::{PRIVATE_DNS_SUFFIXES, TAG_AUTO, TAG_DIRECT, TAG_PROXY};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
 /// DNS server types that never send a query anywhere.
 const OFFLINE_DNS_TYPES: &[&str] = &["fakeip", "hosts"];
@@ -37,40 +38,19 @@ const DNS_ACTION_KEYS: &[&str] = &[
 
 /// Returns a list of violated invariants (empty = OK).
 pub fn audit(config: &Value) -> Vec<String> {
-    let mut v = audit_inbounds(config);
-    // Insecure = certificate verification off, or a protocol without its own encryption
-    // (VLESS) running without TLS/Reality.
-    let insecure: Vec<&Value> = config["outbounds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|o| o["tls"]["insecure"] == true || (o["type"] == "vless" && o["tls"]["enabled"] != true))
-        .map(|o| &o["tag"])
-        .collect();
-    for ob in config["outbounds"].as_array().into_iter().flatten() {
-        let ty = ob["type"].as_str().unwrap_or("");
-        if ty == "urltest" || ty == "selector" {
-            let members = ob["outbounds"].as_array().cloned().unwrap_or_default();
-            if members.iter().any(|m| m == TAG_DIRECT || m == "block") {
-                v.push(format!("group {} contains direct/block", ob["tag"]));
-            }
-        }
-        // Insecure (skip-verify or plaintext) nodes may exist only when the user allowed them for
-        // a third-party source, and must never be picked automatically.
-        if ob["tag"] == TAG_AUTO {
-            let members = ob["outbounds"].as_array().cloned().unwrap_or_default();
-            if members.iter().any(|m| insecure.contains(&m)) {
-                v.push("group auto contains an insecure outbound".into());
-            }
-        }
-    }
+    audit_with(config, false)
+}
+
+/// [`audit`] with the user's explicit 允许局域网连接 choice. `allow_lan` only relaxes one thing:
+/// the mixed (system-proxy) listener may bind the wildcard address so phones / consoles on the
+/// LAN can use it. The TUN inbound and the clash_api stay loopback-only, and a specific LAN
+/// address is still refused (that would silently expose the proxy to one network only).
+pub fn audit_with(config: &Value, allow_lan: bool) -> Vec<String> {
+    let mut v = audit_inbounds(config, allow_lan);
+    v.extend(audit_outbounds(config));
     let fin = config["route"]["final"].as_str().unwrap_or("");
-    if fin == TAG_DIRECT || fin.is_empty() {
-        v.push("route.final is direct/empty".into());
-    }
-    let proxy = config["outbounds"].as_array().and_then(|a| a.iter().find(|o| o["tag"] == TAG_PROXY));
-    if proxy.map(|p| p["default"] != TAG_AUTO).unwrap_or(true) {
-        v.push("selector proxy missing or not defaulting to auto".into());
+    if !OutboundGraph::new(config).tunnel(fin, false) {
+        v.push("route.final does not resolve exclusively to tunnel outbounds".into());
     }
     v.extend(audit_routes(config));
     v.extend(audit_dns_routing(config));
@@ -78,15 +58,97 @@ pub fn audit(config: &Value) -> Vec<String> {
     v
 }
 
+/// Resolve identities, rather than trusting names such as `direct` or `auto`. The depth bound
+/// also rejects cycles / attacker-controlled deep chains without risking a stack overflow.
+struct OutboundGraph<'a> {
+    nodes: HashMap<&'a str, &'a Value>,
+}
+
+impl<'a> OutboundGraph<'a> {
+    fn new(config: &'a Value) -> Self {
+        Self { nodes: config["outbounds"].as_array().into_iter().flatten()
+            .filter_map(|o| o["tag"].as_str().map(|tag| (tag, o))).collect() }
+    }
+
+    fn tunnel(&self, tag: &str, secure_only: bool) -> bool {
+        self.walk(tag, secure_only, &mut HashSet::new(), 0)
+    }
+
+    fn walk(&self, tag: &str, secure_only: bool, seen: &mut HashSet<String>, depth: usize) -> bool {
+        if depth >= 32 || !seen.insert(tag.to_string()) {
+            return false;
+        }
+        let result = self.nodes.get(tag).is_some_and(|o| {
+            let ty = o["type"].as_str().unwrap_or("");
+            let secure = o["tls"]["insecure"] != true && (ty != "vless" || o["tls"]["enabled"] == true);
+            if secure_only && !secure {
+                return false;
+            }
+            let members_ok = if matches!(ty, "selector" | "urltest") {
+                o["outbounds"].as_array().is_some_and(|members| !members.is_empty()
+                    && members.iter().all(|m| m.as_str().is_some_and(|t| self.walk(t, secure_only, seen, depth + 1))))
+            } else {
+                matches!(ty, "vless" | "hysteria2" | "vmess" | "trojan" | "shadowsocks" | "tuic")
+                    || (matches!(ty, "socks" | "http") && o["detour"].is_string())
+            };
+            members_ok && match o.get("detour") {
+                None => true,
+                Some(d) => d.as_str().is_some_and(|t| self.walk(t, secure_only, seen, depth + 1)),
+            }
+        });
+        seen.remove(tag);
+        result
+    }
+}
+
+pub fn audit_outbounds(config: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut tags = HashSet::new();
+    let graph = OutboundGraph::new(config);
+    for o in config["outbounds"].as_array().into_iter().flatten() {
+        let Some(tag) = o["tag"].as_str().filter(|t| !t.is_empty()) else {
+            errors.push("outbound has no nonempty tag".into());
+            continue;
+        };
+        if !tags.insert(tag) {
+            errors.push(format!("duplicate outbound tag {tag}"));
+        }
+        let ty = o["type"].as_str().unwrap_or("");
+        if (ty == "direct" && tag != TAG_DIRECT) || (tag == TAG_DIRECT && ty != "direct") || (ty == "direct" && o.get("detour").is_some()) {
+            errors.push("direct outbound must have its sole canonical tag and no detour".into());
+        }
+        if matches!(ty, "selector" | "urltest") && !graph.tunnel(tag, false) {
+            errors.push(format!("group {tag} has a direct, unknown or cyclic outbound"));
+        }
+        if tag == TAG_AUTO && (ty != "urltest" || !graph.tunnel(tag, true)) {
+            errors.push("group auto contains an insecure, direct, unknown or cyclic outbound".into());
+        }
+        if ty == "selector" {
+            let default = o["default"].as_str();
+            if !default.is_some_and(|d| o["outbounds"].as_array().is_some_and(|m| m.iter().any(|x| x == d))) {
+                errors.push(format!("selector {tag} has no valid explicit default"));
+            }
+        }
+        if o.get("detour").is_some() && !graph.tunnel(tag, false) {
+            errors.push(format!("outbound {tag} has an unsafe detour"));
+        }
+    }
+    if !graph.nodes.get(TAG_PROXY).is_some_and(|o| o["type"] == "selector") {
+        errors.push("selector proxy missing".into());
+    }
+    errors
+}
+
 /// Inbound types a config may have (P0-2): TUN and the system-proxy listener.
 const ALLOWED_INBOUNDS: &[&str] = &["tun", "mixed"];
 
 /// Inbounds: at least one; at most one TUN, which must keep `auto_route` + `strict_route`; any
 /// listening inbound binds a loopback IP literal (127.0.0.0/8 or ::1) — never 0.0.0.0, ::, a
-/// LAN address or a host name — and never asks the SYSTEM-privileged core to set a system proxy.
+/// LAN address or a host name — unless `allow_lan` is set (then only the mixed listener may bind
+/// the wildcard address) — and never asks the SYSTEM-privileged core to set a system proxy.
 /// No TUN at all = "system proxy only": allowed, but without the kernel-level kill switch (the
 /// service does not arm WFP for it; see `ofvpn-service` supervisor).
-pub fn audit_inbounds(config: &Value) -> Vec<String> {
+pub fn audit_inbounds(config: &Value, allow_lan: bool) -> Vec<String> {
     let mut v = Vec::new();
     let inbounds: Vec<&Value> = config["inbounds"].as_array().into_iter().flatten().collect();
     if inbounds.is_empty() {
@@ -112,10 +174,31 @@ pub fn audit_inbounds(config: &Value) -> Vec<String> {
             continue;
         }
         if ty == "tun" {
+            // The kill switch permits the TUN's own addresses as "the tunnel" (fwplan `tun_nets` →
+            // `Cond::LocalAddr`). A broad prefix here would permit every destination and turn the
+            // catch-all block into a no-op: a config with `address: ["0.0.0.0/0"]` would report
+            // "protected" while allowing everything. Only interface-sized prefixes on private /
+            // unique-local ranges are accepted.
+            // A missing/empty list is not an escalation: sing-box falls back to its own private
+            // default (172.18.0.1/30) and `fwplan::tun_nets` then emits no permit rule at all
+            // (fail closed). Only explicit values are checked.
+            let addrs = i["address"].as_array().cloned().unwrap_or_default();
+            for a in &addrs {
+                let parsed = a.as_str().and_then(|s| {
+                    let (ip, prefix) = s.split_once('/')?;
+                    Some((ip.trim().parse::<IpAddr>().ok()?, prefix.trim().parse::<u8>().ok()?))
+                });
+                match parsed {
+                    Some((ip, prefix)) if tun_addr_ok(ip, prefix) => {}
+                    _ => v.push(format!("tun address {a} is not a usable interface address")),
+                }
+            }
             continue;
         }
         match i["listen"].as_str().map(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()) {
             Some(Ok(ip)) if ip.is_loopback() => {}
+            // 允许局域网连接: wildcard only, only for the mixed listener, only when asked for.
+            Some(Ok(ip)) if allow_lan && ty == "mixed" && ip.is_unspecified() => {}
             Some(_) => v.push(format!("inbound {tag} listens on {}, not loopback", i["listen"])),
             None => v.push(format!("inbound {tag} has no explicit loopback listen address")),
         }
@@ -129,13 +212,30 @@ pub fn audit_inbounds(config: &Value) -> Vec<String> {
     v
 }
 
+/// Is this a plausible TUN interface address? Private / unique-local, and a prefix narrow enough
+/// that permitting it cannot stand in for "everything" (a /24 or /112 and up, i.e. at most 256
+/// addresses on the interface itself).
+fn tun_addr_ok(ip: IpAddr, prefix: u8) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            (24..=32).contains(&prefix) && !v4.is_unspecified() && !v4.is_multicast() && (v4.is_private() || v4.is_link_local())
+        }
+        IpAddr::V6(v6) => {
+            (112..=128).contains(&prefix)
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (v6.is_unique_local() || v6.is_unicast_link_local())
+        }
+    }
+}
+
 /// DNS packets must never leave `direct`: the first rule that can send traffic direct has to
 /// come after a `protocol: dns` rule that either hijacks DNS (answered by sing-box's own DNS,
 /// see [`audit_dns`]) or routes it into a tunnel outbound (hijack switched off). Sniffing must
 /// come first so the protocol is known.
 pub fn audit_dns_routing(config: &Value) -> Vec<String> {
-    let outbounds: Vec<&Value> = config["outbounds"].as_array().into_iter().flatten().collect();
-    let tunnel = |tag: &str| outbounds.iter().any(|o| o["tag"] == tag && !matches!(o["type"].as_str(), Some("direct" | "block" | "dns")));
+    let graph = OutboundGraph::new(config);
+    let tunnel = |tag: &str| graph.tunnel(tag, false);
     let mut sniffed = false;
     for r in config["route"]["rules"].as_array().into_iter().flatten() {
         if r["action"] == "sniff" && r.as_object().is_some_and(|o| o.len() == 1) {
@@ -224,9 +324,8 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
     let mut v = Vec::new();
     let dns = &config["dns"];
     let outbounds: Vec<&Value> = config["outbounds"].as_array().into_iter().flatten().collect();
-    let tunnel_outbound = |tag: &str| {
-        outbounds.iter().any(|o| o["tag"] == tag && !matches!(o["type"].as_str(), Some("direct" | "block" | "dns")))
-    };
+    let graph = OutboundGraph::new(config);
+    let tunnel_outbound = |tag: &str| graph.tunnel(tag, false);
     let mut outside: HashSet<String> = HashSet::new();
     let mut known: HashSet<String> = HashSet::new();
     for s in dns["servers"].as_array().into_iter().flatten() {

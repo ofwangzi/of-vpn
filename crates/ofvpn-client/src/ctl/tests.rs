@@ -31,8 +31,8 @@ impl CoreBackend for FakeSvc {
     fn call(&self, req: &Request) -> Result<Response, String> {
         Ok(match req {
             Request::Ping => Response::Pong { service_version: "test".into() },
-            Request::Start { config } => {
-                ofvpn_service::supervisor::validate_config(config, &self.rules)?;
+            Request::Start { config, allow_lan } => {
+                ofvpn_service::supervisor::validate_config(config, &self.rules, *allow_lan)?;
                 self.started.lock().unwrap().push(config.clone());
                 Response::Error { message: "fake service: validated, not started".into() }
             }
@@ -40,12 +40,189 @@ impl CoreBackend for FakeSvc {
                 self.stops.fetch_add(1, Ordering::SeqCst);
                 Response::Status(CoreStatus::default())
             }
+            Request::Logs { .. } => Response::Logs {
+                lines: vec!["2026-11-15 10:00:00Z INFO  ofvpn_service::core: started".into()],
+                path: "C:\\ProgramData\\ofVPN\\core-data\\service.log".into(),
+                truncated: true,
+            },
             _ => Response::Status(CoreStatus::default()),
         })
     }
     fn install(&self) -> Result<(), String> {
         Err("no install in tests".into())
     }
+}
+
+/// The log tail comes from the service (the client cannot read `core-data` itself) and is
+/// available whether or not the tunnel is up — the reason it is down is what the user needs.
+#[test]
+fn logs_are_asked_from_the_service() {
+    let d = tmp("logs");
+    let (ctl, _, _) = mk(&d);
+    let l = ctl.logs(200).unwrap();
+    assert_eq!(l.lines.len(), 1);
+    assert!(l.lines[0].contains("ofvpn_service::core"));
+    assert!(l.path.ends_with("service.log"));
+    assert!(l.truncated);
+}
+
+#[test]
+fn cancelled_start_cannot_stop_the_next_connection() {
+    use std::sync::Condvar;
+    struct Gated {
+        service: RunningSvc,
+        first: (Mutex<bool>, Condvar),
+        starts: AtomicUsize,
+        trace: Mutex<Vec<&'static str>>,
+    }
+    impl CoreBackend for Gated {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            match req {
+                Request::Start { .. } => {
+                    self.trace.lock().unwrap().push("start");
+                    let response = self.service.call(req)?;
+                    if self.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let (lock, cv) = &self.first;
+                        let mut released = lock.lock().unwrap();
+                        while !*released { released = cv.wait(released).unwrap(); }
+                    }
+                    Ok(response)
+                }
+                Request::Stop => {
+                    self.trace.lock().unwrap().push("stop");
+                    self.service.call(req)
+                }
+                _ => self.service.call(req),
+            }
+        }
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn install(&self) -> Result<(), String> { Ok(()) }
+    }
+    let d = tmp("cancelled-start");
+    let service = Arc::new(Gated {
+        service: RunningSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]), status: Mutex::new(CoreStatus::default()), install: Mutex::new(Ok(())), installs: AtomicUsize::new(0) },
+        first: (Mutex::new(false), Condvar::new()), starts: AtomicUsize::new(0), trace: Mutex::new(vec![]),
+    });
+    let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
+        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) }, service.clone(), Arc::new(Sink::default()));
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.connect();
+    wait_for("first start is waiting for its response", || service.starts.load(Ordering::SeqCst) == 1);
+    assert!(ctl.connection_ops.try_lock().is_err(), "cleanup must share the operation lock");
+    let old_disconnect = { let ctl = ctl.clone(); std::thread::spawn(move || ctl.disconnect()) };
+    wait_for("disconnect intent is visible", || ctl.state().conn == "off");
+    ctl.connect();
+    {
+        let (lock, cv) = &service.first;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    old_disconnect.join().unwrap();
+    wait_for("new connection is on", || ctl.state().conn == "on");
+    assert!(service.service.status.lock().unwrap().running);
+    assert_eq!(*service.trace.lock().unwrap(), ["start", "stop", "start"], "old cleanup must precede the new Start");
+    ctl.disconnect();
+}
+
+#[test]
+fn failed_start_does_not_claim_off_when_firewall_cleanup_failed() {
+    struct Cleanup {
+        blocked: std::sync::atomic::AtomicBool,
+    }
+    impl CoreBackend for Cleanup {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            Ok(match req {
+                Request::Ping => Response::Pong { service_version: "test".into() },
+                Request::Start { .. } => Response::Error { message: "injected launch failure".into() },
+                Request::Stop if self.blocked.load(Ordering::SeqCst) => Response::Status(CoreStatus {
+                    wanted: true, protected: true, ..Default::default()
+                }),
+                _ => Response::Status(CoreStatus::default()),
+            })
+        }
+        fn install(&self) -> Result<(), String> { Ok(()) }
+    }
+    let d = tmp("failed-start-cleanup");
+    let service = Arc::new(Cleanup { blocked: std::sync::atomic::AtomicBool::new(true) });
+    let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
+        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) }, service.clone(), Arc::new(Sink::default()));
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.connect();
+    wait_for("failed cleanup remains recoverable", || ctl.state().conn == "down");
+    service.blocked.store(false, Ordering::SeqCst);
+    ctl.disconnect();
+    assert_eq!(ctl.state().conn, "off");
+}
+
+#[test]
+fn explicitly_allowed_manual_only_source_connects_without_auto() {
+    let d = tmp("manual-only");
+    let (ctl, _, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443?allowInsecure=1#Manual", false, None).unwrap();
+    let source = ctl.state().sources[0].id.clone();
+    ctl.set_source(&source, &json!({"allowInsecure":true})).unwrap();
+    ctl.select_node(Some("Manual".into())).unwrap();
+    let (config, _, _) = ctl.build_config("127.0.0.1:9090").unwrap();
+    ofvpn_service::supervisor::validate_config(&config, &d.join("install/rules"), false).unwrap();
+    if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("client-manual-only.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    }
+    assert!(!config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "auto"));
+    assert_eq!(ctl.select_node(None).unwrap_err().code, "NO_AUTO_LINES");
+    assert_eq!(ctl.state().selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn failed_backup_write_restores_previous_secrets_and_settings() {
+    #[derive(Clone, Default)]
+    struct Fallible {
+        values: Arc<Mutex<BTreeMap<String, Secret>>>,
+        fail: Arc<Mutex<Option<String>>>,
+    }
+    impl SecretStore for Fallible {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> { Ok(self.values.lock().unwrap().get(key).cloned()) }
+        fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> {
+            let mut fail = self.fail.lock().unwrap();
+            if fail.as_deref() == Some(key) {
+                *fail = None;
+                return Err(ofvpn_core::error::Error::Secret("injected write failure".into()));
+            }
+            self.values.lock().unwrap().insert(key.into(), value.clone()); Ok(())
+        }
+        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> { self.values.lock().unwrap().remove(key); Ok(()) }
+    }
+    let d = tmp("backup-rollback");
+    let small = Fallible::default();
+    small.set(&key_url(OWN), &Secret::new("https://old.example/sub")).unwrap();
+    small.set(keys::UPLOAD_KEY, &Secret::new("old-key")).unwrap();
+    let svc = Arc::new(FakeSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]), stops: AtomicUsize::new(0) });
+    let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
+        Secrets { small: Box::new(small.clone()), big: Box::new(FileStore::new(d.join("big.json"))) }, svc, Arc::new(Sink::default()));
+    let original_body = "trojan://old-dummy@198.51.100.9:443#Old";
+    ctl.secrets.big.set(&key_body("inline"), &Secret::new(original_body)).unwrap();
+    let settings = Settings { sources: vec![SourceMeta { id: OWN.into(), ..Default::default() }, SourceMeta { id: "inline".into(), origin: "inline".into(), ..Default::default() }], ..Default::default() };
+    ctl.lock().settings = settings.clone();
+    settings.save(&d.join("cfg/settings.json")).unwrap();
+    let text = backup::Backup::new(settings.clone(), backup::BackupSecrets {
+        urls: BTreeMap::from([(OWN.into(), "https://new.example/sub".into())]),
+        bodies: BTreeMap::from([("inline".into(), "trojan://new-dummy@198.51.100.10:443#New".into())]),
+        upload_key: Some("new-key".into()), ..Default::default()
+    }).to_json();
+    *small.fail.lock().unwrap() = Some(keys::UPLOAD_KEY.into());
+    assert_eq!(ctl.import_backup(&text).unwrap_err().code, "BACKUP_WRITE");
+    assert_eq!(small.get(&key_url(OWN)).unwrap().unwrap().expose(), "https://old.example/sub");
+    assert_eq!(small.get(keys::UPLOAD_KEY).unwrap().unwrap().expose(), "old-key");
+    assert_eq!(ctl.secrets.big.get(&key_body("inline")).unwrap().unwrap().expose(), original_body);
+    assert_eq!(ctl.lock().settings, settings);
+    assert_eq!(Settings::load(&d.join("cfg/settings.json")), settings);
+
+    // A settings-file replacement failure must roll back the secret stores too.
+    std::fs::remove_file(d.join("cfg/settings.json")).unwrap();
+    std::fs::create_dir(d.join("cfg/settings.json")).unwrap();
+    assert_eq!(ctl.import_backup(&text).unwrap_err().code, "BACKUP_WRITE");
+    assert_eq!(small.get(&key_url(OWN)).unwrap().unwrap().expose(), "https://old.example/sub");
+    assert_eq!(ctl.lock().settings, settings);
 }
 
 fn mk(dir: &std::path::Path) -> (Ctl, Arc<Sink>, Arc<FakeSvc>) {
@@ -500,13 +677,15 @@ struct RunningSvc {
     installs: AtomicUsize,
 }
 impl CoreBackend for RunningSvc {
+    fn is_ready(&self, _: &ClashClient) -> bool {
+        self.status.lock().unwrap().running
+    }
     fn call(&self, req: &Request) -> Result<Response, String> {
         Ok(match req {
             Request::Ping => Response::Pong { service_version: "test".into() },
-            Request::Start { config } => {
-                ofvpn_service::supervisor::validate_config(config, &self.rules)?;
+            Request::Start { config, allow_lan } => {
+                ofvpn_service::supervisor::validate_config(config, &self.rules, *allow_lan)?;
                 self.started.lock().unwrap().push(config.clone());
-                fake_clash(config["experimental"]["clash_api"]["external_controller"].as_str().unwrap());
                 let st = CoreStatus { running: true, wanted: true, ..Default::default() };
                 *self.status.lock().unwrap() = st.clone();
                 Response::Status(st)
@@ -522,20 +701,6 @@ impl CoreBackend for RunningSvc {
         self.installs.fetch_add(1, Ordering::SeqCst);
         self.install.lock().unwrap().clone()
     }
-}
-
-fn fake_clash(addr: &str) {
-    use std::io::{Read, Write};
-    let l = std::net::TcpListener::bind(addr).unwrap();
-    std::thread::spawn(move || {
-        for mut s in l.incoming().flatten() {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
-            let body = r#"{"version":"1.14.4","now":null,"history":[]}"#;
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        }
-    });
 }
 
 fn free_port() -> u16 {
@@ -705,4 +870,346 @@ fn stale_system_proxy_is_restored_on_start() {
     ctl.spawn_scheduler();
     wait_for("restored", || !path.exists());
     assert_eq!(sys.read().unwrap(), ProxyState { flags: DIRECT, ..Default::default() });
+}
+
+/// 配置方案 restores the whole setup — which subscriptions, which line, which rules, which
+/// takeover mode — and stops being "current" as soon as anything in it changes.
+#[test]
+fn a_profile_round_trips_the_whole_setup() {
+    let d = tmp("profiles");
+    let (ctl, _, _) = mk(&d);
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+        g.settings.upsert_source(SourceMeta { id: "t1".into(), enabled: false, ..Default::default() });
+        g.settings.routing.cn_direct = false;
+        g.settings.traffic = TrafficSettings { mode: Mode::Proxy, proxy_port: 20808, ..TrafficSettings::default() };
+    }
+    ctl.save_profile("家里", None).unwrap();
+    let id = ctl.state().profiles[0].id.clone();
+    assert_eq!(ctl.state().active_profile.as_deref(), Some(id.as_str()), "a fresh snapshot is 当前");
+    assert_eq!(ctl.state().profiles[0].sources, vec![OWN.to_string()], "only enabled sources");
+
+    // change everything the profile covers
+    ctl.set_settings(&json!({"routing": {"cnDirect": true}})).unwrap();
+    ctl.set_settings(&json!({"traffic": {"mode": "tun", "proxyPort": 17890}})).unwrap();
+    ctl.set_source("t1", &json!({"enabled": true})).unwrap();
+    assert!(ctl.state().active_profile.is_none(), "已修改 must not still claim a profile");
+
+    ctl.apply_profile(&id).unwrap();
+    let st = ctl.state();
+    assert_eq!(st.active_profile.as_deref(), Some(id.as_str()));
+    assert!(!st.settings["routing"]["cnDirect"].as_bool().unwrap());
+    assert_eq!(st.settings["traffic"]["mode"], "proxy");
+    assert_eq!(st.settings["traffic"]["proxyPort"], 20808);
+    assert_eq!(st.sources.iter().filter(|s| s.enabled).count(), 1, "t1 is off again");
+
+    // 更新 snapshots the current state back into the same profile
+    ctl.set_source("t1", &json!({"enabled": true})).unwrap();
+    assert!(ctl.state().active_profile.is_none());
+    ctl.save_profile("家里", Some(id.clone())).unwrap();
+    assert_eq!(ctl.state().profiles.len(), 1, "更新 must not create a second profile");
+    assert_eq!(ctl.state().active_profile.as_deref(), Some(id.as_str()));
+
+    // a profile cannot be applied or renamed after it is gone
+    ctl.delete_profile(&id).unwrap();
+    assert!(ctl.state().profiles.is_empty());
+    assert!(ctl.apply_profile(&id).is_err());
+    assert!(ctl.delete_profile(&id).is_err());
+
+    // names are validated, not silently cut
+    assert!(ctl.save_profile("   ", None).is_err());
+    assert!(ctl.save_profile(&"长".repeat(MAX_PROFILE_NAME + 1), None).is_err());
+    ctl.save_profile(&"长".repeat(MAX_PROFILE_NAME), None).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The saved line may belong to a subscription the profile does not enable: switching must fall
+/// back to 自动 instead of handing the generator a tag that no longer exists.
+#[test]
+fn applying_a_profile_drops_a_line_it_no_longer_carries() {
+    let d = tmp("profileline");
+    let (ctl, _, _) = mk(&d);
+    let node = |name: &str, src: &str| ofvpn_core::Node {
+        name: name.into(),
+        server: "127.0.0.1".into(),
+        port: 1080,
+        kind: ofvpn_core::NodeKind::Shadowsocks { method: "aes-128-gcm".into(), password: "x".into() },
+        source: src.into(),
+    };
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: "t1".into(), ..Default::default() });
+        g.settings.upsert_source(SourceMeta { id: "t2".into(), enabled: false, ..Default::default() });
+        g.settings.selected = Some("只有 t2 才有".into());
+        g.parsed.insert("t1".into(), vec![node("t1 的线路", "t1")]);
+        g.parsed.insert("t2".into(), vec![node("只有 t2 才有", "t2")]);
+    }
+    // a profile that enables only t1
+    ctl.save_profile("只用 t1", None).unwrap();
+    let id = ctl.state().profiles[0].id.clone();
+    {
+        let mut g = ctl.lock();
+        g.settings.selected = None;
+        g.settings.sources.iter_mut().for_each(|m| m.enabled = true);
+    }
+    ctl.apply_profile(&id).unwrap();
+    assert_eq!(ctl.state().selected, None, "the line is not carried by this profile");
+
+    // nothing parsed yet (fresh install): the saved choice survives the switch
+    {
+        let mut g = ctl.lock();
+        g.parsed.clear();
+        g.settings.selected = Some("还没拉取的线路".into());
+    }
+    ctl.save_profile("空", None).unwrap();
+    let id2 = ctl.state().profiles.last().unwrap().id.clone();
+    ctl.lock().settings.selected = None;
+    ctl.apply_profile(&id2).unwrap();
+    assert_eq!(ctl.state().selected.as_deref(), Some("还没拉取的线路"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 优选 IP 只对「自有订阅 + VLESS + TLS + WS/gRPC + 域名服务端」生效；其余线路必须说清原因，
+/// 而不是从列表里消失。
+#[test]
+fn cf_rows_say_which_lines_优选_applies_to_and_why_not() {
+    use ofvpn_core::node::{Transport, VlessSecurity};
+    let d = tmp("cflines");
+    let (ctl, _, _) = mk(&d);
+    let vless = |name: &str, server: &str, src: &str| ofvpn_core::Node {
+        name: name.into(),
+        server: server.into(),
+        port: 443,
+        kind: ofvpn_core::NodeKind::Vless {
+            uuid: "u".into(),
+            flow: None,
+            security: VlessSecurity::Tls { sni: None, fingerprint: None, alpn: vec![], insecure: false },
+            transport: Transport::Ws { path: "/".into(), host: None, max_early_data: None },
+        },
+        source: src.into(),
+    };
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+        g.settings.upsert_source(SourceMeta { id: "t1".into(), ..Default::default() });
+        g.parsed.insert(
+            OWN.into(),
+            vec![
+                vless("好线路", "edge.example.com", ""),
+                // 服务端是 IP：没有域名可换
+                vless("IP 线路", "104.16.1.1", ""),
+                // 协议不支持
+                ofvpn_core::Node {
+                    name: "hy2".into(),
+                    server: "hy.example.com".into(),
+                    port: 443,
+                    kind: ofvpn_core::NodeKind::Hysteria2 {
+                        password: "p".into(),
+                        sni: None,
+                        certificate_sha256: None,
+                        public_key_sha256: None,
+                        obfs_password: None,
+                        insecure: false,
+                    },
+                    source: String::new(),
+                },
+            ],
+        );
+        // 第三方订阅里也有符合形状的线路，但优选从不下手
+        g.parsed.insert("t1".into(), vec![vless("别人的 CF 线路", "x.example.com", "t1")]);
+    }
+    let (rows, third) = { let g = ctl.lock(); Ctl::cf_rows(&g) };
+    assert_eq!(third, 1, "third-party CF-capable lines are counted, not silently optimized");
+    assert_eq!(rows.len(), 3, "own lines only");
+    assert!(rows[0].active && rows[0].capable, "usable line comes first");
+    assert_eq!(rows[0].node, "好线路");
+    assert!(rows[0].reason.is_empty());
+    let by = |n: &str| rows.iter().find(|r| r.node == n).unwrap();
+    assert!(!by("IP 线路").capable);
+    assert!(by("IP 线路").reason.contains("服务端写的是 IP"), "{}", by("IP 线路").reason);
+    assert!(!by("hy2").capable);
+    assert!(by("hy2").reason.contains("VLESS"), "{}", by("hy2").reason);
+
+    // 关闭优选：能力还在，但不再生效，原因要说清楚
+    ctl.set_settings(&json!({"cfMode": "none"})).unwrap();
+    let (rows, _) = { let g = ctl.lock(); Ctl::cf_rows(&g) };
+    let good = rows.iter().find(|r| r.node == "好线路").unwrap();
+    assert!(good.capable && !good.active);
+    assert_eq!(good.reason, "优选已关闭");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 备份 / 恢复: the whole setup travels, secrets only when asked, and a source that comes back
+/// without its URL is restored disabled with the reason on it instead of failing on every refresh.
+#[test]
+fn a_backup_restores_the_setup_and_says_what_it_could_not() {
+    let d = tmp("backup");
+    let (ctl, _, _) = mk(&d);
+    ctl.secrets.small.set(&key_url(OWN), &Secret::new("https://sub.example/api?token=SECRETTOKEN")).unwrap();
+    ctl.secrets.big.set(&key_body("t1"), &Secret::new(links())).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: OWN.into(), name: "我的订阅".into(), origin: "url".into(), ..Default::default() });
+        g.settings.upsert_source(SourceMeta { id: "t1".into(), name: "朋友的".into(), origin: "inline".into(), ..Default::default() });
+        g.settings.traffic = TrafficSettings { mode: Mode::Proxy, proxy_port: 20808, ..TrafficSettings::default() };
+    }
+    ctl.save_profile("家里", None).unwrap();
+
+    // without secrets: no token may appear in the file
+    let plain = ctl.export_backup(false).unwrap();
+    assert!(!plain.with_secrets);
+    assert_eq!((plain.sources, plain.profiles), (2, 1));
+    let text = std::fs::read_to_string(&plain.path).unwrap();
+    assert!(!text.contains("SECRETTOKEN"), "a secret-less backup must not carry the token");
+    assert!(plain.path.contains("backups"));
+
+    // with secrets: the URL and the pasted list are both in there
+    let full = ctl.export_backup(true).unwrap();
+    assert!(full.with_secrets);
+    let text = std::fs::read_to_string(&full.path).unwrap();
+    assert!(text.contains("SECRETTOKEN") && text.contains("trojan://fakepw@t.example.com"));
+
+    // restore into a fresh install
+    let d2 = tmp("backup-restore");
+    let (ctl2, _, _) = mk(&d2);
+    let r = ctl2.import_backup(&text).unwrap();
+    assert_eq!((r.sources, r.profiles, r.restored_secrets, r.missing_urls), (2, 1, 2, 0));
+    let st = ctl2.state();
+    assert_eq!(st.settings["traffic"]["proxyPort"], 20808, "settings travel");
+    assert_eq!(st.profiles[0].name, "家里");
+    assert!(st.sources.iter().all(|s| s.enabled), "both sources are usable again");
+    assert!(st.nodes.iter().any(|n| n.name.contains("东京")), "the inline list is re-parsed without a refresh");
+    ctl2.import_backup(&std::fs::read_to_string(&plain.path).unwrap()).unwrap();
+    assert!(ctl2.secrets.small.get(&key_url(OWN)).unwrap().is_none(), "old URLs must not survive a secret-less restore");
+    assert!(ctl2.secrets.big.get(&key_body("t1")).unwrap().is_none(), "old inline credentials must not survive");
+
+    // the secret-less file restores the shape, disables what has no link, and says so
+    let d3 = tmp("backup-nosecrets");
+    let (ctl3, _, _) = mk(&d3);
+    let r = ctl3.import_backup(&std::fs::read_to_string(&plain.path).unwrap()).unwrap();
+    assert_eq!(r.missing_urls, 2);
+    let st = ctl3.state();
+    assert!(st.sources.iter().all(|s| !s.enabled));
+    assert!(st.sources.iter().all(|s| s.last_error.as_deref().is_some_and(|e| e.contains("重新填写"))));
+
+    // a file that is not ours is refused with a sentence, not a serde message
+    assert_eq!(ctl3.import_backup("{}").unwrap_err().msg, "不是 ofVPN 的备份文件");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+    let _ = std::fs::remove_dir_all(&d3);
+}
+
+/// A `clash://` link comes from a web page, so it only ever becomes a prompt: the controller must
+/// not add a subscription (and with it a set of servers) before the user says yes.
+#[test]
+fn a_deep_link_becomes_a_prompt_and_never_imports_by_itself() {
+    let d = tmp("deeplink");
+    let (ctl, sink, _) = mk(&d);
+    assert!(!ctl.offer_link("--tray"), "an argument that is not a link is ignored");
+    assert!(ctl.state().link_offer.is_none());
+
+    assert!(ctl.offer_link("clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%3Ftoken%3DSECRET&name=%E5%AE%B6%E9%87%8C"));
+    let o = ctl.state().link_offer.clone().unwrap();
+    assert_eq!(o.host, "sub.example.com");
+    assert_eq!(o.name.as_deref(), Some("家里"));
+    assert!(!o.own, "a link is third-party unless it says own=1");
+    assert!(!o.masked.contains("SECRET"), "the token never reaches the UI: {}", o.masked);
+    assert!(ctl.state().sources.is_empty(), "nothing is imported without a click");
+
+    ctl.dismiss_link();
+    assert!(ctl.state().link_offer.is_none());
+    assert_eq!(ctl.accept_link().unwrap_err().code, "NO_LINK", "a consumed prompt cannot be replayed");
+
+    // ours but broken: a toast, not silence
+    assert!(ctl.offer_link("clash://install-config?url=vless%3A%2F%2Fabc%401.2.3.4%3A443"));
+    assert!(ctl.state().link_offer.is_none());
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "这个链接打不开"));
+
+    // own=1 is carried through to the importer
+    ctl.offer_link("ofvpn://import?url=https%3A%2F%2Fown.example.com%2Fapi&own=1");
+    assert!(ctl.state().link_offer.unwrap().own);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 编辑订阅: replacing the pasted list keeps the source's id and switches, and a broken
+/// replacement leaves the working one untouched (the user must not lose a working subscription
+/// because of a typo).
+#[test]
+fn editing_a_source_replaces_its_content_in_place() {
+    let d = tmp("edit-source");
+    let (ctl, _, _) = mk(&d);
+    ctl.secrets.big.set(&key_body("t1"), &Secret::new("trojan://p@a.example.com:443#只有一条\n")).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: "t1".into(), name: "朋友的".into(), origin: "inline".into(), in_auto: true, ..Default::default() });
+    }
+    ctl.load_cached();
+    assert_eq!(ctl.state().nodes.len(), 1, "the first body is in effect");
+
+    // replace with a 3-node list: same id, same name, same switches
+    ctl.set_source("t1", &json!({ "body": links() })).unwrap();
+    let st = ctl.state();
+    assert_eq!(st.nodes.len(), 3, "only the usable lines");
+    let m = &st.sources[0];
+    assert_eq!((m.id.as_str(), m.name.as_str()), ("t1", "朋友的"));
+    assert!(m.auto, "参与自动选择 must survive an edit");
+    assert_eq!(m.count, 3);
+    assert!(m.skipped_labels.contains(&"WireGuard".to_string()), "skipped labels are refreshed");
+
+    // a body that does not parse must not touch the working subscription
+    let e = ctl.set_source("t1", &json!({ "body": "not a subscription" })).unwrap_err();
+    assert!(e.msg.contains("没认出") || e.code.starts_with("SUB_"), "{e:?}");
+    assert_eq!(ctl.state().nodes.len(), 3, "the old content is still there");
+
+    // an empty body is refused before anything happens
+    assert_eq!(ctl.set_source("t1", &json!({ "body": "   " })).unwrap_err().code, "EMPTY_INPUT");
+
+    // url sources: http and body edits are refused, and the check happens before any fetch
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: "u1".into(), origin: "url".into(), ..Default::default() });
+    }
+    assert_eq!(ctl.set_source("u1", &json!({ "url": "http://sub.example/api" })).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+    assert_eq!(ctl.set_source("u1", &json!({ "body": "vless://x" })).unwrap_err().code, "CANNOT_CHANGE");
+    // an inline source cannot take a url either
+    assert_eq!(ctl.set_source("t1", &json!({ "url": "https://a.example/api" })).unwrap_err().code, "CANNOT_CHANGE");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 使用 IPv6 on a machine with no IPv6 route: the config must be IPv4-only (no v6 address on the
+/// TUN, AAAA answered empty, v6 destinations rejected). Otherwise the CN split sends mainland IPv6
+/// destinations `direct` out the physical NIC, where every dial fails with "unreachable network"
+/// (field log 2026-11-16) — benign for browsers, but a wall of errors and a ~1 s stall per host.
+#[test]
+fn a_machine_without_ipv6_gets_an_ipv4_only_config() {
+    let d = tmp("ipv6-route");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#A", false, None).unwrap();
+    ctl.select_node(Some("A".into())).unwrap();
+    assert_eq!(ctl.state().settings["traffic"]["ipv6"], serde_json::json!(true), "使用 IPv6 is on by default");
+
+    let has_v6 = |c: &serde_json::Value| {
+        c["inbounds"][0]["address"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().contains(':'))
+    };
+    let rejects_v6 = |c: &serde_json::Value| {
+        c["route"]["rules"].as_array().unwrap().iter().any(|r| r["ip_version"] == 6 && r["action"] == "reject")
+    };
+
+    // the machine has an IPv6 route: the tunnel carries IPv6
+    let (v6, _, t6) = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert!(has_v6(&v6) && !rejects_v6(&v6), "IPv6 must be in the tunnel when the host has it");
+    assert!(t6.ipv6);
+
+    // no route: IPv4 only, and the effective takeover settings say so
+    ctl.set_ipv6_probe(|| false);
+    let (v4, _, t4) = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert!(!has_v6(&v4), "no IPv6 address on the adapter when the host cannot route it");
+    assert!(rejects_v6(&v4), "IPv6 destinations are rejected instead of dialled direct");
+    assert!(!t4.ipv6);
+    // the service still accepts it (the audit requires a sane TUN address either way)
+    ofvpn_service::supervisor::validate_config(&v4, &d.join("install/rules"), false).unwrap();
+    // and the user's setting is left alone: the network may get IPv6 later
+    assert_eq!(ctl.state().settings["traffic"]["ipv6"], serde_json::json!(true));
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -1,5 +1,5 @@
 use ofvpn_core::cfip::{expand, CfSelection};
-use ofvpn_core::killswitch::audit;
+use ofvpn_core::killswitch::{audit, audit_with};
 use ofvpn_core::secrets::Secret;
 use ofvpn_core::singbox::{generate as generate_raw, GenOptions, Generated, IspExit};
 use ofvpn_core::subscription::parse_subscription;
@@ -301,7 +301,7 @@ fn hy2_policy_third_party() {
 #[test]
 fn all_protocols_generate() {
     use base64::Engine;
-    let vm = serde_json::json!({"add":"vm.example.com","port":443,"id":"11111111-2222-4333-8444-555555555555","net":"grpc","path":"svc","tls":"tls"});
+    let vm = serde_json::json!({"ps":"VM","add":"vm.example.com","port":443,"id":"11111111-2222-4333-8444-555555555555","net":"grpc","path":"svc","tls":"tls"});
     let links = [
         format!("vmess://{}", base64::engine::general_purpose::STANDARD.encode(vm.to_string())),
         "trojan://p@t.example.com:443?type=ws&path=%2Fw#tj".into(),
@@ -315,7 +315,67 @@ fn all_protocols_generate() {
     for t in ["vmess", "trojan", "shadowsocks", "tuic"] {
         assert!(types.contains(&t.to_string()), "{t}");
     }
-    assert!(audit(&g.config).is_empty());
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+}
+
+#[test]
+fn audit_resolves_direct_aliases_nested_groups_cycles_and_duplicate_tags() {
+    use serde_json::json;
+    let base = generate(&parse_subscription(PLAIN).unwrap().nodes, &opts("1.14.4")).unwrap().config;
+    let mut alias = base.clone();
+    alias["outbounds"].as_array_mut().unwrap().push(json!({"type":"direct","tag":"looks-safe"}));
+    alias["route"]["final"] = json!("looks-safe");
+    assert!(!audit(&alias).is_empty());
+    let mut cycle = base.clone();
+    cycle["outbounds"].as_array_mut().unwrap().push(json!({"type":"selector","tag":"hop","outbounds":["auto"],"default":"auto"}));
+    cycle["outbounds"].as_array_mut().unwrap().iter_mut().find(|o| o["tag"] == "auto").unwrap()["outbounds"] = json!(["hop"]);
+    assert!(!audit(&cycle).is_empty());
+    let mut duplicate = base.clone();
+    let node = duplicate["outbounds"][0].clone();
+    duplicate["outbounds"].as_array_mut().unwrap().push(node);
+    assert!(audit(&duplicate).iter().any(|e| e.contains("duplicate outbound tag")));
+
+    let mut nested = base;
+    nested["outbounds"].as_array_mut().unwrap().extend([
+        json!({"type":"trojan","tag":"unsafe","server":"198.51.100.5","server_port":443,"password":"dummy","tls":{"enabled":true,"insecure":true}}),
+        json!({"type":"selector","tag":"hop","outbounds":["unsafe"],"default":"unsafe"}),
+    ]);
+    nested["outbounds"].as_array_mut().unwrap().iter_mut().find(|o| o["tag"] == "auto").unwrap()["outbounds"] = json!(["hop"]);
+    assert!(audit(&nested).iter().any(|e| e.contains("auto contains an insecure")));
+}
+
+#[test]
+fn manual_only_insecure_source_never_creates_an_insecure_auto_group() {
+    let node = tp("trojan://dummy@198.51.100.5:443?allowInsecure=1#Manual", "third");
+    let mut o = opts("1.14.4");
+    o.insecure_sources.insert("third".into());
+    assert!(generate(std::slice::from_ref(&node), &o).is_err(), "automatic mode must remain refused");
+    o.manual_selection = Some("Manual".into());
+    let g = generate(std::slice::from_ref(&node), &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    let out = g.config["outbounds"].as_array().unwrap();
+    assert!(!out.iter().any(|o| o["tag"] == "auto"));
+    assert_eq!(out.iter().find(|o| o["tag"] == "proxy").unwrap()["default"], "Manual");
+    o.manual_selection = Some("missing".into());
+    assert!(generate(&[node], &o).is_err());
+}
+
+#[test]
+fn ipv6_rejection_is_independent_of_subscription_node_names() {
+    let node = tp("trojan://dummy@198.51.100.5:443#reject", "");
+    let mut o = opts("1.14.4");
+    o.ipv6 = false;
+    o.tun = false;
+    o.mixed_port = Some(17890);
+    let g = generate(&[node], &o).unwrap();
+    let rule = g.config["route"]["rules"].as_array().unwrap().iter().find(|r| r["ip_version"] == 6).unwrap();
+    assert_eq!(rule["action"], "reject");
+    assert!(rule.get("outbound").is_none());
+    assert!(g.config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "reject" && o["type"] == "trojan"));
+    if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("client-ipv6-off.json"), serde_json::to_vec_pretty(&g.config).unwrap()).unwrap();
+    }
 }
 
 #[test]
@@ -726,8 +786,7 @@ fn takeover_modes_generate_and_pass_audit() {
 }
 
 #[test]
-fn audit_refuses_non_loopback_or_foreign_inbounds() {
-    let base = gen_mode(true, Some(17890));
+fn audit_refuses_non_loopback_or_foreign_inbounds() {    let base = gen_mode(true, Some(17890));
     let with = |f: &dyn Fn(&mut serde_json::Value)| {
         let mut c = base.clone();
         f(&mut c);
@@ -753,6 +812,39 @@ fn audit_refuses_non_loopback_or_foreign_inbounds() {
     assert!(v.iter().any(|x| x == "no inbound"));
     // TUN, when present, keeps strict_route
     assert!(!with(&|c| c["inbounds"][0]["strict_route"] = false.into()).is_empty());
+}
+
+/// The firewall permits the TUN's own addresses as "the tunnel", so a broad prefix would permit
+/// every destination and silently turn the kill switch into a no-op while it still reports
+/// "protected".
+#[test]
+fn audit_refuses_a_tun_address_that_covers_the_internet() {
+    let base = gen_mode(true, Some(17890));
+    let with = |addr: serde_json::Value| {
+        let mut c = base.clone();
+        c["inbounds"][0]["address"] = addr;
+        audit(&c)
+    };
+    for bad in [
+        serde_json::json!(["0.0.0.0/0"]),
+        serde_json::json!(["::/0"]),
+        serde_json::json!(["172.16.0.0/12"]),
+        serde_json::json!(["10.0.0.0/8"]),
+        serde_json::json!(["fdfe:dcba:9876::1/64"]),
+        serde_json::json!(["8.8.8.8/32"]),
+        serde_json::json!(["not-an-address"]),
+        serde_json::json!(["172.19.0.1"]),
+    ] {
+        let v = with(bad.clone());
+        assert!(v.iter().any(|x| x.contains("tun address")), "{bad}: {v:?}");
+    }
+    // no address at all is fine: sing-box picks its own private default and the firewall then has
+    // no tunnel permit to hand out
+    assert!(with(serde_json::json!([])).is_empty());
+    assert!(with(serde_json::Value::Null).is_empty());
+    for good in [serde_json::json!(["172.19.0.1/30"]), serde_json::json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])] {
+        assert!(with(good.clone()).is_empty(), "{good}");
+    }
 }
 
 #[test]
@@ -900,4 +992,70 @@ fn audit_catches_cn_resolver_misuse() {
     assert!(v.iter().any(|x| x.contains("svchost.exe")), "{v:?}");
     let v = leaks(&|c| c["route"]["rules"].as_array_mut().unwrap().push(serde_json::json!({ "ip_cidr": ["104.16.0.0/12"], "outbound": "direct" })));
     assert!(v.iter().any(|x| x.contains("104.16.0.0/12")), "{v:?}");
+}
+
+// ── 允许局域网连接 / IPv6 开关 ──
+
+#[test]
+fn allow_lan_widens_only_the_mixed_listener() {
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut o = opts("1.14.4");
+    o.mixed_port = Some(17890);
+    o.allow_lan = true;
+    let c = generate(&nodes, &o).unwrap().config;
+    let mixed = c["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "mixed").unwrap();
+    assert_eq!(mixed["listen"], "0.0.0.0");
+    // the client's audit runs with the flag; the service-side default (no flag) refuses it
+    assert!(audit_with(&c, true).is_empty(), "{:?}", audit_with(&c, true));
+    assert!(audit(&c).iter().any(|x| x.contains("not loopback")), "wildcard needs the explicit flag");
+    // nothing else moved: clash_api and the TUN stay as they were
+    assert_eq!(c["experimental"]["clash_api"]["external_controller"], "127.0.0.1:9090");
+    assert_eq!(c["inbounds"][0]["type"], "tun");
+    // a specific LAN address is still refused, even with the flag
+    let mut c2 = c.clone();
+    c2["inbounds"][1]["listen"] = "192.168.1.5".into();
+    assert!(audit_with(&c2, true).iter().any(|x| x.contains("not loopback")));
+    // allow_lan without a listener is a generator error (nothing could carry it)
+    let mut o2 = opts("1.14.4");
+    o2.allow_lan = true;
+    assert!(generate(&nodes, &o2).is_err());
+}
+
+#[test]
+fn ipv6_off_removes_v6_from_the_tunnel() {
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut o = opts("1.14.4");
+    o.ipv6 = false;
+    let c = generate(&nodes, &o).unwrap().config;
+    let addr = c["inbounds"][0]["address"].as_array().unwrap();
+    assert!(addr.iter().all(|a| !a.as_str().unwrap().contains(':')), "no v6 address on the adapter: {addr:?}");
+    let fake = c["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == "dns-fakeip").unwrap();
+    assert!(fake.get("inet6_range").is_none(), "no fake v6 range");
+    assert!(
+        c["dns"]["rules"].as_array().unwrap().iter().any(|r| r["query_type"] == serde_json::json!(["AAAA"]) && r["rcode"] == "NOERROR"),
+        "AAAA answered empty so apps fall back to IPv4"
+    );
+    assert!(
+        c["route"]["rules"].as_array().unwrap().iter().any(|r| r["ip_version"] == 6 && r["action"] == "reject" && r.get("outbound").is_none()),
+        "leftover IPv6 is dropped, never leaked"
+    );
+    assert!(audit(&c).is_empty(), "{:?}", audit(&c));
+    // default keeps IPv6 in the tunnel
+    let c6 = generate(&nodes, &opts("1.14.4")).unwrap().config;
+    assert!(c6["inbounds"][0]["address"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().contains(':')));
+}
+
+/// Manual smoke test against a **real** installed service (a pipe whose server is verified as the
+/// SYSTEM ofVPN service). Not part of the normal run: it needs `ofVPNCore` installed and running.
+///
+/// `cargo test -p ofvpn-core --test integration -- --ignored the_real_service_is_accepted`
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn the_real_service_is_accepted() {
+    use ofvpn_core::ipc::{call, Request, Response};
+    match call(&Request::Ping).expect("the installed service must answer through the verified pipe") {
+        Response::Pong { .. } => {}
+        other => panic!("unexpected answer: {other:?}"),
+    }
 }

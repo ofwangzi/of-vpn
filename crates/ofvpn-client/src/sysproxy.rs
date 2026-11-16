@@ -72,9 +72,9 @@ impl SysProxy {
 
     /// Platform backend (Windows: WinINet; elsewhere in-memory).
     pub fn platform(backup_path: PathBuf) -> SysProxy {
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         let b: Box<dyn ProxyBackend> = Box::new(win::WinInet);
-        #[cfg(not(windows))]
+        #[cfg(any(not(windows), test))]
         let b: Box<dyn ProxyBackend> = Box::new(MemoryBackend::default());
         SysProxy::new(b, backup_path)
     }
@@ -152,7 +152,7 @@ impl<T: ProxyBackend> ProxyBackend for std::sync::Arc<T> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 mod win {
     use super::{ProxyBackend, ProxyState};
     use windows_sys::Win32::Foundation::GlobalFree;

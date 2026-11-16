@@ -156,8 +156,15 @@ fn jstr(v: &Value, k: &str) -> Option<String> {
 }
 
 pub fn parse_vmess(link: &str) -> Result<Node> {
-    let body = &link[8..];
-    let raw = b64_any(body).ok_or_else(|| Error::Parse("vmess body is not base64".into()))?;
+    // A share link is `vmess://<base64>#<name>`, and some clients append `?remarks=…` as well.
+    // Neither is part of the payload: decoding the whole tail made every named link fail with
+    // "vmess body is not base64" — and a name is exactly what a subscription provides, so every
+    // vmess node from a subscription was skipped. `#` and `?` cannot occur in base64 (any alphabet),
+    // so splitting on them first is safe.
+    let rest = &link[8..];
+    let (payload, frag) = match rest.split_once('#') { Some((p, f)) => (p, Some(f)), None => (rest, None) };
+    let payload = payload.split('?').next().unwrap_or(payload);
+    let raw = b64_any(payload).ok_or_else(|| Error::Parse("vmess body is not base64".into()))?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| Error::Parse("vmess body is not JSON".into()))?;
     let server = jstr(&v, "add").ok_or_else(|| Error::Parse("vmess add".into()))?;
     let port: u16 = jstr(&v, "port").and_then(|p| p.parse().ok()).ok_or_else(|| Error::Parse("vmess port".into()))?;
@@ -185,7 +192,13 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
         None | Some("none") | Some("") => None,
         Some(o) => return Err(Error::Unsupported(format!("vmess tls {o}"))),
     };
-    let name = jstr(&v, "ps").unwrap_or_default();
+    // The fragment wins over the JSON `ps` field: it is what the subscription actually labels the
+    // node with, and it is the one the user sees in every other client.
+    let name = frag
+        .map(decode)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| jstr(&v, "ps"))
+        .unwrap_or_default();
     Ok(node(name, server, port, NodeKind::Vmess { uuid, alter_id, cipher, tls, transport }))
 }
 
@@ -233,6 +246,33 @@ mod tests {
         assert_eq!(n.name, "VM 美国");
         assert!(matches!(&n.kind, NodeKind::Vmess { tls: Some(_), transport: Transport::Ws { .. }, .. }));
         assert!(parse_link("vmess://not-base64!!").is_err());
+    }
+
+    /// Every vmess link a subscription hands out carries a `#name` fragment (that is how the node is
+    /// labelled). Decoding the whole tail made all of them fail with "not base64", so a subscription
+    /// silently skipped every vmess node it contained.
+    #[test]
+    fn vmess_with_a_name_fragment() {
+        let j = serde_json::json!({"v":"2","ps":"from-json","add":"vm.example.com","port":"8443","id":U,"aid":"0",
+            "scy":"auto","net":"tcp","type":"none","tls":""});
+        let b64 = STANDARD.encode(j.to_string());
+        // fragment only
+        let n = parse_link(&format!("vmess://{b64}#VMess%20TCP")).unwrap();
+        assert_eq!(n.name, "VMess TCP", "the fragment wins over the JSON ps");
+        assert_eq!(n.port, 8443);
+        assert!(matches!(&n.kind, NodeKind::Vmess { tls: None, transport: Transport::Tcp, .. }));
+        // query before the fragment (some clients append remarks)
+        let n = parse_link(&format!("vmess://{b64}?remarks=x#Q")).unwrap();
+        assert_eq!(n.name, "Q");
+        // an empty fragment falls back to the JSON `ps`
+        let n = parse_link(&format!("vmess://{b64}#")).unwrap();
+        assert_eq!(n.name, "from-json");
+        // and no fragment still works
+        let n = parse_link(&format!("vmess://{b64}")).unwrap();
+        assert_eq!(n.name, "from-json");
+        // a URL-safe payload with padding stripped must still decode
+        let b64u = URL_SAFE_NO_PAD.encode(j.to_string());
+        assert_eq!(parse_link(&format!("vmess://{b64u}#U")).unwrap().name, "U");
     }
 
     #[test]

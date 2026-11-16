@@ -8,11 +8,22 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong { service_version: env!("CARGO_PKG_VERSION").into() },
         Request::Status => Response::Status(sup.status()),
-        Request::Start { config } => match sup.start(config) {
+        Request::Start { config, allow_lan } => match sup.start(config, allow_lan) {
             Ok(st) => Response::Status(st),
             Err(message) => Response::Error { message },
         },
         Request::Stop => Response::Status(sup.stop()),
+        Request::Logs { lines } => match crate::logging::log_path() {
+            // The client is unprivileged and `core-data` is SYSTEM + Administrators only, so it
+            // cannot read the file itself: the service reads it and hands over the tail.
+            Some(path) => match crate::logging::tail(path, lines) {
+                Ok((lines, truncated)) => {
+                    Response::Logs { lines, path: path.display().to_string(), truncated }
+                }
+                Err(e) => Response::Error { message: format!("cannot read the service log ({})", e.kind()) },
+            },
+            None => Response::Error { message: "the service log is not available".into() },
+        },
     }
 }
 
@@ -59,6 +70,9 @@ mod tests {
 
     #[test]
     fn ping_status_and_garbage() {
+        // the log tail is answered by the service (the client cannot read the file itself)
+        let logdir = std::env::temp_dir().join(format!("ofvpn-srv-{}", std::process::id()));
+        crate::logging::init(&logdir).unwrap();
         let sup = Supervisor::new(SupervisorConfig {
             singbox: "/nonexistent".into(),
             expected_sha256: "00".repeat(32),
@@ -72,14 +86,17 @@ mod tests {
         let mut input = Vec::new();
         input.extend(encode(&Request::Ping).unwrap());
         input.extend(encode(&Request::Status).unwrap());
+        input.extend(encode(&Request::Logs { lines: 5 }).unwrap());
         input.extend(b"{\"op\":\"exec\",\"cmd\":\"calc\"}\n");
         let mut out = Vec::new();
         serve(&sup, &mut &input[..], &mut out);
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert!(lines[0].contains("pong"));
         assert!(lines[1].contains("\"running\":false"));
-        assert!(lines[2].contains("bad request"));
+        assert!(lines[2].contains("\"result\":\"logs\"") && lines[2].contains("service.log"), "{}", lines[2]);
+        assert!(lines[3].contains("bad request"));
+        let _ = std::fs::remove_dir_all(&logdir);
     }
 }

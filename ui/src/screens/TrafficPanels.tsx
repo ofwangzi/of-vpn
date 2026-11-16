@@ -8,7 +8,7 @@ import { Check } from './Nodes';
 import { Tip } from '../ui/shared';
 import { IWarn } from '../ui/icons';
 import { Panel, Row } from '../ui/Win';
-import { CN_DNS, HIJACK_OFF_ASK, MODES, PROXY_ONLY_WARNING, REMOTE_DNS, REPAIR_ASK, validatePort } from './trafficModel';
+import { ALLOW_LAN_ASK, CN_DNS, HIJACK_OFF_ASK, IPV6_OFF_NOTE, MODES, PROXY_ONLY_WARNING, REMOTE_DNS, REPAIR_ASK, validatePort } from './trafficModel';
 
 function Warn({ children, tone = 'warn', testid }: { children: React.ReactNode; tone?: 'warn' | 'bad'; testid?: string }) {
   const c = tone === 'bad' ? 'var(--bad)' : 'var(--warn)';
@@ -42,6 +42,17 @@ export function TrafficPanel() {
     if (r.port === traffic.proxyPort || (await saveTraffic({ ...traffic, proxyPort: r.port }))) setDraft(null);
   };
   const usesProxy = traffic.mode !== 'tun';
+  // 允许局域网连接 widens the listener to 0.0.0.0: ask first, and switch takeover mode when
+  // there is no listener to widen yet (TUN-only has none).
+  const setAllowLan = async (v: boolean) => {
+    if (v && !usesProxy) {
+      if (!(await askConfirm('局域网共享需要一个本机代理端口。会把接管方式改成「两者都开」，其他设备才能连上。', '改成两者都开'))) return;
+      await saveTraffic({ ...traffic, mode: 'both', allowLan: true });
+      return;
+    }
+    if (v && !(await askConfirm(ALLOW_LAN_ASK, '打开局域网共享', { title: '只在自己信任的网络里打开', danger: true }))) return;
+    await saveTraffic({ ...traffic, allowLan: v });
+  };
   return (
     <Panel title="流量接管" right={live ? <span className="text-[11.5px] text-[var(--muted)]">改动会自动重新连接</span> : undefined}>
       <Row label={<Tip content="ofVPN 用什么方式接管这台电脑的流量"><span>接管方式</span></Tip>} hint={MODES.find(m => m.value === traffic.mode)?.hint}>
@@ -61,6 +72,11 @@ export function TrafficPanel() {
           <button type="button" data-testid="proxy-port-save" onClick={() => void savePort()} disabled={port.trim() === String(traffic.proxyPort)} className="btn h-8 text-[12px] disabled:opacity-50">保存</button>
         </Row>
       )}
+      <Row label={<Tip content="让同一局域网里的手机、电视、游戏机通过这台电脑上网"><span data-testid="allow-lan"><Check label="允许局域网连接" checked={traffic.allowLan} onChange={v => void setAllowLan(v)} /></span></Tip>}
+        hint={!usesProxy ? '需要「两者都开」或「仅系统代理」，打开时会自动切换'
+          : traffic.allowLan ? <>其他设备把代理设为 <span className="mono">这台电脑的 IP:{traffic.proxyPort}</span></> : '只监听本机，局域网里的其他设备连不上'} />
+      <Row label={<Tip content="关掉后网站只走 IPv4，适合 IPv6 有问题的网络"><span data-testid="ipv6"><Check label="使用 IPv6" checked={traffic.ipv6} onChange={v => void saveTraffic({ ...traffic, ipv6: v })} /></span></Tip>}
+        hint={traffic.ipv6 ? '推荐保持开启' : IPV6_OFF_NOTE} />
     </Panel>
   );
 }

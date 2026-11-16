@@ -6,13 +6,16 @@ import { orbStateOf } from '../ui/OfOrb';
 import { Glass } from '../ui/Glass';
 import { Wordmark } from '../ui/Wordmark';
 import { MAP_GLOW } from '../ui/WorldMap';
-import { IGear, IHome, INodes, IStats } from '../ui/icons';
+import { IGear, IHome, ICf, IConns, ILogs, INodes, IStats } from '../ui/icons';
 import { Tip, Toasts } from '../ui/shared';
 import { AddSubDialog } from '../ui/Subs';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { IS_MOCK } from '../backend';
 import Home from './Home';
 import Nodes from './Nodes';
+import Connections from './Connections';
+import Optimize from './Optimize';
+import Logs from './Logs';
 import Analysis from './Analysis';
 import Isp from './Isp';
 import Settings from './Settings';
@@ -21,6 +24,9 @@ import Rules from './Rules';
 const NAV: { id: Page; label: string; tip: string; icon: () => React.ReactElement }[] = [
   { id: 'home', label: '首页', tip: '看连接状态和线路', icon: IHome },
   { id: 'nodes', label: '线路', tip: '换一条线路，或改回自动', icon: INodes },
+  { id: 'connections', label: '连接', tip: '看这台电脑正在走的每一条连接', icon: IConns },
+  { id: 'cf', label: '优选', tip: '哪些线路换了 IP，快了多少', icon: ICf },
+  { id: 'logs', label: '日志', tip: '后台服务和内核的运行记录', icon: ILogs },
   { id: 'analysis', label: '分析', tip: '看这台电脑上的用量', icon: IStats },
   { id: 'settings', label: '设置', tip: '订阅、外观，以及高级功能', icon: IGear },
 ];
@@ -95,6 +101,9 @@ export default function MainWindow() {
             <FadeContent key={page} trigger="mount" effect="fade" blur={4} duration={0.22} ease="power2.out" delay={0} once>
               {page === 'home' && <Home />}
               {page === 'nodes' && <Nodes />}
+              {page === 'connections' && <Connections />}
+              {page === 'cf' && <Optimize />}
+              {page === 'logs' && <Logs />}
               {page === 'analysis' && <Analysis />}
               {page === 'isp' && <Isp />}
               {page === 'settings' && <Settings />}

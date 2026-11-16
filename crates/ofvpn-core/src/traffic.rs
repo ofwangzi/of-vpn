@@ -85,11 +85,17 @@ pub fn is_cn_server(server: &str) -> bool {
 pub struct TrafficSettings {
     pub mode: Mode,
     pub proxy_port: u16,
+    /// 允许局域网连接: the loopback listener binds 0.0.0.0 so phones / consoles on the LAN can
+    /// use this machine as their proxy. Off by default — this exposes the tunnel to the network.
+    pub allow_lan: bool,
+    /// IPv6 in the tunnel (default on). Off: no IPv6 address on the TUN, empty AAAA answers,
+    /// leftover IPv6 is rejected (for networks where IPv6 is broken or leaks).
+    pub ipv6: bool,
 }
 
 impl Default for TrafficSettings {
     fn default() -> Self {
-        TrafficSettings { mode: Mode::Tun, proxy_port: DEFAULT_PROXY_PORT }
+        TrafficSettings { mode: Mode::Tun, proxy_port: DEFAULT_PROXY_PORT, allow_lan: false, ipv6: true }
     }
 }
 
@@ -118,6 +124,10 @@ impl Default for DnsSettings {
 pub fn validate_traffic(t: &TrafficSettings) -> Result<(), String> {
     if t.proxy_port < MIN_PROXY_PORT {
         return Err(format!("本机代理端口要在 {MIN_PROXY_PORT}–65535 之间"));
+    }
+    // 允许局域网连接 widens the only inbound that can carry it; TUN-only mode has no listener.
+    if t.allow_lan && !t.mode.system_proxy() {
+        return Err("局域网共享要用「系统代理」接管方式".into());
     }
     Ok(())
 }
@@ -148,9 +158,13 @@ mod tests {
         assert!(d.hijack && d.fakeip);
         assert!(validate_dns(&d).is_ok());
         let p: TrafficSettings = serde_json::from_value(json!({"mode": "proxy"})).unwrap();
-        assert_eq!(p, TrafficSettings { mode: Mode::Proxy, proxy_port: DEFAULT_PROXY_PORT });
+        assert_eq!(p, TrafficSettings { mode: Mode::Proxy, proxy_port: DEFAULT_PROXY_PORT, ..Default::default() });
         assert!(serde_json::from_value::<TrafficSettings>(json!({"mode": "wfp"})).is_err());
-        assert!(validate_traffic(&TrafficSettings { mode: Mode::Both, proxy_port: 80 }).is_err());
+        assert!(validate_traffic(&TrafficSettings { mode: Mode::Both, proxy_port: 80, ..Default::default() }).is_err());
+        // 允许局域网连接 needs a listener to widen; IPv6 is on by default
+        assert!(!TrafficSettings::default().allow_lan && TrafficSettings::default().ipv6);
+        assert!(validate_traffic(&TrafficSettings { allow_lan: true, ..Default::default() }).is_err(), "TUN only");
+        assert!(validate_traffic(&TrafficSettings { mode: Mode::Both, allow_lan: true, ..Default::default() }).is_ok());
         assert!(validate_dns(&DnsSettings { remote: "8.8.4.4".into(), ..d.clone() }).is_err(), "ids only, no free-form servers");
         assert!(validate_dns(&DnsSettings { cn: "cloudflare".into(), ..d }).is_err(), "a remote preset is not a CN preset");
         for p in REMOTE_DNS.iter().chain(CN_DNS) {

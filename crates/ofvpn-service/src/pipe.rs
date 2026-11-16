@@ -14,9 +14,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -29,13 +29,57 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
-/// `S-1-5-21-…` only (digits and dashes) — prevents SDDL injection.
+/// A SID we may put in the pipe DACL: syntactically a SID (digits and dashes, no SDDL injection)
+/// **and** an actual user account.
+///
+/// The syntax check alone accepted `S-1-1-0` (Everyone) and `S-1-5-32-545` (Users), which the
+/// installer passes as `--user-sid`: one mistyped (or malicious) argument would have opened the
+/// pipe — and with it every node password in the config — to the whole machine. `LookupAccountSidW`
+/// resolves the SID and its type, so only `SidTypeUser` is accepted; groups, well-known groups
+/// (Everyone / Users / SYSTEM) and unknown SIDs are refused.
 pub fn valid_sid(sid: &str) -> bool {
-    sid.starts_with("S-1-") && sid.len() < 200 && sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-')
+    if !sid.starts_with("S-1-") || sid.len() >= 200 || !sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-') {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if !sid_is_user(sid) {
+            log::warn!("refused a --user-sid that is not a user account");
+            return false;
+        }
+    }
+    true
+}
+
+/// Does this SID resolve to a user account (`SidTypeUser`)? Non-Windows builds skip the check
+/// (the pipe is a Unix socket there, dev only).
+#[cfg(windows)]
+fn sid_is_user(sid: &str) -> bool {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::{LookupAccountSidW, SidTypeUser, PSID};
+    use windows_sys::Win32::Foundation::LocalFree;
+    let w: Vec<u16> = sid.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut psid: PSID = std::ptr::null_mut();
+    // SAFETY: `w` is NUL-terminated; the SID is freed below.
+    if unsafe { ConvertStringSidToSidW(w.as_ptr(), &mut psid) } == 0 || psid.is_null() {
+        return false;
+    }
+    let mut name = [0u16; 256];
+    let mut name_len = name.len() as u32;
+    let mut domain = [0u16; 256];
+    let mut domain_len = domain.len() as u32;
+    let mut use_type = 0i32;
+    // SAFETY: buffers and their lengths are valid pairs; `psid` is a real SID.
+    let ok = unsafe {
+        LookupAccountSidW(std::ptr::null(), psid, name.as_mut_ptr(), &mut name_len, domain.as_mut_ptr(), &mut domain_len, &mut use_type)
+    };
+    // SAFETY: allocated by ConvertStringSidToSidW.
+    unsafe { LocalFree(psid) };
+    ok != 0 && use_type == SidTypeUser
 }
 
 pub fn pipe_sddl(owner_sid: &str) -> String {
-    format!("D:P(A;;GA;;;SY)(A;;GRGW;;;{owner_sid})")
+    format!("D:P(A;;GA;;;SY)(A;;0x{:x};;;{owner_sid})", ofvpn_core::ipc::PIPE_CLIENT_ACCESS)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -74,6 +118,111 @@ impl Drop for PipeSd {
     }
 }
 
+/// A pipe name stays alive while any instance of it is open, and its DACL belongs to the name and
+/// is fixed by the first instance. After an owner change the last instance of the old pipe must
+/// therefore be gone before the first instance with the new DACL can be created — and that last
+/// instance can be held by an old client that never closes its handle (the serving side cannot
+/// close a handle it does not own). Waiting forever would leave the service with no pipe at all,
+/// silently, so the wait is bounded: after this long the loop gives up instead of retrying.
+const STALE_PIPE_DEADLINE: Duration = Duration::from_secs(120);
+/// Backoff between attempts: doubles from [`RETRY_FIRST`] up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_millis(100);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+/// With the kill switch armed the service must not exit — its WFP session would drop the filters —
+/// so it keeps protecting and retries this slowly instead of giving up.
+const RETRY_PROTECTED: Duration = Duration::from_secs(30);
+
+/// Bounded, backing-off retry window for the two stalls in [`serve_pipe`] (a connection of the old
+/// owner that has not closed yet, and a stale pipe instance that still holds the name). Pure apart
+/// from `Instant`, so the policy is unit tested; [`serve_pipe`] only adds the sleeping and the
+/// give-up decision.
+struct Retry {
+    deadline: Instant,
+    window: Duration,
+    first: Duration,
+    max: Duration,
+    delay: Duration,
+    notified: bool,
+}
+
+impl Retry {
+    fn new() -> Self {
+        Retry::with(STALE_PIPE_DEADLINE, RETRY_FIRST, RETRY_MAX)
+    }
+
+    fn with(window: Duration, first: Duration, max: Duration) -> Self {
+        Retry { deadline: Instant::now() + window, window, first, max, delay: first, notified: false }
+    }
+
+    /// Next delay and whether the window is over (the caller decides what that means).
+    fn step(&mut self) -> (Duration, bool) {
+        let delay = self.delay;
+        self.delay = (self.delay * 2).min(self.max);
+        (delay, Instant::now() >= self.deadline)
+    }
+
+    /// Progress was made (an instance was created): start a fresh window.
+    fn reset(&mut self) {
+        self.deadline = Instant::now() + self.window;
+        self.delay = self.first;
+        self.notified = false;
+    }
+
+    /// The window is over but the service must keep protecting: try again slowly, for ever.
+    fn keep_protecting(&mut self) {
+        self.deadline = Instant::now() + self.window;
+        self.max = RETRY_PROTECTED;
+        self.delay = RETRY_PROTECTED;
+    }
+}
+
+/// Sleeps in small slices so a Stop (or Shutdown) is honoured while waiting. `false` when `stop`
+/// was set, in which case the caller returns instead of retrying.
+fn sleep_interruptible(total: Duration, stop: &AtomicBool) -> bool {
+    const SLICE: Duration = Duration::from_millis(100);
+    let mut left = total;
+    while left > Duration::ZERO {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let slice = left.min(SLICE);
+        std::thread::sleep(slice);
+        left -= slice;
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
+/// Waits before the next attempt. `Ok(true)` = retry, `Ok(false)` = `stop` was set (return `Ok`),
+/// `Err` = the window is over and nothing protects the machine any more, so the service may exit
+/// (SCM recovery restarts it; a client that has gone in the meantime lets the retry succeed).
+fn wait_before_retry(
+    retry: &mut Retry,
+    sup: &Supervisor,
+    stop: &AtomicBool,
+    what: &str,
+) -> io::Result<bool> {
+    let (delay, expired) = retry.step();
+    if expired {
+        if sup.kill_switch_armed() || sup.proxy_guard_armed() {
+            if !retry.notified {
+                log::error!(
+                    "pipe: {what}; the kill switch is armed, so the service keeps running and \
+                     retries every {}s",
+                    RETRY_PROTECTED.as_secs()
+                );
+                retry.notified = true;
+            }
+            retry.keep_protecting();
+        } else {
+            log::error!("pipe: {what}; giving up after {}s", STALE_PIPE_DEADLINE.as_secs());
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("pipe: {what}")));
+        }
+    } else if delay >= Duration::from_secs(1) {
+        log::warn!("pipe: {what}; retrying in {}ms", delay.as_millis());
+    }
+    Ok(sleep_interruptible(delay, stop))
+}
+
 /// Accept loop. Returns when `stop` is set (call [`wake`] after setting it).
 ///
 /// `owner` is asked for the current owner SID before every new pipe instance. When it changes
@@ -83,7 +232,11 @@ impl Drop for PipeSd {
 /// on its serving thread, which then closes its handles; see [`crate::conns`]), the loop waits
 /// until no instance of the old pipe is open any more, and only then creates a new FIRST
 /// instance with the new DACL. If the old pipe is not gone yet, creation is retried (never
-/// joined with the old descriptor). The kill switch / core are not touched by any of this.
+/// joined with the old descriptor) — but only for [`STALE_PIPE_DEADLINE`]: an old client that
+/// holds its handle open can never be forced to close it from here, and retrying for ever would
+/// leave the service with no pipe and no diagnostic at all. After the deadline the service exits
+/// (and SCM restarts it) unless the kill switch is armed, in which case it keeps protecting and
+/// retries every [`RETRY_PROTECTED`]. The kill switch / core are not touched by any of this.
 pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicBool>) -> io::Result<()> {
     let mut sid = owner();
     let mut sd = PipeSd::new(&sid)?;
@@ -91,6 +244,7 @@ pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicB
     let conns: Arc<Conns<JoinHandle<()>>> = Arc::default();
     let mut first = true;
     let mut recreating = false;
+    let mut retry = Retry::new();
     loop {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -118,7 +272,16 @@ pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicB
             let kick = |t: &JoinHandle<()>| unsafe {
                 CancelSynchronousIo(t.as_raw_handle() as _);
             };
-            conns.cut_all(kick, Duration::from_millis(50), Duration::from_secs(5));
+            // One short cut round, then back off: a connection whose thread will not leave must
+            // not turn this loop into a busy one.
+            if conns.cut_all(kick, Duration::from_millis(50), Duration::from_millis(500)) {
+                retry.reset();
+            } else {
+                let what = format!("{} connection(s) of the old owner still open", conns.len());
+                if !wait_before_retry(&mut retry, &sup, &stop, &what)? {
+                    return Ok(());
+                }
+            }
             continue;
         }
         let sa = SECURITY_ATTRIBUTES {
@@ -142,17 +305,24 @@ pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicB
         };
         if h == INVALID_HANDLE_VALUE {
             let e = io::Error::last_os_error();
-            if recreating {
-                // an instance of the old pipe (old DACL) is still open somewhere: never join
-                // it, retry until it is gone (stopping the service would drop the kill switch)
-                log::warn!("pipe: re-creating with the new owner failed ({e}), retrying");
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
+            // ACCESS_DENIED while creating the FIRST instance: an instance of the old pipe (old
+            // DACL) is still open somewhere — an old client that still holds its handle, or one
+            // accepted before the cut. Never join it; wait (bounded) until it is gone. The same
+            // failure right after a service restart is the stale instance of a previous run.
+            let stale = recreating || e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+            if !stale {
+                return Err(e);
             }
-            return Err(e);
+            let what = format!("a stale pipe instance still holds the name ({e})");
+            if !wait_before_retry(&mut retry, &sup, &stop, &what)? {
+                return Ok(());
+            }
+            continue;
         }
+        retry.reset();
         first = false;
         recreating = false;
+
         let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
             || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if !connected || stop.load(Ordering::SeqCst) {
@@ -184,10 +354,108 @@ pub fn wake() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
     #[test]
     fn sid_validation() {
-        assert!(valid_sid("S-1-5-21-1004336348-1177238915-682003330-1001"));
-        assert!(!valid_sid("S-1-5-21)(A;;GA;;;WD"));
-        assert!(!valid_sid("WD"));
+        assert!(!valid_sid("S-1-5-21)(A;;GA;;;WD"), "SDDL injection");
+        assert!(!valid_sid("WD"), "not a SID");
+        assert!(!valid_sid("S-1-1-0"), "Everyone must never own the pipe");
+        assert!(!valid_sid("S-1-5-32-545"), "BUILTIN\\Users must never own the pipe");
+        assert!(!valid_sid("S-1-5-18"), "SYSTEM is not a user account to hand the DACL to");
+        assert!(!valid_sid("S-1-5-32-544"), "Administrators (group) must be refused");
+        assert!(!valid_sid("S-1-5-21-9999999999-9999999999-9999999999-9999"), "unknown account");
+        // the real installing user must still pass: this is what the installer passes
+        #[cfg(windows)]
+        assert!(valid_sid(&current_user_sid()), "the current user's own SID must be accepted");
+    }
+
+    /// `S-1-5-21-…-1001` of the account running the tests.
+    #[cfg(windows)]
+    fn current_user_sid() -> String {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: valid process pseudo-handle; the token is closed below.
+        assert_ne!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }, 0);
+        let mut need = 0u32;
+        // SAFETY: size query with a null buffer is allowed.
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut need) };
+        assert!(need > 0 && need <= 4096);
+        let mut buf = vec![0u8; need as usize];
+        // SAFETY: `buf` is exactly `need` bytes.
+        assert_ne!(unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), need, &mut need) }, 0);
+        // SAFETY: we opened the token above.
+        unsafe { CloseHandle(token) };
+        let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut out: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `tu.User.Sid` points into `buf`, which is still alive.
+        assert_ne!(unsafe { ConvertSidToStringSidW(tu.User.Sid, &mut out) }, 0);
+        let mut n = 0;
+        // SAFETY: `out` is a NUL-terminated string from the call above.
+        while unsafe { *out.add(n) } != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, n) });
+        // SAFETY: allocated by ConvertSidToStringSidW.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(out as *mut core::ffi::c_void) };
+        s
+    }
+
+    /// The wait for a stale pipe instance / a stuck old connection must end: before the fix the
+    /// loop retried for ever, so the service never had a pipe again and logged nothing useful.
+    #[test]
+    fn retry_backs_off_and_ends_instead_of_looping_for_ever() {
+        let mut r = Retry::with(
+            Duration::from_millis(300),
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+        );
+        let (d1, e1) = r.step();
+        let (d2, _) = r.step();
+        let (d3, _) = r.step();
+        assert_eq!(d1, Duration::from_millis(10), "first attempt is quick");
+        assert_eq!(d2, Duration::from_millis(20), "then it doubles");
+        assert_eq!(d3, Duration::from_millis(40), "and stops at the cap");
+        assert!(!e1);
+        let mut expired = false;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(20));
+            let (d, e) = r.step();
+            assert!(d <= Duration::from_millis(40), "the delay never exceeds the cap: {d:?}");
+            if e {
+                expired = true;
+                break;
+            }
+        }
+        assert!(expired, "the retry window must end");
+    }
+
+    #[test]
+    fn retry_resets_after_progress_and_slows_down_while_protecting() {
+        let mut r = Retry::with(Duration::from_secs(1), Duration::from_millis(5), Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(r.step().1, "the window is over");
+        r.reset();
+        let (d, expired) = r.step();
+        assert_eq!(d, Duration::from_millis(5), "a new instance starts the window over");
+        assert!(!expired);
+        r.keep_protecting();
+        let (d, expired) = r.step();
+        assert_eq!(d, RETRY_PROTECTED, "with the kill switch armed it keeps trying slowly");
+        assert!(!expired);
+    }
+
+    #[test]
+    fn sleeping_is_interrupted_by_stop() {
+        let stop = AtomicBool::new(false);
+        assert!(sleep_interruptible(Duration::from_millis(20), &stop));
+        stop.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        assert!(!sleep_interruptible(Duration::from_secs(5), &stop));
+        assert!(t.elapsed() < Duration::from_secs(1), "a Stop must not wait for the whole delay");
     }
 }
