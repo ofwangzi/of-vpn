@@ -2,6 +2,8 @@
 //! the secret store (Credential Manager / DPAPI), never here.
 
 use ofvpn_core::cfip::CfSelection;
+use ofvpn_core::rules::Routing;
+use ofvpn_core::traffic::{DnsSettings, TrafficSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -35,6 +37,28 @@ pub struct CfIp {
     pub ip: String,
     pub ms: f64,
     pub mbps: Option<f64>,
+}
+
+/// What one line gained from 优选 IP: latency to the address it would use anyway (the pinned
+/// Cloudflare edge behind its domain) vs latency to the best sampled edge.
+///
+/// A measurement, not a setting: it carries its own timestamp and may be stale, which is why the
+/// UI shows when it was taken instead of pretending it is live.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CfLineMeas {
+    /// node name (the original line, not the `-优选N` copy)
+    pub node: String,
+    /// the domain the node points at
+    pub server: String,
+    /// latency to the address the node resolves to (ms)
+    pub base_ms: f64,
+    /// the 优选 IP this was compared against (rank 1)
+    pub ip: String,
+    /// latency to that IP (ms)
+    pub ip_ms: f64,
+    /// unix seconds
+    pub at: u64,
 }
 
 /// A subscription source. `id == "own"` is ofVPN's own subscription (always first, the only one
@@ -92,6 +116,34 @@ impl SourceMeta {
     }
 }
 
+/// Upper bound on saved profiles. Each one is a few hundred bytes; the limit only exists so a
+/// runaway UI cannot grow `settings.json` without bound.
+pub const MAX_PROFILES: usize = 20;
+/// Longest accepted profile name (characters, not bytes).
+pub const MAX_PROFILE_NAME: usize = 40;
+
+/// 配置方案: a named bundle of *what is in effect* — which subscriptions are enabled, which line,
+/// which routing rules, takeover mode and DNS policy.
+///
+/// Sources themselves stay global: a profile references them by id instead of copying them, so two
+/// profiles can share one subscription without fetching it twice or duplicating its keyring entry.
+/// A source listed here that has since been deleted is simply skipped when the profile is applied.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    /// Unix seconds; used only for stable ordering in the UI.
+    pub created_at: u64,
+    /// ids of the sources that are enabled in this profile (settings order)
+    pub sources: Vec<String>,
+    /// node tag; None = 自动
+    pub selected: Option<String>,
+    pub routing: Routing,
+    pub traffic: TrafficSettings,
+    pub dns: DnsSettings,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -111,6 +163,8 @@ pub struct Settings {
     pub cf_ips: Vec<CfIp>,
     pub prev_cf_ips: Vec<CfIp>,
     pub cf_tested_at: Option<u64>,
+    /// Per-line gain of the last 优选 IP test (see [`CfLineMeas`]).
+    pub cf_lines: Vec<CfLineMeas>,
     /// sing-box version the config is generated for (gates Hysteria2 pinning). Always forced to
     /// ofvpn_core::PINNED_SING_BOX_VERSION (1.14.4) on load; not user-changeable.
     pub core_version: String,
@@ -120,6 +174,21 @@ pub struct Settings {
     pub sources: Vec<SourceMeta>,
     /// Set after the user dismissed / acted on a clipboard prompt for this content hash.
     pub clipboard_seen: Option<String>,
+    /// User routing rules + the 国内直连 switch (P0-1). Only ever set by the user; rules shipped
+    /// with subscriptions are never merged in.
+    pub routing: Routing,
+    /// Takeover mode (TUN / system proxy / both) and the loopback proxy port (P0-2).
+    pub traffic: TrafficSettings,
+    /// DNS policy: remote / CN resolver presets, fake IP, hijack (P0-2). Presets only.
+    pub dns: DnsSettings,
+    /// Saved 配置方案. Which one is in effect is derived by matching, not stored: see
+    /// [`Settings::active_profile`].
+    pub profiles: Vec<Profile>,
+    /// Loopback address (`127.0.0.1:port`) of the clash_api of the core that was last started.
+    /// The port is picked per start; keeping it lets a restarted UI re-attach to a core the
+    /// service still runs (crash / app restart) instead of showing "未连接" over a live tunnel.
+    /// Runtime state, never patched from the UI.
+    pub last_listen: Option<String>,
 }
 
 fn default_ui_style() -> String { "win11".into() }
@@ -138,37 +207,69 @@ impl Default for Settings {
             cf_ips: Vec::new(),
             prev_cf_ips: Vec::new(),
             cf_tested_at: None,
+            cf_lines: Vec::new(),
             core_version: ofvpn_core::PINNED_SING_BOX_VERSION.into(),
             selected: None,
             sources: Vec::new(),
             clipboard_seen: None,
+            routing: Routing::default(),
+            traffic: TrafficSettings::default(),
+            dns: DnsSettings::default(),
+            profiles: Vec::new(),
+            last_listen: None,
         }
     }
 }
 
 /// Fields the UI may change through `set_settings`.
-const PATCHABLE: &[&str] = &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames"];
+const PATCHABLE: &[&str] =
+    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
-        let mut s: Settings =
-            std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        // The core is pinned at build time (scripts/assets.lock, verified by the service); the
-        // config is always generated for exactly that version, whatever an old settings file says.
-        s.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
-        if s.ui_style != "classic" && s.ui_style != "win11" {
-            s.ui_style = "win11".into();
+        let raw: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Settings::from_value(raw)
+    }
+
+    /// Normalises an arbitrary JSON object into settings: an invalid takeover / DNS section
+    /// (hand-edited, newer version, restored backup) falls back to the safe defaults (TUN,
+    /// hijack on) instead of resetting every other setting, and the core version is always the
+    /// pinned one.
+    pub fn from_value(raw: Value) -> Settings {
+        let mut raw = raw;
+        // An invalid takeover / DNS section (hand-edited, newer version) falls back to the safe
+        // defaults (TUN, hijack on) instead of resetting every other setting.
+        if let Some(o) = raw.as_object_mut() {
+            let bad_traffic = o.get("traffic").is_some_and(|t| {
+                serde_json::from_value::<TrafficSettings>(t.clone()).map_or(true, |t| ofvpn_core::traffic::validate_traffic(&t).is_err())
+            });
+            if bad_traffic {
+                o.remove("traffic");
+            }
+            let bad_dns = o.get("dns").is_some_and(|d| {
+                serde_json::from_value::<DnsSettings>(d.clone()).map_or(true, |d| ofvpn_core::traffic::validate_dns(&d).is_err())
+            });
+            if bad_dns {
+                o.remove("dns");
+            }
         }
+        let mut s: Settings = serde_json::from_value(raw).unwrap_or_default();
+        s.normalize();
         s
     }
 
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
+    /// The fields a hand-edited / older file may carry in a shape the app no longer accepts.
+    pub fn normalize(&mut self) {
+        // The core is pinned at build time (scripts/assets.lock, verified by the service); the
+        // config is always generated for exactly that version, whatever an old settings file says.
+        self.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
+        if self.ui_style != "classic" && self.ui_style != "win11" {
+            self.ui_style = "win11".into();
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, path)
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn cf_selection(&self) -> CfSelection {
@@ -205,6 +306,11 @@ impl Settings {
         if ofvpn_core::version::CoreVersion::parse(&s.core_version).is_none() {
             return Err("bad coreVersion".into());
         }
+        let mut s = s;
+        // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
+        s.routing = ofvpn_core::rules::validate(&s.routing)?;
+        ofvpn_core::traffic::validate_traffic(&s.traffic)?;
+        ofvpn_core::traffic::validate_dns(&s.dns)?;
         Ok(s)
     }
 
@@ -224,6 +330,73 @@ impl Settings {
         }
         self.sources.sort_by_key(|x| !x.is_own());
     }
+
+    /// ids of the sources currently enabled, in settings order: the half of a profile that says
+    /// which subscriptions it uses.
+    pub fn enabled_source_ids(&self) -> Vec<String> {
+        self.sources.iter().filter(|m| m.enabled).map(|m| m.id.clone()).collect()
+    }
+
+    pub fn profile(&self, id: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn profile_mut(&mut self, id: &str) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|p| p.id == id)
+    }
+
+    /// Does `p` describe exactly what is in effect right now?
+    pub fn matches_profile(&self, p: &Profile) -> bool {
+        p.selected == self.selected
+            && p.routing == self.routing
+            && p.traffic == self.traffic
+            && p.dns == self.dns
+            && p.sources == self.enabled_source_ids()
+    }
+
+    /// The profile that is in effect, derived instead of stored: a stored "active" flag would go
+    /// stale the moment the user edits a rule, enables a subscription or picks another line, and
+    /// the UI would keep claiming 当前方案 while nothing of it is left.
+    pub fn active_profile(&self) -> Option<&Profile> {
+        self.profiles.iter().find(|p| self.matches_profile(p))
+    }
+}
+
+/// Writes `bytes` to `path` atomically: a unique temp file next to the target, flushed to disk,
+/// then renamed over it.
+///
+/// A fixed temp name (`path.with_extension("tmp")`) is not safe here: `save` runs on the UI thread
+/// and on the background refresh/scheduler threads, and two concurrent savers sharing one temp
+/// file interleave their writes into the real file. `settings.json` then fails to parse,
+/// [`Settings::load`] falls back to the defaults and every source is gone (the next save makes
+/// that permanent).
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Windows can reject overlapping MoveFileEx replacements even with unique source files.
+    // Keep the replace operations ordered across the controller and background writers.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|p| p.into_inner());
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "ofvpn".into());
+    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -245,8 +418,50 @@ mod tests {
         assert!(s.patched(&json!({"theme": "neon"})).is_err());
         assert!(s.patched(&json!({"uiStyle": "fluent"})).is_err());
         assert!(s.patched(&json!({"sources": []})).is_err());
+        // routing: normalized on save, leaking / malformed tables refused with a readable error
+        let p3 = s
+            .patched(&json!({"routing": {"cnDirect": false, "rules": [
+                {"id": "r1", "kind": "domainSuffix", "value": "*.Corp.Example", "action": "direct"}
+            ]}}))
+            .unwrap();
+        assert!(!p3.routing.cn_direct);
+        assert_eq!(p3.routing.rules[0].value, "corp.example");
+        assert!(p3.routing.rules[0].enabled);
+        let e = s
+            .patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "ipCidr", "value": "0.0.0.0/0", "action": "direct"}]}}))
+            .unwrap_err();
+        assert!(e.contains("第 1 条"), "{e}");
+        assert!(s.patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "regex", "value": "x", "action": "direct"}]}})).is_err());
+        assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert_eq!(no_style.ui_style, "win11");
+    }
+
+    #[test]
+    fn traffic_and_dns_settings() {
+        use ofvpn_core::traffic::Mode;
+        let s = Settings::default();
+        assert_eq!(s.traffic.mode, Mode::Tun, "TUN by default");
+        assert!(s.dns.hijack && s.dns.fakeip);
+        let p = s.patched(&json!({"traffic": {"mode": "proxy", "proxyPort": 20808}})).unwrap();
+        assert_eq!(p.traffic.mode, Mode::Proxy);
+        assert_eq!(p.traffic.proxy_port, 20808);
+        assert!(s.patched(&json!({"traffic": {"mode": "proxy", "proxyPort": 80}})).is_err());
+        assert!(s.patched(&json!({"traffic": {"mode": "off"}})).is_err());
+        let p = s.patched(&json!({"dns": {"remote": "google", "cn": "dnspod", "fakeip": false, "hijack": false}})).unwrap();
+        assert_eq!((p.dns.remote.as_str(), p.dns.cn.as_str(), p.dns.fakeip, p.dns.hijack), ("google", "dnspod", false, false));
+        assert!(s.patched(&json!({"dns": {"remote": "9.9.9.11"}})).is_err(), "presets only");
+        assert!(s.patched(&json!({"dns": {"remote": "alidns"}})).is_err(), "a CN resolver can't be the remote one");
+        // a broken section on disk falls back to the defaults, the rest is kept
+        let d = std::env::temp_dir().join(format!("ofvpn-settings-p02-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.json");
+        std::fs::write(&f, r#"{"theme":"dark","traffic":{"mode":"wfp"},"dns":{"remote":"1.2.3.4","cn":"alidns"}}"#).unwrap();
+        let l = Settings::load(&f);
+        assert_eq!(l.theme, "dark");
+        assert_eq!(l.traffic, TrafficSettings::default());
+        assert_eq!(l.dns, DnsSettings::default());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -256,5 +471,78 @@ mod tests {
         s.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
         assert_eq!(s.sources[0].id, OWN);
         assert_eq!(s.sources.len(), 2);
+    }
+
+    /// 配置方案 is derived, not flagged: the moment one of its parts changes the profile is no
+    /// longer "current", and the UI must stop saying so.
+    #[test]
+    fn a_profile_stops_matching_as_soon_as_anything_changes() {
+        let mut s = Settings::default();
+        s.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+        s.upsert_source(SourceMeta { id: "t1".into(), enabled: false, ..Default::default() });
+        let snap = Profile { id: "p1".into(), name: "家里".into(), created_at: 1, sources: s.enabled_source_ids(), ..Default::default() };
+        assert_eq!(snap.sources, vec![OWN.to_string()], "only enabled sources are recorded");
+        s.profiles.push(snap);
+        assert_eq!(s.active_profile().map(|p| p.id.as_str()), Some("p1"));
+
+        s.source_mut("t1").unwrap().enabled = true;
+        assert!(s.active_profile().is_none(), "enabling a subscription changes the profile");
+        s.source_mut("t1").unwrap().enabled = false;
+        assert!(s.active_profile().is_some());
+
+        s.selected = Some("line-a".into());
+        assert!(s.active_profile().is_none(), "the line is part of the profile");
+        s.selected = None;
+
+        s.traffic = TrafficSettings { mode: ofvpn_core::traffic::Mode::Proxy, ..TrafficSettings::default() };
+        assert!(s.active_profile().is_none(), "takeover mode is part of the profile");
+        s.traffic = TrafficSettings::default();
+
+        s.routing.cn_direct = false;
+        assert!(s.active_profile().is_none(), "rules are part of the profile");
+    }
+
+    #[test]
+    fn profiles_survive_a_round_trip_and_old_files_still_load() {
+        let mut s = Settings::default();
+        s.profiles.push(Profile { id: "p1".into(), name: "公司".into(), created_at: 7, ..Default::default() });
+        let d = std::env::temp_dir().join(format!("ofvpn-settings-profiles-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.json");
+        s.save(&f).unwrap();
+        assert_eq!(Settings::load(&f).profiles, s.profiles);
+        let _ = std::fs::remove_dir_all(&d);
+        // a settings.json written before profiles existed has no such key
+        let legacy: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
+        assert!(legacy.profiles.is_empty());
+        assert_eq!(legacy.theme, "dark");
+    }
+
+    /// Concurrent savers (UI thread + background refresh) must never leave an unparseable
+    /// `settings.json`: with a fixed temp name they interleaved into the real file, and
+    /// `Settings::load` then silently dropped every source.
+    #[test]
+    fn concurrent_saves_never_corrupt_the_file() {
+        let d = std::env::temp_dir().join(format!("ofvpn-settings-race-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.json");
+        let handles: Vec<_> = (0..8)
+            .map(|n| {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..40 {
+                        let s = Settings { theme: format!("t{n}"), ..Default::default() };
+                        s.save(&f).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let raw = std::fs::read(&f).unwrap();
+        let parsed: Value = serde_json::from_slice(&raw).expect("settings.json must stay valid JSON");
+        assert!(parsed.get("theme").is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

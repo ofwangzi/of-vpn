@@ -1,7 +1,9 @@
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
-import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Stats, ToastMsg, UiNode, UiSource } from './types';
+import { normalizeValue, validateRouting } from '../screens/rulesModel';
+import { validateDns, validateTraffic } from '../screens/trafficModel';
+import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -67,10 +69,53 @@ const state: AppState = {
   prevCfIps: CF.map((ip, i) => ({ ip, ms: [34, 33, 41, 39, 47][i], mbps: null })),
   cfTestedAt: now() - 86400,
   settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), uiStyle: pick('style', ['win11', 'classic'] as const, 'win11'), syncSub: false, schedule: 'weekly', autostart: true,
-    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.4', selected: 'lax-r' },
-  isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: '203.0.113.10', port: 1080, username: 'demo-user' },
-  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
+    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.4', selected: 'lax-r',
+    // ?rules=0 starts with an empty table
+    routing: { cnDirect: true, rules: q.get('rules') === '0' ? [] : [
+      { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
+      { id: 'm2', kind: 'processName', value: 'Game.exe', action: 'direct', enabled: true, note: '' },
+      { id: 'm3', kind: 'domainKeyword', value: 'adserver', action: 'reject', enabled: false, note: '' },
+    ] },
+    // ?mode=proxy|both, ?hijack=0
+    traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0' },
+    dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0' } },
+  isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
+  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
+  linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
+  appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
+  profiles: [], activeProfile: null,
+  cfThirdParty: 1,
+  // 优选 IP fixtures: the CF WS/gRPC lines gain, REALITY / Hysteria2 cannot be re-fronted, and
+  // one line got slower after 优选 (that happens — the page must not pretend otherwise).
+  cfLines: [
+    { node: '圣何塞 CF WS', server: 'sjc.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 58, bestIp: '104.16.12.34', bestMs: 22, at: now() - 300 },
+    { node: '洛杉矶 CF WS', server: 'lax.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 64, bestIp: '104.16.12.34', bestMs: 26, at: now() - 300 },
+    { node: '西雅图 CF WS', server: 'sea.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 71, bestIp: '104.16.12.34', bestMs: 34, at: now() - 300 },
+    { node: '达拉斯 CF WS', server: 'dfw.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 82, bestIp: '104.16.12.34', bestMs: 47, at: now() - 300 },
+    { node: '阿什本 CF gRPC', server: 'ash.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 96, bestIp: '104.16.12.34', bestMs: 88, at: now() - 300 },
+    { node: '法兰克福 CF gRPC', server: 'fra.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 143, bestIp: '104.16.12.34', bestMs: 151, at: now() - 300 },
+    { node: '洛杉矶 REALITY', server: 'lax-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 42, bestIp: null, bestMs: null, at: null },
+    { node: '芝加哥 REALITY', server: 'chi-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 58, bestIp: null, bestMs: null, at: null },
+    { node: '迈阿密 REALITY', server: 'mia-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 71, bestIp: null, bestMs: null, at: null },
+    { node: '东京 Hysteria2', server: 'nrt.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 67, bestIp: null, bestMs: null, at: null },
+    { node: '新加坡 Hysteria2', server: 'sin.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 74, bestIp: null, bestMs: null, at: null },
+  ],
 };
+// demo fixtures: 「家里」 matches what the mock starts with (so it shows 当前), 「公司」 differs
+// in line, rules and mode (so it shows 切换) — the two states the panel has to look right in.
+if (state.sources.length) {
+  const enabled = state.sources.filter(s => s.enabled).map(s => s.id);
+  state.profiles = [
+    { id: 'p1', name: '家里', createdAt: now() - 86400 * 3, sources: enabled, selected: state.settings.selected,
+      routing: structuredClone(state.settings.routing), traffic: { ...state.settings.traffic }, dns: { ...state.settings.dns } },
+    { id: 'p2', name: '公司', createdAt: now() - 86400, sources: enabled, selected: null,
+      routing: { cnDirect: false, rules: [] }, traffic: { ...state.settings.traffic, mode: 'proxy' }, dns: { ...state.settings.dns, fakeip: false } },
+  ];
+  state.activeProfile = 'p1';
+}
+
+const syncApplied = () => { state.appliedMode = state.conn === 'on' || state.conn === 'down' ? state.settings.traffic.mode : null; if (!state.appliedMode) state.proxyDrift = false; };
+syncApplied();
 const markSkipped = () => {
   for (const n of state.nodes) {
     const s = state.sources.find(x => x.id === n.src);
@@ -103,7 +148,21 @@ const stats: Stats = {
 type L = (x: never) => void;
 const listeners: Record<string, Set<L>> = {};
 const emit = (ev: string, x: unknown) => listeners[ev]?.forEach(f => f(x as never));
-const push = () => emit('state', structuredClone(state));
+/**
+ * Same rule as `Settings::matches_profile`: a profile is 当前 only while every part of it still
+ * matches what is in effect. Recomputing on every push keeps the mock honest when the user edits
+ * a rule or toggles a subscription.
+ */
+const profileMatches = (p: Profile): boolean => {
+  const enabled = state.sources.filter(s => s.enabled).map(s => s.id);
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  return p.selected === state.settings.selected && same(p.sources, enabled)
+    && same(p.routing, state.settings.routing) && same(p.traffic, state.settings.traffic) && same(p.dns, state.settings.dns);
+};
+const push = () => {
+  state.activeProfile = state.profiles.find(profileMatches)?.id ?? null;
+  emit('state', structuredClone(state));
+};
 const toast = (t: ToastMsg) => emit('toast', t);
 
 export const SAMPLE_INPUT = {
@@ -155,6 +214,8 @@ function mockPreview(text: string): Preview {
 }
 
 let clipShown = false;
+/** 取消测速: the mock's fake loop checks this between nodes. */
+let testCancelled = false;
 // fake traffic (bytes/s) while connected; fixed with ?freeze=1 for screenshots
 const MB = 1048576;
 let tr = { up: 1.2 * MB, down: 8.6 * MB };
@@ -166,14 +227,62 @@ if (q.get('freeze') !== '1') setInterval(() => {
 }, 2500);
 const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+/** 连接 page demo data (the real list comes from the core's clash_api). */
+const CLOSED = new Set<string>();
+const MOCK_CONNS: UiConn[] = [
+  { id: 'c1', host: 'www.youtube.com', dest: 'www.youtube.com:443', network: 'tcp', kind: 'tun', process: 'chrome.exe',
+    processPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', chain: '美国-优选1 → auto → proxy', rule: 'final', up: 1_240_000, down: 18_400_000, age: 942 },
+  { id: 'c2', host: 'api.github.com', dest: 'api.github.com:443', network: 'tcp', kind: 'tun', process: 'Code.exe',
+    processPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe', chain: '日本-东京 → auto → proxy', rule: 'final', up: 86_000, down: 2_310_000, age: 213 },
+  { id: 'c3', host: '223.5.5.5', dest: '223.5.5.5:443', network: 'udp', kind: 'tun', process: 'svchost.exe',
+    processPath: 'C:\\Windows\\System32\\svchost.exe', chain: 'direct', rule: 'geoip-cn', up: 4_200, down: 9_800, age: 38 },
+  { id: 'c4', host: 'cdn.example.invalid', dest: 'cdn.example.invalid:443', network: 'tcp', kind: 'http', process: 'msedge.exe',
+    processPath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', chain: '新加坡 → auto → proxy', rule: 'final', up: 320_000, down: 5_120_000, age: 77 },
+];
+function mockConns(): UiConn[] { return MOCK_CONNS.filter(c => !CLOSED.has(c.id)).map(c => ({ ...c })); }
+
+/** 日志 page demo data (the real tail comes from the service). */
+const LOG_PATH = 'C:\\ProgramData\\ofVPN\\core-data\\service.log';
+const MOCK_LOG: string[] = [
+  '2026-11-15 09:12:03Z INFO  ofvpn_service: ofVPN service 0.2.0 starting',
+  '2026-11-15 09:12:03Z INFO  ofvpn_service::pipe: listening on \\\\.\\pipe\\ofvpn-core',
+  '2026-11-15 09:12:03Z INFO  ofvpn_service::supervisor: core verified: sing-box 1.14.4',
+  '2026-11-15 09:12:09Z INFO  ofvpn_service::supervisor: kill switch armed (12 rules)',
+  '2026-11-15 09:12:09Z INFO  ofvpn_service::core: inbound/tun[tun-in]: started at 172.19.0.1/30',
+  '2026-11-15 09:12:09Z INFO  ofvpn_service::core: inbound/mixed[mixed-in]: listening at 127.0.0.1:17890',
+  '2026-11-15 09:12:10Z WARN  ofvpn_service::core: outbound/vless[美国-优选1]: connection reset by peer',
+  '2026-11-15 09:12:11Z INFO  ofvpn_service::supervisor: core restarted (1)',
+  '2026-11-15 09:13:40Z INFO  ofvpn_service::core: router: loaded geoip-cn.srs in 41ms',
+];
+let logTick = 0;
+function mockLog(lines: number): UiLog {
+  // one new line per refresh, so the page visibly follows a running service
+  if (state.conn === 'on' || state.conn === 'down') {
+    logTick += 1;
+    const t = new Date(Date.now()).toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+    MOCK_LOG.push(`${t} INFO  ofvpn_service::core: connection to cdn.example.invalid:443 via 新加坡`);
+    if (MOCK_LOG.length > 400) MOCK_LOG.splice(0, MOCK_LOG.length - 400);
+  }
+  const n = lines || 300;
+  const cut = Math.max(0, MOCK_LOG.length - n);
+  return { lines: MOCK_LOG.slice(cut), path: LOG_PATH, truncated: cut > 0 };
+}
+
 export const api: Api = {
   kind: 'mock',
   getState: async () => structuredClone(state),
   getStats: async () => structuredClone(stats),
+  getConnections: async () => {
+    if (state.conn !== 'on' && state.conn !== 'down') throw { code: 'NOT_CONNECTED', msg: '还没有连接。连接后才能看这台电脑上的连接' };
+    return mockConns();
+  },
+  closeConnection: async id => { CLOSED.add(id); },
+  closeAllConnections: async () => { for (const c of mockConns()) CLOSED.add(c.id); },
+  getLogs: async lines => mockLog(lines ?? 0),
   previewImport: async input => mockPreview(input),
   importSource: async (input, ownSrc, name) => {
     const pv = mockPreview(input);
-    if (!pv.ok) throw new Error('没有可用节点');
+    if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
     const id = ownSrc ? 'own' : `s${Date.now()}`;
     state.sources.push({ id, name: name || (ownSrc ? 'ofVPN 自建' : '新订阅'), own: ownSrc, format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
       masked: /^https:/.test(input) ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: /^https:/.test(input) ? 'url' : 'inline', count: pv.ok,
@@ -184,18 +293,34 @@ export const api: Api = {
   },
   refreshSources: async id => { await wait(500); state.sources.forEach(s => { if (!id || s.id === id) s.updatedAt = now(); }); push(); },
   removeSource: async id => { state.sources = state.sources.filter(s => s.id !== id); state.nodes = state.nodes.filter(n => n.src !== id); push(); },
-  setSource: async (id, p) => { const s = state.sources.find(x => x.id === id); if (s) Object.assign(s, p); markSkipped(); push(); },
+  setSource: async (id, p) => {
+    const s = state.sources.find(x => x.id === id);
+    if (!s) throw { code: 'NO_SUCH_SUB', msg: '没有这个订阅' };
+    const { url, body, ...switches } = p;
+    Object.assign(s, switches);
+    // 编辑订阅: same id, same switches, new content — the mock only mirrors the visible shape
+    if (typeof url === 'string') {
+      if (!url.startsWith('https://')) throw { code: 'SUB_URL_NOT_HTTPS', msg: '请用 https 开头的链接' };
+      const afterHost = url.indexOf('/', url.indexOf('//') + 2);
+      s.masked = afterHost > 0 ? `${url.slice(0, afterHost + 1)}••••••••` : url;
+      s.updatedAt = now();
+    }
+    if (typeof body === 'string' && body.trim()) s.updatedAt = now();
+    markSkipped(); push();
+  },
   revealOwn: async () => 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9',
   copySourceUrl: async () => {},
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
   selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },
-  connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); push(); },
-  disconnect: async () => { state.conn = 'off'; state.since = null; push(); },
+  connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
+  disconnect: async () => { state.conn = 'off'; state.since = null; syncApplied(); push(); },
+  cancelTest: async () => { testCancelled = true; },
   runTest: async () => {
-    state.test = 'running'; state.tested = []; push();
+    state.test = 'running'; state.tested = []; testCancelled = false; push();
     const own = state.nodes.filter(n => n.src === 'own');
     for (const n of own) {
       await wait(480);
+      if (testCancelled) { state.test = 'idle'; push(); toast({ title: '已取消测速', description: '已经测到的结果不会保存', tone: 'warn' }); return; }
       n.ms = Math.max(28, Math.round((n.ms ?? 50) + (Math.random() - 0.55) * 14));
       state.tested.push(n.id); push();
     }
@@ -204,8 +329,71 @@ export const api: Api = {
     toast({ title: '优选 IP 已更新', description: '仅测 Cloudflare 官方 IP 段，保留前 5 个', tone: 'ok' });
   },
   setSettings: async p => {
-    Object.assign(state.settings, p); push();
+    // same contract as the real backend: whole table validated, stored normalized, errors in Chinese
+    if (p.routing) {
+      const e = validateRouting(p.routing);
+      if (e) throw e;
+      p = { ...p, routing: { cnDirect: p.routing.cnDirect, rules: p.routing.rules.map(r => {
+        const n = normalizeValue(r.kind, r.action, r.value);
+        return { ...r, value: 'value' in n ? n.value : r.value, note: r.note.trim().slice(0, 100) };
+      }) } };
+    }
+    if (p.traffic) { const e = validateTraffic(p.traffic); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    if (p.dns) { const e = validateDns(p.dns); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    Object.assign(state.settings, p); syncApplied(); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
+  },
+  saveProfile: async (name, id) => {
+    const n = name.trim();
+    if (!n || [...n].length > 40) throw { code: 'PROFILE_NAME', msg: '方案名字不能为空，也不要超过 40 个字' };
+    const snap: Profile = {
+      id: id ?? `p${Date.now()}`, name: n, createdAt: now(),
+      sources: state.sources.filter(x => x.enabled).map(x => x.id),
+      selected: state.settings.selected,
+      routing: structuredClone(state.settings.routing),
+      traffic: { ...state.settings.traffic },
+      dns: { ...state.settings.dns },
+    };
+    const at = id ? state.profiles.findIndex(p => p.id === id) : -1;
+    if (at >= 0) state.profiles[at] = { ...snap, createdAt: state.profiles[at].createdAt };
+    else { if (state.profiles.length >= 20) throw { code: 'PROFILE_LIMIT', msg: '方案最多 20 个' }; state.profiles.push(snap); }
+    push();
+  },
+  applyProfile: async id => {
+    const p = state.profiles.find(x => x.id === id);
+    if (!p) throw { code: 'NO_SUCH_PROFILE', msg: '找不到这个方案' };
+    for (const src of state.sources) src.enabled = p.sources.includes(src.id);
+    state.settings.selected = p.selected;
+    state.settings.routing = structuredClone(p.routing);
+    state.settings.traffic = { ...p.traffic };
+    state.settings.dns = { ...p.dns };
+    syncApplied(); push();
+  },
+  renameProfile: async (id, name) => {
+    const n = name.trim();
+    if (!n || [...n].length > 40) throw { code: 'PROFILE_NAME', msg: '方案名字不能为空，也不要超过 40 个字' };
+    const p = state.profiles.find(x => x.id === id);
+    if (!p) throw { code: 'NO_SUCH_PROFILE', msg: '找不到这个方案' };
+    p.name = n; push();
+  },
+  deleteProfile: async id => {
+    const at = state.profiles.findIndex(x => x.id === id);
+    if (at < 0) throw { code: 'NO_SUCH_PROFILE', msg: '找不到这个方案' };
+    state.profiles.splice(at, 1); push();
+  },
+  exportBackup: async withSecrets => ({
+    // the mock never writes a file: the path is what the real backend would return
+    path: 'C:\\Users\\you\\AppData\\Roaming\\ofVPN\\backups\\ofvpn-backup-20261115-1146.json',
+    bytes: 4096, sources: state.sources.length, profiles: state.profiles.length, withSecrets,
+  }),
+  importBackup: async json => {
+    let parsed: { format?: string; settings?: Partial<AppState['settings']>; sources?: unknown[]; profiles?: Profile[] };
+    try { parsed = JSON.parse(json) as typeof parsed; } catch { throw { code: 'BACKUP_INVALID', msg: '这不是一个有效的 JSON 文件' }; }
+    if (parsed.format !== 'ofvpn-backup') throw { code: 'BACKUP_INVALID', msg: '不是 ofVPN 的备份文件' };
+    if (parsed.settings) Object.assign(state.settings, parsed.settings);
+    if (parsed.profiles) state.profiles = parsed.profiles;
+    push();
+    return { sources: state.sources.length, profiles: state.profiles.length, restoredSecrets: 0, missingUrls: 0 };
   },
   saveIsp: async (isp, pw) => { state.isp = isp; if (pw) state.ispHasPassword = true; push(); },
   saveUploadKey: async k => { state.hasUploadKey = !!k; push(); },
@@ -218,12 +406,26 @@ export const api: Api = {
   },
   clipboardTake: async () => SAMPLE_INPUT.url,
   clipboardDismiss: async () => {},
+  acceptLink: async () => { state.linkOffer = null; push(); return { format: '订阅地址', ok: 8, protos: [['vless', 8]], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: 'sub.example.com' }; },
+  dismissLink: async () => { state.linkOffer = null; push(); },
   openMain: async () => {},
   hideWindow: async () => {},
   quitApp: async () => {},
   minimize: async () => {},
   toggleMaximize: async () => {},
   startDrag: async () => {},
+  repairService: async () => {
+    // ?uac=deny | fail: the two error paths of the real UAC flow
+    state.serviceRepair = 'running'; push();
+    await new Promise(r => setTimeout(r, 900));
+    state.serviceRepair = 'idle';
+    const uac = q.get('uac');
+    if (uac === 'deny') { push(); throw { code: 'SERVICE_INSTALL_DENIED', msg: '没有得到管理员授权，核心服务没有安装或修复，电脑上什么都没改。需要时再点「安装/修复核心服务」，并在 Windows 弹窗里选「是」' }; }
+    if (uac === 'fail') { push(); throw { code: 'SERVICE_INSTALL_FAILED', msg: '核心服务没能安装或修复。请再点一次「安装/修复核心服务」；还不行请重新安装 ofVPN' }; }
+    state.service = 'ok'; push();
+    toast({ title: '核心服务已安装好', description: '可以连接了。', tone: 'ok' });
+  },
+  restoreSystemProxy: async () => { state.proxyDrift = false; push(); },
   getChrome: async () => ({ backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' }),
   on(ev: string, cb: L) {
     (listeners[ev] ??= new Set()).add(cb);
@@ -234,8 +436,8 @@ export const api: Api = {
 /** mock-only demo hooks (DemoPanel / screenshot automation) */
 export const demo: Demo | null = {
   samples: SAMPLE_INPUT,
-  setConn: (c: AppState['conn']) => { state.conn = c; if (c === 'down') toast({ title: '所有节点不可用', description: '不会回落直连，流量已阻断', tone: 'bad' }); push(); },
-  ispFail: () => { state.conn = 'down'; toast({ title: 'ISP 出口失败，已断开', description: '不会回落直连，流量保持阻断', tone: 'bad' }); push(); },
+  setConn: (c: AppState['conn']) => { state.conn = c; syncApplied(); if (c === 'down') toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
+  ispFail: () => { state.conn = 'down'; toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
   toast,
   traffic: (up: number, down: number) => emit('traffic', { up, down }),
 };

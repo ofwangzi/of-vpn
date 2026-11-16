@@ -90,7 +90,20 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
             if flow.as_deref().is_some_and(|f| f != "xtls-rprx-vision") {
                 return Err(Error::Unsupported("vless flow".into()));
             }
-            NodeKind::Vless { uuid, flow, security, transport: transport(p)? }
+            let transport = transport(p)?;
+            // Same rules as the share-link path (`subscription::parse_link`): a combination the
+            // generator cannot express has to be skipped here too, otherwise it reaches the
+            // generated config and sing-box refuses the whole file — one bad node in a Clash
+            // subscription would make every node unusable.
+            if matches!(security, VlessSecurity::Reality { .. })
+                && !matches!(transport, Transport::Tcp | Transport::Grpc { .. })
+            {
+                return Err(Error::Unsupported("reality over this transport".into()));
+            }
+            if flow.is_some() && !matches!(transport, Transport::Tcp) {
+                return Err(Error::Unsupported("xtls-rprx-vision requires tcp".into()));
+            }
+            NodeKind::Vless { uuid, flow, security, transport }
         }
         "vmess" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vmess uuid".into()))?;

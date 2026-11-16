@@ -11,7 +11,7 @@ use crate::secrets::Secret;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::Duration;
 use url::Url;
@@ -101,16 +101,39 @@ pub fn fetch(url: &Secret) -> Result<Fetched> {
         .build();
     let resp = agent.get(url.expose()).call().map_err(redact_ureq)?;
     let userinfo = resp.header("subscription-userinfo").and_then(UserInfo::parse);
-    let mut body = String::new();
-    resp.into_reader().take(MAX_SUB_BYTES).read_to_string(&mut body)?;
+    // Read one byte past the limit: `take(MAX).read_to_string` returns EOF at the cap, so an
+    // oversized subscription used to look like a complete one. A half body parses "fine" and the
+    // client caches it, which permanently replaces good nodes with a truncated list.
+    let mut raw = Vec::new();
+    resp.into_reader().take(MAX_SUB_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_SUB_BYTES {
+        return Err(Error::Invalid(format!(
+            "subscription is larger than {} KB",
+            MAX_SUB_BYTES / 1024
+        )));
+    }
+    let body = String::from_utf8(raw)
+        .map_err(|_| Error::Invalid("subscription is not valid UTF-8 (expected a base64 or plain link list)".into()))?;
     Ok(Fetched { body, userinfo })
 }
 
 /// Map a ureq error to a message that never contains the request URL.
+/// A 403 that carries a `cf-ray` header is marked so it can be told apart from a bad token.
 pub(crate) fn redact_ureq(e: ureq::Error) -> Error {
     match e {
-        ureq::Error::Status(code, _) => Error::Http(format!("server returned HTTP {code}")),
+        ureq::Error::Status(code, resp) => {
+            let cf = resp.header("cf-ray").map(|v| !v.trim().is_empty()).unwrap_or(false);
+            Error::Http(http_status_detail(code, cf))
+        }
         ureq::Error::Transport(t) => Error::Http(format!("transport error ({:?})", t.kind())),
+    }
+}
+
+pub(crate) fn http_status_detail(code: u16, cf_ray: bool) -> String {
+    if code == 403 && cf_ray {
+        "server returned HTTP 403 cf-ray".into()
+    } else {
+        format!("server returned HTTP {code}")
     }
 }
 
@@ -180,17 +203,83 @@ pub fn parse_subscription(body: &str) -> Result<ParseReport> {
 
 /// Ensures every node name is unique (sing-box tags must be unique).
 pub fn dedupe_names(nodes: &mut [Node]) {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    // Where the next free suffix for a base name is. A subscription with N identical names used to
+    // restart the probe at 2 for every one of them (O(N²): 40 000 same-named nodes — which a 2 MB
+    // list can carry — meant ~800 M format/compare steps and a frozen UI).
+    let mut next: HashMap<String, u32> = HashMap::new();
     for n in nodes.iter_mut() {
         if n.name.trim().is_empty() {
             n.name = format!("{}:{}", n.server, n.port);
         }
-        let count = seen.entry(n.name.clone()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            n.name = format!("{} ({})", n.name, count);
+        if used.contains(&n.name) {
+            // A subscription may already contain the "A (2)" form, so counting occurrences of the
+            // original name is not enough: probe until the candidate is free. Two nodes with the
+            // same tag made the generator drop one of them (only a warning), so the UI listed a
+            // node that could never be used.
+            let base = strip_counter(&n.name).to_string();
+            let mut k = next.get(&base).copied().unwrap_or(2);
+            let cand = loop {
+                let c = format!("{base} ({k})");
+                k += 1;
+                if !used.contains(&c) {
+                    break c;
+                }
+            };
+            next.insert(base, k);
+            n.name = cand;
+        }
+        used.insert(n.name.clone());
+    }
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    fn node(name: &str) -> Node {
+        Node {
+            name: name.into(),
+            server: "a.example.com".into(),
+            port: 443,
+            kind: NodeKind::Trojan {
+                password: "p".into(),
+                tls: crate::node::Tls::default(),
+                transport: crate::node::Transport::Tcp,
+            },
+            source: String::new(),
         }
     }
+
+    #[test]
+    fn identical_names_are_numbered_and_stay_unique() {
+        // 20 000 nodes with the same tag: the old probe restarted at 2 for each of them (O(N²) —
+        // seconds of frozen UI). It must also keep working when the input already has "(2)" forms.
+        let mut nodes: Vec<Node> = (0..20_000).map(|_| node("东京")).collect();
+        nodes.push(node("东京 (2)"));
+        nodes.push(node("   "));
+        let t = std::time::Instant::now();
+        dedupe_names(&mut nodes);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "took {:?}", t.elapsed());
+        let names: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names.len(), nodes.len(), "every tag must be unique");
+        assert!(nodes.iter().all(|n| !n.name.trim().is_empty()));
+        assert_eq!(nodes[0].name, "东京", "the first one keeps its name");
+        assert_eq!(nodes[1].name, "东京 (2)");
+        assert_eq!(nodes[2].name, "东京 (3)", "the pre-existing (2) is respected");
+    }
+}
+
+/// `A (2)` → `A`; anything else is returned unchanged (only a trailing ` (<digits>)` counts).
+fn strip_counter(name: &str) -> &str {
+    if let Some((head, tail)) = name.rsplit_once(" (") {
+        if let Some(num) = tail.strip_suffix(')') {
+            if !head.is_empty() && !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return head;
+            }
+        }
+    }
+    name
 }
 
 pub fn parse_link(link: &str) -> Result<Node> {
@@ -267,6 +356,8 @@ fn parse_vless(link: &str) -> Result<Node> {
     }
     let fp = non_empty(q, "fp");
     let sni = non_empty(q, "sni").or_else(|| non_empty(q, "peer"));
+    // A missing `security` means none (VLESS default). Such a node is plaintext and therefore
+    // insecure (`Node::insecure_reason`): skipped by default, never in `auto`.
     let security = match non_empty(q, "security").as_deref().unwrap_or("none") {
         "reality" => VlessSecurity::Reality {
             sni: sni.ok_or_else(|| Error::Parse("reality requires sni".into()))?,
@@ -492,5 +583,31 @@ mod tests {
         assert!(parse_pin_pub_sha256(&pk.replace('+', "-").replace('/', "_")).is_err());
         assert!(parse_pin_pub_sha256(pk).is_ok());
         assert!(parse_pin_pub_sha256("AAAA").is_err());
+    }
+
+    /// A subscription can already contain the `A (2)` form. Counting occurrences of the original
+    /// name used to produce two `A (2)` tags, and the generator silently dropped one of them.
+    #[test]
+    fn duplicate_names_probe_past_an_existing_suffix() {
+        let node = |name: &str| Node {
+            name: name.into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            kind: NodeKind::Shadowsocks { method: "aes-128-gcm".into(), password: "pw".into() },
+            source: String::new(),
+        };
+        let mut nodes = vec![node("A"), node("A"), node("A (2)")];
+        dedupe_names(&mut nodes);
+        let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["A", "A (2)", "A (3)"]);
+    }
+
+    #[test]
+    fn counter_suffix_is_only_stripped_when_it_is_one() {
+        assert_eq!(strip_counter("A (2)"), "A");
+        assert_eq!(strip_counter("A (x)"), "A (x)");
+        assert_eq!(strip_counter("A (2) B"), "A (2) B");
+        assert_eq!(strip_counter("(2)"), "(2)");
+        assert_eq!(strip_counter("A"), "A");
     }
 }

@@ -13,20 +13,91 @@ export interface UiSource {
   enabled: boolean; auto: boolean; allowInsecure: boolean; insecureCount: number; lastError: string | null;
 }
 export interface CfIp { ip: string; ms: number; mbps: number | null }
-export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }
-export type UiStyle = 'win11' | 'classic';
+/** One live connection (mirrors ofvpn_client::ctl::UiConn). */
+export interface UiConn {
+  id: string; host: string; dest: string; network: string; kind: string;
+  process: string; processPath: string; chain: string; rule: string;
+  up: number; down: number; age: number;
+}
+/** Tail of the service log (mirrors ofvpn_client::ctl::UiLog). The client cannot read
+ *  core-data\service.log itself, so the service hands over the tail. */
+export interface UiLog {
+  /** oldest first */
+  lines: string[];
+  path: string;
+  /** older lines exist that are not included */
+  truncated: boolean;
+}
+/** 优选 IP, per line (mirrors ofvpn_client::ctl::UiCfLine). */
+export interface UiCfLine {
+  node: string; server: string; port: number;
+  /** VLESS + TLS + WS/gRPC with a domain server — the only shape a 优选 IP can be swapped into */
+  capable: boolean;
+  /** ... and this run actually fronts it (cfMode) */
+  active: boolean;
+  /** why not; empty when active */
+  reason: string;
+  /** latency the line uses today (last test's number, else the live delay) */
+  baseMs: number | null;
+  /** rank-1 优选 IP it was compared against */
+  bestIp: string | null;
+  bestMs: number | null;
+  /** when the comparison was measured (unix seconds) */
+  at: number | null;
+}
+export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }export type UiStyle = 'win11' | 'classic';
+/** P0-1 routing rules (settings.routing). Order = priority; first enabled match wins. */
+export type RuleKind = 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr' | 'processName' | 'processPath';
+export type RuleAction = 'direct' | 'proxy' | 'reject';
+export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; enabled: boolean; note: string }
+/** cnDirect = system rule 国内直连 (off = global mode). */
+export interface Routing { cnDirect: boolean; rules: UserRule[] }
+/** P0-2 takeover mode (settings.traffic). proxyPort: loopback mixed listener (127.0.0.1 only). */
+export type TrafficMode = 'tun' | 'proxy' | 'both';
+export interface TrafficSettings { mode: TrafficMode; proxyPort: number; /** 允许局域网连接: 0.0.0.0 listener */ allowLan: boolean; /** IPv6 in the tunnel */ ipv6: boolean }
+/** P0-2 DNS policy (settings.dns): preset ids only. */
+export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean }
 export interface Settings { theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
-  cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null }
+  cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
+  routing: Routing; traffic: TrafficSettings; dns: DnsSettings }
+/** 配置方案: a named bundle of what is in effect — enabled subscriptions, line, rules, mode, DNS. */
+export interface Profile {
+  id: string; name: string; createdAt: number;
+  /** ids of the sources enabled in this profile */
+  sources: string[]; selected: string | null;
+  routing: Routing; traffic: TrafficSettings; dns: DnsSettings;
+}
+/** 导出备份 (mirrors ofvpn_client::backup::ExportReport). `withSecrets`: the file holds the
+ *  subscription URLs / upload key / ISP password in clear text. */
+export interface ExportReport { path: string; bytes: number; sources: number; profiles: number; withSecrets: boolean }
+/** 恢复备份 (mirrors ofvpn_client::backup::ImportReport). `missingUrls`: sources that came back
+ *  without a link and were left disabled. */
+export interface ImportReport { sources: number; profiles: number; restoredSecrets: number; missingUrls: number }
 export interface AppState {
   conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
   cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
   settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;
-  service: 'ok' | 'missing' | 'unknown' | string; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
+  service: 'ok' | 'missing' | 'unknown' | string; protectionLost: boolean; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
+  /** saved 配置方案, oldest first */
+  profiles: Profile[];
+  /** the profile that is in effect (derived by matching); null = 已修改 */
+  activeProfile: string | null;
+  /** 优选 IP per line (own subscription only), most relevant first */
+  cfLines: UiCfLine[];
+  /** third-party lines that would qualify but are never optimized */
+  cfThirdParty: number;
+  /** a deep link waiting for the user to confirm it; never imported by itself */
+  linkOffer: LinkOffer | null;
+  /** takeover of the running core; null while off */
+  appliedMode: TrafficMode | null; proxyDrift: boolean; serviceRepair: 'idle' | 'running';
 }
 export interface Preview { format: '订阅地址' | 'Clash YAML' | '分享链接' | '无法识别' | string; ok: number; protos: [string, number][];
-  skipped: string[]; insecure: number; ignored: string[]; error: string | null; suggestedName: string | null }
+  skipped: string[]; insecure: number; ignored: string[]; error: string | null; errorCode?: string | null; suggestedName: string | null }
 export interface ClipOffer { kind: 'url' | 'links' | 'clash'; hint: string }
+/** A clash:// / ofvpn:// link waiting for confirmation (mirrors ofvpn_client::ctl::LinkOffer).
+ *  Carries no token: `masked` is the URL with its secret part replaced. */
+export interface LinkOffer { host: string; masked: string; name: string | null; own: boolean }
 export interface ToastMsg { title: string; description?: string; tone: 'ok' | 'warn' | 'bad' }
 export interface Hour { h: number; up: number; down: number; latSum: number; latN: number }
 export interface Failover { at: number; from: string; to: string; why: string }
@@ -42,11 +113,18 @@ export interface Api {
   readonly kind: 'tauri' | 'mock';
   getState(): Promise<AppState>;
   getStats(): Promise<Stats>;
+  /** live connection list; rejects with NOT_CONNECTED while off */
+  getConnections(): Promise<UiConn[]>;
+  closeConnection(id: string): Promise<void>;
+  closeAllConnections(): Promise<void>;
+  /** tail of the service log; works whether or not the tunnel is up */
+  getLogs(lines?: number): Promise<UiLog>;
   previewImport(input: string, own: boolean): Promise<Preview>;
   importSource(input: string, own: boolean, name?: string): Promise<Preview>;
   refreshSources(id?: string): Promise<void>;
   removeSource(id: string): Promise<void>;
-  setSource(id: string, patch: Partial<{ name: string; enabled: boolean; auto: boolean; allowInsecure: boolean }>): Promise<void>;
+  /** `url` / `body` replace the subscription's content in place (编辑订阅), keeping its id and switches. */
+  setSource(id: string, patch: Partial<{ name: string; enabled: boolean; auto: boolean; allowInsecure: boolean; url: string; body: string }>): Promise<void>;
   revealOwn(): Promise<string>;
   copySourceUrl(id: string): Promise<void>;
   clearSubscription(): Promise<void>;
@@ -54,7 +132,18 @@ export interface Api {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   runTest(): Promise<void>;
+  /** 取消测速: stop the running test; its partial result is discarded */
+  cancelTest(): Promise<void>;
   setSettings(patch: Partial<Settings>): Promise<void>;
+  /** 配置方案: snapshot the current setup; `id` overwrites that profile (更新) */
+  saveProfile(name: string, id?: string | null): Promise<void>;
+  applyProfile(id: string): Promise<void>;
+  renameProfile(id: string, name: string): Promise<void>;
+  deleteProfile(id: string): Promise<void>;
+  /** 导出备份: the backend writes the file and returns where; secrets only when asked */
+  exportBackup(withSecrets: boolean): Promise<ExportReport>;
+  /** 恢复备份: replaces the whole setup with the file's */
+  importBackup(json: string): Promise<ImportReport>;
   saveIsp(isp: IspSettings, password?: string | null): Promise<void>;
   saveUploadKey(key: string | null): Promise<void>;
   resetConfig(): Promise<void>;
@@ -62,6 +151,9 @@ export interface Api {
   clipboardCheck(): Promise<ClipOffer | null>;
   clipboardTake(): Promise<string | null>;
   clipboardDismiss(): Promise<void>;
+  /** 深链: "添加" on the prompt — fetches and saves the subscription */
+  acceptLink(): Promise<Preview>;
+  dismissLink(): Promise<void>;
   openMain(): Promise<void>;
   hideWindow(): Promise<void>;
   quitApp(): Promise<void>;
@@ -69,6 +161,10 @@ export interface Api {
   toggleMaximize(): Promise<void>;
   startDrag(): Promise<void>;
   getChrome(): Promise<Chrome>;
+  /** 安装/修复核心服务 (UAC). Rejects with { code, msg } (SERVICE_INSTALL_DENIED / _FAILED). */
+  repairService(): Promise<void>;
+  /** 恢复系统代理 after another program changed it while connected. */
+  restoreSystemProxy(): Promise<void>;
   on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
 }
 

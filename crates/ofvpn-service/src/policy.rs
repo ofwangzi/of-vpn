@@ -1,0 +1,115 @@
+//! The SYSTEM process only accepts the configuration dialect produced by this application.
+//! sing-box's own `check` accepts additional privileged features; it is not our policy boundary.
+
+use serde_json::Value;
+
+fn keys(value: &Value, allowed: &[&str], at: &str) -> Result<(), String> {
+    let object = value.as_object().ok_or_else(|| format!("{at} must be an object"))?;
+    if let Some(k) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("unsupported configuration field {at}.{k}"));
+    }
+    Ok(())
+}
+
+fn optional(parent: &Value, key: &str, allowed: &[&str], at: &str) -> Result<(), String> {
+    if let Some(value) = parent.get(key) {
+        keys(value, allowed, &format!("{at}.{key}"))?;
+    }
+    Ok(())
+}
+
+fn array<'a>(parent: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    match parent.get(key) {
+        None => Ok(&[]),
+        Some(v) => v.as_array().map(Vec::as_slice).ok_or_else(|| format!("{key} must be an array")),
+    }
+}
+
+fn resolver(parent: &Value, key: &str) -> Result<(), String> {
+    if let Some(v) = parent.get(key) {
+        if !v.is_string() {
+            keys(v, &["server", "strategy"], key)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate(config: &Value) -> Result<(), String> {
+    keys(config, &["log", "dns", "inbounds", "outbounds", "route", "experimental"], "$")?;
+    optional(config, "log", &["level", "timestamp", "disabled"], "$")?;
+    optional(config, "experimental", &["cache_file", "clash_api"], "$")?;
+    let exp = &config["experimental"];
+    optional(exp, "cache_file", &["enabled", "path", "store_fakeip"], "$.experimental")?;
+    if exp["cache_file"].get("path").is_some_and(|p| p != "cache.db") {
+        return Err("cache_file.path must be cache.db".into());
+    }
+    optional(exp, "clash_api", &["external_controller", "secret", "access_control_allow_origin", "access_control_allow_private_network"], "$.experimental")?;
+
+    for i in array(config, "inbounds")? {
+        keys(i, &["type", "tag", "interface_name", "address", "mtu", "auto_route", "strict_route", "stack", "listen", "listen_port"], "inbound")?;
+        if i["type"] == "tun" && i.get("interface_name").is_some_and(|n| n != "ofVPN") {
+            return Err("tun interface_name must be ofVPN".into());
+        }
+    }
+    for o in array(config, "outbounds")? {
+        keys(o, &["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "tls", "transport",
+            "password", "username", "security", "alter_id", "method", "congestion_control", "udp_relay_mode", "obfs",
+            "outbounds", "default", "interrupt_exist_connections", "url", "interval", "tolerance", "detour", "domain_resolver"], "outbound")?;
+        resolver(o, "domain_resolver")?;
+        optional(o, "tls", &["enabled", "server_name", "alpn", "insecure", "utls", "reality", "certificate_public_key_sha256", "certificate_sha256"], "outbound")?;
+        let tls = &o["tls"];
+        optional(tls, "utls", &["enabled", "fingerprint"], "outbound.tls")?;
+        optional(tls, "reality", &["enabled", "public_key", "short_id"], "outbound.tls")?;
+        optional(o, "obfs", &["type", "password"], "outbound")?;
+        optional(o, "transport", &["type", "path", "headers", "max_early_data", "early_data_header_name", "service_name"], "outbound")?;
+        optional(&o["transport"], "headers", &["Host"], "outbound.transport")?;
+    }
+
+    optional(config, "dns", &["servers", "rules", "final"], "$")?;
+    for s in array(&config["dns"], "servers")? {
+        keys(s, &["type", "tag", "server", "server_port", "detour", "inet4_range", "inet6_range", "domain_resolver"], "dns.server")?;
+        resolver(s, "domain_resolver")?;
+    }
+    for r in array(&config["dns"], "rules")? {
+        keys(r, &["domain", "domain_suffix", "domain_keyword", "query_type", "rule_set", "action", "server", "rcode"], "dns.rule")?;
+        if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "predefined"))) {
+            return Err("unsupported DNS action".into());
+        }
+    }
+    optional(config, "route", &["rules", "rule_set", "final", "auto_detect_interface", "default_domain_resolver"], "$")?;
+    resolver(&config["route"], "default_domain_resolver")?;
+    for r in array(&config["route"], "rules")? {
+        keys(r, &["domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "ip_version", "process_name", "process_path",
+            "port", "protocol", "rule_set", "action", "outbound", "server", "strategy"], "route.rule")?;
+        if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "reject" | "sniff" | "hijack-dns" | "resolve"))) {
+            return Err("unsupported route action".into());
+        }
+    }
+    for r in array(&config["route"], "rule_set")? {
+        keys(r, &["type", "tag", "format", "path"], "route.rule_set")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn privileged_and_future_fields_are_rejected_at_every_boundary() {
+        for c in [
+            json!({"ntp":{"enabled":true,"write_to_system":true}}),
+            json!({"certificate":{}}),
+            json!({"experimental":{"debug":{"listen":"0.0.0.0:6060"}}}),
+            json!({"experimental":{"v2ray_api":{}}}),
+            json!({"outbounds":[{"type":"trojan","tls":{"key_path":"x"}}]}),
+            json!({"outbounds":[{"type":"trojan","netns":"x"}]}),
+            json!({"inbounds":[{"type":"tun","exclude_interface":["Ethernet"]}]}),
+            json!({"route":{"rules":[{"action":"bypass"}]}}),
+            json!({"experimental":{"cache_file":{"path":"protect.json"}}}),
+        ] {
+            assert!(validate(&c).is_err(), "{c}");
+        }
+    }
+}
