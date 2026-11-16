@@ -62,6 +62,9 @@ pub trait SecretStore {
 
     /// Returns the clash secret, generating + persisting a random one on first use.
     fn clash_secret(&self) -> Result<Secret> {
+        // The controller's concurrent starters must not generate different bearer secrets.
+        static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _create = CREATE.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = self.get(keys::CLASH_SECRET)? {
             return Ok(s);
         }
@@ -80,18 +83,91 @@ fn read_map(path: &Path) -> Result<BTreeMap<String, String>> {
     }
 }
 
+/// A separate, stable lock file coordinates the entire read/modify/replace transaction, even
+/// between different store objects or processes. Never unlink it: that would split the lock.
+struct StoreLock(std::fs::File);
+
+impl StoreLock {
+    fn acquire(path: &Path) -> std::io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock_path = path.with_extension("lock");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(0);
+            }
+            match options.open(&lock_path) {
+                Ok(file) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+                        // SAFETY: the open file stays alive in StoreLock until the transaction ends.
+                        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                            let e = std::io::Error::last_os_error();
+                            if e.kind() != std::io::ErrorKind::WouldBlock || std::time::Instant::now() >= until {
+                                return Err(e);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            continue;
+                        }
+                    }
+                    return Ok(Self(file));
+                }
+                Err(e) => {
+                    let busy = matches!(e.raw_os_error(), Some(32 | 33));
+                    if !busy || std::time::Instant::now() >= until {
+                        return Err(e);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: this guard still owns the locked file descriptor.
+            unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(windows)]
+        let _ = &self.0; // Closing the non-shared handle releases the Windows lock.
+    }
+}
+
+/// Called only with StoreLock held by the caller.
 fn write_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(map)?)?;
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), rand::random::<u64>()));
+    let bytes = serde_json::to_vec_pretty(map)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
-    std::fs::rename(&tmp, path)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result?;
     Ok(())
 }
 
@@ -108,14 +184,17 @@ impl FileStore {
 
 impl SecretStore for FileStore {
     fn get(&self, key: &str) -> Result<Option<Secret>> {
+        let _lock = StoreLock::acquire(&self.path)?;
         Ok(read_map(&self.path)?.get(key).cloned().map(Secret))
     }
     fn set(&self, key: &str, value: &Secret) -> Result<()> {
+        let _lock = StoreLock::acquire(&self.path)?;
         let mut m = read_map(&self.path)?;
         m.insert(key.into(), value.0.clone());
         write_map(&self.path, &m)
     }
     fn delete(&self, key: &str) -> Result<()> {
+        let _lock = StoreLock::acquire(&self.path)?;
         let mut m = read_map(&self.path)?;
         m.remove(key);
         write_map(&self.path, &m)
@@ -305,6 +384,7 @@ mod dpapi {
 
     impl SecretStore for DpapiStore {
         fn get(&self, key: &str) -> Result<Option<Secret>> {
+            let _lock = StoreLock::acquire(&self.path)?;
             let m = read_map(&self.path)?;
             let Some(enc) = m.get(key) else { return Ok(None) };
             let raw = STANDARD.decode(enc).map_err(|_| Error::Secret("corrupt entry".into()))?;
@@ -312,11 +392,13 @@ mod dpapi {
             Ok(Some(Secret(String::from_utf8(plain).map_err(|_| Error::Secret("corrupt entry".into()))?)))
         }
         fn set(&self, key: &str, value: &Secret) -> Result<()> {
+            let _lock = StoreLock::acquire(&self.path)?;
             let mut m = read_map(&self.path)?;
             m.insert(key.into(), STANDARD.encode(protect(value.0.as_bytes())?));
             write_map(&self.path, &m)
         }
         fn delete(&self, key: &str) -> Result<()> {
+            let _lock = StoreLock::acquire(&self.path)?;
             let mut m = read_map(&self.path)?;
             m.remove(key);
             write_map(&self.path, &m)
@@ -327,6 +409,40 @@ mod dpapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn concurrent_updates(make: fn(PathBuf) -> Box<dyn SecretStore + Send + Sync>, label: &str) {
+        use std::sync::{Arc, Barrier};
+        let dir = std::env::temp_dir().join(format!("ofvpn-store-race-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("values.json");
+        let _ = std::fs::remove_file(&path);
+        let barrier = Arc::new(Barrier::new(24));
+        let threads: Vec<_> = (0..24).map(|i| {
+            let store = make(path.clone()); // independent store objects, sharing only the file
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.set(&format!("key-{i}"), &Secret::new(format!("dummy-{i}"))).unwrap();
+            })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        let store = make(path);
+        for i in 0..24 {
+            assert_eq!(store.get(&format!("key-{i}")).unwrap().unwrap().expose(), format!("dummy-{i}"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_file_store_updates_preserve_every_acknowledged_key() {
+        concurrent_updates(|p| Box::new(FileStore::new(p)), "plain");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_dpapi_updates_preserve_every_acknowledged_key() {
+        concurrent_updates(|p| Box::new(DpapiStore::new(p)), "dpapi");
+    }
 
     #[test]
     fn redacted() {

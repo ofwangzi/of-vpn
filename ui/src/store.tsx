@@ -1,12 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, demo, IS_MOCK, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiSource, type UiStyle } from './backend';
+import { api, demo, IS_MOCK, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_TRAFFIC } from './screens/trafficModel';
 import { AUTO_ID, DISCONNECT_ASK, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
 
 export type Conn = AppState['conn'];
-export type Page = 'home' | 'nodes' | 'analysis' | 'isp' | 'settings' | 'rules';
+export type Page = 'home' | 'nodes' | 'connections' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
 export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
@@ -72,7 +72,7 @@ function useStore() {
   const rCard = win11 ? 8 : 12;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
+  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
   const [speed, setSpeed] = useState({ up: 0, down: 0 });
@@ -196,6 +196,8 @@ function useStore() {
     if (await askConfirm(DISCONNECT_ASK, '断开')) disconnect();
   }, [askConfirm, disconnect]);
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
+  /** 取消测速: stops the running test; the partial result is discarded by the backend. */
+  const cancelTest = useCallback(() => { call(api.cancelTest(), '没能取消测速'); }, [call]);
   const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
   const setThemeMode = useCallback((m: 'system' | Mode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
   const setUiStyle = useCallback((s: UiStyle) => { setStyleOverride(s); setSettings({ uiStyle: s }); }, [setSettings]);
@@ -203,6 +205,8 @@ function useStore() {
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
   const setSchedule = useCallback((v: string) => setSettings({ schedule: v as Settings['schedule'] }), [setSettings]);
   const setAutostart = useCallback((v: boolean) => setSettings({ autostart: v }), [setSettings]);
+  /** 优选 IP 模式: 自动 = 所有符合条件的内核线路，关闭 = 一条都不换 */
+  const setCfMode = useCallback((m: 'auto' | 'none') => setSettings({ cfMode: m }), [setSettings]);
   /** Saves the whole routing table; the backend validates again (errors become a toast). */
   const saveRouting = useCallback(async (routing: Routing) => {
     // setSettings resolves to void/null, so success is "did not throw"
@@ -217,6 +221,17 @@ function useStore() {
   const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password))) !== undefined, [call]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
   const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p)); }, [call]);
+  /** 编辑订阅: replace the URL or the pasted body in place. Resolves false on failure so the
+   *  dialog can stay open with the text the user typed. */
+  const editSource = useCallback(async (id: string, p: { url: string } | { body: string }) => {
+    try {
+      await api.setSource(id, p);
+      return true;
+    } catch (e) {
+      toastRef.current({ title: userMsg(e, '没能保存这条订阅'), tone: 'bad' });
+      return false;
+    }
+  }, []);
   const removeSource = useCallback((id: string) => call(api.removeSource(id)), [call]);
   const refreshSource = useCallback((id?: string) => call(api.refreshSources(id)), [call]);
   const importSource = useCallback((input: string, own: boolean, name?: string) => api.importSource(input, own, name), []);
@@ -230,6 +245,78 @@ function useStore() {
   const [stats, setStats] = useState<Stats | null>(null);
   const loadStats = useCallback(() => { api.getStats().then(setStats, () => {}); }, []);
 
+  // ── live connections (连接 page) ──
+  // Only polled while that page is open and connected: the list is a snapshot of the core's own
+  // state, and refreshing it in the background would be pure noise.
+  const [conns, setConns] = useState<UiConn[] | null>(null);
+  const [connsErr, setConnsErr] = useState<string | null>(null);
+  const loadConns = useCallback(async () => {
+    try { setConns(await api.getConnections()); setConnsErr(null); }
+    catch (e) { setConns([]); setConnsErr(userMsg(e, '读不到连接列表')); }
+  }, []);
+  useEffect(() => {
+    if (page !== 'connections' || !visible) return;
+    if (conn !== 'on' && conn !== 'down') { setConns([]); setConnsErr(null); return; }
+    let stop = false;
+    const tick = async () => { if (stop) return; await loadConns(); };
+    void tick();
+    const h = window.setInterval(tick, 2000);
+    return () => { stop = true; clearInterval(h); };
+  }, [page, visible, conn, loadConns]);
+  const closeConn = useCallback(async (id: string) => {
+    await call(api.closeConnection(id), '没能断开这条连接');
+    await loadConns();
+  }, [call, loadConns]);
+  const closeAllConns = useCallback(async () => {
+    await call(api.closeAllConnections(), '没能断开连接');
+    await loadConns();
+  }, [call, loadConns]);
+
+  // ── service log (日志 page) ──
+  // The service owns `core-data\service.log` (SYSTEM + Administrators only), so the client asks
+  // it for the tail over IPC instead of reading the file. Only fetched while that page is open,
+  // and only every 3 s while 自动刷新 is on — otherwise the list moves while the user reads it.
+  const [logs, setLogs] = useState<UiLog | null>(null);
+  const [logsErr, setLogsErr] = useState<string | null>(null);
+  const [logsAuto, setLogsAuto] = useState(true);
+  const loadLogs = useCallback(async (n = 500) => {
+    try { setLogs(await api.getLogs(n)); setLogsErr(null); }
+    catch (e) { setLogsErr(userMsg(e, '读不到日志')); }
+  }, []);
+  useEffect(() => {
+    if (page !== 'logs' || !visible) return;
+    void loadLogs();
+    if (!logsAuto) return;
+    const h = window.setInterval(() => { void loadLogs(); }, 3000);
+    return () => clearInterval(h);
+  }, [page, visible, logsAuto, loadLogs]);
+
+  // ── 配置方案 (profiles) ──
+  // Which one is 当前 is derived by the backend (a stored flag would go stale on the first edit),
+  // so nothing here caches it: the UI reads `activeProfile` off the state it already gets.
+  const saveProfile = useCallback(async (name: string, id?: string | null) =>
+    (await call(api.saveProfile(name, id ?? null), '没能保存方案')) !== undefined, [call]);
+  const applyProfile = useCallback(async (id: string) =>
+    (await call(api.applyProfile(id), '没能切换方案')) !== undefined, [call]);
+  const renameProfile = useCallback(async (id: string, name: string) =>
+    (await call(api.renameProfile(id, name), '没能改名')) !== undefined, [call]);
+  const deleteProfile = useCallback(async (id: string) =>
+    (await call(api.deleteProfile(id), '没能删除方案')) !== undefined, [call]);
+
+  // ── 深链 (clash:// / ofvpn://) ──
+  // The prompt only appears when a link arrived; accepting it goes through the same import path as
+  // 添加订阅, so a link can never do something the UI could not do by hand.
+  const acceptLink = useCallback(async () => await call(api.acceptLink(), '没能添加这个订阅'), [call]);
+  const dismissLink = useCallback(async () => { await call(api.dismissLink(), '没能关掉这个提示'); }, [call]);
+
+  // ── 备份 / 恢复 ──
+  // The file is written by the backend (there is no file dialog plugin), so the UI shows the path
+  // it got back. A restore returns what it could not bring back instead of a bare "成功".
+  const exportBackup = useCallback(async (withSecrets: boolean) =>
+    await call(api.exportBackup(withSecrets), '没能导出备份'), [call]);
+  const importBackup = useCallback(async (json: string) =>
+    await call(api.importBackup(json), '没能恢复这个备份'), [call]);
+
   // mock-only demo controls (DemoPanel, screenshot automation). `demo` is null in production.
   const setConn = useCallback((c: Conn) => demo?.setConn(c), []);
   const allDown = useCallback(() => demo?.setConn('down'), []);
@@ -238,7 +325,7 @@ function useStore() {
   return {
     ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
     themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, conn, setConn, connect, disconnect, allDown,
-    elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, tested: st?.tested ?? [],
+    elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
     autostart: st?.settings.autostart ?? false, setAutostart,
@@ -247,11 +334,17 @@ function useStore() {
     appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, speed, visible,
-    sources, patchSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
+    sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
+    cfLines: st?.cfLines ?? [], cfThirdParty: st?.cfThirdParty ?? 0,
+    cfMode: st?.settings.cfMode ?? 'auto', setCfMode,
+    linkOffer: st?.linkOffer ?? null, acceptLink, dismissLink,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, loadStats, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
+    stats, loadStats, conns, connsErr, loadConns, closeConn, closeAllConns,
+    logs, logsErr, loadLogs, logsAuto, setLogsAuto,
+    profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
+    saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
     appVersion: st?.appVersion ?? '', groups: GROUPS,
   };
 }

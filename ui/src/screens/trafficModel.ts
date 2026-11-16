@@ -22,7 +22,7 @@ export const CN_DNS: DnsPreset[] = [
   { id: 'dnspod', label: '腾讯 DNSPod（1.12.12.12）', server: '1.12.12.12' },
 ];
 
-export const DEFAULT_TRAFFIC: TrafficSettings = { mode: 'tun', proxyPort: DEFAULT_PROXY_PORT };
+export const DEFAULT_TRAFFIC: TrafficSettings = { mode: 'tun', proxyPort: DEFAULT_PROXY_PORT, allowLan: false, ipv6: true };
 export const DEFAULT_DNS: DnsSettings = { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: true };
 
 /** Shown before switching to 仅系统代理, and as a banner while it is in use. */
@@ -36,6 +36,11 @@ export const FIRST_CONNECT_NOTE = [
 ];
 export const HIJACK_OFF_ASK =
   '关闭后，ofVPN 不再替应用应答 DNS：DNS 查询会作为普通流量走代理，仍然不会直连。个别应用解析可能变慢。确定关闭？';
+/** Shown before turning on 允许局域网连接 (it widens the listener beyond loopback). */
+export const ALLOW_LAN_ASK =
+  '打开后，同一局域网里的其他设备（手机、电视、游戏机）可以把这台电脑的地址和端口填成它们的代理，通过 ofVPN 上网。它们共用你订阅的流量，别人也能用你的线路。只在自己信任的网络里打开。';
+export const IPV6_OFF_NOTE =
+  '关闭后，虚拟网卡不再分配 IPv6 地址，网站只走 IPv4。网络里 IPv6 有问题（打开网页要等很久、部分站点连不上）时关掉它通常更快。';
 export const REPAIR_ASK =
   '会弹出 Windows 管理员授权窗口（UAC）。选「是」后，ofVPN 会安装核心服务，或者把已安装的服务修复到正确的设置；已连接的话不会断开。';
 
@@ -51,7 +56,9 @@ export function validatePort(raw: string): { port: number } | { error: string } 
 export function validateTraffic(t: TrafficSettings): string | null {
   if (!MODES.some(m => m.value === t.mode)) return '接管方式无效';
   const p = validatePort(String(t.proxyPort));
-  return 'error' in p ? p.error : null;
+  if ('error' in p) return p.error;
+  if (t.allowLan && t.mode === 'tun') return '局域网共享要用「系统代理」接管方式';
+  return null;
 }
 export function validateDns(d: DnsSettings): string | null {
   if (!REMOTE_DNS.some(p => p.id === d.remote)) return '远端 DNS 只能从列表里选';

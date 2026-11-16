@@ -54,6 +54,9 @@ input, textarea, [data-selectable], [contenteditable="true"] { user-select: text
   color-scheme: light;
 }
 
+/* 日志 page: --warn is tuned for badges and drops below AA as 11.5 px body text on paper. */
+.theme-light .log-warn { color: #8A6A16; }
+
 
 /* Classic (v5) token set. Light/dark palettes stay the same; typography, radius, shadow and chrome differ. */
 html[data-style="classic"] {

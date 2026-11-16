@@ -8,7 +8,7 @@ import { PROXY_ONLY_SHORT } from '../screens/trafficModel';
 import { fmtElapsed, useApp } from '../store';
 import type { ReactElement, ReactNode } from 'react';
 import { IWarn } from './icons';
-import { ClipPrompt } from './Subs';
+import { ClipPrompt, LinkPrompt } from './Subs';
 
 export function ConnSwitch() {
   const { conn, connect, requestDisconnect } = useApp();
@@ -163,6 +163,7 @@ export function Toasts() {
         </div>
       ))}
       <ClipPrompt />
+      <LinkPrompt />
     </div>
   );
 }

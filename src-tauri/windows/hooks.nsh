@@ -4,7 +4,7 @@
 ; rules\*.srs from $INSTDIR, so $INSTDIR must not be writable by normal users. The installer only
 ; installs per machine (Program Files, elevated); these hooks
 ;   * before files are replaced / removed (install, upgrade, uninstall): refuse to go on while
-;     ofVPN is connected or its kill switch is armed — stopping the service would drop the
+;     ofVPN is connected or its kill switch is armed — an orderly service stop removes the
 ;     kill-switch filters, so the user disconnects first (or cancels); then stop ofVPNCore and
 ;     POLL until the service is STOPPED, its process has exited and the core files can be opened
 ;     for writing again (the service holds sing-box.exe / the rule sets open with write sharing
@@ -16,6 +16,8 @@
 ;     ofvpn-service.exe (their unchecked "repair" could point the service back there),
 ;   * tell the user (never when silent) to uninstall an older per-user copy of the app of the
 ;     current account themselves — nothing in a user-writable folder is ever run from here,
+;   * register the clash:// and ofvpn:// deep links (a provider's 一键订阅 link), and remove them
+;     again on uninstall — but only when they still point at this install;
 ;   * remove the service on a real uninstall (not on /UPDATE).
 
 ; Previous install location (set by the ofVPN installer template, see installer.nsi "ofVPN
@@ -145,7 +147,7 @@ Function ${un}OfvpnReleaseCore
   Push $R2
 
   ; 1. Connected (core running from $INSTDIR) or kill switch armed (crash marker)? Stopping the
-  ;    service now would remove the kill-switch filters → ask the user to disconnect first.
+  ;    service normally would remove the kill-switch filters → ask the user to disconnect first.
   connected_check:
   StrCpy $R0 0
   ${If} ${FileExists} "$INSTDIR\core-data\protect.json"
@@ -227,7 +229,19 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; Registers one URL scheme → this exe. HKLM (not HKCU): the installer is elevated and per machine.
+; A per-user entry (Clash Verge, Clash for Windows) wins over HKLM, so installing ofVPN never takes
+; the scheme away from a user who already has one of those.
+!macro OfvpnRegisterScheme scheme
+  WriteRegStr HKLM "Software\Classes\${scheme}" "" "URL:${scheme} link"
+  WriteRegStr HKLM "Software\Classes\${scheme}" "URL Protocol" ""
+  WriteRegStr HKLM "Software\Classes\${scheme}\DefaultIcon" "" "$INSTDIR\${MAINBINARYNAME}.exe,0"
+  WriteRegStr HKLM "Software\Classes\${scheme}\shell\open\command" "" '"$INSTDIR\${MAINBINARYNAME}.exe" "%1"'
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
+  !insertmacro OfvpnRegisterScheme "clash"
+  !insertmacro OfvpnRegisterScheme "ofvpn"
   nsExec::Exec '"$INSTDIR\ofvpn-service.exe" migrate'
   Pop $0
   ${If} $0 == 3
@@ -275,11 +289,33 @@ FunctionEnd
     ; Deletes the (already stopped) service; also removes its firewall filters if any remain.
     nsExec::Exec '"$INSTDIR\ofvpn-service.exe" uninstall'
     Pop $0
+    ${If} $0 != 0
+      MessageBox MB_ICONEXCLAMATION|MB_OK "没能移除 ofVPN 的连接组件或防火墙保护（代码 $0）。为了保留修复和解除保护的能力，本次卸载已停止。请重启后重试。" /SD IDOK
+      Abort "连接组件或防火墙清理失败，保留文件以便修复。"
+    ${EndIf}
   ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
+    ; Only remove a scheme that still points here: if the user installed another Clash client
+    ; since, that one owns the scheme now and must keep it.
+    ReadRegStr $0 HKLM "Software\Classes\clash\shell\open\command" ""
+    Push $0
+    Push "$INSTDIR"
+    Call un.OfvpnContains
+    Pop $1
+    ${If} $1 = 1
+      DeleteRegKey HKLM "Software\Classes\clash"
+    ${EndIf}
+    ReadRegStr $0 HKLM "Software\Classes\ofvpn\shell\open\command" ""
+    Push $0
+    Push "$INSTDIR"
+    Call un.OfvpnContains
+    Pop $1
+    ${If} $1 = 1
+      DeleteRegKey HKLM "Software\Classes\ofvpn"
+    ${EndIf}
     ; core-data (service work dir, SYSTEM/Administrators only) is not in the file list.
     RMDir /r "$INSTDIR\core-data"
     RMDir "$INSTDIR"

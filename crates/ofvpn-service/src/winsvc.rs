@@ -149,8 +149,8 @@ pub fn secure_dir(dir: &Path) -> std::io::Result<()> {
 
 /// SCM recovery: restart the service after a crash (1 s, 1 s, then 5 s; counter reset after a
 /// day), also when it stops with a non-zero exit code (`SERVICE_CONFIG_FAILURE_ACTIONS_FLAG`).
-/// The WFP session is dynamic, so a dead service process loses its filters; the restarted
-/// service re-arms them from the persisted marker ([`Supervisor::restore_protection`]).
+/// Persistent WFP filters protect traffic during recovery; the restarted service adopts and
+/// replaces them using the persisted marker ([`Supervisor::restore_protection`]).
 pub fn configure_recovery(svc: &Service) -> windows_service::Result<()> {
     let restart = |ms| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_millis(ms) };
     svc.update_failure_actions(ServiceFailureActions {
@@ -538,10 +538,33 @@ fn profiles_dir() -> Option<PathBuf> {
 
 pub fn uninstall() -> Result<(), InstallError> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let svc =
-        mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS)?;
-    let _ = svc.stop();
-    Ok(svc.delete()?)
+    let svc = match mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS) {
+        Ok(svc) => Some(svc),
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(svc) = &svc {
+        let state = svc.query_status()?.current_state;
+        if state != ServiceState::Stopped {
+            if state != ServiceState::StopPending {
+                svc.stop()?;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while svc.query_status()?.current_state != ServiceState::Stopped {
+                if std::time::Instant::now() >= deadline {
+                    return Err(InstallError::Acl("service did not stop; firewall protection and recovery files were retained".into()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    // No live service may reinstall filters after cleanup. Also recover stale filters if the
+    // registration has already been removed by an earlier interrupted uninstall.
+    crate::wfp::Wfp::uninstall().map_err(InstallError::Acl)?;
+    if let Some(svc) = svc {
+        svc.delete()?;
+    }
+    Ok(())
 }
 
 define_windows_service!(ffi_service_main, service_main);
@@ -588,6 +611,12 @@ fn service_main(_args: Vec<OsString>) {
         let dir = install_dir()?;
         let work = dir.join("core-data");
         secure_dir(&work)?;
+        // Diagnostics for everything below and for the whole session. Before this the service
+        // logged into the void: `log::warn!` in the pipe / firewall / supervisor paths had no
+        // logger behind it. Failure here must not stop the service.
+        if let Err(e) = crate::logging::init(&work) {
+            log::error!("log file could not be opened: {e}");
+        }
         // Running from an unprotected place (an old per-user install the installer has not
         // migrated yet, or a tampered ACL) → every Start is refused with a clear reason (see
         // Supervisor::check_install_dir); the pipe still serves status so the UI can explain.

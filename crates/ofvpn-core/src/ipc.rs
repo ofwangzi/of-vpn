@@ -11,10 +11,25 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
+use std::time::{Duration, Instant};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\ofvpn-core";
+/// Read/write data + read attributes + READ_CONTROL (for owner verification) + SYNCHRONIZE.
+/// Intentionally excludes FILE_APPEND_DATA / FILE_CREATE_PIPE_INSTANCE (0x4). GENERIC_WRITE
+/// would request that bit and turn an authorized client into another pipe server.
+pub const PIPE_CLIENT_ACCESS: u32 = 0x0012_0083;
+/// Error text when the pipe exists but its server is not our service. Stable so the client can tell
+/// "another program is squatting the pipe name" (no point reinstalling the service) from "the
+/// service is not installed" (worth a repair).
+pub const ERR_UNVERIFIED: &str = "the ofVPN service could not be verified on this pipe";
 /// Hard cap on one message (configs are a few tens of KB).
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// Deadline for one request/response round trip. `Start` includes the service's `sing-box check`,
+/// so it is generous; the point is that a hung service can never block the caller forever.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// `Ping` is polled by the UI and must answer fast (a hung service is then reported, not waited on).
+pub const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -24,8 +39,20 @@ pub enum Request {
     /// `config` is the sing-box JSON document.
     Start {
         config: serde_json::Value,
+        /// The user explicitly enabled 允许局域网连接: the audit then accepts a mixed listener on
+        /// the wildcard address. Default false, so an older client (or a config built without the
+        /// flag) stays loopback-only and is refused otherwise.
+        #[serde(default)]
+        allow_lan: bool,
     },
     Stop,
+    /// Tail of the service log. The client runs unprivileged and `core-data` is SYSTEM +
+    /// Administrators only, so it cannot read the file itself and asks the service.
+    Logs {
+        /// Newest N lines; the service clamps it (`0` → its default).
+        #[serde(default)]
+        lines: usize,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -51,6 +78,14 @@ pub struct CoreStatus {
 pub enum Response {
     Pong { service_version: String },
     Status(CoreStatus),
+    Logs {
+        /// Oldest first, so the UI can append as-is.
+        lines: Vec<String>,
+        /// Where they came from (shown to the user so they can open it as Administrator).
+        path: String,
+        /// Older lines exist that are not in `lines`.
+        truncated: bool,
+    },
     Error { message: String },
 }
 
@@ -73,14 +108,112 @@ pub fn read_message<T: for<'de> Deserialize<'de>>(r: &mut impl BufRead) -> Resul
     Ok(Some(serde_json::from_slice(&buf)?))
 }
 
-/// One-shot request over a fresh connection.
+/// One-shot request over a fresh connection, bounded by [`DEFAULT_TIMEOUT`] (`PING_TIMEOUT` for
+/// `Ping`). A service that stops reading, or a core check that never returns, surfaces as an error
+/// instead of a frozen UI.
 pub fn call(req: &Request) -> Result<Response> {
-    let stream = connect()?;
+    let t = if matches!(req, Request::Ping) { PING_TIMEOUT } else { DEFAULT_TIMEOUT };
+    call_timeout(req, t)
+}
+
+pub fn call_timeout(req: &Request, timeout: Duration) -> Result<Response> {
+    let deadline = Instant::now() + timeout;
+    let stream = connect(deadline)?;
     let mut w = stream.try_clone_stream()?;
-    w.write_all(&encode(req)?)?;
-    w.flush()?;
     let mut r = BufReader::new(stream);
-    read_message(&mut r)?.ok_or_else(|| Error::Invalid("service closed connection".into()))
+    let out = encode(req)?;
+    // A byte-mode pipe has no timeouts of its own: WriteFile / ReadFile block until the peer
+    // moves. Both directions get a watchdog that cancels the pending IO on this thread.
+    {
+        let _cancel = Cancel::arm(deadline);
+        w.write_all(&out).map_err(|e| late(e.into(), deadline, "sending the request"))?;
+        w.flush().map_err(|e| late(e.into(), deadline, "sending the request"))?;
+    }
+    if Instant::now() >= deadline {
+        return Err(timeout_err("waiting for the answer"));
+    }
+    let _cancel = Cancel::arm(deadline);
+    let msg = read_message(&mut r).map_err(|e| late(e, deadline, "reading the answer"))?;
+    msg.ok_or_else(|| Error::Invalid("service closed connection".into()))
+}
+
+fn timeout_err(what: &str) -> Error {
+    Error::Invalid(format!("ofVPN service did not answer in time ({what})"))
+}
+
+/// An error that arrives at the deadline is the watchdog's cancellation, not a real IO failure.
+fn late(e: Error, deadline: Instant, what: &str) -> Error {
+    if Instant::now().saturating_duration_since(deadline) < Duration::from_millis(250) {
+        timeout_err(what)
+    } else {
+        e
+    }
+}
+
+/// Cancels the synchronous IO pending on the arming thread once `deadline` passes (no-op on Unix,
+/// where the socket carries read/write timeouts). Dropping it disarms: the watchdog notices within
+/// 25 ms and exits without cancelling.
+struct Cancel {
+    #[cfg(windows)]
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(windows)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Cancel {
+    #[cfg(windows)]
+    fn arm(deadline: Instant) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::IO::CancelSynchronousIo;
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
+        // SAFETY: returns the id of the calling thread (no allocation, cannot fail).
+        let tid = unsafe { GetCurrentThreadId() };
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let thread = std::thread::spawn(move || {
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(25)));
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            if flag.load(Ordering::Relaxed) {
+                return;
+            }
+            // SAFETY: `tid` belongs to this process and the arming thread is still inside the IO
+            // call (it drops this guard right after); the handle is closed immediately.
+            unsafe {
+                let h = OpenThread(THREAD_TERMINATE, 0, tid);
+                if !h.is_null() {
+                    CancelSynchronousIo(h);
+                    CloseHandle(h);
+                }
+            }
+        });
+        Cancel { done, thread: Some(thread) }
+    }
+
+    #[cfg(not(windows))]
+    fn arm(_deadline: Instant) -> Self {
+        Cancel {}
+    }
+}
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+            // detached on purpose: joining would add up to 25 ms to every call
+            let _ = self.thread.take();
+        }
+    }
 }
 
 trait CloneStream: Sized {
@@ -96,12 +229,118 @@ impl CloneStream for std::fs::File {
     }
 }
 #[cfg(windows)]
-fn connect() -> Result<Stream> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
+fn connect(deadline: Instant) -> Result<Stream> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    let left = deadline.saturating_duration_since(Instant::now());
+    let ms = left.as_millis().min(u32::MAX as u128) as u32;
+    let name = wide(PIPE_NAME);
+    // SAFETY: `name` is NUL-terminated and lives for the duration of the call.
+    let ok = unsafe { WaitNamedPipeW(name.as_ptr(), ms) };
+    if ok == 0 {
+        // SAFETY: reads the calling thread's last error, set by the call above.
+        let e = unsafe { GetLastError() };
+        return Err(Error::Invalid(match e {
+            ERROR_FILE_NOT_FOUND => "ofVPN service not reachable (not installed or stopped)".into(),
+            ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT => "ofVPN service is busy".to_string(),
+            _ => format!("ofVPN service not reachable (error {e})"),
+        }));
+    }
+    let f = std::fs::OpenOptions::new()
+        .access_mode(PIPE_CLIENT_ACCESS)
+        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: never lend the client token to a
+        // squatting server for impersonation, even before its owner is checked.
+        .custom_flags(0x0010_0000 | 0x0001_0000)
         .open(PIPE_NAME)
-        .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))
+        .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))?;
+    // The pipe name is machine-wide: any local user can create `\\.\pipe\ofvpn-core` first and
+    // then receive everything this process sends — including `Start`, whose config carries every
+    // node's password/UUID. The DACL only protects the *real* service's instance, so the client has
+    // to check who is on the other end before writing a byte.
+    verify_server(&f)?;
+    Ok(f)
+}
+
+/// True for an owner only a privileged principal can produce: LocalSystem (`S-1-5-18`) or
+/// BUILTIN\Administrators (`S-1-5-32-544`).
+///
+/// A named pipe created by our LocalSystem service is owned by **Administrators**, not by SYSTEM
+/// (that is the token's default owner for object creation; checked against a real install). Both
+/// are accepted because a standard user can forge neither: setting an object's owner to one of
+/// them needs `SeRestorePrivilege`, i.e. administrator rights.
+#[cfg(windows)]
+unsafe fn is_privileged_owner(sid: windows_sys::Win32::Security::PSID) -> bool {
+    if sid.is_null() {
+        return false;
+    }
+    let head = &*(sid as *const windows_sys::Win32::Security::SID);
+    if head.Revision != 1 || head.IdentifierAuthority.Value != [0, 0, 0, 0, 0, 5] {
+        return false;
+    }
+    let n = head.SubAuthorityCount as usize;
+    if n == 0 || n > 15 {
+        return false;
+    }
+    // SubAuthority[] follows the 8-byte fixed header; windows-sys models it as `[u32; 1]`, so the
+    // real array is read through the pointer instead of indexing past the declared bound.
+    let subs = std::slice::from_raw_parts((sid as *const u8).add(8) as *const u32, n);
+    matches!(subs, [18] | [32, 544])
+}
+
+/// Refuses a pipe whose server is not our service.
+///
+/// The check is the **owner of the pipe object** (see [`is_privileged_owner`]). Opening the server
+/// *process* to read its image name or token does not work from an unprivileged client — Windows
+/// denies `PROCESS_QUERY_LIMITED_INFORMATION` on a SYSTEM process to a standard user, so that
+/// check would refuse the real service too (tried; it did).
+#[cfg(windows)]
+fn verify_server(f: &std::fs::File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSID};
+    let denied = || Error::Invalid(ERR_UNVERIFIED.into());
+    let h = f.as_raw_handle() as HANDLE;
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `h` is a live pipe handle; the out-pointers are valid, and `sd` is freed below.
+    let rc = unsafe {
+        GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || owner.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
+        return Err(denied());
+    }
+    // SAFETY: `owner` points into `sd`, which is still allocated here.
+    let trusted = unsafe { is_privileged_owner(owner) };
+    if !sd.is_null() {
+        // SAFETY: allocated by GetSecurityInfo for this call.
+        unsafe { LocalFree(sd) };
+    }
+    let _ = CloseHandle; // (kept in scope for clarity of what owns the handle: `f`)
+    if trusted {
+        Ok(())
+    } else {
+        log::warn!("refused a pipe owned by a non-privileged principal (a squatter on {PIPE_NAME}?)");
+        Err(denied())
+    }
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(unix)]
@@ -113,11 +352,15 @@ impl CloneStream for std::os::unix::net::UnixStream {
     }
 }
 #[cfg(unix)]
-fn connect() -> Result<Stream> {
+fn connect(deadline: Instant) -> Result<Stream> {
     let path =
         std::env::var("OFVPN_IPC_SOCK").map_err(|_| Error::Invalid("OFVPN_IPC_SOCK not set (dev only)".into()))?;
-    std::os::unix::net::UnixStream::connect(path)
-        .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))
+    let s = std::os::unix::net::UnixStream::connect(path)
+        .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))?;
+    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+    s.set_read_timeout(Some(left))?;
+    s.set_write_timeout(Some(left))?;
+    Ok(s)
 }
 
 /// `ofvpn-service install|migrate` exit code: not run from a directory under Program Files
@@ -135,9 +378,49 @@ pub const INSTALL_EXIT_OWNER_BUSY: u32 = 5;
 mod tests {
     use super::*;
 
+    /// Builds a SID in a 4-byte-aligned buffer (`SID` needs aligned sub-authorities).
+    #[cfg(windows)]
+    fn sid(rev: u8, auth: [u8; 6], subs: &[u32]) -> Vec<u32> {
+        let mut buf = vec![0u32; 8];
+        // SAFETY: the buffer is 32 bytes and written through a byte view of exactly that length.
+        let b = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 32) };
+        b[0] = rev;
+        b[1] = subs.len() as u8;
+        b[2..8].copy_from_slice(&auth);
+        for (i, v) in subs.iter().enumerate() {
+            b[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf
+    }
+
+    /// The pipe-owner check is the only thing standing between a local squatter on
+    /// `\\.\pipe\ofvpn-core` and every node password in the config, so its decision table is
+    /// pinned here.
+    #[cfg(windows)]
+    #[test]
+    fn only_privileged_pipe_owners_are_accepted() {
+        use windows_sys::Win32::Security::PSID;
+        let ok = |auth: [u8; 6], subs: &[u32]| {
+            let b = sid(1, auth, subs);
+            // SAFETY: `b` is a well-formed SID for the duration of the call.
+            unsafe { is_privileged_owner(b.as_ptr() as PSID) }
+        };
+        let nt = [0, 0, 0, 0, 0, 5];
+        assert!(ok(nt, &[18]), "LocalSystem");
+        assert!(ok(nt, &[32, 544]), r"BUILTIN\Administrators (what a service pipe really is)");
+        assert!(!ok(nt, &[32, 545]), r"BUILTIN\Users must be refused");
+        assert!(!ok(nt, &[32, 546]), r"BUILTIN\Guests must be refused");
+        assert!(!ok([0, 0, 0, 0, 0, 1], &[0]), "Everyone (S-1-1-0) must be refused");
+        assert!(!ok(nt, &[]), "an empty SID is not a principal");
+        // revision other than 1 is not a SID we understand
+        let b = sid(2, nt, &[18]);
+        // SAFETY: same buffer shape, wrong revision byte.
+        assert!(!unsafe { is_privileged_owner(b.as_ptr() as PSID) });
+    }
+
     #[test]
     fn roundtrip() {
-        let req = Request::Start { config: serde_json::json!({"a": 1}) };
+        let req = Request::Start { config: serde_json::json!({"a": 1}), allow_lan: false };
         let bytes = encode(&req).unwrap();
         assert!(std::str::from_utf8(&bytes).unwrap().starts_with(r#"{"op":"start""#));
         let back: Request = read_message(&mut &bytes[..]).unwrap().unwrap();
@@ -145,6 +428,15 @@ mod tests {
         let resp = Response::Status(CoreStatus { running: true, pid: Some(1), ..Default::default() });
         let b = encode(&resp).unwrap();
         assert_eq!(read_message::<Response>(&mut &b[..]).unwrap().unwrap(), resp);
+        let logs = Response::Logs { lines: vec!["a".into()], path: "x".into(), truncated: true };
+        let b = encode(&logs).unwrap();
+        assert!(std::str::from_utf8(&b).unwrap().starts_with(r#"{"result":"logs""#));
+        assert_eq!(read_message::<Response>(&mut &b[..]).unwrap().unwrap(), logs);
+        // an old client that sends `{"op":"logs"}` without a count still gets the tail
+        assert_eq!(
+            read_message::<Request>(&mut &b"{\"op\":\"logs\"}\n"[..]).unwrap().unwrap(),
+            Request::Logs { lines: 0 }
+        );
     }
 
     #[test]

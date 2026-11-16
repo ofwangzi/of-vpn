@@ -1,8 +1,8 @@
 //! Windows Filtering Platform backend of the layer-2 kill switch (see [`crate::fwplan`]).
 //!
-//! * Dynamic session (`FWPM_SESSION_FLAG_DYNAMIC`): every object we add disappears when the
-//!   engine handle is closed — on explicit disarm, on service stop, and also if the service
-//!   process dies, so a crashed/uninstalled service can never leave the machine offline.
+//! * Persistent objects in a non-dynamic session: service crashes do NOT remove protection.
+//!   Reopening enumerates our provider/sublayer, so a new service can atomically replace the
+//!   previous process's filters. Explicit Stop/uninstall deletes them, never handle Drop.
 //! * Own provider + sublayer (weight 0xFFFF, evaluated first). Block filters clear the action
 //!   right (hard block: no other sublayer can permit what we block); permit filters are soft, so
 //!   Windows Firewall can still block those flows as usual.
@@ -15,7 +15,7 @@ use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FWP_E_FILTER_NOT_FOUND, HANDLE};
+use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -51,31 +51,103 @@ impl Wfp {
         let mut desc = wide("Blocks traffic outside the ofVPN tunnel while connected");
         // SAFETY: plain-old-data structs; zero is a valid "unset" for every field.
         let mut session: FWPM_SESSION0 = unsafe { std::mem::zeroed() };
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+        // No FWPM_SESSION_FLAG_DYNAMIC: filters must survive the service process.
+        session.flags = 0;
         session.displayData.name = name.as_mut_ptr();
         session.displayData.description = desc.as_mut_ptr();
         let mut engine: HANDLE = null_mut();
         // SAFETY: valid pointers for the duration of the call.
         check(unsafe { FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut engine) }, "FwpmEngineOpen0")?;
-        let w = Wfp { engine, filters: Vec::new() };
+        let mut w = Wfp { engine, filters: Vec::new() };
         w.txn(|| {
+            let mut service_name = wide(crate::SERVICE_NAME);
             let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
             provider.providerKey = PROVIDER_KEY;
+            provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+            // BFE restores persistent policy for our auto-start service after a reboot.
+            provider.serviceName = service_name.as_mut_ptr();
             provider.displayData.name = name.as_mut_ptr();
             provider.displayData.description = desc.as_mut_ptr();
             // SAFETY: provider and its strings outlive the call.
-            check(unsafe { FwpmProviderAdd0(w.engine, &provider, null_mut()) }, "FwpmProviderAdd0")?;
+            let rc = unsafe { FwpmProviderAdd0(w.engine, &provider, null_mut()) };
+            if rc != FWP_E_ALREADY_EXISTS as u32 {
+                check(rc, "FwpmProviderAdd0")?;
+            }
             let mut provider_key = PROVIDER_KEY;
             let mut sub: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
             sub.subLayerKey = SUBLAYER_KEY;
+            sub.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
             sub.displayData.name = name.as_mut_ptr();
             sub.displayData.description = desc.as_mut_ptr();
             sub.providerKey = &mut provider_key;
             sub.weight = 0xFFFF;
             // SAFETY: as above.
-            check(unsafe { FwpmSubLayerAdd0(w.engine, &sub, null_mut()) }, "FwpmSubLayerAdd0")
+            let rc = unsafe { FwpmSubLayerAdd0(w.engine, &sub, null_mut()) };
+            if rc != FWP_E_ALREADY_EXISTS as u32 {
+                check(rc, "FwpmSubLayerAdd0")?;
+            }
+            Ok(())
         })?;
+        w.filters = w.txn(|| w.owned_filters())?;
         Ok(w)
+    }
+
+    fn owned_filters(&self) -> Result<Vec<u64>, String> {
+        struct EnumHandle(HANDLE, HANDLE);
+        impl Drop for EnumHandle {
+            fn drop(&mut self) {
+                // SAFETY: the enumeration and its parent engine are live until this guard drops.
+                unsafe { FwpmFilterDestroyEnumHandle0(self.0, self.1) };
+            }
+        }
+        // A NULL template enumerates all filters, including layers not known to this build.
+        // Restrict ownership by BOTH provider and sublayer before touching any returned ID.
+        let mut handle = null_mut();
+        check(unsafe { FwpmFilterCreateEnumHandle0(self.engine, null(), &mut handle) }, "FwpmFilterCreateEnumHandle0")?;
+        let _enumeration = EnumHandle(self.engine, handle);
+        let mut ids = Vec::new();
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
+            let mut count = 0;
+            let rc = unsafe { FwpmFilterEnum0(self.engine, handle, 256, &mut entries, &mut count) };
+            if rc != 0 {
+                if !entries.is_null() {
+                    unsafe { FwpmFreeMemory0(&mut entries as *mut _ as _) };
+                }
+                check(rc, "FwpmFilterEnum0")?;
+            }
+            if count > 0 && !entries.is_null() {
+                // SAFETY: successful enumeration returns `count` filter pointers owned by this page.
+                for &entry in unsafe { std::slice::from_raw_parts(entries, count as usize) } {
+                    let f = unsafe { &*entry };
+                    if !f.providerKey.is_null()
+                        && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
+                        && same_guid(&f.subLayerKey, &SUBLAYER_KEY) {
+                        ids.push(f.filterId);
+                    }
+                }
+            }
+            if !entries.is_null() {
+                unsafe { FwpmFreeMemory0(&mut entries as *mut _ as _) };
+            }
+            if count < 256 {
+                break;
+            }
+        }
+        Ok(ids)
+    }
+
+    pub fn has_persisted_filters() -> Result<bool, String> {
+        Ok(!Self::open()?.filters.is_empty())
+    }
+
+    /// Installer recovery path, including when the service is already stopped. Only our
+    /// provider/sublayer is touched. Persistent objects cannot be left behind on uninstall.
+    pub fn uninstall() -> Result<(), String> {
+        let mut w = Self::open()?;
+        w.clear()?;
+        check(unsafe { FwpmSubLayerDeleteByKey0(w.engine, &SUBLAYER_KEY) }, "FwpmSubLayerDeleteByKey0")?;
+        check(unsafe { FwpmProviderDeleteByKey0(w.engine, &PROVIDER_KEY) }, "FwpmProviderDeleteByKey0")
     }
 
     fn txn<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -109,8 +181,8 @@ impl Wfp {
 
     /// Atomically replaces the installed filters with `plan`.
     pub fn apply(&mut self, plan: &Plan) -> Result<(), String> {
-        let old = self.filters.clone();
         let new = self.txn(|| {
+            let old = self.owned_filters()?;
             self.delete(&old)?;
             let mut ids = Vec::new();
             for r in &plan.rules {
@@ -124,16 +196,21 @@ impl Wfp {
         Ok(())
     }
 
-    /// Removes every filter (the session itself is closed on drop).
+    /// Removes our filters explicitly; a failed transaction keeps the previous set intact.
     pub fn clear(&mut self) -> Result<(), String> {
-        let old = std::mem::take(&mut self.filters);
-        self.txn(|| self.delete(&old))
+        self.txn(|| self.delete(&self.owned_filters()?))?;
+        self.filters.clear();
+        Ok(())
     }
+}
+
+fn same_guid(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
 impl Drop for Wfp {
     fn drop(&mut self) {
-        // Dynamic session: closing the handle removes provider, sublayer and filters.
+        // Persistent objects deliberately outlive this handle, including on a service crash.
         // SAFETY: engine came from FwpmEngineOpen0 and is closed exactly once.
         unsafe { FwpmEngineClose0(self.engine) };
     }
@@ -143,6 +220,31 @@ fn layers(f: Family) -> [GUID; 2] {
     match f {
         Family::V4 => [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4],
         Family::V6 => [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Uses only an unreachable documentation prefix and the test executable, never a global
+    /// block. Still requires an elevated, isolated host with no active ofVPN filters.
+    #[test]
+    #[ignore = "requires an isolated elevated Windows host and persistent WFP access"]
+    fn persistent_filters_survive_a_closed_session_and_are_recovered() {
+        let mut first = Wfp::open().unwrap();
+        assert!(first.filters.is_empty(), "disconnect the real ofVPN service before this test");
+        first.apply(&Plan { rules: vec![Rule {
+            name: "ofVPN persistent recovery test".into(), family: Family::V4,
+            permit: false, weight: 1, connect_only: true,
+            conds: vec![Cond::App(std::env::current_exe().unwrap()), Cond::RemoteAddr(Net::parse("198.51.100.0/24").unwrap())],
+        }] }).unwrap();
+        drop(first); // models the service losing every handle, without explicit disarm
+        let mut recovered = Wfp::open().unwrap();
+        assert!(!recovered.filters.is_empty());
+        recovered.clear().unwrap();
+        assert!(recovered.owned_filters().unwrap().is_empty());
+        Wfp::uninstall().unwrap();
     }
 }
 
@@ -178,13 +280,18 @@ impl Drop for CondStore {
 fn user_cond(store: &mut CondStore, sid: &str) -> Result<FWPM_FILTER_CONDITION0, String> {
     use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
     use windows_sys::Win32::Security::GetSecurityDescriptorLength;
-    if !crate::pipe::valid_sid(sid) {
+    let system = sid == crate::acl::SID_SYSTEM;
+    if !system && !crate::pipe::valid_sid(sid) {
         return Err("proxy guard: invalid owner SID".into());
     }
     // The owner ACE decides WHO; AC / ALL RESTRICTED APP PACKAGES / RESTRICTED only satisfy the
     // second access check that Windows runs for AppContainer / LPAC / restricted tokens (e.g. a
     // sandboxed browser network process of the same user) — they never admit another account.
-    let sddl = wide(&format!("O:SYG:SYD:(A;;CC;;;{sid})(A;;CC;;;AC)(A;;CC;;;S-1-15-2-2)(A;;CC;;;RC)"));
+    let sddl = wide(&if system {
+        format!("O:SYG:SYD:(A;;CC;;;{sid})")
+    } else {
+        format!("O:SYG:SYD:(A;;CC;;;{sid})(A;;CC;;;AC)(A;;CC;;;S-1-15-2-2)(A;;CC;;;RC)")
+    });
     let mut sd: *mut c_void = null_mut();
     // SAFETY: sddl is NUL-terminated; sd is freed by CondStore.
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
@@ -256,7 +363,7 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
     // SAFETY: plain-old-data; zero = unset.
     let mut f: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
     f.displayData.name = name.as_mut_ptr();
-    f.flags = if r.permit { FWPM_FILTER_FLAG_NONE } else { FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT };
+    f.flags = FWPM_FILTER_FLAG_PERSISTENT | if r.permit { FWPM_FILTER_FLAG_NONE } else { FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT };
     f.providerKey = &mut provider_key;
     f.layerKey = layer;
     f.subLayerKey = SUBLAYER_KEY;

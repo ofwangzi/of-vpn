@@ -92,6 +92,9 @@ pub struct GenOptions {
     /// Third-party sources whose insecure (skip-verify) nodes the user explicitly allowed.
     /// Insecure nodes are otherwise skipped, and they NEVER join `auto`.
     pub insecure_sources: BTreeSet<String>,
+    /// An explicit user choice. Required when there are no safe automatic candidates; an
+    /// allowed insecure node may be used manually, but is never inserted into `auto`.
+    pub manual_selection: Option<String>,
     /// Node server name → IP resolved earlier through a foreign DoH (by IP, see the client's
     /// `nodepin`). A pinned node is generated with the IP as `server`; TLS SNI / WS Host keep the
     /// name. A node whose server name is not pinned is skipped (no resolver outside the tunnel).
@@ -100,6 +103,13 @@ pub struct GenOptions {
     pub tun: bool,
     /// Loopback mixed (HTTP + SOCKS) inbound on 127.0.0.1:port for the system proxy.
     pub mixed_port: Option<u16>,
+    /// 允许局域网连接: the mixed listener binds the wildcard address (0.0.0.0) so other devices
+    /// on the LAN can point at this machine. Off = loopback only (default, and what the audit
+    /// enforces unless the flag is passed through).
+    pub allow_lan: bool,
+    /// IPv6 in the tunnel. Off: the TUN gets no IPv6 address, AAAA queries are answered empty
+    /// (apps fall back to IPv4 immediately) and any leftover IPv6 route is rejected.
+    pub ipv6: bool,
     /// A/AAAA → fake IPs (default). Off: answered by `dns-remote` through the tunnel.
     pub fakeip: bool,
     /// DNS packets are answered by sing-box (default). Off: they are routed through `proxy` as
@@ -129,9 +139,12 @@ impl GenOptions {
             routing: Routing::default(),
             auto_sources: BTreeSet::new(),
             insecure_sources: BTreeSet::new(),
+            manual_selection: None,
             pinned_ips: BTreeMap::new(),
             tun: true,
             mixed_port: None,
+            allow_lan: false,
+            ipv6: true,
             fakeip: true,
             dns_hijack: true,
         }
@@ -197,18 +210,26 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     if tags.is_empty() {
         return Err(Error::Invalid("no usable nodes".into()));
     }
-    if auto_tags.is_empty() {
+    let manual = opts.manual_selection.as_ref().filter(|s| tags.contains(s));
+    if opts.manual_selection.is_some() && manual.is_none() {
+        return Err(Error::Invalid("selected node is not available".into()));
+    }
+    if auto_tags.is_empty() && manual.is_none() {
         return Err(Error::Invalid("no node is eligible for automatic selection".into()));
     }
 
-    let mut selector_members = vec![Value::from(TAG_AUTO)];
+    let mut selector_members = Vec::new();
+    if !auto_tags.is_empty() {
+        selector_members.push(Value::from(TAG_AUTO));
+        outbounds.push(json!({
+            "type": "urltest", "tag": TAG_AUTO, "outbounds": auto_tags,
+            "url": opts.urltest_url, "interval": opts.urltest_interval, "tolerance": opts.urltest_tolerance,
+        }));
+    }
     selector_members.extend(tags.iter().cloned().map(Value::from));
     outbounds.push(json!({
-        "type": "urltest", "tag": TAG_AUTO, "outbounds": auto_tags,
-        "url": opts.urltest_url, "interval": opts.urltest_interval, "tolerance": opts.urltest_tolerance,
-    }));
-    outbounds.push(json!({
-        "type": "selector", "tag": TAG_PROXY, "outbounds": selector_members, "default": TAG_AUTO,
+        "type": "selector", "tag": TAG_PROXY, "outbounds": selector_members,
+        "default": manual.map(String::as_str).unwrap_or(TAG_AUTO),
         "interrupt_exist_connections": true,
     }));
     // A name that reaches `direct` without an earlier `resolve` (process rules, IP rules) is
@@ -237,6 +258,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         dns_rule,
         json!({ "ip_is_private": true, "outbound": TAG_DIRECT }),
     ];
+    if !opts.ipv6 {
+        // 关闭 IPv6: LAN IPv6 already went direct above; everything else is dropped instead of
+        // being sent over a path the user switched off (a broken v6 route is the usual reason).
+        route_rules.push(json!({ "ip_version": 6, "action": "reject" }));
+    }
     route_rules.extend(opts.pre_rules.iter().cloned());
     // System rule: apps' own encrypted DNS (DoH / DoT to public resolvers, foreign or mainland)
     // always goes through the tunnel — before user rules and before the CN split, which would
@@ -261,6 +287,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "domain_suffix": PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN" }),
         json!({ "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" }),
     ];
+    if !opts.ipv6 {
+        // "no AAAA records": an empty NOERROR answer makes apps fall back to IPv4 immediately
+        // instead of waiting on a v6 path that is switched off.
+        dns_rules.push(json!({ "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR" }));
+    }
     dns_rules.extend(rules::dns_rules(&routing.rules, DNS_CN, fakeip_server, DNS_REMOTE));
     if routing.cn_direct {
         dns_rules.push(json!({ "rule_set": ["geosite-cn"], "server": DNS_CN }));
@@ -292,7 +323,12 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
 
     let mut tun = json!({
         "type": "tun", "tag": "tun-in", "interface_name": opts.tun_interface,
-        "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+        "address": if opts.ipv6 {
+            vec![Value::from("172.19.0.1/30"), Value::from("fdfe:dcba:9876::1/126")]
+        } else {
+            // no IPv6 address on the adapter: nothing can be routed over IPv6 (fail closed)
+            vec![Value::from("172.19.0.1/30")]
+        },
         "mtu": opts.tun_mtu, "auto_route": true, "strict_route": true,
     });
     if let Some(stack) = &opts.tun_stack {
@@ -303,8 +339,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         inbounds.push(tun);
     }
     if let Some(port) = opts.mixed_port {
-        // loopback only (audited); the client, not the SYSTEM core, sets the system proxy
-        inbounds.push(json!({ "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": port }));
+        // loopback only by default (audited); 允许局域网连接 widens it to the wildcard address
+        let listen = if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+        inbounds.push(json!({ "type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": port }));
     }
     let mut dns_servers = vec![
         json!({ "type": "https", "tag": DNS_REMOTE, "server": opts.remote_dns, "detour": TAG_PROXY }),
@@ -312,7 +349,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "type": "https", "tag": DNS_CN, "server": opts.cn_dns }),
     ];
     if opts.fakeip {
-        dns_servers.push(json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18" }));
+        let mut fake = json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15" });
+        if opts.ipv6 {
+            fake["inet6_range"] = json!("fc00::/18");
+        }
+        dns_servers.push(fake);
     }
 
     let config = json!({
@@ -351,6 +392,9 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
     }
     if o.mixed_port.is_some_and(|p| p < traffic::MIN_PROXY_PORT) {
         return Err(Error::Invalid("system proxy port must be >= 1024".into()));
+    }
+    if o.allow_lan && o.mixed_port.is_none() {
+        return Err(Error::Invalid("allow_lan needs the local proxy listener".into()));
     }
     // DNS servers come from the fixed presets only (by IP: nothing to resolve to reach them)
     if !traffic::is_remote_server(&o.remote_dns) {

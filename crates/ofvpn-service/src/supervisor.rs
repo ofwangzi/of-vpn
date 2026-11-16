@@ -55,7 +55,7 @@ fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Windows: the core is created SUSPENDED (no instruction of it runs yet), put into a job
 /// object that kills it when the service process goes away — also on a crash, so an orphaned
-/// sing-box can never outlive the service's dynamic WFP session (kill switch / proxy guard) —
+/// sing-box cannot become an orphan after the service exits —
 /// and only then resumed. The pinned handles ([`Pins`]) are held across all of this, so the
 /// image that is mapped is the one whose hash was checked through the held handle.
 #[cfg(windows)]
@@ -161,10 +161,24 @@ pub struct Supervisor {
     fw: Arc<Mutex<Firewall>>,
     /// Current owner SID (starts as `cfg.owner_sid`; changed by [`Supervisor::set_owner`]).
     owner: Arc<Mutex<Option<String>>>,
+    /// Serializes [`Supervisor::start`] / [`Supervisor::stop`] end to end.
+    ///
+    /// They are not safe to overlap: `start` arms the firewall, stops the core and launches a new
+    /// one, and `launch` overwrites `inner.child` — a second Start running at the same time
+    /// orphans the first sing-box (nothing holds its `Child` any more, so only the job object can
+    /// reap it) and a Stop landing between `arm` and `launch` leaves a core running with the
+    /// filters just removed. Both are reachable: the client re-applies settings from several
+    /// background threads (`after_sources_changed`, `test_inner`, `repin`) while the user can
+    /// connect/disconnect from the UI.
+    ops: Arc<Mutex<()>>,
 }
 
 /// Persisted while the kill switch is armed; removed by an orderly Stop. See [`Supervisor::restore_protection`].
 pub const PROTECT_MARKER: &str = "protect.json";
+
+/// A core that has been running this long counts as healthy: the restart budget and the backoff
+/// are reset (see `Supervisor::monitor`).
+const HEALTHY_AFTER_SECS: u64 = 300;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -235,10 +249,11 @@ fn plain_relative_file(p: &str) -> bool {
 }
 
 /// Structural checks beyond the kill-switch audit. The service only runs configs whose inbounds
-/// are TUN and/or one loopback mixed listener, whose clash_api is loopback with a secret, and which cannot make the
+/// are TUN and/or one mixed listener (loopback, or the wildcard address when the user asked for
+/// 允许局域网连接), whose clash_api is loopback with a secret, and which cannot make the
 /// SYSTEM-privileged core touch files outside its directories.
-pub fn validate_config(config: &Value, rules_dir: &Path) -> Result<(), String> {
-    let v = killswitch::audit(config);
+pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Result<(), String> {
+    let v = killswitch::audit_with(config, allow_lan);
     if !v.is_empty() {
         return Err(format!("kill-switch audit failed: {}", v.join("; ")));
     }
@@ -247,6 +262,7 @@ pub fn validate_config(config: &Value, rules_dir: &Path) -> Result<(), String> {
     if !bad.is_empty() {
         return Err(format!("forbidden keys: {}", bad.join(", ")));
     }
+    crate::policy::validate(config)?;
     // Inbounds: "TUN", "TUN + loopback mixed" or "loopback mixed" only (types, loopback
     // listen and strict_route are enforced by killswitch::audit above; re-checked here).
     let inbounds = config["inbounds"].as_array().ok_or("no inbounds")?;
@@ -310,6 +326,7 @@ impl Supervisor {
                 generation: 0,
             })),
             fw: Arc::new(Mutex::new(Firewall::default())),
+            ops: Arc::new(Mutex::new(())),
         }
     }
 
@@ -399,26 +416,49 @@ impl Supervisor {
         Ok(child)
     }
 
-    /// Keeps a short tail only to notice a Hysteria2 pin mismatch. The raw log is not returned
-    /// to the UI; a stable marker is stored on the status for the client to classify.
+    /// Keeps a short tail to notice a Hysteria2 pin mismatch (a stable marker goes on the status
+    /// for the client to classify) and forwards every complete line to the service log — the core
+    /// runs as SYSTEM with its stdout discarded, so without this its own warnings (rejected
+    /// config, dead node, TLS failure) vanished with the process.
     fn consume_stderr(&self, mut err: std::process::ChildStderr) {
         let mut acc = String::new();
+        let mut pending = String::new();
         let mut buf = [0u8; 1024];
         loop {
             match err.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    acc.push_str(&chunk);
                     if acc.len() > 4096 {
-                        let drain = acc.len() - 4096;
-                        acc.drain(..drain);
+                        // byte count, but a char boundary: draining mid-character would panic
+                        let mut cut = acc.len() - 4096;
+                        while cut < acc.len() && !acc.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        acc.drain(..cut);
                     }
                     if ofvpn_core::user_error::is_hy2_pin_mismatch(&acc) {
                         let mut g = self.inner.lock().unwrap();
                         g.status.last_error = Some("certificate public key sha256 mismatch".into());
                     }
+                    pending.push_str(&chunk);
+                    while let Some(i) = pending.find('\n') {
+                        let line: String = pending.drain(..=i).collect();
+                        let line = line.trim_end();
+                        if !line.is_empty() {
+                            log::info!(target: "ofvpn_service::core", "{line}");
+                        }
+                    }
+                    // a core that never emits a newline must not grow this without bound
+                    if pending.len() > 8192 {
+                        pending.clear();
+                    }
                 }
             }
+        }
+        if !pending.trim().is_empty() {
+            log::info!(target: "ofvpn_service::core", "{}", pending.trim_end());
         }
     }
 
@@ -432,8 +472,10 @@ impl Supervisor {
     ///
     /// If step 3 fails while the user was already connected, the filters stay armed and the
     /// status stays `wanted` (UI: down, traffic blocked). Only a failed fresh connect disarms.
-    pub fn start(&self, config: Value) -> Result<CoreStatus, String> {
-        validate_config(&config, &self.cfg.rules_dir)?;
+    pub fn start(&self, config: Value, allow_lan: bool) -> Result<CoreStatus, String> {
+        // One Start/Stop at a time (see `Supervisor::ops`).
+        let _ops = self.ops.lock().unwrap();
+        validate_config(&config, &self.cfg.rules_dir, allow_lan)?;
         self.check_install_dir()?;
         let was_wanted = self.inner.lock().unwrap().status.wanted || self.kill_switch_armed();
         // From here until the core is stopped, the verified files cannot be swapped.
@@ -496,8 +538,11 @@ impl Supervisor {
         let res = self.launch(&staged, version, pins);
         if res.is_ok() && !tun {
             // proxy only: drop the kill switch (and its crash marker), keep just the guard
-            if let Err(e) = self.fw.lock().unwrap().arm(fwplan::Plan { rules: guard }) {
-                log::warn!("firewall: dropping the kill switch failed: {e}");
+            let replaced = self.fw.lock().unwrap().arm(fwplan::Plan { rules: guard });
+            if let Err(e) = replaced {
+                let message = format!("firewall: dropping the kill switch failed: {e}");
+                self.inner.lock().unwrap().status.last_error = Some(message.clone());
+                return Err(message);
             }
             let _ = std::fs::remove_file(self.marker_path());
         }
@@ -508,10 +553,14 @@ impl Supervisor {
                 g.status.last_error = Some(e.clone());
             } else {
                 // Nothing is running and the user was not connected: don't leave the machine offline.
-                self.disarm();
+                if let Err(cleanup) = self.disarm() {
+                    let mut g = self.inner.lock().unwrap();
+                    g.status.wanted = true;
+                    g.status.last_error = Some(cleanup);
+                }
             }
         }
-        res
+        res.map(|_| self.status())
     }
 
     fn launch(&self, staged: &Path, version: String, pins: Pins) -> Result<CoreStatus, String> {
@@ -534,6 +583,13 @@ impl Supervisor {
                 wanted: true,
                 protected: false,
             };
+            // Defensive: `Child` has no Drop that kills, so overwriting it orphans the previous
+            // core (it keeps the TUN adapter and the listening ports, and `stop_core` can no
+            // longer reach it). `ops` serializes Start/Stop, so this should not fire.
+            if let Some(mut old) = g.child.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
             g.child = Some(child);
             g.pins = Some(pins);
             g.generation
@@ -548,19 +604,36 @@ impl Supervisor {
     }
 
     /// Arms the firewall and persists "should protect" (the plan) so a restarted service can
-    /// re-arm after a crash (the WFP session is dynamic: a dead service process loses its filters).
+    /// recover after a crash. Persistent WFP filters remain active while the service restarts.
     fn arm(&self, plan: fwplan::Plan) -> Result<(), String> {
         let marker = fwplan::Marker::of(&plan).to_json();
-        self.fw.lock().unwrap().arm(plan)?;
-        if let Err(e) = std::fs::write(self.marker_path(), marker.to_string()) {
-            log::warn!("kill switch: cannot persist protect marker: {e}");
+        let previous = std::fs::read(self.marker_path()).ok();
+        // Persist the recovery intent before committing durable filters. A failed write is a
+        // failed Start, not a connected session whose recovery record silently went missing.
+        let staged = self.cfg.work_dir.join("protect.next.json");
+        std::fs::write(&staged, marker.to_string()).map_err(|e| format!("write protection marker: {e}"))?;
+        std::fs::OpenOptions::new().write(true).open(&staged).and_then(|f| f.sync_all()).map_err(|e| format!("flush protection marker: {e}"))?;
+        std::fs::rename(&staged, self.marker_path()).map_err(|e| format!("replace protection marker: {e}"))?;
+        if let Err(e) = self.fw.lock().unwrap().arm(plan) {
+            if let Some(old) = previous {
+                let _ = std::fs::write(self.marker_path(), old);
+            } else {
+                let _ = std::fs::remove_file(self.marker_path());
+            }
+            return Err(e);
         }
         Ok(())
     }
 
-    fn disarm(&self) {
-        self.fw.lock().unwrap().disarm();
-        let _ = std::fs::remove_file(self.marker_path());
+    fn disarm(&self) -> Result<(), String> {
+        let mut fw = self.fw.lock().unwrap();
+        fw.disarm()?;
+        if let Err(e) = std::fs::remove_file(self.marker_path()) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("remove protection marker: {e}"));
+            }
+        }
+        Ok(())
     }
 
     /// Service start: if the previous service process died while protecting (marker present,
@@ -568,9 +641,35 @@ impl Supervisor {
     /// the last config (re-validated as usual). If that fails, stay armed + wanted: the user sees
     /// "down", traffic stays blocked until they reconnect or disconnect.
     pub fn restore_protection(&self) -> bool {
-        let Ok(raw) = std::fs::read(self.marker_path()) else { return false };
-        let marker = fwplan::Marker::from_json(&serde_json::from_slice(&raw).unwrap_or(Value::Null));
-        let plan = marker.plan(&self.cfg.singbox);
+        let raw = std::fs::read(self.marker_path()).ok();
+        #[cfg(windows)]
+        let persisted = match crate::wfp::Wfp::has_persisted_filters() {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("cannot inspect persistent firewall protection: {e}");
+                let mut g = self.inner.lock().unwrap();
+                g.status.wanted = true;
+                g.status.last_error = Some("persistent firewall recovery could not be verified".into());
+                return true;
+            }
+        };
+        #[cfg(not(windows))]
+        let persisted = false;
+        if raw.is_none() && !persisted {
+            return false;
+        }
+        let raw = raw.unwrap_or_default();
+        let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        let marker = fwplan::Marker::from_json(&value);
+        let mut plan = marker.plan(&self.cfg.singbox);
+        if let Some(sid) = self.owner.lock().unwrap().as_deref() {
+            plan = plan.with_guard_owner(sid);
+        }
+        if value["v"] != 1 {
+            // A corrupt/missing recovery record must not expose an unknown old local proxy
+            // port through the generic loopback exception. A valid Start replaces this plan.
+            plan.rules.retain(|r| r.conds != vec![fwplan::Cond::Loopback]);
+        }
         if let Err(e) = self.fw.lock().unwrap().arm(plan) {
             log::error!("kill switch: re-arm after restart failed: {e}");
         }
@@ -581,7 +680,10 @@ impl Supervisor {
         }
         let last = std::fs::read(self.config_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         if let Some(cfg) = last {
-            if let Err(e) = self.start(cfg) {
+            // The accepted config carries the user's choice: a wildcard mixed listener only ever
+            // gets there when 允许局域网连接 was on, so no extra state has to be persisted.
+            let lan = fwplan::lan_proxy_port(&cfg).is_some();
+            if let Err(e) = self.start(cfg, lan) {
                 log::warn!("restore: core not restarted ({e}); staying blocked");
             }
         }
@@ -595,6 +697,17 @@ impl Supervisor {
             let mut g = self.inner.lock().unwrap();
             if g.generation != gen || !g.status.wanted {
                 return;
+            }
+            // A core that stays up is healthy again: forget earlier crashes. Without this, five
+            // unrelated crashes spread over a long session exhaust `max_restarts` for good — the
+            // core is never started again while `wanted` stays true and the kill switch stays
+            // armed, which the user sees as "suddenly offline and reconnect does nothing".
+            if g.status.running
+                && g.status.restarts > 0
+                && g.status.since.is_some_and(|since| now().saturating_sub(since) >= HEALTHY_AFTER_SECS)
+            {
+                g.status.restarts = 0;
+                backoff = Duration::from_secs(1);
             }
             let exited = match g.child.as_mut().map(|c| c.try_wait()) {
                 Some(Ok(Some(st))) => Some(format!("core exited ({st})")),
@@ -641,8 +754,17 @@ impl Supervisor {
     /// filters (and the persisted "should protect" marker). Never call this to switch configs —
     /// that is [`Self::start`], which only uses [`Self::stop_core`].
     pub fn stop(&self) -> CoreStatus {
+        // One Start/Stop at a time (see `Supervisor::ops`).
+        let _ops = self.ops.lock().unwrap();
         let st = self.stop_core();
-        self.disarm();
+        if let Err(e) = self.disarm() {
+            let mut g = self.inner.lock().unwrap();
+            g.status.wanted = true;
+            g.status.last_error = Some(format!("persistent firewall could not be cleared; retry disconnect: {e}"));
+            let st = g.status.clone();
+            drop(g);
+            return self.status_of(st);
+        }
         self.status_of(st)
     }
 
@@ -707,7 +829,11 @@ mod tests {
     fn good() -> Value {
         json!({
             "inbounds": [{"type": "tun", "auto_route": true, "strict_route": true}],
-            "outbounds": [{"type": "selector", "tag": "proxy", "outbounds": ["auto"], "default": "auto"}],
+            "outbounds": [
+                {"type": "trojan", "tag": "node", "server": "198.51.100.9", "server_port": 443, "password": "dummy", "tls": {"enabled": true}},
+                {"type": "urltest", "tag": "auto", "outbounds": ["node"]},
+                {"type": "selector", "tag": "proxy", "outbounds": ["auto"], "default": "auto"}
+            ],
             "dns": {
                 "servers": [{"type": "https", "tag": "r", "server": "1.1.1.1", "detour": "proxy"}],
                 "rules": [
@@ -725,7 +851,7 @@ mod tests {
     }
 
     fn check(c: &Value) -> Result<(), String> {
-        validate_config(c, Path::new("/opt/ofvpn/rules"))
+        validate_config(c, Path::new("/opt/ofvpn/rules"), false)
     }
 
     #[test]
@@ -776,7 +902,7 @@ mod tests {
             owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
         });
         assert!(s.verify_binary().unwrap_err().contains("mismatch"));
-        assert!(s.start(good()).is_err());
+        assert!(s.start(good(), false).is_err());
         assert!(!s.status().running);
     }
 
@@ -826,24 +952,24 @@ mod tests {
         let mut unlisted = cfg.clone();
         std::fs::write(dir.join("rules").join("other.srs"), b"x").unwrap();
         unlisted["route"]["rule_set"][0]["path"] = json!(dir.join("rules").join("other.srs").to_string_lossy());
-        assert!(sup(ok_bin.clone()).start(unlisted).unwrap_err().contains("not a pinned rule set"));
+        assert!(sup(ok_bin.clone()).start(unlisted, false).unwrap_err().contains("not a pinned rule set"));
         let s_tampered = sup(ok_bin.clone());
         std::fs::write(&rule, b"tampered").unwrap();
-        assert!(s_tampered.start(cfg.clone()).unwrap_err().contains("rule set geoip-cn.srs sha256 mismatch"));
+        assert!(s_tampered.start(cfg.clone(), false).unwrap_err().contains("rule set geoip-cn.srs sha256 mismatch"));
         assert!(!s_tampered.kill_switch_armed());
         std::fs::write(&rule, b"fake rule set").unwrap();
 
         fake("core-bad", false);
         let s = sup(fake("core-ok", true));
         assert!(!s.kill_switch_armed());
-        s.start(cfg.clone()).unwrap();
+        s.start(cfg.clone(), false).unwrap();
         assert!(s.kill_switch_armed());
         let plan = s.fw.lock().unwrap().armed().cloned().unwrap();
-        assert!(plan.rules.iter().any(|r| r.conds == vec![fwplan::Cond::App(dir.join("core-ok"))]));
+        assert!(plan.rules.iter().any(|r| r.conds == vec![fwplan::Cond::App(dir.join("core-ok")), fwplan::Cond::User(crate::acl::SID_SYSTEM.into())]));
         // a rejected config leaves the running tunnel and the kill switch alone
         let mut bad = cfg.clone();
         bad["inbounds"][0]["strict_route"] = json!(false);
-        assert!(s.start(bad).is_err());
+        assert!(s.start(bad, false).is_err());
         assert!(s.kill_switch_armed() && s.status().running);
         assert!(s.status().protected && s.status().wanted);
         // switching configs while connected: the core is replaced, the filters NEVER go away
@@ -852,12 +978,12 @@ mod tests {
         let mut cfg2 = cfg.clone();
         cfg2["inbounds"][0]["address"] = json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"]);
         s.fw.lock().unwrap().log.clear();
-        s.start(cfg2.clone()).unwrap();
+        s.start(cfg2.clone(), false).unwrap();
         assert!(s.fw.lock().unwrap().log.iter().all(|e| *e == "arm"), "{:?}", s.fw.lock().unwrap().log);
         assert!(s.kill_switch_armed() && s.status().running && s.status().pid != Some(pid0));
         assert!(dir.join("work").join(PROTECT_MARKER).exists());
         // same config again (reapply): still never disarmed
-        s.start(cfg2.clone()).unwrap();
+        s.start(cfg2.clone(), false).unwrap();
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
         // a config the core rejects while connected: old core keeps running, filters stay
         let pid1 = s.status().pid.unwrap();
@@ -869,7 +995,7 @@ mod tests {
             },
             ..s.clone()
         };
-        assert!(s_bad.start(cfg2.clone()).is_err());
+        assert!(s_bad.start(cfg2.clone(), false).is_err());
         assert!(s.kill_switch_armed() && s.status().running && s.status().pid == Some(pid1));
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"));
         // the core dies (budget 0 -> no restart): still wanted, still blocking
@@ -892,7 +1018,7 @@ mod tests {
         // service process died while protecting: the restarted service re-arms from the marker
         // and brings the tunnel back from the last config
         let s = sup(dir.join("core-ok"));
-        s.start(cfg.clone()).unwrap();
+        s.start(cfg.clone(), false).unwrap();
         let s2 = sup(dir.join("core-ok")); // fresh process: nothing armed in memory
         assert!(!s2.kill_switch_armed());
         assert!(s2.restore_protection());
@@ -914,7 +1040,7 @@ mod tests {
         proxy_only["inbounds"] =
             json!([{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}]);
         let s = sup(dir.join("core-ok"));
-        s.start(proxy_only.clone()).unwrap();
+        s.start(proxy_only.clone(), false).unwrap();
         assert!(!s.kill_switch_armed() && s.status().running && !s.status().protected);
         assert!(s.proxy_guard_armed());
         let armed = s.fw.lock().unwrap().armed().cloned().unwrap();
@@ -930,12 +1056,12 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}));
-        s.start(both).unwrap();
+        s.start(both, false).unwrap();
         assert!(s.kill_switch_armed() && s.proxy_guard_armed());
-        s.start(cfg.clone()).unwrap();
+        s.start(cfg.clone(), false).unwrap();
         assert!(s.kill_switch_armed() && !s.proxy_guard_armed(), "TUN only: no proxy port, no guard");
         s.fw.lock().unwrap().log.clear();
-        s.start(proxy_only.clone()).unwrap();
+        s.start(proxy_only.clone(), false).unwrap();
         assert!(!s.fw.lock().unwrap().log.contains(&"disarm"), "never a moment without filters");
         assert!(!s.kill_switch_armed() && s.proxy_guard_armed() && !dir.join("work").join(PROTECT_MARKER).exists());
         // without a known owner the proxy listener is refused (fail closed)
@@ -948,16 +1074,16 @@ mod tests {
         assert!(!armed.rules.iter().any(|r| r.conds.contains(&fwplan::Cond::User("S-1-5-21-1-2-3-1001".into()))));
         assert!(s.status().running, "the core keeps running");
         let anon = Supervisor { owner: Arc::new(Mutex::new(None)), ..s.clone() };
-        assert!(anon.start(proxy_only.clone()).unwrap_err().contains("local proxy guard"));
+        assert!(anon.start(proxy_only.clone(), false).unwrap_err().contains("local proxy guard"));
         // a non-loopback proxy listener is refused outright
         let mut open = proxy_only.clone();
         open["inbounds"][0]["listen"] = json!("0.0.0.0");
-        assert!(s.start(open).is_err());
+        assert!(s.start(open, false).is_err());
         s.stop();
 
         // a config the core rejects: not connected, so nothing stays blocked
         let s = sup(dir.join("core-bad"));
-        assert!(s.start(cfg).is_err());
+        assert!(s.start(cfg, false).is_err());
         assert!(!s.kill_switch_armed());
         let _ = std::fs::remove_dir_all(&dir);
     }

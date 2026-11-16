@@ -155,6 +155,11 @@ pub const LAN_V6: &[&str] = &["fc00::/7", "fe80::/10", "ff00::/8"];
 pub const LINK_LOCAL_V6: &[&str] = &["fe80::/10", "ff02::/16"];
 
 /// TUN subnets from the config's tun inbound `address` list.
+///
+/// Prefixes broader than /24 (v4) or /112 (v6) are dropped: these become `permit` rules for "the
+/// tunnel" at a weight above the catch-all block, so `address: ["0.0.0.0/0"]` would permit every
+/// destination. `ofvpn_core::killswitch::audit` already refuses such a config, and this is the
+/// second line of defence for a config that reaches the service by another route.
 pub fn tun_nets(config: &Value) -> Vec<Net> {
     config["inbounds"]
         .as_array()
@@ -163,7 +168,15 @@ pub fn tun_nets(config: &Value) -> Vec<Net> {
         .filter(|i| i["type"] == "tun")
         .flat_map(|i| i["address"].as_array().cloned().unwrap_or_default())
         .filter_map(|a| a.as_str().and_then(Net::parse))
+        .filter(usable_tun_net)
         .collect()
+}
+
+fn usable_tun_net(n: &Net) -> bool {
+    match n.addr {
+        std::net::IpAddr::V4(ip) => (24..=32).contains(&n.prefix) && (ip.is_private() || ip.is_link_local()),
+        std::net::IpAddr::V6(ip) => (112..=128).contains(&n.prefix) && (ip.is_unique_local() || ip.is_unicast_link_local()),
+    }
 }
 
 /// True when the config has a TUN inbound (the kill switch applies). A "system proxy only"
@@ -181,11 +194,27 @@ pub fn config_allows_lan(config: &Value) -> bool {
         .any(|r| r["ip_is_private"] == true && r["outbound"] == "direct" && r.as_object().is_some_and(|o| o.len() == 2))
 }
 
-pub fn plan_for(config: &Value, singbox: &Path) -> Plan {
-    build(singbox, &tun_nets(config), config_allows_lan(config))
+/// Local port of the mixed listener when it binds the wildcard address (允许局域网连接). Such a
+/// listener is meant for other devices, which the default Windows Firewall inbound policy would
+/// drop — so the service permits exactly that port from the LAN ranges.
+pub fn lan_proxy_port(config: &Value) -> Option<u16> {
+    config["inbounds"].as_array().into_iter().flatten().find_map(|i| {
+        let wildcard = i["listen"]
+            .as_str()
+            .and_then(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_unspecified());
+        if i["type"] != "mixed" || !wildcard {
+            return None;
+        }
+        i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok())
+    })
 }
 
-pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
+pub fn plan_for(config: &Value, singbox: &Path) -> Plan {
+    build(singbox, &tun_nets(config), config_allows_lan(config), lan_proxy_port(config))
+}
+
+pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16>) -> Plan {
     let mut rules = Vec::new();
     let rule = |name: &str, family: Family, permit: bool, weight: u8, conds: Vec<Cond>| Rule {
         name: format!("ofVPN {} {name}", if permit { "permit" } else { "block" }),
@@ -200,7 +229,7 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
     let net = |s: &str| Net::parse(s).expect("static prefix");
     for f in [Family::V4, Family::V6] {
         rules.push(core("loopback", f, vec![Cond::Loopback]));
-        rules.push(core("sing-box", f, vec![Cond::App(singbox.to_path_buf())]));
+        rules.push(core("sing-box", f, vec![Cond::App(singbox.to_path_buf()), Cond::User(crate::acl::SID_SYSTEM.into())]));
     }
     for n in tun {
         rules.push(core("tunnel", n.family(), vec![Cond::LocalAddr(*n)]));
@@ -223,6 +252,14 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool) -> Plan {
         for s in LAN_V4.iter().chain(LAN_V6) {
             let n = net(s);
             rules.push(permit("LAN", n.family(), vec![Cond::RemoteAddr(n)]));
+        }
+    }
+    if let Some(port) = lan_proxy {
+        // 允许局域网连接: accept the LAN peers' connections to the local proxy port (recv-accept
+        // layer), which the Windows Firewall inbound policy would otherwise drop.
+        for s in LAN_V4.iter().chain(LAN_V6) {
+            let n = net(s);
+            rules.push(permit("LAN proxy port", n.family(), vec![Cond::RemoteAddr(n), Cond::LocalPort(port)]));
         }
     }
     for f in [Family::V4, Family::V6] {
@@ -314,6 +351,10 @@ pub fn proxy_guard(port: u16, owner_sid: &str) -> Vec<Rule> {
 pub struct Marker {
     pub tun: Vec<Net>,
     pub allow_lan: bool,
+    /// 允许局域网连接: the local proxy port permitted for LAN peers (None = loopback only).
+    pub lan_port: Option<u16>,
+    /// Preserve the local proxy guard through a crash, before a replacement core is started.
+    pub guard: Option<(u16, String)>,
 }
 
 impl Marker {
@@ -325,21 +366,38 @@ impl Marker {
             .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::LocalAddr(n) = c { Some(*n) } else { None }))
             .collect();
         let allow_lan = plan.rules.iter().any(|r| r.name.ends_with("permit LAN"));
-        Marker { tun, allow_lan }
+        let lan_port = plan
+            .rules
+            .iter()
+            .filter(|r| r.name.ends_with("permit LAN proxy port"))
+            .find_map(|r| r.conds.iter().find_map(|c| if let Cond::LocalPort(p) = c { Some(*p) } else { None }));
+        let guard = plan.rules.iter().filter(|r| r.name.contains("local proxy") && r.permit).find_map(|r| {
+            let port = r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None })?;
+            let sid = r.conds.iter().find_map(|c| if let Cond::User(s) = c { Some(s.clone()) } else { None })?;
+            Some((port, sid))
+        });
+        Marker { tun, allow_lan, lan_port, guard }
     }
 
     pub fn plan(&self, singbox: &Path) -> Plan {
-        build(singbox, &self.tun, self.allow_lan)
+        let mut plan = build(singbox, &self.tun, self.allow_lan, self.lan_port);
+        if let Some((port, sid)) = &self.guard {
+            plan.rules.extend(proxy_guard(*port, sid));
+        }
+        plan
     }
 
     pub fn to_json(&self) -> Value {
-        serde_json::json!({ "v": 1, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan })
+        serde_json::json!({ "v": 1, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan, "lanPort": self.lan_port,
+            "guardPort": self.guard.as_ref().map(|(p, _)| p), "guardOwner": self.guard.as_ref().map(|(_, s)| s) })
     }
 
     /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN.
     pub fn from_json(v: &Value) -> Marker {
-        let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).collect();
-        Marker { tun, allow_lan: v["allowLan"] == true }
+        let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).filter(usable_tun_net).collect();
+        let guard = v["guardPort"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)
+            .zip(v["guardOwner"].as_str().map(String::from));
+        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guard }
     }
 }
 
@@ -377,17 +435,24 @@ impl Firewall {
     }
 
     /// Removes every filter. Only for explicit disconnect / service stop.
-    pub fn disarm(&mut self) {
+    pub fn disarm(&mut self) -> Result<(), String> {
         #[cfg(test)]
         self.log.push("disarm");
         #[cfg(windows)]
-        if let Some(mut w) = self.wfp.take() {
-            if let Err(e) = w.clear() {
-                log::warn!("kill switch: clearing filters: {e} (closing the dynamic session removes them)");
+        {
+            // A previous process may own persistent filters even when this instance has not
+            // successfully armed anything yet. Explicit disconnect must clear those too.
+            if self.wfp.is_none() {
+                self.wfp = Some(crate::wfp::Wfp::open()?);
             }
-            drop(w);
+            if let Some(w) = self.wfp.as_mut() {
+                w.clear()?;
+            }
         }
+        #[cfg(windows)]
+        { self.wfp = None; }
         self.armed = None;
+        Ok(())
     }
 
     pub fn armed(&self) -> Option<&Plan> {
@@ -422,6 +487,42 @@ mod tests {
         assert!(Net::parse("nope/8").is_none());
     }
 
+    /// A TUN address that covers the internet must never become a permit rule for "the tunnel":
+    /// it would outrank the catch-all block and quietly disable the kill switch.
+    #[test]
+    fn a_tun_address_that_covers_the_internet_is_never_permitted() {
+        let mut c = cfg(false);
+        c["inbounds"][0]["address"] = json!(["0.0.0.0/0", "::/0", "10.0.0.0/8", "172.19.0.1/30"]);
+        let nets = tun_nets(&c);
+        assert_eq!(nets.len(), 1, "only the interface-sized prefix survives: {nets:?}");
+        assert_eq!(nets[0].prefix, 30);
+        let p = plan_for(&c, Path::new("sing-box.exe"));
+        assert!(
+            p.rules.iter().filter(|r| r.name.ends_with("permit tunnel")).all(|r| r.conds.iter().all(|c| match c {
+                Cond::LocalAddr(n) => n.prefix >= 24,
+                _ => true,
+            })),
+            "no tunnel permit may cover a broad prefix"
+        );
+    }
+
+    /// 允许局域网连接: the wildcard listener's port must be reachable from the LAN, and only that
+    /// port (the Windows Firewall inbound policy would drop it otherwise).
+    #[test]
+    fn lan_proxy_port_permitted_only_when_wildcard() {
+        let mut c = cfg(true);
+        c["inbounds"] = json!([{ "type": "mixed", "listen": "0.0.0.0", "listen_port": 17890 }]);
+        assert_eq!(lan_proxy_port(&c), Some(17890));
+        let p = plan_for(&c, Path::new("sing-box.exe"));
+        let lan: Vec<&Rule> = p.rules.iter().filter(|r| r.name.ends_with("permit LAN proxy port")).collect();
+        assert_eq!(lan.len(), LAN_V4.len() + LAN_V6.len(), "one per LAN range: {lan:?}");
+        assert!(lan.iter().all(|r| r.permit && r.conds.contains(&Cond::LocalPort(17890))));
+        // a loopback listener needs no permit
+        c["inbounds"][0]["listen"] = "127.0.0.1".into();
+        assert_eq!(lan_proxy_port(&c), None);
+        assert!(!plan_for(&c, Path::new("sing-box.exe")).rules.iter().any(|r| r.name.ends_with("permit LAN proxy port")));
+    }
+
     #[test]
     fn blocks_everything_else_at_lowest_weight() {
         let p = plan_for(&cfg(true), Path::new(r"C:\Program Files\ofVPN\sing-box.exe"));
@@ -444,7 +545,7 @@ mod tests {
         let has = |f: Family, c: &[Cond]| p.rules.iter().any(|r| r.permit && r.family == f && r.conds == c);
         for f in [Family::V4, Family::V6] {
             assert!(has(f, &[Cond::Loopback]));
-            assert!(has(f, &[Cond::App(exe.to_path_buf())]));
+            assert!(has(f, &[Cond::App(exe.to_path_buf()), Cond::User(crate::acl::SID_SYSTEM.into())]));
         }
         assert!(has(Family::V4, &[Cond::LocalAddr(Net::parse("172.19.0.0/30").unwrap())]));
         assert!(has(Family::V6, &[Cond::LocalAddr(Net::parse("fdfe:dcba:9876::/126").unwrap())]));
@@ -497,7 +598,7 @@ mod tests {
         }
         for r in p.rules.iter().filter(|r| r.permit) {
             let core = r.conds == vec![Cond::Loopback]
-                || r.conds == vec![Cond::App(exe.to_path_buf())]
+                || r.conds == vec![Cond::App(exe.to_path_buf()), Cond::User(crate::acl::SID_SYSTEM.into())]
                 || r.name.ends_with("permit tunnel");
             if core {
                 assert_eq!(r.weight, WEIGHT_PERMIT_CORE, "{r:?}");
@@ -524,9 +625,12 @@ mod tests {
         let p = Marker::from_json(&json!("junk")).plan(exe);
         assert!(p.rules.iter().any(|r| !r.permit && r.conds.is_empty()));
         assert!(!p.rules.iter().any(|r| r.name.ends_with("LAN") || r.name.ends_with("tunnel")));
+        let p = Marker::from_json(&json!({"v":1,"tun":["0.0.0.0/0","::/0","8.8.8.8/32"]})).plan(exe);
+        assert!(!p.rules.iter().any(|r| r.conds.iter().any(|c| matches!(c, Cond::LocalAddr(_)))));
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "changes the real Windows firewall; run only on an isolated elevated test host")]
     fn firewall_state() {
         let mut fw = Firewall::default();
         assert!(fw.armed().is_none());
@@ -534,7 +638,7 @@ mod tests {
         fw.arm(p.clone()).unwrap();
         fw.arm(p.clone()).unwrap();
         assert_eq!(fw.armed(), Some(&p));
-        fw.disarm();
+        fw.disarm().unwrap();
         assert!(fw.armed().is_none());
     }
 
@@ -582,6 +686,6 @@ mod tests {
             .filter(|r| r.name.contains("local proxy"))
             .all(|r| r.conds.contains(&Cond::RemotePort(17890))));
         assert_eq!(ks.with_guard_owner("S-1-5-21-9-9-9-1002"), ks, "no guard, nothing to move");
-        assert_eq!(Marker::of(&both), Marker::of(&ks), "the crash marker ignores the guard");
+        assert_eq!(Marker::from_json(&Marker::of(&both).to_json()).plan(Path::new("sing-box.exe")), both, "the crash marker restores the guard too");
     }
 }

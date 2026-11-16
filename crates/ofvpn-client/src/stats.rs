@@ -42,10 +42,9 @@ impl Stats {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(path, serde_json::to_vec(self)?)
+        // Same atomic write as settings: the stats file is saved from the traffic loop while the
+        // UI may save settings, and a plain `fs::write` leaves a half-written JSON on a crash.
+        crate::settings::write_atomic(path, &serde_json::to_vec(self)?)
     }
 
     fn hour(&mut self, now_s: u64) -> &mut Hour {
