@@ -1,10 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, demo, IS_MOCK, type AppState, type ClipOffer, type IspSettings, type Settings, type Stats, type UiSource, type UiStyle } from './backend';
+import { api, demo, IS_MOCK, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
+import { DEFAULT_DNS, DEFAULT_TRAFFIC } from './screens/trafficModel';
+import { AUTO_ID, DISCONNECT_ASK, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
 
 export type Conn = AppState['conn'];
-export type Page = 'home' | 'nodes' | 'analysis' | 'isp' | 'settings';
+export type Page = 'home' | 'nodes' | 'connections' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
 export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
@@ -48,10 +50,11 @@ function toSource(s: UiSource): Source {
     traffic: u?.total ? { used: Math.round(used * 10) / 10, total: Math.round((u.total / GB) * 10) / 10 } : undefined,
     expire: u?.expire ? ymd(u.expire) : undefined,
     enabled: s.enabled, auto: s.auto, allowInsecure: s.allowInsecure, insecureCount: s.insecureCount, lastError: s.lastError,
-    skipped: s.skipped ? `已跳过 ${s.skipped} 个${s.skippedLabels.length ? `（${s.skippedLabels.join('、')} 不支持）` : ''}` : undefined,
+    skipped: s.skipped ? `已跳过 ${s.skipped} 条` : undefined,
   };
 }
 
+const DEFAULT_ROUTING: Routing = { cnDirect: true, rules: [] };
 const EMPTY_NODE: Node = { id: '', city: '—', group: '—', ms: null, exit: '—', geo: [0, 0] };
 
 function useStore() {
@@ -69,7 +72,7 @@ function useStore() {
   const rCard = win11 ? 8 : 12;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'analysis', 'isp', 'settings'] as const, 'home'));
+  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
   const [speed, setSpeed] = useState({ up: 0, down: 0 });
@@ -83,8 +86,8 @@ function useStore() {
   const dropToast = useCallback((id: number) => setToasts(ts => ts.filter(x => x.id !== id)), []);
   /** run a backend call; errors become a toast (never logged with payloads) */
   const toastRef = useRef(toast);
-  const call = useCallback(async function <T>(p: Promise<T>, errTitle = '操作失败'): Promise<T | undefined> {
-    try { return await p; } catch (e) { toastRef.current({ title: errTitle, description: String(e), tone: 'bad' }); return undefined; }
+  const call = useCallback(async function <T>(p: Promise<T>, fallback = '出了点问题，请再试一次'): Promise<T | undefined> {
+    try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return undefined; }
   }, []);
 
   // ── backend subscription ──
@@ -100,7 +103,7 @@ function useStore() {
       setSt(s);
       // first run: no subscription yet → import page (unless a view was forced in the URL)
       if (!q.get('view') && s.sources.length === 0) setView(v => (v === 'main' ? 'onboard' : v));
-    }, e => setLoadErr(String(e)));
+    }, e => setLoadErr(userMsg(e, '暂时打不开')));
     const vis = () => setVisible(!document.hidden);
     document.addEventListener('visibilitychange', vis);
     return () => { offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
@@ -158,40 +161,161 @@ function useStore() {
   })), [allNodes]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
 
-  const nodeId = st?.active ?? st?.selected ?? '';
-  const cur = allNodes.find(n => n.id === nodeId) ?? allNodes.find(n => n.src === 'own') ?? null;
+  const selectedId = st?.selected ?? null;
+  const autoMode = selectedId == null;
+  const activeKey = st?.active ?? st?.selected ?? '';
+  const cur = allNodes.find(n => n.id === activeKey || activeKey.startsWith(`${n.id}-优选`))
+    ?? allNodes.find(n => n.src === 'own')
+    ?? null;
+  const nodeId = cur?.id ?? '';
   const node: Node = cur
-    ? { id: cur.id, city: cur.city, group: cur.src === 'own' ? cur.group : `${sources.find(s => s.id === cur.src)?.name ?? '第三方'} · ${cur.proto}`, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
+    ? { id: cur.id, city: cur.city, group: cur.group, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
     : EMPTY_NODE;
+  const manual = allNodes.find(n => n.id === selectedId);
+  const manualName = manual ? (manual.city && manual.city !== '—' ? manual.city : manual.name) : '这条线路';
   const elapsed = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
 
   // ── actions ──
-  const setNodeId = useCallback((id: string) => { call(api.selectNode(id), '无法切换节点'); }, [call]);
-  const connect = useCallback(() => { call(api.connect(), '连接失败'); }, [call]);
-  const disconnect = useCallback(() => { call(api.disconnect(), '断开失败'); }, [call]);
-  const runTest = useCallback(() => { call(api.runTest(), '测速失败'); }, [call]);
-  const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p), '保存设置失败'); }, [call]);
+  const setNodeId = useCallback((id: string) => {
+    if (id === AUTO_ID) {
+      if ((st?.selected ?? null) == null) return;
+      call(api.selectNode(null));
+      return;
+    }
+    call(api.selectNode(id));
+  }, [call, st?.selected]);
+  const selectAuto = useCallback(() => setNodeId(AUTO_ID), [setNodeId]);
+  const connect = useCallback(() => { call(api.connect()); }, [call]);
+  const disconnect = useCallback(() => { call(api.disconnect()); }, [call]);
+  const [ask, setAsk] = useState<{ message: string; confirmLabel: string; title?: string; danger?: boolean; resolve: (v: boolean) => void } | null>(null);
+  const askConfirm = useCallback((message: string, confirmLabel = '确定', opts: { title?: string; danger?: boolean } = {}) => new Promise<boolean>(resolve => {
+    setAsk({ message, confirmLabel, ...opts, resolve });
+  }), []);
+  const answerAsk = useCallback((v: boolean) => setAsk(a => { a?.resolve(v); return null; }), []);
+  const requestDisconnect = useCallback(async () => {
+    if (await askConfirm(DISCONNECT_ASK, '断开')) disconnect();
+  }, [askConfirm, disconnect]);
+  const runTest = useCallback(() => { call(api.runTest()); }, [call]);
+  /** 取消测速: stops the running test; the partial result is discarded by the backend. */
+  const cancelTest = useCallback(() => { call(api.cancelTest(), '没能取消测速'); }, [call]);
+  const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
   const setThemeMode = useCallback((m: 'system' | Mode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
   const setUiStyle = useCallback((s: UiStyle) => { setStyleOverride(s); setSettings({ uiStyle: s }); }, [setSettings]);
   const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
   const setSchedule = useCallback((v: string) => setSettings({ schedule: v as Settings['schedule'] }), [setSettings]);
   const setAutostart = useCallback((v: boolean) => setSettings({ autostart: v }), [setSettings]);
-  const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password), 'ISP 设置未保存')) !== undefined, [call]);
+  /** 优选 IP 模式: 自动 = 所有符合条件的内核线路，关闭 = 一条都不换 */
+  const setCfMode = useCallback((m: 'auto' | 'none') => setSettings({ cfMode: m }), [setSettings]);
+  /** Saves the whole routing table; the backend validates again (errors become a toast). */
+  const saveRouting = useCallback(async (routing: Routing) => {
+    // setSettings resolves to void/null, so success is "did not throw"
+    try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, '规则没有保存'), tone: 'bad' }); return false; }
+  }, []);
+  /** P0-2: takeover mode / DNS policy; resolves true when the backend accepted it. */
+  const saveTraffic = useCallback(async (traffic: TrafficSettings) => (await call(api.setSettings({ traffic }), '设置没有保存')) !== undefined, [call]);
+  const saveDns = useCallback(async (dns: DnsSettings) => (await call(api.setSettings({ dns }), '设置没有保存')) !== undefined, [call]);
+  /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
+  const repairService = useCallback(async () => (await call(api.repairService(), '核心服务没能安装或修复')) !== undefined, [call]);
+  const restoreSystemProxy = useCallback(() => call(api.restoreSystemProxy()), [call]);
+  const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password))) !== undefined, [call]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
-  const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p), '无法修改订阅'); }, [call]);
-  const removeSource = useCallback((id: string) => call(api.removeSource(id), '删除失败'), [call]);
-  const refreshSource = useCallback((id?: string) => call(api.refreshSources(id), '更新失败'), [call]);
+  const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p)); }, [call]);
+  /** 编辑订阅: replace the URL or the pasted body in place. Resolves false on failure so the
+   *  dialog can stay open with the text the user typed. */
+  const editSource = useCallback(async (id: string, p: { url: string } | { body: string }) => {
+    try {
+      await api.setSource(id, p);
+      return true;
+    } catch (e) {
+      toastRef.current({ title: userMsg(e, '没能保存这条订阅'), tone: 'bad' });
+      return false;
+    }
+  }, []);
+  const removeSource = useCallback((id: string) => call(api.removeSource(id)), [call]);
+  const refreshSource = useCallback((id?: string) => call(api.refreshSources(id)), [call]);
   const importSource = useCallback((input: string, own: boolean, name?: string) => api.importSource(input, own, name), []);
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
-  const copySource = useCallback((id: string) => call(api.copySourceUrl(id), '复制失败'), [call]);
-  const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k), '上传密钥未保存')) !== undefined, [call]);
+  const copySource = useCallback((id: string) => call(api.copySourceUrl(id)), [call]);
+  const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k))) !== undefined, [call]);
   const clearSubscription = useCallback(() => call(api.clearSubscription()), [call]);
   const resetConfig = useCallback(() => call(api.resetConfig()), [call]);
   const clearLocalData = useCallback(() => call(api.clearLocalData()), [call]);
   const [stats, setStats] = useState<Stats | null>(null);
   const loadStats = useCallback(() => { api.getStats().then(setStats, () => {}); }, []);
+
+  // ── live connections (连接 page) ──
+  // Only polled while that page is open and connected: the list is a snapshot of the core's own
+  // state, and refreshing it in the background would be pure noise.
+  const [conns, setConns] = useState<UiConn[] | null>(null);
+  const [connsErr, setConnsErr] = useState<string | null>(null);
+  const loadConns = useCallback(async () => {
+    try { setConns(await api.getConnections()); setConnsErr(null); }
+    catch (e) { setConns([]); setConnsErr(userMsg(e, '读不到连接列表')); }
+  }, []);
+  useEffect(() => {
+    if (page !== 'connections' || !visible) return;
+    if (conn !== 'on' && conn !== 'down') { setConns([]); setConnsErr(null); return; }
+    let stop = false;
+    const tick = async () => { if (stop) return; await loadConns(); };
+    void tick();
+    const h = window.setInterval(tick, 2000);
+    return () => { stop = true; clearInterval(h); };
+  }, [page, visible, conn, loadConns]);
+  const closeConn = useCallback(async (id: string) => {
+    await call(api.closeConnection(id), '没能断开这条连接');
+    await loadConns();
+  }, [call, loadConns]);
+  const closeAllConns = useCallback(async () => {
+    await call(api.closeAllConnections(), '没能断开连接');
+    await loadConns();
+  }, [call, loadConns]);
+
+  // ── service log (日志 page) ──
+  // The service owns `core-data\service.log` (SYSTEM + Administrators only), so the client asks
+  // it for the tail over IPC instead of reading the file. Only fetched while that page is open,
+  // and only every 3 s while 自动刷新 is on — otherwise the list moves while the user reads it.
+  const [logs, setLogs] = useState<UiLog | null>(null);
+  const [logsErr, setLogsErr] = useState<string | null>(null);
+  const [logsAuto, setLogsAuto] = useState(true);
+  const loadLogs = useCallback(async (n = 500) => {
+    try { setLogs(await api.getLogs(n)); setLogsErr(null); }
+    catch (e) { setLogsErr(userMsg(e, '读不到日志')); }
+  }, []);
+  useEffect(() => {
+    if (page !== 'logs' || !visible) return;
+    void loadLogs();
+    if (!logsAuto) return;
+    const h = window.setInterval(() => { void loadLogs(); }, 3000);
+    return () => clearInterval(h);
+  }, [page, visible, logsAuto, loadLogs]);
+
+  // ── 配置方案 (profiles) ──
+  // Which one is 当前 is derived by the backend (a stored flag would go stale on the first edit),
+  // so nothing here caches it: the UI reads `activeProfile` off the state it already gets.
+  const saveProfile = useCallback(async (name: string, id?: string | null) =>
+    (await call(api.saveProfile(name, id ?? null), '没能保存方案')) !== undefined, [call]);
+  const applyProfile = useCallback(async (id: string) =>
+    (await call(api.applyProfile(id), '没能切换方案')) !== undefined, [call]);
+  const renameProfile = useCallback(async (id: string, name: string) =>
+    (await call(api.renameProfile(id, name), '没能改名')) !== undefined, [call]);
+  const deleteProfile = useCallback(async (id: string) =>
+    (await call(api.deleteProfile(id), '没能删除方案')) !== undefined, [call]);
+
+  // ── 深链 (clash:// / ofvpn://) ──
+  // The prompt only appears when a link arrived; accepting it goes through the same import path as
+  // 添加订阅, so a link can never do something the UI could not do by hand.
+  const acceptLink = useCallback(async () => await call(api.acceptLink(), '没能添加这个订阅'), [call]);
+  const dismissLink = useCallback(async () => { await call(api.dismissLink(), '没能关掉这个提示'); }, [call]);
+
+  // ── 备份 / 恢复 ──
+  // The file is written by the backend (there is no file dialog plugin), so the UI shows the path
+  // it got back. A restore returns what it could not bring back instead of a bare "成功".
+  const exportBackup = useCallback(async (withSecrets: boolean) =>
+    await call(api.exportBackup(withSecrets), '没能导出备份'), [call]);
+  const importBackup = useCallback(async (json: string) =>
+    await call(api.importBackup(json), '没能恢复这个备份'), [call]);
 
   // mock-only demo controls (DemoPanel, screenshot automation). `demo` is null in production.
   const setConn = useCallback((c: Conn) => demo?.setConn(c), []);
@@ -199,19 +323,28 @@ function useStore() {
   const ispFail = useCallback(() => demo?.ispFail(), []);
 
   return {
-    ready: st !== null, loadErr, raw: st,
+    ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
     themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, conn, setConn, connect, disconnect, allDown,
-    elapsed, node, nodeId, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, tested: st?.tested ?? [],
+    elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
     autostart: st?.settings.autostart ?? false, setAutostart,
+    routing: st?.settings.routing ?? DEFAULT_ROUTING, saveRouting,
+    traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, saveTraffic, dns: st?.settings.dns ?? DEFAULT_DNS, saveDns,
+    appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, speed, visible,
-    sources, patchSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
+    sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
+    cfLines: st?.cfLines ?? [], cfThirdParty: st?.cfThirdParty ?? 0,
+    cfMode: st?.settings.cfMode ?? 'auto', setCfMode,
+    linkOffer: st?.linkOffer ?? null, acceptLink, dismissLink,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, loadStats, service: st?.service ?? 'unknown', coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
+    stats, loadStats, conns, connsErr, loadConns, closeConn, closeAllConns,
+    logs, logsErr, loadLogs, logsAuto, setLogsAuto,
+    profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
+    saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
     appVersion: st?.appVersion ?? '', groups: GROUPS,
   };
 }

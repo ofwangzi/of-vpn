@@ -14,3 +14,7 @@ secrets.json
 /tmp/
 # staged by the Windows release workflow next to the Tauri config; not source
 /src-tauri/bundle-resources/
+# built installers (archived locally under dist/<version>/, ~230 MB)
+/dist/
+# agent scratch: project memory, review probes, build logs
+/.workbuddy-ai/

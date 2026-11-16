@@ -1,12 +1,13 @@
 {
   "name": "ofvpn-proto",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.2.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

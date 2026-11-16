@@ -13,12 +13,44 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   windows:
+    needs: checks
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve and verify release version
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/version.sh check
+          version=$(bash scripts/version.sh show | awk '$1 == "app" { print $2 }')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid application version" >&2; exit 1; }
+          tag="v$version"
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" != "$tag" ]]; then
+            echo "release tag $REF_NAME does not match application version $tag" >&2
+            exit 1
+          fi
+          remote_tag=$(git ls-remote --tags origin "refs/tags/$tag")
+          if [[ -n "$remote_tag" ]]; then
+            git fetch --no-tags origin "refs/tags/$tag:refs/tags/$tag"
+            if [[ "$(git rev-parse "$tag^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+              echo "refusing to replace assets for $tag with a different source commit" >&2
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -102,30 +134,33 @@ jobs:
           set -euo pipefail
           bundle="target/x86_64-pc-windows-msvc/release/bundle"
           mkdir -p dist
-          find "$bundle" -type f \( -name '*.msi' -o -name '*.exe' \) -print
-          find "$bundle" -type f \( -name '*.msi' -o -name '*.exe' \) -exec cp -f {} dist/ \;
-          compgen -G 'dist/*.msi' >/dev/null || { echo "no .msi produced" >&2; exit 1; }
+          # bundle.targets is ["nsis"] only: the app installs per machine into Program Files and
+          # the MSI target was dropped with that change (an MSI cannot run the NSIS hooks that
+          # stop the service, migrate the install dir and remove the old per-user copy). So the
+          # only artifact is the NSIS installer — requiring an .msi here would fail every run.
+          find "$bundle" -type f -name '*-setup.exe' -print
+          find "$bundle" -type f -name '*-setup.exe' -exec cp -f {} dist/ \;
+          compgen -G 'dist/*-setup.exe' >/dev/null || { echo "no NSIS installer (*-setup.exe) produced" >&2; exit 1; }
           python - << 'PY'
           import hashlib, pathlib, sys
           dist = pathlib.Path("dist")
-          need = ("sing-box.exe", "ofvpn-service.exe", "geosite-cn.srs", "geoip-cn.srs")
-          installers = [p for p in dist.iterdir() if p.suffix.lower() in {".msi", ".exe"}]
-          msis = [p for p in installers if p.suffix.lower() == ".msi"]
-          if not msis:
-              sys.exit("no .msi in dist")
-          # MSI string pool keeps file names uncompressed (UTF-16LE). NSIS compresses
-          # its script, so only the MSI is checked for the bundled names.
-          for inst in msis:
-              data = inst.read_bytes()
-              missing = [name for name in need if name.encode() not in data and name.encode("utf-16le") not in data]
-              if missing:
-                  sys.exit(f"{inst.name} is missing bundled files: {', '.join(missing)}")
-              print(f"bundled ok  {inst.name}  {inst.stat().st_size}")
-          lines = []
-          for p in sorted(installers, key=lambda x: x.name.lower()):
-              digest = hashlib.sha256(p.read_bytes()).hexdigest()
-              lines.append(f"{digest}  {p.name}")
-              print(f"installer  {p.name}  {p.stat().st_size}")
+          installers = sorted(
+              (p for p in dist.iterdir() if p.is_file() and p.name.lower().endswith("-setup.exe")),
+              key=lambda p: p.name.lower(),
+          )
+          if len(installers) != 1:
+              sys.exit(f"expected exactly one NSIS installer in dist, found {len(installers)}")
+          # NSIS compresses its payload (LZMA), so the bundled file names are not searchable in
+          # the installer any more — that check only worked for the MSI string pool. What the
+          # bundle contains is verified before bundling instead ("Stage bundle resources": every
+          # resource non-empty, sing-box.exe against the pinned sha256). Here a size floor is the
+          # remaining sanity check: app + core + both rule sets are ~22 MiB compressed.
+          for inst in installers:
+              size = inst.stat().st_size
+              if size < 15 * 1024 * 1024:
+                  sys.exit(f"{inst.name} is suspiciously small ({size} bytes): bundle resources missing?")
+              print(f"installer  {inst.name}  {size}")
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in installers]
           (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", newline="\n")
           print((dist / "SHA256SUMS.txt").read_text())
           PY
@@ -134,13 +169,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          else
-            TAG="v0.1.0"
-          fi
+          TAG="$RELEASE_TAG"
           case "$TAG" in
             v*) ;;
             *) echo "refusing to publish non-version tag: $TAG" >&2; exit 1 ;;
@@ -153,6 +185,7 @@ jobs:
             gh release edit "$TAG" --title "$title" --notes "$notes" --prerelease
           else
             gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
               --title "$title" \
               --notes "$notes" \
               --prerelease

@@ -157,6 +157,7 @@ fn system_prefers_dark() -> bool {
 }
 
 /// ABGR DWORD (DWM `AccentColor`) → `#RRGGBB`.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows accent reader + tests
 pub fn abgr_to_hex(abgr: u32) -> String {
     let r = abgr & 0xff;
     let g = (abgr >> 8) & 0xff;
@@ -165,6 +166,7 @@ pub fn abgr_to_hex(abgr: u32) -> String {
 }
 
 /// BGR0 palette entry → `#RRGGBB`.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows accent reader + tests
 pub fn bgr0_to_hex(bytes: &[u8], index: usize) -> Option<String> {
     let o = index.checked_mul(4)?;
     if bytes.len() < o + 3 {
@@ -174,6 +176,7 @@ pub fn bgr0_to_hex(bytes: &[u8], index: usize) -> Option<String> {
 }
 
 /// Lighten a `#RRGGBB` color towards white (dark-theme accent fallback).
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows accent reader + tests
 pub fn lighten_hex(hex: &str, t: f32) -> String {
     let hex = hex.trim().trim_start_matches('#');
     if hex.len() != 6 {

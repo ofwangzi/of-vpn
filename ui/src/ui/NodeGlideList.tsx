@@ -28,7 +28,7 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
     } else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onChange(options[active].value); }
   };
   return (
-    <div role="listbox" aria-label="快速切换节点" tabIndex={0} onKeyDown={onKey}
+    <div role="listbox" aria-label="快速切换线路" tabIndex={0} onKeyDown={onKey}
       onPointerLeave={() => setActive(sel)}
       className="relative grid gap-[2px] outline-none focus-visible:[outline:2px_solid_var(--line2)] focus-visible:outline-offset-2"
       style={{ ['--gs-glide' as string]: `${glideDuration}ms`, borderRadius: radius }}>

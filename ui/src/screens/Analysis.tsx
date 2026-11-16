@@ -134,7 +134,7 @@ export default function Analysis() {
       id: 'share', rowSpan: 2,
       content: (
         <div className="flex h-full flex-col gap-3">
-          <H>节点使用占比 · 本周</H>
+          <H>线路使用占比 · 本周</H>
           <div className="flex h-2 w-full overflow-hidden rounded-full">
             {SHARE.length === 0 && <span className="w-full bg-[var(--sel)]" />}
             {SHARE.map((s, i) => <span key={s.g} style={{ width: `${s.p}%`, background: groupColor(i) }} className={i ? 'ml-[2px]' : ''} />)}
@@ -171,7 +171,7 @@ export default function Analysis() {
       id: 'failover', colSpan: 2,
       content: (
         <div className="flex h-full flex-col gap-2">
-          <H right={<span className="text-[11.5px]">从不回落直连</span>}>故障切换记录</H>
+          <H>自动换线记录</H>
           {FAILOVER.length === 0 && <div className="text-[12px] text-[var(--muted)]">还没有切换记录</div>}
           <ol className="relative flex flex-col gap-[7px] pl-4">
             <span className="absolute top-1.5 bottom-1.5 left-[3px] w-px bg-[var(--line2)]" aria-hidden="true" />
@@ -190,7 +190,7 @@ export default function Analysis() {
       id: 'pref', colSpan: 2,
       content: (
         <div className="flex h-full flex-col gap-2">
-          <H right={<span className="text-[11.5px]">{cfTestedAt ? `上次测速 ${fmtAt(cfTestedAt * 1000)}` : '还没测速'} · Cloudflare 官方段</span>}>优选 IP 测速历史 · 前 5</H>
+          <H right={<span className="text-[11.5px]">{cfTestedAt ? `上次测速 ${fmtAt(cfTestedAt * 1000)}` : '还没测速'}</span>}>测速记录 · 前 5</H>
           <div className="flex flex-col gap-[5px]">
             {PREF.map((p, i) => {
               const d = p.ms - p.prev;

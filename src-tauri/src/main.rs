@@ -7,10 +7,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chrome;
+mod instance;
 
-use ofvpn_client::ctl::{AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg};
+use ofvpn_client::backup::{ExportReport, ImportReport};
+use ofvpn_client::ctl::{AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg, UiConn, UiLog};
 use ofvpn_client::settings::IspSettings;
 use ofvpn_client::stats::Stats;
+use ofvpn_core::user_error::{self, UserError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
@@ -31,7 +34,13 @@ impl EventSink for Sink {
     }
 }
 
-type R<T> = Result<T, String>;
+type R<T> = Result<T, UserError>;
+
+fn task_err(e: impl std::fmt::Display) -> UserError {
+    let u = user_error::classify(&e.to_string());
+    log::warn!("task {}: {}", u.code, u.detail);
+    u
+}
 
 #[tauri::command]
 fn get_state(c: State<'_, Ctl>) -> AppState {
@@ -41,20 +50,66 @@ fn get_state(c: State<'_, Ctl>) -> AppState {
 fn get_stats(c: State<'_, Ctl>) -> Stats {
     c.stats()
 }
+/// Live connection list (Clash-style). Polled by the 连接 page while it is open.
+#[tauri::command]
+async fn get_connections(c: State<'_, Ctl>) -> R<Vec<UiConn>> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.connections()).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn close_connection(c: State<'_, Ctl>, id: String) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.close_connection(&id)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn close_all_connections(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.close_all_connections()).await.map_err(task_err)?
+}
+/// Tail of the service log. The client is unprivileged and the log lives in `core-data`
+/// (SYSTEM + Administrators only), so the service reads it on request.
+#[tauri::command]
+async fn get_logs(c: State<'_, Ctl>, lines: Option<usize>) -> R<UiLog> {
+    let c = c.inner().clone();
+    let n = lines.unwrap_or(0);
+    tauri::async_runtime::spawn_blocking(move || c.logs(n)).await.map_err(task_err)?
+}
+/// 配置方案: snapshot the current setup (`id` = overwrite that profile, 更新).
+#[tauri::command]
+async fn save_profile(c: State<'_, Ctl>, name: String, id: Option<String>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.save_profile(&name, id)).await.map_err(task_err)?
+}
+/// Switching restarts the core when connected, so it runs off the UI thread.
+#[tauri::command]
+async fn apply_profile(c: State<'_, Ctl>, id: String) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.apply_profile(&id)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn rename_profile(c: State<'_, Ctl>, id: String, name: String) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.rename_profile(&id, &name)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn delete_profile(c: State<'_, Ctl>, id: String) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.delete_profile(&id)).await.map_err(task_err)?
+}
 #[tauri::command]
 async fn preview_import(c: State<'_, Ctl>, input: String, own: bool) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.preview(&input, own)).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || c.preview(&input, own)).await.map_err(task_err)
 }
 #[tauri::command]
 async fn import_source(c: State<'_, Ctl>, input: String, own: bool, name: Option<String>) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.import(&input, own, name)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || c.import(&input, own, name)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn refresh_sources(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.refresh(id)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || c.refresh(id)).await.map_err(task_err)?
 }
 #[tauri::command]
 fn remove_source(c: State<'_, Ctl>, id: String) -> R<()> {
@@ -114,6 +169,16 @@ fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
 fn reset_config(c: State<'_, Ctl>) -> R<()> {
     c.reset_config()
 }
+/// 导出备份: writes the file itself (the UI has no file dialog) and returns where it went.
+#[tauri::command]
+fn export_backup(c: State<'_, Ctl>, with_secrets: bool) -> R<ExportReport> {
+    c.export_backup(with_secrets)
+}
+/// 恢复备份: the UI reads the picked file and hands the text over.
+#[tauri::command]
+fn import_backup(c: State<'_, Ctl>, json: String) -> R<ImportReport> {
+    c.import_backup(&json)
+}
 #[tauri::command]
 fn clear_local_data(c: State<'_, Ctl>) -> R<()> {
     c.clear_local_data()
@@ -130,6 +195,21 @@ fn clipboard_take(c: State<'_, Ctl>) -> Option<String> {
 fn clipboard_dismiss(c: State<'_, Ctl>) {
     c.clipboard_dismiss()
 }
+/// 深链 (clash:// / ofvpn://): "添加" on the prompt — fetches and saves the subscription.
+#[tauri::command]
+async fn accept_link(c: State<'_, Ctl>) -> R<Preview> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.accept_link()).await.map_err(task_err)?
+}
+#[tauri::command]
+fn dismiss_link(c: State<'_, Ctl>) {
+    c.dismiss_link()
+}
+/// 取消测速: the running test stops taking new addresses; its partial result is discarded.
+#[tauri::command]
+fn cancel_test(c: State<'_, Ctl>) {
+    c.cancel_test()
+}
 #[tauri::command]
 fn open_main(app: AppHandle) {
     show_main(&app);
@@ -143,6 +223,18 @@ fn hide_window(w: WebviewWindow) {
 fn quit_app(app: AppHandle, c: State<'_, Ctl>) {
     c.shutdown();
     app.exit(0);
+}
+
+/// 安装/修复核心服务: UAC prompt + wait, off the UI thread.
+#[tauri::command]
+async fn repair_service(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.repair_service()).await.map_err(task_err)?
+}
+/// 恢复系统代理 after another program changed it while connected.
+#[tauri::command]
+fn restore_system_proxy(c: State<'_, Ctl>) -> R<()> {
+    c.reassert_system_proxy()
 }
 
 #[tauri::command]
@@ -224,12 +316,54 @@ fn secrets(p: &Paths) -> Secrets {
     }
 }
 
+/// Polls the handoff file a second instance left behind (see `instance`): a deep link to offer, or
+/// just "bring the window up" after a double click while we were sitting in the tray.
+fn spawn_handoff(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let Some(p) = instance::take_pending(&instance::config_dir()) else { continue };
+        show_main(&app);
+        if p.cmd == "import" {
+            if let Some(link) = p.link {
+                app.state::<Ctl>().offer_link(&link);
+            }
+        }
+    });
+}
+
 fn main() {
-    let start_in_tray = std::env::args().any(|a| a == "--tray");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let start_in_tray = args.iter().any(|a| a == "--tray");
+    // `clash://install-config?url=…` from a provider's page, or `ofvpn://…`.
+    let link = args.iter().find(|a| ofvpn_client::deeplink::looks_like(a)).cloned();
+
+    // One instance per session: the service pipe has a single owner and the app keeps running in
+    // the tray, so a second launch (a link, or another double click) hands its intent over and
+    // exits instead of starting a second controller that would lose the pipe.
+    if !instance::claim() {
+        if link.is_some() || !start_in_tray {
+            let p = match &link {
+                Some(l) => instance::Pending::import(l.clone()),
+                None => instance::Pending::show(),
+            };
+            if !instance::write_pending(&instance::config_dir(), &p) {
+                log::warn!("could not hand this launch over to the running instance");
+            }
+        }
+        return;
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_state,
             get_stats,
+            get_connections,
+            close_connection,
+            close_all_connections,
+            get_logs,
+            save_profile,
+            apply_profile,
+            rename_profile,
+            delete_profile,
             preview_import,
             import_source,
             refresh_sources,
@@ -246,18 +380,26 @@ fn main() {
             save_isp,
             save_upload_key,
             reset_config,
+            export_backup,
+            import_backup,
             clear_local_data,
             clipboard_check,
             clipboard_take,
             clipboard_dismiss,
+            accept_link,
+            dismiss_link,
+            cancel_test,
             open_main,
             hide_window,
             quit_app,
-            get_chrome
+            get_chrome,
+            repair_service,
+            restore_system_proxy
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
             let p = paths(&handle);
+            instance::check_dir(&p.config_dir);
             let s = secrets(&p);
             let backend = Arc::new(IpcBackend { install_dir: p.install_dir.clone() });
             let ctl = Ctl::new(p, s, backend, Arc::new(Sink(handle.clone())));
@@ -285,13 +427,24 @@ fn main() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = e {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        rect,
+                        ..
+                    } = e
+                    {
                         toggle_tray(tray.app_handle(), rect);
                     }
                 })
                 .build(app)?;
 
-            if start_in_tray {
+            spawn_handoff(handle.clone());
+            // a link that started this process needs no file round trip
+            if let Some(l) = link.clone() {
+                app.state::<Ctl>().offer_link(&l);
+            }
+            if start_in_tray && link.is_none() {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }

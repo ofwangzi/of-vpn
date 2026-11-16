@@ -1,0 +1,680 @@
+//! User-editable routing rules (P0-1).
+//!
+//! * Stored in `settings.json` (`routing`: `cnDirect` + ordered `rules`); not secret.
+//! * Order = priority: the first enabled rule that matches wins. User rules come after the fixed
+//!   system rules (DNS hijack, private/LAN direct, the app's own speed-test bypass) and before
+//!   the switchable system rule 国内直连 (geosite-cn / geoip-cn → direct). `route.final` stays
+//!   `proxy` / `isp-exit`; switching 国内直连 off = global mode. `direct` never joins a group.
+//! * Domain rules are mirrored into DNS rules in the same order, so a name the user sends
+//!   direct is resolved by the CN resolver and a name the user sends through the proxy is never
+//!   resolved outside the tunnel (even if it is in geosite-cn).
+//! * Leak guards ([`check_direct`]) refuse direct rules that would (a) amount to "everything
+//!   direct" (very broad CIDRs, 1–2 character keywords, generic TLDs), (b) send fake-IP / TUN
+//!   addresses direct, or (c) let apps reach public DNS-over-HTTPS resolvers outside the tunnel.
+//!   Rules naming ofVPN's own processes are refused. The same checks run again in
+//!   `killswitch::audit` on every generated config (defence in depth in the service).
+//! * Node servers and the internal DNS servers are dialed by sing-box itself (outbound / DNS
+//!   transport dialers), which never pass through route rules, so a user rule cannot redirect
+//!   them; DNS from apps is hijacked before any user rule is evaluated.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+pub const MAX_RULES: usize = 500;
+pub const MAX_VALUE: usize = 253;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleKind {
+    Domain,
+    DomainSuffix,
+    DomainKeyword,
+    IpCidr,
+    ProcessName,
+    ProcessPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuleAction {
+    Direct,
+    Proxy,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserRule {
+    pub id: String,
+    pub kind: RuleKind,
+    pub value: String,
+    pub action: RuleAction,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Routing {
+    /// System rule 国内直连 (geosite-cn / geoip-cn → direct). Off = global mode.
+    pub cn_direct: bool,
+    /// Ordered: first enabled match wins.
+    pub rules: Vec<UserRule>,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Routing { cn_direct: true, rules: Vec::new() }
+    }
+}
+
+/// Address ranges of public DNS-over-HTTPS / DoT resolvers (foreign and mainland): apps must not
+/// reach them outside the tunnel. A direct CIDR rule must not overlap any of them, and the
+/// generator routes them (ports 443 / 853) into the tunnel before user rules and the CN split.
+pub const PUBLIC_DNS_NETS: &[&str] = &[
+    // Cloudflare (1.1.1.1, cloudflare-dns.com, mozilla.cloudflare-dns.com)
+    "1.1.1.0/24", "1.0.0.0/24", "104.16.248.0/23", "162.159.36.0/24", "162.159.46.0/24", "162.159.61.0/24",
+    "172.64.41.0/24", "2606:4700:4700::/48", "2606:4700::6810:f800/120",
+    // Google
+    "8.8.8.0/24", "8.8.4.0/24", "2001:4860:4860::/48",
+    // Quad9
+    "9.9.9.0/24", "149.112.112.0/24", "2620:fe::/48",
+    // OpenDNS / Cisco
+    "208.67.216.0/21", "146.112.41.0/24", "2620:119:35::/48", "2620:119:53::/48",
+    // AdGuard
+    "94.140.14.0/23", "2a10:50c0::/32",
+    // DNS.SB, NextDNS, CleanBrowsing, Mullvad, Control D
+    "185.222.222.0/24", "45.11.45.0/24", "45.90.28.0/22", "185.228.168.0/22", "194.242.2.0/24", "76.76.2.0/24",
+    "76.76.10.0/24",
+    // mainland: AliDNS, DNSPod, 114DNS, Baidu
+    "223.5.5.0/24", "223.6.6.0/24", "2400:3200::/32", "1.12.12.0/24", "120.53.53.0/24", "119.29.29.0/24",
+    "119.28.28.0/24", "114.114.114.0/24", "114.114.115.0/24", "180.76.76.0/24",
+];
+/// Processes whose traffic is (other apps') DNS: a direct rule for them would let every app's
+/// lookups bypass the tunnel (Windows DNS Client runs in svchost.exe and does DoH itself).
+pub const DNS_PROCESSES: &[&str] = &[
+    "svchost.exe", "system", "dns.exe", "dnscrypt-proxy.exe", "cloudflared.exe", "adguardhome.exe", "stubby.exe",
+    "unbound.exe", "coredns.exe", "acrylicservice.exe", "simplednscrypt.exe",
+];
+pub const PUBLIC_DOH_HOSTS: &[&str] = &[
+    "dns.alidns.com",
+    "doh.pub",
+    "dns.pub",
+    "dns.sb",
+    "doh.sb",
+    "dns.mullvad.net",
+    "freedns.controld.com",
+    "dns.adguard.com",
+    "cloudflare-dns.com",
+    "mozilla.cloudflare-dns.com",
+    "one.one.one.one",
+    "dns.google",
+    "dns.google.com",
+    "dns.quad9.net",
+    "doh.opendns.com",
+    "dns.adguard-dns.com",
+    "doh.cleanbrowsing.org",
+    "dns.nextdns.io",
+];
+/// Fake-IP and TUN ranges of the generated config.
+pub const TUNNEL_INTERNAL_NETS: &[&str] = &["198.18.0.0/15", "fc00::/18", "172.19.0.0/30", "fdfe:dcba:9876::/126"];
+/// One-label suffixes too broad for a direct rule ("cn" stays allowed: that is the CN split).
+const GENERIC_TLDS: &[&str] = &[
+    "com", "net", "org", "info", "io", "co", "me", "app", "dev", "xyz", "top", "biz", "tv", "cc", "us", "uk", "jp",
+    "hk", "tw", "sg", "de", "arpa",
+];
+/// ofVPN's own executables (lower case): never subject to user rules.
+pub const RESERVED_PROCESSES: &[&str] = &["sing-box.exe", "ofvpn.exe", "ofvpn-app.exe", "ofvpn-service.exe"];
+
+/// An address prefix, normalized to its network address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+impl Cidr {
+    pub fn parse(s: &str) -> Option<Cidr> {
+        let (a, p) = match s.trim().split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s.trim(), None),
+        };
+        let addr: IpAddr = a.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix: u8 = match p {
+            Some(p) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => p.parse().ok()?,
+            Some(_) => return None,
+            None => max,
+        };
+        if prefix > max {
+            return None;
+        }
+        let addr = match addr {
+            IpAddr::V4(a) => {
+                let m = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+                IpAddr::V4(Ipv4Addr::from(u32::from(a) & m))
+            }
+            IpAddr::V6(a) => {
+                let m = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+                IpAddr::V6(Ipv6Addr::from(u128::from(a) & m))
+            }
+        };
+        Some(Cidr { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let m = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                u32::from(a) & m == u32::from(n)
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let m = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix) };
+                u128::from(a) & m == u128::from(n)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn overlaps(&self, o: &Cidr) -> bool {
+        self.contains(o.addr) || o.contains(self.addr)
+    }
+}
+
+impl Cidr {
+    fn halves(&self) -> Option<(Cidr, Cidr)> {
+        let max = if self.addr.is_ipv4() { 32 } else { 128 };
+        if self.prefix >= max {
+            return None;
+        }
+        let p = self.prefix + 1;
+        let hi = match self.addr {
+            IpAddr::V4(a) => IpAddr::V4(Ipv4Addr::from(u32::from(a) | (1u32 << (32 - p)))),
+            IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from(u128::from(a) | (1u128 << (128 - p)))),
+        };
+        Some((Cidr { addr: self.addr, prefix: p }, Cidr { addr: hi, prefix: p }))
+    }
+}
+
+/// `nets` minus `minus`, as a list of CIDRs (splitting where needed). Used to keep the app's own
+/// speed-test bypass off public DNS ranges.
+pub fn subtract(nets: &[Cidr], minus: &[Cidr]) -> Vec<Cidr> {
+    fn go(n: Cidr, minus: &[Cidr], out: &mut Vec<Cidr>) {
+        let hits: Vec<Cidr> = minus.iter().copied().filter(|m| m.overlaps(&n)).collect();
+        if hits.is_empty() {
+            out.push(n);
+        } else if hits.iter().any(|m| m.prefix <= n.prefix) {
+            // fully covered: drop
+        } else if let Some((a, b)) = n.halves() {
+            go(a, &hits, out);
+            go(b, &hits, out);
+        }
+    }
+    let mut out = Vec::new();
+    for n in nets {
+        go(*n, minus, &mut out);
+    }
+    out
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+/// `matches(host)` for a domain-type matcher.
+fn domain_matches(kind: RuleKind, v: &str, host: &str) -> bool {
+    match kind {
+        RuleKind::Domain => host == v,
+        RuleKind::DomainSuffix => host == v || host.ends_with(&format!(".{v}")),
+        RuleKind::DomainKeyword => host.contains(v),
+        _ => false,
+    }
+}
+
+/// Leak guard for anything routed `direct`. `None` = fine. Used for user rules and, through
+/// [`check_direct_matcher`], by `killswitch::audit` on generated configs.
+pub fn check_direct(kind: RuleKind, v: &str) -> Option<String> {
+    match kind {
+        RuleKind::IpCidr => {
+            let c = Cidr::parse(v)?;
+            let min = if c.addr.is_ipv4() { 8 } else { 16 };
+            if c.prefix < min {
+                return Some(format!("{v} 范围太大（短于 /{min}），相当于全部直连"));
+            }
+            if TUNNEL_INTERNAL_NETS.iter().filter_map(|n| Cidr::parse(n)).any(|n| n.overlaps(&c)) {
+                return Some(format!("{v} 与隧道内部地址（虚拟 IP / TUN）重叠"));
+            }
+            if let Some(n) = PUBLIC_DNS_NETS.iter().filter_map(|n| Cidr::parse(n)).find(|n| n.overlaps(&c)) {
+                return Some(format!("{v} 和公共 DNS 的地址段 {n} 重叠，直连会让应用的加密 DNS 绕过隧道"));
+            }
+            None
+        }
+        RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword => {
+            if kind == RuleKind::DomainKeyword && v.chars().count() < 3 {
+                return Some("直连的关键词至少 3 个字符，太短会匹配几乎所有网站".into());
+            }
+            if kind == RuleKind::DomainSuffix && !v.contains('.') && GENERIC_TLDS.contains(&v) {
+                return Some(format!("后缀 {v} 太宽，相当于大部分网站直连"));
+            }
+            if let Some(h) = PUBLIC_DOH_HOSTS.iter().find(|h| domain_matches(kind, v, h)) {
+                return Some(format!("会匹配公共加密 DNS（{h}），直连会让应用的 DNS 绕过隧道"));
+            }
+            None
+        }
+        RuleKind::ProcessName | RuleKind::ProcessPath => {
+            let name = file_name_of(v).to_ascii_lowercase();
+            DNS_PROCESSES
+                .contains(&name.as_str())
+                .then(|| format!("{} 负责系统或其他程序的 DNS，直连会让所有应用的 DNS 绕过隧道", file_name_of(v)))
+        }
+    }
+}
+
+/// [`check_direct`] for one key/value of a sing-box route rule (`ip_cidr`, `domain`, ...).
+pub fn check_direct_matcher(key: &str, v: &str) -> Option<String> {
+    let kind = match key {
+        "ip_cidr" => RuleKind::IpCidr,
+        "domain" => RuleKind::Domain,
+        "domain_suffix" => RuleKind::DomainSuffix,
+        "domain_keyword" => RuleKind::DomainKeyword,
+        "process_name" => RuleKind::ProcessName,
+        "process_path" => RuleKind::ProcessPath,
+        _ => return None,
+    };
+    check_direct(kind, v)
+}
+
+fn check_domain(v: &str, allow_partial: bool) -> Result<(), String> {
+    if v.is_empty() {
+        return Err("请填写域名".into());
+    }
+    if !v.is_ascii() {
+        return Err("域名只能用英文字母、数字和 -（中文域名请写成 xn-- 形式）".into());
+    }
+    if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+        return Err("域名里有不支持的字符（不要带 http://、路径、端口或 *）".into());
+    }
+    if allow_partial {
+        return Ok(());
+    }
+    if v.len() > MAX_VALUE
+        || v.split('.').any(|l| l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-'))
+    {
+        return Err("域名格式不对".into());
+    }
+    Ok(())
+}
+
+fn file_name_of(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Validates and normalizes one rule (Chinese error messages, shown in the UI).
+pub fn normalize(r: &UserRule) -> Result<UserRule, String> {
+    let mut r = r.clone();
+    if r.id.is_empty() || r.id.len() > 64 || !r.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("规则 id 无效".into());
+    }
+    r.note = r.note.trim().chars().take(100).collect();
+    let raw = r.value.trim();
+    if raw.chars().count() > MAX_VALUE + 7 {
+        return Err("内容太长".into());
+    }
+    r.value = match r.kind {
+        RuleKind::Domain => {
+            let v = raw.trim_end_matches('.').to_ascii_lowercase();
+            check_domain(&v, false)?;
+            v
+        }
+        RuleKind::DomainSuffix => {
+            let v = raw.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+            check_domain(&v, false)?;
+            v
+        }
+        RuleKind::DomainKeyword => {
+            let v = raw.to_ascii_lowercase();
+            check_domain(&v, true)?;
+            v
+        }
+        RuleKind::IpCidr => Cidr::parse(raw).ok_or("IP/CIDR 格式不对（例如 10.0.0.0/8 或 192.168.1.20）")?.to_string(),
+        RuleKind::ProcessName => {
+            if raw.is_empty() || raw.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+                return Err("进程名只写文件名，例如 WeChat.exe（要按完整路径请选「进程路径」）".into());
+            }
+            raw.to_string()
+        }
+        RuleKind::ProcessPath => {
+            let b = raw.as_bytes();
+            let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+            if !drive || raw.contains(['/', '*', '?', '"', '<', '>', '|']) || raw.split('\\').any(|p| p == "..") {
+                return Err("进程路径要写完整路径，例如 C:\\Program Files\\App\\app.exe".into());
+            }
+            raw.to_string()
+        }
+    };
+    if matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix) {
+        if let Some(sfx) = crate::singbox::PRIVATE_DNS_SUFFIXES.iter().find(|p| r.value == **p || r.value.ends_with(&format!(".{p}"))) {
+            return Err(format!(
+                "以 .{sfx} 结尾的局域网名字由 ofVPN 在本机直接答复「不存在」（防止发到公网 DNS），这条规则不会生效。局域网设备请用 IP 访问，局域网地址本来就直连"
+            ));
+        }
+    }
+    if matches!(r.kind, RuleKind::ProcessName | RuleKind::ProcessPath) {
+        let name = file_name_of(&r.value).to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("进程名不能为空".into());
+        }
+        if RESERVED_PROCESSES.contains(&name.as_str()) {
+            return Err("这是 ofVPN 自己的进程，不能加规则".into());
+        }
+    }
+    if r.action == RuleAction::Direct {
+        if let Some(e) = check_direct(r.kind, &r.value) {
+            return Err(e);
+        }
+    }
+    Ok(r)
+}
+
+/// Validates the whole table (ids unique, no exact duplicates, size limit) and returns it
+/// normalized. Errors name the rule's position (1-based).
+pub fn validate(routing: &Routing) -> Result<Routing, String> {
+    if routing.rules.len() > MAX_RULES {
+        return Err(format!("规则最多 {MAX_RULES} 条"));
+    }
+    let mut out = Vec::with_capacity(routing.rules.len());
+    for (i, r) in routing.rules.iter().enumerate() {
+        let n = normalize(r).map_err(|e| format!("第 {} 条规则：{e}", i + 1))?;
+        if out.iter().any(|x: &UserRule| x.id == n.id) {
+            return Err(format!("第 {} 条规则：id 重复", i + 1));
+        }
+        if out.iter().any(|x: &UserRule| x.kind == n.kind && x.value.eq_ignore_ascii_case(&n.value)) {
+            return Err(format!("第 {} 条规则：和前面的规则重复", i + 1));
+        }
+        out.push(n);
+    }
+    Ok(Routing { cn_direct: routing.cn_direct, rules: out })
+}
+
+fn matcher(r: &UserRule) -> (&'static str, Value) {
+    let key = match r.kind {
+        RuleKind::Domain => "domain",
+        RuleKind::DomainSuffix => "domain_suffix",
+        RuleKind::DomainKeyword => "domain_keyword",
+        RuleKind::IpCidr => "ip_cidr",
+        RuleKind::ProcessName => "process_name",
+        RuleKind::ProcessPath => "process_path",
+    };
+    (key, json!([r.value]))
+}
+
+/// sing-box route rules for the enabled user rules, in order (first pass, placed BEFORE the CN
+/// split). `proxy_out` is `proxy` or `isp-exit` (a 代理 rule follows the same exit as `final`).
+///
+/// * A direct *domain* rule resolves its own names through `cn_dns` (`resolve`, same matcher —
+///   exactly the names its DNS mirror sends there). Everything else that ends up `direct`
+///   (process rules, IP rules) is resolved by the `direct` outbound's resolver, which is the
+///   tunnel's (`dns-remote`), so a process rule never sends other names to the CN resolver.
+/// * Nothing is resolved here: IP/CIDR rules in this pass only match connections to a literal
+///   IP. Connections made by name get a second chance in [`ip_rules_by_name`], AFTER the CN
+///   split — resolving every connection through the tunnel first would make mainland sites
+///   unreachable whenever the tunnel is down (security review round 3, item 3).
+pub fn route_rules(rules: &[UserRule], proxy_out: &str, direct_out: &str, cn_dns: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for r in rules.iter().filter(|r| r.enabled) {
+        let domain = matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword);
+        if domain && r.action == RuleAction::Direct {
+            let (k, v) = matcher(r);
+            out.push(json!({ k: v, "action": "resolve", "server": cn_dns }));
+        }
+        out.push(route_rule(r, proxy_out, direct_out));
+    }
+    out
+}
+
+/// Second pass for IP/CIDR rules, placed AFTER the CN split and before `final`: connections made
+/// by name that matched no domain rule and no 国内直连 rule are resolved through `remote_dns`
+/// (the tunnel's resolver — never the CN one, never 223.5.5.5) and the enabled IP rules are
+/// checked again, in order, against the real addresses. Empty when there is no enabled IP rule.
+///
+/// Resulting behaviour (shown in the UI hint): an IP rule cannot take a name away from a domain
+/// rule or from 国内直连 — to send a mainland site through the proxy, add a domain rule.
+pub fn ip_rules_by_name(rules: &[UserRule], proxy_out: &str, direct_out: &str, remote_dns: &str) -> Vec<Value> {
+    let ip: Vec<&UserRule> = rules.iter().filter(|r| r.enabled && r.kind == RuleKind::IpCidr).collect();
+    if ip.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![json!({ "action": "resolve", "server": remote_dns })];
+    out.extend(ip.into_iter().map(|r| route_rule(r, proxy_out, direct_out)));
+    out
+}
+
+fn route_rule(r: &UserRule, proxy_out: &str, direct_out: &str) -> Value {
+    let (k, v) = matcher(r);
+    let mut o = serde_json::Map::new();
+    o.insert(k.into(), v);
+    match r.action {
+        RuleAction::Direct => o.insert("outbound".into(), json!(direct_out)),
+        RuleAction::Proxy => o.insert("outbound".into(), json!(proxy_out)),
+        RuleAction::Reject => o.insert("action".into(), json!("reject")),
+    };
+    Value::Object(o)
+}
+
+/// DNS rules mirroring the enabled *domain* user rules, in order: direct → `cn_dns`, proxy →
+/// fake-IP for A/AAAA and `remote_dns` (through the tunnel) for the rest, reject → NXDOMAIN.
+pub fn dns_rules(rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for r in rules.iter().filter(|r| r.enabled) {
+        if !matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword) {
+            continue;
+        }
+        let (k, v) = matcher(r);
+        match r.action {
+            RuleAction::Direct => out.push(json!({ k: v, "server": cn_dns })),
+            RuleAction::Proxy => {
+                out.push(json!({ k: v.clone(), "query_type": ["A", "AAAA"], "server": fakeip }));
+                out.push(json!({ k: v, "server": remote_dns }));
+            }
+            RuleAction::Reject => out.push(json!({ k: v, "action": "predefined", "rcode": "NXDOMAIN" })),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(kind: RuleKind, value: &str, action: RuleAction) -> UserRule {
+        UserRule { id: "r1".into(), kind, value: value.into(), action, enabled: true, note: String::new() }
+    }
+    fn ok(kind: RuleKind, value: &str, action: RuleAction) -> String {
+        normalize(&rule(kind, value, action)).unwrap().value
+    }
+    fn err(kind: RuleKind, value: &str, action: RuleAction) -> String {
+        normalize(&rule(kind, value, action)).unwrap_err()
+    }
+    use RuleAction::*;
+    use RuleKind::*;
+
+    #[test]
+    fn normalizes_values() {
+        assert_eq!(ok(DomainSuffix, " *.Corp.Example.COM. ", Direct), "corp.example.com");
+        assert_eq!(ok(DomainSuffix, ".lan.example", Direct), "lan.example");
+        assert_eq!(ok(Domain, "WWW.example.com", Proxy), "www.example.com");
+        assert_eq!(ok(DomainKeyword, "Intranet", Direct), "intranet");
+        assert_eq!(ok(IpCidr, "10.1.2.3/8", Direct), "10.0.0.0/8");
+        assert_eq!(ok(IpCidr, "192.168.1.20", Direct), "192.168.1.20/32");
+        assert_eq!(ok(IpCidr, "2001:db8::1/32", Proxy), "2001:db8::/32");
+        assert_eq!(ok(ProcessName, " WeChat.exe ", Direct), "WeChat.exe");
+        assert_eq!(ok(ProcessPath, r"C:\Program Files\Game\game.exe", Direct), r"C:\Program Files\Game\game.exe");
+    }
+
+    #[test]
+    fn rejects_malformed() {
+        for (k, v) in [
+            (Domain, ""),
+            (Domain, "https://example.com/x"),
+            (Domain, "exa mple.com"),
+            (Domain, "例子.com"),
+            (Domain, "a..b"),
+            (DomainSuffix, "*"),
+            (IpCidr, "10.0.0.0/33"),
+            (IpCidr, "10.0.0"),
+            (IpCidr, "10.0.0.0/abc"),
+            (ProcessName, r"C:\x\app.exe"),
+            (ProcessName, ""),
+            (ProcessPath, "app.exe"),
+            (ProcessPath, r"C:\x\..\app.exe"),
+        ] {
+            assert!(normalize(&rule(k, v, Proxy)).is_err(), "{k:?} {v}");
+        }
+    }
+
+    #[test]
+    fn leak_guards_for_direct() {
+        // effectively "everything direct"
+        assert!(err(IpCidr, "0.0.0.0/0", Direct).contains("范围太大"));
+        assert!(err(IpCidr, "64.0.0.0/2", Direct).contains("范围太大"));
+        assert!(err(IpCidr, "::/0", Direct).contains("范围太大"));
+        assert!(err(DomainKeyword, "co", Direct).contains("至少 3"));
+        assert!(err(DomainSuffix, "com", Direct).contains("太宽"));
+        // tunnel internals
+        assert!(err(IpCidr, "198.18.0.0/16", Direct).contains("隧道内部"));
+        assert!(err(IpCidr, "172.19.0.2", Direct).contains("隧道内部"));
+        // public DoH resolvers (apps' encrypted DNS would bypass the tunnel)
+        assert!(err(IpCidr, "1.1.1.1", Direct).contains("公共 DNS"));
+        assert!(err(IpCidr, "8.0.0.0/8", Direct).contains("公共 DNS"));
+        // whole provider ranges, not just the well-known addresses (review round 2 item 5)
+        for v in ["104.16.0.0/12", "104.16.249.249", "162.159.0.0/16", "9.9.9.10", "223.5.5.5", "1.12.12.12", "2606:4700::/32", "94.140.14.140"] {
+            assert!(err(IpCidr, v, Direct).contains("公共 DNS"), "{v}");
+        }
+        assert!(err(DomainSuffix, "alidns.com", Direct).contains("加密 DNS"));
+        assert!(err(Domain, "doh.pub", Direct).contains("加密 DNS"));
+        // processes doing DNS for everyone (review round 2 item 1)
+        assert!(err(ProcessName, "svchost.exe", Direct).contains("DNS"));
+        assert!(err(ProcessPath, r"C:\Windows\System32\svchost.exe", Direct).contains("DNS"));
+        assert!(err(ProcessName, "cloudflared.exe", Direct).contains("DNS"));
+        assert!(normalize(&rule(ProcessName, "svchost.exe", Proxy)).is_ok());
+        // LAN-only names are answered NXDOMAIN locally: a rule for them would never work
+        for v in ["nas.lan", "printer.local", "home.arpa", "x.home.arpa", "lan"] {
+            for a in [Direct, Proxy, Reject] {
+                assert!(err(DomainSuffix, v, a).contains("局域网"), "{v}");
+            }
+        }
+        assert!(normalize(&rule(DomainSuffix, "lan.example", Direct)).is_ok());
+        assert!(err(DomainSuffix, "dns.google", Direct).contains("加密 DNS"));
+        assert!(err(DomainSuffix, "google", Direct).contains("加密 DNS"));
+        assert!(err(DomainKeyword, "cloudflare-dns", Direct).contains("加密 DNS"));
+        // the same targets are fine through the proxy or blocked
+        for a in [Proxy, Reject] {
+            assert!(normalize(&rule(IpCidr, "0.0.0.0/0", a)).is_ok());
+            assert!(normalize(&rule(DomainSuffix, "dns.google", a)).is_ok());
+        }
+        // normal direct rules stay allowed (CN suffix included)
+        for (k, v) in
+            [(DomainSuffix, "cn"), (DomainSuffix, "corp.example"), (IpCidr, "10.0.0.0/8"), (ProcessName, "game.exe")]
+        {
+            assert!(normalize(&rule(k, v, Direct)).is_ok(), "{v}");
+        }
+        // ofVPN's own processes are never subject to user rules
+        assert!(err(ProcessName, "sing-box.exe", Proxy).contains("ofVPN"));
+        assert!(err(ProcessPath, r"C:\Program Files\ofVPN\ofVPN.exe", Direct).contains("ofVPN"));
+    }
+
+    #[test]
+    fn ui_lists_match() {
+        let ts = include_str!("../../../ui/src/screens/rulesModel.ts");
+        for x in PUBLIC_DNS_NETS.iter().chain(PUBLIC_DOH_HOSTS).chain(DNS_PROCESSES).chain(crate::singbox::PRIVATE_DNS_SUFFIXES) {
+            assert!(ts.contains(&format!("'{x}'")), "ui/src/screens/rulesModel.ts lacks {x}");
+        }
+    }
+
+    #[test]
+    fn subtract_splits_ranges() {
+        let c = |v: &str| Cidr::parse(v).unwrap();
+        let r = subtract(&[c("104.16.0.0/13")], &[c("104.16.248.0/23")]);
+        assert!(!r.iter().any(|n| n.overlaps(&c("104.16.248.0/23"))));
+        assert!(r.iter().any(|n| n.contains("104.16.1.1".parse().unwrap())));
+        assert!(r.iter().any(|n| n.contains("104.23.255.1".parse().unwrap())));
+        assert_eq!(r.len(), 13 - 4 + 1, "one split chain from /13 down to /23");
+        assert_eq!(subtract(&[c("10.0.0.0/8")], &[c("8.8.8.0/24")]), vec![c("10.0.0.0/8")]);
+        assert!(subtract(&[c("8.8.8.0/24")], &[c("8.8.0.0/16")]).is_empty());
+        let v6 = subtract(&[c("2606:4700::/32")], &[c("2606:4700:4700::/48")]);
+        assert!(!v6.iter().any(|n| n.overlaps(&c("2606:4700:4700::/48"))) && v6.len() == 16);
+    }
+
+    #[test]
+    fn table_validation() {
+        let mut a = rule(DomainSuffix, "a.example", Direct);
+        let mut b = rule(DomainSuffix, "A.EXAMPLE", Proxy);
+        b.id = "r2".into();
+        let r = Routing { cn_direct: true, rules: vec![a.clone(), b.clone()] };
+        assert!(validate(&r).unwrap_err().contains("第 2 条"));
+        b.value = "b.example".into();
+        b.id = "r1".into();
+        assert!(validate(&Routing { cn_direct: true, rules: vec![a.clone(), b.clone()] }).unwrap_err().contains("id"));
+        a.id = "bad id!".into();
+        assert!(validate(&Routing { cn_direct: true, rules: vec![a] }).is_err());
+        let many = Routing { cn_direct: true, rules: vec![rule(Domain, "x.example", Proxy); MAX_RULES + 1] };
+        assert!(validate(&many).is_err());
+        // defaults: CN direct on, no rules
+        let d: Routing = serde_json::from_str("{}").unwrap();
+        assert!(d.cn_direct && d.rules.is_empty());
+    }
+
+    #[test]
+    fn generated_rules_keep_order_and_skip_disabled() {
+        let mut rs = vec![
+            rule(DomainSuffix, "corp.example", Direct),
+            rule(IpCidr, "10.0.0.0/8", Proxy),
+            rule(ProcessName, "game.exe", Reject),
+            rule(DomainKeyword, "ads", Reject),
+            rule(Domain, "x.example", Proxy),
+        ];
+        rs[4].enabled = false;
+        let r = route_rules(&rs, "isp-exit", "direct", "dns-cn");
+        assert_eq!(r.len(), 5);
+        // a direct domain rule resolves exactly its own names via the CN resolver
+        assert_eq!(r[0], json!({ "domain_suffix": ["corp.example"], "action": "resolve", "server": "dns-cn" }));
+        assert_eq!(r[1], json!({ "domain_suffix": ["corp.example"], "outbound": "direct" }));
+        // first pass: nothing is resolved (IP rules only see literal-IP destinations here)
+        assert_eq!(r[2], json!({ "ip_cidr": ["10.0.0.0/8"], "outbound": "isp-exit" }));
+        assert_eq!(r[3], json!({ "process_name": ["game.exe"], "action": "reject" }));
+        assert!(!r.iter().any(|x| x["server"] == "dns-remote"));
+        // second pass (after the CN split): resolve in the tunnel once, then the IP rules again
+        let late = ip_rules_by_name(&rs, "isp-exit", "direct", "dns-remote");
+        assert_eq!(late, vec![json!({ "action": "resolve", "server": "dns-remote" }), json!({ "ip_cidr": ["10.0.0.0/8"], "outbound": "isp-exit" })]);
+        // no IP rule → no second pass; one resolve however many IP rules, order kept
+        assert!(ip_rules_by_name(&rs[2..], "proxy", "direct", "dns-remote").is_empty());
+        let two = [rule(IpCidr, "10.0.0.0/8", Proxy), rule(IpCidr, "203.0.113.0/24", Direct)];
+        let late = ip_rules_by_name(&two, "proxy", "direct", "dns-remote");
+        assert_eq!(late.iter().filter(|x| x["action"] == "resolve").count(), 1);
+        assert_eq!(late[2], json!({ "ip_cidr": ["203.0.113.0/24"], "outbound": "direct" }));
+        let mut off = two.clone();
+        off[0].enabled = false;
+        off[1].enabled = false;
+        assert!(ip_rules_by_name(&off, "proxy", "direct", "dns-remote").is_empty());
+        let d = dns_rules(&rs, "dns-cn", "dns-fakeip", "dns-remote");
+        assert_eq!(
+            d,
+            vec![
+                json!({ "domain_suffix": ["corp.example"], "server": "dns-cn" }),
+                json!({ "domain_keyword": ["ads"], "action": "predefined", "rcode": "NXDOMAIN" }),
+            ]
+        );
+        let p = dns_rules(&[rule(Domain, "x.example", Proxy)], "dns-cn", "dns-fakeip", "dns-remote");
+        assert_eq!(p[0]["server"], "dns-fakeip");
+        assert_eq!(p[1]["server"], "dns-remote");
+    }
+}
