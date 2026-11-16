@@ -18,6 +18,34 @@
 +---------------------------------------------------------------------------------+
 ```
 
+### Versioning and logging
+
+* **One version.** `[workspace.package] version` in `Cargo.toml` is the single source of truth.
+  `scripts/version.sh` reads it (`show`), verifies that `src-tauri/tauri.conf.json`,
+  `ui/package.json` and `ui/package-lock.json` agree (`check`, run by CI as the first step), and
+  writes a new version everywhere plus a `CHANGELOG.md` heading (`set x.y.z`). This matters because
+  the three values are consumed by different things — the UI shows `CARGO_PKG_VERSION`, the
+  installer/NSIS upgrade logic reads `tauri.conf.json` — and they had already drifted
+  (`ui/package.json` was still `0.0.0` while everything else said `0.1.0`).
+* **Service log.** `crates/ofvpn-service/src/logging.rs` installs a `log::Log` implementation
+  writing `core-data\service.log` (that directory is SYSTEM + Administrators only), rotating to
+  `service.log.1` at 4 MiB. Level comes from `OFVPN_LOG` (`off|error|warn|info|debug|trace`,
+  default `info`). Before this **no logger was ever installed**, so every `log::warn!` /
+  `log::error!` in the service (pipe owner changes, firewall failures, refused core starts) was
+  discarded and a machine that lost connectivity had no trace to look at.
+* **The core's own output goes there too.** sing-box is spawned with `stdout` discarded and its
+  `stderr` consumed by a thread that previously kept only a 4 KiB window to detect a Hysteria2
+  pin mismatch — so a rejected config, a dead node or a TLS failure vanished with the process. It
+  now forwards every complete line to the log (`ofvpn_service::core`) and keeps the window for the
+  pin check. (The window's trim moves to a char boundary: the byte count could split a multi-byte
+  character and panic the thread, which would have killed the pin detection as well.)
+* **Log viewer (日志 page).** The client is unprivileged and cannot open `core-data\service.log`,
+  so `Request::Logs { lines }` → `Response::Logs { lines, path, truncated }` hands over the tail
+  (`logging::tail`: reads ≤512 KiB from the end, drops the first line of a partial read, clamps to
+  2000 lines). The page polls every 3 s while open (自动刷新 off = frozen for reading), colours
+  `WARN`/`ERROR`, filters by substring and follows the tail only while the user is already at the
+  bottom. Works whether or not the tunnel is up — the interesting part is usually why it is down.
+
 ## Security requirements (from security review — mandatory)
 
 1. **clash_api** listens on `127.0.0.1:9090` only (generator rejects non-loopback) and uses a
@@ -59,6 +87,26 @@ include raw links.
   base64 link list, hysteria2 links additionally carry `pinPubSha256`. Shadowrocket / mihomo
   output on the server is byte-for-byte unchanged (deployed 2026-11-13 by VPN运维工程师).
 * `subscription-userinfo` (upload/download/total/expire) is parsed and shown on the source card.
+* **Editing a source replaces its content in place** (`set_source` with `url` / `body`). The id
+  stays, so the switches (enabled / 参与自动选择 / 允许不安全) and every 配置方案 that references it
+  keep working — that is the whole point, re-adding would have produced a new id. The new content
+  is fetched and parsed *before* anything is written: a typo'd link leaves the working subscription
+  untouched, and only a parse with at least one usable node is committed. The dialog never shows the
+  current URL/body (it is a secret), so the only operation is a full replacement. `url` is accepted
+  only for `origin == "url"` sources and `body` only for `origin == "inline"`.
+* **IPv6 is only put in the tunnel when the host can route it.** With 使用 IPv6 on and the CN split
+  enabled, mainland IPv6 destinations are routed `direct` out the physical NIC; on a machine with no
+  IPv6 route (no global address, no `::/0`) every such dial fails with WSAENETUNREACH — browsers fall
+  back to IPv4 but the log fills with errors and some clients stall. `build_config` therefore probes
+  once per connect (`platform::has_global_ipv6`, a UDP `connect` that only performs a route lookup and
+  sends nothing) and, when there is no route, generates the IPv4-only variant (no v6 address on the
+  TUN, AAAA answered empty, `ip_version 6` rejected) and tells the user once. The setting is left
+  untouched, so a network that gains IPv6 later picks it up on the next connect. The probe is
+  injectable (`Ctl::set_ipv6_probe`) so tests get a deterministic answer.
+* **取消测速**: `SpeedtestOptions.cancel` is an `AtomicBool` checked by every worker before it
+  connects, so a cancelled test stops within one connect timeout instead of running the full
+  200-sample sweep; `Ctl::test_inner` also checks it between stages and between the TCP latency
+  chunks, and the partial result is discarded (nothing is written to settings).
 * Unsupported/malformed entries are skipped with a warning that never contains the raw link.
 
 ### Sources and third-party policy (`ofvpn-client::settings::SourceMeta`)
@@ -99,6 +147,82 @@ include raw links.
   → flagged red, skipped unless that subscription opted in, and never part of `auto`.
 * Tests: `crates/ofvpn-core/tests/integration.rs` (`hy2_policy_own`, `hy2_policy_third_party`,
   `hy2_public_key_pin_on_stable`), `ofvpn-client` `full_client_configs_validate`.
+
+## 配置方案 (profiles, `settings.profiles`)
+
+A profile is a named snapshot of *what is in effect*: which subscriptions are enabled, which line
+(`selected`), the routing table, the takeover mode and the DNS policy. Two things are deliberate:
+
+* **Sources are referenced, never copied.** `Profile.sources` is a list of ids; the subscription
+  itself (URL in the keyring, cached nodes, refresh schedule) stays global. Copying them would mean
+  fetching one subscription twice and keeping two keyring entries for the same secret, and deleting
+  a source would have to hunt through every profile. A source a profile lists but that has since
+  been deleted is simply skipped on apply.
+* **"Which profile is current" is derived, not stored.** `Settings::active_profile()` compares each
+  profile with the live settings (`matches_profile`). A stored `active_profile` id would go stale on
+  the first rule edit or subscription toggle, and the UI would keep claiming 当前方案 while nothing
+  of it is left. `AppState.active_profile` is therefore computed per state emission, and the panel
+  shows 当前：已修改 when nothing matches.
+* **Applying** sets the enabled flags from `Profile.sources`, restores `selected` / `routing` /
+  `traffic` / `dns`, saves, and calls `after_sources_changed()` — which restarts the core when
+  connected, because the node set itself changed. A saved line that the profile no longer carries
+  (it belonged to a disabled subscription) falls back to 自动; when nothing has been fetched yet the
+  node list is empty and the saved choice is kept as-is.
+* Limits: 20 profiles, names 1–40 characters, both refused with a readable error instead of being
+  silently truncated. `reset_config` keeps profiles (user data, not a setting); `clear_local_data`
+  deletes them.
+
+## 配置备份 / 恢复 (`backup`, `%APPDATA%\ofVPN\backups\ofvpn-backup-<stamp>.json`)
+
+One JSON file that carries the whole setup — settings, source metadata, saved profiles — so a
+reinstall or a second machine does not start from zero. `settings.json` is *not* a backup: it is
+per-machine (paths, `last_listen`) and has no secrets in it.
+
+* **Secrets are opt-in** (`export_backup(with_secrets)`). With the box unticked the file contains no
+  subscription URL, no upload key, no ISP password, and is safe to keep in a synced folder. Ticked,
+  those are written **in clear text**: DPAPI would tie the file to one Windows account on one
+  machine, which defeats the point of a backup. A source restored without its link is set
+  `enabled = false` with `last_error = "这个备份里没有它的订阅链接…"` so it does not fail on every
+  refresh, and the restore report counts it (`ImportReport.missing_urls`).
+* **Strict where `Settings::load` is forgiving.** A file on disk that has a broken `traffic` /
+  `dns` section keeps whatever still works; a restore the user explicitly picked must not
+  half-apply, so `Backup::parse` validates each section and names the bad one ("接管方式无效：…",
+  "分流规则无效：第 3 条…"). Unknown/absent fields still default, so a backup from an older build
+  restores.
+* **Replace, not merge.** A merged setup is a third state that neither file describes. `last_listen`
+  and `clipboard_seen` are runtime state and are dropped on both sides; `core_version` is forced to
+  the pinned build. After applying, `load_cached()` re-parses whatever bodies did arrive (no
+  network) and `after_sources_changed()` restarts the core when connected.
+* **Versioned**: `format: "ofvpn-backup"` + `version`, checked before anything else; a file from a
+  newer build is refused by name instead of being partially understood. `ExportReport` /
+  `ImportReport` carry the counts the UI reports.
+* The backend writes the file (there is no file-dialog plugin, by design) and returns the path; the
+  UI reads the picked file with the File API and hands the text to `import_backup`. Two exports in
+  the same minute get `-1`, `-2` suffixes instead of overwriting each other.
+
+## 深链 `clash://` / `ofvpn://` + single instance (`deeplink`, `src-tauri/src/instance.rs`)
+
+A provider's 「一键订阅」 button opens `clash://install-config?url=…&name=…`. `deeplink::parse`
+accepts `clash`, `clash-verge` and `ofvpn`, reads only `url` / `name` / `own` (the action segment is
+not interpreted), requires `url` to decode to `http(s)://…` and clamps the name. `+` is not decoded
+to a space (tokens contain it); only `%XX` is.
+
+* **Never auto-imports.** The link comes from a web page, so `Ctl::offer_link` only stores it and
+  emits `AppState.link_offer` (`host` + masked URL + suggested name + `own`); the UI shows a prompt
+  and `accept_link` runs the same `import()` as 添加订阅. The raw link never leaves the controller.
+* **Registration**: the NSIS hooks write `HKLM\Software\Classes\{clash,ofvpn}` →
+  `"$INSTDIR\ofvpn.exe" "%1"`. HKLM (not HKCU) so a per-user entry from Clash Verge / Clash for
+  Windows still wins and installing ofVPN never steals the scheme. Uninstall deletes the key only
+  when it still points at this install.
+* **Single instance**: only one process may own the service pipe, and the app lives in the tray, so
+  a second launch (a link, or another double click) must not start a second controller. A named
+  mutex (`Local\ofVPN-ui`) decides; the loser writes `pending-link.json` into the config dir and
+  exits, and the running app polls it every 2 s (`spawn_handoff`) to show its window or offer the
+  link. The file is written atomically and consumed by delete-then-parse, so a crash cannot replay
+  it. `--tray` (autostart) does not forward anything — it exits quietly if we are already up.
+* `instance::APP_ID` duplicates the `tauri.conf.json` identifier because the second process has to
+  find the directory before Tauri exists; `instance::check_dir` compares it with
+  `app_config_dir()` at startup and logs an error if they ever drift.
 
 ## Generated sing-box config (`singbox`)
 
@@ -205,12 +329,14 @@ include raw links.
     filters are swapped atomically and only the core is replaced (`stop_core`; `stop` = user
     disconnect / service stop is the only path that disarms); if the new core fails to start
     while the user was connected, the filters stay armed (UI: down);
-  * dynamic WFP session: if the service process itself dies, Windows removes the filters.
-    Mitigation: SCM recovery restarts the service (1 s, 1 s, 5 s; also on non-crash failures),
-    the armed plan is persisted as `core-data\protect.json` (removed only by an orderly Stop) and
-    the restarted service re-arms it first thing, then restarts the core from the last config.
-    The window is the service restart time (~1 s). While connected the UI polls the service
-    every 5 s and shows 「断网保护已失效」 when it is unreachable or reports the filters unarmed;
+  * persistent WFP filters in a non-dynamic session remain active when the service crashes.
+    The provider is bound to auto-start service `ofVPNCore`; SCM recovery restarts the service
+    (1 s, 1 s, 5 s; also on non-crash failures). Recovery intent is flushed to
+    `core-data\protect.json` before filter installation. A new service enumerates its provider
+    AND sublayer and atomically replaces the previous filters inside one transaction.
+    Explicit Stop clears them; uninstall waits for the service to stop, clears persistent
+    policy, and retains recovery binaries if cleanup fails. Boot/BFE restart, standard-user
+    access and actual packet blocking still require isolated Windows integration testing.
   * fail closed: if the filters cannot be installed, Start fails and the core is not started.
   It is always on (no separate setting yet).
 
@@ -227,6 +353,27 @@ include raw links.
   address, a host name or a missing key), a valid port, and never `set_system_proxy` (the
   SYSTEM core must not touch per-user settings). Verified with sing-box 1.14.4: the proxy-only
   sample listens on 127.0.0.1:17890 only.
+* 允许局域网连接 (`traffic.allowLan`, default **off**): the mixed listener binds `0.0.0.0` instead
+  of `127.0.0.1`, so phones / consoles on the same network can use this machine as their proxy.
+  It is the only exception to the loopback rule, and it has to be asked for twice: the client
+  passes `allow_lan` in `Request::Start`, the generator emits the wildcard address only with
+  `GenOptions::allow_lan`, and `killswitch::audit_with(config, allow_lan)` accepts a wildcard
+  `mixed` listener only when the flag is set (the service receives the flag in the same message;
+  `audit(config)` = `audit_with(config, false)`). A specific LAN address is still refused, and the
+  TUN inbound / clash_api stay as they were. `validate_traffic` requires a mode with the listener
+  (`both` / `proxy`) — the UI switches to `both` when the user turns it on from TUN. Exposure is
+  explicit in the UI (confirm dialog; the row then shows `这台电脑的 IP:端口`), because the port has
+  no password: anyone on that network can use the subscription. A restarted service re-validates
+  the persisted config by reading the wildcard listen address out of it (`fwplan::lan_proxy_port`),
+  so no extra state is stored. **Firewall:** the default Windows Firewall inbound policy would drop
+  LAN peers, so the service adds a permit (weight = LAN permit) on the recv-accept layer for the
+  proxy port from the LAN ranges only — `fwplan::build(..., lan_proxy)`; the marker persists the
+  port (`lanPort`) so a restarted service re-arms it before it reads the config back.
+* IPv6 (`traffic.ipv6`, default **on**): off → the TUN gets only `172.19.0.1/30`, the fakeip server
+  has no `inet6_range`, DNS answers AAAA with an empty NOERROR (apps fall back to IPv4 at once
+  instead of waiting on a broken v6 path) and any remaining IPv6 is rejected by
+  `{ip_version: 6, outbound: reject}` — placed after `ip_is_private → direct`, so LAN IPv6 keeps
+  working. It never falls back to sending v6 around the tunnel.
 * System proxy (client, per user, WinINet per-connection options of the default/LAN
   connection): set to `127.0.0.1:<port>` only after the clash API answers; auto-detect (WPAD) and
   PAC are switched off (both take precedence over a manual proxy); bypass = localhost, 127.*,
@@ -247,7 +394,7 @@ include raw links.
   restricted tokens of the same user), weight 16; block everyone else, weight 15 (above the
   kill switch's loopback permit, 14). No owner SID or filters cannot be added → Start fails
   (fail closed). The core runs in a kill-on-close job object, so it can never outlive the
-  service's dynamic WFP session (an orphaned core would leave the port unguarded).
+  service's persistent WFP protection (an orphaned core would leave the port unguarded).
   Trade-offs: (a) random user/password on the mixed inbound was rejected for system-proxy mode:
   WinINet has no field for proxy credentials, so every browser / app would show a 407 login
   prompt (Chrome/Edge per session), WinHTTP services would just fail, and the password would
@@ -290,6 +437,28 @@ include raw links.
 * Expansion: nodes selected by `CfSelection` (`auto` = VLESS+TLS over ws/grpc with a domain server;
   or an explicit name list; or none) get `<name>-优选N` copies with `server = IP`, SNI and WS Host
   kept on the original domain. Originals are kept.
+
+### 优选 IP 页面与逐线路实测 (`ctl::cf_rows`, `ctl::measure_cf_lines`)
+
+The page has to answer four questions, so the data model is built per line, not per test:
+
+* **哪个地址** — `AppState.cfIps` (rank, IP, latency, Mbps, delta against the previous test) is the
+  ranked list; rank 1 is what every `-优选1` copy uses.
+* **哪些线路会用到** — `UiCfLine` is emitted for **every** own line, never filtered away:
+  `capable = is_cf_capable() && !server_is_ip()`, `active = capable && sel.is_cf(node)`. A line that
+  cannot be re-fronted carries a Chinese `reason` instead of vanishing ("服务端写的是 IP，没有域名可以
+  换" / "X 换不了 IP（需要 VLESS + TLS + WS/gRPC）" / "优选已关闭" / "不在指定的线路里").
+* **哪条线路需要** — the same row: `active` = 已优选 badge, `capable` = 会/不会多出副本.
+* **提升多少** — `CfLineMeas { node, server, base_ms, ip, ip_ms, at }` stored in
+  `settings.cf_lines` (a measurement, so it carries its own timestamp and is not part of a profile).
+
+`measure_cf_lines` compares the address the line uses **today** (the `nodepin` pinned IP when there
+is one — that is what sing-box actually dials) against rank 1, both as a direct TCP connect to
+:443, 2 attempts, 1.5 s timeout, 8 threads per chunk. Same leg on both sides, so the difference is
+what 优选 really buys. Ports other than 443 are skipped on purpose: the app's `direct` rule that
+keeps the test out of the tunnel only covers :443, so a non-443 measurement would run through the
+tunnel and the two numbers would not be comparable. Third-party lines are counted
+(`cf_third_party`) rather than optimized — the subscription belongs to someone else.
 
 ## Optional upload (`upload`, off by default)
 
@@ -419,16 +588,63 @@ switched live:
 
 ## Service / IPC hardening
 
-* Named pipe `\\.\pipe\ofvpn`, DACL `D:P(A;;GA;;;SY)(A;;GRGW;;;<installing user SID>)`; the SID is
-  validated (`S-1-5-21-…` digits only) and stored in the service's admin-only registry key.
-* Requests: Ping / Start{config} / Stop / Status. Start re-validates the config (allowed outbound
+* Named pipe `\\.\pipe\ofvpn`, DACL `D:P(A;;GA;;;SY)(A;;0x00120083;;;<installing user SID>)`; the SID is
+  validated — syntactically *and* with `LookupAccountSidW`, which must answer `SidTypeUser`, so
+  `S-1-1-0` (Everyone) or `S-1-5-32-545` (Users) cannot be smuggled in through `--user-sid` — and
+  stored in the service's admin-only registry key.
+* **The client verifies the server before writing a byte** (`ipc::verify_server`). The pipe name is
+  machine-wide, so any local user can create `\.\pipe\ofvpn-core` first and receive everything the
+  app sends — `Start` carries every node's password and UUID. `GetSecurityInfo` on the connected
+  handle must report the pipe's owner as `S-1-5-18` (LocalSystem) or `S-1-5-32-544`
+  (BUILTIN\Administrators): neither owner can be produced without `SeRestorePrivilege`. The service
+  really does create its pipe owned by Administrators (the token's default owner for object
+  creation), which is why both are accepted; opening the server *process* instead does not work,
+  because a standard user is denied `PROCESS_QUERY_LIMITED_INFORMATION` on a SYSTEM process. A
+  refusal surfaces as "另一个程序占用了 ofVPN 的通信管道" and does **not** trigger a service reinstall
+  (`ipc::ERR_UNVERIFIED`).
+* **The TUN address is part of the kill-switch contract.** `fwplan` turns the TUN's `address` list
+  into `permit` rules for "the tunnel" at `WEIGHT_PERMIT_CORE`, above the catch-all block — so
+  `address: ["0.0.0.0/0"]` would have permitted every destination while `protected` still said
+  true. `killswitch::audit_inbounds` now requires each address to be a private / unique-local
+  interface prefix (/24…/32, /112…/128), and `fwplan::tun_nets` drops broader ones as a second line
+  of defence.
+* Requests: Ping / Start{config, allow_lan} / Stop / Status. Start re-validates the config (allowed outbound
   types, loopback clash_api, rule-set paths inside the install dir, audit) **before** stopping the
   running core, so a bad config never leaves the user unprotected. Exe sha256 is checked before
   every launch (hash compiled in from `scripts/assets.lock`).
+* **Every request has a deadline.** A byte-mode pipe has no timeouts of its own: a service that
+  stops reading (or a `sing-box check` that never returns) used to block the calling UI thread
+  forever — "点了按钮没反应". `ipc::call` now runs with `DEFAULT_TIMEOUT` (30 s; `PING_TIMEOUT`
+  3 s for the polled `Ping`) and arms a watchdog on the calling thread that calls
+  `CancelSynchronousIo` at the deadline, so the blocked `ReadFile`/`WriteFile` returns and the
+  caller gets a normal error. On Unix (dev) the socket carries read/write timeouts instead.
+  Connecting also waits on `WaitNamedPipeW` with the remaining budget (a busy server is reported,
+  not waited on).
+* **A restarted UI re-attaches to a running core.** The service keeps the tunnel (and the kill
+  switch) up when the app crashes or is restarted; the client used to start at `conn = off` and
+  show 未连接 over live traffic, and its next 连接 click would have started a second core.
+  `Ctl::adopt_running_core` (first thing the scheduler does) asks for `Status`, and if `wanted`
+  it connects to the clash_api recorded in `settings.last_listen`, adopts `on`/`down` from
+  `protected`, re-applies the system proxy if Windows dropped it, and resumes the monitor /
+  traffic / exit-IP threads. The listen port is picked per start (random loopback port; a failed
+  start is retried once on a fresh port instead of silently falling back to 9090, which collides
+  with Clash/mihomo).
+* **Live connections** (`GET /connections` on the clash_api, `ofvpn-core::clash`): the 连接 page
+  lists what the core is carrying (host, process, chain, rule, up/down, age) and can close one
+  (`DELETE /connections/{id}`) or all. Read-only with respect to the tunnel: closing a row only
+  drops that socket. Polled every 2 s only while the page is open and connected. Ports and
+  `start` are parsed defensively (sing-box sends ports as strings, timestamps as RFC3339 with
+  nanoseconds) so a core upgrade cannot break the page.
 * **Install location and file protection** (security review round 3, item 1 — the service runs as
   LocalSystem, so a user-writable service exe / sing-box / rule set = local privilege escalation):
   * Installer: NSIS only, `installMode: perMachine` → `%ProgramFiles%\ofVPN` (elevated). The MSI
     target was dropped: it has no hooks for the migration / ACL / service steps below.
+    `release.yml` therefore collects `*-setup.exe` only and requires exactly one of them (it used
+    to require an `.msi`, which would fail every run now that the MSI is gone). The bundled file
+    names can no longer be checked inside the installer — NSIS compresses its payload — so that
+    check stays where it is possible: "Stage bundle resources" verifies every resource is
+    non-empty and `sing-box.exe` against the pinned sha256 before bundling, and the collect step
+    only adds a size floor.
   * **No custom install directory** (product decision): the installer uses a copy of Tauri's NSIS
     template (`src-tauri/windows/installer.nsi`, from tauri-cli 2.12.4, `nsis > template`) with
     three marked "ofVPN PATCH" changes — re-apply them on every Tauri upgrade:
@@ -481,7 +697,7 @@ switched live:
     re-hash the held handle). They are released when the core is stopped.
   * The core is created `CREATE_SUSPENDED`, assigned to a job object with
     `KILL_ON_JOB_CLOSE` (it dies with the service process, also on a crash, so it can never run
-    outside the service's dynamic WFP session), and only then resumed; on any failure the
+    outside the service's persistent WFP protection), and only then resumed; on any failure the
     still-suspended process is killed. The pinned handles are held throughout.
 * **Owner changes** (repair by another Windows user): `install` writes the new owner SID and, if
   the service is running, sends user control 129. The service re-reads the owner and, because a
@@ -496,6 +712,14 @@ switched live:
   understand the control, it is restarted only
   when idle (no `protect.json`, no `sing-box.exe` process); otherwise `install` exits 5 →
   `SERVICE_OWNER_BUSY` (「请先在那个账户里断开…」).
+  * **Bounded** (review round 6): the serving side cannot close a handle it does not own, so an
+    old client that keeps its pipe handle open keeps the NAME alive and the new first instance
+    fails with `ACCESS_DENIED`. That wait is now limited to 120 s with a backoff (100 ms → 5 s)
+    instead of retrying for ever with no diagnostic: when it ends the service exits (SCM recovery
+    restarts it, and a client that has gone meanwhile lets the retry succeed) — **unless** the
+    kill switch / proxy guard is armed, because exiting would drop the WFP filters; then it keeps
+    protecting and retries every 30 s, logging the reason once. A Stop/Shutdown is honoured inside
+    the wait (100 ms slices).
 * **Installer and the running core** (`hooks.nsh`): before files are replaced or removed
   (install, upgrade, uninstall) the hooks refuse to continue while ofVPN is connected or the kill
   switch is armed (`core-data\protect.json`, or `sing-box.exe` cannot be opened for writing):
@@ -521,6 +745,9 @@ switched live:
    (connected → disconnect prompt; stop polling / timeout prompt; old per-user copy cleanup), repair
    by a second Windows user (control 129, no restart: the old user's open pipe connections are
    cut and it is refused afterwards, the new user can connect), suspended core + job object;
+   repair while the old client keeps its pipe handle open (the bounded wait: after 120 s the
+   service exits when nothing protects, or keeps protecting and retries every 30 s when the kill
+   switch / proxy guard is armed);
    old per-user copy: installer only shows a notice (never runs its uninstaller), migrate deletes
    its `ofvpn-service.exe` via one handle; core-data readable by SYSTEM / Administrators only;
    per-machine NSIS install + `migrate` hook (ACL reset, re-pointing an old per-user service), the
@@ -559,3 +786,21 @@ switched live:
     plain DNS to the router in a capture).
 14. 安装/修复核心服务: fresh install, repair of a stopped / misconfigured service, UAC 「否」 →
     SERVICE_INSTALL_DENIED message, repair while connected (no disconnect).
+
+
+## Security repair 0.2.1 (2026-11-15)
+
+- The service enforces a positive configuration schema, including nested objects and action
+  types. Official core validation does not grant permission to use privileged core features.
+- The outbound audit follows selector/urltest members and detours, rejects cycles, aliases of
+  direct egress and unsafe automatic members. A manual-only selector may omit urltest.
+- The pipe client requests `0x00120083` and identification-only SQOS, never generic write
+  (which includes `FILE_CREATE_PIPE_INSTANCE`).
+- A client operation gate covers Start, cancellation cleanup and Stop. Backup mutation uses
+  a separate data gate, validates before writing and rolls back runtime write failures.
+- File-backed secret transactions hold a stable cross-process lock around read/modify/replace.
+  Settings replacement is serialized within the single-instance client on Windows.
+- Backup rollback is not a crash-atomic transaction spanning Credential Manager, DPAPI,
+  settings.json and registry. A process or power failure during restore remains a limitation.
+
+See `docs/REPAIR_2026-11-15.md` for evidence and remaining integration checks.
