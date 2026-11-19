@@ -72,7 +72,7 @@ function IconBtn({ label, onClick, disabled, children, testid }: { label: string
 }
 
 export default function Rules() {
-  const { routing, saveRouting, setPage, isp } = useApp();
+  const { routing, saveRouting, setPage, isp, askConfirm } = useApp();
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const rules = routing.rules;
@@ -97,7 +97,7 @@ export default function Rules() {
 
   return (
     <div className="flex flex-col gap-3 pb-4" data-testid="rules-page">
-      <SubPageHeader title="分流规则" onBack={() => setPage('settings')} />
+      <SubPageHeader title="分流规则" backLabel="连接与分流" onBack={() => setPage('network')} />
       <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">
         从上往下匹配，先匹配到的生效。订阅里自带的规则不会导入，这里只有你自己加的。任何情况下都不会因为线路断了而改成直连。
       </div>
@@ -134,7 +134,9 @@ export default function Rules() {
                       <IconBtn label="上移" testid="rule-up" disabled={i === 0} onClick={() => commit({ ...routing, rules: move(rules, i, -1) })}><IUp /></IconBtn>
                       <IconBtn label="下移" testid="rule-down" disabled={i === rules.length - 1} onClick={() => commit({ ...routing, rules: move(rules, i, 1) })}><IDown /></IconBtn>
                       <IconBtn label="编辑" testid="rule-edit" onClick={() => edit(r)}>编辑</IconBtn>
-                      <IconBtn label="删除" testid="rule-delete" onClick={() => commit({ ...routing, rules: remove(rules, r.id) })}>删除</IconBtn>
+                      <IconBtn label="删除" testid="rule-delete" onClick={() => void (async () => {
+                        if (await askConfirm('删除这条分流规则？删除后立即生效，没有撤销。', '删除')) commit({ ...routing, rules: remove(rules, r.id) });
+                      })()}>删除</IconBtn>
                     </span>
                   </div>
                 )}

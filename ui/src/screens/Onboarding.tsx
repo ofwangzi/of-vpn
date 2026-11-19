@@ -7,6 +7,7 @@ import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
 import { WinFrame } from '../ui/Win';
 import { Check } from './Nodes';
+import { BackupPanel } from './Backup';
 import { FIRST_CONNECT_NOTE } from './trafficModel';
 
 export default function Onboarding() {
@@ -21,12 +22,13 @@ export default function Onboarding() {
   const [res, setRes] = useState<Preview | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // step 2: check (fetch once + real parser); step 3: import
+  const [nonce, setNonce] = useState(0);
+  // step 2: check (fetch once + real parser); step 3: import. nonce = 重试入口
   useEffect(() => {
     setErr(null);
     if (step === 2) { setPv(null); setBusy(true); previewImport(input.trim(), asOwn).then(p => { setPv(p); if (p.error) setErr(p.error); }, e => setErr(userMsg(e))).finally(() => setBusy(false)); }
     if (step === 3 && !res) { setBusy(true); importSource(input.trim(), asOwn).then(setRes, e => setErr(userMsg(e))).finally(() => setBusy(false)); }
-  }, [step]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [step, nonce]); // eslint-disable-line react-hooks/exhaustive-deps
   const masked = (() => { try { const u = new URL(input.trim()); return `${u.protocol}//${u.host}/••••••••`; } catch { return input.trim() ? '粘贴的线路内容' : ''; } })();
   const nextDisabled = (step === 1 && !input.trim()) || (step === 2 && (busy || !!err || !pv || pv.ok === 0)) || (step === 3 && (busy || !res));
   const light = mode === 'light';
@@ -67,6 +69,8 @@ export default function Onboarding() {
                 <span className="shrink-0 text-[12px] text-[var(--muted)]">{busy ? '正在拉取…' : err ? '' : pv ? `${pv.ok} 条线路` : ''}</span>
               </div>
               {err && <div className="text-[12px] text-[var(--bad)]">{err}</div>}
+              {err && !busy && <button type="button" className="btn h-7 self-start text-[12px]"
+                onClick={() => { setPv(null); setNonce(n => n + 1); }}>重试</button>}
             </div>
           </Step>
           <Step title="完成导入">
@@ -77,6 +81,8 @@ export default function Onboarding() {
                 {res.insecure > 0 && `${res.skipped.length ? '。' : ''}${res.insecure} 条不安全的线路默认略过`}
               </div>}
               {err && <div className="text-[12px] text-[var(--bad)]">{err}</div>}
+              {err && !busy && !res && <button type="button" className="btn h-7 self-start text-[12px]"
+                onClick={() => { setRes(null); setNonce(n => n + 1); }}>重试导入</button>}
               {res && <div data-testid="first-connect-note" className="mt-1 flex flex-col gap-1.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3 py-2 text-[12px] leading-relaxed text-[var(--muted)]">
                 <div className="font-semibold text-[var(--text)]">第一次连接前</div>
                 {FIRST_CONNECT_NOTE.map(t => <div key={t}>{t}</div>)}
@@ -84,6 +90,13 @@ export default function Onboarding() {
             </div>
           </Step>
         </Stepper>
+        <div className="flex w-[460px] flex-col gap-3">
+          <BackupPanel importOnly onDone={() => { setPage('home'); setView('main'); }} />
+          <button type="button" onClick={() => { setPage('home'); setView('main'); }}
+            className="self-center text-[12px] text-[var(--muted)] underline-offset-2 hover:text-[var(--text)] hover:underline">
+            跳过，先进主界面（订阅稍后在设置里添加）
+          </button>
+        </div>
       </div>
     </WinFrame>
   );

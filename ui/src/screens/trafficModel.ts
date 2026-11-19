@@ -1,5 +1,4 @@
-// P0-2 takeover mode + DNS policy. Mirrors crates/ofvpn-core/src/traffic.rs (a Rust test checks
-// the preset ids and servers match). The UI only ever stores preset ids, never addresses.
+// Presets mirror the native policy; custom addresses stay in UI preview state.
 import type { DnsSettings, TrafficMode, TrafficSettings } from '../backend/types';
 
 export const DEFAULT_PROXY_PORT = 17890;
@@ -35,7 +34,7 @@ export const FIRST_CONNECT_NOTE = [
   '默认的「虚拟网卡」模式会添加一个名为 ofVPN 的虚拟网卡来接管全部流量，断开后自动恢复。不想用虚拟网卡，可以在「流量接管」里改成「仅系统代理」（保护范围更小）。',
 ];
 export const HIJACK_OFF_ASK =
-  '关闭后，ofVPN 不再替应用应答 DNS：DNS 查询会作为普通流量走代理，仍然不会直连。个别应用解析可能变慢。确定关闭？';
+  '关闭后，ofVPN 不再统一应答应用的普通 DNS 查询。虚拟网卡模式下，这些查询仍经代理发送；仅系统代理模式不能约束未走代理的应用。遇到解析问题时可重新开启。';
 /** Shown before turning on 允许局域网连接 (it widens the listener beyond loopback). */
 export const ALLOW_LAN_ASK =
   '打开后，同一局域网里的其他设备（手机、电视、游戏机）可以把这台电脑的地址和端口填成它们的代理，通过 ofVPN 上网。它们共用你订阅的流量，别人也能用你的线路。只在自己信任的网络里打开。';
@@ -60,14 +59,29 @@ export function validateTraffic(t: TrafficSettings): string | null {
   if (t.allowLan && t.mode === 'tun') return '局域网共享要用「系统代理」接管方式';
   return null;
 }
+export function validateCustomDns(raw: string): { address: string } | { error: string } {
+  const value = raw.trim();
+  if (!value) return { error: '请输入 DNS 查询地址' };
+  if (!/^https:\/\//i.test(value)) return { error: '请填写以 https:// 开头的加密 DNS 地址' };
+  if (/\s/.test(value)) return { error: '地址中不能包含空格或换行' };
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return { error: '地址中不能包含用户名或密码' };
+    if (url.hash) return { error: '请移除地址中以 # 开头的部分' };
+    return { address: url.href };
+  } catch {
+    return { error: '地址格式不完整，请核对服务商提供的 HTTPS 查询地址' };
+  }
+}
+
 export function validateDns(d: DnsSettings): string | null {
-  if (!REMOTE_DNS.some(p => p.id === d.remote)) return '远端 DNS 只能从列表里选';
-  if (!CN_DNS.some(p => p.id === d.cn)) return '国内 DNS 只能从列表里选';
+  if (!REMOTE_DNS.some(p => p.id === d.remote) && 'error' in validateCustomDns(d.remote)) return '远端 DNS 需为预设或有效的 HTTPS 查询地址';
+  if (!CN_DNS.some(p => p.id === d.cn) && 'error' in validateCustomDns(d.cn)) return '国内 DNS 需为预设或有效的 HTTPS 查询地址';
   return null;
 }
 
 /** One-line summary for the settings row. */
 export function dnsSummary(d: DnsSettings): string {
-  const r = REMOTE_DNS.find(p => p.id === d.remote)?.label ?? d.remote;
-  return `${r} · ${d.fakeip ? '虚假 IP 开' : '虚假 IP 关'} · ${d.hijack ? '劫持开' : '劫持关'}`;
+  const r = d.remote.startsWith('https://') ? '自定义 DNS' : REMOTE_DNS.find(p => p.id === d.remote)?.label ?? d.remote;
+  return `${r} · ${d.fakeip ? '加速查询开' : '加速查询关'} · ${d.hijack ? '统一查询开' : '统一查询关'}`;
 }

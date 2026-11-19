@@ -9,6 +9,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../store';
 import { StyleSwitch } from '../ui/fluent';
 import { Panel } from '../ui/Win';
+import { SubPageHeader } from '../ui/shared';
 
 /** `2026-11-15 09:12:09Z WARN  ofvpn_service::core: …` → level for colouring. */
 function levelOf(line: string): 'err' | 'warn' | 'info' {
@@ -23,7 +24,7 @@ const TONE: Record<'err' | 'warn' | 'info', string> = {
 };
 
 export default function Logs() {
-  const { logs, logsErr, loadLogs, logsAuto, setLogsAuto } = useApp();
+  const { logs, logsErr, loadLogs, logsAuto, setLogsAuto, openSettings } = useApp();
   const [q, setQ] = useState('');
   const box = useRef<HTMLDivElement | null>(null);
   // follow the tail like a terminal, but never yank the view away from someone reading history
@@ -48,7 +49,7 @@ export default function Logs() {
   return (
     <div className="flex flex-col gap-3 pb-4">
       <div className="flex h-9 items-center justify-between gap-3">
-        <h1 className="page-title">日志</h1>
+        <SubPageHeader title="服务日志" backLabel="诊断与修复" root={{ label: '设置', onClick: () => openSettings() }} onBack={() => openSettings('diagnostics')} />
         <div className="flex items-center gap-3">
           <label className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
             <StyleSwitch checked={logsAuto} onChange={setLogsAuto} label="自动刷新" />

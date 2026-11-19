@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import Orb from '../components/rb/Orb/Orb';
-import { DOWN_COPY } from '../copy';
 import { useApp, type Conn, type TestState } from '../store';
 import type { Mode } from '../theme';
 import { Glass } from './Glass';
@@ -69,24 +68,23 @@ export function useOrbSpeech() {
     if (!ready || !seen.current) { prev.current = { conn, nodeId: node.id, test }; seen.current = ready; return; }
     let next: { text: string; tone: 'ok' | 'bad' | 'muted' } | null = null;
     if (conn !== p.conn) {
-      if (conn === 'connecting') next = { text: '正在挑一条线路…', tone: 'muted' };
+      if (conn === 'connecting') next = { text: '正在建立连接…', tone: 'muted' };
       if (conn === 'on') next = { text: `已连接 ${node.city}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
-      if (conn === 'down') next = { text: DOWN_COPY, tone: 'bad' };
       if (conn === 'off') next = { text: '已断开连接', tone: 'muted' };
     } else if (node.id !== p.nodeId && conn === 'on') {
       next = { text: `已切换到 ${node.city}${node.ms != null ? `，延迟 ${node.ms} ms` : ''}`, tone: 'ok' };
     } else if (test !== p.test) {
-      if (test === 'running') next = { text: '正在测速，只测 Cloudflare 官方 IP 段', tone: 'muted' };
-      if (test === 'done') next = { text: '优选 IP 已更新，保留前 5 个', tone: 'ok' };
+      if (test === 'running') next = { text: '正在优选连接地址…', tone: 'muted' };
+      if (test === 'done') next = { text: '优选结果已更新', tone: 'ok' };
     }
     prev.current = { conn, nodeId: node.id, test };
-    if (!next) return;
+    if (conn === 'down' || !next) return;
     const my = ++id.current;
     setMsg({ ...next, id: my });
-    const h = setTimeout(() => setMsg(m => (m && m.id === my ? null : m)), conn === 'down' ? 6000 : 4000);
+    const h = setTimeout(() => setMsg(m => (m && m.id === my ? null : m)), 4000);
     return () => clearTimeout(h);
   }, [conn, node, test, ready]);
-  return msg;
+  return conn === 'down' ? null : msg;
 }
 
 export function OrbBubble({ msg, compact = false, glass = false }: { msg: ReturnType<typeof useOrbSpeech>; compact?: boolean; glass?: boolean }) {

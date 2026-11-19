@@ -59,7 +59,7 @@ export interface TrafficSettings { mode: TrafficMode; proxyPort: number; /** 允
 export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean }
 export interface Settings { theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
-  routing: Routing; traffic: TrafficSettings; dns: DnsSettings }
+  routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never' }
 /** 配置方案: a named bundle of what is in effect — enabled subscriptions, line, rules, mode, DNS. */
 export interface Profile {
   id: string; name: string; createdAt: number;
@@ -89,6 +89,13 @@ export interface AppState {
   cfThirdParty: number;
   /** a deep link waiting for the user to confirm it; never imported by itself */
   linkOffer: LinkOffer | null;
+  /** foreign DoH unreachable, no pins: one-time consent to disclosed domestic node-name resolution */
+  dnsFallbackOffer: DnsFallbackOffer | null;
+  /** what the connect is doing right now (解析节点地址/启动内核/接管流量); '' unless connecting */
+  connStage: string;
+  /** speed-test progress of the current stage; null unless running */
+  testProgress: { stage: string; done: number; total: number } | null;
+  nodeTest: { pending: string[]; done: number; total: number } | null;
   /** takeover of the running core; null while off */
   appliedMode: TrafficMode | null; proxyDrift: boolean; serviceRepair: 'idle' | 'running';
 }
@@ -98,6 +105,8 @@ export interface ClipOffer { kind: 'url' | 'links' | 'clash'; hint: string }
 /** A clash:// / ofvpn:// link waiting for confirmation (mirrors ofvpn_client::ctl::LinkOffer).
  *  Carries no token: `masked` is the URL with its secret part replaced. */
 export interface LinkOffer { host: string; masked: string; name: string | null; own: boolean }
+/** Mirrors ofvpn_client::ctl::DnsFallbackOffer: how many node names need the domestic fallback. */
+export interface DnsFallbackOffer { hosts: number }
 export interface ToastMsg { title: string; description?: string; tone: 'ok' | 'warn' | 'bad' }
 export interface Hour { h: number; up: number; down: number; latSum: number; latN: number }
 export interface Failover { at: number; from: string; to: string; why: string }
@@ -132,7 +141,7 @@ export interface Api {
   connect(): Promise<void>;
   disconnect(): Promise<void>;
   runTest(): Promise<void>;
-  /** 取消测速: stop the running test; its partial result is discarded */
+  testNodes(id?: string): Promise<void>;
   cancelTest(): Promise<void>;
   setSettings(patch: Partial<Settings>): Promise<void>;
   /** 配置方案: snapshot the current setup; `id` overwrites that profile (更新) */
@@ -154,6 +163,7 @@ export interface Api {
   /** 深链: "添加" on the prompt — fetches and saves the subscription */
   acceptLink(): Promise<Preview>;
   dismissLink(): Promise<void>;
+  answerDnsFallback(allow: boolean, remember: boolean): Promise<void>;
   openMain(): Promise<void>;
   hideWindow(): Promise<void>;
   quitApp(): Promise<void>;

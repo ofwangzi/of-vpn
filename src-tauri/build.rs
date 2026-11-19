@@ -1,3 +1,5 @@
+// Must mirror the generate_handler! list in main.rs: the ACL manifest is generated from here,
+// so a command missing here makes its capability permission fail the build.
 const COMMANDS: &[&str] = &[
     "get_state",
     "get_stats",
@@ -21,6 +23,7 @@ const COMMANDS: &[&str] = &[
     "connect",
     "disconnect",
     "run_test",
+    "test_nodes",
     "set_settings",
     "save_isp",
     "save_upload_key",
@@ -33,6 +36,7 @@ const COMMANDS: &[&str] = &[
     "clipboard_dismiss",
     "accept_link",
     "dismiss_link",
+    "answer_dns_fallback",
     "cancel_test",
     "open_main",
     "hide_window",

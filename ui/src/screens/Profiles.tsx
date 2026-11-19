@@ -31,6 +31,7 @@ export function ProfilesPanel() {
   const [name, setName] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  const [applying, setApplying] = useState<string | null>(null);
   const live = conn === 'on' || conn === 'down';
 
   const save = async () => {
@@ -42,7 +43,15 @@ export function ProfilesPanel() {
   };
   const apply = async (p: Profile) => {
     if (live && !(await askConfirm('切换方案会重启内核，当前连接会断一下。', '切换'))) return;
-    if (await applyProfile(p.id)) toast({ title: `已切换到「${p.name}」`, tone: 'ok' });
+    setApplying(p.id);
+    // 后端同步等内核应用完成才返回：这条"已切换"现在与事实一致
+    const ok = await applyProfile(p.id);
+    setApplying(null);
+    if (ok) toast({ title: `已切换到「${p.name}」`, tone: 'ok' });
+  };
+  const overwrite = async (p: Profile) => {
+    if (!(await askConfirm(`把现在的设置覆盖存回「${p.name}」？该方案里的旧快照找不回来。`, '覆盖'))) return;
+    if (await saveProfile(p.name, p.id)) toast({ title: `「${p.name}」已更新`, tone: 'ok' });
   };
   const remove = async (p: Profile) => {
     if (await askConfirm(`删除「${p.name}」？删掉之后找不回来，当前设置不受影响。`, '删除')) {
@@ -92,11 +101,12 @@ export function ProfilesPanel() {
                     <>
                       {!on && (
                         <Tip content="用这个方案里的订阅、线路、规则和模式">
-                          <button type="button" onClick={() => void apply(p)} className="btn-accent h-7 px-2 text-[12px]">切换</button>
+                          <button type="button" onClick={() => void apply(p)} disabled={applying !== null}
+                            className="btn-accent h-7 px-2 text-[12px] disabled:opacity-60">{applying === p.id ? '切换中…' : '切换'}</button>
                         </Tip>
                       )}
-                      <Tip content="把现在的设置存回这个方案">
-                        <button type="button" onClick={() => void saveProfile(p.name, p.id)} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">更新</button>
+                      <Tip content="把现在的设置存回这个方案（覆盖旧快照）">
+                        <button type="button" onClick={() => void overwrite(p)} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">更新</button>
                       </Tip>
                       <button type="button" onClick={() => { setEditing(p.id); setDraft(p.name); }} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">改名</button>
                       <button type="button" onClick={() => void remove(p)} className="text-[12px] text-[var(--muted)] hover:text-[var(--bad)]">删除</button>

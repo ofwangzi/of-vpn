@@ -1,9 +1,10 @@
 //! P0-2: how traffic is taken over (TUN / system proxy / both) and the user-visible DNS policy.
 //!
-//! Everything here is a small, closed set of choices. The UI stores ids (never addresses), the
-//! client maps them to [`crate::singbox::GenOptions`], the generator refuses anything outside the
-//! presets, and `killswitch::audit` (run again by the service) checks the result: loopback-only
-//! proxy listener, DNS hijack before any direct route in TUN mode, presets only.
+//! Choices are preset ids or custom HTTPS DoH URLs. The client maps them to
+//! [`crate::singbox::GenOptions`] server specs; the generator refuses anything else, and
+//! `killswitch::audit` (run again by the service) checks the result: loopback-only proxy
+//! listener, DNS hijack before any direct route in TUN mode, custom servers bootstrapped
+//! through in-tunnel resolvers only.
 
 use serde::{Deserialize, Serialize};
 
@@ -103,9 +104,9 @@ impl Default for TrafficSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DnsSettings {
-    /// id in [`REMOTE_DNS`]
+    /// id in [`REMOTE_DNS`] or a custom HTTPS DoH URL
     pub remote: String,
-    /// id in [`CN_DNS`]
+    /// id in [`CN_DNS`] or a custom HTTPS DoH URL
     pub cn: String,
     /// A/AAAA answered with fake IPs (faster, routing by name); off = real answers from the
     /// remote resolver through the tunnel.
@@ -132,13 +133,46 @@ pub fn validate_traffic(t: &TrafficSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// A custom DoH endpoint: HTTPS only, no credentials / fragment, host must be present.
+/// Presets stay IP-based; custom URLs are resolved through an in-tunnel bootstrap server.
+pub fn normalize_doh_url(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("请输入 DNS 查询地址".into());
+    }
+    let url = url::Url::parse(s).map_err(|_| "地址格式不完整，请核对服务商提供的 HTTPS 查询地址".to_string())?;
+    if url.scheme() != "https" {
+        return Err("请填写以 https:// 开头的加密 DNS 地址".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("地址中不能包含用户名或密码".into());
+    }
+    if url.fragment().is_some() {
+        return Err("请移除地址中以 # 开头的部分".into());
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("地址缺少主机名".into());
+    }
+    Ok(url.as_str().to_string())
+}
+
+/// The sing-box server spec for a saved choice: preset IP, or a normalized custom DoH URL.
+pub fn remote_spec(choice: &str) -> Result<String, String> {
+    if let Some(p) = remote_preset(choice) {
+        return Ok(p.server.into());
+    }
+    normalize_doh_url(choice).map_err(|e| format!("远端 DNS：{e}"))
+}
+pub fn cn_spec(choice: &str) -> Result<String, String> {
+    if let Some(p) = cn_preset(choice) {
+        return Ok(p.server.into());
+    }
+    normalize_doh_url(choice).map_err(|e| format!("国内 DNS：{e}"))
+}
+
 pub fn validate_dns(d: &DnsSettings) -> Result<(), String> {
-    if remote_preset(&d.remote).is_none() {
-        return Err("远端 DNS 只能从列表里选".into());
-    }
-    if cn_preset(&d.cn).is_none() {
-        return Err("国内 DNS 只能从列表里选".into());
-    }
+    remote_spec(&d.remote)?;
+    cn_spec(&d.cn)?;
     Ok(())
 }
 
@@ -165,8 +199,13 @@ mod tests {
         assert!(!TrafficSettings::default().allow_lan && TrafficSettings::default().ipv6);
         assert!(validate_traffic(&TrafficSettings { allow_lan: true, ..Default::default() }).is_err(), "TUN only");
         assert!(validate_traffic(&TrafficSettings { mode: Mode::Both, allow_lan: true, ..Default::default() }).is_ok());
-        assert!(validate_dns(&DnsSettings { remote: "8.8.4.4".into(), ..d.clone() }).is_err(), "ids only, no free-form servers");
-        assert!(validate_dns(&DnsSettings { cn: "cloudflare".into(), ..d }).is_err(), "a remote preset is not a CN preset");
+        assert!(validate_dns(&DnsSettings { remote: "8.8.4.4".into(), ..d.clone() }).is_err(), "bare IPs are not DoH endpoints");
+        assert!(validate_dns(&DnsSettings { cn: "cloudflare".into(), ..d.clone() }).is_err(), "a remote preset is not a CN preset");
+        assert!(validate_dns(&DnsSettings { remote: "https://dns.example/dns-query".into(), cn: "https://223.5.5.5/dns-query".into(), ..d.clone() }).is_ok(), "custom DoH URLs");
+        for bad in ["http://dns.example/q", "https://u:p@dns.example/q", "https://dns.example/q#f", "https://", "tls://dns.example"] {
+            assert!(validate_dns(&DnsSettings { remote: bad.into(), ..d.clone() }).is_err(), "{bad}");
+        }
+        assert_eq!(normalize_doh_url("  https://dns.example/q  ").unwrap(), "https://dns.example/q");
         for p in REMOTE_DNS.iter().chain(CN_DNS) {
             assert!(p.server.parse::<std::net::IpAddr>().is_ok(), "{}: DoH by IP", p.id);
         }

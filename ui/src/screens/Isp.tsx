@@ -63,7 +63,7 @@ export default function Isp() {
           backgroundSize: '22px 22px',
           maskImage: 'linear-gradient(to bottom, transparent, #000 60%)', WebkitMaskImage: 'linear-gradient(to bottom, transparent, #000 60%)',
         }} />
-      <SubPageHeader className="relative" title="固定出口（高级）" onBack={() => setPage('settings')} />
+      <SubPageHeader className="relative" title="固定出口" backLabel="连接与分流" onBack={() => setPage('network')} />
       {conn === 'down' && <DownBanner />}
 
       <Panel className="relative">
@@ -93,7 +93,8 @@ export default function Isp() {
             <span>用户名和密码保存在 Windows 凭据管理器，不写入配置文件或日志。</span>
           </div>
           <div className="flex items-center gap-2">
-            <button type="button" onClick={save} disabled={!valid || saving} className="btn-accent h-8 disabled:opacity-40">{saving ? '保存中…' : '保存并测试'}</button>
+            <button type="button" onClick={save} disabled={!valid || saving} className="btn-accent h-8 disabled:opacity-40">{saving ? '保存中…' : '保存并应用'}</button>
+            <span className="text-[11.5px] text-[var(--muted)]">应用后经「网站看到的 IP」复测出口</span>
             {IS_MOCK && <button type="button" onClick={ispFail}
               className="btn h-8 text-[var(--muted)]">演示：模拟出口失败</button>}
           </div>

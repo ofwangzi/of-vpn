@@ -5,9 +5,10 @@
 //! `dns-bootstrap`; removed). Instead, whenever subscriptions are imported / refreshed and
 //! before every connect that lacks a pin, node names are resolved through foreign
 //! DNS-over-HTTPS addressed **by IP** (RFC 8484 wire format, so every provider works; no plain
-//! port 53, no name lookup to reach the resolver; certificates verified against the IP), trying
-//! [`DOH_ENDPOINTS`] in order (an endpoint that cannot be reached is skipped for the rest of the
-//! run). The config uses the IP as `server` (SNI / WS Host keep the name).
+//! port 53, no name lookup to reach the resolver; certificates verified against the IP). The
+//! query races across all [`DOH_ENDPOINTS`] at once — first usable answer wins, so a blocked
+//! provider costs nothing instead of its full timeout (an endpoint that cannot be reached is
+//! skipped for the rest of the run). The config uses the IP as `server` (SNI / WS Host keep the name).
 //!
 //! If every endpoint fails, the previous pin is kept (an old IP is at worst unreachable — TLS
 //! still verifies the name — never a leak). A node that has never been pinned is left out of the
@@ -19,6 +20,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Foreign DoH by IP (RFC 8484 POST to `/dns-query` over HTTP/1.1). All verified (2026-11-14)
@@ -29,6 +31,12 @@ pub const DOH_ENDPOINTS: &[&str] = &[
     "1.1.1.1", "8.8.8.8", "208.67.222.222", "94.140.14.140", "185.222.222.222",
     "1.0.0.1", "8.8.4.4", "208.67.220.220", "94.140.14.141", "45.11.45.11",
 ];
+/// Domestic DoH by IP — the **disclosed, user-consented fallback** for node names only, used
+/// when every foreign endpoint is unreachable and the user agreed (never silent, never for
+/// general DNS). AliDNS, verified 2026-11-17: HTTP/1.1, certificate IP SANs, ~0.4 s answers.
+/// (DNSPod 119.29.29.29 timed out on IP access — not used.) Pins resolved this way are marked
+/// [`PinVia::Domestic`] and replaced through the tunnel once connected.
+pub const DOMESTIC_DOH_ENDPOINTS: &[&str] = &["223.5.5.5", "223.6.6.6"];
 /// Background re-pin when the newest pin is older than this.
 pub const REFRESH_AFTER: u64 = 86_400;
 pub const MAX_HOSTS: usize = 256;
@@ -37,10 +45,22 @@ pub const ALL_UNRESOLVED: &str =
     "无法通过境外加密 DNS（1.1.1.1、8.8.8.8 等）解析节点地址，已拒绝连接，不会改用国内 DNS。请检查网络后重试。";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Which resolver class produced a pin. Domestic pins are the disclosed fallback: they are
+/// replaced through the tunnel after connecting, and never feed anything but node `server` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PinVia {
+    #[default]
+    Foreign,
+    Domestic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
     pub ip: IpAddr,
     pub at: u64,
+    #[serde(default)]
+    pub via: PinVia,
 }
 
 pub type Pins = BTreeMap<String, Pin>;
@@ -136,7 +156,12 @@ pub fn parse_answer(m: &[u8], qtype: u16) -> Option<IpAddr> {
 }
 
 /// One resolver run: endpoints that could not be reached are skipped for the remaining names.
+/// Each name races all live endpoints in parallel; the first usable answer wins.
 pub struct DohResolver {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
     endpoints: Vec<String>,
     dead: Vec<AtomicBool>,
     agent: ureq::Agent,
@@ -151,36 +176,82 @@ impl Default for DohResolver {
 impl DohResolver {
     pub fn new(endpoints: Vec<String>) -> Self {
         let dead = endpoints.iter().map(|_| AtomicBool::new(false)).collect();
-        DohResolver { endpoints, dead, agent: ureq::AgentBuilder::new().timeout(TIMEOUT).redirects(0).build() }
+        let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).redirects(0).build();
+        DohResolver { shared: Arc::new(Shared { endpoints, dead, agent }) }
     }
 
-    /// A first, then AAAA, endpoint by endpoint. `None` = not resolved (never a fallback).
+    /// The disclosed domestic fallback (node names only, after user consent).
+    pub fn domestic() -> Self {
+        DohResolver::new(DOMESTIC_DOH_ENDPOINTS.iter().map(|ip| format!("https://{ip}/dns-query")).collect())
+    }
+
+    /// Foreign endpoints reached through an HTTP proxy (the local mixed inbound while
+    /// connected in system-proxy mode, so the refresh itself never leaks outside the tunnel).
+    pub fn proxied(proxy_url: &str) -> Result<Self, String> {
+        let proxy = ureq::Proxy::new(proxy_url).map_err(|e| format!("proxy: {e}"))?;
+        let endpoints: Vec<String> = DOH_ENDPOINTS.iter().map(|ip| format!("https://{ip}/dns-query")).collect();
+        let dead = endpoints.iter().map(|_| AtomicBool::new(false)).collect();
+        let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).redirects(0).proxy(proxy).build();
+        Ok(DohResolver { shared: Arc::new(Shared { endpoints, dead, agent }) })
+    }
+
+    /// A first, then AAAA, per endpoint; all endpoints raced at once. `None` = not resolved
+    /// (never a fallback). Losing workers keep running after the first answer: they only mark
+    /// dead endpoints, which speeds up the remaining names of the run.
     pub fn resolve(&self, host: &str) -> Option<IpAddr> {
-        for (ep, dead) in self.endpoints.iter().zip(&self.dead) {
-            if dead.load(Ordering::Relaxed) {
+        if !valid_host(host) {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut launched = 0usize;
+        for i in 0..self.shared.endpoints.len() {
+            if self.shared.dead[i].load(Ordering::Relaxed) {
                 continue;
             }
-            for qtype in [1u16, 28] {
-                let q = build_query(host, qtype)?;
-                match self.agent.post(ep).set("content-type", "application/dns-message").set("accept", "application/dns-message").send_bytes(&q) {
-                    Ok(r) => {
-                        let mut body = Vec::new();
-                        if r.into_reader().take(4096).read_to_end(&mut body).is_ok() {
-                            if let Some(ip) = parse_answer(&body, qtype) {
-                                return Some(ip);
-                            }
-                        }
-                    }
-                    Err(ureq::Error::Status(..)) => break, // reachable but refused: next endpoint
-                    Err(_) => {
-                        dead.store(true, Ordering::Relaxed); // unreachable / blocked / bad cert
-                        break;
-                    }
-                }
+            let shared = Arc::clone(&self.shared);
+            let host = host.to_string();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(resolve_endpoint(&shared, i, &host));
+            });
+            launched += 1;
+        }
+        drop(tx);
+        if launched == 0 {
+            return None;
+        }
+        for r in rx {
+            if r.is_some() {
+                return r;
             }
         }
         None
     }
+}
+
+/// One endpoint's share of a race: A first, then AAAA. Unreachable / blocked / bad cert marks
+/// the endpoint dead for the whole run; reachable-but-refused just loses this race.
+fn resolve_endpoint(shared: &Shared, i: usize, host: &str) -> Option<IpAddr> {
+    let ep = &shared.endpoints[i];
+    for qtype in [1u16, 28] {
+        let q = build_query(host, qtype)?;
+        match shared.agent.post(ep).set("content-type", "application/dns-message").set("accept", "application/dns-message").send_bytes(&q) {
+            Ok(r) => {
+                let mut body = Vec::new();
+                if r.into_reader().take(4096).read_to_end(&mut body).is_ok() {
+                    if let Some(ip) = parse_answer(&body, qtype) {
+                        return Some(ip);
+                    }
+                }
+            }
+            Err(ureq::Error::Status(..)) => return None,
+            Err(_) => {
+                shared.dead[i].store(true, Ordering::Relaxed);
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Resolves one name with a fresh [`DohResolver`] over [`DOH_ENDPOINTS`].
@@ -201,13 +272,14 @@ pub fn resolve_all(hosts: &[String], resolve: &(dyn Fn(&str) -> Option<IpAddr> +
     out
 }
 
-/// Merges fresh results into `pins` for exactly `hosts`: resolved → new pin; not resolved →
-/// the previous pin is kept (stale beats leaking); names no longer in any subscription are dropped.
-pub fn merge(pins: &Pins, hosts: &[String], fresh: &BTreeMap<String, IpAddr>, now: u64) -> Pins {
+/// Merges fresh results into `pins` for exactly `hosts`: resolved → new pin (marked `via`);
+/// not resolved → the previous pin is kept with its original `via` (stale beats leaking);
+/// names no longer in any subscription are dropped.
+pub fn merge(pins: &Pins, hosts: &[String], fresh: &BTreeMap<String, IpAddr>, now: u64, via: PinVia) -> Pins {
     hosts
         .iter()
         .filter_map(|h| match fresh.get(h) {
-            Some(ip) => Some((h.clone(), Pin { ip: *ip, at: now })),
+            Some(ip) => Some((h.clone(), Pin { ip: *ip, at: now, via })),
             None => pins.get(h).map(|p| (h.clone(), p.clone())),
         })
         .collect()
@@ -272,22 +344,36 @@ mod tests {
         // nothing listens there: every endpoint is marked dead, the name stays unresolved
         let r = DohResolver::new(vec!["https://127.0.0.1:9/dns-query".into(), "https://127.0.0.1:7/dns-query".into()]);
         assert_eq!(r.resolve("n.example.com"), None);
-        assert!(r.dead.iter().all(|d| d.load(Ordering::Relaxed)));
+        assert!(r.shared.dead.iter().all(|d| d.load(Ordering::Relaxed)));
     }
 
     #[test]
     fn merge_keeps_stale_pins() {
         let hosts = vec!["a.example.com".to_string(), "b.example.com".to_string()];
         let mut old = Pins::new();
-        old.insert("b.example.com".into(), Pin { ip: "198.51.100.2".parse().unwrap(), at: 1000 });
-        old.insert("gone.example.com".into(), Pin { ip: "198.51.100.3".parse().unwrap(), at: 1000 });
+        old.insert("b.example.com".into(), Pin { ip: "198.51.100.2".parse().unwrap(), at: 1000, via: PinVia::Domestic });
+        old.insert("gone.example.com".into(), Pin { ip: "198.51.100.3".parse().unwrap(), at: 1000, via: PinVia::Foreign });
         let mut fresh = BTreeMap::new();
         fresh.insert("a.example.com".to_string(), "198.51.100.1".parse().unwrap());
-        let m = merge(&old, &hosts, &fresh, 2000 + 365 * 86_400);
+        let m = merge(&old, &hosts, &fresh, 2000 + 365 * 86_400, PinVia::Foreign);
         assert_eq!(m.len(), 2, "b kept however old (not resolved this time), gone dropped");
         assert_eq!(m["b.example.com"].at, 1000);
+        assert_eq!(m["b.example.com"].via, PinVia::Domestic, "a kept pin keeps its original via");
+        assert_eq!(m["a.example.com"].via, PinVia::Foreign);
         assert_eq!(usable(&m).len(), 2);
-        assert_eq!(merge(&old, &hosts, &BTreeMap::new(), 5000).len(), 1);
+        assert_eq!(merge(&old, &hosts, &BTreeMap::new(), 5000, PinVia::Foreign).len(), 1);
+        // a domestic fallback run marks only what it freshly resolved
+        let mut dom = BTreeMap::new();
+        dom.insert("b.example.com".to_string(), "198.51.100.9".parse().unwrap());
+        let m2 = merge(&m, &hosts, &dom, 6000, PinVia::Domestic);
+        assert_eq!(m2["b.example.com"].via, PinVia::Domestic);
+        assert_eq!(m2["a.example.com"].via, PinVia::Foreign);
+    }
+
+    #[test]
+    fn old_pins_without_via_still_load() {
+        let p: Pin = serde_json::from_str(r#"{"ip":"198.51.100.4","at":123}"#).unwrap();
+        assert_eq!(p.via, PinVia::Foreign);
     }
 
     #[test]

@@ -3,12 +3,11 @@ import StatusMark from '../components/rb/StatusMark/StatusMark';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
-import { DOWN_COPY } from '../copy';
 import { PROXY_ONLY_SHORT } from '../screens/trafficModel';
 import { fmtElapsed, useApp } from '../store';
 import type { ReactElement, ReactNode } from 'react';
 import { IWarn } from './icons';
-import { ClipPrompt, LinkPrompt } from './Subs';
+import { ClipPrompt, DnsFallbackPrompt, LinkPrompt } from './Subs';
 
 export function ConnSwitch() {
   const { conn, connect, requestDisconnect } = useApp();
@@ -38,7 +37,7 @@ export function Shiny({ text }: { text: string }) {
 }
 
 export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 'sm'; mark?: boolean }) {
-  const { conn, elapsed, t, test } = useApp();
+  const { conn, elapsed, t, test, connStage } = useApp();
   const status = conn === 'on' ? 'done' : conn === 'connecting' ? 'running' : conn === 'down' ? 'failed' : 'pending';
   const fs = size === 'lg' ? 'text-[length:var(--fs-status-lg)] tracking-[-0.01em]' : size === 'md' ? 'text-[length:var(--fs-body)]' : 'text-[12px]';
   return (
@@ -54,9 +53,9 @@ export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 
           <span className="tnum text-[var(--muted)]">{fmtElapsed(elapsed)}</span>
         </span>
       ) : conn === 'connecting' ? (
-        <span className="font-semibold"><Shiny text="连接中…" /></span>
+        <span className="font-semibold"><Shiny text={connStage ? `${connStage}…` : '连接中…'} /></span>
       ) : conn === 'down' ? (
-        <span className="font-semibold leading-snug text-[var(--bad)]">{DOWN_COPY}</span>
+        <span className="font-semibold leading-snug text-[var(--bad)]">连接中断</span>
       ) : (
         <span className="font-semibold text-[var(--muted)]">未连接</span>
       )}
@@ -65,18 +64,20 @@ export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 
 }
 
 export function DownBanner({ compact = false }: { compact?: boolean }) {
-  const { conn, connect, requestDisconnect } = useApp();
-  if (conn !== 'down') return null;
+  const { conn, connect, requestDisconnect, protectionLost, appliedMode } = useApp();
+  if (conn !== 'down' || protectionLost) return null;
+  const protectedMode = appliedMode === 'tun' || appliedMode === 'both';
   return (
-    <div className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
+    <div data-testid="down-banner" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'flex-wrap px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
-      <div className="min-w-0 flex-1 font-semibold leading-snug">{DOWN_COPY}</div>
-      <Tip content="再试一次。这期间仍然暂停上网">
-        <button onClick={connect} className="btn shrink-0 h-7 text-[12px]">重试</button>
-      </Tip>
-      <Tip content="断开后会用本地网络直接上网">
-        <button onClick={() => void requestDisconnect()} className="btn shrink-0 h-7 text-[12px]">断开</button>
-      </Tip>
+      <div className="min-w-0 flex-1 leading-snug">
+        <div className="font-semibold">{protectedMode ? '断线保护中' : '代理连接暂不可用'}</div>
+        <p className="mt-[4px] text-[12px] text-[var(--text)]">{protectedMode ? '可重试连接，或断开 ofVPN 后改用本地网络。' : '当前未启用断线保护，部分应用可能直接使用本地网络。'}</p>
+      </div>
+      <div className={`flex shrink-0 gap-[8px] ${compact ? 'w-full justify-end' : ''}`}>
+        <button type="button" onClick={connect} className="btn h-7 text-[12px]">{compact ? '重试' : '重试连接'}</button>
+        <button type="button" onClick={() => void requestDisconnect()} className="btn h-7 text-[12px]">{compact ? '断开' : '断开 ofVPN'}</button>
+      </div>
     </div>
   );
 }
@@ -104,17 +105,17 @@ export function ConfirmHost() {
 
 /** The service reports the kill switch is not armed while connected (crash, failed re-arm). */
 export function ProtectionBanner({ compact = false }: { compact?: boolean }) {
-  const { protectionLost, conn, disconnect } = useApp();
+  const { protectionLost, conn, requestDisconnect } = useApp();
   if (!protectionLost || (conn !== 'on' && conn !== 'down')) return null;
   return (
     <div className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
       <div className="min-w-0 flex-1">
-        <div className="font-semibold">断网保护已失效</div>
-        <div className="mt-0.5 text-[var(--text)] opacity-80">后台服务异常，节点断开时流量可能直接出去。请断开后重新连接；仍不行请修复服务。</div>
+        <div className="font-semibold">断线保护未生效</div>
+        <div className="mt-0.5 text-[var(--text)] opacity-80">部分流量可能直接使用本地网络。请断开后重新连接；若仍异常，前往设置修复连接服务。</div>
       </div>
       {!compact && (
-        <button onClick={disconnect} className="btn shrink-0 h-7 text-[12px]">断开</button>
+        <button onClick={requestDisconnect} className="btn shrink-0 h-7 text-[12px]">断开</button>
       )}
     </div>
   );
@@ -128,10 +129,10 @@ export function ProxyDriftBanner({ compact = false }: { compact?: boolean }) {
     <div data-testid="proxy-drift" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
       <div className="min-w-0 flex-1">
-        <div className="font-semibold text-[var(--warn)]">系统代理被其他程序改掉了</div>
-        {!compact && <div className="mt-0.5 text-[var(--text)] opacity-80">走系统代理的应用现在可能不经过 ofVPN。</div>}
+        <div className="font-semibold text-[var(--warn)]">部分应用可能未经过 ofVPN</div>
+        {!compact && <div className="mt-0.5 text-[var(--text)] opacity-80">系统代理设置已变化，可恢复 ofVPN 的代理设置。</div>}
       </div>
-      <button type="button" data-testid="proxy-restore" onClick={() => void restoreSystemProxy()} className="btn shrink-0 h-7 text-[12px]">恢复</button>
+      <button type="button" data-testid="proxy-restore" onClick={() => void restoreSystemProxy()} className="btn shrink-0 h-7 text-[12px]">恢复代理</button>
     </div>
   );
 }
@@ -143,27 +144,32 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
   return (
     <div data-testid="proxy-only-banner" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[13px]'}`}>
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
-      <div className="min-w-0 flex-1 leading-snug">{PROXY_ONLY_SHORT}</div>
-      {!compact && <button type="button" onClick={() => setPage('settings')} className="btn shrink-0 h-7 text-[12px]">改设置</button>}
+      <div className="min-w-0 flex-1 leading-snug">
+        <p>部分应用可能直接联网，当前模式不提供断线保护。</p>
+        <details className="mt-[8px] text-[12px]">
+          <summary className="cursor-pointer text-[var(--muted)]">哪些应用可能绕过代理？</summary>
+          <p className="mt-[4px]">{PROXY_ONLY_SHORT}</p>
+        </details>
+      </div>
+      {!compact && <button type="button" onClick={() => setPage('network')} className="btn shrink-0 h-7 text-[12px]">改设置</button>}
     </div>
   );
 }
 
-export function Toasts() {
+export function Toasts({ width = 356, prompts = true }: { width?: number; prompts?: boolean }) {
   const { toasts, dropToast, t, mode } = useApp();
   return (
-    <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex w-[356px] flex-col justify-end">
+    <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex flex-col justify-end" style={{ width }}>
       {toasts.map(x => (
         <div key={x.id} className="glass-toast pointer-events-auto">
           <SwipeToast inline open title={x.title} description={x.description}
             icon={x.tone === 'bad' ? <span style={{ color: t.bad }}><IWarn /></span> : x.tone === 'warn' ? <span style={{ color: t.warn }}><IWarn /></span> : undefined}
-            duration={5000} fuse="bottom" slideMs={320} settleBounce={0.16} swipeDistance={40} pauseOnHover width={356} radius={8}
+            duration={5000} fuse="bottom" slideMs={320} settleBounce={0.16} swipeDistance={40} pauseOnHover width={width} radius={8}
             background={mode === 'dark' ? 'rgba(37,40,48,0.62)' : 'rgba(255,255,255,0.6)'} color={t.text} fuseColor={x.tone === 'bad' ? t.bad : x.tone === 'ok' ? t.ok : t.warn}
             closeButton onClose={() => dropToast(x.id)} />
         </div>
       ))}
-      <ClipPrompt />
-      <LinkPrompt />
+      {prompts && <><ClipPrompt /><LinkPrompt /><DnsFallbackPrompt /></>}
     </div>
   );
 }
@@ -178,14 +184,18 @@ export function Tip({ content, children, side = 'top', className }: { content: R
   );
 }
 
-/** 设置子页面的标题：返回按钮放在左边（右上角是窗口按钮，放右边滚动时会被压住）。 */
-export function SubPageHeader({ title, onBack, className = '' }: { title: ReactNode; onBack: () => void; className?: string }) {
+/** 返回按钮放在左边，避免滚动时被右上角窗口控件遮住。 */
+export function SubPageHeader({ title, onBack, backLabel = '设置', root, className = '' }: { title: ReactNode; onBack: () => void; backLabel?: string; root?: { label: string; onClick: () => void }; className?: string }) {
   return (
-    <div className={`flex h-9 items-center gap-2 ${className}`}>
-      <button type="button" onClick={onBack} data-testid="back-settings" aria-label="返回设置"
+    <div className={`flex h-9 min-w-0 items-center gap-2 ${className}`}>
+      {root && <>
+        <button type="button" onClick={root.onClick} className="shrink-0 text-[12.5px] text-[var(--muted)] hover:text-[var(--text)]">{root.label}</button>
+        <span className="text-[var(--line2)]" aria-hidden="true">/</span>
+      </>}
+      <button type="button" onClick={onBack} data-testid="back-settings" aria-label={`返回${backLabel}`}
         className="flex h-7 items-center gap-1 rounded-[6px] px-1.5 text-[12.5px] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]">
         <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
-        设置
+        {backLabel}
       </button>
       <span className="text-[var(--line2)]" aria-hidden="true">/</span>
       <h1 className="page-title">{title}</h1>

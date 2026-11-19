@@ -1,22 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import DecryptedText from '../components/rb/DecryptedText/DecryptedText';
-import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
-import { SourceCard, UploadKeyField } from '../ui/Subs';
+import { SourceCard } from '../ui/Subs';
 import { useApp } from '../store';
 import { userMsg } from '../copy';
-import { DOWN_COPY } from '../copy';
 import { Check } from './Nodes';
-import { Tip } from '../ui/shared';
+import { SubPageHeader, Tip } from '../ui/shared';
 import { Panel, Row, VersionStatus } from '../ui/Win';
-import { summary } from './rulesModel';
+import { IAppearance, IBackup, ICf, ILock, ILogs, INodes, IWarn } from '../ui/icons';
+import { REMOTE_DNS } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
-import { DnsPanel, ServicePanel, TrafficPanel } from './TrafficPanels';
+import { DnsPanel, ServicePanel } from './TrafficPanels';
 
 const MASK = '••••••••••••••••';
-/** Our own subscription URL: masked by default; "显示" fetches it from the secret store (DecryptedText). */
+
 export function TokenField() {
   const { revealOwn, copySource, toast } = useApp();
   const [token, setToken] = useState<string | null>(null);
@@ -36,98 +35,181 @@ export function TokenField() {
               characters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" encryptedClassName="text-[var(--warn)]" />}
       </span>
       <button onClick={() => setShown(!shown)} className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">{shown ? '隐藏' : '显示'}</button>
-      {/* 自己的订阅原来只能看不能一键复制（第三方那条有「复制」）：从凭据管理器取出真链接，
-          30 秒后自动从剪贴板清除，并让剪贴板提示忽略这次复制。 */}
       <button onClick={async () => { if ((await copySource('own')) !== undefined) toast({ title: '订阅链接已复制', description: '30 秒后从剪贴板清除', tone: 'ok' }); }}
         className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">复制</button>
     </div>
   );
 }
 
+function SettingsEntry({ title, detail, value, icon, onClick, testid, danger = false }: {
+  title: string; detail: string; value?: string; icon: ReactNode; onClick: () => void; testid: string; danger?: boolean;
+}) {
+  return (
+    <button type="button" onClick={onClick} data-testid={testid}
+      className="group flex min-h-[60px] w-full items-center gap-[12px] border-t border-[var(--line)] px-[16px] py-[10px] text-left transition-colors first:border-t-0 hover:bg-[var(--hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]">
+      <span aria-hidden="true" className={`grid size-[32px] shrink-0 place-items-center rounded-[var(--r-ctrl)] bg-[var(--sel)] ${danger ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>{icon}</span>
+      <span className="min-w-0 flex-1">
+        <span className={`block text-[14px] font-medium ${danger ? 'text-[var(--bad)]' : 'text-[var(--text)]'}`}>{title}</span>
+        <span className="mt-[2px] block truncate text-[12px] text-[var(--muted)]">{detail}</span>
+      </span>
+      {value && <span className="max-w-[220px] shrink-0 truncate text-right text-[12px] text-[var(--muted)]">{value}</span>}
+      <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="m4.5 2.5 3.5 3.5-3.5 3.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+    </button>
+  );
+}
+
 export default function Settings() {
-  const { t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast, sources, setAddOpen, schedule, setSchedule, clearSubscription, resetConfig, clearLocalData, appVersion, coreVersion, service, syncSub, setSyncSub, hasUploadKey, runTest, cancelTest, test, cfIps, setPage, routing } = useApp();
+  const {
+    t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast,
+    sources, setAddOpen, resetConfig, clearLocalData, appVersion, coreVersion, service,
+    setPage, dns, profiles, activeProfile, cfMode, schedule,
+    nodeDnsFallback, settingsSection, openSettings, ready,
+  } = useApp();
+  const titles = {
+    subscriptions: '订阅管理', dns: 'DNS 与隐私',
+    diagnostics: '诊断与修复', profiles: '配置与备份', general: '通用与外观', reset: '重置与清理',
+  };
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: rCtrl,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
-  return (
-    <div className="flex flex-col gap-3 pb-4">
-      <div className="flex h-9 items-center"><h1 className="page-title">设置</h1></div>
+  const badSources = sources.filter(s => s.lastError).length;
+  const remoteLabel = dns.remote.startsWith('https://') ? '自定义 DNS' : REMOTE_DNS.find(p => p.id === dns.remote)?.label.split('（')[0] ?? dns.remote;
+  const fallbackLabel = nodeDnsFallback === 'allow' ? '允许备用解析' : nodeDnsFallback === 'never' ? '不使用备用解析' : '备用解析前询问';
+  const themeLabel = themeMode === 'system' ? '跟随系统' : themeMode === 'dark' ? '深色' : '浅色';
+  const profile = profiles.find(p => p.id === activeProfile);
 
-      <Panel title="订阅" right={<Tip content="粘贴订阅链接，导入线路"><button onClick={() => setAddOpen('')} className="btn-accent h-7 text-[12px]">＋ 添加订阅</button></Tip>}>
-        <div className="flex flex-col gap-2">
-          {sources.map(s => <SourceCard key={s.id} s={s} />)}
-          <div className="px-0.5 pt-0.5 text-[11.5px] leading-relaxed text-[var(--muted)]">自己的订阅固定在第一位。别人的订阅只导入线路。{DOWN_COPY}</div>
+  if (settingsSection === 'overview') {
+    return (
+      <div className="flex flex-col gap-[16px]" data-testid="settings-overview">
+        <div>
+          <div className="flex h-[36px] items-center"><h1 className="page-title">设置</h1></div>
+          <p className="text-[12px] text-[var(--muted)]">管理订阅、隐私和应用偏好</p>
         </div>
-      </Panel>
 
-      <ProfilesPanel />
-
-      <BackupPanel />
-
-      <Panel title="行为">
-        <Row label={<Tip content="开机后在托盘里打开 ofVPN"><span><Check label="开机启动" checked={autostart} onChange={setAutostart} /></span></Tip>} />
-      </Panel>
-
-      <Panel title="分流">
-        <Row label={<Tip content="哪些网站、IP 或程序直连、走代理或拦截"><span>分流规则</span></Tip>} hint={summary(routing)}>
-          <button type="button" data-testid="open-rules" onClick={() => setPage('rules')} className="btn h-8 text-[12px]">管理</button>
-        </Row>
-      </Panel>
-
-      <TrafficPanel />
-      <DnsPanel />
-
-      <Panel title="外观">
-        <Row label={<Tip content="浅色、深色，或跟着系统走"><span>主题</span></Tip>}>
-          <RubberSegment items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]}
-            value={themeMode} onChange={v => setThemeMode(v as 'light' | 'dark' | 'system')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
-            stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="主题" />
-        </Row>
-        <Row label={<Tip content="换一种窗口样子。若背景看起来不对，关掉窗口再打开一次"><span>界面风格</span></Tip>}>
-          <RubberSegment items={[{ value: 'classic', label: '经典（v5）' }, { value: 'win11', label: 'Windows 11' }]}
-            value={uiStyle} onChange={v => setUiStyle(v as 'classic' | 'win11')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
-            stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="界面风格" />
-        </Row>
-      </Panel>
-
-      <Panel title="危险操作" right={<span className="text-[11.5px] text-[var(--muted)]">按住约 1.5 秒确认</span>}>
-        <div className="flex flex-wrap gap-2 py-1">
-          <Tip content="删掉保存在这台电脑上的订阅链接"><HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearSubscription()) !== undefined) toast({ title: '订阅链接已清除', description: '需要重新导入订阅', tone: 'warn' }); }}>清除订阅链接</HoldButton></Tip>
-          <Tip content="设置改回一开始的样子，订阅还在"><HoldButton {...hb} doneLabel="已恢复" onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '已恢复默认设置', tone: 'warn' }); }}>恢复默认设置</HoldButton></Tip>
-          <Tip content="断开并清掉这台电脑上保存的内容"><HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '本地数据已清除', tone: 'warn' }); }}>清除本地数据</HoldButton></Tip>
-        </div>
-      </Panel>
-
-      <ServicePanel />
-
-      <Panel title="关于">
-        <Row label={<Tip content="连接组件是否在运行"><span>版本</span></Tip>}><span className="text-[13px]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span></Row>
-      </Panel>
-
-      <Panel title="高级">
-        <Row label={<Tip content="把测速挑出的地址写回你的订阅"><span><Check label="同步到订阅" checked={syncSub} onChange={v => { if (v && !hasUploadKey) toast({ title: '还没有上传密钥', description: '先在下面保存上传密钥', tone: 'warn' }); setSyncSub(v); }} /></span></Tip>} />
-        <div className="border-t border-[var(--line)] py-2">
-          <Tip content="管理员给你的密钥，用来上传测速结果"><span className="mb-1.5 block text-[length:var(--fs-body)]">上传密钥</span></Tip>
-          <UploadKeyField />
-        </div>
-        <Row label={<Tip content="在官方地址段里挑更快的。数字越小越快"><span>优选 IP</span></Tip>}>
-          <div className="flex items-center gap-2">
-            <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={rCtrl} glideDuration={200} popDuration={180} rememberPosition align="right" menuWidth={140}
-              options={[{ value: 'off', label: '关闭' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }]}
-              accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel="定时测速" />
-            <Tip content="现在测一次，结果留在这台电脑上">
-              <button type="button" onClick={test === 'running' ? cancelTest : runTest} className="btn h-8 text-[12px]">{test === 'running' ? '取消测速' : '立即测速'}</button>
-            </Tip>
-          </div>
-        </Row>
-        {cfIps.length > 0 && (
-          <div className="border-t border-[var(--line)] py-2 text-[12px] text-[var(--muted)]">
-            {cfIps.slice(0, 5).map((x, i) => <div key={x.ip} className="flex h-6 items-center gap-2"><span className="tnum w-3">{i + 1}</span><span className="mono tnum">{x.ip}</span><span className="tnum ml-auto">{Math.round(x.ms)} ms</span></div>)}
+        {ready && service !== 'ok' && (
+          <div role="status" className="flex items-center gap-[12px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--warn-bg)] px-[16px] py-[12px]" data-testid="settings-service-alert">
+            <span className="text-[var(--warn)]" aria-hidden="true"><IWarn /></span>
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] font-medium">{service === 'missing' ? '核心服务未运行' : '暂时无法确认核心服务状态'}</p>
+              <p className="mt-[2px] text-[12px] text-[var(--muted)]">前往诊断与修复，检查连接组件。</p>
+            </div>
+            <button type="button" onClick={() => openSettings('diagnostics')} className="btn h-[32px] shrink-0 text-[12px]">诊断与修复</button>
           </div>
         )}
-        <Row label={<Tip content="线路连上之后，再从你指定的地址出去"><span>固定出口（高级）</span></Tip>}>
-          <button type="button" onClick={() => setPage('isp')} className="btn h-8 text-[12px]">打开</button>
-        </Row>
-      </Panel>
+        {badSources > 0 && (
+          <div role="status" className="flex items-center justify-between gap-[12px] rounded-[var(--r-card)] border border-[var(--line2)] px-[16px] py-[12px]">
+            <span className="text-[12px] text-[var(--warn)]">{badSources} 个订阅更新失败，请检查链接或重新更新。</span>
+            <button type="button" onClick={() => openSettings('subscriptions')} className="btn h-[28px] shrink-0 text-[12px]">查看订阅</button>
+          </div>
+        )}
+
+        <section aria-label="连接与安全">
+          <h2 className="mb-[8px] text-[12px] font-medium text-[var(--muted)]">连接与安全</h2>
+          <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
+            <SettingsEntry title="订阅管理" detail="添加、更新与管理线路来源" value={`${sources.length} 个订阅 · ${sources.filter(s => s.enabled).length} 个启用`}
+              icon={<INodes />} onClick={() => openSettings('subscriptions')} testid="settings-category-subscriptions" />
+            <SettingsEntry title="DNS 与隐私" detail="网站地址查询与连接备用方案" value={`${remoteLabel} · ${fallbackLabel}`}
+              icon={<ILock />} onClick={() => openSettings('dns')} testid="settings-category-dns" />
+          </div>
+        </section>
+
+        <section aria-label="维护与偏好">
+          <h2 className="mb-[8px] text-[12px] font-medium text-[var(--muted)]">维护与偏好</h2>
+          <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
+            <SettingsEntry title="诊断与修复" detail="核心服务、运行日志与版本信息" value={service === 'ok' ? '核心服务正常' : '核心服务待检查'}
+              icon={<ILogs />} onClick={() => openSettings('diagnostics')} testid="settings-category-diagnostics" />
+            <SettingsEntry title="配置与备份" detail="保存配置方案、导出与恢复备份" value={profile ? `当前：${profile.name}` : `${profiles.length} 个方案`}
+              icon={<IBackup />} onClick={() => openSettings('profiles')} testid="settings-category-profiles" />
+            <SettingsEntry title="IP 优选" detail="前往优选页，管理测速、定时任务与结果同步" value={cfMode === 'none' ? '优选已关闭' : schedule === 'daily' ? '每天自动优选' : schedule === 'weekly' ? '每周自动优选' : '手动优选'}
+              icon={<ICf />} onClick={() => setPage('cf')} testid="settings-category-optimize" />
+            <SettingsEntry title="通用与外观" detail="开机启动、主题与界面风格" value={`${themeLabel} · ${uiStyle === 'win11' ? 'Windows 11' : '经典'}`}
+              icon={<IAppearance />} onClick={() => openSettings('general')} testid="settings-category-general" />
+          </div>
+        </section>
+
+        <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
+          <SettingsEntry title="重置与清理" detail="恢复默认设置或清除应用数据与凭据" value="操作前需确认" danger
+            icon={<IWarn />} onClick={() => openSettings('reset')} testid="settings-category-reset" />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-[12px]" data-testid="settings-detail" data-section={settingsSection}>
+      <SubPageHeader title={titles[settingsSection]} onBack={() => openSettings()} />
+
+      {settingsSection === 'subscriptions' && <>
+        <Panel title="订阅来源" right={<button type="button" onClick={() => setAddOpen('')} className="btn-accent h-[28px] text-[12px]">＋ 添加订阅</button>}>
+          {sources.length ? <div className="flex flex-col gap-[12px]">{sources.map(s => <SourceCard key={s.id} s={s} />)}</div>
+            : <div className="py-[24px] text-center text-[13px] text-[var(--muted)]">还没有订阅。添加订阅链接或导入线路后即可连接。</div>}
+          <p className="mt-[12px] text-[12px] leading-relaxed text-[var(--muted)]">第三方订阅仅导入线路，不会覆盖你的分流规则。</p>
+        </Panel>
+        <Panel>
+          <Row label="查看全部线路" hint="选择线路、筛选来源或手动测试代理延迟">
+            <button type="button" onClick={() => setPage('nodes')} className="btn h-[32px] text-[12px]">前往线路</button>
+          </Row>
+        </Panel>
+      </>}
+
+      {settingsSection === 'dns' && <>
+        <p className="text-[12px] leading-relaxed text-[var(--muted)]">通常保留默认即可。网站打不开时，可尝试更换对应的 DNS。</p>
+        <DnsPanel />
+      </>}
+
+      {settingsSection === 'diagnostics' && <>
+        <ServicePanel />
+        <Panel title="运行记录">
+          <Row label="服务日志" hint="查看后台服务和内核记录，定位连接与保护异常">
+            <button type="button" data-testid="open-logs" onClick={() => setPage('logs')} className="btn h-[32px] text-[12px]">查看日志</button>
+          </Row>
+        </Panel>
+        <Panel title="版本信息">
+          <Row label="客户端与连接组件"><span className="text-[13px]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span></Row>
+        </Panel>
+      </>}
+
+      {settingsSection === 'profiles' && <>
+        <ProfilesPanel />
+        <BackupPanel />
+      </>}
+
+      {settingsSection === 'general' && <>
+        <Panel title="启动">
+          <Row label={<Check label="开机启动" checked={autostart} onChange={setAutostart} />} hint="登录 Windows 后在托盘里打开 ofVPN，不会自动建立新连接" />
+        </Panel>
+        <Panel title="外观">
+          <Row label="主题">
+            <RubberSegment items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]}
+              value={themeMode} onChange={v => setThemeMode(v as 'light' | 'dark' | 'system')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
+              stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="主题" />
+          </Row>
+          <Row label="界面风格" hint="切换窗口外观，连接设置保持原样">
+            <RubberSegment items={[{ value: 'classic', label: '经典（v5）' }, { value: 'win11', label: 'Windows 11' }]}
+              value={uiStyle} onChange={v => setUiStyle(v as 'classic' | 'win11')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
+              stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="界面风格" />
+          </Row>
+        </Panel>
+      </>}
+
+      {settingsSection === 'reset' && <>
+        <p className="text-[12px] leading-relaxed text-[var(--muted)]">这些操作会改变这台电脑上保存的内容。可以先在“配置与备份”中导出一份备份。</p>
+        <Panel title="恢复默认设置">
+          <Row label="重置连接与应用偏好" hint="订阅、已保存的配置方案和凭据会保留；连接中操作会重新应用配置。">
+            <Tip content="按住约 1.5 秒，将设置恢复为默认值">
+              <HoldButton {...hb} doneLabel="已恢复" onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '已恢复默认设置', description: '订阅、配置方案和凭据已保留', tone: 'warn' }); }}>恢复默认设置</HoldButton>
+            </Tip>
+          </Row>
+        </Panel>
+        <Panel title="清除应用数据与凭据">
+          <p className="text-[12px] leading-relaxed text-[var(--muted)]">先断开连接，再清除订阅、缓存、配置方案、使用统计和保存的凭据。已导出的备份文件与服务日志仍会保留。</p>
+          <div className="mt-[12px] flex items-center justify-between gap-[16px] border-t border-[var(--line)] pt-[12px]">
+            <span className="text-[12px] text-[var(--bad)]">清除后需要重新导入订阅</span>
+            <Tip content="按住约 1.5 秒，断开连接并清除应用数据与凭据">
+              <HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '应用数据与凭据已清除', description: '已导出的备份文件与服务日志保留', tone: 'warn' }); }}>清除应用数据与凭据</HoldButton>
+            </Tip>
+          </div>
+        </Panel>
+      </>}
     </div>
   );
 }

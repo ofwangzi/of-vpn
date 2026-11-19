@@ -1,9 +1,11 @@
 import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
+import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
+import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { AUTO_ID } from '../copy';
 import { MsPill } from '../ui/Win';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useApp } from '../store';
-import { ConnStatus, DownBanner, Tip } from '../ui/shared';
+import { ConnStatus, DownBanner } from '../ui/shared';
 
 export function Check({ label, checked, onChange }: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
   const { t } = useApp();
@@ -27,54 +29,91 @@ export function RowSpinner() {
 }
 
 export default function Nodes() {
-  const { nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested } = useApp();
+  const { nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested, nodeTest, testNodes, cancelTest, t, rCtrl } = useApp();
+  const connected = conn === 'on' || conn === 'down';
+  const busy = test === 'running' || nodeTest !== null;
   const [q, setQ] = useState('');
+  const [src, setSrc] = useState<'all' | 'own' | 'ext'>('all');
+  const [proto, setProto] = useState('all');
   const lines = [
-    ...nodes.map(n => ({ id: n.id, city: n.city, detail: n.group, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.map(n => ({ id: n.id, city: n.city, detail: n.proto, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
   ];
-  // 搜索：按名字或协议/分组过滤。选了线路又去搜别的，不影响已经选中的那条。
+  const protos = useMemo(() => [...new Set(lines.map(l => l.proto))].sort(), [lines]);
+  // 筛选先于搜索：来源 + 协议，再按原名/城市/协议/分组匹配
+  const filtered = lines.filter(l => (src === 'all' || (src === 'own') === l.own) && (proto === 'all' || l.proto === proto));
   const key = q.trim().toLowerCase();
-  const shown = key ? lines.filter(l => l.city.toLowerCase().includes(key) || l.detail.toLowerCase().includes(key)) : lines;
+  const shown = key
+    ? filtered.filter(l => l.city.toLowerCase().includes(key) || l.name.toLowerCase().includes(key) || l.detail.toLowerCase().includes(key) || l.proto.toLowerCase().includes(key))
+    : filtered;
   return (
     <div className="flex flex-col gap-4">
       <div className="flex h-9 items-center"><ConnStatus /></div>
       {conn === 'down' && <DownBanner />}
       <div>
-        <div className="mb-1.5 flex items-baseline justify-between">
-          <Tip content="按名字选一条线路，或用自动选择"><span className="text-[14px] font-semibold">线路</span></Tip>
-          <span className="text-[12px] text-[var(--muted)]">
-            {key ? `${shown.length} / ${lines.length} 条` : `${lines.length} 条 · 点击切换`}
-          </span>
-        </div>
-        <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜索线路名、协议或分组" aria-label="搜索线路"
-          className="fld mb-1.5 h-8 w-full px-2.5 text-[12.5px] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" data-testid="node-search" />
-        <div className="flex flex-col gap-0.5">
-          {!key && <Tip content="自己挑一条能用的，坏了会自动换">
-            <button type="button" onClick={() => setNodeId(AUTO_ID)}
-              className={`flex h-9 w-full items-center gap-2 rounded-[4px] px-2.5 text-left ${autoMode ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'}`}>
-              <span className="text-[14px] font-medium">自动选择（推荐）</span>
-              {autoMode && <span className="text-[11px] text-[var(--ok)]">· 当前</span>}
+        <div className="mb-[8px] flex min-h-[32px] items-center justify-between gap-[12px]">
+          <div className="flex items-baseline gap-[12px]">
+            <span className="text-[14px] font-semibold">线路</span>
+            <span className="text-[12px] text-[var(--muted)]">
+              {key || src !== 'all' || proto !== 'all' ? `${shown.length} / ${lines.length} 条` : `${lines.length} 条 · 点击切换`}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-[8px]">
+            <span className="text-[12px] text-[var(--muted)]" role="status" data-testid="node-test-progress">
+              {nodeTest ? `已测 ${nodeTest.done}/${nodeTest.total}` : test === 'running' ? '优选 IP 测速中' : ''}
+            </span>
+            <button type="button" onClick={() => nodeTest ? cancelTest() : testNodes()}
+              disabled={!nodeTest && (!connected || busy || !lines.some(n => !n.skipped))}
+              className="btn h-[32px] text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="nodes-test-all">
+              {nodeTest ? '取消测试' : '测试全部延迟'}
             </button>
-          </Tip>}
-          {key && shown.length === 0 && (
-            <div className="py-6 text-center text-[12.5px] text-[var(--muted)]">没有匹配「{q.trim()}」的线路</div>
+          </div>
+        </div>
+        <p className="mb-[8px] text-[12px] text-[var(--muted)]">
+          {connected ? '延迟越低，响应通常越快；不代表下载速度。全部测试包含筛选外的可用线路。' : '连接 ofVPN 后可测试线路延迟，不测下载速度。'}
+        </p>
+        <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜索线路原名、城市、协议或分组" aria-label="搜索线路"
+          className="fld mb-1.5 h-8 w-full px-2.5 text-[12.5px] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" data-testid="node-search" />
+        <div className="mb-1.5 flex items-center gap-2">
+          <RubberSegment items={[{ value: 'all', label: '全部来源' }, { value: 'own', label: '自建' }, { value: 'ext', label: '第三方' }]}
+            value={src} onChange={v => setSrc(v as 'all' | 'own' | 'ext')} size="sm" radius={rCtrl} inset={2} stretch={80} squash={3} glide={75}
+            trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="来源筛选" />
+          <GlideSelect value={proto} onChange={setProto} ariaLabel="协议筛选"
+            options={[{ value: 'all', label: '全部协议' }, ...protos.map(p => ({ value: p, label: p }))]}
+            size="sm" radius={rCtrl} glideDuration={200} popDuration={180} rememberPosition align="left" menuWidth={160}
+            accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} />
+        </div>
+        <div className="flex flex-col gap-0.5">
+          {!key && src === 'all' && proto === 'all' && <button type="button" onClick={() => setNodeId(AUTO_ID)}
+            className={`flex h-9 w-full items-center gap-2 rounded-[4px] px-2.5 text-left ${autoMode ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'}`}>
+            <span className="text-[14px] font-semibold">自动选择（推荐）</span>
+            {autoMode && <span className="text-[11px] text-[var(--ok)]">· 当前</span>}
+          </button>}
+          {shown.length === 0 && (
+            <div className="py-6 text-center text-[12.5px] text-[var(--muted)]">没有匹配的线路</div>
           )}
           {shown.map(n => {
             const on = n.id === selectedId;
             return (
-              <Tip key={n.id} content={n.skipped ? (n.skipReason ?? '这条线路这次用不了') : `详情：${n.detail}。延迟数字越小越快`}>
-                <button type="button" onClick={() => !n.skipped && setNodeId(n.id)} disabled={n.skipped}
-                  className={`flex h-9 w-full items-center gap-2 rounded-[4px] px-2.5 text-left transition-colors duration-150 ${on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
-                  <span className="text-[14px] font-medium">{n.city}</span>
-                  {n.id === nodeId && conn === 'on' && <span className="text-[11px] text-[var(--ok)]">· 使用中</span>}
-                  <span className="ml-auto">
-                    {n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">已略过</span>
-                      : test === 'running' && !tested.includes(n.id) ? <RowSpinner />
-                      : <MsPill ms={conn === 'down' ? null : n.ms} />}
-                  </span>
+              <div key={n.id} className={`flex items-center gap-[8px] rounded-[4px] ${on ? 'bg-[var(--sel)]' : ''}`} data-testid="node-row" data-node-id={n.id}>
+                  <button type="button" onClick={() => !n.skipped && setNodeId(n.id)} disabled={n.skipped}
+                    className={`flex h-[36px] min-w-0 flex-1 items-center gap-[8px] rounded-[4px] px-[8px] text-left transition-colors duration-150 hover:bg-[var(--hover)] ${n.skipped ? 'cursor-not-allowed' : ''}`} data-testid="node-select">
+                    <span className="shrink-0 text-[14px] font-semibold text-[var(--text)]" data-testid="node-location">{n.city}</span>
+                    {n.name && <span className="min-w-0 truncate text-[11.5px] font-normal text-[var(--muted)]" data-testid="node-original-name">{n.name}</span>}
+                    {n.id === nodeId && conn === 'on' && <span className="shrink-0 text-[11px] text-[var(--ok)]">· 使用中</span>}
+                    <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                      <span className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">{n.proto}</span>
+                      {n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">暂不可用</span>
+                        : nodeTest?.pending.includes(n.id) || (test === 'running' && !tested.includes(n.id)) ? <RowSpinner />
+                        : <MsPill ms={n.ms} />}
+                    </span>
+                  </button>
+                <button type="button" onClick={() => testNodes(n.id)} disabled={n.skipped || !connected || busy}
+                  aria-label={`测试延迟：${n.name || n.city}`}
+                  className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
+                  测延迟
                 </button>
-              </Tip>
+              </div>
             );
           })}
         </div>

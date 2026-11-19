@@ -1045,6 +1045,143 @@ fn ipv6_off_removes_v6_from_the_tunnel() {
     assert!(c6["inbounds"][0]["address"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().contains(':')));
 }
 
+/// Claude-style IP/DNS leak protection, locked across every takeover / DNS combination:
+/// sensitive foreign names must resolve through the tunnel (dns-remote, detour proxy) and
+/// route via the proxy — never dns-cn, never direct. The disclosed domestic node-name fallback
+/// can never widen this: pins only ever feed node `server` fields, even when the pin map itself
+/// carries a sensitive name. (claude.ai / anthropic.com are foreign domains: the geosite-cn /
+/// geoip-cn rule sets cannot match them; these assertions guarantee no *other* CN/direct path
+/// exists, and fail if a future rule or default change creates one.)
+#[test]
+fn claude_never_leaks_to_cn_dns_or_direct() {
+    use serde_json::json;
+    const SENSITIVE: &[&str] = &["claude.ai", "api.anthropic.com", "anthropic.com", "console.anthropic.com"];
+    let r = parse_subscription(PLAIN).unwrap();
+    let catches = |rule: &serde_json::Value, host: &str| -> bool {
+        let exact = rule["domain"].as_array().is_some_and(|a| a.iter().any(|d| d.as_str() == Some(host)));
+        let suffix = rule["domain_suffix"].as_array().is_some_and(|a| {
+            a.iter().any(|d| {
+                let d = d.as_str().unwrap_or("");
+                host == d || host.ends_with(&format!(".{d}"))
+            })
+        });
+        let keyword = rule["domain_keyword"].as_array().is_some_and(|a| a.iter().any(|d| host.contains(d.as_str().unwrap_or(""))));
+        exact || suffix || keyword
+    };
+    for (tun, mixed) in [(true, None), (false, Some(17890u16)), (true, Some(17890u16))] {
+        for fakeip in [true, false] {
+            for hijack in [true, false] {
+                for cn_direct in [true, false] {
+                    let mut o = opts("1.14.4");
+                    o.tun = tun;
+                    o.mixed_port = mixed;
+                    o.fakeip = fakeip;
+                    o.dns_hijack = hijack;
+                    o.routing.cn_direct = cn_direct;
+                    // a sensitive name in the pin map must stay inert: pins feed node servers only
+                    o.pinned_ips.insert("claude.ai".into(), "203.0.113.7".parse().unwrap());
+                    let g = generate(&r.nodes, &o).unwrap();
+                    let c = &g.config;
+                    let ctx = format!("tun={tun} mixed={mixed:?} fakeip={fakeip} hijack={hijack} cn_direct={cn_direct}");
+
+                    // foreign DNS resolves through the tunnel; CN DNS is geosite-only
+                    assert_eq!(c["dns"]["final"], "dns-remote", "{ctx}");
+                    let remote = c["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == "dns-remote").unwrap();
+                    assert_eq!(remote["detour"], "proxy", "{ctx}");
+                    assert_eq!(c["route"]["default_domain_resolver"]["server"], "dns-remote", "{ctx}");
+                    for rule in c["dns"]["rules"].as_array().unwrap() {
+                        if rule["server"] == "dns-cn" {
+                            assert_eq!(rule["rule_set"], json!(["geosite-cn"]), "{ctx}: dns-cn reachable beyond geosite-cn");
+                        }
+                        for host in SENSITIVE {
+                            assert!(!(catches(rule, host) && rule["server"] == "dns-cn"), "{ctx}: {host} → dns-cn");
+                        }
+                    }
+
+                    // routing: proxy final; direct only for LAN or the CN rule sets
+                    assert_eq!(c["route"]["final"], "proxy", "{ctx}");
+                    for rule in c["route"]["rules"].as_array().unwrap() {
+                        if rule["outbound"] == "direct" {
+                            let lan = rule["ip_is_private"] == json!(true);
+                            let cn = rule["rule_set"].as_array().is_some_and(|a| {
+                                !a.is_empty() && a.iter().all(|s| s == "geosite-cn" || s == "geoip-cn")
+                            });
+                            assert!(lan || cn, "{ctx}: unexpected direct rule {rule}");
+                        }
+                        for host in SENSITIVE {
+                            assert!(!(catches(rule, host) && rule["outbound"] == "direct"), "{ctx}: {host} → direct");
+                        }
+                    }
+
+                    // apps' own DoH/DoT is forced into the tunnel; plain DNS never direct
+                    let rs = c["route"]["rules"].as_array().unwrap();
+                    assert!(
+                        rs.iter().any(|x| x["ip_cidr"] == json!(ofvpn_core::rules::PUBLIC_DNS_NETS) && x["port"] == json!([443, 853]) && x["outbound"] == "proxy"),
+                        "{ctx}: public DoH/DoT not forced via proxy"
+                    );
+                    assert!(
+                        rs.iter().any(|x| x["domain_suffix"] == json!(ofvpn_core::rules::PUBLIC_DOH_HOSTS) && x["outbound"] == "proxy"),
+                        "{ctx}: DoH hostnames not forced via proxy"
+                    );
+                    let dnsr = rs.iter().find(|x| x["protocol"] == "dns").unwrap();
+                    assert!(dnsr["action"] == "hijack-dns" || dnsr["outbound"] == "proxy", "{ctx}: plain DNS escapes");
+
+                    // pins — even a sensitive one — never reach dns / route / a node server
+                    let dr = serde_json::to_string(&c["dns"]).unwrap() + &serde_json::to_string(&c["route"]).unwrap();
+                    assert!(!dr.contains("203.0.113.7"), "{ctx}: pin leaked into dns/route");
+                    assert!(
+                        !c["outbounds"].as_array().unwrap().iter().any(|ob| ob["server"] == json!("203.0.113.7")),
+                        "{ctx}: a node used the sensitive pin"
+                    );
+                    assert!(
+                        c["outbounds"].as_array().unwrap().iter().any(|ob| ob["server"] == json!("198.51.100.99")),
+                        "{ctx}: node pins must still land on node servers"
+                    );
+                    assert!(audit_with(c, false).is_empty(), "{ctx}: kill-switch audit");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_doh_urls_stay_inside_the_leak_audit() {
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut o = opts("1.14.4");
+    o.remote_dns = "https://dns.example/dns-query".into();
+    o.cn_dns = "https://cn.example/dns-query".into();
+    let g = generate(&nodes, &o).unwrap();
+    let v = audit(&g.config);
+    assert!(v.is_empty(), "{v:?}");
+    let servers = g.config["dns"]["servers"].as_array().unwrap();
+    let remote = servers.iter().find(|s| s["tag"] == "dns-remote").unwrap();
+    assert_eq!(remote["server_url"], "https://dns.example/dns-query");
+    assert_eq!(remote["detour"], "proxy");
+    assert_eq!(remote["domain_resolver"]["server"], "dns-remote-boot");
+    let boot = servers.iter().find(|s| s["tag"] == "dns-remote-boot").unwrap();
+    assert_eq!(boot["server"], "1.1.1.1");
+    assert_eq!(boot["detour"], "proxy");
+    let cn = servers.iter().find(|s| s["tag"] == "dns-cn").unwrap();
+    assert_eq!(cn["server_url"], "https://cn.example/dns-query");
+    assert!(cn["detour"].is_null(), "CN resolver stays direct by design");
+    assert_eq!(cn["domain_resolver"]["server"], "dns-remote");
+    // global mode: the unused custom CN resolver must not break the audit either
+    o.routing.cn_direct = false;
+    let g = generate(&nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    // presets keep the old shape: no bootstrap server, IP servers
+    let p = generate(&nodes, &opts("1.14.4")).unwrap();
+    let ps = p.config["dns"]["servers"].as_array().unwrap();
+    assert!(ps.iter().all(|s| s["tag"] != "dns-remote-boot"));
+    assert!(ps.iter().all(|s| s["server_url"].is_null()));
+    // the generator still refuses non-HTTPS / credential-bearing endpoints
+    let mut bad = opts("1.14.4");
+    bad.remote_dns = "http://dns.example/q".into();
+    assert!(generate(&nodes, &bad).is_err());
+    bad.remote_dns = "https://u:p@dns.example/q".into();
+    assert!(generate(&nodes, &bad).is_err());
+}
+
 /// Manual smoke test against a **real** installed service (a pipe whose server is verified as the
 /// SYSTEM ofVPN service). Not part of the normal run: it needs `ofVPNCore` installed and running.
 ///

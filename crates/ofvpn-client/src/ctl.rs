@@ -34,8 +34,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn uniq_labels(v: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -323,6 +323,34 @@ pub struct LinkOffer {
     pub own: bool,
 }
 
+/// Every foreign DoH endpoint failed and no pin exists: connecting would be refused. The user
+/// is asked once whether node names may be resolved through disclosed domestic DoH this time.
+/// Only node names — general DNS policy (and thus Claude-style leak protection) never changes.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsFallbackOffer {
+    /// how many node names need the fallback
+    pub hosts: usize,
+}
+
+/// Progress of the running speed test's current stage, so the UI shows x/y instead of a spinner.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestProgress {
+    pub stage: String,
+    pub done: usize,
+    pub total: usize,
+}
+
+/// Independent line latency test. IDs are the original outbound names.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeTestProgress {
+    pub pending: Vec<String>,
+    pub done: usize,
+    pub total: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
@@ -335,6 +363,11 @@ pub struct AppState {
     pub sources: Vec<UiSource>,
     pub test: String,
     pub tested: Vec<String>,
+    /// What the connect is doing right now; "" unless connecting.
+    pub conn_stage: String,
+    /// Speed-test progress of the current stage (nodes / latency / download); None unless running.
+    pub test_progress: Option<TestProgress>,
+    pub node_test: Option<NodeTestProgress>,
     pub cf_ips: Vec<CfIp>,
     pub prev_cf_ips: Vec<CfIp>,
     pub cf_tested_at: Option<u64>,
@@ -367,6 +400,9 @@ pub struct AppState {
     /// A `clash://` / `ofvpn://` link is waiting for the user to confirm it. Never imported by
     /// itself: it came from a web page.
     pub link_offer: Option<LinkOffer>,
+    /// Foreign DoH is unreachable and no pin exists: the user must consent to disclosed
+    /// domestic resolution of node names (once) before this connect can proceed.
+    pub dns_fallback_offer: Option<DnsFallbackOffer>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -415,6 +451,16 @@ struct Inner {
     tested: Vec<String>,
     /// Set while a speed test runs; 取消 flips it and the workers stop taking new work.
     test_cancel: Option<Arc<AtomicBool>>,
+    node_test: Option<NodeTestProgress>,
+    /// Explicit original-tag results take precedence over possibly stale urltest history.
+    /// Keep node identity and connection epoch so a replaced subscription cannot inherit them.
+    node_delays: HashMap<String, (u64, Node, u32)>,
+    /// What the connect is doing right now (解析节点地址 / 启动内核 / 接管流量); "" when not connecting.
+    conn_stage: String,
+    /// Speed-test progress: stage = nodes | latency | download; done/total of the current stage.
+    test_stage: String,
+    test_done: usize,
+    test_total: usize,
     /// 使用 IPv6 was on but the machine has no IPv6 route: already told the user once this run.
     v6_notified: bool,
     service: String,
@@ -425,10 +471,15 @@ struct Inner {
     clip_offer: Option<String>,
     /// A deep link waiting for the user: the raw link stays here, only [`LinkOffer`] is emitted.
     link_offer: Option<(deeplink::DeepLink, LinkOffer)>,
+    /// A domestic-DNS fallback consent waiting for the user (see [`DnsFallbackOffer`]).
+    dns_fallback_offer: Option<DnsFallbackOffer>,
     last_cfg_warnings: Vec<String>,
     pins: nodepin::Pins,
     /// Takeover of the running core (set when it is up, cleared on disconnect).
     applied: Option<TrafficSettings>,
+    /// Profile whose settings the RUNNING core was started with (None while off). The UI badge
+    /// must reflect the running config, not the saved intent — a failed reapply keeps the old one.
+    running_profile: Option<String>,
     proxy_drift: bool,
     repairing: bool,
 }
@@ -441,6 +492,11 @@ pub struct Ctl {
     connection_ops: Arc<Mutex<()>>,
     /// Serializes settings + secret mutations, including backup rollback / commit.
     data_ops: Arc<Mutex<()>>,
+    /// One node-pin run at a time: the start-up background re-pin and a connect's `pin_missing`
+    /// share it, so the late one re-checks the pins instead of racing a second full DoH round.
+    repin_ops: Arc<Mutex<()>>,
+    /// The connect thread waits here for the user's answer to a [`DnsFallbackOffer`].
+    dns_fallback_answer: Arc<(Mutex<Option<bool>>, Condvar)>,
     sink: Arc<dyn EventSink>,
     backend: Arc<dyn CoreBackend>,
     secrets: Arc<Secrets>,
@@ -567,6 +623,8 @@ impl Ctl {
         let ctl = Ctl {
             connection_ops: Arc::new(Mutex::new(())),
             data_ops: Arc::new(Mutex::new(())),
+            repin_ops: Arc::new(Mutex::new(())),
+            dns_fallback_answer: Arc::new((Mutex::new(None), Condvar::new())),
             inner: Arc::new(Mutex::new(Inner {
                 settings,
                 stats,
@@ -671,6 +729,14 @@ impl Ctl {
     /// Re-resolves every node name through foreign DoH and stores the pins. Returns whether the
     /// usable pins changed (caller reapplies a running connection).
     fn repin(&self) -> bool {
+        let _run = self.repin_ops.lock().unwrap_or_else(|p| p.into_inner());
+        self.repin_locked()
+    }
+
+    /// The actual pin run; callers hold [`Self::repin_ops`]. While connected, queries go
+    /// through the tunnel (see [`Self::tunnel_doh`]), so a refresh never hands node names to
+    /// an outside resolver.
+    fn repin_locked(&self) -> bool {
         let (hosts, before) = {
             let g = self.lock();
             (Self::node_hosts(&g), nodepin::usable(&g.pins))
@@ -678,34 +744,185 @@ impl Ctl {
         let fresh = match &self.pin_resolver {
             Some(r) => nodepin::resolve_all(&hosts, &**r),
             None => {
-                let doh = nodepin::DohResolver::default();
+                let doh = self.tunnel_doh();
                 nodepin::resolve_all(&hosts, &|h: &str| doh.resolve(h))
             }
         };
+        self.store_pins(&hosts, &fresh, nodepin::PinVia::Foreign);
+        nodepin::usable(&self.lock().pins) != before
+    }
+
+    /// Foreign DoH transport for the current state: through the tunnel while connected (zero
+    /// leak), direct otherwise. TUN takes this process's sockets over at the IP layer (public
+    /// DNS ranges are routed via the proxy, never the app's direct-bypass rule); system-proxy
+    /// mode must dial the local mixed inbound explicitly — our own sockets do not honour the
+    /// system proxy.
+    fn tunnel_doh(&self) -> nodepin::DohResolver {
+        let via_proxy = {
+            let g = self.lock();
+            if g.conn == "on" {
+                g.applied.as_ref().filter(|a| a.mode.system_proxy()).map(|a| a.proxy_port)
+            } else {
+                None
+            }
+        };
+        via_proxy
+            .and_then(|p| nodepin::DohResolver::proxied(&format!("http://127.0.0.1:{p}")).ok())
+            .unwrap_or_default()
+    }
+
+    fn store_pins(&self, hosts: &[String], fresh: &BTreeMap<String, std::net::IpAddr>, via: nodepin::PinVia) {
         let pins = {
             let mut g = self.lock();
-            g.pins = nodepin::merge(&g.pins, &hosts, &fresh, now_s());
+            g.pins = nodepin::merge(&g.pins, hosts, fresh, now_s(), via);
             g.pins.clone()
         };
         let body = serde_json::to_string(&pins).unwrap_or_default();
         if let Err(e) = self.secrets.big.set(keys::NODE_IPS, &Secret::new(body)) {
             log::warn!("node pins not saved: {e}");
         }
-        nodepin::usable(&pins) != before
     }
 
-    /// Before connecting: names of enabled sources without a pin are resolved now (blocking).
-    fn pin_missing(&self) {
-        let missing = {
-            let g = self.lock();
-            Self::all_nodes(&g)
-                .iter()
-                .map(|n| n.server.to_ascii_lowercase())
-                .any(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(&h))
-        };
-        if missing {
-            self.repin();
+    fn has_unpinned(&self) -> bool {
+        let g = self.lock();
+        Self::all_nodes(&g)
+            .iter()
+            .map(|n| n.server.to_ascii_lowercase())
+            .any(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(&h))
+    }
+
+    /// Unpinned name hosts of enabled sources only (the fallback must not resolve names the
+    /// user disabled).
+    fn unpinned_hosts(&self) -> Vec<String> {
+        let g = self.lock();
+        let mut hs: Vec<String> = Self::all_nodes(&g)
+            .iter()
+            .map(|n| n.server.to_ascii_lowercase())
+            .filter(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(h))
+            .collect();
+        hs.sort();
+        hs.dedup();
+        hs
+    }
+
+    /// Before connecting: every node name needs a pin. Waits for an in-flight pin run (the
+    /// start-up background re-pin) instead of racing a second full DoH round, then resolves
+    /// what is still missing through foreign DoH. If names remain unpinned, the disclosed
+    /// domestic fallback applies per the user's policy — "ask" offers a one-time consent when
+    /// the connect would otherwise be refused. Never a silent downgrade; node names only.
+    fn ensure_pins(&self, epoch: u64) -> Result<(), String> {
+        if !self.has_unpinned() {
+            return Ok(());
         }
+        {
+            let _run = self.repin_ops.lock().unwrap_or_else(|p| p.into_inner());
+            if self.has_unpinned() {
+                self.repin_locked();
+            }
+        }
+        let missing = self.unpinned_hosts();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Partial loss connects with the pinned nodes (the generator skips unpinned names);
+        // only a total loss — nothing usable left — needs the fallback / consent decision.
+        let refused = {
+            let g = self.lock();
+            !Self::all_nodes(&g).iter().any(|n| {
+                n.server.parse::<std::net::IpAddr>().is_ok() || g.pins.contains_key(&n.server.to_ascii_lowercase())
+            })
+        };
+        let policy = self.lock().settings.node_dns_fallback.clone();
+        match policy.as_str() {
+            "allow" => {
+                self.domestic_fallback();
+                Ok(())
+            }
+            "never" => {
+                if refused { Err(nodepin::ALL_UNRESOLVED.into()) } else { Ok(()) }
+            }
+            _ => {
+                if !refused {
+                    return Ok(());
+                }
+                self.ask_dns_fallback(epoch, missing.len())?;
+                self.domestic_fallback();
+                Ok(())
+            }
+        }
+    }
+
+    /// One-time consent: block this connect until the user answers, cancels, or 120 s pass.
+    fn ask_dns_fallback(&self, epoch: u64, hosts: usize) -> Result<(), String> {
+        let (lock, cv) = &*self.dns_fallback_answer;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.lock().dns_fallback_offer = Some(DnsFallbackOffer { hosts });
+        self.emit();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while g.is_none() && !self.aborted(epoch) && Instant::now() < deadline {
+            let (ng, _) = cv.wait_timeout(g, Duration::from_millis(500)).unwrap_or_else(|p| p.into_inner());
+            g = ng;
+        }
+        let answer = *g;
+        drop(g);
+        self.lock().dns_fallback_offer = None;
+        self.emit();
+        if self.aborted(epoch) {
+            return Err("cancelled".into());
+        }
+        match answer {
+            Some(true) => Ok(()),
+            Some(false) => Err(nodepin::ALL_UNRESOLVED.into()),
+            None => Err("等待确认超时，已取消连接".into()),
+        }
+    }
+
+    /// The consent dialog's answer. `remember` stores the choice so the dialog never repeats.
+    pub fn answer_dns_fallback(&self, allow: bool, remember: bool) {
+        let had = self.lock().dns_fallback_offer.take().is_some();
+        if remember {
+            let settings = {
+                let mut g = self.lock();
+                g.settings.node_dns_fallback = if allow { "allow" } else { "never" }.into();
+                g.settings.clone()
+            };
+            self.save_settings(&settings);
+        }
+        let (lock, cv) = &*self.dns_fallback_answer;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(allow);
+        cv.notify_all();
+        if had || remember {
+            self.emit();
+        }
+    }
+
+    /// Disclosed domestic DoH for the missing node names only. Pins are marked Domestic so the
+    /// post-connect tunnel refresh replaces them. Says what happened — never silent.
+    fn domestic_fallback(&self) {
+        let _run = self.repin_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let missing = self.unpinned_hosts();
+        if missing.is_empty() {
+            return;
+        }
+        let doh = nodepin::DohResolver::domestic();
+        let fresh = match &self.pin_resolver {
+            Some(r) => nodepin::resolve_all(&missing, &**r),
+            None => nodepin::resolve_all(&missing, &|h: &str| doh.resolve(h)),
+        };
+        if fresh.is_empty() {
+            return;
+        }
+        let hosts = {
+            let g = self.lock();
+            Self::node_hosts(&g)
+        };
+        self.store_pins(&hosts, &fresh, nodepin::PinVia::Domestic);
+        self.toast(
+            "节点地址经国内加密 DNS 解析",
+            Some("境外加密 DNS 不可达，本次节点域名由阿里 DNS（223.5.5.5 / 223.6.6.6）解析，国内 DNS 服务商可见节点域名。连接建立后会自动经隧道重新解析替换。".into()),
+            "warn",
+        );
     }
 
     /// Start-up: pins missing for some node or older than a day → re-pin in the background.
@@ -825,13 +1042,15 @@ impl Ctl {
             .iter()
             .map(|n| {
                 let gg = geo::lookup(&n.name);
-                // latency for CF base nodes = best of base + optimized copies
-                let best = g
-                    .delays
-                    .iter()
-                    .filter(|(k, v)| **v > 0 && (*k == &n.name || k.starts_with(&format!("{}-优选", n.name))))
-                    .map(|(_, v)| *v)
-                    .min();
+                // Explicit tests measure this original tag. Do not let an optimized copy or
+                // stale background history turn its failed probe back into a successful delay.
+                let best = match g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n) {
+                    Some((_, _, ms)) => (*ms > 0).then_some(*ms),
+                    None => g.delays.iter()
+                        .filter(|(k, v)| **v > 0 && (*k == &n.name || k.starts_with(&format!("{}-优选", n.name))))
+                        .map(|(_, v)| *v)
+                        .min(),
+                };
                 let reason = Self::node_skip_reason(&g, n, &core);
                 UiNode {
                     id: n.name.clone(),
@@ -888,6 +1107,13 @@ impl Ctl {
             sources,
             test: g.test.clone(),
             tested: g.tested.clone(),
+            conn_stage: g.conn_stage.clone(),
+            test_progress: if g.test == "running" {
+                Some(TestProgress { stage: g.test_stage.clone(), done: g.test_done, total: g.test_total })
+            } else {
+                None
+            },
+            node_test: g.node_test.clone(),
             cf_ips: g.settings.cf_ips.clone(),
             prev_cf_ips: g.settings.prev_cf_ips.clone(),
             cf_tested_at: g.settings.cf_tested_at,
@@ -904,10 +1130,15 @@ impl Ctl {
             pinned_core_version: ofvpn_core::PINNED_SING_BOX_VERSION.into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             profiles: g.settings.profiles.clone(),
-            active_profile: g.settings.active_profile().map(|p| p.id.clone()),
+            active_profile: if matches!(g.conn.as_str(), "on" | "down") {
+                g.running_profile.clone()
+            } else {
+                g.settings.active_profile().map(|p| p.id.clone())
+            },
             cf_lines,
             cf_third_party,
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
+            dns_fallback_offer: g.dns_fallback_offer.clone(),
         }
     }
 
@@ -1529,7 +1760,19 @@ impl Ctl {
             g.settings.clone()
         };
         self.save_settings(&s);
-        self.after_sources_changed();
+        {
+            let mut g = self.lock();
+            let live: BTreeSet<String> = g.parsed.values().flatten().map(|n| n.name.clone()).collect();
+            g.delays.retain(|k, _| live.contains(k));
+        }
+        self.emit();
+        // While connected the switch is only real once the core runs the new config: apply
+        // synchronously so the caller's success toast / badge cannot precede the fact.
+        if matches!(self.lock().conn.as_str(), "on" | "down") {
+            let _op = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+            let epoch = self.lock().gen;
+            self.start_core(epoch).map_err(|e| UserError::from_code("SETTINGS_NOT_APPLIED", e))?;
+        }
         Ok(())
     }
 
@@ -1792,6 +2035,7 @@ impl Ctl {
             g.pins.clear();
             g.stats = Stats::default();
             g.delays.clear();
+            g.node_delays.clear();
         }
         for f in ["settings.json", "stats.json"] {
             let _ = std::fs::remove_file(self.paths.config_dir.join(f));
@@ -1887,8 +2131,8 @@ impl Ctl {
             "outbound": "direct",
         }));
         o.routing = settings.routing.clone();
-        // P0-2 takeover + DNS policy: preset ids only (validated on save, enforced by the generator
-        // and audited by the service)
+        // P0-2 takeover + DNS policy: preset ids or custom DoH URLs (validated on save, enforced
+        // by the generator and audited by the service)
         let mut traffic = settings.traffic.clone();
         if traffic.ipv6 && !self.ipv6_available() {
             traffic.ipv6 = false;
@@ -1898,8 +2142,8 @@ impl Ctl {
         o.allow_lan = traffic.allow_lan;
         o.ipv6 = traffic.ipv6;
         let dns = &settings.dns;
-        o.remote_dns = ofvpn_core::traffic::remote_preset(&dns.remote).ok_or("远端 DNS 设置无效")?.server.into();
-        o.cn_dns = ofvpn_core::traffic::cn_preset(&dns.cn).ok_or("国内 DNS 设置无效")?.server.into();
+        o.remote_dns = ofvpn_core::traffic::remote_spec(&dns.remote)?;
+        o.cn_dns = ofvpn_core::traffic::cn_spec(&dns.cn)?;
         o.fakeip = dns.fakeip;
         o.dns_hijack = dns.hijack;
         // Unpinned names are skipped by the generator; with nothing left, say why (no CN fallback).
@@ -1958,6 +2202,7 @@ impl Ctl {
             if let Err(e) = me.start_core(epoch) {
                 let u = user_error::classify_core(&e);
                 log::warn!("start_core {}: {}", u.code, u.detail);
+                me.lock().conn_stage = String::new();
                 let mut g = me.lock();
                 if g.gen != epoch || g.conn == "off" {
                     return;
@@ -1991,6 +2236,11 @@ impl Ctl {
     fn aborted(&self, epoch: u64) -> bool {
         let g = self.lock();
         g.gen != epoch || g.conn == "off"
+    }
+
+    fn set_stage(&self, s: &str) {
+        self.lock().conn_stage = s.into();
+        self.emit();
     }
 
     fn ensure_service(&self) -> Result<(), String> {
@@ -2027,7 +2277,8 @@ impl Ctl {
         if self.aborted(epoch) {
             return Err("cancelled".into());
         }
-        self.pin_missing();
+        self.set_stage("解析节点地址");
+        self.ensure_pins(epoch)?;
         // The clash_api port is picked per start. Probing by bind-then-release is a TOCTOU: any
         // process can take the port before sing-box binds it. That cannot be closed without
         // handing the socket over, so a core that never answers is retried once on a fresh port
@@ -2072,6 +2323,7 @@ impl Ctl {
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
+            self.set_stage("启动内核");
             self.ensure_service()?;
             match self.backend.call(&Request::Start { config, allow_lan: traffic.allow_lan })? {
                 Response::Status(CoreStatus { running: true, .. }) => {}
@@ -2117,6 +2369,7 @@ impl Ctl {
         }
         // System proxy only once the listener answers (never point apps at a dead port first).
         // Failing to set it fails the connect: "connected" must mean traffic is taken over.
+        self.set_stage("接管流量");
         if traffic.mode.system_proxy() {
             if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
                 if !self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy()) {
@@ -2143,7 +2396,9 @@ impl Ctl {
             }
             g.clash = Some(clash.clone());
             g.conn = "on".into();
+            g.conn_stage = String::new();
             g.applied = Some(traffic.clone());
+            g.running_profile = g.settings.active_profile().map(|p| p.id.clone());
             g.proxy_drift = false;
             if g.since.is_none() {
                 g.since = Some(now_ms());
@@ -2160,7 +2415,30 @@ impl Ctl {
         self.spawn_monitor(gen, clash.clone());
         self.spawn_traffic(gen, clash);
         self.spawn_exit_ip(gen);
+        self.spawn_tunnel_repin(gen);
         Ok(())
+    }
+
+    /// Once the tunnel is up: replace domestic fallback pins (and day-old ones) through the
+    /// tunnel — zero leak, fresh IPs. Reapply only if the usable pins actually changed.
+    fn spawn_tunnel_repin(&self, gen: u64) {
+        let need = {
+            let g = self.lock();
+            g.pins.values().any(|p| p.via == nodepin::PinVia::Domestic || now_s().saturating_sub(p.at) >= nodepin::REFRESH_AFTER)
+        };
+        if !need {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            if me.lock().gen != gen || me.lock().conn != "on" {
+                return;
+            }
+            if me.repin() && me.lock().gen == gen && matches!(me.lock().conn.as_str(), "on" | "down") {
+                me.reapply();
+            }
+        });
     }
 
     /// Regenerates the config and restarts the core with it (selection / sources / CF IPs).
@@ -2197,9 +2475,11 @@ impl Ctl {
             let applied = g.applied.clone();
             g.gen += 1;
             g.conn = "off".into();
+            g.conn_stage = String::new();
             g.since = None;
             g.active = None;
             g.exit_ip = None;
+            g.running_profile = None;
             g.clash = None;
             g.applied = None;
             g.proxy_drift = false;
@@ -2373,6 +2653,11 @@ impl Ctl {
             std::thread::spawn(move || {
                 me.apply_selection(&c);
                 me.emit();
+                // the exit changed with the line: refresh what websites see (FR07)
+                let gen = me.lock().gen;
+                if matches!(me.lock().conn.as_str(), "on" | "down") {
+                    me.spawn_exit_ip(gen);
+                }
             });
         }
         self.emit();
@@ -2384,6 +2669,8 @@ impl Ctl {
         std::thread::spawn(move || {
             let mut fails = 0;
             let mut tick = 0u64;
+            let mut isp_fails = 0u32;
+            let mut active_changed = false;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
                 if me.lock().gen != gen {
@@ -2407,8 +2694,15 @@ impl Ctl {
                     match delays {
                         Ok(d) => {
                             fails = 0;
-                            // urltest delays of the active member: all members failing → down
-                            let auto_alive = active.as_ref().and_then(|a| d.get(a)).map(|v| *v > 0);
+                            // Health focuses on the ACTIVE line: urltest history when it is an
+                            // auto member, a direct probe otherwise (manual lines have no history).
+                            // "Some other line is fine" must not mask a dead manual line (FR06).
+                            let active_alive = match active.as_ref().and_then(|a| d.get(a)).map(|v| *v > 0) {
+                                Some(v) => Some(v),
+                                None => active.as_ref()
+                                    .and_then(|a| clash.proxy_delay(a, "https://www.gstatic.com/generate_204", 2500).ok())
+                                    .map(|ms| ms > 0),
+                            };
                             if let Some(a) = &active {
                                 if g.active.as_ref().is_some_and(|p| p != a) && g.settings.selected.is_none() {
                                     let from = g.active.clone().unwrap_or_default();
@@ -2430,12 +2724,10 @@ impl Ctl {
                                     g.stats.add_group_secs(&grp, 3);
                                 }
                             }
-                            let any_ok = d.values().any(|v| *v > 0);
-                            let tested = d.values().any(|v| *v > 0) || tick > 3;
-                            if tested && !any_ok && auto_alive == Some(false) && g.conn == "on" {
+                            if active_alive == Some(false) && g.conn == "on" {
                                 g.conn = "down".into();
                                 down_toast = true;
-                            } else if any_ok && g.conn == "down" && !g.settings.isp.enabled {
+                            } else if active_alive == Some(true) && g.conn == "down" && !g.settings.isp.enabled {
                                 g.conn = "on".into();
                                 up_toast = true;
                             }
@@ -2454,8 +2746,42 @@ impl Ctl {
                     }
                     if g.active != active {
                         g.active = active;
+                        active_changed = true;
                         changed = true;
                     }
+                }
+                // ISP exit: periodic re-probe recovers (or pauses) without a reconnect (FR06).
+                if me.lock().settings.isp.enabled && tick.is_multiple_of(20) {
+                    let agent = me.exit_agent();
+                    match me.probe_exit_once(&agent) {
+                        Some(ip) => {
+                            let mut g = me.lock();
+                            if g.gen == gen {
+                                g.exit_ip = Some(ip);
+                                isp_fails = 0;
+                                if g.conn == "down" {
+                                    g.conn = "on".into();
+                                    up_toast = true;
+                                }
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            let mut g = me.lock();
+                            if g.gen == gen {
+                                isp_fails += 1;
+                                if isp_fails >= 2 && g.conn == "on" {
+                                    g.conn = "down".into();
+                                    down_toast = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // A switch (manual or failover) changes the exit: re-probe what websites see (FR07).
+                if active_changed && matches!(me.lock().conn.as_str(), "on" | "down") {
+                    me.spawn_exit_ip(gen);
                 }
                 if down_toast {
                     let pin = matches!(
@@ -2505,39 +2831,46 @@ impl Ctl {
         });
     }
 
+    /// 仅系统代理 mode: this process's own sockets do NOT go through the tunnel (only apps
+    /// that honour the system proxy do), so a direct probe would report the real local IP
+    /// as the "exit". Probe through our loopback listener instead. In TUN mode the route is
+    /// taken over at the IP layer and a direct probe is correct.
+    fn exit_agent(&self) -> ureq::Agent {
+        let via_proxy = {
+            let g = self.lock();
+            g.applied.as_ref().filter(|a| a.mode.system_proxy()).map(|a| a.proxy_port)
+        };
+        match via_proxy.and_then(|p| ureq::Proxy::new(format!("http://127.0.0.1:{p}")).ok()) {
+            Some(proxy) => ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).proxy(proxy).build(),
+            None => ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).build(),
+        }
+    }
+
+    fn probe_exit_once(&self, agent: &ureq::Agent) -> Option<String> {
+        let r = agent.get("https://checkip.amazonaws.com/").call().ok()?;
+        let ip = r.into_string().ok()?.trim().to_string();
+        ip.parse::<std::net::IpAddr>().is_ok().then_some(ip)
+    }
+
     /// Exit IP through the tunnel (checkip.amazonaws.com is not on Cloudflare, so it is not
     /// affected by the speed-test bypass rule). With ISP exit enabled, failure = down.
     fn spawn_exit_ip(&self, gen: u64) {
         let me = self.clone();
         std::thread::spawn(move || {
-            // 仅系统代理 mode: this process's own sockets do NOT go through the tunnel (only apps
-            // that honour the system proxy do), so a direct probe would report the real local IP
-            // as the "exit". Probe through our loopback listener instead. In TUN mode the route is
-            // taken over at the IP layer and a direct probe is correct.
-            let via_proxy = {
-                let g = me.lock();
-                g.applied.as_ref().filter(|a| a.mode.system_proxy()).map(|a| a.proxy_port)
-            };
-            let agent = match via_proxy.and_then(|p| ureq::Proxy::new(format!("http://127.0.0.1:{p}")).ok()) {
-                Some(proxy) => ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).proxy(proxy).build(),
-                None => ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).build(),
-            };
+            let agent = me.exit_agent();
             for attempt in 0..3 {
                 std::thread::sleep(Duration::from_secs(if attempt == 0 { 1 } else { 4 }));
                 if me.lock().gen != gen {
                     return;
                 }
-                if let Ok(r) = agent.get("https://checkip.amazonaws.com/").call() {
-                    let ip = r.into_string().unwrap_or_default().trim().to_string();
-                    if ip.parse::<std::net::IpAddr>().is_ok() {
-                        let mut g = me.lock();
-                        if g.gen == gen {
-                            g.exit_ip = Some(ip);
-                        }
-                        drop(g);
-                        me.emit();
-                        return;
+                if let Some(ip) = me.probe_exit_once(&agent) {
+                    let mut g = me.lock();
+                    if g.gen == gen {
+                        g.exit_ip = Some(ip);
                     }
+                    drop(g);
+                    me.emit();
+                    return;
                 }
             }
             let isp = {
@@ -2560,14 +2893,130 @@ impl Ctl {
 
     // ── speed test ──
 
+    fn node_test_targets(g: &Inner) -> Vec<Node> {
+        let core = CoreVersion::parse(&g.settings.core_version)
+            .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        Self::all_nodes(g).into_iter().filter(|n| Self::node_skip_reason(g, n, &core).is_none()).collect()
+    }
+
+    fn node_test_current(g: &Inner, epoch: u64, clash: &Arc<ClashClient>, cancel: &Arc<AtomicBool>) -> bool {
+        g.gen == epoch && matches!(g.conn.as_str(), "on" | "down")
+            && g.clash.as_ref().is_some_and(|c| Arc::ptr_eq(c, clash))
+            && g.test_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, cancel))
+    }
+
+    /// Measures original outbounds through the running core, without changing selection or CF IPs.
+    pub fn test_nodes(&self, id: Option<String>) -> Result<(), UserError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (clash, nodes, epoch) = {
+            let mut g = self.lock();
+            if !matches!(g.conn.as_str(), "on" | "down") || g.clash.is_none() {
+                return Err(code("NOT_CONNECTED", "node delay requires a running Clash API"));
+            }
+            if g.test == "running" || g.node_test.is_some() {
+                return Err(logged(UserError { code: "TEST_BUSY", msg: "正在测速，请等待完成或先取消".into(), detail: "a speed test is already running".into() }));
+            }
+            let mut nodes = Self::node_test_targets(&g);
+            if let Some(id) = id {
+                nodes.retain(|n| n.name == id);
+                if nodes.is_empty() {
+                    return Err(logged(UserError { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表".into(), detail: "node missing or skipped".into() }));
+                }
+            }
+            if nodes.is_empty() {
+                return Err(code("NO_USABLE_LINES", "no eligible node to test"));
+            }
+            g.node_test = Some(NodeTestProgress { pending: nodes.iter().map(|n| n.name.clone()).collect(), done: 0, total: nodes.len() });
+            g.test_cancel = Some(cancel.clone());
+            (g.clash.clone().unwrap(), nodes, g.gen)
+        };
+        self.emit();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let failed = std::sync::atomic::AtomicUsize::new(0);
+            let api_failed = AtomicBool::new(false);
+            let stale = AtomicBool::new(false);
+            for chunk in nodes.chunks(8) {
+                if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) || stale.load(Ordering::Relaxed) { break; }
+                std::thread::scope(|scope| {
+                    for node in chunk {
+                        let (me, clash, cancel, failed, api_failed, stale) = (&me, &clash, &cancel, &failed, &api_failed, &stale);
+                        scope.spawn(move || {
+                            if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) { return; }
+                            {
+                                let g = me.lock();
+                                if !Self::node_test_current(&g, epoch, clash, cancel)
+                                    || !Self::node_test_targets(&g).iter().any(|live| live == node) {
+                                    stale.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                            let ms = match clash.proxy_delay(&node.name, "https://www.gstatic.com/generate_204", 5000) {
+                                Ok(ms) => ms,
+                                // sing-box reports an outbound URL-test timeout as HTTP 504.
+                                // Transport, authentication, malformed JSON and other server errors
+                                // say nothing about the line, even when /version still responds.
+                                Err(ofvpn_core::error::Error::Http(ref message))
+                                    if message == "clash api HTTP 504" && clash.alive() => 0,
+                                Err(_) => {
+                                    api_failed.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            };
+                            {
+                                let mut g = me.lock();
+                                if cancel.load(Ordering::Relaxed) { return; }
+                                if !Self::node_test_current(&g, epoch, clash, cancel)
+                                    || !Self::node_test_targets(&g).iter().any(|live| live == node) {
+                                    stale.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                                g.node_delays.insert(node.name.clone(), (epoch, node.clone(), ms));
+                                if ms == 0 { failed.fetch_add(1, Ordering::Relaxed); }
+                                if let Some(p) = &mut g.node_test {
+                                    p.pending.retain(|id| id != &node.name);
+                                    p.done += 1;
+                                }
+                            }
+                            me.emit();
+                        });
+                    }
+                });
+            }
+            let (cancelled, done) = {
+                let mut g = me.lock();
+                if !g.test_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) { return; }
+                if !Self::node_test_current(&g, epoch, &clash, &cancel) { stale.store(true, Ordering::Relaxed); }
+                let done = g.node_test.take().map_or(0, |p| p.done);
+                g.test_cancel = None;
+                (cancel.load(Ordering::Relaxed), done)
+            };
+            if cancelled {
+                me.toast("已取消线路测速", Some(format!("已保留 {done} 条已完成结果，未完成线路保持原样")), "warn");
+            } else if stale.load(Ordering::Relaxed) {
+                me.toast("线路测速已停止", Some(format!("连接或线路已变化，过期结果已忽略；已保留 {done} 条已完成结果")), "warn");
+            } else if api_failed.load(Ordering::Relaxed) {
+                me.toast("线路测速已停止", Some(format!("连接组件的测速接口不可达或响应异常，无法判断线路好坏；已保留 {done} 条已完成结果，其余保持原样")), "warn");
+            } else {
+                let failed = failed.load(Ordering::Relaxed);
+                me.toast("线路测速完成", Some(format!("已完成 {done} 条线路，{failed} 条未测通")), if failed > 0 { "warn" } else { "ok" });
+            }
+            me.emit();
+        });
+        Ok(())
+    }
+
     pub fn run_test(&self) {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut g = self.lock();
-            if g.test == "running" {
+            if g.test == "running" || g.node_test.is_some() {
+                drop(g);
+                self.toast("正在测速，请等待完成或先取消", None, "warn");
                 return;
             }
             g.test = "running".into();
+            g.node_delays.clear();
             g.tested.clear();
             g.test_cancel = Some(cancel.clone());
         }
@@ -2599,7 +3048,7 @@ impl Ctl {
         });
     }
 
-    /// 取消测速: the running test stops taking new addresses and its result is discarded.
+    /// Cancels the current test: line latency keeps completed results; CF keeps its existing policy.
     pub fn cancel_test(&self) {
         if let Some(c) = &self.lock().test_cancel {
             c.store(true, Ordering::Relaxed);
@@ -2612,6 +3061,13 @@ impl Ctl {
             let own_url = g.settings.source(OWN).map(|_| ());
             (g.clash.clone(), Self::all_nodes(&g), g.settings.cf_selection(), own_url, g.test_cancel.clone())
         };
+        {
+            let mut g = self.lock();
+            g.test_stage = "nodes".into();
+            g.test_done = 0;
+            g.test_total = nodes.len();
+        }
+        self.emit();
         let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
         // 1) node latency
         if let Some(c) = &clash {
@@ -2619,6 +3075,7 @@ impl Ctl {
                 let mut g = self.lock();
                 g.delays.extend(d);
                 g.tested = nodes.iter().map(|n| n.name.clone()).collect();
+                g.test_done = g.tested.len();
             }
             self.emit();
         } else {
@@ -2649,11 +3106,13 @@ impl Ctl {
                         g.delays.insert(k.clone(), v.unwrap_or(0));
                         g.tested.push(k);
                     }
+                    g.test_done = g.tested.len();
                 }
                 self.emit();
             }
             let mut g = self.lock();
             g.tested = nodes.iter().map(|n| n.name.clone()).collect();
+            g.test_done = g.tested.len();
         }
         // 2) Cloudflare optimized IPs (own CF nodes only)
         let has_cf = nodes.iter().any(|n| n.is_own() && sel.is_cf(n));
@@ -2664,7 +3123,20 @@ impl Ctl {
             return Err("cancelled".into());
         }
         let ranges = cfip::bundled_ranges();
-        let opts = SpeedtestOptions { cancel: cancel.clone(), ..SpeedtestOptions::default() };
+        let me2 = self.clone();
+        let opts = SpeedtestOptions {
+            cancel: cancel.clone(),
+            progress: Some(Arc::new(move |stage, done, total| {
+                {
+                    let mut g = me2.lock();
+                    g.test_stage = stage.into();
+                    g.test_done = done;
+                    g.test_total = total;
+                }
+                me2.emit();
+            })),
+            ..SpeedtestOptions::default()
+        };
         let results = cfip::speedtest(&ranges, &opts);
         if cancelled() {
             return Err("cancelled".into());

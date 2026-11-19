@@ -1,6 +1,4 @@
-/** Approved user-facing sentences. Keep these exact. */
-
-export const DOWN_COPY = '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。';
+export const DOWN_COPY = '连接中断时，断开 ofVPN 可改用本地网络上网。';
 export const DISCONNECT_ASK = '断开后会用本地网络直接上网';
 /** Sentinel for the automatic-selection row. Never sent as a line id. */
 export const AUTO_ID = '__auto__';

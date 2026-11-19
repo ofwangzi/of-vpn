@@ -5,7 +5,7 @@ export type Group = string;
 export const GROUPS: Group[] = ['CF WS', 'CF gRPC', 'Hysteria2', 'REALITY'];
 
 export interface Node {
-  id: string; city: string; group: Group; ms: number | null; exit: string; geo: [number, number];
+  id: string; name: string; city: string; proto: string; group: Group; ms: number | null; exit: string; geo: [number, number];
   skipped?: boolean; skipReason?: string | null;
 }
 
@@ -18,7 +18,7 @@ export interface Source {
   enabled: boolean; auto: boolean; allowInsecure: boolean; skipped?: string; insecureCount: number; lastError: string | null;
 }
 export interface ExtNode {
-  id: string; src: string; city: string; proto: string; ms: number | null; exit: string; geo: [number, number];
+  id: string; name: string; src: string; city: string; proto: string; ms: number | null; exit: string; geo: [number, number];
   insecure?: boolean; skipped?: boolean; skipReason?: string | null;
 }
 

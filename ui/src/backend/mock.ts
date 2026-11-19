@@ -27,7 +27,7 @@ if (typeof document !== 'undefined') {
 const own = (id: string, city: string, group: string, ms: number, geo: [number, number]): UiNode =>
   ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, geo, src: 'own', insecure: false, skipped: false, skipReason: null });
 const ext = (id: string, src: string, city: string, proto: string, ms: number, geo: [number, number], insecure = false): UiNode =>
-  ({ id, name: city, city, group: proto, proto, ms, geo, src, insecure, skipped: false, skipReason: null });
+  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, geo, src, insecure, skipped: false, skipReason: null });
 
 const OWN_NODES: UiNode[] = [
   own('lax-r', '洛杉矶', 'REALITY', 42, [-118.2, 34.0]), own('chi-r', '芝加哥', 'REALITY', 58, [-87.6, 41.9]),
@@ -82,6 +82,10 @@ const state: AppState = {
   isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
+  dnsFallbackOffer: q.get('dnsfall') === '1' ? { hosts: 3 } : null,
+  connStage: '',
+  testProgress: null,
+  nodeTest: null,
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
   profiles: [], activeProfile: null,
   cfThirdParty: 1,
@@ -242,7 +246,7 @@ const MOCK_CONNS: UiConn[] = [
 function mockConns(): UiConn[] { return MOCK_CONNS.filter(c => !CLOSED.has(c.id)).map(c => ({ ...c })); }
 
 /** 日志 page demo data (the real tail comes from the service). */
-const LOG_PATH = 'C:\\ProgramData\\ofVPN\\core-data\\service.log';
+const LOG_PATH = 'C:\\Program Files\\ofVPN\\core-data\\service.log';
 const MOCK_LOG: string[] = [
   '2026-11-15 09:12:03Z INFO  ofvpn_service: ofVPN service 0.2.0 starting',
   '2026-11-15 09:12:03Z INFO  ofvpn_service::pipe: listening on \\\\.\\pipe\\ofvpn-core',
@@ -315,7 +319,33 @@ export const api: Api = {
   connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
   disconnect: async () => { state.conn = 'off'; state.since = null; syncApplied(); push(); },
   cancelTest: async () => { testCancelled = true; },
+  testNodes: async id => {
+    if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');
+    if (state.conn !== 'on' && state.conn !== 'down') throw new Error('请先连接，再测试线路延迟');
+    const targets = state.nodes.filter(n => !n.skipped && (id === undefined || n.id === id));
+    if (!targets.length) throw new Error('没有可测试的线路');
+    const progress = { pending: targets.map(n => n.id), done: 0, total: targets.length };
+    state.nodeTest = progress; testCancelled = false; push();
+    let failed = 0;
+    for (const n of targets) {
+      await wait(500);
+      if (testCancelled || (state.conn !== 'on' && state.conn !== 'down')) {
+        state.nodeTest = null; push();
+        toast({ title: '线路测速已停止', description: '已保留完成的延迟结果', tone: 'warn' });
+        return;
+      }
+      if (state.nodes.includes(n) && !n.skipped) {
+        n.ms = q.get('nodefail') === n.id ? null : Math.max(1, (n.ms ?? 40) + 4);
+        if (n.ms === null) failed++;
+      }
+      progress.pending = progress.pending.filter(p => p !== n.id);
+      progress.done++; push();
+    }
+    state.nodeTest = null; push();
+    toast({ title: '线路延迟测试完成', description: failed ? `${failed} 条未测通，请重试或检查线路` : `已更新 ${targets.length} 条线路`, tone: failed ? 'warn' : 'ok' });
+  },
   runTest: async () => {
+    if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');
     state.test = 'running'; state.tested = []; testCancelled = false; push();
     const own = state.nodes.filter(n => n.src === 'own');
     for (const n of own) {
@@ -408,6 +438,7 @@ export const api: Api = {
   clipboardDismiss: async () => {},
   acceptLink: async () => { state.linkOffer = null; push(); return { format: '订阅地址', ok: 8, protos: [['vless', 8]], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: 'sub.example.com' }; },
   dismissLink: async () => { state.linkOffer = null; push(); },
+  answerDnsFallback: async () => { state.dnsFallbackOffer = null; push(); },
   openMain: async () => {},
   hideWindow: async () => {},
   quitApp: async () => {},
@@ -436,7 +467,7 @@ export const api: Api = {
 /** mock-only demo hooks (DemoPanel / screenshot automation) */
 export const demo: Demo | null = {
   samples: SAMPLE_INPUT,
-  setConn: (c: AppState['conn']) => { state.conn = c; syncApplied(); if (c === 'down') toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
+  setConn: (c: AppState['conn']) => { state.conn = c; syncApplied(); push(); },
   ispFail: () => { state.conn = 'down'; toast({ title: '所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。', tone: 'bad' }); push(); },
   toast,
   traffic: (up: number, down: number) => emit('traffic', { up, down }),

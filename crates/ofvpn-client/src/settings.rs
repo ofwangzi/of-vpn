@@ -181,6 +181,11 @@ pub struct Settings {
     pub traffic: TrafficSettings,
     /// DNS policy: remote / CN resolver presets, fake IP, hijack (P0-2). Presets only.
     pub dns: DnsSettings,
+    /// Node-name resolution when every foreign DoH endpoint is unreachable: "ask" (default,
+    /// one-time consent dialog) | "allow" (disclosed domestic DoH, node names only) | "never"
+    /// (refuse to connect). Set by the consent dialog's "remember" or by the user in settings.
+    #[serde(default = "default_node_dns_fallback")]
+    pub node_dns_fallback: String,
     /// Saved 配置方案. Which one is in effect is derived by matching, not stored: see
     /// [`Settings::active_profile`].
     pub profiles: Vec<Profile>,
@@ -192,6 +197,7 @@ pub struct Settings {
 }
 
 fn default_ui_style() -> String { "win11".into() }
+fn default_node_dns_fallback() -> String { "ask".into() }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -215,6 +221,7 @@ impl Default for Settings {
             routing: Routing::default(),
             traffic: TrafficSettings::default(),
             dns: DnsSettings::default(),
+            node_dns_fallback: "ask".into(),
             profiles: Vec::new(),
             last_listen: None,
         }
@@ -223,7 +230,7 @@ impl Default for Settings {
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns"];
+    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -266,6 +273,9 @@ impl Settings {
         if self.ui_style != "classic" && self.ui_style != "win11" {
             self.ui_style = "win11".into();
         }
+        if !["ask", "allow", "never"].contains(&self.node_dns_fallback.as_str()) {
+            self.node_dns_fallback = "ask".into();
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -302,6 +312,9 @@ impl Settings {
         }
         if !["auto", "none", "only"].contains(&s.cf_mode.as_str()) {
             return Err("bad cfMode".into());
+        }
+        if !["ask", "allow", "never"].contains(&s.node_dns_fallback.as_str()) {
+            return Err("bad nodeDnsFallback".into());
         }
         if ofvpn_core::version::CoreVersion::parse(&s.core_version).is_none() {
             return Err("bad coreVersion".into());

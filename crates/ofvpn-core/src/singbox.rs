@@ -39,6 +39,8 @@ const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP];
 
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
+/// Preset-IP DoH used only to resolve a custom remote provider's hostname, inside the tunnel.
+pub const DNS_REMOTE_BOOT: &str = "dns-remote-boot";
 pub const DNS_FAKEIP: &str = "dns-fakeip";
 /// Warning text (after "node 'x': skipped: ") for a node whose server name has no pin.
 pub const UNPINNED: &str = "server name not resolved through foreign encrypted DNS";
@@ -343,11 +345,30 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         let listen = if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
         inbounds.push(json!({ "type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": port }));
     }
-    let mut dns_servers = vec![
-        json!({ "type": "https", "tag": DNS_REMOTE, "server": opts.remote_dns, "detour": TAG_PROXY }),
-        // Direct by design, only for domains the CN split rule matches (they go direct anyway).
-        json!({ "type": "https", "tag": DNS_CN, "server": opts.cn_dns }),
-    ];
+    let remote_custom = opts.remote_dns.starts_with("https://");
+    let cn_custom = opts.cn_dns.starts_with("https://");
+    let mut dns_servers = Vec::new();
+    if remote_custom {
+        dns_servers.push(json!({ "type": "https", "tag": DNS_REMOTE_BOOT, "server": "1.1.1.1", "detour": TAG_PROXY }));
+    }
+    let mut remote = json!({ "type": "https", "tag": DNS_REMOTE, "detour": TAG_PROXY });
+    if remote_custom {
+        remote["server_url"] = json!(opts.remote_dns);
+        remote["domain_resolver"] = json!({ "server": DNS_REMOTE_BOOT });
+    } else {
+        remote["server"] = json!(opts.remote_dns);
+    }
+    dns_servers.push(remote);
+    // Direct by design, only for domains the CN split rule matches (they go direct anyway).
+    // A custom CN provider's hostname resolves through the tunnel, never through itself.
+    let mut cn = json!({ "type": "https", "tag": DNS_CN });
+    if cn_custom {
+        cn["server_url"] = json!(opts.cn_dns);
+        cn["domain_resolver"] = json!({ "server": DNS_REMOTE });
+    } else {
+        cn["server"] = json!(opts.cn_dns);
+    }
+    dns_servers.push(cn);
     if opts.fakeip {
         let mut fake = json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15" });
         if opts.ipv6 {
@@ -396,12 +417,13 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
     if o.allow_lan && o.mixed_port.is_none() {
         return Err(Error::Invalid("allow_lan needs the local proxy listener".into()));
     }
-    // DNS servers come from the fixed presets only (by IP: nothing to resolve to reach them)
-    if !traffic::is_remote_server(&o.remote_dns) {
-        return Err(Error::Invalid(format!("remote DNS {} is not one of the presets", o.remote_dns)));
+    // Preset IPs need no resolution; custom URLs must be valid HTTPS DoH endpoints and are
+    // bootstrapped through in-tunnel resolvers (see generate / audit_dns).
+    if !traffic::is_remote_server(&o.remote_dns) && traffic::normalize_doh_url(&o.remote_dns).is_err() {
+        return Err(Error::Invalid(format!("remote DNS {} is not a preset or a valid DoH URL", o.remote_dns)));
     }
-    if !traffic::is_cn_server(&o.cn_dns) {
-        return Err(Error::Invalid(format!("CN DNS {} is not one of the presets", o.cn_dns)));
+    if !traffic::is_cn_server(&o.cn_dns) && traffic::normalize_doh_url(&o.cn_dns).is_err() {
+        return Err(Error::Invalid(format!("CN DNS {} is not a preset or a valid DoH URL", o.cn_dns)));
     }
     Ok(())
 }

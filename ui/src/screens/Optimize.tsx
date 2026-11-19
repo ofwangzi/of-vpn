@@ -6,10 +6,12 @@
 //     rest are listed with the reason instead of silently disappearing;
 //   * how much — the address the line uses today vs rank 1, both a direct TCP connect to :443, so
 //     the two numbers are the same leg 优选 IP replaces and the difference is real.
+import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
 import type { UiCfLine } from '../backend';
+import { MiniSwitch, UploadKeyField } from '../ui/Subs';
 import { Tip } from '../ui/shared';
-import { Panel } from '../ui/Win';
+import { Panel, Row as SettingRow } from '../ui/Win';
 
 const fmtAgo = (secs: number | null): string => {
   if (!secs) return '还没测过';
@@ -91,12 +93,12 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
 }
 
 export default function Optimize() {
-  const { cfLines, cfThirdParty, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, rCtrl } = useApp();
+  const { cfLines, cfThirdParty, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, testProgress, nodeTest, rCtrl, t, schedule, setSchedule, syncSub, setSyncSub, hasUploadKey, toast } = useApp();
   const active = cfLines.filter(l => l.active);
   const max = Math.max(1, ...cfLines.map(l => l.baseMs ?? 0));
-  const measured = active.filter(l => l.bestMs !== null);
-  const faster = measured.filter(l => (l.bestMs ?? 0) < (l.baseMs ?? 0)).length;
-  const slower = measured.length - faster;
+  const measured = active.filter(l => l.bestMs !== null && l.baseMs !== null && l.baseMs > 0);
+  const faster = measured.filter(l => l.bestMs! < l.baseMs!).length;
+  const slower = measured.filter(l => l.bestMs! > l.baseMs!).length;
   const avgPct = measured.length
     ? Math.round(measured.reduce((a, l) => a + (l.baseMs ? (1 - (l.bestMs ?? 0) / l.baseMs) : 0), 0) / measured.length * 100)
     : null;
@@ -106,11 +108,19 @@ export default function Optimize() {
       <div className="flex h-9 items-center justify-between gap-3">
         <h1 className="page-title">优选 IP</h1>
         <div className="flex items-center gap-3">
-          <span className="text-[11.5px] text-[var(--muted)]">上次测速 {fmtAgo(cfTestedAt)}</span>
+          <span className="text-[11.5px] text-[var(--muted)]" data-testid="cf-progress">
+            {test === 'running' && testProgress
+              ? testProgress.stage === 'nodes'
+                ? `线路延迟 ${testProgress.done}/${testProgress.total}`
+                : testProgress.stage === 'latency'
+                  ? `地址段握手 ${testProgress.done}/${testProgress.total}`
+                  : `下载排名 ${testProgress.done}/${testProgress.total}`
+              : `上次测速 ${fmtAgo(cfTestedAt)}`}
+          </span>
           <Tip content={test === 'running' ? '停下来，已经测到的结果不会保存' : '测一遍 Cloudflare 官方地址段，挑最快的 5 个'}>
-            <button type="button" onClick={test === 'running' ? cancelTest : runTest}
-              className={`${test === 'running' ? 'btn' : 'btn-accent'} h-7 text-[12px]`} data-testid="cf-run">
-              {test === 'running' ? '取消测速' : '立即测速'}
+            <button type="button" onClick={test === 'running' ? cancelTest : runTest} disabled={nodeTest !== null}
+              className={`${test === 'running' ? 'btn' : 'btn-accent'} h-7 text-[12px] disabled:cursor-not-allowed disabled:opacity-50`} data-testid="cf-run">
+              {nodeTest ? '线路测速中' : test === 'running' ? '取消测速' : '立即测速'}
             </button>
           </Tip>
         </div>
@@ -118,7 +128,7 @@ export default function Optimize() {
 
       <Panel title={`选中的地址 · 前 ${Math.max(cfIps.length, 5)}`} right={
         <span className="text-[11.5px] text-[var(--muted)]">
-          {cfMode === 'none' ? '优选已关闭' : '按下载速度排，第 1 个最快'}
+          {cfMode === 'none' ? '优选已关闭' : '按本次下载测试结果排序'}
         </span>
       }>
         {cfIps.length ? <IpList /> : (
@@ -127,16 +137,14 @@ export default function Optimize() {
           </div>
         )}
         <div className="mt-2 border-t border-[var(--line)] pt-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
-          测速是拿本机直连 <span className="mono">:443</span> 的握手时间，再做一次小文件下载排名。
-          符合条件的线路会按这 5 个地址各复制一条，名字后面加 <span className="mono">-优选1…5</span>，
-          自动选线时挑最快的用。「连接」页里能看到当前走的是哪一条。
+          为支持的自建线路寻找表现更好的连接地址，原始线路仍会保留。测试结果不代表完整线路的下载速度。
         </div>
       </Panel>
 
       <Panel title="哪些线路会用到" right={
         <span className="text-[11.5px] text-[var(--muted)]" data-testid="cf-summary">
           {active.length} 条生效
-          {measured.length ? ` · 平均快 ${avgPct ?? 0}%` : ''}
+          {avgPct !== null ? avgPct === 0 ? ' · 本次平均耗时基本持平' : ` · 本次平均耗时${avgPct > 0 ? '减少' : '增加'} ${Math.abs(avgPct)}%` : ''}
         </span>
       }>
         {cfLines.length ? (
@@ -148,7 +156,7 @@ export default function Optimize() {
         )}
         {cfThirdParty > 0 && (
           <div className="border-t border-[var(--line)] pt-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
-            另外 {cfThirdParty} 条第三方订阅的线路形状也符合，但优选只在自有订阅上生效，不会改动别人的线路。
+            另有 {cfThirdParty} 条第三方线路符合条件；当前仅优化自建订阅。
           </div>
         )}
       </Panel>
@@ -171,17 +179,43 @@ export default function Optimize() {
             ))}
           </div>
         </div>
-        <div className="border-t border-[var(--line)] pt-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
-          只有「自有订阅 + VLESS + TLS + WS/gRPC + 域名服务端」的线路能换 IP：优选换的是域名解析出来的那个
-          Cloudflare 边缘地址，服务端写死 IP、或者用 REALITY / Hysteria2 的线路没有这个可换的地址。
-          {measured.length > 0 && <> 这次测了 {measured.length} 条：{faster} 条变快{slower ? `，${slower} 条变慢` : ''}。</>}
+        <div className="border-t border-[var(--line)] pt-2 text-[12px] leading-relaxed text-[var(--muted)]">
+          {measured.length > 0 ? <>本次对比 {measured.length} 条线路：{faster} 条连接耗时减少，{slower} 条增加，其余基本持平。</> : '开始优选后，可在上方查看每条线路的适用情况和本次测试结果。'}
         </div>
       </Panel>
 
-      <div className="px-0.5 text-[11.5px] leading-relaxed text-[var(--muted)]">
-        对比口径：同一条线路，「域名现在解析到的地址」和「第 1 个优选地址」各做一次直连 :443 握手，取较快的一次。
-        两个数字走的是同一段路，所以差值就是优选真正带来的变化；线路不是 443 端口时不做对比（那一段会经过隧道，数字没有可比性）。
-      </div>
+      <Panel title="自动优选">
+        <SettingRow label="定时测速" hint="定时在 Cloudflare 官方地址段中测速，更新本机的优选结果。">
+          <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={rCtrl} glideDuration={200} popDuration={180} rememberPosition align="right" menuWidth={140}
+            options={[{ value: 'off', label: '关闭' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }]}
+            accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel="定时测速" />
+        </SettingRow>
+      </Panel>
+
+      <Panel title="更新自建订阅">
+        <SettingRow label="上传优选结果" hint="开启后，会上传结果并写入自建订阅，仅更新其中符合条件的线路。">
+          <MiniSwitch checked={syncSub} label="上传优选结果" onChange={v => {
+            if (v && !hasUploadKey) {
+              toast({ title: '还没有上传密钥', description: '先在下面保存上传密钥', tone: 'warn' });
+              return;
+            }
+            setSyncSub(v);
+          }} />
+        </SettingRow>
+        <div className="border-t border-[var(--line)] py-2">
+          <Tip content="管理员给你的密钥，用来上传自建订阅的优选结果"><span className="mb-1.5 block text-[length:var(--fs-body)]">上传密钥</span></Tip>
+          <UploadKeyField />
+        </div>
+      </Panel>
+
+      <details className="px-0.5 text-[12px] leading-relaxed text-[var(--muted)]" data-testid="cf-method">
+        <summary className="cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent)]">测试方法与适用线路</summary>
+        <div className="mt-[8px] space-y-[8px]">
+          <p>本机直接测试 Cloudflare 官方地址的连接耗时，再用小文件下载结果排序。测试结果会随当前网络变化，不代表完整线路的访问表现。</p>
+          <p>仅支持自建订阅中以域名连接的 VLESS + TLS + WS/gRPC 线路。固定 IP、REALITY 和 Hysteria2 线路不适用。符合条件的线路会生成名称带“优选1…5”的副本，原始线路保留。</p>
+          <p>线路对比使用原始地址和第 1 个优选地址的直连 443 端口连接耗时；非 443 端口不参与对比。此对比不测完整代理路径，也不能证明实际网页或下载一定更快。</p>
+        </div>
+      </details>
     </div>
   );
 }

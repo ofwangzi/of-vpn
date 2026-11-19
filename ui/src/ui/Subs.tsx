@@ -53,16 +53,19 @@ function Traffic({ s }: { s: Source }) {
   );
 }
 
-/** 上传密钥：只写不读，放在高级里。 */
+/** 上传密钥：只写不读，在优选 IP 页的「结果同步」中管理。 */
 export function UploadKeyField() {
-  const { hasUploadKey, saveUploadKey, toast } = useApp();
+  const { hasUploadKey, saveUploadKey, toast, askConfirm } = useApp();
   const [v, setV] = useState('');
   return (
     <div className="flex w-full items-center gap-2">
       <input type="password" value={v} onChange={e => setV(e.target.value)} placeholder={hasUploadKey ? '上传密钥已保存（重新输入可替换）' : '粘贴管理员给你的上传密钥'} autoComplete="off" spellCheck={false}
         className="fld mono h-8 min-w-0 flex-1 px-2.5 text-[12px] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
       <Tip content="把密钥安全保存在这台电脑上"><Btn disabled={!v} onClick={async () => { if (await saveUploadKey(v.trim())) { setV(''); toast({ title: '上传密钥已保存', tone: 'ok' }); } }}>保存</Btn></Tip>
-      {hasUploadKey && <Tip content="删掉已保存的上传密钥"><Btn onClick={async () => { if (await saveUploadKey(null)) toast({ title: '上传密钥已删除', tone: 'warn' }); }}>删除</Btn></Tip>}
+      {hasUploadKey && <Tip content="删掉已保存的上传密钥"><Btn onClick={async () => {
+        if (!(await askConfirm('删除已保存的上传密钥？删除后「同步到订阅」会停摆，直到重新保存密钥。', '删除'))) return;
+        if (await saveUploadKey(null)) toast({ title: '上传密钥已删除', tone: 'warn' });
+      }}>删除</Btn></Tip>}
     </div>
   );
 }
@@ -119,51 +122,80 @@ export function SourceCard({ s }: { s: Source }) {
   const { t, patchSource, removeSource, refreshSource, toast, askConfirm } = useApp();
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = `source-details-${s.id}`;
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: 4,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.surface, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
   return (
-    <div className={`rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--bg)] px-3.5 py-3 transition-opacity duration-200 ${s.enabled ? '' : 'opacity-60'}`}>
-      <div className="flex items-center gap-2">
-        <span className="text-[14px] font-semibold">{s.name}</span>
-        {s.own ? <Tag tone="ok">自己的</Tag> : <Tag>第三方</Tag>}
-        <Tag>{s.format}</Tag>
-        <div className="ml-auto flex items-center gap-2">
-          {s.origin === 'url' && <Btn disabled={busy} onClick={async () => { setBusy(true); const r = await refreshSource(s.id); setBusy(false); if (r !== undefined) toast({ title: `${s.name} 已更新`, tone: 'ok' }); }}>{busy ? '更新中…' : '立即更新'}</Btn>}
-          <Btn onClick={() => setEditing(true)}>编辑</Btn>
+    <div className="rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--bg)]" data-testid="source-card" data-source-id={s.id}>
+      <div className="flex items-center gap-3 px-4">
+        <button type="button" aria-expanded={expanded} aria-controls={detailsId} data-testid="source-toggle" data-source-id={s.id}
+          onClick={() => { setExpanded(!expanded); setEditing(false); }}
+          className="flex min-h-[64px] min-w-0 flex-1 items-center gap-[12px] rounded-[var(--r-ctrl)] py-[12px] text-left focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)]">
+          <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path d={expanded ? 'm4 6 4 4 4-4' : 'm6 4 4 4-4 4'} stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          <span className="flex min-w-0 flex-1 flex-col gap-1">
+            <span className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="min-w-0 truncate text-[14px] font-semibold leading-5">{s.name}</span>
+              {s.own ? <Tag tone="ok">自己的</Tag> : <Tag>第三方</Tag>}
+              <Tag>{s.format}</Tag>
+              {!s.enabled && <Tag>已停用</Tag>}
+            </span>
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] leading-4 text-[var(--muted)]">
+              <span className="tnum">{s.count} 条线路</span><span>·</span><span>{s.updated}更新</span>
+            </span>
+            {s.lastError && <span className="break-all text-[12px] leading-4 text-[var(--bad)]">上次更新失败：{s.lastError}</span>}
+          </span>
+        </button>
+        <div className="shrink-0">
           <MiniSwitch checked={s.enabled} onChange={v => patchSource(s.id, { enabled: v })} label={`启用 ${s.name}`} />
         </div>
       </div>
-      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
-        <span className="tnum">{s.count} 条线路</span><span>·</span><span>{s.updated}更新</span>
-        {s.expire && <><span>·</span><span className="tnum">{s.expire} 到期</span></>}
-        {s.skipped && <><span>·</span><span>{s.skipped}</span></>}
-        {s.lastError && <><span>·</span><span className="text-[var(--bad)]">上次更新失败：{s.lastError}</span></>}
-        {s.traffic && <span className="ml-auto"><Traffic s={s} /></span>}
-      </div>
-      <div className="mt-2.5 flex flex-col gap-2">
-        {s.url ? (
-          <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--surface)] px-3" data-copy={s.url ?? undefined} data-copy-label="复制地址">
-            <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{s.url.replace(/•+$/, '')}<span className="text-[var(--muted)]">••••••••</span></span>
+      {expanded && (
+        <div id={detailsId} data-testid="source-details" className="flex flex-col gap-3 border-t border-[var(--line)] p-4">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {s.origin === 'url' && <Btn disabled={busy} onClick={async () => { setBusy(true); const r = await refreshSource(s.id); setBusy(false); if (r !== undefined) toast({ title: `${s.name} 已更新`, tone: 'ok' }); }}>{busy ? '更新中…' : '立即更新'}</Btn>}
+            <Btn onClick={() => setEditing(true)}>编辑</Btn>
           </div>
-        ) : <div className="text-[11.5px] text-[var(--muted)]">粘贴导入的线路（没有订阅链接，不能自动更新）</div>}
-        {s.url && (s.own ? <TokenField /> : <CredToken id={s.id} name={s.id} />)}
-      </div>
-      {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
-      {!s.own && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-[var(--line)] pt-2.5">
-          <Tip content="这条订阅的线路可以自动换线">
-            <span><Check label="参与自动选择" checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} /></span>
-          </Tip>
-          <Tip content="不安全的线路（无法确认对方服务器身份），只能手动选">
-            <span>
-              <Check label="允许不安全的线路" checked={s.allowInsecure} onChange={async v => {
-                if (!v) { patchSource(s.id, { allowInsecure: false }); return; }
-                const ok = await askConfirm(`将打开 ${s.insecureCount} 条不安全的线路（无法确认对方服务器身份）。这些线路只能手动选，不会自动选用。确定打开吗？`, '仍然打开');
-                if (ok) patchSource(s.id, { allowInsecure: true });
-              }} />
-            </span>
-          </Tip>
-          <span className="ml-auto"><Tip content="按住后删除这个订阅"><HoldButton {...hb} doneLabel="已删除" onHold={async () => { if ((await removeSource(s.id)) !== undefined) toast({ title: `已删除 ${s.name}`, description: '保存在这台电脑上的订阅链接一并删除', tone: 'warn' }); }}>按住删除</HoldButton></Tip></span>
+          {(s.expire || s.skipped || s.traffic) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-[var(--muted)]">
+              {s.expire && <span className="tnum">{s.expire} 到期</span>}
+              {s.skipped && <span>{s.skipped}</span>}
+              {s.traffic && <span className="ml-auto"><Traffic s={s} /></span>}
+            </div>
+          )}
+          <div className="flex flex-col gap-2">
+            {s.url ? (
+              <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--surface)] px-3" data-copy={s.url ?? undefined} data-copy-label="复制地址">
+                <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{s.url.replace(/•+$/, '')}<span className="text-[var(--muted)]">••••••••</span></span>
+              </div>
+            ) : <div className="text-[11.5px] text-[var(--muted)]">粘贴导入的线路（没有订阅链接，不能自动更新）</div>}
+            {s.url && (s.own ? <TokenField /> : <CredToken id={s.id} name={s.id} />)}
+          </div>
+          {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
+          <div className="flex flex-col gap-3 border-t border-[var(--line)] pt-3">
+            {!s.own && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <Check label="参与自动选择" checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} />
+                <Check label="允许不安全的线路" checked={s.allowInsecure} onChange={async v => {
+                  if (!v) { patchSource(s.id, { allowInsecure: false }); return; }
+                  const ok = await askConfirm(`将打开 ${s.insecureCount} 条不安全的线路（无法确认对方服务器身份）。这些线路只能手动选，不会自动选用。确定打开吗？`, '仍然打开');
+                  if (ok) patchSource(s.id, { allowInsecure: true });
+                }} />
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-[11.5px] leading-relaxed text-[var(--muted)]">
+                仅删除「{s.name}」及该来源的线路和本地订阅链接，不影响其他订阅。按住约 1.5 秒确认。
+              </div>
+              <span className="shrink-0">
+                <HoldButton {...hb} doneLabel="已删除" onHold={async () => {
+                  if ((await removeSource(s.id)) !== undefined) toast({ title: `已删除 ${s.name}`, description: '该来源的线路和本地订阅链接已删除，其他订阅不受影响', tone: 'warn' });
+                }}>{s.own ? '删除自建订阅' : '删除订阅'}</HoldButton>
+              </span>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -209,7 +241,7 @@ export function AddSubDialog() {
     try {
       const r = await importSource(text.trim(), asOwn, name.trim() || undefined);
       close();
-      toast({ title: `已导入 ${name || '新订阅'} · ${r.ok} 条线路`, description: asOwn ? '这是你自己的订阅' : '默认不参与自动选择，可在设置里打开', tone: 'ok' });
+      toast({ title: `已导入 ${name || '新订阅'} · ${r.ok} 条线路`, description: asOwn ? '这是你自己的订阅' : '默认不参与自动选择，可在订阅管理中打开', tone: 'ok' });
       if (r.skipped.length) setTimeout(() => toast({ title: `有 ${r.skipped.length} 条线路这次用不了，已略过`, tone: 'warn' }), 350);
       if (r.insecure) setTimeout(() => toast({ title: `${r.insecure} 条不安全的线路已略过`, description: '无法确认对方服务器身份。可以在该订阅里单独打开，打开前会先问你', tone: 'warn' }), 700);
     } catch (e) {
@@ -351,6 +383,32 @@ export function LinkPrompt() {
           </div>
           <PromptBtn t={t} onClick={() => void dismissLink()}>忽略</PromptBtn>
           <PromptBtn t={t} primary disabled={busy} onClick={() => void go()}>{busy ? '添加中…' : '添加'}</PromptBtn>
+        </div>
+      </Glass>
+    </div>
+  );
+}
+
+/** 节点解析兜底确认：境外加密 DNS 全不可达、又没有缓存钉扎时，问一次是否允许用国内加密 DNS
+ *  解析节点域名。只影响节点地址；通用 DNS 策略（境外域名走隧道解析）不变。 */
+export function DnsFallbackPrompt() {
+  const { dnsFallbackOffer, answerDnsFallback, t } = useApp();
+  if (!dnsFallbackOffer) return null;
+  return (
+    <div className="pointer-events-auto mt-2" role="alertdialog" aria-live="assertive" data-testid="dns-fallback-prompt">
+      <Glass w={356} h="auto" r={12} tint="card">
+        <div className="w-full px-1.5 py-1">
+          <div className="text-[13px] font-semibold">境外加密 DNS 不可达，要用国内加密 DNS 解析节点地址吗？</div>
+          <div className="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">
+            {dnsFallbackOffer.hosts} 个节点域名无法通过 1.1.1.1 / 8.8.8.8 等境外加密 DNS 解析。
+            允许后本次改由阿里 DNS（223.5.5.5）解析——国内 DNS 服务商将可见这些节点域名。
+            只影响节点地址；其它域名仍走隧道内解析。连接建立后会自动经隧道重新解析替换。
+          </div>
+          <div className="mt-2 flex items-center justify-end gap-2">
+            <PromptBtn t={t} onClick={() => void answerDnsFallback(false, false)}>拒绝</PromptBtn>
+            <PromptBtn t={t} onClick={() => void answerDnsFallback(true, false)}>本次允许</PromptBtn>
+            <PromptBtn t={t} primary onClick={() => void answerDnsFallback(true, true)}>始终允许</PromptBtn>
+          </div>
         </div>
       </Glass>
     </div>

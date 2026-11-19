@@ -123,7 +123,10 @@ pub fn sample_ips(ranges: &[Cidr4], n: usize, rng: &mut impl Rng) -> Vec<Ipv4Add
     out
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Speed-test progress callback: (stage, done, total), stage = "latency" | "download".
+pub type ProgressFn = Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
+
+#[derive(Serialize, Deserialize)]
 pub struct SpeedtestOptions {
     pub samples: usize,
     pub port: u16,
@@ -140,6 +143,9 @@ pub struct SpeedtestOptions {
     /// two stages return whatever they already have; the caller discards it.
     #[serde(skip)]
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Per-attempt progress for the UI: (stage, done, total), stage = "latency" | "download".
+    #[serde(skip)]
+    pub progress: Option<ProgressFn>,
 }
 
 impl Default for SpeedtestOptions {
@@ -154,6 +160,7 @@ impl Default for SpeedtestOptions {
             download_url: "https://speed.cloudflare.com/__down?bytes=2000000".into(),
             download_timeout_ms: 6000,
             cancel: None,
+            progress: None,
             top: 5,
         }
     }
@@ -243,27 +250,42 @@ pub fn speedtest(ranges: &[Cidr4], opts: &SpeedtestOptions) -> Vec<IpResult> {
     let (port, to, att) = (opts.port, Duration::from_millis(opts.connect_timeout_ms), opts.tcp_attempts);
     let stop = opts.cancel.clone();
     let cancelled = |c: &Option<Arc<AtomicBool>>| c.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+    let lat_total = ips.len();
+    let lat_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lat_prog = opts.progress.clone();
     let mut lat = parallel(ips, opts.concurrency, move |ip| {
         if cancelled(&stop) {
             return None;
         }
-        tcp_latency(SocketAddr::from((ip, port)), to, att).map(|d| IpResult {
+        let r = tcp_latency(SocketAddr::from((ip, port)), to, att).map(|d| IpResult {
             ip,
             latency_us: d.as_micros().min(u32::MAX as u128) as u32,
             download_bps: None,
-        })
+        });
+        let n = lat_done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(p) = &lat_prog {
+            p("latency", n, lat_total);
+        }
+        r
     });
     lat.sort_by_key(|r| r.latency_us);
     let candidates: Vec<IpResult> = lat.iter().take(opts.download_candidates).cloned().collect();
     let url = opts.download_url.clone();
     let dto = Duration::from_millis(opts.download_timeout_ms);
     let stop = opts.cancel.clone();
+    let dl_total = candidates.len();
+    let dl_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dl_prog = opts.progress.clone();
     // Download tests run with low concurrency so they don't compete for bandwidth.
     let mut tested = parallel(candidates, 1, move |mut r: IpResult| {
         if cancelled(&stop) {
             return None;
         }
         r.download_bps = download_speed(&url, r.ip, port, dto).ok();
+        let n = dl_done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(p) = &dl_prog {
+            p("download", n, dl_total);
+        }
         Some(r)
     });
     tested.sort_by(|a, b| {

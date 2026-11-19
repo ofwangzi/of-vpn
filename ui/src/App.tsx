@@ -6,7 +6,7 @@ import Onboarding from './screens/Onboarding';
 import { DemoPanel } from './ui/DemoPanel';
 import { APP_MODE } from './ui/Win';
 import { ChromeHost } from './ui/fluent';
-import { ConfirmHost } from './ui/shared';
+import { ConfirmHost, Toasts } from './ui/shared';
 import { IS_MOCK } from './backend';
 
 function Desk() {
@@ -15,9 +15,10 @@ function Desk() {
   useEffect(() => { if (APP_MODE && view === 'tray') document.body.style.background = 'transparent'; }, [view]);
   if (APP_MODE) {
     if (!ready) return loadErr ? <div className="grid h-screen place-items-center p-8 text-[13px] text-[var(--bad)]">无法连接后台：{loadErr}</div> : null;
-    // tray window is transparent: only the card; main window: the frame fills the webview
-    if (view === 'tray') return <div className="flex h-screen items-end justify-center p-2.5"><Tray /></div>;
-    return view === 'onboard' ? <Onboarding /> : <MainWindow />;
+    // tray window is transparent: only the card; main window: the frame fills the webview.
+    // Toasts 挂在每个视图外层：托盘/引导也要看得见失败反馈（窄版、不带浮层 prompts）
+    if (view === 'tray') return <div className="relative flex h-screen items-end justify-center p-2.5"><Tray /><Toasts width={328} prompts={false} /></div>;
+    return <div className="relative h-screen">{view === 'onboard' ? <Onboarding /> : <MainWindow />}<Toasts /></div>;
   }
   return (
     <div className="relative flex min-h-full items-center justify-center overflow-hidden p-10"
@@ -31,6 +32,7 @@ function Desk() {
       {view === 'main' && <MainWindow />}
       {view === 'tray' && <div className="flex flex-col items-center gap-3"><Tray /><span className="text-[12px] text-[var(--muted)]">托盘卡片 · {dark ? '深色' : '浅色'}</span></div>}
       {view === 'onboard' && <Onboarding />}
+      <Toasts width={view === 'tray' ? 328 : 356} prompts={view !== 'tray'} />
       {IS_MOCK && <DemoPanel />}
     </div>
   );
