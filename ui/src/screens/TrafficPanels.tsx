@@ -1,14 +1,15 @@
 // P0-2 settings: 流量接管 (takeover mode + loopback proxy port), DNS policy, 核心服务 (install / repair).
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { useApp } from '../store';
 import type { TrafficMode } from '../backend';
 import { Check } from './Nodes';
-import { Tip } from '../ui/shared';
+import { ConnStatus, Tip } from '../ui/shared';
+import { summary } from './rulesModel';
 import { IWarn } from '../ui/icons';
 import { Panel, Row } from '../ui/Win';
-import { ALLOW_LAN_ASK, CN_DNS, HIJACK_OFF_ASK, IPV6_OFF_NOTE, MODES, PROXY_ONLY_WARNING, REMOTE_DNS, REPAIR_ASK, validatePort } from './trafficModel';
+import { ALLOW_LAN_ASK, CN_DNS, HIJACK_OFF_ASK, IPV6_OFF_NOTE, MODES, PROXY_ONLY_WARNING, REMOTE_DNS, REPAIR_ASK, validateCustomDns, validatePort, type DnsPreset } from './trafficModel';
 
 function Warn({ children, tone = 'warn', testid }: { children: React.ReactNode; tone?: 'warn' | 'bad'; testid?: string }) {
   const c = tone === 'bad' ? 'var(--bad)' : 'var(--warn)';
@@ -17,6 +18,27 @@ function Warn({ children, tone = 'warn', testid }: { children: React.ReactNode; 
       style={{ borderColor: `color-mix(in srgb, ${c} 40%, transparent)`, background: `color-mix(in srgb, ${c} 11%, transparent)` }}>
       <span className="mt-[2px] shrink-0" style={{ color: c }}><IWarn /></span>
       <span className="text-[var(--text)]">{children}</span>
+    </div>
+  );
+}
+
+export function NetworkPage() {
+  const { routing, isp, setPage } = useApp();
+  return (
+    <div className="flex flex-col gap-[12px]" data-testid="network-page">
+      <div className="flex h-[36px] items-center justify-between gap-[12px]">
+        <h1 className="page-title">连接与分流</h1>
+        <ConnStatus />
+      </div>
+      <TrafficPanel />
+      <Panel title="流量去向">
+        <Row label="分流规则" hint={summary(routing)}>
+          <button type="button" data-testid="open-rules" onClick={() => setPage('rules')} className="btn h-[32px] text-[12px]">管理规则</button>
+        </Row>
+        <Row label="固定出口" hint={isp ? '已启用 · 自建线路连接后经指定出口访问' : '未启用 · 可为自建线路配置 SOCKS5 或 HTTP 出口'}>
+          <button type="button" data-testid="open-isp" onClick={() => setPage('isp')} className="btn h-[32px] text-[12px]">配置出口</button>
+        </Row>
+      </Panel>
     </div>
   );
 }
@@ -62,10 +84,16 @@ export function TrafficPanel() {
             stretch={80} squash={3} glide={75} trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="接管方式" />
         </span>
       </Row>
-      {traffic.mode === 'proxy' && <Warn tone="bad" testid="proxy-only-warning">{PROXY_ONLY_WARNING}</Warn>}
+      {traffic.mode === 'proxy' && <Warn tone="bad" testid="proxy-only-warning"><div>
+        <p>只有支持系统代理的应用经过 ofVPN，其他应用可能直接联网。当前模式不提供断线保护。</p>
+        <details className="mt-[8px]">
+          <summary className="cursor-pointer">查看保护范围</summary>
+          <p className="mt-[4px]">{PROXY_ONLY_WARNING}</p>
+        </details>
+      </div></Warn>}
       {usesProxy && (
         <Row label={<Tip content="其他程序可以手动填这个代理地址"><span>本机代理端口</span></Tip>}
-          hint={portErr ? <span className="text-[var(--bad)]" data-testid="proxy-port-error">{portErr}</span> : <>只监听本机 <span className="mono">127.0.0.1:{traffic.proxyPort}</span>，局域网里的其他设备连不上</>}>
+          hint={portErr ? <span className="text-[var(--bad)]" data-testid="proxy-port-error">{portErr}</span> : traffic.allowLan ? <>局域网共享已开启，其他设备可使用 <span className="mono">这台电脑的 IP:{traffic.proxyPort}</span></> : <>只监听本机 <span className="mono">127.0.0.1:{traffic.proxyPort}</span>，局域网里的其他设备连不上</>}>
           <input data-testid="proxy-port" aria-label="本机代理端口" inputMode="numeric" value={port} onChange={e => { setPort(e.target.value); setPortErr(null); }}
             onKeyDown={e => { if (e.key === 'Enter') void savePort(); }}
             className="mono tnum h-8 w-[84px] rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-2 text-[13px] outline-none focus:border-[var(--accent)]" />
@@ -81,36 +109,109 @@ export function TrafficPanel() {
   );
 }
 
+function DnsResolver({ kind, title, hint, presets }: { kind: 'remote' | 'cn'; title: string; hint: string; presets: DnsPreset[] }) {
+  const { t, rCtrl, dns, saveDns, toast } = useApp();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const custom = dns[kind].startsWith('https://') ? dns[kind] : null;
+  const selector = useRef<HTMLSpanElement>(null);
+  const focusSelect = () => selector.current?.querySelector('button')?.focus();
+  const inputId = `dns-${kind}-address`;
+  const pick = async (value: string) => {
+    if (value === 'custom') {
+      setDraft(custom ?? '');
+      setError(null);
+      setEditing(true);
+      return;
+    }
+    if (await saveDns({ ...dns, [kind]: value })) {
+      setEditing(false); focusSelect();
+      setError(null);
+    }
+  };
+  const save = async () => {
+    const result = validateCustomDns(draft);
+    if ('error' in result) { setError(result.error); return; }
+    if (await saveDns({ ...dns, [kind]: result.address })) {
+      setEditing(false); focusSelect();
+      setError(null);
+      toast({ title: 'DNS 已保存', description: '下次连接时生效', tone: 'ok' });
+    }
+  };
+  return (
+    <div className="border-t border-[var(--line)] first:border-t-0">
+      <Row label={title} hint={<>{hint}{custom && <span className="mono mt-[4px] block max-w-[360px] truncate" data-testid={`dns-${kind}-saved`}>{custom}</span>}</>}>
+        {custom && <button type="button" onClick={() => void pick('custom')} className="btn h-[28px] text-[12px]" aria-label={`编辑${title}`}>编辑</button>}
+        <span ref={selector} data-testid={`dns-${kind}`} data-value={custom ? 'custom' : dns[kind]}>
+          <GlideSelect value={custom ? 'custom' : dns[kind]} onChange={v => void pick(v)}
+            options={[...presets.map(p => ({ value: p.id, label: p.label })), { value: 'custom', label: '自定义…' }]}
+            size="sm" radius={rCtrl} glideDuration={200} popDuration={180} rememberPosition align="right" menuWidth={220}
+            accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel={title} />
+        </span>
+      </Row>
+      {editing && <form onSubmit={e => { e.preventDefault(); save(); }} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); setEditing(false); focusSelect(); } }}
+        className="mb-[12px] rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] p-[12px]" data-testid={`dns-${kind}-editor`}>
+        <label htmlFor={inputId} className="mb-[8px] block text-[13px] font-medium">HTTPS 查询地址（DoH）</label>
+        <div className="flex items-start gap-[8px]">
+          <input id={inputId} autoFocus type="text" inputMode="url" autoComplete="off" spellCheck={false} value={draft}
+            onChange={e => { setDraft(e.target.value); setError(null); }} aria-label={`${title}自定义地址`} aria-invalid={Boolean(error)}
+            aria-describedby={error ? `${inputId}-error` : `${inputId}-help`}
+            placeholder="https://1.1.1.1/dns-query"
+            className="mono h-[32px] min-w-0 flex-1 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--surface)] px-[8px] text-[12px] outline-none focus:border-[var(--accent)]" />
+          <button type="submit" className="btn-accent h-[32px] shrink-0 text-[12px]">保存</button>
+          <button type="button" onClick={() => { setEditing(false); focusSelect(); }} className="btn h-[32px] shrink-0 text-[12px]">取消</button>
+        </div>
+        {error && <p id={`${inputId}-error`} role="alert" className="mt-[8px] text-[12px] text-[var(--bad)]">{error}</p>}
+        <p id={`${inputId}-help`} className="mt-[8px] text-[12px] text-[var(--muted)]">填写 DNS 服务商提供的完整 HTTPS 地址。此处只检查地址格式。</p>
+      </form>}
+    </div>
+  );
+}
+
 export function DnsPanel() {
-  const { t, rCtrl, dns, saveDns, traffic, askConfirm } = useApp();
+  const { t, rCtrl, dns, saveDns, traffic, askConfirm, nodeDnsFallback, saveNodeDnsFallback } = useApp();
   const setHijack = async (v: boolean) => {
-    if (!v && !(await askConfirm(HIJACK_OFF_ASK, '关闭劫持', { title: '关闭 DNS 劫持' }))) return;
+    if (!v && !(await askConfirm(HIJACK_OFF_ASK, '关闭统一查询', { title: '关闭统一 DNS 查询' }))) return;
     await saveDns({ ...dns, hijack: v });
   };
   const sel = { size: 'sm' as const, radius: rCtrl, glideDuration: 200, popDuration: 180, rememberPosition: true, align: 'right' as const, menuWidth: 220,
     accentColor: t.ok, surfaceColor: t.elevated, highlightColor: t.track, textColor: t.text };
-  return (
-    <Panel title="DNS">
-      <Row label={<Tip content="境外和没有分流的网站用它查地址，只经隧道加密查询"><span>远端 DNS</span></Tip>} hint="经隧道加密查询（DoH），用于所有境外和未分流的网站">
-        <span data-testid="dns-remote" data-value={dns.remote}>
-          <GlideSelect value={dns.remote} onChange={v => void saveDns({ ...dns, remote: v })} options={REMOTE_DNS.map(p => ({ value: p.id, label: p.label }))} ariaLabel="远端 DNS" {...sel} />
-        </span>
-      </Row>
-      <Row label={<Tip content="只给国内直连的网站查地址"><span>国内 DNS</span></Tip>} hint="只用于国内直连和你设为直连的网站，其他域名不会发给它">
-        <span data-testid="dns-cn" data-value={dns.cn}>
-          <GlideSelect value={dns.cn} onChange={v => void saveDns({ ...dns, cn: v })} options={CN_DNS.map(p => ({ value: p.id, label: p.label }))} ariaLabel="国内 DNS" {...sel} />
-        </span>
-      </Row>
-      <Row label={<Tip content="先给应用一个临时地址，真实解析在远端完成，更快也更不容易泄露"><span data-testid="dns-fakeip"><Check label="虚假 IP（Fake IP）" checked={dns.fakeip} onChange={v => void saveDns({ ...dns, fakeip: v })} /></span></Tip>}
-        hint={dns.fakeip ? '推荐开启' : '关闭后由远端 DNS 经隧道解析，速度稍慢'} />
-      <Row label={<Tip content="由 ofVPN 应答这台电脑上所有应用的 DNS 查询"><span data-testid="dns-hijack"><Check label="DNS 劫持" checked={dns.hijack} onChange={v => void setHijack(v)} /></span></Tip>}
-        hint={dns.hijack ? '推荐开启，防止应用把 DNS 发给运营商' : '已关闭：DNS 查询作为普通流量走代理，不会直连'} />
-      <div className="border-t border-[var(--line)] pt-2 text-[11.5px] leading-relaxed text-[var(--muted)]" data-testid="dns-note">
-        这些选项怎么组合都不会让 DNS 绕过隧道：只能从列表里选，每次连接前还会再做一次安全检查。
-        {traffic.mode === 'proxy' && <span className="text-[var(--warn)]"> 「仅系统代理」下，不走系统代理的应用会自己查 DNS，这里的设置管不到它们。</span>}
-      </div>
+  return (<>
+    <Panel title="网站地址查询（DNS）">
+      <DnsResolver kind="remote" title="代理网站 DNS" hint="为走代理的网站查询地址，查询经 VPN 发送。" presets={REMOTE_DNS} />
+      <DnsResolver kind="cn" title="直连网站 DNS" hint="用于国内直连和指定直连的网站，查询经本地网络发送。" presets={CN_DNS} />
+      {traffic.mode === 'proxy' && <Warn testid="dns-proxy-warning">仅系统代理模式下，未使用代理的应用会自行查询 DNS，这里的设置不控制它们。</Warn>}
+      <details className="border-t border-[var(--line)] pt-[12px] text-[12px]" data-testid="dns-help">
+        <summary className="cursor-pointer text-[var(--muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]">DNS 是什么，应该怎么选？</summary>
+        <div className="mt-[8px] space-y-[8px] leading-relaxed text-[var(--muted)]">
+          <p>DNS 帮助应用把网址转换成网站地址。没有特殊需求时，保留默认即可。</p>
+          <p>代理网站通过 VPN 线路访问；直连网站使用本地网络。两者可以使用不同的 DNS。</p>
+          <p>修改 DNS 不会改变网站走代理还是直连。自定义时，填写服务商提供的加密查询地址（DoH），保存后下次连接生效。</p>
+        </div>
+      </details>
     </Panel>
-  );
+    <Panel>
+      <details data-testid="dns-advanced">
+        <summary className="cursor-pointer text-[14px] font-medium focus-visible:outline-2 focus-visible:outline-[var(--accent)]">高级选项<span className="ml-[12px] text-[12px] font-normal text-[var(--muted)]">兼容性与连接备用方案</span></summary>
+        <div className="mt-[12px]">
+          <Row label={<span data-testid="dns-fakeip"><Check label="加速地址查询" checked={dns.fakeip} onChange={v => void saveDns({ ...dns, fakeip: v })} /></span>}
+            hint="使用临时地址处理查询（Fake IP）。个别应用不兼容时可尝试关闭。" />
+          <Row label={<span data-testid="dns-hijack"><Check label="统一处理应用的 DNS 查询" checked={dns.hijack} onChange={v => void setHijack(v)} /></span>}
+            hint={dns.hijack ? '由 ofVPN 接收应用的普通 DNS 查询（DNS 劫持）。' : '已关闭。虚拟网卡模式下，普通 DNS 查询仍经代理发送。'} />
+          <Row label="连接失败时的备用解析"
+            hint={nodeDnsFallback === 'allow' ? '无法找到线路地址时，允许向国内 DNS 查询线路域名。' : nodeDnsFallback === 'never' ? '找不到线路地址时停止连接，不使用国内 DNS 备用查询。' : '无法找到线路地址时，先询问是否允许使用国内 DNS。'}>
+            <span data-testid="dns-fallback-policy" data-value={nodeDnsFallback}>
+              <GlideSelect value={nodeDnsFallback} onChange={v => void saveNodeDnsFallback(v as 'ask' | 'allow' | 'never')}
+                options={[{ value: 'ask', label: '先询问我' }, { value: 'allow', label: '允许使用国内 DNS' }, { value: 'never', label: '不使用备用 DNS' }]}
+                ariaLabel="连接失败时的备用解析" {...sel} />
+            </span>
+          </Row>
+          <p className="border-t border-[var(--line)] pt-[8px] text-[12px] leading-relaxed text-[var(--muted)]" data-testid="dns-note">备用解析仅用于查找线路服务器，不查询你访问的网站，也不改变上面的网站 DNS 设置。</p>
+        </div>
+      </details>
+    </Panel>
+  </>);
 }
 
 export function ServicePanel() {

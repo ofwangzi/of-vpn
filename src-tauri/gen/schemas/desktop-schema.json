@@ -183,6 +183,12 @@
           "markdownDescription": "Enables the accept_link command without any pre-configured scope."
         },
         {
+          "description": "Enables the answer_dns_fallback command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-answer-dns-fallback",
+          "markdownDescription": "Enables the answer_dns_fallback command without any pre-configured scope."
+        },
+        {
           "description": "Enables the apply_profile command without any pre-configured scope.",
           "type": "string",
           "const": "allow-apply-profile",
@@ -441,10 +447,22 @@
           "markdownDescription": "Enables the set_source command without any pre-configured scope."
         },
         {
+          "description": "Enables the test_nodes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-test-nodes",
+          "markdownDescription": "Enables the test_nodes command without any pre-configured scope."
+        },
+        {
           "description": "Denies the accept_link command without any pre-configured scope.",
           "type": "string",
           "const": "deny-accept-link",
           "markdownDescription": "Denies the accept_link command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the answer_dns_fallback command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-answer-dns-fallback",
+          "markdownDescription": "Denies the answer_dns_fallback command without any pre-configured scope."
         },
         {
           "description": "Denies the apply_profile command without any pre-configured scope.",
@@ -703,6 +721,12 @@
           "type": "string",
           "const": "deny-set-source",
           "markdownDescription": "Denies the set_source command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the test_nodes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-test-nodes",
+          "markdownDescription": "Denies the test_nodes command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

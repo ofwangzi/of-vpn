@@ -6,8 +6,9 @@ import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, type Mode, type Tok } from './theme';
 
 export type Conn = AppState['conn'];
-export type Page = 'home' | 'nodes' | 'connections' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
+export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
+export type SettingsSection = 'overview' | 'subscriptions' | 'dns' | 'diagnostics' | 'profiles' | 'general' | 'reset';
 export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
 
@@ -55,7 +56,7 @@ function toSource(s: UiSource): Source {
 }
 
 const DEFAULT_ROUTING: Routing = { cnDirect: true, rules: [] };
-const EMPTY_NODE: Node = { id: '', city: '—', group: '—', ms: null, exit: '—', geo: [0, 0] };
+const EMPTY_NODE: Node = { id: '', name: '', city: '—', proto: '', group: '—', ms: null, exit: '—', geo: [0, 0] };
 
 function useStore() {
   const [st, setSt] = useState<AppState | null>(null);
@@ -72,7 +73,12 @@ function useStore() {
   const rCard = win11 ? 8 : 12;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
+  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, IS_MOCK ? 'settings' : 'home'));
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(pick('section', ['overview', 'subscriptions', 'dns', 'diagnostics', 'profiles', 'general', 'reset'] as const, 'overview'));
+  const openSettings = useCallback((section: SettingsSection = 'overview') => {
+    setSettingsSection(section);
+    setPage('settings');
+  }, []);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
   const [speed, setSpeed] = useState({ up: 0, down: 0 });
@@ -154,10 +160,10 @@ function useStore() {
   // ── view models ──
   const allNodes = st?.nodes ?? [];
   const nodes: Node[] = useMemo(() => allNodes.filter(n => n.src === 'own').map(n => ({
-    id: n.id, city: n.city, group: n.group, ms: n.ms, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
   })), [allNodes]);
   const extNodes: ExtNode[] = useMemo(() => allNodes.filter(n => n.src !== 'own').map(n => ({
-    id: n.id, src: n.src, city: n.city, proto: n.proto, ms: n.ms, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, src: n.src, city: n.city, proto: n.proto, ms: n.ms, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
   })), [allNodes]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
 
@@ -169,7 +175,7 @@ function useStore() {
     ?? null;
   const nodeId = cur?.id ?? '';
   const node: Node = cur
-    ? { id: cur.id, city: cur.city, group: cur.group, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
+    ? { id: cur.id, name: cur.name, city: cur.city, proto: cur.proto, group: cur.group, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
     : EMPTY_NODE;
   const manual = allNodes.find(n => n.id === selectedId);
   const manualName = manual ? (manual.city && manual.city !== '—' ? manual.city : manual.name) : '这条线路';
@@ -196,7 +202,7 @@ function useStore() {
     if (await askConfirm(DISCONNECT_ASK, '断开')) disconnect();
   }, [askConfirm, disconnect]);
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
-  /** 取消测速: stops the running test; the partial result is discarded by the backend. */
+  const testNodes = useCallback((id?: string) => { call(api.testNodes(id), '没能测试线路延迟'); }, [call]);
   const cancelTest = useCallback(() => { call(api.cancelTest(), '没能取消测速'); }, [call]);
   const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
   const setThemeMode = useCallback((m: 'system' | Mode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
@@ -214,7 +220,11 @@ function useStore() {
   }, []);
   /** P0-2: takeover mode / DNS policy; resolves true when the backend accepted it. */
   const saveTraffic = useCallback(async (traffic: TrafficSettings) => (await call(api.setSettings({ traffic }), '设置没有保存')) !== undefined, [call]);
-  const saveDns = useCallback(async (dns: DnsSettings) => (await call(api.setSettings({ dns }), '设置没有保存')) !== undefined, [call]);
+  const saveDns = useCallback(async (dns: DnsSettings) => {
+    try { await api.setSettings({ dns }); return true; }
+    catch (e) { toastRef.current({ title: userMsg(e, '设置没有保存'), tone: 'bad' }); return false; }
+  }, []);
+  const saveNodeDnsFallback = useCallback(async (v: 'ask' | 'allow' | 'never') => (await call(api.setSettings({ nodeDnsFallback: v }), '设置没有保存')) !== undefined, [call]);
   /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
   const repairService = useCallback(async () => (await call(api.repairService(), '核心服务没能安装或修复')) !== undefined, [call]);
   const restoreSystemProxy = useCallback(() => call(api.restoreSystemProxy()), [call]);
@@ -243,7 +253,11 @@ function useStore() {
   const resetConfig = useCallback(() => call(api.resetConfig()), [call]);
   const clearLocalData = useCallback(() => call(api.clearLocalData()), [call]);
   const [stats, setStats] = useState<Stats | null>(null);
-  const loadStats = useCallback(() => { api.getStats().then(setStats, () => {}); }, []);
+  const [statsErr, setStatsErr] = useState<string | null>(null);
+  // 读失败必须可见：null 数据渲染成 0 会把"读不到"伪装成"没用过"
+  const loadStats = useCallback(() => {
+    api.getStats().then(s => { setStats(s); setStatsErr(null); }, e => setStatsErr(userMsg(e, '读不到统计')));
+  }, []);
 
   // ── live connections (连接 page) ──
   // Only polled while that page is open and connected: the list is a snapshot of the core's own
@@ -309,6 +323,12 @@ function useStore() {
   const acceptLink = useCallback(async () => await call(api.acceptLink(), '没能添加这个订阅'), [call]);
   const dismissLink = useCallback(async () => { await call(api.dismissLink(), '没能关掉这个提示'); }, [call]);
 
+  // ── 节点解析兜底确认 ──
+  // 境外 DoH 全不可达且无钉扎时的一次性同意；remember 把选择写进设置，弹窗不再重复。
+  const answerDnsFallback = useCallback(async (allow: boolean, remember: boolean) => {
+    await call(api.answerDnsFallback(allow, remember), '没能提交这个选择');
+  }, [call]);
+
   // ── 备份 / 恢复 ──
   // The file is written by the backend (there is no file dialog plugin), so the UI shows the path
   // it got back. A restore returns what it could not bring back instead of a bare "成功".
@@ -324,7 +344,7 @@ function useStore() {
 
   return {
     ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
-    themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, conn, setConn, connect, disconnect, allDown,
+    themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
     elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
@@ -340,8 +360,12 @@ function useStore() {
     cfLines: st?.cfLines ?? [], cfThirdParty: st?.cfThirdParty ?? 0,
     cfMode: st?.settings.cfMode ?? 'auto', setCfMode,
     linkOffer: st?.linkOffer ?? null, acceptLink, dismissLink,
+    dnsFallbackOffer: st?.dnsFallbackOffer ?? null, answerDnsFallback,
+    connStage: st?.connStage ?? '', testProgress: st?.testProgress ?? null,
+    nodeTest: st?.nodeTest ?? null, testNodes,
+    nodeDnsFallback: st?.settings.nodeDnsFallback ?? 'ask', saveNodeDnsFallback,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, loadStats, conns, connsErr, loadConns, closeConn, closeAllConns,
+    stats, statsErr, loadStats, conns, connsErr, loadConns, closeConn, closeAllConns,
     logs, logsErr, loadLogs, logsAuto, setLogsAuto,
     profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
     saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',

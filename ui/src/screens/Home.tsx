@@ -1,13 +1,10 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import SpotlightCard from '../components/rb/SpotlightCard/SpotlightCard';
 import Counter from '../components/rb/Counter/Counter';
-import AnimatedList from '../components/rb/AnimatedList/AnimatedList';
-import GradualBlur from '../components/rb/GradualBlur/GradualBlur';
 import { WarmTooltipGroup } from '../components/rb/WarmTooltip/WarmTooltip';
 import { AUTO_ID } from '../copy';
 import { WorldMap, MAP_GLOW } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
-import { SourceGroupedList } from '../ui/Subs';
 import { useApp } from '../store';
 import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, Tip } from '../ui/shared';
 import { OrbBubble, OrbLive, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
@@ -80,43 +77,22 @@ function MapHeader() {
   );
 }
 
-/** 分段切换：轨道实底，滑块是液态玻璃，切换时滑过去（300ms）。 */
-function GlassSegment<V extends string>({ items, value, onChange }: { items: { v: V; label: string }[]; value: V; onChange: (v: V) => void }) {
-  const { uiStyle } = useApp();
-  const refs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [box, setBox] = useState({ x: 0, w: 0 });
-  useLayoutEffect(() => {
-    const el = refs.current[value];
-    if (el) setBox({ x: el.offsetLeft, w: el.offsetWidth });
-  }, [value, items.length]);
-  return (
-    <div role="radiogroup" aria-label="线路列表" className="relative flex h-[30px] items-center bg-[var(--sel)] p-[2px] text-[12px]" style={{ borderRadius: uiStyle === "classic" ? 9 : 4 }}>
-      {box.w > 0 && (
-        <div className="pg-anim absolute top-[-2px] left-0 transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]" style={{ transform: `translateX(${box.x}px)` }}>
-          <Glass w={box.w} h={34} r={uiStyle === 'classic' ? 10 : 8} tint="clear"><span /></Glass>
-        </div>
-      )}
-      {items.map(it => (
-        <button key={it.v} ref={el => { refs.current[it.v] = el; }} role="radio" aria-checked={value === it.v} onClick={() => onChange(it.v)}
-          style={{ borderRadius: uiStyle === "classic" ? 8 : 4 }}
-          className={`relative z-10 h-full px-3 transition-colors duration-200 ${value === it.v ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}>
-          {it.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 const Dash = () => <span className="text-[var(--muted)]">—</span>;
 
 export default function Home() {
-  const { conn, node, speed, nodes, selectedId, autoMode, manualName, setNodeId, mode, t, test, tested, uiStyle } = useApp();
+  const { conn, node, speed, nodes, extNodes, selectedId, autoMode, manualName, setNodeId, setPage, mode, t, test, tested, uiStyle } = useApp();
   const live = conn === 'on';
-  const [filter, setFilter] = useState<'all' | 'src'>(new URLSearchParams(location.search).get('filter') === 'src' ? 'src' : 'all');
-  const { sources } = useApp();
-  const sorted = useMemo(() => [...nodes].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9) || a.city.localeCompare(b.city, 'zh')), [nodes]);
-  const found = sorted.findIndex(n => n.id === selectedId);
-  const selIndex = autoMode ? 0 : found < 0 ? -1 : found + 1;
+  // 首页只放快切：延迟前 5 + 手动固定的那条；全量管理/搜索在线路页
+  const rows = useMemo(() => [
+    ...nodes.map(n => ({ id: n.id, city: n.city, name: n.name, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.map(n => ({ id: n.id, city: n.city, name: n.name, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+  ], [nodes, extNodes]);
+  const quick = useMemo(() => {
+    const byMs = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
+    const top = byMs.slice(0, 5);
+    const cur = rows.find(r => r.id === selectedId);
+    return cur && !top.some(r => r.id === cur.id) ? [cur, ...top] : top;
+  }, [rows, selectedId]);
   const counterProps = { locale: 'zh-CN', tabular: true, duration: 0.45, bounce: 0.12, stagger: 0.03, motionBlur: false, intro: false, fontSize: 19, fontWeight: 600 } as const;
 
   return (
@@ -136,16 +112,16 @@ export default function Home() {
               </Tile>
             </div>
           </Tip>
-          <Tip content="数字越小越快" className="flex! w-full">
+          <Tip content="延迟越低，响应通常越快" className="flex! w-full">
             <div className="w-full">
               <Tile label="延迟">
                 {live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">ms</span>} {...counterProps} /></span> : <Dash />}
               </Tile>
             </div>
           </Tip>
-          <Tip content="网站看到的 IP" className="flex! w-full">
+          <Tip content="通过此线路访问时使用的 IP，直连访问除外" className="flex! w-full">
             <div className="w-full">
-              <Tile label="网站看到的 IP">
+              <Tile label="线路出口 IP">
                 {live ? <span className="tnum truncate">{node.exit}</span> : <Dash />}
               </Tile>
             </div>
@@ -166,10 +142,10 @@ export default function Home() {
           </Tip>
           <Tile tall label="自动选择">
             {autoMode ? (
-              <span className="block text-[13px] leading-snug font-semibold">自动选择，坏了会自动换{live && node.city !== '—' ? ` · ${node.city}` : ''}</span>
+              <span className="block text-[13px] leading-snug font-semibold">自动选择可用线路{live && node.city !== '—' ? ` · ${node.city}` : ''}</span>
             ) : (
               <span className="block text-[13px] leading-snug font-semibold">
-                固定用 {manualName}，坏了不会自动换
+                已固定 {manualName}，不会自动换线
                 <button type="button" onClick={e => { e.stopPropagation(); setNodeId(AUTO_ID); }} className="ml-2 text-[12px] font-medium text-[var(--ok)]">改回自动</button>
               </span>
             )}
@@ -179,59 +155,30 @@ export default function Home() {
 
       <div className="home-nodes">
         <div className="mb-1.5 flex items-center justify-between gap-3">
-          <Tip content="按名字选一条线路，或用自动选择">
-            <span className="text-[14px] font-semibold">线路</span>
-          </Tip>
-          <GlassSegment value={filter} onChange={setFilter}
-            items={[{ v: 'all', label: '全部' }, { v: 'src', label: `来源 ${sources.filter(s => s.enabled).length}` }]} />
+          <span className="text-[14px] font-semibold">快速切换</span>
+          <button type="button" onClick={() => setPage('nodes')} data-testid="home-manage-nodes"
+            className="text-[12px] font-medium text-[var(--ok)]">管理全部线路</button>
         </div>
-        {filter === 'src' ? <SourceGroupedList compact /> : <div className="relative">
-          <AnimatedList
-            key={mode + filter}
-            items={[{ id: AUTO_ID, title: '自动选择（推荐）' }, ...sorted.map(n => ({ id: n.id, title: n.city }))]}
-            initialSelectedIndex={selIndex}
-            onItemSelect={(_, i) => {
-              if (i === 0) { setNodeId(AUTO_ID); return; }
-              const n = sorted[i - 1];
-              if (n && !n.skipped) setNodeId(n.id);
-            }}
-            renderItem={(_, i) => {
-              if (i === 0) {
-                return (
-                  <Tip content="自己挑一条能用的，坏了会自动换">
-                    <div className="flex w-full min-w-0 items-center gap-2">
-                      <span className="text-[14px] font-medium">自动选择（推荐）</span>
-                      {autoMode && <span className="text-[11px] text-[var(--ok)]">· 当前</span>}
-                    </div>
-                  </Tip>
-                );
-              }
-              const n = sorted[i - 1];
-              return (
-                <Tip content={`详情：${n.group}。延迟数字越小越快`}>
-                  <div className="flex w-full min-w-0 items-center gap-2">
-                    <span className="text-[14px] font-medium">{n.city}</span>
-                    {n.id === node.id && live && <span className="text-[11px] text-[var(--ok)]">· 使用中</span>}
-                    <span className="ml-auto">{n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">已略过</span>
-                      : test === 'running' && !tested.includes(n.id) ? <RowSpinner /> : <MsPill ms={conn === 'down' ? null : n.ms} />}</span>
-                  </div>
-                </Tip>
-              );
-            }}
-            frame={false} showGradients={false} enableArrowNavigation selectOnHover={false} animation="slide" animateOnce
-            stagger={0.04} loop={false} gap={2} radius={uiStyle === 'classic' ? 9 : 4} width="100%" maxHeight={330} theme={mode} accentColor={t.line}
-            itemClassName="py-[7px]! pr-[10px]! pl-[10px]!"
-            style={{
-              ['--al-tile' as string]: 'transparent', ['--al-tile-shadow' as string]: 'none', ['--al-tile-edge' as string]: 'transparent',
-              ['--al-tile-highlight' as string]: 'transparent', ['--al-ink' as string]: t.text, ['--al-muted' as string]: t.muted,
-              ['--al-hover' as string]: 'none', ['--al-active' as string]: 'none', ['--al-press' as string]: 'brightness(0.97)',
-              ['--al-ring-fill' as string]: mode === 'dark' ? 'rgba(243,240,232,0.07)' : 'rgba(26,25,22,0.055)', ['--al-ring' as string]: 'transparent',
-              margin: '0 -6px',
-            }}
-          />
-          <GradualBlur position="bottom" height={28} strength={0.8} layers={6} curve="ease-out" exponential autoHide
-            container=".home-nodes [role=listbox]" duration={0.25} zIndex={5} />
-        </div>}
+        <div className="flex flex-col gap-0.5">
+          <button type="button" onClick={() => setNodeId(AUTO_ID)}
+            className={`flex h-9 w-full items-center gap-2 rounded-[4px] px-2.5 text-left ${autoMode ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'}`}>
+            <span className="text-[14px] font-semibold">自动选择（推荐）</span>
+            {autoMode && <span className="text-[11px] text-[var(--ok)]">· 当前</span>}
+          </button>
+          {quick.map(n => (
+              <button key={n.id} type="button" disabled={n.skipped} onClick={() => setNodeId(n.id)} data-testid="home-quick-row"
+                className={`flex h-9 w-full items-center gap-2 rounded-[4px] px-2.5 text-left transition-colors duration-150 ${n.id === selectedId ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
+                <span className="shrink-0 text-[14px] font-semibold text-[var(--text)]" data-testid="node-location">{n.city}</span>
+                {n.name && <span className="min-w-0 truncate text-[11.5px] font-normal text-[var(--muted)]" data-testid="node-original-name">{n.name}</span>}
+                {n.id === node.id && live && <span className="shrink-0 text-[11px] text-[var(--ok)]">· 使用中</span>}
+                <span className="ml-auto shrink-0">
+                  {n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">暂不可用</span>
+                    : test === 'running' && !tested.includes(n.id) ? <RowSpinner />
+                    : <MsPill ms={conn === 'down' ? null : n.ms} />}
+                </span>
+              </button>
+          ))}
+        </div>
       </div>
     </div>
   );

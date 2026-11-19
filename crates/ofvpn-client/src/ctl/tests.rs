@@ -255,6 +255,440 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// Local authenticated Clash API; never starts a core or contacts a real node.
+struct NodeTestApi {
+    listen: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl NodeTestApi {
+    fn new(reply: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, stopping, reply) = (requests.clone(), stop.clone(), Arc::new(reply));
+        let thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                if stopping.load(Ordering::SeqCst) { break; }
+                let (seen, reply) = (seen.clone(), reply.clone());
+                workers.push(std::thread::spawn(move || {
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    loop {
+                        let mut header = String::new();
+                        reader.read_line(&mut header).unwrap();
+                        if header == "\r\n" || header.is_empty() { break; }
+                    }
+                    let request = request.trim().to_string();
+                    seen.lock().unwrap().push(request.clone());
+                    let (status, body) = reply(&request);
+                    let _ = write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }));
+            }
+            for worker in workers { worker.join().unwrap(); }
+        });
+        Self { listen, requests, stop, thread: Some(thread) }
+    }
+
+    fn attach(&self, ctl: &Ctl) {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.clash = Some(Arc::new(ClashClient::new(&self.listen, Secret::new("test-secret")).unwrap()));
+    }
+}
+impl Drop for NodeTestApi {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(&self.listen);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn test_nodes_only_measures_the_requested_original_tag() {
+    let d = tmp("node-test-single");
+    let (ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One / A\ntrojan://dummy@198.51.100.10:443#Two", false, None).unwrap();
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") { (200, "{}".into()) }
+        else { (200, r#"{"delay":42}"#.into()) }
+    });
+    api.attach(&ctl);
+    {
+        let mut g = ctl.lock();
+        g.settings.selected = Some("Two".into());
+        g.active = Some("Two".into());
+        g.delays.insert("Two".into(), 73);
+        g.settings.cf_ips = vec![CfIp { ip: "104.16.0.1".into(), ms: 12.0, mbps: Some(9.0) }];
+        g.settings.cf_tested_at = Some(123);
+    }
+    let before = ctl.state();
+    ctl.test_nodes(Some("One / A".into())).unwrap();
+    wait_for("single node result", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    let after = ctl.state();
+    assert_eq!(after.nodes.iter().find(|n| n.id == "One / A").unwrap().ms, Some(42));
+    assert_eq!(after.nodes.iter().find(|n| n.id == "Two").unwrap().ms, Some(73));
+    assert_eq!(after.selected, before.selected);
+    assert_eq!(after.active, before.active);
+    assert_eq!(after.test, before.test);
+    assert_eq!(after.tested, before.tested);
+    assert_eq!(after.cf_ips, before.cf_ips);
+    assert_eq!(after.cf_tested_at, before.cf_tested_at);
+    let requests = api.requests.lock().unwrap();
+    let delays: Vec<_> = requests.iter().filter(|r| !r.starts_with("GET /version ")).map(String::as_str).collect();
+    assert_eq!(delays, ["GET /proxies/One%20%2F%20A/delay?url=https%3A%2F%2Fwww%2Egstatic%2Ecom%2Fgenerate%5F204&timeout=5000 HTTP/1.1"]);
+    assert!(svc.started.lock().unwrap().is_empty());
+    assert_eq!(svc.stops.load(Ordering::SeqCst), 0);
+}
+
+fn node_test_gate() -> Arc<(Mutex<bool>, Condvar)> {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+fn await_node_test_gate(gate: &(Mutex<bool>, Condvar)) {
+    let (lock, cv) = gate;
+    let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(5), |released| !*released).unwrap();
+}
+fn release_node_test_gate(gate: &(Mutex<bool>, Condvar)) {
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+}
+
+#[test]
+fn test_nodes_all_uses_eight_workers_and_excludes_skipped_lines() {
+    let d = tmp("node-test-all");
+    let (ctl, sink, _) = mk(&d);
+    let mut links = (0..10).map(|i| format!("trojan://dummy@198.51.100.{}:443#Line{i}", i + 1)).collect::<Vec<_>>();
+    links.push("trojan://dummy@198.51.100.20:443?allowInsecure=1#Skipped".into());
+    ctl.import(&links.join("\n"), false, None).unwrap();
+    let gate = node_test_gate();
+    let (started, received) = std::sync::mpsc::channel();
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let api = NodeTestApi::new({
+        let (gate, active, peak) = (gate.clone(), active.clone(), peak.clone());
+        move |request| {
+            if request.starts_with("GET /version ") { return (200, "{}".into()); }
+            let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            started.send(()).unwrap();
+            await_node_test_gate(&gate);
+            active.fetch_sub(1, Ordering::SeqCst);
+            (200, r#"{"delay":28}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    ctl.test_nodes(None).unwrap();
+    let initial = serde_json::to_value(ctl.state()).unwrap();
+    let mut concurrent = 0;
+    for _ in 0..8 {
+        if received.recv_timeout(Duration::from_millis(500)).is_ok() { concurrent += 1; }
+        else { break; }
+    }
+    let before_release = api.requests.lock().unwrap().len();
+    release_node_test_gate(&gate);
+    assert_eq!(concurrent, 8);
+    assert_eq!(before_release, 8, "no ninth delay request while the first eight are blocked");
+    assert_eq!(initial["nodeTest"]["total"], 10);
+    assert_eq!(initial["nodeTest"]["done"], 0);
+    assert_eq!(initial["nodeTest"]["pending"].as_array().unwrap().len(), 10);
+    wait_for("all nodes finish", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    assert_eq!(peak.load(Ordering::SeqCst), 8);
+    assert!(ctl.state().node_test.is_none());
+    assert_eq!(ctl.state().nodes.iter().filter(|n| n.ms == Some(28)).count(), 10);
+    let requests = api.requests.lock().unwrap();
+    assert_eq!(requests.len(), 10);
+    for i in 0..10 {
+        assert_eq!(requests.iter().filter(|r| r.starts_with(&format!("GET /proxies/Line{i}/delay?"))).count(), 1);
+    }
+    assert!(requests.iter().all(|r| !r.contains("Skipped")));
+}
+
+#[test]
+fn test_nodes_cancel_keeps_completed_results_and_leaves_pending_nodes_unchanged() {
+    let d = tmp("node-test-cancel");
+    let (ctl, sink, _) = mk(&d);
+    let links = (0..10).map(|i| format!("trojan://dummy@198.51.100.{}:443#Line{i}", i + 1)).collect::<Vec<_>>();
+    ctl.import(&links.join("\n"), false, None).unwrap();
+    let gate = node_test_gate();
+    let api = NodeTestApi::new({
+        let gate = gate.clone();
+        move |request| {
+            if request.starts_with("GET /version ") { return (200, "{}".into()); }
+            if !request.starts_with("GET /proxies/Line0/delay?") { await_node_test_gate(&gate); }
+            (200, r#"{"delay":28}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    for i in 0..10 { ctl.lock().delays.insert(format!("Line{i}"), 99); }
+    ctl.test_nodes(None).unwrap();
+    wait_for("first result while seven peers are blocked", || ctl.state().node_test.as_ref().is_some_and(|p| p.done == 1));
+    let progress = ctl.state().node_test.unwrap();
+    assert_eq!(progress.total, 10);
+    assert_eq!(progress.pending.len(), 9);
+    assert!(!progress.pending.iter().any(|id| id == "Line0"));
+    ctl.cancel_test();
+    release_node_test_gate(&gate);
+    wait_for("cancel clears busy state", || ctl.state().node_test.is_none());
+    let state = ctl.state();
+    assert_eq!(state.nodes.iter().find(|n| n.id == "Line0").unwrap().ms, Some(28));
+    assert!(state.nodes.iter().filter(|n| n.id != "Line0").all(|n| n.ms == Some(99)));
+    assert!(api.requests.lock().unwrap().iter().all(|r| !r.contains("Line8/") && !r.contains("Line9/")));
+    wait_for("cancellation toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "已取消线路测速"));
+    let toasts = sink.toasts.lock().unwrap();
+    let toast = toasts.iter().find(|t| t.title == "已取消线路测速").unwrap();
+    assert!(toast.description.as_ref().unwrap().contains("已保留 1 条已完成结果"));
+    assert!(!toasts.iter().any(|t| t.title == "线路测速完成"));
+}
+
+#[test]
+fn test_nodes_failed_line_clears_old_success_including_optimized_copies() {
+    for (label, status, body) in [("zero", 200, r#"{"delay":0}"#), ("timeout", 504, r#"{"message":"timeout"}"#)] {
+        let d = tmp(&format!("node-test-failure-{label}"));
+        let (ctl, sink, _) = mk(&d);
+        ctl.import("trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Other", false, None).unwrap();
+        let api = NodeTestApi::new(move |request| {
+            if request.starts_with("GET /version ") { (200, "{}".into()) }
+            else { (status, body.into()) }
+        });
+        api.attach(&ctl);
+        {
+            let mut g = ctl.lock();
+            g.delays.insert("One".into(), 74);
+            g.delays.insert("One-优选1".into(), 3);
+            g.delays.insert("Other".into(), 91);
+        }
+        ctl.test_nodes(Some("One".into())).unwrap();
+        wait_for("failed line finished", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+        let state = ctl.state();
+        assert_eq!(state.nodes.iter().find(|n| n.id == "One").unwrap().ms, None, "{label}");
+        assert_eq!(state.nodes.iter().find(|n| n.id == "Other").unwrap().ms, Some(91));
+        let toasts = sink.toasts.lock().unwrap();
+        let toast = toasts.iter().find(|t| t.title == "线路测速完成").unwrap();
+        assert_eq!(toast.tone, "warn");
+        assert!(toast.description.as_ref().unwrap().contains("1 条未测通"));
+    }
+}
+
+#[test]
+fn test_nodes_api_errors_stop_without_marking_all_lines_dead() {
+    for (label, status, body, version_status) in [
+        ("offline", 504, r#"{"message":"timeout"}"#, 503),
+        ("bad-response", 200, "invalid-json", 200),
+        ("service-error", 503, r#"{"message":"unavailable"}"#, 200),
+    ] {
+        let d = tmp(&format!("node-test-api-{label}"));
+        let (ctl, sink, _) = mk(&d);
+        let links = (0..10).map(|i| format!("trojan://dummy@198.51.100.{}:443#Line{i}", i + 1)).collect::<Vec<_>>();
+        ctl.import(&links.join("\n"), false, None).unwrap();
+        let api = NodeTestApi::new(move |request| {
+            if request.starts_with("GET /version ") { (version_status, "{}".into()) }
+            else { (status, body.into()) }
+        });
+        api.attach(&ctl);
+        for i in 0..10 { ctl.lock().delays.insert(format!("Line{i}"), 99); }
+        ctl.test_nodes(None).unwrap();
+        wait_for("API failure releases busy", || ctl.state().node_test.is_none());
+        assert!(ctl.state().nodes.iter().all(|n| n.ms == Some(99)), "{label}: API failure must keep previous results");
+        wait_for("API failure toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
+        let toasts = sink.toasts.lock().unwrap();
+        let toast = toasts.iter().find(|t| t.title == "线路测速已停止").unwrap();
+        assert!(toast.description.as_ref().unwrap().contains("无法判断线路好坏"));
+        assert!(!toasts.iter().any(|t| t.title == "线路测速完成"));
+        assert!(api.requests.lock().unwrap().iter().all(|r| !r.contains("Line8/") && !r.contains("Line9/")));
+    }
+}
+
+#[test]
+fn test_nodes_discards_results_from_an_old_connection_epoch() {
+    let d = tmp("node-test-epoch");
+    let (ctl, sink, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    let gate = node_test_gate();
+    let api = NodeTestApi::new({
+        let gate = gate.clone();
+        move |_| { await_node_test_gate(&gate); (200, r#"{"delay":28}"#.into()) }
+    });
+    api.attach(&ctl);
+    ctl.lock().delays.insert("One".into(), 99);
+    ctl.test_nodes(Some("One".into())).unwrap();
+    wait_for("old epoch request in flight", || !api.requests.lock().unwrap().is_empty());
+    ctl.disconnect();
+    api.attach(&ctl); // a new connection, with the same visible node name
+    release_node_test_gate(&gate);
+    wait_for("stale task cleaned up", || ctl.state().node_test.is_none());
+    assert_eq!(ctl.state().nodes[0].ms, Some(99));
+    wait_for("stale task toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
+    let toasts = sink.toasts.lock().unwrap();
+    assert!(toasts.iter().any(|t| t.description.as_ref().is_some_and(|d| d.contains("连接或线路已变化"))));
+    assert!(!toasts.iter().any(|t| t.title == "线路测速完成"));
+}
+
+#[test]
+fn test_nodes_discards_results_when_the_subscription_node_is_no_longer_valid() {
+    for change in ["removed", "changed", "disabled", "skipped"] {
+        let d = tmp(&format!("node-test-source-{change}"));
+        let (ctl, sink, _) = mk(&d);
+        let link = if change == "skipped" { "trojan://dummy@198.51.100.9:443?allowInsecure=1#One" }
+            else { "trojan://dummy@198.51.100.9:443#One" };
+        ctl.import(link, false, None).unwrap();
+        if change == "skipped" {
+            let source = ctl.state().sources[0].id.clone();
+            ctl.set_source(&source, &json!({"allowInsecure": true})).unwrap();
+        }
+        let gate = node_test_gate();
+        let api = NodeTestApi::new({
+            let gate = gate.clone();
+            move |_| { await_node_test_gate(&gate); (200, r#"{"delay":28}"#.into()) }
+        });
+        api.attach(&ctl);
+        ctl.lock().delays.insert("One".into(), 99);
+        ctl.test_nodes(Some("One".into())).unwrap();
+        wait_for("subscription request in flight", || !api.requests.lock().unwrap().is_empty());
+        // Model the atomic subscription update independently of a reconnect. Keeping the epoch
+        // unchanged ensures this tests node identity/eligibility rather than just the epoch guard.
+        let (parsed, sources) = {
+            let mut g = ctl.lock();
+            let before = (g.parsed.clone(), g.settings.sources.clone());
+            match change {
+                "removed" => g.parsed.clear(),
+                "changed" => g.parsed.values_mut().next().unwrap()[0].server = "198.51.100.20".into(),
+                "disabled" => g.settings.sources[0].enabled = false,
+                "skipped" => g.settings.sources[0].allow_insecure = false,
+                _ => unreachable!(),
+            }
+            before
+        };
+        release_node_test_gate(&gate);
+        wait_for("changed subscription task cleaned up", || ctl.state().node_test.is_none());
+        {
+            let mut g = ctl.lock();
+            g.parsed = parsed;
+            g.settings.sources = sources;
+        }
+        assert_eq!(ctl.state().nodes[0].ms, Some(99), "{change}");
+        wait_for("changed subscription toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
+    }
+}
+
+#[test]
+fn test_nodes_and_legacy_speedtest_are_mutually_exclusive_with_feedback() {
+    let d = tmp("node-test-busy");
+    let (ctl, sink, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    let gate = node_test_gate();
+    let api = NodeTestApi::new({
+        let gate = gate.clone();
+        move |_| { await_node_test_gate(&gate); (200, r#"{"delay":28}"#.into()) }
+    });
+    api.attach(&ctl);
+    ctl.lock().test = "running".into();
+    assert_eq!(ctl.test_nodes(None).unwrap_err().code, "TEST_BUSY");
+    ctl.lock().test = "idle".into();
+    ctl.test_nodes(Some("One".into())).unwrap();
+    wait_for("line test in flight", || !api.requests.lock().unwrap().is_empty());
+    assert_eq!(ctl.test_nodes(None).unwrap_err().code, "TEST_BUSY");
+    ctl.run_test();
+    let legacy_state = ctl.state().test;
+    ctl.cancel_test();
+    release_node_test_gate(&gate);
+    assert_eq!(legacy_state, "idle", "legacy test must not start while line test owns cancellation");
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "正在测速，请等待完成或先取消"));
+    wait_for("line cancellation finishes", || ctl.state().node_test.is_none());
+    assert!(api.requests.lock().unwrap().iter().all(|r| r.starts_with("GET /proxies/One/delay?")));
+    ctl.lock().test = "running".into();
+    let before = sink.toasts.lock().unwrap().len();
+    ctl.run_test();
+    assert_eq!(sink.toasts.lock().unwrap().len(), before + 1, "legacy busy also gives feedback");
+}
+
+#[test]
+fn test_nodes_original_result_survives_stale_history_without_touching_similar_tags() {
+    let d = tmp("node-test-history");
+    let (ctl, sink, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#One-优选1", false, None).unwrap();
+    let api = NodeTestApi::new(|_| (200, r#"{"delay":0}"#.into()));
+    api.attach(&ctl);
+    ctl.lock().delays = HashMap::from([("One".into(), 74), ("One-优选1".into(), 3)]);
+    ctl.test_nodes(Some("One".into())).unwrap();
+    wait_for("explicit failure completes", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    let state = ctl.state();
+    assert_eq!(state.nodes.iter().find(|n| n.id == "One-优选1").unwrap().ms, Some(3), "similar real outbound must stay untouched");
+    assert_eq!(state.nodes.iter().find(|n| n.id == "One").unwrap().ms, None);
+    // The monitor can later receive pre-test history (or omit a manual outbound entirely).
+    ctl.lock().delays = HashMap::from([("One".into(), 74), ("One-优选1".into(), 3)]);
+    assert_eq!(ctl.state().nodes.iter().find(|n| n.id == "One").unwrap().ms, None);
+    ctl.lock().delays.clear();
+    assert_eq!(ctl.state().nodes.iter().find(|n| n.id == "One").unwrap().ms, None);
+    // A fresh successful run replaces the explicit failure even if optimized history is faster.
+    let success = NodeTestApi::new(|_| (200, r#"{"delay":42}"#.into()));
+    success.attach(&ctl);
+    let previous = sink.toasts.lock().unwrap().len();
+    ctl.test_nodes(Some("One".into())).unwrap();
+    wait_for("explicit success completes", || sink.toasts.lock().unwrap().len() > previous);
+    ctl.lock().delays = HashMap::from([("One-优选1".into(), 3)]);
+    assert_eq!(ctl.state().nodes.iter().find(|n| n.id == "One").unwrap().ms, Some(42));
+}
+
+#[test]
+fn test_nodes_rejects_disconnected_missing_skipped_disabled_and_empty_targets() {
+    let d = tmp("node-test-rejected");
+    let (ctl, _, svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443?allowInsecure=1#Skipped", false, None).unwrap();
+    let api = NodeTestApi::new(|_| (200, r#"{"delay":42}"#.into()));
+    api.attach(&ctl);
+    let clash = ctl.lock().clash.clone();
+    for (conn, has_api) in [("off", true), ("connecting", true), ("on", false), ("down", false)] {
+        {
+            let mut g = ctl.lock();
+            g.conn = conn.into();
+            g.clash = if has_api { clash.clone() } else { None };
+        }
+        assert_eq!(ctl.test_nodes(None).unwrap_err().code, "NOT_CONNECTED");
+    }
+    api.attach(&ctl);
+    assert_eq!(ctl.test_nodes(Some("Missing".into())).unwrap_err().code, "NODE_UNAVAILABLE");
+    let skipped = ctl.test_nodes(Some("Skipped".into())).unwrap_err();
+    assert_eq!(skipped.code, "NODE_UNAVAILABLE");
+    assert!(skipped.msg.contains("当前不可用"));
+    assert_eq!(ctl.test_nodes(None).unwrap_err().code, "NO_USABLE_LINES");
+    ctl.lock().settings.sources[0].enabled = false;
+    assert_eq!(ctl.test_nodes(Some("Skipped".into())).unwrap_err().code, "NODE_UNAVAILABLE");
+    assert_eq!(ctl.test_nodes(None).unwrap_err().code, "NO_USABLE_LINES");
+    ctl.lock().parsed.clear();
+    assert_eq!(ctl.test_nodes(None).unwrap_err().code, "NO_USABLE_LINES");
+    assert!(ctl.state().node_test.is_none());
+    assert!(ctl.lock().test_cancel.is_none());
+    assert!(api.requests.lock().unwrap().is_empty());
+    assert!(svc.started.lock().unwrap().is_empty());
+    assert_eq!(svc.stops.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_nodes_down_connection_can_measure_an_allowed_manual_only_line() {
+    let d = tmp("node-test-down");
+    let (ctl, sink, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443?allowInsecure=1#Manual", false, None).unwrap();
+    let source = ctl.state().sources[0].id.clone();
+    ctl.set_source(&source, &json!({"allowInsecure": true, "auto": false})).unwrap();
+    let api = NodeTestApi::new(|_| (200, r#"{"delay":47}"#.into()));
+    api.attach(&ctl);
+    ctl.lock().conn = "down".into();
+    ctl.test_nodes(None).unwrap();
+    wait_for("manual line completed while down", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    let state = ctl.state();
+    assert_eq!(state.nodes[0].ms, Some(47));
+    assert_eq!(state.conn, "down");
+    assert_eq!(api.requests.lock().unwrap().len(), 1);
+    assert!(api.requests.lock().unwrap()[0].starts_with("GET /proxies/Manual/delay?"));
+}
+
 const U: &str = "11111111-2222-4333-8444-555555555555";
 
 fn links() -> String {
@@ -642,14 +1076,15 @@ fn protection_lost_is_reported() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Round 2 item 3: if no node name can be pinned through foreign DoH, connecting is refused with
-/// a clear message — no CN / plain DNS fallback; a partly pinned list connects without the rest.
+/// Round 2 item 3: with the fallback set to "never", if no node name can be pinned through
+/// foreign DoH, connecting is refused with a clear message — no silent CN / plain DNS fallback.
 #[test]
 fn unpinnable_nodes_refuse_to_connect() {
     let d = tmp("nopin");
     let (mut ctl, sink, svc) = mk(&d);
     ctl.set_pin_resolver(Arc::new(|_: &str| None));
     ctl.import(&links(), false, Some("t".into())).unwrap();
+    ctl.set_settings(&json!({"nodeDnsFallback": "never"})).unwrap();
     let sid = ctl.state().sources[0].id.clone();
     ctl.set_source(&sid, &json!({"auto": true})).unwrap();
     ctl.connect();
@@ -663,6 +1098,59 @@ fn unpinnable_nodes_refuse_to_connect() {
     let t = sink.toasts.lock().unwrap();
     assert!(t.iter().any(|x| x.title == nodepin::ALL_UNRESOLVED), "{t:?}");
     assert_eq!(ofvpn_core::user_error::classify_core(nodepin::ALL_UNRESOLVED).code, "NODE_DNS_FAILED");
+}
+
+/// The "ask" default: a total foreign-DoH loss offers a one-time consent instead of refusing.
+/// Declining keeps the refusal; allowing (remembered) resolves the node names through the
+/// disclosed fallback, connects, and stores the choice so the dialog never repeats.
+#[test]
+fn dns_fallback_consent_flow() {
+    let d = tmp("dnsfall");
+    let sink = Arc::new(Sink::default());
+    let svc = Arc::new(RunningSvc {
+        rules: d.join("install").join("rules"),
+        started: Mutex::new(vec![]),
+        status: Mutex::new(CoreStatus::default()),
+        install: Mutex::new(Ok(())),
+        installs: AtomicUsize::new(0),
+    });
+    let mut ctl = Ctl::new(
+        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
+        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        svc.clone(),
+        sink.clone(),
+    );
+    // foreign DoH "fails" until the test flips the switch; the domestic run then succeeds
+    let domestic_phase = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let phase = domestic_phase.clone();
+    ctl.set_pin_resolver(Arc::new(move |_: &str| {
+        phase.load(std::sync::atomic::Ordering::SeqCst).then(|| "198.51.100.50".parse().unwrap())
+    }));
+    ctl.import(&links(), false, Some("t".into())).unwrap();
+    let sid = ctl.state().sources[0].id.clone();
+    ctl.set_source(&sid, &json!({"auto": true})).unwrap();
+
+    // decline: offer appears, answering false refuses the connect, policy stays "ask"
+    ctl.connect();
+    wait_for("consent offer", || ctl.state().dns_fallback_offer.is_some());
+    assert!(svc.started.lock().unwrap().is_empty());
+    ctl.answer_dns_fallback(false, false);
+    wait_for("refused after decline", || ctl.state().conn == "off" && ctl.state().dns_fallback_offer.is_none());
+    assert!(sink.toasts.lock().unwrap().iter().any(|x| x.title == nodepin::ALL_UNRESOLVED));
+    assert_eq!(ctl.state().settings["nodeDnsFallback"], json!("ask"));
+
+    // allow + remember: the fallback resolves, the connect goes through, choice is stored
+    ctl.connect();
+    wait_for("consent offer again", || ctl.state().dns_fallback_offer.is_some());
+    // flip only now: the shared injected resolver stands in for the domestic run that happens
+    // after consent — flipping earlier would let the foreign run succeed and skip the offer
+    domestic_phase.store(true, std::sync::atomic::Ordering::SeqCst);
+    ctl.answer_dns_fallback(true, true);
+    wait_for("connected via fallback", || ctl.state().conn == "on");
+    assert!(!svc.started.lock().unwrap().is_empty(), "config handed to the service");
+    assert_eq!(ctl.state().settings["nodeDnsFallback"], json!("allow"));
+    assert!(sink.toasts.lock().unwrap().iter().any(|x| x.title == "节点地址经国内加密 DNS 解析"));
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 // ── P0-2: takeover modes, system proxy, service repair ──

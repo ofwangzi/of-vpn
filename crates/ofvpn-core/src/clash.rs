@@ -253,6 +253,15 @@ impl ClashClient {
         Ok(self.get(&path)?.into_json()?)
     }
 
+    /// Live delay of one outbound (manual lines have no urltest history, so the monitor
+    /// probes the active tag directly). Err = untested / unreachable API, never "failed line".
+    pub fn proxy_delay(&self, tag: &str, url: &str, timeout_ms: u32) -> Result<u32> {
+        #[derive(serde::Deserialize)]
+        struct D { delay: u32 }
+        let path = format!("/proxies/{}/delay?url={}&timeout={timeout_ms}", enc(tag), enc(url));
+        Ok(self.get(&path)?.into_json::<D>()?.delay)
+    }
+
     /// Every live connection the core is tracking (`GET /connections`).
     pub fn connections(&self) -> Result<Vec<Connection>> {
         Ok(self.get("/connections")?.into_json::<ConnectionList>()?.connections)

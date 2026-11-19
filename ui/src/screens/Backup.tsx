@@ -19,7 +19,7 @@ import { Check } from './Nodes';
 
 const size = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
 
-export function BackupPanel() {
+export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boolean; onDone?: () => void } = {}) {
   const { exportBackup, importBackup, askConfirm, toast } = useApp();
   const [withSecrets, setWithSecrets] = useState(false);
   const [busy, setBusy] = useState<'export' | 'import' | null>(null);
@@ -58,11 +58,13 @@ export function BackupPanel() {
         : '订阅、规则和配置方案都回来了',
       tone: r.missingUrls ? 'warn' : 'ok',
     });
+    onDone?.();
   };
 
   return (
-    <Panel title="备份">
+    <Panel title={importOnly ? '恢复备份' : '备份'}>
       {/* ── 导出 ── */}
+      {!importOnly && (<>
       <div className="flex items-start justify-between gap-4 py-1">
         <div className="min-w-0">
           <div className="text-[length:var(--fs-body)]">导出</div>
@@ -90,9 +92,10 @@ export function BackupPanel() {
           </div>
         )}
       </div>
+      </>)}
 
       {/* ── 恢复 ── */}
-      <div className="mt-3 flex items-start justify-between gap-4 border-t border-[var(--line)] pt-2">
+      <div className={`flex items-start justify-between gap-4 border-t border-[var(--line)] pt-2 ${importOnly ? '' : 'mt-3'}`}>
         <div className="min-w-0">
           <div className="text-[length:var(--fs-body)]">恢复</div>
           <div className="mt-0.5 text-[12px] leading-snug text-[var(--muted)]">

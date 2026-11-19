@@ -42,7 +42,7 @@ function Row({ c, onClose }: { c: UiConn; onClose: (id: string) => void }) {
       </div>
       <Tip content="只断开这一条连接，不影响其他连接和隧道">
         <button type="button" aria-label={`断开 ${c.host || c.dest}`} onClick={() => onClose(c.id)}
-          className="btn h-7 px-2 text-[12px] opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
+          className="btn h-7 px-2 text-[12px] opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
           断开
         </button>
       </Tip>
@@ -63,14 +63,15 @@ export default function Connections() {
   return (
     <div className="flex flex-col gap-3 pb-4">
       <div className="flex h-9 items-center justify-between gap-3">
-        <h1 className="page-title">连接</h1>
+        <h1 className="page-title">应用连接</h1>
         {live && list.length > 0 && (
           <button type="button" onClick={() => void all()} className="btn h-7 text-[12px]" data-testid="close-all-conns">全部断开</button>
         )}
       </div>
 
+      <p className="text-[12px] text-[var(--muted)]">查看 ofVPN 记录的应用连接，结束不需要的请求。</p>
       {!live ? (
-        <Panel><div className="py-8 text-center text-[13px] text-[var(--muted)]" data-testid="conns-off">还没有连接。连接之后，这里会列出这台电脑上正在走的每一条连接。</div></Panel>
+        <Panel><div className="py-8 text-center text-[13px] text-[var(--muted)]" data-testid="conns-off">连接 ofVPN 后，这里会显示它记录的应用请求。</div></Panel>
       ) : (
         <Panel title={list.length ? `${list.length} 条连接 · 共 ${fmtBytes(up + down)}` : '连接'}
           right={list.length ? <span className="tnum text-[11.5px] text-[var(--muted)]">↑ {fmtBytes(up)} · ↓ {fmtBytes(down)}</span> : undefined}>
@@ -84,7 +85,7 @@ export default function Connections() {
         </Panel>
       )}
       <div className="px-0.5 text-[11.5px] leading-relaxed text-[var(--muted)]">
-        每 2 秒刷新一次。列表来自内核自己的统计，关闭某一条只会断开那一个网站或程序，不会影响隧道。
+        每 2 秒更新。结束连接会中断对应请求，ofVPN 保持连接；应用可能自行重连。
       </div>
     </div>
   );

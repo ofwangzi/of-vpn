@@ -241,7 +241,11 @@ to a space (tokens contain it); only `%XX` is.
     PTR query → `predefined` NXDOMAIN, answered locally, never sent to any resolver.
   * rule_set geosite-cn → `dns-cn` = DoH 223.5.5.5, direct (that traffic is routed direct too).
   * other A/AAAA → `dns-fakeip` (198.18.0.0/15, fc00::/18); everything else → final `dns-remote`
-    = DoH 1.1.1.1 detoured via `proxy` (8.8.8.8 can be configured via `GenOptions::remote_dns`).
+    = DoH 1.1.1.1 detoured via `proxy`. Both resolvers accept a preset id or a custom HTTPS DoH
+    URL (`traffic::normalize_doh_url`: https only, no credentials/fragment, host required).
+    A custom remote URL is emitted as `server_url` with `domain_resolver = dns-remote-boot`
+    (preset 1.1.1.1 DoH, detoured via `proxy`); a custom CN URL resolves its hostname through
+    `dns-remote` (inside the tunnel), never through itself. Presets stay IP-based (no bootstrap).
   * Node server names are pinned to IPs ahead of time (client `nodepin`): on every subscription
     import / refresh (and at start-up when pins are missing or older than a day) the client
     resolves them through foreign DoH addressed by IP (RFC 8484 wire format, ten endpoints of
@@ -510,8 +514,10 @@ surface on the desktop. This is the default **Windows 11** style; the previous v
   visually **solid** (`backdrop: "solid"`); we do not fall back to Acrylic/Blur. Corner
   preference is `DWMWCP_ROUND` (8 px). The tray card stays a compact flyout (not Mica).
 * **Title bar.** Custom caption buttons on the right, **46×32** logical pixels, close hover
-  `#C42B1C`. A `data-tauri-drag-region` spans the top 32 px minus the buttons and the sidebar.
-  No macOS traffic lights. The restore glyph is shown when the window is maximized.
+  `#C42B1C`. A `data-tauri-drag-region` spans the top 32 px minus the caption buttons,
+  **including the sidebar's top 32 px strip** (Fluent: every non-interactive title-bar space
+  drags). No macOS traffic lights. The restore glyph is shown when the window is maximized.
+  See **布局边界与间距** for the normative boundary map.
 * **Snap Layouts.** Frameless WebView2 windows do not receive `WM_NCHITTEST` for HTML
   buttons (the Chromium child HWND eats the hit-test), so a 46×32 transparent native child
   HWND is placed over the maximize button and always returns `HTMAXBUTTON`. Hover is
@@ -542,6 +548,53 @@ surface on the desktop. This is the default **Windows 11** style; the previous v
   shadows. Caption buttons and the snap overlay use logical CSS pixels × `scale_factor`
   (DPI-safe).
 
+
+## 布局边界与间距（normative，2026-11-17 修订）
+
+修订动机：旧版没有成文的边界规范，侧栏品牌标志侵入标题栏带、主区顶距小于控制按钮条高度
+（每页右上操作按钮垫在最小化/关闭下面）、左右/底部边距不在间距阶上、矮窗口侧栏被裁切。
+本节以大厂官方规范为准绳重排边界；代码与本文冲突时以本文为准并修代码。
+
+**规范源（官方）**
+
+* Microsoft《Windows app title bar》：标题栏带 32px；窗口图标 16×16、距左边界 16px、带内垂直居中；
+  标题距图标 16px；caption 按钮始终完整可见；**标题栏带内所有非交互空白必须可拖拽**。
+  <https://learn.microsoft.com/en-us/windows/apps/design/basics/titlebar-design>
+* Microsoft《布局的对齐、边距和填充》：**所有尺寸/边距/填充以 4 epx 为增量**；页 gutter
+  **窗宽 <640px 用 12 epx，≥640px 用 24 epx**。
+  <https://learn.microsoft.com/zh-cn/windows/apps/design/layout/alignment-margin-padding>
+* Microsoft《内容布局和间距》：语义间距——按钮之间 8、控件与标题 8、内容区之间/控件与标签 12、
+  表面与边缘文本 16。<https://learn.microsoft.com/zh-cn/windows/apps/design/style/spacing>
+* Fluent 2 / WinUI：4px 网格、控件高 32、控件圆角 4 / 卡片与窗口圆角 8（与本文 Win11 节一致）。
+* Apple HIG《Sidebars》：**不要把关键信息或动作放在侧栏底部**（用户常把窗口底边移出屏幕）；
+  侧栏层级 ≤2、标签简短；侧栏图标默认跟随强调色。<https://developer.apple.com/design/human-interface-guidelines/sidebars>
+
+**边界分区（逻辑像素，两种界面风格共用）**
+
+| 区域 | 边界 | 依据 |
+|---|---|---|
+| 标题栏带 | 顶 0–32；右侧 caption 46×32（经典 44×32）贴边；其余空白（含侧栏顶 32px 条）为拖拽区，不放任何内容/交互 | MS title bar |
+| 侧栏 | 宽 200；左右 padding 16；品牌标志在标题栏带下 +12；底部 padding 24；矮窗口出 overlay 滚动，**永不裁切** | MS 4epx/16 边缘文本；Apple 底部警告 |
+| 侧栏底部 | 只放非关键信息（版本、mock 标注）。服务/保护状态的关键告警必须同时出现在首页横幅与托盘（已有），底部丢失不致盲 | Apple sidebars |
+| 主内容 | gutter 24（窗 ≥640）/12（<640）；顶 40（=32 带+8）；底 24。真实窗口最小 980×640（tauri.conf），故生产恒 24；12 档仅 mock 窄窗可见 | MS alignment-margin-padding |
+| 间距阶 | 4 基数；语义档 8/12/16/24/32/40；禁止阶外值（如 28） | MS 4epx + spacing |
+
+**规则**
+
+1. 交互元素不得进入标题栏带（0–32px）；页面右上操作簇顶边 ≥40。
+2. 标题栏带内非交互空白一律 `data-tauri-drag-region`。
+3. 侧栏与主区底部边距一致（24）；任何窗口尺寸下内容不被窗口边界裁切（overflow 滚动兜底）。
+4. 圆角/字体阶/状态色沿用 Win11 节，不在本节重复。
+5. **边界间距用显式 px _literal_**（`h-[32px]`、`px-[24px]` 等）：root 字号为 14px（品牌字体阶），
+   Tailwind rem 档距实际步长 3.5px，不在 4epx 阶上。组件级 rem 间距的全面迁移记为候选，不在本次范围。
+
+**偏差登记（有意保留，需理由）**
+
+* 暖色品牌 palette 与光球：品牌识别，不跟 Fluent 中性色。
+* 侧栏固定 200px、不随窗宽自动隐藏：桌面工具型导航，项数少（6）；Apple 的自动隐藏建议记为候选。
+* 侧栏图标用 muted 而非强调色：导航非动作入口；Apple 默认跟随强调色记为候选。
+* 侧栏底部仍含服务状态点：关键告警已有首页/托盘双通道兜底（见上表），若真机出现"底边被遮"反馈再迁。
+* 经典（v5）玻璃风格：用户可切换的遗留外观，边界分区仍遵守本节。
 
 ## 界面风格（经典 v5 / Windows 11）
 

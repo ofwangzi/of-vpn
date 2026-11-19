@@ -77,7 +77,7 @@ function Spark({ data, color, w = 520, h = 92 }: { data: number[]; color: string
 }
 
 export default function Analysis() {
-  const { rCard, t, mode, stats, loadStats, cfIps, prevCfIps, cfTestedAt, visible } = useApp();
+  const { rCard, t, mode, stats, statsErr, loadStats, cfIps, prevCfIps, cfTestedAt, visible } = useApp();
   // refresh while the page is visible (local file read in the backend, cheap)
   useEffect(() => { if (!visible) return; loadStats(); const h = window.setInterval(loadStats, 30000); return () => clearInterval(h); }, [visible, loadStats]);
   const { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs } = useMemo(() => derive(stats, cfIps, prevCfIps), [stats, cfIps, prevCfIps]);
@@ -211,6 +211,24 @@ export default function Analysis() {
   ];
 
   const dark = mode === 'dark';
+  if (statsErr || !stats) {
+    return (
+      <div className="flex flex-col gap-4">
+        <div className="flex h-9 items-center justify-between">
+          <h1 className="page-title">分析</h1>
+          <span className="text-[12px] text-[var(--muted)]">只在本机统计，不上传</span>
+        </div>
+        {statsErr ? (
+          <div className="flex items-center gap-3 rounded-[var(--r-card)] border border-[var(--line)] px-4 py-3">
+            <span className="text-[13px] text-[var(--bad)]">读不到统计：{statsErr}</span>
+            <button type="button" className="btn h-8 text-[12px]" onClick={loadStats}>重试</button>
+          </div>
+        ) : (
+          <div className="py-8 text-[13px] text-[var(--muted)]">正在读取统计…</div>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col gap-4">
       <div className="flex h-9 items-center justify-between">

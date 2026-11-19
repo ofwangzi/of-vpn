@@ -149,6 +149,10 @@ fn run_test(c: State<'_, Ctl>) {
     c.run_test()
 }
 #[tauri::command]
+fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
+    c.test_nodes(id)
+}
+#[tauri::command]
 fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
     c.set_settings(&patch)?;
     if patch.get("theme").is_some() || patch.get("uiStyle").is_some() {
@@ -205,7 +209,12 @@ async fn accept_link(c: State<'_, Ctl>) -> R<Preview> {
 fn dismiss_link(c: State<'_, Ctl>) {
     c.dismiss_link()
 }
-/// 取消测速: the running test stops taking new addresses; its partial result is discarded.
+/// 节点解析兜底确认: the user's answer to the one-time domestic-DNS consent dialog.
+#[tauri::command]
+fn answer_dns_fallback(c: State<'_, Ctl>, allow: bool, remember: bool) {
+    c.answer_dns_fallback(allow, remember)
+}
+/// Cancels either test; completed independent line delays are retained.
 #[tauri::command]
 fn cancel_test(c: State<'_, Ctl>) {
     c.cancel_test()
@@ -376,6 +385,7 @@ fn main() {
             connect,
             disconnect,
             run_test,
+            test_nodes,
             set_settings,
             save_isp,
             save_upload_key,
@@ -388,6 +398,7 @@ fn main() {
             clipboard_dismiss,
             accept_link,
             dismiss_link,
+            answer_dns_fallback,
             cancel_test,
             open_main,
             hide_window,

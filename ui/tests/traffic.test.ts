@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CN_DNS, DEFAULT_DNS, DEFAULT_TRAFFIC, FIRST_CONNECT_NOTE, PROXY_ONLY_SHORT, PROXY_ONLY_WARNING, REMOTE_DNS, dnsSummary, validateDns, validatePort, validateTraffic } from '../src/screens/trafficModel.ts';
+import { CN_DNS, DEFAULT_DNS, DEFAULT_TRAFFIC, FIRST_CONNECT_NOTE, PROXY_ONLY_SHORT, PROXY_ONLY_WARNING, REMOTE_DNS, dnsSummary, validateCustomDns, validateDns, validatePort, validateTraffic } from '../src/screens/trafficModel.ts';
 
 test('P0-2 defaults: TUN, hijack and fake IP on', () => {
   assert.equal(DEFAULT_TRAFFIC.mode, 'tun');
@@ -20,7 +20,22 @@ test('port and presets are validated like the backend', () => {
   assert.ok(validateDns({ ...DEFAULT_DNS, remote: 'alidns' }), 'a CN resolver is not a remote choice');
   assert.ok(validateDns({ ...DEFAULT_DNS, cn: 'cloudflare' }));
   for (const p of [...REMOTE_DNS, ...CN_DNS]) assert.match(p.server, /^\d+\.\d+\.\d+\.\d+$/, 'DoH by IP');
-  assert.equal(dnsSummary(DEFAULT_DNS), 'Cloudflare（1.1.1.1） · 虚假 IP 开 · 劫持开');
+  assert.equal(dnsSummary(DEFAULT_DNS), 'Cloudflare（1.1.1.1） · 加速查询开 · 统一查询开');
+});
+
+test('custom DNS accepts HTTPS endpoints without changing the native preset contract', () => {
+  assert.deepEqual(validateCustomDns('  https://1.1.1.1/dns-query  '), { address: 'https://1.1.1.1/dns-query' });
+  assert.deepEqual(validateCustomDns('https://dns.example/query?profile=demo'), { address: 'https://dns.example/query?profile=demo' });
+  assert.deepEqual(validateCustomDns('https://[2606:4700:4700::1111]/dns-query'), { address: 'https://[2606:4700:4700::1111]/dns-query' });
+  assert.equal(validateDns({ ...DEFAULT_DNS, remote: 'https://1.1.1.1/dns-query', cn: 'https://223.5.5.5/dns-query' }), null);
+  assert.ok(validateDns({ ...DEFAULT_DNS, remote: 'http://1.1.1.1/dns-query' }));
+  assert.ok(validateDns({ ...DEFAULT_DNS, cn: 'https://u:p@223.5.5.5/dns-query' }));
+});
+
+test('custom DNS rejects incomplete, unencrypted and credential-bearing input', () => {
+  for (const value of ['', '1.1.1.1', 'http://dns.example/query', 'tls://dns.example', 'https://', 'https://dns.example:99999/query', 'https://user:password@dns.example/query', 'https://dns.example/query#fragment', 'https://dns.example/que ry']) {
+    assert.ok('error' in validateCustomDns(value), value);
+  }
 });
 
 test('review round 3 item 4: warnings and onboarding say what really happens', () => {
