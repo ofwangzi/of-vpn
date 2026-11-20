@@ -68,7 +68,7 @@ export function DownBanner({ compact = false }: { compact?: boolean }) {
   if (conn !== 'down' || protectionLost) return null;
   const protectedMode = appliedMode === 'tun' || appliedMode === 'both';
   return (
-    <div data-testid="down-banner" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'flex-wrap px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
+    <div data-testid="down-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'flex-wrap px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
       <div className="min-w-0 flex-1 leading-snug">
         <div className="font-semibold">{protectedMode ? '断线保护中' : '代理连接暂不可用'}</div>
@@ -108,7 +108,7 @@ export function ProtectionBanner({ compact = false }: { compact?: boolean }) {
   const { protectionLost, conn, requestDisconnect } = useApp();
   if (!protectionLost || (conn !== 'on' && conn !== 'down')) return null;
   return (
-    <div className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
+    <div className={`flex shrink-0 items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
       <div className="min-w-0 flex-1">
         <div className="font-semibold">断线保护未生效</div>
@@ -126,7 +126,7 @@ export function ProxyDriftBanner({ compact = false }: { compact?: boolean }) {
   const { proxyDrift, conn, restoreSystemProxy } = useApp();
   if (!proxyDrift || (conn !== 'on' && conn !== 'down')) return null;
   return (
-    <div data-testid="proxy-drift" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
+    <div data-testid="proxy-drift" className={`flex shrink-0 items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[14px]'}`} role="alert">
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
       <div className="min-w-0 flex-1">
         <div className="font-semibold text-[var(--warn)]">部分应用可能未经过 ofVPN</div>
@@ -142,7 +142,7 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
   const { appliedMode, setPage } = useApp();
   if (appliedMode !== 'proxy') return null;
   return (
-    <div data-testid="proxy-only-banner" className={`flex items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[13px]'}`}>
+    <div data-testid="proxy-only-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[8px] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[12px]' : 'px-4 py-3 text-[13px]'}`}>
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
       <div className="min-w-0 flex-1 leading-snug">
         <p>部分应用可能直接联网，当前模式不提供断线保护。</p>
