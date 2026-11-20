@@ -2,7 +2,7 @@ import GlassSurface from '../components/rb/GlassSurface/GlassSurface';
 import Counter from '../components/rb/Counter/Counter';
 import { useApp } from '../store';
 import { api, IS_MOCK } from '../backend';
-import { OrbBubble, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
+import { orbStateOf } from '../ui/OfOrb';
 import { Wordmark } from '../ui/Wordmark';
 import { NodeGlideList } from '../ui/NodeGlideList';
 import { AUTO_ID } from '../copy';
@@ -21,7 +21,6 @@ function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
 export default function Tray() {
   const { t, mode, conn, test, node, nodes, extNodes, sources, selectedId, setNodeId, setView, view, uiStyle, dnsFallbackOffer } = useApp();
   const live = conn === 'on';
-  const speech = useOrbSpeech();
   // quick switch: fastest lines by name, plus the manually chosen one. Protocol stays off the row.
   type Row = { id: string; label: string; originalName: string; ms: number | null; src: string };
   const own = sources.find(s => s.own);
@@ -47,26 +46,27 @@ export default function Tray() {
   const P = { background: plate, boxShadow: `inset 0 0 0 1px ${plateLine}` };
   return (
     // 托盘卡片整体是液态玻璃；里面的文字都放在实底内板上（内板不是玻璃，不叠玻璃）
-    <GlassSurface width={340} height="auto" borderRadius={uiStyle === 'classic' ? 16 : 8} renderer="svg" brightness={dark ? 48 : 62} opacity={0.93}
+    // 托盘窗口固定 560px：卡片限高 540，超出部分由快速切换列表内滚，避免告警出现时裁掉底部按钮
+    <GlassSurface width={340} height={540} borderRadius={uiStyle === 'classic' ? 16 : 8} renderer="svg" brightness={dark ? 48 : 62} opacity={0.93}
       blur={uiStyle === 'classic' ? 16 : 12} displace={uiStyle === 'classic' ? 0.3 : 0.12} backgroundOpacity={dark ? 0.3 : 0.32} saturation={uiStyle === 'classic' ? 1.6 : 1.2} distortionScale={uiStyle === 'classic' ? -80 : -40}
       redOffset={0} greenOffset={0} blueOffset={0} className="tray-card"
       style={{ boxShadow: 'var(--shadow)' }}>
       <div className="flex h-full w-full flex-col gap-2.5 p-1.5 text-[var(--text)]">
-        <div className="flex items-center gap-2 px-1">
+        <div className="flex shrink-0 items-center gap-2 px-1">
           <div className="flex min-w-0 flex-col gap-1 py-1">
             <Wordmark height={19} mode={dark ? 'dark' : 'light'} state={os} />
             <ConnStatus size="sm" mark={false} />
           </div>
           <div className="ml-auto"><ConnSwitch /></div>
         </div>
-        <div className="overflow-hidden rounded-[var(--r-card)]" style={P}>
+        <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto">
+        <div className="shrink-0 overflow-hidden rounded-[var(--r-card)]" style={P}>
           <div className="relative h-[66px] overflow-hidden">
             <div className="absolute left-0" style={{ top: -6 }}>
               <WorldMap width={328} state={os} mode={mode} exitGeo={node.geo} exitLabel={node.city} nodeKey={node.id} dotR={0.85} />
             </div>
           </div>
         </div>
-        {speech && <OrbBubble msg={speech} compact />}
         <ProtectionBanner compact />
         <ProxyDriftBanner compact />
         <ProxyOnlyBanner compact />
@@ -78,15 +78,16 @@ export default function Tray() {
             节点解析待确认 · 去主窗口
           </button>
         )}
-        <div className="rounded-[var(--r-card)] px-3 py-1" style={P}>
+        <div className="shrink-0 rounded-[var(--r-card)] px-3 py-1" style={P}>
           <InfoRow k="当前线路">{conn === 'down' || conn === 'off' ? '—' : node.city}</InfoRow>
           <InfoRow k="延迟">{live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} fontWeight={600} /></span> : '—'}</InfoRow>
           <InfoRow k="线路出口 IP"><span className="tnum">{live ? node.exit : '—'}</span></InfoRow>
         </div>
-        <div className="rounded-[var(--r-card)] px-1.5 pt-1.5 pb-1" style={P}>
+        <div className="shrink-0 rounded-[var(--r-card)] px-1.5 pt-1.5 pb-1" style={P} data-testid="tray-quick">
           <div className="mb-0.5 px-1.5 text-[11.5px] text-[var(--muted)]">快速切换</div>
           <NodeGlideList options={opts} value={selectedId ?? AUTO_ID} onChange={setNodeId} accentColor={t.ok}
             highlightColor={dark ? 'rgba(243,240,232,0.08)' : 'rgba(26,25,22,0.06)'} textColor={t.text} />
+        </div>
         </div>
         <Tip content="打开完整窗口">
           <button onClick={() => (IS_MOCK || view !== 'tray' ? setView('main') : api.openMain())}
