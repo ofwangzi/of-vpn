@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const KEEP_HOURS: u64 = 8 * 24;
+/// Failovers are kept by AGE, not by a row count: the 分析 page counts “7 天切换 N 次” over a
+/// 7-day window, and the old fixed `truncate(20)` silently undercounted it for users who switch
+/// often. 8 days > the window, so everything the page can ask for survives; the hard cap below
+/// bounds the file when a line flaps.
+const FAILOVER_KEEP_MS: u64 = 8 * 86_400_000;
+const FAILOVER_MAX: usize = 200;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,7 +80,9 @@ impl Stats {
 
     pub fn add_failover(&mut self, f: Failover) {
         self.failover.insert(0, f);
-        self.failover.truncate(20);
+        let cutoff = self.failover[0].at.saturating_sub(FAILOVER_KEEP_MS);
+        self.failover.retain(|x| x.at >= cutoff);
+        self.failover.truncate(FAILOVER_MAX);
     }
 }
 
@@ -91,5 +99,27 @@ mod tests {
         assert_eq!(s.hours[0].down, 22);
         s.add_traffic(3600 * (10 + KEEP_HOURS), 1, 1);
         assert_eq!(s.hours.first().unwrap().h, 11);
+    }
+
+    #[test]
+    fn failover_keeps_the_seven_day_window_and_a_hard_cap() {
+        let mut s = Stats::default();
+        let now = 1_000_000_000_000u64; // arbitrary unix ms
+        // 25 switches spread over the last 6 days: the old truncate(20) undercounted these.
+        for i in 0..25u64 {
+            s.add_failover(Failover { at: now - i * 6 * 3_600_000, from: "a".into(), to: "b".into(), why: "t".into() });
+        }
+        let week = s.failover.iter().filter(|f| f.at >= now - 7 * 86_400_000).count();
+        assert_eq!(week, 25, "the 7-day count must not be capped at 20 rows");
+
+        // rows older than the keep window are pruned on the next switch
+        s.add_failover(Failover { at: now, from: "a".into(), to: "b".into(), why: "t".into() });
+        assert!(s.failover.iter().all(|f| f.at >= now - FAILOVER_KEEP_MS), "stale rows must be pruned");
+
+        // a hard cap bounds a flapping line
+        for i in 0..300u64 {
+            s.add_failover(Failover { at: now + i, from: "a".into(), to: "b".into(), why: "t".into() });
+        }
+        assert_eq!(s.failover.len(), FAILOVER_MAX);
     }
 }

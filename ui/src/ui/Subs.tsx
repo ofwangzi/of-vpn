@@ -219,6 +219,40 @@ export function AddSubDialog() {
   const isUrl = /^https:\/\/\S+$/.test(text.trim());
   const asOwn = ownFlag && isUrl && !hasOwn;
   useEffect(() => { if (addOpen !== null) { setText(addOpen); setNameTouched(false); } }, [addOpen]);
+  // Escape 关闭 + 焦点管理：之前遮罩只能鼠标点击关闭，焦点也不会进入对话框，键盘用户会 Tab 到
+  // 对话框背后的页面。打开时焦点落到订阅正文输入框，Tab 在对话框内循环，Escape 等同点遮罩关闭。
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const textRef = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    if (addOpen === null) return;
+    textRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setAddOpen(null);
+        return;
+      }
+      if (e.key !== 'Tab') return;
+      const root = dialogRef.current;
+      if (!root) return;
+      const items = Array.from(
+        root.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'),
+      );
+      if (items.length === 0) return;
+      const first = items[0], last = items[items.length - 1];
+      const active = document.activeElement;
+      const inside = active instanceof HTMLElement && root.contains(active);
+      if (e.shiftKey && (!inside || active === first)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (!inside || active === last)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [addOpen, setAddOpen]);
   // real parser (Rust), debounced; URLs are fetched once by the backend for the preview
   const seq = useRef(0);
   useEffect(() => {
@@ -251,7 +285,7 @@ export function AddSubDialog() {
   const recognised = pv.format !== '无法识别' && !pv.error;
   return (
     <div className="absolute inset-0 z-50 flex items-center justify-center bg-[rgba(8,9,12,0.42)]" onClick={close}>
-      <div role="dialog" aria-modal="true" aria-label="添加订阅" onClick={e => e.stopPropagation()}
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="添加订阅" onClick={e => e.stopPropagation()}
         className="w-[560px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--elevated)] p-5" style={{ boxShadow: "var(--shadow)" }}>
         <div className="flex items-center justify-between">
           <div className="text-[20px] font-semibold">添加订阅</div>
@@ -263,7 +297,7 @@ export function AddSubDialog() {
             <button key={k} onClick={() => setText(demo!.samples[k])} className="h-6 rounded-[var(--r-ctrl)] bg-[var(--sel)] px-2 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
           ))}
         </div>
-        <textarea value={text} onChange={e => setText(e.target.value)} spellCheck={false} placeholder="https://… 或 vmess://… 或 proxies:"
+        <textarea ref={textRef} value={text} onChange={e => setText(e.target.value)} spellCheck={false} placeholder="https://… 或 vmess://… 或 proxies:"
           className="fld mono scroll-thin mt-2 h-[132px] w-full resize-none px-3 py-2 text-[12px] leading-[1.55] text-[var(--text)] outline-none" />
 
         <div className="mt-3 rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] px-3.5 py-3">

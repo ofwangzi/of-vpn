@@ -5,6 +5,7 @@ import { api, IS_MOCK } from '../backend';
 import { orbStateOf } from '../ui/OfOrb';
 import { Wordmark } from '../ui/Wordmark';
 import { NodeGlideList } from '../ui/NodeGlideList';
+import ErrorBoundary from '../ui/ErrorBoundary';
 import { AUTO_ID } from '../copy';
 import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, Tip } from '../ui/shared';
 import { WorldMap } from '../ui/WorldMap';
@@ -45,8 +46,10 @@ export default function Tray() {
   const plateLine = dark ? 'rgba(243,240,232,0.07)' : 'rgba(26,25,22,0.06)';
   const P = { background: plate, boxShadow: `inset 0 0 0 1px ${plateLine}` };
   return (
+    // 页面抛错时显示可恢复的兜底卡片（尺寸对齐托盘卡片），不再整个白屏；顶栏在包裹层外仍可操作
     // 托盘卡片整体是液态玻璃；里面的文字都放在实底内板上（内板不是玻璃，不叠玻璃）
     // 托盘窗口固定 560px：卡片限高 540，超出部分由快速切换列表内滚，避免告警出现时裁掉底部按钮
+    <ErrorBoundary className="grid h-[540px] w-[340px] place-items-center">
     <GlassSurface width={340} height={540} borderRadius={uiStyle === 'classic' ? 16 : 8} renderer="svg" brightness={dark ? 48 : 62} opacity={0.93}
       blur={uiStyle === 'classic' ? 16 : 12} displace={uiStyle === 'classic' ? 0.3 : 0.12} backgroundOpacity={dark ? 0.3 : 0.32} saturation={uiStyle === 'classic' ? 1.6 : 1.2} distortionScale={uiStyle === 'classic' ? -80 : -40}
       redOffset={0} greenOffset={0} blueOffset={0} className="tray-card"
@@ -95,5 +98,6 @@ export default function Tray() {
         </Tip>
       </div>
     </GlassSurface>
+    </ErrorBoundary>
   );
 }

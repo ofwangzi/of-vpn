@@ -81,7 +81,6 @@ function useStore() {
   }, []);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [now, setNow] = useState(Date.now());
-  const [speed, setSpeed] = useState({ up: 0, down: 0 });
   const [visible, setVisible] = useState(!document.hidden);
   const tid = useRef(1);
 
@@ -101,8 +100,6 @@ function useStore() {
     const offs = [
       api.on('state', s => { setSt(s); setThemeOverride(null); setStyleOverride(null); }),
       api.on('toast', x => toast(x)),
-      // clash /traffic is bytes per second → MB/s
-      api.on('traffic', x => setSpeed({ up: Math.round((x.up / 1048576) * 10) / 10, down: Math.round((x.down / 1048576) * 10) / 10 })),
       api.on('visibility', v => setVisible(v)),
     ];
     api.getState().then(s => {
@@ -135,7 +132,6 @@ function useStore() {
     const h = window.setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(h);
   }, [conn, visible]);
-  useEffect(() => { if (conn !== 'on') setSpeed({ up: 0, down: 0 }); }, [conn]);
 
   // ── clipboard prompt: one read per window focus (in the backend); prompt only, never auto-import ──
   const [clip, setClipRaw] = useState<ClipOffer | null>(null);
@@ -353,7 +349,7 @@ function useStore() {
     traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, saveTraffic, dns: st?.settings.dns ?? DEFAULT_DNS, saveDns,
     appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
-    toasts, toast, dropToast, speed, visible,
+    toasts, toast, dropToast, visible,
     sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
@@ -374,12 +370,31 @@ function useStore() {
 }
 
 export type Store = ReturnType<typeof useStore>;
+
+// ── traffic speed lives in its own context ──
+// `traffic` events stream in about once per second while connected, and only the home page's
+// upload/download tiles read them. Keeping `speed` in the main store made every `useApp()`
+// consumer (52 call sites across 23 files) re-render each second for two numbers.
+const SpeedCtx = createContext({ up: 0, down: 0 });
+function SpeedProvider({ children }: { children: ReactNode }) {
+  const [speed, setSpeed] = useState({ up: 0, down: 0 });
+  const { conn } = useApp();
+  // clash /traffic is bytes per second → MB/s
+  useEffect(() => {
+    const off = api.on('traffic', x => setSpeed({ up: Math.round((x.up / 1048576) * 10) / 10, down: Math.round((x.down / 1048576) * 10) / 10 }));
+    return () => { off(); };
+  }, []);
+  useEffect(() => { if (conn !== 'on') setSpeed({ up: 0, down: 0 }); }, [conn]);
+  return <SpeedCtx.Provider value={speed}>{children}</SpeedCtx.Provider>;
+}
+export const useSpeed = () => useContext(SpeedCtx);
+
 const Ctx = createContext<Store | null>(null);
 export function StoreProvider({ children }: { children: ReactNode }) {
   const s = useStore();
   // screenshot / recording automation hook — mock builds only (stripped from production)
   if (IS_MOCK) (window as unknown as { __app: Store }).__app = s;
-  return <Ctx.Provider value={s}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={s}><SpeedProvider>{children}</SpeedProvider></Ctx.Provider>;
 }
 export const useApp = () => useContext(Ctx)!;
 

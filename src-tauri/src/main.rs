@@ -346,6 +346,12 @@ fn main() {
     // `clash://install-config?url=…` from a provider's page, or `ofvpn://…`.
     let link = args.iter().find(|a| ofvpn_client::deeplink::looks_like(a)).cloned();
 
+    // App-side log: `warn!` calls in this process were silently dropped — only ofvpn-service
+    // installed a logger, and `log::set_logger` is process-global, so the service's logger never
+    // covered the app. Must run before the single-instance handoff below: the handoff failure
+    // warning was among the lost ones. Best effort; a failed install changes nothing.
+    ofvpn_client::applog::init(&instance::config_dir());
+
     // One instance per session: the service pipe has a single owner and the app keeps running in
     // the tray, so a second launch (a link, or another double click) hands its intent over and
     // exits instead of starting a second controller that would lose the pipe.

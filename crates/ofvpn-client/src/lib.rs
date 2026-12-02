@@ -1,3 +1,4 @@
+pub mod applog;
 pub mod backup;
 pub mod ctl;
 pub mod deeplink;

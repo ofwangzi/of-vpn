@@ -87,6 +87,12 @@ include raw links.
   base64 link list, hysteria2 links additionally carry `pinPubSha256`. Shadowrocket / mihomo
   output on the server is byte-for-byte unchanged (deployed 2026-11-13 by VPN运维工程师).
 * `subscription-userinfo` (upload/download/total/expire) is parsed and shown on the source card.
+* **Fetches never follow redirects.** The agent is built with `.redirects(0)` and https is
+  enforced (see above). This is deliberate, not a missing option: a subscription URL is a
+  credential, and silently following a 302 would hand that request to whatever the first hop
+  names — an open-redirect/SSRF surface for zero benefit. Airports that redirect to a CDN fail
+  with an explicit fetch error instead; the user can paste the final URL. The same policy applies
+  to the upload call above.
 * **Editing a source replaces its content in place** (`set_source` with `url` / `body`). The id
   stays, so the switches (enabled / 参与自动选择 / 允许不安全) and every 配置方案 that references it
   keep working — that is the whole point, re-adding would have produced a new id. The new content

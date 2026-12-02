@@ -1,12 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import SpotlightCard from '../components/rb/SpotlightCard/SpotlightCard';
 import Counter from '../components/rb/Counter/Counter';
-import { WarmTooltipGroup } from '../components/rb/WarmTooltip/WarmTooltip';
 import { AUTO_ID } from '../copy';
 import { WorldMap, MAP_GLOW } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
-import { useApp } from '../store';
-import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, Tip } from '../ui/shared';
+import { useApp, useSpeed } from '../store';
+import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
 import { OrbBubble, OrbLive, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
 import { MsPill } from '../ui/Win';
 import { RowSpinner } from './Nodes';
@@ -80,7 +79,8 @@ function MapHeader() {
 const Dash = () => <span className="text-[var(--muted)]">—</span>;
 
 export default function Home() {
-  const { conn, node, speed, nodes, extNodes, selectedId, autoMode, manualName, setNodeId, setPage, mode, t, test, tested, uiStyle } = useApp();
+  const { conn, node, nodes, extNodes, selectedId, autoMode, manualName, setNodeId, setPage, t, test, tested } = useApp();
+  const speed = useSpeed();
   const live = conn === 'on';
   // 首页只放快切：延迟前 5 + 手动固定的那条；全量管理/搜索在线路页
   const rows = useMemo(() => [
@@ -103,43 +103,22 @@ export default function Home() {
       <ProxyOnlyBanner />
       <DownBanner />
 
-      <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>
-        <div className="grid grid-cols-3 gap-3">
-          <Tip content="现在正在用的线路" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="当前线路">
-                {conn === 'down' || conn === 'off' ? <Dash /> : <span className="truncate">{node.city}</span>}
-              </Tile>
-            </div>
-          </Tip>
-          <Tip content="延迟越低，响应通常越快" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="延迟">
-                {live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">ms</span>} {...counterProps} /></span> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
-          <Tip content="通过此线路访问时使用的 IP，直连访问除外" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="线路出口 IP">
-                {live ? <span className="tnum truncate">{node.exit}</span> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
-          <Tip content="现在传出去的速度" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="上传">
-                {live ? <Counter value={speed.up} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
-          <Tip content="现在收下来的速度" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="下载">
-                {live ? <Counter value={speed.down} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
+      <div className="grid grid-cols-3 gap-3">
+          <Tile label="当前线路">
+            {conn === 'down' || conn === 'off' ? <Dash /> : <span className="truncate">{node.city}</span>}
+          </Tile>
+          <Tile label="延迟">
+            {live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">ms</span>} {...counterProps} /></span> : <Dash />}
+          </Tile>
+          <Tile label="线路出口 IP">
+            {live ? <span className="tnum truncate">{node.exit}</span> : <Dash />}
+          </Tile>
+          <Tile label="上传">
+            {live ? <Counter value={speed.up} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
+          </Tile>
+          <Tile label="下载">
+            {live ? <Counter value={speed.down} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
+          </Tile>
           <Tile tall label="自动选择">
             {autoMode ? (
               <span className="block text-[13px] leading-snug font-semibold">自动选择可用线路{live && node.city !== '—' ? ` · ${node.city}` : ''}</span>
@@ -150,8 +129,7 @@ export default function Home() {
               </span>
             )}
           </Tile>
-        </div>
-      </WarmTooltipGroup>
+      </div>
 
       <div className="home-nodes">
         <div className="mb-1.5 flex items-center justify-between gap-3">

@@ -960,12 +960,14 @@ impl Ctl {
 
     /// 优选 IP per line. Own subscription only: `cfip::expand` never touches third-party sources,
     /// which is a real limitation and is reported as a count instead of being hidden.
-    fn cf_rows(g: &Inner) -> (Vec<UiCfLine>, usize) {
+    fn cf_rows(g: &Inner, nodes: &[Node]) -> (Vec<UiCfLine>, usize) {
         let sel = g.settings.cf_selection();
         let mode = g.settings.cf_mode.as_str();
         let mut rows = Vec::new();
         let mut third_party = 0usize;
-        for n in Self::all_nodes(g) {
+        // `nodes` comes in pre-built: `state()` already needed the full list, and re-running
+        // `all_nodes` here cloned every node a second time on every emit.
+        for n in nodes {
             if !n.is_own() {
                 if n.is_cf_capable() {
                     third_party += 1;
@@ -973,7 +975,7 @@ impl Ctl {
                 continue;
             }
             let capable = n.is_cf_capable() && !n.server_is_ip();
-            let active = capable && sel.is_cf(&n);
+            let active = capable && sel.is_cf(n);
             let reason = if !capable {
                 if n.server_is_ip() {
                     "服务端写的是 IP，没有域名可以换".to_string()
@@ -1090,7 +1092,7 @@ impl Ctl {
                 last_error: m.last_error.clone(),
             })
             .collect();
-        let (cf_lines, cf_third_party) = Self::cf_rows(&g);
+        let (cf_lines, cf_third_party) = Self::cf_rows(&g, &nodes);
         let mut settings = serde_json::to_value(&g.settings).unwrap_or(Value::Null);
         if let Some(o) = settings.as_object_mut() {
             for k in ["sources", "cfIps", "prevCfIps", "cfLines", "isp", "clipboardSeen", "profiles"] {
@@ -2686,6 +2688,22 @@ impl Ctl {
                 let mut changed = false;
                 let mut down_toast = false;
                 let mut up_toast = false;
+                // Health focuses on the ACTIVE line: urltest history when it is an auto member, a
+                // direct probe otherwise (manual lines have no history). "Some other line is fine"
+                // must not mask a dead manual line (FR06). The probe is a blocking HTTPS call
+                // (≤2.5 s): compute it BEFORE taking the controller lock, which every UI command
+                // and this monitor share — probing under the lock froze the UI for up to the full
+                // probe timeout whenever the active line had no delay sample (manual lines).
+                let active_alive = match (&delays, active.as_ref()) {
+                    (Ok(d), Some(a)) => match d.get(a).map(|v| *v > 0) {
+                        Some(v) => Some(v),
+                        None => clash
+                            .proxy_delay(a, "https://www.gstatic.com/generate_204", 2500)
+                            .ok()
+                            .map(|ms| ms > 0),
+                    },
+                    _ => None,
+                };
                 {
                     let mut g = me.lock();
                     if g.gen != gen {
@@ -2694,15 +2712,7 @@ impl Ctl {
                     match delays {
                         Ok(d) => {
                             fails = 0;
-                            // Health focuses on the ACTIVE line: urltest history when it is an
-                            // auto member, a direct probe otherwise (manual lines have no history).
-                            // "Some other line is fine" must not mask a dead manual line (FR06).
-                            let active_alive = match active.as_ref().and_then(|a| d.get(a)).map(|v| *v > 0) {
-                                Some(v) => Some(v),
-                                None => active.as_ref()
-                                    .and_then(|a| clash.proxy_delay(a, "https://www.gstatic.com/generate_204", 2500).ok())
-                                    .map(|ms| ms > 0),
-                            };
+                            // `active_alive` was resolved above, outside the lock.
                             if let Some(a) = &active {
                                 if g.active.as_ref().is_some_and(|p| p != a) && g.settings.selected.is_none() {
                                     let from = g.active.clone().unwrap_or_default();
