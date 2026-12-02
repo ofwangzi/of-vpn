@@ -201,7 +201,8 @@ fn failed_backup_write_restores_previous_secrets_and_settings() {
         Secrets { small: Box::new(small.clone()), big: Box::new(FileStore::new(d.join("big.json"))) }, svc, Arc::new(Sink::default()));
     let original_body = "trojan://old-dummy@198.51.100.9:443#Old";
     ctl.secrets.big.set(&key_body("inline"), &Secret::new(original_body)).unwrap();
-    let settings = Settings { sources: vec![SourceMeta { id: OWN.into(), ..Default::default() }, SourceMeta { id: "inline".into(), origin: "inline".into(), ..Default::default() }], ..Default::default() };
+    let mut settings = Settings { sources: vec![SourceMeta { id: OWN.into(), ..Default::default() }, SourceMeta { id: "inline".into(), origin: "inline".into(), ..Default::default() }], ..Default::default() };
+    settings.normalize();
     ctl.lock().settings = settings.clone();
     settings.save(&d.join("cfg/settings.json")).unwrap();
     let text = backup::Backup::new(settings.clone(), backup::BackupSecrets {
@@ -864,6 +865,38 @@ fn own_source_policy_rejected_patch() {
     assert!(ctl.set_source(OWN, &json!({"auto": false})).is_err());
     assert!(ctl.set_source(OWN, &json!({"allowInsecure": true})).is_err());
     assert_eq!(ctl.reveal_own().unwrap(), "https://sub.example.invalid/sub/FAKE_TOKEN");
+}
+
+#[test]
+fn multiple_self_sources_are_distinct_and_reveal_is_self_only() {
+    let d = tmp("multi-self-sources");
+    let (ctl, _sink, _svc) = mk(&d);
+    let (_, mut own_nodes) = subscription::parse_any(&links()).unwrap();
+    own_nodes.nodes.iter_mut().for_each(|n| n.source = String::new());
+    let (_, mut third_nodes) = subscription::parse_any(&links()).unwrap();
+    third_nodes.nodes.iter_mut().for_each(|n| n.source = "t1".into());
+    ctl.secrets.small.set(&key_url("sA"), &Secret::new("https://a.example/sub")).unwrap();
+    ctl.secrets.small.set(&key_url("sB"), &Secret::new("https://b.example/sub")).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: "t1".into(), name: "third".into(), kind: "third".into(), ..Default::default() });
+        g.settings.upsert_source(SourceMeta { id: "sB".into(), name: "B".into(), kind: "self".into(), in_auto: true, ..Default::default() });
+        g.settings.upsert_source(SourceMeta { id: "sA".into(), name: "A".into(), kind: "self".into(), in_auto: true, ..Default::default() });
+        g.parsed.insert("sA".into(), own_nodes.nodes.clone());
+        g.parsed.insert("sB".into(), own_nodes.nodes.clone());
+        g.parsed.insert("t1".into(), third_nodes.nodes);
+    }
+    let st = ctl.state();
+    let ids: Vec<&str> = st.sources.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["sB", "sA", "t1"], "self sources first, in insertion order");
+    assert!(st.sources[0].own && st.sources[0].kind == "self");
+    assert!(!st.sources[2].own && st.sources[2].kind == "third");
+    assert!(st.nodes.iter().any(|n| n.src == "own"), "self nodes stay in the own group");
+    assert!(st.nodes.iter().any(|n| n.src == "t1"));
+    assert_eq!(ctl.reveal_source("sA").unwrap(), "https://a.example/sub");
+    assert_eq!(ctl.reveal_source("sB").unwrap(), "https://b.example/sub");
+    assert_eq!(ctl.reveal_source("t1").unwrap_err().code, "NOT_SELF_SOURCE");
+    assert!(ctl.set_source("sA", &json!({"auto": false})).is_err(), "self is always auto");
 }
 
 #[test]

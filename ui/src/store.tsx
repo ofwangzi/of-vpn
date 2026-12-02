@@ -47,7 +47,7 @@ function toSource(s: UiSource): Source {
   const u = s.userinfo;
   const used = u ? ((u.upload ?? 0) + (u.download ?? 0)) / GB : 0;
   return {
-    id: s.id, name: s.name, own: s.own, format: s.format, url: s.masked, origin: s.origin, count: s.count, updated: relTime(s.updatedAt),
+    id: s.id, name: s.name, own: s.own, kind: s.kind, format: s.format, url: s.masked, origin: s.origin, count: s.count, updated: relTime(s.updatedAt),
     traffic: u?.total ? { used: Math.round(used * 10) / 10, total: Math.round((u.total / GB) * 10) / 10 } : undefined,
     expire: u?.expire ? ymd(u.expire) : undefined,
     enabled: s.enabled, auto: s.auto, allowInsecure: s.allowInsecure, insecureCount: s.insecureCount, lastError: s.lastError,
@@ -244,6 +244,7 @@ function useStore() {
   const importSource = useCallback((input: string, own: boolean, name?: string) => api.importSource(input, own, name), []);
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
+  const revealSource = useCallback((id: string) => api.revealSource(id), []);
   const copySource = useCallback((id: string) => call(api.copySourceUrl(id)), [call]);
   const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k))) !== undefined, [call]);
   const clearSubscription = useCallback(() => call(api.clearSubscription()), [call]);
@@ -351,7 +352,7 @@ function useStore() {
     appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, visible,
-    sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, copySource,
+    sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource,
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
     cfLines: st?.cfLines ?? [], cfThirdParty: st?.cfThirdParty ?? 0,

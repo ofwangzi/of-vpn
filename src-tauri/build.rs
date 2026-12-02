@@ -17,6 +17,7 @@ const COMMANDS: &[&str] = &[
     "remove_source",
     "set_source",
     "reveal_own",
+    "reveal_source",
     "copy_source_url",
     "clear_subscription",
     "select_node",

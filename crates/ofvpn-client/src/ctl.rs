@@ -234,6 +234,8 @@ pub struct UiSource {
     pub id: String,
     pub name: String,
     pub own: bool,
+    /// "self" | "third" — chosen at import, shown as a tag and drives the default auto flag.
+    pub kind: String,
     /// "自建订阅" | "Clash YAML" | "分享链接"
     pub format: String,
     /// URL with the token part masked; None for pasted content
@@ -554,10 +556,8 @@ fn mode_id(m: Mode) -> &'static str {
     }
 }
 
-fn format_label(own: bool, f: &str) -> String {
-    if own {
-        "自建订阅".into()
-    } else if f == "clash" {
+fn format_label(_own: bool, f: &str) -> String {
+    if f == "clash" {
         "Clash YAML".into()
     } else {
         "分享链接".into()
@@ -1110,6 +1110,7 @@ impl Ctl {
                 id: m.id.clone(),
                 name: m.name.clone(),
                 own: m.is_own(),
+                kind: m.kind.clone(),
                 format: format_label(m.is_own(), &m.format),
                 masked: g.masked.get(&m.id).cloned(),
                 origin: m.origin.clone(),
@@ -1274,22 +1275,18 @@ impl Ctl {
         if !t.contains('\n') && t.starts_with("http://") {
             return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
         }
+        // Self sources are added as URLs; pasted content is a third-party import.
         if own && !is_url {
-            return preview_err("订阅地址", code("OWN_NEEDS_URL", "own preview is not a url"));
+            return preview_err("订阅地址", code("OWN_NEEDS_URL", "self preview is not a url"));
         }
         let body = if is_url {
-            match self.fetch_body(if own { OWN } else { "" }, t) {
+            match self.fetch_body("", t) {
                 Ok(f) => f.body,
                 Err(e) => return preview_err("订阅地址", e),
             }
         } else {
             t.to_string()
         };
-        if own {
-            if let Err(e) = self.reject_own_body(&body) {
-                return preview_err("订阅地址", e);
-            }
-        }
         match subscription::parse_any(&body) {
             Ok((f, r)) => {
                 let mut p = build_preview(Some(f), &r, is_url);
@@ -1317,18 +1314,18 @@ impl Ctl {
             return Err(code("SUB_URL_NOT_HTTPS", "http url"));
         }
         if own && !is_url {
-            return Err(code("OWN_NEEDS_URL", "own import is not a url"));
+            return Err(code("OWN_NEEDS_URL", "self import is not a url"));
         }
-        let id = if own { OWN.to_string() } else { format!("s{}", hex::encode(rand::random::<[u8; 4]>())) };
+        // Self sources are no longer a singleton: every import gets its own id, and the type
+        // ("self"/"third") is stored on the source. Legacy `own` keeps its id for its URL/format.
+        let id = format!("s{}", hex::encode(rand::random::<[u8; 4]>()));
+        let kind = if own { "self" } else { "third" };
         let (body, userinfo) = if is_url {
-            let f = self.fetch_body(&id, &t)?;
+            let f = self.fetch_body("", &t)?;
             (f.body, f.userinfo)
         } else {
             (t.clone(), None)
         };
-        if own {
-            self.reject_own_body(&body)?;
-        }
         let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("import skipped {}", r.skipped.len())));
@@ -1340,7 +1337,7 @@ impl Ctl {
         }
         self.secrets.big.set(&key_body(&id), &Secret::new(body)).map_err(|e| ue(&e.to_string()))?;
         let default_name = if own {
-            "ofVPN 自建".to_string()
+            url::Url::parse(&t).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "我的 VPS".into())
         } else if is_url {
             url::Url::parse(&t).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "新订阅".into())
         } else {
@@ -1348,6 +1345,7 @@ impl Ctl {
         };
         let meta = SourceMeta {
             id: id.clone(),
+            kind: kind.into(),
             name: name
                 .filter(|n| !n.trim().is_empty())
                 .map(|n| n.trim().chars().take(40).collect())
@@ -1355,7 +1353,8 @@ impl Ctl {
             origin: if is_url { "url".into() } else { "inline".into() },
             format: fmt_key(fmt).into(),
             enabled: true,
-            in_auto: false,
+            // Self VPS sources join automatic selection by default; third-party stay manual.
+            in_auto: own,
             allow_insecure: false,
             updated_at: Some(now_s()),
             node_count: r.nodes.len(),
@@ -1388,17 +1387,17 @@ impl Ctl {
 
     pub fn refresh(&self, id: Option<String>) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let ids: Vec<String> = {
+        let ids: Vec<(String, bool)> = {
             let g = self.lock();
             g.settings
                 .sources
                 .iter()
                 .filter(|m| m.origin == "url" && id.as_ref().is_none_or(|x| x == &m.id))
-                .map(|m| m.id.clone())
+                .map(|m| (m.id.clone(), m.is_own()))
                 .collect()
         };
         let mut errors: Vec<UserError> = Vec::new();
-        for sid in ids {
+        for (sid, self_hosted) in ids {
             let url = match self.secrets.small.get(&key_url(&sid)) {
                 Ok(Some(u)) => u,
                 _ => continue,
@@ -1411,7 +1410,7 @@ impl Ctl {
                 if r.nodes.is_empty() {
                     return Err(code("REFRESH_KEPT_OLD", "refresh produced no lines"));
                 }
-                r.nodes.iter_mut().for_each(|n| n.source = if sid == OWN { String::new() } else { sid.clone() });
+                r.nodes.iter_mut().for_each(|n| n.source = if self_hosted { String::new() } else { sid.clone() });
                 self.secrets.big.set(&key_body(&sid), &Secret::new(f.body)).map_err(|e| ue(&e.to_string()))?;
                 Ok((fmt, r, f.userinfo))
             });
@@ -1561,13 +1560,23 @@ impl Ctl {
     }
 
     /// Own subscription only: the full URL for the 显示 button.
-    pub fn reveal_own(&self) -> Result<String, UserError> {
+    /// Self VPS sources only: the full URL for the 显示 button. Third-party URLs stay masked
+    /// and can only be copied (see [`Self::copy_source_url`]).
+    pub fn reveal_source(&self, id: &str) -> Result<String, UserError> {
+        let self_hosted = self.lock().settings.source(id).is_some_and(|m| m.is_own());
+        if !self_hosted {
+            return Err(code("NOT_SELF_SOURCE", "reveal non-self source"));
+        }
         self.secrets
             .small
-            .get(&key_url(OWN))
+            .get(&key_url(id))
             .map_err(|e| ue(&e.to_string()))?
             .map(|s| s.expose().to_string())
-            .ok_or_else(|| code("NO_SUB_URL", "reveal own"))
+            .ok_or_else(|| code("NO_SUB_URL", "reveal source"))
+    }
+
+    pub fn reveal_own(&self) -> Result<String, UserError> {
+        self.reveal_source(OWN)
     }
 
     /// Third-party: copy the URL to the clipboard (never shown); cleared after 30 s if unchanged.
@@ -3123,7 +3132,7 @@ impl Ctl {
     fn test_inner(&self) -> Result<String, String> {
         let (clash, nodes, sel, own_url, cancel) = {
             let g = self.lock();
-            let own_url = g.settings.source(OWN).map(|_| ());
+            let own_url = g.settings.sources.iter().find(|m| m.is_own() && m.origin == "url").map(|_| ());
             (g.clash.clone(), Self::all_nodes(&g), g.settings.cf_selection(), own_url, g.test_cancel.clone())
         };
         {
@@ -3252,7 +3261,12 @@ impl Ctl {
 
     fn upload(&self, ips: &[CfIp], ranges: &[cfip::Cidr4]) -> Result<(), String> {
         let key = self.secrets.small.get(keys::UPLOAD_KEY).map_err(|e| e.to_string())?.ok_or("未设置上传密钥")?;
-        let url = self.secrets.small.get(&key_url(OWN)).map_err(|e| e.to_string())?.ok_or("没有自己的订阅")?;
+        let sid = {
+            let g = self.lock();
+            g.settings.sources.iter().find(|m| m.is_own() && m.origin == "url").map(|m| m.id.clone())
+        }
+        .ok_or("没有自己的订阅")?;
+        let url = self.secrets.small.get(&key_url(&sid)).map_err(|e| e.to_string())?.ok_or("没有自己的订阅")?;
         let u = url::Url::parse(url.expose()).map_err(|_| "订阅地址格式不对")?;
         let base = format!("{}://{}", u.scheme(), u.host_str().ok_or("订阅地址格式不对")?);
         let v4: Vec<Ipv4Addr> = ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
@@ -3418,7 +3432,7 @@ impl Ctl {
                 let due_test = every
                     .is_some_and(|e| g.settings.cf_tested_at.is_none_or(|t| now_s().saturating_sub(t) >= e))
                     && g.test != "running"
-                    && g.settings.source(OWN).is_some();
+                    && g.settings.sources.iter().any(|m| m.is_own());
                 let due_refresh =
                     g.settings.sources.iter().any(|m| {
                         m.origin == "url" && m.updated_at.is_none_or(|t| now_s().saturating_sub(t) >= 12 * 3600)

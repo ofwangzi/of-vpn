@@ -14,7 +14,7 @@ export interface UiNode {
 }
 export interface UserInfo { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null }
 export interface UiSource {
-  id: string; name: string; own: boolean; format: string; masked: string | null; origin: 'url' | 'inline' | string;
+  id: string; name: string; own: boolean; kind: 'self' | 'third' | string; format: string; masked: string | null; origin: 'url' | 'inline' | string;
   count: number; skipped: number; skippedLabels: string[]; updatedAt: number | null; userinfo: UserInfo | null;
   enabled: boolean; auto: boolean; allowInsecure: boolean; insecureCount: number; lastError: string | null;
 }
@@ -142,6 +142,7 @@ export interface Api {
   /** `url` / `body` replace the subscription's content in place (编辑订阅), keeping its id and switches. */
   setSource(id: string, patch: Partial<{ name: string; enabled: boolean; auto: boolean; allowInsecure: boolean; url: string; body: string }>): Promise<void>;
   revealOwn(): Promise<string>;
+  revealSource(id: string): Promise<string>;
   copySourceUrl(id: string): Promise<void>;
   clearSubscription(): Promise<void>;
   selectNode(id: string | null): Promise<void>;

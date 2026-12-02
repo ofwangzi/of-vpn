@@ -19,6 +19,7 @@ export const api: Api = {
   removeSource: id => invoke('remove_source', { id }),
   setSource: (id, patch) => invoke('set_source', { id, patch }),
   revealOwn: () => invoke('reveal_own'),
+  revealSource: id => invoke('reveal_source', { id }),
   copySourceUrl: id => invoke('copy_source_url', { id }),
   clearSubscription: () => invoke('clear_subscription'),
   selectNode: id => invoke('select_node', { id }),

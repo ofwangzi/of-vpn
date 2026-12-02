@@ -137,6 +137,7 @@ export function SourceCard({ s }: { s: Source }) {
           <span className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="min-w-0 truncate text-[14px] font-semibold leading-5">{s.name}</span>
+              {s.kind === 'self' ? <Tag tone="ok">自建 VPS</Tag> : <Tag>第三方</Tag>}
               <Tag>{s.origin === 'url' ? '订阅链接' : s.format}</Tag>
               {!s.enabled && <Tag>已停用</Tag>}
             </span>
@@ -169,11 +170,13 @@ export function SourceCard({ s }: { s: Source }) {
                 <span className="mono min-w-0 flex-1 truncate text-[12.5px]">{s.url.replace(/•+$/, '')}<span className="text-[var(--muted)]">••••••••</span></span>
               </div>
             ) : <div className="text-[11.5px] text-[var(--muted)]">粘贴导入的线路（没有订阅链接，不能自动更新）</div>}
-            {s.url && (s.own ? <TokenField /> : <CredToken id={s.id} name={s.id} />)}
+            {s.url && (s.own ? <TokenField id={s.id} /> : <CredToken id={s.id} name={s.id} />)}
           </div>
           {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
           <div className="flex flex-col gap-3 border-t border-[var(--line)] pt-3">
-            {!s.own && (
+            {s.own ? (
+              <p className="text-[11.5px] leading-relaxed text-[var(--muted)]">自建 VPS：始终参与自动选择。</p>
+            ) : (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <Check label="参与自动选择" checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} />
                 <Check label="允许不安全的线路" checked={s.allowInsecure} onChange={async v => {
@@ -204,18 +207,16 @@ export function SourceCard({ s }: { s: Source }) {
 const EMPTY_PV: Preview = { format: '无法识别', ok: 0, protos: [], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: null };
 
 export function AddSubDialog() {
-  const { addOpen, setAddOpen, toast, previewImport, importSource, sources } = useApp();
+  const { addOpen, setAddOpen, toast, previewImport, importSource } = useApp();
   const [text, setText] = useState(addOpen ?? '');
   const [name, setName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [pv, setPv] = useState<Preview>(EMPTY_PV);
   const [checking, setChecking] = useState(false);
   const [importing, setImporting] = useState(false);
-  // our own subscription can only be added when none exists yet; the first-run page adds it
-  const hasOwn = sources.some(s => s.own);
-  const [ownFlag, setOwnFlag] = useState(false);
-  const isUrl = /^https:\/\/\S+$/.test(text.trim());
-  const asOwn = ownFlag && isUrl && !hasOwn;
+  // Import type is an explicit choice every time; the last one is only a preselection.
+  const [kind, setKind] = useState<'self' | 'third'>(() => (localStorage.getItem('ofvpn.addKind') === 'self' ? 'self' : 'third'));
+  const asOwn = kind === 'self';
   useEffect(() => { if (addOpen !== null) { setText(addOpen); setNameTouched(false); } }, [addOpen]);
   // Escape 关闭 + 焦点管理：之前遮罩只能鼠标点击关闭，焦点也不会进入对话框，键盘用户会 Tab 到
   // 对话框背后的页面。打开时焦点落到订阅正文输入框，Tab 在对话框内循环，Escape 等同点遮罩关闭。
@@ -273,7 +274,7 @@ export function AddSubDialog() {
     try {
       const r = await importSource(text.trim(), asOwn, name.trim() || undefined);
       close();
-      toast({ title: `已导入 ${name || '新订阅'} · ${r.ok} 条线路`, description: asOwn ? '这是你自己的订阅' : '默认不参与自动选择，可在订阅管理中打开', tone: 'ok' });
+      toast({ title: `已导入 ${name || '新订阅'} · ${r.ok} 条线路`, description: asOwn ? '自建 VPS：默认参与自动选择' : '默认不参与自动选择，可在订阅管理中打开', tone: 'ok' });
       if (r.skipped.length) setTimeout(() => toast({ title: `有 ${r.skipped.length} 条线路这次用不了，已略过`, tone: 'warn' }), 350);
       if (r.insecure) setTimeout(() => toast({ title: `${r.insecure} 条不安全的线路已略过`, description: '无法确认对方服务器身份。可以在该订阅里单独打开，打开前会先问你', tone: 'warn' }), 700);
     } catch (e) {
@@ -322,7 +323,19 @@ export function AddSubDialog() {
           )}
         </div>
 
-        {!hasOwn && isUrl && <div className="mt-3"><Tip content="勾上后会检查这是不是 ofVPN 官方订阅"><span><Check label="这是我自己的 ofVPN 订阅" checked={ownFlag} onChange={setOwnFlag} /></span></Tip></div>}
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-[12px]">
+          <span className="text-[var(--muted)]">类型</span>
+          {(['self', 'third'] as const).map(k => (
+            <button key={k} type="button" aria-pressed={kind === k} data-testid={`add-kind-${k}`}
+              onClick={() => { setKind(k); localStorage.setItem('ofvpn.addKind', k); }}
+              className={`h-7 rounded-[var(--r-ctrl)] px-2.5 ${kind === k ? 'bg-[var(--sel)] font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}>
+              {k === 'self' ? '自建 VPS' : '第三方'}
+            </button>
+          ))}
+          <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--muted)]">
+            {kind === 'self' ? '你自己的 VPS：默认参与自动选择，可查看/复制链接' : '别人的订阅：默认不参与自动选择，链接仅脱敏显示'}
+          </span>
+        </div>
         <div className="mt-3 flex items-center gap-3">
           <span className="shrink-0 text-[12.5px] text-[var(--muted)]">名称</span>
           <input value={name} maxLength={40} onChange={e => { setName(e.target.value); setNameTouched(true); }} className="fld h-8 flex-1 px-2.5 text-[14px] text-[var(--text)] outline-none" />
@@ -406,11 +419,11 @@ export function LinkPrompt() {
         <div className="flex w-full items-center gap-3 px-1.5 py-0.5">
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-semibold">
-              {linkOffer.own ? '要用这个链接替换你自己的订阅吗？' : '要添加这个订阅吗？'}
+              {linkOffer.own ? '要添加为自建 VPS 订阅吗？' : '要添加这个订阅吗？'}
             </div>
             <div className="mono mt-0.5 truncate text-[11px] text-[var(--muted)]" title={linkOffer.masked}>{linkOffer.masked}</div>
             <div className="mt-0.5 truncate text-[11px] text-[var(--muted)]">
-              {linkOffer.host}{linkOffer.name ? ` · ${linkOffer.name}` : ''}{linkOffer.own ? ' · 自己的订阅' : ''}
+              {linkOffer.host}{linkOffer.name ? ` · ${linkOffer.name}` : ''}{linkOffer.own ? ' · 自建' : ''}
             </div>
           </div>
           <PromptBtn t={t} onClick={() => void dismissLink()}>忽略</PromptBtn>
