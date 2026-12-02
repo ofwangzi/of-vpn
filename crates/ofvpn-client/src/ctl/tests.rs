@@ -481,6 +481,79 @@ fn test_nodes_failed_line_clears_old_success_including_optimized_copies() {
 }
 
 #[test]
+fn test_nodes_second_target_separates_blocked_site_from_dead_line() {
+    for (label, fallback_status, fallback_body, want_reason, want_fb) in [
+        ("blocked-site", 200, r#"{"delay":88}"#, Some("google"), Some(88)),
+        ("dead-line", 504, r#"{"message":"timeout"}"#, Some("line"), None),
+    ] {
+        let d = tmp(&format!("node-test-fallback-{label}"));
+        let (ctl, sink, _) = mk(&d);
+        ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+        let api = NodeTestApi::new(move |request| {
+            if request.starts_with("GET /version ") {
+                (200, "{}".into())
+            } else if request.contains("gstatic") {
+                (504, r#"{"message":"timeout"}"#.into())
+            } else {
+                (fallback_status, fallback_body.into())
+            }
+        });
+        api.attach(&ctl);
+        ctl.test_nodes(Some("One".into())).unwrap();
+        wait_for("fallback probe finished", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+        let n = ctl.state().nodes.into_iter().find(|n| n.id == "One").unwrap();
+        assert_eq!(n.ms, None, "{label}");
+        assert!(n.delay_test_failed, "{label}");
+        assert_eq!(n.delay_test_reason.as_deref(), want_reason, "{label}");
+        assert_eq!(n.delay_fallback_ms, want_fb, "{label}");
+        let requests = api.requests.lock().unwrap();
+        assert!(requests.iter().filter(|r| r.contains("/delay?")).count() == 2, "{label}: primary + fallback");
+    }
+}
+
+#[test]
+fn disabled_fallback_reports_line_failure_without_a_second_probe() {
+    let d = tmp("node-test-fallback-off");
+    let (ctl, sink, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.lock().settings.node_test_fallback = String::new();
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") { (200, "{}".into()) } else { (504, r#"{"message":"timeout"}"#.into()) }
+    });
+    api.attach(&ctl);
+    ctl.test_nodes(Some("One".into())).unwrap();
+    wait_for("line failure finished", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    let n = ctl.state().nodes.into_iter().find(|n| n.id == "One").unwrap();
+    assert_eq!(n.delay_test_reason.as_deref(), Some("line"));
+    let requests = api.requests.lock().unwrap();
+    assert_eq!(requests.iter().filter(|r| r.contains("/delay?")).count(), 1, "no fallback probe when disabled");
+}
+
+#[test]
+fn fallback_api_error_stops_the_round_and_keeps_previous_results() {
+    let d = tmp("node-test-fallback-api-error");
+    let (ctl, sink, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") {
+            (200, "{}".into())
+        } else if request.contains("gstatic") {
+            (504, r#"{"message":"timeout"}"#.into())
+        } else {
+            (503, r#"{"message":"unavailable"}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    ctl.lock().delays.insert("One".into(), 99);
+    ctl.test_nodes(Some("One".into())).unwrap();
+    wait_for("fallback api failure releases busy", || ctl.state().node_test.is_none());
+    let n = ctl.state().nodes.into_iter().find(|n| n.id == "One").unwrap();
+    assert_eq!(n.ms, Some(99), "API failure must keep the previous reading");
+    assert!(!n.delay_test_failed);
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
+}
+
+#[test]
 fn test_nodes_api_errors_stop_without_marking_all_lines_dead() {
     for (label, status, body, version_status) in [
         ("offline", 504, r#"{"message":"timeout"}"#, 503),

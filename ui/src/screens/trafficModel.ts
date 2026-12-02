@@ -24,6 +24,25 @@ export const CN_DNS: DnsPreset[] = [
 export const DEFAULT_TRAFFIC: TrafficSettings = { mode: 'tun', proxyPort: DEFAULT_PROXY_PORT, allowLan: false, ipv6: true };
 export const DEFAULT_DNS: DnsSettings = { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: true };
 
+/** Second latency-test target (mirrors settings.rs); empty disables the re-probe. */
+export const DEFAULT_NODE_TEST_FALLBACK = 'https://cp.cloudflare.com/generate_204';
+
+export function validateProbeUrl(raw: string): { url: string } | { error: string } {
+  const value = raw.trim();
+  if (!value) return { url: '' };
+  if (value.length > 2048) return { error: '复核目标过长' };
+  if (!/^https:\/\//i.test(value)) return { error: '复核目标必须以 https:// 开头' };
+  if (/\s/.test(value)) return { error: '地址中不能包含空格或换行' };
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return { error: '复核目标不能包含用户名或密码' };
+    if (url.hash) return { error: '复核目标不能包含 # 片段' };
+    return { url: url.href };
+  } catch {
+    return { error: '复核目标格式不正确，请填写完整的 https 地址' };
+  }
+}
+
 /** Shown before switching to 仅系统代理, and as a banner while it is in use. */
 export const PROXY_ONLY_WARNING =
   '「仅系统代理」只保护遵守 Windows 系统代理的应用（多数浏览器）。其他应用、游戏、UDP 和它们自己的 DNS 查询会直接用本地网络，暴露真实 IP；浏览器的 WebRTC（视频通话、网页里的实时连接）走 UDP，也会让网站看到你的真实 IP。也没有断网保护——ofVPN 出问题时这些流量不会被拦住。';

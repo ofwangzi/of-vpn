@@ -82,8 +82,8 @@ export default function Nodes() {
   const [editingHy2, setEditingHy2] = useState<string | null>(null);
   const bandwidthKeys = new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey]));
   const lines = [
-    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, delayTestFailed: n.delayTestFailed, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
   ];
   const protos = useMemo(() => [...new Set(lines.map(l => l.proto))].sort(), [lines]);
   // 筛选先于搜索：来源 + 协议，再按原名/城市/协议/分组匹配
@@ -153,7 +153,9 @@ export default function Nodes() {
                       <span className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">{n.proto}</span>
                       {n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">暂不可用</span>
                         : nodeTest?.pending.includes(n.id) || (test === 'running' && !tested.includes(n.id)) ? <RowSpinner />
-                        : n.delayTestFailed ? <span title="测速请求未通过，可切换到这条线路再用网页验证" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">未测通</span>
+                        : n.delayTestFailed ? (n.delayTestReason === 'google'
+                          ? <span title={`Google 测试目标未通过；备用目标 ${n.delayFallbackMs ?? '—'} ms。自动选择仍只按 Google 目标评估`} data-testid="node-test-google" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">Google 不通</span>
+                          : <span title="主测试目标和复核目标都未通过；可切换到这条线路后用网页验证" data-testid="node-test-line" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--bad-bg)] px-2 text-[11.5px] text-[var(--bad)]">线路不通</span>)
                         : <MsPill ms={n.ms} />}
                     </span>
                   </button>

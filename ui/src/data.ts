@@ -6,7 +6,7 @@ export const GROUPS: Group[] = ['CF WS', 'CF gRPC', 'Hysteria2', 'REALITY'];
 
 export interface Node {
   id: string; name: string; city: string; proto: string; group: Group; ms: number | null; exit: string; geo: [number, number];
-  delayTestFailed?: boolean; skipped?: boolean; skipReason?: string | null;
+  delayTestFailed?: boolean; delayTestReason?: 'google' | 'line' | null; delayFallbackMs?: number | null; skipped?: boolean; skipReason?: string | null;
 }
 
 export type SubFormat = '自建订阅' | 'Clash YAML' | '分享链接' | string;
@@ -19,7 +19,7 @@ export interface Source {
 }
 export interface ExtNode {
   id: string; name: string; src: string; city: string; proto: string; ms: number | null; exit: string; geo: [number, number];
-  delayTestFailed?: boolean; insecure?: boolean; skipped?: boolean; skipReason?: string | null;
+  delayTestFailed?: boolean; delayTestReason?: 'google' | 'line' | null; delayFallbackMs?: number | null; insecure?: boolean; skipped?: boolean; skipReason?: string | null;
 }
 
 /** own node groups in display order (known groups first, then any others present) */

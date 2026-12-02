@@ -9,7 +9,7 @@ import { Check } from './Nodes';
 import { SubPageHeader, Tip } from '../ui/shared';
 import { Panel, Row, VersionStatus } from '../ui/Win';
 import { IAppearance, IBackup, ICf, ILock, ILogs, INodes, IWarn } from '../ui/icons';
-import { REMOTE_DNS } from './trafficModel';
+import { DEFAULT_NODE_TEST_FALLBACK, REMOTE_DNS, validateProbeUrl } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
 import { DnsPanel, ServicePanel } from './TrafficPanels';
@@ -55,6 +55,37 @@ function SettingsEntry({ title, detail, value, icon, onClick, testid, danger = f
       {value && <span className="max-w-[220px] shrink-0 truncate text-right text-[12px] text-[var(--muted)]">{value}</span>}
       <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="m4.5 2.5 3.5 3.5-3.5 3.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
     </button>
+  );
+}
+
+function ProbeFallbackField() {
+  const { nodeTestFallback, saveNodeTestFallback, toast } = useApp();
+  const [draft, setDraft] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const value = draft ?? nodeTestFallback;
+  const save = async () => {
+    const v = validateProbeUrl(value);
+    if ('error' in v) { setErr(v.error); return; }
+    setErr(null);
+    if (await saveNodeTestFallback(v.url)) {
+      setDraft(null);
+      toast({ title: '复核目标已保存', description: v.url ? '下次测速时生效' : '已关闭二次复核', tone: 'ok' });
+    }
+  };
+  return (
+    <div className="flex flex-col gap-[8px]">
+      <div className="flex items-center gap-[8px]">
+        <input data-testid="probe-fallback" aria-label="失败时的复核目标" inputMode="url" autoComplete="off" spellCheck={false}
+          value={value} onChange={e => { setDraft(e.target.value); setErr(null); }}
+          onKeyDown={e => { if (e.key === 'Enter') void save(); }}
+          placeholder={DEFAULT_NODE_TEST_FALLBACK}
+          className="mono h-8 min-w-0 flex-1 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-2 text-[12px] outline-none focus:border-[var(--accent)]" />
+        <button type="button" data-testid="probe-fallback-save" onClick={() => void save()} disabled={value.trim() === nodeTestFallback.trim()} className="btn h-8 shrink-0 text-[12px] disabled:opacity-50">保存</button>
+      </div>
+      {err
+        ? <p role="alert" className="text-[12px] text-[var(--bad)]">{err}</p>
+        : <p className="text-[12px] leading-relaxed text-[var(--muted)]">测速先用 Google 的 204 目标；失败时再用这个地址测一次，以区分“该网站不可达”和“线路不通”。留空关闭复核。</p>}
+    </div>
   );
 }
 
@@ -158,6 +189,10 @@ export default function Settings() {
 
       {settingsSection === 'diagnostics' && <>
         <ServicePanel />
+        <Panel title="线路测速">
+          <div className="pb-[6px] text-[13px]">失败时的复核目标</div>
+          <ProbeFallbackField />
+        </Panel>
         <Panel title="运行记录">
           <Row label="服务日志" hint="查看后台服务和内核记录，定位连接与保护异常">
             <button type="button" data-testid="open-logs" onClick={() => setPage('logs')} className="btn h-[32px] text-[12px]">查看日志</button>
