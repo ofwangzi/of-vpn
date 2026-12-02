@@ -1,10 +1,10 @@
 // 连接 page: what the core is carrying right now (sing-box clash_api /connections).
-// Read-only view — closing a row only drops that socket, it never changes the tunnel.
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../store';
-import type { UiConn } from '../backend';
+import type { RuleAction, UiConn } from '../backend';
 import { Tip } from '../ui/shared';
 import { Panel } from '../ui/Win';
+import { ACTION_LABEL, ACTIONS, KIND_LABEL, connectionRuleTargets, routingForConnection, type ConnectionRuleTarget } from './rulesModel';
 
 const KB = 1024;
 /** 1.2 MB · 812 KB · 940 B — one decimal from MB up, none below. */
@@ -22,8 +22,70 @@ function fmtAge(s: number): string {
   return m ? `${h} 时 ${m} 分` : `${h} 时`;
 }
 
-function Row({ c, onClose }: { c: UiConn; onClose: (id: string) => void }) {
+function ConnectionRuleDialog({ targets, onClose }: { targets: ConnectionRuleTarget[]; onClose: () => void }) {
+  const { routing, saveRouting, toast, isp } = useApp();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [index, setIndex] = useState(0);
+  const [action, setAction] = useState<RuleAction | ''>('');
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    const modal = dialog.current;
+    modal?.showModal();
+    return () => modal?.close();
+  }, []);
+
+  const target = targets[index];
+  const save = async () => {
+    if (!action || saving) return;
+    const result = routingForConnection(routing, target, action);
+    if ('error' in result) { setError(result.error); return; }
+    setSaving(true);
+    if (await saveRouting(result.routing)) {
+      toast({ title: '分流规则已保存', tone: 'ok' });
+      onClose();
+    } else {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <dialog ref={dialog} aria-labelledby="connection-rule-title" onCancel={e => { e.preventDefault(); if (!saving) onClose(); }}
+      className="m-auto w-[calc(100%_-_2rem)] max-w-[460px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--surface)] p-4 text-[var(--text)] backdrop:bg-black/45">
+      <form className="flex flex-col gap-3" onSubmit={e => { e.preventDefault(); void save(); }}>
+        <h2 id="connection-rule-title" className="text-[14px] font-semibold">设置分流规则</h2>
+        <label className="grid gap-1 text-[12px]">
+          匹配范围
+          <select className="fld h-8 min-w-0 px-2" value={index} disabled={saving}
+            onChange={e => { setIndex(Number(e.target.value)); setError(null); }}>
+            {targets.map((item, i) => <option key={item.kind} value={i}>{KIND_LABEL[item.kind]}</option>)}
+          </select>
+        </label>
+        <p className="mono break-all text-[12px]" title={target.value}>{target.value}</p>
+        <label className="grid gap-1 text-[12px]">
+          处理方式
+          <select className="fld h-8 px-2" value={action} disabled={saving}
+            onChange={e => { setAction(e.target.value as RuleAction | ''); setError(null); }}>
+            <option value="" disabled>请选择</option>
+            {ACTIONS.map(a => <option key={a} value={a}>{a === 'proxy' && isp ? '走固定出口' : ACTION_LABEL[a]}</option>)}
+          </select>
+        </label>
+        <p className="text-[12px] leading-relaxed text-[var(--muted)]">
+          规则适用于之后所有匹配的连接。保存后会放到自定义规则首位，并重新应用连接设置。
+        </p>
+        {error && <p role="alert" className="text-[12px] text-[var(--bad)]">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onClose} disabled={saving} className="btn h-8 text-[12px]">取消</button>
+          <button type="submit" disabled={!action || saving} className="btn-accent h-8 text-[12px] disabled:opacity-50">{saving ? '保存中…' : '保存规则'}</button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
+function Row({ c, onClose, onRule }: { c: UiConn; onClose: (id: string) => void; onRule: (targets: ConnectionRuleTarget[]) => void }) {
   const total = c.up + c.down;
+  const targets = connectionRuleTargets(c);
   return (
     <div className="group grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto] items-center gap-3 border-t border-[var(--line)] py-2 first:border-t-0"
       data-testid="conn-row" data-host={c.host}>
@@ -40,18 +102,26 @@ function Row({ c, onClose }: { c: UiConn; onClose: (id: string) => void }) {
         <div>{fmtBytes(total)}</div>
         <div className="text-[11px]">↑ {fmtBytes(c.up)} · ↓ {fmtBytes(c.down)} · {fmtAge(c.age)}</div>
       </div>
-      <Tip content="只断开这一条连接，不影响其他连接和隧道">
-        <button type="button" aria-label={`断开 ${c.host || c.dest}`} onClick={() => onClose(c.id)}
-          className="btn h-7 px-2 text-[12px] opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
-          断开
+      <div className="flex shrink-0 items-center gap-1.5">
+        <button type="button" data-testid="connection-rule" aria-label={`设置 ${c.host || c.process} 的分流规则`}
+          title={targets.length ? '根据该连接添加或更新分流规则' : '该连接没有可用的匹配信息'}
+          onClick={() => onRule(targets)} disabled={!targets.length} className="btn h-7 px-2 text-[12px] disabled:opacity-40">
+          分流
         </button>
-      </Tip>
+        <Tip content="只断开这一条连接，不影响其他连接和隧道">
+          <button type="button" aria-label={`断开 ${c.host || c.dest}`} onClick={() => onClose(c.id)}
+            className="btn h-7 px-2 text-[12px] opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
+            断开
+          </button>
+        </Tip>
+      </div>
     </div>
   );
 }
 
 export default function Connections() {
   const { conn, conns, connsErr, closeConn, closeAllConns, askConfirm } = useApp();
+  const [ruleTargets, setRuleTargets] = useState<ConnectionRuleTarget[] | null>(null);
   const live = conn === 'on' || conn === 'down';
   const list = useMemo(() => conns ?? [], [conns]);
   const { up, down } = useMemo(() => list.reduce((a, c) => ({ up: a.up + c.up, down: a.down + c.down }), { up: 0, down: 0 }), [list]);
@@ -69,7 +139,7 @@ export default function Connections() {
         )}
       </div>
 
-      <p className="text-[12px] text-[var(--muted)]">查看 ofVPN 记录的应用连接，结束不需要的请求。</p>
+      <p className="text-[12px] text-[var(--muted)]">查看应用连接，为选中的连接设置分流规则，或断开不需要的请求。</p>
       {!live ? (
         <Panel><div className="py-8 text-center text-[13px] text-[var(--muted)]" data-testid="conns-off">连接 ofVPN 后，这里会显示它记录的应用请求。</div></Panel>
       ) : (
@@ -80,10 +150,11 @@ export default function Connections() {
           ) : list.length === 0 ? (
             <div className="py-8 text-center text-[13px] text-[var(--muted)]" data-testid="conns-empty">现在没有活动的连接。打开一个网页试试。</div>
           ) : (
-            <div>{list.map(c => <Row key={c.id} c={c} onClose={id => void closeConn(id)} />)}</div>
+            <div>{list.map(c => <Row key={c.id} c={c} onClose={id => void closeConn(id)} onRule={setRuleTargets} />)}</div>
           )}
         </Panel>
       )}
+      {ruleTargets && <ConnectionRuleDialog targets={ruleTargets} onClose={() => setRuleTargets(null)} />}
       <div className="px-0.5 text-[11.5px] leading-relaxed text-[var(--muted)]">
         每 2 秒更新。结束连接会中断对应请求，ofVPN 保持连接；应用可能自行重连。
       </div>
