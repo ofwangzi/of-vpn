@@ -4,6 +4,15 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.2.8] - 2026-12-03
+
+### Changed
+
+- **Hysteria2 Brutal 带宽从线路行移到 设置 → 高级设置。** 线路列表不再有“带宽”按钮（已设置的行只显示
+  一个 Brutal 标记），避免误触；高级设置页按线路列出全部 Hysteria2 线路，附“什么时候用、填多少”
+  的说明（填实际稳定速度的 80% 左右、宁小勿大、只在本机生效、不改订阅），支持逐条保存与“恢复自动”。
+  同时修正 mock：恢复自动时删除键而不是保留 null，与真实后端一致。
+
 ## [0.2.7] - 2026-12-03
 
 ### Added

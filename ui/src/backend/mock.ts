@@ -3,7 +3,7 @@
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import { normalizeValue, validateRouting } from '../screens/rulesModel';
 import { validateDns, validateProbeUrl, validateTraffic } from '../screens/trafficModel';
-import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
+import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -383,7 +383,14 @@ export const api: Api = {
       if ('error' in v) throw { code: 'CANNOT_CHANGE', msg: v.error };
       p = { ...p, nodeTestFallback: v.url };
     }
-    if (p.hy2Bandwidth) p = { ...p, hy2Bandwidth: { ...state.settings.hy2Bandwidth, ...p.hy2Bandwidth } };
+    if (p.hy2Bandwidth) {
+      const merged: Record<string, Hy2Bandwidth | null> = { ...state.settings.hy2Bandwidth };
+      for (const [k, v] of Object.entries(p.hy2Bandwidth)) {
+        if (v == null) delete merged[k];
+        else merged[k] = v;
+      }
+      p = { ...p, hy2Bandwidth: merged };
+    }
     Object.assign(state.settings, p); syncApplied(); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
   },

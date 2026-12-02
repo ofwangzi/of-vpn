@@ -8,7 +8,7 @@ import { TOK, type Mode, type Tok } from './theme';
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
-export type SettingsSection = 'overview' | 'subscriptions' | 'dns' | 'diagnostics' | 'profiles' | 'general' | 'reset';
+export type SettingsSection = 'overview' | 'subscriptions' | 'dns' | 'diagnostics' | 'profiles' | 'general' | 'advanced' | 'reset';
 export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
 
@@ -74,7 +74,7 @@ function useStore() {
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
   const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, IS_MOCK ? 'settings' : 'home'));
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>(pick('section', ['overview', 'subscriptions', 'dns', 'diagnostics', 'profiles', 'general', 'reset'] as const, 'overview'));
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(pick('section', ['overview', 'subscriptions', 'dns', 'diagnostics', 'profiles', 'general', 'advanced', 'reset'] as const, 'overview'));
   const openSettings = useCallback((section: SettingsSection = 'overview') => {
     setSettingsSection(section);
     setPage('settings');

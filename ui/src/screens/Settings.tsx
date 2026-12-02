@@ -8,11 +8,12 @@ import { userMsg } from '../copy';
 import { Check } from './Nodes';
 import { SubPageHeader, Tip } from '../ui/shared';
 import { Panel, Row, VersionStatus } from '../ui/Win';
-import { IAppearance, IBackup, ICf, ILock, ILogs, INodes, IWarn } from '../ui/icons';
+import { IAppearance, IBackup, ICf, ILock, ILogs, INodes, ISliders, IWarn } from '../ui/icons';
 import { DEFAULT_NODE_TEST_FALLBACK, REMOTE_DNS, validateProbeUrl } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
 import { DnsPanel, ServicePanel } from './TrafficPanels';
+import AdvancedPanel from './Advanced';
 
 const MASK = '••••••••••••••••';
 
@@ -93,12 +94,12 @@ export default function Settings() {
   const {
     t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast,
     sources, setAddOpen, resetConfig, clearLocalData, appVersion, coreVersion, service,
-    setPage, dns, profiles, activeProfile, cfMode, schedule,
+    setPage, dns, profiles, activeProfile, cfMode, schedule, raw,
     nodeDnsFallback, settingsSection, openSettings, ready,
   } = useApp();
   const titles = {
     subscriptions: '订阅管理', dns: 'DNS 与隐私',
-    diagnostics: '诊断与修复', profiles: '配置与备份', general: '通用与外观', reset: '重置与清理',
+    diagnostics: '诊断与修复', profiles: '配置与备份', general: '通用与外观', advanced: '高级设置', reset: '重置与清理',
   };
   const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: rCtrl,
     fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
@@ -107,6 +108,7 @@ export default function Settings() {
   const fallbackLabel = nodeDnsFallback === 'allow' ? '允许备用解析' : nodeDnsFallback === 'never' ? '不使用备用解析' : '备用解析前询问';
   const themeLabel = themeMode === 'system' ? '跟随系统' : themeMode === 'dark' ? '深色' : '浅色';
   const profile = profiles.find(p => p.id === activeProfile);
+  const hy2Set = Object.values(raw?.settings.hy2Bandwidth ?? {}).filter(Boolean).length;
 
   if (settingsSection === 'overview') {
     return (
@@ -154,6 +156,8 @@ export default function Settings() {
               icon={<ICf />} onClick={() => setPage('cf')} testid="settings-category-optimize" />
             <SettingsEntry title="通用与外观" detail="开机启动、主题与界面风格" value={`${themeLabel} · ${uiStyle === 'win11' ? 'Windows 11' : '经典'}`}
               icon={<IAppearance />} onClick={() => openSettings('general')} testid="settings-category-general" />
+            <SettingsEntry title="高级设置" detail="Hysteria2 Brutal 带宽（进阶）" value={hy2Set ? `${hy2Set} 条已设置` : '未设置'}
+              icon={<ISliders />} onClick={() => openSettings('advanced')} testid="settings-category-advanced" />
           </div>
         </section>
 
@@ -225,6 +229,8 @@ export default function Settings() {
           </Row>
         </Panel>
       </>}
+
+      {settingsSection === 'advanced' && <AdvancedPanel />}
 
       {settingsSection === 'reset' && <>
         <p className="text-[12px] leading-relaxed text-[var(--muted)]">这些操作会改变这台电脑上保存的内容。可以先在“配置与备份”中导出一份备份。</p>

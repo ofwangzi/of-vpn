@@ -13,5 +13,7 @@ export const IWarn = () => <svg viewBox="0 0 24 24" width="16" height="16" {...P
 export const ILock = () => <svg viewBox="0 0 24 24" width="14" height="14" {...P}><rect x="5" y="10.5" width="14" height="9.5" rx="2" /><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /></svg>;
 export const IBackup = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M4 8h16v12H4zM3 4h18v4H3zM9 12h6M12 15v3M9.5 16.5 12 19l2.5-2.5" /></svg>;
 export const IAppearance = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8M12 17v4M12 4v13" /></svg>;
+// 高级设置：两条滑杆
+export const ISliders = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M4 8h16M4 16h16" /><circle cx="9" cy="8" r="2.2" fill="var(--surface)" /><circle cx="15" cy="16" r="2.2" fill="var(--surface)" /></svg>;
 export const IUp = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 19V5M6 11l6-6 6 6" /></svg>;
 export const IDown = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 5v14M6 13l6 6 6-6" /></svg>;
