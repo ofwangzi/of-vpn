@@ -214,6 +214,7 @@ pub struct UiNode {
     pub group: String,
     pub proto: String,
     pub ms: Option<u32>,
+    pub delay_test_failed: bool,
     pub geo: [f64; 2],
     pub src: String,
     pub insecure: bool,
@@ -1044,7 +1045,8 @@ impl Ctl {
                 let gg = geo::lookup(&n.name);
                 // Explicit tests measure this original tag. Do not let an optimized copy or
                 // stale background history turn its failed probe back into a successful delay.
-                let best = match g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n) {
+                let delay_test = g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n);
+                let best = match delay_test {
                     Some((_, _, ms)) => (*ms > 0).then_some(*ms),
                     None => g.delays.iter()
                         .filter(|(k, v)| **v > 0 && (*k == &n.name || k.starts_with(&format!("{}-优选", n.name))))
@@ -1059,6 +1061,7 @@ impl Ctl {
                     group: n.group().into(),
                     proto: subscription::proto_label(n.protocol()),
                     ms: best,
+                    delay_test_failed: delay_test.is_some_and(|(_, _, ms)| *ms == 0),
                     geo: [gg.lon, gg.lat],
                     src: if n.is_own() { OWN.into() } else { n.source.clone() },
                     insecure: n.is_insecure(),

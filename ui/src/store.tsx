@@ -160,10 +160,10 @@ function useStore() {
   // ── view models ──
   const allNodes = st?.nodes ?? [];
   const nodes: Node[] = useMemo(() => allNodes.filter(n => n.src === 'own').map(n => ({
-    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, delayTestFailed: n.delayTestFailed, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
   })), [allNodes]);
   const extNodes: ExtNode[] = useMemo(() => allNodes.filter(n => n.src !== 'own').map(n => ({
-    id: n.id, name: n.name, src: n.src, city: n.city, proto: n.proto, ms: n.ms, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, src: n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
   })), [allNodes]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
 
