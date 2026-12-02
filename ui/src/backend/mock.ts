@@ -47,12 +47,12 @@ const EXT_NODES: UiNode[] = [
 const GiB = 1024 ** 3;
 const now = () => Math.floor(Date.now() / 1000);
 const SOURCES: UiSource[] = [
-  { id: 'own', name: 'ofVPN 自建', own: true, format: '自建订阅', masked: 'https://sub.example.invalid/s/••••••••', origin: 'url', count: 11, skipped: 0, skippedLabels: [],
+  { id: 'own', name: 'ofVPN 自建', own: true, kind: 'self', format: '自建订阅', masked: 'https://sub.example.invalid/s/••••••••', origin: 'url', count: 11, skipped: 0, skippedLabels: [],
     updatedAt: now() - 120, userinfo: null, enabled: true, auto: true, allowInsecure: false, insecureCount: 0, lastError: null },
-  { id: 'xh', name: '星河机场', own: false, format: 'Clash YAML', masked: 'https://sub.xinghe.example.invalid/api/••••••••', origin: 'url', count: 6, skipped: 2, skippedLabels: ['WireGuard', 'SSR'],
+  { id: 'xh', name: '星河机场', own: false, kind: 'third', format: 'Clash YAML', masked: 'https://sub.xinghe.example.invalid/api/••••••••', origin: 'url', count: 6, skipped: 2, skippedLabels: ['WireGuard', 'SSR'],
     updatedAt: now() - 3600, userinfo: { upload: 8.4 * GiB, download: 120 * GiB, total: 500 * GiB, expire: Date.UTC(2027, 2, 1) / 1000 }, enabled: true, auto: false,
     allowInsecure: q.get('insecure') === '1', insecureCount: 2, lastError: null },
-  { id: 'fr', name: '朋友分享', own: false, format: '分享链接', masked: 'https://paste.example.invalid/raw/••••••••', origin: 'url', count: 3, skipped: 0, skippedLabels: [],
+  { id: 'fr', name: '朋友分享', own: false, kind: 'third', format: '分享链接', masked: 'https://paste.example.invalid/raw/••••••••', origin: 'url', count: 3, skipped: 0, skippedLabels: [],
     updatedAt: now() - 26 * 3600, userinfo: null, enabled: true, auto: false, allowInsecure: false, insecureCount: 0, lastError: null },
 ];
 const CF = ['198.51.100.12', '198.51.100.27', '198.51.100.33', '198.51.100.48', '198.51.100.61'];
@@ -288,11 +288,12 @@ export const api: Api = {
   importSource: async (input, ownSrc, name) => {
     const pv = mockPreview(input);
     if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
-    const id = ownSrc ? 'own' : `s${Date.now()}`;
-    state.sources.push({ id, name: name || (ownSrc ? 'ofVPN 自建' : '新订阅'), own: ownSrc, format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
+    const id = `s${Date.now()}`;
+    state.sources.push({ id, name: name || (ownSrc ? (/^https:/.test(input) ? new URL(input).host : '我的 VPS') : '新订阅'), own: ownSrc, kind: ownSrc ? 'self' : 'third', format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
       masked: /^https:/.test(input) ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: /^https:/.test(input) ? 'url' : 'inline', count: pv.ok,
       skipped: pv.skipped.length, skippedLabels: pv.skipped, updatedAt: now(), userinfo: null, enabled: true, auto: ownSrc, allowInsecure: false, insecureCount: pv.insecure, lastError: null });
     if (ownSrc && !state.nodes.some(n => n.src === 'own')) state.nodes.unshift(...OWN_NODES);
+    state.sources.sort((a, b) => Number(b.own) - Number(a.own));
     push();
     return pv;
   },
@@ -314,6 +315,7 @@ export const api: Api = {
     markSkipped(); push();
   },
   revealOwn: async () => 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9',
+  revealSource: async id => { const s = state.sources.find(x => x.id === id); if (!s || !s.own) throw { code: 'NOT_SELF_SOURCE', msg: '不是自建订阅' }; return 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9'; },
   copySourceUrl: async () => {},
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
   selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },

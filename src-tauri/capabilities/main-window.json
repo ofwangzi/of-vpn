@@ -27,6 +27,7 @@
     "allow-remove-source",
     "allow-set-source",
     "allow-reveal-own",
+    "allow-reveal-source",
     "allow-copy-source-url",
     "allow-clear-subscription",
     "allow-select-node",

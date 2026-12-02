@@ -11,7 +11,7 @@ export interface Node {
 
 export type SubFormat = '自建订阅' | 'Clash YAML' | '分享链接' | string;
 export interface Source {
-  id: string; name: string; own: boolean; format: SubFormat;
+  id: string; name: string; own: boolean; kind: 'self' | 'third' | string; format: SubFormat;
   /** masked URL ("https://host/path/••••") or null for inline imports */
   url: string | null; origin: string;
   count: number; updated: string; traffic?: { used: number; total: number }; expire?: string;

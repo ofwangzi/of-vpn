@@ -123,6 +123,11 @@ fn set_source(c: State<'_, Ctl>, id: String, patch: Value) -> R<()> {
 fn reveal_own(c: State<'_, Ctl>) -> R<String> {
     c.reveal_own()
 }
+
+#[tauri::command]
+fn reveal_source(c: State<'_, Ctl>, id: String) -> R<String> {
+    c.reveal_source(&id)
+}
 #[tauri::command]
 fn copy_source_url(c: State<'_, Ctl>, id: String) -> R<()> {
     c.copy_source_url(&id)
@@ -385,6 +390,7 @@ fn main() {
             remove_source,
             set_source,
             reveal_own,
+            reveal_source,
             copy_source_url,
             clear_subscription,
             select_node,

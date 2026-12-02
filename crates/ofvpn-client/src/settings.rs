@@ -70,6 +70,10 @@ pub struct CfLineMeas {
 pub struct SourceMeta {
     pub id: String,
     pub name: String,
+    /// "self" (own VPS) | "third". Chosen at import; drives ordering, default auto and
+    /// whether the URL may be revealed. Empty in old files; normalized on load.
+    #[serde(default)]
+    pub kind: String,
     /// "url" (refreshable) | "inline" (pasted link list / YAML)
     pub origin: String,
     /// "links" | "clash" | "ofvpn"
@@ -94,6 +98,7 @@ impl Default for SourceMeta {
         SourceMeta {
             id: String::new(),
             name: String::new(),
+            kind: String::new(),
             origin: "url".into(),
             format: "links".into(),
             enabled: true,
@@ -113,7 +118,9 @@ pub const OWN: &str = "own";
 
 impl SourceMeta {
     pub fn is_own(&self) -> bool {
-        self.id == OWN
+        // Before migration (or in tests) the kind may be unset; the legacy id still marks the
+        // user's own source. Settings::normalize writes an explicit kind on every load.
+        self.kind == "self" || (self.kind.is_empty() && self.id == OWN)
     }
 }
 
@@ -323,6 +330,14 @@ impl Settings {
         // A hand-edited / older file with a broken URL falls back to the built-in target.
         self.node_test_fallback =
             normalize_probe_url(&self.node_test_fallback).unwrap_or_else(|_| DEFAULT_NODE_TEST_FALLBACK.into());
+        // Source kinds: old files predate the field. The singleton "own" source was the user's
+        // own subscription; everything else is third-party. Self sources sort first (stable).
+        for m in &mut self.sources {
+            if m.kind != "self" && m.kind != "third" {
+                m.kind = if m.id == OWN { "self".into() } else { "third".into() };
+            }
+        }
+        self.sources.sort_by_key(|m| !m.is_own());
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -397,7 +412,7 @@ impl Settings {
         self.sources.iter_mut().find(|x| x.id == id)
     }
 
-    /// Inserts or replaces a source, keeping the own source first.
+    /// Inserts or replaces a source; self sources stay ahead of third-party ones (stable order).
     pub fn upsert_source(&mut self, m: SourceMeta) {
         match self.sources.iter_mut().find(|x| x.id == m.id) {
             Some(x) => *x = m,
@@ -550,6 +565,26 @@ mod tests {
         assert_eq!(l.traffic, TrafficSettings::default());
         assert_eq!(l.dns, DnsSettings::default());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn source_kinds_migrate_and_self_sources_sort_first() {
+        let mut s = Settings::default();
+        // old file: a third-party source and the legacy own source, no kind field
+        s.upsert_source(SourceMeta { id: "t1".into(), ..Default::default() });
+        s.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+        s.upsert_source(SourceMeta { id: "s2".into(), kind: "self".into(), ..Default::default() });
+        s.upsert_source(SourceMeta { id: "s3".into(), kind: "weird".into(), ..Default::default() });
+        s.normalize();
+        let kind = |id: &str| s.source(id).unwrap().kind.clone();
+        assert_eq!(kind(OWN), "self", "legacy own migrates to self");
+        assert_eq!(kind("t1"), "third");
+        assert_eq!(kind("s2"), "self");
+        assert_eq!(kind("s3"), "third", "unknown kind falls back to third");
+        let ids: Vec<&str> = s.sources.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["own", "s2", "t1", "s3"], "self sources keep their order ahead of third");
+        assert!(s.source(OWN).unwrap().is_own());
+        assert!(!s.source("t1").unwrap().is_own());
     }
 
     #[test]
