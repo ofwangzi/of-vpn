@@ -25,9 +25,9 @@ if (typeof document !== 'undefined') {
 }
 
 const own = (id: string, city: string, group: string, ms: number, geo: [number, number]): UiNode =>
-  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, geo, src: 'own', insecure: false, skipped: false, skipReason: null });
+  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, geo, src: 'own', insecure: false, skipped: false, skipReason: null });
 const ext = (id: string, src: string, city: string, proto: string, ms: number, geo: [number, number], insecure = false): UiNode =>
-  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, geo, src, insecure, skipped: false, skipReason: null });
+  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, insecure, skipped: false, skipReason: null });
 
 const OWN_NODES: UiNode[] = [
   own('lax-r', '洛杉矶', 'REALITY', 42, [-118.2, 34.0]), own('chi-r', '芝加哥', 'REALITY', 58, [-87.6, 41.9]),
@@ -336,7 +336,8 @@ export const api: Api = {
       }
       if (state.nodes.includes(n) && !n.skipped) {
         n.ms = q.get('nodefail') === n.id ? null : Math.max(1, (n.ms ?? 40) + 4);
-        if (n.ms === null) failed++;
+        n.delayTestFailed = n.ms === null;
+        if (n.delayTestFailed) failed++;
       }
       progress.pending = progress.pending.filter(p => p !== n.id);
       progress.done++; push();
@@ -346,7 +347,9 @@ export const api: Api = {
   },
   runTest: async () => {
     if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');
-    state.test = 'running'; state.tested = []; testCancelled = false; push();
+    state.test = 'running'; state.tested = []; testCancelled = false;
+    for (const n of state.nodes) n.delayTestFailed = false;
+    push();
     const own = state.nodes.filter(n => n.src === 'own');
     for (const n of own) {
       await wait(480);

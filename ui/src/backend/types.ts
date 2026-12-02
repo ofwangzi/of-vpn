@@ -4,6 +4,7 @@ export type TestState = 'idle' | 'running' | 'done' | 'error';
 
 export interface UiNode {
   id: string; name: string; city: string; group: string; proto: string; ms: number | null;
+  delayTestFailed: boolean;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
 }
 export interface UserInfo { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null }

@@ -36,8 +36,8 @@ export default function Nodes() {
   const [src, setSrc] = useState<'all' | 'own' | 'ext'>('all');
   const [proto, setProto] = useState('all');
   const lines = [
-    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, delayTestFailed: n.delayTestFailed, skipped: !!n.skipped, skipReason: n.skipReason })),
   ];
   const protos = useMemo(() => [...new Set(lines.map(l => l.proto))].sort(), [lines]);
   // 筛选先于搜索：来源 + 协议，再按原名/城市/协议/分组匹配
@@ -105,6 +105,7 @@ export default function Nodes() {
                       <span className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">{n.proto}</span>
                       {n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">暂不可用</span>
                         : nodeTest?.pending.includes(n.id) || (test === 'running' && !tested.includes(n.id)) ? <RowSpinner />
+                        : n.delayTestFailed ? <span title="测速请求未通过，可切换到这条线路再用网页验证" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">未测通</span>
                         : <MsPill ms={n.ms} />}
                     </span>
                   </button>
