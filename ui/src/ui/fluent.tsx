@@ -31,7 +31,6 @@ export function ChromeHost() {
     api.getChrome().then(applyChrome, () => {});
     const off = api.on('chrome', applyChrome);
     const onCtx = (e: MouseEvent) => {
-      if (document.documentElement.dataset.style === 'classic') return;
       const t = e.target as HTMLElement | null;
       if (!t) return;
       if (t.closest('input, textarea, [data-selectable]')) return;
