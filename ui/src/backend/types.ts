@@ -4,6 +4,7 @@ export type TestState = 'idle' | 'running' | 'done' | 'error';
 
 export interface UiNode {
   id: string; name: string; city: string; group: string; proto: string; ms: number | null;
+  hy2BandwidthKey?: string | null;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
 }
 export interface UserInfo { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null }
@@ -57,7 +58,8 @@ export type TrafficMode = 'tun' | 'proxy' | 'both';
 export interface TrafficSettings { mode: TrafficMode; proxyPort: number; /** 允许局域网连接: 0.0.0.0 listener */ allowLan: boolean; /** IPv6 in the tunnel */ ipv6: boolean }
 /** P0-2 DNS policy (settings.dns): preset ids only. */
 export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean }
-export interface Settings { theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+export interface Hy2Bandwidth { upMbps: number; downMbps: number }
+export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
   routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never' }
 /** 配置方案: a named bundle of what is in effect — enabled subscriptions, line, rules, mode, DNS. */

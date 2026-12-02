@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 
 pub const TAG_PROXY: &str = "proxy";
 pub const TAG_AUTO: &str = "auto";
@@ -62,8 +63,16 @@ pub struct IspExit {
     pub password: Option<Secret>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hy2Bandwidth {
+    pub up_mbps: NonZeroU16,
+    pub down_mbps: NonZeroU16,
+}
+
 #[derive(Debug, Clone)]
 pub struct GenOptions {
+    pub hy2_bandwidth: BTreeMap<String, Hy2Bandwidth>,
     pub core_version: CoreVersion,
     pub clash_listen: String,
     pub clash_secret: Secret,
@@ -122,6 +131,7 @@ pub struct GenOptions {
 impl GenOptions {
     pub fn new(core_version: CoreVersion, clash_secret: Secret, rules_dir: impl Into<String>) -> Self {
         GenOptions {
+            hy2_bandwidth: BTreeMap::new(),
             core_version,
             clash_listen: "127.0.0.1:9090".into(),
             clash_secret,
@@ -596,6 +606,10 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
                 tls["insecure"] = json!(true);
             }
             let mut ob = base("hysteria2");
+            if let Some(bandwidth) = n.hy2_bandwidth_key().and_then(|key| opts.hy2_bandwidth.get(&key)) {
+                ob["up_mbps"] = json!(bandwidth.up_mbps);
+                ob["down_mbps"] = json!(bandwidth.down_mbps);
+            }
             ob["password"] = json!(password);
             ob["tls"] = tls;
             if let Some(op) = obfs_password {
