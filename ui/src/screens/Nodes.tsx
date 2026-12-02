@@ -1,9 +1,7 @@
 import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
-import { AUTO_ID, userMsg } from '../copy';
-import { api } from '../backend';
-import type { Hy2Bandwidth } from '../backend/types';
+import { AUTO_ID } from '../copy';
 import { MsPill } from '../ui/Win';
 import { Fragment, useMemo, useState } from 'react';
 import { useApp } from '../store';
@@ -30,48 +28,6 @@ export function RowSpinner() {
   );
 }
 
-function Hy2BandwidthEditor({ nodeKey, name, bandwidth, close }: {
-  nodeKey: string; name: string; bandwidth: Hy2Bandwidth | null | undefined; close: () => void;
-}) {
-  const { toast } = useApp();
-  const [upload, setUpload] = useState(bandwidth?.upMbps.toString() ?? '');
-  const [download, setDownload] = useState(bandwidth?.downMbps.toString() ?? '');
-  const [saving, setSaving] = useState(false);
-  const valid = (v: string) => /^\d+$/.test(v) && Number(v) >= 1 && Number(v) <= 65535;
-  const save = async (value: Hy2Bandwidth | null) => {
-    setSaving(true);
-    try {
-      await api.setSettings({ hy2Bandwidth: { [nodeKey]: value } });
-      toast({ title: value ? '已保存 Hy2 带宽' : 'Hy2 已恢复自动带宽', tone: 'ok' });
-      close();
-    } catch (e) {
-      toast({ title: userMsg(e, 'Hy2 带宽未保存'), tone: 'bad' });
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <form onSubmit={e => { e.preventDefault(); if (valid(upload) && valid(download) && !saving) void save({ upMbps: Number(upload), downMbps: Number(download) }); }}
-      className="mb-3 rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] p-3" aria-label="Hy2 带宽设置">
-      <p className="text-[13px] font-medium">Hy2 带宽 · {name}</p>
-      <p className="my-2 text-[12px] text-[var(--muted)]">Brutal 模式适合连接正常但下载很慢的线路。填当前网络能稳定达到的速度（填写整数）。连接中保存会重新应用连接。</p>
-      <div className="flex flex-wrap items-end gap-2">
-        <label className="text-[12px]">上传 (Mbps)
-          <input className="mt-1 block w-28 rounded border border-[var(--line2)] bg-[var(--bg)] px-2 py-1" inputMode="numeric" value={upload}
-            disabled={saving} onChange={e => setUpload(e.target.value)} />
-        </label>
-        <label className="text-[12px]">下载 (Mbps)
-          <input className="mt-1 block w-28 rounded border border-[var(--line2)] bg-[var(--bg)] px-2 py-1" inputMode="numeric" value={download}
-            disabled={saving} onChange={e => setDownload(e.target.value)} />
-        </label>
-        <button type="submit" className="btn-accent h-8" disabled={saving || !valid(upload) || !valid(download)}>保存</button>
-        <button type="button" className="btn h-8" disabled={saving || !bandwidth} onClick={() => void save(null)}>恢复自动</button>
-        <button type="button" className="btn h-8" disabled={saving} onClick={close}>取消</button>
-      </div>
-    </form>
-  );
-}
-
 export default function Nodes() {
   const { nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested, nodeTest, testNodes, cancelTest, t, rCtrl, raw } = useApp();
   const connected = conn === 'on' || conn === 'down';
@@ -79,7 +35,6 @@ export default function Nodes() {
   const [q, setQ] = useState('');
   const [src, setSrc] = useState<'all' | 'own' | 'ext'>('all');
   const [proto, setProto] = useState('all');
-  const [editingHy2, setEditingHy2] = useState<string | null>(null);
   const bandwidthKeys = new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey]));
   const lines = [
     ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
@@ -159,17 +114,16 @@ export default function Nodes() {
                         : <MsPill ms={n.ms} />}
                     </span>
                   </button>
-                {bandwidthKey && <button type="button" className="btn h-[28px] shrink-0 text-[12px]" aria-label={`设置 ${n.name} 的 Hy2 带宽`}
-                  onClick={() => setEditingHy2(bandwidthKey)}>{raw?.settings.hy2Bandwidth?.[bandwidthKey] ? 'Brutal' : '带宽'}</button>}
+                {bandwidthKey && raw?.settings.hy2Bandwidth?.[bandwidthKey] && (
+                  <span title="已在 设置 → 高级设置 中设置 Brutal 带宽" data-testid="hy2-brutal-tag"
+                    className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">Brutal</span>
+                )}
                 <button type="button" onClick={() => testNodes(n.id)} disabled={n.skipped || !connected || busy}
                   aria-label={`测试延迟：${n.name || n.city}`}
                   className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
                   测延迟
                 </button>
               </div>
-              {bandwidthKey && bandwidthKey === editingHy2 &&
-                <Hy2BandwidthEditor nodeKey={bandwidthKey} name={n.name}
-                  bandwidth={raw?.settings.hy2Bandwidth?.[bandwidthKey]} close={() => setEditingHy2(current => current === bandwidthKey ? null : current)} />}
               </Fragment>
             );
           })}
