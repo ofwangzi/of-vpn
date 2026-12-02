@@ -467,8 +467,12 @@ fn test_nodes_failed_line_clears_old_success_including_optimized_copies() {
         ctl.test_nodes(Some("One".into())).unwrap();
         wait_for("failed line finished", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
         let state = ctl.state();
-        assert_eq!(state.nodes.iter().find(|n| n.id == "One").unwrap().ms, None, "{label}");
-        assert_eq!(state.nodes.iter().find(|n| n.id == "Other").unwrap().ms, Some(91));
+        let failed = state.nodes.iter().find(|n| n.id == "One").unwrap();
+        assert_eq!(failed.ms, None, "{label}");
+        assert!(failed.delay_test_failed, "{label}");
+        let other = state.nodes.iter().find(|n| n.id == "Other").unwrap();
+        assert_eq!(other.ms, Some(91));
+        assert!(!other.delay_test_failed);
         let toasts = sink.toasts.lock().unwrap();
         let toast = toasts.iter().find(|t| t.title == "线路测速完成").unwrap();
         assert_eq!(toast.tone, "warn");
@@ -495,7 +499,7 @@ fn test_nodes_api_errors_stop_without_marking_all_lines_dead() {
         for i in 0..10 { ctl.lock().delays.insert(format!("Line{i}"), 99); }
         ctl.test_nodes(None).unwrap();
         wait_for("API failure releases busy", || ctl.state().node_test.is_none());
-        assert!(ctl.state().nodes.iter().all(|n| n.ms == Some(99)), "{label}: API failure must keep previous results");
+        assert!(ctl.state().nodes.iter().all(|n| n.ms == Some(99) && !n.delay_test_failed), "{label}: API failure must keep previous results");
         wait_for("API failure toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
         let toasts = sink.toasts.lock().unwrap();
         let toast = toasts.iter().find(|t| t.title == "线路测速已停止").unwrap();
