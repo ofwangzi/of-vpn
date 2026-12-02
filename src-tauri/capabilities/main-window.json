@@ -28,6 +28,8 @@
     "allow-set-source",
     "allow-reveal-own",
     "allow-reveal-source",
+    "allow-probe-health",
+    "allow-lookup-ip-info",
     "allow-copy-source-url",
     "allow-clear-subscription",
     "allow-select-node",

@@ -37,6 +37,9 @@ export interface UiLog {
   truncated: boolean;
 }
 /** 优选 IP, per line (mirrors ofvpn_client::ctl::UiCfLine). */
+export interface UiProbe { name: string; ms: number | null }
+export interface UiHealth { line: string; targets: UiProbe[] }
+export interface IpInfo { ip: string; country?: string | null; city?: string | null; asn?: number | null; organization?: string | null }
 export interface UiCfLine {
   node: string; server: string; port: number;
   /** VLESS + TLS + WS/gRPC with a domain server — the only shape a 优选 IP can be swapped into */
@@ -147,6 +150,8 @@ export interface Api {
   setSource(id: string, patch: Partial<{ name: string; enabled: boolean; auto: boolean; allowInsecure: boolean; url: string; body: string }>): Promise<void>;
   revealOwn(): Promise<string>;
   revealSource(id: string): Promise<string>;
+  probeHealth(): Promise<UiHealth>;
+  lookupIpInfo(ip: string): Promise<IpInfo>;
   copySourceUrl(id: string): Promise<void>;
   clearSubscription(): Promise<void>;
   selectNode(id: string | null): Promise<void>;

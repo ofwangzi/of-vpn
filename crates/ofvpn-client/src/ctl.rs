@@ -297,6 +297,22 @@ pub struct UiLog {
     pub truncated: bool,
 }
 
+/// One connectivity check through the active line (Google / Cloudflare / GitHub).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiProbe {
+    pub name: String,
+    pub ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiHealth {
+    /// Outbound tag probed (the line the tunnel currently uses).
+    pub line: String,
+    pub targets: Vec<UiProbe>,
+}
+
 /// 优选 IP, per line: whether the feature can touch this line at all, whether it does right now,
 /// and what the last test measured. Eligibility is computed live from the node list (so it follows
 /// subscription changes); the numbers come from the last test and carry its timestamp.
@@ -2982,15 +2998,19 @@ impl Ctl {
             let mut nodes = Self::node_test_targets(&g);
             if let Some(id) = id {
                 // "group:<base>" tests the original line together with its optimized copies so the
-                // list can show the comparison in one round.
+                // list can show the comparison in one round. "set:<json array>" tests exactly the
+                // names the UI currently shows (filtered rows), each with its own copies.
                 if let Some(base) = id.strip_prefix("group:") {
                     let prefix = format!("{base}-优选");
                     nodes.retain(|n| n.name == base || n.name.starts_with(&prefix));
+                } else if let Some(raw) = id.strip_prefix("set:") {
+                    let bases: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
+                    nodes.retain(|n| bases.iter().any(|b| n.name == *b || n.name.starts_with(&format!("{b}-优选"))));
                 } else {
                     nodes.retain(|n| n.name == id);
                 }
                 if nodes.is_empty() {
-                    return Err(logged(UserError { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表".into(), detail: "node missing or skipped".into() }));
+                    return Err(logged(UserError { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表".into(), detail: "no eligible target for the requested set".into() }));
                 }
             }
             if nodes.is_empty() {
@@ -3145,6 +3165,42 @@ impl Ctl {
         if let Some(c) = &self.lock().test_cancel {
             c.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Explicitly triggered (the UI confirms first): sends the exit IP to api.ip.sb and returns
+    /// its public registration fields. Never called automatically.
+    pub fn lookup_ip_info(&self, ip: &str) -> Result<ofvpn_core::ipinfo::IpInfo, UserError> {
+        ofvpn_core::ipinfo::lookup(ip).map_err(|_| logged(UserError {
+            code: "IP_INFO_FAILED",
+            msg: "查询归属失败，请检查网络后重试".into(),
+            detail: "ipinfo lookup failed".into(),
+        }))
+    }
+
+    /// Three fixed targets through the active line. A 504 means "this target is unreachable";
+    /// any other API error means the probe itself failed and must not be read as a dead line.
+    pub fn probe_health(&self) -> Result<UiHealth, UserError> {
+        let (clash, tag) = {
+            let g = self.lock();
+            if !matches!(g.conn.as_str(), "on" | "down") || g.clash.is_none() {
+                return Err(code("NOT_CONNECTED", "health requires a running Clash API"));
+            }
+            let tag = g.active.clone().or_else(|| g.settings.selected.clone());
+            (g.clash.clone().unwrap(), tag.ok_or_else(|| code("NOT_CONNECTED", "no active line"))?)
+        };
+        const CF_PROBE: &str = "https://cp.cloudflare.com/generate_204";
+        const GH_PROBE: &str = "https://github.com/robots.txt";
+        let mut targets = Vec::new();
+        for (name, url) in [("Google", PROBE_PRIMARY), ("Cloudflare", CF_PROBE), ("GitHub", GH_PROBE)] {
+            let ms = match clash.proxy_delay(&tag, url, 5000) {
+                Ok(ms) => (ms > 0).then_some(ms),
+                Err(ofvpn_core::error::Error::Http(ref message))
+                    if message == "clash api HTTP 504" && clash.alive() => None,
+                Err(_) => return Err(code("PROBE_FAILED", "health probe api failed")),
+            };
+            targets.push(UiProbe { name: name.into(), ms });
+        }
+        Ok(UiHealth { line: tag, targets })
     }
 
     fn test_inner(&self) -> Result<String, String> {

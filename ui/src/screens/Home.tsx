@@ -1,7 +1,8 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import SpotlightCard from '../components/rb/SpotlightCard/SpotlightCard';
 import Counter from '../components/rb/Counter/Counter';
-import { AUTO_ID } from '../copy';
+import { AUTO_ID, userMsg } from '../copy';
+import { api, type IpInfo } from '../backend';
 import { WorldMap, MAP_GLOW } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
 import { useApp, useSpeed } from '../store';
@@ -78,6 +79,83 @@ function MapHeader() {
 
 const Dash = () => <span className="text-[var(--muted)]">—</span>;
 
+/** 连接体检：three fixed targets through the active line + an explicit, one-shot IP lookup. */
+function HealthCard() {
+  const { conn, node, nodes, extNodes, setPage, toast, askConfirm } = useApp();
+  const [probes, setProbes] = useState<{ name: string; ms: number | null }[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [info, setInfo] = useState<IpInfo | null>(null);
+  const [locating, setLocating] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await api.probeHealth();
+      setProbes(r.targets);
+    } catch (e) {
+      toast({ title: userMsg(e, '体检没有完成，请稍后重试'), tone: 'bad' });
+    } finally { setBusy(false); }
+  };
+  useEffect(() => {
+    if (conn === 'on') void run();
+    else { setProbes(null); setInfo(null); }
+    // one automatic pass per connection; the refresh button re-runs it
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conn]);
+  const locate = async () => {
+    if (!node.exit || node.exit === '—') return;
+    if (!(await askConfirm('会把当前出口 IP 发送到 api.ip.sb 以查询归属信息，只查这一次，不会自动刷新。', '查询归属'))) return;
+    setLocating(true);
+    try { setInfo(await api.lookupIpInfo(node.exit)); }
+    catch (e) { toast({ title: userMsg(e, '查询归属失败'), tone: 'bad' }); }
+    finally { setLocating(false); }
+  };
+  const gain = useMemo(() => {
+    const base = new Map([...nodes, ...extNodes].map(n => [n.name, n.ms]));
+    let best: number | null = null;
+    for (const c of [...nodes, ...extNodes]) {
+      if (!c.optimizedBase || c.ms == null) continue;
+      const b = base.get(c.optimizedBase);
+      if (b == null) continue;
+      const d = b - c.ms;
+      if (d > 0 && (best === null || d > best)) best = d;
+    }
+    return best;
+  }, [nodes, extNodes]);
+  if (conn !== 'on') return null;
+  const rows = probes ?? [{ name: 'Google', ms: null }, { name: 'Cloudflare', ms: null }, { name: 'GitHub', ms: null }];
+  return (
+    <div className="rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] px-4 py-3" data-testid="health-card">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-[12px] text-[var(--muted)]">连接体检 · 经当前线路</span>
+        <div className="flex items-center gap-2">
+          {gain !== null && <button type="button" onClick={() => setPage('cf')} className="text-[12px] font-medium text-[var(--ok)]">最优副本快 {gain} ms</button>}
+          <button type="button" onClick={() => void run()} disabled={busy} data-testid="health-refresh"
+            className="btn h-7 text-[12px] disabled:opacity-60">{busy ? '检测中…' : '刷新'}</button>
+        </div>
+      </div>
+      <div className="mt-2 grid grid-cols-3 gap-2">
+        {rows.map(p => (
+          <div key={p.name} className="flex items-baseline justify-between gap-2 rounded-[var(--r-ctrl)] bg-[var(--bg)] px-2.5 py-1.5">
+            <span className="text-[12px] text-[var(--muted)]">{p.name}</span>
+            <span className="tnum text-[13px] font-semibold" data-testid={`health-${p.name}`}>{p.ms === null ? '—' : `${p.ms} ms`}</span>
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-[var(--muted)]">
+        <span>测的是经当前线路的真实请求，不代表下载速度。</span>
+        {info ? (
+          <span data-testid="ip-info">
+            {[info.country, info.city, info.asn ? `AS${info.asn}` : null, info.organization].filter(Boolean).join(' · ')}
+          </span>
+        ) : (
+          <button type="button" onClick={() => void locate()} disabled={locating} data-testid="ip-locate"
+            className="hover:text-[var(--text)] hover:underline underline-offset-2">{locating ? '查询中…' : '查询归属（会发送出口 IP）'}</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function Home() {
   const { conn, node, nodes, extNodes, selectedId, autoMode, manualName, setNodeId, setPage, t, test, tested } = useApp();
   const speed = useSpeed();
@@ -130,6 +208,8 @@ export default function Home() {
             )}
           </Tile>
       </div>
+
+      <HealthCard />
 
       <div className="home-nodes">
         <div className="mb-1.5 flex items-center justify-between gap-3">

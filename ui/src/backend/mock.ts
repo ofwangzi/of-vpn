@@ -326,6 +326,9 @@ export const api: Api = {
     markSkipped(); push();
   },
   revealOwn: async () => 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9',
+  probeHealth: async () => ({ line: state.selected ?? '自动选择',
+    targets: [{ name: 'Google', ms: 186 }, { name: 'Cloudflare', ms: 187 }, { name: 'GitHub', ms: 204 }] }),
+  lookupIpInfo: async ip => ({ ip, country: 'United States', city: 'Santa Clara', asn: 20473, organization: 'The Constant Company, LLC' }),
   revealSource: async id => { const s = state.sources.find(x => x.id === id); if (!s || !s.own) throw { code: 'NOT_SELF_SOURCE', msg: '不是自建订阅' }; return 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9'; },
   copySourceUrl: async () => {},
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
@@ -337,10 +340,21 @@ export const api: Api = {
     if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');
     if (state.conn !== 'on' && state.conn !== 'down') throw new Error('请先连接，再测试线路延迟');
     const groupBase = id?.startsWith('group:') ? id.slice(6) : null;
-    const targets = state.nodes.filter(n => !n.skipped && (id === undefined || n.id === id || (groupBase !== null && (n.id === groupBase || n.optimizedBase === groupBase))));
+    let setNames: string[] | null = null;
+    if (id?.startsWith('set:')) { try { setNames = JSON.parse(id.slice(4)) as string[]; } catch { setNames = []; } }
+    const set = setNames;
+
+    const targets = state.nodes.filter(n => {
+      if (n.skipped) return false;
+      if (id === undefined || n.id === id || n.name === id) return true;
+      if (groupBase !== null && (n.id === groupBase || n.name === groupBase || n.optimizedBase === groupBase)) return true;
+      if (set !== null && (set.includes(n.id) || set.includes(n.name) || (n.optimizedBase != null && set.includes(n.optimizedBase)))) return true;
+      return false;
+    });
     if (!targets.length) throw new Error('没有可测试的线路');
     const progress = { pending: targets.map(n => n.id), done: 0, total: targets.length };
     state.nodeTest = progress; testCancelled = false; push();
+    void (async () => {
     let failed = 0;
     for (const n of targets) {
       await wait(500);
@@ -363,6 +377,7 @@ export const api: Api = {
     }
     state.nodeTest = null; push();
     toast({ title: '线路延迟测试完成', description: failed ? `${failed} 条未测通，请重试或检查线路` : `已更新 ${targets.length} 条线路`, tone: failed ? 'warn' : 'ok' });
+    })();
   },
   runTest: async () => {
     if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');

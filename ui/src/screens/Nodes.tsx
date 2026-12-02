@@ -75,15 +75,15 @@ export default function Nodes() {
             <span className="text-[12px] text-[var(--muted)]" role="status" data-testid="node-test-progress">
               {nodeTest ? `已测 ${nodeTest.done}/${nodeTest.total}` : test === 'running' ? '优选 IP 测速中' : ''}
             </span>
-            <button type="button" onClick={() => nodeTest ? cancelTest() : testNodes()}
-              disabled={!nodeTest && (!connected || busy || !lines.some(n => !n.skipped))}
+            <button type="button" onClick={() => nodeTest ? cancelTest() : testNodes(`set:${JSON.stringify(shown.filter(l => !l.optimizedBase).map(l => l.name))}`)}
+              disabled={!nodeTest && (!connected || busy || !shown.some(l => !l.skipped && !l.optimizedBase))}
               className="btn h-[32px] text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="nodes-test-all">
               {nodeTest ? '取消测试' : '测试全部延迟'}
             </button>
           </div>
         </div>
         <p className="mb-[8px] text-[12px] text-[var(--muted)]">
-          {connected ? '延迟越低，响应通常越快；不代表下载速度。全部测试包含筛选外的可用线路。' : '连接 ofVPN 后可测试线路延迟，不测下载速度。'}
+          {connected ? '延迟越低，响应通常越快；不代表下载速度。全部测试只测当前筛选结果（含其优选副本）。' : '连接 ofVPN 后可测试线路延迟，不测下载速度。'}
         </p>
         <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜索线路原名、城市、协议或分组" aria-label="搜索线路"
           className="fld mb-1.5 h-8 w-full px-2.5 text-[12.5px] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" data-testid="node-search" />
@@ -141,7 +141,7 @@ export default function Nodes() {
                 {copies.length > 0 ? (
                   <button type="button" onClick={() => testNodes(`group:${n.name}`)} disabled={n.skipped || !connected || busy}
                     aria-label={`测试 ${n.name} 整组`}
-                    className="btn h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test-group">
+                    className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test-group">
                     测整组
                   </button>
                 ) : (
