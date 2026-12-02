@@ -142,7 +142,7 @@ export default function Settings() {
         <Panel title="订阅来源" right={<button type="button" onClick={() => setAddOpen('')} className="btn-accent h-[28px] text-[12px]">＋ 添加订阅</button>}>
           {sources.length ? <div className="flex flex-col gap-[12px]">{sources.map(s => <SourceCard key={s.id} s={s} />)}</div>
             : <div className="py-[24px] text-center text-[13px] text-[var(--muted)]">还没有订阅。添加订阅链接或导入线路后即可连接。</div>}
-          <p className="mt-[12px] text-[12px] leading-relaxed text-[var(--muted)]">第三方订阅仅导入线路，不会覆盖你的分流规则。</p>
+          <p className="mt-[12px] text-[12px] leading-relaxed text-[var(--muted)]">导入订阅只添加线路，不会覆盖你的分流规则。</p>
         </Panel>
         <Panel>
           <Row label="查看全部线路" hint="选择线路、筛选来源或手动测试代理延迟">

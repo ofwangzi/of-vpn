@@ -70,7 +70,6 @@ export function UploadKeyField() {
   );
 }
 
-/** 设置 → 订阅：每个订阅源一张实底卡片。自己的永远第一。 */
 /** 编辑订阅：换链接或换正文，id 与开关都不变（配置方案里的引用因此仍然有效）。
  *  为了安全，这里不显示当前内容——只能整段替换。 */
 function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
@@ -138,8 +137,7 @@ export function SourceCard({ s }: { s: Source }) {
           <span className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="min-w-0 truncate text-[14px] font-semibold leading-5">{s.name}</span>
-              {s.own ? <Tag tone="ok">自己的</Tag> : <Tag>第三方</Tag>}
-              <Tag>{s.format}</Tag>
+              <Tag>{s.origin === 'url' ? '订阅链接' : s.format}</Tag>
               {!s.enabled && <Tag>已停用</Tag>}
             </span>
             <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] leading-4 text-[var(--muted)]">
@@ -192,7 +190,7 @@ export function SourceCard({ s }: { s: Source }) {
               <span className="shrink-0">
                 <HoldButton {...hb} doneLabel="已删除" onHold={async () => {
                   if ((await removeSource(s.id)) !== undefined) toast({ title: `已删除 ${s.name}`, description: '该来源的线路和本地订阅链接已删除，其他订阅不受影响', tone: 'warn' });
-                }}>{s.own ? '删除自建订阅' : '删除订阅'}</HoldButton>
+                }>删除订阅</HoldButton>
               </span>
             </div>
           </div>
