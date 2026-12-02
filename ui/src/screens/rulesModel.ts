@@ -1,7 +1,7 @@
 // P0-1 routing rules: labels, client-side validation (mirrors crates/ofvpn-core/src/rules.rs;
 // the backend validates again and is authoritative), and list operations. No React here, so
 // `npm test` can run it with plain Node.
-import type { Routing, RuleAction, RuleKind, UserRule } from '../backend/types.ts';
+import type { Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
 
 export const KIND_LABEL: Record<RuleKind, string> = {
   domain: '域名',
@@ -189,6 +189,45 @@ export function validateRouting(r: Routing): string | null {
     seen.push({ ...x, value: n.value });
   }
   return null;
+}
+
+export type ConnectionRuleTarget = {
+  kind: 'domain' | 'ipCidr' | 'processName' | 'processPath';
+  value: string;
+};
+
+export function connectionRuleTargets(c: Pick<UiConn, 'host' | 'processPath' | 'process'>): ConnectionRuleTarget[] {
+  const targets: ConnectionRuleTarget[] = [];
+  const host = c.host.trim().replace(/^\[(.+)\]$/, '$1');
+  const address = parseCidr(host);
+  if (!address || !TUNNEL_NETS.some(net => overlaps(parseCidr(net)!, address))) {
+    const kind = address ? 'ipCidr' : 'domain';
+    const dest = normalizeValue(kind, 'proxy', host);
+    if ('value' in dest) targets.push({ kind, value: dest.value });
+  }
+  const path = normalizeValue('processPath', 'proxy', c.processPath);
+  const name = normalizeValue('processName', 'proxy', c.process);
+  if ('value' in path) targets.push({ kind: 'processPath', value: path.value });
+  else if ('value' in name) targets.push({ kind: 'processName', value: name.value });
+  return targets;
+}
+
+export function routingForConnection(routing: Routing, target: ConnectionRuleTarget, action: RuleAction): { routing: Routing } | { error: string } {
+  const normalized = normalizeValue(target.kind, action, target.value);
+  if ('error' in normalized) return normalized;
+  const value = normalized.value;
+  const previous = routing.rules.find(r => r.kind === target.kind && r.value.toLowerCase() === value.toLowerCase());
+  const rule: UserRule = {
+    id: previous?.id ?? newId(),
+    kind: target.kind,
+    value,
+    action,
+    enabled: true,
+    note: previous?.note ?? '',
+  };
+  const next = { ...routing, rules: [rule, ...routing.rules.filter(r => r.id !== rule.id)] };
+  const error = validateRouting(next);
+  return error ? { error } : { routing: next };
 }
 
 export function newId(): string {
