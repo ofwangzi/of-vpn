@@ -5,6 +5,9 @@ export type TestState = 'idle' | 'running' | 'done' | 'error';
 export interface UiNode {
   id: string; name: string; city: string; group: string; proto: string; ms: number | null;
   delayTestFailed: boolean;
+  /** 'google' = line works but the primary probe target is unreachable; 'line' = both probes failed */
+  delayTestReason?: 'google' | 'line' | null;
+  delayFallbackMs?: number | null;
   /** Hysteria2 Brutal bandwidth key (own Hysteria2 lines only) */
   hy2BandwidthKey?: string | null;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
@@ -63,7 +66,7 @@ export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hija
 export interface Hy2Bandwidth { upMbps: number; downMbps: number }
 export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
-  routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never' }
+  routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string }
 /** 配置方案: a named bundle of what is in effect — enabled subscriptions, line, rules, mode, DNS. */
 export interface Profile {
   id: string; name: string; createdAt: number;

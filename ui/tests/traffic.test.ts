@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CN_DNS, DEFAULT_DNS, DEFAULT_TRAFFIC, FIRST_CONNECT_NOTE, PROXY_ONLY_SHORT, PROXY_ONLY_WARNING, REMOTE_DNS, dnsSummary, validateCustomDns, validateDns, validatePort, validateTraffic } from '../src/screens/trafficModel.ts';
+import { CN_DNS, DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC, FIRST_CONNECT_NOTE, PROXY_ONLY_SHORT, PROXY_ONLY_WARNING, REMOTE_DNS, dnsSummary, validateCustomDns, validateDns, validatePort, validateProbeUrl, validateTraffic } from '../src/screens/trafficModel.ts';
 
 test('P0-2 defaults: TUN, hijack and fake IP on', () => {
   assert.equal(DEFAULT_TRAFFIC.mode, 'tun');
@@ -32,8 +32,7 @@ test('custom DNS accepts HTTPS endpoints without changing the native preset cont
   assert.ok(validateDns({ ...DEFAULT_DNS, cn: 'https://u:p@223.5.5.5/dns-query' }));
 });
 
-test('custom DNS rejects incomplete, unencrypted and credential-bearing input', () => {
-  for (const value of ['', '1.1.1.1', 'http://dns.example/query', 'tls://dns.example', 'https://', 'https://dns.example:99999/query', 'https://user:password@dns.example/query', 'https://dns.example/query#fragment', 'https://dns.example/que ry']) {
+test('custom DNS rejects incomplete, unencrypted and credential-bearing input', () => {  for (const value of ['', '1.1.1.1', 'http://dns.example/query', 'tls://dns.example', 'https://', 'https://dns.example:99999/query', 'https://user:password@dns.example/query', 'https://dns.example/query#fragment', 'https://dns.example/que ry']) {
     assert.ok('error' in validateCustomDns(value), value);
   }
 });
@@ -48,4 +47,13 @@ test('review round 3 item 4: warnings and onboarding say what really happens', (
   const note = FIRST_CONNECT_NOTE.join('');
   assert.match(note, /用户账户控制/);
   assert.match(note, /虚拟网卡/);
+});
+
+test('probe fallback URL validates like the backend and empty means disabled', () => {
+  assert.deepEqual(validateProbeUrl(''), { url: '' });
+  assert.deepEqual(validateProbeUrl('  https://cp.cloudflare.com/generate_204  '), { url: 'https://cp.cloudflare.com/generate_204' });
+  for (const bad of ['http://cp.cloudflare.com/x', 'https://u:p@cp.cloudflare.com/x', 'https://cp.cloudflare.com/x#f', 'not a url']) {
+    assert.ok('error' in validateProbeUrl(bad), bad);
+  }
+  assert.match(DEFAULT_NODE_TEST_FALLBACK, /^https:\/\//);
 });

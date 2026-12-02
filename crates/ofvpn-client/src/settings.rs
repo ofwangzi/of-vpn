@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct IspSettings {
@@ -124,6 +123,35 @@ pub const MAX_PROFILES: usize = 20;
 /// Longest accepted profile name (characters, not bytes).
 pub const MAX_PROFILE_NAME: usize = 40;
 
+/// Built-in second probe target: a different provider than the primary Google target, so a
+/// line that blocks Google can still be told apart from a dead line.
+pub const DEFAULT_NODE_TEST_FALLBACK: &str = "https://cp.cloudflare.com/generate_204";
+
+/// Empty = no second probe. Otherwise a plain HTTPS URL (credentials and fragments refused).
+pub fn normalize_probe_url(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    if s.len() > 2048 {
+        return Err("复核目标过长".into());
+    }
+    let u = url::Url::parse(s).map_err(|_| "复核目标格式不正确，请填写完整的 https 地址".to_string())?;
+    if u.scheme() != "https" {
+        return Err("复核目标必须以 https:// 开头".into());
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("复核目标不能包含用户名或密码".into());
+    }
+    if u.fragment().is_some() {
+        return Err("复核目标不能包含 # 片段".into());
+    }
+    if u.host_str().is_none_or(str::is_empty) {
+        return Err("复核目标缺少主机名".into());
+    }
+    Ok(u.as_str().to_string())
+}
+
 /// 配置方案: a named bundle of *what is in effect* — which subscriptions are enabled, which line,
 /// which routing rules, takeover mode and DNS policy.
 ///
@@ -189,6 +217,10 @@ pub struct Settings {
     /// (refuse to connect). Set by the consent dialog's "remember" or by the user in settings.
     #[serde(default = "default_node_dns_fallback")]
     pub node_dns_fallback: String,
+    /// Second URL probed when the primary latency test fails, to tell "this site is blocked"
+    /// apart from "the line is down". Empty = no second probe.
+    #[serde(default = "default_node_test_fallback")]
+    pub node_test_fallback: String,
     /// Saved 配置方案. Which one is in effect is derived by matching, not stored: see
     /// [`Settings::active_profile`].
     pub profiles: Vec<Profile>,
@@ -201,6 +233,7 @@ pub struct Settings {
 
 fn default_ui_style() -> String { "win11".into() }
 fn default_node_dns_fallback() -> String { "ask".into() }
+fn default_node_test_fallback() -> String { DEFAULT_NODE_TEST_FALLBACK.into() }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -226,6 +259,7 @@ impl Default for Settings {
             traffic: TrafficSettings::default(),
             dns: DnsSettings::default(),
             node_dns_fallback: "ask".into(),
+            node_test_fallback: DEFAULT_NODE_TEST_FALLBACK.into(),
             profiles: Vec::new(),
             last_listen: None,
         }
@@ -234,7 +268,7 @@ impl Default for Settings {
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "hy2Bandwidth"];
+    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "hy2Bandwidth"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -286,6 +320,9 @@ impl Settings {
         if !["ask", "allow", "never"].contains(&self.node_dns_fallback.as_str()) {
             self.node_dns_fallback = "ask".into();
         }
+        // A hand-edited / older file with a broken URL falls back to the built-in target.
+        self.node_test_fallback =
+            normalize_probe_url(&self.node_test_fallback).unwrap_or_else(|_| DEFAULT_NODE_TEST_FALLBACK.into());
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -344,6 +381,7 @@ impl Settings {
             return Err("bad coreVersion".into());
         }
         let mut s = s;
+        s.node_test_fallback = normalize_probe_url(&s.node_test_fallback)?;
         // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
         s.routing = ofvpn_core::rules::validate(&s.routing)?;
         ofvpn_core::traffic::validate_traffic(&s.traffic)?;
@@ -442,8 +480,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn defaults_and_patch() {
-        let s = Settings::default();
+    fn defaults_and_patch() {        let s = Settings::default();
         assert!(!s.sync_sub, "sync to subscription must default to OFF");
         assert!(!s.isp.enabled);
         let p = s.patched(&json!({"syncSub": true, "theme": "dark"})).unwrap();
@@ -595,5 +632,22 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&raw).expect("settings.json must stay valid JSON");
         assert!(parsed.get("theme").is_some());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn node_test_fallback_defaults_validates_and_migrates() {
+        let s = Settings::default();
+        assert_eq!(s.node_test_fallback, DEFAULT_NODE_TEST_FALLBACK);
+        let p = s.patched(&json!({"nodeTestFallback": "  https://example.com/generate_204  "})).unwrap();
+        assert_eq!(p.node_test_fallback, "https://example.com/generate_204");
+        let off = s.patched(&json!({"nodeTestFallback": ""})).unwrap();
+        assert!(off.node_test_fallback.is_empty(), "empty disables the second probe");
+        for bad in ["http://example.com/x", "https://u:p@example.com/x", "https://example.com/x#f", "not a url"] {
+            assert!(s.patched(&json!({"nodeTestFallback": bad})).is_err(), "{bad}");
+        }
+        // A hand-edited file with a broken value falls back to the built-in target.
+        let mut raw = serde_json::to_value(Settings::default()).unwrap();
+        raw["nodeTestFallback"] = json!("ftp://broken");
+        assert_eq!(Settings::from_value(raw).node_test_fallback, DEFAULT_NODE_TEST_FALLBACK);
     }
 }

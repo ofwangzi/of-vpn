@@ -2,7 +2,7 @@
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import { normalizeValue, validateRouting } from '../screens/rulesModel';
-import { validateDns, validateTraffic } from '../screens/trafficModel';
+import { validateDns, validateProbeUrl, validateTraffic } from '../screens/trafficModel';
 import type { Api, AppState, Chrome, Demo, ClipOffer, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
@@ -25,7 +25,7 @@ if (typeof document !== 'undefined') {
 }
 
 const own = (id: string, city: string, group: string, ms: number, geo: [number, number]): UiNode =>
-  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', insecure: false, skipped: false, skipReason: null });
+  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', insecure: false, skipped: false, skipReason: null });
 const ext = (id: string, src: string, city: string, proto: string, ms: number, geo: [number, number], insecure = false): UiNode =>
   ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, insecure, skipped: false, skipReason: null });
 
@@ -78,7 +78,8 @@ const state: AppState = {
     ] },
     // ?mode=proxy|both, ?hijack=0
     traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0' },
-    dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0' } },
+    dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0' },
+    nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204' },
   isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
@@ -335,8 +336,12 @@ export const api: Api = {
         return;
       }
       if (state.nodes.includes(n) && !n.skipped) {
-        n.ms = q.get('nodefail') === n.id ? null : Math.max(1, (n.ms ?? 40) + 4);
-        n.delayTestFailed = n.ms === null;
+        const failMode = q.get('nodefail');
+        const failedNow = failMode === n.id || failMode === `google:${n.id}`;
+        n.ms = failedNow ? null : Math.max(1, (n.ms ?? 40) + 4);
+        n.delayTestFailed = failedNow;
+        n.delayTestReason = failedNow ? (failMode === `google:${n.id}` ? 'google' : 'line') : null;
+        n.delayFallbackMs = failedNow && failMode === `google:${n.id}` ? 88 : null;
         if (n.delayTestFailed) failed++;
       }
       progress.pending = progress.pending.filter(p => p !== n.id);
@@ -348,7 +353,7 @@ export const api: Api = {
   runTest: async () => {
     if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');
     state.test = 'running'; state.tested = []; testCancelled = false;
-    for (const n of state.nodes) n.delayTestFailed = false;
+    for (const n of state.nodes) { n.delayTestFailed = false; n.delayTestReason = null; n.delayFallbackMs = null; }
     push();
     const own = state.nodes.filter(n => n.src === 'own');
     for (const n of own) {
@@ -373,6 +378,11 @@ export const api: Api = {
     }
     if (p.traffic) { const e = validateTraffic(p.traffic); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
     if (p.dns) { const e = validateDns(p.dns); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    if (p.nodeTestFallback !== undefined) {
+      const v = validateProbeUrl(p.nodeTestFallback);
+      if ('error' in v) throw { code: 'CANNOT_CHANGE', msg: v.error };
+      p = { ...p, nodeTestFallback: v.url };
+    }
     if (p.hy2Bandwidth) p = { ...p, hy2Bandwidth: { ...state.settings.hy2Bandwidth, ...p.hy2Bandwidth } };
     Object.assign(state.settings, p); syncApplied(); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });

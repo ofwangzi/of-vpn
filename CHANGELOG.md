@@ -4,6 +4,16 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.2.7] - 2026-12-03
+
+### Added
+
+- **测速失败可解释：二次复核目标。** 主探测目标仍是 Google 的 204（与 urltest 同口径），
+  失败时用可配置的复核目标（默认 Cloudflare `cp.cloudflare.com/generate_204`）再测一次：
+  复核通 ⇒ 黄色「Google 不通」（线路可用，仅该目标不可达；悬停说明里给出备用延迟），
+  两次都失败 ⇒ 红色「线路不通」。复核目标的接口故障仍按“整轮停止、保留旧结果”处理。
+  复核目标在 设置 → 诊断与修复 → 线路测速 中修改，留空关闭复核；仅接受 https、禁凭据与片段。
+
 ## [0.2.6] - 2026-11-21
 
 ### Added

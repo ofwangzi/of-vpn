@@ -215,6 +215,10 @@ pub struct UiNode {
     pub proto: String,
     pub ms: Option<u32>,
     pub delay_test_failed: bool,
+    /// "google" (line works, primary probe target unreachable) | "line" (both probes failed).
+    pub delay_test_reason: Option<String>,
+    /// Fallback probe latency for the "google" case; shown in the UI explanation.
+    pub delay_fallback_ms: Option<u32>,
     pub hy2_bandwidth_key: Option<String>,
     pub geo: [f64; 2],
     pub src: String,
@@ -438,6 +442,20 @@ pub struct ClipOffer {
 
 // ───────────────────────────── internals ─────────────────────────────
 
+/// One explicit latency-test outcome for one line.
+///
+/// The primary probe goes to Google's generate_204 (the same URL urltest uses, so the numbers
+/// stay comparable). A failure is re-probed against the user's fallback target: when that
+/// succeeds the line is fine and only the primary target is unreachable for it.
+#[derive(Debug, Clone, PartialEq)]
+enum DelayProbe {
+    Ok(u32),
+    GoogleBlocked(u32),
+    Unreachable,
+}
+
+const PROBE_PRIMARY: &str = "https://www.gstatic.com/generate_204";
+
 #[derive(Default)]
 struct Inner {
     settings: Settings,
@@ -456,7 +474,7 @@ struct Inner {
     node_test: Option<NodeTestProgress>,
     /// Explicit original-tag results take precedence over possibly stale urltest history.
     /// Keep node identity and connection epoch so a replaced subscription cannot inherit them.
-    node_delays: HashMap<String, (u64, Node, u32)>,
+    node_delays: HashMap<String, (u64, Node, DelayProbe)>,
     /// What the connect is doing right now (解析节点地址 / 启动内核 / 接管流量); "" when not connecting.
     conn_stage: String,
     /// Speed-test progress: stage = nodes | latency | download; done/total of the current stage.
@@ -1049,13 +1067,21 @@ impl Ctl {
                 // Explicit tests measure this original tag. Do not let an optimized copy or
                 // stale background history turn its failed probe back into a successful delay.
                 let delay_test = g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n);
-                let best = match delay_test {
-                    Some((_, _, ms)) => (*ms > 0).then_some(*ms),
-                    None => g.delays.iter()
+                let (explicit_ms, probe_reason, fallback_ms) = match delay_test.map(|t| &t.2) {
+                    Some(DelayProbe::Ok(ms)) => (Some(*ms), None, None),
+                    Some(DelayProbe::GoogleBlocked(fb)) => (None, Some("google".to_string()), Some(*fb)),
+                    Some(DelayProbe::Unreachable) => (None, Some("line".to_string()), None),
+                    None => (None, None, None),
+                };
+                let best = explicit_ms.or_else(|| {
+                    if delay_test.is_some() {
+                        return None;
+                    }
+                    g.delays.iter()
                         .filter(|(k, v)| **v > 0 && (*k == &n.name || k.starts_with(&format!("{}-优选", n.name))))
                         .map(|(_, v)| *v)
-                        .min(),
-                };
+                        .min()
+                });
                 let reason = Self::node_skip_reason(&g, n, &core);
                 UiNode {
                     id: n.name.clone(),
@@ -1064,7 +1090,9 @@ impl Ctl {
                     group: n.group().into(),
                     proto: subscription::proto_label(n.protocol()),
                     ms: best,
-                    delay_test_failed: delay_test.is_some_and(|(_, _, ms)| *ms == 0),
+                    delay_test_failed: probe_reason.is_some(),
+                    delay_test_reason: probe_reason,
+                    delay_fallback_ms: fallback_ms,
                     hy2_bandwidth_key: n.hy2_bandwidth_key(),
                     geo: [gg.lon, gg.lat],
                     src: if n.is_own() { OWN.into() } else { n.source.clone() },
@@ -2923,7 +2951,7 @@ impl Ctl {
     /// Measures original outbounds through the running core, without changing selection or CF IPs.
     pub fn test_nodes(&self, id: Option<String>) -> Result<(), UserError> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let (clash, nodes, epoch) = {
+        let (clash, nodes, epoch, fallback) = {
             let mut g = self.lock();
             if !matches!(g.conn.as_str(), "on" | "down") || g.clash.is_none() {
                 return Err(code("NOT_CONNECTED", "node delay requires a running Clash API"));
@@ -2943,7 +2971,10 @@ impl Ctl {
             }
             g.node_test = Some(NodeTestProgress { pending: nodes.iter().map(|n| n.name.clone()).collect(), done: 0, total: nodes.len() });
             g.test_cancel = Some(cancel.clone());
-            (g.clash.clone().unwrap(), nodes, g.gen)
+            let fallback = crate::settings::normalize_probe_url(&g.settings.node_test_fallback)
+                .ok()
+                .filter(|u| !u.is_empty());
+            (g.clash.clone().unwrap(), nodes, g.gen, fallback)
         };
         self.emit();
         let me = self.clone();
@@ -2955,7 +2986,7 @@ impl Ctl {
                 if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) || stale.load(Ordering::Relaxed) { break; }
                 std::thread::scope(|scope| {
                     for node in chunk {
-                        let (me, clash, cancel, failed, api_failed, stale) = (&me, &clash, &cancel, &failed, &api_failed, &stale);
+                        let (me, clash, cancel, failed, api_failed, stale, fallback) = (&me, &clash, &cancel, &failed, &api_failed, &stale, &fallback);
                         scope.spawn(move || {
                             if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) { return; }
                             {
@@ -2966,17 +2997,34 @@ impl Ctl {
                                     return;
                                 }
                             }
-                            let ms = match clash.proxy_delay(&node.name, "https://www.gstatic.com/generate_204", 5000) {
-                                Ok(ms) => ms,
-                                // sing-box reports an outbound URL-test timeout as HTTP 504.
-                                // Transport, authentication, malformed JSON and other server errors
-                                // say nothing about the line, even when /version still responds.
-                                Err(ofvpn_core::error::Error::Http(ref message))
-                                    if message == "clash api HTTP 504" && clash.alive() => 0,
-                                Err(_) => {
-                                    api_failed.store(true, Ordering::Relaxed);
-                                    return;
+                            let probe = |url: &str| -> Result<Option<u32>, ()> {
+                                match clash.proxy_delay(&node.name, url, 5000) {
+                                    Ok(ms) if ms > 0 => Ok(Some(ms)),
+                                    Ok(_) => Ok(None),
+                                    // sing-box reports an outbound URL-test timeout as HTTP 504.
+                                    // Transport, auth, malformed JSON and other server errors say
+                                    // nothing about the line, even when /version still responds.
+                                    Err(ofvpn_core::error::Error::Http(ref message))
+                                        if message == "clash api HTTP 504" && clash.alive() => Ok(None),
+                                    Err(_) => {
+                                        api_failed.store(true, Ordering::Relaxed);
+                                        Err(())
+                                    }
                                 }
+                            };
+                            let verdict = match probe(PROBE_PRIMARY) {
+                                Err(()) => return,
+                                Ok(Some(ms)) => DelayProbe::Ok(ms),
+                                // Primary failed. Re-probe a second target to tell "this site is
+                                // unreachable" apart from "the whole line is dead".
+                                Ok(None) => match fallback.as_deref() {
+                                    None => DelayProbe::Unreachable,
+                                    Some(url) => match probe(url) {
+                                        Err(()) => return,
+                                        Ok(Some(ms)) => DelayProbe::GoogleBlocked(ms),
+                                        Ok(None) => DelayProbe::Unreachable,
+                                    },
+                                },
                             };
                             {
                                 let mut g = me.lock();
@@ -2986,8 +3034,10 @@ impl Ctl {
                                     stale.store(true, Ordering::Relaxed);
                                     return;
                                 }
-                                g.node_delays.insert(node.name.clone(), (epoch, node.clone(), ms));
-                                if ms == 0 { failed.fetch_add(1, Ordering::Relaxed); }
+                                g.node_delays.insert(node.name.clone(), (epoch, node.clone(), verdict.clone()));
+                                if !matches!(verdict, DelayProbe::Ok(_)) {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                }
                                 if let Some(p) = &mut g.node_test {
                                     p.pending.retain(|id| id != &node.name);
                                     p.done += 1;

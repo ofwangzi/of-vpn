@@ -253,7 +253,10 @@ mod tests {
     fn a_backup_round_trips_without_secrets() {
         let b = Backup::new(sample(), BackupSecrets::default());
         let text = b.to_json();
-        assert!(!text.contains("http"), "no URL may appear in a secret-less backup");
+        // The latency-test fallback target is a public probe URL, not a secret; anything else
+        // that looks like a URL would mean a subscription/token leaked into the backup.
+        assert!(!text.replace(crate::settings::DEFAULT_NODE_TEST_FALLBACK, "").contains("http"),
+                "no URL other than the probe target may appear in a secret-less backup");
         let back = Backup::parse(&text).unwrap();
         assert_eq!(back.settings.theme, "dark");
         assert_eq!(back.settings.sources.len(), 2);
