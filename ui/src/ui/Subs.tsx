@@ -190,7 +190,7 @@ export function SourceCard({ s }: { s: Source }) {
               <span className="shrink-0">
                 <HoldButton {...hb} doneLabel="已删除" onHold={async () => {
                   if ((await removeSource(s.id)) !== undefined) toast({ title: `已删除 ${s.name}`, description: '该来源的线路和本地订阅链接已删除，其他订阅不受影响', tone: 'warn' });
-                }>删除订阅</HoldButton>
+                }}>删除订阅</HoldButton>
               </span>
             </div>
           </div>
