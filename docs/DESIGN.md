@@ -117,19 +117,26 @@ include raw links.
 
 ### Sources and third-party policy (`ofvpn-client::settings::SourceMeta`)
 
-* Every source is its own group; ours (`id = "own"`, https URL only) is always first.
-* `auto` / one-click use our nodes only; a third-party source joins `auto` only when the user
-  enables 参与自动选择 for it (exception: with no own source, enabled third-party sources drive auto).
+* Every source carries an explicit type (`kind: "self" | "third"`, chosen at import; the legacy
+  `own` id migrates to self). Self sources sort first, default to `auto`, and may reveal their
+  URL; third-party stay masked and manual unless 参与自动选择 is enabled per source.
+  There is no single "own" source any more: several self VPS sources are normal.
 * Insecure nodes (`insecure` / `allowInsecure` / `skip-cert-verify`, and plaintext VLESS without
-  TLS/Reality) are flagged red and skipped;
-  per source 允许不校验证书的节点 (default off, red risk text) makes them selectable manually, but
-  they are **never** in `auto` (`killswitch::audit` enforces it). Our own nodes are never insecure.
-* ISP exit, CF optimized IPs, 同步到订阅 (upload) and auto-switch apply to our nodes only. With ISP
-  exit on, third-party nodes are not generated at all.
+  TLS/Reality) are flagged red and skipped; per source 允许不校验证书的节点 (default off, red risk
+  text) makes them selectable manually, but they are **never** in `auto`
+  (`killswitch::audit` enforces it). Self-hosted nodes are never insecure.
+* CF optimized IPs are **shape-based**, not source-based: any line whose server is a domain and
+  whose shape is VLESS + TLS + WS/gRPC gets local `-优选N` copies (the subscription itself is
+  never modified). Copies inherit their source, so a third-party copy joins `auto` only when that
+  source opted in. Write-back is a separate, explicit target: the user types an HTTPS base URL
+  (`{base}/upload`, HMAC-signed with the upload key); nothing is derived from a subscription URL.
+  ISP exit still applies to self-hosted nodes only, and with it on third-party nodes are not
+  generated at all.
 * Secrets: each source's URL lives in the secret store (`source.<id>.url`), the cached body in the
   DPAPI cache (`source.<id>.body`); settings.json has metadata only. UI shows masked URLs; our
   own token can be revealed (DecryptedText); third-party URLs can only be copied (clipboard is
   cleared 30 s later, copy marked ExcludeClipboardContentFromMonitorProcessing), never shown.
+  Self sources (any of them) may reveal; the reveal command refuses non-self sources.
 * Clipboard prompt: on window focus the backend reads the clipboard once (CF_UNICODETEXT); if it
   is an https URL, share links or Clash YAML not offered before (content hash, not content, is
   remembered) the UI shows 忽略 / 导入. 导入 only opens the add dialog with the text; nothing is

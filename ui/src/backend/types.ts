@@ -5,6 +5,8 @@ export type TestState = 'idle' | 'running' | 'done' | 'error';
 export interface UiNode {
   id: string; name: string; city: string; group: string; proto: string; ms: number | null;
   delayTestFailed: boolean;
+  /** optimized local copy: 1-based index + original line name + IP dialled */
+  optimizedIndex?: number | null; optimizedBase?: string | null; optimizedIp?: string | null;
   /** 'google' = line works but the primary probe target is unreachable; 'line' = both probes failed */
   delayTestReason?: 'google' | 'line' | null;
   delayFallbackMs?: number | null;
@@ -50,6 +52,9 @@ export interface UiCfLine {
   bestMs: number | null;
   /** when the comparison was measured (unix seconds) */
   at: number | null;
+  /** the subscription name, or "自建 VPS" */
+  sourceName: string;
+  selfHosted: boolean;
 }
 export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }export type UiStyle = 'win11' | 'classic';
 /** P0-1 routing rules (settings.routing). Order = priority; first enabled match wins. */
@@ -66,7 +71,7 @@ export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hija
 export interface Hy2Bandwidth { upMbps: number; downMbps: number }
 export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
-  routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string }
+  routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string }
 /** 配置方案: a named bundle of what is in effect — enabled subscriptions, line, rules, mode, DNS. */
 export interface Profile {
   id: string; name: string; createdAt: number;
@@ -93,7 +98,6 @@ export interface AppState {
   /** 优选 IP per line (own subscription only), most relevant first */
   cfLines: UiCfLine[];
   /** third-party lines that would qualify but are never optimized */
-  cfThirdParty: number;
   /** a deep link waiting for the user to confirm it; never imported by itself */
   linkOffer: LinkOffer | null;
   /** foreign DoH unreachable, no pins: one-time consent to disclosed domestic node-name resolution */

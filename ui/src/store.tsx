@@ -156,10 +156,10 @@ function useStore() {
   // ── view models ──
   const allNodes = st?.nodes ?? [];
   const nodes: Node[] = useMemo(() => allNodes.filter(n => n.src === 'own').map(n => ({
-    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
   })), [allNodes]);
   const extNodes: ExtNode[] = useMemo(() => allNodes.filter(n => n.src !== 'own').map(n => ({
-    id: n.id, name: n.name, src: n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, src: n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
   })), [allNodes]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
 
@@ -222,6 +222,7 @@ function useStore() {
   }, []);
   const saveNodeDnsFallback = useCallback(async (v: 'ask' | 'allow' | 'never') => (await call(api.setSettings({ nodeDnsFallback: v }), '设置没有保存')) !== undefined, [call]);
   const saveNodeTestFallback = useCallback(async (v: string) => (await call(api.setSettings({ nodeTestFallback: v }), '设置没有保存')) !== undefined, [call]);
+  const saveUploadBase = useCallback(async (v: string) => (await call(api.setSettings({ uploadBase: v }), '设置没有保存')) !== undefined, [call]);
   /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
   const repairService = useCallback(async () => (await call(api.repairService(), '核心服务没能安装或修复')) !== undefined, [call]);
   const restoreSystemProxy = useCallback(() => call(api.restoreSystemProxy()), [call]);
@@ -355,7 +356,7 @@ function useStore() {
     sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource,
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
-    cfLines: st?.cfLines ?? [], cfThirdParty: st?.cfThirdParty ?? 0,
+    cfLines: st?.cfLines ?? [],
     cfMode: st?.settings.cfMode ?? 'auto', setCfMode,
     linkOffer: st?.linkOffer ?? null, acceptLink, dismissLink,
     dnsFallbackOffer: st?.dnsFallbackOffer ?? null, answerDnsFallback,
@@ -363,6 +364,7 @@ function useStore() {
     nodeTest: st?.nodeTest ?? null, testNodes,
     nodeDnsFallback: st?.settings.nodeDnsFallback ?? 'ask', saveNodeDnsFallback,
     nodeTestFallback: st?.settings.nodeTestFallback ?? DEFAULT_NODE_TEST_FALLBACK, saveNodeTestFallback,
+    uploadBase: st?.settings.uploadBase ?? '', saveUploadBase,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
     stats, statsErr, loadStats, conns, connsErr, loadConns, closeConn, closeAllConns,
     logs, logsErr, loadLogs, logsAuto, setLogsAuto,

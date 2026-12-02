@@ -2,11 +2,13 @@
 //
 // The three questions the numbers have to answer:
 //   * which address — the ranked list (rank 1 is what every `-优选1` line uses);
-//   * which lines — only the own subscription, and only VLESS + TLS + WS/gRPC over a domain; the
-//     rest are listed with the reason instead of silently disappearing;
+//   * which lines — any source whose shape is VLESS + TLS + WS/gRPC over a domain; copies stay
+//     local, so a third-party line only joins auto when that source opted in. Others list a reason;
 //   * how much — the address the line uses today vs rank 1, both a direct TCP connect to :443, so
 //     the two numbers are the same leg 优选 IP replaces and the difference is real.
+import { useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
+import { validateUploadBase } from './trafficModel';
 import { useApp } from '../store';
 import type { UiCfLine } from '../backend';
 import { MiniSwitch, UploadKeyField } from '../ui/Subs';
@@ -60,6 +62,7 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
       <div className="min-w-0">
         <div className="flex items-baseline gap-1.5">
           <span className={`truncate text-[length:var(--fs-body)] ${r.capable ? '' : 'text-[var(--muted)]'}`}>{r.node}</span>
+          {r.sourceName && <span className="shrink-0 text-[11px] text-[var(--muted)]">{r.sourceName}</span>}
           {r.active && <span className="shrink-0 rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">已优选</span>}
         </div>
         <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--muted)]" title={r.server}>{r.reason || r.server}</div>
@@ -93,7 +96,20 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
 }
 
 export default function Optimize() {
-  const { cfLines, cfThirdParty, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, testProgress, nodeTest, rCtrl, t, schedule, setSchedule, syncSub, setSyncSub, hasUploadKey, toast } = useApp();
+  const { cfLines, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, testProgress, nodeTest, rCtrl, t, schedule, setSchedule, syncSub, setSyncSub, hasUploadKey, toast, uploadBase, saveUploadBase } = useApp();
+  // write-back target: typed by the user, never derived from a subscription
+  const [upDraft, setUpDraft] = useState<string | null>(null);
+  const [upErr, setUpErr] = useState<string | null>(null);
+  const upValue = upDraft ?? uploadBase;
+  const saveUpBase = async () => {
+    const v = validateUploadBase(upValue);
+    if ('error' in v) { setUpErr(v.error); return; }
+    setUpErr(null);
+    if (await saveUploadBase(v.url)) {
+      setUpDraft(null);
+      toast({ title: '写回地址已保存', description: v.url ? '测速后会向该地址上传前 5 个 IP' : '写回已关闭', tone: 'ok' });
+    }
+  };
   const active = cfLines.filter(l => l.active);
   const max = Math.max(1, ...cfLines.map(l => l.baseMs ?? 0));
   const measured = active.filter(l => l.bestMs !== null && l.baseMs !== null && l.baseMs > 0);
@@ -154,11 +170,6 @@ export default function Optimize() {
             自有订阅里还没有线路。导入订阅之后，这里会列出每条线路会不会被优选、以及优选的收益。
           </div>
         )}
-        {cfThirdParty > 0 && (
-          <div className="border-t border-[var(--line)] pt-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
-            另有 {cfThirdParty} 条第三方线路符合条件；当前仅优化自建订阅。
-          </div>
-        )}
       </Panel>
 
       <Panel title="生效范围">
@@ -195,6 +206,10 @@ export default function Optimize() {
       <Panel title="更新自建订阅">
         <SettingRow label="上传优选结果" hint="开启后，会上传结果并写入自建订阅，仅更新其中符合条件的线路。">
           <MiniSwitch checked={syncSub} label="上传优选结果" onChange={v => {
+            if (v && !uploadBase.trim()) {
+              toast({ title: '还没有写回地址', description: '先在下面填写写回地址', tone: 'warn' });
+              return;
+            }
             if (v && !hasUploadKey) {
               toast({ title: '还没有上传密钥', description: '先在下面保存上传密钥', tone: 'warn' });
               return;
@@ -203,7 +218,21 @@ export default function Optimize() {
           }} />
         </SettingRow>
         <div className="border-t border-[var(--line)] py-2">
-          <Tip content="管理员给你的密钥，用来上传自建订阅的优选结果"><span className="mb-1.5 block text-[length:var(--fs-body)]">上传密钥</span></Tip>
+          <span className="mb-1.5 block text-[length:var(--fs-body)]">写回地址</span>
+          <div className="flex items-center gap-2">
+            <input data-testid="upload-base" value={upValue} onChange={e => { setUpDraft(e.target.value); setUpErr(null); }}
+              onKeyDown={e => { if (e.key === 'Enter') void saveUpBase(); }}
+              placeholder="https://sub.example.com"
+              className="mono h-8 min-w-0 flex-1 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-2 text-[12px] outline-none focus:border-[var(--accent)]" />
+            <button type="button" data-testid="upload-base-save" onClick={() => void saveUpBase()}
+              disabled={upValue.trim() === uploadBase.trim()} className="btn h-8 shrink-0 text-[12px] disabled:opacity-50">保存</button>
+          </div>
+          {upErr
+            ? <p role="alert" className="mt-1 text-[12px] text-[var(--bad)]">{upErr}</p>
+            : <p className="mt-1 text-[12px] leading-relaxed text-[var(--muted)]">测速成功后只把前 5 个 IP 发送到 <span className="mono">{upValue ? `${upValue.replace(/\/$/, '')}/upload` : '{写回地址}/upload'}</span>；不会改本机订阅。</p>}
+        </div>
+        <div className="border-t border-[var(--line)] py-2">
+          <span className="mb-1.5 block text-[length:var(--fs-body)]">上传密钥</span>
           <UploadKeyField />
         </div>
       </Panel>

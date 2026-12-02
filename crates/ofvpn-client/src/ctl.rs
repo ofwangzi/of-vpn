@@ -89,7 +89,7 @@ fn code(c: &'static str, detail: impl Into<String>) -> UserError {
 fn measure_cf_lines(nodes: &[Node], sel: &CfSelection, pins: &nodepin::Pins, ips: &[CfIp], at: u64) -> Vec<CfLineMeas> {
     let Some(best) = ips.first() else { return Vec::new() };
     let Ok(best_ip) = best.ip.parse::<Ipv4Addr>() else { return Vec::new() };
-    let targets: Vec<&Node> = nodes.iter().filter(|n| n.is_own() && n.port == 443 && sel.is_cf(n)).collect();
+    let targets: Vec<&Node> = nodes.iter().filter(|n| n.port == 443 && sel.is_cf(n)).collect();
     let to = Duration::from_millis(1500);
     let ms = |d: Duration| (d.as_micros() as f64 / 1000.0 * 10.0).round() / 10.0;
     let mut out = Vec::new();
@@ -219,6 +219,11 @@ pub struct UiNode {
     pub delay_test_reason: Option<String>,
     /// Fallback probe latency for the "google" case; shown in the UI explanation.
     pub delay_fallback_ms: Option<u32>,
+    /// Optimized local copy: 1-based index and the original line's name; None for originals.
+    pub optimized_index: Option<u8>,
+    pub optimized_base: Option<String>,
+    /// IP an optimized copy dials (the original line's server otherwise).
+    pub optimized_ip: Option<String>,
     pub hy2_bandwidth_key: Option<String>,
     pub geo: [f64; 2],
     pub src: String,
@@ -301,6 +306,9 @@ pub struct UiCfLine {
     pub node: String,
     pub server: String,
     pub port: u16,
+    /// Display source: the subscription's name, or "自建 VPS" for self sources.
+    pub source_name: String,
+    pub self_hosted: bool,
     /// VLESS + TLS + WS/gRPC with a domain server — the only shape a 优选 IP can be swapped into
     pub capable: bool,
     /// ... and this run actually fronts it (cfMode 自动 / 仅指定)
@@ -402,9 +410,6 @@ pub struct AppState {
     pub active_profile: Option<String>,
     /// 优选 IP per line (own subscription only), most relevant first.
     pub cf_lines: Vec<UiCfLine>,
-    /// Third-party lines that would qualify but are never optimized: `cfip::expand` only ever
-    /// touches the own subscription.
-    pub cf_third_party: usize,
     /// A `clash://` / `ofvpn://` link is waiting for the user to confirm it. Never imported by
     /// itself: it came from a web page.
     pub link_offer: Option<LinkOffer>,
@@ -980,20 +985,12 @@ impl Ctl {
 
     /// 优选 IP per line. Own subscription only: `cfip::expand` never touches third-party sources,
     /// which is a real limitation and is reported as a count instead of being hidden.
-    fn cf_rows(g: &Inner, nodes: &[Node]) -> (Vec<UiCfLine>, usize) {
+    fn cf_rows(g: &Inner, nodes: &[Node]) -> Vec<UiCfLine> {
         let sel = g.settings.cf_selection();
         let mode = g.settings.cf_mode.as_str();
         let mut rows = Vec::new();
-        let mut third_party = 0usize;
-        // `nodes` comes in pre-built: `state()` already needed the full list, and re-running
-        // `all_nodes` here cloned every node a second time on every emit.
+        // Every source is listed: optimization is shape-based, not identity-based.
         for n in nodes {
-            if !n.is_own() {
-                if n.is_cf_capable() {
-                    third_party += 1;
-                }
-                continue;
-            }
             let capable = n.is_cf_capable() && !n.server_is_ip();
             let active = capable && sel.is_cf(n);
             let reason = if !capable {
@@ -1010,10 +1007,17 @@ impl Ctl {
                 "不在指定的线路里".to_string()
             };
             let m = g.settings.cf_lines.iter().find(|m| m.node == n.name);
+            let source_name = if n.is_own() {
+                "自建 VPS".to_string()
+            } else {
+                g.settings.source(&n.source).map(|s| s.name.clone()).unwrap_or_default()
+            };
             rows.push(UiCfLine {
                 node: n.name.clone(),
                 server: n.server.clone(),
                 port: n.port,
+                source_name,
+                self_hosted: n.is_own(),
                 capable,
                 active,
                 reason,
@@ -1026,7 +1030,7 @@ impl Ctl {
         }
         // used lines first, then the ones that merely could be, then the rest
         rows.sort_by_key(|r| (!r.active, !r.capable));
-        (rows, third_party)
+        rows
     }
 
     fn node_skip_reason(g: &Inner, n: &Node, core: &CoreVersion) -> Option<String> {
@@ -1060,13 +1064,14 @@ impl Ctl {
         let core =
             CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
         let nodes = Self::all_nodes(&g);
-        let ui_nodes: Vec<UiNode> = nodes
-            .iter()
-            .map(|n| {
+        let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
+        let ui_nodes: Vec<UiNode> = cfip::expand_indexed(&nodes, &g.settings.cf_selection(), &cf_ips)
+            .into_iter()
+            .map(|(n, copy)| {
                 let gg = geo::lookup(&n.name);
-                // Explicit tests measure this original tag. Do not let an optimized copy or
-                // stale background history turn its failed probe back into a successful delay.
-                let delay_test = g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n);
+                // Explicit tests measure this exact tag; history is per tag too (originals and
+                // copies are compared side by side, so never mix their readings).
+                let delay_test = g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == &n);
                 let (explicit_ms, probe_reason, fallback_ms) = match delay_test.map(|t| &t.2) {
                     Some(DelayProbe::Ok(ms)) => (Some(*ms), None, None),
                     Some(DelayProbe::GoogleBlocked(fb)) => (None, Some("google".to_string()), Some(*fb)),
@@ -1077,12 +1082,14 @@ impl Ctl {
                     if delay_test.is_some() {
                         return None;
                     }
-                    g.delays.iter()
-                        .filter(|(k, v)| **v > 0 && (*k == &n.name || k.starts_with(&format!("{}-优选", n.name))))
-                        .map(|(_, v)| *v)
-                        .min()
+                    g.delays.get(&n.name).filter(|v| **v > 0).copied()
                 });
-                let reason = Self::node_skip_reason(&g, n, &core);
+                let reason = Self::node_skip_reason(&g, &n, &core);
+                let (opt_index, opt_base) = match &copy {
+                    Some((i, base)) => (Some(*i), Some(base.clone())),
+                    None => (None, None),
+                };
+                let opt_ip = copy.as_ref().map(|_| n.server.clone());
                 UiNode {
                     id: n.name.clone(),
                     name: n.name.clone(),
@@ -1093,6 +1100,9 @@ impl Ctl {
                     delay_test_failed: probe_reason.is_some(),
                     delay_test_reason: probe_reason,
                     delay_fallback_ms: fallback_ms,
+                    optimized_index: opt_index,
+                    optimized_base: opt_base,
+                    optimized_ip: opt_ip,
                     hy2_bandwidth_key: n.hy2_bandwidth_key(),
                     geo: [gg.lon, gg.lat],
                     src: if n.is_own() { OWN.into() } else { n.source.clone() },
@@ -1126,7 +1136,7 @@ impl Ctl {
                 last_error: m.last_error.clone(),
             })
             .collect();
-        let (cf_lines, cf_third_party) = Self::cf_rows(&g, &nodes);
+        let cf_lines = Self::cf_rows(&g, &nodes);
         let mut settings = serde_json::to_value(&g.settings).unwrap_or(Value::Null);
         if let Some(o) = settings.as_object_mut() {
             for k in ["sources", "cfIps", "prevCfIps", "cfLines", "isp", "clipboardSeen", "profiles"] {
@@ -1172,7 +1182,6 @@ impl Ctl {
                 g.settings.active_profile().map(|p| p.id.clone())
             },
             cf_lines,
-            cf_third_party,
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
             dns_fallback_offer: g.dns_fallback_offer.clone(),
         }
@@ -2130,10 +2139,10 @@ impl Ctl {
             (g.settings.clone(), Self::all_nodes(&g), g.pins.clone())
         };
         let core = CoreVersion::parse(&settings.core_version).ok_or("内核版本设置无效")?;
-        let (own, third): (Vec<Node>, Vec<Node>) = nodes.into_iter().partition(|n| n.is_own());
         let cf_ips: Vec<Ipv4Addr> = settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
-        let mut all = cfip::expand(&own, &settings.cf_selection(), &cf_ips);
-        all.extend(third);
+        // Every source is optimized by shape (VLESS + TLS + WS/gRPC on a domain); copies stay
+        // local and inherit the source, so a third-party copy only joins auto when that source does.
+        let all = cfip::expand(&nodes, &settings.cf_selection(), &cf_ips);
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut o = GenOptions::new(core, secret, self.paths.install_dir.join("rules").to_string_lossy().into_owned());
         o.manual_selection = settings.selected.clone();
@@ -2948,7 +2957,9 @@ impl Ctl {
     fn node_test_targets(g: &Inner) -> Vec<Node> {
         let core = CoreVersion::parse(&g.settings.core_version)
             .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
-        Self::all_nodes(g).into_iter().filter(|n| Self::node_skip_reason(g, n, &core).is_none()).collect()
+        let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
+        let all = cfip::expand(&Self::all_nodes(g), &g.settings.cf_selection(), &cf_ips);
+        all.into_iter().filter(|n| Self::node_skip_reason(g, n, &core).is_none()).collect()
     }
 
     fn node_test_current(g: &Inner, epoch: u64, clash: &Arc<ClashClient>, cancel: &Arc<AtomicBool>) -> bool {
@@ -2970,7 +2981,14 @@ impl Ctl {
             }
             let mut nodes = Self::node_test_targets(&g);
             if let Some(id) = id {
-                nodes.retain(|n| n.name == id);
+                // "group:<base>" tests the original line together with its optimized copies so the
+                // list can show the comparison in one round.
+                if let Some(base) = id.strip_prefix("group:") {
+                    let prefix = format!("{base}-优选");
+                    nodes.retain(|n| n.name == base || n.name.starts_with(&prefix));
+                } else {
+                    nodes.retain(|n| n.name == id);
+                }
                 if nodes.is_empty() {
                     return Err(logged(UserError { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表".into(), detail: "node missing or skipped".into() }));
                 }
@@ -3130,10 +3148,9 @@ impl Ctl {
     }
 
     fn test_inner(&self) -> Result<String, String> {
-        let (clash, nodes, sel, own_url, cancel) = {
+        let (clash, nodes, sel, cancel) = {
             let g = self.lock();
-            let own_url = g.settings.sources.iter().find(|m| m.is_own() && m.origin == "url").map(|_| ());
-            (g.clash.clone(), Self::all_nodes(&g), g.settings.cf_selection(), own_url, g.test_cancel.clone())
+            (g.clash.clone(), Self::all_nodes(&g), g.settings.cf_selection(), g.test_cancel.clone())
         };
         {
             let mut g = self.lock();
@@ -3243,7 +3260,7 @@ impl Ctl {
         self.save_settings(&settings);
         // 3) optional upload to OUR subscription service only
         let mut msg = "只在官方地址段里测，保留前 5 个".to_string();
-        if sync && own_url.is_some() {
+        if sync && !settings.upload_base.is_empty() {
             match self.upload(&ips, &ranges) {
                 Ok(()) => msg = "已写回订阅".into(),
                 Err(e) => {
@@ -3261,14 +3278,10 @@ impl Ctl {
 
     fn upload(&self, ips: &[CfIp], ranges: &[cfip::Cidr4]) -> Result<(), String> {
         let key = self.secrets.small.get(keys::UPLOAD_KEY).map_err(|e| e.to_string())?.ok_or("未设置上传密钥")?;
-        let sid = {
-            let g = self.lock();
-            g.settings.sources.iter().find(|m| m.is_own() && m.origin == "url").map(|m| m.id.clone())
+        let base = self.lock().settings.upload_base.clone();
+        if base.is_empty() {
+            return Err("先填写写回地址".into());
         }
-        .ok_or("没有自己的订阅")?;
-        let url = self.secrets.small.get(&key_url(&sid)).map_err(|e| e.to_string())?.ok_or("没有自己的订阅")?;
-        let u = url::Url::parse(url.expose()).map_err(|_| "订阅地址格式不对")?;
-        let base = format!("{}://{}", u.scheme(), u.host_str().ok_or("订阅地址格式不对")?);
         let v4: Vec<Ipv4Addr> = ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
         ofvpn_core::upload::upload(&base, &key, &v4, ranges).map_err(|e| e.to_string())
     }

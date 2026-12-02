@@ -1201,6 +1201,33 @@ fn custom_doh_urls_stay_inside_the_leak_audit() {
     assert!(generate(&nodes, &bad).is_err());
 }
 
+#[test]
+fn third_party_cf_copies_are_generated_and_audited() {
+    use ofvpn_core::cfip::{expand, CfSelection};
+    let mut nodes = parse_subscription(PLAIN).unwrap().nodes;
+    // Pretend the WS/TLS lines came from a third-party source.
+    for n in &mut nodes {
+        if n.is_cf_capable() {
+            n.source = "third".into();
+        }
+    }
+    let ips = vec!["104.16.0.1".parse().unwrap()];
+    let all = expand(&nodes, &CfSelection::Auto, &ips);
+    let copies: Vec<_> = all.iter().filter(|n| n.name.ends_with("-优选1")).collect();
+    assert!(!copies.is_empty(), "third-party shaped lines get local copies");
+    assert!(copies.iter().all(|n| n.source == "third"));
+    // Not in auto unless the source opted in; copies inherit the source id.
+    let mut o = opts("1.14.4");
+    let g = generate(&all, &o).unwrap();
+    let auto = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "auto").unwrap();
+    assert!(auto["outbounds"].as_array().unwrap().iter().all(|t| !t.as_str().unwrap_or("").ends_with("-优选1")));
+    o.auto_sources.insert("third".into());
+    let g = generate(&all, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    let auto = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "auto").unwrap();
+    assert!(auto["outbounds"].as_array().unwrap().iter().any(|t| t.as_str().unwrap_or("").ends_with("-优选1")));
+}
+
 /// Manual smoke test against a **real** installed service (a pipe whose server is verified as the
 /// SYSTEM ofVPN service). Not part of the normal run: it needs `ofVPNCore` installed and running.
 ///
