@@ -22,9 +22,9 @@ import Settings from './Settings';
 import Rules from './Rules';
 import { NetworkPage } from './TrafficPanels';
 
-const NAV: { id: Page; label: string; tip: string; icon: () => React.ReactElement }[] = [
+const NAV: { id: Page; label: string; tip?: string; icon: () => React.ReactElement }[] = [
   { id: 'home', label: '首页', tip: '看连接状态和线路', icon: IHome },
-  { id: 'nodes', label: '线路', tip: '换一条线路，或改回自动', icon: INodes },
+  { id: 'nodes', label: '线路', icon: INodes },
   { id: 'network', label: '连接与分流', tip: '接管方式、分流规则与固定出口', icon: IGlobe },
   { id: 'connections', label: '应用连接', tip: '查看应用正在发起的网络连接', icon: IConns },
   { id: 'cf', label: '优选', tip: '哪些线路换了 IP，快了多少', icon: ICf },
@@ -50,8 +50,7 @@ export default function MainWindow() {
   }, [page, settingsSection]);
   const [pill, setPill] = useState({ y: 0, h: 36 });
   const navPage: Page = page === 'isp' || page === 'rules' ? 'network' : page === 'logs' ? 'settings' : page;
-  // 每个按钮外面包着 Tip（自带定位的容器），offsetTop 总是 0，选中块会一直停在「首页」；
-  // 改成相对 nav 的实际位置来量
+  // Tip 的定位容器会影响 offsetTop，因此按按钮相对 nav 的实际位置测量。
   useLayoutEffect(() => {
     const measure = () => {
       const el = navRefs.current[navPage], nav = navRef.current;
@@ -90,15 +89,14 @@ export default function MainWindow() {
               )}
               {NAV.map(n => {
                 const on = navPage === n.id;
-                return (
-                  <Tip key={n.id} content={n.tip}>
-                    <button ref={el => { navRefs.current[n.id] = el; }} onClick={() => n.id === 'settings' ? openSettings() : setPage(n.id)} aria-current={on ? 'page' : undefined}
-                      className={`flex h-9 w-full items-center gap-2.5 px-2.5 text-left transition-colors duration-150 relative ${uiStyle === 'classic' ? 'rounded-lg text-[13.5px]' : 'rounded-[4px] text-[14px]'} ${on ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}>
-                      <n.icon />
-                      <span>{n.label}</span>
-                    </button>
-                  </Tip>
+                const button = (
+                  <button key={n.id} ref={el => { navRefs.current[n.id] = el; }} onClick={() => n.id === 'settings' ? openSettings() : setPage(n.id)} aria-current={on ? 'page' : undefined}
+                    className={`flex h-9 w-full items-center gap-2.5 px-2.5 text-left transition-colors duration-150 relative ${uiStyle === 'classic' ? 'rounded-lg text-[13.5px]' : 'rounded-[4px] text-[14px]'} ${on ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}>
+                    <n.icon />
+                    <span>{n.label}</span>
+                  </button>
                 );
+                return n.tip ? <Tip key={n.id} content={n.tip}>{button}</Tip> : button;
               })}
             </nav>
           </WarmTooltipGroup>

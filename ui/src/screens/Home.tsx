@@ -105,13 +105,11 @@ export default function Home() {
 
       <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>
         <div className="grid grid-cols-3 gap-3">
-          <Tip content="现在正在用的线路" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="当前线路">
-                {conn === 'down' || conn === 'off' ? <Dash /> : <span className="truncate">{node.city}</span>}
-              </Tile>
-            </div>
-          </Tip>
+          <div className="w-full">
+            <Tile label="当前线路">
+              {conn === 'down' || conn === 'off' ? <Dash /> : <span className="truncate">{node.city}</span>}
+            </Tile>
+          </div>
           <Tip content="延迟越低，响应通常越快" className="flex! w-full">
             <div className="w-full">
               <Tile label="延迟">
