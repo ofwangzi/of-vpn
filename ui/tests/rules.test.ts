@@ -1,7 +1,7 @@
 // npm test -> node --experimental-strip-types --test (Node 22.6+; no extra deps)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkDirect, move, normalizeValue, remove, summary, upsert, validateRouting } from '../src/screens/rulesModel.ts';
+import { checkDirect, connectionRuleTargets, move, normalizeValue, remove, routingForConnection, summary, upsert, validateRouting } from '../src/screens/rulesModel.ts';
 import type { UserRule } from '../src/backend/types.ts';
 
 const ok = (k: Parameters<typeof normalizeValue>[0], v: string, a: Parameters<typeof normalizeValue>[1] = 'proxy') => {
@@ -14,6 +14,33 @@ const err = (k: Parameters<typeof normalizeValue>[0], v: string, a: Parameters<t
   assert.ok('error' in r, `${k} ${v} should fail`);
   return 'error' in r ? r.error : '';
 };
+
+test('connection rules use the exact host or IP and prefer the full process path', () => {
+  assert.deepEqual(connectionRuleTargets({ host: 'ChatGPT.com.', processPath: 'C:\\Apps\\ChatGPT.exe', process: 'ChatGPT.exe' }), [
+    { kind: 'domain', value: 'chatgpt.com' },
+    { kind: 'processPath', value: 'C:\\Apps\\ChatGPT.exe' },
+  ]);
+  assert.deepEqual(connectionRuleTargets({ host: '[2001:db8::1]', processPath: '', process: 'App.exe' }), [
+    { kind: 'ipCidr', value: '2001:db8::1/128' },
+    { kind: 'processName', value: 'App.exe' },
+  ]);
+  assert.deepEqual(connectionRuleTargets({ host: '198.18.0.3', processPath: '', process: '' }), []);
+});
+
+test('quick routing moves an existing exact rule to the top without duplicating it', () => {
+  const general: UserRule = { id: '1', kind: 'domainSuffix', value: 'example.com', action: 'direct', enabled: true, note: '' };
+  const exact: UserRule = { id: '2', kind: 'domain', value: 'api.example.com', action: 'direct', enabled: false, note: 'keep' };
+  const from = { cnDirect: true, rules: [general, exact] };
+  assert.deepEqual(routingForConnection(from, { kind: 'domain', value: 'API.Example.com.' }, 'proxy'), {
+    routing: { cnDirect: true, rules: [{ ...exact, action: 'proxy', enabled: true }, general] },
+  });
+  assert.deepEqual(from.rules, [general, exact]);
+  assert.ok('error' in routingForConnection(from, { kind: 'domain', value: 'dns.google' }, 'direct'));
+  const result = routingForConnection(from, { kind: 'domain', value: 'web.example.com' }, 'reject');
+  assert.ok('routing' in result);
+  assert.equal(result.routing.rules[0].action, 'reject');
+  assert.deepEqual(result.routing.rules.slice(1), [general, exact]);
+});
 
 test('normalizes like the backend', () => {
   assert.equal(ok('domainSuffix', ' *.Corp.Example.COM. '), 'corp.example.com');
