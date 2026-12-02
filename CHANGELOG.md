@@ -4,6 +4,19 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- **来源类型与多台自建。** 导入时显式选择「自建 VPS / 第三方」，老配置的 `own` 自动迁移为自建；
+  每次导入独立 id，自建源置顶、默认参与自动选择、可按来源查看/复制原始链接（第三方仅脱敏复制）。
+- **优选按形状生效，副本可见可测。** 任何来源里「服务端为域名 + VLESS + TLS + WS/gRPC」的线路
+  都在本地生成 `原名-优选1…N` 副本（订阅本身不改）；线路页原线路标「已优选」，可展开副本查看 IP、
+  延迟与原线路差值，并支持单条或整组测速（整组 = 原线路 + 全部副本）。
+- **写回目标显式填写。** 优选页新增「写回地址」（HTTPS 根地址，`{base}/upload`），与上传密钥一起
+  满足才允许开启；不再从订阅链接推导地址，也不会修改本机订阅。优选页对照表补「来源」列，
+  第三方线路同样列出。
+
 ## [0.2.8] - 2026-12-03
 
 ### Changed

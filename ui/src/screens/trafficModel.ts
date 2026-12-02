@@ -43,6 +43,22 @@ export function validateProbeUrl(raw: string): { url: string } | { error: string
   }
 }
 
+/** Write-back target: an HTTPS base URL; the client POSTs to `{base}/upload`. Caller types it. */
+export function validateUploadBase(raw: string): { url: string } | { error: string } {
+  const value = raw.trim().replace(/\/+$/, '');
+  if (!value) return { url: '' };
+  if (value.length > 512) return { error: '写回地址过长' };
+  if (!/^https:\/\//i.test(value)) return { error: '写回地址必须以 https:// 开头' };
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return { error: '写回地址不能包含用户名或密码' };
+    if (url.search || url.hash) return { error: '写回地址不能包含 ? 或 # 部分' };
+    return { url: value };
+  } catch {
+    return { error: '写回地址格式不正确，请填写 https 根地址' };
+  }
+}
+
 /** Shown before switching to 仅系统代理, and as a banner while it is in use. */
 export const PROXY_ONLY_WARNING =
   '「仅系统代理」只保护遵守 Windows 系统代理的应用（多数浏览器）。其他应用、游戏、UDP 和它们自己的 DNS 查询会直接用本地网络，暴露真实 IP；浏览器的 WebRTC（视频通话、网页里的实时连接）走 UDP，也会让网站看到你的真实 IP。也没有断网保护——ofVPN 出问题时这些流量不会被拦住。';

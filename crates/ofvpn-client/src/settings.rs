@@ -134,6 +134,31 @@ pub const MAX_PROFILE_NAME: usize = 40;
 /// line that blocks Google can still be told apart from a dead line.
 pub const DEFAULT_NODE_TEST_FALLBACK: &str = "https://cp.cloudflare.com/generate_204";
 
+/// Empty = write-back disabled. Otherwise an HTTPS base URL (the client POSTs to `{base}/upload`).
+pub fn normalize_upload_base(raw: &str) -> Result<String, String> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    if s.len() > 512 {
+        return Err("写回地址过长".into());
+    }
+    let u = url::Url::parse(s).map_err(|_| "写回地址格式不正确，请填写 https 根地址".to_string())?;
+    if u.scheme() != "https" {
+        return Err("写回地址必须以 https:// 开头".into());
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("写回地址不能包含用户名或密码".into());
+    }
+    if u.fragment().is_some() || u.query().is_some() {
+        return Err("写回地址不能包含 ? 或 # 部分".into());
+    }
+    if u.host_str().is_none_or(str::is_empty) {
+        return Err("写回地址缺少主机名".into());
+    }
+    Ok(s.to_string())
+}
+
 /// Empty = no second probe. Otherwise a plain HTTPS URL (credentials and fragments refused).
 pub fn normalize_probe_url(raw: &str) -> Result<String, String> {
     let s = raw.trim();
@@ -228,6 +253,10 @@ pub struct Settings {
     /// apart from "the line is down". Empty = no second probe.
     #[serde(default = "default_node_test_fallback")]
     pub node_test_fallback: String,
+    /// Explicit write-back target for optimized IPs: `{base}/upload`. Empty = disabled.
+    /// Never derived from a subscription URL — the user types the VPS/service address.
+    #[serde(default)]
+    pub upload_base: String,
     /// Saved 配置方案. Which one is in effect is derived by matching, not stored: see
     /// [`Settings::active_profile`].
     pub profiles: Vec<Profile>,
@@ -267,6 +296,7 @@ impl Default for Settings {
             dns: DnsSettings::default(),
             node_dns_fallback: "ask".into(),
             node_test_fallback: DEFAULT_NODE_TEST_FALLBACK.into(),
+            upload_base: String::new(),
             profiles: Vec::new(),
             last_listen: None,
         }
@@ -275,7 +305,7 @@ impl Default for Settings {
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "hy2Bandwidth"];
+    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -330,6 +360,7 @@ impl Settings {
         // A hand-edited / older file with a broken URL falls back to the built-in target.
         self.node_test_fallback =
             normalize_probe_url(&self.node_test_fallback).unwrap_or_else(|_| DEFAULT_NODE_TEST_FALLBACK.into());
+        self.upload_base = normalize_upload_base(&self.upload_base).unwrap_or_default();
         // Source kinds: old files predate the field. The singleton "own" source was the user's
         // own subscription; everything else is third-party. Self sources sort first (stable).
         for m in &mut self.sources {
@@ -397,6 +428,7 @@ impl Settings {
         }
         let mut s = s;
         s.node_test_fallback = normalize_probe_url(&s.node_test_fallback)?;
+        s.upload_base = normalize_upload_base(&s.upload_base)?;
         // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
         s.routing = ofvpn_core::rules::validate(&s.routing)?;
         ofvpn_core::traffic::validate_traffic(&s.traffic)?;
@@ -585,6 +617,21 @@ mod tests {
         assert_eq!(ids, ["own", "s2", "t1", "s3"], "self sources keep their order ahead of third");
         assert!(s.source(OWN).unwrap().is_own());
         assert!(!s.source("t1").unwrap().is_own());
+    }
+
+    #[test]
+    fn upload_base_validates_and_is_never_derived() {
+        let s = Settings::default();
+        assert!(s.upload_base.is_empty(), "write-back starts disabled");
+        let p = s.patched(&json!({"uploadBase": "  https://sub.example.com/  "})).unwrap();
+        assert_eq!(p.upload_base, "https://sub.example.com");
+        assert!(p.patched(&json!({"uploadBase": ""})).is_ok());
+        for bad in ["http://sub.example.com", "https://u:p@sub.example.com", "https://sub.example.com/x?y=1", "https://sub.example.com/x#f"] {
+            assert!(s.patched(&json!({"uploadBase": bad})).is_err(), "{bad}");
+        }
+        let mut raw = serde_json::to_value(Settings::default()).unwrap();
+        raw["uploadBase"] = json!("ftp://broken");
+        assert!(Settings::from_value(raw).upload_base.is_empty(), "broken value falls back to disabled");
     }
 
     #[test]

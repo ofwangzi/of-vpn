@@ -84,8 +84,8 @@ export default function Home() {
   const live = conn === 'on';
   // 首页只放快切：延迟前 5 + 手动固定的那条；全量管理/搜索在线路页
   const rows = useMemo(() => [
-    ...nodes.map(n => ({ id: n.id, city: n.city, name: n.name, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.map(n => ({ id: n.id, city: n.city, name: n.name, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
   ], [nodes, extNodes]);
   const quick = useMemo(() => {
     const byMs = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));

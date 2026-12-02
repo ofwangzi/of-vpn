@@ -2,7 +2,7 @@
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import { normalizeValue, validateRouting } from '../screens/rulesModel';
-import { validateDns, validateProbeUrl, validateTraffic } from '../screens/trafficModel';
+import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
 import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
@@ -79,7 +79,8 @@ const state: AppState = {
     // ?mode=proxy|both, ?hijack=0
     traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0' },
     dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0' },
-    nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204' },
+    nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
+    uploadBase: q.get('upbase') ?? '' },
   isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
@@ -89,21 +90,20 @@ const state: AppState = {
   nodeTest: null,
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
   profiles: [], activeProfile: null,
-  cfThirdParty: 1,
   // 优选 IP fixtures: the CF WS/gRPC lines gain, REALITY / Hysteria2 cannot be re-fronted, and
   // one line got slower after 优选 (that happens — the page must not pretend otherwise).
   cfLines: [
-    { node: '圣何塞 CF WS', server: 'sjc.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 58, bestIp: '104.16.12.34', bestMs: 22, at: now() - 300 },
-    { node: '洛杉矶 CF WS', server: 'lax.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 64, bestIp: '104.16.12.34', bestMs: 26, at: now() - 300 },
-    { node: '西雅图 CF WS', server: 'sea.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 71, bestIp: '104.16.12.34', bestMs: 34, at: now() - 300 },
-    { node: '达拉斯 CF WS', server: 'dfw.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 82, bestIp: '104.16.12.34', bestMs: 47, at: now() - 300 },
-    { node: '阿什本 CF gRPC', server: 'ash.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 96, bestIp: '104.16.12.34', bestMs: 88, at: now() - 300 },
-    { node: '法兰克福 CF gRPC', server: 'fra.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 143, bestIp: '104.16.12.34', bestMs: 151, at: now() - 300 },
-    { node: '洛杉矶 REALITY', server: 'lax-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 42, bestIp: null, bestMs: null, at: null },
-    { node: '芝加哥 REALITY', server: 'chi-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 58, bestIp: null, bestMs: null, at: null },
-    { node: '迈阿密 REALITY', server: 'mia-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 71, bestIp: null, bestMs: null, at: null },
-    { node: '东京 Hysteria2', server: 'nrt.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 67, bestIp: null, bestMs: null, at: null },
-    { node: '新加坡 Hysteria2', server: 'sin.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 74, bestIp: null, bestMs: null, at: null },
+    { node: '圣何塞 CF WS', server: 'sjc.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 58, bestIp: '104.16.12.34', bestMs: 22, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
+    { node: '洛杉矶 CF WS', server: 'lax.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 64, bestIp: '104.16.12.34', bestMs: 26, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
+    { node: '西雅图 CF WS', server: 'sea.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 71, bestIp: '104.16.12.34', bestMs: 34, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
+    { node: '达拉斯 CF WS', server: 'dfw.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 82, bestIp: '104.16.12.34', bestMs: 47, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
+    { node: '阿什本 CF gRPC', server: 'ash.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 96, bestIp: '104.16.12.34', bestMs: 88, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
+    { node: '法兰克福 CF gRPC', server: 'fra.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 143, bestIp: '104.16.12.34', bestMs: 151, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
+    { node: '洛杉矶 REALITY', server: 'lax-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 42, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
+    { node: '芝加哥 REALITY', server: 'chi-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 58, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
+    { node: '迈阿密 REALITY', server: 'mia-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 71, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
+    { node: '东京 Hysteria2', server: 'nrt.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 67, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
+    { node: '新加坡 Hysteria2', server: 'sin.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 74, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
   ],
 };
 // demo fixtures: 「家里」 matches what the mock starts with (so it shows 当前), 「公司」 differs
@@ -117,6 +117,17 @@ if (state.sources.length) {
       routing: { cnDirect: false, rules: [] }, traffic: { ...state.settings.traffic, mode: 'proxy' }, dns: { ...state.settings.dns, fakeip: false } },
   ];
   state.activeProfile = 'p1';
+}
+// Optimized local copies for the demo: the base row folds them under itself.
+{
+  const base = state.nodes.find(n => n.id === 'lax-w');
+  if (base) {
+    for (const [i, ip, ms] of [[1, '104.16.12.34', 33], [2, '104.16.23.45', 30]] as const) {
+      state.nodes.push({ ...base, id: `lax-w-o${i}`, name: `${base.name}-优选${i}`, ms,
+        delayTestFailed: false, delayTestReason: null, delayFallbackMs: null,
+        optimizedIndex: i, optimizedBase: base.name, optimizedIp: ip });
+    }
+  }
 }
 
 const syncApplied = () => { state.appliedMode = state.conn === 'on' || state.conn === 'down' ? state.settings.traffic.mode : null; if (!state.appliedMode) state.proxyDrift = false; };
@@ -325,7 +336,8 @@ export const api: Api = {
   testNodes: async id => {
     if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');
     if (state.conn !== 'on' && state.conn !== 'down') throw new Error('请先连接，再测试线路延迟');
-    const targets = state.nodes.filter(n => !n.skipped && (id === undefined || n.id === id));
+    const groupBase = id?.startsWith('group:') ? id.slice(6) : null;
+    const targets = state.nodes.filter(n => !n.skipped && (id === undefined || n.id === id || (groupBase !== null && (n.id === groupBase || n.optimizedBase === groupBase))));
     if (!targets.length) throw new Error('没有可测试的线路');
     const progress = { pending: targets.map(n => n.id), done: 0, total: targets.length };
     state.nodeTest = progress; testCancelled = false; push();
@@ -380,6 +392,11 @@ export const api: Api = {
     }
     if (p.traffic) { const e = validateTraffic(p.traffic); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
     if (p.dns) { const e = validateDns(p.dns); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    if (p.uploadBase !== undefined) {
+      const v = validateUploadBase(p.uploadBase);
+      if ('error' in v) throw { code: 'CANNOT_CHANGE', msg: v.error };
+      p = { ...p, uploadBase: v.url };
+    }
     if (p.nodeTestFallback !== undefined) {
       const v = validateProbeUrl(p.nodeTestFallback);
       if ('error' in v) throw { code: 'CANNOT_CHANGE', msg: v.error };

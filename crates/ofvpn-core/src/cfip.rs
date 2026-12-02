@@ -328,8 +328,9 @@ impl CfSelection {
 }
 
 /// Returns original nodes plus `<name>-优选N` copies for each CF node (N = 1..=ips.len()).
-pub fn expand(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<Node> {
-    let mut out = nodes.to_vec();
+/// `None` marks an original line; `Some((index, base))` the index-th optimized copy (1-based).
+pub fn expand_indexed(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<(Node, Option<(u8, String)>)> {
+    let mut out: Vec<(Node, Option<(u8, String)>)> = nodes.iter().cloned().map(|n| (n, None)).collect();
     for n in nodes.iter().filter(|n| sel.is_cf(n)) {
         for (i, ip) in ips.iter().enumerate() {
             let mut c = n.clone();
@@ -343,10 +344,14 @@ pub fn expand(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<Node> 
                     host.get_or_insert_with(|| n.server.clone());
                 }
             }
-            out.push(c);
+            out.push((c, Some(((i + 1) as u8, n.name.clone()))));
         }
     }
     out
+}
+
+pub fn expand(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<Node> {
+    expand_indexed(nodes, sel, ips).into_iter().map(|(n, _)| n).collect()
 }
 
 #[cfg(test)]

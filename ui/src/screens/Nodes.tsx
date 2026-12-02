@@ -35,10 +35,11 @@ export default function Nodes() {
   const [q, setQ] = useState('');
   const [src, setSrc] = useState<'all' | 'own' | 'ext'>('all');
   const [proto, setProto] = useState('all');
+  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
   const bandwidthKeys = new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey]));
   const lines = [
-    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
   ];
   const protos = useMemo(() => [...new Set(lines.map(l => l.proto))].sort(), [lines]);
   // 筛选先于搜索：来源 + 协议，再按原名/城市/协议/分组匹配
@@ -47,6 +48,17 @@ export default function Nodes() {
   const shown = key
     ? filtered.filter(l => l.city.toLowerCase().includes(key) || l.name.toLowerCase().includes(key) || l.detail.toLowerCase().includes(key) || l.proto.toLowerCase().includes(key))
     : filtered;
+  const copiesByBase = useMemo(() => {
+    const m = new Map<string, typeof lines>();
+    for (const l of lines) {
+      if (!l.optimizedBase) continue;
+      const arr = m.get(l.optimizedBase) ?? [];
+      arr.push(l);
+      m.set(l.optimizedBase, arr);
+    }
+    return m;
+  }, [lines]);
+  const baseRows = shown.filter(l => !l.optimizedBase);
   return (
     <div className="flex flex-col gap-4">
       <div className="flex h-9 items-center"><ConnStatus /></div>
@@ -93,9 +105,16 @@ export default function Nodes() {
           {shown.length === 0 && (
             <div className="py-6 text-center text-[12.5px] text-[var(--muted)]">没有匹配的线路</div>
           )}
-          {shown.map(n => {
+          {baseRows.map(n => {
             const on = n.id === selectedId;
             const bandwidthKey = bandwidthKeys.get(n.id);
+            const copies = copiesByBase.get(n.name) ?? [];
+            const open = openGroups.has(n.name);
+            const toggleCopies = () => setOpenGroups(cur => {
+              const next = new Set(cur);
+              if (next.has(n.name)) next.delete(n.name); else next.add(n.name);
+              return next;
+            });
             return (
               <Fragment key={n.id}>
               <div className={`flex items-center gap-[8px] rounded-[4px] ${on ? 'bg-[var(--sel)]' : ''}`} data-testid="node-row" data-node-id={n.id}>
@@ -105,6 +124,7 @@ export default function Nodes() {
                     {n.name && <span className="min-w-0 truncate text-[11.5px] font-normal text-[var(--muted)]" data-testid="node-original-name">{n.name}</span>}
                     {n.id === nodeId && conn === 'on' && <span className="shrink-0 text-[11px] text-[var(--ok)]">· 使用中</span>}
                     <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                      {copies.length > 0 && <span className="rounded-[3px] bg-[var(--ok-bg)] px-1 text-[10.5px] text-[var(--ok)]" data-testid="node-optimized-tag">已优选</span>}
                       <span className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">{n.proto}</span>
                       {n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">暂不可用</span>
                         : nodeTest?.pending.includes(n.id) || (test === 'running' && !tested.includes(n.id)) ? <RowSpinner />
@@ -118,12 +138,51 @@ export default function Nodes() {
                   <span title="已在 设置 → 高级设置 中设置 Brutal 带宽" data-testid="hy2-brutal-tag"
                     className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">Brutal</span>
                 )}
-                <button type="button" onClick={() => testNodes(n.id)} disabled={n.skipped || !connected || busy}
-                  aria-label={`测试延迟：${n.name || n.city}`}
-                  className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
-                  测延迟
-                </button>
+                {copies.length > 0 ? (
+                  <button type="button" onClick={() => testNodes(`group:${n.name}`)} disabled={n.skipped || !connected || busy}
+                    aria-label={`测试 ${n.name} 整组`}
+                    className="btn h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test-group">
+                    测整组
+                  </button>
+                ) : (
+                  <button type="button" onClick={() => testNodes(n.id)} disabled={n.skipped || !connected || busy}
+                    aria-label={`测试延迟：${n.name || n.city}`}
+                    className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
+                    测延迟
+                  </button>
+                )}
+                {copies.length > 0 && (
+                  <button type="button" onClick={toggleCopies} aria-expanded={open} data-testid="node-copies-toggle"
+                    className="btn mr-[4px] h-[28px] shrink-0 text-[12px]">{open ? '收起' : `优选 ${copies.length}`}</button>
+                )}
               </div>
+              {open && copies.map(c => {
+                const delta = c.ms !== null && n.ms !== null ? n.ms - c.ms : null;
+                return (
+                  <div key={c.id} className="flex items-center gap-[8px] pl-[24px]" data-testid="node-copy" data-node-id={c.id}>
+                    <button type="button" onClick={() => !c.skipped && setNodeId(c.id)} disabled={c.skipped}
+                      className={`flex h-[32px] min-w-0 flex-1 items-center gap-[8px] rounded-[4px] px-[8px] text-left transition-colors duration-150 hover:bg-[var(--hover)] ${c.skipped ? 'cursor-not-allowed' : ''}`}>
+                      <span className="shrink-0 rounded-[3px] bg-[var(--ok-bg)] px-1 text-[10.5px] text-[var(--ok)]">优选{c.optimizedIndex}</span>
+                      <span className="mono min-w-0 truncate text-[11.5px] text-[var(--muted)]" title={c.optimizedIp ?? undefined}>{c.optimizedIp}</span>
+                      <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                        {c.delayTestFailed
+                          ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">未测通</span>
+                          : <MsPill ms={c.ms} />}
+                        {delta !== null && (
+                          <span className={`tnum text-[11px] ${delta > 0 ? 'text-[var(--ok)]' : delta < 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`} data-testid="node-copy-delta">
+                            {delta === 0 ? '持平' : `${delta > 0 ? '快' : '慢'} ${Math.abs(Math.round(delta))} ms`}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                    <button type="button" onClick={() => testNodes(c.id)} disabled={c.skipped || !connected || busy}
+                      aria-label={`测试延迟：${c.name}`}
+                      className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-copy-test">
+                      测延迟
+                    </button>
+                  </div>
+                );
+              })}
               </Fragment>
             );
           })}

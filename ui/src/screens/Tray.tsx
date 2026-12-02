@@ -25,8 +25,8 @@ export default function Tray() {
   // quick switch: fastest lines by name, plus the manually chosen one. Protocol stays off the row.
   type Row = { id: string; label: string; originalName: string; ms: number | null; src: string };
   const own = sources.find(s => s.own);
-  const ownRows: Row[] = nodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: n.city, originalName: n.name, ms: n.ms, src: 'own' }));
-  const extRows: Row[] = extNodes.filter(n => !n.skipped).map(n => ({ id: n.id, label: n.city, originalName: n.name, ms: n.ms, src: n.src }));
+  const ownRows: Row[] = nodes.filter(n => !n.skipped && !n.optimizedIndex).map(n => ({ id: n.id, label: n.city, originalName: n.name, ms: n.ms, src: 'own' }));
+  const extRows: Row[] = extNodes.filter(n => !n.skipped && !n.optimizedIndex).map(n => ({ id: n.id, label: n.city, originalName: n.name, ms: n.ms, src: n.src }));
   const ranked = [...ownRows, ...extRows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
   const cur = ranked.find(r => r.id === selectedId);
   const best = ranked.slice(0, 5);
