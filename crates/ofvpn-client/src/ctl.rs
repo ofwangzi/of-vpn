@@ -215,6 +215,7 @@ pub struct UiNode {
     pub proto: String,
     pub ms: Option<u32>,
     pub delay_test_failed: bool,
+    pub hy2_bandwidth_key: Option<String>,
     pub geo: [f64; 2],
     pub src: String,
     pub insecure: bool,
@@ -1064,6 +1065,7 @@ impl Ctl {
                     proto: subscription::proto_label(n.protocol()),
                     ms: best,
                     delay_test_failed: delay_test.is_some_and(|(_, _, ms)| *ms == 0),
+                    hy2_bandwidth_key: n.hy2_bandwidth_key(),
                     geo: [gg.lon, gg.lat],
                     src: if n.is_own() { OWN.into() } else { n.source.clone() },
                     insecure: n.is_insecure(),
@@ -1688,7 +1690,8 @@ impl Ctl {
             || old.cf_names != new.cf_names
             || old.routing != new.routing
             || old.traffic != new.traffic
-            || old.dns != new.dns;
+            || old.dns != new.dns
+            || old.hy2_bandwidth != new.hy2_bandwidth;
         if reapply {
             self.after_sources_changed();
         } else {
@@ -2098,6 +2101,7 @@ impl Ctl {
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut o = GenOptions::new(core, secret, self.paths.install_dir.join("rules").to_string_lossy().into_owned());
         o.manual_selection = settings.selected.clone();
+        o.hy2_bandwidth = settings.hy2_bandwidth.clone();
         o.clash_listen = listen.into();
         let own_count = all.iter().filter(|n| n.is_own()).count();
         for m in settings.sources.iter().filter(|m| !m.is_own() && m.enabled) {
