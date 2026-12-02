@@ -2,10 +2,9 @@ import { StyleSwitch } from './fluent';
 import StatusMark from '../components/rb/StatusMark/StatusMark';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
-import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
 import { PROXY_ONLY_SHORT } from '../screens/trafficModel';
 import { fmtElapsed, useApp } from '../store';
-import type { ReactElement, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { IWarn } from './icons';
 import { ClipPrompt, DnsFallbackPrompt, LinkPrompt } from './Subs';
 
@@ -14,17 +13,15 @@ export function ConnSwitch() {
   // `down` stays on: another click is disconnect, not a reconnect.
   const on = conn === 'on' || conn === 'connecting' || conn === 'down';
   return (
-    <Tip content={on ? '关掉前会先问你。断开后改用本地网络上网' : '打开后上网走线路'}>
-      <span className="inline-flex">
-        <StyleSwitch
-          checked={on}
-          onChange={v => (v ? connect() : void requestDisconnect())}
-          disabled={conn === 'connecting'}
-          size="lg"
-          label="连接"
-        />
-      </span>
-    </Tip>
+    <span className="inline-flex">
+      <StyleSwitch
+        checked={on}
+        onChange={v => (v ? connect() : void requestDisconnect())}
+        disabled={conn === 'connecting'}
+        size="lg"
+        label="连接"
+      />
+    </span>
   );
 }
 
@@ -171,16 +168,6 @@ export function Toasts({ width = 356, prompts = true }: { width?: number; prompt
       ))}
       {prompts && <><ClipPrompt /><LinkPrompt /><DnsFallbackPrompt /></>}
     </div>
-  );
-}
-
-export function Tip({ content, children, side = 'top', className }: { content: ReactNode; children: ReactElement<Record<string, unknown>>; side?: 'top' | 'right' | 'bottom' | 'left'; className?: string }) {
-  const { t } = useApp();
-  return (
-    <WarmTooltip content={content} side={side} size="sm" radius={4} gap={8} arrow popDuration={120} popScale={0.98} popBlur={0}
-      showFuse={false} surfaceColor={t.text} inkColor={t.bg} className={`fluent-tip ${className ?? ''}`}>
-      {children}
-    </WarmTooltip>
   );
 }
 

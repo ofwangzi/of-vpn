@@ -10,7 +10,6 @@ import { Check } from '../screens/Nodes';
 import { TokenField } from '../screens/Settings';
 import { Glass } from './Glass';
 import { MsPill } from './Win';
-import { Tip } from './shared';
 import { ILock } from './icons';
 
 /** 小标签：自己的 / 第三方 / 格式 / 不校验证书 */
@@ -61,11 +60,11 @@ export function UploadKeyField() {
     <div className="flex w-full items-center gap-2">
       <input type="password" value={v} onChange={e => setV(e.target.value)} placeholder={hasUploadKey ? '上传密钥已保存（重新输入可替换）' : '粘贴管理员给你的上传密钥'} autoComplete="off" spellCheck={false}
         className="fld mono h-8 min-w-0 flex-1 px-2.5 text-[12px] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
-      <Tip content="把密钥安全保存在这台电脑上"><Btn disabled={!v} onClick={async () => { if (await saveUploadKey(v.trim())) { setV(''); toast({ title: '上传密钥已保存', tone: 'ok' }); } }}>保存</Btn></Tip>
-      {hasUploadKey && <Tip content="删掉已保存的上传密钥"><Btn onClick={async () => {
+      <Btn disabled={!v} onClick={async () => { if (await saveUploadKey(v.trim())) { setV(''); toast({ title: '上传密钥已保存', tone: 'ok' }); } }}>保存</Btn>
+      {hasUploadKey && <Btn onClick={async () => {
         if (!(await askConfirm('删除已保存的上传密钥？删除后「同步到订阅」会停摆，直到重新保存密钥。', '删除'))) return;
         if (await saveUploadKey(null)) toast({ title: '上传密钥已删除', tone: 'warn' });
-      }}>删除</Btn></Tip>}
+      }}>删除</Btn>}
     </div>
   );
 }
@@ -290,7 +289,7 @@ export function AddSubDialog() {
           )}
         </div>
 
-        {!hasOwn && isUrl && <div className="mt-3"><Tip content="勾上后会检查这是不是 ofVPN 官方订阅"><span><Check label="这是我自己的 ofVPN 订阅" checked={ownFlag} onChange={setOwnFlag} /></span></Tip></div>}
+        {!hasOwn && isUrl && <div className="mt-3"><span><Check label="这是我自己的 ofVPN 订阅" checked={ownFlag} onChange={setOwnFlag} /></span></div>}
         <div className="mt-3 flex items-center gap-3">
           <span className="shrink-0 text-[12.5px] text-[var(--muted)]">名称</span>
           <input value={name} maxLength={40} onChange={e => { setName(e.target.value); setNameTouched(true); }} className="fld h-8 flex-1 px-2.5 text-[14px] text-[var(--text)] outline-none" />
@@ -376,7 +375,7 @@ export function LinkPrompt() {
             <div className="text-[13px] font-semibold">
               {linkOffer.own ? '要用这个链接替换你自己的订阅吗？' : '要添加这个订阅吗？'}
             </div>
-            <div className="mono mt-0.5 truncate text-[11px] text-[var(--muted)]" title={linkOffer.masked}>{linkOffer.masked}</div>
+            <div className="mono mt-0.5 truncate text-[11px] text-[var(--muted)]">{linkOffer.masked}</div>
             <div className="mt-0.5 truncate text-[11px] text-[var(--muted)]">
               {linkOffer.host}{linkOffer.name ? ` · ${linkOffer.name}` : ''}{linkOffer.own ? ' · 自己的订阅' : ''}
             </div>
@@ -420,13 +419,11 @@ export function SourceGroupedList({ compact = false }: { compact?: boolean }) {
   const { sources, patchSource, nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, toast } = useApp();
   return (
     <div className="flex flex-col gap-3">
-      <Tip content="自己挑一条能用的，坏了会自动换">
-        <button type="button" onClick={() => setNodeId(AUTO_ID)}
-          className={`flex h-9 w-full items-center gap-2 rounded-[var(--r-ctrl)] px-2.5 text-left ${autoMode ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'}`}>
-          <span className="text-[13.5px] font-medium">自动选择（推荐）</span>
-          {autoMode && <span className="text-[11px] text-[var(--ok)]">· 当前</span>}
-        </button>
-      </Tip>
+      <button type="button" onClick={() => setNodeId(AUTO_ID)}
+        className={`flex h-9 w-full items-center gap-2 rounded-[var(--r-ctrl)] px-2.5 text-left ${autoMode ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'}`}>
+        <span className="text-[13.5px] font-medium">自动选择（推荐）</span>
+        {autoMode && <span className="text-[11px] text-[var(--ok)]">· 当前</span>}
+      </button>
       {sources.filter(s => s.enabled).map(s => {
         const list = s.own ? nodes.map(n => ({ id: n.id, city: n.city, proto: n.group, ms: n.ms, insecure: false, skipped: n.skipped, skipReason: n.skipReason })) : extNodes.filter(n => n.src === s.id);
         const shown = compact && s.own ? list.slice(0, 4) : list;
@@ -437,7 +434,7 @@ export function SourceGroupedList({ compact = false }: { compact?: boolean }) {
               {s.own ? <Tag tone="ok">自己的</Tag> : <Tag>第三方</Tag>}
               <span className="tnum text-[11.5px] text-[var(--muted)]">{list.length} 条</span>
               <span className="ml-auto flex items-center gap-2 text-[11.5px] text-[var(--muted)]">
-                {s.own ? '自动选择，坏了会自动换' : (<><Tip content="这条订阅的线路可以自动换线"><span>参与自动选择</span></Tip><MiniSwitch checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} label={`${s.name} 参与自动选择`} /></>)}
+                {s.own ? '自动选择，坏了会自动换' : (<><span>参与自动选择</span><MiniSwitch checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} label={`${s.name} 参与自动选择`} /></>)}
               </span>
             </div>
             <div className="flex flex-col gap-0.5 rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] p-1">
@@ -446,8 +443,7 @@ export function SourceGroupedList({ compact = false }: { compact?: boolean }) {
                 const on = n.id === nodeId;
                 const picked = n.id === selectedId;
                 return (
-                  <Tip key={n.id} content={skip ? (n.skipReason ?? '这条线路这次用不了') : `详情：${n.proto}。延迟数字越小越快`}>
-                  <button disabled={skip}
+                  <button key={n.id} disabled={skip}
                     onClick={() => { if (skip) return; setNodeId(n.id); if (!s.own) toast({ title: `已手动切换到 ${s.name} · ${n.city}`, description: '自动换线已暂停，要恢复请改回自动', tone: 'ok' }); }}
                     className={`flex h-9 w-full items-center gap-2 rounded-[var(--r-ctrl)] px-2.5 text-left transition-colors duration-150 ${picked || on ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'} ${skip ? 'cursor-not-allowed' : ''}`}>
                     <span className={`text-[13.5px] font-medium ${skip ? 'text-[var(--muted)]' : ''}`}>{n.city}</span>
@@ -460,7 +456,6 @@ export function SourceGroupedList({ compact = false }: { compact?: boolean }) {
                         : <MsPill ms={conn === 'down' ? null : n.ms} dim={!s.own && !s.auto} />}
                     </span>
                   </button>
-                  </Tip>
                 );
               })}
               {compact && s.own && list.length > shown.length && <div className="px-2.5 py-1.5 text-[11.5px] text-[var(--muted)]">还有 {list.length - shown.length} 条 · 切到「全部」查看</div>}

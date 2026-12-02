@@ -3,7 +3,6 @@
 import { useMemo } from 'react';
 import { useApp } from '../store';
 import type { UiConn } from '../backend';
-import { Tip } from '../ui/shared';
 import { Panel } from '../ui/Win';
 
 const KB = 1024;
@@ -29,10 +28,10 @@ function Row({ c, onClose }: { c: UiConn; onClose: (id: string) => void }) {
       data-testid="conn-row" data-host={c.host}>
       <div className="min-w-0">
         <div className="flex items-baseline gap-1.5">
-          <span className="truncate text-[length:var(--fs-body)]" title={c.dest}>{c.host || '—'}</span>
+          <span className="truncate text-[length:var(--fs-body)]">{c.host || '—'}</span>
           <span className="shrink-0 rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] uppercase text-[var(--muted)]">{c.network}</span>
         </div>
-        <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--muted)]" title={c.processPath || undefined}>
+        <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--muted)]">
           {c.process ? `${c.process} · ` : ''}{c.chain || 'direct'}{c.rule ? ` · ${c.rule}` : ''}
         </div>
       </div>
@@ -40,12 +39,10 @@ function Row({ c, onClose }: { c: UiConn; onClose: (id: string) => void }) {
         <div>{fmtBytes(total)}</div>
         <div className="text-[11px]">↑ {fmtBytes(c.up)} · ↓ {fmtBytes(c.down)} · {fmtAge(c.age)}</div>
       </div>
-      <Tip content="只断开这一条连接，不影响其他连接和隧道">
-        <button type="button" aria-label={`断开 ${c.host || c.dest}`} onClick={() => onClose(c.id)}
-          className="btn h-7 px-2 text-[12px] opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
-          断开
-        </button>
-      </Tip>
+      <button type="button" aria-label={`断开 ${c.host || c.dest}`} onClick={() => onClose(c.id)}
+        className="btn h-7 px-2 text-[12px] opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
+        断开
+      </button>
     </div>
   );
 }

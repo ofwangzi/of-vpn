@@ -5,7 +5,7 @@ import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { useApp } from '../store';
 import type { TrafficMode } from '../backend';
 import { Check } from './Nodes';
-import { ConnStatus, Tip } from '../ui/shared';
+import { ConnStatus } from '../ui/shared';
 import { summary } from './rulesModel';
 import { IWarn } from '../ui/icons';
 import { Panel, Row } from '../ui/Win';
@@ -77,7 +77,7 @@ export function TrafficPanel() {
   };
   return (
     <Panel title="流量接管" right={live ? <span className="text-[11.5px] text-[var(--muted)]">改动会自动重新连接</span> : undefined}>
-      <Row label={<Tip content="ofVPN 用什么方式接管这台电脑的流量"><span>接管方式</span></Tip>} hint={MODES.find(m => m.value === traffic.mode)?.hint}>
+      <Row label={<span>接管方式</span>} hint={MODES.find(m => m.value === traffic.mode)?.hint}>
         <span data-testid="traffic-mode" data-mode={traffic.mode}>
           <RubberSegment items={MODES.map(m => ({ value: m.value, label: m.value === 'tun' ? `${m.label}（推荐）` : m.label }))}
             value={traffic.mode} onChange={v => void pick(v)} equalSlots={false} size="sm" radius={rCtrl} inset={3}
@@ -92,7 +92,7 @@ export function TrafficPanel() {
         </details>
       </div></Warn>}
       {usesProxy && (
-        <Row label={<Tip content="其他程序可以手动填这个代理地址"><span>本机代理端口</span></Tip>}
+        <Row label={<span>本机代理端口</span>}
           hint={portErr ? <span className="text-[var(--bad)]" data-testid="proxy-port-error">{portErr}</span> : traffic.allowLan ? <>局域网共享已开启，其他设备可使用 <span className="mono">这台电脑的 IP:{traffic.proxyPort}</span></> : <>只监听本机 <span className="mono">127.0.0.1:{traffic.proxyPort}</span>，局域网里的其他设备连不上</>}>
           <input data-testid="proxy-port" aria-label="本机代理端口" inputMode="numeric" value={port} onChange={e => { setPort(e.target.value); setPortErr(null); }}
             onKeyDown={e => { if (e.key === 'Enter') void savePort(); }}
@@ -100,10 +100,10 @@ export function TrafficPanel() {
           <button type="button" data-testid="proxy-port-save" onClick={() => void savePort()} disabled={port.trim() === String(traffic.proxyPort)} className="btn h-8 text-[12px] disabled:opacity-50">保存</button>
         </Row>
       )}
-      <Row label={<Tip content="让同一局域网里的手机、电视、游戏机通过这台电脑上网"><span data-testid="allow-lan"><Check label="允许局域网连接" checked={traffic.allowLan} onChange={v => void setAllowLan(v)} /></span></Tip>}
+      <Row label={<span data-testid="allow-lan"><Check label="允许局域网连接" checked={traffic.allowLan} onChange={v => void setAllowLan(v)} /></span>}
         hint={!usesProxy ? '需要「两者都开」或「仅系统代理」，打开时会自动切换'
           : traffic.allowLan ? <>其他设备把代理设为 <span className="mono">这台电脑的 IP:{traffic.proxyPort}</span></> : '只监听本机，局域网里的其他设备连不上'} />
-      <Row label={<Tip content="关掉后网站只走 IPv4，适合 IPv6 有问题的网络"><span data-testid="ipv6"><Check label="使用 IPv6" checked={traffic.ipv6} onChange={v => void saveTraffic({ ...traffic, ipv6: v })} /></span></Tip>}
+      <Row label={<span data-testid="ipv6"><Check label="使用 IPv6" checked={traffic.ipv6} onChange={v => void saveTraffic({ ...traffic, ipv6: v })} /></span>}
         hint={traffic.ipv6 ? '推荐保持开启' : IPV6_OFF_NOTE} />
     </Panel>
   );
@@ -224,7 +224,7 @@ export function ServicePanel() {
   };
   return (
     <Panel title="核心服务">
-      <Row label={<Tip content="在后台运行连接组件的 Windows 服务，需要管理员授权安装一次"><span>核心服务</span></Tip>}
+      <Row label={<span>核心服务</span>}
         hint={<span data-testid="service-status" className={ok ? '' : 'text-[var(--bad)]'}>{running ? '等待 Windows 管理员授权…' : ok ? '运行正常' : '没有运行。连接前需要先安装或修复'}</span>}>
         <button type="button" data-testid="repair-service" onClick={() => void go()} disabled={running}
           className={`${ok ? 'btn' : 'btn-accent'} h-8 text-[12px] disabled:opacity-60`}>{running ? '等待授权…' : '安装/修复核心服务'}</button>

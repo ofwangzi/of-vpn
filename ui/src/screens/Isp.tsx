@@ -3,8 +3,7 @@ import { IS_MOCK } from '../backend';
 import { StyleSwitch } from '../ui/fluent';
 import { useApp } from '../store';
 import { ILock } from '../ui/icons';
-import { DOWN_COPY } from '../copy';
-import { DownBanner, SubPageHeader, Tip } from '../ui/shared';
+import { DownBanner, SubPageHeader } from '../ui/shared';
 import { Panel, Row } from '../ui/Win';
 import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { decideIspToggle, ispFormValid } from './ispForm';
@@ -67,10 +66,10 @@ export default function Isp() {
       {conn === 'down' && <DownBanner />}
 
       <Panel className="relative">
-        <Row label={<Tip content={isp ? DOWN_COPY : '关掉时，网站看到的是线路自己的地址。可以先填好下面的地址和端口再打开。'}><span>启用固定出口</span></Tip>}>
+        <Row label={<span>启用固定出口</span>}>
           <StyleSwitch checked={isp} onChange={toggle} label="启用固定出口" />
         </Row>
-        <Row label={<Tip content="只接在你自己的线路后面"><span>作用范围</span></Tip>}><span className="text-[12px] text-[var(--muted)]">仅自己的订阅</span></Row>
+        <Row label={<span>作用范围</span>}><span className="text-[12px] text-[var(--muted)]">仅自己的订阅</span></Row>
       </Panel>
 
       <Panel className="relative" title="手动配置">

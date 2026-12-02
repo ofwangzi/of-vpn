@@ -6,7 +6,7 @@ import { SourceCard } from '../ui/Subs';
 import { useApp } from '../store';
 import { userMsg } from '../copy';
 import { Check } from './Nodes';
-import { SubPageHeader, Tip } from '../ui/shared';
+import { SubPageHeader } from '../ui/shared';
 import { Panel, Row, VersionStatus } from '../ui/Win';
 import { IAppearance, IBackup, ICf, ILock, ILogs, INodes, IWarn } from '../ui/icons';
 import { REMOTE_DNS } from './trafficModel';
@@ -195,18 +195,14 @@ export default function Settings() {
         <p className="text-[12px] leading-relaxed text-[var(--muted)]">这些操作会改变这台电脑上保存的内容。可以先在“配置与备份”中导出一份备份。</p>
         <Panel title="恢复默认设置">
           <Row label="重置连接与应用偏好" hint="订阅、已保存的配置方案和凭据会保留；连接中操作会重新应用配置。">
-            <Tip content="按住约 1.5 秒，将设置恢复为默认值">
-              <HoldButton {...hb} doneLabel="已恢复" onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '已恢复默认设置', description: '订阅、配置方案和凭据已保留', tone: 'warn' }); }}>恢复默认设置</HoldButton>
-            </Tip>
+            <HoldButton {...hb} doneLabel="已恢复" onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '已恢复默认设置', description: '订阅、配置方案和凭据已保留', tone: 'warn' }); }}>恢复默认设置</HoldButton>
           </Row>
         </Panel>
         <Panel title="清除应用数据与凭据">
           <p className="text-[12px] leading-relaxed text-[var(--muted)]">先断开连接，再清除订阅、缓存、配置方案、使用统计和保存的凭据。已导出的备份文件与服务日志仍会保留。</p>
           <div className="mt-[12px] flex items-center justify-between gap-[16px] border-t border-[var(--line)] pt-[12px]">
             <span className="text-[12px] text-[var(--bad)]">清除后需要重新导入订阅</span>
-            <Tip content="按住约 1.5 秒，断开连接并清除应用数据与凭据">
-              <HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '应用数据与凭据已清除', description: '已导出的备份文件与服务日志保留', tone: 'warn' }); }}>清除应用数据与凭据</HoldButton>
-            </Tip>
+            <HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '应用数据与凭据已清除', description: '已导出的备份文件与服务日志保留', tone: 'warn' }); }}>清除应用数据与凭据</HoldButton>
           </div>
         </Panel>
       </>}

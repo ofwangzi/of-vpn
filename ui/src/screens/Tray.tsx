@@ -6,7 +6,7 @@ import { orbStateOf } from '../ui/OfOrb';
 import { Wordmark } from '../ui/Wordmark';
 import { NodeGlideList } from '../ui/NodeGlideList';
 import { AUTO_ID } from '../copy';
-import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, Tip } from '../ui/shared';
+import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
 import { WorldMap } from '../ui/WorldMap';
 
 function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
@@ -89,10 +89,8 @@ export default function Tray() {
             highlightColor={dark ? 'rgba(243,240,232,0.08)' : 'rgba(26,25,22,0.06)'} textColor={t.text} />
         </div>
         </div>
-        <Tip content="打开完整窗口">
-          <button onClick={() => (IS_MOCK || view !== 'tray' ? setView('main') : api.openMain())}
-            className="btn h-9 w-full shrink-0 font-semibold" style={P}>打开主窗口</button>
-        </Tip>
+        <button onClick={() => (IS_MOCK || view !== 'tray' ? setView('main') : api.openMain())}
+          className="btn h-9 w-full shrink-0 font-semibold" style={P}>打开主窗口</button>
       </div>
     </GlassSurface>
   );

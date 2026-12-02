@@ -4,7 +4,7 @@ import type { RuleAction, RuleKind, Routing, UserRule } from '../backend';
 import { useApp } from '../store';
 import { StyleSwitch } from '../ui/fluent';
 import { IDown, ILock, IUp } from '../ui/icons';
-import { SubPageHeader, Tip } from '../ui/shared';
+import { SubPageHeader } from '../ui/shared';
 import { Panel, Row } from '../ui/Win';
 import { Check } from './Nodes';
 import { ACTION_LABEL, ACTIONS, KIND_HINT, KIND_LABEL, KINDS, MAX_RULES, move, newId, normalizeValue, remove, upsert, validateRouting } from './rulesModel';
@@ -64,7 +64,7 @@ function RuleForm({ draft, setDraft, error, onSave, onCancel }: { draft: Draft; 
 
 function IconBtn({ label, onClick, disabled, children, testid }: { label: string; onClick: () => void; disabled?: boolean; children: ReactNode; testid?: string }) {
   return (
-    <button type="button" aria-label={label} title={label} data-testid={testid} onClick={onClick} disabled={disabled}
+    <button type="button" aria-label={label} data-testid={testid} onClick={onClick} disabled={disabled}
       className="flex h-7 min-w-7 items-center justify-center rounded-[var(--r-ctrl)] px-1.5 text-[12px] text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-30">
       {children}
     </button>
@@ -110,9 +110,7 @@ export default function Rules() {
       </Panel>
 
       <Panel title={`我的规则（${rules.length}）`} right={
-        <Tip content="域名、后缀、关键词、IP / 网段、进程">
-          <button type="button" data-testid="rule-add" disabled={rules.length >= MAX_RULES} onClick={() => { setDraft({ ...EMPTY }); setError(null); }} className="btn-accent h-7 text-[12px] disabled:opacity-50">＋ 添加规则</button>
-        </Tip>
+        <button type="button" data-testid="rule-add" disabled={rules.length >= MAX_RULES} onClick={() => { setDraft({ ...EMPTY }); setError(null); }} className="btn-accent h-7 text-[12px] disabled:opacity-50">＋ 添加规则</button>
       }>
         <div className="flex flex-col gap-2">
           {draft && !draft.id && <RuleForm draft={draft} setDraft={d => { setDraft(d); setError(null); }} error={error} onSave={save} onCancel={() => { setDraft(null); setError(null); }} />}
@@ -125,10 +123,10 @@ export default function Rules() {
                 ) : (
                   <div className={`flex items-center gap-2.5 ${r.enabled ? '' : 'opacity-50'}`}>
                     <span className="tnum w-5 shrink-0 text-right text-[12px] text-[var(--muted)]">{i + 1}</span>
-                    <span title={r.enabled ? '已启用' : '已停用'}><Check label="" checked={r.enabled} onChange={v => commit({ ...routing, rules: upsert(rules, { ...r, enabled: v }) })} /></span>
+                    <span><Check label="" checked={r.enabled} onChange={v => commit({ ...routing, rules: upsert(rules, { ...r, enabled: v }) })} /></span>
                     <span className="shrink-0 rounded-[4px] bg-[var(--track)] px-1.5 py-0.5 text-[11.5px] text-[var(--muted)]">{KIND_LABEL[r.kind]}</span>
-                    <span className="mono min-w-0 flex-1 truncate text-[13px]" title={r.value}>{r.value}</span>
-                    {r.note && <span className="max-w-[140px] shrink truncate text-[12px] text-[var(--muted)]" title={r.note}>{r.note}</span>}
+                    <span className="mono min-w-0 flex-1 truncate text-[13px]">{r.value}</span>
+                    {r.note && <span className="max-w-[140px] shrink truncate text-[12px] text-[var(--muted)]">{r.note}</span>}
                     <span className="shrink-0 text-[12.5px] font-semibold" style={{ color: ACTION_TONE[r.action] }}>{r.action === 'proxy' ? `走${out}` : ACTION_LABEL[r.action]}</span>
                     <span className="flex shrink-0 items-center">
                       <IconBtn label="上移" testid="rule-up" disabled={i === 0} onClick={() => commit({ ...routing, rules: move(rules, i, -1) })}><IUp /></IconBtn>

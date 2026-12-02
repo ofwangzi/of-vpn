@@ -272,9 +272,6 @@ button:focus-visible, [role="button"]:focus-visible, [role="switch"]:focus-visib
 }
 .ctx-menu button:hover, .ctx-menu button[data-active] { background: var(--hover); }
 
-/* Fluent tooltip surface (used by WarmTooltip via props + this hint class). */
-.fluent-tip { font-size: var(--fs-caption); }
-
 .glass-toast [role=status] { backdrop-filter: blur(18px) saturate(1.2); -webkit-backdrop-filter: blur(18px) saturate(1.2);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), 0 8px 24px -12px rgba(0,0,0,0.35) !important; }
 .theme-light .glass-toast [role=status] { box-shadow: inset 0 1px 0 rgba(255,255,255,0.8), 0 8px 24px -14px rgba(40,30,10,0.22) !important; }

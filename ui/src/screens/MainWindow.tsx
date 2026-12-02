@@ -1,5 +1,4 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { WarmTooltipGroup } from '../components/rb/WarmTooltip/WarmTooltip';
 import FadeContent from '../components/rb/FadeContent/FadeContent';
 import { useApp, type Page } from '../store';
 import { orbStateOf } from '../ui/OfOrb';
@@ -7,7 +6,6 @@ import { Glass } from '../ui/Glass';
 import { Wordmark } from '../ui/Wordmark';
 import { MAP_GLOW } from '../ui/WorldMap';
 import { IGear, IHome, ICf, IConns, IGlobe, INodes, IStats } from '../ui/icons';
-import { Tip } from '../ui/shared';
 import { AddSubDialog } from '../ui/Subs';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { IS_MOCK } from '../backend';
@@ -22,14 +20,14 @@ import Settings from './Settings';
 import Rules from './Rules';
 import { NetworkPage } from './TrafficPanels';
 
-const NAV: { id: Page; label: string; tip?: string; icon: () => React.ReactElement }[] = [
-  { id: 'home', label: '首页', tip: '看连接状态和线路', icon: IHome },
+const NAV: { id: Page; label: string; icon: () => React.ReactElement }[] = [
+  { id: 'home', label: '首页', icon: IHome },
   { id: 'nodes', label: '线路', icon: INodes },
-  { id: 'network', label: '连接与分流', tip: '接管方式、分流规则与固定出口', icon: IGlobe },
-  { id: 'connections', label: '应用连接', tip: '查看应用正在发起的网络连接', icon: IConns },
-  { id: 'cf', label: '优选', tip: '哪些线路换了 IP，快了多少', icon: ICf },
-  { id: 'analysis', label: '分析', tip: '看这台电脑上的用量', icon: IStats },
-  { id: 'settings', label: '设置', tip: '订阅、网络、安全与应用偏好', icon: IGear },
+  { id: 'network', label: '连接与分流', icon: IGlobe },
+  { id: 'connections', label: '应用连接', icon: IConns },
+  { id: 'cf', label: '优选', icon: ICf },
+  { id: 'analysis', label: '分析', icon: IStats },
+  { id: 'settings', label: '设置', icon: IGear },
 ];
 
 export default function MainWindow() {
@@ -50,7 +48,7 @@ export default function MainWindow() {
   }, [page, settingsSection]);
   const [pill, setPill] = useState({ y: 0, h: 36 });
   const navPage: Page = page === 'isp' || page === 'rules' ? 'network' : page === 'logs' ? 'settings' : page;
-  // Tip 的定位容器会影响 offsetTop，因此按按钮相对 nav 的实际位置测量。
+  // 按按钮相对 nav 的实际位置对齐选中块。
   useLayoutEffect(() => {
     const measure = () => {
       const el = navRefs.current[navPage], nav = navRef.current;
@@ -76,30 +74,27 @@ export default function MainWindow() {
           <div className="relative mb-[12px] flex h-[24px] shrink-0 items-center">
             <Wordmark height={23} mode={mode} state={orbStateOf(conn, test)} />
           </div>
-          <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>
-            <nav ref={navRef} className="relative flex flex-col gap-0.5">
-              {uiStyle === 'classic' ? (
-                <div className="pg-anim pointer-events-none absolute top-[-2px] left-[-2px] transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]"
-                  style={{ transform: `translateY(${pill.y + (pill.h - 36) / 2}px)` }}>
-                  <Glass w={180} h={40} r={10} tint="clear"><span /></Glass>
-                </div>
-              ) : (
-                <div className="pg-anim pointer-events-none absolute left-0 right-0 rounded-[4px] bg-[var(--sel)] transition-transform duration-200 ease-[cubic-bezier(.2,.8,.2,1)]"
-                  style={{ transform: `translateY(${pill.y}px)`, height: pill.h }} />
-              )}
-              {NAV.map(n => {
-                const on = navPage === n.id;
-                const button = (
-                  <button key={n.id} ref={el => { navRefs.current[n.id] = el; }} onClick={() => n.id === 'settings' ? openSettings() : setPage(n.id)} aria-current={on ? 'page' : undefined}
-                    className={`flex h-9 w-full items-center gap-2.5 px-2.5 text-left transition-colors duration-150 relative ${uiStyle === 'classic' ? 'rounded-lg text-[13.5px]' : 'rounded-[4px] text-[14px]'} ${on ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}>
-                    <n.icon />
-                    <span>{n.label}</span>
-                  </button>
-                );
-                return n.tip ? <Tip key={n.id} content={n.tip}>{button}</Tip> : button;
-              })}
-            </nav>
-          </WarmTooltipGroup>
+          <nav ref={navRef} className="relative flex flex-col gap-0.5">
+            {uiStyle === 'classic' ? (
+              <div className="pg-anim pointer-events-none absolute top-[-2px] left-[-2px] transition-transform duration-300 ease-[cubic-bezier(.2,.8,.2,1)]"
+                style={{ transform: `translateY(${pill.y + (pill.h - 36) / 2}px)` }}>
+                <Glass w={180} h={40} r={10} tint="clear"><span /></Glass>
+              </div>
+            ) : (
+              <div className="pg-anim pointer-events-none absolute left-0 right-0 rounded-[4px] bg-[var(--sel)] transition-transform duration-200 ease-[cubic-bezier(.2,.8,.2,1)]"
+                style={{ transform: `translateY(${pill.y}px)`, height: pill.h }} />
+            )}
+            {NAV.map(n => {
+              const on = navPage === n.id;
+              return (
+                <button key={n.id} ref={el => { navRefs.current[n.id] = el; }} onClick={() => n.id === 'settings' ? openSettings() : setPage(n.id)} aria-current={on ? 'page' : undefined}
+                  className={`flex h-9 w-full items-center gap-2.5 px-2.5 text-left transition-colors duration-150 relative ${uiStyle === 'classic' ? 'rounded-lg text-[13.5px]' : 'rounded-[4px] text-[14px]'} ${on ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}>
+                  <n.icon />
+                  <span>{n.label}</span>
+                </button>
+              );
+            })}
+          </nav>
           <div className="relative mt-auto shrink-0 pt-[16px] text-[11.5px] text-[var(--muted)]">
             <div><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} stacked /></div>
             {IS_MOCK && <div className="mt-0.5 opacity-70">示例数据（mock）</div>}

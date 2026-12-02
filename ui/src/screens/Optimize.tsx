@@ -10,7 +10,6 @@ import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
 import type { UiCfLine } from '../backend';
 import { MiniSwitch, UploadKeyField } from '../ui/Subs';
-import { Tip } from '../ui/shared';
 import { Panel, Row as SettingRow } from '../ui/Win';
 
 const fmtAgo = (secs: number | null): string => {
@@ -62,7 +61,7 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
           <span className={`truncate text-[length:var(--fs-body)] ${r.capable ? '' : 'text-[var(--muted)]'}`}>{r.node}</span>
           {r.active && <span className="shrink-0 rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">已优选</span>}
         </div>
-        <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--muted)]" title={r.server}>{r.reason || r.server}</div>
+        <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--muted)]">{r.reason || r.server}</div>
       </div>
 
       {r.active && r.baseMs !== null && r.bestMs !== null ? (
@@ -75,7 +74,7 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
             </div>
           </div>
           {/* full width = slowest line here; grey = what DNS hands us, green = what 优选 gives */}
-          <span className="relative block h-1.5 rounded-full bg-[var(--sel)]" title={`${r.bestIp ?? ''}`}>
+          <span className="relative block h-1.5 rounded-full bg-[var(--sel)]">
             <span className="absolute inset-y-0 left-0 rounded-full bg-[var(--muted)] opacity-50" style={{ width: `${Math.min(100, (r.baseMs / max) * 100)}%` }} />
             <span className="absolute inset-y-0 left-0 rounded-full bg-[var(--ok)]" style={{ width: `${Math.min(100, (r.bestMs / max) * 100)}%` }} />
           </span>
@@ -117,12 +116,10 @@ export default function Optimize() {
                   : `下载排名 ${testProgress.done}/${testProgress.total}`
               : `上次测速 ${fmtAgo(cfTestedAt)}`}
           </span>
-          <Tip content={test === 'running' ? '停下来，已经测到的结果不会保存' : '测一遍 Cloudflare 官方地址段，挑最快的 5 个'}>
-            <button type="button" onClick={test === 'running' ? cancelTest : runTest} disabled={nodeTest !== null}
-              className={`${test === 'running' ? 'btn' : 'btn-accent'} h-7 text-[12px] disabled:cursor-not-allowed disabled:opacity-50`} data-testid="cf-run">
-              {nodeTest ? '线路测速中' : test === 'running' ? '取消测速' : '立即测速'}
-            </button>
-          </Tip>
+          <button type="button" onClick={test === 'running' ? cancelTest : runTest} disabled={nodeTest !== null}
+            className={`${test === 'running' ? 'btn' : 'btn-accent'} h-7 text-[12px] disabled:cursor-not-allowed disabled:opacity-50`} data-testid="cf-run">
+            {nodeTest ? '线路测速中' : test === 'running' ? '取消测速' : '立即测速'}
+          </button>
         </div>
       </div>
 
@@ -203,7 +200,7 @@ export default function Optimize() {
           }} />
         </SettingRow>
         <div className="border-t border-[var(--line)] py-2">
-          <Tip content="管理员给你的密钥，用来上传自建订阅的优选结果"><span className="mb-1.5 block text-[length:var(--fs-body)]">上传密钥</span></Tip>
+          <span className="mb-1.5 block text-[length:var(--fs-body)]">上传密钥</span>
           <UploadKeyField />
         </div>
       </Panel>

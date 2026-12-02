@@ -1,12 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import SpotlightCard from '../components/rb/SpotlightCard/SpotlightCard';
 import Counter from '../components/rb/Counter/Counter';
-import { WarmTooltipGroup } from '../components/rb/WarmTooltip/WarmTooltip';
 import { AUTO_ID } from '../copy';
 import { WorldMap, MAP_GLOW } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
 import { useApp } from '../store';
-import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, Tip } from '../ui/shared';
+import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
 import { OrbBubble, OrbLive, orbStateOf, useOrbSpeech } from '../ui/OfOrb';
 import { MsPill } from '../ui/Win';
 import { RowSpinner } from './Nodes';
@@ -103,53 +102,43 @@ export default function Home() {
       <ProxyOnlyBanner />
       <DownBanner />
 
-      <WarmTooltipGroup delay={280} warmWindow={400} travel={280} lean={0}>
-        <div className="grid grid-cols-3 gap-3">
-          <div className="w-full">
-            <Tile label="当前线路">
-              {conn === 'down' || conn === 'off' ? <Dash /> : <span className="truncate">{node.city}</span>}
-            </Tile>
-          </div>
-          <Tip content="延迟越低，响应通常越快" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="延迟">
-                {live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">ms</span>} {...counterProps} /></span> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
-          <Tip content="通过此线路访问时使用的 IP，直连访问除外" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="线路出口 IP">
-                {live ? <span className="tnum truncate">{node.exit}</span> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
-          <Tip content="现在传出去的速度" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="上传">
-                {live ? <Counter value={speed.up} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
-          <Tip content="现在收下来的速度" className="flex! w-full">
-            <div className="w-full">
-              <Tile label="下载">
-                {live ? <Counter value={speed.down} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
-              </Tile>
-            </div>
-          </Tip>
-          <Tile tall label="自动选择">
-            {autoMode ? (
-              <span className="block text-[13px] leading-snug font-semibold">自动选择可用线路{live && node.city !== '—' ? ` · ${node.city}` : ''}</span>
-            ) : (
-              <span className="block text-[13px] leading-snug font-semibold">
-                已固定 {manualName}，不会自动换线
-                <button type="button" onClick={e => { e.stopPropagation(); setNodeId(AUTO_ID); }} className="ml-2 text-[12px] font-medium text-[var(--ok)]">改回自动</button>
-              </span>
-            )}
+      <div className="grid grid-cols-3 gap-3">
+        <div className="w-full">
+          <Tile label="当前线路">
+            {conn === 'down' || conn === 'off' ? <Dash /> : <span className="truncate">{node.city}</span>}
           </Tile>
         </div>
-      </WarmTooltipGroup>
+        <div className="w-full">
+          <Tile label="延迟">
+            {live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">ms</span>} {...counterProps} /></span> : <Dash />}
+          </Tile>
+        </div>
+        <div className="w-full">
+          <Tile label="线路出口 IP">
+            {live ? <span className="tnum truncate">{node.exit}</span> : <Dash />}
+          </Tile>
+        </div>
+        <div className="w-full">
+          <Tile label="上传">
+            {live ? <Counter value={speed.up} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
+          </Tile>
+        </div>
+        <div className="w-full">
+          <Tile label="下载">
+            {live ? <Counter value={speed.down} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">MB/s</span>} {...counterProps} /> : <Dash />}
+          </Tile>
+        </div>
+        <Tile tall label="自动选择">
+          {autoMode ? (
+            <span className="block text-[13px] leading-snug font-semibold">自动选择可用线路{live && node.city !== '—' ? ` · ${node.city}` : ''}</span>
+          ) : (
+            <span className="block text-[13px] leading-snug font-semibold">
+              已固定 {manualName}，不会自动换线
+              <button type="button" onClick={e => { e.stopPropagation(); setNodeId(AUTO_ID); }} className="ml-2 text-[12px] font-medium text-[var(--ok)]">改回自动</button>
+            </span>
+          )}
+        </Tile>
+      </div>
 
       <div className="home-nodes">
         <div className="mb-1.5 flex items-center justify-between gap-3">
