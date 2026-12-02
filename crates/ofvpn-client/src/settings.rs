@@ -3,9 +3,11 @@
 
 use ofvpn_core::cfip::CfSelection;
 use ofvpn_core::rules::Routing;
+use ofvpn_core::singbox::Hy2Bandwidth;
 use ofvpn_core::traffic::{DnsSettings, TrafficSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -147,6 +149,7 @@ pub struct Profile {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub hy2_bandwidth: BTreeMap<String, Hy2Bandwidth>,
     pub theme: String,
     /// "win11" | "classic" — window / control language; default Windows 11. User can switch until a style is confirmed.
     #[serde(default = "default_ui_style")]
@@ -202,6 +205,7 @@ fn default_node_dns_fallback() -> String { "ask".into() }
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            hy2_bandwidth: BTreeMap::new(),
             theme: "system".into(),
             ui_style: "win11".into(),
             sync_sub: false,
@@ -230,7 +234,7 @@ impl Default for Settings {
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback"];
+    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "hy2Bandwidth"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -247,6 +251,12 @@ impl Settings {
         // An invalid takeover / DNS section (hand-edited, newer version) falls back to the safe
         // defaults (TUN, hijack on) instead of resetting every other setting.
         if let Some(o) = raw.as_object_mut() {
+            if o.get("hy2Bandwidth").is_some_and(|v| !v.is_object()) {
+                o.remove("hy2Bandwidth");
+            }
+            if let Some(overrides) = o.get_mut("hy2Bandwidth").and_then(Value::as_object_mut) {
+                overrides.retain(|_, v| serde_json::from_value::<Hy2Bandwidth>(v.clone()).is_ok());
+            }
             let bad_traffic = o.get("traffic").is_some_and(|t| {
                 serde_json::from_value::<TrafficSettings>(t.clone()).map_or(true, |t| ofvpn_core::traffic::validate_traffic(&t).is_err())
             });
@@ -298,7 +308,21 @@ impl Settings {
             if !PATCHABLE.contains(&k.as_str()) {
                 return Err(format!("setting {k} is not patchable"));
             }
-            cur[k] = v.clone();
+            if k == "hy2Bandwidth" {
+                let updates = v.as_object().ok_or("Hy2 带宽设置格式有误")?;
+                let overrides = cur[k].as_object_mut().ok_or("Hy2 带宽设置格式有误")?;
+                for (key, bandwidth) in updates {
+                    if bandwidth.is_null() {
+                        overrides.remove(key);
+                    } else {
+                        serde_json::from_value::<Hy2Bandwidth>(bandwidth.clone())
+                            .map_err(|_| "上传和下载带宽都必须是 1 到 65535 的整数")?;
+                        overrides.insert(key.clone(), bandwidth.clone());
+                    }
+                }
+            } else {
+                cur[k] = v.clone();
+            }
         }
         let s: Settings = serde_json::from_value(cur).map_err(|e| e.to_string())?;
         if !["system", "light", "dark"].contains(&s.theme.as_str()) {
@@ -448,6 +472,20 @@ mod tests {
         assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert_eq!(no_style.ui_style, "win11");
+    }
+
+    #[test]
+    fn hy2_bandwidth_updates_merge_and_allow_removal() {
+        let s = Settings::from_value(json!({"theme":"dark","hy2Bandwidth":{"invalid":{"upMbps":0,"downMbps":20}}}));
+        assert_eq!(s.theme, "dark");
+        assert!(s.hy2_bandwidth.is_empty());
+        let s = s.patched(&json!({"hy2Bandwidth":{"one":{"upMbps":5,"downMbps":20}}})).unwrap();
+        let s = s.patched(&json!({"hy2Bandwidth":{"two":{"upMbps":10,"downMbps":50}}})).unwrap();
+        assert_eq!(s.hy2_bandwidth.len(), 2);
+        assert!(s.patched(&json!({"hy2Bandwidth":{"two":{"upMbps":10}}})).is_err());
+        assert!(s.patched(&json!({"hy2Bandwidth":{"two":{"upMbps":0,"downMbps":50}}})).is_err());
+        let s = s.patched(&json!({"hy2Bandwidth":{"one":null}})).unwrap();
+        assert_eq!(s.hy2_bandwidth.keys().map(String::as_str).collect::<Vec<_>>(), ["two"]);
     }
 
     #[test]

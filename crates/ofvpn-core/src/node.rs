@@ -1,6 +1,7 @@
 //! Parsed proxy node model (protocol-level, independent of sing-box JSON).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
@@ -121,6 +122,15 @@ pub enum Transport {
 }
 
 impl Node {
+    /// Local bandwidth overrides follow the same endpoint within the same subscription.
+    pub fn hy2_bandwidth_key(&self) -> Option<String> {
+        if !matches!(&self.kind, NodeKind::Hysteria2 { .. }) {
+            return None;
+        }
+        let identity = serde_json::json!([self.source, self.name, self.server, self.port]);
+        Some(hex::encode(Sha256::digest(identity.to_string().as_bytes())))
+    }
+
     pub fn is_own(&self) -> bool {
         self.source.is_empty()
     }

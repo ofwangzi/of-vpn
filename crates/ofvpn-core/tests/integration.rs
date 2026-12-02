@@ -178,6 +178,25 @@ fn own_insecure_is_never_generated() {
 }
 
 #[test]
+fn hy2_bandwidth_overrides_only_the_configured_endpoint() {
+    let one = tp(&format!("hysteria2://pw@203.0.113.12:443?pinPubSha256={PK_ENC}#one"), "");
+    let two = tp(&format!("hysteria2://pw@203.0.113.13:443?pinPubSha256={PK_ENC}#two"), "");
+    let mut o = opts("1.14.4");
+    o.hy2_bandwidth.insert(one.hy2_bandwidth_key().unwrap(), ofvpn_core::singbox::Hy2Bandwidth {
+        up_mbps: 5.try_into().unwrap(),
+        down_mbps: 20.try_into().unwrap(),
+    });
+    let g = generate(&[one, two], &o).unwrap();
+    let outbounds = g.config["outbounds"].as_array().unwrap();
+    let first = outbounds.iter().find(|o| o["tag"] == "one").unwrap();
+    assert_eq!(first["up_mbps"], 5);
+    assert_eq!(first["down_mbps"], 20);
+    let second = outbounds.iter().find(|o| o["tag"] == "two").unwrap();
+    assert!(second.get("up_mbps").is_none());
+    assert!(second.get("down_mbps").is_none());
+}
+
+#[test]
 fn third_party_policy() {
     let own = tp(&format!("hysteria2://pw@203.0.113.13:443?sni=b.example.com&pinPubSha256={PK_ENC}#own"), "");
     let t1 = tp("trojan://p@t.example.com:443?sni=t.example.com#t1", "src1");
