@@ -1507,7 +1507,7 @@ fn cf_rows_say_which_lines_优选_applies_to_and_why_not() {
         // 第三方订阅里也有符合形状的线路，但优选从不下手
         g.parsed.insert("t1".into(), vec![vless("别人的 CF 线路", "x.example.com", "t1")]);
     }
-    let (rows, third) = { let g = ctl.lock(); Ctl::cf_rows(&g) };
+    let (rows, third) = { let g = ctl.lock(); Ctl::cf_rows(&g, &Ctl::all_nodes(&g)) };
     assert_eq!(third, 1, "third-party CF-capable lines are counted, not silently optimized");
     assert_eq!(rows.len(), 3, "own lines only");
     assert!(rows[0].active && rows[0].capable, "usable line comes first");
@@ -1521,7 +1521,7 @@ fn cf_rows_say_which_lines_优选_applies_to_and_why_not() {
 
     // 关闭优选：能力还在，但不再生效，原因要说清楚
     ctl.set_settings(&json!({"cfMode": "none"})).unwrap();
-    let (rows, _) = { let g = ctl.lock(); Ctl::cf_rows(&g) };
+    let (rows, _) = { let g = ctl.lock(); Ctl::cf_rows(&g, &Ctl::all_nodes(&g)) };
     let good = rows.iter().find(|r| r.node == "好线路").unwrap();
     assert!(good.capable && !good.active);
     assert_eq!(good.reason, "优选已关闭");

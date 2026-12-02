@@ -1,6 +1,8 @@
-> **2026-11-15 repair update:** code is now version 0.2.1. The 0.2.0 installer and
-> original test counts below are historical. Read [REPAIR_2026-11-15.md](REPAIR_2026-11-15.md)
-> for the current repair status and validation limits before continuing.
+> **2026-11-21 repair update:** code is now version 0.2.6. An 18-finding review round was
+> verified and 15 items fixed (4 bugs, 4 perf, 7 deletions/robustness) — read
+> [REPAIR_2026-11-21.md](REPAIR_2026-11-21.md) for what changed and the test evidence.
+> [REPAIR_2026-11-15.md](REPAIR_2026-11-15.md) covers the previous round. Version and test
+> counts below are historical.
 
 # ofVPN 项目交接说明
 

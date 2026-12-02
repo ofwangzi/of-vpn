@@ -115,7 +115,7 @@ Windows 11 客户端（Tauri + React）。动效服务信息：让状态变化�
 | --- | --- | --- | --- | --- |
 | **Decrypted Text** | 设置页、首次引导第 2 步的订阅令牌 | 点击「显示」后，掩码揭开为明文 | `animateOn="click"`，`clickMode="toggle"`，`sequential={true}`，`revealDirection="start"`，`effect="scramble"`，`speed={32}`，`maxIterations={8}`，`loop={false}`。`characters` 用令牌字符集（`A-Za-z0-9_-`），不要用默认的符号热闹盘。掩码态显示 `••••••••••••••••`。 | 减弱动效时直接切换掩码 / 明文。令牌只存在本机，动效过程不要写入日志或 Toast。 |
 | **Shiny Text** | 仅「连接中…」「测速中…」这两个进行中文案 | 一行很淡的高光扫过，表示过程未结束 | `trigger="loop"`，`speed={3.2}`，`shineWidth={36}`，`softness={0.9}`，`bands={1}`，`glow={0}`，`easing="smooth"`，`angle={120}`，`pauseOnHover={false}`。`color` 用 `--muted`，`shineColor` 用 `--text`。状态结束后立刻 `disabled` 或换成普通文字（「已连接」不加光泽）。 | 隐藏时停扫。不要用在标题、节点名或已完成状态上。 |
-| **Fade Content** | 完整窗口的页切换（首页 ⇄ 节点 ⇄ ISP ⇄ 设置） | 内容淡入，不做营销站式滚入 | **`trigger="mount"`**（不要用默认的 scroll）。`effect="fade"`，`blur={4}` 或 `false`，`duration={0.22}`（默认 1s 太慢），`ease="power2.out"`，`delay={0}`，`once={true}`。不要用 `dissolve / mist / pixel`。 | 依赖 `gsap`。减弱动效时跳过。侧栏导航本身不淡出，只换右侧内容。 |
+| **Fade Content** | 完整窗口的页切换（首页 ⇄ 节点 ⇄ ISP ⇄ 设置） | 内容淡入，不做营销站式滚入 | **`trigger="mount"`**（不要用默认的 scroll）。`effect="fade"`，`blur={4}` 或 `false`，`duration={0.22}`（默认 1s 太慢），`ease="power2.out"`，`delay={0}`，`once={true}`。不要用 `dissolve / mist / pixel`。 | 自研 `ui/PageFade.tsx`（CSS transition，0.2.6 起，gsap 已移除）。减弱动效时跳过。侧栏导航本身不淡出，只换右侧内容。 |
 
 ---
 
@@ -181,7 +181,7 @@ npx shadcn@latest add @react-bits/Orb-TS-TW
 npx shadcn@latest add @react-bits/MagicBento-TS-TW
 ```
 
-主要依赖：`motion@^12.23.12`、`@hugeicons/react`、`@hugeicons/core-free-icons`、`gsap@^3.13.0`（仅 Fade Content）。
+主要依赖：`motion@^12.23.12`、`@hugeicons/react`、`@hugeicons/core-free-icons`（gsap 已于 0.2.6 移除：Fade Content 改用自研 `ui/PageFade.tsx`，CSS transition）。
 
 ## 给全栈工程师的备注
 
@@ -203,6 +203,7 @@ npx shadcn@latest add @react-bits/MagicBento-TS-TW
 - Radar 扫描背景：不好看；测速改用 Call Chip + 行内逐个刷新的延迟。
 - Dot Grid 点阵背景、Aurora 流光、跟随光球的大面积淡渐变、Mica 透壁纸：第一轮背景方案都被否了。
 - 第二轮里的 Linear 顶光、Light Rays 光束、Arc 彩色窗框、Threads 细线：未选中。
+- AnimatedList、CallChip、GradualBlur（0.2.6 从源码删除）：正式版零引用、从未接入；列表用自绘行，测速进度用行内转圈。不要再加回来。
 
 ## 组件清单（原型实际使用）
 
