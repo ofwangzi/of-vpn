@@ -111,6 +111,7 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "CANNOT_CHANGE", msg: "这项不能这样改" },
     ErrorSpec { code: "NO_SUB_URL", msg: "没有订阅链接" },
     ErrorSpec { code: "NOT_SELF_SOURCE", msg: "只有自建 VPS 订阅可以查看链接" },
+    ErrorSpec { code: "IP_INFO_FAILED", msg: "查询归属失败，请检查网络后重试" },
     ErrorSpec { code: "REFRESH_KEPT_OLD", msg: "订阅里没有能用的线路，仍用之前的" },
     ErrorSpec { code: "OWN_NEEDS_URL", msg: "自己的订阅需要填写订阅链接" },
     ErrorSpec { code: "EMPTY_INPUT", msg: "请先粘贴订阅链接或线路链接" },

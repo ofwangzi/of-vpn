@@ -900,6 +900,26 @@ fn multiple_self_sources_are_distinct_and_reveal_is_self_only() {
 }
 
 #[test]
+fn probe_health_measures_three_targets_through_the_active_line() {
+    let d = tmp("health-probe");
+    let (ctl, _sink, _svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") { (200, "{}".into()) } else { (200, r#"{"delay":123}"#.into()) }
+    });
+    api.attach(&ctl);
+    ctl.lock().active = Some("One".into());
+    let h = ctl.probe_health().unwrap();
+    assert_eq!(h.line, "One");
+    assert_eq!(h.targets.len(), 3);
+    assert!(h.targets.iter().all(|t| t.ms == Some(123)), "{:?}", h.targets);
+    let reqs = api.requests.lock().unwrap();
+    for needle in ["gstatic", "cloudflare", "github"] {
+        assert!(reqs.iter().any(|r| r.contains(needle)), "{needle}");
+    }
+}
+
+#[test]
 fn connect_builds_service_valid_config() {
     let d = tmp("conn");
     let (ctl, sink, svc) = mk(&d);

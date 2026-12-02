@@ -128,6 +128,16 @@ fn reveal_own(c: State<'_, Ctl>) -> R<String> {
 fn reveal_source(c: State<'_, Ctl>, id: String) -> R<String> {
     c.reveal_source(&id)
 }
+
+#[tauri::command]
+fn probe_health(c: State<'_, Ctl>) -> R<ofvpn_client::ctl::UiHealth> {
+    c.probe_health()
+}
+
+#[tauri::command]
+fn lookup_ip_info(c: State<'_, Ctl>, ip: String) -> R<ofvpn_core::ipinfo::IpInfo> {
+    c.lookup_ip_info(&ip)
+}
 #[tauri::command]
 fn copy_source_url(c: State<'_, Ctl>, id: String) -> R<()> {
     c.copy_source_url(&id)
@@ -391,6 +401,8 @@ fn main() {
             set_source,
             reveal_own,
             reveal_source,
+            probe_health,
+            lookup_ip_info,
             copy_source_url,
             clear_subscription,
             select_node,

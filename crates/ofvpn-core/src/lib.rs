@@ -10,6 +10,7 @@
 //! * [`ipc`] — UI ⇄ elevated service protocol (named pipe on Windows).
 //! * [`clash`] — clash_api client (status, delay tests, node selection, traffic).
 //! * [`geo`] — node name → exit city/coordinates for the map.
+//! * [`ipinfo`] — optional, explicitly triggered IP registration lookup (api.ip.sb).
 //! * [`killswitch`] — kill-switch policy description (TUN strict_route + firewall plan).
 //! * [`traffic`] — takeover mode (TUN / system proxy / both) and the DNS presets (P0-2).
 //!
@@ -21,6 +22,7 @@ pub mod clash;
 pub mod clash_yaml;
 pub mod error;
 pub mod geo;
+pub mod ipinfo;
 pub mod ipc;
 pub mod killswitch;
 pub mod links;

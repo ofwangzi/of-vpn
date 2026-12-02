@@ -18,6 +18,8 @@ const COMMANDS: &[&str] = &[
     "set_source",
     "reveal_own",
     "reveal_source",
+    "probe_health",
+    "lookup_ip_info",
     "copy_source_url",
     "clear_subscription",
     "select_node",
