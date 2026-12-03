@@ -238,6 +238,31 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             "url": opts.urltest_url, "interval": opts.urltest_interval, "tolerance": opts.urltest_tolerance,
         }));
     }
+    // Named policy groups. Members are node tags (never `direct`); a fallback group is a plain
+    // selector whose order the client watchdog follows, while an auto group is a normal urltest.
+    for g in &opts.routing.groups {
+        let tag = format!("group-{}", g.id);
+        if tags.contains(&tag) {
+            return Err(Error::Invalid(format!("policy group tag {tag} collides with a node")));
+        }
+        for m in &g.members {
+            if !tags.contains(m) {
+                return Err(Error::Invalid(format!("policy group {} references missing node {m}", g.id)));
+            }
+        }
+        match g.kind {
+            rules::GroupKind::Auto => outbounds.push(json!({
+                "type": "urltest", "tag": tag, "outbounds": g.members,
+                "url": opts.urltest_url, "interval": opts.urltest_interval, "tolerance": opts.urltest_tolerance,
+            })),
+            rules::GroupKind::Fallback => outbounds.push(json!({
+                "type": "selector", "tag": tag, "outbounds": g.members,
+                "default": g.manual_member.clone().unwrap_or_else(|| g.members[0].clone()),
+                "interrupt_exist_connections": false,
+            })),
+        }
+        selector_members.push(Value::from(tag));
+    }
     selector_members.extend(tags.iter().cloned().map(Value::from));
     outbounds.push(json!({
         "type": "selector", "tag": TAG_PROXY, "outbounds": selector_members,

@@ -118,3 +118,13 @@ test('add, edit, delete, reorder', () => {
   assert.equal(summary({ cnDirect: false, rules: l }), '全局代理 · 2 条自定义规则');
   assert.equal(summary({ cnDirect: true, rules: [] }), '国内直连 · 没有自定义规则');
 });
+
+test('policy groups validate and rules may target them', () => {
+  const groups = [{ id: 'ai', name: 'AI 出口', type: 'fallback' as const, members: ['RAKsmart REALITY', 'RAKsmart Hy2'], manualMember: null }];
+  const routing = { cnDirect: true, groups, rules: [r('a', 'anthropic.com', { action: 'proxy', group: 'ai' })] };
+  assert.equal(validateRouting(routing), null);
+  assert.match(validateRouting({ ...routing, groups: [] })!, /策略组不存在/);
+  assert.match(validateRouting({ ...routing, rules: [r('a', 'anthropic.com', { action: 'direct', group: 'ai' })] })!, /只有「走代理」/);
+  assert.match(validateRouting({ ...routing, groups: [{ ...groups[0], members: [] }] })!, /需选择/);
+  assert.match(validateRouting({ ...routing, groups: [{ ...groups[0], manualMember: 'missing' }] })!, /固定成员/);
+});

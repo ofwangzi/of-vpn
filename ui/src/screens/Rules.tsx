@@ -19,11 +19,12 @@ function Locked({ label, hint, value }: { label: string; hint: string; value: st
   );
 }
 
-interface Draft { id: string | null; kind: RuleKind; value: string; action: RuleAction; note: string }
-const EMPTY: Draft = { id: null, kind: 'domainSuffix', value: '', action: 'direct', note: '' };
+interface Draft { id: string | null; kind: RuleKind; value: string; action: RuleAction; group: string | null; note: string }
+const EMPTY: Draft = { id: null, kind: 'domainSuffix', value: '', action: 'direct', group: null, note: '' };
 
 function RuleForm({ draft, setDraft, error, onSave, onCancel }: { draft: Draft; setDraft: (d: Draft) => void; error: string | null; onSave: () => void; onCancel: () => void }) {
-  const { t, rCtrl } = useApp();
+  const { t, rCtrl, routing } = useApp();
+  const groups = routing.groups ?? [];
   const sel = { size: 'sm' as const, radius: rCtrl, glideDuration: 200, popDuration: 180, accentColor: t.ok, surfaceColor: t.elevated, highlightColor: t.track, textColor: t.text };
   return (
     <form data-testid="rule-form" className="flex flex-col gap-2.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] p-3"
@@ -43,8 +44,10 @@ function RuleForm({ draft, setDraft, error, onSave, onCancel }: { draft: Draft; 
         </label>
         <label className="flex flex-col gap-1.5">
           <span className="text-[12px] text-[var(--muted)]">处理方式</span>
-          <GlideSelect {...sel} value={draft.action} onChange={v => setDraft({ ...draft, action: v as RuleAction })} menuWidth={120} ariaLabel="处理方式"
-            options={ACTIONS.map(a => ({ value: a, label: ACTION_LABEL[a] }))} />
+          <GlideSelect {...sel} value={draft.group ? `group:${draft.group}` : draft.action}
+            onChange={v => { const group = v.startsWith('group:') ? v.slice(6) : null; setDraft({ ...draft, group, action: group ? 'proxy' : v as RuleAction }); }}
+            menuWidth={180} ariaLabel="处理方式"
+            options={[...ACTIONS.map(a => ({ value: a, label: ACTION_LABEL[a] })), ...groups.map(g => ({ value: `group:${g.id}`, label: g.name }))]} />
         </label>
       </div>
       <label className="flex flex-col gap-1.5">
@@ -88,12 +91,12 @@ export default function Rules() {
     const n = normalizeValue(draft.kind, draft.action, draft.value);
     if ('error' in n) { setError(n.error); return; }
     const old = rules.find(r => r.id === draft.id);
-    const rule: UserRule = { id: draft.id ?? newId(), kind: draft.kind, value: n.value, action: draft.action, enabled: old?.enabled ?? true, note: draft.note.trim() };
+    const rule: UserRule = { id: draft.id ?? newId(), kind: draft.kind, value: n.value, action: draft.action, group: draft.group, enabled: old?.enabled ?? true, note: draft.note.trim() };
     const dup = rules.find(r => r.id !== rule.id && r.kind === rule.kind && r.value.toLowerCase() === rule.value.toLowerCase());
     if (dup) { setError('已经有一条一样的规则'); return; }
     if (await commit({ ...routing, rules: upsert(rules, rule) })) { setDraft(null); setError(null); }
   };
-  const edit = (r: UserRule) => { setDraft({ id: r.id, kind: r.kind, value: r.value, action: r.action, note: r.note }); setError(null); };
+  const edit = (r: UserRule) => { setDraft({ id: r.id, kind: r.kind, value: r.value, action: r.action, group: r.group ?? null, note: r.note }); setError(null); };
 
   return (
     <div className="flex flex-col gap-3 pb-4" data-testid="rules-page">
@@ -129,7 +132,7 @@ export default function Rules() {
                     <span className="shrink-0 rounded-[4px] bg-[var(--track)] px-1.5 py-0.5 text-[11.5px] text-[var(--muted)]">{KIND_LABEL[r.kind]}</span>
                     <span className="mono min-w-0 flex-1 truncate text-[13px]" title={r.value}>{r.value}</span>
                     {r.note && <span className="max-w-[140px] shrink truncate text-[12px] text-[var(--muted)]" title={r.note}>{r.note}</span>}
-                    <span className="shrink-0 text-[12.5px] font-semibold" style={{ color: ACTION_TONE[r.action] }}>{r.action === 'proxy' ? `走${out}` : ACTION_LABEL[r.action]}</span>
+                    <span className="shrink-0 text-[12.5px] font-semibold" style={{ color: ACTION_TONE[r.action] }}>{r.group ? (routing.groups ?? []).find(g => g.id === r.group)?.name ?? '策略组' : r.action === 'proxy' ? `走${out}` : ACTION_LABEL[r.action]}</span>
                     <span className="flex shrink-0 items-center">
                       <IconBtn label="上移" testid="rule-up" disabled={i === 0} onClick={() => commit({ ...routing, rules: move(rules, i, -1) })}><IUp /></IconBtn>
                       <IconBtn label="下移" testid="rule-down" disabled={i === rules.length - 1} onClick={() => commit({ ...routing, rules: move(rules, i, 1) })}><IDown /></IconBtn>

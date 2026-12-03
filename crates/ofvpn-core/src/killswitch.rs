@@ -53,6 +53,7 @@ pub fn audit_with(config: &Value, allow_lan: bool) -> Vec<String> {
         v.push("route.final does not resolve exclusively to tunnel outbounds".into());
     }
     v.extend(audit_routes(config));
+    v.extend(audit_groups(config));
     v.extend(audit_dns_routing(config));
     v.extend(audit_dns(config));
     v
@@ -298,6 +299,52 @@ pub fn audit_routes(config: &Value) -> Vec<String> {
                 } else if let Some(e) = rules::check_direct_matcher(k, val) {
                     v.push(format!("direct route rule {k}={val}: {e}"));
                 }
+            }
+        }
+    }
+    v
+}
+
+/// Policy groups may only contain tunnel outbounds, never `direct`/`block`, and every rule that
+/// targets a group must reference one that exists. This keeps a group from becoming a bypass.
+pub fn audit_groups(config: &Value) -> Vec<String> {
+    let mut v = Vec::new();
+    let outbounds: Vec<&Value> = config["outbounds"].as_array().into_iter().flatten().collect();
+    let graph = OutboundGraph::new(config);
+    let mut groups = std::collections::HashSet::new();
+    for o in &outbounds {
+        let tag = o["tag"].as_str().unwrap_or("");
+        if !tag.starts_with("group-") {
+            continue;
+        }
+        groups.insert(tag.to_string());
+        if !matches!(o["type"].as_str(), Some("selector" | "urltest")) {
+            v.push(format!("policy group {tag} has invalid type"));
+            continue;
+        }
+        let members: Vec<&str> = o["outbounds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if members.is_empty() || members.len() > 100 {
+            v.push(format!("policy group {tag} has invalid member count"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for m in &members {
+            if !seen.insert(*m) {
+                v.push(format!("policy group {tag} repeats member {m}"));
+            }
+            if !graph.tunnel(m, false) {
+                v.push(format!("policy group {tag} member {m} is not a tunnel outbound"));
+            }
+        }
+        if let Some(d) = o["default"].as_str() {
+            if !members.contains(&d) {
+                v.push(format!("policy group {tag} default {d} is not a member"));
+            }
+        }
+    }
+    for r in config["route"]["rules"].as_array().into_iter().flatten() {
+        if let Some(t) = r["outbound"].as_str() {
+            if t.starts_with("group-") && !groups.contains(t) {
+                v.push(format!("route rule targets missing policy group {t}"));
             }
         }
     }

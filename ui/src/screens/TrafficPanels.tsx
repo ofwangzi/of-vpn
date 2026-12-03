@@ -10,6 +10,7 @@ import { summary } from './rulesModel';
 import { IWarn } from '../ui/icons';
 import { Panel, Row } from '../ui/Win';
 import { ALLOW_LAN_ASK, CN_DNS, HIJACK_OFF_ASK, IPV6_OFF_NOTE, MODES, PROXY_ONLY_WARNING, REMOTE_DNS, REPAIR_ASK, validateCustomDns, validatePort, type DnsPreset } from './trafficModel';
+import GroupsPanel from './Groups';
 
 function Warn({ children, tone = 'warn', testid }: { children: React.ReactNode; tone?: 'warn' | 'bad'; testid?: string }) {
   const c = tone === 'bad' ? 'var(--bad)' : 'var(--warn)';
@@ -31,6 +32,7 @@ export function NetworkPage() {
         <ConnStatus />
       </div>
       <TrafficPanel />
+      <GroupsPanel />
       <Panel title="流量去向">
         <Row label="分流规则" hint={summary(routing)}>
           <button type="button" data-testid="open-rules" onClick={() => setPage('rules')} className="btn h-[32px] text-[12px]">管理规则</button>

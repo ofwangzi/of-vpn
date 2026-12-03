@@ -635,7 +635,7 @@ fn pinned_node_ips() {
 }
 
 fn urule(id: &str, kind: ofvpn_core::rules::RuleKind, value: &str, action: ofvpn_core::rules::RuleAction) -> ofvpn_core::rules::UserRule {
-    ofvpn_core::rules::UserRule { id: id.into(), kind, value: value.into(), action, enabled: true, note: String::new() }
+    ofvpn_core::rules::UserRule { id: id.into(), kind, value: value.into(), action, group: None, enabled: true, note: String::new() }
 }
 
 /// P0-1: user rules are inserted after the system rules and before 国内直连, in order; domain
@@ -654,7 +654,7 @@ fn user_rules_and_global_mode() {
         ofvpn_core::rules::UserRule { enabled: false, ..urule("f", Domain, "off.example", Direct) },
     ];
     let mut o = opts("1.14.4");
-    o.routing = Routing { cn_direct: true, rules: rules.clone() };
+    o.routing = Routing { cn_direct: true, rules: rules.clone(), groups: Vec::new() };
     let g = generate(&r.nodes, &o).unwrap();
     let c = &g.config;
     assert_eq!(audit(c), Vec::<String>::new());
@@ -699,7 +699,7 @@ fn user_rules_and_global_mode() {
 
     // ISP exit: a 代理 rule follows the ISP exit like final does
     let mut o2 = opts("1.14.4");
-    o2.routing = Routing { cn_direct: true, rules: vec![urule("b", Domain, "x.example", Proxy)] };
+    o2.routing = Routing { cn_direct: true, rules: vec![urule("b", Domain, "x.example", Proxy)], groups: Vec::new() };
     o2.isp_exit = Some(IspExit { enabled: true, protocol: "socks".into(), server: "203.0.113.9".into(), port: 1080, username: None, password: None });
     let g = generate(&r.nodes, &o2).unwrap();
     assert!(g.config["route"]["rules"].as_array().unwrap().contains(&json!({ "domain": ["x.example"], "outbound": "isp-exit" })));
@@ -1226,6 +1226,26 @@ fn third_party_cf_copies_are_generated_and_audited() {
     assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
     let auto = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "auto").unwrap();
     assert!(auto["outbounds"].as_array().unwrap().iter().any(|t| t.as_str().unwrap_or("").ends_with("-优选1")));
+}
+
+#[test]
+fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
+    use ofvpn_core::rules::{GroupKind, PolicyGroup};
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let member = nodes[0].name.clone();
+    let mut o = opts("1.14.4");
+    o.routing.groups.push(PolicyGroup {
+        id: "ai".into(), name: "AI 出口".into(), kind: GroupKind::Fallback,
+        members: vec![member.clone()], manual_member: None,
+    });
+    let g = generate(&nodes, &o).unwrap();
+    let group = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "group-ai").unwrap();
+    assert_eq!(group["type"], "selector");
+    assert_eq!(group["default"], member);
+    assert_eq!(group["interrupt_exist_connections"], false);
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    o.routing.groups[0].members.push("missing-node".into());
+    assert!(generate(&nodes, &o).is_err(), "dangling group member is rejected");
 }
 
 /// Manual smoke test against a **real** installed service (a pipe whose server is verified as the

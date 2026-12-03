@@ -63,9 +63,11 @@ export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | st
 /** P0-1 routing rules (settings.routing). Order = priority; first enabled match wins. */
 export type RuleKind = 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr' | 'processName' | 'processPath';
 export type RuleAction = 'direct' | 'proxy' | 'reject';
-export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; enabled: boolean; note: string }
+export type GroupKind = 'auto' | 'fallback';
+export interface PolicyGroup { id: string; name: string; type: GroupKind; members: string[]; manualMember: string | null }
+export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; group?: string | null; enabled: boolean; note: string }
 /** cnDirect = system rule 国内直连 (off = global mode). */
-export interface Routing { cnDirect: boolean; rules: UserRule[] }
+export interface Routing { cnDirect: boolean; rules: UserRule[]; groups?: PolicyGroup[] }
 /** P0-2 takeover mode (settings.traffic). proxyPort: loopback mixed listener (127.0.0.1 only). */
 export type TrafficMode = 'tun' | 'proxy' | 'both';
 export interface TrafficSettings { mode: TrafficMode; proxyPort: number; /** 允许局域网连接: 0.0.0.0 listener */ allowLan: boolean; /** IPv6 in the tunnel */ ipv6: boolean }
