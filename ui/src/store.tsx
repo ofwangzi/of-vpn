@@ -246,6 +246,9 @@ function useStore() {
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
   const revealSource = useCallback((id: string) => api.revealSource(id), []);
+  const selectGroupMember = useCallback(async (id: string, member: string) => (await call(api.selectGroupMember(id, member), '策略组没有切换')) !== undefined, [call]);
+  const resumeGroupAuto = useCallback(async (id: string) => (await call(api.resumeGroupAuto(id), '策略组没有恢复')) !== undefined, [call]);
+  const confirmGroupSwitch = useCallback(async (id: string, accept: boolean) => (await call(api.confirmGroupSwitch(id, accept), '操作没有生效')) !== undefined, [call]);
   const copySource = useCallback((id: string) => call(api.copySourceUrl(id)), [call]);
   const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k))) !== undefined, [call]);
   const clearSubscription = useCallback(() => call(api.clearSubscription()), [call]);
@@ -353,10 +356,10 @@ function useStore() {
     appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, visible,
-    sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource,
+    sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource, selectGroupMember, resumeGroupAuto, confirmGroupSwitch,
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
-    cfLines: st?.cfLines ?? [],
+    cfLines: st?.cfLines ?? [], groupStatus: st?.groupStatus ?? [],
     cfMode: st?.settings.cfMode ?? 'auto', setCfMode,
     linkOffer: st?.linkOffer ?? null, acceptLink, dismissLink,
     dnsFallbackOffer: st?.dnsFallbackOffer ?? null, answerDnsFallback,

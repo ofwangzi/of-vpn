@@ -39,6 +39,7 @@ export interface UiLog {
 /** 优选 IP, per line (mirrors ofvpn_client::ctl::UiCfLine). */
 export interface UiProbe { name: string; ms: number | null }
 export interface UiHealth { line: string; targets: UiProbe[] }
+export interface UiGroupStatus { id: string; current: string | null; state: 'ok' | 'manual' | 'pending' | 'dead' | string; pendingTo: string | null; fromIp: string | null; toIp: string | null }
 export interface IpInfo { ip: string; country?: string | null; city?: string | null; asn?: number | null; organization?: string | null }
 export interface UiCfLine {
   node: string; server: string; port: number;
@@ -102,6 +103,7 @@ export interface AppState {
   activeProfile: string | null;
   /** 优选 IP per line (own subscription only), most relevant first */
   cfLines: UiCfLine[];
+  groupStatus: UiGroupStatus[];
   /** third-party lines that would qualify but are never optimized */
   /** a deep link waiting for the user to confirm it; never imported by itself */
   linkOffer: LinkOffer | null;
@@ -154,6 +156,9 @@ export interface Api {
   revealSource(id: string): Promise<string>;
   probeHealth(): Promise<UiHealth>;
   lookupIpInfo(ip: string): Promise<IpInfo>;
+  selectGroupMember(id: string, member: string): Promise<void>;
+  resumeGroupAuto(id: string): Promise<void>;
+  confirmGroupSwitch(id: string, accept: boolean): Promise<void>;
   copySourceUrl(id: string): Promise<void>;
   clearSubscription(): Promise<void>;
   selectNode(id: string | null): Promise<void>;

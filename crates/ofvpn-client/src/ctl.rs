@@ -30,7 +30,7 @@ use ofvpn_core::{geo, Node};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -313,6 +313,27 @@ pub struct UiHealth {
     pub targets: Vec<UiProbe>,
 }
 
+/// Runtime state of one policy group (fallback groups in particular).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiGroupStatus {
+    pub id: String,
+    pub current: Option<String>,
+    /// ok | manual | pending | dead
+    pub state: String,
+    pub pending_to: Option<String>,
+    pub from_ip: Option<String>,
+    pub to_ip: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingGroupSwitch {
+    from: String,
+    to: String,
+    from_ip: Option<String>,
+    to_ip: Option<String>,
+}
+
 /// 优选 IP, per line: whether the feature can touch this line at all, whether it does right now,
 /// and what the last test measured. Eligibility is computed live from the node list (so it follows
 /// subscription changes); the numbers come from the last test and carry its timestamp.
@@ -426,6 +447,8 @@ pub struct AppState {
     pub active_profile: Option<String>,
     /// 优选 IP per line (own subscription only), most relevant first.
     pub cf_lines: Vec<UiCfLine>,
+    /// Runtime status of every policy group.
+    pub group_status: Vec<UiGroupStatus>,
     /// A `clash://` / `ofvpn://` link is waiting for the user to confirm it. Never imported by
     /// itself: it came from a web page.
     pub link_offer: Option<LinkOffer>,
@@ -498,6 +521,14 @@ struct Inner {
     /// Explicit original-tag results take precedence over possibly stale urltest history.
     /// Keep node identity and connection epoch so a replaced subscription cannot inherit them.
     node_delays: HashMap<String, (u64, Node, DelayProbe)>,
+    /// Policy-group watchdog state (runtime, reset with each connection epoch).
+    group_fails: HashMap<String, u32>,
+    group_current: HashMap<String, String>,
+    group_pending: HashMap<String, PendingGroupSwitch>,
+    group_dead: HashSet<String>,
+    /// Exit IP learned for a node while it was the globally active line; used to decide whether
+    /// a failover stays on the same public IP (unknown counts as "different").
+    node_exit_ips: HashMap<String, String>,
     /// What the connect is doing right now (解析节点地址 / 启动内核 / 接管流量); "" when not connecting.
     conn_stage: String,
     /// Speed-test progress: stage = nodes | latency | download; done/total of the current stage.
@@ -525,6 +556,18 @@ struct Inner {
     running_profile: Option<String>,
     proxy_drift: bool,
     repairing: bool,
+}
+
+impl Inner {
+    /// A new connection epoch invalidates every learned group fact: a pending prompt, fail
+    /// counters and exit IPs all describe a tunnel that no longer exists.
+    fn reset_group_runtime(&mut self) {
+        self.group_fails.clear();
+        self.group_current.clear();
+        self.group_pending.clear();
+        self.group_dead.clear();
+        self.node_exit_ips.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -1153,6 +1196,35 @@ impl Ctl {
             })
             .collect();
         let cf_lines = Self::cf_rows(&g, &nodes);
+        let group_status = g.settings.routing.groups.iter().map(|gr| {
+            let pending = g.group_pending.get(&gr.id);
+            let manual = gr.manual_member.clone();
+            // An auto group's real member is only known from the core (urltest); guessing the
+            // first member would show a line the tunnel is not using.
+            let first_if_fallback = (gr.kind == ofvpn_core::rules::GroupKind::Fallback)
+                .then(|| gr.members.first().cloned())
+                .flatten();
+            let current = manual.clone()
+                .or_else(|| g.group_current.get(&gr.id).cloned())
+                .or(first_if_fallback);
+            let state = if pending.is_some() {
+                "pending"
+            } else if manual.is_some() {
+                "manual"
+            } else if g.group_dead.contains(&gr.id) {
+                "dead"
+            } else {
+                "ok"
+            };
+            UiGroupStatus {
+                id: gr.id.clone(),
+                current,
+                state: state.into(),
+                pending_to: pending.map(|p| p.to.clone()),
+                from_ip: pending.and_then(|p| p.from_ip.clone()),
+                to_ip: pending.and_then(|p| p.to_ip.clone()),
+            }
+        }).collect();
         let mut settings = serde_json::to_value(&g.settings).unwrap_or(Value::Null);
         if let Some(o) = settings.as_object_mut() {
             for k in ["sources", "cfIps", "prevCfIps", "cfLines", "isp", "clipboardSeen", "profiles"] {
@@ -1198,6 +1270,7 @@ impl Ctl {
                 g.settings.active_profile().map(|p| p.id.clone())
             },
             cf_lines,
+            group_status,
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
             dns_fallback_offer: g.dns_fallback_offer.clone(),
         }
@@ -2261,6 +2334,7 @@ impl Ctl {
             // start_core fails before replacing it. A first connect invalidates any old monitor.
             if !retry {
                 g.gen += 1;
+                g.reset_group_runtime();
             }
             (retry, g.gen)
         };
@@ -2271,11 +2345,11 @@ impl Ctl {
             if let Err(e) = me.start_core(epoch) {
                 let u = user_error::classify_core(&e);
                 log::warn!("start_core {}: {}", u.code, u.detail);
-                me.lock().conn_stage = String::new();
                 let mut g = me.lock();
                 if g.gen != epoch || g.conn == "off" {
                     return;
                 }
+                g.conn_stage = String::new();
                 if retry {
                     g.conn = "down".into();
                     drop(g);
@@ -2476,6 +2550,7 @@ impl Ctl {
             // over a live tunnel (see `adopt_running_core`).
             g.settings.last_listen = Some(listen.clone());
             g.gen += 1;
+            g.reset_group_runtime();
             (g.gen, g.settings.clone())
         };
         self.save_settings(&settings);
@@ -2543,6 +2618,7 @@ impl Ctl {
             let mut g = self.lock();
             let applied = g.applied.clone();
             g.gen += 1;
+            g.reset_group_runtime();
             g.conn = "off".into();
             g.conn_stage = String::new();
             g.since = None;
@@ -2556,8 +2632,7 @@ impl Ctl {
         };
         self.emit();
         let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-        // A newer connect may already be queued. Its intent wins; this old disconnect must
-        // not stop it after waiting for the previous starter to leave the critical section.
+        // A newer connect may already be queued while the previous start cleans up.
         if self.lock().gen != epoch {
             return;
         }
@@ -2856,6 +2931,9 @@ impl Ctl {
                         }
                     }
                 }
+                if tick.is_multiple_of(2) {
+                    me.check_groups(gen, &clash);
+                }
                 // A switch (manual or failover) changes the exit: re-probe what websites see (FR07).
                 if active_changed && matches!(me.lock().conn.as_str(), "on" | "down") {
                     me.spawn_exit_ip(gen);
@@ -2943,7 +3021,10 @@ impl Ctl {
                 if let Some(ip) = me.probe_exit_once(&agent) {
                     let mut g = me.lock();
                     if g.gen == gen {
-                        g.exit_ip = Some(ip);
+                        g.exit_ip = Some(ip.clone());
+                        if let Some(a) = g.active.clone() {
+                            g.node_exit_ips.insert(a, ip);
+                        }
                     }
                     drop(g);
                     me.emit();
@@ -3175,6 +3256,261 @@ impl Ctl {
             msg: "查询归属失败，请检查网络后重试".into(),
             detail: "ipinfo lookup failed".into(),
         }))
+    }
+
+    /// User pins one member of a fallback group: the watchdog pauses for that group.
+    pub fn select_group_member(&self, id: &str, member: &str) -> Result<(), UserError> {
+        let (settings, tag) = {
+            let mut g = self.lock();
+            let gr = g.settings.routing.groups.iter_mut().find(|x| x.id == id)
+                .ok_or_else(|| code("CANNOT_CHANGE", "策略组不存在"))?;
+            if gr.kind != ofvpn_core::rules::GroupKind::Fallback {
+                return Err(code("CANNOT_CHANGE", "只有顺序回退组可以手动选线"));
+            }
+            if !gr.members.iter().any(|m| m == member) {
+                return Err(code("CANNOT_CHANGE", "这条线路不在策略组里"));
+            }
+            gr.manual_member = Some(member.to_string());
+            g.group_pending.remove(id);
+            g.group_dead.remove(id);
+            g.group_fails.remove(id);
+            g.group_current.insert(id.to_string(), member.to_string());
+            (g.settings.clone(), format!("group-{id}"))
+        };
+        self.save_settings(&settings);
+        let (clash, connected) = {
+            let g = self.lock();
+            (g.clash.clone(), matches!(g.conn.as_str(), "on" | "down"))
+        };
+        if let (Some(clash), true) = (clash, connected) {
+            let _ = clash.select(&tag, member);
+        }
+        self.emit();
+        Ok(())
+    }
+
+    /// Clears the pin and goes back to the first member (fallback resumes).
+    pub fn resume_group_auto(&self, id: &str) -> Result<(), UserError> {
+        let (settings, tag, first) = {
+            let mut g = self.lock();
+            let gr = g.settings.routing.groups.iter_mut().find(|x| x.id == id)
+                .ok_or_else(|| code("CANNOT_CHANGE", "策略组不存在"))?;
+            gr.manual_member = None;
+            let first = gr.members.first().cloned();
+            g.group_pending.remove(id);
+            g.group_dead.remove(id);
+            g.group_fails.remove(id);
+            if let Some(f) = &first {
+                g.group_current.insert(id.to_string(), f.clone());
+            }
+            (g.settings.clone(), format!("group-{id}"), first)
+        };
+        self.save_settings(&settings);
+        let (clash, connected) = {
+            let g = self.lock();
+            (g.clash.clone(), matches!(g.conn.as_str(), "on" | "down"))
+        };
+        if let (Some(clash), Some(f), true) = (clash, first, connected) {
+            let _ = clash.select(&tag, &f);
+        }
+        self.emit();
+        Ok(())
+    }
+
+    /// Answers a cross-IP failover prompt. Decline pins the current member (fallback paused)
+    /// instead of retrying every few seconds.
+    pub fn confirm_group_switch(&self, id: &str, accept: bool) -> Result<(), UserError> {
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let (p, clash, epoch) = {
+            let g = self.lock();
+            let Some(p) = g.group_pending.get(id).cloned() else { return Ok(()); };
+            (p, g.clash.clone(), g.gen)
+        };
+        let tag = format!("group-{id}");
+        if accept {
+            let clash = clash.ok_or_else(|| code("NOT_CONNECTED", "策略组所在的连接已断开"))?;
+            clash.select(&tag, &p.to).map_err(|e| {
+                log::warn!("policy group switch failed: {e}");
+                code("CANNOT_CHANGE", "内核未能切换策略组线路，请重试")
+            })?;
+            let mut g = self.lock();
+            if g.gen != epoch {
+                return Ok(());
+            }
+            g.group_pending.remove(id);
+            g.group_current.insert(id.to_string(), p.to.clone());
+            g.group_fails.remove(id);
+            g.group_dead.remove(id);
+            g.stats.add_failover(Failover { at: now_ms(), from: p.from.clone(), to: p.to.clone(), why: "策略组回退（已确认换出口 IP）".into() });
+            drop(g);
+            self.toast("已切换策略组出口", Some(format!("{} → {}", p.from, p.to)), "warn");
+        } else {
+            let settings = {
+                let mut g = self.lock();
+                if g.gen != epoch {
+                    return Ok(());
+                }
+                g.group_pending.remove(id);
+                if let Some(gr) = g.settings.routing.groups.iter_mut().find(|x| x.id == id) {
+                    gr.manual_member = Some(p.from.clone());
+                }
+                g.group_current.insert(id.to_string(), p.from.clone());
+                g.group_fails.remove(id);
+                g.settings.clone()
+            };
+            self.save_settings(&settings);
+            self.toast("已保持当前出口", Some(format!("策略组回退暂停，固定使用 {}", p.from)), "ok");
+        }
+        self.emit();
+        Ok(())
+    }
+
+    fn probe_ok(clash: &ClashClient, tag: &str, url: &str, timeout: u32) -> Result<bool, ()> {
+        match clash.proxy_delay(tag, url, timeout) {
+            Ok(ms) => Ok(ms > 0),
+            Err(ofvpn_core::error::Error::Http(ref m)) if m == "clash api HTTP 504" && clash.alive() => Ok(false),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Same public IP either from learned exit IPs or from an identical server address (REALITY
+    /// and Hy2 on one VPS). Unknown counts as different: the UI asks before changing exit IP.
+    fn same_exit_ip(g: &Inner, cur: &str, next: &str) -> bool {
+        if let (Some(a), Some(b)) = (g.node_exit_ips.get(cur), g.node_exit_ips.get(next)) {
+            if a == b {
+                return true;
+            }
+        }
+        if g.active.as_deref() == Some(cur) {
+            if let (Some(a), Some(b)) = (g.exit_ip.as_ref(), g.node_exit_ips.get(next)) {
+                if a == b {
+                    return true;
+                }
+            }
+        }
+        let nodes = Self::all_nodes(g);
+        let server = |name: &str| {
+            nodes.iter().find(|n| n.name == name).map(|n| n.server.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+        };
+        matches!((server(cur), server(next)), (Some(a), Some(b)) if a == b)
+    }
+
+    /// Every 6 s: for each unpinned fallback group, probe the current member on two targets.
+    /// Two consecutive dual failures move to the next member — automatically when the exit IP
+    /// stays the same, otherwise a pending switch waits for the user.
+    fn check_groups(&self, gen: u64, clash: &Arc<ClashClient>) {
+        enum Act {
+            Select(String),
+            Pending(PendingGroupSwitch),
+            Dead(String),
+        }
+        let groups: Vec<ofvpn_core::rules::PolicyGroup> = {
+            let g = self.lock();
+            if g.gen != gen || g.conn != "on" {
+                return;
+            }
+            g.settings.routing.groups.clone()
+        };
+        for gr in groups {
+            let tag = format!("group-{}", gr.id);
+            if gr.kind == ofvpn_core::rules::GroupKind::Auto {
+                // urltest owns the choice; mirror its current pick so the UI shows the real line.
+                if let Ok(Some(cur)) = clash.now(&tag) {
+                    let mut g = self.lock();
+                    if g.gen != gen {
+                        return;
+                    }
+                    g.group_current.insert(gr.id.clone(), cur);
+                }
+                continue;
+            }
+            if gr.manual_member.is_some() {
+                continue;
+            }
+            if self.lock().group_pending.contains_key(&gr.id) {
+                continue;
+            }
+            let current = match clash.now(&tag).ok().flatten().or_else(|| gr.members.first().cloned()) {
+                Some(c) => c,
+                None => continue,
+            };
+            let google = Self::probe_ok(clash, &current, PROBE_PRIMARY, 1500);
+            let cloudflare = Self::probe_ok(clash, &current, "https://cp.cloudflare.com/generate_204", 1500);
+            let failed = match (google, cloudflare) {
+                (Ok(a), Ok(b)) => !(a || b),
+                // Probe API failure says nothing about the line.
+                _ => continue,
+            };
+            let mut act = None;
+            {
+                let mut g = self.lock();
+                if g.gen != gen {
+                    return;
+                }
+                g.group_current.insert(gr.id.clone(), current.clone());
+                if failed {
+                    let fails = g.group_fails.entry(gr.id.clone()).or_insert(0);
+                    *fails += 1;
+                    if *fails >= 2 {
+                        let idx = gr.members.iter().position(|m| m == &current).unwrap_or(0);
+                        if idx + 1 >= gr.members.len() {
+                            if g.group_dead.insert(gr.id.clone()) {
+                                act = Some(Act::Dead(gr.name.clone()));
+                            }
+                        } else {
+                            let next = gr.members[idx + 1].clone();
+                            let from_ip = if g.active.as_deref() == Some(current.as_str()) {
+                                g.exit_ip.clone()
+                            } else {
+                                g.node_exit_ips.get(&current).cloned()
+                            };
+                            let to_ip = g.node_exit_ips.get(&next).cloned();
+                            if Self::same_exit_ip(&g, &current, &next) {
+                                g.group_fails.remove(&gr.id);
+                                g.group_current.insert(gr.id.clone(), next.clone());
+                                g.group_dead.remove(&gr.id);
+                                act = Some(Act::Select(next));
+                            } else {
+                                let p = PendingGroupSwitch { from: current.clone(), to: next.clone(), from_ip, to_ip };
+                                g.group_pending.insert(gr.id.clone(), p.clone());
+                                act = Some(Act::Pending(p));
+                            }
+                        }
+                    }
+                } else {
+                    g.group_fails.remove(&gr.id);
+                    g.group_dead.remove(&gr.id);
+                }
+            }
+            match act {
+                Some(Act::Select(next)) => {
+                    let _ = clash.select(&tag, &next);
+                    self.lock().stats.add_failover(Failover {
+                        at: now_ms(), from: current, to: next.clone(), why: "策略组回退（同出口 IP）".into(),
+                    });
+                    self.toast(&format!("策略组「{}」已回退", gr.name), Some(format!("切换到 {next}")), "warn");
+                    self.emit();
+                }
+                Some(Act::Pending(p)) => {
+                    self.toast(
+                        &format!("策略组「{}」需要确认切换出口 IP", gr.name),
+                        Some(format!(
+                            "{} → {}（{} → {}）",
+                            p.from, p.to,
+                            p.from_ip.clone().unwrap_or_else(|| "未知".into()),
+                            p.to_ip.clone().unwrap_or_else(|| "未知".into())
+                        )),
+                        "warn",
+                    );
+                    self.emit();
+                }
+                Some(Act::Dead(name)) => {
+                    self.toast(&format!("策略组「{name}」所有线路都不可用"), None, "bad");
+                    self.emit();
+                }
+                None => {}
+            }
+        }
     }
 
     /// Three fixed targets through the active line. A 504 means "this target is unreachable";
@@ -3446,6 +3782,7 @@ impl Ctl {
             let traffic = g.settings.traffic.clone();
             g.applied = Some(traffic.clone());
             g.gen += 1;
+            g.reset_group_runtime();
             (g.gen, traffic)
         };
         // Windows may have dropped our system proxy while the app was gone.

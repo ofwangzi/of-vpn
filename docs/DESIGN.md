@@ -278,12 +278,21 @@ to a space (tokens contain it); only `%XX` is.
   public DNS ranges) → public DoH/DoT (`rules::PUBLIC_DNS_NETS` ports 443/853 and
   `PUBLIC_DOH_HOSTS`) → proxy → **user rules** → rule_set geosite-cn/geoip-cn direct (system rule 国内直连, switchable) →
   (only with IP rules) resolve via dns-remote + IP rules again → final proxy / isp-exit. `auto_detect_interface: true`.
-* User routing rules (P0-1, `rules`, `settings.routing` = `{ cnDirect, rules[] }`):
+* User routing rules (P0-1, `rules`, `settings.routing` = `{ cnDirect, rules[], groups[] }`):
   * kinds: domain, domain suffix, domain keyword, IP/CIDR, process name, process path; actions
     直连 / 走代理 (= the same outbound as final, so it follows the ISP exit) / 拦截; enable flag;
     order = priority (first match wins); edited in 设置 → 分流规则 (add / edit / delete / move).
   * 国内直连 off = global mode: the CN route and DNS rules and the rule-set declarations are
     omitted; final stays proxy / isp-exit; groups never contain `direct` (audit unchanged).
+  * Policy groups (0.4.0, `groups[]`): named `{ id, name, type, members[], manualMember }`,
+    `type` = `fallback` (selector, client watchdog follows member order) or `auto` (urltest by
+    latency). A 走代理 rule may target a group (`group: <id>`); the emitted route outbound is
+    `group-<id>`, and DNS treats it like `proxy`. Groups are rule targets only — they are not
+    members of the global `proxy` selector. Members that were skipped this round (insecure,
+    ISP mode, renamed) drop out at generation; a group left with no available member is dropped
+    unless a rule still targets it, which fails the build. Group outbounds are audited
+    (`killswitch::audit_groups`): selector/urltest only, tunnel members, explicit default;
+    an `auto` group is urltest, so its members must stay secure.
   * domain rules are mirrored into DNS rules (after LAN/PTR NXDOMAIN, before geosite-cn):
     直连 → `dns-cn`, 走代理 → fakeip / `dns-remote` (a proxied CN domain is never resolved
     outside), 拦截 → NXDOMAIN.

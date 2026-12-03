@@ -90,6 +90,9 @@ const state: AppState = {
   nodeTest: null,
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
   profiles: [], activeProfile: null,
+  groupStatus: q.get('groupfail') === '1'
+    ? [{ id: 'ai', current: '洛杉矶 REALITY', state: 'pending', pendingTo: '东京 Hysteria2', fromIp: '149.28.202.220', toIp: '203.0.113.42' }]
+    : [{ id: 'ai', current: '洛杉矶 REALITY', state: 'ok', pendingTo: null, fromIp: null, toIp: null }],
   // 优选 IP fixtures: the CF WS/gRPC lines gain, REALITY / Hysteria2 cannot be re-fronted, and
   // one line got slower after 优选 (that happens — the page must not pretend otherwise).
   cfLines: [
@@ -329,6 +332,30 @@ export const api: Api = {
   probeHealth: async () => ({ line: state.selected ?? '自动选择',
     targets: [{ name: 'Google', ms: 186 }, { name: 'Cloudflare', ms: 187 }, { name: 'GitHub', ms: 204 }] }),
   lookupIpInfo: async ip => ({ ip, country: 'United States', city: 'Santa Clara', asn: 20473, organization: 'The Constant Company, LLC' }),
+  selectGroupMember: async (id, member) => {
+    const g = state.settings.routing.groups?.find(x => x.id === id);
+    if (g) g.manualMember = member;
+    const st = state.groupStatus.find(x => x.id === id);
+    if (st) { st.state = 'manual'; st.current = member; st.pendingTo = null; }
+    push();
+  },
+  resumeGroupAuto: async id => {
+    const g = state.settings.routing.groups?.find(x => x.id === id);
+    if (g) g.manualMember = null;
+    const st = state.groupStatus.find(x => x.id === id);
+    if (st) { st.state = 'ok'; st.current = g?.members[0] ?? st.current; st.pendingTo = null; }
+    push();
+  },
+  confirmGroupSwitch: async (id, accept) => {
+    const g = state.settings.routing.groups?.find(x => x.id === id);
+    const st = state.groupStatus.find(x => x.id === id);
+    if (st) {
+      if (accept) { st.state = 'ok'; st.current = st.pendingTo ?? st.current; }
+      else { st.state = 'manual'; if (g && st.current) g.manualMember = st.current; }
+      st.pendingTo = null;
+    }
+    push();
+  },
   revealSource: async id => { const s = state.sources.find(x => x.id === id); if (!s || !s.own) throw { code: 'NOT_SELF_SOURCE', msg: '不是自建订阅' }; return 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9'; },
   copySourceUrl: async () => {},
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },

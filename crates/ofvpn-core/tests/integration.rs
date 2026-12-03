@@ -1230,7 +1230,7 @@ fn third_party_cf_copies_are_generated_and_audited() {
 
 #[test]
 fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
-    use ofvpn_core::rules::{GroupKind, PolicyGroup};
+    use ofvpn_core::rules::{GroupKind, PolicyGroup, RuleAction, RuleKind, UserRule};
     let nodes = parse_subscription(PLAIN).unwrap().nodes;
     let member = nodes[0].name.clone();
     let mut o = opts("1.14.4");
@@ -1239,13 +1239,37 @@ fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
         members: vec![member.clone()], manual_member: None,
     });
     let g = generate(&nodes, &o).unwrap();
-    let group = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "group-ai").unwrap();
+    let outbounds = g.config["outbounds"].as_array().unwrap();
+    let group = outbounds.iter().find(|x| x["tag"] == "group-ai").unwrap();
     assert_eq!(group["type"], "selector");
     assert_eq!(group["default"], member);
     assert_eq!(group["interrupt_exist_connections"], false);
+    let proxy = outbounds.iter().find(|x| x["tag"] == "proxy").unwrap();
+    assert!(
+        !proxy["outbounds"].as_array().unwrap().iter().any(|t| t == "group-ai"),
+        "a group is a rule target, not a selectable global line"
+    );
     assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+
+    // A member that was skipped this round (renamed, filtered) drops out instead of bricking
+    // the whole connect.
     o.routing.groups[0].members.push("missing-node".into());
-    assert!(generate(&nodes, &o).is_err(), "dangling group member is rejected");
+    let g = generate(&nodes, &o).unwrap();
+    let group = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "group-ai").unwrap();
+    assert_eq!(group["outbounds"].as_array().unwrap().len(), 1);
+    assert_eq!(group["outbounds"][0], member);
+    assert!(audit(&g.config).is_empty());
+
+    // A group left with no available member is dropped; it only fails the build while a rule
+    // still targets it (a hand-edited settings file must not panic or ship a dangling route).
+    o.routing.groups[0].members = vec!["missing-node".into()];
+    let g = generate(&nodes, &o).unwrap();
+    assert!(g.config["outbounds"].as_array().unwrap().iter().all(|x| x["tag"] != "group-ai"));
+    o.routing.rules.push(UserRule {
+        id: "r1".into(), kind: RuleKind::DomainSuffix, value: "anthropic.com".into(),
+        action: RuleAction::Proxy, group: Some("ai".into()), enabled: true, note: String::new(),
+    });
+    assert!(generate(&nodes, &o).is_err(), "a rule targeting a group with no available member is rejected");
 }
 
 /// Manual smoke test against a **real** installed service (a pipe whose server is verified as the

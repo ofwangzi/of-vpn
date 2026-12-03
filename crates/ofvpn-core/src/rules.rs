@@ -444,6 +444,9 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
             }
         }
         let manual_member = g.manual_member.as_ref().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        if manual_member.is_some() && g.kind == GroupKind::Auto {
+            return Err(format!("策略组 {}：自动组不能固定成员", name));
+        }
         if manual_member.as_ref().is_some_and(|m| !g.members.iter().any(|x| x.trim() == m)) {
             return Err(format!("策略组 {}：固定成员不在组内", name));
         }
@@ -559,7 +562,8 @@ pub fn dns_rules(rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &st
                 out.push(json!({ k: v.clone(), "query_type": ["A", "AAAA"], "server": fakeip }));
                 out.push(json!({ k: v, "server": remote_dns }));
             }
-            RuleAction::Reject => out.push(json!({ k: v, "action": "predefined", "rcode": "NXDOMAIN" })),        }
+            RuleAction::Reject => out.push(json!({ k: v, "action": "predefined", "rcode": "NXDOMAIN" })),
+        }
     }
     out
 }
@@ -776,8 +780,12 @@ mod tests {
         bad = routing.clone();
         bad.rules[0].action = Direct;
         assert!(validate(&bad).is_err());
-        bad = routing;
+        bad = routing.clone();
         bad.groups[0].manual_member = Some("not in group".into());
         assert!(validate(&bad).is_err());
+        bad = routing;
+        bad.groups[0].kind = GroupKind::Auto;
+        bad.groups[0].manual_member = Some("RAKsmart Hy2".into());
+        assert!(validate(&bad).is_err(), "auto groups pick by latency, a pin is meaningless");
     }
 }

@@ -68,11 +68,12 @@ fn logs_are_asked_from_the_service() {
 
 #[test]
 fn cancelled_start_cannot_stop_the_next_connection() {
-    use std::sync::Condvar;
+    use std::sync::{Condvar, mpsc};
     struct Gated {
         service: RunningSvc,
         first: (Mutex<bool>, Condvar),
         starts: AtomicUsize,
+        next_start: mpsc::Sender<()>,
         trace: Mutex<Vec<&'static str>>,
     }
     impl CoreBackend for Gated {
@@ -85,6 +86,8 @@ fn cancelled_start_cannot_stop_the_next_connection() {
                         let (lock, cv) = &self.first;
                         let mut released = lock.lock().unwrap();
                         while !*released { released = cv.wait(released).unwrap(); }
+                    } else {
+                        let _ = self.next_start.send(());
                     }
                     Ok(response)
                 }
@@ -99,9 +102,10 @@ fn cancelled_start_cannot_stop_the_next_connection() {
         fn install(&self) -> Result<(), String> { Ok(()) }
     }
     let d = tmp("cancelled-start");
+    let (next_start_tx, next_start_rx) = mpsc::channel();
     let service = Arc::new(Gated {
         service: RunningSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]), status: Mutex::new(CoreStatus::default()), install: Mutex::new(Ok(())), installs: AtomicUsize::new(0) },
-        first: (Mutex::new(false), Condvar::new()), starts: AtomicUsize::new(0), trace: Mutex::new(vec![]),
+        first: (Mutex::new(false), Condvar::new()), starts: AtomicUsize::new(0), next_start: next_start_tx, trace: Mutex::new(vec![]),
     });
     let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
         Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) }, service.clone(), Arc::new(Sink::default()));
@@ -112,12 +116,14 @@ fn cancelled_start_cannot_stop_the_next_connection() {
     let old_disconnect = { let ctl = ctl.clone(); std::thread::spawn(move || ctl.disconnect()) };
     wait_for("disconnect intent is visible", || ctl.state().conn == "off");
     ctl.connect();
+    let started_early = next_start_rx.recv_timeout(Duration::from_secs(3)).is_ok();
     {
         let (lock, cv) = &service.first;
         *lock.lock().unwrap() = true;
         cv.notify_all();
     }
     old_disconnect.join().unwrap();
+    assert!(!started_early, "new Start must wait until the old Start can clean up");
     wait_for("new connection is on", || ctl.state().conn == "on");
     assert!(service.service.status.lock().unwrap().running);
     assert_eq!(*service.trace.lock().unwrap(), ["start", "stop", "start"], "old cleanup must precede the new Start");
@@ -318,7 +324,7 @@ fn test_nodes_only_measures_the_requested_original_tag() {
     let (ctl, sink, svc) = mk(&d);
     ctl.import("trojan://dummy@198.51.100.9:443#One / A\ntrojan://dummy@198.51.100.10:443#Two", false, None).unwrap();
     let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /version ") { (200, "{}".into()) }
+        if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) }
         else { (200, r#"{"delay":42}"#.into()) }
     });
     api.attach(&ctl);
@@ -375,7 +381,7 @@ fn test_nodes_all_uses_eight_workers_and_excludes_skipped_lines() {
     let api = NodeTestApi::new({
         let (gate, active, peak) = (gate.clone(), active.clone(), peak.clone());
         move |request| {
-            if request.starts_with("GET /version ") { return (200, "{}".into()); }
+            if request.starts_with("GET /version ") { return (200, r#"{"version":"1.14.4"}"#.into()); }
             let n = active.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(n, Ordering::SeqCst);
             started.send(()).unwrap();
@@ -421,7 +427,7 @@ fn test_nodes_cancel_keeps_completed_results_and_leaves_pending_nodes_unchanged(
     let api = NodeTestApi::new({
         let gate = gate.clone();
         move |request| {
-            if request.starts_with("GET /version ") { return (200, "{}".into()); }
+            if request.starts_with("GET /version ") { return (200, r#"{"version":"1.14.4"}"#.into()); }
             if !request.starts_with("GET /proxies/Line0/delay?") { await_node_test_gate(&gate); }
             (200, r#"{"delay":28}"#.into())
         }
@@ -455,7 +461,7 @@ fn test_nodes_failed_line_clears_old_success_including_optimized_copies() {
         let (ctl, sink, _) = mk(&d);
         ctl.import("trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Other", false, None).unwrap();
         let api = NodeTestApi::new(move |request| {
-            if request.starts_with("GET /version ") { (200, "{}".into()) }
+            if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) }
             else { (status, body.into()) }
         });
         api.attach(&ctl);
@@ -492,7 +498,7 @@ fn test_nodes_second_target_separates_blocked_site_from_dead_line() {
         ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
         let api = NodeTestApi::new(move |request| {
             if request.starts_with("GET /version ") {
-                (200, "{}".into())
+                (200, r#"{"version":"1.14.4"}"#.into())
             } else if request.contains("gstatic") {
                 (504, r#"{"message":"timeout"}"#.into())
             } else {
@@ -519,7 +525,7 @@ fn disabled_fallback_reports_line_failure_without_a_second_probe() {
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
     ctl.lock().settings.node_test_fallback = String::new();
     let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /version ") { (200, "{}".into()) } else { (504, r#"{"message":"timeout"}"#.into()) }
+        if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) } else { (504, r#"{"message":"timeout"}"#.into()) }
     });
     api.attach(&ctl);
     ctl.test_nodes(Some("One".into())).unwrap();
@@ -537,7 +543,7 @@ fn fallback_api_error_stops_the_round_and_keeps_previous_results() {
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
     let api = NodeTestApi::new(|request| {
         if request.starts_with("GET /version ") {
-            (200, "{}".into())
+            (200, r#"{"version":"1.14.4"}"#.into())
         } else if request.contains("gstatic") {
             (504, r#"{"message":"timeout"}"#.into())
         } else {
@@ -566,7 +572,7 @@ fn test_nodes_api_errors_stop_without_marking_all_lines_dead() {
         let links = (0..10).map(|i| format!("trojan://dummy@198.51.100.{}:443#Line{i}", i + 1)).collect::<Vec<_>>();
         ctl.import(&links.join("\n"), false, None).unwrap();
         let api = NodeTestApi::new(move |request| {
-            if request.starts_with("GET /version ") { (version_status, "{}".into()) }
+            if request.starts_with("GET /version ") { (version_status, if version_status == 200 { r#"{"version":"1.14.4"}"#.into() } else { "{}".into() }) }
             else { (status, body.into()) }
         });
         api.attach(&ctl);
@@ -900,12 +906,60 @@ fn multiple_self_sources_are_distinct_and_reveal_is_self_only() {
 }
 
 #[test]
+fn group_pin_resume_and_cross_ip_confirmation_are_explicit() {
+    let d = tmp("group-watchdog");
+    let (ctl, _sink, _svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#A
+trojan://dummy@198.51.100.10:443#B
+trojan://dummy@198.51.100.9:8443#C", false, None).unwrap();
+    ctl.set_settings(&json!({"routing": {"cnDirect": true, "rules": [], "groups": [
+        {"id": "ai", "name": "AI 出口", "type": "fallback", "members": ["A", "B"], "manualMember": null}
+    ]}})).unwrap();
+    ctl.select_group_member("ai", "B").unwrap();
+    let st = ctl.state();
+    assert_eq!(st.group_status[0].state, "manual");
+    assert_eq!(st.group_status[0].current.as_deref(), Some("B"));
+    assert_eq!(ctl.lock().settings.routing.groups[0].manual_member.as_deref(), Some("B"));
+    ctl.resume_group_auto("ai").unwrap();
+    let st = ctl.state();
+    assert_eq!(st.group_status[0].state, "ok");
+    assert_eq!(st.group_status[0].current.as_deref(), Some("A"));
+    {
+        let mut g = ctl.lock();
+        g.group_pending.insert("ai".into(), PendingGroupSwitch {
+            from: "A".into(), to: "B".into(), from_ip: Some("203.0.113.1".into()), to_ip: Some("203.0.113.2".into()),
+        });
+    }
+    let st = ctl.state();
+    assert_eq!(st.group_status[0].state, "pending");
+    assert_eq!(st.group_status[0].pending_to.as_deref(), Some("B"));
+    let reject_switch = NodeTestApi::new(|_| (503, "{}".into()));
+    reject_switch.attach(&ctl);
+    assert!(ctl.confirm_group_switch("ai", true).is_err());
+    assert_eq!(ctl.state().group_status[0].pending_to.as_deref(), Some("B"));
+    assert_eq!(ctl.state().group_status[0].current.as_deref(), Some("A"));
+    let accept_switch = NodeTestApi::new(|_| (204, String::new()));
+    accept_switch.attach(&ctl);
+    ctl.confirm_group_switch("ai", true).unwrap();
+    let st = ctl.state();
+    assert_eq!(st.group_status[0].state, "ok");
+    assert_eq!(st.group_status[0].current.as_deref(), Some("B"));
+    // same server address counts as the same exit IP; different servers do not
+    let (same_server, different) = {
+        let g = ctl.lock();
+        (Ctl::same_exit_ip(&g, "A", "C"), Ctl::same_exit_ip(&g, "A", "B"))
+    };
+    assert!(same_server, "same server address counts as the same exit IP");
+    assert!(!different, "different servers need confirmation");
+}
+
+#[test]
 fn probe_health_measures_three_targets_through_the_active_line() {
     let d = tmp("health-probe");
     let (ctl, _sink, _svc) = mk(&d);
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
     let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /version ") { (200, "{}".into()) } else { (200, r#"{"delay":123}"#.into()) }
+        if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) } else { (200, r#"{"delay":123}"#.into()) }
     });
     api.attach(&ctl);
     ctl.lock().active = Some("One".into());

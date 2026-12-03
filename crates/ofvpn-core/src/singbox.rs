@@ -240,28 +240,33 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     }
     // Named policy groups. Members are node tags (never `direct`); a fallback group is a plain
     // selector whose order the client watchdog follows, while an auto group is a normal urltest.
+    // Members skipped this round (insecure, ISP mode, renamed) drop out of the group; a group
+    // left empty only fails the build when a route rule still targets it.
+    let group_targets: std::collections::HashSet<&str> =
+        opts.routing.rules.iter().filter_map(|r| r.group.as_deref()).collect();
     for g in &opts.routing.groups {
         let tag = format!("group-{}", g.id);
         if tags.contains(&tag) {
             return Err(Error::Invalid(format!("policy group tag {tag} collides with a node")));
         }
-        for m in &g.members {
-            if !tags.contains(m) {
-                return Err(Error::Invalid(format!("policy group {} references missing node {m}", g.id)));
+        let available: Vec<String> = g.members.iter().filter(|m| tags.contains(*m)).cloned().collect();
+        if available.is_empty() {
+            if group_targets.contains(g.id.as_str()) {
+                return Err(Error::Invalid(format!("policy group {} has no available member", g.id)));
             }
+            continue;
         }
         match g.kind {
             rules::GroupKind::Auto => outbounds.push(json!({
-                "type": "urltest", "tag": tag, "outbounds": g.members,
+                "type": "urltest", "tag": tag, "outbounds": available,
                 "url": opts.urltest_url, "interval": opts.urltest_interval, "tolerance": opts.urltest_tolerance,
             })),
             rules::GroupKind::Fallback => outbounds.push(json!({
-                "type": "selector", "tag": tag, "outbounds": g.members,
-                "default": g.manual_member.clone().unwrap_or_else(|| g.members[0].clone()),
+                "type": "selector", "tag": tag, "outbounds": available,
+                "default": g.manual_member.clone().filter(|m| available.contains(m)).unwrap_or_else(|| available[0].clone()),
                 "interrupt_exist_connections": false,
             })),
         }
-        selector_members.push(Value::from(tag));
     }
     selector_members.extend(tags.iter().cloned().map(Value::from));
     outbounds.push(json!({

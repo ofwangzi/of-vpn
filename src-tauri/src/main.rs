@@ -138,6 +138,21 @@ fn probe_health(c: State<'_, Ctl>) -> R<ofvpn_client::ctl::UiHealth> {
 fn lookup_ip_info(c: State<'_, Ctl>, ip: String) -> R<ofvpn_core::ipinfo::IpInfo> {
     c.lookup_ip_info(&ip)
 }
+
+#[tauri::command]
+fn select_group_member(c: State<'_, Ctl>, id: String, member: String) -> R<()> {
+    c.select_group_member(&id, &member)
+}
+
+#[tauri::command]
+fn resume_group_auto(c: State<'_, Ctl>, id: String) -> R<()> {
+    c.resume_group_auto(&id)
+}
+
+#[tauri::command]
+fn confirm_group_switch(c: State<'_, Ctl>, id: String, accept: bool) -> R<()> {
+    c.confirm_group_switch(&id, accept)
+}
 #[tauri::command]
 fn copy_source_url(c: State<'_, Ctl>, id: String) -> R<()> {
     c.copy_source_url(&id)
@@ -403,6 +418,9 @@ fn main() {
             reveal_source,
             probe_health,
             lookup_ip_info,
+            select_group_member,
+            resume_group_auto,
+            confirm_group_switch,
             copy_source_url,
             clear_subscription,
             select_node,

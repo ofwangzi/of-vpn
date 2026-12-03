@@ -191,6 +191,8 @@ button:focus-visible, [role="button"]:focus-visible, [role="switch"]:focus-visib
 }
 .btn:hover { background: var(--elevated); }
 .btn:disabled { opacity: 0.4; }
+/* Row actions keep one outer size no matter the label (收起 / 测延迟 / 测试整组). */
+.btn-fixed { width: 80px; padding: 0; }
 .btn-accent {
   height: 32px;
   padding: 0 12px;
