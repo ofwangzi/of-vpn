@@ -4,6 +4,24 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- **命名策略组。** 连接与分流新增「策略组」：可建「顺序回退」（按成员顺序使用）与「自动选最快」
+  （组内按延迟）两类组；分流规则的目标可选组，DNS 仍走隧道解析。生成器与审计会拒绝空组、
+  悬空成员和引用不存在的组，组内只允许隧道线路。
+- **顺序回退监控。** 每 6 秒对当前成员做 Google + Cloudflare 双目标探测，连续 2 次都失败才切下一条；
+  相同出口 IP（同一台 VPS 或已记录相同 IP）自动切换，跨 IP 或 IP 未知时暂停并在策略组行提示
+  旧/新 IP，确认后才切换。切换只影响新连接，不打断已有会话。
+- **手动固定。** 在策略组里选择「固定某条线路」会暂停自动回退；选回「自动回退」恢复，并回到首选。
+  所有线路都失败时停在最后一条并标记「全部不可用」，不循环抖动。
+
+### Changed
+
+- 「AI 出口」可先按模板建组，再勾选 RAKsmart 的 REALITY/Hy2 等线路并排序，不硬编码节点名。
+- 节点页与策略组的行内操作按钮统一为固定尺寸（80×32），标签字数变化不再改变按钮宽度。
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

@@ -141,19 +141,19 @@ export default function Nodes() {
                 {copies.length > 0 ? (
                   <button type="button" onClick={() => testNodes(`group:${n.name}`)} disabled={n.skipped || !connected || busy}
                     aria-label={`测试 ${n.name} 整组`}
-                    className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test-group">
+                    className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test-group">
                     测整组
                   </button>
                 ) : (
                   <button type="button" onClick={() => testNodes(n.id)} disabled={n.skipped || !connected || busy}
                     aria-label={`测试延迟：${n.name || n.city}`}
-                    className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
+                    className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
                     测延迟
                   </button>
                 )}
                 {copies.length > 0 && (
                   <button type="button" onClick={toggleCopies} aria-expanded={open} data-testid="node-copies-toggle"
-                    className="btn mr-[4px] h-[28px] shrink-0 text-[12px]">{open ? '收起' : `优选 ${copies.length}`}</button>
+                    className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px]">{open ? '收起' : `优选 ${copies.length}`}</button>
                 )}
               </div>
               {open && copies.map(c => {
@@ -177,7 +177,7 @@ export default function Nodes() {
                     </button>
                     <button type="button" onClick={() => testNodes(c.id)} disabled={c.skipped || !connected || busy}
                       aria-label={`测试延迟：${c.name}`}
-                      className="btn mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-copy-test">
+                      className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-copy-test">
                       测延迟
                     </button>
                   </div>

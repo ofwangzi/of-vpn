@@ -124,6 +124,11 @@ pub fn audit_outbounds(config: &Value) -> Vec<String> {
         if tag == TAG_AUTO && (ty != "urltest" || !graph.tunnel(tag, true)) {
             errors.push("group auto contains an insecure, direct, unknown or cyclic outbound".into());
         }
+        // An auto policy group is an urltest too: its members must stay secure or it would
+        // silently select a skip-verify line.
+        if tag.starts_with("group-") && ty == "urltest" && !graph.tunnel(tag, true) {
+            errors.push(format!("group {tag} contains an insecure, direct, unknown or cyclic outbound"));
+        }
         if ty == "selector" {
             let default = o["default"].as_str();
             if !default.is_some_and(|d| o["outbounds"].as_array().is_some_and(|m| m.iter().any(|x| x == d))) {
@@ -314,14 +319,12 @@ pub fn audit_groups(config: &Value) -> Vec<String> {
     let mut groups = std::collections::HashSet::new();
     for o in &outbounds {
         let tag = o["tag"].as_str().unwrap_or("");
-        if !tag.starts_with("group-") {
+        // A node may legitimately be *named* "group-…"; only selector/urltest outbounds are
+        // policy groups (node outbounds are tunnels, not groups).
+        if !tag.starts_with("group-") || !matches!(o["type"].as_str(), Some("selector" | "urltest")) {
             continue;
         }
         groups.insert(tag.to_string());
-        if !matches!(o["type"].as_str(), Some("selector" | "urltest")) {
-            v.push(format!("policy group {tag} has invalid type"));
-            continue;
-        }
         let members: Vec<&str> = o["outbounds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if members.is_empty() || members.len() > 100 {
             v.push(format!("policy group {tag} has invalid member count"));

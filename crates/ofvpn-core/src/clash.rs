@@ -220,10 +220,19 @@ impl ClashClient {
         self.agent.get(&format!("{}{}", self.base, path)).set("Authorization", &self.auth()).call().map_err(map_err)
     }
 
+    /// A real core answers `/version` with `{"version": …}`. Requiring that field (not just any
+    /// 2xx) keeps a foreign listener squatting the loopback port from passing as alive — the
+    /// 504-means-line-dead reading in `probe_ok` depends on this answer being genuine.
     pub fn alive(&self) -> bool {
-        self.agent.get(&format!("{}/version", self.base))
+        self.agent
+            .get(&format!("{}/version", self.base))
             .timeout(Duration::from_millis(500))
-            .set("Authorization", &self.auth()).call().is_ok()
+            .set("Authorization", &self.auth())
+            .call()
+            .ok()
+            .and_then(|r| r.into_json::<serde_json::Value>().ok())
+            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| !s.is_empty()))
+            .unwrap_or(false)
     }
 
     /// Currently selected member of a group (selector `proxy` or urltest `auto`).

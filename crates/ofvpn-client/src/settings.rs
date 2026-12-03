@@ -369,6 +369,15 @@ impl Settings {
             }
         }
         self.sources.sort_by_key(|m| !m.is_own());
+        // A hand-edited / older file can pin a member an auto group cannot honour (urltest picks
+        // by latency) or a member that is no longer in the group.
+        for g in &mut self.routing.groups {
+            let valid = g.kind == ofvpn_core::rules::GroupKind::Fallback
+                && g.manual_member.as_ref().is_some_and(|m| g.members.iter().any(|x| x == m));
+            if !valid {
+                g.manual_member = None;
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
