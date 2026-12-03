@@ -5,6 +5,7 @@ use ofvpn_core::ipc::CoreStatus;
 use ofvpn_core::killswitch;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,6 +41,8 @@ pub struct SupervisorConfig {
 pub struct Pins {
     core: std::fs::File,
     _rules: Vec<std::fs::File>,
+    rule_paths: BTreeSet<PathBuf>,
+    version: String,
 }
 
 fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
@@ -330,12 +333,22 @@ impl Supervisor {
         }
     }
 
+    fn rule_paths(config: &Value) -> BTreeSet<PathBuf> {
+        config["route"]["rule_set"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|rs| rs["path"].as_str().map(PathBuf::from))
+            .collect()
+    }
+
     /// Opens and pins the core binary and every rule set `config` references, checking each
     /// hash through the pinned handle. See [`Pins`].
     pub fn pin(&self, config: &Value) -> Result<Pins, String> {
         let mut core = open_pinned(&self.cfg.singbox).map_err(|e| format!("cannot read core binary ({})", e.kind()))?;
         Self::check_core(&mut core, &self.cfg.expected_sha256)?;
         let mut rules = Vec::new();
+        let mut rule_paths = BTreeSet::new();
         for rs in config["route"]["rule_set"].as_array().into_iter().flatten() {
             let p = Path::new(rs["path"].as_str().unwrap_or(""));
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -347,9 +360,10 @@ impl Supervisor {
             if !got.eq_ignore_ascii_case(want) {
                 return Err(format!("rule set {name} sha256 mismatch — refusing to run"));
             }
+            rule_paths.insert(p.to_path_buf());
             rules.push(f);
         }
-        Ok(Pins { core, _rules: rules })
+        Ok(Pins { core, _rules: rules, rule_paths, version: String::new() })
     }
 
     fn check_core(core: &mut std::fs::File, want: &str) -> Result<(), String> {
@@ -478,9 +492,20 @@ impl Supervisor {
         validate_config(&config, &self.cfg.rules_dir, allow_lan)?;
         self.check_install_dir()?;
         let was_wanted = self.inner.lock().unwrap().status.wanted || self.kill_switch_armed();
-        // From here until the core is stopped, the verified files cannot be swapped.
-        let pins = self.pin(&config)?;
-        let version = self.version(&pins)?;
+        // 热重启若二进制与规则集路径集合未变且仍持有未关闭的锁句柄，直接复用已验证的 Pins 与版本号
+        let want_paths = Self::rule_paths(&config);
+        let reused_version = {
+            let g = self.inner.lock().unwrap();
+            g.pins.as_ref().filter(|p| p.rule_paths == want_paths).map(|p| p.version.clone())
+        };
+        let (fresh_pins, version) = if let Some(v) = reused_version {
+            (None, v)
+        } else {
+            let mut p = self.pin(&config)?;
+            let v = self.version(&p)?;
+            p.version = v.clone();
+            (Some(p), v)
+        };
         std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| format!("work dir: {e}"))?;
         let staged = self.cfg.work_dir.join("config.check.json");
         std::fs::write(&staged, serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?)
@@ -533,6 +558,22 @@ impl Supervisor {
             let _ = std::fs::remove_file(&staged);
             return Err(e);
         }
+        // 复用时先将句柄从 g.pins 移交到局部变量，确保 stop_core() 期间 FILE_SHARE_READ 锁不断开
+        let pins = match fresh_pins {
+            Some(p) => p,
+            None => {
+                let mut g = self.inner.lock().unwrap();
+                match g.pins.take().filter(|p| p.rule_paths == want_paths) {
+                    Some(p) => p,
+                    None => {
+                        drop(g);
+                        let mut p = self.pin(&config)?;
+                        p.version = version.clone();
+                        p
+                    }
+                }
+            }
+        };
         // Switch cores WITHOUT disarming: the armed firewall keeps blocking meanwhile.
         self.stop_core();
         let res = self.launch(&staged, version, pins);
@@ -1083,8 +1124,24 @@ mod tests {
 
         // a config the core rejects: not connected, so nothing stays blocked
         let s = sup(dir.join("core-bad"));
-        assert!(s.start(cfg, false).is_err());
+        assert!(s.start(cfg.clone(), false).is_err());
         assert!(!s.kill_switch_armed());
+
+        // 热启复用 Pins：保持锁句柄不断，更换含篡改规则集的配置仍触发重新校验与拦截
+        let s = sup(dir.join("core-ok"));
+        s.start(cfg.clone(), false).unwrap();
+        let reused_ver = s.inner.lock().unwrap().pins.as_ref().unwrap().version.clone();
+        s.start(cfg.clone(), false).unwrap();
+        assert_eq!(s.inner.lock().unwrap().pins.as_ref().unwrap().version, reused_ver);
+        let extra_rule = rules.join("geosite-cn.srs");
+        std::fs::write(&extra_rule, b"tampered-extra").unwrap();
+        let mut cfg2 = cfg;
+        cfg2["route"]["rule_set"].as_array_mut().unwrap().push(json!({"tag": "geosite-cn", "type": "local", "format": "binary", "path": extra_rule}));
+        let err = s.start(cfg2, false).unwrap_err();
+        assert!(err.contains("geosite-cn.srs"), "unexpected err: {err}");
+        assert!(s.status().running, "校验失败不应停掉旧核");
+        s.stop();
+        assert!(s.inner.lock().unwrap().pins.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

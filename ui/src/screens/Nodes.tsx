@@ -37,10 +37,10 @@ export default function Nodes() {
   const [proto, setProto] = useState('all');
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
   const bandwidthKeys = new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey]));
-  const lines = [
+  const lines = useMemo(() => [
     ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
     ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
-  ];
+  ], [nodes, extNodes]);
   const protos = useMemo(() => [...new Set(lines.map(l => l.proto))].sort(), [lines]);
   // 筛选先于搜索：来源 + 协议，再按原名/城市/协议/分组匹配
   const filtered = lines.filter(l => (src === 'all' || (src === 'own') === l.own) && (proto === 'all' || l.proto === proto));
@@ -165,8 +165,10 @@ export default function Nodes() {
                       <span className="shrink-0 rounded-[3px] bg-[var(--ok-bg)] px-1 text-[10.5px] text-[var(--ok)]">优选{c.optimizedIndex}</span>
                       <span className="mono min-w-0 truncate text-[11.5px] text-[var(--muted)]" title={c.optimizedIp ?? undefined}>{c.optimizedIp}</span>
                       <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                        {c.delayTestFailed
-                          ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">未测通</span>
+                        {nodeTest?.pending.includes(c.id) || (test === 'running' && !tested.includes(c.id)) ? <RowSpinner />
+                          : c.delayTestFailed ? (c.delayTestReason === 'google'
+                            ? <span title={`Google 测试目标未通过；备用目标 ${c.delayFallbackMs ?? '—'} ms`} className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">Google 不通</span>
+                            : <span title="主测试目标和复核目标都未通过" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--bad-bg)] px-2 text-[11.5px] text-[var(--bad)]">线路不通</span>)
                           : <MsPill ms={c.ms} />}
                         {delta !== null && (
                           <span className={`tnum text-[11px] ${delta > 0 ? 'text-[var(--ok)]' : delta < 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`} data-testid="node-copy-delta">

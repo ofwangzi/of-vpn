@@ -87,19 +87,49 @@ pub struct Fetched {
     pub userinfo: Option<UserInfo>,
 }
 
-/// Fetches a subscription over HTTPS. The URL is a secret (contains the device token) and is
-/// never included in errors or logs.
-pub fn fetch(url: &Secret) -> Result<Fetched> {
-    let parsed = Url::parse(url.expose()).map_err(|_| Error::Invalid("subscription URL is malformed".into()))?;
-    if parsed.scheme() != "https" {
+fn resolve_https_redirect(current: &Url, location: &str) -> Result<Url> {
+    let next = current
+        .join(location.trim())
+        .map_err(|_| Error::Invalid("redirect URL is malformed".into()))?;
+    if next.scheme() != "https" {
+        return Err(Error::Invalid("redirect target must use https".into()));
+    }
+    Ok(next)
+}
+
+/// 通过 HTTPS（可选本地代理）拉取订阅，手动跟踪有限次数的 HTTPS 重定向并拒绝协议降级。
+pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched> {
+    let mut current = Url::parse(url.expose()).map_err(|_| Error::Invalid("subscription URL is malformed".into()))?;
+    if current.scheme() != "https" {
         return Err(Error::Invalid("subscription URL must use https".into()));
     }
-    let agent = ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .user_agent(concat!("ofVPN/", env!("CARGO_PKG_VERSION")))
-        .redirects(0)
-        .build();
-    let resp = agent.get(url.expose()).call().map_err(redact_ureq)?;
+        .redirects(0);
+    if let Some(p) = proxy_url {
+        let proxy = ureq::Proxy::new(p).map_err(|e| Error::Invalid(format!("proxy URL is malformed: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    let agent = builder.build();
+
+    let mut resp = None;
+    for hop in 0..=5 {
+        let r = agent.get(current.as_str()).call().map_err(redact_ureq)?;
+        if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
+            if hop == 5 {
+                return Err(Error::Http("too many redirects".into()));
+            }
+            let loc = r
+                .header("location")
+                .ok_or_else(|| Error::Http(format!("server returned HTTP {}", r.status())))?;
+            current = resolve_https_redirect(&current, loc)?;
+            continue;
+        }
+        resp = Some(r);
+        break;
+    }
+    let resp = resp.ok_or_else(|| Error::Http("too many redirects".into()))?;
     let userinfo = resp.header("subscription-userinfo").and_then(UserInfo::parse);
     // Read one byte past the limit: `take(MAX).read_to_string` returns EOF at the cap, so an
     // oversized subscription used to look like a complete one. A half body parses "fine" and the
@@ -115,6 +145,12 @@ pub fn fetch(url: &Secret) -> Result<Fetched> {
     let body = String::from_utf8(raw)
         .map_err(|_| Error::Invalid("subscription is not valid UTF-8 (expected a base64 or plain link list)".into()))?;
     Ok(Fetched { body, userinfo })
+}
+
+/// Fetches a subscription over HTTPS. The URL is a secret (contains the device token) and is
+/// never included in errors or logs.
+pub fn fetch(url: &Secret) -> Result<Fetched> {
+    fetch_with_proxy(url, None)
 }
 
 /// Map a ureq error to a message that never contains the request URL.
@@ -470,6 +506,23 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
         }
     };
     let pinned = public_key_sha256.is_some() || certificate_sha256.is_some();
+    let default_up_mbps = non_empty(q, "upmbps").or_else(|| non_empty(q, "up")).and_then(|v| parse_hy2_mbps(&v));
+    let default_down_mbps = non_empty(q, "downmbps").or_else(|| non_empty(q, "down")).and_then(|v| parse_hy2_mbps(&v));
+    let server_ports = match non_empty(q, "mport") {
+        Some(m) => parse_hy2_server_ports(&m)?,
+        None => Vec::new(),
+    };
+    let hop_interval = if server_ports.is_empty() {
+        None
+    } else {
+        match non_empty(q, "hop_interval")
+            .or_else(|| non_empty(q, "hopInterval"))
+            .or_else(|| non_empty(q, "hop-interval"))
+        {
+            Some(v) => Some(parse_hy2_hop_interval(&v)?),
+            None => Some("30s".into()),
+        }
+    };
     Ok(Node {
         name: c.name,
         server: c.server,
@@ -481,9 +534,73 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
             public_key_sha256,
             obfs_password,
             insecure: if pinned { false } else { insecure_flag(q) },
+            default_up_mbps,
+            default_down_mbps,
+            server_ports,
+            hop_interval,
         },
         source: String::new(),
     })
+}
+
+/// 解析 Hysteria2 带宽字符串（如 `"50"`、`"50 Mbps"`、`"200mb/s"`），返回 1..=100_000 范围的 Mbps 整数。
+pub(crate) fn parse_hy2_mbps(raw: &str) -> Option<u32> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for suffix in ["mbps", "mb/s", "m"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    let n: u32 = s.parse().ok()?;
+    (1..=100_000).contains(&n).then_some(n)
+}
+
+/// 解析并规范化 Hysteria2 端口跳跃列表（如 `"20000-50000"` 或 `"20000-30000,40000:50000"` → `["20000:50000"]`）。
+pub(crate) fn parse_hy2_server_ports(raw: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for seg in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (a_str, b_str) = if let Some((a, b)) = seg.split_once('-').or_else(|| seg.split_once(':')) {
+            (a.trim(), b.trim())
+        } else {
+            (seg, seg)
+        };
+        let a: u16 = a_str.parse().map_err(|_| Error::Parse("hysteria2 server_ports invalid".into()))?;
+        let b: u16 = b_str.parse().map_err(|_| Error::Parse("hysteria2 server_ports invalid".into()))?;
+        if a == 0 || b == 0 || a > b {
+            return Err(Error::Parse("hysteria2 server_ports range out of bounds".into()));
+        }
+        out.push(format!("{a}:{b}"));
+    }
+    if out.is_empty() {
+        return Err(Error::Parse("hysteria2 server_ports empty".into()));
+    }
+    Ok(out)
+}
+
+/// 解析并规范化 Hysteria2 端口跳跃间隔（纯数字补 `"s"`，或保留有效持续时间单位）。
+pub(crate) fn parse_hy2_hop_interval(raw: &str) -> Result<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Err(Error::Parse("hysteria2 hop_interval empty".into()));
+    }
+    if let Ok(sec) = t.parse::<u64>() {
+        if sec == 0 {
+            return Err(Error::Parse("hysteria2 hop_interval must be > 0".into()));
+        }
+        return Ok(format!("{sec}s"));
+    }
+    for unit in ["ms", "s", "m", "h"] {
+        if let Some(num) = t.strip_suffix(unit) {
+            if let Ok(v) = num.trim().parse::<u64>() {
+                if v > 0 {
+                    return Ok(format!("{v}{unit}"));
+                }
+            }
+            return Err(Error::Parse("hysteria2 hop_interval invalid".into()));
+        }
+    }
+    Err(Error::Parse("hysteria2 hop_interval invalid".into()))
 }
 
 /// Standard base64 SHA-256 of the server SPKI DER (exactly 44 characters, 32 decoded
@@ -609,5 +726,41 @@ mod tests {
         assert_eq!(strip_counter("A (2) B"), "A (2) B");
         assert_eq!(strip_counter("(2)"), "(2)");
         assert_eq!(strip_counter("A"), "A");
+    }
+
+    #[test]
+    fn redirect_helper_rejects_downgrade_and_allows_https() {
+        let base = Url::parse("https://sub.example.com/api/v1?token=secret").unwrap();
+        let rel = resolve_https_redirect(&base, "/api/v2/sub?t=1").unwrap();
+        assert_eq!(rel.as_str(), "https://sub.example.com/api/v2/sub?t=1");
+        let abs = resolve_https_redirect(&base, "https://cdn.example.com/sub").unwrap();
+        assert_eq!(abs.as_str(), "https://cdn.example.com/sub");
+        assert!(resolve_https_redirect(&base, "http://sub.example.com/insecure").is_err());
+        assert!(resolve_https_redirect(&base, "file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn hysteria2_parses_port_hopping_and_default_bandwidth() {
+        let n = parse_link(
+            "hysteria2://pw@hop.example.com:443?sni=hop.example.com&mport=20000-30000,40000-50000&hop_interval=45&upmbps=50&downmbps=200#Hop",
+        )
+        .unwrap();
+        match &n.kind {
+            NodeKind::Hysteria2 {
+                default_up_mbps,
+                default_down_mbps,
+                server_ports,
+                hop_interval,
+                ..
+            } => {
+                assert_eq!(*default_up_mbps, Some(50));
+                assert_eq!(*default_down_mbps, Some(200));
+                assert_eq!(server_ports, &vec!["20000:30000".to_string(), "40000:50000".to_string()]);
+                assert_eq!(hop_interval.as_deref(), Some("45s"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_link("hysteria2://pw@hop.example.com:443?mport=50000-20000#Bad").is_err());
+        assert_eq!(parse_hy2_mbps(" 150 Mbps "), Some(150));
     }
 }

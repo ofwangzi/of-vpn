@@ -1,25 +1,26 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from 'react';
 import PageFade from '../ui/PageFade';
 import ErrorBoundary from '../ui/ErrorBoundary';
 import { useApp, type Page } from '../store';
-import { orbStateOf } from '../ui/OfOrb';
+import { orbStateOf } from '../ui/orbState';
 import { Glass } from '../ui/Glass';
 import { Wordmark } from '../ui/Wordmark';
-import { MAP_GLOW } from '../ui/WorldMap';
+import { MAP_GLOW } from '../ui/worldMapColors';
 import { IGear, IHome, ICf, IConns, IGlobe, INodes, IStats } from '../ui/icons';
 import { AddSubDialog } from '../ui/Subs';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { IS_MOCK } from '../backend';
 import Home from './Home';
-import Nodes from './Nodes';
-import Connections from './Connections';
-import Optimize from './Optimize';
-import Logs from './Logs';
-import Analysis from './Analysis';
-import Isp from './Isp';
-import Settings from './Settings';
-import Rules from './Rules';
-import { NetworkPage } from './TrafficPanels';
+
+const Nodes = lazy(() => import('./Nodes'));
+const Connections = lazy(() => import('./Connections'));
+const Optimize = lazy(() => import('./Optimize'));
+const Logs = lazy(() => import('./Logs'));
+const Analysis = lazy(() => import('./Analysis'));
+const Isp = lazy(() => import('./Isp'));
+const Settings = lazy(() => import('./Settings'));
+const Rules = lazy(() => import('./Rules'));
+const NetworkPage = lazy(() => import('./TrafficPanels').then(m => ({ default: m.NetworkPage })));
 
 const NAV: { id: Page; label: string; icon: () => React.ReactElement }[] = [
   { id: 'home', label: '首页', icon: IHome },
@@ -105,18 +106,20 @@ export default function MainWindow() {
           {/* 顶距让开窗口控制按钮条（32+8）；gutter 按微软规范：<640px 窗 12epx，否则 24epx */}
           <div ref={scrollRef} className="scroll-thin h-full overflow-y-auto px-[12px] pt-[40px] pb-[24px] min-[640px]:px-[24px]">
             <ErrorBoundary className="h-full">
-              <PageFade key={page === 'settings' ? `settings-${settingsSection}` : page}>
-              {page === 'home' && <Home />}
-              {page === 'nodes' && <Nodes />}
-              {page === 'network' && <NetworkPage />}
-              {page === 'connections' && <Connections />}
-              {page === 'cf' && <Optimize />}
-              {page === 'logs' && <Logs />}
-              {page === 'analysis' && <Analysis />}
-              {page === 'isp' && <Isp />}
-              {page === 'settings' && <Settings />}
-              {page === 'rules' && <Rules />}
-              </PageFade>
+              <Suspense fallback={<div className="py-12 text-center text-[12px] text-[var(--muted)]">加载中…</div>}>
+                <PageFade key={page === 'settings' ? `settings-${settingsSection}` : page}>
+                {page === 'home' && <Home />}
+                {page === 'nodes' && <Nodes />}
+                {page === 'network' && <NetworkPage />}
+                {page === 'connections' && <Connections />}
+                {page === 'cf' && <Optimize />}
+                {page === 'logs' && <Logs />}
+                {page === 'analysis' && <Analysis />}
+                {page === 'isp' && <Isp />}
+                {page === 'settings' && <Settings />}
+                {page === 'rules' && <Rules />}
+                </PageFade>
+              </Suspense>
             </ErrorBoundary>
           </div>
         </main>

@@ -32,7 +32,7 @@ fn list(v: &Value, k: &str) -> Vec<String> {
 }
 
 fn transport(p: &Value) -> Result<Transport> {
-    let net = s(p, "network").unwrap_or_else(|| "tcp".into());
+    let net = s(p, "network").unwrap_or_else(|| "tcp".into()).to_ascii_lowercase();
     Ok(match net.as_str() {
         "tcp" => Transport::Tcp,
         "ws" => {
@@ -52,8 +52,9 @@ fn transport(p: &Value) -> Result<Transport> {
 }
 
 fn tls(p: &Value, sni_key: &str) -> Tls {
+    let alt_key = if sni_key == "servername" { "sni" } else { "servername" };
     Tls {
-        sni: s(p, sni_key),
+        sni: s(p, sni_key).or_else(|| s(p, alt_key)),
         fingerprint: s(p, "client-fingerprint"),
         alpn: list(p, "alpn"),
         insecure: b(p, "skip-cert-verify"),
@@ -136,9 +137,6 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
             }
         }
         "hysteria2" | "hy2" => {
-            if p.get("ports").is_some() {
-                return Err(Error::Unsupported("hysteria2 port hopping".into()));
-            }
             let obfs_password = match s(p, "obfs").as_deref() {
                 None => None,
                 Some("salamander") => Some(s(p, "obfs-password").ok_or_else(|| Error::Parse("obfs-password".into()))?),
@@ -149,6 +147,21 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
                 Some(f) => Some(pin_to_certificate_sha256(&f)?),
                 None => None,
             };
+            let server_ports = match s(p, "ports") {
+                Some(ports) => crate::subscription::parse_hy2_server_ports(&ports)?,
+                None => Vec::new(),
+            };
+            let hop_interval = if server_ports.is_empty() {
+                None
+            } else {
+                match s(p, "hop-interval").or_else(|| s(p, "hop_interval")) {
+                    Some(v) => Some(crate::subscription::parse_hy2_hop_interval(&v)?),
+                    None => Some("30s".into()),
+                }
+            };
+            let default_up_mbps = s(p, "up").or_else(|| s(p, "upmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
+            let default_down_mbps =
+                s(p, "down").or_else(|| s(p, "downmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
             NodeKind::Hysteria2 {
                 password: s(p, "password")
                     .or_else(|| s(p, "auth"))
@@ -158,6 +171,10 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
                 public_key_sha256: None,
                 obfs_password,
                 insecure: b(p, "skip-cert-verify"),
+                default_up_mbps,
+                default_down_mbps,
+                server_ports,
+                hop_interval,
             }
         }
         "tuic" => {
@@ -251,5 +268,41 @@ rules:
         let j = r#"{"proxies": [{"name": "A", "type": "trojan", "server": "a.example.com", "port": 443, "password": "p"}], "rules": ["MATCH,PROXY"]}"#;
         assert!(looks_like_clash(j));
         assert_eq!(parse(j).unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn vmess_with_uppercase_ws_and_sni_fallback() {
+        let y = "proxies:\n  - { name: VM2, type: vmess, server: 203.0.113.49, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, sni: sni.example.com, network: WS, ws-opts: { path: /ws } }\n";
+        let r = parse(y).unwrap();
+        assert_eq!(r.nodes.len(), 1);
+        match &r.nodes[0].kind {
+            NodeKind::Vmess { tls: Some(t), transport: Transport::Ws { path, .. }, .. } => {
+                assert_eq!(t.sni.as_deref(), Some("sni.example.com"));
+                assert_eq!(path, "/ws");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn hysteria2_yaml_parses_ports_hop_interval_and_bandwidth() {
+        let y = "proxies:\n  - { name: HHop, type: hysteria2, server: h.example.com, port: 443, ports: \"20000-50000\", hop-interval: 30, up: \"50 Mbps\", down: \"200 Mbps\", password: fakepw, sni: h.example.com }\n";
+        let r = parse(y).unwrap();
+        assert_eq!(r.nodes.len(), 1);
+        match &r.nodes[0].kind {
+            NodeKind::Hysteria2 {
+                default_up_mbps,
+                default_down_mbps,
+                server_ports,
+                hop_interval,
+                ..
+            } => {
+                assert_eq!(*default_up_mbps, Some(50));
+                assert_eq!(*default_down_mbps, Some(200));
+                assert_eq!(server_ports, &vec!["20000:50000".to_string()]);
+                assert_eq!(hop_interval.as_deref(), Some("30s"));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

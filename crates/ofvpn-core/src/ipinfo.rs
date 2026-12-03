@@ -38,11 +38,17 @@ pub fn parse(ip: &str, body: &[u8]) -> Result<IpInfo> {
     })
 }
 
-pub fn lookup(ip: &str) -> Result<IpInfo> {
-    let addr: IpAddr = ip.trim().parse().map_err(|_| Error::Invalid("ip info: not an ip".into()))?;
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).build();
+/// 通过指定的 `ureq::Agent` 查询指定 IP（或当前出口 IP）的地理归属信息。
+pub fn lookup_with_agent(agent: &ureq::Agent, ip: Option<&str>) -> Result<IpInfo> {
+    let (target, url) = match ip.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let addr: IpAddr = raw.parse().map_err(|_| Error::Invalid("ip info: not an ip".into()))?;
+            (raw, format!("https://api.ip.sb/geoip/{addr}"))
+        }
+        None => ("", "https://api.ip.sb/geoip".to_string()),
+    };
     let resp = agent
-        .get(&format!("https://api.ip.sb/geoip/{addr}"))
+        .get(&url)
         .call()
         .map_err(|_| Error::Invalid("ip info: unreachable".into()))?;
     let mut body = Vec::new();
@@ -50,7 +56,12 @@ pub fn lookup(ip: &str) -> Result<IpInfo> {
         .take(64 * 1024)
         .read_to_end(&mut body)
         .map_err(|_| Error::Invalid("ip info: read failed".into()))?;
-    parse(ip, &body)
+    parse(target, &body)
+}
+
+pub fn lookup(ip: &str) -> Result<IpInfo> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).build();
+    lookup_with_agent(&agent, Some(ip))
 }
 
 #[cfg(test)]

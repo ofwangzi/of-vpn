@@ -286,6 +286,10 @@ FunctionEnd
     Abort "已取消：ofVPN 的连接组件还在运行，没有改动任何文件。"
   ${EndIf}
   ${If} $UpdateMode <> 1
+    ; Clean up per-user WinINet proxy leftover and HKCU Run autostart before uninstalling files.
+    nsExec::Exec '"$INSTDIR\ofVPN.exe" --cleanup-user-state'
+    Pop $0
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ofVPN"
     ; Deletes the (already stopped) service; also removes its firewall filters if any remain.
     nsExec::Exec '"$INSTDIR\ofvpn-service.exe" uninstall'
     Pop $0

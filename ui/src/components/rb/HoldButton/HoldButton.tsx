@@ -2,6 +2,8 @@
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
+const nowMs = () => performance.now();
+
 export type HoldButtonSize = 'sm' | 'md' | 'lg';
 export type HoldButtonDirection = 'right' | 'up';
 
@@ -134,7 +136,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
     cancelAnimationFrame(m.raf);
     m.from = m.p;
     m.to = to;
-    m.start = performance.now();
+    m.start = nowMs();
     const step = (now: number) => {
       const t = duration > 0 ? Math.min(1, (now - m.start) / duration) : 1;
       m.p = m.from + (m.to - m.from) * ease(t);
@@ -151,7 +153,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
 
   const complete = () => {
     if (phaseRef.current !== 'holding') return;
-    if (performance.now() - gesture.current.start < holdTime - 50) return;
+    if (nowMs() - gesture.current.start < holdTime - 50) return;
     clearTimers();
     go('done', inputRef.current);
     onHold?.();
@@ -184,7 +186,9 @@ const HoldButton: React.FC<HoldButtonProps> = ({
     if (!drifted && held < TAP_MS) onTap?.();
   };
   const releaseRef = useRef(release);
-  releaseRef.current = release;
+  useLayoutEffect(() => {
+    releaseRef.current = release;
+  });
 
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0 || !e.isPrimary || gesture.current.pointerId !== null) return;

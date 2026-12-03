@@ -11,8 +11,8 @@ use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Transport, VlessSecurity};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -169,7 +169,7 @@ impl Default for SpeedtestOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpResult {
     pub ip: Ipv4Addr,
-    /// Best TCP connect time in microseconds.
+    /// 最优 TLS 握手延迟（微秒），穿透 TUN 本地 SYN-ACK 代答直达远端。
     pub latency_us: u32,
     /// Bytes/second from the download test (None if not tested or failed).
     pub download_bps: Option<u64>,
@@ -181,6 +181,99 @@ pub fn tcp_latency(addr: SocketAddr, timeout: Duration, attempts: u32) -> Option
         .filter_map(|_| {
             let t = Instant::now();
             TcpStream::connect_timeout(&addr, timeout).ok().map(|_| t.elapsed())
+        })
+        .min()
+}
+
+/// 构造最小合规 TLS 1.2/1.3 `ClientHello` 记录帧，用于探测远端 TLS 引擎真实往返。
+fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+    let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
+    let push_u24 = |buf: &mut Vec<u8>, v: usize| {
+        buf.push(((v >> 16) & 0xff) as u8);
+        buf.push(((v >> 8) & 0xff) as u8);
+        buf.push((v & 0xff) as u8);
+    };
+
+    let mut exts = Vec::with_capacity(128);
+    let clean_sni = sni.trim();
+    if !clean_sni.is_empty() && clean_sni.parse::<IpAddr>().is_err() && clean_sni.len() <= 253 {
+        let host = clean_sni.as_bytes();
+        // server_name extension (0x0000)
+        push_u16(&mut exts, 0x0000);
+        push_u16(&mut exts, (host.len() + 5) as u16);
+        push_u16(&mut exts, (host.len() + 3) as u16);
+        exts.push(0x00); // host_name
+        push_u16(&mut exts, host.len() as u16);
+        exts.extend_from_slice(host);
+    }
+    // ec_point_formats (0x000b)
+    exts.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+    // supported_groups (0x000a): x25519, secp256r1
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    // signature_algorithms (0x000d): ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256
+    exts.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01,
+    ]);
+    // application_layer_protocol_negotiation (0x0010): h2, http/1.1
+    exts.extend_from_slice(&[
+        0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ]);
+    // supported_versions (0x002b): TLS 1.3, TLS 1.2
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+
+    let mut body = Vec::with_capacity(96 + exts.len());
+    // Client Version TLS 1.2
+    body.extend_from_slice(&[0x03, 0x03]);
+    // 32 bytes random
+    let mut rnd = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
+    body.extend_from_slice(&rnd);
+    // Session ID (empty)
+    body.push(0x00);
+    // Cipher Suites (AES-128/256-GCM & ChaCha20 for TLS 1.3 + 1.2)
+    let suites: [u16; 7] = [0x1301, 0x1302, 0x1303, 0xc02f, 0xc02b, 0xc030, 0xc02c];
+    push_u16(&mut body, (suites.len() * 2) as u16);
+    for c in suites {
+        push_u16(&mut body, c);
+    }
+    // Compression methods: null
+    body.extend_from_slice(&[0x01, 0x00]);
+    // Extensions
+    push_u16(&mut body, exts.len() as u16);
+    body.extend_from_slice(&exts);
+
+    // TLS Plaintext Record + Handshake Header
+    let mut out = Vec::with_capacity(9 + body.len());
+    out.push(0x16); // Handshake
+    out.extend_from_slice(&[0x03, 0x01]); // TLS 1.0 record compat
+    push_u16(&mut out, (body.len() + 4) as u16);
+    out.push(0x01); // ClientHello
+    push_u24(&mut out, body.len());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// 测量向 `addr` 发送 TLS `ClientHello` 并收到远端 `ServerHello`/`Alert` 记录头的完整耗时，
+/// 能够穿透 TUN 虚拟网卡本地代答的 `SYN-ACK`，测出真实端到端 RTT（`attempts` 次取最小值）。
+pub fn tls_latency(addr: SocketAddr, sni: &str, timeout: Duration, attempts: u32) -> Option<Duration> {
+    let hello = build_tls_client_hello(sni);
+    (0..attempts.max(1))
+        .filter_map(|_| {
+            let t = Instant::now();
+            let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+            let _ = stream.set_nodelay(true);
+            let left = timeout.checked_sub(t.elapsed()).filter(|d| !d.is_zero())?;
+            stream.set_write_timeout(Some(left)).ok()?;
+            stream.write_all(&hello).ok()?;
+            let left = timeout.checked_sub(t.elapsed()).filter(|d| !d.is_zero())?;
+            stream.set_read_timeout(Some(left)).ok()?;
+            let mut hdr = [0u8; 5];
+            stream.read_exact(&mut hdr).ok()?;
+            // 仅认可真实 TLS 响应记录（0x16 Handshake / 0x15 Alert），过滤非 TLS 与截断流
+            if !matches!(hdr[0], 0x15 | 0x16) {
+                return None;
+            }
+            Some(t.elapsed())
         })
         .min()
 }
@@ -253,11 +346,15 @@ pub fn speedtest(ranges: &[Cidr4], opts: &SpeedtestOptions) -> Vec<IpResult> {
     let lat_total = ips.len();
     let lat_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let lat_prog = opts.progress.clone();
+    let sni = url::Url::parse(&opts.download_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "speed.cloudflare.com".into());
     let mut lat = parallel(ips, opts.concurrency, move |ip| {
         if cancelled(&stop) {
             return None;
         }
-        let r = tcp_latency(SocketAddr::from((ip, port)), to, att).map(|d| IpResult {
+        let r = tls_latency(SocketAddr::from((ip, port)), &sni, to, att).map(|d| IpResult {
             ip,
             latency_us: d.as_micros().min(u32::MAX as u128) as u32,
             download_bps: None,
@@ -391,5 +488,46 @@ mod tests {
         assert_eq!(ips.len(), 300);
         assert!(ips.iter().all(|ip| in_ranges(*ip, &r)));
         assert!(ips.iter().all(|ip| ip.octets()[3] != 0 && ip.octets()[3] != 255));
+    }
+
+    #[test]
+    fn tls_latency_bypasses_local_syn_ack_and_rejects_non_tls() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // 1. 先 accept 一次，给 tcp_latency 立即返回（模拟本机 TUN 代答 SYN-ACK）
+            if let Ok((_s, _)) = listener.accept() {}
+            // 2. 给 tls_latency 立即 accept 后延迟 80ms 再发 TLS ServerHello 头
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                assert_eq!(buf[0], 0x16, "expected TLS Handshake record");
+                std::thread::sleep(Duration::from_millis(80));
+                let _ = s.write_all(&[0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00]);
+            }
+            // 3. 立即关闭连接（EOF）
+            if let Ok((s, _)) = listener.accept() {
+                drop(s);
+            }
+            // 4. 返回非 TLS 垃圾字节
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+
+        let tcp = tcp_latency(addr, Duration::from_secs(1), 1).expect("tcp connect ok");
+        assert!(tcp < Duration::from_millis(50), "local SYN-ACK looks instant: {tcp:?}");
+
+        let tls = tls_latency(addr, "edge.example.com", Duration::from_secs(1), 1).expect("tls handshake ok");
+        assert!(tls >= Duration::from_millis(70), "tls_latency must include ServerHello delay: {tls:?}");
+
+        assert!(tls_latency(addr, "edge.example.com", Duration::from_secs(1), 1).is_none(), "EOF rejected");
+        assert!(tls_latency(addr, "edge.example.com", Duration::from_secs(1), 1).is_none(), "non-TLS rejected");
+
+        server.join().unwrap();
     }
 }

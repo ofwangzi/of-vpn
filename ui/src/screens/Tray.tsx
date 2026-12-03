@@ -2,7 +2,7 @@ import GlassSurface from '../components/rb/GlassSurface/GlassSurface';
 import Counter from '../components/rb/Counter/Counter';
 import { useApp } from '../store';
 import { api, IS_MOCK } from '../backend';
-import { orbStateOf } from '../ui/OfOrb';
+import { orbStateOf } from '../ui/orbState';
 import { Wordmark } from '../ui/Wordmark';
 import { NodeGlideList } from '../ui/NodeGlideList';
 import ErrorBoundary from '../ui/ErrorBoundary';
@@ -83,7 +83,7 @@ export default function Tray() {
         )}
         <div className="shrink-0 rounded-[var(--r-card)] px-3 py-1" style={P}>
           <InfoRow k="当前线路">{conn === 'down' || conn === 'off' ? '—' : node.city}</InfoRow>
-          <InfoRow k="延迟">{live ? <span style={{ color: t.ok }}><Counter value={node.ms ?? 0} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} fontWeight={600} /></span> : '—'}</InfoRow>
+          <InfoRow k="延迟">{live && node.ms != null && node.ms > 0 ? <span style={{ color: t.ok }}><Counter value={node.ms} decimals={0} minDigits={2} suffix=" ms" tabular duration={0.45} bounce={0.12} motionBlur={false} intro={false} fontSize={12.5} fontWeight={600} /></span> : '—'}</InfoRow>
           <InfoRow k="线路出口 IP"><span className="tnum">{live ? node.exit : '—'}</span></InfoRow>
         </div>
         <div className="shrink-0 rounded-[var(--r-card)] px-1.5 pt-1.5 pb-1" style={P} data-testid="tray-quick">

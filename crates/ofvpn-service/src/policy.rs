@@ -54,6 +54,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
     for o in array(config, "outbounds")? {
         keys(o, &["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "tls", "transport",
             "password", "username", "security", "alter_id", "method", "congestion_control", "udp_relay_mode", "obfs",
+            "up_mbps", "down_mbps", "server_ports", "hop_interval",
             "outbounds", "default", "interrupt_exist_connections", "url", "interval", "tolerance", "detour", "domain_resolver"], "outbound")?;
         resolver(o, "domain_resolver")?;
         optional(o, "tls", &["enabled", "server_name", "alpn", "insecure", "utls", "reality", "certificate_public_key_sha256", "certificate_sha256"], "outbound")?;
@@ -67,7 +68,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
 
     optional(config, "dns", &["servers", "rules", "final"], "$")?;
     for s in array(&config["dns"], "servers")? {
-        keys(s, &["type", "tag", "server", "server_port", "detour", "inet4_range", "inet6_range", "domain_resolver"], "dns.server")?;
+        keys(s, &["type", "tag", "server", "server_port", "path", "detour", "inet4_range", "inet6_range", "domain_resolver"], "dns.server")?;
         resolver(s, "domain_resolver")?;
     }
     for r in array(&config["dns"], "rules")? {
@@ -76,7 +77,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
             return Err("unsupported DNS action".into());
         }
     }
-    optional(config, "route", &["rules", "rule_set", "final", "auto_detect_interface", "default_domain_resolver"], "$")?;
+    optional(config, "route", &["rules", "rule_set", "final", "auto_detect_interface", "default_domain_resolver", "find_process"], "$")?;
     resolver(&config["route"], "default_domain_resolver")?;
     for r in array(&config["route"], "rules")? {
         keys(r, &["domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "ip_version", "process_name", "process_path",

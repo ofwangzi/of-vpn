@@ -50,6 +50,18 @@ pub enum NodeKind {
         obfs_password: Option<String>,
         #[serde(default)]
         insecure: bool,
+        /// 订阅下发的默认上行 Brutal 带宽（Mbps），优先级低于本地手动设置。
+        #[serde(default)]
+        default_up_mbps: Option<u32>,
+        /// 订阅下发的默认下行 Brutal 带宽（Mbps），优先级低于本地手动设置。
+        #[serde(default)]
+        default_down_mbps: Option<u32>,
+        /// Hysteria2 UDP 端口跳跃区间列表（如 `["20000:50000"]`），与 `server_port` 互斥。
+        #[serde(default)]
+        server_ports: Vec<String>,
+        /// Hysteria2 端口跳跃间隔（如 `"30s"`）。
+        #[serde(default)]
+        hop_interval: Option<String>,
     },
     Vmess {
         uuid: String,

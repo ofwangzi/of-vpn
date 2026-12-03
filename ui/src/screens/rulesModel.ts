@@ -1,7 +1,7 @@
 // P0-1 routing rules: labels, client-side validation (mirrors crates/ofvpn-core/src/rules.rs;
 // the backend validates again and is authoritative), and list operations. No React here, so
 // `npm test` can run it with plain Node.
-import type { PolicyGroup, Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
+import type { Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
 
 export const KIND_LABEL: Record<RuleKind, string> = {
   domain: '域名',
@@ -131,7 +131,7 @@ export function checkDirect(kind: RuleKind, v: string): string | null {
 
 function checkDomain(v: string, partial: boolean): string | null {
   if (!v) return '请填写域名';
-  if (/[^\x00-\x7f]/.test(v)) return '域名只能用英文字母、数字和 -（中文域名请写成 xn-- 形式）';
+  if (Array.from(v).some(ch => ch.charCodeAt(0) > 0x7f)) return '域名只能用英文字母、数字和 -（中文域名请写成 xn-- 形式）';
   if (!/^[a-z0-9.-]+$/.test(v)) return '域名里有不支持的字符（不要带 http://、路径、端口或 *）';
   if (partial) return null;
   if (v.length > 253 || v.split('.').some(l => !l || l.length > 63 || l.startsWith('-') || l.endsWith('-'))) return '域名格式不对';
@@ -208,9 +208,20 @@ export function validateRouting(r: Routing): string | null {
 }
 
 export type ConnectionRuleTarget = {
-  kind: 'domain' | 'ipCidr' | 'processName' | 'processPath';
+  kind: 'domain' | 'domainSuffix' | 'ipCidr' | 'processName' | 'processPath';
   value: string;
 };
+
+/** 从域名提取适合作为整站后缀匹配的根域（保留双段公共后缀如 co.uk / com.cn）。 */
+export function parentDomainSuffix(domain: string): string | null {
+  const parts = domain.split('.').filter(Boolean);
+  if (parts.length < 2) return null;
+  if (parts.length === 2) return domain;
+  const secondLast = parts[parts.length - 2];
+  const last = parts[parts.length - 1];
+  const take = (last.length === 2 && ['com', 'net', 'org', 'gov', 'edu', 'ac', 'co'].includes(secondLast) && parts.length >= 3) ? 3 : 2;
+  return parts.slice(-take).join('.');
+}
 
 export function connectionRuleTargets(c: Pick<UiConn, 'host' | 'processPath' | 'process'>): ConnectionRuleTarget[] {
   const targets: ConnectionRuleTarget[] = [];
@@ -219,7 +230,16 @@ export function connectionRuleTargets(c: Pick<UiConn, 'host' | 'processPath' | '
   if (!address || !TUNNEL_NETS.some(net => overlaps(parseCidr(net)!, address))) {
     const kind = address ? 'ipCidr' : 'domain';
     const dest = normalizeValue(kind, 'proxy', host);
-    if ('value' in dest) targets.push({ kind, value: dest.value });
+    if ('value' in dest) {
+      targets.push({ kind, value: dest.value });
+      if (kind === 'domain') {
+        const suffixRaw = parentDomainSuffix(dest.value);
+        if (suffixRaw) {
+          const suf = normalizeValue('domainSuffix', 'proxy', suffixRaw);
+          if ('value' in suf) targets.push({ kind: 'domainSuffix', value: suf.value });
+        }
+      }
+    }
   }
   const path = normalizeValue('processPath', 'proxy', c.processPath);
   const name = normalizeValue('processName', 'proxy', c.process);
@@ -228,8 +248,14 @@ export function connectionRuleTargets(c: Pick<UiConn, 'host' | 'processPath' | '
   return targets;
 }
 
-export function routingForConnection(routing: Routing, target: ConnectionRuleTarget, action: RuleAction): { routing: Routing } | { error: string } {
-  const normalized = normalizeValue(target.kind, action, target.value);
+export function routingForConnection(
+  routing: Routing,
+  target: ConnectionRuleTarget,
+  action: RuleAction,
+  group?: string | null,
+): { routing: Routing } | { error: string } {
+  const effectiveAction: RuleAction = group ? 'proxy' : action;
+  const normalized = normalizeValue(target.kind, effectiveAction, target.value);
   if ('error' in normalized) return normalized;
   const value = normalized.value;
   const previous = routing.rules.find(r => r.kind === target.kind && r.value.toLowerCase() === value.toLowerCase());
@@ -237,7 +263,8 @@ export function routingForConnection(routing: Routing, target: ConnectionRuleTar
     id: previous?.id ?? newId(),
     kind: target.kind,
     value,
-    action,
+    action: effectiveAction,
+    ...(group ? { group } : {}),
     enabled: true,
     note: previous?.note ?? '',
   };

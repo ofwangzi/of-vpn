@@ -234,3 +234,182 @@ pub fn has_global_ipv6() -> bool {
     // address would be filtered by some stacks, so a real public resolver is used.
     UdpSocket::bind("[::]:0").and_then(|s| s.connect("[2001:4860:4860::8888]:53")).is_ok()
 }
+
+/// 监听 Windows 网卡变更（`NotifyIpInterfaceChange`）和系统睡眠唤醒事件（`WM_POWERBROADCAST`）。
+#[cfg(windows)]
+pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>) {
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
+        RegisterClassW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG,
+        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_POWERBROADCAST, WNDCLASSW,
+    };
+
+    type Cb = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
+
+    unsafe extern "system" fn ip_iface_cb(
+        ctx: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _ty: MIB_NOTIFICATION_TYPE,
+    ) {
+        if ctx.is_null() {
+            return;
+        }
+        let cb = &*(ctx as *const Cb);
+        cb("network");
+    }
+
+    unsafe extern "system" fn power_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_POWERBROADCAST {
+            let ev = wparam as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Cb;
+                if !ptr.is_null() {
+                    (*ptr)("power");
+                }
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    let cb_net = on_change.clone();
+    std::thread::spawn(move || unsafe {
+        let mut handle: HANDLE = std::ptr::null_mut();
+        let ctx = Box::into_raw(Box::new(cb_net)) as *const c_void;
+        let rc = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_iface_cb), ctx, 0, &mut handle);
+        if rc != 0 {
+            let _ = Box::from_raw(ctx as *mut Cb);
+            log::warn!("NotifyIpInterfaceChange failed: {rc}");
+        }
+    });
+
+    std::thread::spawn(move || unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let cls: Vec<u16> = "OfvpnPowerWatcher\0".encode_utf16().collect();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(power_wndproc),
+            hInstance: hinst,
+            lpszClassName: cls.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            cls.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            log::warn!("CreateWindowExW for power watcher failed");
+            return;
+        }
+        let ctx = Box::into_raw(Box::new(on_change)) as isize;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn spawn_network_watcher(_on_change: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>) {}
+
+/// 判断网卡别名或描述是否属于其他代理软件创建的活跃 TUN 虚拟网卡（显式排除 `ofVPN` 自身网卡）。
+pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
+    let a = alias.to_ascii_lowercase();
+    let d = desc.to_ascii_lowercase();
+    if a.contains("ofvpn") || d.contains("ofvpn") {
+        return false;
+    }
+    const TUN_PATTERNS: &[&str] = &[
+        "clash",
+        "mihomo",
+        "flclash",
+        "wintun",
+        "sing-box",
+        "singbox",
+        "v2rayn",
+        "nekoray",
+        "nekobox",
+        "hiddify",
+    ];
+    TUN_PATTERNS.iter().any(|p| a.contains(p) || d.contains(p))
+}
+
+/// 检测系统当前是否存在处于 `Up` 状态的其他代理软件虚拟网卡；若命中则返还可读标识。
+#[cfg(windows)]
+pub fn detect_conflicting_tun() -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    fn utf16_z(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len]).trim().to_string()
+    }
+
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+        let found = rows.iter().find_map(|row| {
+            if row.OperStatus != IfOperStatusUp {
+                return None;
+            }
+            let alias = utf16_z(&row.Alias);
+            let desc = utf16_z(&row.Description);
+            if is_conflicting_tun_adapter(&alias, &desc) {
+                Some(if !alias.is_empty() { alias } else { desc })
+            } else {
+                None
+            }
+        });
+        FreeMibTable(table as *const _);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_conflicting_tun() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_conflicting_tun_adapter;
+
+    #[test]
+    fn tun_conflict_classifier_spares_ofvpn_and_physical_nics() {
+        assert!(!is_conflicting_tun_adapter("ofVPN", "Wintun Userspace Tunnel"));
+        assert!(!is_conflicting_tun_adapter("WLAN", "ofVPN Virtual Adapter"));
+        assert!(!is_conflicting_tun_adapter("以太网", "Intel(R) Ethernet Connection"));
+        assert!(!is_conflicting_tun_adapter("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter"));
+        assert!(is_conflicting_tun_adapter("Mihomo", "Wintun Userspace Tunnel"));
+        assert!(is_conflicting_tun_adapter("Clash", "Meta Tunnel"));
+        assert!(is_conflicting_tun_adapter("utun5", "FlClash Core Adapter"));
+        assert!(is_conflicting_tun_adapter("tun0", "Wintun Userspace Tunnel"));
+    }
+}

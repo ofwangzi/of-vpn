@@ -146,6 +146,10 @@ export interface Api {
   closeAllConnections(): Promise<void>;
   /** tail of the service log; works whether or not the tunnel is up */
   getLogs(lines?: number): Promise<UiLog>;
+  /** 客户端本地应用日志（已脱敏） */
+  getAppLogs(lines?: number): Promise<UiLog>;
+  /** 导出脱敏后的运行诊断报告并返回保存路径 */
+  exportDiagnostics(): Promise<string>;
   previewImport(input: string, own: boolean): Promise<Preview>;
   importSource(input: string, own: boolean, name?: string): Promise<Preview>;
   refreshSources(id?: string): Promise<void>;

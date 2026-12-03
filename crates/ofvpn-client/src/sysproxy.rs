@@ -16,7 +16,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// WinINet per-connection flags (PROXY_TYPE_*).
 pub const DIRECT: u32 = 1;
@@ -97,10 +100,14 @@ impl SysProxy {
             if let Some(d) = self.backup_path.parent() {
                 std::fs::create_dir_all(d).map_err(|e| format!("system proxy backup: {e}"))?;
             }
-            let tmp = self.backup_path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec(&keep).map_err(|e| e.to_string())?)
-                .and_then(|_| std::fs::rename(&tmp, &self.backup_path))
-                .map_err(|e| format!("system proxy backup: {e}"))?;
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = self.backup_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+            let write_res = std::fs::write(&tmp, serde_json::to_vec(&keep).map_err(|e| e.to_string())?)
+                .and_then(|_| std::fs::rename(&tmp, &self.backup_path));
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            write_res.map_err(|e| format!("system proxy backup: {e}"))?;
         }
         self.backend.write(&ProxyState::ours(port))?;
         if !self.is_applied(port) {
@@ -127,6 +134,77 @@ impl SysProxy {
         let _ = std::fs::remove_file(&self.backup_path);
         Ok(true)
     }
+
+    /// 卸载兜底清理：优先依据备份恢复原有系统代理；即使备份文件已丢失，若当前系统代理仍明确指向
+    /// ofVPN 特征配置（回环代理 + 完整 bypass 列表且无 PAC/WPAD），则将其复原为直连模式。
+    pub fn restore_any_leftover(&self) -> bool {
+        if self.backup().is_some() {
+            return self.restore().unwrap_or(false);
+        }
+        let _ = std::fs::remove_file(&self.backup_path);
+        if let Ok(cur) = self.backend.read() {
+            if cur.is_ours() {
+                return self.backend.write(&ProxyState { flags: DIRECT, ..Default::default() }).is_ok();
+            }
+        }
+        false
+    }
+
+    /// 只读检查当前系统代理是否被其他软件占用或残留了失效代理（`ofVPN` 自身代理返回 `None`）。
+    pub fn external_proxy_conflict(&self) -> Option<String> {
+        let cur = self.backend.read().ok()?;
+        if cur.is_ours() {
+            return None;
+        }
+        if cur.flags & PROXY != 0 {
+            if let Some(server) = cur.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(addr) = parse_loopback_proxy_addr(server) {
+                    let alive = std::net::TcpStream::connect_timeout(
+                        &addr,
+                        std::time::Duration::from_millis(150),
+                    )
+                    .is_ok();
+                    return Some(if alive {
+                        format!("active loopback proxy ({server})")
+                    } else {
+                        format!("dead loopback proxy ({server})")
+                    });
+                }
+                return Some(format!("external proxy ({server})"));
+            }
+        }
+        if cur.flags & AUTO_PROXY_URL != 0
+            && cur.autoconfig_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+        {
+            return Some("external PAC proxy".into());
+        }
+        None
+    }
+}
+
+/// 从 WinINet 代理字符串（如 `127.0.0.1:7890` 或 `http=127.0.0.1:7890;https=...`）解析回环端点。
+fn parse_loopback_proxy_addr(raw: &str) -> Option<std::net::SocketAddr> {
+    let first = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_once('=').map(|(_, v)| v.trim()).unwrap_or(s))
+        .next()?;
+    let host_port = first
+        .strip_prefix("http://")
+        .or_else(|| first.strip_prefix("https://"))
+        .or_else(|| first.strip_prefix("socks5://"))
+        .or_else(|| first.strip_prefix("socks://"))
+        .unwrap_or(first);
+    if let Ok(sa) = host_port.parse::<std::net::SocketAddr>() {
+        return sa.ip().is_loopback().then_some(sa);
+    }
+    if let Some(port_s) = host_port.strip_prefix("localhost:") {
+        if let Ok(port) = port_s.parse::<u16>() {
+            return Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        }
+    }
+    None
 }
 
 /// Non-Windows development / test backend.
@@ -290,5 +368,68 @@ mod tests {
         sp.apply(17890).unwrap();
         sp.restore().unwrap();
         assert_eq!(b.read().unwrap(), ProxyState { flags: DIRECT, ..Default::default() });
+    }
+
+    #[test]
+    fn restore_any_leftover_cleans_without_backup_and_spares_others() {
+        let (sp, b, _) = mk("leftover-ours", ProxyState::ours(17890));
+        assert!(sp.restore_any_leftover());
+        assert_eq!(b.read().unwrap(), ProxyState { flags: DIRECT, ..Default::default() });
+
+        let foreign = ProxyState {
+            flags: DIRECT | PROXY,
+            server: Some("127.0.0.1:7890".into()),
+            bypass: Some("<local>".into()),
+            autoconfig_url: None,
+        };
+        let (sp2, b2, _) = mk("leftover-other", foreign.clone());
+        assert!(!sp2.restore_any_leftover());
+        assert_eq!(b2.read().unwrap(), foreign);
+    }
+
+    #[test]
+    fn external_proxy_conflict_distinguishes_ours_dead_active_and_pac() {
+        let (sp_direct, _, _) = mk("ext-direct", ProxyState { flags: DIRECT, ..Default::default() });
+        assert_eq!(sp_direct.external_proxy_conflict(), None);
+
+        let (sp_ours, _, _) = mk("ext-ours", ProxyState::ours(17890));
+        assert_eq!(sp_ours.external_proxy_conflict(), None);
+
+        let dead_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (sp_dead, _, _) = mk(
+            "ext-dead",
+            ProxyState {
+                flags: DIRECT | PROXY,
+                server: Some(format!("127.0.0.1:{dead_port}")),
+                bypass: Some("<local>".into()),
+                autoconfig_url: None,
+            },
+        );
+        assert!(sp_dead.external_proxy_conflict().unwrap().starts_with("dead loopback proxy"));
+
+        let live_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_srv.local_addr().unwrap().port();
+        let (sp_live, _, _) = mk(
+            "ext-live",
+            ProxyState {
+                flags: DIRECT | PROXY,
+                server: Some(format!("http=127.0.0.1:{live_port}")),
+                bypass: None,
+                autoconfig_url: None,
+            },
+        );
+        assert!(sp_live.external_proxy_conflict().unwrap().starts_with("active loopback proxy"));
+        drop(live_srv);
+
+        let (sp_pac, _, _) = mk(
+            "ext-pac",
+            ProxyState {
+                flags: DIRECT | AUTO_PROXY_URL,
+                server: None,
+                bypass: None,
+                autoconfig_url: Some("http://127.0.0.1:7890/pac".into()),
+            },
+        );
+        assert_eq!(sp_pac.external_proxy_conflict().as_deref(), Some("external PAC proxy"));
     }
 }

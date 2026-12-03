@@ -15,10 +15,15 @@ const err = (k: Parameters<typeof normalizeValue>[0], v: string, a: Parameters<t
   return 'error' in r ? r.error : '';
 };
 
-test('connection rules use the exact host or IP and prefer the full process path', () => {
+test('connection rules use the exact host, domainSuffix or IP and prefer the full process path', () => {
   assert.deepEqual(connectionRuleTargets({ host: 'ChatGPT.com.', processPath: 'C:\\Apps\\ChatGPT.exe', process: 'ChatGPT.exe' }), [
     { kind: 'domain', value: 'chatgpt.com' },
+    { kind: 'domainSuffix', value: 'chatgpt.com' },
     { kind: 'processPath', value: 'C:\\Apps\\ChatGPT.exe' },
+  ]);
+  assert.deepEqual(connectionRuleTargets({ host: 'api.github.com', processPath: '', process: '' }), [
+    { kind: 'domain', value: 'api.github.com' },
+    { kind: 'domainSuffix', value: 'github.com' },
   ]);
   assert.deepEqual(connectionRuleTargets({ host: '[2001:db8::1]', processPath: '', process: 'App.exe' }), [
     { kind: 'ipCidr', value: '2001:db8::1/128' },
@@ -40,6 +45,16 @@ test('quick routing moves an existing exact rule to the top without duplicating 
   assert.ok('routing' in result);
   assert.equal(result.routing.rules[0].action, 'reject');
   assert.deepEqual(result.routing.rules.slice(1), [general, exact]);
+
+  const withGroup = routingForConnection(
+    { ...from, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['n1'], manualMember: null }] },
+    { kind: 'domainSuffix', value: 'openai.com' },
+    'proxy',
+    'ai',
+  );
+  assert.ok('routing' in withGroup);
+  assert.equal(withGroup.routing.rules[0].group, 'ai');
+  assert.equal(withGroup.routing.rules[0].action, 'proxy');
 });
 
 test('normalizes like the backend', () => {

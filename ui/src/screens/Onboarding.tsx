@@ -25,9 +25,25 @@ export default function Onboarding() {
   const [nonce, setNonce] = useState(0);
   // step 2: check (fetch once + real parser); step 3: import. nonce = 重试入口
   useEffect(() => {
-    setErr(null);
-    if (step === 2) { setPv(null); setBusy(true); previewImport(input.trim(), asOwn).then(p => { setPv(p); if (p.error) setErr(p.error); }, e => setErr(userMsg(e))).finally(() => setBusy(false)); }
-    if (step === 3 && !res) { setBusy(true); importSource(input.trim(), asOwn).then(setRes, e => setErr(userMsg(e))).finally(() => setBusy(false)); }
+    let dead = false;
+    const f = requestAnimationFrame(() => {
+      if (dead) return;
+      setErr(null);
+      if (step === 2) {
+        setPv(null);
+        setBusy(true);
+        previewImport(input.trim(), asOwn)
+          .then(p => { if (!dead) { setPv(p); if (p.error) setErr(p.error); } }, e => { if (!dead) setErr(userMsg(e)); })
+          .finally(() => { if (!dead) setBusy(false); });
+      }
+      if (step === 3 && !res) {
+        setBusy(true);
+        importSource(input.trim(), asOwn)
+          .then(r => { if (!dead) setRes(r); }, e => { if (!dead) setErr(userMsg(e)); })
+          .finally(() => { if (!dead) setBusy(false); });
+      }
+    });
+    return () => { dead = true; cancelAnimationFrame(f); };
   }, [step, nonce]); // eslint-disable-line react-hooks/exhaustive-deps
   const masked = (() => { try { const u = new URL(input.trim()); return `${u.protocol}//${u.host}/••••••••`; } catch { return input.trim() ? '粘贴的线路内容' : ''; } })();
   const nextDisabled = (step === 1 && !input.trim()) || (step === 2 && (busy || !!err || !pv || pv.ok === 0)) || (step === 3 && (busy || !res));
@@ -56,8 +72,8 @@ export default function Onboarding() {
               <div className="text-[12.5px] leading-relaxed text-[var(--muted)]">自己的订阅，或别人的订阅地址、分享链接、Clash YAML 都可以。识别到剪贴板里的链接会先问你，不会自动导入。</div>
               <textarea value={input} onChange={e => { setInput(e.target.value); setRes(null); }} spellCheck={false} rows={2} placeholder="https://… 或 vmess://… 或 proxies:"
                 className="fld mono scroll-thin min-h-9 resize-none px-3 py-2 text-[14px] text-[var(--text)] outline-none" />
-              {isUrl && <Check label="这是我自己的 ofVPN 订阅" checked={own} onChange={setOwn} />}
-              <div className="text-[11.5px] leading-relaxed text-[var(--muted)]">别人的订阅只导入线路。{DOWN_COPY}</div>
+              {isUrl && <Check label="这是我自己的 ofVPN / 自建 VPS 订阅（支持多个）" checked={own} onChange={setOwn} />}
+              <div className="text-[11.5px] leading-relaxed text-[var(--muted)]">第三方订阅只导入节点，且默认需连接后在线测速验证真实可用性（区分未测、超时与可用）。{DOWN_COPY}</div>
             </div>
           </Step>
           <Step title="核对订阅">

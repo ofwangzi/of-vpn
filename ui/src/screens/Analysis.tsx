@@ -78,8 +78,9 @@ function Spark({ data, color, w = 520, h = 92 }: { data: number[]; color: string
 
 export default function Analysis() {
   const { rCard, t, mode, stats, statsErr, loadStats, cfIps, prevCfIps, cfTestedAt, visible } = useApp();
+  const [nowMs, setNowMs] = useState(() => Date.now());
   // refresh while the page is visible (local file read in the backend, cheap)
-  useEffect(() => { if (!visible) return; loadStats(); const h = window.setInterval(loadStats, 30000); return () => clearInterval(h); }, [visible, loadStats]);
+  useEffect(() => { if (!visible) return; loadStats(); const h = window.setInterval(() => { loadStats(); setNowMs(Date.now()); }, 30000); return () => clearInterval(h); }, [visible, loadStats]);
   const { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs } = useMemo(() => derive(stats, cfIps, prevCfIps), [stats, cfIps, prevCfIps]);
   const [range, setRange] = useState('今日');
   const today = WEEK[WEEK.length - 1];
@@ -163,7 +164,7 @@ export default function Analysis() {
             延迟趋势 · 24 小时
           </H>
           <div className="relative min-h-0 flex-1 text-[var(--text)]">{hasLat && <Spark data={LAT24} color={t.ok} />}</div>
-          <div className="tnum flex justify-between text-[10.5px] text-[var(--muted)]">{[24, 18, 12, 6].map(h => <span key={h}>{pad(new Date(Date.now() - h * 3600e3).getHours())}:00</span>)}<span>现在</span></div>
+          <div className="tnum flex justify-between text-[10.5px] text-[var(--muted)]">{[24, 18, 12, 6].map(h => <span key={h}>{pad(new Date(nowMs - h * 3600e3).getHours())}:00</span>)}<span>现在</span></div>
         </div>
       ),
     },
