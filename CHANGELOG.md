@@ -4,6 +4,13 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.4.2] - 2026-12-04
+
+### Fixed
+
+- **长路径 Toast 撑出窗口水平滚动条。** 为 `SwipeToast` 内容容器补充 `min-w-0` 与 `break-words [overflow-wrap:anywhere]`，限制 `Toasts` 容器最大宽度并为桌面视口外层加上 `w-screen overflow-hidden`，导出诊断报告等超长无空格路径不再撑宽窗口或推偏侧边栏。
+- **Linux CI 单测路径变量笔误。** 修正 `ofvpn-service::supervisor` 中 `#[cfg(unix)]` 测试 `kill_switch_lifecycle` 对 `dir.join("rules")` 的变量引用，确保 Ubuntu 与 Windows CI 一并全绿。
+
 ## [0.4.1] - 2026-12-04
 
 ### Added
