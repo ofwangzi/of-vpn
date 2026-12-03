@@ -1,6 +1,6 @@
 import { useId } from 'react';
 import type { Mode } from '../theme';
-import { ORB, type OrbState } from './OfOrb';
+import { ORB, type OrbState } from './orbState';
 import { WM } from './wordmarkPaths';
 
 /** ofVPN 字标（方向 2「光球 o」）：品牌只落在 of 上，o 的圆环承载状态色，不再单独放小圆圈。 */

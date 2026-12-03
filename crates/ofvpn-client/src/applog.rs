@@ -15,7 +15,7 @@
 //! never contain the subscription URL").
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -151,6 +151,35 @@ pub fn init(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 读取客户端日志文件末尾至多 `want` 行（限制读取尾部 512 KiB 以控制内存开销），按由旧到新顺序返回。
+pub fn tail(path: &Path, want: usize) -> std::io::Result<(Vec<String>, bool)> {
+    const MAX_TAIL_BYTES: u64 = 512 * 1024;
+    let Ok(mut f) = File::open(path) else {
+        return Ok((Vec::new(), false));
+    };
+    let want = want.clamp(1, 2000);
+    let len = f.metadata()?.len();
+    let offset = len.saturating_sub(MAX_TAIL_BYTES);
+    if offset > 0 {
+        f.seek(SeekFrom::Start(offset))?;
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_TAIL_BYTES).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    // 若从文件中间字节切入，丢弃不完整的首行片段
+    let mut truncated = offset > 0;
+    if offset > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if lines.len() > want {
+        truncated = true;
+        let skip = lines.len() - want;
+        lines.drain(..skip);
+    }
+    Ok((lines, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +225,24 @@ mod tests {
     #[test]
     fn init_refuses_an_empty_dir() {
         assert!(init(Path::new("")).is_none(), "no APPDATA / no dir → no logger, like before");
+    }
+
+    #[test]
+    fn tail_reads_newest_lines_and_handles_missing_file() {
+        let d = std::env::temp_dir().join(format!("ofvpn-applog-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let missing = d.join("none.log");
+        assert_eq!(tail(&missing, 50).unwrap(), (Vec::new(), false));
+
+        let p = d.join(LOG_FILE);
+        let body: String = (1..=10).map(|i| format!("2026-12-03 00:00:{i:02}Z WARN  mod: line {i}\n")).collect();
+        std::fs::write(&p, body).unwrap();
+        let (lines, trunc) = tail(&p, 3).unwrap();
+        assert!(trunc);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with("line 8"));
+        assert!(lines[2].ends_with("line 10"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

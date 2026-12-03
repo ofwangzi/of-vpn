@@ -664,7 +664,13 @@ fn service_main(_args: Vec<OsString>) {
         sup.stop();
         r
     };
-    let code = if run().is_ok() { 0 } else { 1 };
+    let code = match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            log::error!("service main exited with error: {e}");
+            1
+        }
+    };
     let _ = status.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Stopped,

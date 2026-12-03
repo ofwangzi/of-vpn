@@ -96,7 +96,8 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
 }
 
 export default function Optimize() {
-  const { cfLines, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, testProgress, nodeTest, rCtrl, t, schedule, setSchedule, syncSub, setSyncSub, hasUploadKey, toast, uploadBase, saveUploadBase } = useApp();
+  const { cfLines, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, testProgress, nodeTest, conn, appliedMode, traffic, rCtrl, t, schedule, setSchedule, syncSub, setSyncSub, hasUploadKey, toast, uploadBase, saveUploadBase } = useApp();
+  const usingTun = conn !== 'off' && (appliedMode ? appliedMode !== 'proxy' : traffic.mode !== 'proxy');
   // write-back target: typed by the user, never derived from a subscription
   const [upDraft, setUpDraft] = useState<string | null>(null);
   const [upErr, setUpErr] = useState<string | null>(null);
@@ -154,6 +155,11 @@ export default function Optimize() {
         )}
         <div className="mt-2 border-t border-[var(--line)] pt-2 text-[11.5px] leading-relaxed text-[var(--muted)]">
           为支持的自建线路寻找表现更好的连接地址，原始线路仍会保留。测试结果不代表完整线路的下载速度。
+          {usingTun && (
+            <div className="mt-1 text-[var(--warn)]" data-testid="cf-tun-hint">
+              当前已开启虚拟网卡，测速将使用 TLS 握手穿透本地代答；如正在大流量下载，建议先断开再测以获得更稳结果。
+            </div>
+          )}
         </div>
       </Panel>
 
@@ -240,9 +246,9 @@ export default function Optimize() {
       <details className="px-0.5 text-[12px] leading-relaxed text-[var(--muted)]" data-testid="cf-method">
         <summary className="cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent)]">测试方法与适用线路</summary>
         <div className="mt-[8px] space-y-[8px]">
-          <p>本机直接测试 Cloudflare 官方地址的连接耗时，再用小文件下载结果排序。测试结果会随当前网络变化，不代表完整线路的访问表现。</p>
-          <p>仅支持自建订阅中以域名连接的 VLESS + TLS + WS/gRPC 线路。固定 IP、REALITY 和 Hysteria2 线路不适用。符合条件的线路会生成名称带“优选1…5”的副本，原始线路保留。</p>
-          <p>线路对比使用原始地址和第 1 个优选地址的直连 443 端口连接耗时；非 443 端口不参与对比。此对比不测完整代理路径，也不能证明实际网页或下载一定更快。</p>
+          <p>本机直接测量 Cloudflare 官方地址的 TLS 握手耗时（穿透虚拟网卡代答），再用小文件下载结果排序。测试结果会随当前网络变化，不代表完整线路的访问表现。</p>
+          <p>仅支持以域名连接的 VLESS + TLS + WS/gRPC 线路。固定 IP、REALITY 和 Hysteria2 线路不适用。符合条件的线路会生成名称带“优选1…5”的副本，原始线路保留。</p>
+          <p>线路对比使用原始地址和第 1 个优选地址的直连 443 端口 TLS 握手耗时；非 443 端口不参与对比。此对比不测完整代理路径，也不能证明实际网页或下载一定更快。</p>
         </div>
       </details>
     </div>

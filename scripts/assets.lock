@@ -1,14 +1,14 @@
 # Pinned third-party assets. Format: <name> <url> <sha256>
-# Core: sing-box 1.14.4 stable (decided by Simon 2026-11-13). Hy2 uses certificate_public_key_sha256 (1.13+).
+# Core: sing-box 1.14.7 stable (upgraded from 1.14.4 for Xray >= 26.9.8 X25519MLKEM768 REALITY compat, Issue #11).
 # sing-box official releases (SagerNet/sing-box). The release ships no SHA256SUMS; the sha256 below is the
-# GitHub Releases API asset `digest` (api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.4,
-# prerelease=false), re-verified 2026-11-13 and matching the downloaded files.
-sing-box-linux-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz 699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968
-sing-box-windows-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-windows-amd64.zip 99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df
+# GitHub Releases API asset `digest` (api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.7,
+# prerelease=false), verified and matching the downloaded files.
+sing-box-linux-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64.tar.gz f75e976ec0159c7d4734708d66247303a3f5c923614aa37c5764bfd82e57b97a
+sing-box-windows-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-windows-amd64.zip 61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924
 # sha256 of the extracted executables (verified by fetch-assets.sh and, at runtime, by
 # ofvpn-service before every launch — compiled in via crates/ofvpn-service/build.rs).
-sing-box.exe - 8f30682ee198855440d2a7fe070d5d3653793b2d01bb8c85eea88f93bbe7c8b9
-sing-box-linux-bin - 1264361b5f8868c8768f7555d3e77e20118bf503c41ac08bb290a0d99056aa3a
+sing-box.exe - 314ef85ceff7a847c8c44d99cbfabfb906b1c00e227655ad38b1dbbb2aa563a3
+sing-box-linux-bin - 9e78e52b356858f8175d60277010067b0962c85d80b07a9e641e9653153c3649
 # Rule sets: SagerNet/sing-geosite and SagerNet/sing-geoip, branch rule-set, pinned commits.
 geosite-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-cn.srs 54066c73eb8ecd1e02ff317d330832be641963a954daf4c936272cc8dde9f561
 geoip-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geoip/66c864fcfe1535549e0658569cb514dbd35756ba/geoip-cn.srs 29ed29ad2fee7a60dc1a94d73d6812a277e02aff46822689c8368be9caf45ed8

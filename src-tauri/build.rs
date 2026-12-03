@@ -7,6 +7,8 @@ const COMMANDS: &[&str] = &[
     "close_connection",
     "close_all_connections",
     "get_logs",
+    "get_app_logs",
+    "export_diagnostics",
     "save_profile",
     "apply_profile",
     "rename_profile",

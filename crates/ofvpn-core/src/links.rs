@@ -155,6 +155,15 @@ fn jstr(v: &Value, k: &str) -> Option<String> {
     }
 }
 
+fn jbool_or_flag(v: &Value, k: &str) -> bool {
+    match &v[k] {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64() == Some(1),
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+        _ => false,
+    }
+}
+
 pub fn parse_vmess(link: &str) -> Result<Node> {
     // A share link is `vmess://<base64>#<name>`, and some clients append `?remarks=…` as well.
     // Neither is part of the payload: decoding the whole tail made every named link fail with
@@ -171,27 +180,33 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     let uuid = jstr(&v, "id").ok_or_else(|| Error::Parse("vmess id".into()))?;
     validate_uuid(&uuid)?;
     let alter_id = jstr(&v, "aid").and_then(|a| a.parse().ok()).unwrap_or(0);
-    let cipher = jstr(&v, "scy").unwrap_or_else(|| "auto".into());
+    let cipher = jstr(&v, "scy").unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
     if !VMESS_CIPHERS.contains(&cipher.as_str()) {
         return Err(Error::Unsupported(format!("vmess cipher {cipher}")));
     }
-    let net = jstr(&v, "net").unwrap_or_else(|| "tcp".into());
-    if net == "tcp" && jstr(&v, "type").map(|t| t != "none").unwrap_or(false) {
+    let net = jstr(&v, "net").unwrap_or_else(|| "tcp".into()).to_ascii_lowercase();
+    if net == "tcp" && jstr(&v, "type").map(|t| !t.eq_ignore_ascii_case("none")).unwrap_or(false) {
         return Err(Error::Unsupported("vmess tcp header".into()));
     }
     let (path, host) = (jstr(&v, "path"), jstr(&v, "host"));
     let transport =
-        if net == "grpc" { transport_from("grpc", None, None, path)? } else { transport_from(&net, path, host, None)? };
-    let tls = match jstr(&v, "tls").as_deref() {
-        Some("tls") => Some(Tls {
-            sni: jstr(&v, "sni"),
-            fingerprint: jstr(&v, "fp"),
-            alpn: jstr(&v, "alpn").map(|a| a.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default(),
-            insecure: matches!(jstr(&v, "allowInsecure").as_deref(), Some("1" | "true")),
-        }),
-        None | Some("none") | Some("") => None,
-        Some(o) => return Err(Error::Unsupported(format!("vmess tls {o}"))),
+        if net == "grpc" { transport_from("grpc", None, None, path)? } else { transport_from(&net, path, host.clone(), None)? };
+    let insecure = jbool_or_flag(&v, "allowInsecure") || jbool_or_flag(&v, "skip-cert-verify");
+    let tls_enabled = match &v["tls"] {
+        Value::Bool(b) => *b,
+        Value::Null => false,
+        _ => match jstr(&v, "tls").map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("tls" | "true" | "1") => true,
+            None | Some("none" | "false" | "0" | "") => false,
+            Some(o) => return Err(Error::Unsupported(format!("vmess tls {o}"))),
+        },
     };
+    let tls = tls_enabled.then(|| Tls {
+        sni: jstr(&v, "sni").or(host),
+        fingerprint: jstr(&v, "fp"),
+        alpn: jstr(&v, "alpn").map(|a| a.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default(),
+        insecure,
+    });
     // The fragment wins over the JSON `ps` field: it is what the subscription actually labels the
     // node with, and it is the one the user sees in every other client.
     let name = frag
@@ -208,6 +223,36 @@ mod tests {
     use crate::subscription::parse_link;
 
     const U: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn vmess_bool_tls_host_sni_and_skip_cert_verify() {
+        let payload = serde_json::json!({
+            "add": "203.0.113.50",
+            "port": 443,
+            "id": U,
+            "aid": 0,
+            "scy": "AUTO",
+            "net": "WS",
+            "host": "cdn.example.com",
+            "path": "/ws",
+            "tls": true,
+            "skip-cert-verify": true
+        })
+        .to_string();
+        let link = format!("vmess://{}#VM%20Bool", STANDARD_NO_PAD.encode(payload));
+        let n = parse_link(&link).unwrap();
+        assert_eq!(n.name, "VM Bool");
+        assert!(n.is_insecure());
+        match &n.kind {
+            NodeKind::Vmess { cipher, tls: Some(t), transport: Transport::Ws { host, .. }, .. } => {
+                assert_eq!(cipher, "auto");
+                assert_eq!(t.sni.as_deref(), Some("cdn.example.com"));
+                assert_eq!(host.as_deref(), Some("cdn.example.com"));
+                assert!(t.insecure);
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
+    }
 
     #[test]
     fn trojan() {

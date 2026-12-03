@@ -25,7 +25,12 @@ export function TokenField({ id }: { id: string }) {
     if (!v) { setToken(null); return; }
     try { setToken(await revealSource(id)); } catch (e) { toast({ title: userMsg(e, '无法读取订阅链接'), tone: 'bad' }); }
   };
-  useEffect(() => { if (new URLSearchParams(location.search).get('reveal') === '1') setShown(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (new URLSearchParams(location.search).get('reveal') !== '1') return;
+    let dead = false;
+    revealSource(id).then(v => { if (!dead) setToken(v); }, () => {});
+    return () => { dead = true; };
+  }, [id, revealSource]);
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   return (
     <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3" data-selectable>
@@ -36,9 +41,30 @@ export function TokenField({ id }: { id: string }) {
               characters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" encryptedClassName="text-[var(--warn)]" />}
       </span>
       <button onClick={() => setShown(!shown)} className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">{shown ? '隐藏' : '显示'}</button>
-      <button onClick={async () => { if ((await copySource('own')) !== undefined) toast({ title: '订阅链接已复制', description: '30 秒后从剪贴板清除', tone: 'ok' }); }}
+      <button onClick={async () => { if ((await copySource(id)) !== undefined) toast({ title: '订阅链接已复制', description: '30 秒后从剪贴板清除', tone: 'ok' }); }}
         className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">复制</button>
     </div>
+  );
+}
+
+function DiagExportButton() {
+  const { exportDiagnostics, toast } = useApp();
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const p = await exportDiagnostics();
+      if (p) toast({ title: '诊断报告已导出（已脱敏）', description: p, tone: 'ok' });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button type="button" data-testid="export-diagnostics" disabled={busy} onClick={() => void run()}
+      className="btn h-[32px] text-[12px] disabled:opacity-50">
+      {busy ? '导出中…' : '导出诊断报告'}
+    </button>
   );
 }
 
@@ -198,8 +224,11 @@ export default function Settings() {
           <ProbeFallbackField />
         </Panel>
         <Panel title="运行记录">
-          <Row label="服务日志" hint="查看后台服务和内核记录，定位连接与保护异常">
+          <Row label="运行日志" hint="查看后台服务（含内核）及客户端应用记录，定位连接与保护异常">
             <button type="button" data-testid="open-logs" onClick={() => setPage('logs')} className="btn h-[32px] text-[12px]">查看日志</button>
+          </Row>
+          <Row label="导出诊断报告" hint="收集状态摘要、服务日志和客户端日志并自动脱敏（隐藏订阅链接与密钥）">
+            <DiagExportButton />
           </Row>
         </Panel>
         <Panel title="版本信息">

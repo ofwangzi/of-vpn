@@ -446,7 +446,8 @@ fn test_nodes_cancel_keeps_completed_results_and_leaves_pending_nodes_unchanged(
     let state = ctl.state();
     assert_eq!(state.nodes.iter().find(|n| n.id == "Line0").unwrap().ms, Some(28));
     assert!(state.nodes.iter().filter(|n| n.id != "Line0").all(|n| n.ms == Some(99)));
-    assert!(api.requests.lock().unwrap().iter().all(|r| !r.contains("Line8/") && !r.contains("Line9/")));
+    // 队列池最大 8 个 worker 并发，Line0 完成后最多补位拾取到 Line8，队尾 Line9 尚未出队
+    assert!(api.requests.lock().unwrap().iter().all(|r| !r.contains("Line9/")));
     wait_for("cancellation toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "已取消线路测速"));
     let toasts = sink.toasts.lock().unwrap();
     let toast = toasts.iter().find(|t| t.title == "已取消线路测速").unwrap();
@@ -1054,7 +1055,8 @@ fn full_client_configs_validate() {
     let cert = "ec20fae9136d58b0f0e6ea1cd979730103a5b42b846b7c30d10ff97c124495d45"[..64].to_string();
     let own_body = format!(
         "{fixture}\nhysteria2://fakepw@203.0.113.5:443?sni=h2.example.com&pinSHA256={cert}#Hy2 certonly\n\
-         hysteria2://fakepw@203.0.113.6:443?sni=h3.example.com&pinPubSha256={pk}&insecure=1#Hy2 pinned+insecure"
+         hysteria2://fakepw@203.0.113.6:443?sni=h3.example.com&pinPubSha256={pk}&insecure=1#Hy2 pinned+insecure\n\
+         hysteria2://fakepw@203.0.113.7:443?sni=h4.example.com&pinPubSha256={pk}&mport=20000-50000&hop_interval=30&upmbps=50&downmbps=200#Hy2 Hop+BW"
     );
     // P0-1: a table with every rule kind / action (国内直连 on), and the same in global mode
     let rules = json!([
@@ -1077,6 +1079,7 @@ fn full_client_configs_validate() {
         ("proxy", false, None, Some(json!({"traffic": {"mode": "proxy", "proxyPort": 17890}}))),
         ("both", false, Some(json!({"cnDirect": true, "rules": rules})), Some(json!({"traffic": {"mode": "both", "proxyPort": 17890}}))),
         ("dns-alt", false, None, Some(json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}}))),
+        ("doh-hy2", false, None, Some(json!({"dns": {"remote": "https://dns.example/dns-query", "cn": "https://cn.example/dns-query"}}))),
     ];
     for (variant, isp, routing, extra) in variants {
         let d = tmp(&format!("full-{variant}"));
@@ -1117,12 +1120,24 @@ fn full_client_configs_validate() {
         if let Some(x) = &extra {
             ctl.set_settings(x).unwrap();
         }
+        if variant == "doh-hy2" {
+            let hy2_key = ctl
+                .state()
+                .nodes
+                .iter()
+                .find_map(|n| n.hy2_bandwidth_key.clone())
+                .expect("fixture has hy2 node with bandwidth key");
+            ctl.set_settings(&json!({
+                "hy2Bandwidth": { hy2_key: { "upMbps": 25, "downMbps": 120 } }
+            }))
+            .unwrap();
+        }
         let st = ctl.state();
         if routing.is_some() {
             assert_eq!(st.settings["routing"]["rules"][5]["value"], "Game.exe", "stored as typed (exe case kept)");
         }
         assert!(st.nodes.iter().find(|n| n.name == "Hy2 certonly").unwrap().skipped, "pinSHA256-only skipped on 1.14");
-        assert_eq!(st.settings["coreVersion"], "1.14.4");
+        assert_eq!(st.settings["coreVersion"], ofvpn_core::PINNED_SING_BOX_VERSION);
         assert!(ctl.set_settings(&json!({"coreVersion": "1.15.0"})).is_err(), "core version is pinned");
         ctl.connect();
         for _ in 0..150 {
@@ -1140,6 +1155,16 @@ fn full_client_configs_validate() {
         let obs = cfg["outbounds"].as_array().unwrap();
         for t in ["vless", "vmess", "trojan", "shadowsocks", "tuic", "hysteria2"] {
             assert!(obs.iter().any(|o| o["type"] == t), "{variant}: {t} generated");
+        }
+        if variant == "doh-hy2" {
+            let hy2 = obs.iter().find(|o| o["type"] == "hysteria2").unwrap();
+            assert_eq!(hy2["up_mbps"], 25);
+            assert_eq!(hy2["down_mbps"], 120);
+            assert!(!s.contains("\"server_url\""), "sing-box 1.14.x 不支持 server_url");
+            let srvs = cfg["dns"]["servers"].as_array().unwrap();
+            let remote = srvs.iter().find(|d| d["tag"] == "dns-remote").unwrap();
+            assert_eq!(remote["server"], "dns.example");
+            assert_eq!(remote["path"], "/dns-query");
         }
         // insecure third-party node exists (allowed) but never in auto
         let auto = obs.iter().find(|o| o["tag"] == "auto").unwrap();
@@ -1683,6 +1708,10 @@ fn cf_rows_say_which_lines_优选_applies_to_and_why_not() {
                         public_key_sha256: None,
                         obfs_password: None,
                         insecure: false,
+                        default_up_mbps: None,
+                        default_down_mbps: None,
+                        server_ports: Vec::new(),
+                        hop_interval: None,
                     },
                     source: String::new(),
                 },
@@ -1884,5 +1913,517 @@ fn a_machine_without_ipv6_gets_an_ipv4_only_config() {
     ofvpn_service::supervisor::validate_config(&v4, &d.join("install/rules"), false).unwrap();
     // and the user's setting is left alone: the network may get IPv6 later
     assert_eq!(ctl.state().settings["traffic"]["ipv6"], serde_json::json!(true));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn self_hosted_source_edits_preserve_own_identity_and_clear_all() {
+    let d = tmp("multi-own-edit");
+    let (ctl, _, _) = mk(&d);
+    let node_a = "vless://11111111-1111-1111-1111-111111111111@v1.example:443?security=tls&type=ws#SelfA";
+    let node_b = "vless://22222222-2222-2222-2222-222222222222@v2.example:443?security=tls&type=ws#SelfB";
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta {
+            id: "s1".into(),
+            kind: "self".into(),
+            name: "自建 A".into(),
+            origin: "inline".into(),
+            in_auto: true,
+            ..Default::default()
+        });
+        g.settings.upsert_source(SourceMeta {
+            id: "s2".into(),
+            kind: "self".into(),
+            name: "自建 B".into(),
+            origin: "inline".into(),
+            in_auto: true,
+            ..Default::default()
+        });
+    }
+    ctl.set_source("s1", &json!({ "name": "自建 A+", "body": format!("{node_a}\n{node_b}") })).unwrap();
+    let st = ctl.state();
+    let m1 = st.sources.iter().find(|s| s.id == "s1").unwrap();
+    assert!(m1.own, "编辑非 own id 的自建源必须保持 own=true");
+    assert_eq!(m1.name, "自建 A+");
+    assert_eq!(m1.count, 2);
+    // 重新从磁盘读取 settings.json，确认 replace_source_content 的元数据未被旧快照覆盖
+    let reloaded = Settings::load(&d.join("cfg/settings.json"));
+    let rm1 = reloaded.source("s1").unwrap();
+    assert_eq!(rm1.node_count, 2);
+    assert!(rm1.updated_at.is_some());
+    assert!(ctl.lock().parsed.get("s1").unwrap().iter().all(Node::is_own));
+
+    ctl.clear_subscription().unwrap();
+    assert!(ctl.state().sources.iter().all(|s| !s.own), "clear_subscription 应清理所有自建源");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cf_copy_selection_and_resolve_prefer_selected_and_node_delays() {
+    let d = tmp("cf-copy-resolve");
+    let (ctl, _, _) = mk(&d);
+    let link = "vless://11111111-1111-1111-1111-111111111111@cf.example:443?security=tls&type=ws&sni=cf.example#CFLine";
+    ctl.import(link, false, None).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.cf_mode = "all".into();
+        g.settings.cf_ips = vec![
+            CfIp { ip: "104.16.1.1".into(), ms: 40.0, mbps: None },
+            CfIp { ip: "172.64.2.2".into(), ms: 20.0, mbps: None },
+        ];
+        g.gen = 7;
+        let nodes = Ctl::expanded_nodes(&g);
+        let find_node = |name: &str| nodes.iter().find(|n| n.name == name).unwrap().clone();
+        g.node_delays.insert("CFLine".into(), (7, find_node("CFLine"), DelayProbe::Ok(90)));
+        g.node_delays.insert("CFLine-优选1".into(), (7, find_node("CFLine-优选1"), DelayProbe::Ok(55)));
+        g.node_delays.insert("CFLine-优选2".into(), (7, find_node("CFLine-优选2"), DelayProbe::Ok(25)));
+    }
+    // 直接点选特定优选副本不应报 NO_SUCH_LINE，且 resolve 必须保留所选副本本身
+    ctl.select_node(Some("CFLine-优选1".into())).unwrap();
+    {
+        let g = ctl.lock();
+        assert_eq!(Ctl::resolve(&g, "CFLine-优选1"), "CFLine-优选1");
+        assert_eq!(Ctl::resolve(&g, "CFLine"), "CFLine-优选2");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn spawn_monitor_zero_delay_and_two_failures_threshold() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fail_probe = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let fail_flag = fail_probe.clone();
+    let stop_flag = stop_srv.clone();
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.contains("/version") {
+                        ("200 OK", r#"{"version":"1.14.4"}"#.to_string())
+                    } else if first_line.contains("/delay") {
+                        if fail_flag.load(Ordering::Relaxed) {
+                            ("504 Gateway Timeout", r#"{"message":"timeout"}"#.to_string())
+                        } else {
+                            ("200 OK", r#"{"delay":42}"#.to_string())
+                        }
+                    } else if first_line.contains("/proxies/proxy") {
+                        ("200 OK", r#"{"name":"proxy","now":"LineA"}"#.to_string())
+                    } else if first_line.contains("/proxies") {
+                        // LineA 历史 delay 为 0（尚未通过 urltest 测过）
+                        ("200 OK", r#"{"proxies":{"LineA":{"name":"LineA","history":[{"delay":0}]}}}"#.to_string())
+                    } else {
+                        ("200 OK", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let d = tmp("monitor-zero-delay");
+    let (ctl, _, _) = mk(&d);
+    let clash = Arc::new(ClashClient::new(&addr.to_string(), Secret::new("s")).unwrap());
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.gen = 1;
+        g.active = Some("LineA".into());
+        g.clash = Some(clash.clone());
+    }
+    ctl.spawn_monitor(1, clash);
+    std::thread::sleep(Duration::from_millis(3400));
+    assert_eq!(ctl.state().conn, "on", "历史延迟为 0 但实时探活正常时不应误判为 down");
+
+    fail_probe.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(3200));
+    assert_eq!(ctl.state().conn, "on", "单次探活超时应防抖，不立刻置为 down");
+
+    std::thread::sleep(Duration::from_millis(3200));
+    assert_eq!(ctl.state().conn, "down", "连续 2 次探活失败后应置为 down");
+
+    ctl.lock().gen = 2;
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn offline_test_never_populates_delays_and_cf_rows_ignores_stale_delays() {
+    let d = tmp("offline-no-leak");
+    let (ctl, _, _) = mk(&d);
+    let link = "vless://11111111-1111-1111-1111-111111111111@198.51.100.88:443?security=tls&type=ws&sni=cf.example#CFDirect";
+    ctl.import(link, false, None).unwrap();
+    // 只有未连接态的非 CF 节点或仅运行节点延迟段时，不应往 g.delays 写离线 TCPing 结果
+    let link_plain = "trojan://pw@203.0.113.10:443#PlainNode";
+    ctl.import(link_plain, false, None).unwrap();
+    ctl.lock().settings.cf_mode = "none".into();
+    let msg = ctl.test_inner().unwrap();
+    assert!(msg.contains("未连接"), "unexpected msg: {msg}");
+    assert!(ctl.lock().delays.is_empty(), "未连接时不应写直连 TCPing 到 delays");
+
+    // 写入历史 delays 但未在 node_delays 实测，cf_rows 的 base_ms 不应被旧 delays 混淆
+    ctl.lock().settings.cf_mode = "all".into();
+    ctl.lock().delays.insert("CFDirect".into(), 123);
+    let rows = ctl.state().cf_lines;
+    assert_eq!(rows.iter().find(|r| r.node == "CFDirect").unwrap().base_ms, None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn on_network_or_power_resume_debounces_and_reapplies_on_ipv6_change() {
+    let d = tmp("net-resume-v6");
+    let (mut ctl, _, svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#A", false, None).unwrap();
+    ctl.select_node(Some("A".into())).unwrap();
+    let v6 = Arc::new(AtomicBool::new(false));
+    let v6_probe = v6.clone();
+    ctl.set_ipv6_probe(move || v6_probe.load(Ordering::Relaxed));
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.gen = 1;
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
+    }
+    // IPv6 可用性未变（仍 false），不触发 reapply
+    ctl.on_network_or_power_resume("network");
+    assert_eq!(svc.started.lock().unwrap().len(), 0);
+
+    // 3 秒内被防抖拦截：即便 IPv6 变可用也不立刻重复触发
+    v6.store(true, Ordering::Relaxed);
+    ctl.on_network_or_power_resume("power");
+    assert_eq!(svc.started.lock().unwrap().len(), 0);
+
+    // 清除防抖窗口后再次唤醒：IPv6 变成 true，触发 reapply 重新启动服务配置
+    ctl.lock().last_net_resume = None;
+    ctl.on_network_or_power_resume("power");
+    wait_for("reapply restarts core with ipv6 enabled", || svc.started.lock().unwrap().len() == 1);
+    let started = svc.started.lock().unwrap();
+    let tun_addrs = started[0]["inbounds"][0]["address"].as_array().unwrap();
+    assert!(tun_addrs.iter().any(|a| a.as_str().unwrap_or("").contains(':')));
+    drop(started);
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn preview_cache_is_reused_by_matching_import() {
+    let d = tmp("preview-cache");
+    let (ctl, _, _) = mk(&d);
+    {
+        let mut g = ctl.lock();
+        g.preview_cache = Some((
+            "https://sub.example.invalid/feed".into(),
+            false,
+            std::time::Instant::now(),
+            ofvpn_core::subscription::Fetched {
+                body: "trojan://pw@203.0.113.10:443#CachedLine".into(),
+                userinfo: None,
+            },
+        ));
+    }
+    // 命中的 import 会直接消费缓存，不尝试联网请求无效域名 `.invalid`
+    let p = ctl.import("https://sub.example.invalid/feed", false, Some("缓存测试".into())).unwrap();
+    assert_eq!(p.ok, 1);
+    assert!(ctl.lock().preview_cache.is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn diagnostics_and_app_logs_redact_sensitive_tokens() {
+    let sample = "fetch https://user:pw@sub.example.com/s/secret_tok?k=1 failed \
+                  vless://11111111-2222-3333-4444-555555555555@example.com:443#N \
+                  Bearer mySecretBearer99 uuid=11111111-2222-3333-4444-555555555555 \
+                  upload_key=0123456789abcdef0123456789abcdef";
+    let r = redact_diagnostic_text(sample);
+    assert!(!r.contains("secret_tok"), "{r}");
+    assert!(!r.contains("11111111-2222-3333-4444-555555555555"), "{r}");
+    assert!(!r.contains("mySecretBearer99"), "{r}");
+    assert!(!r.contains("0123456789abcdef0123456789abcdef"), "{r}");
+    assert!(r.contains("https://[REDACTED]@sub.example.com/[REDACTED]"), "{r}");
+    assert!(r.contains("vless://[REDACTED]"), "{r}");
+
+    let d = tmp("diag-export");
+    let (ctl, _, _) = mk(&d);
+    std::fs::create_dir_all(&ctl.paths.config_dir).unwrap();
+    std::fs::write(
+        ctl.paths.config_dir.join(crate::applog::LOG_FILE),
+        "2026-12-03 01:02:03Z WARN  ctl: https://sub.example.com/api/super_secret_token failed\n",
+    )
+    .unwrap();
+    let app_log = ctl.app_logs(10).unwrap();
+    assert_eq!(app_log.lines.len(), 1);
+    assert!(!app_log.lines[0].contains("super_secret_token"));
+
+    let out_path = ctl.export_diagnostics().unwrap();
+    let report = std::fs::read_to_string(&out_path).unwrap();
+    assert!(report.contains("ofVPN Diagnostic Report"));
+    assert!(!report.contains("super_secret_token"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn proxy_sub_fetch_never_falls_back_to_direct_on_real_tcp_socket() {
+    let d = tmp("sub-proxy-no-fallback-socket");
+    let (ctl, sink, svc) = mk(&d);
+
+    let direct_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct_port = direct_srv.local_addr().unwrap().port();
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_srv = direct_hits.clone();
+    let stop_srv = stop.clone();
+    let srv_thread = std::thread::spawn(move || {
+        for stream in direct_srv.incoming() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            if stream.is_ok() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    // 绑定后立即释放一个空闲端口，用作必定不可达的本地代理端口。
+    let dead_proxy_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let sub_url = format!("https://127.0.0.1:{direct_port}/sub");
+    let old_body = "trojan://oldpw@198.51.100.12:443#OldProxyNode";
+    let expected_msg = "代理连接不可用，未直连更新。请恢复代理后重试，或主动断开后手动更新。";
+
+    ctl.import(old_body, false, Some("旧订阅".into())).unwrap();
+    let sid = ctl.state().sources[0].id.clone();
+    ctl.secrets.small.set(&key_url(&sid), &Secret::new(sub_url.clone())).unwrap();
+    {
+        let mut g = ctl.lock();
+        if let Some(m) = g.settings.source_mut(&sid) {
+            m.origin = "url".into();
+        }
+        g.settings.selected = Some("OldProxyNode".into());
+    }
+    let cache_sentinel = (
+        "https://cached.example/sentinel".into(),
+        false,
+        std::time::Instant::now(),
+        ofvpn_core::subscription::Fetched {
+            body: "trojan://keep@198.51.100.13:443#CachedSentinel".into(),
+            userinfo: None,
+        },
+    );
+
+    for conn_state in ["on", "down"] {
+        {
+            let mut g = ctl.lock();
+            g.conn = conn_state.into();
+            g.applied = Some(TrafficSettings {
+                mode: Mode::Proxy,
+                proxy_port: dead_proxy_port,
+                ..TrafficSettings::default()
+            });
+            if let Some(m) = g.settings.source_mut(&sid) {
+                m.last_error = None;
+            }
+            g.preview_cache = Some(cache_sentinel.clone());
+        }
+        sink.toasts.lock().unwrap().clear();
+
+        // 1. 后台静默刷新：不发出直连、不弹窗、不写 last_error、不改 preview_cache，保留旧订阅
+        ctl.refresh_background();
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "conn={conn_state} background refresh hit direct");
+        assert!(sink.toasts.lock().unwrap().is_empty());
+        assert_eq!(ctl.state().sources[0].last_error, None);
+        assert!(ctl.lock().preview_cache.as_ref().is_some_and(|(u, ..)| u == "https://cached.example/sentinel"));
+        assert_eq!(ctl.secrets.big.get(&key_body(&sid)).unwrap().unwrap().expose(), old_body);
+
+        // 2. 手动预览、导入、刷新、编辑：全部拒绝直连并返回可读错误
+        let pv = ctl.preview(&sub_url, false);
+        assert_eq!(pv.error.as_deref(), Some(expected_msg));
+        assert!(ctl.lock().preview_cache.as_ref().is_some_and(|(u, ..)| u == "https://cached.example/sentinel"));
+
+        let imp_err = ctl.import(&sub_url, false, None).unwrap_err();
+        assert_eq!(imp_err.code, "SUB_PROXY_UNAVAILABLE");
+        assert_eq!(imp_err.msg, expected_msg);
+
+        let ref_err = ctl.refresh(None).unwrap_err();
+        assert_eq!(ref_err.code, "SUB_PROXY_UNAVAILABLE");
+        assert_eq!(ref_err.msg, expected_msg);
+        assert_eq!(ctl.state().sources[0].last_error.as_deref(), Some(expected_msg));
+
+        let edit_err = ctl.set_source(&sid, &json!({ "url": format!("https://127.0.0.1:{direct_port}/new") })).unwrap_err();
+        assert_eq!(edit_err.code, "SUB_PROXY_UNAVAILABLE");
+        assert_eq!(edit_err.msg, expected_msg);
+        assert_eq!(ctl.secrets.small.get(&key_url(&sid)).unwrap().unwrap().expose(), sub_url);
+
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "conn={conn_state} leaked direct request");
+        assert_eq!(svc.started.lock().unwrap().len(), 0, "failed refresh must not trigger reapply");
+        assert!(ctl.state().nodes.iter().any(|n| n.name == "OldProxyNode"));
+        let (cfg, _, _) = ctl.build_config("127.0.0.1:9090").unwrap();
+        assert!(cfg["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "OldProxyNode"));
+    }
+
+    // 3. 主动断开（conn == off）后手动刷新允许直连请求抵达本地 socket
+    {
+        let mut g = ctl.lock();
+        g.conn = "off".into();
+        g.applied = None;
+    }
+    let _ = ctl.refresh(None);
+    assert!(direct_hits.load(Ordering::SeqCst) >= 1, "disconnected refresh should attempt direct");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", direct_port));
+    srv_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn proxy_sub_fetch_strategy_and_disconnected_direct_refresh() {
+    let d = tmp("sub-proxy-strategy");
+    let (mut ctl, sink, svc) = mk(&d);
+    let calls: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mode_flag = Arc::new(Mutex::new(String::from("proxy_fail")));
+
+    let calls_cb = calls.clone();
+    let flag_cb = mode_flag.clone();
+    ctl.set_sub_fetcher(Arc::new(move |_url, proxy| {
+        calls_cb.lock().unwrap().push(proxy.map(str::to_string));
+        match flag_cb.lock().unwrap().as_str() {
+            "proxy_fail" => Err(ofvpn_core::error::Error::Http("transport error (ConnectionFailed)".into())),
+            "http_401" => Err(ofvpn_core::error::Error::Http("server returned HTTP 401".into())),
+            "direct_ok" => Ok(ofvpn_core::subscription::Fetched {
+                body: "trojan://newpw@198.51.100.22:443#NewDirectNode".into(),
+                userinfo: None,
+            }),
+            _ => unreachable!(),
+        }
+    }));
+
+    ctl.import("trojan://oldpw@198.51.100.21:443#KeepOldNode", false, Some("策略测试".into())).unwrap();
+    let sid = ctl.state().sources[0].id.clone();
+    ctl.secrets.small.set(&key_url(&sid), &Secret::new("https://sub.example.test/feed")).unwrap();
+    {
+        let mut g = ctl.lock();
+        if let Some(m) = g.settings.source_mut(&sid) {
+            m.origin = "url".into();
+        }
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings {
+            mode: Mode::Proxy,
+            proxy_port: 17890,
+            ..TrafficSettings::default()
+        });
+    }
+
+    // 1. 代理失败：只通过代理调用一次，绝无 None 直连尝试
+    let err = ctl.refresh(None).unwrap_err();
+    assert_eq!(err.code, "SUB_PROXY_UNAVAILABLE");
+    assert_eq!(*calls.lock().unwrap(), vec![Some("http://127.0.0.1:17890".to_string())]);
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "KeepOldNode"));
+    assert_eq!(svc.started.lock().unwrap().len(), 0);
+
+    // 2. 代理连通但订阅服务器返回 401：保持 SUB_TOKEN_INVALID 语义而非误报代理不可用
+    calls.lock().unwrap().clear();
+    *mode_flag.lock().unwrap() = "http_401".into();
+    let err = ctl.refresh(None).unwrap_err();
+    assert_eq!(err.code, "SUB_TOKEN_INVALID");
+    assert_eq!(*calls.lock().unwrap(), vec![Some("http://127.0.0.1:17890".to_string())]);
+
+    // 3. 后台刷新在代理不可用时不修改 last_error 且不发 toast
+    {
+        let mut g = ctl.lock();
+        g.conn = "down".into();
+        g.applied = Some(TrafficSettings {
+            mode: Mode::Both,
+            proxy_port: 17890,
+            ..TrafficSettings::default()
+        });
+        if let Some(m) = g.settings.source_mut(&sid) {
+            m.last_error = None;
+        }
+    }
+    sink.toasts.lock().unwrap().clear();
+    calls.lock().unwrap().clear();
+    *mode_flag.lock().unwrap() = "proxy_fail".into();
+    ctl.refresh_background();
+    assert_eq!(*calls.lock().unwrap(), vec![Some("http://127.0.0.1:17890".to_string())]);
+    assert_eq!(ctl.state().sources[0].last_error, None);
+    assert!(sink.toasts.lock().unwrap().is_empty());
+
+    // 4. 断开后手动刷新走直连（None）并更新节点列表
+    {
+        let mut g = ctl.lock();
+        g.conn = "off".into();
+        g.applied = None;
+    }
+    calls.lock().unwrap().clear();
+    *mode_flag.lock().unwrap() = "direct_ok".into();
+    ctl.refresh(None).unwrap();
+    assert_eq!(*calls.lock().unwrap(), vec![None]);
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "NewDirectNode"));
+    assert!(!ctl.state().nodes.iter().any(|n| n.name == "KeepOldNode"));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
+    let d = tmp("preflight-conflicts");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#PreflightNode", false, None).unwrap();
+
+    // 1. 活跃第三方 TUN 网卡：TUN 模式连接被拦截，核心未启动，提示 CONFLICT_TUN_ADAPTER
+    ctl.set_tun_conflict_probe(|| Some("Mihomo".into()));
+    ctl.connect();
+    wait_for("tun conflict returns conn to off", || ctl.state().conn == "off");
+    assert_eq!(svc.started.lock().unwrap().len(), 0);
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_TUN_ADAPTER")),
+        "{:?}",
+        *sink.toasts.lock().unwrap()
+    );
+
+    // 2. 清除 TUN 冲突，但存在残留外部死代理：纯 TUN 模式被拦截并提示 CONFLICT_EXTERNAL_PROXY
+    ctl.set_tun_conflict_probe(|| None);
+    let dead_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let backend = Arc::new(crate::sysproxy::MemoryBackend(Mutex::new(crate::sysproxy::ProxyState {
+        flags: crate::sysproxy::DIRECT | crate::sysproxy::PROXY,
+        server: Some(format!("127.0.0.1:{dead_port}")),
+        bypass: Some("<local>".into()),
+        autoconfig_url: None,
+    })));
+    ctl.set_sysproxy(SysProxy::new(Box::new(backend), d.join("cfg/sysproxy-backup.json")));
+    sink.toasts.lock().unwrap().clear();
+    ctl.connect();
+    wait_for("external proxy conflict returns conn to off", || ctl.state().conn == "off");
+    assert_eq!(svc.started.lock().unwrap().len(), 0);
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY")),
+        "{:?}",
+        *sink.toasts.lock().unwrap()
+    );
+
+    // 3. 切为系统代理模式（Mode::Proxy）时不受纯 TUN 的外部代理预检拦截，可正常推进到服务校验
+    ctl.set_settings(&json!({ "traffic": { "mode": "proxy", "proxyPort": 17890 } })).unwrap();
+    sink.toasts.lock().unwrap().clear();
+    ctl.connect();
+    wait_for("proxy mode reaches fake service validation", || !svc.started.lock().unwrap().is_empty());
+    assert!(!sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY")));
+
     let _ = std::fs::remove_dir_all(&d);
 }

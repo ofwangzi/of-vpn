@@ -1174,20 +1174,47 @@ fn custom_doh_urls_stay_inside_the_leak_audit() {
     assert!(v.is_empty(), "{v:?}");
     let servers = g.config["dns"]["servers"].as_array().unwrap();
     let remote = servers.iter().find(|s| s["tag"] == "dns-remote").unwrap();
-    assert_eq!(remote["server_url"], "https://dns.example/dns-query");
+    assert_eq!(remote["server"], "dns.example");
+    assert_eq!(remote["path"], "/dns-query");
+    assert!(remote["server_url"].is_null());
     assert_eq!(remote["detour"], "proxy");
     assert_eq!(remote["domain_resolver"]["server"], "dns-remote-boot");
     let boot = servers.iter().find(|s| s["tag"] == "dns-remote-boot").unwrap();
     assert_eq!(boot["server"], "1.1.1.1");
     assert_eq!(boot["detour"], "proxy");
     let cn = servers.iter().find(|s| s["tag"] == "dns-cn").unwrap();
-    assert_eq!(cn["server_url"], "https://cn.example/dns-query");
+    assert_eq!(cn["server"], "cn.example");
+    assert_eq!(cn["path"], "/dns-query");
+    assert!(cn["server_url"].is_null());
     assert!(cn["detour"].is_null(), "CN resolver stays direct by design");
     assert_eq!(cn["domain_resolver"]["server"], "dns-remote");
     // global mode: the unused custom CN resolver must not break the audit either
     o.routing.cn_direct = false;
     let g = generate(&nodes, &o).unwrap();
     assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    // IP 字面量与自定义端口的 DoH 不再添加冗余的 bootstrap 解析器
+    let mut ip_doh = opts("1.14.4");
+    ip_doh.remote_dns = "https://9.9.9.9:8443/custom-q".into();
+    ip_doh.cn_dns = "https://223.5.5.5/dns-query".into();
+    let ig = generate(&nodes, &ip_doh).unwrap();
+    assert!(audit(&ig.config).is_empty(), "{:?}", audit(&ig.config));
+    let isrv = ig.config["dns"]["servers"].as_array().unwrap();
+    assert!(isrv.iter().all(|s| s["tag"] != "dns-remote-boot"));
+    let irem = isrv.iter().find(|s| s["tag"] == "dns-remote").unwrap();
+    assert_eq!(irem["server"], "9.9.9.9");
+    assert_eq!(irem["server_port"], 8443);
+    assert_eq!(irem["path"], "/custom-q");
+    assert!(irem["domain_resolver"].is_null());
+    // IPv6 字面量 DoH 同样识别为 IP，不附带 domain_resolver
+    let mut ipv6_doh = opts("1.14.4");
+    ipv6_doh.remote_dns = "https://[2400:3200::1]/dns-query".into();
+    let iv6 = generate(&nodes, &ipv6_doh).unwrap();
+    assert!(audit(&iv6.config).is_empty(), "{:?}", audit(&iv6.config));
+    let v6_srv = iv6.config["dns"]["servers"].as_array().unwrap();
+    assert!(v6_srv.iter().all(|s| s["tag"] != "dns-remote-boot"));
+    let v6_rem = v6_srv.iter().find(|s| s["tag"] == "dns-remote").unwrap();
+    assert_eq!(v6_rem["server"], "2400:3200::1");
+    assert!(v6_rem["domain_resolver"].is_null());
     // presets keep the old shape: no bootstrap server, IP servers
     let p = generate(&nodes, &opts("1.14.4")).unwrap();
     let ps = p.config["dns"]["servers"].as_array().unwrap();
@@ -1285,4 +1312,40 @@ fn the_real_service_is_accepted() {
         Response::Pong { .. } => {}
         other => panic!("unexpected answer: {other:?}"),
     }
+}
+
+#[test]
+fn hy2_subscription_defaults_bandwidth_and_port_hopping_generate_clean_config() {
+    let sub = format!(
+        "hysteria2://fakepw@203.0.113.88:443?sni=hop.example.com&pinPubSha256={PK_ENC}&mport=20000-50000&hop_interval=30&upmbps=50&downmbps=200#RAK-Hy2"
+    );
+    let r = parse_subscription(&sub).unwrap();
+    assert_eq!(r.nodes.len(), 1);
+    let mut o = opts("1.14.4");
+
+    // 1. 未手动覆盖时自动输出订阅默认带宽与互斥的 server_ports + hop_interval
+    let g1 = generate(&r.nodes, &o).unwrap();
+    assert_eq!(audit(&g1.config), Vec::<String>::new());
+    let ob1 = g1.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "RAK-Hy2").unwrap();
+    assert!(ob1.get("server_port").is_none(), "server_port must be omitted when server_ports is set");
+    assert_eq!(ob1["server_ports"], serde_json::json!(["20000:50000"]));
+    assert_eq!(ob1["hop_interval"], "30s");
+    assert_eq!(ob1["up_mbps"], 50);
+    assert_eq!(ob1["down_mbps"], 200);
+
+    // 2. 手动设置带宽后优先级高于订阅默认值
+    let bw_key = r.nodes[0].hy2_bandwidth_key().unwrap();
+    o.hy2_bandwidth.insert(
+        bw_key,
+        ofvpn_core::singbox::Hy2Bandwidth {
+            up_mbps: std::num::NonZeroU16::new(120).unwrap(),
+            down_mbps: std::num::NonZeroU16::new(500).unwrap(),
+        },
+    );
+    let g2 = generate(&r.nodes, &o).unwrap();
+    assert_eq!(audit(&g2.config), Vec::<String>::new());
+    let ob2 = g2.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "RAK-Hy2").unwrap();
+    assert_eq!(ob2["up_mbps"], 120);
+    assert_eq!(ob2["down_mbps"], 500);
+    assert_eq!(ob2["server_ports"], serde_json::json!(["20000:50000"]));
 }

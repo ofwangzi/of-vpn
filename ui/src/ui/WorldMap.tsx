@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { DOTS, ASPECT, project, HOME_GEO } from '../worldDots';
 import type { Mode } from '../theme';
-import type { OrbState } from './OfOrb';
+import type { OrbState } from './orbState';
 
 /** 点阵世界地图（静态 SVG，Natural Earth 公有领域数据离线生成）。颜色跟随 of 光球状态，切换节点时出口标记移动、弧线重画（300ms）。 */
 const DOT: Record<Mode, Record<OrbState, string>> = {
@@ -11,9 +11,6 @@ const DOT: Record<Mode, Record<OrbState, string>> = {
 const ARC: Record<Mode, Record<OrbState, string>> = {
   dark: { off: 'rgba(243,240,232,0.3)', connecting: '#9C8CFF', on: '#5EE3C8', testing: '#6CC8FF', down: 'rgba(243,240,232,0.38)' },
   light: { off: 'rgba(26,25,22,0.3)', connecting: '#5B47D6', on: '#138A78', testing: '#1F6FB0', down: 'rgba(26,25,22,0.38)' },
-};
-export const MAP_GLOW: Record<OrbState, string> = {
-  off: '154,166,188', connecting: '124,108,255', on: '63,224,176', testing: '90,168,255', down: '232,69,90',
 };
 
 export function WorldMap({ width, state, mode, exitGeo, exitLabel, nodeKey, labels = true, dotR = 1.35 }: {

@@ -175,7 +175,7 @@ export function SourceCard({ s }: { s: Source }) {
           {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
           <div className="flex flex-col gap-3 border-t border-[var(--line)] pt-3">
             {s.own ? (
-              <p className="text-[11.5px] leading-relaxed text-[var(--muted)]">自建 VPS：始终参与自动选择。</p>
+              <p className="text-[11.5px] leading-relaxed text-[var(--muted)]">自建 VPS（支持添加多个）：始终参与自动选择，且所有符合条件的 WS/gRPC 线路均可开启本地 CF IP 优选。</p>
             ) : (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <Check label="参与自动选择" checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} />
@@ -207,8 +207,14 @@ export function SourceCard({ s }: { s: Source }) {
 const EMPTY_PV: Preview = { format: '无法识别', ok: 0, protos: [], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: null };
 
 export function AddSubDialog() {
-  const { addOpen, setAddOpen, toast, previewImport, importSource } = useApp();
-  const [text, setText] = useState(addOpen ?? '');
+  const { addOpen } = useApp();
+  if (addOpen === null) return null;
+  return <AddSubDialogInner key={addOpen} initial={addOpen} />;
+}
+
+function AddSubDialogInner({ initial }: { initial: string }) {
+  const { setAddOpen, toast, previewImport, importSource } = useApp();
+  const [text, setText] = useState(initial);
   const [name, setName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [pv, setPv] = useState<Preview>(EMPTY_PV);
@@ -217,13 +223,10 @@ export function AddSubDialog() {
   // Import type is an explicit choice every time; the last one is only a preselection.
   const [kind, setKind] = useState<'self' | 'third'>(() => (localStorage.getItem('ofvpn.addKind') === 'self' ? 'self' : 'third'));
   const asOwn = kind === 'self';
-  useEffect(() => { if (addOpen !== null) { setText(addOpen); setNameTouched(false); } }, [addOpen]);
-  // Escape 关闭 + 焦点管理：之前遮罩只能鼠标点击关闭，焦点也不会进入对话框，键盘用户会 Tab 到
-  // 对话框背后的页面。打开时焦点落到订阅正文输入框，Tab 在对话框内循环，Escape 等同点遮罩关闭。
+  // Escape 关闭 + 焦点管理
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const textRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
-    if (addOpen === null) return;
     textRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -251,37 +254,38 @@ export function AddSubDialog() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [addOpen, setAddOpen]);
+  }, [setAddOpen]);
   // real parser (Rust), debounced; URLs are fetched once by the backend for the preview
   const seq = useRef(0);
   useEffect(() => {
-    if (addOpen === null) return;
     const my = ++seq.current;
     const v = text.trim();
-    if (!v) { setPv(EMPTY_PV); setChecking(false); return; }
-    setChecking(true);
+    if (!v) return;
+    const f = requestAnimationFrame(() => { if (seq.current === my) setChecking(true); });
     const h = window.setTimeout(() => {
       previewImport(v, asOwn).then(p => { if (seq.current === my) { setPv(p); setChecking(false); } },
         e => { if (seq.current === my) { setPv({ ...EMPTY_PV, error: userMsg(e) }); setChecking(false); } });
     }, /^https?:\/\//.test(v) ? 700 : 250);
-    return () => clearTimeout(h);
-  }, [text, addOpen, previewImport, asOwn]);
-  useEffect(() => { if (!nameTouched) setName(pv.suggestedName ?? (pv.format === '分享链接' ? '分享的线路' : '')); }, [pv.suggestedName, pv.format, nameTouched]);
-  if (addOpen === null) return null;
+    return () => { cancelAnimationFrame(f); clearTimeout(h); };
+  }, [text, previewImport, asOwn]);
+  const effectivePv = text.trim() ? pv : EMPTY_PV;
+  const effectiveChecking = text.trim() ? checking : false;
+  const effectiveName = nameTouched ? name : (effectivePv.suggestedName ?? (effectivePv.format === '分享链接' ? '分享的线路' : ''));
   const close = () => setAddOpen(null);
   const doImport = async () => {
     setImporting(true);
     try {
-      const r = await importSource(text.trim(), asOwn, name.trim() || undefined);
+      const n = effectiveName.trim();
+      const r = await importSource(text.trim(), asOwn, n || undefined);
       close();
-      toast({ title: `已导入 ${name || '新订阅'} · ${r.ok} 条线路`, description: asOwn ? '自建 VPS：默认参与自动选择' : '默认不参与自动选择，可在订阅管理中打开', tone: 'ok' });
+      toast({ title: `已导入 ${n || '新订阅'} · ${r.ok} 条线路`, description: asOwn ? '自建 VPS：默认参与自动选择' : '默认不参与自动选择，可在订阅管理中打开', tone: 'ok' });
       if (r.skipped.length) setTimeout(() => toast({ title: `有 ${r.skipped.length} 条线路这次用不了，已略过`, tone: 'warn' }), 350);
       if (r.insecure) setTimeout(() => toast({ title: `${r.insecure} 条不安全的线路已略过`, description: '无法确认对方服务器身份。可以在该订阅里单独打开，打开前会先问你', tone: 'warn' }), 700);
     } catch (e) {
       toast({ title: userMsg(e, '导入失败'), tone: 'bad' });
     } finally { setImporting(false); }
   };
-  const recognised = pv.format !== '无法识别' && !pv.error;
+  const recognised = effectivePv.format !== '无法识别' && !effectivePv.error;
   return (
     <div className="absolute inset-0 z-50 flex items-center justify-center bg-[rgba(8,9,12,0.42)]" onClick={close}>
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="添加订阅" onClick={e => e.stopPropagation()}
@@ -302,21 +306,21 @@ export function AddSubDialog() {
         <div className="mt-3 rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] px-3.5 py-3">
           <div className="flex items-center gap-2 text-[12.5px]">
             <span className="text-[var(--muted)]">识别为</span>
-            <Tag tone={recognised ? 'text' : 'muted'}>{checking ? '识别中…' : pv.error ? '无法导入' : pv.format}</Tag>
-            {pv.format === '订阅地址' && !checking && !pv.error && <span className="text-[11.5px] text-[var(--muted)]">已试拉取一次</span>}
-            {pv.error && !checking && <span className="truncate text-[11.5px] text-[var(--bad)]">{pv.error}</span>}
-            {recognised && <span className="ml-auto text-[13px] font-semibold tnum">将导入 {pv.ok} 条线路</span>}
+            <Tag tone={recognised ? 'text' : 'muted'}>{effectiveChecking ? '识别中…' : effectivePv.error ? '无法导入' : effectivePv.format}</Tag>
+            {effectivePv.format === '订阅地址' && !effectiveChecking && !effectivePv.error && <span className="text-[11.5px] text-[var(--muted)]">已试拉取一次</span>}
+            {effectivePv.error && !effectiveChecking && <span className="truncate text-[11.5px] text-[var(--bad)]">{effectivePv.error}</span>}
+            {recognised && <span className="ml-auto text-[13px] font-semibold tnum">将导入 {effectivePv.ok} 条线路</span>}
           </div>
           {recognised && (
             <>
               <div className="mt-2 flex flex-wrap gap-1.5">
-                {pv.protos.map(([p, n]) => <Tag key={p}>{p} {n}</Tag>)}
-                {pv.insecure > 0 && <Tag tone="bad">不安全的线路 {pv.insecure} · 默认略过</Tag>}
+                {effectivePv.protos.map(([p, n]) => <Tag key={p}>{p} {n}</Tag>)}
+                {effectivePv.insecure > 0 && <Tag tone="bad">不安全的线路 {effectivePv.insecure} · 默认略过</Tag>}
               </div>
-              {(pv.skipped.length > 0 || pv.ignored.length > 0) && (
+              {(effectivePv.skipped.length > 0 || effectivePv.ignored.length > 0) && (
                 <div className="mt-2 flex flex-col gap-0.5 text-[11.5px] text-[var(--muted)]">
-                  {pv.skipped.length > 0 && <span><span className="text-[var(--warn)]">有 {pv.skipped.length} 条线路这次用不了，已略过</span></span>}
-                  {pv.ignored.length > 0 && <span>忽略：对方订阅里的{pv.ignored.join('、')}</span>}
+                  {effectivePv.skipped.length > 0 && <span><span className="text-[var(--warn)]">有 {effectivePv.skipped.length} 条线路这次用不了，已略过</span></span>}
+                  {effectivePv.ignored.length > 0 && <span>忽略：对方订阅里的{effectivePv.ignored.join('、')}</span>}
                 </div>
               )}
             </>
@@ -338,7 +342,7 @@ export function AddSubDialog() {
         </div>
         <div className="mt-3 flex items-center gap-3">
           <span className="shrink-0 text-[12.5px] text-[var(--muted)]">名称</span>
-          <input value={name} maxLength={40} onChange={e => { setName(e.target.value); setNameTouched(true); }} className="fld h-8 flex-1 px-2.5 text-[14px] text-[var(--text)] outline-none" />
+          <input value={effectiveName} maxLength={40} onChange={e => { setName(e.target.value); setNameTouched(true); }} className="fld h-8 flex-1 px-2.5 text-[14px] text-[var(--text)] outline-none" />
         </div>
 
         <div className="mt-3 flex items-start gap-2 rounded-[var(--r-card)] bg-[var(--sel)] px-3 py-2 text-[12px] leading-relaxed text-[var(--muted)]">
@@ -348,7 +352,7 @@ export function AddSubDialog() {
 
         <div className="mt-4 flex justify-end gap-2">
           <Btn onClick={close}>取消</Btn>
-          <Btn primary disabled={!recognised || pv.ok === 0 || checking || importing} onClick={doImport}>{importing ? '导入中…' : '导入'}</Btn>
+          <Btn primary disabled={!recognised || effectivePv.ok === 0 || effectiveChecking || importing} onClick={doImport}>{importing ? '导入中…' : '导入'}</Btn>
         </div>
       </div>
     </div>

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api, demo, IS_MOCK, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC } from './screens/trafficModel';
 import { AUTO_ID, DISCONNECT_ASK, userMsg } from './copy';
@@ -80,7 +80,7 @@ function useStore() {
     setPage('settings');
   }, []);
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
   const [visible, setVisible] = useState(!document.hidden);
   const tid = useRef(1);
 
@@ -128,9 +128,9 @@ function useStore() {
   // 1s timer for the elapsed clock; stopped while hidden
   useEffect(() => {
     if (conn !== 'on' || !visible) return;
-    setNow(Date.now());
+    const f = requestAnimationFrame(() => setNow(Date.now()));
     const h = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(h);
+    return () => { cancelAnimationFrame(f); clearInterval(h); };
   }, [conn, visible]);
 
   // ── clipboard prompt: one read per window focus (in the backend); prompt only, never auto-import ──
@@ -154,13 +154,14 @@ function useStore() {
   }, [call]);
 
   // ── view models ──
-  const allNodes = st?.nodes ?? [];
-  const nodes: Node[] = useMemo(() => allNodes.filter(n => n.src === 'own').map(n => ({
+  const rawNodes = st?.nodes;
+  const allNodes = useMemo(() => rawNodes ?? [], [rawNodes]);
+  const nodes: Node[] = useMemo(() => (rawNodes ?? []).filter(n => n.src === 'own').map(n => ({
     id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
-  })), [allNodes]);
-  const extNodes: ExtNode[] = useMemo(() => allNodes.filter(n => n.src !== 'own').map(n => ({
+  })), [rawNodes]);
+  const extNodes: ExtNode[] = useMemo(() => (rawNodes ?? []).filter(n => n.src !== 'own').map(n => ({
     id: n.id, name: n.name, src: n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
-  })), [allNodes]);
+  })), [rawNodes]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
 
   const selectedId = st?.selected ?? null;
@@ -175,7 +176,7 @@ function useStore() {
     : EMPTY_NODE;
   const manual = allNodes.find(n => n.id === selectedId);
   const manualName = manual ? (manual.city && manual.city !== '—' ? manual.city : manual.name) : '这条线路';
-  const elapsed = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
+  const elapsed = conn === 'on' && since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
 
   // ── actions ──
   const setNodeId = useCallback((id: string) => {
@@ -270,15 +271,15 @@ function useStore() {
     try { setConns(await api.getConnections()); setConnsErr(null); }
     catch (e) { setConns([]); setConnsErr(userMsg(e, '读不到连接列表')); }
   }, []);
+  const liveConn = conn === 'on' || conn === 'down';
   useEffect(() => {
-    if (page !== 'connections' || !visible) return;
-    if (conn !== 'on' && conn !== 'down') { setConns([]); setConnsErr(null); return; }
+    if (page !== 'connections' || !visible || !liveConn) return;
     let stop = false;
     const tick = async () => { if (stop) return; await loadConns(); };
     void tick();
     const h = window.setInterval(tick, 2000);
     return () => { stop = true; clearInterval(h); };
-  }, [page, visible, conn, loadConns]);
+  }, [page, visible, liveConn, loadConns]);
   const closeConn = useCallback(async (id: string) => {
     await call(api.closeConnection(id), '没能断开这条连接');
     await loadConns();
@@ -294,18 +295,26 @@ function useStore() {
   // and only every 3 s while 自动刷新 is on — otherwise the list moves while the user reads it.
   const [logs, setLogs] = useState<UiLog | null>(null);
   const [logsErr, setLogsErr] = useState<string | null>(null);
+  const [appLogs, setAppLogs] = useState<UiLog | null>(null);
+  const [appLogsErr, setAppLogsErr] = useState<string | null>(null);
   const [logsAuto, setLogsAuto] = useState(true);
   const loadLogs = useCallback(async (n = 500) => {
     try { setLogs(await api.getLogs(n)); setLogsErr(null); }
     catch (e) { setLogsErr(userMsg(e, '读不到日志')); }
   }, []);
+  const loadAppLogs = useCallback(async (n = 500) => {
+    try { setAppLogs(await api.getAppLogs(n)); setAppLogsErr(null); }
+    catch (e) { setAppLogsErr(userMsg(e, '读不到客户端日志')); }
+  }, []);
+  const exportDiagnostics = useCallback(async () =>
+    await call(api.exportDiagnostics(), '没能导出诊断报告'), [call]);
   useEffect(() => {
     if (page !== 'logs' || !visible) return;
-    void loadLogs();
-    if (!logsAuto) return;
-    const h = window.setInterval(() => { void loadLogs(); }, 3000);
-    return () => clearInterval(h);
-  }, [page, visible, logsAuto, loadLogs]);
+    const f = requestAnimationFrame(() => { void loadLogs(); void loadAppLogs(); });
+    if (!logsAuto) return () => cancelAnimationFrame(f);
+    const h = window.setInterval(() => { void loadLogs(); void loadAppLogs(); }, 3000);
+    return () => { cancelAnimationFrame(f); clearInterval(h); };
+  }, [page, visible, logsAuto, loadLogs, loadAppLogs]);
 
   // ── 配置方案 (profiles) ──
   // Which one is 当前 is derived by the backend (a stored flag would go stale on the first edit),
@@ -369,8 +378,8 @@ function useStore() {
     nodeTestFallback: st?.settings.nodeTestFallback ?? DEFAULT_NODE_TEST_FALLBACK, saveNodeTestFallback,
     uploadBase: st?.settings.uploadBase ?? '', saveUploadBase,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, statsErr, loadStats, conns, connsErr, loadConns, closeConn, closeAllConns,
-    logs, logsErr, loadLogs, logsAuto, setLogsAuto,
+    stats, statsErr, loadStats, conns: liveConn ? conns : [], connsErr: liveConn ? connsErr : null, loadConns, closeConn, closeAllConns,
+    logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, exportDiagnostics, logsAuto, setLogsAuto,
     profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
     saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
     appVersion: st?.appVersion ?? '', groups: GROUPS,
@@ -383,27 +392,11 @@ export type Store = ReturnType<typeof useStore>;
 // `traffic` events stream in about once per second while connected, and only the home page's
 // upload/download tiles read them. Keeping `speed` in the main store made every `useApp()`
 // consumer (52 call sites across 23 files) re-render each second for two numbers.
-const SpeedCtx = createContext({ up: 0, down: 0 });
-function SpeedProvider({ children }: { children: ReactNode }) {
-  const [speed, setSpeed] = useState({ up: 0, down: 0 });
-  const { conn } = useApp();
-  // clash /traffic is bytes per second → MB/s
-  useEffect(() => {
-    const off = api.on('traffic', x => setSpeed({ up: Math.round((x.up / 1048576) * 10) / 10, down: Math.round((x.down / 1048576) * 10) / 10 }));
-    return () => { off(); };
-  }, []);
-  useEffect(() => { if (conn !== 'on') setSpeed({ up: 0, down: 0 }); }, [conn]);
-  return <SpeedCtx.Provider value={speed}>{children}</SpeedCtx.Provider>;
-}
+export const SpeedCtx = createContext({ up: 0, down: 0 });
 export const useSpeed = () => useContext(SpeedCtx);
 
-const Ctx = createContext<Store | null>(null);
-export function StoreProvider({ children }: { children: ReactNode }) {
-  const s = useStore();
-  // screenshot / recording automation hook — mock builds only (stripped from production)
-  if (IS_MOCK) (window as unknown as { __app: Store }).__app = s;
-  return <Ctx.Provider value={s}><SpeedProvider>{children}</SpeedProvider></Ctx.Provider>;
-}
+export const Ctx = createContext<Store | null>(null);
+export { useStore };
 export const useApp = () => useContext(Ctx)!;
 
 export const fmtElapsed = (s: number) =>

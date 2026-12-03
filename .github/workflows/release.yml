@@ -1,4 +1,4 @@
-# Unsigned Windows test build. Downloads only the pinned official sing-box 1.14.4
+# Unsigned Windows release build. Downloads only the pinned official sing-box
 # archive and pinned rule-sets (sha256, fail closed). Never talks to a real node
 # or subscription endpoint, and uses only the built-in GITHUB_TOKEN.
 name: Release
@@ -178,15 +178,15 @@ jobs:
             *) echo "refusing to publish non-version tag: $TAG" >&2; exit 1 ;;
           esac
           VER="${TAG#v}"
+          core=$(bash scripts/version.sh show | awk '$1 == "core" { print $2 }')
           title="ofVPN ${VER}"
-          notes="unsigned test build, core sing-box 1.14.4"
+          notes="ofVPN ${VER} (core sing-box ${core})"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --title "$title" --notes "$notes" --prerelease
+            gh release edit "$TAG" --title "$title" --prerelease=false
           else
             gh release create "$TAG" dist/* \
               --target "$GITHUB_SHA" \
               --title "$title" \
-              --notes "$notes" \
-              --prerelease
+              --notes "$notes"
           fi

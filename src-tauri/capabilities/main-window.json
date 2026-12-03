@@ -17,6 +17,8 @@
     "allow-close-connection",
     "allow-close-all-connections",
     "allow-get-logs",
+    "allow-get-app-logs",
+    "allow-export-diagnostics",
     "allow-save-profile",
     "allow-apply-profile",
     "allow-rename-profile",

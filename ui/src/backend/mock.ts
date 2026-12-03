@@ -298,6 +298,18 @@ export const api: Api = {
   closeConnection: async id => { CLOSED.add(id); },
   closeAllConnections: async () => { for (const c of mockConns()) CLOSED.add(c.id); },
   getLogs: async lines => mockLog(lines ?? 0),
+  getAppLogs: async lines => {
+    const base = mockLog(lines ?? 0);
+    return {
+      ...base,
+      path: 'C:\\Users\\you\\AppData\\Roaming\\app.ofvpn.client\\ofvpn.log',
+      lines: [
+        '2026-12-03 08:10:00Z WARN  ofvpn_client::ctl: subscription fetch via local proxy failed, retrying direct',
+      ],
+    };
+  },
+  exportDiagnostics: async () =>
+    'C:\\Users\\you\\AppData\\Roaming\\app.ofvpn.client\\diagnostics\\ofvpn-diag-20261203-0810.txt',
   previewImport: async input => mockPreview(input),
   importSource: async (input, ownSrc, name) => {
     const pv = mockPreview(input);

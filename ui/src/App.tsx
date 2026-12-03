@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
-import { StoreProvider, useApp } from './store';
+import { useApp } from './store';
+import { StoreProvider } from './StoreProvider';
 import MainWindow from './screens/MainWindow';
 import Tray from './screens/Tray';
 import Onboarding from './screens/Onboarding';

@@ -4,6 +4,27 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.4.1] - 2026-12-04
+
+### Added
+
+- **Hysteria2 端口跳跃与订阅默认带宽。** 支持解析订阅中的 `mport`/`ports`（规范为 `server_ports` 并自动移除互斥的 `server_port`）、`hop_interval`/`hop-interval`（默认 `30s`）以及服务端建议默认 Brutal 带宽（`upmbps`/`downmbps` / Clash YAML `up`/`down`）；本地手动带宽配置优先于订阅默认值（#7, #8）。
+- **连接前冲突预检。** 连接 TUN 前探测其他代理客户端的活跃虚拟网卡（如 Clash / Mihomo / FlClash / Wintun，排除 ofVPN 自身）并拦截提示；纯 TUN 模式下检测外部或残留失效系统代理，防止双 TUN 套娃或拒绝连接错误（#9）。
+- **客户端运行日志与脱敏诊断导出。** 新增客户端日志 `ofvpn.log` 查看与「导出诊断报告」功能，自动对代理 URI、HTTPS URL 路径与凭据、Bearer / 上传密钥及 UUID 脱敏。
+- **Windows 电源与网络恢复监听。** 新增 `NotifyIpInterfaceChange` 与 `WM_POWERBROADCAST` 监听，带 3 秒防抖自动刷新出口 IP 或在 IPv6 路由可用性变化时重建配置。
+
+### Changed
+
+- **内置核心升级至 `sing-box 1.14.7`。** 同步更新 `scripts/assets.lock` 与锁定版本常量，支持 `X25519MLKEM768` 混合密钥交换，修复连接 `Xray >= 26.9.8` REALITY 节点报 `reality verification failed`（#11）。
+- **优选 IP 测速穿透 TUN 本地代答。** 第一阶段候选筛选与节点前后对比改用轻量 TLS 握手（`ClientHello` → `ServerHello`/`Alert`）测端到端真实延迟，并在开启虚拟网卡时提示断开测速建议（#10）。
+- **禁用代理失效时订阅静默直连。** 系统代理处于 `on`/`down` 时经本地代理拉取订阅失败明确返回 `SUB_PROXY_UNAVAILABLE`；后台定时刷新失败保留上次可用订阅，不弹窗、不污染缓存与节点状态。
+- **连接与前端性能体验优化。** 显式开启 `find_process`、连接页支持过滤/暂停/策略组选路、`Home` 健康卡片区分检测中/异常与空延迟、`nodepin` 并发收敛与 `supervisor` 同规则集热复用、路由级代码拆分与 `oxlint` 零警告。
+
+### Fixed
+
+- **系统代理残留与卸载兜底清理。** 为 `sysproxy-backup` 临时文件增加进程唯一序列；NSIS 卸载前执行 `--cleanup-user-state` 还原孤立残留代理并清理开机自启项。
+- **监控误判、自定义 DoH 与解析兼容。** 修复健康监控将历史延迟 `0` 误判为断网（连续 2 次探测失败才置 `down`）；拆分自定义 DoH URL 为 `sing-box 1.14.x` 兼容字段；修复多自建源 `?fmt=ofvpn` 编辑身份丢失、CF 优选副本直选 `NO_SUCH_LINE`、VMess 布尔 TLS/SNI 回退及离线直连测速污染节点延迟的问题。
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

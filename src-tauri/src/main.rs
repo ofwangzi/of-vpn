@@ -43,12 +43,14 @@ fn task_err(e: impl std::fmt::Display) -> UserError {
 }
 
 #[tauri::command]
-fn get_state(c: State<'_, Ctl>) -> AppState {
-    c.state()
+async fn get_state(c: State<'_, Ctl>) -> R<AppState> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.state()).await.map_err(task_err)
 }
 #[tauri::command]
-fn get_stats(c: State<'_, Ctl>) -> Stats {
-    c.stats()
+async fn get_stats(c: State<'_, Ctl>) -> R<Stats> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.stats()).await.map_err(task_err)
 }
 /// Live connection list (Clash-style). Polled by the 连接 page while it is open.
 #[tauri::command]
@@ -73,6 +75,17 @@ async fn get_logs(c: State<'_, Ctl>, lines: Option<usize>) -> R<UiLog> {
     let c = c.inner().clone();
     let n = lines.unwrap_or(0);
     tauri::async_runtime::spawn_blocking(move || c.logs(n)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn get_app_logs(c: State<'_, Ctl>, lines: Option<usize>) -> R<UiLog> {
+    let c = c.inner().clone();
+    let n = lines.unwrap_or(0);
+    tauri::async_runtime::spawn_blocking(move || c.app_logs(n)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn export_diagnostics(c: State<'_, Ctl>) -> R<String> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.export_diagnostics()).await.map_err(task_err)?
 }
 /// 配置方案: snapshot the current setup (`id` = overwrite that profile, 更新).
 #[tauri::command]
@@ -112,122 +125,153 @@ async fn refresh_sources(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.refresh(id)).await.map_err(task_err)?
 }
 #[tauri::command]
-fn remove_source(c: State<'_, Ctl>, id: String) -> R<()> {
-    c.remove_source(&id)
-}
-#[tauri::command]
-fn set_source(c: State<'_, Ctl>, id: String, patch: Value) -> R<()> {
-    c.set_source(&id, &patch)
-}
-#[tauri::command]
-fn reveal_own(c: State<'_, Ctl>) -> R<String> {
-    c.reveal_own()
-}
-
-#[tauri::command]
-fn reveal_source(c: State<'_, Ctl>, id: String) -> R<String> {
-    c.reveal_source(&id)
-}
-
-#[tauri::command]
-fn probe_health(c: State<'_, Ctl>) -> R<ofvpn_client::ctl::UiHealth> {
-    c.probe_health()
-}
-
-#[tauri::command]
-fn lookup_ip_info(c: State<'_, Ctl>, ip: String) -> R<ofvpn_core::ipinfo::IpInfo> {
-    c.lookup_ip_info(&ip)
-}
-
-#[tauri::command]
-fn select_group_member(c: State<'_, Ctl>, id: String, member: String) -> R<()> {
-    c.select_group_member(&id, &member)
-}
-
-#[tauri::command]
-fn resume_group_auto(c: State<'_, Ctl>, id: String) -> R<()> {
-    c.resume_group_auto(&id)
-}
-
-#[tauri::command]
-fn confirm_group_switch(c: State<'_, Ctl>, id: String, accept: bool) -> R<()> {
-    c.confirm_group_switch(&id, accept)
-}
-#[tauri::command]
-fn copy_source_url(c: State<'_, Ctl>, id: String) -> R<()> {
-    c.copy_source_url(&id)
-}
-#[tauri::command]
-fn clear_subscription(c: State<'_, Ctl>) -> R<()> {
-    c.clear_subscription()
-}
-#[tauri::command]
-fn select_node(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
-    c.select_node(id)
-}
-#[tauri::command]
-fn connect(c: State<'_, Ctl>) {
-    c.connect()
-}
-#[tauri::command]
-fn disconnect(c: State<'_, Ctl>) {
+async fn remove_source(c: State<'_, Ctl>, id: String) -> R<()> {
     let c = c.inner().clone();
-    std::thread::spawn(move || c.disconnect());
+    tauri::async_runtime::spawn_blocking(move || c.remove_source(&id)).await.map_err(task_err)?
 }
 #[tauri::command]
-fn run_test(c: State<'_, Ctl>) {
-    c.run_test()
+async fn set_source(c: State<'_, Ctl>, id: String, patch: Value) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.set_source(&id, &patch)).await.map_err(task_err)?
 }
 #[tauri::command]
-fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
-    c.test_nodes(id)
+async fn reveal_own(c: State<'_, Ctl>) -> R<String> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.reveal_own()).await.map_err(task_err)?
+}
+
+#[tauri::command]
+async fn reveal_source(c: State<'_, Ctl>, id: String) -> R<String> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.reveal_source(&id)).await.map_err(task_err)?
+}
+
+#[tauri::command]
+async fn probe_health(c: State<'_, Ctl>) -> R<ofvpn_client::ctl::UiHealth> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.probe_health()).await.map_err(task_err)?
+}
+
+#[tauri::command]
+async fn lookup_ip_info(c: State<'_, Ctl>, ip: String) -> R<ofvpn_core::ipinfo::IpInfo> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.lookup_ip_info(&ip)).await.map_err(task_err)?
+}
+
+#[tauri::command]
+async fn select_group_member(c: State<'_, Ctl>, id: String, member: String) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.select_group_member(&id, &member)).await.map_err(task_err)?
+}
+
+#[tauri::command]
+async fn resume_group_auto(c: State<'_, Ctl>, id: String) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.resume_group_auto(&id)).await.map_err(task_err)?
+}
+
+#[tauri::command]
+async fn confirm_group_switch(c: State<'_, Ctl>, id: String, accept: bool) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.confirm_group_switch(&id, accept)).await.map_err(task_err)?
 }
 #[tauri::command]
-fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
-    c.set_settings(&patch)?;
-    if patch.get("theme").is_some() || patch.get("uiStyle").is_some() {
-        let s = c.state().settings;
+async fn copy_source_url(c: State<'_, Ctl>, id: String) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.copy_source_url(&id)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn clear_subscription(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.clear_subscription()).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn select_node(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.select_node(id)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn connect(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.connect()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn disconnect(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.disconnect()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn run_test(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.run_test()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.test_nodes(id)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
+    let ctl = c.inner().clone();
+    let patch_theme = patch.get("theme").is_some() || patch.get("uiStyle").is_some();
+    let patch_clone = patch.clone();
+    let s = tauri::async_runtime::spawn_blocking(move || -> R<Option<Value>> {
+        ctl.set_settings(&patch_clone)?;
+        Ok(patch_theme.then(|| ctl.state().settings))
+    })
+    .await
+    .map_err(task_err)??;
+    if let Some(s) = s {
         chrome::apply_for_theme(&app, &chrome::theme_of(&s), &chrome::style_of(&s));
     }
     Ok(())
 }
 #[tauri::command]
-fn save_isp(c: State<'_, Ctl>, isp: IspSettings, password: Option<String>) -> R<()> {
-    c.save_isp(isp, password)
+async fn save_isp(c: State<'_, Ctl>, isp: IspSettings, password: Option<String>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.save_isp(isp, password)).await.map_err(task_err)?
 }
 #[tauri::command]
-fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
-    c.save_upload_key(key)
+async fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.save_upload_key(key)).await.map_err(task_err)?
 }
 #[tauri::command]
-fn reset_config(c: State<'_, Ctl>) -> R<()> {
-    c.reset_config()
+async fn reset_config(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.reset_config()).await.map_err(task_err)?
 }
 /// 导出备份: writes the file itself (the UI has no file dialog) and returns where it went.
 #[tauri::command]
-fn export_backup(c: State<'_, Ctl>, with_secrets: bool) -> R<ExportReport> {
-    c.export_backup(with_secrets)
+async fn export_backup(c: State<'_, Ctl>, with_secrets: bool) -> R<ExportReport> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.export_backup(with_secrets)).await.map_err(task_err)?
 }
 /// 恢复备份: the UI reads the picked file and hands the text over.
 #[tauri::command]
-fn import_backup(c: State<'_, Ctl>, json: String) -> R<ImportReport> {
-    c.import_backup(&json)
+async fn import_backup(c: State<'_, Ctl>, json: String) -> R<ImportReport> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.import_backup(&json)).await.map_err(task_err)?
 }
 #[tauri::command]
-fn clear_local_data(c: State<'_, Ctl>) -> R<()> {
-    c.clear_local_data()
+async fn clear_local_data(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.clear_local_data()).await.map_err(task_err)?
 }
 #[tauri::command]
-fn clipboard_check(c: State<'_, Ctl>) -> Option<ClipOffer> {
-    c.clipboard_check()
+async fn clipboard_check(c: State<'_, Ctl>) -> R<Option<ClipOffer>> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.clipboard_check()).await.map_err(task_err)
 }
 #[tauri::command]
-fn clipboard_take(c: State<'_, Ctl>) -> Option<String> {
-    c.clipboard_take()
+async fn clipboard_take(c: State<'_, Ctl>) -> R<Option<String>> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.clipboard_take()).await.map_err(task_err)
 }
 #[tauri::command]
-fn clipboard_dismiss(c: State<'_, Ctl>) {
-    c.clipboard_dismiss()
+async fn clipboard_dismiss(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.clipboard_dismiss()).await.map_err(task_err)
 }
 /// 深链 (clash:// / ofvpn://): "添加" on the prompt — fetches and saves the subscription.
 #[tauri::command]
@@ -236,18 +280,21 @@ async fn accept_link(c: State<'_, Ctl>) -> R<Preview> {
     tauri::async_runtime::spawn_blocking(move || c.accept_link()).await.map_err(task_err)?
 }
 #[tauri::command]
-fn dismiss_link(c: State<'_, Ctl>) {
-    c.dismiss_link()
+async fn dismiss_link(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.dismiss_link()).await.map_err(task_err)
 }
 /// 节点解析兜底确认: the user's answer to the one-time domestic-DNS consent dialog.
 #[tauri::command]
-fn answer_dns_fallback(c: State<'_, Ctl>, allow: bool, remember: bool) {
-    c.answer_dns_fallback(allow, remember)
+async fn answer_dns_fallback(c: State<'_, Ctl>, allow: bool, remember: bool) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.answer_dns_fallback(allow, remember)).await.map_err(task_err)
 }
 /// Cancels either test; completed independent line delays are retained.
 #[tauri::command]
-fn cancel_test(c: State<'_, Ctl>) {
-    c.cancel_test()
+async fn cancel_test(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.cancel_test()).await.map_err(task_err)
 }
 #[tauri::command]
 fn open_main(app: AppHandle) {
@@ -272,8 +319,9 @@ async fn repair_service(c: State<'_, Ctl>) -> R<()> {
 }
 /// 恢复系统代理 after another program changed it while connected.
 #[tauri::command]
-fn restore_system_proxy(c: State<'_, Ctl>) -> R<()> {
-    c.reassert_system_proxy()
+async fn restore_system_proxy(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.reassert_system_proxy()).await.map_err(task_err)?
 }
 
 #[tauri::command]
@@ -382,6 +430,15 @@ fn main() {
     // warning was among the lost ones. Best effort; a failed install changes nothing.
     ofvpn_client::applog::init(&instance::config_dir());
 
+    if args.iter().any(|a| a == "--cleanup-user-state") {
+        let cfg = instance::config_dir();
+        let restored = ofvpn_client::sysproxy::SysProxy::platform(cfg.join("sysproxy-backup.json"))
+            .restore_any_leftover();
+        let _ = ofvpn_client::platform::set_autostart(false);
+        log::info!("cleanup user state finished (proxy_restored={restored})");
+        return;
+    }
+
     // One instance per session: the service pipe has a single owner and the app keeps running in
     // the tray, so a second launch (a link, or another double click) hands its intent over and
     // exits instead of starting a second controller that would lose the pipe.
@@ -405,6 +462,8 @@ fn main() {
             close_connection,
             close_all_connections,
             get_logs,
+            get_app_logs,
+            export_diagnostics,
             save_profile,
             apply_profile,
             rename_profile,
@@ -457,6 +516,10 @@ fn main() {
             let backend = Arc::new(IpcBackend { install_dir: p.install_dir.clone() });
             let ctl = Ctl::new(p, s, backend, Arc::new(Sink(handle.clone())));
             ctl.spawn_scheduler();
+            let ctl_watch = ctl.clone();
+            ofvpn_client::platform::spawn_network_watcher(Arc::new(move |reason| {
+                ctl_watch.on_network_or_power_resume(reason);
+            }));
             let st = ctl.state().settings;
             let theme = chrome::theme_of(&st);
             let style = chrome::style_of(&st);

@@ -385,29 +385,18 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         let listen = if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
         inbounds.push(json!({ "type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": port }));
     }
-    let remote_custom = opts.remote_dns.starts_with("https://");
-    let cn_custom = opts.cn_dns.starts_with("https://");
     let mut dns_servers = Vec::new();
-    if remote_custom {
-        dns_servers.push(json!({ "type": "https", "tag": DNS_REMOTE_BOOT, "server": "1.1.1.1", "detour": TAG_PROXY }));
-    }
     let mut remote = json!({ "type": "https", "tag": DNS_REMOTE, "detour": TAG_PROXY });
-    if remote_custom {
-        remote["server_url"] = json!(opts.remote_dns);
-        remote["domain_resolver"] = json!({ "server": DNS_REMOTE_BOOT });
-    } else {
-        remote["server"] = json!(opts.remote_dns);
+    let remote_needs_boot = fill_doh_server(&mut remote, &opts.remote_dns, Some(DNS_REMOTE_BOOT));
+    if remote_needs_boot {
+        // 仅当自定义远程 DoH 使用域名时才需要通过隧道内的引导解析器解析该域名
+        dns_servers.push(json!({ "type": "https", "tag": DNS_REMOTE_BOOT, "server": "1.1.1.1", "detour": TAG_PROXY }));
     }
     dns_servers.push(remote);
     // Direct by design, only for domains the CN split rule matches (they go direct anyway).
     // A custom CN provider's hostname resolves through the tunnel, never through itself.
     let mut cn = json!({ "type": "https", "tag": DNS_CN });
-    if cn_custom {
-        cn["server_url"] = json!(opts.cn_dns);
-        cn["domain_resolver"] = json!({ "server": DNS_REMOTE });
-    } else {
-        cn["server"] = json!(opts.cn_dns);
-    }
+    fill_doh_server(&mut cn, &opts.cn_dns, Some(DNS_REMOTE));
     dns_servers.push(cn);
     if opts.fakeip {
         let mut fake = json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15" });
@@ -431,12 +420,57 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             "rule_set": rule_sets,
             "final": final_out,
             "auto_detect_interface": true,
+            "find_process": true,
             // Anything not given an explicit resolver resolves through the tunnel (fail closed).
             "default_domain_resolver": { "server": DNS_REMOTE },
         },
         "experimental": experimental,
     });
     Ok(Generated { config, node_tags: tags, warnings })
+}
+
+/// 将 DoH 预设 IP 或自定义 `https://...` URL 填充为 sing-box 1.14.4 支持的
+/// `server` / `server_port` / `path` 字段；仅当 host 为域名时附加 `domain_resolver`。
+fn fill_doh_server(obj: &mut Value, spec: &str, domain_resolver: Option<&str>) -> bool {
+    let Some(rest) = spec.strip_prefix("https://") else {
+        obj["server"] = json!(spec);
+        return false;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        if let Some((ip6, tail)) = inner.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            (ip6, port)
+        } else {
+            (authority, None)
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(port) => (h, Some(port)),
+            Err(_) => (authority, None),
+        }
+    } else {
+        (authority, None)
+    };
+    obj["server"] = json!(host);
+    if let Some(p) = port {
+        obj["server_port"] = json!(p);
+    }
+    if let Some(p) = path.filter(|s| !s.is_empty()) {
+        obj["path"] = json!(p);
+    }
+    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    if !is_ip {
+        if let Some(dr) = domain_resolver {
+            obj["domain_resolver"] = json!({ "server": dr });
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_opts(o: &GenOptions) -> Result<()> {
@@ -610,7 +644,18 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             ob["tls"] = tls_json(&t, &n.server);
             Ok(ob)
         }
-        NodeKind::Hysteria2 { password, sni, certificate_sha256, public_key_sha256, obfs_password, insecure } => {
+        NodeKind::Hysteria2 {
+            password,
+            sni,
+            certificate_sha256,
+            public_key_sha256,
+            obfs_password,
+            insecure,
+            default_up_mbps,
+            default_down_mbps,
+            server_ports,
+            hop_interval,
+        } => {
             let mut tls = json!({ "enabled": true, "server_name": sni.clone().unwrap_or_else(|| n.server.clone()) });
             if let Some(pin) = certificate_sha256 {
                 if !opts.core_version.supports_certificate_sha256() {
@@ -636,9 +681,25 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
                 tls["insecure"] = json!(true);
             }
             let mut ob = base("hysteria2");
-            if let Some(bandwidth) = n.hy2_bandwidth_key().and_then(|key| opts.hy2_bandwidth.get(&key)) {
-                ob["up_mbps"] = json!(bandwidth.up_mbps);
-                ob["down_mbps"] = json!(bandwidth.down_mbps);
+            // 端口跳跃时 server_ports 与 sing-box 的 server_port 字段互斥，必须移除 server_port
+            if !server_ports.is_empty() {
+                if let Some(map) = ob.as_object_mut() {
+                    map.remove("server_port");
+                }
+                ob["server_ports"] = json!(server_ports);
+                if let Some(interval) = hop_interval {
+                    ob["hop_interval"] = json!(interval);
+                }
+            }
+            // 用户手动配置 Brutal 带宽优先，其次回退订阅默认带宽
+            let manual_bw = n.hy2_bandwidth_key().and_then(|key| opts.hy2_bandwidth.get(&key));
+            let up_mbps = manual_bw.map(|b| u32::from(b.up_mbps.get())).or(*default_up_mbps);
+            let down_mbps = manual_bw.map(|b| u32::from(b.down_mbps.get())).or(*default_down_mbps);
+            if let Some(up) = up_mbps {
+                ob["up_mbps"] = json!(up);
+            }
+            if let Some(down) = down_mbps {
+                ob["down_mbps"] = json!(down);
             }
             ob["password"] = json!(password);
             ob["tls"] = tls;

@@ -30,8 +30,8 @@ use ofvpn_core::{geo, Node};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -99,12 +99,20 @@ fn measure_cf_lines(nodes: &[Node], sel: &CfSelection, pins: &nodepin::Pins, ips
                 .iter()
                 .map(|n| {
                     s.spawn(move || {
-                        // the pinned address is exactly what sing-box would use for this node
-                        let base = pins.get(&n.server.to_ascii_lowercase()).map(|p| p.ip).or_else(|| {
-                            (n.server.as_str(), n.port).to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| a.ip())
-                        })?;
-                        let b = cfip::tcp_latency(SocketAddr::new(base, n.port), to, 2)?;
-                        let o = cfip::tcp_latency(SocketAddr::new(std::net::IpAddr::V4(best_ip), n.port), to, 2)?;
+                        // 仅使用已通过远程 DoH 固定的地址或节点自身的 IP 字面量，严禁回退系统明文 DNS
+                        let base = pins
+                            .get(&n.server.to_ascii_lowercase())
+                            .map(|p| p.ip)
+                            .or_else(|| n.server.parse::<IpAddr>().ok())?;
+                        let sni = match &n.kind {
+                            ofvpn_core::NodeKind::Vless {
+                                security: ofvpn_core::VlessSecurity::Tls { sni: Some(s), .. },
+                                ..
+                            } if !s.trim().is_empty() => s.as_str(),
+                            _ => n.server.as_str(),
+                        };
+                        let b = cfip::tls_latency(SocketAddr::new(base, n.port), sni, to, 2)?;
+                        let o = cfip::tls_latency(SocketAddr::new(std::net::IpAddr::V4(best_ip), n.port), sni, to, 2)?;
                         Some(CfLineMeas {
                             node: n.name.clone(),
                             server: n.server.clone(),
@@ -500,6 +508,15 @@ enum DelayProbe {
     Unreachable,
 }
 
+impl DelayProbe {
+    fn ms(&self) -> Option<u32> {
+        match self {
+            Self::Ok(ms) | Self::GoogleBlocked(ms) => Some(*ms),
+            Self::Unreachable => None,
+        }
+    }
+}
+
 const PROBE_PRIMARY: &str = "https://www.gstatic.com/generate_204";
 
 #[derive(Default)]
@@ -556,6 +573,11 @@ struct Inner {
     running_profile: Option<String>,
     proxy_drift: bool,
     repairing: bool,
+    isp_has_password: bool,
+    has_upload_key: bool,
+    sources_rev: u64,
+    preview_cache: Option<(String, bool, Instant, subscription::Fetched)>,
+    last_net_resume: Option<Instant>,
 }
 
 impl Inner {
@@ -595,9 +617,14 @@ pub struct Ctl {
     ipv6_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Current user's system proxy (P0-2 takeover modes with a system proxy).
     sysproxy: Arc<SysProxy>,
+    /// 测试注入的订阅拉取器；生产环境为 None，直接调用 `subscription::fetch_with_proxy`。
+    sub_fetcher: Option<SubFetcher>,
+    /// 测试注入的双 TUN 虚拟网卡冲突探针；生产环境为 None，调用 `platform::detect_conflicting_tun()`。
+    tun_conflict_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
 }
 
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
+pub type SubFetcher = Arc<dyn Fn(&Secret, Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> + Send + Sync>;
 
 fn mask_url(u: &str) -> String {
     match url::Url::parse(u) {
@@ -704,6 +731,8 @@ impl Ctl {
         let settings = Settings::load(&paths.config_dir.join("settings.json"));
         let paths_cfg = paths.config_dir.clone();
         let stats = Stats::load(&paths.config_dir.join("stats.json"));
+        let isp_has_password = secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
+        let has_upload_key = secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
         let ctl = Ctl {
             connection_ops: Arc::new(Mutex::new(())),
             data_ops: Arc::new(Mutex::new(())),
@@ -715,6 +744,8 @@ impl Ctl {
                 conn: "off".into(),
                 test: "idle".into(),
                 service: "unknown".into(),
+                isp_has_password,
+                has_upload_key,
                 ..Default::default()
             })),
             sink,
@@ -725,6 +756,8 @@ impl Ctl {
             // Tests get "IPv6 works" so the generated configs stay deterministic.
             ipv6_probe: if cfg!(test) { Some(Arc::new(|| true)) } else { None },
             sysproxy: Arc::new(SysProxy::platform(paths_cfg.join("sysproxy-backup.json"))),
+            sub_fetcher: None,
+            tun_conflict_probe: if cfg!(test) { Some(Arc::new(|| None)) } else { None },
         };
         ctl.load_cached();
         ctl
@@ -794,6 +827,24 @@ impl Ctl {
     #[cfg(test)]
     pub(crate) fn set_sysproxy(&mut self, p: SysProxy) {
         self.sysproxy = Arc::new(p);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sub_fetcher(&mut self, f: SubFetcher) {
+        self.sub_fetcher = Some(f);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_tun_conflict_probe(&mut self, f: impl Fn() -> Option<String> + Send + Sync + 'static) {
+        self.tun_conflict_probe = Some(Arc::new(f));
+    }
+
+    /// 探测除 ofVPN 自身以外的活跃 TUN 虚拟网卡。
+    fn detect_tun_conflict(&self) -> Option<String> {
+        match &self.tun_conflict_probe {
+            Some(f) => f(),
+            None => platform::detect_conflicting_tun(),
+        }
     }
 
     /// Node server names (all sources, also disabled ones), lower case, without IP literals.
@@ -1042,6 +1093,12 @@ impl Ctl {
         out
     }
 
+    /// 返回包含本地 CF 优选副本在内的全量已展开节点列表，供手动点选与配置生成保持同口径。
+    fn expanded_nodes(g: &Inner) -> Vec<Node> {
+        let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
+        cfip::expand(&Self::all_nodes(g), &g.settings.cf_selection(), &cf_ips)
+    }
+
     /// 优选 IP per line. Own subscription only: `cfip::expand` never touches third-party sources,
     /// which is a real limitation and is reported as a count instead of being hidden.
     fn cf_rows(g: &Inner, nodes: &[Node]) -> Vec<UiCfLine> {
@@ -1080,8 +1137,15 @@ impl Ctl {
                 capable,
                 active,
                 reason,
-                // the measurement is the honest number; the live delay is the fallback
-                base_ms: m.map(|m| m.base_ms).or_else(|| g.delays.get(&n.name).filter(|v| **v > 0).map(|v| *v as f64)),
+                // 仅展示同口径的直连测速对比结果或单点实时测速结果，不回退到混杂的历史 delays
+                base_ms: m.map(|m| m.base_ms).or_else(|| {
+                    g.node_delays
+                        .get(&n.name)
+                        .filter(|(epoch, _, _)| *epoch == g.gen)
+                        .and_then(|(_, _, p)| p.ms())
+                        .filter(|v| *v > 0)
+                        .map(|v| v as f64)
+                }),
                 best_ip: m.map(|m| m.ip.clone()),
                 best_ms: m.map(|m| m.ip_ms),
                 at: m.map(|m| m.at),
@@ -1114,12 +1178,9 @@ impl Ctl {
     }
 
     pub fn state(&self) -> AppState {
-        // Credential Manager reads are cross-process calls. They used to run under the controller
-        // lock, which `get_state` (UI thread, on every change) and the 3 s monitor both take — one
-        // slow CredRead froze the whole UI. Read them first, then take the lock.
-        let isp_has_password = self.secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
-        let has_upload_key = self.secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
         let g = self.lock();
+        let isp_has_password = g.isp_has_password;
+        let has_upload_key = g.has_upload_key;
         let core =
             CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
         let nodes = Self::all_nodes(&g);
@@ -1334,22 +1395,154 @@ impl Ctl {
     /// tunnel is up: the interesting part is usually why it is down.
     pub fn logs(&self, lines: usize) -> Result<UiLog, UserError> {
         match self.backend.call(&Request::Logs { lines }) {
-            Ok(Response::Logs { lines, path, truncated }) => Ok(UiLog { lines, path, truncated }),
+            Ok(Response::Logs { lines, path, truncated }) => Ok(UiLog {
+                lines: lines.into_iter().map(|l| redact_diagnostic_text(&l)).collect(),
+                path,
+                truncated,
+            }),
             Ok(Response::Error { message }) => Err(ue(&message)),
             Ok(_) => Err(code("SERVICE_BAD_ANSWER", "unexpected answer for logs")),
             Err(e) => Err(ue(&e)),
         }
     }
 
+    /// 读取客户端应用日志（`ofvpn.log`）尾部并做统一脱敏。
+    pub fn app_logs(&self, lines: usize) -> Result<UiLog, UserError> {
+        let want = if lines == 0 { 500 } else { lines.clamp(1, 2000) };
+        let path = self.paths.config_dir.join(crate::applog::LOG_FILE);
+        let (raw, truncated) = crate::applog::tail(&path, want).map_err(|e| ue(&e.to_string()))?;
+        Ok(UiLog {
+            lines: raw.into_iter().map(|l| redact_diagnostic_text(&l)).collect(),
+            path: path.to_string_lossy().into_owned(),
+            truncated,
+        })
+    }
+
+    /// 导出脱敏后的运行诊断报告到本地 `diagnostics` 目录，并返回文件路径。
+    pub fn export_diagnostics(&self) -> Result<String, UserError> {
+        let app_log = self.app_logs(300)?;
+        let svc_log = self.logs(300);
+        let (summary, snap) = {
+            let g = self.lock();
+            let enabled_sources = g.settings.sources.iter().filter(|m| m.enabled).count();
+            let total_nodes: usize = g.parsed.values().map(Vec::len).sum();
+            let pin_foreign = g.pins.values().filter(|p| p.via == nodepin::PinVia::Foreign).count();
+            let pin_domestic = g.pins.values().filter(|p| p.via == nodepin::PinVia::Domestic).count();
+            let applied = g.applied.as_ref().map(|a| format!("{:?} port={} ipv6={}", a.mode, a.proxy_port, a.ipv6));
+            let text = format!(
+                "ofVPN Diagnostic Report\n\
+                 generated_at_unix: {}\n\
+                 os: {} ({})\n\
+                 app_version: {}\n\
+                 core_version: {}\n\
+                 service_status: {}\n\
+                 conn: {}\n\
+                 conn_stage: {}\n\
+                 protection_lost: {}\n\
+                 proxy_drift: {}\n\
+                 traffic_mode: {:?} ipv6_cfg={} allow_lan={} port={}\n\
+                 applied: {}\n\
+                 dns: remote={} cn={} fakeip={} hijack={}\n\
+                 sources_enabled: {}/{} nodes_parsed: {}\n\
+                 pins: foreign={} domestic={}\n",
+                now_s(),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                env!("CARGO_PKG_VERSION"),
+                g.settings.core_version,
+                g.service,
+                g.conn,
+                g.conn_stage,
+                g.protection_lost,
+                g.proxy_drift,
+                g.settings.traffic.mode,
+                g.settings.traffic.ipv6,
+                g.settings.traffic.allow_lan,
+                g.settings.traffic.proxy_port,
+                applied.unwrap_or_else(|| "none".into()),
+                g.settings.dns.remote,
+                g.settings.dns.cn,
+                g.settings.dns.fakeip,
+                g.settings.dns.hijack,
+                enabled_sources,
+                g.settings.sources.len(),
+                total_nodes,
+                pin_foreign,
+                pin_domestic,
+            );
+            (text, self.paths.config_dir.join("diagnostics"))
+        };
+        let mut out = String::new();
+        out.push_str(&summary);
+        out.push_str("\n=== Client Log (ofvpn.log, redacted) ===\n");
+        if app_log.lines.is_empty() {
+            out.push_str("(empty)\n");
+        } else {
+            for l in &app_log.lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        out.push_str("\n=== Service Log (service.log, redacted) ===\n");
+        match svc_log {
+            Ok(s) if s.lines.is_empty() => out.push_str("(empty)\n"),
+            Ok(s) => {
+                for l in &s.lines {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+            Err(e) => out.push_str(&format!("(unavailable: {})\n", e.code)),
+        }
+        let redacted = redact_diagnostic_text(&out);
+        let file = snap.join(format!("ofvpn-diag-{}.txt", backup::stamp(now_s())));
+        write_atomic(&file, redacted.as_bytes()).map_err(|e| ue(&format!("diagnostic export: {e}")))?;
+        Ok(file.to_string_lossy().into_owned())
+    }
+
     // ── sources ──
 
-    fn fetch_body(&self, id: &str, url: &str) -> Result<subscription::Fetched, UserError> {
-        let u = if id == OWN {
+    /// 执行单次订阅 HTTP 请求（测试可注入替身，默认调用真实网络实现）。
+    fn run_sub_fetch(&self, url: &Secret, proxy: Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> {
+        if let Some(f) = &self.sub_fetcher {
+            f(url, proxy)
+        } else {
+            subscription::fetch_with_proxy(url, proxy)
+        }
+    }
+
+    /// 按当前代理状态拉取订阅：系统代理处于 `on`/`down` 时禁止回退直连，代理失败返回 `SUB_PROXY_UNAVAILABLE`。
+    fn fetch_body(&self, own: bool, url: &str) -> Result<subscription::Fetched, UserError> {
+        let u = if own {
             ofvpn_core::ofvpn_format::own_fetch_url(url).ok_or_else(|| code("SUB_URL_INCOMPLETE", "own url"))?
         } else {
             url.to_string()
         };
-        subscription::fetch(&Secret::new(u)).map_err(|e| ue_sub(&e.to_string()))
+        let proxy_url = {
+            let g = self.lock();
+            if matches!(g.conn.as_str(), "on" | "down") {
+                g.applied
+                    .as_ref()
+                    .filter(|a| a.mode.system_proxy())
+                    .map(|a| format!("http://127.0.0.1:{}", a.proxy_port))
+            } else {
+                None
+            }
+        };
+        if let Some(proxy) = proxy_url {
+            return match self.run_sub_fetch(&Secret::new(u), Some(&proxy)) {
+                Ok(f) => Ok(f),
+                Err(ofvpn_core::error::Error::Invalid(msg)) => Err(ue_sub(&msg)),
+                Err(ofvpn_core::error::Error::Http(msg)) if msg.starts_with("server returned HTTP ") => {
+                    Err(ue_sub(&msg))
+                }
+                Err(e) => Err(code(
+                    "SUB_PROXY_UNAVAILABLE",
+                    format!("subscription fetch via proxy failed: {e}"),
+                )),
+            };
+        }
+        self.run_sub_fetch(&Secret::new(u), None).map_err(|e| ue_sub(&e.to_string()))
     }
 
     fn reject_own_body(&self, body: &str) -> Result<(), UserError> {
@@ -1378,8 +1571,12 @@ impl Ctl {
             return preview_err("订阅地址", code("OWN_NEEDS_URL", "self preview is not a url"));
         }
         let body = if is_url {
-            match self.fetch_body("", t) {
-                Ok(f) => f.body,
+            match self.fetch_body(own, t) {
+                Ok(f) => {
+                    let body = f.body.clone();
+                    self.lock().preview_cache = Some((t.to_string(), own, Instant::now(), f));
+                    body
+                }
                 Err(e) => return preview_err("订阅地址", e),
             }
         } else {
@@ -1419,7 +1616,16 @@ impl Ctl {
         let id = format!("s{}", hex::encode(rand::random::<[u8; 4]>()));
         let kind = if own { "self" } else { "third" };
         let (body, userinfo) = if is_url {
-            let f = self.fetch_body("", &t)?;
+            let cached = {
+                let mut g = self.lock();
+                g.preview_cache.take().and_then(|(u, o, at, f)| {
+                    (u == t && o == own && at.elapsed() <= Duration::from_secs(60)).then_some(f)
+                })
+            };
+            let f = match cached {
+                Some(f) => f,
+                None => self.fetch_body(own, &t)?,
+            };
             (f.body, f.userinfo)
         } else {
             (t.clone(), None)
@@ -1484,6 +1690,15 @@ impl Ctl {
     }
 
     pub fn refresh(&self, id: Option<String>) -> Result<(), UserError> {
+        self.refresh_inner(id, false)
+    }
+
+    /// 后台定时静默刷新：失败时保留上次可用订阅，不修改缓存或错误提示，也不弹窗。
+    pub(crate) fn refresh_background(&self) {
+        let _ = self.refresh_inner(None, true);
+    }
+
+    fn refresh_inner(&self, id: Option<String>, background: bool) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let ids: Vec<(String, bool)> = {
             let g = self.lock();
@@ -1495,12 +1710,13 @@ impl Ctl {
                 .collect()
         };
         let mut errors: Vec<UserError> = Vec::new();
+        let mut any_updated = false;
         for (sid, self_hosted) in ids {
             let url = match self.secrets.small.get(&key_url(&sid)) {
                 Ok(Some(u)) => u,
                 _ => continue,
             };
-            let res = self.fetch_body(&sid, url.expose()).and_then(|f| {
+            let res = self.fetch_body(self_hosted, url.expose()).and_then(|f| {
                 if sid == OWN {
                     self.reject_own_body(&f.body)?;
                 }
@@ -1512,10 +1728,11 @@ impl Ctl {
                 self.secrets.big.set(&key_body(&sid), &Secret::new(f.body)).map_err(|e| ue(&e.to_string()))?;
                 Ok((fmt, r, f.userinfo))
             });
-            let settings = {
-                let mut g = self.lock();
-                match res {
-                    Ok((fmt, r, ui)) => {
+            match res {
+                Ok((fmt, r, ui)) => {
+                    any_updated = true;
+                    let settings = {
+                        let mut g = self.lock();
                         if let Some(m) = g.settings.source_mut(&sid) {
                             m.format = fmt_key(fmt).into();
                             m.node_count = r.nodes.len();
@@ -1526,20 +1743,33 @@ impl Ctl {
                             m.last_error = None;
                         }
                         g.parsed.insert(sid.clone(), r.nodes);
-                    }
-                    Err(e) => {
-                        if let Some(m) = g.settings.source_mut(&sid) {
-                            m.last_error = Some(e.msg.clone());
-                        }
-                        errors.push(e);
+                        g.settings.clone()
+                    };
+                    self.save_settings(&settings);
+                }
+                Err(e) => {
+                    if background {
+                        log::warn!("background refresh skipped for {sid}: {}", e.code);
+                    } else {
+                        let settings = {
+                            let mut g = self.lock();
+                            if let Some(m) = g.settings.source_mut(&sid) {
+                                m.last_error = Some(e.msg.clone());
+                            }
+                            errors.push(e);
+                            g.settings.clone()
+                        };
+                        self.save_settings(&settings);
                     }
                 }
-                g.settings.clone()
-            };
-            self.save_settings(&settings);
+            }
         }
-        self.repin();
-        self.after_sources_changed();
+        if any_updated {
+            self.repin();
+            self.after_sources_changed();
+        } else if !background && !errors.is_empty() {
+            self.emit();
+        }
         match errors.first() {
             Some(e) => Err(e.clone()),
             None => Ok(()),
@@ -1569,7 +1799,7 @@ impl Ctl {
         // are applied under the lock. They are kept apart so a broken new link cannot leave the
         // source half-edited.
         let mut content: Option<(String, bool)> = None;
-        let settings = {
+        {
             let mut g = self.lock();
             let m = g.settings.source_mut(id).ok_or_else(|| code("NO_SUCH_SUB", "no source"))?;
             let obj = patch.as_object().ok_or_else(|| code("CANNOT_CHANGE", "patch not object"))?;
@@ -1586,11 +1816,13 @@ impl Ctl {
                     _ => return Err(code("CANNOT_CHANGE", k.clone())),
                 }
             }
-            g.settings.clone()
-        };
+        }
         if let Some((input, is_url)) = content {
             self.replace_source_content(id, &input, is_url)?;
+            self.repin();
         }
+        // 在 replace_source_content 更新元数据后再获取快照保存，避免旧快照覆盖更新后的状态
+        let settings = self.lock().settings.clone();
         self.save_settings(&settings);
         self.after_sources_changed();
         Ok(())
@@ -1599,7 +1831,7 @@ impl Ctl {
     /// 编辑已有订阅: fetch + parse the replacement first, then swap it in. On any error the
     /// existing URL, body and node list are untouched — the user keeps a working subscription.
     fn replace_source_content(&self, id: &str, input: &str, is_url: bool) -> Result<Preview, UserError> {
-        let own = id == OWN;
+        let own = id == OWN || self.lock().settings.source(id).is_some_and(|m| m.is_own());
         let t = input.trim().to_string();
         if t.is_empty() {
             return Err(code("EMPTY_INPUT", "edit source"));
@@ -1615,12 +1847,12 @@ impl Ctl {
             return Err(code("SUB_URL_INCOMPLETE", "edit url too long"));
         }
         let (body, userinfo) = if is_url {
-            let f = self.fetch_body(id, &t)?;
+            let f = self.fetch_body(own, &t)?;
             (f.body, f.userinfo)
         } else {
             (t.clone(), None)
         };
-        if own {
+        if id == OWN {
             self.reject_own_body(&body)?;
         }
         let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
@@ -1704,10 +1936,11 @@ impl Ctl {
             // the old names in memory forever (a refresh that renames the nodes leaked one entry per
             // node, for the life of the process).
             let mut g = self.lock();
+            g.sources_rev += 1;
             let live: std::collections::BTreeSet<String> =
                 g.parsed.values().flatten().map(|n| n.name.clone()).collect();
             g.delays.retain(|k, _| live.contains(k));
-            let available = Self::all_nodes(&g);
+            let available = Self::expanded_nodes(&g);
             if !available.is_empty() && g.settings.selected.as_ref().is_some_and(|id| !available.iter().any(|n| &n.name == id)) {
                 g.settings.selected = None;
             }
@@ -1825,7 +2058,8 @@ impl Ctl {
             || old.cf_names != new.cf_names
             || old.routing != new.routing
             || old.traffic != new.traffic
-            || old.dns != new.dns;
+            || old.dns != new.dns
+            || old.hy2_bandwidth != new.hy2_bandwidth;
         if reapply {
             self.after_sources_changed();
         } else {
@@ -1894,7 +2128,7 @@ impl Ctl {
             // 自动 instead of handing the generator a tag that does not exist. When nothing has been
             // fetched yet the node list is empty, and the saved choice is kept as-is.
             if let Some(sel) = g.settings.selected.clone() {
-                let names: Vec<String> = Self::all_nodes(&g).into_iter().map(|n| n.name).collect();
+                let names: Vec<String> = Self::expanded_nodes(&g).into_iter().map(|n| n.name).collect();
                 if !names.is_empty() && !names.contains(&sel) {
                     g.settings.selected = None;
                 }
@@ -1954,15 +2188,22 @@ impl Ctl {
         {
             return Err(code("ISP_INPUT", "isp input"));
         }
-        match password {
+        let isp_has_password = match password {
             Some(p) if p.is_empty() => {
                 let _ = self.secrets.small.delete(keys::ISP_PASSWORD);
+                Some(false)
             }
-            Some(p) => self.secrets.small.set(keys::ISP_PASSWORD, &Secret::new(p)).map_err(|e| ue(&e.to_string()))?,
-            None => {}
-        }
+            Some(p) => {
+                self.secrets.small.set(keys::ISP_PASSWORD, &Secret::new(p)).map_err(|e| ue(&e.to_string()))?;
+                Some(true)
+            }
+            None => None,
+        };
         let s = {
             let mut g = self.lock();
+            if let Some(has) = isp_has_password {
+                g.isp_has_password = has;
+            }
             g.settings.isp =
                 IspSettings { server: isp.server.trim().into(), username: isp.username.trim().into(), ..isp };
             g.settings.clone()
@@ -1974,22 +2215,48 @@ impl Ctl {
 
     pub fn save_upload_key(&self, key: Option<String>) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        match key.map(|k| k.trim().to_string()) {
+        let has_key = match key.map(|k| k.trim().to_string()) {
             None => {
                 let _ = self.secrets.small.delete(keys::UPLOAD_KEY);
+                false
             }
             Some(k) if k.len() >= 32 && k.chars().all(|c| c.is_ascii_hexdigit()) => {
-                self.secrets.small.set(keys::UPLOAD_KEY, &Secret::new(k)).map_err(|e| ue(&e.to_string()))?
+                self.secrets.small.set(keys::UPLOAD_KEY, &Secret::new(k)).map_err(|e| ue(&e.to_string()))?;
+                true
             }
             Some(_) => return Err(code("UPLOAD_KEY_FORMAT", "upload key format")),
-        }
+        };
+        self.lock().has_upload_key = has_key;
         self.emit();
         Ok(())
     }
 
-    /// 清除订阅令牌: removes the own subscription URL + cached nodes.
+    /// 清除订阅令牌: 清理所有自建订阅源的 URL 与缓存节点。
     pub fn clear_subscription(&self) -> Result<(), UserError> {
-        self.remove_source(OWN)
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let ids: Vec<String> = {
+            let g = self.lock();
+            g.settings.sources.iter().filter(|m| m.is_own()).map(|m| m.id.clone()).collect()
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in &ids {
+            let _ = self.secrets.small.delete(&key_url(id));
+            let _ = self.secrets.big.delete(&key_body(id));
+        }
+        let settings = {
+            let mut g = self.lock();
+            g.settings.sources.retain(|m| !m.is_own());
+            for id in &ids {
+                g.parsed.remove(id);
+                g.masked.remove(id);
+            }
+            g.settings.clone()
+        };
+        self.save_settings(&settings);
+        self.after_sources_changed();
+        Ok(())
     }
 
     /// 重置配置: settings back to defaults, keeping sources, saved profiles and secrets.
@@ -2125,7 +2392,12 @@ impl Ctl {
         if let Err(e) = s.save(&self.paths.config_dir.join("settings.json")) {
             return Err(self.backup_rollback_error(&changes, &e.to_string(), restore_autostart));
         }
-        self.lock().settings = s;
+        {
+            let mut g = self.lock();
+            g.settings = s;
+            g.isp_has_password = self.secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
+            g.has_upload_key = self.secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
+        }
         // no network: re-parse whatever bodies the backup did carry, so the line list is there
         // immediately instead of after a manual refresh
         self.load_cached();
@@ -2178,6 +2450,9 @@ impl Ctl {
             g.stats = Stats::default();
             g.delays.clear();
             g.node_delays.clear();
+            g.isp_has_password = false;
+            g.has_upload_key = false;
+            g.sources_rev += 1;
         }
         for f in ["settings.json", "stats.json"] {
             let _ = std::fs::remove_file(self.paths.config_dir.join(f));
@@ -2236,6 +2511,7 @@ impl Ctl {
         let mut o = GenOptions::new(core, secret, self.paths.install_dir.join("rules").to_string_lossy().into_owned());
         o.manual_selection = settings.selected.clone();
         o.clash_listen = listen.into();
+        o.hy2_bandwidth = settings.hy2_bandwidth.clone();
         let own_count = all.iter().filter(|n| n.is_own()).count();
         for m in settings.sources.iter().filter(|m| !m.is_own() && m.enabled) {
             // no own nodes at all → the user's third-party sources drive auto
@@ -2434,6 +2710,17 @@ impl Ctl {
             let listen = format!("127.0.0.1:{port}");
             let (config, warnings, traffic) = self.build_config(&listen)?;
             self.note_ipv6_downgrade(&traffic);
+            // 连接前预检：避免与其他客户端的 TUN 网卡双开套娃，或纯 TUN 下被残留外部系统代理劫持/阻断
+            if traffic.mode.tun() {
+                if let Some(other_tun) = self.detect_tun_conflict() {
+                    return Err(format!("conflict: tun: {other_tun}"));
+                }
+            }
+            if traffic.mode == Mode::Tun {
+                if let Some(ext_proxy) = self.sysproxy.external_proxy_conflict() {
+                    return Err(format!("conflict: sysproxy: {ext_proxy}"));
+                }
+            }
             // The loopback proxy port must be free — unless it is held by our own running core with
             // the same port (reapply while connected).
             if traffic.mode.system_proxy() {
@@ -2557,6 +2844,7 @@ impl Ctl {
         self.apply_selection(&clash);
         self.emit();
         self.spawn_monitor(gen, clash.clone());
+        self.spawn_group_monitor(gen, clash.clone());
         self.spawn_traffic(gen, clash);
         self.spawn_exit_ip(gen);
         self.spawn_tunnel_repin(gen);
@@ -2597,10 +2885,11 @@ impl Ctl {
             }
             let epoch = me.lock().gen;
             if let Err(e) = me.start_core(epoch) {
-                let g = me.lock();
+                let mut g = me.lock();
                 if g.gen != epoch || g.conn == "off" {
                     return;
                 }
+                g.conn_stage.clear();
                 drop(g);
                 // The service validates before stopping, so a rejected config leaves the old core.
                 let inner = user_error::classify_core(&e);
@@ -2734,7 +3023,20 @@ impl Ctl {
     /// Resolves a UI node id (base tag) to the outbound tag to select: CF nodes use their
     /// fastest optimized-IP copy when one exists.
     fn resolve(g: &Inner, id: &str) -> String {
+        // 用户直接点选了展开后的 `-优选k` 副本，保持所选副本不再重映射
+        if !Self::all_nodes(g).iter().any(|n| n.name == id) {
+            return id.to_string();
+        }
         let prefix = format!("{id}-优选");
+        if let Some((best, _)) = g
+            .node_delays
+            .iter()
+            .filter(|(k, (epoch, _, _))| *epoch == g.gen && (*k == id || k.starts_with(&prefix)))
+            .filter_map(|(k, (_, _, v))| v.ms().filter(|ms| *ms > 0).map(|ms| (k, ms)))
+            .min_by_key(|(_, ms)| *ms)
+        {
+            return best.clone();
+        }
         g.delays
             .iter()
             .filter(|(k, v)| **v > 0 && (*k == id || k.starts_with(&prefix)))
@@ -2782,7 +3084,7 @@ impl Ctl {
                     minor: 14,
                     patch: 4,
                 });
-                let nodes = Self::all_nodes(&g);
+                let nodes = Self::expanded_nodes(&g);
                 let n = nodes.iter().find(|n| &n.name == i).ok_or_else(|| code("NO_SUCH_LINE", "no such line"))?;
                 if let Some(r) = Self::node_skip_reason(&g, n, &core) {
                     return Err(ue(&r));
@@ -2812,9 +3114,9 @@ impl Ctl {
         let me = self.clone();
         std::thread::spawn(move || {
             let mut fails = 0;
-            let mut tick = 0u64;
+            let mut active_fails = 0u32;
             let mut isp_fails = 0u32;
-            let mut active_changed = false;
+            let mut tick = 0u64;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
                 if me.lock().gen != gen {
@@ -2828,21 +3130,38 @@ impl Ctl {
                     other => other.map(String::from),
                 };
                 let mut changed = false;
+                let mut active_changed = false;
                 let mut down_toast = false;
                 let mut up_toast = false;
-                // Health focuses on the ACTIVE line: urltest history when it is an auto member, a
-                // direct probe otherwise (manual lines have no history). "Some other line is fine"
-                // must not mask a dead manual line (FR06). The probe is a blocking HTTPS call
-                // (≤2.5 s): compute it BEFORE taking the controller lock, which every UI command
-                // and this monitor share — probing under the lock froze the UI for up to the full
-                // probe timeout whenever the active line had no delay sample (manual lines).
+                // 在锁外做实时探测：`last_delays()` 对未测过的手动节点会返回 0，不能将 0 误判为断网
                 let active_alive = match (&delays, active.as_ref()) {
-                    (Ok(d), Some(a)) => match d.get(a).map(|v| *v > 0) {
-                        Some(v) => Some(v),
-                        None => clash
-                            .proxy_delay(a, "https://www.gstatic.com/generate_204", 2500)
-                            .ok()
-                            .map(|ms| ms > 0),
+                    (Ok(d), Some(a)) => match d.get(a).copied() {
+                        Some(ms) if ms > 0 => Some(true),
+                        _ => {
+                            let fallback = {
+                                let g = me.lock();
+                                crate::settings::normalize_probe_url(&g.settings.node_test_fallback)
+                                    .ok()
+                                    .filter(|u| !u.is_empty())
+                            };
+                            let probe = |url: &str| -> Option<bool> {
+                                match clash.proxy_delay(a, url, 2500) {
+                                    Ok(ms) if ms > 0 => Some(true),
+                                    Ok(_) => Some(false),
+                                    Err(ofvpn_core::error::Error::Http(ref msg))
+                                        if msg == "clash api HTTP 504" && clash.alive() => Some(false),
+                                    Err(_) => None,
+                                }
+                            };
+                            match probe(PROBE_PRIMARY) {
+                                Some(true) => Some(true),
+                                Some(false) => match fallback.as_deref() {
+                                    Some(url) => probe(url),
+                                    None => Some(false),
+                                },
+                                None => None,
+                            }
+                        }
                     },
                     _ => None,
                 };
@@ -2868,20 +3187,37 @@ impl Ctl {
                                 if let Some(ms) = d.get(a).filter(|v| **v > 0) {
                                     g.stats.add_latency(now_s(), *ms);
                                 }
-                                let grp = Self::all_nodes(&g)
+                                let grp = g
+                                    .settings
+                                    .sources
                                     .iter()
+                                    .filter(|m| m.enabled)
+                                    .filter_map(|m| g.parsed.get(&m.id))
+                                    .flatten()
                                     .find(|n| a.starts_with(&n.name))
                                     .map(|n| n.group().to_string());
                                 if let Some(grp) = grp {
                                     g.stats.add_group_secs(&grp, 3);
                                 }
                             }
-                            if active_alive == Some(false) && g.conn == "on" {
-                                g.conn = "down".into();
-                                down_toast = true;
-                            } else if active_alive == Some(true) && g.conn == "down" && !g.settings.isp.enabled {
-                                g.conn = "on".into();
-                                up_toast = true;
+                            match active_alive {
+                                Some(false) => {
+                                    active_fails += 1;
+                                    if active_fails >= 2 && g.conn == "on" {
+                                        g.conn = "down".into();
+                                        down_toast = true;
+                                    }
+                                }
+                                Some(true) => {
+                                    active_fails = 0;
+                                    if g.conn == "down" && !g.settings.isp.enabled {
+                                        g.conn = "on".into();
+                                        up_toast = true;
+                                    }
+                                }
+                                None => {
+                                    active_fails = 0;
+                                }
                             }
                             if g.delays != d {
                                 g.delays = d;
@@ -2897,6 +3233,7 @@ impl Ctl {
                         }
                     }
                     if g.active != active {
+                        active_fails = 0;
                         g.active = active;
                         active_changed = true;
                         changed = true;
@@ -2930,9 +3267,6 @@ impl Ctl {
                             }
                         }
                     }
-                }
-                if tick.is_multiple_of(2) {
-                    me.check_groups(gen, &clash);
                 }
                 // A switch (manual or failover) changes the exit: re-probe what websites see (FR07).
                 if active_changed && matches!(me.lock().conn.as_str(), "on" | "down") {
@@ -3065,10 +3399,29 @@ impl Ctl {
             && g.test_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, cancel))
     }
 
+    fn node_still_eligible(g: &Inner, node: &Node) -> bool {
+        let core = CoreVersion::parse(&g.settings.core_version)
+            .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        if Self::node_skip_reason(g, node, &core).is_some() {
+            return false;
+        }
+        let in_source = |cand: &Node| {
+            g.settings
+                .sources
+                .iter()
+                .filter(|m| m.enabled && ((cand.is_own() && m.is_own()) || m.id == cand.source))
+                .any(|m| g.parsed.get(&m.id).is_some_and(|list| list.iter().any(|n| n == cand)))
+        };
+        if in_source(node) {
+            return true;
+        }
+        Self::expanded_nodes(g).iter().any(|live| live == node)
+    }
+
     /// Measures original outbounds through the running core, without changing selection or CF IPs.
     pub fn test_nodes(&self, id: Option<String>) -> Result<(), UserError> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let (clash, nodes, epoch, fallback) = {
+        let (clash, nodes, epoch, sources_rev, fallback) = {
             let mut g = self.lock();
             if !matches!(g.conn.as_str(), "on" | "down") || g.clash.is_none() {
                 return Err(code("NOT_CONNECTED", "node delay requires a running Clash API"));
@@ -3102,7 +3455,7 @@ impl Ctl {
             let fallback = crate::settings::normalize_probe_url(&g.settings.node_test_fallback)
                 .ok()
                 .filter(|u| !u.is_empty());
-            (g.clash.clone().unwrap(), nodes, g.gen, fallback)
+            (g.clash.clone().unwrap(), nodes, g.gen, g.sources_rev, fallback)
         };
         self.emit();
         let me = self.clone();
@@ -3110,76 +3463,100 @@ impl Ctl {
             let failed = std::sync::atomic::AtomicUsize::new(0);
             let api_failed = AtomicBool::new(false);
             let stale = AtomicBool::new(false);
-            for chunk in nodes.chunks(8) {
-                if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) || stale.load(Ordering::Relaxed) { break; }
-                std::thread::scope(|scope| {
-                    for node in chunk {
-                        let (me, clash, cancel, failed, api_failed, stale, fallback) = (&me, &clash, &cancel, &failed, &api_failed, &stale, &fallback);
-                        scope.spawn(move || {
-                            if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) { return; }
+            let workers = nodes.len().min(8);
+            let queue = Mutex::new(VecDeque::from(nodes));
+            let last_emit = Mutex::new(Instant::now() - Duration::from_millis(250));
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let (me, clash, cancel, failed, api_failed, stale, fallback, queue, last_emit) =
+                        (&me, &clash, &cancel, &failed, &api_failed, &stale, &fallback, &queue, &last_emit);
+                    scope.spawn(move || loop {
+                        if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) || stale.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let Some(node) = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front() else {
+                            return;
+                        };
+                        {
+                            let g = me.lock();
+                            if g.sources_rev != sources_rev
+                                || !Self::node_test_current(&g, epoch, clash, cancel)
+                                || !Self::node_still_eligible(&g, &node)
                             {
-                                let g = me.lock();
-                                if !Self::node_test_current(&g, epoch, clash, cancel)
-                                    || !Self::node_test_targets(&g).iter().any(|live| live == node) {
-                                    stale.store(true, Ordering::Relaxed);
-                                    return;
+                                stale.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                        let probe = |url: &str| -> Result<Option<u32>, ()> {
+                            match clash.proxy_delay(&node.name, url, 5000) {
+                                Ok(ms) if ms > 0 => Ok(Some(ms)),
+                                Ok(_) => Ok(None),
+                                // sing-box reports an outbound URL-test timeout as HTTP 504.
+                                // Transport, auth, malformed JSON and other server errors say
+                                // nothing about the line, even when /version still responds.
+                                Err(ofvpn_core::error::Error::Http(ref message))
+                                    if message == "clash api HTTP 504" && clash.alive() => Ok(None),
+                                Err(_) => {
+                                    api_failed.store(true, Ordering::Relaxed);
+                                    Err(())
                                 }
                             }
-                            let probe = |url: &str| -> Result<Option<u32>, ()> {
-                                match clash.proxy_delay(&node.name, url, 5000) {
-                                    Ok(ms) if ms > 0 => Ok(Some(ms)),
-                                    Ok(_) => Ok(None),
-                                    // sing-box reports an outbound URL-test timeout as HTTP 504.
-                                    // Transport, auth, malformed JSON and other server errors say
-                                    // nothing about the line, even when /version still responds.
-                                    Err(ofvpn_core::error::Error::Http(ref message))
-                                        if message == "clash api HTTP 504" && clash.alive() => Ok(None),
-                                    Err(_) => {
-                                        api_failed.store(true, Ordering::Relaxed);
-                                        Err(())
-                                    }
-                                }
-                            };
-                            let verdict = match probe(PROBE_PRIMARY) {
-                                Err(()) => return,
-                                Ok(Some(ms)) => DelayProbe::Ok(ms),
-                                // Primary failed. Re-probe a second target to tell "this site is
-                                // unreachable" apart from "the whole line is dead".
-                                Ok(None) => match fallback.as_deref() {
-                                    None => DelayProbe::Unreachable,
-                                    Some(url) => match probe(url) {
-                                        Err(()) => return,
-                                        Ok(Some(ms)) => DelayProbe::GoogleBlocked(ms),
-                                        Ok(None) => DelayProbe::Unreachable,
-                                    },
+                        };
+                        let verdict = match probe(PROBE_PRIMARY) {
+                            Err(()) => return,
+                            Ok(Some(ms)) => DelayProbe::Ok(ms),
+                            Ok(None) => match fallback.as_deref() {
+                                None => DelayProbe::Unreachable,
+                                Some(url) => match probe(url) {
+                                    Err(()) => return,
+                                    Ok(Some(ms)) => DelayProbe::GoogleBlocked(ms),
+                                    Ok(None) => DelayProbe::Unreachable,
                                 },
-                            };
-                            {
-                                let mut g = me.lock();
-                                if cancel.load(Ordering::Relaxed) { return; }
-                                if !Self::node_test_current(&g, epoch, clash, cancel)
-                                    || !Self::node_test_targets(&g).iter().any(|live| live == node) {
-                                    stale.store(true, Ordering::Relaxed);
-                                    return;
-                                }
-                                g.node_delays.insert(node.name.clone(), (epoch, node.clone(), verdict.clone()));
-                                if !matches!(verdict, DelayProbe::Ok(_)) {
-                                    failed.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if let Some(p) = &mut g.node_test {
-                                    p.pending.retain(|id| id != &node.name);
-                                    p.done += 1;
-                                }
+                            },
+                        };
+                        {
+                            let mut g = me.lock();
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
                             }
+                            if g.sources_rev != sources_rev
+                                || !Self::node_test_current(&g, epoch, clash, cancel)
+                                || !Self::node_still_eligible(&g, &node)
+                            {
+                                stale.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            let name = node.name.clone();
+                            g.node_delays.insert(name.clone(), (epoch, node, verdict.clone()));
+                            if !matches!(verdict, DelayProbe::Ok(_)) {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if let Some(p) = &mut g.node_test {
+                                p.pending.retain(|id| id != &name);
+                                p.done += 1;
+                            }
+                        }
+                        let due = {
+                            let mut t = last_emit.lock().unwrap_or_else(|p| p.into_inner());
+                            if t.elapsed() >= Duration::from_millis(200) {
+                                *t = Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if due {
                             me.emit();
-                        });
-                    }
-                });
-            }
+                        }
+                    });
+                }
+            });
             let (cancelled, done) = {
                 let mut g = me.lock();
                 if !g.test_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) { return; }
-                if !Self::node_test_current(&g, epoch, &clash, &cancel) { stale.store(true, Ordering::Relaxed); }
+                if g.sources_rev != sources_rev || !Self::node_test_current(&g, epoch, &clash, &cancel) {
+                    stale.store(true, Ordering::Relaxed);
+                }
                 let done = g.node_test.take().map_or(0, |p| p.done);
                 g.test_cancel = None;
                 (cancel.load(Ordering::Relaxed), done)
@@ -3251,7 +3628,8 @@ impl Ctl {
     /// Explicitly triggered (the UI confirms first): sends the exit IP to api.ip.sb and returns
     /// its public registration fields. Never called automatically.
     pub fn lookup_ip_info(&self, ip: &str) -> Result<ofvpn_core::ipinfo::IpInfo, UserError> {
-        ofvpn_core::ipinfo::lookup(ip).map_err(|_| logged(UserError {
+        let agent = self.exit_agent();
+        ofvpn_core::ipinfo::lookup_with_agent(&agent, Some(ip)).map_err(|_| logged(UserError {
             code: "IP_INFO_FAILED",
             msg: "查询归属失败，请检查网络后重试".into(),
             detail: "ipinfo lookup failed".into(),
@@ -3552,7 +3930,7 @@ impl Ctl {
         }
         self.emit();
         let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
-        // 1) node latency
+        // 1) 节点延迟：仅在已连接时经隧道测量真实可用性；未连接时不再离线做直连 TCPing / 系统 DNS 解析
         if let Some(c) = &clash {
             if let Ok(d) = c.group_delay(TAG_PROXY, "https://www.gstatic.com/generate_204", 5000) {
                 let mut g = self.lock();
@@ -3562,51 +3940,26 @@ impl Ctl {
             }
             self.emit();
         } else {
-            let tcp: Vec<&Node> = nodes.iter().filter(|n| !matches!(n.protocol(), "hysteria2" | "tuic")).collect();
-            for chunk in tcp.chunks(16) {
-                if cancelled() {
-                    return Err("cancelled".into());
-                }
-                let res: Vec<(String, Option<u32>)> = std::thread::scope(|s| {
-                    let hs: Vec<_> = chunk
-                        .iter()
-                        .map(|n| {
-                            s.spawn(move || {
-                                let addr: Option<SocketAddr> =
-                                    (n.server.as_str(), n.port).to_socket_addrs().ok().and_then(|mut a| a.next());
-                                let ms = addr
-                                    .and_then(|a| cfip::tcp_latency(a, Duration::from_millis(1500), 2))
-                                    .map(|d| d.as_millis().max(1) as u32);
-                                (n.name.clone(), ms)
-                            })
-                        })
-                        .collect();
-                    hs.into_iter().filter_map(|h| h.join().ok()).collect()
-                });
-                {
-                    let mut g = self.lock();
-                    for (k, v) in res {
-                        g.delays.insert(k.clone(), v.unwrap_or(0));
-                        g.tested.push(k);
-                    }
-                    g.test_done = g.tested.len();
-                }
-                self.emit();
-            }
             let mut g = self.lock();
-            g.tested = nodes.iter().map(|n| n.name.clone()).collect();
-            g.test_done = g.tested.len();
+            g.tested.clear();
+            g.test_done = 0;
         }
-        // 2) Cloudflare optimized IPs (own CF nodes only)
-        let has_cf = nodes.iter().any(|n| n.is_own() && sel.is_cf(n));
+        // 2) Cloudflare optimized IPs (所有已启用源中满足 CF 条件的节点)
+        let has_cf = nodes.iter().any(|n| sel.is_cf(n));
         if !has_cf {
-            return Ok("没有能优选的线路，只更新了延迟".into());
+            return Ok(if clash.is_some() {
+                "没有能优选的线路，只更新了延迟"
+            } else {
+                "未连接时仅支持优选 Cloudflare IP，请先连接后再测节点延迟"
+            }
+            .into());
         }
         if cancelled() {
             return Err("cancelled".into());
         }
         let ranges = cfip::bundled_ranges();
         let me2 = self.clone();
+        let cf_last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_millis(250)));
         let opts = SpeedtestOptions {
             cancel: cancel.clone(),
             progress: Some(Arc::new(move |stage, done, total| {
@@ -3616,7 +3969,18 @@ impl Ctl {
                     g.test_done = done;
                     g.test_total = total;
                 }
-                me2.emit();
+                let due = {
+                    let mut t = cf_last_emit.lock().unwrap_or_else(|p| p.into_inner());
+                    if done >= total || t.elapsed() >= Duration::from_millis(200) {
+                        *t = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if due {
+                    me2.emit();
+                }
             })),
             ..SpeedtestOptions::default()
         };
@@ -3794,8 +4158,21 @@ impl Ctl {
         log::info!("adopted the running core at {listen}");
         self.emit();
         self.spawn_monitor(gen, clash.clone());
+        self.spawn_group_monitor(gen, clash.clone());
         self.spawn_traffic(gen, clash);
         self.spawn_exit_ip(gen);
+    }
+
+    /// 独立的策略组巡检线程（每 6 秒检查一次组内切线与恢复），不与主探活循环互相阻塞。
+    fn spawn_group_monitor(&self, gen: u64, clash: Arc<ClashClient>) {
+        let me = self.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(6));
+            if me.lock().gen != gen {
+                return;
+            }
+            me.check_groups(gen, &clash);
+        });
     }
 
     pub fn spawn_scheduler(&self) {
@@ -3835,10 +4212,19 @@ impl Ctl {
                     "weekly" => Some(604_800),
                     _ => None,
                 };
+                let sel = g.settings.cf_selection();
+                let has_cf = g
+                    .settings
+                    .sources
+                    .iter()
+                    .filter(|m| m.enabled)
+                    .filter_map(|m| g.parsed.get(&m.id))
+                    .flatten()
+                    .any(|n| sel.is_cf(n));
                 let due_test = every
                     .is_some_and(|e| g.settings.cf_tested_at.is_none_or(|t| now_s().saturating_sub(t) >= e))
                     && g.test != "running"
-                    && g.settings.sources.iter().any(|m| m.is_own());
+                    && has_cf;
                 let due_refresh =
                     g.settings.sources.iter().any(|m| {
                         m.origin == "url" && m.updated_at.is_none_or(|t| now_s().saturating_sub(t) >= 12 * 3600)
@@ -3846,12 +4232,39 @@ impl Ctl {
                 (due_test, due_refresh)
             };
             if due_refresh {
-                let _ = me.refresh(None);
+                me.refresh_background();
             }
             if due_test {
                 me.run_test();
             }
         });
+    }
+
+    /// 系统睡眠唤醒或网卡变动时的状态复核（3 秒防抖）：若 IPv6 路由可用性与生效配置不一致，
+    /// 则重启核心重建隧道；否则刷新出口 IP。
+    pub fn on_network_or_power_resume(&self, reason: &str) {
+        let snapshot = {
+            let mut g = self.lock();
+            if !matches!(g.conn.as_str(), "on" | "down") {
+                return;
+            }
+            if g.last_net_resume.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                return;
+            }
+            g.last_net_resume = Some(Instant::now());
+            let cur_v6 = g.applied.as_ref().map(|a| a.ipv6).unwrap_or(false);
+            (g.gen, g.settings.traffic.ipv6, cur_v6)
+        };
+        let (gen, want_v6, cur_v6) = snapshot;
+        let avail_v6 = self.ipv6_available();
+        let target_v6 = want_v6 && avail_v6;
+        if target_v6 != cur_v6 {
+            log::info!("resume ({reason}): ipv6 availability changed ({cur_v6} -> {target_v6}), reapplying");
+            self.reapply();
+        } else if self.lock().gen == gen {
+            log::info!("resume ({reason}): refreshing exit ip");
+            self.spawn_exit_ip(gen);
+        }
     }
 
     /// Stop the core (quit). The kill switch is explicit-disconnect only.
@@ -3861,6 +4274,123 @@ impl Ctl {
         }
         self.save_stats();
     }
+}
+
+/// 对日志和诊断导出文本执行脱敏：隐藏订阅/代理 URL 的路径与凭证、UUID、长 hex 密钥和 bearer 凭据。
+pub fn redact_diagnostic_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let b = raw.as_bytes();
+    let schemes: &[(&str, bool)] = &[
+        ("vless://", true),
+        ("vmess://", true),
+        ("trojan://", true),
+        ("ss://", true),
+        ("hysteria2://", true),
+        ("hy2://", true),
+        ("tuic://", true),
+        ("https://", false),
+        ("http://", false),
+    ];
+    while i < b.len() {
+        let rest = &raw[i..];
+        let lower_prefix: String = rest.chars().take(12).collect::<String>().to_ascii_lowercase();
+        if let Some(&(sch, proxy_uri)) = schemes.iter().find(|(s, _)| lower_prefix.starts_with(s)) {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ','))
+                .map(|o| i + o)
+                .unwrap_or(raw.len());
+            let body = &raw[i + sch.len()..end];
+            if proxy_uri {
+                out.push_str(sch);
+                out.push_str("[REDACTED]");
+            } else {
+                let (auth, has_path) = match body.find(['/', '?', '#']) {
+                    Some(k) => (&body[..k], true),
+                    None => (body, false),
+                };
+                let host = auth.rsplit('@').next().unwrap_or(auth);
+                out.push_str(&raw[i..i + sch.len()]);
+                if auth.contains('@') {
+                    out.push_str("[REDACTED]@");
+                }
+                out.push_str(host);
+                if has_path && &body[auth.len()..] != "/" {
+                    out.push_str("/[REDACTED]");
+                } else if has_path {
+                    out.push('/');
+                }
+            }
+            i = end;
+            continue;
+        }
+        // key/token/password/secret/bearer 凭据后紧跟的值脱敏
+        let kv_prefixes = [
+            "bearer ",
+            "password=",
+            "password:",
+            "token=",
+            "token:",
+            "secret=",
+            "secret:",
+            "upload_key=",
+            "uploadkey=",
+        ];
+        if let Some(p) = kv_prefixes.iter().find(|p| lower_prefix.starts_with(*p)) {
+            let boundary_ok = i == 0 || !raw[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if boundary_ok {
+                let mut val_start = i + p.len();
+                while val_start < raw.len() && matches!(raw.as_bytes()[val_start], b' ' | b'\t') {
+                    val_start += 1;
+                }
+                let val_end = raw[val_start..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '}'))
+                    .map(|o| val_start + o)
+                    .unwrap_or(raw.len());
+                out.push_str(&raw[i..val_start]);
+                out.push_str("[REDACTED]");
+                i = val_end;
+                continue;
+            }
+        }
+        // UUID (8-4-4-4-12 hex)
+        if rest.len() >= 36 && rest.is_ascii() {
+            let cand = &rest[..36];
+            let bytes = cand.as_bytes();
+            let is_uuid = bytes[8] == b'-'
+                && bytes[13] == b'-'
+                && bytes[18] == b'-'
+                && bytes[23] == b'-'
+                && bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, c)| matches!(idx, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
+            if is_uuid
+                && (i == 0 || !raw[..i].chars().next_back().is_some_and(|c| c.is_ascii_hexdigit()))
+                && !raw[i + 36..].chars().next().is_some_and(|c| c.is_ascii_hexdigit())
+            {
+                out.push_str("[UUID_REDACTED]");
+                i += 36;
+                continue;
+            }
+        }
+        // 长度 >= 32 位的连续十六进制秘钥（如上传密钥 / hash token）
+        if b[i].is_ascii_hexdigit() && (i == 0 || !b[i - 1].is_ascii_hexdigit()) {
+            let mut hex_end = i;
+            while hex_end < b.len() && b[hex_end].is_ascii_hexdigit() {
+                hex_end += 1;
+            }
+            if hex_end - i >= 32 {
+                out.push_str("[HEX_REDACTED]");
+                i = hex_end;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[cfg(test)]

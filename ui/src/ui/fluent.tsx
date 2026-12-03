@@ -3,24 +3,17 @@ import { api, IS_MOCK, type Chrome } from '../backend';
 import SquishSwitch from '../components/rb/SquishSwitch/SquishSwitch';
 import { useApp } from '../store';
 
-export const DEFAULT_CHROME: Chrome = {
+const DEFAULT_CHROME: Chrome = {
   backdrop: IS_MOCK ? 'mica' : 'solid',
   accentLight: '#0067C0',
   accentDark: '#4CC2FF',
 };
 
-let lastBackdrop: Chrome['backdrop'] = IS_MOCK ? 'mica' : 'solid';
-
-export function applyChrome(c: Chrome) {
-  lastBackdrop = c.backdrop;
+function applyChrome(c: Chrome) {
   const r = document.documentElement;
   r.style.setProperty('--accent-light', c.accentLight);
   r.style.setProperty('--accent-dark', c.accentDark);
   r.dataset.backdrop = r.dataset.style === 'classic' ? 'solid' : c.backdrop;
-}
-
-export function syncStyleBackdrop(style: 'win11' | 'classic') {
-  document.documentElement.dataset.backdrop = style === 'classic' ? 'solid' : lastBackdrop;
 }
 
 /** Loads system accent + backdrop, disables the browser context menu on chrome, hosts the Fluent menu. */

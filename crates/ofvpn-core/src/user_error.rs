@@ -27,6 +27,10 @@ const ERRORS: &[ErrorSpec] = &[
         code: "SUB_UNREACHABLE",
         msg: "连不上订阅服务器。请检查网络；如果需要先连 VPN 才能打开，请先连接再更新",
     },
+    ErrorSpec {
+        code: "SUB_PROXY_UNAVAILABLE",
+        msg: "代理连接不可用，未直连更新。请恢复代理后重试，或主动断开后手动更新。",
+    },
     ErrorSpec { code: "SUB_URL_INCOMPLETE", msg: "链接不完整，请重新复制" },
     // client nodepin::ALL_UNRESOLVED (exact text): no node name could be pinned via foreign DoH
     ErrorSpec {
@@ -55,6 +59,12 @@ const ERRORS: &[ErrorSpec] = &[
         code: "CORE_START_FAILED", msg: "连接组件没能启动。请重启电脑后再试；还不行请导出诊断信息"
     },
     ErrorSpec {
+        code: "NODE_AUTH_FAILED", msg: "节点鉴权或密钥校验失败，请刷新订阅核对账号凭证"
+    },
+    ErrorSpec {
+        code: "NODE_UNREACHABLE", msg: "节点服务器连接超时或握手失败，请切换其它线路后重试"
+    },
+    ErrorSpec {
         code: "PROTECTION_PAUSED", msg: "所有线路都连不上，已暂停上网保护你。点「断开」可恢复普通上网。"
     },
     ErrorSpec { code: "SERVICE_NOT_RUNNING", msg: "连接组件没在运行" },
@@ -70,6 +80,14 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "PROXY_PORT_IN_USE", msg: "本机代理端口被别的程序占用了，请在「流量接管」里换一个端口再连接" },
     ErrorSpec {
         code: "SYSPROXY_FAILED", msg: "没能设置 Windows 系统代理，已停止连接。可以改用「虚拟网卡」模式"
+    },
+    ErrorSpec {
+        code: "CONFLICT_TUN_ADAPTER",
+        msg: "检测到其他代理软件的虚拟网卡正在运行，直接连接会导致双网卡套娃和严重高延迟。请先关闭或断开其他代理客户端后再连接。",
+    },
+    ErrorSpec {
+        code: "CONFLICT_EXTERNAL_PROXY",
+        msg: "检测到系统已开启其他代理（或残留失效代理），继续使用虚拟网卡会导致应用走错代理或拒绝连接。请先关闭其他代理软件或清空 Windows 系统代理后再连接。",
     },
     // ofvpn-service install exit code 3 (ipc::INSTALL_EXIT_LOCATION)
     ErrorSpec {
@@ -254,6 +272,9 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     if l.contains("kill-switch") || l.contains("断网保护检查未通过") {
         return "KILLSWITCH_AUDIT";
     }
+    if l.contains("无法通过境外加密 dns") || l.contains("dns lookup failed") || l.contains("resolve node") {
+        return "NODE_DNS_FAILED";
+    }
     if l.contains("no usable nodes") || l.contains("没有可用节点") {
         return "NO_USABLE_LINES";
     }
@@ -294,6 +315,12 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     }
     if l.contains("内核版本设置无效") || l.contains("bad coreversion") {
         return "SETTINGS_CORRUPT";
+    }
+    if l.contains("conflict: tun:") {
+        return "CONFLICT_TUN_ADAPTER";
+    }
+    if l.contains("conflict: sysproxy:") {
+        return "CONFLICT_EXTERNAL_PROXY";
     }
     if l.contains("proxy port in use") {
         return "PROXY_PORT_IN_USE";
@@ -340,6 +367,24 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     }
     if l.contains("transport error") {
         return if kind == Kind::Core { "CORE_START_FAILED" } else { "SUB_UNREACHABLE" };
+    }
+    if kind == Kind::Core {
+        if l.contains("authentication failed")
+            || l.contains("auth failed")
+            || l.contains("invalid uuid")
+            || l.contains("password incorrect")
+            || l.contains("unauthorized")
+        {
+            return "NODE_AUTH_FAILED";
+        }
+        if l.contains("connection refused")
+            || l.contains("i/o timeout")
+            || l.contains("timed out")
+            || l.contains("no route to host")
+            || l.contains("tls handshake")
+        {
+            return "NODE_UNREACHABLE";
+        }
     }
     if kind == Kind::Core
         || l.contains("sing-box check")
@@ -550,6 +595,29 @@ mod tests {
         assert_eq!(
             warning_bucket("node 'a': skipped: ISP exit only chains through own nodes"),
             "固定出口只能走自己的线路"
+        );
+        assert_eq!(classify("无法通过境外加密 DNS 解析节点地址").code, "NODE_DNS_FAILED");
+        assert_eq!(classify_core("inbound authentication failed").code, "NODE_AUTH_FAILED");
+        assert_eq!(classify_core("dial tcp: i/o timeout").code, "NODE_UNREACHABLE");
+        assert_eq!(
+            msg("SUB_PROXY_UNAVAILABLE"),
+            "代理连接不可用，未直连更新。请恢复代理后重试，或主动断开后手动更新。"
+        );
+        let sub_proxy_err = serde_json::to_value(UserError::from_code(
+            "SUB_PROXY_UNAVAILABLE",
+            "subscription fetch via proxy failed: raw detail",
+        ))
+        .unwrap();
+        assert_eq!(sub_proxy_err["code"], "SUB_PROXY_UNAVAILABLE");
+        assert_eq!(
+            sub_proxy_err["msg"],
+            "代理连接不可用，未直连更新。请恢复代理后重试，或主动断开后手动更新。"
+        );
+        assert!(sub_proxy_err.get("detail").is_none());
+        assert_eq!(classify_core("conflict: tun: Mihomo").code, "CONFLICT_TUN_ADAPTER");
+        assert_eq!(
+            classify_core("conflict: sysproxy: dead loopback proxy (127.0.0.1:7890)").code,
+            "CONFLICT_EXTERNAL_PROXY"
         );
     }
 }

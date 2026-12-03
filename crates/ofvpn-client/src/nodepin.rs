@@ -39,7 +39,7 @@ pub const DOH_ENDPOINTS: &[&str] = &[
 pub const DOMESTIC_DOH_ENDPOINTS: &[&str] = &["223.5.5.5", "223.6.6.6"];
 /// Background re-pin when the newest pin is older than this.
 pub const REFRESH_AFTER: u64 = 86_400;
-pub const MAX_HOSTS: usize = 256;
+pub const MAX_HOSTS: usize = 1024;
 /// Connect refused: no node name could be pinned (and none is an IP).
 pub const ALL_UNRESOLVED: &str =
     "无法通过境外加密 DNS（1.1.1.1、8.8.8.8 等）解析节点地址，已拒绝连接，不会改用国内 DNS。请检查网络后重试。";
@@ -195,34 +195,44 @@ impl DohResolver {
         Ok(DohResolver { shared: Arc::new(Shared { endpoints, dead, agent }) })
     }
 
-    /// A first, then AAAA, per endpoint; all endpoints raced at once. `None` = not resolved
-    /// (never a fallback). Losing workers keep running after the first answer: they only mark
-    /// dead endpoints, which speeds up the remaining names of the run.
+    /// A first, then AAAA, per endpoint; 以最多 4 个端点分批竞争并用早停标志减少无效请求。
     pub fn resolve(&self, host: &str) -> Option<IpAddr> {
         if !valid_host(host) {
             return None;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut launched = 0usize;
-        for i in 0..self.shared.endpoints.len() {
-            if self.shared.dead[i].load(Ordering::Relaxed) {
-                continue;
-            }
-            let shared = Arc::clone(&self.shared);
-            let host = host.to_string();
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(resolve_endpoint(&shared, i, &host));
-            });
-            launched += 1;
-        }
-        drop(tx);
-        if launched == 0 {
+        let live_indices: Vec<usize> = (0..self.shared.endpoints.len())
+            .filter(|&i| !self.shared.dead[i].load(Ordering::Relaxed))
+            .collect();
+        if live_indices.is_empty() {
             return None;
         }
-        for r in rx {
-            if r.is_some() {
-                return r;
+        let done = Arc::new(AtomicBool::new(false));
+        for batch in live_indices.chunks(4) {
+            if done.load(Ordering::Relaxed) {
+                break;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            for &i in batch {
+                let shared = Arc::clone(&self.shared);
+                let done = Arc::clone(&done);
+                let host = host.to_string();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let res = if done.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        resolve_endpoint(&shared, &done, i, &host)
+                    };
+                    if res.is_some() {
+                        done.store(true, Ordering::Relaxed);
+                    }
+                    let _ = tx.send(res);
+                });
+            }
+            drop(tx);
+            if let Some(ip) = rx.into_iter().flatten().next() {
+                done.store(true, Ordering::Relaxed);
+                return Some(ip);
             }
         }
         None
@@ -231,9 +241,12 @@ impl DohResolver {
 
 /// One endpoint's share of a race: A first, then AAAA. Unreachable / blocked / bad cert marks
 /// the endpoint dead for the whole run; reachable-but-refused just loses this race.
-fn resolve_endpoint(shared: &Shared, i: usize, host: &str) -> Option<IpAddr> {
+fn resolve_endpoint(shared: &Shared, done: &AtomicBool, i: usize, host: &str) -> Option<IpAddr> {
     let ep = &shared.endpoints[i];
     for qtype in [1u16, 28] {
+        if done.load(Ordering::Relaxed) {
+            return None;
+        }
         let q = build_query(host, qtype)?;
         match shared.agent.post(ep).set("content-type", "application/dns-message").set("accept", "application/dns-message").send_bytes(&q) {
             Ok(r) => {
@@ -259,10 +272,10 @@ pub fn resolve_doh(host: &str) -> Option<IpAddr> {
     DohResolver::default().resolve(host)
 }
 
-/// Resolves `hosts` in parallel (bounded) with `resolve`; returns only the ones that resolved.
+/// Resolves `hosts` in parallel (bounded to 4 concurrent hosts) with `resolve`; returns only the ones that resolved.
 pub fn resolve_all(hosts: &[String], resolve: &(dyn Fn(&str) -> Option<IpAddr> + Sync)) -> BTreeMap<String, IpAddr> {
     let mut out = BTreeMap::new();
-    for chunk in hosts.iter().take(MAX_HOSTS).collect::<Vec<_>>().chunks(16) {
+    for chunk in hosts.iter().take(MAX_HOSTS).collect::<Vec<_>>().chunks(4) {
         let got: Vec<(String, Option<IpAddr>)> = std::thread::scope(|s| {
             let hs: Vec<_> = chunk.iter().map(|h| s.spawn(move || ((*h).clone(), resolve(h)))).collect();
             hs.into_iter().filter_map(|h| h.join().ok()).collect()
