@@ -43,6 +43,27 @@ pub enum RuleAction {
     Reject,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupKind {
+    Auto,
+    Fallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: GroupKind,
+    /// Ordered node tags. Fallback uses this order; auto uses latency.
+    pub members: Vec<String>,
+    /// User-pinned member: pauses fallback until cleared.
+    #[serde(default)]
+    pub manual_member: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserRule {
@@ -50,6 +71,9 @@ pub struct UserRule {
     pub kind: RuleKind,
     pub value: String,
     pub action: RuleAction,
+    /// Named policy group; only valid with `Proxy`. None keeps the built-in proxy selector.
+    #[serde(default)]
+    pub group: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
@@ -67,11 +91,13 @@ pub struct Routing {
     pub cn_direct: bool,
     /// Ordered: first enabled match wins.
     pub rules: Vec<UserRule>,
+    #[serde(default)]
+    pub groups: Vec<PolicyGroup>,
 }
 
 impl Default for Routing {
     fn default() -> Self {
-        Routing { cn_direct: true, rules: Vec::new() }
+        Routing { cn_direct: true, rules: Vec::new(), groups: Vec::new() }
     }
 }
 
@@ -392,8 +418,53 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
         return Err(format!("规则最多 {MAX_RULES} 条"));
     }
     let mut out = Vec::with_capacity(routing.rules.len());
+    let mut groups = Vec::with_capacity(routing.groups.len());
+    if routing.groups.len() > 32 {
+        return Err("策略组最多 32 个".into());
+    }
+    for (i, g) in routing.groups.iter().enumerate() {
+        if g.id.is_empty() || g.id.len() > 48 || !g.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(format!("第 {} 个策略组：id 无效", i + 1));
+        }
+        if groups.iter().any(|x: &PolicyGroup| x.id == g.id) {
+            return Err(format!("第 {} 个策略组：id 重复", i + 1));
+        }
+        let name = g.name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err(format!("第 {} 个策略组：名称需为 1–40 个字", i + 1));
+        }
+        if g.members.is_empty() || g.members.len() > 100 {
+            return Err(format!("策略组 {}：需选择 1–100 条线路", name));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for m in &g.members {
+            let m = m.trim();
+            if m.is_empty() || m.chars().count() > 256 || !seen.insert(m) {
+                return Err(format!("策略组 {}：成员为空或重复", name));
+            }
+        }
+        let manual_member = g.manual_member.as_ref().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        if manual_member.as_ref().is_some_and(|m| !g.members.iter().any(|x| x.trim() == m)) {
+            return Err(format!("策略组 {}：固定成员不在组内", name));
+        }
+        groups.push(PolicyGroup {
+            id: g.id.clone(),
+            name: name.to_string(),
+            kind: g.kind,
+            members: g.members.iter().map(|m| m.trim().to_string()).collect(),
+            manual_member,
+        });
+    }
     for (i, r) in routing.rules.iter().enumerate() {
         let n = normalize(r).map_err(|e| format!("第 {} 条规则：{e}", i + 1))?;
+        if let Some(gid) = &n.group {
+            if n.action != RuleAction::Proxy {
+                return Err(format!("第 {} 条规则：只有「走代理」规则可以选择策略组", i + 1));
+            }
+            if !groups.iter().any(|g| &g.id == gid) {
+                return Err(format!("第 {} 条规则：策略组不存在", i + 1));
+            }
+        }
         if out.iter().any(|x: &UserRule| x.id == n.id) {
             return Err(format!("第 {} 条规则：id 重复", i + 1));
         }
@@ -402,7 +473,7 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
         }
         out.push(n);
     }
-    Ok(Routing { cn_direct: routing.cn_direct, rules: out })
+    Ok(Routing { cn_direct: routing.cn_direct, rules: out, groups })
 }
 
 fn matcher(r: &UserRule) -> (&'static str, Value) {
@@ -464,7 +535,10 @@ fn route_rule(r: &UserRule, proxy_out: &str, direct_out: &str) -> Value {
     o.insert(k.into(), v);
     match r.action {
         RuleAction::Direct => o.insert("outbound".into(), json!(direct_out)),
-        RuleAction::Proxy => o.insert("outbound".into(), json!(proxy_out)),
+        RuleAction::Proxy => {
+            let target = r.group.as_ref().map(|g| format!("group-{g}")).unwrap_or_else(|| proxy_out.to_string());
+            o.insert("outbound".into(), json!(target))
+        }
         RuleAction::Reject => o.insert("action".into(), json!("reject")),
     };
     Value::Object(o)
@@ -485,8 +559,7 @@ pub fn dns_rules(rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &st
                 out.push(json!({ k: v.clone(), "query_type": ["A", "AAAA"], "server": fakeip }));
                 out.push(json!({ k: v, "server": remote_dns }));
             }
-            RuleAction::Reject => out.push(json!({ k: v, "action": "predefined", "rcode": "NXDOMAIN" })),
-        }
+            RuleAction::Reject => out.push(json!({ k: v, "action": "predefined", "rcode": "NXDOMAIN" })),        }
     }
     out
 }
@@ -496,7 +569,7 @@ mod tests {
     use super::*;
 
     fn rule(kind: RuleKind, value: &str, action: RuleAction) -> UserRule {
-        UserRule { id: "r1".into(), kind, value: value.into(), action, enabled: true, note: String::new() }
+        UserRule { id: "r1".into(), kind, value: value.into(), action, group: None, enabled: true, note: String::new() }
     }
     fn ok(kind: RuleKind, value: &str, action: RuleAction) -> String {
         normalize(&rule(kind, value, action)).unwrap().value
@@ -619,14 +692,14 @@ mod tests {
         let mut a = rule(DomainSuffix, "a.example", Direct);
         let mut b = rule(DomainSuffix, "A.EXAMPLE", Proxy);
         b.id = "r2".into();
-        let r = Routing { cn_direct: true, rules: vec![a.clone(), b.clone()] };
+        let r = Routing { cn_direct: true, rules: vec![a.clone(), b.clone()], groups: Vec::new() };
         assert!(validate(&r).unwrap_err().contains("第 2 条"));
         b.value = "b.example".into();
         b.id = "r1".into();
-        assert!(validate(&Routing { cn_direct: true, rules: vec![a.clone(), b.clone()] }).unwrap_err().contains("id"));
+        assert!(validate(&Routing { cn_direct: true, rules: vec![a.clone(), b.clone()], groups: Vec::new() }).unwrap_err().contains("id"));
         a.id = "bad id!".into();
-        assert!(validate(&Routing { cn_direct: true, rules: vec![a] }).is_err());
-        let many = Routing { cn_direct: true, rules: vec![rule(Domain, "x.example", Proxy); MAX_RULES + 1] };
+        assert!(validate(&Routing { cn_direct: true, rules: vec![a], groups: Vec::new() }).is_err());
+        let many = Routing { cn_direct: true, rules: vec![rule(Domain, "x.example", Proxy); MAX_RULES + 1], groups: Vec::new() };
         assert!(validate(&many).is_err());
         // defaults: CN direct on, no rules
         let d: Routing = serde_json::from_str("{}").unwrap();
@@ -676,5 +749,35 @@ mod tests {
         let p = dns_rules(&[rule(Domain, "x.example", Proxy)], "dns-cn", "dns-fakeip", "dns-remote");
         assert_eq!(p[0]["server"], "dns-fakeip");
         assert_eq!(p[1]["server"], "dns-remote");
+    }
+
+    #[test]
+    fn policy_groups_validate_and_route_like_proxy() {
+        let group = PolicyGroup {
+            id: "ai".into(), name: "AI 出口".into(), kind: GroupKind::Fallback,
+            members: vec!["RAKsmart REALITY".into(), "RAKsmart Hy2".into()], manual_member: None,
+        };
+        let mut r = rule(DomainSuffix, "anthropic.com", Proxy);
+        r.group = Some("ai".into());
+        let routing = Routing { cn_direct: true, rules: vec![r.clone()], groups: vec![group] };
+        let v = validate(&routing).unwrap();
+        assert_eq!(v.groups[0].name, "AI 出口");
+        let routes = route_rules(&v.rules, "proxy", "direct", "dns-cn");
+        assert_eq!(routes[0]["outbound"], "group-ai");
+        let dns = dns_rules(&v.rules, "dns-cn", "dns-fakeip", "dns-remote");
+        assert_eq!(dns[0]["server"], "dns-fakeip");
+        assert_eq!(dns[1]["server"], "dns-remote");
+        let mut bad = routing.clone();
+        bad.groups[0].members.clear();
+        assert!(validate(&bad).is_err());
+        bad = routing.clone();
+        bad.rules[0].group = Some("missing".into());
+        assert!(validate(&bad).is_err());
+        bad = routing.clone();
+        bad.rules[0].action = Direct;
+        assert!(validate(&bad).is_err());
+        bad = routing;
+        bad.groups[0].manual_member = Some("not in group".into());
+        assert!(validate(&bad).is_err());
     }
 }

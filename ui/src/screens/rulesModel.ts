@@ -1,7 +1,7 @@
 // P0-1 routing rules: labels, client-side validation (mirrors crates/ofvpn-core/src/rules.rs;
 // the backend validates again and is authoritative), and list operations. No React here, so
 // `npm test` can run it with plain Node.
-import type { Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
+import type { PolicyGroup, Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
 
 export const KIND_LABEL: Record<RuleKind, string> = {
   domain: '域名',
@@ -180,10 +180,26 @@ export function normalizeValue(kind: RuleKind, action: RuleAction, raw: string):
 /** Whole-table check, same messages as the backend ("第 N 条规则：…"). */
 export function validateRouting(r: Routing): string | null {
   if (r.rules.length > MAX_RULES) return `规则最多 ${MAX_RULES} 条`;
+  const groups = r.groups ?? [];
+  if (groups.length > 32) return '策略组最多 32 个';
+  const ids = new Set<string>();
+  for (const [i, g] of groups.entries()) {
+    if (!/^[A-Za-z0-9_-]{1,48}$/.test(g.id)) return `第 ${i + 1} 个策略组：id 无效`;
+    if (ids.has(g.id)) return `第 ${i + 1} 个策略组：id 重复`;
+    ids.add(g.id);
+    if (!g.name.trim() || [...g.name.trim()].length > 40) return `第 ${i + 1} 个策略组：名称需为 1–40 个字`;
+    if (!g.members.length || g.members.length > 100) return `策略组 ${g.name}：需选择 1–100 条线路`;
+    if (new Set(g.members.map(m => m.trim())).size !== g.members.length || g.members.some(m => !m.trim())) return `策略组 ${g.name}：成员为空或重复`;
+    if (g.manualMember && !g.members.some(m => m === g.manualMember)) return `策略组 ${g.name}：固定成员不在组内`;
+  }
   const seen: UserRule[] = [];
   for (const [i, x] of r.rules.entries()) {
     const n = normalizeValue(x.kind, x.action, x.value);
     if ('error' in n) return `第 ${i + 1} 条规则：${n.error}`;
+    if (x.group) {
+      if (x.action !== 'proxy') return `第 ${i + 1} 条规则：只有「走代理」规则可以选择策略组`;
+      if (!ids.has(x.group)) return `第 ${i + 1} 条规则：策略组不存在`;
+    }
     if (seen.some(s => s.id === x.id)) return `第 ${i + 1} 条规则：id 重复`;
     if (seen.some(s => s.kind === x.kind && s.value.toLowerCase() === n.value.toLowerCase())) return `第 ${i + 1} 条规则：和前面的规则重复`;
     seen.push({ ...x, value: n.value });

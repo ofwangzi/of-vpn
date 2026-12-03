@@ -71,7 +71,7 @@ const state: AppState = {
   settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), uiStyle: pick('style', ['win11', 'classic'] as const, 'win11'), syncSub: false, schedule: 'weekly', autostart: true,
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.4', selected: 'lax-r',
     // ?rules=0 starts with an empty table
-    routing: { cnDirect: true, rules: q.get('rules') === '0' ? [] : [
+    routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null }], rules: q.get('rules') === '0' ? [] : [
       { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
       { id: 'm2', kind: 'processName', value: 'Game.exe', action: 'direct', enabled: true, note: '' },
       { id: 'm3', kind: 'domainKeyword', value: 'adserver', action: 'reject', enabled: false, note: '' },
@@ -400,10 +400,14 @@ export const api: Api = {
     if (p.routing) {
       const e = validateRouting(p.routing);
       if (e) throw e;
-      p = { ...p, routing: { cnDirect: p.routing.cnDirect, rules: p.routing.rules.map(r => {
-        const n = normalizeValue(r.kind, r.action, r.value);
-        return { ...r, value: 'value' in n ? n.value : r.value, note: r.note.trim().slice(0, 100) };
-      }) } };
+      p = { ...p, routing: {
+        cnDirect: p.routing.cnDirect,
+        groups: (p.routing.groups ?? []).map(g => ({ ...g, name: g.name.trim(), members: g.members.map(m => m.trim()), manualMember: g.manualMember ?? null })),
+        rules: p.routing.rules.map(r => {
+          const n = normalizeValue(r.kind, r.action, r.value);
+          return { ...r, value: 'value' in n ? n.value : r.value, note: r.note.trim().slice(0, 100) };
+        }),
+      } };
     }
     if (p.traffic) { const e = validateTraffic(p.traffic); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
     if (p.dns) { const e = validateDns(p.dns); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
