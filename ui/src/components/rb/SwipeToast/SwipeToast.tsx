@@ -292,7 +292,7 @@ const SwipeToast: React.FC<SwipeToastProps> = ({
         } as CSSProperties
       }
     >
-      <div className="min-h-0">
+      <div className="min-h-0 min-w-0">
         <div className="opacity-100 group-data-[inline=true]:mt-[var(--st-gap)] [transform:translateY(0)] [transition:transform_var(--st-slide)_cubic-bezier(0.23,1,0.32,1),opacity_calc(var(--st-slide)*0.6)_ease] starting:opacity-0 starting:[transform:translateY(100%)] group-data-[mounted=false]:opacity-0 group-data-[mounted=false]:[transform:translateY(100%)] group-data-[phase=closing]:opacity-0 group-data-[phase=closing]:[transform:translateY(100%)] group-data-[phase=closing]:[transition:transform_calc(var(--st-slide)*0.7)_cubic-bezier(0.23,1,0.32,1),opacity_calc(var(--st-slide)*0.5)_ease] group-data-[phase=gone]:invisible group-data-[phase=gone]:opacity-0 group-data-[phase=gone]:[transform:translateY(100%)] group-data-[instant]:[transition-duration:0s] motion-reduce:[transform:none]! motion-reduce:[transition:opacity_200ms_ease]">
           <motion.div
             ref={cardRef}
@@ -347,7 +347,7 @@ const SwipeToast: React.FC<SwipeToastProps> = ({
             <span className="flex min-w-0 flex-auto flex-col gap-px">
               <span className="leading-normal font-medium">{title}</span>
               {description ? (
-                <span className="leading-[1.4] font-normal [color:color-mix(in_srgb,var(--st-ink)_66%,transparent)]">
+                <span className="leading-[1.4] font-normal break-words [overflow-wrap:anywhere] [color:color-mix(in_srgb,var(--st-ink)_66%,transparent)]">
                   {description}
                 </span>
               ) : null}

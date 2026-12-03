@@ -159,7 +159,7 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
 export function Toasts({ width = 356, prompts = true }: { width?: number; prompts?: boolean }) {
   const { toasts, dropToast, t, mode } = useApp();
   return (
-    <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex flex-col justify-end" style={{ width }}>
+    <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex max-w-[calc(100vw-32px)] flex-col justify-end" style={{ width }}>
       {toasts.map(x => (
         <div key={x.id} className="glass-toast pointer-events-auto">
           <SwipeToast inline open title={x.title} description={x.description}

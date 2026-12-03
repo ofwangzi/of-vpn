@@ -1133,7 +1133,7 @@ mod tests {
         let reused_ver = s.inner.lock().unwrap().pins.as_ref().unwrap().version.clone();
         s.start(cfg.clone(), false).unwrap();
         assert_eq!(s.inner.lock().unwrap().pins.as_ref().unwrap().version, reused_ver);
-        let extra_rule = rules.join("geosite-cn.srs");
+        let extra_rule = dir.join("rules").join("geosite-cn.srs");
         std::fs::write(&extra_rule, b"tampered-extra").unwrap();
         let mut cfg2 = cfg;
         cfg2["route"]["rule_set"].as_array_mut().unwrap().push(json!({"tag": "geosite-cn", "type": "local", "format": "binary", "path": extra_rule}));
