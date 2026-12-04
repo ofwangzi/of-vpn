@@ -342,6 +342,13 @@ struct PendingGroupSwitch {
     to_ip: Option<String>,
 }
 
+struct BuiltConfig {
+    config: Value,
+    warnings: Vec<String>,
+    traffic: TrafficSettings,
+    group_members: BTreeMap<String, Vec<String>>,
+}
+
 /// 优选 IP, per line: whether the feature can touch this line at all, whether it does right now,
 /// and what the last test measured. Eligibility is computed live from the node list (so it follows
 /// subscription changes); the numbers come from the last test and carry its timestamp.
@@ -541,6 +548,8 @@ struct Inner {
     /// Policy-group watchdog state (runtime, reset with each connection epoch).
     group_fails: HashMap<String, u32>,
     group_current: HashMap<String, String>,
+    /// 本次生效内核中各策略组实际包含的成员列表，确保回退只命中真实出站。
+    group_available: HashMap<String, Vec<String>>,
     group_pending: HashMap<String, PendingGroupSwitch>,
     group_dead: HashSet<String>,
     /// Exit IP learned for a node while it was the globally active line; used to decide whether
@@ -578,6 +587,8 @@ struct Inner {
     sources_rev: u64,
     preview_cache: Option<(String, bool, Instant, subscription::Fetched)>,
     last_net_resume: Option<Instant>,
+    /// 防抖窗口内被抑制的最近一次恢复事件原因，窗口结束后补做一次尾随复核。
+    net_resume_trailing: Option<String>,
 }
 
 impl Inner {
@@ -586,6 +597,7 @@ impl Inner {
     fn reset_group_runtime(&mut self) {
         self.group_fails.clear();
         self.group_current.clear();
+        self.group_available.clear();
         self.group_pending.clear();
         self.group_dead.clear();
         self.node_exit_ips.clear();
@@ -621,6 +633,8 @@ pub struct Ctl {
     sub_fetcher: Option<SubFetcher>,
     /// 测试注入的双 TUN 虚拟网卡冲突探针；生产环境为 None，调用 `platform::detect_conflicting_tun()`。
     tun_conflict_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// 网络/休眠恢复防抖窗口（默认 3 秒，测试可覆写）。
+    net_resume_debounce: Duration,
 }
 
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
@@ -758,6 +772,7 @@ impl Ctl {
             sysproxy: Arc::new(SysProxy::platform(paths_cfg.join("sysproxy-backup.json"))),
             sub_fetcher: None,
             tun_conflict_probe: if cfg!(test) { Some(Arc::new(|| None)) } else { None },
+            net_resume_debounce: Duration::from_secs(3),
         };
         ctl.load_cached();
         ctl
@@ -837,6 +852,11 @@ impl Ctl {
     #[cfg(test)]
     pub(crate) fn set_tun_conflict_probe(&mut self, f: impl Fn() -> Option<String> + Send + Sync + 'static) {
         self.tun_conflict_probe = Some(Arc::new(f));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_net_resume_debounce(&mut self, d: Duration) {
+        self.net_resume_debounce = d;
     }
 
     /// 探测除 ofVPN 自身以外的活跃 TUN 虚拟网卡。
@@ -1263,7 +1283,13 @@ impl Ctl {
             // An auto group's real member is only known from the core (urltest); guessing the
             // first member would show a line the tunnel is not using.
             let first_if_fallback = (gr.kind == ofvpn_core::rules::GroupKind::Fallback)
-                .then(|| gr.members.first().cloned())
+                .then(|| {
+                    g.group_available
+                        .get(&gr.id)
+                        .and_then(|v| v.first())
+                        .cloned()
+                        .or_else(|| gr.members.first().cloned())
+                })
                 .flatten();
             let current = manual.clone()
                 .or_else(|| g.group_current.get(&gr.id).cloned())
@@ -1944,6 +1970,10 @@ impl Ctl {
             if !available.is_empty() && g.settings.selected.as_ref().is_some_and(|id| !available.iter().any(|n| &n.name == id)) {
                 g.settings.selected = None;
             }
+            // 节点池变更可能令策略组待确认切换失效，立即作废避免 reapply 窗口期误点击。
+            g.group_pending.clear();
+            g.group_fails.clear();
+            g.group_dead.clear();
         }
         let reapply = matches!(self.lock().conn.as_str(), "on" | "down");
         self.emit();
@@ -2051,7 +2081,27 @@ impl Ctl {
         if old.autostart != new.autostart {
             platform::set_autostart(new.autostart).map_err(|e| ue(&e))?;
         }
-        self.lock().settings = new.clone();
+        {
+            let mut g = self.lock();
+            if old.routing != new.routing {
+                // 策略组编辑或删除后，立即清理待确认弹窗与失效计数，并移除被删/成员已变更组的运行时快照。
+                g.group_pending.clear();
+                g.group_fails.clear();
+                g.group_dead.clear();
+                let old_members: HashMap<&str, &Vec<String>> =
+                    old.routing.groups.iter().map(|gr| (gr.id.as_str(), &gr.members)).collect();
+                let keep_ids: HashSet<&str> = new
+                    .routing
+                    .groups
+                    .iter()
+                    .filter(|gr| old_members.get(gr.id.as_str()) == Some(&&gr.members))
+                    .map(|gr| gr.id.as_str())
+                    .collect();
+                g.group_current.retain(|id, _| keep_ids.contains(id.as_str()));
+                g.group_available.retain(|id, _| keep_ids.contains(id.as_str()));
+            }
+            g.settings = new.clone();
+        }
         self.save_settings(&new);
         let reapply =
             old.core_version != new.core_version || old.cf_mode != new.cf_mode
@@ -2493,7 +2543,7 @@ impl Ctl {
         }
     }
 
-    fn build_config(&self, listen: &str) -> Result<(Value, Vec<String>, TrafficSettings), String> {
+    fn build_config(&self, listen: &str) -> Result<BuiltConfig, String> {
         // Snapshot under the lock, then do the work outside it. The Credential Manager read, the
         // Cloudflare range math, `generate()` and the kill-switch audit are all slow, and this runs
         // on every connect attempt while the UI keeps calling `get_state` (which needs the same
@@ -2574,7 +2624,12 @@ impl Ctl {
         if !v.is_empty() {
             return Err(format!("断网保护检查未通过：{}", v.join("; ")));
         }
-        Ok((gen.config, gen.warnings, traffic))
+        Ok(BuiltConfig {
+            config: gen.config,
+            warnings: gen.warnings,
+            traffic,
+            group_members: gen.group_members,
+        })
     }
 
     /// A loopback port for clash_api. Never a fixed fallback: silently reusing 9090 would collide
@@ -2704,11 +2759,11 @@ impl Ctl {
         // instead of failing the connect.
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut attempt = 0u32;
-        let (clash, listen, traffic) = loop {
+        let (clash, listen, traffic, group_members) = loop {
             attempt += 1;
             let port = Self::free_port()?;
             let listen = format!("127.0.0.1:{port}");
-            let (config, warnings, traffic) = self.build_config(&listen)?;
+            let BuiltConfig { config, warnings, traffic, group_members } = self.build_config(&listen)?;
             self.note_ipv6_downgrade(&traffic);
             // 连接前预检：避免与其他客户端的 TUN 网卡双开套娃，或纯 TUN 下被残留外部系统代理劫持/阻断
             if traffic.mode.tun() {
@@ -2781,7 +2836,7 @@ impl Ctl {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if alive {
-                break (clash, listen, traffic);
+                break (clash, listen, traffic, group_members);
             }
             if self.aborted(epoch) {
                 stop_now();
@@ -2838,6 +2893,7 @@ impl Ctl {
             g.settings.last_listen = Some(listen.clone());
             g.gen += 1;
             g.reset_group_runtime();
+            g.group_available = group_members.into_iter().collect();
             (g.gen, g.settings.clone())
         };
         self.save_settings(&settings);
@@ -3674,7 +3730,13 @@ impl Ctl {
             let gr = g.settings.routing.groups.iter_mut().find(|x| x.id == id)
                 .ok_or_else(|| code("CANNOT_CHANGE", "策略组不存在"))?;
             gr.manual_member = None;
-            let first = gr.members.first().cloned();
+            let fallback_first = gr.members.first().cloned();
+            let first = g
+                .group_available
+                .get(id)
+                .and_then(|v| v.first())
+                .cloned()
+                .or(fallback_first);
             g.group_pending.remove(id);
             g.group_dead.remove(id);
             g.group_fails.remove(id);
@@ -3700,8 +3762,33 @@ impl Ctl {
     pub fn confirm_group_switch(&self, id: &str, accept: bool) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let (p, clash, epoch) = {
-            let g = self.lock();
+            let mut g = self.lock();
             let Some(p) = g.group_pending.get(id).cloned() else { return Ok(()); };
+            let group_valid = g
+                .settings
+                .routing
+                .groups
+                .iter()
+                .find(|x| x.id == id && x.kind == ofvpn_core::rules::GroupKind::Fallback && x.manual_member.is_none());
+            let Some(gr) = group_valid else {
+                g.group_pending.remove(id);
+                drop(g);
+                self.emit();
+                return Ok(());
+            };
+            if accept {
+                let in_members = gr.members.iter().any(|m| m == &p.to);
+                let in_avail = g.group_available.get(id).is_none_or(|v| v.is_empty() || v.iter().any(|m| m == &p.to));
+                if !in_members || !in_avail {
+                    g.group_pending.remove(id);
+                    drop(g);
+                    self.emit();
+                    return Err(code("CANNOT_CHANGE", "目标线路已不在当前策略组中"));
+                }
+                if !matches!(g.conn.as_str(), "on" | "down") || g.clash.is_none() {
+                    return Err(code("NOT_CONNECTED", "策略组所在的连接已断开"));
+                }
+            }
             (p, g.clash.clone(), g.gen)
         };
         let tag = format!("group-{id}");
@@ -3712,10 +3799,21 @@ impl Ctl {
                 code("CANNOT_CHANGE", "内核未能切换策略组线路，请重试")
             })?;
             let mut g = self.lock();
-            if g.gen != epoch {
+            let still_valid = g.gen == epoch
+                && matches!(g.conn.as_str(), "on" | "down")
+                && g.settings.routing.groups.iter().any(|gr| {
+                    gr.id == id
+                        && gr.kind == ofvpn_core::rules::GroupKind::Fallback
+                        && gr.manual_member.is_none()
+                        && gr.members.iter().any(|m| m == &p.to)
+                })
+                && g.group_available.get(id).is_none_or(|v| v.is_empty() || v.iter().any(|m| m == &p.to));
+            g.group_pending.remove(id);
+            if !still_valid {
+                drop(g);
+                self.emit();
                 return Ok(());
             }
-            g.group_pending.remove(id);
             g.group_current.insert(id.to_string(), p.to.clone());
             g.group_fails.remove(id);
             g.group_dead.remove(id);
@@ -3723,21 +3821,39 @@ impl Ctl {
             drop(g);
             self.toast("已切换策略组出口", Some(format!("{} → {}", p.from, p.to)), "warn");
         } else {
-            let settings = {
+            let (settings, pinned) = {
                 let mut g = self.lock();
+                g.group_pending.remove(id);
+                g.group_fails.remove(id);
                 if g.gen != epoch {
+                    drop(g);
+                    self.emit();
                     return Ok(());
                 }
-                g.group_pending.remove(id);
-                if let Some(gr) = g.settings.routing.groups.iter_mut().find(|x| x.id == id) {
-                    gr.manual_member = Some(p.from.clone());
+                let mut pinned = false;
+                let mut candidate_routing = g.settings.routing.clone();
+                if let Some(gr) = candidate_routing.groups.iter_mut().find(|x| {
+                    x.id == id && x.kind == ofvpn_core::rules::GroupKind::Fallback && x.manual_member.is_none()
+                }) {
+                    if gr.members.iter().any(|m| m == &p.from) {
+                        gr.manual_member = Some(p.from.clone());
+                        if ofvpn_core::rules::validate(&candidate_routing).is_ok() {
+                            g.settings.routing = candidate_routing;
+                            g.group_current.insert(id.to_string(), p.from.clone());
+                            pinned = true;
+                        } else {
+                            log::warn!("decline group {id}: skipped invalid manual_member {}", p.from);
+                        }
+                    } else {
+                        log::warn!("decline group {id}: member {} no longer in group", p.from);
+                    }
                 }
-                g.group_current.insert(id.to_string(), p.from.clone());
-                g.group_fails.remove(id);
-                g.settings.clone()
+                (g.settings.clone(), pinned)
             };
-            self.save_settings(&settings);
-            self.toast("已保持当前出口", Some(format!("策略组回退暂停，固定使用 {}", p.from)), "ok");
+            if pinned {
+                self.save_settings(&settings);
+                self.toast("已保持当前出口", Some(format!("策略组回退暂停，固定使用 {}", p.from)), "ok");
+            }
         }
         self.emit();
         Ok(())
@@ -3805,12 +3921,53 @@ impl Ctl {
             if gr.manual_member.is_some() {
                 continue;
             }
-            if self.lock().group_pending.contains_key(&gr.id) {
+            let cached_avail = {
+                let g = self.lock();
+                if g.gen != gen || g.conn != "on" {
+                    return;
+                }
+                if g.group_pending.contains_key(&gr.id) {
+                    continue;
+                }
+                g.group_available.get(&gr.id).filter(|v| !v.is_empty()).cloned()
+            };
+            // 优先使用内核实际存在的成员列表：若尚未缓存（如接管已有内核），先从 clash_api 同步一次。
+            let effective: Vec<String> = match cached_avail {
+                Some(v) => v,
+                None => match clash.group_members(&tag) {
+                    Ok(all) if !all.is_empty() => {
+                        let filtered: Vec<String> = if gr.members.is_empty() {
+                            all
+                        } else {
+                            let in_core: HashSet<String> = all.into_iter().collect();
+                            gr.members.iter().filter(|m| in_core.contains(*m)).cloned().collect()
+                        };
+                        if !filtered.is_empty() {
+                            let mut g = self.lock();
+                            if g.gen != gen {
+                                return;
+                            }
+                            g.group_available.insert(gr.id.clone(), filtered.clone());
+                            filtered
+                        } else {
+                            gr.members.clone()
+                        }
+                    }
+                    _ => gr.members.clone(),
+                },
+            };
+            if effective.is_empty() {
                 continue;
             }
-            let current = match clash.now(&tag).ok().flatten().or_else(|| gr.members.first().cloned()) {
-                Some(c) => c,
-                None => continue,
+            let clash_now = clash.now(&tag).ok().flatten().filter(|m| effective.contains(m));
+            let current = {
+                let g = self.lock();
+                if g.gen != gen {
+                    return;
+                }
+                clash_now
+                    .or_else(|| g.group_current.get(&gr.id).filter(|m| effective.contains(*m)).cloned())
+                    .unwrap_or_else(|| effective[0].clone())
             };
             let google = Self::probe_ok(clash, &current, PROBE_PRIMARY, 1500);
             let cloudflare = Self::probe_ok(clash, &current, "https://cp.cloudflare.com/generate_204", 1500);
@@ -3830,29 +3987,34 @@ impl Ctl {
                     let fails = g.group_fails.entry(gr.id.clone()).or_insert(0);
                     *fails += 1;
                     if *fails >= 2 {
-                        let idx = gr.members.iter().position(|m| m == &current).unwrap_or(0);
-                        if idx + 1 >= gr.members.len() {
+                        let next_opt = if let Some(idx) = effective.iter().position(|m| m == &current) {
+                            effective.get(idx + 1).cloned()
+                        } else {
+                            effective.first().cloned()
+                        };
+                        let Some(next) = next_opt else {
                             if g.group_dead.insert(gr.id.clone()) {
                                 act = Some(Act::Dead(gr.name.clone()));
                             }
-                        } else {
-                            let next = gr.members[idx + 1].clone();
-                            let from_ip = if g.active.as_deref() == Some(current.as_str()) {
-                                g.exit_ip.clone()
-                            } else {
-                                g.node_exit_ips.get(&current).cloned()
-                            };
-                            let to_ip = g.node_exit_ips.get(&next).cloned();
-                            if Self::same_exit_ip(&g, &current, &next) {
-                                g.group_fails.remove(&gr.id);
-                                g.group_current.insert(gr.id.clone(), next.clone());
-                                g.group_dead.remove(&gr.id);
-                                act = Some(Act::Select(next));
-                            } else {
-                                let p = PendingGroupSwitch { from: current.clone(), to: next.clone(), from_ip, to_ip };
-                                g.group_pending.insert(gr.id.clone(), p.clone());
-                                act = Some(Act::Pending(p));
+                            drop(g);
+                            if let Some(Act::Dead(name)) = act {
+                                self.toast(&format!("策略组「{name}」所有线路都不可用"), None, "bad");
+                                self.emit();
                             }
+                            continue;
+                        };
+                        let from_ip = if g.active.as_deref() == Some(current.as_str()) {
+                            g.exit_ip.clone()
+                        } else {
+                            g.node_exit_ips.get(&current).cloned()
+                        };
+                        let to_ip = g.node_exit_ips.get(&next).cloned();
+                        if Self::same_exit_ip(&g, &current, &next) {
+                            act = Some(Act::Select(next));
+                        } else {
+                            let p = PendingGroupSwitch { from: current.clone(), to: next.clone(), from_ip, to_ip };
+                            g.group_pending.insert(gr.id.clone(), p.clone());
+                            act = Some(Act::Pending(p));
                         }
                     }
                 } else {
@@ -3862,10 +4024,22 @@ impl Ctl {
             }
             match act {
                 Some(Act::Select(next)) => {
-                    let _ = clash.select(&tag, &next);
-                    self.lock().stats.add_failover(Failover {
-                        at: now_ms(), from: current, to: next.clone(), why: "策略组回退（同出口 IP）".into(),
-                    });
+                    if let Err(e) = clash.select(&tag, &next) {
+                        log::warn!("policy group {} auto-switch {} -> {} failed: {e}", gr.id, current, next);
+                        continue;
+                    }
+                    {
+                        let mut g = self.lock();
+                        if g.gen != gen {
+                            return;
+                        }
+                        g.group_fails.remove(&gr.id);
+                        g.group_current.insert(gr.id.clone(), next.clone());
+                        g.group_dead.remove(&gr.id);
+                        g.stats.add_failover(Failover {
+                            at: now_ms(), from: current, to: next.clone(), why: "策略组回退（同出口 IP）".into(),
+                        });
+                    }
                     self.toast(&format!("策略组「{}」已回退", gr.name), Some(format!("切换到 {next}")), "warn");
                     self.emit();
                 }
@@ -4240,18 +4414,37 @@ impl Ctl {
         });
     }
 
-    /// 系统睡眠唤醒或网卡变动时的状态复核（3 秒防抖）：若 IPv6 路由可用性与生效配置不一致，
-    /// 则重启核心重建隧道；否则刷新出口 IP。
+    /// 系统睡眠唤醒或网卡变动时的状态复核（leading + trailing 防抖）：
+    /// 窗口内收到的新通知会在防抖到期后补查一次，避免 IPv6 RA 慢收敛被丢失。
     pub fn on_network_or_power_resume(&self, reason: &str) {
         let snapshot = {
             let mut g = self.lock();
             if !matches!(g.conn.as_str(), "on" | "down") {
+                g.net_resume_trailing = None;
                 return;
             }
-            if g.last_net_resume.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-                return;
+            if let Some(last) = g.last_net_resume {
+                let elapsed = last.elapsed();
+                if elapsed < self.net_resume_debounce {
+                    let wait = self.net_resume_debounce.saturating_sub(elapsed) + Duration::from_millis(5);
+                    let should_spawn = g.net_resume_trailing.is_none();
+                    g.net_resume_trailing = Some(reason.to_string());
+                    drop(g);
+                    if should_spawn {
+                        let me = self.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(wait);
+                            let pending = me.lock().net_resume_trailing.take();
+                            if let Some(r) = pending {
+                                me.on_network_or_power_resume(&r);
+                            }
+                        });
+                    }
+                    return;
+                }
             }
             g.last_net_resume = Some(Instant::now());
+            g.net_resume_trailing = None;
             let cur_v6 = g.applied.as_ref().map(|a| a.ipv6).unwrap_or(false);
             (g.gen, g.settings.traffic.ipv6, cur_v6)
         };
@@ -4273,6 +4466,93 @@ impl Ctl {
             self.disconnect();
         }
         self.save_stats();
+    }
+}
+
+/// 匹配文本中的敏感键值凭据（如 `{"password": "..."}`、`password = ...`、`password is ...`、`Bearer ...`），
+/// 返回需要替换为 `[REDACTED]` 的字节区间 `(val_start, val_end)`；空引号值返回 `None`。
+fn match_sensitive_kv(raw: &str, i: usize) -> Option<(usize, usize)> {
+    let boundary_ok = i == 0
+        || !raw[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !boundary_ok {
+        return None;
+    }
+    let rest = &raw[i..];
+    let bytes = rest.as_bytes();
+    let skip_hspace = |mut pos: usize| -> usize {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        pos
+    };
+
+    let mut pos = if bytes.len() > 6 && bytes[..6].eq_ignore_ascii_case(b"bearer") {
+        let after = skip_hspace(6);
+        if after == 6 {
+            return None;
+        }
+        after
+    } else {
+        const KEYS: &[&str] = &["upload_key", "uploadkey", "password", "passwd", "token", "secret"];
+        let key = KEYS
+            .iter()
+            .find(|k| bytes.len() >= k.len() && bytes[..k.len()].eq_ignore_ascii_case(k.as_bytes()))?;
+        let mut cur = key.len();
+        // 允许键名紧跟 JSON / YAML 闭合引号（例如 "password": "..."）
+        if cur < bytes.len() && matches!(bytes[cur], b'"' | b'\'') {
+            cur += 1;
+        }
+        cur = skip_hspace(cur);
+        if cur >= bytes.len() {
+            return None;
+        }
+        if matches!(bytes[cur], b'=' | b':') {
+            cur += 1;
+        } else if bytes.len() > cur + 2
+            && bytes[cur..cur + 2].eq_ignore_ascii_case(b"is")
+            && matches!(bytes[cur + 2], b' ' | b'\t')
+        {
+            cur += 3;
+        } else {
+            return None;
+        }
+        skip_hspace(cur)
+    };
+
+    if pos >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[pos], b'"' | b'\'') {
+        let quote = bytes[pos] as char;
+        pos += 1;
+        let val_start = i + pos;
+        let mut escaped = false;
+        let mut val_end = raw.len();
+        for (off, ch) in raw[val_start..].char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote || ch == '\r' || ch == '\n' {
+                val_end = val_start + off;
+                break;
+            }
+        }
+        (val_end > val_start).then_some((val_start, val_end))
+    } else {
+        let val_start = i + pos;
+        let val_end = raw[val_start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '}' | ']' | ')'))
+            .map(|o| val_start + o)
+            .unwrap_or(raw.len());
+        (val_end > val_start).then_some((val_start, val_end))
     }
 }
 
@@ -4324,34 +4604,12 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
             i = end;
             continue;
         }
-        // key/token/password/secret/bearer 凭据后紧跟的值脱敏
-        let kv_prefixes = [
-            "bearer ",
-            "password=",
-            "password:",
-            "token=",
-            "token:",
-            "secret=",
-            "secret:",
-            "upload_key=",
-            "uploadkey=",
-        ];
-        if let Some(p) = kv_prefixes.iter().find(|p| lower_prefix.starts_with(*p)) {
-            let boundary_ok = i == 0 || !raw[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            if boundary_ok {
-                let mut val_start = i + p.len();
-                while val_start < raw.len() && matches!(raw.as_bytes()[val_start], b' ' | b'\t') {
-                    val_start += 1;
-                }
-                let val_end = raw[val_start..]
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '&' | '}'))
-                    .map(|o| val_start + o)
-                    .unwrap_or(raw.len());
-                out.push_str(&raw[i..val_start]);
-                out.push_str("[REDACTED]");
-                i = val_end;
-                continue;
-            }
+        // key/token/password/secret/bearer 凭据后紧跟的值脱敏（兼容 JSON 引号、空格与 "is"）
+        if let Some((val_start, val_end)) = match_sensitive_kv(raw, i) {
+            out.push_str(&raw[i..val_start]);
+            out.push_str("[REDACTED]");
+            i = val_end;
+            continue;
         }
         // UUID (8-4-4-4-12 hex)
         if rest.len() >= 36 && rest.is_ascii() {

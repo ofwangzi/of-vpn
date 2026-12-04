@@ -82,8 +82,30 @@ impl SysProxy {
         SysProxy::new(b, backup_path)
     }
 
+    fn displaced_backup_path(&self) -> PathBuf {
+        self.backup_path.with_extension("displaced.json")
+    }
+
+    fn read_state_file(path: &std::path::Path) -> Option<ProxyState> {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    fn write_state_file(path: &std::path::Path, state: &ProxyState) -> Result<(), String> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("system proxy backup: {e}"))?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let write_res = std::fs::write(&tmp, serde_json::to_vec(state).map_err(|e| e.to_string())?)
+            .and_then(|_| std::fs::rename(&tmp, path));
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res.map_err(|e| format!("system proxy backup: {e}"))
+    }
+
     fn backup(&self) -> Option<ProxyState> {
-        std::fs::read(&self.backup_path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+        Self::read_state_file(&self.backup_path)
     }
 
     /// A backup exists: ofVPN changed the system proxy and has not restored it yet.
@@ -95,19 +117,16 @@ impl SysProxy {
     pub fn apply(&self, port: u16) -> Result<(), String> {
         if self.backup().is_none() {
             let cur = self.backend.read()?;
-            // a leftover of ours without its backup (should not happen): restore to "no proxy"
-            let keep = if cur.is_ours() { ProxyState { flags: DIRECT, ..Default::default() } } else { cur };
-            if let Some(d) = self.backup_path.parent() {
-                std::fs::create_dir_all(d).map_err(|e| format!("system proxy backup: {e}"))?;
-            }
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = self.backup_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-            let write_res = std::fs::write(&tmp, serde_json::to_vec(&keep).map_err(|e| e.to_string())?)
-                .and_then(|_| std::fs::rename(&tmp, &self.backup_path));
-            if write_res.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            write_res.map_err(|e| format!("system proxy backup: {e}"))?;
+            let displaced_path = self.displaced_backup_path();
+            // 若当前仍是 ofVPN 残留且之前保留过被第三方覆盖前的快照，优先继承该原始用户配置。
+            let keep = if cur.is_ours() {
+                Self::read_state_file(&displaced_path)
+                    .unwrap_or(ProxyState { flags: DIRECT, ..Default::default() })
+            } else {
+                cur
+            };
+            Self::write_state_file(&self.backup_path, &keep)?;
+            let _ = std::fs::remove_file(&displaced_path);
         }
         self.backend.write(&ProxyState::ours(port))?;
         if !self.is_applied(port) {
@@ -128,23 +147,39 @@ impl SysProxy {
             let _ = std::fs::remove_file(&self.backup_path); // unreadable backup
             return Ok(false);
         };
+        let displaced_path = self.displaced_backup_path();
         if self.backend.read()?.is_ours() {
             self.backend.write(&saved)?;
+            let _ = std::fs::remove_file(&displaced_path);
+        } else {
+            // 系统代理已被第三方改写：不破坏当前第三方设置，但把原始快照隔离保存，避免第三方退出后丢失原 PAC/代理配置。
+            if let Err(e) = Self::write_state_file(&displaced_path, &saved) {
+                log::warn!("failed to preserve displaced system proxy backup: {e}");
+            } else {
+                log::warn!("system proxy changed by another app; displaced original backup to {}", displaced_path.display());
+            }
         }
         let _ = std::fs::remove_file(&self.backup_path);
         Ok(true)
     }
 
-    /// 卸载兜底清理：优先依据备份恢复原有系统代理；即使备份文件已丢失，若当前系统代理仍明确指向
-    /// ofVPN 特征配置（回环代理 + 完整 bypass 列表且无 PAC/WPAD），则将其复原为直连模式。
+    /// 卸载兜底清理：优先依据备份恢复原有系统代理；即使活跃备份已移交隔离或丢失，若当前系统代理仍明确指向
+    /// ofVPN 特征配置（回环代理 + 完整 bypass 列表且无 PAC/WPAD），则优先还原隔离的原配置快照或复原为直连模式。
     pub fn restore_any_leftover(&self) -> bool {
         if self.backup().is_some() {
             return self.restore().unwrap_or(false);
         }
         let _ = std::fs::remove_file(&self.backup_path);
+        let displaced_path = self.displaced_backup_path();
         if let Ok(cur) = self.backend.read() {
             if cur.is_ours() {
-                return self.backend.write(&ProxyState { flags: DIRECT, ..Default::default() }).is_ok();
+                let target = Self::read_state_file(&displaced_path)
+                    .unwrap_or(ProxyState { flags: DIRECT, ..Default::default() });
+                let ok = self.backend.write(&target).is_ok();
+                if ok {
+                    let _ = std::fs::remove_file(&displaced_path);
+                }
+                return ok;
             }
         }
         false
@@ -431,5 +466,36 @@ mod tests {
             },
         );
         assert_eq!(sp_pac.external_proxy_conflict().as_deref(), Some("external PAC proxy"));
+    }
+
+    #[test]
+    fn restore_displaces_backup_when_overwritten_and_recovers_original_later() {
+        let corp = ProxyState {
+            flags: DIRECT | AUTO_PROXY_URL,
+            server: None,
+            bypass: None,
+            autoconfig_url: Some("http://wpad.corp.example/proxy.pac".into()),
+        };
+        let (sp, b, path) = mk("displaced", corp.clone());
+        sp.apply(20000).unwrap();
+
+        // 第三方软件改写了系统代理
+        let other = ProxyState {
+            flags: DIRECT | PROXY,
+            server: Some("127.0.0.1:7890".into()),
+            bypass: Some("<local>".into()),
+            autoconfig_url: None,
+        };
+        b.write(&other).unwrap();
+        assert!(sp.restore().unwrap());
+        assert_eq!(b.read().unwrap(), other, "不应覆盖第三方代理");
+        assert!(!sp.pending(), "活跃备份已移除，pending 应为 false");
+        assert!(path.with_extension("displaced.json").exists(), "应保留隔离后的原始快照");
+
+        // 模拟随后系统代理又停留在 ofVPN 配置上，兜底清理应优先恢复原企业 PAC
+        b.write(&ProxyState::ours(20000)).unwrap();
+        assert!(sp.restore_any_leftover());
+        assert_eq!(b.read().unwrap(), corp);
+        assert!(!path.with_extension("displaced.json").exists());
     }
 }

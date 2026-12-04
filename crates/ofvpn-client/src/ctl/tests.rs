@@ -168,7 +168,7 @@ fn explicitly_allowed_manual_only_source_connects_without_auto() {
     let source = ctl.state().sources[0].id.clone();
     ctl.set_source(&source, &json!({"allowInsecure":true})).unwrap();
     ctl.select_node(Some("Manual".into())).unwrap();
-    let (config, _, _) = ctl.build_config("127.0.0.1:9090").unwrap();
+    let BuiltConfig { config, .. } = ctl.build_config("127.0.0.1:9090").unwrap();
     ofvpn_service::supervisor::validate_config(&config, &d.join("install/rules"), false).unwrap();
     if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
@@ -1899,13 +1899,13 @@ fn a_machine_without_ipv6_gets_an_ipv4_only_config() {
     };
 
     // the machine has an IPv6 route: the tunnel carries IPv6
-    let (v6, _, t6) = ctl.build_config("127.0.0.1:9090").unwrap();
+    let BuiltConfig { config: v6, traffic: t6, .. } = ctl.build_config("127.0.0.1:9090").unwrap();
     assert!(has_v6(&v6) && !rejects_v6(&v6), "IPv6 must be in the tunnel when the host has it");
     assert!(t6.ipv6);
 
     // no route: IPv4 only, and the effective takeover settings say so
     ctl.set_ipv6_probe(|| false);
-    let (v4, _, t4) = ctl.build_config("127.0.0.1:9090").unwrap();
+    let BuiltConfig { config: v4, traffic: t4, .. } = ctl.build_config("127.0.0.1:9090").unwrap();
     assert!(!has_v6(&v4), "no IPv6 address on the adapter when the host cannot route it");
     assert!(rejects_v6(&v4), "IPv6 destinations are rejected instead of dialled direct");
     assert!(!t4.ipv6);
@@ -2151,12 +2151,24 @@ fn diagnostics_and_app_logs_redact_sensitive_tokens() {
     let sample = "fetch https://user:pw@sub.example.com/s/secret_tok?k=1 failed \
                   vless://11111111-2222-3333-4444-555555555555@example.com:443#N \
                   Bearer mySecretBearer99 uuid=11111111-2222-3333-4444-555555555555 \
-                  upload_key=0123456789abcdef0123456789abcdef";
+                  upload_key=0123456789abcdef0123456789abcdef \
+                  {\"password\": \"hunter2\", \"empty\": {\"password\": \"\"}} \
+                  password = foo_bar password is baz123 token: \"tok_abc\" \
+                  upload_key = secret001 tokenizer=keepme author: alice";
     let r = redact_diagnostic_text(sample);
     assert!(!r.contains("secret_tok"), "{r}");
     assert!(!r.contains("11111111-2222-3333-4444-555555555555"), "{r}");
     assert!(!r.contains("mySecretBearer99"), "{r}");
     assert!(!r.contains("0123456789abcdef0123456789abcdef"), "{r}");
+    assert!(!r.contains("hunter2"), "{r}");
+    assert!(!r.contains("foo_bar"), "{r}");
+    assert!(!r.contains("baz123"), "{r}");
+    assert!(!r.contains("tok_abc"), "{r}");
+    assert!(!r.contains("secret001"), "{r}");
+    assert!(r.contains("\"password\": \"[REDACTED]\""), "{r}");
+    assert!(r.contains("\"password\": \"\""), "{r}");
+    assert!(r.contains("tokenizer=keepme"), "{r}");
+    assert!(r.contains("author: alice"), "{r}");
     assert!(r.contains("https://[REDACTED]@sub.example.com/[REDACTED]"), "{r}");
     assert!(r.contains("vless://[REDACTED]"), "{r}");
 
@@ -2273,7 +2285,7 @@ fn proxy_sub_fetch_never_falls_back_to_direct_on_real_tcp_socket() {
         assert_eq!(direct_hits.load(Ordering::SeqCst), 0, "conn={conn_state} leaked direct request");
         assert_eq!(svc.started.lock().unwrap().len(), 0, "failed refresh must not trigger reapply");
         assert!(ctl.state().nodes.iter().any(|n| n.name == "OldProxyNode"));
-        let (cfg, _, _) = ctl.build_config("127.0.0.1:9090").unwrap();
+        let BuiltConfig { config: cfg, .. } = ctl.build_config("127.0.0.1:9090").unwrap();
         assert!(cfg["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "OldProxyNode"));
     }
 
@@ -2424,6 +2436,186 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     ctl.connect();
     wait_for("proxy mode reaches fake service validation", || !svc.started.lock().unwrap().is_empty());
     assert!(!sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY")));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn check_groups_skips_unavailable_members_and_ignores_failed_select() {
+    let d = tmp("check-groups-avail-select");
+    let (ctl, sink, _) = mk(&d);
+    // A 与 B 使用同一服务器地址（同出口 IP 自动切换），X 未进入本轮内核（如未解析/跳过）
+    ctl.import(
+        "trojan://dummy@198.51.100.9:443#A\n\
+         trojan://dummy@198.51.100.55:443#X\n\
+         trojan://dummy@198.51.100.9:8443#B",
+        false,
+        None,
+    )
+    .unwrap();
+    ctl.set_settings(&json!({
+        "routing": {
+            "cnDirect": true,
+            "rules": [],
+            "groups": [{"id": "ai", "name": "AI 出口", "type": "fallback", "members": ["A", "X", "B"], "manualMember": null}]
+        }
+    }))
+    .unwrap();
+
+    // 场景 A：clash.select 成功时，group_available 中的 ["A", "B"] 会跳过不存在的 X 直接切到 B
+    let select_ok = Arc::new(AtomicBool::new(false));
+    let select_ok_flag = select_ok.clone();
+    let api = NodeTestApi::new(move |req| {
+        if req.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.4"}"#.into())
+        } else if req.starts_with("GET /proxies/group-ai ") || req.starts_with("GET /proxies/group%2Dai ") {
+            (200, r#"{"now":"A","all":["A","B"]}"#.into())
+        } else if req.starts_with("PUT /proxies/group-ai ") || req.starts_with("PUT /proxies/group%2Dai ") {
+            if select_ok_flag.load(Ordering::Relaxed) {
+                (204, String::new())
+            } else {
+                (500, r#"{"message":"not found"}"#.into())
+            }
+        } else {
+            // 探测 A 持续返回 504（线路不可用）
+            (504, "{}".into())
+        }
+    });
+    api.attach(&ctl);
+    let clash = ctl.lock().clash.clone().unwrap();
+    let epoch = {
+        let mut g = ctl.lock();
+        g.gen = 1;
+        g.gen
+    };
+
+    // 连续两次探测失败，但此时 clash.select 返回 500：绝不能记录 failover 或改写 group_current
+    sink.toasts.lock().unwrap().clear();
+    ctl.check_groups(epoch, &clash);
+    ctl.check_groups(epoch, &clash);
+    {
+        let g = ctl.lock();
+        assert_eq!(g.group_current.get("ai").map(String::as_str), Some("A"));
+        assert_eq!(g.stats.failover.len(), 0);
+    }
+    assert!(sink.toasts.lock().unwrap().is_empty(), "unexpected toasts: {:?}", *sink.toasts.lock().unwrap());
+
+    // 允许 clash.select 返回 204 后再次触发：自动跳过 X 切到 B
+    select_ok.store(true, Ordering::Relaxed);
+    ctl.check_groups(epoch, &clash);
+    {
+        let g = ctl.lock();
+        assert_eq!(g.group_current.get("ai").map(String::as_str), Some("B"));
+        assert_eq!(g.group_available.get("ai").cloned(), Some(vec!["A".into(), "B".into()]));
+        assert_eq!(g.stats.failover.len(), 1);
+        assert_eq!(g.stats.failover[0].to, "B");
+    }
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.description.as_deref() == Some("切换到 B")));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn group_pending_invalidates_on_edit_and_decline_never_writes_invalid_manual_member() {
+    let d = tmp("group-pending-validation");
+    let (ctl, _, _) = mk(&d);
+    ctl.import(
+        "trojan://dummy@198.51.100.9:443#A\n\
+         trojan://dummy@198.51.100.10:443#B\n\
+         trojan://dummy@198.51.100.11:443#C",
+        false,
+        None,
+    )
+    .unwrap();
+    ctl.set_settings(&json!({
+        "routing": {
+            "cnDirect": true,
+            "rules": [],
+            "groups": [{"id": "ai", "name": "AI 出口", "type": "fallback", "members": ["A", "B"], "manualMember": null}]
+        }
+    }))
+    .unwrap();
+
+    // 1. 编辑 routing 组时应立即清除尚未确认的 group_pending
+    {
+        let mut g = ctl.lock();
+        g.group_pending.insert(
+            "ai".into(),
+            PendingGroupSwitch { from: "A".into(), to: "B".into(), from_ip: None, to_ip: None },
+        );
+    }
+    ctl.set_settings(&json!({
+        "routing": {
+            "cnDirect": true,
+            "rules": [],
+            "groups": [{"id": "ai", "name": "AI 出口", "type": "fallback", "members": ["B", "C"], "manualMember": null}]
+        }
+    }))
+    .unwrap();
+    assert!(ctl.lock().group_pending.is_empty());
+
+    // 2. 若 pending 的 from ("A") 已不在组 ["B", "C"] 内，decline 不得写入非法 manual_member
+    {
+        let mut g = ctl.lock();
+        g.group_pending.insert(
+            "ai".into(),
+            PendingGroupSwitch { from: "A".into(), to: "B".into(), from_ip: None, to_ip: None },
+        );
+    }
+    ctl.confirm_group_switch("ai", false).unwrap();
+    assert!(ctl.lock().group_pending.is_empty());
+    assert_eq!(ctl.lock().settings.routing.groups[0].manual_member, None);
+    // 确保路由依然合法，后续无关 set_settings 不会因为非法 manual_member 被 rules::validate 拒绝
+    assert!(ofvpn_core::rules::validate(&ctl.lock().settings.routing).is_ok());
+    ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
+
+    // 3. 若 pending 的 to ("A") 已不在组内，accept 必须拒绝并清除过期 pending
+    let api = NodeTestApi::new(|_| (204, String::new()));
+    api.attach(&ctl);
+    {
+        let mut g = ctl.lock();
+        g.group_pending.insert(
+            "ai".into(),
+            PendingGroupSwitch { from: "B".into(), to: "A".into(), from_ip: None, to_ip: None },
+        );
+    }
+    let err = ctl.confirm_group_switch("ai", true).unwrap_err();
+    assert_eq!(err.code, "CANNOT_CHANGE");
+    assert!(ctl.lock().group_pending.is_empty());
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn on_network_or_power_resume_runs_trailing_check_after_debounce_window() {
+    let d = tmp("net-resume-trailing");
+    let (mut ctl, _, svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#A", false, None).unwrap();
+    ctl.select_node(Some("A".into())).unwrap();
+    ctl.set_net_resume_debounce(Duration::from_millis(60));
+    let v6 = Arc::new(AtomicBool::new(false));
+    let v6_probe = v6.clone();
+    ctl.set_ipv6_probe(move || v6_probe.load(Ordering::Relaxed));
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.gen = 1;
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
+    }
+
+    // 首次通知：v6=false 未变化，不触发 reapply，但开启 60ms 防抖窗口
+    ctl.on_network_or_power_resume("network");
+    assert_eq!(svc.started.lock().unwrap().len(), 0);
+
+    // 窗口内 IPv6 RA 收敛并再次收到恢复事件：立刻断言尚未触发，随后窗口到期自动补查并触发 reapply
+    v6.store(true, Ordering::Relaxed);
+    ctl.on_network_or_power_resume("network-ra");
+    assert_eq!(svc.started.lock().unwrap().len(), 0);
+    wait_for("trailing resume check reapplies with ipv6", || svc.started.lock().unwrap().len() == 1);
+    let started = svc.started.lock().unwrap();
+    let tun_addrs = started[0]["inbounds"][0]["address"].as_array().unwrap();
+    assert!(tun_addrs.iter().any(|a| a.as_str().unwrap_or("").contains(':')));
+    drop(started);
 
     let _ = std::fs::remove_dir_all(&d);
 }

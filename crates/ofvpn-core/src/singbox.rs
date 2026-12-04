@@ -167,6 +167,8 @@ impl GenOptions {
 pub struct Generated {
     pub config: Value,
     pub node_tags: Vec<String>,
+    /// 本轮配置中实际写入内核的策略组成员列表（按组内顺序排列）。
+    pub group_members: BTreeMap<String, Vec<String>>,
     pub warnings: Vec<String>,
 }
 
@@ -244,6 +246,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     // left empty only fails the build when a route rule still targets it.
     let group_targets: std::collections::HashSet<&str> =
         opts.routing.rules.iter().filter_map(|r| r.group.as_deref()).collect();
+    let mut group_members = BTreeMap::new();
     for g in &opts.routing.groups {
         let tag = format!("group-{}", g.id);
         if tags.contains(&tag) {
@@ -256,6 +259,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             }
             continue;
         }
+        group_members.insert(g.id.clone(), available.clone());
         match g.kind {
             rules::GroupKind::Auto => outbounds.push(json!({
                 "type": "urltest", "tag": tag, "outbounds": available,
@@ -426,7 +430,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         },
         "experimental": experimental,
     });
-    Ok(Generated { config, node_tags: tags, warnings })
+    Ok(Generated { config, node_tags: tags, group_members, warnings })
 }
 
 /// 将 DoH 预设 IP 或自定义 `https://...` URL 填充为 sing-box 1.14.4 支持的

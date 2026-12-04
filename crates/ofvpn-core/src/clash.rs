@@ -25,6 +25,8 @@ struct ProxyInfo {
     #[serde(default)]
     now: Option<String>,
     #[serde(default)]
+    all: Vec<String>,
+    #[serde(default)]
     history: Vec<History>,
 }
 
@@ -239,6 +241,12 @@ impl ClashClient {
     pub fn now(&self, group: &str) -> Result<Option<String>> {
         let info: ProxyInfo = self.get(&format!("/proxies/{}", enc(group)))?.into_json()?;
         Ok(info.now)
+    }
+
+    /// 查询策略组在内核中当前实际包含的成员列表（顺序与内核 selector 一致）。
+    pub fn group_members(&self, group: &str) -> Result<Vec<String>> {
+        let info: ProxyInfo = self.get(&format!("/proxies/{}", enc(group)))?.into_json()?;
+        Ok(info.all)
     }
 
     /// Last urltest delay per outbound tag (0 = failed / untested), from `/proxies`.
