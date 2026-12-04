@@ -211,7 +211,7 @@ pub struct Profile {
 pub struct Settings {
     pub hy2_bandwidth: BTreeMap<String, Hy2Bandwidth>,
     pub theme: String,
-    /// "win11" | "classic" — window / control language; default Windows 11. User can switch until a style is confirmed.
+    /// "classic" (Apple 风格，默认) | "win11" (Windows 11) — 窗口与控件风格语言，支持随时切换。
     #[serde(default = "default_ui_style")]
     pub ui_style: String,
     /// Upload optimized IPs to the subscription service. Default OFF.
@@ -276,7 +276,7 @@ pub struct Settings {
     pub skipped_update_version: Option<String>,
 }
 
-fn default_ui_style() -> String { "win11".into() }
+fn default_ui_style() -> String { "classic".into() }
 fn default_node_dns_fallback() -> String { "ask".into() }
 fn default_node_test_fallback() -> String { DEFAULT_NODE_TEST_FALLBACK.into() }
 fn default_auto_check_update() -> bool { true }
@@ -286,7 +286,7 @@ impl Default for Settings {
         Settings {
             hy2_bandwidth: BTreeMap::new(),
             theme: "system".into(),
-            ui_style: "win11".into(),
+            ui_style: "classic".into(),
             sync_sub: false,
             schedule: "weekly".into(),
             autostart: false,
@@ -365,7 +365,7 @@ impl Settings {
         // config is always generated for exactly that version, whatever an old settings file says.
         self.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
         if self.ui_style != "classic" && self.ui_style != "win11" {
-            self.ui_style = "win11".into();
+            self.ui_style = "classic".into();
         }
         if !["ask", "allow", "never"].contains(&self.node_dns_fallback.as_str()) {
             self.node_dns_fallback = "ask".into();
@@ -557,9 +557,9 @@ mod tests {
         assert!(!s.isp.enabled);
         let p = s.patched(&json!({"syncSub": true, "theme": "dark"})).unwrap();
         assert!(p.sync_sub);
-        assert_eq!(s.ui_style, "win11");
-        let p2 = s.patched(&json!({"uiStyle": "classic"})).unwrap();
-        assert_eq!(p2.ui_style, "classic");
+        assert_eq!(s.ui_style, "classic");
+        let p2 = s.patched(&json!({"uiStyle": "win11"})).unwrap();
+        assert_eq!(p2.ui_style, "win11");
         assert!(s.patched(&json!({"cfIps": []})).is_err());
         assert!(s.patched(&json!({"theme": "neon"})).is_err());
         assert!(s.patched(&json!({"uiStyle": "fluent"})).is_err());
@@ -580,7 +580,7 @@ mod tests {
         assert!(s.patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "regex", "value": "x", "action": "direct"}]}})).is_err());
         assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
-        assert_eq!(no_style.ui_style, "win11");
+        assert_eq!(no_style.ui_style, "classic");
     }
 
     #[test]

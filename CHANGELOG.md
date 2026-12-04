@@ -4,6 +4,19 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.5.0] - 2026-12-04
+
+### Added
+
+- **全新 v7 界面体系上线（默认 Apple 风格，支持切换 Windows 11）。** 采用暖纸色与深灰双套高对比语义调色板、6 档字号阶梯（12–28 px）与 `kit.Section` / `kit.Row` / `kit.Dialog` 统一组件体系；保留液态玻璃状态胶囊、WebGL 光球与自适应净空世界地图，支持在「设置 → 常规与外观」即时切换 Apple 风格与 Windows 11 Fluent 2 风格。
+- **信息架构升级与交互精修。** 侧栏精简为 6 项一级导航，订阅来源迁入「线路 → 来源」，接管方式常驻「分流」页顶部并整合规则、应用连接、策略组与固定出口页签；「设置」重构为 5 个单列分类页签，重做分析页与三段式首次引导流程；修正侧栏近远距离切换高亮动效、页签平移下划线与弹窗焦点陷阱。
+- **接入 0.4.4 签名自动更新与反馈界面。** 「设置 → 常规与外观 → 关于与帮助」接入自动检查开关、版本更新检查、流式下载百分比进度与取消下载、签名核验就绪后的断连确认安装/跳过版本、发行说明查看及脱敏问题反馈入口；发现可用更新时在侧栏底部「设置」项显示红点提示。
+
+### Changed
+
+- **后端默认界面风格与冷启动底色同步对齐 Apple 风格。** `ofvpn-client::settings` 将默认 `uiStyle` 从 `win11` 切换为 `classic`（Apple 风格），同步升级 `src-tauri/src/chrome.rs` 的默认窗口底色（`#F3F2EC` / `#141518`）与冷启动防闪边处理，仍完整保留 Windows 11 Mica 与 Snap Layouts 支持。
+- **清理构建警告与预览一致性。** 抽离纯函数 `lineTail` 至 `ui/src/ui/lineTail.ts` 消除 `oxlint` 警告（0 errors / 0 warnings）；同步刷新 `ui/dist-mock/` 与 `mock` 后端数据至 `0.5.0` / `sing-box 1.14.7`。
+
 ## [0.4.4] - 2026-12-04
 
 ### Added

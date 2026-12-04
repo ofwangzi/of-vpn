@@ -64,9 +64,9 @@ pub fn apply_backdrop(win: &WebviewWindow, theme: &str, style: &str) {
     let classic = style == "classic";
     if classic {
         let c = if dark {
-            tauri::window::Color(0x16, 0x17, 0x1C, 255)
+            tauri::window::Color(0x14, 0x15, 0x18, 255)
         } else {
-            tauri::window::Color(0xF5, 0xF2, 0xE8, 255)
+            tauri::window::Color(0xF3, 0xF2, 0xEC, 255)
         };
         let _ = win.set_background_color(Some(c));
     } else {
@@ -113,8 +113,8 @@ pub fn theme_of(settings: &serde_json::Value) -> String {
 
 pub fn style_of(settings: &serde_json::Value) -> String {
     match settings.get("uiStyle").and_then(|v| v.as_str()) {
-        Some("classic") => "classic".into(),
-        _ => "win11".into(),
+        Some("win11") => "win11".into(),
+        _ => "classic".into(),
     }
 }
 
@@ -126,12 +126,12 @@ fn remember_style(style: &str) {
 
 fn current_style() -> String {
     match CURRENT_STYLE.lock() {
-        Ok(g) if g.as_str() == "classic" => "classic".into(),
-        _ => "win11".into(),
+        Ok(g) if g.as_str() == "win11" => "win11".into(),
+        _ => "classic".into(),
     }
 }
 
-static CURRENT_STYLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()); // filled by install / apply_for_theme; empty reads as win11
+static CURRENT_STYLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()); // 由 install / apply_for_theme 写入；空值默认按 classic (Apple 风格) 处理
 
 pub fn install(app: &AppHandle, theme: &str, style: &str) {
     remember_style(style);
