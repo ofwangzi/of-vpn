@@ -1,10 +1,8 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import MagicBento, { type MagicBentoItem } from '../components/rb/MagicBento/MagicBento';
+﻿import { useEffect, useMemo, useState } from 'react';
 import Counter from '../components/rb/Counter/Counter';
-import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { useApp } from '../store';
-import { IDown, IUp } from '../ui/icons';
-
+import { ConnStatus } from '../ui/shared';
+import { LinkButton, Metric, PageHeader, Section, SegmentedControl } from '../ui/kit';
 import type { CfIp, Stats } from '../backend';
 
 const WD = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -17,12 +15,11 @@ function fmtAt(ms: number) {
   const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return `${diff === 0 ? '今天' : diff === 1 ? '昨天' : WD[d.getDay()]} ${hm}`;
 }
-/** Derive the prototype's view data from local stats (hourly UTC buckets → local days). */
+
 function derive(st: Stats | null, cf: CfIp[], prev: CfIp[]) {
   const hours = st?.hours ?? [];
   const nowH = Math.floor(Date.now() / 3600e3);
   const byH = new Map(hours.map(h => [h.h, h]));
-  // 24h latency (hourly averages; carry the last value over empty hours)
   let last = 0;
   const LAT24 = Array.from({ length: 24 }, (_, i) => {
     const b = byH.get(nowH - 23 + i);
@@ -30,7 +27,6 @@ function derive(st: Stats | null, cf: CfIp[], prev: CfIp[]) {
     return last;
   });
   const hasLat = hours.some(h => h.latN > 0 && h.h > nowH - 24);
-  // 7 local days
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const WEEK = Array.from({ length: 7 }, (_, k) => {
     const start = today.getTime() - (6 - k) * 86400e3, end = start + 86400e3;
@@ -51,10 +47,6 @@ function derive(st: Stats | null, cf: CfIp[], prev: CfIp[]) {
   return { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs: tot };
 }
 
-const H = ({ children, right }: { children: ReactNode; right?: ReactNode }) => (
-  <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--muted)]"><span className="truncate">{children}</span>{right}</div>
-);
-
 function Spark({ data, color, w = 520, h = 92 }: { data: number[]; color: string; w?: number; h?: number }) {
   const min = Math.min(...data) - 6, max = Math.max(...data) + 6;
   const x = (i: number) => (i / (data.length - 1)) * w;
@@ -65,188 +57,148 @@ function Spark({ data, color, w = 520, h = 92 }: { data: number[]; color: string
     <svg viewBox={`0 0 ${w} ${h + 16}`} preserveAspectRatio="none" className="h-full w-full overflow-visible" aria-hidden="true">
       <defs>
         <linearGradient id="lat-fill" x1="0" x2="0" y1="0" y2="1">
-          <stop offset="0" stopColor={color} stopOpacity="0.18" /><stop offset="1" stopColor={color} stopOpacity="0" />
+          <stop offset="0" stopColor={color} stopOpacity="0.22" /><stop offset="1" stopColor={color} stopOpacity="0" />
         </linearGradient>
       </defs>
       <line x1="0" x2={w} y1={y(avg)} y2={y(avg)} stroke="currentColor" strokeOpacity="0.18" strokeDasharray="3 4" vectorEffect="non-scaling-stroke" />
       <path d={`${line} L${w} ${h} L0 ${h} Z`} fill="url(#lat-fill)" />
-      <path d={line} fill="none" stroke={color} strokeWidth="1.8" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-      <circle cx={x(data.length - 1)} cy={y(data[data.length - 1])} r="3" fill={color} />
+      <path d={line} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+      <circle cx={x(data.length - 1)} cy={y(data[data.length - 1])} r="3.5" fill={color} />
     </svg>
   );
 }
 
 export default function Analysis() {
-  const { rCard, t, mode, stats, statsErr, loadStats, cfIps, prevCfIps, cfTestedAt, visible } = useApp();
+  const { t, stats, statsErr, loadStats, cfIps, prevCfIps, visible, setPage } = useApp();
   const [nowMs, setNowMs] = useState(() => Date.now());
-  // refresh while the page is visible (local file read in the backend, cheap)
   useEffect(() => { if (!visible) return; loadStats(); const h = window.setInterval(() => { loadStats(); setNowMs(Date.now()); }, 30000); return () => clearInterval(h); }, [visible, loadStats]);
   const { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs } = useMemo(() => derive(stats, cfIps, prevCfIps), [stats, cfIps, prevCfIps]);
-  const [range, setRange] = useState('今日');
+  const [range, setRange] = useState<'今日' | '本周'>('今日');
   const today = WEEK[WEEK.length - 1];
   const week = useMemo(() => WEEK.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }), [WEEK]);
   const tr = range === '今日' ? today : week;
   const maxDown = Math.max(0.001, ...WEEK.map(w => w.down));
-  const cnt = { locale: 'zh-CN', tabular: true, duration: 0.45, bounce: 0.12, stagger: 0.03, motionBlur: false, intro: false } as const;
-  const groupColor = (i: number) => `color-mix(in srgb, ${t.text} ${[88, 62, 40, 22][i]}%, transparent)`;
+  const cnt = { locale: 'zh-CN', tabular: true, duration: 0.4, bounce: 0.1, stagger: 0.025, motionBlur: false, intro: false, fontSize: 24, fontWeight: 600 } as const;
+  const sharePalette = [t.accent, t.info, t.ok, 'var(--muted)'];
+  const lat = LAT24.filter(Boolean);
+  const latStat = hasLat && lat.length
+    ? <span className="tnum">最低 <b className="font-semibold text-[var(--text)]">{Math.min(...lat)}</b> · 平均 <b className="font-semibold text-[var(--text)]">{Math.round(lat.reduce((a, b) => a + b, 0) / lat.length)}</b> · 最高 <b className="font-semibold text-[var(--text)]">{Math.max(...lat)}</b> ms</span>
+    : <span>暂无数据</span>;
 
-  const items: MagicBentoItem[] = [
-    {
-      id: 'traffic', colSpan: 2,
-      content: (
-        <div className="flex h-full flex-col gap-2">
-          <H right={
-            <RubberSegment items={['今日', '本周']} value={range} onChange={setRange} size="sm" radius={rCard} inset={2} stretch={80} squash={3} glide={75}
-              trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="流量范围" />
-          }>流量</H>
-          <div className="flex min-h-0 flex-1 items-end gap-5">
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-baseline gap-1.5"><span className="text-[var(--muted)]"><IDown /></span>
-                <Counter value={tr.down} decimals={1} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">GB 下载</span>} fontSize={22} fontWeight={600} {...cnt} /></div>
-              <div className="flex items-baseline gap-1.5"><span className="text-[var(--muted)]"><IUp /></span>
-                <Counter value={tr.up} decimals={2} suffix={<span className="ml-1 text-[12px] font-normal text-[var(--muted)]">GB 上传</span>} fontSize={15} fontWeight={600} {...cnt} /></div>
-            </div>
-            <div className="ml-auto flex h-full max-h-[78px] items-end gap-[6px]" aria-label="近 7 天下载">
-              {WEEK.map((w, i) => (
-                <div key={w.d} className="flex h-full flex-col items-center justify-end gap-1">
-                  <div className="w-[14px] rounded-[4px]" style={{ height: `${(w.down / maxDown) * 54}px`, background: i === WEEK.length - 1 ? t.ok : `color-mix(in srgb, ${t.text} 20%, transparent)` }} />
-                  <span className="text-[10px] leading-none text-[var(--muted)]">{w.d.replace('周', '')}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'uptime',
-      content: (
-        <div className="flex h-full flex-col gap-2">
-          <H>连接时长</H>
-          <div className="flex items-baseline gap-1"><Counter value={Math.round((onlineSecs / 3600) * 10) / 10} decimals={1} fontSize={26} fontWeight={600} {...cnt} /><span className="text-[13px] text-[var(--muted)]">小时 已连接</span></div>
-          <div className="mt-auto grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
-            <span className="text-[var(--muted)]">累计在线</span><span className="tnum text-right">{Math.floor(onlineSecs / 3600)} 时 {Math.floor((onlineSecs % 3600) / 60)} 分</span>
-            <span className="text-[var(--muted)]">7 天切换</span><span className="tnum text-right">{failWeek} 次</span>
-          </div>
-        </div>
-      ),
-    },
-    {
-      id: 'share', rowSpan: 2,
-      content: (
-        <div className="flex h-full flex-col gap-3">
-          <H>线路使用占比 · 本周</H>
-          <div className="flex h-2 w-full overflow-hidden rounded-full">
-            {SHARE.length === 0 && <span className="w-full bg-[var(--sel)]" />}
-            {SHARE.map((s, i) => <span key={s.g} style={{ width: `${s.p}%`, background: groupColor(i) }} className={i ? 'ml-[2px]' : ''} />)}
-          </div>
-          <div className="flex flex-col gap-2.5">
-            {SHARE.map((s, i) => (
-              <div key={s.g} className="flex flex-col gap-1">
-                <div className="flex items-center gap-2 text-[12.5px]">
-                  <span className="size-2 rounded-[3px]" style={{ background: groupColor(i) }} />
-                  <span>{s.g}</span>
-                  <span className="tnum ml-auto font-semibold">{s.p}%</span>
-                </div>
-                <div className="h-1 rounded-full bg-[var(--sel)]"><div className="h-1 rounded-full" style={{ width: `${s.p}%`, background: groupColor(i) }} /></div>
-              </div>
-            ))}
-          </div>
-          <div className="mt-auto text-[11.5px] leading-relaxed text-[var(--muted)]">{SHARE.length ? '按连接时长统计，自动选择会优先低延迟分组。' : '连接后开始统计。'}</div>
-        </div>
-      ),
-    },
-    {
-      id: 'latency', colSpan: 3,
-      content: (
-        <div className="flex h-full flex-col gap-2">
-          <H right={!hasLat ? <span className="text-[12px]">暂无数据</span> : <span className="tnum text-[12px]">最低 <b className="font-semibold text-[var(--text)]">{Math.min(...LAT24.filter(Boolean))}</b> · 平均 <b className="font-semibold text-[var(--text)]">{Math.round(LAT24.filter(Boolean).reduce((a, b) => a + b, 0) / Math.max(1, LAT24.filter(Boolean).length))}</b> · 最高 <b className="font-semibold text-[var(--text)]">{Math.max(...LAT24)}</b> ms</span>}>
-            延迟趋势 · 24 小时
-          </H>
-          <div className="relative min-h-0 flex-1 text-[var(--text)]">{hasLat && <Spark data={LAT24} color={t.ok} />}</div>
-          <div className="tnum flex justify-between text-[10.5px] text-[var(--muted)]">{[24, 18, 12, 6].map(h => <span key={h}>{pad(new Date(nowMs - h * 3600e3).getHours())}:00</span>)}<span>现在</span></div>
-        </div>
-      ),
-    },
-    {
-      id: 'failover', colSpan: 2,
-      content: (
-        <div className="flex h-full flex-col gap-2">
-          <H>自动换线记录</H>
-          {FAILOVER.length === 0 && <div className="text-[12px] text-[var(--muted)]">还没有切换记录</div>}
-          <ol className="relative flex flex-col gap-[7px] pl-4">
-            <span className="absolute top-1.5 bottom-1.5 left-[3px] w-px bg-[var(--line2)]" aria-hidden="true" />
-            {FAILOVER.map((f, i) => (
-              <li key={i} className="relative grid grid-cols-[64px_1fr] items-baseline gap-2 text-[12px] leading-tight">
-                <span className="absolute top-[4px] left-[-16px] size-[7px] rounded-full border border-[var(--surface)]" style={{ background: i === 0 ? t.ok : t.muted }} />
-                <span className="tnum whitespace-nowrap text-[var(--muted)]">{f.at}</span>
-                <span className="min-w-0 truncate">{f.from} <span className="text-[var(--muted)]">→</span> {f.to}<span className="ml-1.5 text-[var(--muted)]">{f.why}</span></span>
-              </li>
-            ))}
-          </ol>
-        </div>
-      ),
-    },
-    {
-      id: 'pref', colSpan: 2,
-      content: (
-        <div className="flex h-full flex-col gap-2">
-          <H right={<span className="text-[11.5px]">{cfTestedAt ? `上次测速 ${fmtAt(cfTestedAt * 1000)}` : '还没测速'}</span>}>测速记录 · 前 5</H>
-          <div className="flex flex-col gap-[5px]">
-            {PREF.map((p, i) => {
-              const d = p.ms - p.prev;
-              return (
-                <div key={p.ip} className="grid grid-cols-[14px_118px_1fr_48px_40px] items-center gap-2 text-[12px] leading-none">
-                  <span className="tnum text-[var(--muted)]">{i + 1}</span>
-                  <span className="mono tnum">{p.ip}</span>
-                  <span className="h-1 rounded-full bg-[var(--sel)]"><span className="block h-1 rounded-full" style={{ width: `${Math.min(100, (p.ms / Math.max(50, ...PREF.map(x => x.ms))) * 100)}%`, background: t.ok }} /></span>
-                  <span className="tnum text-right font-medium text-[var(--ok)]">{p.ms} ms</span>
-                  <span className={`tnum text-right text-[11px] ${d < 0 ? 'text-[var(--ok)]' : d > 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>{d === 0 ? '持平' : `${d > 0 ? '+' : ''}${d}`}</span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      ),
-    },
-  ];
-
-  const dark = mode === 'dark';
   if (statsErr || !stats) {
     return (
-      <div className="flex flex-col gap-4">
-        <div className="flex h-9 items-center justify-between">
-          <h1 className="page-title">分析</h1>
-          <span className="text-[12px] text-[var(--muted)]">只在本机统计，不上传</span>
-        </div>
+      <div className="flex flex-col gap-[var(--sp-4)]">
+        <ConnStatus />
+        <PageHeader title="分析" subtitle="只在本机统计，不上传" />
         {statsErr ? (
-          <div className="flex items-center gap-3 rounded-[var(--r-card)] border border-[var(--line)] px-4 py-3">
-            <span className="text-[13px] text-[var(--bad)]">读不到统计：{statsErr}</span>
-            <button type="button" className="btn h-8 text-[12px]" onClick={loadStats}>重试</button>
+          <div className="card flex items-center gap-[var(--sp-3)] px-[var(--sp-4)] py-[var(--sp-3)]">
+            <span className="text-[length:var(--fs-caption)] text-[var(--bad)]">读不到统计：{statsErr}</span>
+            <button type="button" className="btn" onClick={loadStats}>重试</button>
           </div>
         ) : (
-          <div className="py-8 text-[13px] text-[var(--muted)]">正在读取统计…</div>
+          <div className="py-[var(--sp-6)] text-center text-[length:var(--fs-caption)] text-[var(--muted)]">正在读取统计…</div>
         )}
       </div>
     );
   }
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex h-9 items-center justify-between">
-        <h1 className="page-title">分析</h1>
-        <span className="text-[12px] text-[var(--muted)]">只在本机统计，不上传</span>
+    <div className="flex flex-col gap-[var(--sp-4)]">
+      <ConnStatus />
+      <PageHeader title="分析" subtitle="只在本机统计，不上传" />
+
+      <div className="card grid grid-cols-2 divide-x divide-[var(--line)] sm:grid-cols-4">
+        <Metric label="下载">
+          <span className="inline-flex items-baseline gap-[4px]"><Counter value={tr.down} decimals={1} {...cnt} /><span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">GB</span></span>
+        </Metric>
+        <Metric label="上传">
+          <span className="inline-flex items-baseline gap-[4px]"><Counter value={tr.up} decimals={2} {...cnt} /><span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">GB</span></span>
+        </Metric>
+        <Metric label="连接时长">
+          <span className="inline-flex items-baseline gap-[4px]"><Counter value={Math.round((onlineSecs / 3600) * 10) / 10} decimals={1} {...cnt} /><span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">小时</span></span>
+        </Metric>
+        <Metric label="7 天切换">
+          <span className="inline-flex items-baseline gap-[4px]"><Counter value={failWeek} decimals={0} {...cnt} /><span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">次</span></span>
+        </Metric>
       </div>
-      <MagicBento
-        items={items} columns={4} rowHeight={150} gap={12} radius={rCard} theme={mode} glowColor={t.ok}
-        textAutoHide={false} enableBorderGlow enableSpotlight spotlightRadius={220} enableStars={false} particleCount={0}
-        enableTilt={false} enableMagnetism={false} clickEffect={false} intro={false}
-        style={{
-          ['--mb-surface' as string]: t.surface, ['--mb-edge' as string]: t.line, ['--mb-highlight' as string]: 'transparent',
-          ['--mb-shadow' as string]: 'none', ['--mb-ink' as string]: t.text, ['--mb-muted' as string]: t.muted, ['--mb-line' as string]: t.line,
-          ['--mb-glow-alpha' as string]: dark ? 0.16 : 0.12, ['--mb-spot-alpha' as string]: dark ? 0.02 : 0.015,
-          ['--mb-pad' as string]: '16px',
-        }}
-      />
+
+      <div className="grid gap-[var(--sp-4)] min-[900px]:grid-cols-[1.15fr_1fr]">
+        <Section title="流量" actions={
+          <SegmentedControl<'今日' | '本周'> label="流量范围" value={range} onChange={setRange}
+            items={[{ value: '今日', label: '今日' }, { value: '本周', label: '本周' }]} />
+        }>
+          <div className="flex h-[88px] items-end gap-[var(--sp-2)]" aria-label="近 7 天下载">
+            {WEEK.map((w, i) => (
+              <div key={w.d} className="flex h-full flex-1 flex-col items-center justify-end gap-[var(--sp-1)]">
+                <div className="w-full max-w-[24px] rounded-[4px]" style={{ height: `${Math.max(4, (w.down / maxDown) * 62)}px`, background: i === WEEK.length - 1 ? t.accent : `color-mix(in srgb, ${t.text} 16%, transparent)` }} />
+                <span className={`text-[length:var(--fs-caption)] leading-none ${i === WEEK.length - 1 ? 'font-medium text-[var(--text)]' : 'text-[var(--muted)]'}`}>{w.d.replace('周', '')}</span>
+              </div>
+            ))}
+          </div>
+          <p className="mt-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">
+            柱高代表每日下载量；<span className="font-medium text-[var(--text)]">{range === '今日' ? '今天' : '近 7 天'}</span>共下载 {tr.down.toFixed(1)} GB、上传 {tr.up.toFixed(2)} GB。
+          </p>
+        </Section>
+
+        <Section title="线路使用占比 · 本周">
+          <div className="flex h-[8px] w-full overflow-hidden rounded-full bg-[var(--sel)]">
+            {SHARE.map((s, i) => <span key={s.g} style={{ width: `${s.p}%`, background: sharePalette[i % sharePalette.length] }} className={i ? 'ml-[2px]' : ''} />)}
+          </div>
+          <div className="mt-[var(--sp-3)] flex flex-col gap-[var(--sp-2)]">
+            {SHARE.map((s, i) => (
+              <div key={s.g} className="flex items-center gap-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                <span className="size-2.5 shrink-0 rounded-full" style={{ background: sharePalette[i % sharePalette.length] }} />
+                <span className="min-w-0 truncate">{s.g}</span>
+                <span className="tnum ml-auto font-semibold">{s.p}%</span>
+              </div>
+            ))}
+          </div>
+          <p className="mt-[var(--sp-3)] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{SHARE.length ? '按连接时长统计，自动选择优先使用低延迟分组。' : '连接后开始统计。'}</p>
+        </Section>
+      </div>
+
+      <div className="grid gap-[var(--sp-4)] min-[900px]:grid-cols-[1.15fr_1fr]">
+        <Section title="延迟趋势 · 24 小时" actions={<span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{latStat}</span>}>
+          <div className="relative h-[92px] text-[var(--text)]">{hasLat && <Spark data={LAT24} color={t.accent} />}</div>
+          <div className="tnum mt-[var(--sp-1)] flex justify-between text-[length:var(--fs-caption)] text-[var(--muted)]">{[24, 18, 12, 6].map(h => <span key={h}>{pad(new Date(nowMs - h * 3600e3).getHours())}:00</span>)}<span>现在</span></div>
+        </Section>
+
+        <Section title="自动换线记录">
+          {FAILOVER.length === 0 ? (
+            <p className="py-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">还没有切换记录。</p>
+          ) : (
+            <ol className="relative flex flex-col gap-[var(--sp-2)] pl-[var(--sp-4)]">
+              <span className="absolute top-[6px] bottom-[6px] left-[3px] w-px bg-[var(--line2)]" aria-hidden="true" />
+              {FAILOVER.map((f, i) => (
+                <li key={i} className="relative grid grid-cols-[64px_1fr] items-baseline gap-[var(--sp-2)] text-[length:var(--fs-caption)] leading-tight">
+                  <span className="absolute top-[4px] left-[calc(var(--sp-4)*-1+3px)] size-[7px] rounded-full border border-[var(--surface)]" style={{ background: i === 0 ? t.accent : t.muted }} />
+                  <span className="tnum whitespace-nowrap text-[var(--muted)]">{f.at}</span>
+                  <span className="min-w-0 truncate">{f.from} <span className="text-[var(--muted)]">→</span> {f.to}<span className="ml-[6px] text-[var(--muted)]">{f.why}</span></span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </Section>
+      </div>
+
+      <Section title="测速记录 · 前 5" actions={<LinkButton onClick={() => setPage('cf')}>在优选页查看</LinkButton>}>
+        <div className="flex flex-col gap-[6px]">
+          <div className="grid grid-cols-[18px_118px_1fr_54px_46px] items-center gap-[var(--sp-2)] text-[length:var(--fs-caption)] leading-none text-[var(--muted)]" aria-hidden="true">
+            <span>#</span><span>地址</span><span>相对耗时</span><span className="text-right">延迟</span><span className="text-right">较上次</span>
+          </div>
+          {PREF.map((p, i) => {
+            const d = p.ms - p.prev;
+            return (
+              <div key={p.ip} className="grid grid-cols-[18px_118px_1fr_54px_46px] items-center gap-[var(--sp-2)] text-[length:var(--fs-caption)] leading-none">
+                <span className={`tnum ${i === 0 ? 'font-semibold text-[var(--accent)]' : 'text-[var(--muted)]'}`}>{i + 1}</span>
+                <span className="mono tnum">{p.ip}</span>
+                <span className="h-[5px] overflow-hidden rounded-full bg-[var(--sel)]"><span className="block h-full rounded-full" style={{ width: `${Math.min(100, (p.ms / Math.max(50, ...PREF.map(x => x.ms))) * 100)}%`, background: i === 0 ? t.ok : 'var(--muted)' }} /></span>
+                <span className={`tnum text-right ${i === 0 ? 'font-semibold text-[var(--ok)]' : ''}`}>{p.ms} ms</span>
+                <span className={`tnum text-right ${d < 0 ? 'text-[var(--ok)]' : d > 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>{d === 0 ? '持平' : `${d > 0 ? '+' : ''}${d}`}</span>
+              </div>
+            );
+          })}
+        </div>
+      </Section>
     </div>
   );
 }

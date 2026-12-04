@@ -54,7 +54,7 @@ const DEADZONE = 4;
 const SLOP = 10;
 const RUBBER = 0.55;
 const SIZES: Record<RubberSegmentSize, { height: number; font: number; pad: number; min: number }> = {
-  sm: { height: 28, font: 12, pad: 10, min: 36 },
+  sm: { height: 30, font: 12, pad: 10, min: 36 },
   md: { height: 36, font: 13, pad: 14, min: 44 },
   lg: { height: 44, font: 14, pad: 18, min: 48 }
 };

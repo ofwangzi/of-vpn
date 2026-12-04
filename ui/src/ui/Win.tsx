@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, IS_MOCK } from '../backend';
 import { useApp } from '../store';
+import { Row as KitRow, Section } from './kit';
 
 /** In the real app the webview IS the (undecorated) window; the mock build keeps the prototype's
  *  framed-window-on-a-desk look so screenshots compare 1:1 with the prototype. */
@@ -76,6 +77,9 @@ export function WinFrame({ children, width = 1100, height = 720 }: { children: R
       : 'relative overflow-hidden border border-[var(--line2)] bg-[var(--bg)]'}
       style={APP_MODE ? undefined : {
         width, height,
+        // 预览窗口按设计尺寸（1100×720）摆，但浏览器比它小时要跟着缩，否则底部和右侧会被裁掉，看起来像「没有余量」
+        maxWidth: '100%',
+        maxHeight: 'calc(100vh - 80px)',
         borderRadius: 'var(--r-window)',
         boxShadow: classic
           ? '0 30px 80px -30px rgba(0,0,0,0.55), 0 8px 24px -12px rgba(0,0,0,0.35)'
@@ -89,30 +93,14 @@ export function WinFrame({ children, width = 1100, height = 720 }: { children: R
   );
 }
 
+/** Panel / Row 现在只是 kit.Section / kit.Row 的旧名字。
+ *  v7 引入 kit 之后没有迁移旧页面，导致同一个「卡片 + 行」在不同页面有两种内边距、标题字重和行高。 */
 export function Panel({ title, right, children, className = '' }: { title?: ReactNode; right?: ReactNode; children: ReactNode; className?: string }) {
-  return (
-    <section className={`rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)] px-4 py-3 ${className}`}>
-      {(title || right) && (
-        <div className="mb-2 flex items-center justify-between gap-3">
-          <span className="text-[12px] text-[var(--muted)]">{title}</span>
-          {right}
-        </div>
-      )}
-      {children}
-    </section>
-  );
+  return <Section title={title} actions={right} className={className}>{children}</Section>;
 }
 
 export function Row({ label, hint, children }: { label: ReactNode; hint?: ReactNode; children?: ReactNode }) {
-  return (
-    <div className="flex min-h-10 items-center justify-between gap-4 border-t border-[var(--line)] py-2 first:border-t-0">
-      <div className="min-w-0">
-        <div className="text-[length:var(--fs-body)]">{label}</div>
-        {hint && <div className="mt-0.5 text-[12px] leading-snug text-[var(--muted)]">{hint}</div>}
-      </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
-    </div>
-  );
+  return <KitRow label={label} hint={hint}>{children}</KitRow>;
 }
 
 /** `0.1.0 · 内核 1.14.4 ● 服务正常` — dot/text from the real service status (ok → green, else red). */

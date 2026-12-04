@@ -1,5 +1,4 @@
 export const DOWN_COPY = '连接中断时，断开 ofVPN 可改用本地网络上网。';
-export const DISCONNECT_ASK = '断开后会用本地网络直接上网';
 /** Sentinel for the automatic-selection row. Never sent as a line id. */
 export const AUTO_ID = '__auto__';
 
@@ -11,8 +10,8 @@ function msgOf(e: unknown): string | null {
   return m || null;
 }
 
-/** Toast / inline error text. Only the Chinese `msg` is shown. */
-export function userMsg(e: unknown, fallback = '出了点问题，请再试一次'): string {
+/** Toast / inline error text. Only the Chinese `msg` is shown. The fallback always says what to do next. */
+export function userMsg(e: unknown, fallback = '出了点问题，请再试一次；如果一直这样，可在「设置 → 诊断与日志」导出诊断报告'): string {
   const direct = msgOf(e);
   if (direct) return direct;
   if (typeof e === 'string') {

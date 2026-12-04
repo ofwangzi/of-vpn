@@ -30,6 +30,10 @@ export interface HoldButtonProps {
   onHold?: () => void;
   onTap?: () => void;
   className?: string;
+  /** 可访问名称；不给则用 children 的文本（按钮里还有一段 <style>，不能靠 textContent） */
+  ariaLabel?: string;
+  /** 读屏提示，默认英文；中文界面请传入本地化文案 */
+  holdHint?: string;
 }
 
 type Phase = 'idle' | 'holding' | 'done';
@@ -59,9 +63,9 @@ const LINEAR = (t: number) => t;
 const EASE_OUT = (t: number) => 1 - Math.pow(1 - t, 3);
 
 const SIZES: Record<HoldButtonSize, string> = {
-  sm: 'h-9 px-4 text-[13px]',
-  md: 'h-11 px-[22px] text-[15px]',
-  lg: 'h-[52px] px-7 text-[17px]'
+  sm: 'h-9 px-4 text-[length:var(--fs-body)]',
+  md: 'h-11 px-[22px] text-[length:var(--fs-callout)]',
+  lg: 'h-[52px] px-7 text-[length:var(--fs-title)]'
 };
 
 const GLOW = 'inset_0_1px_0_rgba(255,255,255,0.06),0_10px_32px_-6px_color-mix(in_srgb,var(--hb-fill)_70%,transparent)';
@@ -107,7 +111,9 @@ const HoldButton: React.FC<HoldButtonProps> = ({
   disabled = false,
   onHold,
   onTap,
-  className = ''
+  className = '',
+  ariaLabel,
+  holdHint
 }) => {
   const [phase, setPhase] = useState<Phase>('idle');
   const [input, setInput] = useState<Input>(null);
@@ -324,6 +330,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
       data-direction={direction}
       data-glow={glow ? 'true' : undefined}
       aria-describedby={hintId}
+      aria-label={ariaLabel}
       style={cssVars}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -335,7 +342,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
       onKeyUp={handleKeyUp}
       onContextMenu={e => e.preventDefault()}
     >
-      <style>{STYLE}</style>
+      <style aria-hidden="true">{STYLE}</style>
       <span
         className="hb-pulse pointer-events-none absolute inset-0 z-0 opacity-0 [border-radius:var(--hb-radius)] group-data-[glow=true]:group-data-[phase=done]:[animation:hb-pulse_600ms_var(--hb-ease-out)_forwards]"
         aria-hidden="true"
@@ -353,7 +360,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
         </span>
       </span>
       <span id={hintId} className="absolute h-px w-px overflow-hidden whitespace-nowrap [clip-path:inset(50%)]">
-        Press and hold for {Math.round(holdTime / 100) / 10} seconds to confirm
+        {holdHint ?? `Press and hold for ${Math.round(holdTime / 100) / 10} seconds to confirm`}
       </span>
     </button>
   );

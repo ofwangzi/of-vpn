@@ -1,53 +1,17 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import DecryptedText from '../components/rb/DecryptedText/DecryptedText';
-import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
+import { useState, type ReactNode } from 'react';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
-import { SourceCard } from '../ui/Subs';
-import { useApp } from '../store';
-import { userMsg } from '../copy';
-import { Check } from './Nodes';
-import { SubPageHeader, Tip } from '../ui/shared';
-import { Panel, Row, VersionStatus } from '../ui/Win';
-import { IAppearance, IBackup, ICf, ILock, ILogs, INodes, ISliders, IWarn } from '../ui/icons';
-import { DEFAULT_NODE_TEST_FALLBACK, REMOTE_DNS, validateProbeUrl } from './trafficModel';
+import { relTime, useApp, type SettingsSection } from '../store';
+import { StyleSwitch } from '../ui/fluent';
+import { PageHeader, Section, Row, SegmentedControl, Tabs } from '../ui/kit';
+import { VersionStatus } from '../ui/Win';
+import { DEFAULT_NODE_TEST_FALLBACK, validateProbeUrl } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
 import { DnsPanel, ServicePanel } from './TrafficPanels';
 import AdvancedPanel from './Advanced';
+import Logs from './Logs';
 
-const MASK = '••••••••••••••••';
-
-export function TokenField({ id }: { id: string }) {
-  const { revealSource, copySource, toast } = useApp();
-  const [token, setToken] = useState<string | null>(null);
-  const shown = token !== null;
-  const setShown = async (v: boolean) => {
-    if (!v) { setToken(null); return; }
-    try { setToken(await revealSource(id)); } catch (e) { toast({ title: userMsg(e, '无法读取订阅链接'), tone: 'bad' }); }
-  };
-  useEffect(() => {
-    if (new URLSearchParams(location.search).get('reveal') !== '1') return;
-    let dead = false;
-    revealSource(id).then(v => { if (!dead) setToken(v); }, () => {});
-    return () => { dead = true; };
-  }, [id, revealSource]);
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  return (
-    <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3" data-selectable>
-      <span className="mono tnum min-w-0 flex-1 truncate text-[12.5px]">
-        {!shown ? <span className="tracking-[0.12em] text-[var(--muted)]">{MASK}</span>
-          : reduced ? token!
-          : <DecryptedText text={token!} animateOn="view" sequential revealDirection="start" effect="scramble" speed={32} maxIterations={8}
-              characters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" encryptedClassName="text-[var(--warn)]" />}
-      </span>
-      <button onClick={() => setShown(!shown)} className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">{shown ? '隐藏' : '显示'}</button>
-      <button onClick={async () => { if ((await copySource(id)) !== undefined) toast({ title: '订阅链接已复制', description: '30 秒后从剪贴板清除', tone: 'ok' }); }}
-        className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">复制</button>
-    </div>
-  );
-}
-
-function DiagExportButton() {
+export function DiagExportButton() {
   const { exportDiagnostics, toast } = useApp();
   const [busy, setBusy] = useState(false);
   const run = async () => {
@@ -56,31 +20,11 @@ function DiagExportButton() {
     try {
       const p = await exportDiagnostics();
       if (p) toast({ title: '诊断报告已导出（已脱敏）', description: p, tone: 'ok' });
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   };
   return (
-    <button type="button" data-testid="export-diagnostics" disabled={busy} onClick={() => void run()}
-      className="btn h-[32px] text-[12px] disabled:opacity-50">
+    <button type="button" data-testid="export-diagnostics" disabled={busy} onClick={() => void run()} className="btn disabled:opacity-50">
       {busy ? '导出中…' : '导出诊断报告'}
-    </button>
-  );
-}
-
-function SettingsEntry({ title, detail, value, icon, onClick, testid, danger = false }: {
-  title: string; detail: string; value?: string; icon: ReactNode; onClick: () => void; testid: string; danger?: boolean;
-}) {
-  return (
-    <button type="button" onClick={onClick} data-testid={testid}
-      className="group flex min-h-[60px] w-full items-center gap-[12px] border-t border-[var(--line)] px-[16px] py-[10px] text-left transition-colors first:border-t-0 hover:bg-[var(--hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]">
-      <span aria-hidden="true" className={`grid size-[32px] shrink-0 place-items-center rounded-[var(--r-ctrl)] bg-[var(--sel)] ${danger ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>{icon}</span>
-      <span className="min-w-0 flex-1">
-        <span className={`block text-[14px] font-medium ${danger ? 'text-[var(--bad)]' : 'text-[var(--text)]'}`}>{title}</span>
-        <span className="mt-[2px] block truncate text-[12px] text-[var(--muted)]">{detail}</span>
-      </span>
-      {value && <span className="max-w-[220px] shrink-0 truncate text-right text-[12px] text-[var(--muted)]">{value}</span>}
-      <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="m4.5 2.5 3.5 3.5-3.5 3.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
     </button>
   );
 }
@@ -100,186 +44,243 @@ function ProbeFallbackField() {
     }
   };
   return (
-    <div className="flex flex-col gap-[8px]">
-      <div className="flex items-center gap-[8px]">
+    <div className="flex flex-col gap-[var(--sp-2)]">
+      <div className="flex items-center gap-[var(--sp-2)]">
         <input data-testid="probe-fallback" aria-label="失败时的复核目标" inputMode="url" autoComplete="off" spellCheck={false}
           value={value} onChange={e => { setDraft(e.target.value); setErr(null); }}
           onKeyDown={e => { if (e.key === 'Enter') void save(); }}
           placeholder={DEFAULT_NODE_TEST_FALLBACK}
-          className="mono h-8 min-w-0 flex-1 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-2 text-[12px] outline-none focus:border-[var(--accent)]" />
-        <button type="button" data-testid="probe-fallback-save" onClick={() => void save()} disabled={value.trim() === nodeTestFallback.trim()} className="btn h-8 shrink-0 text-[12px] disabled:opacity-50">保存</button>
+          className="fld mono h-[32px] min-w-0 flex-1 px-2.5 text-[length:var(--fs-caption)] outline-none" />
+        <button type="button" data-testid="probe-fallback-save" onClick={() => void save()} disabled={value.trim() === nodeTestFallback.trim()} className="btn shrink-0 disabled:opacity-50">保存</button>
       </div>
       {err
-        ? <p role="alert" className="text-[12px] text-[var(--bad)]">{err}</p>
-        : <p className="text-[12px] leading-relaxed text-[var(--muted)]">测速先用 Google 的 204 目标；失败时再用这个地址测一次，以区分“该网站不可达”和“线路不通”。留空关闭复核。</p>}
+        ? <p role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">{err}</p>
+        : <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">测速先用 Google 的 204 目标；失败时再用这个地址测一次，以区分「该网站不可达」和「线路不通」。留空关闭复核。</p>}
     </div>
+  );
+}
+
+const CATEGORIES: { id: SettingsSection; label: string; hint: string }[] = [
+  { id: 'general', label: '常规与外观', hint: '外观体系、主题、启动与版本信息' },
+  { id: 'network', label: '网络与隐私', hint: 'DNS、备用解析、测速复核与隐私说明' },
+  { id: 'profiles', label: '方案与备份', hint: '配置方案、配置导出与恢复' },
+  { id: 'diagnostics', label: '诊断与日志', hint: '核心服务、实时运行日志与诊断报告' },
+  { id: 'advanced', label: '高级与重置', hint: 'Hysteria2 Brutal 带宽、恢复默认与清理数据' },
+];
+
+function fmtMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function UpdateSectionRows() {
+  const {
+    conn, update, autoCheckUpdate, setAutoCheckUpdate, skipUpdateVersion,
+    checkUpdate, downloadUpdate, cancelUpdateDownload, installUpdate,
+    openFeedbackIssue, openReleasePage, askConfirm, toast,
+  } = useApp();
+  const [checking, setChecking] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const status = update?.status ?? 'idle';
+  const busyCheck = checking || status === 'checking';
+  const pct = update && update.totalBytes > 0
+    ? Math.min(100, Math.round((update.downloadedBytes / update.totalBytes) * 100))
+    : 0;
+
+  const onCheck = async () => {
+    if (busyCheck) return;
+    setChecking(true);
+    try { await checkUpdate(); } finally { setChecking(false); }
+  };
+
+  const onInstall = async () => {
+    if (installing) return;
+    const msg = conn === 'on' || conn === 'down' || conn === 'connecting'
+      ? `将安装 ofVPN v${update?.latestVersion ?? ''}。安装前会先断开当前连接，并在确认安全校验通过后自动重启应用。`
+      : `将校验并安装 ofVPN v${update?.latestVersion ?? ''}，安装完成后可重新打开应用。`;
+    if (!(await askConfirm(msg, '立即安装并重启', { title: '准备安装更新' }))) return;
+    setInstalling(true);
+    try { await installUpdate(); } finally { setInstalling(false); }
+  };
+
+  const updateHint = (() => {
+    if (status === 'checking' || checking) return '正在检查签名更新清单…';
+    if (status === 'downloading') {
+      return update?.totalBytes
+        ? `正在下载 v${update.latestVersion ?? ''} · ${fmtMb(update.downloadedBytes)} / ${fmtMb(update.totalBytes)}（${pct}%）`
+        : `正在下载 v${update?.latestVersion ?? ''}…`;
+    }
+    if (status === 'ready') return `新版本 v${update?.latestVersion ?? ''} 已验证签名并准备就绪；安装前会先断开连接`;
+    if (status === 'error') return update?.error || '检查或下载更新失败，请重试或前往发布页手动下载';
+    if (update?.lastCheckedAt) return `上次检查：${relTime(update.lastCheckedAt)} · 当前已是最新版本`;
+    return '启动后每 24 小时静默检查签名更新，发现新版本后自动后台下载';
+  })();
+
+  return (
+    <>
+      <Row label="自动检查更新" hint="静默检查并校验 Ed25519 签名后后台预下载，仅亮红点提醒而不强行打断连接">
+        <StyleSwitch checked={autoCheckUpdate} onChange={setAutoCheckUpdate} label="自动检查更新" />
+      </Row>
+      <Row label="应用更新" hint={updateHint}>
+        {status === 'downloading' ? (
+          <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+            <span className="pill pill-info tnum">{pct}%</span>
+            <button type="button" data-testid="cancel-update" onClick={() => void cancelUpdateDownload()} className="btn">取消下载</button>
+          </div>
+        ) : status === 'ready' ? (
+          <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+            {update?.latestVersion && (
+              <button type="button" data-testid="skip-update" onClick={() => {
+                skipUpdateVersion(update.latestVersion);
+                toast({ title: `已跳过 v${update.latestVersion} 提示`, description: '后续可在「应用更新」中随时安装', tone: 'ok' });
+              }} className="btn">跳过此版本</button>
+            )}
+            <button type="button" data-testid="install-update" disabled={installing} onClick={() => void onInstall()} className="btn-accent disabled:opacity-50">
+              {installing ? '准备安装…' : '立即安装并重启'}
+            </button>
+          </div>
+        ) : status === 'error' ? (
+          <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+            <button type="button" onClick={() => void openReleasePage()} className="btn">前往发布页</button>
+            <button type="button" data-testid="check-update" disabled={busyCheck} onClick={() => void (update?.latestVersion ? downloadUpdate() : onCheck())} className="btn-accent disabled:opacity-50">
+              {busyCheck ? '检查中…' : '重试'}
+            </button>
+          </div>
+        ) : (
+          <button type="button" data-testid="check-update" disabled={busyCheck} onClick={() => void onCheck()} className="btn disabled:opacity-50">
+            {busyCheck ? '检查中…' : '检查更新'}
+          </button>
+        )}
+      </Row>
+      {status === 'ready' && update?.notes && (
+        <details className="group border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+          <summary className="flex min-h-[28px] cursor-pointer items-center gap-1.5 text-[var(--muted)] hover:text-[var(--text)]">
+            <svg aria-hidden="true" className="shrink-0 transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
+              <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            查看 v{update.latestVersion} 更新说明
+          </summary>
+          <pre className="mt-2 whitespace-pre-wrap break-words rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] p-2.5 leading-relaxed text-[var(--text)]">{update.notes}</pre>
+        </details>
+      )}
+      <Row label="帮助与反馈" hint="自动组装脱敏环境摘要（不含订阅地址、节点与密钥），直接打开 GitHub 反馈页">
+        <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+          <button type="button" data-testid="open-release" onClick={() => void openReleasePage()} className="btn">发行说明</button>
+          <button type="button" data-testid="open-feedback" onClick={() => void openFeedbackIssue('bug', '')} className="btn">反馈问题</button>
+        </div>
+      </Row>
+    </>
   );
 }
 
 export default function Settings() {
   const {
     t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast,
-    sources, setAddOpen, resetConfig, clearLocalData, appVersion, coreVersion, service,
-    setPage, dns, profiles, activeProfile, cfMode, schedule, raw,
-    nodeDnsFallback, settingsSection, openSettings, ready,
+    resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings,
   } = useApp();
-  const titles = {
-    subscriptions: '订阅管理', dns: 'DNS 与隐私',
-    diagnostics: '诊断与修复', profiles: '配置与备份', general: '通用与外观', advanced: '高级设置', reset: '重置与清理',
+  const hb = {
+    holdTime: 1400, releaseTime: 180, pressScale: 0.98, wave: false, glow: false, size: 'sm' as const, radius: rCtrl,
+    fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!',
+    fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
   };
-  const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: rCtrl,
-    fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
-  const badSources = sources.filter(s => s.lastError).length;
-  const remoteLabel = dns.remote.startsWith('https://') ? '自定义 DNS' : REMOTE_DNS.find(p => p.id === dns.remote)?.label.split('（')[0] ?? dns.remote;
-  const fallbackLabel = nodeDnsFallback === 'allow' ? '允许备用解析' : nodeDnsFallback === 'never' ? '不使用备用解析' : '备用解析前询问';
-  const themeLabel = themeMode === 'system' ? '跟随系统' : themeMode === 'dark' ? '深色' : '浅色';
-  const profile = profiles.find(p => p.id === activeProfile);
-  const hy2Set = Object.values(raw?.settings.hy2Bandwidth ?? {}).filter(Boolean).length;
-
-  if (settingsSection === 'overview') {
-    return (
-      <div className="flex flex-col gap-[16px]" data-testid="settings-overview">
-        <div>
-          <div className="flex h-[36px] items-center"><h1 className="page-title">设置</h1></div>
-          <p className="text-[12px] text-[var(--muted)]">管理订阅、隐私和应用偏好</p>
-        </div>
-
-        {ready && service !== 'ok' && (
-          <div role="status" className="flex items-center gap-[12px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--warn-bg)] px-[16px] py-[12px]" data-testid="settings-service-alert">
-            <span className="text-[var(--warn)]" aria-hidden="true"><IWarn /></span>
-            <div className="min-w-0 flex-1">
-              <p className="text-[13px] font-medium">{service === 'missing' ? '核心服务未运行' : '暂时无法确认核心服务状态'}</p>
-              <p className="mt-[2px] text-[12px] text-[var(--muted)]">前往诊断与修复，检查连接组件。</p>
-            </div>
-            <button type="button" onClick={() => openSettings('diagnostics')} className="btn h-[32px] shrink-0 text-[12px]">诊断与修复</button>
-          </div>
-        )}
-        {badSources > 0 && (
-          <div role="status" className="flex items-center justify-between gap-[12px] rounded-[var(--r-card)] border border-[var(--line2)] px-[16px] py-[12px]">
-            <span className="text-[12px] text-[var(--warn)]">{badSources} 个订阅更新失败，请检查链接或重新更新。</span>
-            <button type="button" onClick={() => openSettings('subscriptions')} className="btn h-[28px] shrink-0 text-[12px]">查看订阅</button>
-          </div>
-        )}
-
-        <section aria-label="连接与安全">
-          <h2 className="mb-[8px] text-[12px] font-medium text-[var(--muted)]">连接与安全</h2>
-          <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
-            <SettingsEntry title="订阅管理" detail="添加、更新与管理线路来源" value={`${sources.length} 个订阅 · ${sources.filter(s => s.enabled).length} 个启用`}
-              icon={<INodes />} onClick={() => openSettings('subscriptions')} testid="settings-category-subscriptions" />
-            <SettingsEntry title="DNS 与隐私" detail="网站地址查询与连接备用方案" value={`${remoteLabel} · ${fallbackLabel}`}
-              icon={<ILock />} onClick={() => openSettings('dns')} testid="settings-category-dns" />
-          </div>
-        </section>
-
-        <section aria-label="维护与偏好">
-          <h2 className="mb-[8px] text-[12px] font-medium text-[var(--muted)]">维护与偏好</h2>
-          <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
-            <SettingsEntry title="诊断与修复" detail="核心服务、运行日志与版本信息" value={service === 'ok' ? '核心服务正常' : '核心服务待检查'}
-              icon={<ILogs />} onClick={() => openSettings('diagnostics')} testid="settings-category-diagnostics" />
-            <SettingsEntry title="配置与备份" detail="保存配置方案、导出与恢复备份" value={profile ? `当前：${profile.name}` : `${profiles.length} 个方案`}
-              icon={<IBackup />} onClick={() => openSettings('profiles')} testid="settings-category-profiles" />
-            <SettingsEntry title="IP 优选" detail="前往优选页，管理测速、定时任务与结果同步" value={cfMode === 'none' ? '优选已关闭' : schedule === 'daily' ? '每天自动优选' : schedule === 'weekly' ? '每周自动优选' : '手动优选'}
-              icon={<ICf />} onClick={() => setPage('cf')} testid="settings-category-optimize" />
-            <SettingsEntry title="通用与外观" detail="开机启动、主题与界面风格" value={`${themeLabel} · ${uiStyle === 'win11' ? 'Windows 11' : '经典'}`}
-              icon={<IAppearance />} onClick={() => openSettings('general')} testid="settings-category-general" />
-            <SettingsEntry title="高级设置" detail="Hysteria2 Brutal 带宽（进阶）" value={hy2Set ? `${hy2Set} 条已设置` : '未设置'}
-              icon={<ISliders />} onClick={() => openSettings('advanced')} testid="settings-category-advanced" />
-          </div>
-        </section>
-
-        <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
-          <SettingsEntry title="重置与清理" detail="恢复默认设置或清除应用数据与凭据" value="操作前需确认" danger
-            icon={<IWarn />} onClick={() => openSettings('reset')} testid="settings-category-reset" />
-        </div>
-      </div>
-    );
-  }
+  const current = CATEGORIES.find(c => c.id === settingsSection) ?? CATEGORIES[0];
 
   return (
-    <div className="flex flex-col gap-[12px]" data-testid="settings-detail" data-section={settingsSection}>
-      <SubPageHeader title={titles[settingsSection]} onBack={() => openSettings()} />
+    <div className="flex flex-col gap-[var(--sp-4)]">
+      {/* 页面主标题固定为「设置」，副标题随当前分类更新，避免标题漂移 */}
+      <PageHeader title="设置" subtitle={current.hint} />
+      <div className="max-w-[720px]">
+        <Tabs label="设置分类" value={current.id} onChange={openSettings}
+          items={CATEGORIES.map(c => ({ value: c.id, label: c.label }))} />
+      </div>
+      <div className="flex min-w-0 max-w-[720px] flex-col gap-[var(--sp-4)]">
+        {settingsSection === 'general' && <>
+          <Section title="外观">
+            <Row label="外观体系" hint="Apple 风格默认通透温润；Windows 11 贴合 Fluent 2 系统原生观感，切换后立即生效">
+              <SegmentedControl<'classic' | 'win11'> label="外观体系" value={uiStyle} onChange={setUiStyle}
+                items={[{ value: 'classic', label: 'Apple 风格' }, { value: 'win11', label: 'Windows 11' }]} />
+            </Row>
+            <Row label="主题" hint="默认跟随系统明暗外观">
+              <SegmentedControl<'light' | 'dark' | 'system'> label="主题" value={themeMode} onChange={setThemeMode}
+                items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]} />
+            </Row>
+          </Section>
 
-      {settingsSection === 'subscriptions' && <>
-        <Panel title="订阅来源" right={<button type="button" onClick={() => setAddOpen('')} className="btn-accent h-[28px] text-[12px]">＋ 添加订阅</button>}>
-          {sources.length ? <div className="flex flex-col gap-[12px]">{sources.map(s => <SourceCard key={s.id} s={s} />)}</div>
-            : <div className="py-[24px] text-center text-[13px] text-[var(--muted)]">还没有订阅。添加订阅链接或导入线路后即可连接。</div>}
-          <p className="mt-[12px] text-[12px] leading-relaxed text-[var(--muted)]">自建 VPS 排在最前并始终参与自动选择；导入订阅只添加线路，不会覆盖你的分流规则。</p>
-        </Panel>
-        <Panel>
-          <Row label="查看全部线路" hint="选择线路、筛选来源或手动测试代理延迟">
-            <button type="button" onClick={() => setPage('nodes')} className="btn h-[32px] text-[12px]">前往线路</button>
-          </Row>
-        </Panel>
-      </>}
+          <Section title="启动">
+            <Row label="开机启动" hint="登录 Windows 后在托盘静默启动 ofVPN，不会自动建立新连接">
+              <StyleSwitch checked={autostart} onChange={setAutostart} label="开机启动" />
+            </Row>
+          </Section>
 
-      {settingsSection === 'dns' && <>
-        <p className="text-[12px] leading-relaxed text-[var(--muted)]">通常保留默认即可。网站打不开时，可尝试更换对应的 DNS。</p>
-        <DnsPanel />
-      </>}
+          <Section title="关于与帮助">
+            <Row label="客户端与连接组件">
+              <span className="text-[length:var(--fs-body)]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span>
+            </Row>
+            <UpdateSectionRows />
+            <details className="group border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+              <summary className="flex min-h-[30px] cursor-pointer items-center gap-1.5 text-[length:var(--fs-body)] font-medium">
+                <svg aria-hidden="true" className="shrink-0 text-[var(--muted)] transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
+                  <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                常见问题
+              </summary>
+              <div className="mt-2 space-y-2.5 pl-4 leading-relaxed text-[var(--muted)]">
+                <div><b className="font-medium text-[var(--text)]">连不上或显示「连接中断」？</b>先在首页横幅点「重试连接」；若仍异常，到「诊断与日志」修复核心服务并查看运行日志。</div>
+                <div><b className="font-medium text-[var(--text)]">部分应用未经过 ofVPN？</b>在「分流」页将接管方式设为「虚拟网卡」或「两者都开」。</div>
+                <div><b className="font-medium text-[var(--text)]">订阅链接会被上传吗？</b>不会。订阅链接与凭据只保存在本机，诊断报告导出前会自动脱敏。</div>
+              </div>
+            </details>
+          </Section>
+        </>}
 
-      {settingsSection === 'diagnostics' && <>
-        <ServicePanel />
-        <Panel title="线路测速">
-          <div className="pb-[6px] text-[13px]">失败时的复核目标</div>
-          <ProbeFallbackField />
-        </Panel>
-        <Panel title="运行记录">
-          <Row label="运行日志" hint="查看后台服务（含内核）及客户端应用记录，定位连接与保护异常">
-            <button type="button" data-testid="open-logs" onClick={() => setPage('logs')} className="btn h-[32px] text-[12px]">查看日志</button>
-          </Row>
-          <Row label="导出诊断报告" hint="收集状态摘要、服务日志和客户端日志并自动脱敏（隐藏订阅链接与密钥）">
-            <DiagExportButton />
-          </Row>
-        </Panel>
-        <Panel title="版本信息">
-          <Row label="客户端与连接组件"><span className="text-[13px]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span></Row>
-        </Panel>
-      </>}
+        {settingsSection === 'network' && <>
+          <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">通常保留默认即可。网站打不开时，可尝试更换对应的 DNS。</p>
+          <DnsPanel />
+          <Section title="线路测速">
+            <div className="pb-[var(--sp-2)] text-[length:var(--fs-body)] font-medium">失败时的复核目标</div>
+            <ProbeFallbackField />
+          </Section>
+          <Section title="隐私说明">
+            <div className="flex flex-col gap-[var(--sp-2)] py-[var(--sp-1)] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+              <p><span className="font-medium text-[var(--text)]">本地存储：</span>订阅链接、凭据和用量统计只保存在这台电脑；诊断报告导出前自动隐藏敏感信息。</p>
+              <p><span className="font-medium text-[var(--text)]">完全可控：</span>在「线路 → 来源」可逐条删除订阅，在「高级与重置」可随时清除全部本地数据。</p>
+              <p><span className="font-medium text-[var(--text)]">明确告知：</span>点击「查询出口 IP 归属」时才会把当前出口 IP 发送给 api.ip.sb；含凭据的备份文件为明文，请妥善保管。</p>
+            </div>
+          </Section>
+        </>}
 
-      {settingsSection === 'profiles' && <>
-        <ProfilesPanel />
-        <BackupPanel />
-      </>}
+        {settingsSection === 'profiles' && <>
+          <ProfilesPanel />
+          <BackupPanel />
+        </>}
 
-      {settingsSection === 'general' && <>
-        <Panel title="启动">
-          <Row label={<Check label="开机启动" checked={autostart} onChange={setAutostart} />} hint="登录 Windows 后在托盘里打开 ofVPN，不会自动建立新连接" />
-        </Panel>
-        <Panel title="外观">
-          <Row label="主题">
-            <RubberSegment items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]}
-              value={themeMode} onChange={v => setThemeMode(v as 'light' | 'dark' | 'system')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
-              stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="主题" />
-          </Row>
-          <Row label="界面风格" hint="切换窗口外观，连接设置保持原样">
-            <RubberSegment items={[{ value: 'classic', label: '经典（v5）' }, { value: 'win11', label: 'Windows 11' }]}
-              value={uiStyle} onChange={v => setUiStyle(v as 'classic' | 'win11')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
-              stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="界面风格" />
-          </Row>
-        </Panel>
-      </>}
+        {settingsSection === 'diagnostics' && <>
+          <ServicePanel />
+          <Section title="运行日志" hint="后台服务（含连接组件）与客户端记录；订阅链接与密钥已自动脱敏">
+            <Logs embedded />
+          </Section>
+          <Section title="诊断报告">
+            <Row label="导出诊断报告" hint="收集状态摘要、服务日志和客户端日志并自动脱敏">
+              <DiagExportButton />
+            </Row>
+          </Section>
+        </>}
 
-      {settingsSection === 'advanced' && <AdvancedPanel />}
-
-      {settingsSection === 'reset' && <>
-        <p className="text-[12px] leading-relaxed text-[var(--muted)]">这些操作会改变这台电脑上保存的内容。可以先在“配置与备份”中导出一份备份。</p>
-        <Panel title="恢复默认设置">
-          <Row label="重置连接与应用偏好" hint="订阅、已保存的配置方案和凭据会保留；连接中操作会重新应用配置。">
-            <Tip content="按住约 1.5 秒，将设置恢复为默认值">
-              <HoldButton {...hb} doneLabel="已恢复" onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '已恢复默认设置', description: '订阅、配置方案和凭据已保留', tone: 'warn' }); }}>恢复默认设置</HoldButton>
-            </Tip>
-          </Row>
-        </Panel>
-        <Panel title="清除应用数据与凭据">
-          <p className="text-[12px] leading-relaxed text-[var(--muted)]">先断开连接，再清除订阅、缓存、配置方案、使用统计和保存的凭据。已导出的备份文件与服务日志仍会保留。</p>
-          <div className="mt-[12px] flex items-center justify-between gap-[16px] border-t border-[var(--line)] pt-[12px]">
-            <span className="text-[12px] text-[var(--bad)]">清除后需要重新导入订阅</span>
-            <Tip content="按住约 1.5 秒，断开连接并清除应用数据与凭据">
-              <HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '应用数据与凭据已清除', description: '已导出的备份文件与服务日志保留', tone: 'warn' }); }}>清除应用数据与凭据</HoldButton>
-            </Tip>
-          </div>
-        </Panel>
-      </>}
+        {settingsSection === 'advanced' && <>
+          <AdvancedPanel />
+          <Section title="恢复与清理" hint="这些操作会影响本机保存的数据，操作前建议先在「方案与备份」导出一份备份。">
+            <Row label="恢复默认设置" hint="重置连接与应用偏好，保留订阅、配置方案与凭据。按住约 1.5 秒确认。">
+              <HoldButton {...hb} doneLabel="已恢复" ariaLabel="恢复默认设置" holdHint="按住约 1.5 秒确认恢复默认设置"
+                onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '已恢复默认设置', description: '订阅、配置方案和凭据已保留', tone: 'warn' }); }}>恢复默认设置</HoldButton>
+            </Row>
+            <Row label="清除应用数据与凭据" hint={<span className="text-[var(--bad)]">先断开连接，再清除订阅、缓存、方案、统计与凭据，清除后需重新导入订阅。</span>}>
+              <HoldButton {...hb} doneLabel="已清除" ariaLabel="清除应用数据与凭据" holdHint="按住约 1.5 秒确认清除应用数据与凭据"
+                onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '应用数据与凭据已清除', description: '已导出的备份文件与服务日志保留', tone: 'warn' }); }}>清除全部数据</HoldButton>
+            </Row>
+          </Section>
+        </>}
+      </div>
     </div>
   );
 }
+
+export type { ReactNode };

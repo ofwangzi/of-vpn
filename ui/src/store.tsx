@@ -1,14 +1,15 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, demo, IS_MOCK, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
+import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC } from './screens/trafficModel';
-import { AUTO_ID, DISCONNECT_ASK, userMsg } from './copy';
+import { AUTO_ID, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
-import { TOK, type Mode, type Tok } from './theme';
+import { TOK, tokensFor, type Mode, type Tok } from './theme';
 
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
-export type SettingsSection = 'overview' | 'subscriptions' | 'dns' | 'diagnostics' | 'profiles' | 'general' | 'advanced' | 'reset';
+export type SettingsSection = 'general' | 'network' | 'profiles' | 'diagnostics' | 'advanced';
+export type NodesTab = 'lines' | 'sources';
 export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
 
@@ -65,18 +66,28 @@ function useStore() {
   const themeMode: 'system' | Mode = themeOverride ?? ((st?.settings.theme as 'system' | Mode | undefined) ?? 'system');
   const sysDark = useSystemDark();
   const mode: Mode = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode;
-  const t: Tok = TOK[mode];
   const [styleOverride, setStyleOverride] = useState<UiStyle | null>(null);
-  const uiStyle: UiStyle = styleOverride ?? (st?.settings.uiStyle === 'classic' ? 'classic' : 'win11');
+  const uiStyle: UiStyle = styleOverride ?? (st?.settings.uiStyle === 'win11' ? 'win11' : 'classic');
   const win11 = uiStyle === 'win11';
-  const rCtrl = win11 ? 4 : 9;
+  const t: Tok = tokensFor(uiStyle, mode) ?? TOK[mode];
+  const rCtrl = win11 ? 4 : 8;
   const rCard = win11 ? 8 : 12;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, IS_MOCK ? 'settings' : 'home'));
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>(pick('section', ['overview', 'subscriptions', 'dns', 'diagnostics', 'profiles', 'general', 'advanced', 'reset'] as const, 'overview'));
-  const openSettings = useCallback((section: SettingsSection = 'overview') => {
-    setSettingsSection(section);
+  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
+  const [nodesTab, setNodesTab] = useState<NodesTab>(pick('tab', ['lines', 'sources'] as const, 'lines'));
+  const openNodes = useCallback((tab: NodesTab = 'lines') => {
+    setNodesTab(tab);
+    setPage('nodes');
+  }, []);
+  const normSection = (s?: string | null): SettingsSection => {
+    if (s === 'network' || s === 'profiles' || s === 'diagnostics' || s === 'advanced' || s === 'general') return s;
+    if (s === 'reset') return 'advanced';
+    return 'general';
+  };
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => normSection(q.get('section')));
+  const openSettings = useCallback((section: SettingsSection | 'about' | 'reset' = 'general') => {
+    setSettingsSection(normSection(section));
     setPage('settings');
   }, []);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -104,8 +115,10 @@ function useStore() {
     ];
     api.getState().then(s => {
       setSt(s);
-      // first run: no subscription yet → import page (unless a view was forced in the URL)
-      if (!q.get('view') && s.sources.length === 0) setView(v => (v === 'main' ? 'onboard' : v));
+      // 首次运行且没有订阅 → 引导页；跳过过就不再弹（HIG：能跳过就跳过，跳过后不再重复）
+      let skipped = false;
+      try { skipped = localStorage.getItem('ofvpn.onboard.skipped') === '1'; } catch { /* private mode */ }
+      if (!q.get('view') && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
     }, e => setLoadErr(userMsg(e, '暂时打不开')));
     const vis = () => setVisible(!document.hidden);
     document.addEventListener('visibilitychange', vis);
@@ -115,9 +128,8 @@ function useStore() {
   useEffect(() => {
     const el = document.documentElement;
     el.className = `theme-${mode}`;
-    el.dataset.style = uiStyle;
-    // chrome event / getChrome will refine mica vs solid on Win10; classic is always solid.
-    if (uiStyle === 'classic') el.dataset.backdrop = 'solid';
+    el.dataset.style = uiStyle === 'win11' ? 'win11' : 'apple';
+    if (uiStyle !== 'win11') el.dataset.backdrop = 'solid';
     else if (el.dataset.backdrop === 'solid') el.dataset.backdrop = 'mica';
   }, [mode, uiStyle]);
 
@@ -189,15 +201,21 @@ function useStore() {
   }, [call, st?.selected]);
   const selectAuto = useCallback(() => setNodeId(AUTO_ID), [setNodeId]);
   const connect = useCallback(() => { call(api.connect()); }, [call]);
-  const disconnect = useCallback(() => { call(api.disconnect()); }, [call]);
+  /** 断开不再二次确认：这是高频低风险操作，改用一条可读的 toast 说明现在的网络状态。 */
+  const disconnect = useCallback(async () => {
+    try {
+      await api.disconnect();
+      toastRef.current({ title: '已断开 ofVPN', description: '现在使用本地网络上网' });
+    } catch (e) {
+      toastRef.current({ title: userMsg(e, '没能断开连接'), tone: 'bad' });
+    }
+  }, []);
   const [ask, setAsk] = useState<{ message: string; confirmLabel: string; title?: string; danger?: boolean; resolve: (v: boolean) => void } | null>(null);
   const askConfirm = useCallback((message: string, confirmLabel = '确定', opts: { title?: string; danger?: boolean } = {}) => new Promise<boolean>(resolve => {
     setAsk({ message, confirmLabel, ...opts, resolve });
   }), []);
   const answerAsk = useCallback((v: boolean) => setAsk(a => { a?.resolve(v); return null; }), []);
-  const requestDisconnect = useCallback(async () => {
-    if (await askConfirm(DISCONNECT_ASK, '断开')) disconnect();
-  }, [askConfirm, disconnect]);
+  const requestDisconnect = useCallback(() => { void disconnect(); }, [disconnect]);
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
   const testNodes = useCallback((id?: string) => { call(api.testNodes(id), '没能测试线路延迟'); }, [call]);
   const cancelTest = useCallback(() => { call(api.cancelTest(), '没能取消测速'); }, [call]);
@@ -224,6 +242,14 @@ function useStore() {
   const saveNodeDnsFallback = useCallback(async (v: 'ask' | 'allow' | 'never') => (await call(api.setSettings({ nodeDnsFallback: v }), '设置没有保存')) !== undefined, [call]);
   const saveNodeTestFallback = useCallback(async (v: string) => (await call(api.setSettings({ nodeTestFallback: v }), '设置没有保存')) !== undefined, [call]);
   const saveUploadBase = useCallback(async (v: string) => (await call(api.setSettings({ uploadBase: v }), '设置没有保存')) !== undefined, [call]);
+  const setAutoCheckUpdate = useCallback((v: boolean) => setSettings({ autoCheckUpdate: v }), [setSettings]);
+  const skipUpdateVersion = useCallback((v: string | null) => setSettings({ skippedUpdateVersion: v }), [setSettings]);
+  const checkUpdate = useCallback(async () => await call(api.checkUpdate(), '检查更新失败'), [call]);
+  const downloadUpdate = useCallback(async () => (await call(api.downloadUpdate(), '下载更新失败')) !== undefined, [call]);
+  const cancelUpdateDownload = useCallback(() => call(api.cancelUpdateDownload(), '没能取消下载'), [call]);
+  const installUpdate = useCallback(async () => (await call(api.installUpdate(), '没能启动安装程序')) !== undefined, [call]);
+  const openFeedbackIssue = useCallback(async (category?: string, summary?: string) => await call(api.openFeedbackIssue(category, summary), '没能打开反馈页面'), [call]);
+  const openReleasePage = useCallback(async () => await call(api.openReleasePage(), '没能打开版本发布页'), [call]);
   /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
   const repairService = useCallback(async () => (await call(api.repairService(), '核心服务没能安装或修复')) !== undefined, [call]);
   const restoreSystemProxy = useCallback(() => call(api.restoreSystemProxy()), [call]);
@@ -355,7 +381,7 @@ function useStore() {
 
   return {
     ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
-    themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
+    themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
     elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
@@ -383,6 +409,17 @@ function useStore() {
     profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
     saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
     appVersion: st?.appVersion ?? '', groups: GROUPS,
+    update: st?.update ?? null,
+    autoCheckUpdate: st?.settings.autoCheckUpdate ?? true,
+    setAutoCheckUpdate,
+    skippedUpdateVersion: st?.settings.skippedUpdateVersion ?? null,
+    skipUpdateVersion,
+    checkUpdate,
+    downloadUpdate,
+    cancelUpdateDownload,
+    installUpdate,
+    openFeedbackIssue,
+    openReleasePage,
   };
 }
 

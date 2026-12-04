@@ -1,13 +1,11 @@
-// 连接 page: what the core is carrying right now (sing-box clash_api /connections).
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
 import type { RuleAction, UiConn } from '../backend';
-import { Tip } from '../ui/shared';
-import { Panel } from '../ui/Win';
+import { Dialog, Empty, Section } from '../ui/kit';
 import { ACTION_LABEL, ACTIONS, KIND_LABEL, connectionRuleTargets, routingForConnection, type ConnectionRuleTarget } from './rulesModel';
 
 const KB = 1024;
-/** 1.2 MB · 812 KB · 940 B — one decimal from MB up, none below. */
 function fmtBytes(n: number): string {
   if (!n) return '0 B';
   if (n >= KB * KB * KB) return `${(n / (KB * KB * KB)).toFixed(1)} GB`;
@@ -22,19 +20,14 @@ function fmtAge(s: number): string {
   return m ? `${h} 时 ${m} 分` : `${h} 时`;
 }
 
+/** 统一使用 kit.Dialog + GlideSelect，淘汰原生 <dialog> 与 <select>。 */
 function ConnectionRuleDialog({ targets, onClose }: { targets: ConnectionRuleTarget[]; onClose: () => void }) {
-  const { routing, saveRouting, toast, isp } = useApp();
-  const dialog = useRef<HTMLDialogElement>(null);
+  const { routing, saveRouting, toast, isp, t, rCtrl } = useApp();
   const groups = routing.groups ?? [];
   const [index, setIndex] = useState(0);
-  const [action, setAction] = useState<string>('');
+  const [action, setAction] = useState<string>('proxy');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  useEffect(() => {
-    const modal = dialog.current;
-    modal?.showModal();
-    return () => modal?.close();
-  }, []);
 
   const target = targets[index];
   const save = async () => {
@@ -51,39 +44,32 @@ function ConnectionRuleDialog({ targets, onClose }: { targets: ConnectionRuleTar
       setSaving(false);
     }
   };
+  const sel = { size: 'sm' as const, radius: rCtrl, glideDuration: 180, popDuration: 160, accentColor: t.accent, surfaceColor: t.elevated, highlightColor: t.track, textColor: t.text };
 
   return (
-    <dialog ref={dialog} aria-labelledby="connection-rule-title" onCancel={e => { e.preventDefault(); if (!saving) onClose(); }}
-      className="m-auto w-[calc(100%_-_2rem)] max-w-[460px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--surface)] p-4 text-[var(--text)] backdrop:bg-black/45">
-      <form className="flex flex-col gap-3" onSubmit={e => { e.preventDefault(); void save(); }}>
-        <h2 id="connection-rule-title" className="text-[14px] font-semibold">设置分流规则</h2>
-        <label className="grid gap-1 text-[12px]">
-          匹配范围
-          <select className="fld h-8 min-w-0 px-2" value={index} disabled={saving}
-            onChange={e => { setIndex(Number(e.target.value)); setError(null); }}>
-            {targets.map((item, i) => <option key={`${item.kind}:${item.value}`} value={i}>{KIND_LABEL[item.kind]}</option>)}
-          </select>
-        </label>
-        <p className="mono break-all text-[12px]" title={target.value}>{target.value}</p>
-        <label className="grid gap-1 text-[12px]">
-          处理方式
-          <select className="fld h-8 px-2" value={action} disabled={saving}
-            onChange={e => { setAction(e.target.value); setError(null); }}>
-            <option value="" disabled>请选择</option>
-            {ACTIONS.map(a => <option key={a} value={a}>{a === 'proxy' && isp ? '走固定出口' : ACTION_LABEL[a]}</option>)}
-            {groups.map(g => <option key={g.id} value={`group:${g.id}`}>{g.name}（策略组）</option>)}
-          </select>
-        </label>
-        <p className="text-[12px] leading-relaxed text-[var(--muted)]">
-          规则适用于之后所有匹配的连接。保存后会放到自定义规则首位，并重新应用连接设置。
-        </p>
-        {error && <p role="alert" className="text-[12px] text-[var(--bad)]">{error}</p>}
-        <div className="flex justify-end gap-2">
-          <button type="button" onClick={onClose} disabled={saving} className="btn h-8 text-[12px]">取消</button>
-          <button type="submit" disabled={!action || saving} className="btn-accent h-8 text-[12px] disabled:opacity-50">{saving ? '保存中…' : '保存规则'}</button>
+    <Dialog title="设置分流规则" description="规则将添加到自定义规则首位，并立即应用到后续连接。" onClose={() => { if (!saving) onClose(); }} width={460}
+      footer={<>
+        <button type="button" onClick={onClose} disabled={saving} className="btn">取消</button>
+        <button type="button" onClick={() => void save()} disabled={!action || saving} className="btn-accent disabled:opacity-50">{saving ? '保存中…' : '保存规则'}</button>
+      </>}>
+      <div className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">匹配范围</span>
+          <GlideSelect {...sel} value={String(index)} onChange={v => { setIndex(Number(v)); setError(null); }} menuWidth={180} ariaLabel="匹配范围"
+            options={targets.map((item, i) => ({ value: String(i), label: KIND_LABEL[item.kind] }))} />
         </div>
-      </form>
-    </dialog>
+        <div className="mono break-all rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2 text-[length:var(--fs-caption)]" title={target.value}>{target.value}</div>
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">处理方式</span>
+          <GlideSelect {...sel} value={action} onChange={v => { setAction(v); setError(null); }} menuWidth={200} ariaLabel="处理方式"
+            options={[
+              ...ACTIONS.map(a => ({ value: a, label: a === 'proxy' && isp ? '走固定出口' : ACTION_LABEL[a] })),
+              ...groups.map(g => ({ value: `group:${g.id}`, label: `${g.name}（策略组）` })),
+            ]} />
+        </div>
+        {error && <p role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">{error}</p>}
+      </div>
+    </Dialog>
   );
 }
 
@@ -91,45 +77,53 @@ function Row({ c, onClose, onRule }: { c: UiConn; onClose: (id: string) => void;
   const total = c.up + c.down;
   const targets = connectionRuleTargets(c);
   return (
-    <div className="group grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto] items-center gap-3 border-t border-[var(--line)] py-2 first:border-t-0"
+    <div className="group grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto] items-center gap-3 border-t border-[var(--line)] py-2.5 first:border-t-0"
       data-testid="conn-row" data-host={c.host}>
       <div className="min-w-0">
-        <div className="flex items-baseline gap-1.5">
-          <span className="truncate text-[length:var(--fs-body)]" title={c.dest}>{c.host || '—'}</span>
-          <span className="shrink-0 rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] uppercase text-[var(--muted)]">{c.network}</span>
+        <div className="flex items-center gap-1.5">
+          <span className="truncate text-[length:var(--fs-body)] font-medium" title={c.dest}>{c.host || '—'}</span>
+          <span className="tag uppercase">{c.network}</span>
         </div>
-        <div className="mono mt-0.5 truncate text-[11.5px] text-[var(--muted)]" title={c.processPath || undefined}>
+        <div className="mono mt-0.5 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={c.processPath || undefined}>
           {c.process ? `${c.process} · ` : ''}{c.chain || 'direct'}{c.rule ? ` · ${c.rule}` : ''}
         </div>
       </div>
-      <div className="tnum text-right text-[12px] leading-tight text-[var(--muted)]">
-        <div>{fmtBytes(total)}</div>
-        <div className="text-[11px]">↑ {fmtBytes(c.up)} · ↓ {fmtBytes(c.down)} · {fmtAge(c.age)}</div>
+      <div className="tnum text-right text-[length:var(--fs-caption)] leading-tight text-[var(--muted)]">
+        <div className="font-medium text-[var(--text)]">{fmtBytes(total)}</div>
+        <div className="mt-0.5">↑ {fmtBytes(c.up)} · ↓ {fmtBytes(c.down)} · {fmtAge(c.age)}</div>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         <button type="button" data-testid="connection-rule" aria-label={`设置 ${c.host || c.process} 的分流规则`}
-          title={targets.length ? '根据该连接添加或更新分流规则' : '该连接没有可用的匹配信息'}
-          onClick={() => onRule(targets)} disabled={!targets.length} className="btn h-7 px-2 text-[12px] disabled:opacity-40">
+          onClick={() => onRule(targets)} disabled={!targets.length} className="btn btn-sm disabled:opacity-40">
           分流
         </button>
-        <Tip content="只断开这一条连接，不影响其他连接和隧道">
-          <button type="button" aria-label={`断开 ${c.host || c.dest}`} onClick={() => onClose(c.id)}
-            className="btn h-7 px-2 text-[12px] opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
-            断开
-          </button>
-        </Tip>
+        <button type="button" aria-label={`断开 ${c.host || c.dest}`} onClick={() => onClose(c.id)}
+          className="btn btn-sm opacity-70 transition-opacity group-hover:opacity-100 focus-visible:opacity-100">
+          断开
+        </button>
       </div>
     </div>
   );
 }
 
-export default function Connections() {
-  const { conn, conns, connsErr, loadConns, closeConn, closeAllConns, askConfirm } = useApp();
+export default function Connections({ embedded = false }: { embedded?: boolean } = {}) {
+  const { conn, conns, connsErr, loadConns, closeConn, closeAllConns, askConfirm, visible } = useApp();
   const [ruleTargets, setRuleTargets] = useState<ConnectionRuleTarget[] | null>(null);
   const [q, setQ] = useState('');
   const [paused, setPaused] = useState(false);
   const [frozen, setFrozen] = useState<UiConn[] | null>(null);
   const live = conn === 'on' || conn === 'down';
+
+  // 组件挂载即拉取与轮询，无论独立打开还是嵌在「分流 → 应用连接」页签内都能实时更新
+  useEffect(() => {
+    if (!visible || !live || paused) return;
+    let stop = false;
+    const tick = () => { if (!stop) void loadConns(); };
+    tick();
+    const h = window.setInterval(tick, 2000);
+    return () => { stop = true; clearInterval(h); };
+  }, [visible, live, paused, loadConns]);
+
   const list = useMemo(() => (paused && frozen ? frozen : (conns ?? [])), [paused, frozen, conns]);
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -142,6 +136,7 @@ export default function Connections() {
       || c.rule.toLowerCase().includes(needle));
   }, [list, q]);
   const { up, down } = useMemo(() => filtered.reduce((a, c) => ({ up: a.up + c.up, down: a.down + c.down }), { up: 0, down: 0 }), [filtered]);
+
   const togglePause = () => {
     if (!paused) {
       setFrozen(conns ?? []);
@@ -153,48 +148,48 @@ export default function Connections() {
     }
   };
   const all = async () => {
-    if (await askConfirm('会断开这台电脑上所有正在进行的连接（网页、下载、游戏都会掉线），隧道本身保持连接。', '全部断开')) {
+    if (await askConfirm('会断开这台电脑上所有正在进行的连接（网页、下载、游戏都会掉线），隧道本身保持连接。', '全部断开', { danger: true })) {
       await closeAllConns();
     }
   };
-  return (
-    <div className="flex flex-col gap-3 pb-4">
-      <div className="flex h-9 items-center justify-between gap-3">
-        <h1 className="page-title">应用连接</h1>
-        {live && (
-          <div className="flex items-center gap-2">
-            <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜索主机 / 进程 / 出口…" aria-label="过滤连接"
-              className="fld h-7 w-44 px-2 text-[12px] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" />
-            <button type="button" onClick={togglePause} className="btn h-7 text-[12px]" data-testid="conns-pause">
-              {paused ? '继续刷新' : '暂停'}
-            </button>
-            {list.length > 0 && (
-              <button type="button" onClick={() => void all()} className="btn h-7 text-[12px]" data-testid="close-all-conns">全部断开</button>
-            )}
-          </div>
-        )}
-      </div>
 
-      <p className="text-[12px] text-[var(--muted)]">查看应用连接，为选中的连接设置分流规则，或断开不需要的请求。</p>
+  return (
+    <div className="flex flex-col gap-[var(--sp-3)] pb-4">
+      {!embedded && <h1 className="page-title">应用连接</h1>}
       {!live ? (
-        <Panel><div className="py-8 text-center text-[13px] text-[var(--muted)]" data-testid="conns-off">连接 ofVPN 后，这里会显示它记录的应用请求。</div></Panel>
+        <Section>
+          <Empty title="尚未连接" text="连接 ofVPN 后，这里会实时显示各应用的网络连接，方便快速添加分流规则。" />
+        </Section>
       ) : (
-        <Panel title={filtered.length ? `${filtered.length}${filtered.length !== list.length ? `/${list.length}` : ''} 条连接 · 共 ${fmtBytes(up + down)}` : '连接'}
-          right={filtered.length ? <span className="tnum text-[11.5px] text-[var(--muted)]">{paused ? '已暂停 · ' : ''}↑ {fmtBytes(up)} · ↓ {fmtBytes(down)}</span> : undefined}>
+        <Section
+          title={filtered.length ? `${filtered.length}${filtered.length !== list.length ? `/${list.length}` : ''} 条活跃连接 · 共 ${fmtBytes(up + down)}` : '活跃连接'}
+          hint={filtered.length ? `${paused ? '已暂停刷新 · ' : '每 2 秒自动更新 · '}↑ ${fmtBytes(up)} · ↓ ${fmtBytes(down)}` : '查看应用连接，为其设置分流规则或断开单个请求'}
+          actions={
+            <div className="flex items-center gap-2">
+              <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜索主机 / 进程…" aria-label="过滤连接"
+                className="fld h-[28px] w-44 px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
+              <button type="button" onClick={togglePause} className="btn btn-sm" data-testid="conns-pause">
+                {paused ? '继续刷新' : '暂停'}
+              </button>
+              {list.length > 0 && (
+                <button type="button" onClick={() => void all()} className="btn btn-sm" data-testid="close-all-conns">全部断开</button>
+              )}
+            </div>
+          }>
           {connsErr ? (
-            <div className="py-6 text-center text-[12.5px] text-[var(--bad)]" data-testid="conns-error">{connsErr}</div>
+            <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--bad)]" data-testid="conns-error">{connsErr}</div>
           ) : filtered.length === 0 ? (
-            <div className="py-8 text-center text-[13px] text-[var(--muted)]" data-testid="conns-empty">
+            <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="conns-empty">
               {q.trim() ? '没有匹配当前筛选条件的连接。' : '现在没有活动的连接。打开一个网页试试。'}
             </div>
           ) : (
             <div>{filtered.map(c => <Row key={c.id} c={c} onClose={id => void closeConn(id)} onRule={setRuleTargets} />)}</div>
           )}
-        </Panel>
+        </Section>
       )}
       {ruleTargets && <ConnectionRuleDialog targets={ruleTargets} onClose={() => setRuleTargets(null)} />}
-      <div className="px-0.5 text-[11.5px] leading-relaxed text-[var(--muted)]">
-        {paused ? '列表已暂停，可从容点击「分流」或「断开」；点「继续刷新」恢复实时更新。' : '每 2 秒更新。结束连接会中断对应请求，ofVPN 保持连接；应用可能自行重连。'}
+      <div className="px-0.5 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+        {paused ? '列表已暂停，可从容点击「分流」或「断开」；点「继续刷新」恢复实时更新。' : '断开单条连接只中断对应请求，不会断开 ofVPN 隧道。'}
       </div>
     </div>
   );

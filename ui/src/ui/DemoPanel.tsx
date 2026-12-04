@@ -3,7 +3,7 @@ import { useApp, type Conn, type Page, type View } from '../store';
 
 function DemoBtn({ on, children, onClick }: { on?: boolean; children: React.ReactNode; onClick: () => void }) {
   return (
-    <button onClick={onClick} className={`h-7 rounded-md px-2 text-[12px] ${on ? 'bg-[var(--text)] text-[var(--bg)]' : 'bg-[var(--sel)] hover:bg-[var(--line2)]'}`}>{children}</button>
+    <button onClick={onClick} className={`h-7 rounded-md px-2 text-[length:var(--fs-caption)] ${on ? 'bg-[var(--text)] text-[var(--bg)]' : 'bg-[var(--sel)] hover:bg-[var(--line2)]'}`}>{children}</button>
   );
 }
 
@@ -19,7 +19,7 @@ export function DemoPanel() {
     <div className="fixed bottom-3 left-3 z-[1000] text-[var(--text)]">
       {open ? (
         <div className="w-[300px] rounded-xl border border-[var(--line2)] bg-[var(--elevated)] p-3 shadow-[0_12px_40px_-12px_rgba(0,0,0,0.45)]">
-          <div className="mb-2 flex items-center justify-between text-[12px] font-semibold">
+          <div className="mb-2 flex items-center justify-between text-[length:var(--fs-caption)] font-semibold">
             <span>演示面板 <span className="font-normal text-[var(--muted)]">· 仅原型</span></span>
             <button onClick={() => setOpen(false)} className="text-[var(--muted)] hover:text-[var(--text)]">收起</button>
           </div>
@@ -28,7 +28,7 @@ export function DemoPanel() {
             ['页面', pages.map(([p, l]) => <DemoBtn key={p} on={s.page === p && s.view === 'main'} onClick={() => { s.setView('main'); s.setPage(p); }}>{l}</DemoBtn>)],
             ['连接', conns.map(([c, l]) => <DemoBtn key={c} on={s.conn === c} onClick={() => (c === 'connecting' ? s.connect() : c === 'down' ? s.allDown() : s.setConn(c))}>{l}</DemoBtn>)],
             ['主题', (['system', 'light', 'dark'] as const).map(m => <DemoBtn key={m} on={s.themeMode === m} onClick={() => s.setThemeMode(m)}>{m === 'system' ? '跟随系统' : m === 'light' ? '浅色' : '深色'}</DemoBtn>)],
-            ['界面风格', (['win11', 'classic'] as const).map(m => <DemoBtn key={m} on={s.uiStyle === m} onClick={() => s.setUiStyle(m)}>{m === 'win11' ? 'Windows 11' : '经典（v5）'}</DemoBtn>)],
+            ['外观体系', (['classic', 'win11'] as const).map(m => <DemoBtn key={m} on={s.uiStyle === m} onClick={() => s.setUiStyle(m)}>{m === 'classic' ? 'Apple 风格' : 'Windows 11'}</DemoBtn>)],
             ['事件', [
               <DemoBtn key="t" onClick={() => { s.setView('main'); s.setPage('nodes'); s.runTest(); }}>测速</DemoBtn>,
               <DemoBtn key="k" onClick={() => s.toast({ title: '有 1 条线路这次用不了，已略过', description: '需要更新 ofVPN 才能用这条线路', tone: 'warn' })}>线路略过</DemoBtn>,
@@ -38,13 +38,13 @@ export function DemoPanel() {
             ]],
           ].map(([k, v]) => (
             <div key={k as string} className="mb-1.5 flex items-start gap-2">
-              <span className="w-8 shrink-0 pt-1.5 text-[11.5px] text-[var(--muted)]">{k}</span>
+              <span className="w-8 shrink-0 pt-1.5 text-[length:var(--fs-caption)] text-[var(--muted)]">{k}</span>
               <div className="flex flex-wrap gap-1">{v}</div>
             </div>
           ))}
         </div>
       ) : (
-        <button onClick={() => setOpen(true)} className="h-8 rounded-full border border-[var(--line2)] bg-[var(--elevated)] px-3 text-[12px] text-[var(--muted)] shadow-sm hover:text-[var(--text)]">演示面板</button>
+        <button onClick={() => setOpen(true)} className="h-8 rounded-full border border-[var(--line2)] bg-[var(--elevated)] px-3 text-[length:var(--fs-caption)] text-[var(--muted)] shadow-sm hover:text-[var(--text)]">演示面板</button>
       )}
     </div>
   );

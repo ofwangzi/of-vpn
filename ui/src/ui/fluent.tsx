@@ -1,7 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, IS_MOCK, type Chrome } from '../backend';
-import SquishSwitch from '../components/rb/SquishSwitch/SquishSwitch';
-import { useApp } from '../store';
 
 const DEFAULT_CHROME: Chrome = {
   backdrop: IS_MOCK ? 'mica' : 'solid',
@@ -13,10 +11,10 @@ function applyChrome(c: Chrome) {
   const r = document.documentElement;
   r.style.setProperty('--accent-light', c.accentLight);
   r.style.setProperty('--accent-dark', c.accentDark);
-  r.dataset.backdrop = r.dataset.style === 'classic' ? 'solid' : c.backdrop;
+  r.dataset.backdrop = r.dataset.style === 'win11' ? c.backdrop : 'solid';
 }
 
-/** Loads system accent + backdrop, disables the browser context menu on chrome, hosts the Fluent menu. */
+/** Loads system accent + backdrop, disables the browser context menu on chrome, hosts custom copy menu. */
 export function ChromeHost() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: { label: string; action: () => void }[] } | null>(null);
   useEffect(() => {
@@ -70,8 +68,8 @@ export function FluentSwitch({
   return (
     <button type="button" role="switch" aria-checked={checked} aria-label={label} disabled={disabled}
       data-on={checked || undefined} data-size={size === 'lg' ? 'lg' : undefined}
-      className="fluent-switch" onClick={() => onChange(!checked)}>
-      <span className="fluent-switch-thumb" />
+      className="app-switch" onClick={() => onChange(!checked)}>
+      <span className="app-switch-thumb" />
     </button>
   );
 }
@@ -80,27 +78,11 @@ export function Copyable({ text, label, children, className }: { text: string; l
   return <span data-copy={text} data-copy-label={label} data-selectable className={className}>{children}</span>;
 }
 
-
-/** Fluent toggle in Windows 11 style; the v5 squish switch in classic style. */
+/** 统一开关控件：样式和动效曲线由当前设计体系（Apple / Fluent 2）的 CSS Token 驱动。 */
 export function StyleSwitch({
   checked, onChange, disabled, label, size = 'sm',
 }: {
   checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string; size?: 'sm' | 'lg';
 }) {
-  const { uiStyle, t } = useApp();
-  if (uiStyle === 'classic') {
-    const lg = size === 'lg';
-    return (
-      <SquishSwitch
-        checked={checked}
-        onChange={onChange}
-        disabled={disabled}
-        width={lg ? 52 : 38} height={lg ? 28 : 22} radius={lg ? 14 : 11}
-        speed={60} stretch={lg ? 28 : 24} hoverScale={1.03} colorDuration={240}
-        trackColor={t.track} trackOnColor={t.trackOn} thumbColor={t.elevated} thumbOnColor={t.bg}
-        ariaLabel={label}
-      />
-    );
-  }
   return <FluentSwitch checked={checked} onChange={onChange} disabled={disabled} label={label} size={size} />;
 }

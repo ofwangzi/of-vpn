@@ -13,43 +13,55 @@ const ARC: Record<Mode, Record<OrbState, string>> = {
   light: { off: 'rgba(26,25,22,0.3)', connecting: '#5B47D6', on: '#138A78', testing: '#1F6FB0', down: 'rgba(26,25,22,0.38)' },
 };
 
-export function WorldMap({ width, state, mode, exitGeo, exitLabel, nodeKey, labels = true, dotR = 1.35 }: {
+export function WorldMap({ width, state, mode, exitGeo, exitLabel, nodeKey, labels = true, dotR = 1.35, band, cover }: {
   width: number; state: OrbState; mode: Mode; exitGeo: [number, number]; exitLabel: string; nodeKey: string; labels?: boolean; dotR?: number;
+  /** 标记与弧线必须落在 [top, bottom] 这条净空带里（地图坐标）。超出时整张地图上移。 */
+  band?: { top: number; bottom: number };
+  /** 地图底部至少要铺到这里（地图坐标），限制上移量，避免容器底部露白。 */
+  cover?: number;
 }) {
   const H = width / ASPECT;
   const dots = useMemo(() => DOTS.map(([x, y]) => `M${(x * width).toFixed(1)} ${(y * H).toFixed(1)}h0`).join(''), [width, H]);
   const [hx, hy] = project(...HOME_GEO).map((v, i) => v * (i ? H : width)) as [number, number];
   const [ex, ey] = project(...exitGeo).map((v, i) => v * (i ? H : width)) as [number, number];
   const dist = Math.hypot(ex - hx, ey - hy);
-  const cx = (hx + ex) / 2, cy = Math.min(hy, ey) - Math.max(18, dist * 0.28);
+  // 整张地图上移，让两个端点都落在净空带里；上移量不能超过 cover，否则容器底部会露白
+  const need = band ? Math.min(0, band.bottom - Math.max(hy, ey)) : 0;
+  const shift = cover === undefined ? need : Math.max(need, cover - H);
+  // 弧顶不能顶出容器上沿：0.28 的系数在 168px 高的首页英雄区里会把弧顶推到 y<0 被裁掉
+  const arcH = Math.max(18, dist * 0.2);
+  const arc = band ? Math.min(arcH, Math.max(18, band.bottom - band.top - 14)) : arcH;
+  const cx = (hx + ex) / 2, cy = Math.min(hy, ey) - arc;
   const arcPath = `M${hx} ${hy} Q${cx} ${cy} ${ex} ${ey}`;
   const showArc = state !== 'off';
   const down = state === 'down';
-  const arc = ARC[mode][state];
+  const arcColor = ARC[mode][state];
   const anchorEnd = ex > width - 110;
   const labelAbove = ey > H - 90;
   return (
     <svg width={width} height={H} viewBox={`0 0 ${width} ${H}`} aria-hidden="true" className="pointer-events-none block">
-      <path d={dots} stroke={DOT[mode][state]} strokeWidth={dotR * 2} strokeLinecap="round" style={{ transition: 'stroke 300ms ease' }} />
-      {showArc && (
-        <path key={`${nodeKey}-${state}`} d={arcPath} pathLength={1} fill="none" stroke={arc} strokeWidth={1.6} strokeLinecap="round"
-          className={`pg-anim ${state === 'connecting' ? 'map-arc-flow' : down ? '' : 'map-arc-draw'}`}
-          strokeDasharray={down ? '0.018 0.03' : state === 'connecting' ? '0.25 0.75' : '1 1'} style={{ transition: 'stroke 300ms ease' }} />
-      )}
-      <circle cx={hx} cy={hy} r={3.2} fill={mode === 'dark' ? 'rgba(243,240,232,0.8)' : 'rgba(26,25,22,0.7)'} />
-      {labels && <text x={hx - 7} y={hy + 4} fontSize={10.5} textAnchor="end" fill="var(--muted)">本机</text>}
-      {showArc && (
-        <g className="pg-anim" style={{ transform: `translate(${ex}px, ${ey}px)`, transition: 'transform 300ms cubic-bezier(.2,.8,.2,1)' }}>
-          <circle r={11} fill={arc} opacity={0.16} className={state === 'connecting' ? 'map-ping' : ''} />
-          {down ? (
-            <path d="M-3.5 -3.5L3.5 3.5M3.5 -3.5L-3.5 3.5" stroke="var(--bad)" strokeWidth={1.8} strokeLinecap="round" />
-          ) : <circle r={4.2} fill={arc} />}
-          {labels && (
-            <text x={anchorEnd ? -10 : 10} y={labelAbove ? -10 : 4} fontSize={11} fontWeight={600} textAnchor={anchorEnd ? 'end' : 'start'}
-              fill={down ? 'var(--bad)' : 'var(--text)'}>{exitLabel}</text>
-          )}
-        </g>
-      )}
+      <g transform={`translate(0 ${shift.toFixed(1)})`}>
+        <path d={dots} stroke={DOT[mode][state]} strokeWidth={dotR * 2} strokeLinecap="round" style={{ transition: 'stroke 300ms ease' }} />
+        {showArc && (
+          <path key={`${nodeKey}-${state}`} d={arcPath} pathLength={1} fill="none" stroke={arcColor} strokeWidth={1.6} strokeLinecap="round"
+            className={`pg-anim ${state === 'connecting' ? 'map-arc-flow' : down ? '' : 'map-arc-draw'}`}
+            strokeDasharray={down ? '0.018 0.03' : state === 'connecting' ? '0.25 0.75' : '1 1'} style={{ transition: 'stroke 300ms ease' }} />
+        )}
+        <circle cx={hx} cy={hy} r={3.2} fill={mode === 'dark' ? 'rgba(243,240,232,0.8)' : 'rgba(26,25,22,0.7)'} />
+        {labels && <text x={hx - 7} y={hy + 4} fontSize={12} textAnchor="end" fill="var(--muted)">本机</text>}
+        {showArc && (
+          <g className="pg-anim" style={{ transform: `translate(${ex}px, ${ey}px)`, transition: 'transform 300ms cubic-bezier(.2,.8,.2,1)' }}>
+            <circle r={11} fill={arcColor} opacity={0.16} className={state === 'connecting' ? 'map-ping' : ''} />
+            {down ? (
+              <path d="M-3.5 -3.5L3.5 3.5M3.5 -3.5L-3.5 3.5" stroke="var(--bad)" strokeWidth={1.8} strokeLinecap="round" />
+            ) : <circle r={4.2} fill={arcColor} />}
+            {labels && (
+              <text x={anchorEnd ? -10 : 10} y={labelAbove ? -10 : 4} fontSize={12} fontWeight={600} textAnchor={anchorEnd ? 'end' : 'start'}
+                fill={down ? 'var(--bad)' : 'var(--text)'}>{exitLabel}</text>
+            )}
+          </g>
+        )}
+      </g>
     </svg>
   );
 }

@@ -13,7 +13,7 @@ import type { Profile } from '../backend';
 import { Tip } from '../ui/shared';
 import { Panel } from '../ui/Win';
 
-const MODE: Record<string, string> = { tun: 'TUN', proxy: '系统代理', both: 'TUN + 系统代理' };
+const MODE: Record<string, string> = { tun: '虚拟网卡', proxy: '仅系统代理', both: '两者都开' };
 
 /** One line of "what this profile actually switches". */
 function describe(p: Profile, sourceCount: number): string {
@@ -42,7 +42,7 @@ export function ProfilesPanel() {
     }
   };
   const apply = async (p: Profile) => {
-    if (live && !(await askConfirm('切换方案会重启内核，当前连接会断一下。', '切换'))) return;
+    if (live && !(await askConfirm('切换方案会重新应用连接组件，当前连接会短暂停顿一下。', '切换'))) return;
     setApplying(p.id);
     // 后端同步等内核应用完成才返回：这条"已切换"现在与事实一致
     const ok = await applyProfile(p.id);
@@ -67,7 +67,7 @@ export function ProfilesPanel() {
   return (
     <Panel title="配置方案" right={
       profiles.length
-        ? <span className="text-[11.5px] text-[var(--muted)]" data-testid="profile-current">
+        ? <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="profile-current">
             {current ? `当前：${current.name}` : '当前：已修改'}
           </span>
         : undefined
@@ -83,33 +83,33 @@ export function ProfilesPanel() {
                     {editing === p.id ? (
                       <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} aria-label="方案名字"
                         onKeyDown={e => { if (e.key === 'Enter') void rename(p); if (e.key === 'Escape') setEditing(null); }}
-                        className="fld h-7 w-40 px-2 text-[13px] text-[var(--text)] outline-none" />
+                        className="fld h-7 w-40 px-2 text-[length:var(--fs-caption)] text-[var(--text)] outline-none" />
                     ) : (
                       <span className="truncate text-[length:var(--fs-body)]" title={p.name}>{p.name}</span>
                     )}
-                    {on && <span className="shrink-0 rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">当前</span>}
+                    {on && <span className="shrink-0 rounded-[4px] border border-[var(--line2)] px-1 text-[length:var(--fs-caption)] text-[var(--muted)]">当前</span>}
                   </div>
-                  <div className="mt-0.5 truncate text-[11.5px] text-[var(--muted)]">{describe(p, sources.length)}</div>
+                  <div className="mt-0.5 truncate text-[length:var(--fs-caption)] text-[var(--muted)]">{describe(p, sources.length)}</div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2.5">
                   {editing === p.id ? (
                     <>
-                      <button type="button" onClick={() => void rename(p)} className="btn h-7 px-2 text-[12px]">保存</button>
-                      <button type="button" onClick={() => setEditing(null)} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">取消</button>
+                      <button type="button" onClick={() => void rename(p)} className="btn btn-sm">保存</button>
+                      <button type="button" onClick={() => setEditing(null)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">取消</button>
                     </>
                   ) : (
                     <>
                       {!on && (
                         <Tip content="用这个方案里的订阅、线路、规则和模式">
                           <button type="button" onClick={() => void apply(p)} disabled={applying !== null}
-                            className="btn-accent h-7 px-2 text-[12px] disabled:opacity-60">{applying === p.id ? '切换中…' : '切换'}</button>
+                            className="btn-accent btn-sm disabled:opacity-60">{applying === p.id ? '切换中…' : '切换'}</button>
                         </Tip>
                       )}
                       <Tip content="把现在的设置存回这个方案（覆盖旧快照）">
-                        <button type="button" onClick={() => void overwrite(p)} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">更新</button>
+                        <button type="button" onClick={() => void overwrite(p)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">更新</button>
                       </Tip>
-                      <button type="button" onClick={() => { setEditing(p.id); setDraft(p.name); }} className="text-[12px] text-[var(--muted)] hover:text-[var(--text)]">改名</button>
-                      <button type="button" onClick={() => void remove(p)} className="text-[12px] text-[var(--muted)] hover:text-[var(--bad)]">删除</button>
+                      <button type="button" onClick={() => { setEditing(p.id); setDraft(p.name); }} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">改名</button>
+                      <button type="button" onClick={() => void remove(p)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--bad)]">删除</button>
                     </>
                   )}
                 </div>
@@ -122,11 +122,11 @@ export function ProfilesPanel() {
       <div className={`flex items-center gap-2 py-1 ${profiles.length ? 'border-t border-[var(--line)] pt-2' : ''}`}>
         <input value={name} onChange={e => setName(e.target.value)} placeholder="给现在这套设置起个名字" aria-label="新方案名字"
           maxLength={40} onKeyDown={e => { if (e.key === 'Enter') void save(); }}
-          className="fld h-8 min-w-0 flex-1 px-2.5 text-[13px] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" />
+          className="fld h-8 min-w-0 flex-1 px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" />
         <button type="button" onClick={() => void save()} disabled={!name.trim()} data-testid="save-profile"
-          className="btn h-8 shrink-0 text-[12px] disabled:opacity-40">保存当前设置</button>
+          className="btn shrink-0 text-[length:var(--fs-caption)] disabled:opacity-40">保存当前设置</button>
       </div>
-      <div className="px-0.5 pt-1 text-[11.5px] leading-relaxed text-[var(--muted)]">
+      <div className="px-0.5 pt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
         方案只记「启用哪些订阅 + 用哪条线路 + 分流规则 + 接管方式 + DNS」，订阅本身只存一份，几个方案可以共用。
       </div>
     </Panel>

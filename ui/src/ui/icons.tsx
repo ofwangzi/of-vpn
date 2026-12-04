@@ -17,3 +17,7 @@ export const IAppearance = () => <svg viewBox="0 0 24 24" width="17" height="17"
 export const ISliders = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M4 8h16M4 16h16" /><circle cx="9" cy="8" r="2.2" fill="var(--surface)" /><circle cx="15" cy="16" r="2.2" fill="var(--surface)" /></svg>;
 export const IUp = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 19V5M6 11l6-6 6 6" /></svg>;
 export const IDown = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 5v14M6 13l6 6 6-6" /></svg>;
+// 关于：圆圈里的 i
+export const IInfo = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><circle cx="12" cy="12" r="9" /><path d="M12 11v5.5M12 7.6v.1" /></svg>;
+// 重置：逆时针回到起点
+export const IReset = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M4 12a8 8 0 1 0 2.6-5.9" /><path d="M4 4.5V9h4.5" /></svg>;
