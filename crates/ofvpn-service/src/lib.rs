@@ -15,6 +15,7 @@ pub mod acl;
 pub mod conns;
 pub mod fwplan;
 pub mod logging;
+pub mod proxy_cleanup;
 pub mod server;
 pub mod supervisor;
 mod policy;

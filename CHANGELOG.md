@@ -4,6 +4,16 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.4.3] - 2026-12-04
+
+### Fixed
+
+- **策略组回退严格匹配真实生效成员并校验切换结果。** `singbox::generate` 与 `ClashClient::group_members` 同步实际进入内核的成员列表，顺序回退跳过当轮未生效节点；自动切换严格校验 `clash.select` 返回值，失败时不伪造已切换状态、不计入 failover 也不误发成功提示。
+- **待确认切换自动失效与合法性校验。** 修改路由策略组或更新订阅源后立即清理旧的待确认弹窗与计数；`confirm_group_switch` 在执行前后复核组存在性、连接状态与成员范围，拒绝切换时仅在原成员有效且通过 `rules::validate` 时写入 `manual_member`。
+- **过肩 UAC 跨用户卸载兜底清理。** `ofvpn-service.exe uninstall` 在移除服务前读取已保存的 `OwnerSid`，通过 `HKEY_USERS\<OwnerSid>` 清理原桌面用户的自启项与仅属 `ofVPN` 特征的残留系统代理设置及 `DefaultConnectionSettings`。
+- **网络恢复防抖补齐尾随复核。** `on_network_or_power_resume` 改为 leading + trailing 防抖机制，确保 3 秒窗口内因 IPv6 RA 慢收敛触发的尾随通知不再被静默丢弃。
+- **诊断导出脱敏与系统代理隔离恢复。** 增强 `redact_diagnostic_text` 以覆盖 JSON 引号（`{"password": "..."}`）、空白分隔及 `is` 连接的敏感凭据键值；`SysProxy::restore` 发现第三方改写代理时将原快照隔离转存至 `sysproxy-backup.displaced.json`，避免失去原 PAC/代理配置且不破坏 `pending()` 语义。
+
 ## [0.4.2] - 2026-12-04
 
 ### Fixed

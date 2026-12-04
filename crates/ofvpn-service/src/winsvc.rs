@@ -28,7 +28,7 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ProgressInvokeNever, TreeSetNamedSecurityInfoW,
     SDDL_REVISION_1, SE_FILE_OBJECT, TREE_SEC_INFO_RESET,
@@ -37,7 +37,10 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR,
 };
-use windows_sys::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY, HKEY_LOCAL_MACHINE,
+    HKEY_USERS, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
 
 pub use ofvpn_core::ipc::{
     INSTALL_EXIT_ACL as EXIT_ACL, INSTALL_EXIT_LOCATION as EXIT_LOCATION, INSTALL_EXIT_OWNER_BUSY as EXIT_OWNER_BUSY,
@@ -537,6 +540,8 @@ fn profiles_dir() -> Option<PathBuf> {
 }
 
 pub fn uninstall() -> Result<(), InstallError> {
+    // 服务删除后 Parameters\OwnerSid 也会随之被删除，因此必须提前读取原桌面用户的 SID。
+    let owner_sid = read_owner_sid().ok().filter(|s| valid_sid(s));
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let svc = match mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS) {
         Ok(svc) => Some(svc),
@@ -564,7 +569,154 @@ pub fn uninstall() -> Result<(), InstallError> {
     if let Some(svc) = svc {
         svc.delete()?;
     }
+    if let Some(sid) = owner_sid.as_deref() {
+        cleanup_owner_user_state(sid);
+    }
     Ok(())
+}
+
+fn hku_read_dword(subkey: &str, name: &str) -> Option<u32> {
+    let mut val: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_USERS,
+            wide(subkey).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut val as *mut u32 as _,
+            &mut len,
+        )
+    };
+    (rc == ERROR_SUCCESS).then_some(val)
+}
+
+fn hku_read_sz(subkey: &str, name: &str) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_USERS,
+            wide(subkey).as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as _,
+            &mut len,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let n = (len as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn hku_read_binary(subkey: &str, name: &str) -> Option<Vec<u8>> {
+    let mut len: u32 = 0;
+    let sk = wide(subkey);
+    let nm = wide(name);
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_USERS,
+            sk.as_ptr(),
+            nm.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    if rc != ERROR_SUCCESS || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_USERS,
+            sk.as_ptr(),
+            nm.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as _,
+            &mut len,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    buf.truncate(len as usize);
+    Some(buf)
+}
+
+fn hku_delete_value(subkey: &str, name: &str) {
+    let mut key: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_USERS, wide(subkey).as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+    if rc != ERROR_SUCCESS {
+        return;
+    }
+    let del_rc = unsafe { RegDeleteValueW(key, wide(name).as_ptr()) };
+    if del_rc != ERROR_SUCCESS && del_rc != ERROR_FILE_NOT_FOUND {
+        log::warn!("failed to delete HKU\\{subkey}\\{name}: win32={del_rc}");
+    }
+    unsafe { RegCloseKey(key) };
+}
+
+/// 在管理员“过肩 UAC”跨用户卸载场景下，清理 `HKU\<OwnerSid>` 下原桌面用户的开机自启项与
+/// 明确属于 ofVPN 的残留系统代理配置（best-effort，不阻塞卸载主流程）。
+fn cleanup_owner_user_state(owner_sid: &str) {
+    let run_key = format!(r"{owner_sid}\Software\Microsoft\Windows\CurrentVersion\Run");
+    hku_delete_value(&run_key, "ofVPN");
+
+    let inet_key = format!(r"{owner_sid}\Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let enable = hku_read_dword(&inet_key, "ProxyEnable").unwrap_or(0);
+    let server = hku_read_sz(&inet_key, "ProxyServer");
+    let bypass = hku_read_sz(&inet_key, "ProxyOverride");
+    let pac_url = hku_read_sz(&inet_key, "AutoConfigURL");
+    if !crate::proxy_cleanup::is_ofvpn_proxy_settings(
+        enable,
+        server.as_deref(),
+        bypass.as_deref(),
+        pac_url.as_deref(),
+    ) {
+        return;
+    }
+    let zero: u32 = 0;
+    let rc = unsafe {
+        RegSetKeyValueW(
+            HKEY_USERS,
+            wide(&inet_key).as_ptr(),
+            wide("ProxyEnable").as_ptr(),
+            REG_DWORD,
+            &zero as *const u32 as _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        log::warn!("failed to reset HKU\\{inet_key}\\ProxyEnable: win32={rc}");
+    }
+    hku_delete_value(&inet_key, "ProxyServer");
+    hku_delete_value(&inet_key, "ProxyOverride");
+
+    let conn_key = format!(r"{inet_key}\Connections");
+    if let Some(blob) = hku_read_binary(&conn_key, "DefaultConnectionSettings") {
+        if let Some(patched) = crate::proxy_cleanup::clear_default_connection_settings_proxy_flag(&blob) {
+            let rc = unsafe {
+                RegSetKeyValueW(
+                    HKEY_USERS,
+                    wide(&conn_key).as_ptr(),
+                    wide("DefaultConnectionSettings").as_ptr(),
+                    REG_BINARY,
+                    patched.as_ptr() as _,
+                    patched.len() as u32,
+                )
+            };
+            if rc != ERROR_SUCCESS {
+                log::warn!("failed to update HKU\\{conn_key}\\DefaultConnectionSettings: win32={rc}");
+            }
+        }
+    }
 }
 
 define_windows_service!(ffi_service_main, service_main);
