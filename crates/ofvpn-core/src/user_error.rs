@@ -144,6 +144,13 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "NO_LINK", msg: "这个链接已经处理过了" },
     ErrorSpec { code: "IMPORT_TOO_LARGE", msg: "这个订阅太大了（超过 4 MB），请用订阅链接而不是整份内容" },
     ErrorSpec { code: "BACKUP_WRITE", msg: "备份没能写到磁盘，请检查磁盘空间" },
+    ErrorSpec { code: "UPDATE_CHECK_FAILED", msg: "检查更新失败，请检查网络或稍后重试" },
+    ErrorSpec { code: "UPDATE_SIG_INVALID", msg: "安装包安全校验未通过，为保护安全已拒绝更新" },
+    ErrorSpec { code: "UPDATE_DOWNLOAD_FAILED", msg: "更新安装包下载失败，请检查网络后重试" },
+    ErrorSpec { code: "UPDATE_NOT_READY", msg: "安装包尚未准备就绪，请先检查并下载更新" },
+    ErrorSpec { code: "UPDATE_DISCONNECT_FAILED", msg: "安装更新前无法自动断开当前连接，请先手动断开再重试" },
+    ErrorSpec { code: "UPDATE_INSTALL_FAILED", msg: "没能启动安装程序，请前往发布页手动下载安装" },
+    ErrorSpec { code: "OPEN_URL_FAILED", msg: "无法打开浏览器链接，请稍后再试" },
     ErrorSpec { code: "UNKNOWN", msg: "出了点问题，请再试一次" },
 ];
 

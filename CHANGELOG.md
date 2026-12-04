@@ -4,6 +4,13 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.4.4] - 2026-12-04
+
+### Added
+
+- **应用内安全自动更新引擎（`ofvpn-client::updater` + CI 签名）。** 支持多源回退拉取 `latest.json` 并通过内置 Ed25519 公钥（对应发布流水线 Secret `OFVPN_UPDATE_SIGNING_KEY`）严格验签；启动 15 秒后及后台每 24 小时静默检查一次更新，发现新版本后亮起提示红点并自动在后台流式下载、校验 SHA-256 与文件大小；用户安装前二次核验签名与磁盘摘要，并在确认彻底断开连接且服务放行后再以 `/UPDATE` 启动安装程序（支持在设置中通过 `autoCheckUpdate` 与 `skippedUpdateVersion` 控制自动检查与跳过版本）。
+- **帮助与反馈一键上报后端支持。** 新增 `open_feedback_issue` 与 `open_release_page` 命令及平台外链白名单校验（仅限 `https://github.com/ofwangzi/of-vpn`）；自动组装脱敏环境摘要（客户端版本、内核版本、系统架构、接管模式、服务状态等，绝不携带订阅地址、节点名称、服务器地址或密钥）预填至 GitHub New Issue。
+
 ## [0.4.3] - 2026-12-04
 
 ### Fixed

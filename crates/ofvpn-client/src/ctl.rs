@@ -23,6 +23,7 @@ use ofvpn_core::secrets::{keys, Secret, SecretStore};
 use ofvpn_core::singbox::{generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
 use ofvpn_core::traffic::{Mode, TrafficSettings};
 use crate::sysproxy::SysProxy;
+use crate::updater;
 use ofvpn_core::subscription::{self, Format, ParseReport, UserInfo};
 use ofvpn_core::user_error::{self, UserError};
 use ofvpn_core::version::CoreVersion;
@@ -470,6 +471,8 @@ pub struct AppState {
     /// Foreign DoH is unreachable and no pin exists: the user must consent to disclosed
     /// domestic resolution of node names (once) before this connect can proceed.
     pub dns_fallback_offer: Option<DnsFallbackOffer>,
+    /// 客户端应用更新状态（静默/手动检查、后台预下载、红点提示与就绪安装包路径）。
+    pub update: updater::UiUpdateState,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -589,6 +592,10 @@ struct Inner {
     last_net_resume: Option<Instant>,
     /// 防抖窗口内被抑制的最近一次恢复事件原因，窗口结束后补做一次尾随复核。
     net_resume_trailing: Option<String>,
+    /// 应用内更新状态、已验签的远端清单以及可中止的后台下载取消标志。
+    update: updater::UiUpdateState,
+    update_manifest: Option<updater::UpdateManifest>,
+    update_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Inner {
@@ -635,10 +642,22 @@ pub struct Ctl {
     tun_conflict_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// 网络/休眠恢复防抖窗口（默认 3 秒，测试可覆写）。
     net_resume_debounce: Duration,
+    /// 更新源列表（默认 GitHub Releases，后续可按序加入自建/R2 镜像），支持多源回退。
+    update_endpoints: Vec<String>,
+    /// 内置 Ed25519 公钥（64 位 hex），测试可注入测试公钥。
+    update_pubkey_hex: String,
+    /// 仅单测允许回环 HTTP 更新源，生产环境强制仅 HTTPS。
+    update_allow_http_loopback: bool,
+    /// 测试注入的安装包启动器；生产环境为 None，调用 `platform::launch_installer_update`。
+    update_installer_launcher: Option<InstallerLauncher>,
+    /// 测试注入的外链打开器；生产环境为 None，调用 `platform::open_external_url`。
+    external_url_opener: Option<ExternalUrlOpener>,
 }
 
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
 pub type SubFetcher = Arc<dyn Fn(&Secret, Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> + Send + Sync>;
+type InstallerLauncher = Arc<dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync>;
+type ExternalUrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 fn mask_url(u: &str) -> String {
     match url::Url::parse(u) {
@@ -747,6 +766,7 @@ impl Ctl {
         let stats = Stats::load(&paths.config_dir.join("stats.json"));
         let isp_has_password = secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
         let has_upload_key = secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
+        let last_update_check_at = settings.last_update_check_at;
         let ctl = Ctl {
             connection_ops: Arc::new(Mutex::new(())),
             data_ops: Arc::new(Mutex::new(())),
@@ -760,6 +780,7 @@ impl Ctl {
                 service: "unknown".into(),
                 isp_has_password,
                 has_upload_key,
+                update: updater::UiUpdateState { last_checked_at: last_update_check_at, ..Default::default() },
                 ..Default::default()
             })),
             sink,
@@ -773,6 +794,11 @@ impl Ctl {
             sub_fetcher: None,
             tun_conflict_probe: if cfg!(test) { Some(Arc::new(|| None)) } else { None },
             net_resume_debounce: Duration::from_secs(3),
+            update_endpoints: updater::DEFAULT_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
+            update_pubkey_hex: updater::DEFAULT_PUBLIC_KEY_HEX.into(),
+            update_allow_http_loopback: false,
+            update_installer_launcher: None,
+            external_url_opener: None,
         };
         ctl.load_cached();
         ctl
@@ -857,6 +883,23 @@ impl Ctl {
     #[cfg(test)]
     pub(crate) fn set_net_resume_debounce(&mut self, d: Duration) {
         self.net_resume_debounce = d;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_update_config(&mut self, endpoints: Vec<String>, pubkey_hex: String, allow_http_loopback: bool) {
+        self.update_endpoints = endpoints;
+        self.update_pubkey_hex = pubkey_hex;
+        self.update_allow_http_loopback = allow_http_loopback;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_update_installer_launcher(&mut self, f: impl Fn(&std::path::Path) -> Result<(), String> + Send + Sync + 'static) {
+        self.update_installer_launcher = Some(Arc::new(f));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_external_url_opener(&mut self, f: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static) {
+        self.external_url_opener = Some(Arc::new(f));
     }
 
     /// 探测除 ofVPN 自身以外的活跃 TUN 虚拟网卡。
@@ -1360,6 +1403,7 @@ impl Ctl {
             group_status,
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
             dns_fallback_offer: g.dns_fallback_offer.clone(),
+            update: g.update.clone(),
         }
     }
 
@@ -2099,6 +2143,12 @@ impl Ctl {
                     .collect();
                 g.group_current.retain(|id, _| keep_ids.contains(id.as_str()));
                 g.group_available.retain(|id, _| keep_ids.contains(id.as_str()));
+            }
+            if old.skipped_update_version != new.skipped_update_version {
+                g.update.has_badge = g.update.latest_version.as_deref().is_some_and(|v| {
+                    matches!(g.update.status.as_str(), "available" | "downloading" | "ready")
+                        && new.skipped_update_version.as_deref() != Some(v)
+                });
             }
             g.settings = new.clone();
         }
@@ -4376,10 +4426,27 @@ impl Ctl {
             let connected = matches!(probe.lock().conn.as_str(), "on" | "down");
             std::thread::sleep(Duration::from_secs(if connected { 5 } else { 30 }));
         });
+        // 启动后延迟 15 秒检查一次是否到达 24 小时更新检查周期（静默检查 + 自动预下载，仅亮红点提示）
+        {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(15));
+                let due = {
+                    let g = me.lock();
+                    g.settings.auto_check_update
+                        && g.settings
+                            .last_update_check_at
+                            .is_none_or(|t| now_s().saturating_sub(t) >= updater::CHECK_INTERVAL_SECS)
+                };
+                if due {
+                    let _ = me.check_update(false);
+                }
+            });
+        }
         let me = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(600));
-            let (due_test, due_refresh) = {
+            let (due_test, due_refresh, due_update) = {
                 let g = me.lock();
                 let every = match g.settings.schedule.as_str() {
                     "daily" => Some(86_400),
@@ -4403,7 +4470,11 @@ impl Ctl {
                     g.settings.sources.iter().any(|m| {
                         m.origin == "url" && m.updated_at.is_none_or(|t| now_s().saturating_sub(t) >= 12 * 3600)
                     });
-                (due_test, due_refresh)
+                let due_update = g.settings.auto_check_update
+                    && g.settings
+                        .last_update_check_at
+                        .is_none_or(|t| now_s().saturating_sub(t) >= updater::CHECK_INTERVAL_SECS);
+                (due_test, due_refresh, due_update)
             };
             if due_refresh {
                 me.refresh_background();
@@ -4411,7 +4482,385 @@ impl Ctl {
             if due_test {
                 me.run_test();
             }
+            if due_update {
+                let _ = me.check_update(false);
+            }
         });
+    }
+
+    // ── 应用更新与帮助反馈 ──
+
+    fn update_agent(&self) -> ureq::Agent {
+        let via_proxy = {
+            let g = self.lock();
+            g.applied.as_ref().filter(|a| a.mode.system_proxy()).map(|a| a.proxy_port)
+        };
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .redirects(5);
+        if let Some(proxy) = via_proxy.and_then(|p| ureq::Proxy::new(format!("http://127.0.0.1:{p}")).ok()) {
+            builder = builder.proxy(proxy);
+        }
+        builder.build()
+    }
+
+    fn updates_dir(&self) -> PathBuf {
+        self.paths.config_dir.join("updates")
+    }
+
+    /// 检查更新：支持多源回退与 Ed25519 验签。发现新版本时亮起红点并自动后台预下载。
+    pub fn check_update(&self, manual: bool) -> Result<updater::UiUpdateState, UserError> {
+        {
+            let mut g = self.lock();
+            if g.update.status == "checking" {
+                return Ok(g.update.clone());
+            }
+            g.update.status = "checking".into();
+            g.update.error = None;
+        }
+        self.emit();
+
+        let agent = self.update_agent();
+        let manifest = match updater::fetch_manifest(
+            &agent,
+            &self.update_endpoints,
+            &self.update_pubkey_hex,
+            self.update_allow_http_loopback,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("update check failed: {e}");
+                let code_str = if e.contains("signature") { "UPDATE_SIG_INVALID" } else { "UPDATE_CHECK_FAILED" };
+                let u = code(code_str, e);
+                let mut g = self.lock();
+                if g.update.latest_version.is_some() && g.update.downloaded_path.is_some() {
+                    g.update.status = "ready".into();
+                } else {
+                    g.update.status = "error".into();
+                }
+                g.update.error = Some(u.msg.clone());
+                drop(g);
+                self.emit();
+                return if manual { Err(u) } else { Ok(self.lock().update.clone()) };
+            }
+        };
+
+        let checked_at = now_s();
+        let current_ver = self.lock().update.current_version.clone();
+        if !updater::is_newer(&manifest.version, &current_ver) {
+            let settings = {
+                let mut g = self.lock();
+                g.settings.last_update_check_at = Some(checked_at);
+                g.update = updater::UiUpdateState {
+                    status: "latest".into(),
+                    has_badge: false,
+                    current_version: current_ver.clone(),
+                    latest_version: None,
+                    notes: None,
+                    pub_date: None,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    downloaded_path: None,
+                    last_checked_at: Some(checked_at),
+                    error: None,
+                    release_url: updater::GITHUB_RELEASES_LATEST_URL.into(),
+                };
+                g.update_manifest = None;
+                g.settings.clone()
+            };
+            self.save_settings(&settings);
+            self.emit();
+            if manual {
+                self.toast("已是最新版本", Some(format!("当前版本 v{current_ver}")), "ok");
+            }
+            return Ok(self.lock().update.clone());
+        }
+
+        let candidate_path = self.updates_dir().join(updater::installer_filename(&manifest.version));
+        let already_verified = updater::verify_installer_before_exec(
+            &candidate_path,
+            &manifest,
+            &self.update_pubkey_hex,
+            self.update_allow_http_loopback,
+        )
+        .is_ok();
+
+        let (already_downloading, settings, state_now) = {
+            let mut g = self.lock();
+            g.settings.last_update_check_at = Some(checked_at);
+            let show_badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
+            let same_downloading =
+                g.update.status == "downloading" && g.update.latest_version.as_deref() == Some(manifest.version.as_str());
+            g.update.latest_version = Some(manifest.version.clone());
+            g.update.notes = (!manifest.notes.trim().is_empty()).then(|| manifest.notes.clone());
+            g.update.pub_date = (!manifest.pub_date.trim().is_empty()).then(|| manifest.pub_date.clone());
+            g.update.total_bytes = manifest.size;
+            g.update.last_checked_at = Some(checked_at);
+            g.update.error = None;
+            g.update.has_badge = show_badge;
+            g.update_manifest = Some(manifest.clone());
+
+            if already_verified {
+                g.update.status = "ready".into();
+                g.update.downloaded_bytes = manifest.size;
+                g.update.downloaded_path = Some(candidate_path.to_string_lossy().into_owned());
+            } else if !same_downloading {
+                g.update.status = "available".into();
+                g.update.downloaded_bytes = 0;
+                g.update.downloaded_path = None;
+            }
+            (same_downloading, g.settings.clone(), g.update.clone())
+        };
+        self.save_settings(&settings);
+        self.emit();
+
+        if !already_verified && !already_downloading {
+            self.spawn_update_download(manifest, manual);
+        } else if already_verified && manual {
+            self.toast(
+                "新版本已就绪",
+                Some(format!("v{} 已完成校验下载，可立即安装", state_now.latest_version.as_deref().unwrap_or(""))),
+                "ok",
+            );
+        }
+        Ok(self.lock().update.clone())
+    }
+
+    fn spawn_update_download(&self, manifest: updater::UpdateManifest, manual_feedback: bool) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = self.lock();
+            if let Some(prev) = g.update_cancel.replace(cancel.clone()) {
+                prev.store(true, Ordering::Relaxed);
+            }
+            g.update.status = "downloading".into();
+            g.update.downloaded_bytes = 0;
+            g.update.total_bytes = manifest.size;
+            g.update.downloaded_path = None;
+            g.update.error = None;
+            g.update.has_badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
+        }
+        self.emit();
+
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let agent = me.update_agent();
+            let dir = me.updates_dir();
+            let last_emitted = std::sync::atomic::AtomicU64::new(0);
+            let res = updater::download_and_verify(
+                &agent,
+                &manifest,
+                &dir,
+                &me.update_pubkey_hex,
+                me.update_allow_http_loopback,
+                &cancel,
+                |done, total| {
+                    let prev = last_emitted.load(Ordering::Relaxed);
+                    if done == total || done.saturating_sub(prev) >= 128 * 1024 {
+                        last_emitted.store(done, Ordering::Relaxed);
+                        {
+                            let mut g = me.lock();
+                            g.update.downloaded_bytes = done;
+                            g.update.total_bytes = total;
+                        }
+                        me.emit();
+                    }
+                },
+            );
+            match res {
+                Ok(path) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let notify = {
+                        let mut g = me.lock();
+                        if g.update_manifest.as_ref().is_some_and(|m| m.version != manifest.version) {
+                            return;
+                        }
+                        let badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
+                        g.update.status = "ready".into();
+                        g.update.downloaded_bytes = manifest.size;
+                        g.update.total_bytes = manifest.size;
+                        g.update.downloaded_path = Some(path.to_string_lossy().into_owned());
+                        g.update.error = None;
+                        g.update.has_badge = badge;
+                        badge
+                    };
+                    me.emit();
+                    if notify {
+                        me.toast(
+                            "发现新版本并已就绪",
+                            Some(format!("v{} 已自动下载并完成安全校验，可在「关于与帮助」中安装", manifest.version)),
+                            "ok",
+                        );
+                    }
+                }
+                Err(e) if e == "cancelled" => {
+                    let mut g = me.lock();
+                    if g.update.status == "downloading" {
+                        g.update.status = if g.update.latest_version.is_some() { "available" } else { "idle" }.into();
+                        g.update.downloaded_bytes = 0;
+                    }
+                    drop(g);
+                    me.emit();
+                }
+                Err(e) => {
+                    log::warn!("update download failed: {e}");
+                    let code_str = if e.contains("sha256") || e.contains("signature") {
+                        "UPDATE_SIG_INVALID"
+                    } else {
+                        "UPDATE_DOWNLOAD_FAILED"
+                    };
+                    let u = code(code_str, e);
+                    {
+                        let mut g = me.lock();
+                        g.update.status = "error".into();
+                        g.update.downloaded_bytes = 0;
+                        g.update.downloaded_path = None;
+                        g.update.error = Some(u.msg.clone());
+                    }
+                    me.emit();
+                    if manual_feedback {
+                        me.toast(&u.msg, None, "bad");
+                    }
+                }
+            }
+        });
+    }
+
+    /// 手动重试或继续下载当前已发现的更新包。
+    pub fn download_update(&self) -> Result<(), UserError> {
+        let manifest = self
+            .lock()
+            .update_manifest
+            .clone()
+            .ok_or_else(|| code("UPDATE_NOT_READY", "no update manifest available"))?;
+        self.spawn_update_download(manifest, true);
+        Ok(())
+    }
+
+    pub fn cancel_update_download(&self) {
+        if let Some(c) = self.lock().update_cancel.as_ref() {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 安装前二次校验摘要与签名 → 必要时安全断开连接并确认服务放行 → 拉起安装程序。
+    pub fn install_update(&self) -> Result<bool, UserError> {
+        let (manifest, path) = {
+            let g = self.lock();
+            let manifest = g
+                .update_manifest
+                .clone()
+                .ok_or_else(|| code("UPDATE_NOT_READY", "missing update manifest"))?;
+            let path = g
+                .update
+                .downloaded_path
+                .as_deref()
+                .map(PathBuf::from)
+                .ok_or_else(|| code("UPDATE_NOT_READY", "installer not downloaded"))?;
+            (manifest, path)
+        };
+
+        if let Err(e) = updater::verify_installer_before_exec(
+            &path,
+            &manifest,
+            &self.update_pubkey_hex,
+            self.update_allow_http_loopback,
+        ) {
+            let mut g = self.lock();
+            g.update.status = "error".into();
+            g.update.downloaded_path = None;
+            g.update.error = Some(user_error::msg("UPDATE_SIG_INVALID").into());
+            drop(g);
+            self.emit();
+            return Err(code("UPDATE_SIG_INVALID", e));
+        }
+
+        if self.lock().conn != "off" {
+            self.disconnect();
+            if self.lock().conn != "off" {
+                return Err(code("UPDATE_DISCONNECT_FAILED", "connection did not return to off before install"));
+            }
+        }
+
+        let res = match &self.update_installer_launcher {
+            Some(f) => f(&path),
+            None => platform::launch_installer_update(&path),
+        };
+        res.map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
+        Ok(true)
+    }
+
+    /// 构造仅包含非私密运行摘要的 GitHub New Issue URL，用于帮助与反馈一键上报。
+    pub fn build_feedback_issue_url(&self, category: Option<&str>, summary: Option<&str>) -> String {
+        let (title, body, labels) = {
+            let g = self.lock();
+            let cat = category.unwrap_or("bug").trim().to_ascii_lowercase();
+            let (prefix, labels) = match cat.as_str() {
+                "feature" | "enhancement" => ("[Feature]", "enhancement"),
+                "question" | "help" => ("[Question]", "question"),
+                _ => ("[Bug]", "bug"),
+            };
+            let clean_summary: String = summary
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect();
+            let title = if clean_summary.is_empty() {
+                format!("{prefix} 问题反馈")
+            } else {
+                format!("{prefix} {clean_summary}")
+            };
+            let total_nodes: usize = g.parsed.values().map(Vec::len).sum();
+            let body = format!(
+                "### 问题描述\n请描述你遇到的问题或建议：\n\n### 复现步骤\n1. \n2. \n\n### 环境摘要（已自动脱敏，不含订阅链接与节点密钥）\n- 客户端版本: {}\n- 核心版本: {} (pinned {})\n- 系统平台: {} ({})\n- 接管模式: {}\n- 连接状态: {}\n- 核心服务: {}\n- 选项: ipv6={}, fakeip={}, dns_hijack={}\n- 订阅/节点数量: {} 个订阅 / {} 条节点\n",
+                env!("CARGO_PKG_VERSION"),
+                g.settings.core_version,
+                ofvpn_core::PINNED_SING_BOX_VERSION,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                mode_id(g.settings.traffic.mode),
+                g.conn,
+                g.service,
+                g.settings.traffic.ipv6,
+                g.settings.dns.fakeip,
+                g.settings.dns.hijack,
+                g.settings.sources.len(),
+                total_nodes,
+            );
+            (title, body, labels)
+        };
+        let mut u = url::Url::parse(&format!("{}/issues/new", updater::GITHUB_REPO_URL))
+            .expect("static GitHub issue URL");
+        u.query_pairs_mut()
+            .append_pair("title", &title)
+            .append_pair("labels", labels)
+            .append_pair("body", &body);
+        u.to_string()
+    }
+
+    pub fn open_feedback_issue(&self, category: Option<&str>, summary: Option<&str>) -> Result<String, UserError> {
+        let url = self.build_feedback_issue_url(category, summary);
+        let res = match &self.external_url_opener {
+            Some(f) => f(&url),
+            None => platform::open_external_url(&url),
+        };
+        res.map_err(|e| code("OPEN_URL_FAILED", e))?;
+        Ok(url)
+    }
+
+    pub fn open_release_page(&self) -> Result<String, UserError> {
+        let url = updater::GITHUB_RELEASES_LATEST_URL;
+        let res = match &self.external_url_opener {
+            Some(f) => f(url),
+            None => platform::open_external_url(url),
+        };
+        res.map_err(|e| code("OPEN_URL_FAILED", e))?;
+        Ok(url.into())
     }
 
     /// 系统睡眠唤醒或网卡变动时的状态复核（leading + trailing 防抖）：

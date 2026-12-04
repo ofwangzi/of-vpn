@@ -265,11 +265,21 @@ pub struct Settings {
     /// service still runs (crash / app restart) instead of showing "未连接" over a live tunnel.
     /// Runtime state, never patched from the UI.
     pub last_listen: Option<String>,
+    /// 启动后与后台每 24 小时自动静默检查更新并后台预下载，仅红点提示而不自动安装。
+    #[serde(default = "default_auto_check_update")]
+    pub auto_check_update: bool,
+    /// 上一次完成更新检查的 Unix 秒时间戳（用于 24 小时周期判定）。
+    #[serde(default)]
+    pub last_update_check_at: Option<u64>,
+    /// 用户主动选择跳过提示的版本号（不再对其亮红点，除非更新版本出现）。
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_ui_style() -> String { "win11".into() }
 fn default_node_dns_fallback() -> String { "ask".into() }
 fn default_node_test_fallback() -> String { DEFAULT_NODE_TEST_FALLBACK.into() }
+fn default_auto_check_update() -> bool { true }
 
 impl Default for Settings {
     fn default() -> Self {
@@ -299,13 +309,16 @@ impl Default for Settings {
             upload_base: String::new(),
             profiles: Vec::new(),
             last_listen: None,
+            auto_check_update: true,
+            last_update_check_at: None,
+            skipped_update_version: None,
         }
     }
 }
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth"];
+    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -377,6 +390,9 @@ impl Settings {
             if !valid {
                 g.manual_member = None;
             }
+        }
+        if self.skipped_update_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            self.skipped_update_version = None;
         }
     }
 
