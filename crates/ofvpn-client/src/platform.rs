@@ -397,9 +397,107 @@ pub fn detect_conflicting_tun() -> Option<String> {
     None
 }
 
+/// 外链白名单校验：仅允许打开官方 GitHub 仓库及其 Issues / Releases 页面，防止任意 URI scheme 注入。
+pub fn is_allowed_external_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 4096
+        || trimmed.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+    {
+        return false;
+    }
+    const PREFIX: &str = "https://github.com/ofwangzi/of-vpn";
+    if trimmed == PREFIX {
+        return true;
+    }
+    trimmed
+        .strip_prefix(PREFIX)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// 使用系统默认浏览器打开白名单内的外链（非 Windows 开发构建返回明确错误，避免误触本地桌面）。
+#[cfg(windows)]
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !is_allowed_external_url(url) {
+        return Err("external URL is outside allowlist".into());
+    }
+    let verb = wide("open");
+    let target = wide(url.trim());
+    let h = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (h as isize) <= 32 {
+        return Err(format!("ShellExecuteW open failed (code {})", h as isize));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !is_allowed_external_url(url) {
+        return Err("external URL is outside allowlist".into());
+    }
+    Err("opening external URLs is only supported on Windows".into())
+}
+
+/// 提权启动本地已验签的 NSIS 更新安装程序（传入 `/UPDATE`）。
+#[cfg(windows)]
+pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    if !path.is_file()
+        || path.extension().and_then(|s| s.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("exe"))
+    {
+        return Err("installer file missing or not an .exe".into());
+    }
+    let verb = wide("runas");
+    let file = wide(&path.to_string_lossy());
+    let params = wide("/UPDATE");
+    let dir = path.parent().map(|d| wide(&d.to_string_lossy())).unwrap_or_default();
+    let dir_ptr = if dir.is_empty() { std::ptr::null() } else { dir.as_ptr() };
+    let h = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            dir_ptr,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (h as isize) <= 32 {
+        return Err(format!("ShellExecuteW runas failed (code {})", h as isize));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("installer file missing".into());
+    }
+    Err("installer launch is only supported on Windows".into())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_conflicting_tun_adapter;
+    use super::{is_allowed_external_url, is_conflicting_tun_adapter};
 
     #[test]
     fn tun_conflict_classifier_spares_ofvpn_and_physical_nics() {
@@ -411,5 +509,16 @@ mod tests {
         assert!(is_conflicting_tun_adapter("Clash", "Meta Tunnel"));
         assert!(is_conflicting_tun_adapter("utun5", "FlClash Core Adapter"));
         assert!(is_conflicting_tun_adapter("tun0", "Wintun Userspace Tunnel"));
+    }
+
+    #[test]
+    fn external_url_allowlist_blocks_arbitrary_schemes_and_hosts() {
+        assert!(is_allowed_external_url("https://github.com/ofwangzi/of-vpn"));
+        assert!(is_allowed_external_url("https://github.com/ofwangzi/of-vpn/releases/latest"));
+        assert!(is_allowed_external_url("https://github.com/ofwangzi/of-vpn/issues/new?title=bug"));
+        assert!(!is_allowed_external_url("https://github.com/ofwangzi/of-vpn-evil"));
+        assert!(!is_allowed_external_url("https://evil.example/https://github.com/ofwangzi/of-vpn"));
+        assert!(!is_allowed_external_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
     }
 }

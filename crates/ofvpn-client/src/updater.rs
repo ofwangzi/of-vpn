@@ -1,0 +1,508 @@
+//! 客户端应用更新引擎：拉取更新清单（支持多源回退）、Ed25519 验签、SHA-256 流式校验下载与安装前二次核验。
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const GITHUB_REPO_URL: &str = "https://github.com/ofwangzi/of-vpn";
+pub const GITHUB_RELEASES_LATEST_URL: &str = "https://github.com/ofwangzi/of-vpn/releases/latest";
+pub const DEFAULT_ENDPOINTS: &[&str] = &[
+    "https://github.com/ofwangzi/of-vpn/releases/latest/download/latest.json",
+];
+/// 发布流水线专用 Ed25519 签名公钥（对应私钥保存在仓库 Secrets `OFVPN_UPDATE_SIGNING_KEY`）。
+pub const DEFAULT_PUBLIC_KEY_HEX: &str = "9428b59f7f0ed7d47db541ce5449afbdc181fa53fac1cdabe13e72d0027e6eff";
+/// 自动静默检查更新的最小间隔（24 小时）。
+pub const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
+/// 清单最大字节限制（防止异常响应耗尽内存）。
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// 安装包最大字节限制（128 MiB）。
+pub const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateManifest {
+    pub version: String,
+    #[serde(default)]
+    pub pub_date: String,
+    #[serde(default)]
+    pub notes: String,
+    pub url: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    pub sha256: String,
+    pub size: u64,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UiUpdateState {
+    /// "idle" | "checking" | "latest" | "downloading" | "ready" | "error"
+    pub status: String,
+    /// 是否亮起侧栏/关于页红点提示（发现新版本并自动下载或已就绪且未被用户跳过时为 true）。
+    pub has_badge: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub downloaded_path: Option<String>,
+    pub last_checked_at: Option<u64>,
+    pub error: Option<String>,
+    pub release_url: String,
+}
+
+impl Default for UiUpdateState {
+    fn default() -> Self {
+        UiUpdateState {
+            status: "idle".into(),
+            has_badge: false,
+            current_version: env!("CARGO_PKG_VERSION").into(),
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            downloaded_path: None,
+            last_checked_at: None,
+            error: None,
+            release_url: GITHUB_RELEASES_LATEST_URL.into(),
+        }
+    }
+}
+
+/// 解析标准三段式语义版本号（`major.minor.patch`，允许带可选前导 `v`）。
+pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let clean = s.trim().strip_prefix('v').unwrap_or(s.trim());
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// 仅当远端版本严格大于当前版本时返回 `true`（天然防止同版本重复触发与降级攻击）。
+pub fn is_newer(remote: &str, current: &str) -> bool {
+    match (parse_semver(remote), parse_semver(current)) {
+        (Some(r), Some(c)) => r > c,
+        _ => false,
+    }
+}
+
+/// 与 `scripts/sign-update.mjs` 完全一致的规范待签文本，绑定版本号、文件摘要与字节大小。
+pub fn canonical_payload(version: &str, sha256: &str, size: u64) -> String {
+    format!("ofvpn-update-v1\nversion={version}\nsha256={sha256}\nsize={size}\n")
+}
+
+/// 校验更新清单与安装包下载地址是否安全合法：生产环境仅允许 `https://`，测试允许回环 `http://`。
+pub fn validate_download_url(raw: &str, allow_http_loopback: bool) -> Result<(), String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| "invalid update URL".to_string())?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if allow_http_loopback => {
+            let host = parsed.host_str().unwrap_or("");
+            if host == "127.0.0.1" || host == "localhost" || host == "[::1]" {
+                Ok(())
+            } else {
+                Err("non-loopback http update URL is forbidden".into())
+            }
+        }
+        _ => Err("update URL must use https://".into()),
+    }
+}
+
+/// 使用内置 Ed25519 公钥对更新清单做严格验签。
+pub fn verify_manifest_signature(
+    manifest: &UpdateManifest,
+    pubkey_hex: &str,
+    allow_http_loopback: bool,
+) -> Result<(), String> {
+    if parse_semver(&manifest.version).is_none() {
+        return Err("invalid manifest version".into());
+    }
+    if manifest.size == 0 || manifest.size > MAX_INSTALLER_BYTES {
+        return Err("manifest installer size out of range".into());
+    }
+    let sha_norm = manifest.sha256.trim().to_ascii_lowercase();
+    if sha_norm.len() != 64 || !sha_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid manifest sha256".into());
+    }
+    validate_download_url(&manifest.url, allow_http_loopback)?;
+    for m in &manifest.mirrors {
+        validate_download_url(m, allow_http_loopback)?;
+    }
+
+    let pub_bytes = hex::decode(pubkey_hex.trim()).map_err(|_| "invalid public key hex".to_string())?;
+    let pub_arr: [u8; 32] = pub_bytes.try_into().map_err(|_| "public key must be 32 bytes".to_string())?;
+    let vk = VerifyingKey::from_bytes(&pub_arr).map_err(|_| "malformed Ed25519 public key".to_string())?;
+
+    let sig_bytes = hex::decode(manifest.signature.trim()).map_err(|_| "invalid signature hex".to_string())?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "signature must be 64 bytes".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+
+    let payload = canonical_payload(manifest.version.trim(), &sha_norm, manifest.size);
+    vk.verify_strict(payload.as_bytes(), &sig)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
+}
+
+/// 按序轮询更新源列表，首个拉取且通过 Ed25519 验签的清单即返回。
+pub fn fetch_manifest(
+    agent: &ureq::Agent,
+    endpoints: &[String],
+    pubkey_hex: &str,
+    allow_http_loopback: bool,
+) -> Result<UpdateManifest, String> {
+    if endpoints.is_empty() {
+        return Err("no update endpoints configured".into());
+    }
+    let mut last_err = String::from("no update endpoint succeeded");
+    for ep in endpoints {
+        if let Err(e) = validate_download_url(ep, allow_http_loopback) {
+            last_err = format!("{ep}: {e}");
+            continue;
+        }
+        let resp = match agent.get(ep).call() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("{ep}: {e}");
+                continue;
+            }
+        };
+        let mut buf = Vec::new();
+        let mut reader = resp.into_reader().take((MAX_MANIFEST_BYTES + 1) as u64);
+        if let Err(e) = reader.read_to_end(&mut buf) {
+            last_err = format!("{ep}: read manifest failed: {e}");
+            continue;
+        }
+        if buf.len() > MAX_MANIFEST_BYTES {
+            last_err = format!("{ep}: manifest too large");
+            continue;
+        }
+        let mut manifest: UpdateManifest = match serde_json::from_slice(&buf) {
+            Ok(m) => m,
+            Err(e) => {
+                last_err = format!("{ep}: invalid manifest JSON: {e}");
+                continue;
+            }
+        };
+        manifest.sha256 = manifest.sha256.trim().to_ascii_lowercase();
+        manifest.version = manifest.version.trim().strip_prefix('v').unwrap_or(manifest.version.trim()).to_string();
+        if let Err(e) = verify_manifest_signature(&manifest, pubkey_hex, allow_http_loopback) {
+            last_err = format!("{ep}: {e}");
+            continue;
+        }
+        return Ok(manifest);
+    }
+    Err(last_err)
+}
+
+/// 验证落盘文件的精确字节长度与 SHA-256 摘要。
+pub fn verify_file_digest(path: &Path, expected_sha256: &str, expected_size: u64) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() != expected_size {
+        return Err(format!("size mismatch: got {}, want {expected_size}", meta.len()));
+    }
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let got = hex::encode(hasher.finalize());
+    if got != expected_sha256.trim().to_ascii_lowercase() {
+        return Err("sha256 mismatch".into());
+    }
+    Ok(())
+}
+
+pub fn installer_filename(version: &str) -> String {
+    format!("ofVPN_{version}_x64-setup.exe")
+}
+
+/// 下载并校验安装包；若本地已存在同版本且摘要完全匹配的包则直接复用。
+pub fn download_and_verify(
+    agent: &ureq::Agent,
+    manifest: &UpdateManifest,
+    updates_dir: &Path,
+    pubkey_hex: &str,
+    allow_http_loopback: bool,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(u64, u64),
+) -> Result<PathBuf, String> {
+    verify_manifest_signature(manifest, pubkey_hex, allow_http_loopback)?;
+    std::fs::create_dir_all(updates_dir).map_err(|e| format!("create updates dir: {e}"))?;
+
+    let final_name = installer_filename(&manifest.version);
+    let final_path = updates_dir.join(&final_name);
+    if final_path.exists() && verify_file_digest(&final_path, &manifest.sha256, manifest.size).is_ok() {
+        on_progress(manifest.size, manifest.size);
+        cleanup_old_files(updates_dir, &final_name);
+        return Ok(final_path);
+    }
+
+    let mut urls = Vec::with_capacity(1 + manifest.mirrors.len());
+    urls.push(manifest.url.clone());
+    urls.extend(manifest.mirrors.iter().cloned());
+
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let part_path = updates_dir.join(format!("{final_name}.part.{}.{stamp}", std::process::id()));
+    let mut last_err = String::from("no installer URL succeeded");
+
+    for url in urls {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err("cancelled".into());
+        }
+        if let Err(e) = validate_download_url(&url, allow_http_loopback) {
+            last_err = e;
+            continue;
+        }
+        let resp = match agent.get(&url).call() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("request failed: {e}");
+                continue;
+            }
+        };
+        let mut reader = resp.into_reader().take(MAX_INSTALLER_BYTES + 1);
+        let mut file = match std::fs::File::create(&part_path) {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = format!("create temp file: {e}");
+                continue;
+            }
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut written = 0u64;
+        let mut stream_err: Option<String> = None;
+        on_progress(0, manifest.size);
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                stream_err = Some("cancelled".into());
+                break;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    written = written.saturating_add(n as u64);
+                    if written > manifest.size || written > MAX_INSTALLER_BYTES {
+                        stream_err = Some("downloaded size exceeded manifest limit".into());
+                        break;
+                    }
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        stream_err = Some(format!("write temp file: {e}"));
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    on_progress(written, manifest.size);
+                }
+                Err(e) => {
+                    stream_err = Some(format!("read stream: {e}"));
+                    break;
+                }
+            }
+        }
+        drop(file);
+        if let Some(e) = stream_err {
+            let _ = std::fs::remove_file(&part_path);
+            if e == "cancelled" {
+                return Err(e);
+            }
+            last_err = e;
+            continue;
+        }
+        if written != manifest.size {
+            let _ = std::fs::remove_file(&part_path);
+            last_err = format!("incomplete download: got {written}, expected {}", manifest.size);
+            continue;
+        }
+        let digest = hex::encode(hasher.finalize());
+        if digest != manifest.sha256.trim().to_ascii_lowercase() {
+            let _ = std::fs::remove_file(&part_path);
+            last_err = "downloaded installer sha256 mismatch".into();
+            continue;
+        }
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        std::fs::rename(&part_path, &final_path).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            format!("commit installer file: {e}")
+        })?;
+        cleanup_old_files(updates_dir, &final_name);
+        return Ok(final_path);
+    }
+
+    let _ = std::fs::remove_file(&part_path);
+    Err(last_err)
+}
+
+/// 在提权拉起安装程序前的最后一道防线：同时复验清单签名与本地磁盘文件的 SHA-256。
+pub fn verify_installer_before_exec(
+    path: &Path,
+    manifest: &UpdateManifest,
+    pubkey_hex: &str,
+    allow_http_loopback: bool,
+) -> Result<(), String> {
+    verify_manifest_signature(manifest, pubkey_hex, allow_http_loopback)?;
+    verify_file_digest(path, &manifest.sha256, manifest.size)
+}
+
+fn cleanup_old_files(dir: &Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        if name.to_string_lossy() != keep_name && ent.path().is_file() {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn test_sign(seed: [u8; 32], version: &str, body: &[u8], url: &str) -> (UpdateManifest, String) {
+        let sk = SigningKey::from_bytes(&seed);
+        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let sha256 = hex::encode(Sha256::digest(body));
+        let size = body.len() as u64;
+        let payload = canonical_payload(version, &sha256, size);
+        let sig = sk.sign(payload.as_bytes());
+        let manifest = UpdateManifest {
+            version: version.into(),
+            pub_date: "2026-12-04T08:00:00Z".into(),
+            notes: "test release".into(),
+            url: url.into(),
+            mirrors: Vec::new(),
+            sha256,
+            size,
+            signature: hex::encode(sig.to_bytes()),
+        };
+        (manifest, pub_hex)
+    }
+
+    #[test]
+    fn semver_ordering_and_downgrade_protection() {
+        assert!(is_newer("0.4.4", "0.4.3"));
+        assert!(is_newer("v0.5.0", "0.4.9"));
+        assert!(is_newer("1.0.0", "0.9.99"));
+        assert!(!is_newer("0.4.3", "0.4.3"));
+        assert!(!is_newer("0.4.2", "0.4.3"));
+        assert!(!is_newer("0.4.4-rc1", "0.4.3"));
+        assert!(!is_newer("invalid", "0.4.3"));
+    }
+
+    #[test]
+    fn signature_verification_rejects_tampered_fields_and_http() {
+        let body = b"fake-nsis-installer-payload";
+        let (manifest, pub_hex) = test_sign([7u8; 32], "0.4.4", body, "https://github.com/ofwangzi/of-vpn/releases/download/v0.4.4/setup.exe");
+        assert!(verify_manifest_signature(&manifest, &pub_hex, false).is_ok());
+
+        let mut bad_ver = manifest.clone();
+        bad_ver.version = "0.4.5".into();
+        assert!(verify_manifest_signature(&bad_ver, &pub_hex, false).is_err());
+
+        let mut bad_sha = manifest.clone();
+        bad_sha.sha256 = "0".repeat(64);
+        assert!(verify_manifest_signature(&bad_sha, &pub_hex, false).is_err());
+
+        let mut bad_url = manifest.clone();
+        bad_url.url = "http://evil.example/setup.exe".into();
+        assert!(verify_manifest_signature(&bad_url, &pub_hex, false).is_err());
+
+        let wrong_pub = hex::encode(SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes());
+        assert!(verify_manifest_signature(&manifest, &wrong_pub, false).is_err());
+    }
+
+    #[test]
+    fn fetch_download_reuse_and_tamper_detection_over_local_http() {
+        use std::io::{Read as _, Write as _};
+        let payload = b"ofVPN installer binary bytes v0.4.4".to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let installer_url = format!("http://{addr}/ofVPN_0.4.4_x64-setup.exe");
+        let (manifest, pub_hex) = test_sign([42u8; 32], "0.4.4", &payload, &installer_url);
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let payload2 = payload.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(mut s) = stream else { break };
+                let mut req_buf = [0u8; 1024];
+                let n = s.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /latest.json ") {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        manifest_json.len()
+                    );
+                    let _ = s.write_all(&manifest_json);
+                } else if first_line.starts_with("GET /ofVPN_0.4.4_x64-setup.exe ") {
+                    hits2.fetch_add(1, Ordering::Relaxed);
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload2.len()
+                    );
+                    let _ = s.write_all(&payload2);
+                } else {
+                    let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build();
+        let endpoints = vec![
+            format!("http://{addr}/missing.json"),
+            format!("http://{addr}/latest.json"),
+        ];
+        let fetched = fetch_manifest(&agent, &endpoints, &pub_hex, true).expect("fallback endpoint should succeed");
+        assert_eq!(fetched, manifest);
+
+        let dir = std::env::temp_dir().join(format!("ofvpn-upd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cancel = AtomicBool::new(false);
+        let path = download_and_verify(&agent, &fetched, &dir, &pub_hex, true, &cancel, |_, _| {}).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(verify_installer_before_exec(&path, &fetched, &pub_hex, true).is_ok());
+
+        // 同版本且哈希一致的文件直接复用，不再重复请求下载
+        let path2 = download_and_verify(&agent, &fetched, &dir, &pub_hex, true, &cancel, |_, _| {}).unwrap();
+        assert_eq!(path, path2);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // 本地安装包被篡改后，执行前二次校验必须拒绝
+        std::fs::write(&path, b"corrupted installer bytes!!").unwrap();
+        assert!(verify_installer_before_exec(&path, &fetched, &pub_hex, true).is_err());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

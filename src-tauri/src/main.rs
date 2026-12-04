@@ -328,6 +328,42 @@ async fn restore_system_proxy(c: State<'_, Ctl>) -> R<()> {
 fn get_chrome() -> chrome::Chrome {
     chrome::chrome_info()
 }
+#[tauri::command]
+async fn check_update(c: State<'_, Ctl>) -> R<ofvpn_client::updater::UiUpdateState> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.check_update(true)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn download_update(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.download_update()).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn cancel_update_download(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.cancel_update_download()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
+    let ctl = c.inner().clone();
+    let ok = tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await.map_err(task_err)??;
+    if ok {
+        app.exit(0);
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn open_feedback_issue(c: State<'_, Ctl>, category: Option<String>, summary: Option<String>) -> R<String> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.open_feedback_issue(category.as_deref(), summary.as_deref()))
+        .await
+        .map_err(task_err)?
+}
+#[tauri::command]
+async fn open_release_page(c: State<'_, Ctl>) -> R<String> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.open_release_page()).await.map_err(task_err)?
+}
 
 fn show_main(app: &AppHandle) {
     if let Some(t) = app.get_webview_window("tray") {
@@ -505,6 +541,12 @@ fn main() {
             hide_window,
             quit_app,
             get_chrome,
+            check_update,
+            download_update,
+            cancel_update_download,
+            install_update,
+            open_feedback_issue,
+            open_release_page,
             repair_service,
             restore_system_proxy
         ])

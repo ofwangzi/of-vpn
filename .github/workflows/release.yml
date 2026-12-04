@@ -165,6 +165,21 @@ jobs:
           print((dist / "SHA256SUMS.txt").read_text())
           PY
 
+      - name: Sign update manifest
+        shell: bash
+        env:
+          OFVPN_UPDATE_SIGNING_KEY: ${{ secrets.OFVPN_UPDATE_SIGNING_KEY }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          node scripts/sign-update.mjs sign \
+            --version "$VER" \
+            --installer "dist/ofVPN_${VER}_x64-setup.exe" \
+            --url "https://github.com/ofwangzi/of-vpn/releases/download/${RELEASE_TAG}/ofVPN_${VER}_x64-setup.exe" \
+            --changelog CHANGELOG.md \
+            --out dist/latest.json
+
       - name: Publish GitHub Release
         shell: bash
         env:

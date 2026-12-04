@@ -7,3 +7,4 @@ pub mod platform;
 pub mod settings;
 pub mod stats;
 pub mod sysproxy;
+pub mod updater;

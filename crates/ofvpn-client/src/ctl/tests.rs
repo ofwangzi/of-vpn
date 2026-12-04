@@ -2619,3 +2619,194 @@ fn on_network_or_power_resume_runs_trailing_check_after_debounce_window() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn update_checks_downloads_badges_and_disconnects_before_install() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::io::{Read as _, Write as _};
+
+    let payload = b"MZ-fake-ofvpn-setup-0.4.99-binary-content".to_vec();
+    let sha256 = hex::encode(Sha256::digest(&payload));
+    let sk = SigningKey::from_bytes(&[17u8; 32]);
+    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+    let canonical = crate::updater::canonical_payload("9.9.9", &sha256, payload.len() as u64);
+    let sig_hex = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let manifest_json = serde_json::to_vec(&crate::updater::UpdateManifest {
+        version: "9.9.9".into(),
+        pub_date: "2026-12-04T08:00:00Z".into(),
+        notes: "- 修复稳定性问题".into(),
+        url: format!("http://{addr}/ofVPN_9.9.9_x64-setup.exe"),
+        mirrors: Vec::new(),
+        sha256: sha256.clone(),
+        size: payload.len() as u64,
+        signature: sig_hex,
+    })
+    .unwrap();
+
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv2 = stop_srv.clone();
+    let payload2 = payload.clone();
+    let srv = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_srv2.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(mut s) = stream else { break };
+            let mut req_buf = [0u8; 1024];
+            let n = s.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let line = req.lines().next().unwrap_or("");
+            if line.starts_with("GET /latest.json ") {
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    manifest_json.len()
+                );
+                let _ = s.write_all(&manifest_json);
+            } else if line.starts_with("GET /ofVPN_9.9.9_x64-setup.exe ") {
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload2.len()
+                );
+                let _ = s.write_all(&payload2);
+            } else {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+    });
+
+    let d = tmp("update-flow");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.set_update_config(
+        vec![format!("http://{addr}/broken.json"), format!("http://{addr}/latest.json")],
+        pub_hex,
+        true,
+    );
+    let launched: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let launched2 = launched.clone();
+    ctl.set_update_installer_launcher(move |p| {
+        launched2.lock().unwrap().push(p.to_path_buf());
+        Ok(())
+    });
+
+    // 1. 静默检查发现新版本并亮起红点，同时自动后台下载完成至 ready
+    let st = ctl.check_update(false).unwrap();
+    assert_eq!(st.latest_version.as_deref(), Some("9.9.9"));
+    assert!(st.has_badge);
+    wait_for("background update download completes and verifies", || {
+        ctl.state().update.status == "ready"
+    });
+    let ready_st = ctl.state().update;
+    assert!(ready_st.has_badge);
+    let installer_path = PathBuf::from(ready_st.downloaded_path.as_ref().unwrap());
+    assert!(installer_path.is_file());
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "发现新版本并已就绪"));
+
+    // 2. 跳过当前版本可消除红点，清除跳过标志恢复红点
+    ctl.set_settings(&json!({"skippedUpdateVersion": "9.9.9"})).unwrap();
+    assert!(!ctl.state().update.has_badge);
+    ctl.set_settings(&json!({"skippedUpdateVersion": null})).unwrap();
+    assert!(ctl.state().update.has_badge);
+
+    // 3. 已连接状态下安装：必须先同步断开连接，确认 conn == "off" 后再拉起安装程序
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings::default());
+    }
+    assert!(ctl.install_update().unwrap());
+    assert_eq!(ctl.state().conn, "off");
+    assert_eq!(svc.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(launched.lock().unwrap().as_slice(), std::slice::from_ref(&installer_path));
+
+    // 4. 若本地安装包在落盘后被篡改，执行前二次校验必须拒绝安装
+    std::fs::write(&installer_path, b"tampered-installer-payload").unwrap();
+    let err = ctl.install_update().unwrap_err();
+    assert_eq!(err.code, "UPDATE_SIG_INVALID");
+    assert_eq!(launched.lock().unwrap().len(), 1);
+
+    // 5. 若断开连接时服务未确认停止导致 conn != "off"，拒绝启动安装程序
+    struct StubbornSvc;
+    impl CoreBackend for StubbornSvc {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            match req {
+                Request::Stop => Ok(Response::Status(CoreStatus { running: true, wanted: true, protected: true, ..CoreStatus::default() })),
+                _ => Ok(Response::Status(CoreStatus::default())),
+            }
+        }
+        fn install(&self) -> Result<(), String> { Ok(()) }
+    }
+    let d2 = tmp("update-disconnect-fail");
+    let sink2 = Arc::new(Sink::default());
+    let mut ctl2 = Ctl::new(
+        Paths { config_dir: d2.join("cfg"), install_dir: d2.join("install"), app_exe: d2.join("install/ofVPN.exe") },
+        Secrets { small: Box::new(FileStore::new(d2.join("small.json"))), big: Box::new(FileStore::new(d2.join("big.json"))) },
+        Arc::new(StubbornSvc),
+        sink2,
+    );
+    let sk2 = SigningKey::from_bytes(&[17u8; 32]);
+    let pub_hex2 = hex::encode(sk2.verifying_key().to_bytes());
+    ctl2.set_update_config(vec![format!("http://{addr}/latest.json")], pub_hex2, true);
+    let launched_never = Arc::new(AtomicBool::new(false));
+    let launched_never2 = launched_never.clone();
+    ctl2.set_update_installer_launcher(move |_| {
+        launched_never2.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    ctl2.check_update(false).unwrap();
+    wait_for("ctl2 ready", || ctl2.state().update.status == "ready");
+    {
+        let mut g = ctl2.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings::default());
+    }
+    let err2 = ctl2.install_update().unwrap_err();
+    assert_eq!(err2.code, "UPDATE_DISCONNECT_FAILED");
+    assert!(!launched_never.load(Ordering::SeqCst));
+
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = srv.join();
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
+#[test]
+fn feedback_issue_url_excludes_sensitive_data_and_validates_category() {
+    let d = tmp("feedback-url");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_sub_fetcher(Arc::new(|_, _| {
+        Ok(ofvpn_core::subscription::Fetched {
+            body: "trojan://super_secret_pw@203.0.113.88:443#SecretNode-123".into(),
+            userinfo: None,
+        })
+    }));
+    ctl.import("https://secret-user:secret-pass@sub.example.com/api/sub_token_999", true, Some("保密订阅".into()))
+        .unwrap();
+
+    let opened: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let opened2 = opened.clone();
+    ctl.set_external_url_opener(move |u| {
+        *opened2.lock().unwrap() = Some(u.to_string());
+        Ok(())
+    });
+
+    let url = ctl.open_feedback_issue(Some("bug"), Some("开启 TUN 后无法握手")).unwrap();
+    assert_eq!(opened.lock().unwrap().as_deref(), Some(url.as_str()));
+    assert!(url.starts_with("https://github.com/ofwangzi/of-vpn/issues/new?"));
+    let parsed = url::Url::parse(&url).unwrap();
+    let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(qp.get("labels").map(String::as_str), Some("bug"));
+    assert!(qp["title"].starts_with("[Bug] "));
+    assert!(qp["body"].contains(env!("CARGO_PKG_VERSION")));
+    assert!(qp["body"].contains("1 个订阅 / 1 条节点"));
+    for secret_piece in ["secret-user", "secret-pass", "sub.example.com", "sub_token_999", "SecretNode-123", "203.0.113.88", "super_secret_pw"] {
+        assert!(!url.contains(secret_piece), "issue URL leaked secret piece {secret_piece}: {url}");
+    }
+
+    let _ = std::fs::remove_dir_all(&d);
+}
