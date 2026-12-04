@@ -11,14 +11,15 @@ const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
   return v && all.includes(v) ? v : d;
 };
 
-const MOCK_STYLE = pick('style', ['win11', 'classic'] as const, 'win11');
+const rawStyle = q.get('style');
+const MOCK_STYLE: 'win11' | 'classic' = rawStyle === 'win11' ? 'win11' : 'classic';
 const MOCK_CHROME: Chrome = {
-  backdrop: MOCK_STYLE === 'classic' ? 'solid' : 'mica',
+  backdrop: MOCK_STYLE === 'win11' ? 'mica' : 'solid',
   accentLight: '#0067C0',
   accentDark: '#4CC2FF',
 };
 if (typeof document !== 'undefined') {
-  document.documentElement.dataset.style = MOCK_STYLE;
+  document.documentElement.dataset.style = MOCK_STYLE === 'win11' ? 'win11' : 'apple';
   document.documentElement.dataset.backdrop = MOCK_CHROME.backdrop;
   document.documentElement.style.setProperty('--accent-light', MOCK_CHROME.accentLight);
   document.documentElement.style.setProperty('--accent-dark', MOCK_CHROME.accentDark);
@@ -68,8 +69,9 @@ const state: AppState = {
   cfIps: CF.map((ip, i) => ({ ip, ms: [31, 34, 36, 39, 42][i], mbps: [88, 81, 79, 74, 70][i] })),
   prevCfIps: CF.map((ip, i) => ({ ip, ms: [34, 33, 41, 39, 47][i], mbps: null })),
   cfTestedAt: now() - 86400,
-  settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), uiStyle: pick('style', ['win11', 'classic'] as const, 'win11'), syncSub: false, schedule: 'weekly', autostart: true,
-    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.4', selected: 'lax-r',
+  settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), uiStyle: MOCK_STYLE, syncSub: false, schedule: 'weekly', autostart: true,
+    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
+    autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null,
     // ?rules=0 starts with an empty table
     routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null }], rules: q.get('rules') === '0' ? [] : [
       { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
@@ -82,13 +84,16 @@ const state: AppState = {
     nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
     uploadBase: q.get('upbase') ?? '' },
   isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
-  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.4', pinnedCoreVersion: '1.14.4', appVersion: '0.1.0',
+  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.5.0',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
   dnsFallbackOffer: q.get('dnsfall') === '1' ? { hosts: 3 } : null,
   connStage: '',
   testProgress: null,
   nodeTest: null,
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
+  update: q.get('update') === 'ready'
+    ? { status: 'ready', hasBadge: true, currentVersion: '0.5.0', latestVersion: '0.5.1', notes: '示例新版本更新说明', pubDate: '2026-12-04', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.5.1_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
+    : { status: 'latest', hasBadge: false, currentVersion: '0.5.0', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
   profiles: [], activeProfile: null,
   groupStatus: q.get('groupfail') === '1'
     ? [{ id: 'ai', current: '洛杉矶 REALITY', state: 'pending', pendingTo: '东京 Hysteria2', fromIp: '149.28.202.220', toIp: '203.0.113.42' }]
@@ -555,6 +560,31 @@ export const api: Api = {
     toast({ title: '核心服务已安装好', description: '可以连接了。', tone: 'ok' });
   },
   restoreSystemProxy: async () => { state.proxyDrift = false; push(); },
+  checkUpdate: async () => {
+    const cur = state.appVersion;
+    state.update = { status: 'checking', hasBadge: false, currentVersion: cur, latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: state.update?.lastCheckedAt ?? null, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' };
+    push();
+    await new Promise(r => setTimeout(r, 350));
+    const checkedAt = now();
+    state.settings.lastUpdateCheckAt = checkedAt;
+    state.update = { status: 'latest', hasBadge: false, currentVersion: cur, latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: checkedAt, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' };
+    push();
+    toast({ title: '已是最新版本', description: `当前版本 v${cur}`, tone: 'ok' });
+    return state.update;
+  },
+  downloadUpdate: async () => { push(); },
+  cancelUpdateDownload: async () => { push(); },
+  installUpdate: async () => { toast({ title: '演示模式下不会退出或启动安装程序', tone: 'ok' }); },
+  openFeedbackIssue: async () => {
+    const url = 'https://github.com/ofwangzi/of-vpn/issues/new';
+    toast({ title: '已准备反馈页面（演示模式）', description: url, tone: 'ok' });
+    return url;
+  },
+  openReleasePage: async () => {
+    const url = 'https://github.com/ofwangzi/of-vpn/releases/latest';
+    toast({ title: '已准备发行说明页面（演示模式）', description: url, tone: 'ok' });
+    return url;
+  },
   getChrome: async () => ({ backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' }),
   on(ev: string, cb: L) {
     (listeners[ev] ??= new Set()).add(cb);
