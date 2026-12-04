@@ -59,6 +59,13 @@
     "allow-hide-window",
     "allow-quit-app",
     "allow-get-chrome",
+    "allow-check-update",
+    "allow-download-update",
+    "allow-cancel-update-download",
+    "allow-install-update",
+    "allow-open-feedback-issue",
+    "allow-open-release-page",
+    "allow-sync-window-theme",
     "allow-repair-service",
     "allow-restore-system-proxy"
   ]

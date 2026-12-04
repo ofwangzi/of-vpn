@@ -13,6 +13,8 @@ export interface UiNode {
   /** Hysteria2 Brutal bandwidth key (own Hysteria2 lines only) */
   hy2BandwidthKey?: string | null;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
+  /** 真实订阅源 id（多个自建 VPS 来源时用于精确筛选）；旧后端可能缺省 */
+  sourceId?: string;
 }
 export interface UserInfo { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null }
 export interface UiSource {
@@ -75,7 +77,10 @@ export interface TrafficSettings { mode: TrafficMode; proxyPort: number; /** 允
 /** P0-2 DNS policy (settings.dns): preset ids only. */
 export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean }
 export interface Hy2Bandwidth { upMbps: number; downMbps: number }
-export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+/** 主题自动切换计划（theme === 'auto' 时生效） */
+export interface ThemeSchedule { mode: 'custom' | 'sun'; darkStart: string; darkEnd: string; lat: number | null; lon: number | null; city: string | null }
+export type ThemeMode = 'system' | 'light' | 'dark' | 'auto';
+export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: ThemeMode; themeSchedule?: ThemeSchedule; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
   routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string;
   autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null }
@@ -233,6 +238,8 @@ export interface Api {
   openFeedbackIssue(category?: string, summary?: string): Promise<string>;
   /** 打开 GitHub 发行说明页面 */
   openReleasePage(): Promise<string>;
+  /** 自动主题切换时同步原生窗口底色与标题栏明暗 */
+  syncWindowTheme(mode: 'light' | 'dark'): Promise<void>;
   on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
 }
 

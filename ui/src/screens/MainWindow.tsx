@@ -33,17 +33,13 @@ const NAV_BOTTOM: { id: Page; label: string; icon: () => React.ReactElement }[] 
 ];
 
 export default function MainWindow() {
-  const { page, setPage, settingsSection, openSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, update } = useApp();
+  const { page, setPage, openSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, update } = useApp();
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const settingsScroll = useRef<Record<string, number>>({});
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTop = page === 'settings' ? settingsScroll.current[settingsSection] ?? 0 : 0;
-    const remember = () => { if (page === 'settings') settingsScroll.current[settingsSection] = el.scrollTop; };
-    el.addEventListener('scroll', remember);
-    return () => el.removeEventListener('scroll', remember);
-  }, [page, settingsSection]);
+    el.scrollTop = 0;
+  }, [page]);
 
   const navPage: Page = page === 'isp' || page === 'rules' || page === 'connections' ? 'network' : page === 'logs' ? 'settings' : page;
   const asideRef = useRef<HTMLElement | null>(null);
@@ -112,10 +108,10 @@ export default function MainWindow() {
           </div>
         </aside>
         <main className="relative min-w-0 flex-1 overflow-hidden">
-          <div ref={scrollRef} className="scroll-thin h-full overflow-y-auto px-[var(--sp-4)] pt-[40px] pb-[var(--sp-6)] min-[640px]:px-[var(--sp-6)]">
+          <div ref={scrollRef} className="scroll-thin scroll-stable h-full overflow-y-auto px-[var(--sp-4)] pt-[40px] pb-[var(--sp-6)] min-[640px]:px-[var(--sp-6)]">
             <ErrorBoundary className="min-h-full">
               <Suspense fallback={<div className="py-12 text-center text-[length:var(--fs-footnote)] text-[var(--muted)]">加载中…</div>}>
-                <PageFade key={page === 'settings' ? `settings-${settingsSection}` : page}>
+                <PageFade key={page}>
                   {page === 'home' && <Home />}
                   {page === 'nodes' && <Nodes />}
                   {page === 'network' && <NetworkPage />}

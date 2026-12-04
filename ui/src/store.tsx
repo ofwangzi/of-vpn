@@ -1,9 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
+import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC } from './screens/trafficModel';
 import { AUTO_ID, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
+import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
 
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
@@ -62,10 +63,19 @@ const EMPTY_NODE: Node = { id: '', name: '', city: '—', proto: '', group: '—
 function useStore() {
   const [st, setSt] = useState<AppState | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
-  const [themeOverride, setThemeOverride] = useState<'system' | Mode | null>(null);
-  const themeMode: 'system' | Mode = themeOverride ?? ((st?.settings.theme as 'system' | Mode | undefined) ?? 'system');
+  const [themeOverride, setThemeOverride] = useState<ThemeMode | null>(null);
+  const themeMode: ThemeMode = themeOverride ?? ((st?.settings.theme as ThemeMode | undefined) ?? 'system');
+  const [scheduleOverride, setScheduleOverride] = useState<ThemeSchedule | null>(null);
+  const themeSchedule: ThemeSchedule = scheduleOverride ?? st?.settings.themeSchedule ?? DEFAULT_THEME_SCHEDULE;
   const sysDark = useSystemDark();
-  const mode: Mode = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode;
+  const [autoTick, setAutoTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (themeMode !== 'auto') return;
+    const h = window.setInterval(() => setAutoTick(Date.now()), 30000);
+    return () => clearInterval(h);
+  }, [themeMode]);
+  const autoResolved = useMemo(() => resolveAutoTheme(themeSchedule, new Date(autoTick)), [themeSchedule, autoTick]);
+  const mode: Mode = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode === 'auto' ? autoResolved.mode : themeMode;
   const [styleOverride, setStyleOverride] = useState<UiStyle | null>(null);
   const uiStyle: UiStyle = styleOverride ?? (st?.settings.uiStyle === 'win11' ? 'win11' : 'classic');
   const win11 = uiStyle === 'win11';
@@ -109,7 +119,7 @@ function useStore() {
   // ── backend subscription ──
   useEffect(() => {
     const offs = [
-      api.on('state', s => { setSt(s); setThemeOverride(null); setStyleOverride(null); }),
+      api.on('state', s => { setSt(s); setThemeOverride(null); setScheduleOverride(null); setStyleOverride(null); }),
       api.on('toast', x => toast(x)),
       api.on('visibility', v => setVisible(v)),
     ];
@@ -132,6 +142,12 @@ function useStore() {
     if (uiStyle !== 'win11') el.dataset.backdrop = 'solid';
     else if (el.dataset.backdrop === 'solid') el.dataset.backdrop = 'mica';
   }, [mode, uiStyle]);
+
+  // 自动主题模式下，一旦跨过定时段或日出日落边界导致 mode 翻转，立刻同步原生窗口底色与标题栏明暗
+  useEffect(() => {
+    if (themeMode !== 'auto' || !st) return;
+    api.syncWindowTheme(mode).catch(() => {});
+  }, [themeMode, mode, st]);
 
 
   const conn: Conn = st?.conn ?? 'off';
@@ -169,10 +185,10 @@ function useStore() {
   const rawNodes = st?.nodes;
   const allNodes = useMemo(() => rawNodes ?? [], [rawNodes]);
   const nodes: Node[] = useMemo(() => (rawNodes ?? []).filter(n => n.src === 'own').map(n => ({
-    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason, sourceId: n.sourceId ?? n.src,
   })), [rawNodes]);
   const extNodes: ExtNode[] = useMemo(() => (rawNodes ?? []).filter(n => n.src !== 'own').map(n => ({
-    id: n.id, name: n.name, src: n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
+    id: n.id, name: n.name, src: n.src, sourceId: n.sourceId ?? n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
   })), [rawNodes]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
 
@@ -220,7 +236,8 @@ function useStore() {
   const testNodes = useCallback((id?: string) => { call(api.testNodes(id), '没能测试线路延迟'); }, [call]);
   const cancelTest = useCallback(() => { call(api.cancelTest(), '没能取消测速'); }, [call]);
   const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
-  const setThemeMode = useCallback((m: 'system' | Mode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
+  const setThemeMode = useCallback((m: ThemeMode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
+  const setThemeSchedule = useCallback((s: ThemeSchedule) => { setScheduleOverride(s); setSettings({ themeSchedule: s }); }, [setSettings]);
   const setUiStyle = useCallback((s: UiStyle) => { setStyleOverride(s); setSettings({ uiStyle: s }); }, [setSettings]);
   const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
@@ -381,7 +398,7 @@ function useStore() {
 
   return {
     ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
-    themeMode, setThemeMode, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
+    themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
     elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,

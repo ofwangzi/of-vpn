@@ -71,9 +71,9 @@ function Hero({ subtitle }: { subtitle: string }) {
   );
 }
 
-/** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。默认折叠，需要时展开。 */
+/** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。默认直接展开不折叠。 */
 function Health() {
-  const { conn, node, nodes, extNodes, toast, askConfirm } = useApp();
+  const { conn, node, toast, askConfirm } = useApp();
   const [probes, setProbes] = useState<{ name: string; ms: number | null }[] | null>(null);
   const [probeErr, setProbeErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -98,34 +98,16 @@ function Health() {
     catch (e) { toast({ title: userMsg(e, '查询归属失败'), tone: 'bad' }); }
     finally { setLocating(false); }
   };
-  const gain = useMemo(() => {
-    const base = new Map([...nodes, ...extNodes].map(n => [n.name, n.ms]));
-    let best: number | null = null;
-    for (const c of [...nodes, ...extNodes]) {
-      if (!c.optimizedBase || c.ms == null) continue;
-      const b = base.get(c.optimizedBase);
-      if (b == null) continue;
-      const d = b - c.ms;
-      if (d > 0 && (best === null || d > best)) best = d;
-    }
-    return best;
-  }, [nodes, extNodes]);
   if (conn !== 'on') return null;
   const rows = probes ?? [{ name: 'Google', ms: null }, { name: 'Cloudflare', ms: null }, { name: 'GitHub', ms: null }];
   return (
-    <details className="card group" data-testid="health-card">
-      <summary className="flex cursor-pointer items-center justify-between gap-[var(--sp-3)] px-[var(--sp-4)] py-[var(--sp-3)]">
-        <span className="flex items-center gap-[var(--sp-2)] text-[length:var(--fs-body)] font-medium">
-          <svg aria-hidden="true" className="shrink-0 text-[var(--muted)] transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          连接体检
+    <div className="card" data-testid="health-card">
+      <div className="flex items-center justify-between gap-[var(--sp-3)] px-[var(--sp-4)] py-[var(--sp-3)]">
+        <span className="shrink-0 whitespace-nowrap text-[length:var(--fs-body)] font-semibold">连接体检</span>
+        <span className="tnum shrink-0 whitespace-nowrap text-[length:var(--fs-footnote)] text-[var(--muted)]">
+          {rows.map(r => (r.ms === null ? '—' : `${r.ms}`)).join(' / ')} ms
         </span>
-        <span className="flex items-center gap-[var(--sp-3)] text-[length:var(--fs-footnote)] text-[var(--muted)]">
-          {gain !== null && <span className="text-[var(--ok)]">最优副本快 {gain} ms</span>}
-          <span className="tnum">{rows.map(r => (r.ms === null ? '—' : `${r.ms}`)).join(' / ')} ms</span>
-        </span>
-      </summary>
+      </div>
       <div className="border-t border-[var(--line)] px-[var(--sp-4)] py-[var(--sp-3)]">
         <div className="grid grid-cols-3 gap-[var(--sp-2)]">
           {rows.map(p => (
@@ -148,7 +130,7 @@ function Health() {
           <span className="ml-auto"><LinkButton onClick={() => void run()}>{busy ? '检测中…' : '重新检测'}</LinkButton></span>
         </div>
       </div>
-    </details>
+    </div>
   );
 }
 
@@ -162,13 +144,13 @@ export default function Home() {
   const sourceNameOf = useMemo(() => {
     const m = new Map(sources.map(s => [s.id, s.name]));
     const own = sources.find(s => s.own);
-    if (own) m.set('own', own.name);
+    if (own && !m.has('own')) m.set('own', own.name);
     return (src: string) => m.get(src) ?? '';
   }, [sources]);
 
   const rows = useMemo(() => [
-    ...nodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, src: 'own', srcName: sourceNameOf('own'), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.src, srcName: sourceNameOf(n.src), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? 'own', srcName: sourceNameOf(n.sourceId ?? 'own'), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? n.src, srcName: sourceNameOf(n.sourceId ?? n.src), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
   ], [nodes, extNodes, sourceNameOf]);
 
   const quick = useMemo(() => {
@@ -204,11 +186,20 @@ export default function Home() {
     let best: number | null = null;
     for (const l of cfLines) {
       if (!l.active || l.baseMs === null || l.bestMs === null) continue;
-      const g = l.baseMs - l.bestMs;
+      const g = Math.round(l.baseMs - l.bestMs);
       if (g > 0 && (best === null || g > best)) best = g;
     }
+    if (best !== null) return best;
+    const base = new Map([...nodes, ...extNodes].map(n => [n.name, n.ms]));
+    for (const c of [...nodes, ...extNodes]) {
+      if (!c.optimizedBase || c.ms == null) continue;
+      const b = base.get(c.optimizedBase);
+      if (b == null) continue;
+      const d = Math.round(b - c.ms);
+      if (d > 0 && (best === null || d > best)) best = d;
+    }
     return best;
-  }, [cfLines]);
+  }, [cfLines, nodes, extNodes]);
   const badSources = sources.filter(s => s.lastError).length;
   const modeLabel = traffic.mode === 'tun' ? '虚拟网卡' : traffic.mode === 'proxy' ? '仅系统代理' : '两者都开';
   const ruleCount = routing.rules.filter(r => r.enabled).length;
@@ -306,7 +297,7 @@ export default function Home() {
                 <div className="row-label">优选 IP</div>
                 <div className="row-hint">
                   {cfTestedAt ? `${new Date(cfTestedAt * 1000).toLocaleDateString('zh-CN')} 测速` : '还没测速'}
-                  {bestGain !== null ? ` · 快 ${bestGain} ms` : ''}
+                  {bestGain !== null ? ` · 比原线快 ${bestGain} ms` : ''}
                   {cfIps.length ? ` · ${cfIps.length} 个地址` : ''}
                 </div>
               </div>

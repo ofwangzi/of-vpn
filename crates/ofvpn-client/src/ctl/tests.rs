@@ -900,6 +900,18 @@ fn multiple_self_sources_are_distinct_and_reveal_is_self_only() {
     assert!(!st.sources[2].own && st.sources[2].kind == "third");
     assert!(st.nodes.iter().any(|n| n.src == "own"), "self nodes stay in the own group");
     assert!(st.nodes.iter().any(|n| n.src == "t1"));
+    assert!(
+        st.nodes.iter().any(|n| n.src == "own" && n.source_id == "sA"),
+        "sA nodes retain distinct source_id for source filtering"
+    );
+    assert!(
+        st.nodes.iter().any(|n| n.src == "own" && n.source_id == "sB"),
+        "sB nodes retain distinct source_id for source filtering"
+    );
+    assert!(
+        st.nodes.iter().any(|n| n.src == "t1" && n.source_id == "t1"),
+        "third-party nodes retain source_id matching src"
+    );
     assert_eq!(ctl.reveal_source("sA").unwrap(), "https://a.example/sub");
     assert_eq!(ctl.reveal_source("sB").unwrap(), "https://b.example/sub");
     assert_eq!(ctl.reveal_source("t1").unwrap_err().code, "NOT_SELF_SOURCE");

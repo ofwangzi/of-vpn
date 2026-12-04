@@ -26,9 +26,9 @@ if (typeof document !== 'undefined') {
 }
 
 const own = (id: string, city: string, group: string, ms: number, geo: [number, number]): UiNode =>
-  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', insecure: false, skipped: false, skipReason: null });
+  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', sourceId: 'own', insecure: false, skipped: false, skipReason: null });
 const ext = (id: string, src: string, city: string, proto: string, ms: number, geo: [number, number], insecure = false): UiNode =>
-  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, insecure, skipped: false, skipReason: null });
+  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, sourceId: src, insecure, skipped: false, skipReason: null });
 
 const OWN_NODES: UiNode[] = [
   own('lax-r', '洛杉矶', 'REALITY', 42, [-118.2, 34.0]), own('chi-r', '芝加哥', 'REALITY', 58, [-87.6, 41.9]),
@@ -69,7 +69,7 @@ const state: AppState = {
   cfIps: CF.map((ip, i) => ({ ip, ms: [31, 34, 36, 39, 42][i], mbps: [88, 81, 79, 74, 70][i] })),
   prevCfIps: CF.map((ip, i) => ({ ip, ms: [34, 33, 41, 39, 47][i], mbps: null })),
   cfTestedAt: now() - 86400,
-  settings: { theme: pick('theme', ['system', 'light', 'dark'] as const, 'system'), uiStyle: MOCK_STYLE, syncSub: false, schedule: 'weekly', autostart: true,
+  settings: { theme: pick('theme', ['system', 'light', 'dark', 'auto'] as const, 'system'), themeSchedule: { mode: 'custom', darkStart: '19:00', darkEnd: '07:00', lat: null, lon: null, city: null }, uiStyle: MOCK_STYLE, syncSub: false, schedule: 'weekly', autostart: true,
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
     autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null,
     // ?rules=0 starts with an empty table
@@ -585,6 +585,7 @@ export const api: Api = {
     toast({ title: '已准备发行说明页面（演示模式）', description: url, tone: 'ok' });
     return url;
   },
+  syncWindowTheme: async () => {},
   getChrome: async () => ({ backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' }),
   on(ev: string, cb: L) {
     (listeners[ev] ??= new Set()).add(cb);

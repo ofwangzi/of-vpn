@@ -108,7 +108,127 @@ pub fn on_main_resized(win: &tauri::Window) {
 }
 
 pub fn theme_of(settings: &serde_json::Value) -> String {
-    settings.get("theme").and_then(|v| v.as_str()).unwrap_or("system").to_string()
+    let raw = settings.get("theme").and_then(|v| v.as_str()).unwrap_or("system");
+    if raw == "auto" {
+        return resolve_auto_theme(settings.get("themeSchedule")).to_string();
+    }
+    raw.to_string()
+}
+
+fn parse_hhmm_minutes(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    let hh: u32 = h.parse().ok()?;
+    let mm: u32 = m.parse().ok()?;
+    (hh < 24 && mm < 60).then_some(hh * 60 + mm)
+}
+
+#[cfg(windows)]
+fn local_now_ymdh_min_tz() -> Option<(u16, u16, u16, u32, f64)> {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[repr(C)]
+    struct TimeZoneInfo {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTime,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTime,
+        daylight_bias: i32,
+    }
+    extern "system" {
+        fn GetLocalTime(lp: *mut SystemTime);
+        fn GetTimeZoneInformation(lp: *mut TimeZoneInfo) -> u32;
+    }
+    unsafe {
+        let mut st = std::mem::zeroed::<SystemTime>();
+        GetLocalTime(&mut st);
+        let mut tzi = std::mem::zeroed::<TimeZoneInfo>();
+        let id = GetTimeZoneInformation(&mut tzi);
+        let total_bias = tzi.bias + if id == 2 { tzi.daylight_bias } else { tzi.standard_bias };
+        // Windows bias: UTC = local + bias (minutes), so offset_hours = -bias / 60
+        let tz_hours = -(total_bias as f64) / 60.0;
+        Some((st.year, st.month, st.day, st.hour as u32 * 60 + st.minute as u32, tz_hours))
+    }
+}
+
+#[cfg(not(windows))]
+fn local_now_ymdh_min_tz() -> Option<(u16, u16, u16, u32, f64)> {
+    None
+}
+
+/// 离线计算本地日出与日落分钟数（NOAA 近似太阳高度角算法，无任何网络请求）。
+fn sun_minutes(year: u16, month: u16, day: u16, lat: f64, lon: f64, tz_hours: f64) -> (u32, u32) {
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let mdays = [31u32, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut doy = day as u32;
+    for &days in mdays.iter().take((month.saturating_sub(1) as usize).min(11)) {
+        doy += days;
+    }
+    let gamma = 2.0 * std::f64::consts::PI / 365.0 * (doy as f64 - 1.0);
+    let eqtime = 229.18
+        * (0.000075 + 0.001868 * gamma.cos() - 0.032077 * gamma.sin()
+            - 0.014615 * (2.0 * gamma).cos()
+            - 0.040849 * (2.0 * gamma).sin());
+    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
+        - 0.006758 * (2.0 * gamma).cos()
+        + 0.000907 * (2.0 * gamma).sin()
+        - 0.002697 * (3.0 * gamma).cos()
+        + 0.00148 * (3.0 * gamma).sin();
+    let lat_rad = lat.to_radians();
+    let zenith = 90.833_f64.to_radians();
+    let cos_ha = (zenith.cos() / (lat_rad.cos() * decl.cos())) - lat_rad.tan() * decl.tan();
+    let ha_deg = cos_ha.clamp(-1.0, 1.0).acos().to_degrees();
+    let sunrise = (720.0 - 4.0 * (lon + ha_deg) - eqtime + tz_hours * 60.0).rem_euclid(1440.0);
+    let sunset = (720.0 - 4.0 * (lon - ha_deg) - eqtime + tz_hours * 60.0).rem_euclid(1440.0);
+    (sunrise.round() as u32 % 1440, sunset.round() as u32 % 1440)
+}
+
+fn is_in_dark_range(now_min: u32, dark_start: u32, dark_end: u32) -> bool {
+    if dark_start == dark_end {
+        false
+    } else if dark_start < dark_end {
+        now_min >= dark_start && now_min < dark_end
+    } else {
+        now_min >= dark_start || now_min < dark_end
+    }
+}
+
+fn resolve_auto_theme(sched: Option<&serde_json::Value>) -> &'static str {
+    let Some((y, mo, d, now_min, tz_hours)) = local_now_ymdh_min_tz() else {
+        return "system";
+    };
+    let mode = sched.and_then(|s| s.get("mode")).and_then(|v| v.as_str()).unwrap_or("custom");
+    if mode == "sun" {
+        let lat = sched.and_then(|s| s.get("lat")).and_then(|v| v.as_f64()).unwrap_or(31.23);
+        let lon = sched
+            .and_then(|s| s.get("lon"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(tz_hours * 15.0);
+        let (sunrise, sunset) = sun_minutes(y, mo, d, lat, lon, tz_hours);
+        if is_in_dark_range(now_min, sunset, sunrise) { "dark" } else { "light" }
+    } else {
+        let start = sched
+            .and_then(|s| s.get("darkStart"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_hhmm_minutes)
+            .unwrap_or(19 * 60);
+        let end = sched
+            .and_then(|s| s.get("darkEnd"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_hhmm_minutes)
+            .unwrap_or(7 * 60);
+        if is_in_dark_range(now_min, start, end) { "dark" } else { "light" }
+    }
 }
 
 pub fn style_of(settings: &serde_json::Value) -> String {
@@ -563,5 +683,30 @@ mod tests {
         let out = lighten_hex("#0067C0", 0.45);
         assert!(out.starts_with('#'), "{out}");
         assert_ne!(out, "#0067C0");
+    }
+
+    #[test]
+    fn auto_theme_range_and_sun_calc() {
+        assert_eq!(parse_hhmm_minutes("19:00"), Some(19 * 60));
+        assert_eq!(parse_hhmm_minutes("07:30"), Some(7 * 60 + 30));
+        assert_eq!(parse_hhmm_minutes("24:00"), None);
+        assert_eq!(parse_hhmm_minutes("12:60"), None);
+
+        // 跨午夜时段 19:00 -> 07:00
+        assert!(is_in_dark_range(20 * 60, 19 * 60, 7 * 60));
+        assert!(is_in_dark_range(3 * 60, 19 * 60, 7 * 60));
+        assert!(!is_in_dark_range(12 * 60, 19 * 60, 7 * 60));
+        assert!(!is_in_dark_range(7 * 60, 19 * 60, 7 * 60));
+        // 同日时段 13:00 -> 15:00
+        assert!(is_in_dark_range(14 * 60, 13 * 60, 15 * 60));
+        assert!(!is_in_dark_range(16 * 60, 13 * 60, 15 * 60));
+
+        // 上海（31.23°N, 121.47°E, UTC+8）夏至与冬至日出日落应落在合理区间
+        let (sr_sum, ss_sum) = sun_minutes(2026, 6, 21, 31.23, 121.47, 8.0);
+        assert!((4 * 60 + 30..=5 * 60 + 30).contains(&sr_sum), "summer sunrise={sr_sum}");
+        assert!((18 * 60 + 30..=19 * 60 + 30).contains(&ss_sum), "summer sunset={ss_sum}");
+        let (sr_win, ss_win) = sun_minutes(2026, 12, 21, 31.23, 121.47, 8.0);
+        assert!((6 * 60 + 30..=7 * 60 + 20).contains(&sr_win), "winter sunrise={sr_win}");
+        assert!((16 * 60 + 30..=17 * 60 + 30).contains(&ss_win), "winter sunset={ss_win}");
     }
 }

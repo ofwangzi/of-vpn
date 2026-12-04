@@ -213,7 +213,9 @@ async fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
 #[tauri::command]
 async fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
     let ctl = c.inner().clone();
-    let patch_theme = patch.get("theme").is_some() || patch.get("uiStyle").is_some();
+    let patch_theme = patch.get("theme").is_some()
+        || patch.get("themeSchedule").is_some()
+        || patch.get("uiStyle").is_some();
     let patch_clone = patch.clone();
     let s = tauri::async_runtime::spawn_blocking(move || -> R<Option<Value>> {
         ctl.set_settings(&patch_clone)?;
@@ -363,6 +365,16 @@ async fn open_feedback_issue(c: State<'_, Ctl>, category: Option<String>, summar
 async fn open_release_page(c: State<'_, Ctl>) -> R<String> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.open_release_page()).await.map_err(task_err)?
+}
+#[tauri::command]
+fn sync_window_theme(app: AppHandle, c: State<'_, Ctl>, mode: String) {
+    let theme = match mode.as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => return,
+    };
+    let s = c.state().settings;
+    chrome::apply_for_theme(&app, theme, &chrome::style_of(&s));
 }
 
 fn show_main(app: &AppHandle) {
@@ -547,6 +559,7 @@ fn main() {
             install_update,
             open_feedback_issue,
             open_release_page,
+            sync_window_theme,
             repair_service,
             restore_system_proxy
         ])

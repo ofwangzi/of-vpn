@@ -11,11 +11,19 @@ source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/pac
 - **全新 v7 界面体系上线（默认 Apple 风格，支持切换 Windows 11）。** 采用暖纸色与深灰双套高对比语义调色板、6 档字号阶梯（12–28 px）与 `kit.Section` / `kit.Row` / `kit.Dialog` 统一组件体系；保留液态玻璃状态胶囊、WebGL 光球与自适应净空世界地图，支持在「设置 → 常规与外观」即时切换 Apple 风格与 Windows 11 Fluent 2 风格。
 - **信息架构升级与交互精修。** 侧栏精简为 6 项一级导航，订阅来源迁入「线路 → 来源」，接管方式常驻「分流」页顶部并整合规则、应用连接、策略组与固定出口页签；「设置」重构为 5 个单列分类页签，重做分析页与三段式首次引导流程；修正侧栏近远距离切换高亮动效、页签平移下划线与弹窗焦点陷阱。
 - **接入 0.4.4 签名自动更新与反馈界面。** 「设置 → 常规与外观 → 关于与帮助」接入自动检查开关、版本更新检查、流式下载百分比进度与取消下载、签名核验就绪后的断连确认安装/跳过版本、发行说明查看及脱敏问题反馈入口；发现可用更新时在侧栏底部「设置」项显示红点提示。
+- **主题支持按时段 / 离线日出日落自动切换。** 在「设置 → 常规与外观 → 主题」新增「自动」模式，支持自定义深色起止时间（兼容跨午夜）或基于内置城市预设的离线 NOAA 日出日落计算（零外网定位请求），前后端冷启动与运行时跨界同步原生窗口明暗外观。
 
 ### Changed
 
 - **后端默认界面风格与冷启动底色同步对齐 Apple 风格。** `ofvpn-client::settings` 将默认 `uiStyle` 从 `win11` 切换为 `classic`（Apple 风格），同步升级 `src-tauri/src/chrome.rs` 的默认窗口底色（`#F3F2EC` / `#141518`）与冷启动防闪边处理，仍完整保留 Windows 11 Mica 与 Snap Layouts 支持。
 - **清理构建警告与预览一致性。** 抽离纯函数 `lineTail` 至 `ui/src/ui/lineTail.ts` 消除 `oxlint` 警告（0 errors / 0 warnings）；同步刷新 `ui/dist-mock/` 与 `mock` 后端数据至 `0.5.0` / `sing-box 1.14.7`。
+
+### Fixed
+
+- **补齐 Tauri 2 ACL 命令权限白名单。** 将 `check_update`、`download_update`、`cancel_update_download`、`install_update`、`open_feedback_issue`、`open_release_page`、`sync_window_theme` 同步登记至 `src-tauri/build.rs` 与 `src-tauri/capabilities/main-window.json`，修复实机点击更新与反馈按钮报 `Command ... not allowed by ACL` 的问题。
+- **修复多自建 VPS 来源筛选为空的问题。** `UiNode` 新增 `sourceId` 保留每个节点及其优选副本的真实订阅来源 ID（同时保持自建分组 `src == "own"` 兼容），修复存在多个自建订阅时点击第二个自建源筛选返回 0 条线路及首页来源名称显示不准的问题。
+- **消除滚动条宽度抖动与设置页切换跳动。** 主滚动区启用 `scrollbar-gutter: stable` 防止展开/切换内容时卡片宽度跳变；切换设置子页签时不再销毁重挂载整页标题与页签栏。
+- **优化线路页、分析页与首页连接体检细节。** 移除线路行上遮挡右侧协议标签与延迟的悬浮按钮浮层，改为独立流式右侧操作列；分析页流量图增加 Y 轴刻度、下载/上传双色柱体与悬停明细，自动换线记录改为左侧时间轴对齐并完整展示切换原因；首页「连接体检」默认展开、标题窄窗不折行，并将优选加速收益以通俗文案归位至网络概览卡片。
 
 ## [0.4.4] - 2026-12-04
 

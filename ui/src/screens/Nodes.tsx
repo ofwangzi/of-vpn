@@ -44,11 +44,11 @@ export default function Nodes() {
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
   const bandwidthKeys = new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey]));
   const lines = useMemo(() => [
-    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, src: 'own', ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, src: n.src, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, src: 'own', sourceId: n.sourceId ?? 'own', ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, src: n.src, sourceId: n.sourceId ?? n.src, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
   ], [nodes, extNodes]);
   const protos = useMemo(() => [...new Set(lines.map(l => l.proto))].sort(), [lines]);
-  const filtered = lines.filter(l => (src === 'all' || l.src === src) && (proto === 'all' || l.proto === proto));
+  const filtered = lines.filter(l => (src === 'all' || l.sourceId === src) && (proto === 'all' || l.proto === proto));
   const key = q.trim().toLowerCase();
   const shown = key
     ? filtered.filter(l => l.city.toLowerCase().includes(key) || l.name.toLowerCase().includes(key) || l.detail.toLowerCase().includes(key) || l.proto.toLowerCase().includes(key))
@@ -72,7 +72,7 @@ export default function Nodes() {
       <DownBanner />
       <PageHeader
         title="线路"
-        subtitle={tab === 'lines' ? `${baseRows.length} 条可用线路 · 点击切换，悬浮可单独测速` : `${sources.length} 个订阅来源`}
+        subtitle={tab === 'lines' ? `${baseRows.length} 条可用线路 · 点击切换，右侧可测速或展开优选副本` : `${sources.length} 个订阅来源`}
         actions={tab === 'lines' ? (
           <>
             <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" role="status" data-testid="node-test-progress">
@@ -138,18 +138,17 @@ export default function Nodes() {
               });
               return (
                 <Fragment key={n.id}>
-                  {/* 静止态右列完全对齐；悬浮/聚焦时操作按钮作为右缘浮层平滑显现，不再推挤延迟胶囊 */}
-                  <div className={`group relative flex items-center rounded-[var(--r-ctrl)] transition-colors duration-100 hover:bg-[var(--hover)] ${on ? 'bg-[var(--sel)]' : ''}`} data-testid="node-row" data-node-id={n.id}>
+                  {/* 非遮挡流式布局：延迟与协议标签常驻清晰可读，右侧保留独立操作列不覆盖指标 */}
+                  <div className={`group flex min-h-[42px] items-center gap-[var(--sp-2)] rounded-[var(--r-ctrl)] pr-1.5 transition-colors duration-100 hover:bg-[var(--hover)] ${on ? 'bg-[var(--sel)]' : ''}`} data-testid="node-row" data-node-id={n.id}>
                     <button type="button" onClick={() => !n.skipped && setNodeId(n.id)} disabled={n.skipped}
                       className={`flex h-[42px] min-w-0 flex-1 cursor-pointer items-center gap-[var(--sp-2)] rounded-[var(--r-ctrl)] px-[var(--sp-2)] text-left ${n.skipped ? 'cursor-not-allowed opacity-60' : ''}`} data-testid="node-select">
                       <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
                       {tail && <span className="min-w-0 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
                       {n.id === nodeId && conn === 'on' && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">使用中</span>}
-                      <span className="ml-auto flex shrink-0 items-center gap-[var(--sp-2)] pr-0.5">
+                      <span className="ml-auto flex shrink-0 items-center gap-[var(--sp-2)]">
                         {bandwidthKey && raw?.settings.hy2Bandwidth?.[bandwidthKey] && (
                           <span title="已在 设置 → 高级与重置 中设置 Brutal 带宽" data-testid="hy2-brutal-tag" className="tag">Brutal</span>
                         )}
-                        {copies.length > 0 && <span className="tag border-0 bg-[var(--ok-bg)] text-[var(--ok)]" data-testid="node-optimized-tag">已优选</span>}
                         <span className="tag">{n.proto}</span>
                         {n.skipped ? <span className="pill pill-mute">暂不可用</span>
                           : nodeTest?.pending.includes(n.id) || (test === 'running' && !tested.includes(n.id)) ? <RowSpinner />
@@ -159,36 +158,37 @@ export default function Nodes() {
                           : <MsPill ms={n.ms} />}
                       </span>
                     </button>
-                    <div className="pointer-events-none absolute top-1 right-1.5 bottom-1 flex items-center gap-1.5 rounded-[var(--r-ctrl)] pl-8 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
-                      style={{ background: 'linear-gradient(to right, transparent, var(--surface) 24%)' }}>
+                    <div className="flex shrink-0 items-center gap-1.5 border-l border-[var(--line)] pl-2">
+                      {copies.length > 0 && (
+                        <button type="button" onClick={toggleCopies} aria-expanded={open} data-testid="node-copies-toggle"
+                          className={`inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-ctrl)] border px-2 text-[length:var(--fs-caption)] font-medium transition-colors ${open ? 'border-[color-mix(in_srgb,var(--ok)_45%,transparent)] bg-[var(--ok-bg)] text-[var(--ok)]' : 'border-transparent bg-[var(--ok-bg)] text-[var(--ok)] hover:border-[color-mix(in_srgb,var(--ok)_35%,transparent)]'}`}>
+                          <span>{open ? '收起' : `优选 ${copies.length}`}</span>
+                        </button>
+                      )}
                       {copies.length > 0 ? (
                         <button type="button" onClick={() => testNodes(`group:${n.name}`)} disabled={n.skipped || !connected || busy}
                           aria-label={`测试 ${n.name} 整组`}
-                          className="btn btn-sm btn-fixed shrink-0 disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test-group">
+                          className="btn btn-sm h-[26px] shrink-0 px-2 text-[length:var(--fs-caption)] opacity-75 transition-opacity hover:opacity-100 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-40" data-testid="node-test-group">
                           测整组
                         </button>
                       ) : (
                         <button type="button" onClick={() => testNodes(n.id)} disabled={n.skipped || !connected || busy}
                           aria-label={`测试延迟：${n.name || n.city}`}
-                          className="btn btn-sm btn-fixed shrink-0 disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
+                          className="btn btn-sm h-[26px] shrink-0 px-2 text-[length:var(--fs-caption)] opacity-75 transition-opacity hover:opacity-100 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-40" data-testid="node-test">
                           测延迟
                         </button>
-                      )}
-                      {copies.length > 0 && (
-                        <button type="button" onClick={toggleCopies} aria-expanded={open} data-testid="node-copies-toggle"
-                          className="btn btn-sm btn-fixed shrink-0">{open ? '收起' : `优选 ${copies.length}`}</button>
                       )}
                     </div>
                   </div>
                   {open && copies.map(c => {
                     const delta = c.ms !== null && n.ms !== null ? n.ms - c.ms : null;
                     return (
-                      <div key={c.id} className="group relative flex items-center rounded-[var(--r-ctrl)] pl-[var(--sp-6)] transition-colors duration-100 hover:bg-[var(--hover)]" data-testid="node-copy" data-node-id={c.id}>
+                      <div key={c.id} className="group flex items-center gap-[var(--sp-2)] rounded-[var(--r-ctrl)] pr-1.5 pl-[var(--sp-6)] transition-colors duration-100 hover:bg-[var(--hover)]" data-testid="node-copy" data-node-id={c.id}>
                         <button type="button" onClick={() => !c.skipped && setNodeId(c.id)} disabled={c.skipped}
                           className={`flex h-[36px] min-w-0 flex-1 cursor-pointer items-center gap-[var(--sp-2)] rounded-[var(--r-ctrl)] px-[var(--sp-2)] text-left ${c.skipped ? 'cursor-not-allowed opacity-60' : ''}`}>
                           <span className="tag border-0 bg-[var(--ok-bg)] text-[var(--ok)]">优选{c.optimizedIndex}</span>
                           <span className="mono min-w-0 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={c.optimizedIp ?? undefined}>{c.optimizedIp}</span>
-                          <span className="ml-auto flex shrink-0 items-center gap-[var(--sp-2)] pr-0.5">
+                          <span className="ml-auto flex shrink-0 items-center gap-[var(--sp-2)]">
                             {delta !== null && (
                               <span className={`tnum text-[length:var(--fs-caption)] ${delta > 0 ? 'text-[var(--ok)]' : delta < 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`} data-testid="node-copy-delta">
                                 {delta === 0 ? '持平' : `${delta > 0 ? '快' : '慢'} ${Math.abs(Math.round(delta))} ms`}
@@ -199,11 +199,10 @@ export default function Nodes() {
                               : <MsPill ms={c.ms} />}
                           </span>
                         </button>
-                        <div className="pointer-events-none absolute top-1 right-1.5 bottom-1 flex items-center pl-8 opacity-0 transition-opacity duration-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
-                          style={{ background: 'linear-gradient(to right, transparent, var(--surface) 24%)' }}>
+                        <div className="flex shrink-0 items-center border-l border-[var(--line)] pl-2">
                           <button type="button" onClick={() => testNodes(c.id)} disabled={c.skipped || !connected || busy}
                             aria-label={`测试延迟：${c.name}`}
-                            className="btn btn-sm btn-fixed shrink-0 disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-copy-test">
+                            className="btn btn-sm h-[24px] shrink-0 px-2 text-[length:var(--fs-caption)] opacity-75 transition-opacity hover:opacity-100 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-40" data-testid="node-copy-test">
                             测延迟
                           </button>
                         </div>

@@ -74,10 +74,13 @@ export default function Analysis() {
   useEffect(() => { if (!visible) return; loadStats(); const h = window.setInterval(() => { loadStats(); setNowMs(Date.now()); }, 30000); return () => clearInterval(h); }, [visible, loadStats]);
   const { LAT24, hasLat, WEEK, SHARE, FAILOVER, failWeek, PREF, onlineSecs } = useMemo(() => derive(stats, cfIps, prevCfIps), [stats, cfIps, prevCfIps]);
   const [range, setRange] = useState<'今日' | '本周'>('今日');
+  const [hoverDay, setHoverDay] = useState<number | null>(null);
   const today = WEEK[WEEK.length - 1];
   const week = useMemo(() => WEEK.reduce((a, b) => ({ up: a.up + b.up, down: a.down + b.down }), { up: 0, down: 0 }), [WEEK]);
   const tr = range === '今日' ? today : week;
-  const maxDown = Math.max(0.001, ...WEEK.map(w => w.down));
+  const maxTotal = Math.max(0.1, ...WEEK.map(w => w.down + w.up));
+  const fmtGb = (v: number) => (v >= 10 ? `${v.toFixed(1)}G` : v >= 0.1 ? `${v.toFixed(1)}G` : v > 0 ? `${Math.round(v * 1024)}M` : '0');
+  const focusedDay = hoverDay !== null ? WEEK[hoverDay] : null;
   const cnt = { locale: 'zh-CN', tabular: true, duration: 0.4, bounce: 0.1, stagger: 0.025, motionBlur: false, intro: false, fontSize: 24, fontWeight: 600 } as const;
   const sharePalette = [t.accent, t.info, t.ok, 'var(--muted)'];
   const lat = LAT24.filter(Boolean);
@@ -126,17 +129,58 @@ export default function Analysis() {
           <SegmentedControl<'今日' | '本周'> label="流量范围" value={range} onChange={setRange}
             items={[{ value: '今日', label: '今日' }, { value: '本周', label: '本周' }]} />
         }>
-          <div className="flex h-[88px] items-end gap-[var(--sp-2)]" aria-label="近 7 天下载">
-            {WEEK.map((w, i) => (
-              <div key={w.d} className="flex h-full flex-1 flex-col items-center justify-end gap-[var(--sp-1)]">
-                <div className="w-full max-w-[24px] rounded-[4px]" style={{ height: `${Math.max(4, (w.down / maxDown) * 62)}px`, background: i === WEEK.length - 1 ? t.accent : `color-mix(in srgb, ${t.text} 16%, transparent)` }} />
-                <span className={`text-[length:var(--fs-caption)] leading-none ${i === WEEK.length - 1 ? 'font-medium text-[var(--text)]' : 'text-[var(--muted)]'}`}>{w.d.replace('周', '')}</span>
-              </div>
-            ))}
+          <div className="relative pt-[6px]" aria-label="近 7 天上下行流量">
+            {/* Y 轴参考线与刻度 */}
+            <div className="pointer-events-none absolute inset-x-0 top-[6px] bottom-[22px] flex flex-col justify-between" aria-hidden="true">
+              {[maxTotal, maxTotal / 2, 0].map((tick, idx) => (
+                <div key={idx} className="flex items-center gap-[6px]">
+                  <span className="tnum w-[34px] shrink-0 text-right text-[10px] leading-none text-[var(--faint)]">{fmtGb(tick)}</span>
+                  <span className="h-px flex-1 border-t border-dashed border-[var(--line)]" />
+                </div>
+              ))}
+            </div>
+            <div className="relative flex h-[116px] items-end gap-[var(--sp-2)] pl-[42px]">
+              {WEEK.map((w, i) => {
+                const isToday = i === WEEK.length - 1;
+                const active = hoverDay === i || (hoverDay === null && isToday);
+                const total = w.down + w.up;
+                const totalH = total > 0 ? Math.max(6, Math.round((total / maxTotal) * 82)) : 3;
+                const upH = total > 0 ? Math.max(w.up > 0 ? 2 : 0, Math.round((w.up / total) * totalH)) : 0;
+                const downH = Math.max(total > 0 ? 3 : 3, totalH - upH);
+                return (
+                  <button key={w.d} type="button" onMouseEnter={() => setHoverDay(i)} onMouseLeave={() => setHoverDay(null)}
+                    onFocus={() => setHoverDay(i)} onBlur={() => setHoverDay(null)}
+                    className="group flex h-full flex-1 cursor-pointer flex-col items-center justify-end gap-[4px] outline-none">
+                    <span className={`tnum text-[10px] leading-none transition-opacity ${active ? 'font-medium text-[var(--text)] opacity-100' : 'text-[var(--muted)] opacity-0 group-hover:opacity-100'}`}>
+                      {fmtGb(total)}
+                    </span>
+                    <span className="flex w-full max-w-[26px] flex-col overflow-hidden rounded-[5px] transition-transform duration-150 group-hover:-translate-y-[1px]" style={{ height: `${totalH}px` }}>
+                      {upH > 0 && <span style={{ height: `${upH}px`, background: active ? t.info : `color-mix(in srgb, ${t.info} 42%, transparent)` }} />}
+                      <span className="flex-1" style={{ minHeight: `${downH}px`, background: active ? t.accent : `color-mix(in srgb, ${t.accent} 28%, transparent)` }} />
+                    </span>
+                    <span className={`text-[length:var(--fs-caption)] leading-none ${active ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)]'}`}>{w.d.replace('周', '')}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <p className="mt-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">
-            柱高代表每日下载量；<span className="font-medium text-[var(--text)]">{range === '今日' ? '今天' : '近 7 天'}</span>共下载 {tr.down.toFixed(1)} GB、上传 {tr.up.toFixed(2)} GB。
-          </p>
+          <div className="mt-[var(--sp-2)] flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">
+            <span>
+              {focusedDay ? (
+                <>
+                  <span className="font-medium text-[var(--text)]">{focusedDay.d}</span>：下载 {focusedDay.down.toFixed(2)} GB · 上传 {focusedDay.up.toFixed(2)} GB
+                </>
+              ) : (
+                <>
+                  <span className="font-medium text-[var(--text)]">{range === '今日' ? '今天' : '近 7 天'}</span>：下载 {tr.down.toFixed(1)} GB · 上传 {tr.up.toFixed(2)} GB
+                </>
+              )}
+            </span>
+            <span className="flex items-center gap-[var(--sp-3)]">
+              <span className="inline-flex items-center gap-1"><span className="size-2 rounded-[2px]" style={{ background: t.accent }} />下载</span>
+              <span className="inline-flex items-center gap-1"><span className="size-2 rounded-[2px]" style={{ background: t.info }} />上传</span>
+            </span>
+          </div>
         </Section>
 
         <Section title="线路使用占比 · 本周">
@@ -166,15 +210,28 @@ export default function Analysis() {
           {FAILOVER.length === 0 ? (
             <p className="py-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">还没有切换记录。</p>
           ) : (
-            <ol className="relative flex flex-col gap-[var(--sp-2)] pl-[var(--sp-4)]">
-              <span className="absolute top-[6px] bottom-[6px] left-[3px] w-px bg-[var(--line2)]" aria-hidden="true" />
-              {FAILOVER.map((f, i) => (
-                <li key={i} className="relative grid grid-cols-[64px_1fr] items-baseline gap-[var(--sp-2)] text-[length:var(--fs-caption)] leading-tight">
-                  <span className="absolute top-[4px] left-[calc(var(--sp-4)*-1+3px)] size-[7px] rounded-full border border-[var(--surface)]" style={{ background: i === 0 ? t.accent : t.muted }} />
-                  <span className="tnum whitespace-nowrap text-[var(--muted)]">{f.at}</span>
-                  <span className="min-w-0 truncate">{f.from} <span className="text-[var(--muted)]">→</span> {f.to}<span className="ml-[6px] text-[var(--muted)]">{f.why}</span></span>
-                </li>
-              ))}
+            <ol className="flex flex-col">
+              {FAILOVER.map((f, i) => {
+                const isLast = i === FAILOVER.length - 1;
+                return (
+                  <li key={i} className="flex gap-[var(--sp-3)]">
+                    {/* 左侧固定居中时间轴轨道：圆点与竖线严格同轴对齐 */}
+                    <div className="flex w-[14px] shrink-0 flex-col items-center" aria-hidden="true">
+                      <span className={`mt-[5px] size-[8px] shrink-0 rounded-full ring-2 ring-[var(--surface)] ${i === 0 ? 'bg-[var(--accent)]' : 'bg-[var(--faint)]'}`} />
+                      {!isLast && <span className="mt-[3px] w-px flex-1 bg-[var(--line2)]" />}
+                    </div>
+                    <div className={`min-w-0 flex-1 ${isLast ? 'pb-0' : 'pb-[var(--sp-3)]'}`}>
+                      <div className="flex items-baseline justify-between gap-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                        <span className="min-w-0 break-words font-medium text-[var(--text)]">
+                          {f.from} <span className="text-[var(--muted)]">→</span> {f.to}
+                        </span>
+                        <span className="tnum shrink-0 whitespace-nowrap text-[11px] text-[var(--muted)]">{f.at}</span>
+                      </div>
+                      {f.why && <p className="mt-[2px] text-[11.5px] leading-snug text-[var(--muted)]">{f.why}</p>}
+                    </div>
+                  </li>
+                );
+              })}
             </ol>
           )}
         </Section>

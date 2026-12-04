@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from 'react';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
+import type { ThemeMode } from '../backend';
+import { SUN_CITY_PRESETS } from '../themeSchedule';
 import { StyleSwitch } from '../ui/fluent';
 import { PageHeader, Section, Row, SegmentedControl, Tabs } from '../ui/kit';
 import { VersionStatus } from '../ui/Win';
@@ -174,7 +176,8 @@ function UpdateSectionRows() {
 
 export default function Settings() {
   const {
-    t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast,
+    t, themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes,
+    uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast,
     resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings,
   } = useApp();
   const hb = {
@@ -183,6 +186,11 @@ export default function Settings() {
     fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
   };
   const current = CATEGORIES.find(c => c.id === settingsSection) ?? CATEGORIES[0];
+  const themeHint = themeMode === 'auto'
+    ? (themeSchedule.mode === 'sun'
+      ? `离线按日出日落切换（今日约 ${autoSunTimes.sunrise} 浅色 · ${autoSunTimes.sunset} 深色）`
+      : `每天 ${themeSchedule.darkStart} 至 ${themeSchedule.darkEnd} 自动切换为深色`)
+    : '默认跟随系统明暗外观，也可按定时段或日出日落自动切换';
 
   return (
     <div className="flex flex-col gap-[var(--sp-4)]">
@@ -199,10 +207,53 @@ export default function Settings() {
               <SegmentedControl<'classic' | 'win11'> label="外观体系" value={uiStyle} onChange={setUiStyle}
                 items={[{ value: 'classic', label: 'Apple 风格' }, { value: 'win11', label: 'Windows 11' }]} />
             </Row>
-            <Row label="主题" hint="默认跟随系统明暗外观">
-              <SegmentedControl<'light' | 'dark' | 'system'> label="主题" value={themeMode} onChange={setThemeMode}
-                items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]} />
+            <Row label="主题" hint={themeHint}>
+              <SegmentedControl<ThemeMode> label="主题" value={themeMode} onChange={setThemeMode}
+                items={[
+                  { value: 'light', label: '浅色' },
+                  { value: 'dark', label: '深色' },
+                  { value: 'system', label: '跟随系统' },
+                  { value: 'auto', label: '自动' },
+                ]} />
             </Row>
+            {themeMode === 'auto' && (
+              <div className="mt-[var(--sp-1)] flex flex-col gap-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-[var(--sp-3)] py-[var(--sp-2)]" data-testid="theme-auto-panel">
+                <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)]">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">自动切换方式</span>
+                  <SegmentedControl<'custom' | 'sun'> label="自动切换方式" value={themeSchedule.mode}
+                    onChange={mode => setThemeSchedule({ ...themeSchedule, mode })}
+                    items={[{ value: 'custom', label: '定时段' }, { value: 'sun', label: '日出日落' }]} />
+                </div>
+                {themeSchedule.mode === 'custom' ? (
+                  <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                    <span className="text-[var(--muted)]">深色生效时段</span>
+                    <div className="flex items-center gap-[var(--sp-2)]">
+                      <input type="time" aria-label="深色开始时间" value={themeSchedule.darkStart}
+                        onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkStart: e.target.value }); }}
+                        className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
+                      <span className="text-[var(--muted)]">至</span>
+                      <input type="time" aria-label="深色结束时间" value={themeSchedule.darkEnd}
+                        onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkEnd: e.target.value }); }}
+                        className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                    <span className="text-[var(--muted)]">
+                      今日约 <b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunrise}</b> 日出 · <b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunset}</b> 日落（离线计算，不请求定位）
+                    </span>
+                    <select aria-label="日出日落参考城市" value={themeSchedule.city ?? 'auto'}
+                      onChange={e => {
+                        const preset = SUN_CITY_PRESETS.find(p => p.id === e.target.value) ?? SUN_CITY_PRESETS[0];
+                        setThemeSchedule({ ...themeSchedule, city: preset.id === 'auto' ? null : preset.id, lat: preset.lat, lon: preset.lon });
+                      }}
+                      className="fld h-[28px] bg-[var(--surface)] px-2 text-[length:var(--fs-caption)] text-[var(--text)]">
+                      {SUN_CITY_PRESETS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
           </Section>
 
           <Section title="启动">

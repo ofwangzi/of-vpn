@@ -235,7 +235,10 @@ pub struct UiNode {
     pub optimized_ip: Option<String>,
     pub hy2_bandwidth_key: Option<String>,
     pub geo: [f64; 2],
+    /// 分组语义来源（所有自建源统一为 `"own"`，第三方源为订阅 `id`）。
     pub src: String,
+    /// 真实订阅源 `id`，用于在多个自建 VPS 来源之间精确筛选与展示来源名称。
+    pub source_id: String,
     pub insecure: bool,
     /// insecure and the source did not allow it, or a pin unsupported by this core, etc.
     pub skipped: bool,
@@ -1144,16 +1147,28 @@ impl Ctl {
 
     // ── state ──
 
-    fn all_nodes(g: &Inner) -> Vec<Node> {
+    fn all_nodes_with_source(g: &Inner) -> (Vec<Node>, HashMap<String, String>) {
         // own first, then third-party in settings order; unique tags across sources
         let mut out = Vec::new();
+        let mut src_ids = Vec::new();
         for m in g.settings.sources.iter().filter(|m| m.enabled) {
             if let Some(ns) = g.parsed.get(&m.id) {
-                out.extend(ns.iter().cloned());
+                for n in ns {
+                    out.push(n.clone());
+                    src_ids.push(m.id.clone());
+                }
             }
         }
         subscription::dedupe_names(&mut out);
-        out
+        let mut by_name = HashMap::with_capacity(out.len());
+        for (n, sid) in out.iter().zip(src_ids) {
+            by_name.insert(n.name.clone(), sid);
+        }
+        (out, by_name)
+    }
+
+    fn all_nodes(g: &Inner) -> Vec<Node> {
+        Self::all_nodes_with_source(g).0
     }
 
     /// 返回包含本地 CF 优选副本在内的全量已展开节点列表，供手动点选与配置生成保持同口径。
@@ -1246,7 +1261,7 @@ impl Ctl {
         let has_upload_key = g.has_upload_key;
         let core =
             CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
-        let nodes = Self::all_nodes(&g);
+        let (nodes, source_ids) = Self::all_nodes_with_source(&g);
         let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
         let ui_nodes: Vec<UiNode> = cfip::expand_indexed(&nodes, &g.settings.cf_selection(), &cf_ips)
             .into_iter()
@@ -1273,6 +1288,12 @@ impl Ctl {
                     None => (None, None),
                 };
                 let opt_ip = copy.as_ref().map(|_| n.server.clone());
+                let real_source_id = opt_base
+                    .as_deref()
+                    .and_then(|b| source_ids.get(b))
+                    .or_else(|| source_ids.get(&n.name))
+                    .cloned()
+                    .unwrap_or_else(|| if n.is_own() { OWN.into() } else { n.source.clone() });
                 UiNode {
                     id: n.name.clone(),
                     name: n.name.clone(),
@@ -1289,6 +1310,7 @@ impl Ctl {
                     hy2_bandwidth_key: n.hy2_bandwidth_key(),
                     geo: [gg.lon, gg.lat],
                     src: if n.is_own() { OWN.into() } else { n.source.clone() },
+                    source_id: real_source_id,
                     insecure: n.is_insecure(),
                     skipped: reason.is_some(),
                     skip_reason: reason,

@@ -67,6 +67,7 @@ export const api: Api = {
   installUpdate: () => invoke('install_update'),
   openFeedbackIssue: (category, summary) => invoke('open_feedback_issue', { category: category ?? null, summary: summary ?? null }),
   openReleasePage: () => invoke('open_release_page'),
+  syncWindowTheme: mode => invoke('sync_window_theme', { mode }),
   on(ev: string, cb: (x: never) => void) {
     // window-scoped listener: `visibility` is emitted to this window only; state/toast/traffic are broadcast
     let un: (() => void) | undefined;
