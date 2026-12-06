@@ -64,7 +64,7 @@ source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/pac
 
 ### Changed
 
-- 「AI 出口」可先按模板建组，再勾选 RAKsmart 的 REALITY/Hy2 等线路并排序，不硬编码节点名。
+- 「AI 出口」可先按模板建组，再勾选自建服务器的 REALITY/Hy2 等线路并排序，不硬编码节点名。
 - 节点页与策略组的行内操作按钮统一为固定尺寸（80×32），标签字数变化不再改变按钮宽度。
 
 ## [0.3.0] - 2026-12-03

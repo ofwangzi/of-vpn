@@ -1,67 +1,141 @@
+<div align="center">
+
 # ofVPN
 
-Windows VPN client: Tauri v2 UI (unprivileged) + a Windows service that runs the **official
-sing-box** core. Local repository only (no remote configured; pushing needs the maintainer's approval).
+**A security-first Windows VPN client powered by Tauri v2, Rust, and the official `sing-box` core.**
 
-> **接手 / 评审先读 [`docs/HANDOVER.md`](docs/HANDOVER.md)**：现状、已知风险、未验证项、
-> 审查建议与构建操作手册。架构与安全设计的权威文档仍是 [`docs/DESIGN.md`](docs/DESIGN.md)。
+English | [简体中文](README.zh-CN.md)
 
+[![CI](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ofwangzi/of-vpn?sort=semver)](https://github.com/ofwangzi/of-vpn/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
+
+</div>
+
+---
+
+## Overview
+
+**ofVPN** is a lightweight desktop proxy client built for Windows 10/11. It separates the unprivileged UI from an isolated Windows system service (`ofvpn-service`) that supervises a pinned, SHA-256-verified official `sing-box` binary. Every subscription, secret, and configuration stays strictly local on your machine.
+
+## Key Features
+
+- **Privilege-Separated Architecture**
+  - The desktop UI runs with standard user privileges under strict Tauri v2 CSP & ACL capabilities (no remote assets, no CDN fonts, no arbitrary shell/fs access).
+  - Only `ofvpn-service` runs as a Windows service (`LocalSystem`) to manage the TUN interface and Windows Filtering Platform (WFP) kill-switch rules, communicating over an ACL-hardened named pipe (`\\.\pipe\ofvpn`).
+- **Pinned & Verified Official Core**
+  - Bundles the official [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.7` release and official `geosite-cn` / `geoip-cn` rule sets locked in [`scripts/assets.lock`](scripts/assets.lock).
+  - Both the build pipeline and `ofvpn-service` verify the binary's SHA-256 hash before launching.
+- **Broad Protocol & Subscription Support**
+  - Imports share-link lists (Base64 or plain text) and Clash / mihomo YAML subscriptions.
+  - Supports **VLESS** (REALITY / TLS, TCP / WS / gRPC), **Hysteria2** (with SPKI certificate pinning, port hopping & Brutal bandwidth), **VMess**, **Trojan**, **Shadowsocks** (AEAD & 2022), and **TUIC**.
+  - Never imports remote routing rules or scripts from subscriptions; never silently enables insecure TLS.
+- **Flexible Routing & Traffic Takeover**
+  - Supports **TUN**, **System Proxy**, or **Both**, with pre-flight conflict checks for other active TUN adapters or external system proxies.
+  - Built-in mainland China split routing, custom domain / IP CIDR / process rules, **Named Policy Groups** (sequential failover with cross-IP confirmation, or latency-based auto-select), and optional fixed residential/ISP exit chaining.
+- **Cloudflare Optimized IPs**
+  - Built-in TLS-handshake latency testing for Cloudflare edge IPs, generating local optimized copies without mutating your original subscriptions.
+- **Local-First Privacy & Signed Auto-Updates**
+  - Subscriptions, tokens, and proxy credentials are stored exclusively in Windows Credential Manager / DPAPI — never written in plaintext to configs or logs.
+  - Diagnostic exports and issue feedback templates automatically redact URLs, tokens, UUIDs, and credentials.
+  - In-app updates verify **Ed25519 signatures** and **SHA-256 checksums** before prompting to disconnect and install.
+
+## Architecture
+
+```text
+┌──────────────────── User Session (Unprivileged) ────────────────────┐
+│  Tauri v2 WebView2 UI (React + TypeScript, local assets only)       │
+│    └─ ofvpn-client (Rust): subscriptions, speedtest, config gen,    │
+│       Windows Credential Manager / DPAPI secrets, clash_api client  │
+└─────────────────────────────────┬───────────────────────────────────┘
+                                  │ Named Pipe (\\.\pipe\ofvpn)
+                                  │ ACL: SYSTEM + Installing User SID
+┌─────────────────────────────────▼───────────────────────────────────┐
+│  ofvpn-service (Windows Service, LocalSystem)                       │
+│    ├─ Validates config via kill-switch audit + `sing-box check`     │
+│    ├─ Enforces WFP firewall kill-switch rules                       │
+│    └─ Verifies SHA-256 & supervises official `sing-box.exe`         │
+└─────────────────────────────────────────────────────────────────────┘
 ```
-crates/ofvpn-core     subscription parsing (share links base64/plain, Clash/mihomo YAML), sing-box
-                      config generation, CF optimized IPs, HMAC upload, secrets, kill-switch audit
-crates/ofvpn-client   UI-side controller (no Tauri dependency): sources, import/preview, clipboard
-                      prompt, connect via service IPC, monitor/failover stats, CF test, scheduler
-crates/ofvpn-service  Windows service (LocalSystem) supervising sing-box.exe; named-pipe IPC
-crates/ofvpn-cli      `ofvpn` CLI for manual testing (not shipped)
-src-tauri/            Tauri shell: commands/events, main window + tray card, capabilities, CSP
-ui/                   React UI (UI设计's prototype v5, wired to the backend; mock backend for dev)
-docs/DESIGN.md        architecture, security, policies, Windows test list
-scripts/              pinned asset download (sha256-verified) and `sing-box check` of sample configs
+
+## Installation
+
+1. Download the latest Windows x64 installer (`ofVPN_<version>_x64-setup.exe`) from [GitHub Releases](https://github.com/ofwangzi/of-vpn/releases/latest).
+2. Run the NSIS installer (installs per-machine into `Program Files\ofVPN` and registers `ofvpn-service`).
+3. Launch **ofVPN**, import your subscription URL or share links, and connect.
+
+> **Note:** Releases are signed for in-app auto-updates via Ed25519, while the Windows `.exe` installer does not yet carry a commercial Authenticode certificate — Windows SmartScreen may show a warning on first install. You can verify the installer against the `SHA256SUMS.txt` published alongside each release.
+
+## Repository Layout
+
+```text
+crates/
+  ofvpn-core/      Subscription parser, sing-box config generator, CF speedtest, kill-switch audit, secrets
+  ofvpn-client/    Headless client controller: sources, failover monitor, updater, scheduler, IPC client
+  ofvpn-service/   Windows LocalSystem service supervising sing-box.exe and WFP firewall rules
+  ofvpn-cli/       Developer CLI for parsing, config generation, and local testing (not shipped)
+src-tauri/         Tauri v2 desktop shell: IPC commands, tray, native chrome, capabilities, NSIS hooks
+ui/                React 19 + TypeScript + Tailwind CSS v4 frontend (production Tauri + mock backend)
+scripts/           Pinned asset fetcher (SHA-256 verified), config validator, version sync, update signer
 ```
 
-## Pinned core
+## Building from Source
 
-sing-box **1.14.4 stable** (official SagerNet release; decided 2026-11-13).
-`scripts/assets.lock` pins the linux-amd64 / windows-amd64 archives and the extracted executables
-by sha256. The release has no SHA256SUMS file, so the archive hashes are the GitHub Releases API
-asset `digest` values (`api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.4`,
-`prerelease: false`), cross-checked against the downloaded files. `ofvpn_core::PINNED_SING_BOX_VERSION`
-must equal the lock (unit test `pinned_version_matches_assets_lock`); the app always generates
-configs for exactly this version (the `coreVersion` setting is forced on load, not user-editable).
+### Prerequisites
 
-Hysteria2 on 1.14.4 is pinned with `tls.certificate_public_key_sha256` (SPKI, 1.13+), taken from
-`pinPubSha256` in our own `?fmt=ofvpn` subscription. `tls.certificate_sha256` (full-certificate
-pin) only exists from 1.15, so links carrying only `pinSHA256` are skipped with a notice; nothing
-ever falls back to `insecure`. Upgrading the core later = new lock + constant + re-run
-`scripts/check-config.sh` (the generator keeps the version gates).
+- **Windows 10/11 x64** (full desktop app & service build; `ofvpn-core` and `ofvpn-client` also build and test on Linux)
+- **Rust** (stable toolchain with `clippy`)
+- **Node.js 22+** and npm
+- **WebView2 Runtime** (pre-installed on Windows 11)
 
-## Build & test
+### Verify & Test
 
 ```bash
-export PATH=$HOME/.cargo/bin:$PATH
-cargo test                        # default members (src-tauri excluded: needs webkit on Linux)
-cargo clippy --all-targets -- -D warnings
-(cd ui && npm ci && npm run build)                  # tsc -b + vite → ui/dist (Tauri backend)
-(cd ui && VITE_BACKEND=mock npx vite build)          # → ui/dist-mock (fake fixtures, demo hooks)
-(cd ui && npx vite preview --outDir dist-mock --port 4174 & python3 scripts-shots.py)  # screenshots
-# Windows cross-check from Linux (check/clippy only; the installer must be built on Windows):
-#   cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
-# On Windows: cd src-tauri && npx tauri build   (→ per-machine NSIS installer, Program Files)
-scripts/fetch-assets.sh          # sing-box binaries + geosite/geoip .srs, sha256-verified
-scripts/check-config.sh          # generate configs from FAKE fixtures (CLI + full client path,
-                                 # all protocols, CF, ISP exit) and run `sing-box check` 1.14.4 on each
+# Check workspace version consistency across Cargo.toml, tauri.conf.json, and ui/package.json
+bash scripts/version.sh check
+
+# Run Rust tests and clippy
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Download pinned sing-box + rule sets (SHA-256 verified) and validate generated configs
+bash scripts/fetch-assets.sh windows
+bash scripts/fetch-assets.sh rules
+node scripts/check-configs.mjs
+
+# Lint, test, type-check, and build the frontend
+cd ui
+npm ci
+npm run lint
+npm test
+npm run build
 ```
 
-## CLI (manual testing)
+### UI Preview Mode (Mock Backend)
+
+You can develop and preview the UI in any browser without running the Windows service:
 
 ```bash
-ofvpn parse sub.txt                                   # list nodes (no credentials printed)
-ofvpn gen sub.txt --rules ./assets/rules --cf-ips 104.16.1.1,172.64.2.2 -o out/config.json
-ofvpn speedtest --samples 200 --top 5                 # CF optimized IPs
-echo 'https://…/sub/<token>' | ofvpn set-secret --store local/secrets.json subscription_url
-ofvpn fetch --store local/secrets.json -o local/sub.txt
-ofvpn upload --base https://sub.example.com --ips a,b --store local/secrets.json
+cd ui
+VITE_BACKEND=mock npm run dev
 ```
 
-`--store` uses the plaintext test `FileStore`; keep it under the git-ignored `local/` directory.
-Real subscriptions, tokens, keys and generated configs must never be committed (see `.gitignore`).
+### Build Windows Installer
+
+```powershell
+# 1. Fetch pinned sing-box.exe and rule-sets, then stage into src-tauri/bundle-resources/
+# 2. Build release ofvpn-service.exe and place it in src-tauri/bundle-resources/
+cargo build --release -p ofvpn-service
+# 3. Build frontend and NSIS installer
+cd ui; npm run build
+cd ..\src-tauri; npx tauri build --bundles nsis
+```
+
+## Security
+
+Please read [SECURITY.md](SECURITY.md) for our security model, supported versions, and instructions on reporting vulnerabilities privately.
+
+## License
+
+Released under the [MIT License](LICENSE).

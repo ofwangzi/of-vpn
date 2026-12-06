@@ -1,0 +1,141 @@
+<div align="center">
+
+# ofVPN
+
+**面向 Windows 的安全优先代理客户端 —— 基于 Tauri v2、Rust 与官方 `sing-box` 内核构建。**
+
+[English](README.md) | 简体中文
+
+[![CI](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ofwangzi/of-vpn?sort=semver)](https://github.com/ofwangzi/of-vpn/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#安装使用)
+
+</div>
+
+---
+
+## 简介
+
+**ofVPN** 是一款专为 Windows 10/11 打造的轻量级桌面代理客户端。项目采用严格的前后端权限分离设计：非特权桌面界面仅负责交互与配置生成，独立的 Windows 系统服务（`ofvpn-service`）负责托管经过 SHA-256 校验的官方 `sing-box` 内核。所有订阅链接、凭据与规则配置均仅保存在本机。
+
+## 核心特性
+
+- **权限分离的安全架构**
+  - 桌面界面以普通用户权限运行，启用严格 Tauri v2 CSP 与命令级 ACL 白名单（纯本地静态资源，无外链 CDN 字体，不向 WebView 暴露任意 Shell 或文件系统权限）。
+  - 仅 `ofvpn-service` 以 `LocalSystem` 运行，用于托管虚拟网卡（TUN）与 Windows 防火墙（WFP）断线保护；前后端通过受 ACL 保护的命名管道（`\\.\pipe\ofvpn`）通信。
+- **锁定并校验官方内核**
+  - 内置锁定版本的官方 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.7` 及官方 `geosite-cn` / `geoip-cn` 规则集，所有文件哈希固化于 [`scripts/assets.lock`](scripts/assets.lock)。
+  - 构建阶段与服务启动内核前均执行强校验，拒绝任何哈希不匹配的二进制文件。
+- **多协议与订阅兼容**
+  - 支持导入分享链接列表（Base64 / 纯文本）与 Clash / mihomo YAML 订阅。
+  - 支持 **VLESS**（REALITY / TLS，TCP / WS / gRPC）、**Hysteria2**（支持 SPKI 公钥固定、端口跳跃与 Brutal 带宽配置）、**VMess**、**Trojan**、**Shadowsocks**（AEAD / 2022）及 **TUIC**。
+  - 严格只解析节点信息，忽略第三方订阅夹带的远程规则或脚本，绝不静默降级为跳过 TLS 校验。
+- **灵活接管与精细分流**
+  - 支持 **虚拟网卡（TUN）**、**仅系统代理** 与 **两者都开** 三种接管模式，连接前自动执行其他 TUN 网卡及外部系统代理冲突预检。
+  - 内置中国大陆直连分流、自定义域名 / IP CIDR / 进程规则、**命名策略组**（支持顺序回退与跨 IP 切换确认、按延迟自动选最快）及可选固定出口串联。
+- **Cloudflare 优选 IP**
+  - 内置基于轻量 TLS 握手的优选 IP 测速，为符合条件的线路在本地生成优选副本，不改动原始订阅。
+- **隐私优先与签名自动更新**
+  - 订阅地址、密钥与代理凭据全部保存在 Windows 凭据管理器 / DPAPI 中，绝不以明文写入配置文件或日志。
+  - 诊断报告导出与 GitHub 问题反馈模板均内置自动脱敏，过滤订阅 URL、Token、UUID 与密码。
+  - 应用内自动更新采用 **Ed25519 签名验证** 与 **SHA-256 完整性校验**，验证通过且确认安全断连后才会启动安装。
+
+## 架构概览
+
+```text
+┌────────────────────── 用户会话（非特权）──────────────────────┐
+│  Tauri v2 WebView2 界面（React + TypeScript，纯本地资源）      │
+│    └─ ofvpn-client（Rust）：订阅解析、测速、配置生成、         │
+│       Windows 凭据管理器 / DPAPI 密钥管理、clash_api 客户端    │
+└──────────────────────────────┬────────────────────────────────┘
+                               │ 命名管道（\\.\pipe\ofvpn）
+                               │ ACL：仅限 SYSTEM 与安装用户 SID
+┌──────────────────────────────▼────────────────────────────────┐
+│  ofvpn-service（Windows 系统服务，LocalSystem）               │
+│    ├─ 审计防泄漏规则并执行 `sing-box check`                    │
+│    ├─ 管理 WFP 防火墙断线保护（Kill Switch）                   │
+│    └─ 校验 SHA-256 并托管官方 `sing-box.exe`                   │
+└───────────────────────────────────────────────────────────────┘
+```
+
+## 安装使用
+
+1. 前往 [GitHub Releases](https://github.com/ofwangzi/of-vpn/releases/latest) 下载最新的 Windows x64 安装包（`ofVPN_<version>_x64-setup.exe`）。
+2. 运行 NSIS 安装程序（将安装至 `Program Files\ofVPN` 并自动注册 `ofvpn-service` 服务）。
+3. 启动 **ofVPN**，导入你的订阅链接或节点分享链接，点击连接即可使用。
+
+> **提示：** 应用内自动更新受 Ed25519 签名保护，但安装包本身目前尚未购买商业 Authenticode 代码签名证书，首次安装时 Windows SmartScreen 可能会弹出提示。安装前可对照对应 Release 附带的 `SHA256SUMS.txt` 校验文件哈希。
+
+## 目录结构
+
+```text
+crates/
+  ofvpn-core/      订阅解析、sing-box 配置生成、CF 优选测速、防泄漏审计、凭据存储抽象
+  ofvpn-client/    无界面核心控制器：订阅管理、故障切换监控、签名自动更新、定时任务、IPC 客户端
+  ofvpn-service/   Windows LocalSystem 服务：内核生命周期托管与 WFP 防火墙规则管理
+  ofvpn-cli/       开发者本地调试 CLI（不随安装包发布）
+src-tauri/         Tauri v2 桌面壳：IPC 命令、系统托盘、原生窗口外观、权限白名单、NSIS 安装钩子
+ui/                React 19 + TypeScript + Tailwind CSS v4 前端（支持生产 Tauri 与本地 Mock 预览）
+scripts/           锁定资产拉取与哈希校验、配置合规测试、版本号同步与更新签名脚本
+```
+
+## 从源码构建
+
+### 环境要求
+
+- **Windows 10/11 x64**（完整构建桌面端与系统服务；`ofvpn-core` 与 `ofvpn-client` 亦支持在 Linux 下编译与测试）
+- **Rust**（Stable 工具链，含 `clippy`）
+- **Node.js 22+** 与 npm
+- **WebView2 Runtime**（Windows 11 默认内置）
+
+### 校验与测试
+
+```bash
+# 检查 Cargo.toml、tauri.conf.json、ui/package.json 版本号一致性
+bash scripts/version.sh check
+
+# 运行 Rust 全工作区单元测试与 Clippy 检查
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 拉取锁定版本的 sing-box 与规则集（SHA-256 校验）并验证全部示例配置
+bash scripts/fetch-assets.sh windows
+bash scripts/fetch-assets.sh rules
+node scripts/check-configs.mjs
+
+# 前端代码检查、单元测试、类型检查与生产构建
+cd ui
+npm ci
+npm run lint
+npm test
+npm run build
+```
+
+### 浏览器原型预览（Mock 后端）
+
+无需安装 Windows 服务，即可在浏览器中直接预览和调试界面：
+
+```bash
+cd ui
+VITE_BACKEND=mock npm run dev
+```
+
+### 打包 Windows 安装包
+
+```powershell
+# 1. 拉取锁定版 sing-box.exe 与规则集并放入 src-tauri/bundle-resources/
+# 2. 编译 Release 版系统服务并复制到 src-tauri/bundle-resources/
+cargo build --release -p ofvpn-service
+# 3. 构建前端并生成 NSIS 安装包
+cd ui; npm run build
+cd ..\src-tauri; npx tauri build --bundles nsis
+```
+
+## 安全说明
+
+请查阅 [SECURITY.md](SECURITY.md) 了解项目的安全边界、支持版本及漏洞私密披露流程。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
