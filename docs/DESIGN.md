@@ -76,7 +76,7 @@ include raw links.
 
 ## Subscriptions (`subscription`, `links`, `clash_yaml`)
 
-* Formats (Simon, final): **share-link lists** (Shadowrocket base64 std/URL-safe, padded or not, or
+* Formats (final): **share-link lists** (Shadowrocket base64 std/URL-safe, padded or not, or
   plain lines) and **Clash/mihomo YAML**. sing-box JSON subscriptions are NOT supported.
 * Protocols: vless (reality / tls; tcp / ws / grpc), hysteria2/hy2, vmess, trojan, ss (AEAD +
   2022; plugins rejected), tuic. Anything else (WireGuard, SSR, …) is skipped and reported
@@ -559,7 +559,7 @@ surface on the desktop. This is the default **Windows 11** style; the previous v
   accentLight, accentDark }`; the UI sets `--accent-light` / `--accent-dark` and `--accent`
   follows the theme. Registry / `WM_SETTINGCHANGE` / `WM_DWMCOLORIZATIONCOLORCHANGED` refresh
   the values. Mock builds use the same defaults and simulate Mica against the desk background.
-  The real Windows device subscription token is still used only on Simon's machine (see below).
+  The real Windows device subscription token is still used only on the maintainer's machine (see below).
 * **Controls.** Fluent toggles (accent track when on), 4 px buttons, inputs with a 2 px
   accent underline on focus, 2 px `:focus-visible` rings, overlay scrollbars, Fluent
   tooltips, and a native-looking right-click menu. The browser context menu and text
@@ -620,7 +620,7 @@ surface on the desktop. This is the default **Windows 11** style; the previous v
 
 ## 界面风格（经典 v5 / Windows 11）
 
-Until Simon confirms a style on a real Windows machine, both looks are kept and can be
+Until the maintainer confirms a style on a real Windows machine, both looks are kept and can be
 switched live:
 
 * **Setting.** 设置 → 外观 → 界面风格, options「经典（v5）」and「Windows 11」. Default is
@@ -654,7 +654,7 @@ switched live:
 
 ## Real subscription token (security advisor, mandatory)
 
-* The real Windows device subscription link/token is entered **only in the client on Simon's own
+* The real Windows device subscription link/token is entered **only in the client on the maintainer's own
   Windows machine** (stored there in Credential Manager). It must never be put in this repo, in
   CI secrets/variables, or in any cloud build environment.
 * Cloud/CI builds only produce installers and run tests with fake fixtures; they never connect to

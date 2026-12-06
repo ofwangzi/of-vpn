@@ -22,3 +22,8 @@ secrets.json
 /dist/
 # agent scratch: project memory, review probes, build logs
 /.workbuddy-ai/
+
+# added: secrets & deps hygiene
+.env
+.env.*
+node_modules/
