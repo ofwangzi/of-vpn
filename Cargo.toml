@@ -8,5 +8,7 @@ default-members = ["crates/ofvpn-core", "crates/ofvpn-cli", "crates/ofvpn-servic
 [workspace.package]
 version = "0.4.4"
 edition = "2021"
-license = "UNLICENSED"
+license = "MIT"
+repository = "https://github.com/ofwangzi/of-vpn"
+homepage = "https://ofwangzi.github.io/of-vpn/"
 publish = false

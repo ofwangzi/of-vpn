@@ -1,4 +1,6 @@
 'use client';
+// Adapted from React Bits (https://github.com/DavidHDev/react-bits)
+// Copyright (c) 2026 David Haz — MIT + Commons Clause License Condition v1.0 (see licenses/REACT-BITS-LICENSE.md)
 
 /* eslint-disable react-hooks/exhaustive-deps */
 import { useEffect, useState, useRef, useId, type CSSProperties, type ReactNode, type RefObject } from 'react';

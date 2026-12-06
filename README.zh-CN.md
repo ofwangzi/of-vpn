@@ -8,8 +8,11 @@
 
 [![CI](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ofwangzi/of-vpn?sort=semver)](https://github.com/ofwangzi/of-vpn/releases)
+[![在线体验](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#安装使用)
+
+**[点击直接在浏览器体验交互式 UI 演示](https://ofwangzi.github.io/of-vpn/)** *（内置示例数据，无需安装）*
 
 </div>
 
@@ -18,6 +21,17 @@
 ## 简介
 
 **ofVPN** 是一款专为 Windows 10/11 打造的轻量级桌面代理客户端。项目采用严格的前后端权限分离设计：非特权桌面界面仅负责交互与配置生成，独立的 Windows 系统服务（`ofvpn-service`）负责托管经过 SHA-256 校验的官方 `sing-box` 内核。所有订阅链接、凭据与规则配置均仅保存在本机。
+
+### 为什么选择 ofVPN？
+
+| 核心工程能力 | ofVPN 的实现方式 |
+| --- | --- |
+| **彻底的权限分离** | 普通用户权限 Tauri v2 界面（启动无 UAC 弹窗）+ 受 ACL 保护命名管道通信的独立 `LocalSystem` 服务 |
+| **官方原版防篡改内核** | 锁定官方原版 `SagerNet/sing-box`，哈希固化于 `scripts/assets.lock`，每次启动内核前强制校验 SHA-256 |
+| **系统级防泄漏保护** | Windows 防火墙（WFP）断线保护 Kill Switch + 连接前其他虚拟网卡与系统代理冲突预检 |
+| **防串 IP 的策略组回退** | 双目标探测顺序回退，跨不同出口 IP 切换前主动暂停并等待用户确认，降低账号风控风险 |
+| **内置 Cloudflare 优选 IP** | 基于轻量 TLS 握手实测延迟，在本地生成优选副本，绝不篡改原始订阅 |
+| **可验证的发布供应链** | Ed25519 签名应用内更新、公开 `SHA256SUMS.txt` 与 GitHub 构建出处证明（Build Attestation） |
 
 ## 核心特性
 
@@ -65,7 +79,7 @@
 2. 运行 NSIS 安装程序（将安装至 `Program Files\ofVPN` 并自动注册 `ofvpn-service` 服务）。
 3. 启动 **ofVPN**，导入你的订阅链接或节点分享链接，点击连接即可使用。
 
-> **提示：** 应用内自动更新受 Ed25519 签名保护，但安装包本身目前尚未购买商业 Authenticode 代码签名证书，首次安装时 Windows SmartScreen 可能会弹出提示。安装前可对照对应 Release 附带的 `SHA256SUMS.txt` 校验文件哈希。
+> **提示：** 应用内自动更新受 Ed25519 签名保护且每个 Release 均附带 GitHub 构建出处证明（Build Provenance Attestation），但安装包本身目前尚未购买商业 Authenticode 代码签名证书，首次安装时 Windows SmartScreen 可能会弹出提示。安装前可对照 `SHA256SUMS.txt` 或运行 `gh attestation verify ofVPN_<version>_x64-setup.exe -R ofwangzi/of-vpn` 核验安装包真实性。
 
 ## 目录结构
 
@@ -136,6 +150,11 @@ cd ..\src-tauri; npx tauri build --bundles nsis
 
 请查阅 [SECURITY.md](SECURITY.md) 了解项目的安全边界、支持版本及漏洞私密披露流程。
 
-## 开源协议
+## 开源协议与第三方声明
 
-本项目基于 [MIT License](LICENSE) 开源。
+- ofVPN 自身源代码基于 [MIT License](LICENSE) 开源。
+- 随安装包附带的官方原版 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) 与 [`sing-geosite`](https://github.com/SagerNet/sing-geosite) / [`sing-geoip`](https://github.com/SagerNet/sing-geoip) 规则集以未修改形式按聚合方式分发，遵守原项目 **GPL-3.0-or-later** 协议（详见 [`licenses/GPL-3.0-sing-box.txt`](licenses/GPL-3.0-sing-box.txt) 与 [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt)）。
+- `ui/src/components/rb/` 中部分改编动效组件源自 [React Bits](https://github.com/DavidHDev/react-bits)，遵守 **MIT + Commons Clause v1.0**（详见 [`licenses/REACT-BITS-LICENSE.md`](licenses/REACT-BITS-LICENSE.md)）。
+- 完整第三方版权与协议清单请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+> **免责声明：** ofVPN 为独立第三方客户端，与 SagerNet 或 `sing-box` 官方无任何隶属、合作或背书关系。

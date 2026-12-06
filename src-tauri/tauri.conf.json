@@ -70,6 +70,10 @@
     "targets": [
       "nsis"
     ],
+    "publisher": "ofwangzi",
+    "copyright": "Copyright (c) 2026 ofwangzi",
+    "license": "MIT",
+    "homepage": "https://github.com/ofwangzi/of-vpn",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -80,7 +84,11 @@
       "bundle-resources/sing-box.exe": "sing-box.exe",
       "bundle-resources/ofvpn-service.exe": "ofvpn-service.exe",
       "bundle-resources/rules/geosite-cn.srs": "rules/geosite-cn.srs",
-      "bundle-resources/rules/geoip-cn.srs": "rules/geoip-cn.srs"
+      "bundle-resources/rules/geoip-cn.srs": "rules/geoip-cn.srs",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../licenses/GPL-3.0-sing-box.txt": "licenses/GPL-3.0-sing-box.txt",
+      "../licenses/GPL-3.0.txt": "licenses/GPL-3.0.txt",
+      "../licenses/REACT-BITS-LICENSE.md": "licenses/REACT-BITS-LICENSE.md"
     },
     "windows": {
       "webviewInstallMode": {

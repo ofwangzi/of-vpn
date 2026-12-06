@@ -3,6 +3,8 @@ name = "ofvpn-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 description = "ofVPN client controller (UI-framework independent; wrapped by src-tauri)"
 

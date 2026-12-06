@@ -8,8 +8,11 @@ English | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ofwangzi/of-vpn?sort=semver)](https://github.com/ofwangzi/of-vpn/releases)
+[![Live UI Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
+
+**[Try the interactive UI demo in your browser](https://ofwangzi.github.io/of-vpn/)** *(mock data, no installation required)*
 
 </div>
 
@@ -18,6 +21,17 @@ English | [简体中文](README.zh-CN.md)
 ## Overview
 
 **ofVPN** is a lightweight desktop proxy client built for Windows 10/11. It separates the unprivileged UI from an isolated Windows system service (`ofvpn-service`) that supervises a pinned, SHA-256-verified official `sing-box` binary. Every subscription, secret, and configuration stays strictly local on your machine.
+
+### Why ofVPN?
+
+| Security & Engineering Pillar | How ofVPN Implements It |
+| --- | --- |
+| **Strict privilege separation** | Standard-user Tauri v2 UI (no UAC prompts on launch) + isolated `LocalSystem` Windows service over an ACL-hardened named pipe |
+| **Tamper-resistant official core** | Unmodified official `SagerNet/sing-box` pinned in `scripts/assets.lock` and SHA-256 verified before every launch |
+| **Hardware-grade leak protection** | Windows Filtering Platform (WFP) firewall kill switch + pre-flight TUN/system-proxy conflict checks |
+| **Safer policy-group failover** | Sequential fallback with dual-target probing and explicit user confirmation before switching across different exit IPs |
+| **Built-in Cloudflare IP optimization** | TLS-handshake latency testing generating local optimized copies without mutating your subscriptions |
+| **Verifiable supply chain** | Ed25519-signed in-app updates, published `SHA256SUMS.txt`, and GitHub Build Provenance Attestations |
 
 ## Key Features
 
@@ -65,7 +79,7 @@ English | [简体中文](README.zh-CN.md)
 2. Run the NSIS installer (installs per-machine into `Program Files\ofVPN` and registers `ofvpn-service`).
 3. Launch **ofVPN**, import your subscription URL or share links, and connect.
 
-> **Note:** Releases are signed for in-app auto-updates via Ed25519, while the Windows `.exe` installer does not yet carry a commercial Authenticode certificate — Windows SmartScreen may show a warning on first install. You can verify the installer against the `SHA256SUMS.txt` published alongside each release.
+> **Note:** Releases are signed for in-app auto-updates via Ed25519 and include GitHub Build Provenance Attestations, while the Windows `.exe` installer does not yet carry a commercial Authenticode certificate — Windows SmartScreen may show a warning on first install. You can verify any release installer with `SHA256SUMS.txt` or `gh attestation verify ofVPN_<version>_x64-setup.exe -R ofwangzi/of-vpn`.
 
 ## Repository Layout
 
@@ -136,6 +150,11 @@ cd ..\src-tauri; npx tauri build --bundles nsis
 
 Please read [SECURITY.md](SECURITY.md) for our security model, supported versions, and instructions on reporting vulnerabilities privately.
 
-## License
+## License & Third-Party Notices
 
-Released under the [MIT License](LICENSE).
+- ofVPN's own source code is released under the [MIT License](LICENSE).
+- Bundled official [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) and [`sing-geosite`](https://github.com/SagerNet/sing-geosite) / [`sing-geoip`](https://github.com/SagerNet/sing-geoip) binaries & rule sets are distributed unmodified as an aggregate under **GPL-3.0-or-later** (see [`licenses/GPL-3.0-sing-box.txt`](licenses/GPL-3.0-sing-box.txt) and [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt)).
+- Adapted visual components in `ui/src/components/rb/` are sourced from [React Bits](https://github.com/DavidHDev/react-bits) under **MIT + Commons Clause v1.0** (see [`licenses/REACT-BITS-LICENSE.md`](licenses/REACT-BITS-LICENSE.md)).
+- Full attribution and license details are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+> **Disclaimer:** ofVPN is an independent third-party client and is not affiliated with, endorsed by, or officially associated with SagerNet or `sing-box`.
