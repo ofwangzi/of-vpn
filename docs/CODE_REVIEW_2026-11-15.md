@@ -175,9 +175,9 @@ Rust 完整测试首次受执行环境临时目录权限影响；把 TEMP/TMP �
 可执行测试使用：
 
 ```powershell
-$env:TEMP = 'C:\Users\ofwangzi\AppData\Local\Temp'
+$env:TEMP = 'C:\Users\<you>\AppData\Local\Temp'
 $env:TMP = $env:TEMP
-& 'C:\Users\ofwangzi\.cargo\bin\cargo.exe' test --workspace --all-targets --offline -- --skip firewall_state --skip takeover_modes_drive_the_system_proxy
+& 'C:\Users\<you>\.cargo\bin\cargo.exe' test --workspace --all-targets --offline -- --skip firewall_state --skip takeover_modes_drive_the_system_proxy
 ```
 
 隔离探针位于 `.workbuddy-ai/audit-20261115/`，不属于产品 crate，使用虚构节点、虚构密码和独立 DPAPI 文件。其 `results.txt` 留有观测输出。`system-time-write.json` 等反例只用于 `check`，不要作为真实服务配置执行。
