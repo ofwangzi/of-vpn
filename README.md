@@ -1,7 +1,7 @@
 # ofVPN
 
 Windows VPN client: Tauri v2 UI (unprivileged) + a Windows service that runs the **official
-sing-box** core. Local repository only (no remote configured; pushing needs Simon's approval).
+sing-box** core. Local repository only (no remote configured; pushing needs the maintainer's approval).
 
 > **接手 / 评审先读 [`docs/HANDOVER.md`](docs/HANDOVER.md)**：现状、已知风险、未验证项、
 > 审查建议与构建操作手册。架构与安全设计的权威文档仍是 [`docs/DESIGN.md`](docs/DESIGN.md)。
@@ -21,7 +21,7 @@ scripts/              pinned asset download (sha256-verified) and `sing-box chec
 
 ## Pinned core
 
-sing-box **1.14.4 stable** (official SagerNet release; decided by Simon 2026-11-13).
+sing-box **1.14.4 stable** (official SagerNet release; decided 2026-11-13).
 `scripts/assets.lock` pins the linux-amd64 / windows-amd64 archives and the extracted executables
 by sha256. The release has no SHA256SUMS file, so the archive hashes are the GitHub Releases API
 asset `digest` values (`api.github.com/repos/SagerNet/sing-box/releases/tags/v1.14.4`,

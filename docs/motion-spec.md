@@ -199,7 +199,7 @@ npx shadcn@latest add @react-bits/MagicBento-TS-TW
 ## 已移除（不要再加回来）
 
 - 墨团 of（扁平近黑墨滴）：改为 Orb 光球。
-- Noise 纸纹背景：Simon 不要。
+- Noise 纸纹背景：维护者不要。
 - Radar 扫描背景：不好看；测速改用 Call Chip + 行内逐个刷新的延迟。
 - Dot Grid 点阵背景、Aurora 流光、跟随光球的大面积淡渐变、Mica 透壁纸：第一轮背景方案都被否了。
 - 第二轮里的 Linear 顶光、Light Rays 光束、Arc 彩色窗框、Threads 细线：未选中。
