@@ -1,285 +1,403 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import DecryptedText from '../components/rb/DecryptedText/DecryptedText';
-import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
+import { useState, type ReactNode } from 'react';
+import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
-import { SourceCard } from '../ui/Subs';
-import { useApp } from '../store';
-import { userMsg } from '../copy';
-import { Check } from './Nodes';
-import { SubPageHeader, Tip } from '../ui/shared';
-import { Panel, Row, VersionStatus } from '../ui/Win';
-import { IAppearance, IBackup, ICf, ILock, ILogs, INodes, ISliders, IWarn } from '../ui/icons';
-import { DEFAULT_NODE_TEST_FALLBACK, REMOTE_DNS, validateProbeUrl } from './trafficModel';
+import { relTime, useApp, type SettingsSection } from '../store';
+import type { LanguageMode, ThemeMode } from '../backend';
+import { trBackendText, trCityLabel } from '../i18n';
+import { SUN_CITY_PRESETS } from '../themeSchedule';
+import { StyleSwitch } from '../ui/fluent';
+import { PageHeader, Section, Row, SegmentedControl, Tabs, Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '../ui/kit';
+import { VersionStatus } from '../ui/Win';
+import { DEFAULT_NODE_TEST_FALLBACK, validateProbeUrl } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
-import { DnsPanel, ServicePanel } from './TrafficPanels';
+import { DnsPanel, ServicePanel, TrafficPanel } from './TrafficPanels';
+import Isp from './Isp';
 import AdvancedPanel from './Advanced';
-
-const MASK = '••••••••••••••••';
-
-export function TokenField({ id }: { id: string }) {
-  const { revealSource, copySource, toast } = useApp();
-  const [token, setToken] = useState<string | null>(null);
-  const shown = token !== null;
-  const setShown = async (v: boolean) => {
-    if (!v) { setToken(null); return; }
-    try { setToken(await revealSource(id)); } catch (e) { toast({ title: userMsg(e, '无法读取订阅链接'), tone: 'bad' }); }
-  };
-  useEffect(() => {
-    if (new URLSearchParams(location.search).get('reveal') !== '1') return;
-    let dead = false;
-    revealSource(id).then(v => { if (!dead) setToken(v); }, () => {});
-    return () => { dead = true; };
-  }, [id, revealSource]);
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  return (
-    <div className="flex h-9 items-center gap-3 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-3" data-selectable>
-      <span className="mono tnum min-w-0 flex-1 truncate text-[12.5px]">
-        {!shown ? <span className="tracking-[0.12em] text-[var(--muted)]">{MASK}</span>
-          : reduced ? token!
-          : <DecryptedText text={token!} animateOn="view" sequential revealDirection="start" effect="scramble" speed={32} maxIterations={8}
-              characters="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" encryptedClassName="text-[var(--warn)]" />}
-      </span>
-      <button onClick={() => setShown(!shown)} className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">{shown ? '隐藏' : '显示'}</button>
-      <button onClick={async () => { if ((await copySource(id)) !== undefined) toast({ title: '订阅链接已复制', description: '30 秒后从剪贴板清除', tone: 'ok' }); }}
-        className="shrink-0 text-[12px] text-[var(--muted)] hover:text-[var(--text)]">复制</button>
-    </div>
-  );
-}
+import Logs from './Logs';
+import { GlassBtn } from '../ui/gl/NativeGlass';
 
 function DiagExportButton() {
-  const { exportDiagnostics, toast } = useApp();
+  const { exportDiagnostics, toast, tr } = useApp();
   const [busy, setBusy] = useState(false);
   const run = async () => {
     if (busy) return;
     setBusy(true);
     try {
       const p = await exportDiagnostics();
-      if (p) toast({ title: '诊断报告已导出（已脱敏）', description: p, tone: 'ok' });
-    } finally {
-      setBusy(false);
-    }
+      if (p) toast({ title: tr('settings.diagExported'), description: p, tone: 'ok' });
+    } finally { setBusy(false); }
   };
   return (
-    <button type="button" data-testid="export-diagnostics" disabled={busy} onClick={() => void run()}
-      className="btn h-[32px] text-[12px] disabled:opacity-50">
-      {busy ? '导出中…' : '导出诊断报告'}
-    </button>
-  );
-}
-
-function SettingsEntry({ title, detail, value, icon, onClick, testid, danger = false }: {
-  title: string; detail: string; value?: string; icon: ReactNode; onClick: () => void; testid: string; danger?: boolean;
-}) {
-  return (
-    <button type="button" onClick={onClick} data-testid={testid}
-      className="group flex min-h-[60px] w-full items-center gap-[12px] border-t border-[var(--line)] px-[16px] py-[10px] text-left transition-colors first:border-t-0 hover:bg-[var(--hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)]">
-      <span aria-hidden="true" className={`grid size-[32px] shrink-0 place-items-center rounded-[var(--r-ctrl)] bg-[var(--sel)] ${danger ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>{icon}</span>
-      <span className="min-w-0 flex-1">
-        <span className={`block text-[14px] font-medium ${danger ? 'text-[var(--bad)]' : 'text-[var(--text)]'}`}>{title}</span>
-        <span className="mt-[2px] block truncate text-[12px] text-[var(--muted)]">{detail}</span>
-      </span>
-      {value && <span className="max-w-[220px] shrink-0 truncate text-right text-[12px] text-[var(--muted)]">{value}</span>}
-      <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="m4.5 2.5 3.5 3.5-3.5 3.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
-    </button>
+    <GlassBtn variant="clear" size="sm" elevation="inset" data-testid="export-diagnostics" disabled={busy} onClick={() => void run()}>
+      {busy ? tr('settings.diagExporting') : tr('settings.diagLabel')}
+    </GlassBtn>
   );
 }
 
 function ProbeFallbackField() {
-  const { nodeTestFallback, saveNodeTestFallback, toast } = useApp();
+  const { nodeTestFallback, saveNodeTestFallback, toast, tr } = useApp();
   const [draft, setDraft] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const value = draft ?? nodeTestFallback;
+  const unchanged = value.trim() === nodeTestFallback.trim();
   const save = async () => {
-    const v = validateProbeUrl(value);
+    if (saving || unchanged) return;
+    const submitted = value;
+    const v = validateProbeUrl(submitted);
     if ('error' in v) { setErr(v.error); return; }
     setErr(null);
-    if (await saveNodeTestFallback(v.url)) {
-      setDraft(null);
-      toast({ title: '复核目标已保存', description: v.url ? '下次测速时生效' : '已关闭二次复核', tone: 'ok' });
+    setSaving(true);
+    try {
+      if (await saveNodeTestFallback(v.url)) {
+        setDraft(cur => (cur === submitted ? null : cur));
+        toast({ title: tr('settings.probeSaved'), description: v.url ? tr('settings.probeSavedOn') : tr('settings.probeSavedOff'), tone: 'ok' });
+      }
+    } finally {
+      setSaving(false);
     }
   };
   return (
-    <div className="flex flex-col gap-[8px]">
-      <div className="flex items-center gap-[8px]">
-        <input data-testid="probe-fallback" aria-label="失败时的复核目标" inputMode="url" autoComplete="off" spellCheck={false}
+    <div className="flex flex-col gap-[var(--sp-2)]">
+      <div className="flex items-center gap-[var(--sp-2)]">
+        <input data-testid="probe-fallback" aria-label={tr('settings.probeAria')} inputMode="url" autoComplete="off" spellCheck={false}
           value={value} onChange={e => { setDraft(e.target.value); setErr(null); }}
           onKeyDown={e => { if (e.key === 'Enter') void save(); }}
           placeholder={DEFAULT_NODE_TEST_FALLBACK}
-          className="mono h-8 min-w-0 flex-1 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] px-2 text-[12px] outline-none focus:border-[var(--accent)]" />
-        <button type="button" data-testid="probe-fallback-save" onClick={() => void save()} disabled={value.trim() === nodeTestFallback.trim()} className="btn h-8 shrink-0 text-[12px] disabled:opacity-50">保存</button>
+          className="fld mono h-[32px] min-w-0 flex-1 px-2.5 text-[length:var(--fs-caption)] outline-none" />
+        <button type="button" data-testid="probe-fallback-save" onClick={() => void save()} disabled={saving || unchanged} className="btn shrink-0 disabled:opacity-50">{saving ? tr('common.saving') : tr('common.save')}</button>
       </div>
       {err
-        ? <p role="alert" className="text-[12px] text-[var(--bad)]">{err}</p>
-        : <p className="text-[12px] leading-relaxed text-[var(--muted)]">测速先用 Google 的 204 目标；失败时再用这个地址测一次，以区分“该网站不可达”和“线路不通”。留空关闭复核。</p>}
+        ? <p role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">{err}</p>
+        : <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('settings.probeHint')}</p>}
     </div>
+  );
+}
+
+function fmtMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function UpdateSectionRows() {
+  const {
+    conn, update, autoCheckUpdate, setAutoCheckUpdate, skipUpdateVersion,
+    checkUpdate, downloadUpdate, cancelUpdateDownload, installUpdate,
+    openFeedbackIssue, openReleasePage, askConfirm, toast, locale, tr,
+  } = useApp();
+  const [checking, setChecking] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const status = update?.status ?? 'idle';
+  const busyCheck = checking || retrying || status === 'checking';
+  const pct = update && update.totalBytes > 0
+    ? Math.min(100, Math.round((update.downloadedBytes / update.totalBytes) * 100))
+    : 0;
+
+  const onCheck = async () => {
+    if (busyCheck) return;
+    setChecking(true);
+    try { await checkUpdate(); } finally { setChecking(false); }
+  };
+
+  const onInstall = async () => {
+    if (installing) return;
+    const ver = update?.latestVersion ?? '';
+    const msg = conn === 'on' || conn === 'down' || conn === 'connecting'
+      ? tr('settings.installConfirmLive', { ver })
+      : tr('settings.installConfirmIdle', { ver });
+    if (!(await askConfirm(msg, tr('settings.installAndRestart'), { title: tr('settings.installConfirmTitle') }))) return;
+    setInstalling(true);
+    try { await installUpdate(); } finally { setInstalling(false); }
+  };
+
+  const updateHint = (() => {
+    if (status === 'checking' || checking) return tr('settings.updateChecking');
+    if (status === 'downloading') {
+      return update?.totalBytes
+        ? tr('settings.updateDownloadingPct', { ver: update.latestVersion ?? '', done: fmtMb(update.downloadedBytes), total: fmtMb(update.totalBytes), pct })
+        : tr('settings.updateDownloading', { ver: update?.latestVersion ?? '' });
+    }
+    if (status === 'ready') return tr('settings.updateReady', { ver: update?.latestVersion ?? '' });
+    if (status === 'error') return update?.error ? trBackendText(update.error, locale) : tr('settings.updateError');
+    if (update?.lastCheckedAt) return tr('settings.updateLatest', { time: relTime(update.lastCheckedAt, locale) });
+    return tr('settings.updateIdle');
+  })();
+
+  return (
+    <>
+      <Row label={tr('settings.autoUpdateLabel')} hint={tr('settings.autoUpdateHint')}>
+        <StyleSwitch checked={autoCheckUpdate} onChange={setAutoCheckUpdate} label={tr('settings.autoUpdateLabel')} />
+      </Row>
+      <Row label={tr('settings.appUpdateLabel')} hint={updateHint}>
+        {status === 'downloading' ? (
+          <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+            <span className="pill pill-info tnum"><span data-cap-label>{pct}%</span></span>
+            <button type="button" data-testid="cancel-update" onClick={() => void cancelUpdateDownload()} className="btn">{tr('settings.cancelDownload')}</button>
+          </div>
+        ) : status === 'ready' ? (
+          <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+            {update?.latestVersion && (
+              <button type="button" data-testid="skip-update" onClick={() => {
+                const ver = update.latestVersion!;
+                skipUpdateVersion(ver);
+                toast({ title: tr('settings.skippedToast', { ver }), description: tr('settings.skippedToastDesc'), tone: 'ok' });
+              }} className="btn">{tr('settings.skipVersion')}</button>
+            )}
+            <button type="button" data-testid="install-update" disabled={installing} onClick={() => void onInstall()} className="btn-accent disabled:opacity-50">
+              {installing ? tr('settings.installing') : tr('settings.installAndRestart')}
+            </button>
+          </div>
+        ) : status === 'error' ? (
+          <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+            <button type="button" onClick={() => void openReleasePage()} className="btn">{tr('settings.openRelease')}</button>
+            <button type="button" data-testid="check-update" disabled={busyCheck} onClick={() => void (async () => {
+              if (update?.latestVersion) {
+                if (retrying) return;
+                setRetrying(true);
+                try { await downloadUpdate(); } finally { setRetrying(false); }
+              } else {
+                await onCheck();
+              }
+            })()} className="btn-accent disabled:opacity-50">
+              {busyCheck ? tr('settings.checkingBtn') : tr('common.retry')}
+            </button>
+          </div>
+        ) : (
+          <button type="button" data-testid="check-update" disabled={busyCheck} onClick={() => void onCheck()} className="btn disabled:opacity-50">
+            {busyCheck ? tr('settings.checkingBtn') : tr('settings.checkUpdateBtn')}
+          </button>
+        )}
+      </Row>
+      {status === 'ready' && update?.notes && (
+        <details className="group border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+          <summary className="flex min-h-[28px] cursor-pointer items-center gap-1.5 text-[var(--muted)] hover:text-[var(--text)]">
+            <svg aria-hidden="true" className="shrink-0 transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
+              <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {tr('settings.viewNotes', { ver: update.latestVersion ?? '' })}
+          </summary>
+          <pre className="mt-2 whitespace-pre-wrap break-words rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] p-2.5 leading-relaxed text-[var(--text)]">{update.notes}</pre>
+        </details>
+      )}
+      <Row label={tr('settings.feedbackLabel')} hint={tr('settings.feedbackHint')}>
+        <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
+          <button type="button" data-testid="open-release" onClick={() => void openReleasePage()} className="btn">{tr('settings.releaseNotesBtn')}</button>
+          <button type="button" data-testid="open-feedback" onClick={() => void openFeedbackIssue('bug', '')} className="btn">{tr('settings.feedbackBtn')}</button>
+        </div>
+      </Row>
+    </>
   );
 }
 
 export default function Settings() {
   const {
-    t, themeMode, setThemeMode, uiStyle, setUiStyle, rCtrl, autostart, setAutostart, toast,
-    sources, setAddOpen, resetConfig, clearLocalData, appVersion, coreVersion, service,
-    setPage, dns, profiles, activeProfile, cfMode, schedule, raw,
-    nodeDnsFallback, settingsSection, openSettings, ready,
+    t, themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes,
+    uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, langMode, setLanguage, locale, tr, rCtrl, autostart, setAutostart, autoConnectOnStart, setAutoConnectOnStart, lastConnectedLine, toast,
+    resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings,
   } = useApp();
-  const titles = {
-    subscriptions: '订阅管理', dns: 'DNS 与隐私',
-    diagnostics: '诊断与修复', profiles: '配置与备份', general: '通用与外观', advanced: '高级设置', reset: '重置与清理',
+  const categories: { id: SettingsSection; label: string; hint: string }[] = [
+    { id: 'general', label: tr('settings.catGeneral'), hint: tr('settings.catGeneralHint') },
+    { id: 'network', label: tr('settings.catNetwork'), hint: tr('settings.catNetworkHint') },
+    { id: 'advanced', label: tr('settings.catAdvanced'), hint: tr('settings.catAdvancedHint') },
+  ];
+  const hb = {
+    holdTime: 1400, releaseTime: 180, pressScale: 0.98, wave: false, glow: false, size: 'sm' as const,
+    radius: win11 ? rCtrl : 9999,
+    fillDirection: 'right' as const, resetAfter: 1200,
+    backgroundColor: t.bg,
+    className: '',
+    fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
   };
-  const hb = { holdTime: 1500, releaseTime: 200, pressScale: 0.98, wave: true, waveAmplitude: 5, glow: false, size: 'sm' as const, radius: rCtrl,
-    fillDirection: 'right' as const, resetAfter: 1200, backgroundColor: t.bg, className: 'shadow-[inset_0_0_0_1px_var(--line2)]!', fillColor: t.bad, textColor: t.text, fillTextColor: '#FFFCF6' };
-  const badSources = sources.filter(s => s.lastError).length;
-  const remoteLabel = dns.remote.startsWith('https://') ? '自定义 DNS' : REMOTE_DNS.find(p => p.id === dns.remote)?.label.split('（')[0] ?? dns.remote;
-  const fallbackLabel = nodeDnsFallback === 'allow' ? '允许备用解析' : nodeDnsFallback === 'never' ? '不使用备用解析' : '备用解析前询问';
-  const themeLabel = themeMode === 'system' ? '跟随系统' : themeMode === 'dark' ? '深色' : '浅色';
-  const profile = profiles.find(p => p.id === activeProfile);
-  const hy2Set = Object.values(raw?.settings.hy2Bandwidth ?? {}).filter(Boolean).length;
-
-  if (settingsSection === 'overview') {
-    return (
-      <div className="flex flex-col gap-[16px]" data-testid="settings-overview">
-        <div>
-          <div className="flex h-[36px] items-center"><h1 className="page-title">设置</h1></div>
-          <p className="text-[12px] text-[var(--muted)]">管理订阅、隐私和应用偏好</p>
-        </div>
-
-        {ready && service !== 'ok' && (
-          <div role="status" className="flex items-center gap-[12px] rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--warn-bg)] px-[16px] py-[12px]" data-testid="settings-service-alert">
-            <span className="text-[var(--warn)]" aria-hidden="true"><IWarn /></span>
-            <div className="min-w-0 flex-1">
-              <p className="text-[13px] font-medium">{service === 'missing' ? '核心服务未运行' : '暂时无法确认核心服务状态'}</p>
-              <p className="mt-[2px] text-[12px] text-[var(--muted)]">前往诊断与修复，检查连接组件。</p>
-            </div>
-            <button type="button" onClick={() => openSettings('diagnostics')} className="btn h-[32px] shrink-0 text-[12px]">诊断与修复</button>
-          </div>
-        )}
-        {badSources > 0 && (
-          <div role="status" className="flex items-center justify-between gap-[12px] rounded-[var(--r-card)] border border-[var(--line2)] px-[16px] py-[12px]">
-            <span className="text-[12px] text-[var(--warn)]">{badSources} 个订阅更新失败，请检查链接或重新更新。</span>
-            <button type="button" onClick={() => openSettings('subscriptions')} className="btn h-[28px] shrink-0 text-[12px]">查看订阅</button>
-          </div>
-        )}
-
-        <section aria-label="连接与安全">
-          <h2 className="mb-[8px] text-[12px] font-medium text-[var(--muted)]">连接与安全</h2>
-          <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
-            <SettingsEntry title="订阅管理" detail="添加、更新与管理线路来源" value={`${sources.length} 个订阅 · ${sources.filter(s => s.enabled).length} 个启用`}
-              icon={<INodes />} onClick={() => openSettings('subscriptions')} testid="settings-category-subscriptions" />
-            <SettingsEntry title="DNS 与隐私" detail="网站地址查询与连接备用方案" value={`${remoteLabel} · ${fallbackLabel}`}
-              icon={<ILock />} onClick={() => openSettings('dns')} testid="settings-category-dns" />
-          </div>
-        </section>
-
-        <section aria-label="维护与偏好">
-          <h2 className="mb-[8px] text-[12px] font-medium text-[var(--muted)]">维护与偏好</h2>
-          <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
-            <SettingsEntry title="诊断与修复" detail="核心服务、运行日志与版本信息" value={service === 'ok' ? '核心服务正常' : '核心服务待检查'}
-              icon={<ILogs />} onClick={() => openSettings('diagnostics')} testid="settings-category-diagnostics" />
-            <SettingsEntry title="配置与备份" detail="保存配置方案、导出与恢复备份" value={profile ? `当前：${profile.name}` : `${profiles.length} 个方案`}
-              icon={<IBackup />} onClick={() => openSettings('profiles')} testid="settings-category-profiles" />
-            <SettingsEntry title="IP 优选" detail="前往优选页，管理测速、定时任务与结果同步" value={cfMode === 'none' ? '优选已关闭' : schedule === 'daily' ? '每天自动优选' : schedule === 'weekly' ? '每周自动优选' : '手动优选'}
-              icon={<ICf />} onClick={() => setPage('cf')} testid="settings-category-optimize" />
-            <SettingsEntry title="通用与外观" detail="开机启动、主题与界面风格" value={`${themeLabel} · ${uiStyle === 'win11' ? 'Windows 11' : '经典'}`}
-              icon={<IAppearance />} onClick={() => openSettings('general')} testid="settings-category-general" />
-            <SettingsEntry title="高级设置" detail="Hysteria2 Brutal 带宽（进阶）" value={hy2Set ? `${hy2Set} 条已设置` : '未设置'}
-              icon={<ISliders />} onClick={() => openSettings('advanced')} testid="settings-category-advanced" />
-          </div>
-        </section>
-
-        <div className="overflow-hidden rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--surface)]">
-          <SettingsEntry title="重置与清理" detail="恢复默认设置或清除应用数据与凭据" value="操作前需确认" danger
-            icon={<IWarn />} onClick={() => openSettings('reset')} testid="settings-category-reset" />
-        </div>
-      </div>
-    );
-  }
+  const current = categories.find(c => c.id === settingsSection) ?? categories[0];
+  const themeHint = themeMode === 'auto'
+    ? (themeSchedule.mode === 'sun'
+      ? tr('settings.themeHintSun', { sunrise: autoSunTimes.sunrise, sunset: autoSunTimes.sunset })
+      : tr('settings.themeHintCustom', { start: themeSchedule.darkStart, end: themeSchedule.darkEnd }))
+    : tr('settings.themeHintDefault');
 
   return (
-    <div className="flex flex-col gap-[12px]" data-testid="settings-detail" data-section={settingsSection}>
-      <SubPageHeader title={titles[settingsSection]} onBack={() => openSettings()} />
+    <div className="page-grid">
+      {/* 页面主标题固定为「设置」，副标题随当前分类更新，避免标题漂移 */}
+      <PageHeader title={tr('settings.title')} subtitle={current.hint} />
+      <Tabs label={tr('settings.tabsLabel')} value={current.id} onChange={openSettings}
+        items={categories.map(c => ({ value: c.id, label: c.label }))} />
+      <div className="flex min-w-0 flex-col gap-[var(--grid-gutter)]">
+        {settingsSection === 'general' && <>
+          <ProfilesPanel />
+          <Section title={tr('settings.appearance')}>
+            <Row label={tr('settings.languageLabel')} hint={tr('settings.languageHint')}>
+              <span data-testid="language-selector">
+                <SegmentedControl<LanguageMode> label={tr('settings.languageLabel')} value={langMode} onChange={setLanguage}
+                  items={[
+                    { value: 'system', label: tr('settings.langSystem') },
+                    { value: 'zh-CN', label: tr('settings.langZh') },
+                    { value: 'en', label: tr('settings.langEn') },
+                  ]} />
+              </span>
+            </Row>
+            <Row label={tr('settings.uiStyleLabel')} hint={tr('settings.uiStyleHint')}>
+              <SegmentedControl<'classic' | 'win11'> label={tr('settings.uiStyleLabel')} value={uiStyle} onChange={setUiStyle}
+                items={[{ value: 'classic', label: tr('settings.styleApple') }, { value: 'win11', label: tr('settings.styleWin11') }]} />
+            </Row>
+            <Row label={tr('settings.themeLabel')} hint={themeHint}>
+              <SegmentedControl<ThemeMode> label={tr('settings.themeLabel')} value={themeMode} onChange={setThemeMode}
+                items={[
+                  { value: 'light', label: tr('settings.themeLight') },
+                  { value: 'dark', label: tr('settings.themeDark') },
+                  { value: 'system', label: tr('settings.themeSystem') },
+                  { value: 'auto', label: tr('settings.themeAuto') },
+                ]} />
+            </Row>
+            {themeMode === 'auto' && (
+              <div className="mt-[var(--sp-1)] flex flex-col gap-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-[var(--sp-3)] py-[var(--sp-2)]" data-testid="theme-auto-panel">
+                <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)]">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('settings.autoModeLabel')}</span>
+                  <SegmentedControl<'custom' | 'sun'> label={tr('settings.autoModeLabel')} value={themeSchedule.mode}
+                    onChange={mode => setThemeSchedule({ ...themeSchedule, mode })}
+                    items={[{ value: 'custom', label: tr('settings.autoModeCustom') }, { value: 'sun', label: tr('settings.autoModeSun') }]} />
+                </div>
+                {themeSchedule.mode === 'custom' ? (
+                  <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                    <span className="text-[var(--muted)]">{tr('settings.darkRange')}</span>
+                    <div className="flex items-center gap-[var(--sp-2)]">
+                      <input type="time" aria-label={tr('settings.darkStartAria')} value={themeSchedule.darkStart}
+                        onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkStart: e.target.value }); }}
+                        className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
+                      <span className="text-[var(--muted)]">{tr('settings.to')}</span>
+                      <input type="time" aria-label={tr('settings.darkEndAria')} value={themeSchedule.darkEnd}
+                        onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkEnd: e.target.value }); }}
+                        className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                    <span className="text-[var(--muted)]">
+                      {tr('settings.sunTodayPrefix')}<b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunrise}</b>{tr('settings.sunSunrise')}<b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunset}</b>{tr('settings.sunSunsetSuffix')}
+                    </span>
+                    <GlideSelect
+                      value={themeSchedule.city ?? 'auto'}
+                      onChange={v => {
+                        const preset = SUN_CITY_PRESETS.find(p => p.id === v) ?? SUN_CITY_PRESETS[0];
+                        setThemeSchedule({ ...themeSchedule, city: preset.id === 'auto' ? null : preset.id, lat: preset.lat, lon: preset.lon });
+                      }}
+                      options={SUN_CITY_PRESETS.map(p => ({ value: p.id, label: trCityLabel(p.id, locale) }))}
+                      size="md" radius={rCtrl} glideDuration={180} popDuration={160} rememberPosition align="right" menuWidth={180}
+                      accentColor={t.accent} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel={tr('settings.sunCityAria')}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+            <Row label={tr('settings.reduceTransLabel')} hint={tr('settings.reduceTransHint')}>
+              <span data-testid="reduce-transparency">
+                <StyleSwitch checked={reducedTransparency} onChange={setReducedTransparency} label={tr('settings.reduceTransLabel')} />
+              </span>
+            </Row>
+          </Section>
 
-      {settingsSection === 'subscriptions' && <>
-        <Panel title="订阅来源" right={<button type="button" onClick={() => setAddOpen('')} className="btn-accent h-[28px] text-[12px]">＋ 添加订阅</button>}>
-          {sources.length ? <div className="flex flex-col gap-[12px]">{sources.map(s => <SourceCard key={s.id} s={s} />)}</div>
-            : <div className="py-[24px] text-center text-[13px] text-[var(--muted)]">还没有订阅。添加订阅链接或导入线路后即可连接。</div>}
-          <p className="mt-[12px] text-[12px] leading-relaxed text-[var(--muted)]">自建 VPS 排在最前并始终参与自动选择；导入订阅只添加线路，不会覆盖你的分流规则。</p>
-        </Panel>
-        <Panel>
-          <Row label="查看全部线路" hint="选择线路、筛选来源或手动测试代理延迟">
-            <button type="button" onClick={() => setPage('nodes')} className="btn h-[32px] text-[12px]">前往线路</button>
-          </Row>
-        </Panel>
-      </>}
+          <Section title={tr('settings.startup')}>
+            <Row
+              label={tr('settings.autostartLabel')}
+              hint={autostart && autoConnectOnStart ? tr('settings.autostartOnAuto') : tr('settings.autostartOnOnly')}
+            >
+              <StyleSwitch checked={autostart} onChange={setAutostart} label={tr('settings.autostartLabel')} />
+            </Row>
+            <Row
+              label={tr('settings.autoConnLabel')}
+              hint={
+                !autostart
+                  ? tr('settings.autoConnNeedStart')
+                  : lastConnectedLine
+                    ? tr('settings.autoConnLast', { line: lastConnectedLine })
+                    : tr('settings.autoConnNone')
+              }
+            >
+              <StyleSwitch
+                checked={autostart && autoConnectOnStart}
+                disabled={!autostart}
+                onChange={setAutoConnectOnStart}
+                label={tr('settings.autoConnLabel')}
+              />
+            </Row>
+          </Section>
 
-      {settingsSection === 'dns' && <>
-        <p className="text-[12px] leading-relaxed text-[var(--muted)]">通常保留默认即可。网站打不开时，可尝试更换对应的 DNS。</p>
-        <DnsPanel />
-      </>}
+          <BackupPanel />
 
-      {settingsSection === 'diagnostics' && <>
-        <ServicePanel />
-        <Panel title="线路测速">
-          <div className="pb-[6px] text-[13px]">失败时的复核目标</div>
-          <ProbeFallbackField />
-        </Panel>
-        <Panel title="运行记录">
-          <Row label="运行日志" hint="查看后台服务（含内核）及客户端应用记录，定位连接与保护异常">
-            <button type="button" data-testid="open-logs" onClick={() => setPage('logs')} className="btn h-[32px] text-[12px]">查看日志</button>
-          </Row>
-          <Row label="导出诊断报告" hint="收集状态摘要、服务日志和客户端日志并自动脱敏（隐藏订阅链接与密钥）">
-            <DiagExportButton />
-          </Row>
-        </Panel>
-        <Panel title="版本信息">
-          <Row label="客户端与连接组件"><span className="text-[13px]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span></Row>
-        </Panel>
-      </>}
+          <Section title={tr('settings.about')}>
+            <Row label={tr('settings.versionLabel')}>
+              <span className="text-[length:var(--fs-body)]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span>
+            </Row>
+            <UpdateSectionRows />
+            <div className="border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+              <div className="mb-[2px] text-[length:var(--fs-body)] font-medium">{tr('settings.faqTitle')}</div>
+              <Accordion>
+                <AccordionItem id="faq-connect">
+                  <AccordionTrigger className="min-h-[30px] text-[length:var(--fs-body)]">{tr('settings.faq1Q')}</AccordionTrigger>
+                  <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
+                    {tr('settings.faq1A')}
+                  </AccordionContent>
+                </AccordionItem>
+                <AccordionItem id="faq-bypass">
+                  <AccordionTrigger className="min-h-[30px] text-[length:var(--fs-body)]">{tr('settings.faq2Q')}</AccordionTrigger>
+                  <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
+                    {tr('settings.faq2A')}
+                  </AccordionContent>
+                </AccordionItem>
+                <AccordionItem id="faq-upload">
+                  <AccordionTrigger className="min-h-[30px] text-[length:var(--fs-body)]">{tr('settings.faq3Q')}</AccordionTrigger>
+                  <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
+                    {tr('settings.faq3A')}
+                  </AccordionContent>
+                </AccordionItem>
+              </Accordion>
+            </div>
+          </Section>
+        </>}
 
-      {settingsSection === 'profiles' && <>
-        <ProfilesPanel />
-        <BackupPanel />
-      </>}
+        {settingsSection === 'network' && <>
+          <TrafficPanel />
+          <Isp embedded />
+          <DnsPanel />
+          <AdvancedPanel>
+            <div className="pb-[var(--sp-2)]">
+              <div className="pb-[var(--sp-2)] text-[length:var(--fs-body)] font-medium">{tr('settings.probeTitle')}</div>
+              <ProbeFallbackField />
+            </div>
+          </AdvancedPanel>
+        </>}
 
-      {settingsSection === 'general' && <>
-        <Panel title="启动">
-          <Row label={<Check label="开机启动" checked={autostart} onChange={setAutostart} />} hint="登录 Windows 后在托盘里打开 ofVPN，不会自动建立新连接" />
-        </Panel>
-        <Panel title="外观">
-          <Row label="主题">
-            <RubberSegment items={[{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]}
-              value={themeMode} onChange={v => setThemeMode(v as 'light' | 'dark' | 'system')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
-              stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="主题" />
-          </Row>
-          <Row label="界面风格" hint="切换窗口外观，连接设置保持原样">
-            <RubberSegment items={[{ value: 'classic', label: '经典（v5）' }, { value: 'win11', label: 'Windows 11' }]}
-              value={uiStyle} onChange={v => setUiStyle(v as 'classic' | 'win11')} equalSlots={false} size="sm" radius={rCtrl} inset={3}
-              stretch={80} squash={3} glide={75} draggable trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="界面风格" />
-          </Row>
-        </Panel>
-      </>}
-
-      {settingsSection === 'advanced' && <AdvancedPanel />}
-
-      {settingsSection === 'reset' && <>
-        <p className="text-[12px] leading-relaxed text-[var(--muted)]">这些操作会改变这台电脑上保存的内容。可以先在“配置与备份”中导出一份备份。</p>
-        <Panel title="恢复默认设置">
-          <Row label="重置连接与应用偏好" hint="订阅、已保存的配置方案和凭据会保留；连接中操作会重新应用配置。">
-            <Tip content="按住约 1.5 秒，将设置恢复为默认值">
-              <HoldButton {...hb} doneLabel="已恢复" onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: '已恢复默认设置', description: '订阅、配置方案和凭据已保留', tone: 'warn' }); }}>恢复默认设置</HoldButton>
-            </Tip>
-          </Row>
-        </Panel>
-        <Panel title="清除应用数据与凭据">
-          <p className="text-[12px] leading-relaxed text-[var(--muted)]">先断开连接，再清除订阅、缓存、配置方案、使用统计和保存的凭据。已导出的备份文件与服务日志仍会保留。</p>
-          <div className="mt-[12px] flex items-center justify-between gap-[16px] border-t border-[var(--line)] pt-[12px]">
-            <span className="text-[12px] text-[var(--bad)]">清除后需要重新导入订阅</span>
-            <Tip content="按住约 1.5 秒，断开连接并清除应用数据与凭据">
-              <HoldButton {...hb} doneLabel="已清除" onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: '应用数据与凭据已清除', description: '已导出的备份文件与服务日志保留', tone: 'warn' }); }}>清除应用数据与凭据</HoldButton>
-            </Tip>
-          </div>
-        </Panel>
-      </>}
+        {settingsSection === 'advanced' && <>
+          <ServicePanel />
+          <Section title={tr('settings.logsTitle')} hint={tr('settings.logsHint')}>
+            <Logs embedded />
+          </Section>
+          <Section title={tr('settings.diagTitle')}>
+            <Row label={tr('settings.diagLabel')} hint={tr('settings.diagHint')}>
+              <DiagExportButton />
+            </Row>
+          </Section>
+          <Section title={tr('settings.privacyTitle')}>
+            <div className="flex flex-col gap-[var(--sp-2)] py-[var(--sp-1)] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+              <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy1Head')}</span>{tr('settings.privacy1Body')}</p>
+              <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy2Head')}</span>{tr('settings.privacy2Body')}</p>
+              <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy3Head')}</span>{tr('settings.privacy3Body')}</p>
+            </div>
+          </Section>
+          <Section title={tr('settings.resetTitle')} hint={tr('settings.resetHint')}>
+            <Row label={tr('settings.resetConfigLabel')} hint={tr('settings.resetConfigHint')}>
+              <HoldButton {...hb} doneLabel={tr('settings.resetConfigDone')} ariaLabel={tr('settings.resetConfigLabel')} holdHint={tr('settings.resetConfigHoldHint')}
+                onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: tr('settings.resetConfigToast'), description: tr('settings.resetConfigToastDesc'), tone: 'warn' }); }}>{tr('settings.resetConfigLabel')}</HoldButton>
+            </Row>
+            <Row label={tr('settings.clearDataLabel')} hint={<span className="text-[var(--bad)]">{tr('settings.clearDataHint')}</span>}>
+              <HoldButton {...hb} doneLabel={tr('settings.clearDataDone')} ariaLabel={tr('settings.clearDataLabel')} holdHint={tr('settings.clearDataHoldHint')}
+                onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: tr('settings.clearDataToast'), description: tr('settings.clearDataToastDesc'), tone: 'warn' }); }}>{tr('settings.clearDataBtn')}</HoldButton>
+            </Row>
+          </Section>
+        </>}
+      </div>
     </div>
   );
 }
+
+export type { ReactNode };

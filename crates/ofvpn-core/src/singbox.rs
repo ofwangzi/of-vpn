@@ -48,11 +48,22 @@ pub const UNPINNED: &str = "server name not resolved through foreign encrypted D
 /// LAN-only suffixes (and reverse zones) that must never be sent to a public resolver.
 pub const PRIVATE_DNS_SUFFIXES: &[&str] = &["lan", "local", "localhost", "internal", "home.arpa", "in-addr.arpa", "ip6.arpa"];
 
-/// Optional chained "ISP" exit (e.g. a residential US proxy) reached *through* the proxy group.
+/// 链式代理 / 固定出口配置：支持将前置入口（默认 `proxy` 或指定策略组）串联至手动 SOCKS5/HTTP 服务器或另一订阅中的节点。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct IspExit {
     pub enabled: bool,
-    /// "socks" or "http"
+    /// 出口方式："server"（手动 SOCKS5/HTTP 服务器）| "node"（订阅线路节点）
+    pub exit_kind: String,
+    /// 当 `exit_kind == "node"` 时的出口节点 tag
+    pub exit_node: Option<String>,
+    /// 入口作用范围："own"（仅自建）| "sources"（指定订阅来源）| "all"（全部可用线路）
+    pub scope: String,
+    /// 当 `scope == "sources"` 时允许作为前置入口的订阅来源 ID 列表
+    pub entry_sources: Vec<String>,
+    /// 可选：指定入口策略组 ID（为空时走 `proxy`）
+    pub entry_group: Option<String>,
+    /// "socks" or "http"（`exit_kind == "server"` 时有效）
     pub protocol: String,
     pub server: String,
     pub port: u16,
@@ -61,6 +72,24 @@ pub struct IspExit {
     /// Loaded from the secret store, never (de)serialized with settings.
     #[serde(skip)]
     pub password: Option<Secret>,
+}
+
+impl Default for IspExit {
+    fn default() -> Self {
+        IspExit {
+            enabled: false,
+            exit_kind: "server".into(),
+            exit_node: None,
+            scope: "own".into(),
+            entry_sources: Vec::new(),
+            entry_group: None,
+            protocol: "socks".into(),
+            server: String::new(),
+            port: 1080,
+            username: None,
+            password: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +132,8 @@ pub struct GenOptions {
     /// Third-party sources whose insecure (skip-verify) nodes the user explicitly allowed.
     /// Insecure nodes are otherwise skipped, and they NEVER join `auto`.
     pub insecure_sources: BTreeSet<String>,
+    /// 节点名 -> 真实订阅来源 ID 映射（用于多自建源或指定订阅入口筛选，未命中时回退 `node.source`）。
+    pub node_sources: BTreeMap<String, String>,
     /// An explicit user choice. Required when there are no safe automatic candidates; an
     /// allowed insecure node may be used manually, but is never inserted into `auto`.
     pub manual_selection: Option<String>,
@@ -151,6 +182,7 @@ impl GenOptions {
             routing: Routing::default(),
             auto_sources: BTreeSet::new(),
             insecure_sources: BTreeSet::new(),
+            node_sources: BTreeMap::new(),
             manual_selection: None,
             pinned_ips: BTreeMap::new(),
             tun: true,
@@ -178,8 +210,16 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     let mut outbounds = Vec::new();
     let mut tags = Vec::new();
     let mut auto_tags = Vec::new();
+    let mut insecure_tags = HashSet::new();
     let mut seen = HashSet::new();
-    let isp_on = opts.isp_exit.as_ref().is_some_and(|i| i.enabled);
+    let isp = opts.isp_exit.as_ref().filter(|i| i.enabled);
+    let exit_node_want = isp
+        .filter(|i| i.exit_kind == "node")
+        .and_then(|i| i.exit_node.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut exit_node_ob: Option<Value> = None;
+
     for n in nodes {
         if RESERVED.contains(&n.name.as_str()) {
             warnings.push(format!("node '{}': name is reserved, skipped", n.name));
@@ -206,14 +246,34 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             ));
             continue;
         }
-        if isp_on && !n.is_own() {
-            warnings.push(format!("node '{}': skipped: ISP exit only chains through own nodes", n.name));
+        // 链式订阅出口节点：单独构建为 `isp-exit`，严禁同时进入前置入口集合以杜绝 detour 环路。
+        if exit_node_want.is_some_and(|want| want == n.name) {
+            match node_outbound(n, opts) {
+                Ok(ob) => exit_node_ob = Some(ob),
+                Err(e) => return Err(Error::Invalid(format!("exit node '{}' unusable: {e}", n.name))),
+            }
             continue;
+        }
+        if let Some(i) = isp {
+            let allowed = match i.scope.as_str() {
+                "all" => true,
+                "sources" => {
+                    let sid = opts.node_sources.get(&n.name).map(String::as_str).unwrap_or(n.source.as_str());
+                    i.entry_sources.iter().any(|s| s == sid)
+                }
+                _ => n.is_own(),
+            };
+            if !allowed {
+                warnings.push(format!("node '{}': skipped: excluded by ISP/chain entry scope", n.name));
+                continue;
+            }
         }
         match node_outbound(n, opts) {
             Ok(ob) => {
                 tags.push(n.name.clone());
-                if !n.is_insecure() && (n.is_own() || opts.auto_sources.contains(&n.source)) {
+                if n.is_insecure() {
+                    insecure_tags.insert(n.name.clone());
+                } else if n.is_own() || opts.auto_sources.contains(&n.source) {
                     auto_tags.push(n.name.clone());
                 }
                 outbounds.push(ob);
@@ -221,11 +281,23 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             Err(e) => warnings.push(format!("node '{}': skipped: {e}", n.name)),
         }
     }
+    if exit_node_want.is_some() && exit_node_ob.is_none() {
+        return Err(Error::Invalid("selected exit node is not available".into()));
+    }
     if tags.is_empty() {
         return Err(Error::Invalid("no usable nodes".into()));
     }
-    let manual = opts.manual_selection.as_ref().filter(|s| tags.contains(s));
-    if opts.manual_selection.is_some() && manual.is_none() {
+    // 若用户此前手动选中的节点本次被设为链式第二跳出口，自动回退以免冲突卡死。
+    let manual_requested = opts.manual_selection.as_ref().filter(|s| {
+        if exit_node_want.is_some_and(|w| w == s.as_str()) {
+            warnings.push(format!("manual selection '{}' is used as chained exit; falling back to entry pool", s));
+            false
+        } else {
+            true
+        }
+    });
+    let manual = manual_requested.filter(|s| tags.contains(s));
+    if manual_requested.is_some() && manual.is_none() {
         return Err(Error::Invalid("selected node is not available".into()));
     }
     if auto_tags.is_empty() && manual.is_none() {
@@ -244,15 +316,33 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     // selector whose order the client watchdog follows, while an auto group is a normal urltest.
     // Members skipped this round (insecure, ISP mode, renamed) drop out of the group; a group
     // left empty only fails the build when a route rule still targets it.
-    let group_targets: std::collections::HashSet<&str> =
+    let mut group_targets: std::collections::HashSet<&str> =
         opts.routing.rules.iter().filter_map(|r| r.group.as_deref()).collect();
+    if let Some(gid) = isp.and_then(|i| i.entry_group.as_deref()).filter(|s| !s.is_empty()) {
+        group_targets.insert(gid);
+    }
     let mut group_members = BTreeMap::new();
     for g in &opts.routing.groups {
         let tag = format!("group-{}", g.id);
         if tags.contains(&tag) {
             return Err(Error::Invalid(format!("policy group tag {tag} collides with a node")));
         }
-        let available: Vec<String> = g.members.iter().filter(|m| tags.contains(*m)).cloned().collect();
+        let available: Vec<String> = g
+            .members
+            .iter()
+            .filter(|m| {
+                if !tags.contains(*m) {
+                    return false;
+                }
+                // 自动测速策略组（urltest）严禁纳入不安全节点，避免触发 killswitch::audit 整机拒连。
+                if g.kind == rules::GroupKind::Auto && insecure_tags.contains(*m) {
+                    warnings.push(format!("policy group '{}': skipped insecure node '{}'", g.id, m));
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
         if available.is_empty() {
             if group_targets.contains(g.id.as_str()) {
                 return Err(Error::Invalid(format!("policy group {} has no available member", g.id)));
@@ -285,8 +375,25 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT, "domain_resolver": { "server": DNS_REMOTE } }));
 
     let mut final_out = TAG_PROXY;
-    if let Some(isp) = opts.isp_exit.as_ref().filter(|i| i.enabled) {
-        outbounds.push(isp_outbound(isp)?);
+    if let Some(isp) = isp {
+        let detour_target = match isp.entry_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(gid) => {
+                if !group_members.contains_key(gid) {
+                    return Err(Error::Invalid(format!("entry policy group '{gid}' has no available member")));
+                }
+                format!("group-{gid}")
+            }
+            None => TAG_PROXY.to_string(),
+        };
+        let ob = if isp.exit_kind == "node" {
+            let mut node_ob = exit_node_ob.ok_or_else(|| Error::Invalid("selected exit node is not available".into()))?;
+            node_ob["tag"] = json!(TAG_ISP);
+            node_ob["detour"] = json!(detour_target);
+            node_ob
+        } else {
+            isp_outbound(isp, &detour_target)?
+        };
+        outbounds.push(ob);
         final_out = TAG_ISP;
     }
 
@@ -506,13 +613,13 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
     Ok(())
 }
 
-fn isp_outbound(i: &IspExit) -> Result<Value> {
+fn isp_outbound(i: &IspExit, detour: &str) -> Result<Value> {
     let ty = match i.protocol.as_str() {
         "socks" | "socks5" => "socks",
         "http" => "http",
         p => return Err(Error::Unsupported(format!("isp exit protocol {p}"))),
     };
-    let mut ob = json!({ "type": ty, "tag": TAG_ISP, "server": i.server, "server_port": i.port, "detour": TAG_PROXY });
+    let mut ob = json!({ "type": ty, "tag": TAG_ISP, "server": i.server, "server_port": i.port, "detour": detour });
     if let Some(u) = &i.username {
         ob["username"] = json!(u);
     }

@@ -1,49 +1,74 @@
 import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
-import RubberSegment from '../components/rb/RubberSegment/RubberSegment';
 import { AUTO_ID } from '../copy';
-import { MsPill } from '../ui/Win';
-import { Fragment, useMemo, useState } from 'react';
-import { useApp } from '../store';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useApp, type NodesTab } from '../store';
 import { ConnStatus, DownBanner } from '../ui/shared';
+import { lineTail } from '../ui/lineTail';
+import { PageHeader, Tabs, Empty, SegmentedControl } from '../ui/kit';
+import { SourceCard } from '../ui/Subs';
+import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
+import { LiquidGlassSurface } from '../ui/gl/LiquidGlassSurface';
+import { GlassBtn, GlassSearchPill } from '../ui/gl/NativeGlass';
 
-export function Check({ label, checked, onChange }: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
-  const { t } = useApp();
+export function Check({ label, checked, onChange, ariaLabel }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string }) {
+  const { t, rCtrl } = useApp();
   return (
-    <SpringCheck label={label} checked={checked} onChange={onChange} strike="none" doneOpacity={1}
-      boxSize={20} boxRadius={4} fontSize={14} bounce={0.16} color={t.text} fillColor="var(--accent)" checkColor="#fff" />
+    <SpringCheck label={label} ariaLabel={ariaLabel ?? (label || undefined)} checked={checked} onChange={onChange} strike="none" doneOpacity={1}
+      boxSize={18} boxRadius={Math.min(5, Math.max(4, rCtrl - 2))} fontSize={14} bounce={0.12} color={t.text} fillColor="var(--accent)" checkColor={t.accentInk} />
   );
 }
 
-/** 行内「测速中」小转圈（替代 Radar 背景） */
+/** 行内「测速中」定宽小转圈：锁定 76px 与延迟/不可用胶囊严格同宽，测速时整列零抖动。 */
 export function RowSpinner() {
+  const { tr } = useApp();
   return (
-    <span className="inline-flex h-[20px] min-w-[56px] items-center justify-center gap-1.5 rounded-full bg-[var(--sel)] px-2 text-[11px] text-[var(--muted)]" aria-label="测速中">
-      <svg className="pg-anim animate-spin" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+    <span className="ms-pill pill-mute" data-cap="icon-start" aria-label={tr('nodes.spinnerAria')}>
+      <svg data-cap-icon className="pg-anim animate-spin" viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
         <circle cx="8" cy="8" r="6" stroke="currentColor" strokeOpacity="0.25" strokeWidth="2" />
         <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
       </svg>
-      测速
+      <span data-cap-label>{tr('nodes.spinner')}</span>
     </span>
   );
 }
 
+interface PopAnchor {
+  baseName: string;
+  top: number;
+  left: number;
+  openUp: boolean;
+}
+
 export default function Nodes() {
-  const { nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested, nodeTest, testNodes, cancelTest, t, rCtrl, raw } = useApp();
+  const {
+    nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested,
+    nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, win11, reducedTransparency,
+  } = useApp();
+  const useGlPopup = !win11 && !reducedTransparency;
   const connected = conn === 'on' || conn === 'down';
   const busy = test === 'running' || nodeTest !== null;
+  const tab = nodesTab;
+  const setTab = setNodesTab;
   const [q, setQ] = useState('');
-  const [src, setSrc] = useState<'all' | 'own' | 'ext'>('all');
+  const [src, setSrc] = useState<string>('all');
   const [proto, setProto] = useState('all');
-  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
+  // 方案 1：优选 IP 锚定玻璃浮层 Popover（取代原地手风琴展开，保持主列表整齐紧凑）
+  const [popAnchor, setPopAnchor] = useState<PopAnchor | null>(null);
+  const popRef = useRef<HTMLDivElement | null>(null);
+  const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
   const bandwidthKeys = new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey]));
   const lines = useMemo(() => [
-    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, own: true, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, own: false, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, src: 'own', sourceId: n.sourceId ?? 'own', ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, src: n.src, sourceId: n.sourceId ?? n.src, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
   ], [nodes, extNodes]);
   const protos = useMemo(() => [...new Set(lines.map(l => l.proto))].sort(), [lines]);
-  // 筛选先于搜索：来源 + 协议，再按原名/城市/协议/分组匹配
-  const filtered = lines.filter(l => (src === 'all' || (src === 'own') === l.own) && (proto === 'all' || l.proto === proto));
+  // 删除订阅或线路列表变化导致原筛选值失效时自动回退 'all'，防止空列表卡死
+  const effectiveSrc = src === 'all' || sources.some(s => s.id === src) ? src : 'all';
+  const effectiveProto = proto === 'all' || protos.includes(proto) ? proto : 'all';
+  const filtered = lines.filter(l => (effectiveSrc === 'all' || l.sourceId === effectiveSrc) && (effectiveProto === 'all' || l.proto === effectiveProto));
   const key = q.trim().toLowerCase();
   const shown = key
     ? filtered.filter(l => l.city.toLowerCase().includes(key) || l.name.toLowerCase().includes(key) || l.detail.toLowerCase().includes(key) || l.proto.toLowerCase().includes(key))
@@ -58,138 +83,442 @@ export default function Nodes() {
     }
     return m;
   }, [lines]);
-  const baseRows = shown.filter(l => !l.optimizedBase);
+  // 若搜索仅命中优选副本，自动保留对应基础行以便用户展开选择；无任何可展示行时触发空态
+  const matchedBases = useMemo(() => new Set(shown.filter(l => l.optimizedBase).map(l => l.optimizedBase!)), [shown]);
+  const baseRows = filtered.filter(l => !l.optimizedBase && (!key || shown.includes(l) || matchedBases.has(l.name)));
+  const srcOptions = [{ id: 'all', name: tr('nodes.allSources') }, ...sources.map(s => ({ id: s.id, name: s.name }))];
+
+  // 点击外部、按 Esc/方向键或滚动窗口时管理优选玻璃浮层的完整键盘焦点流
+  useEffect(() => {
+    if (!popAnchor) return;
+    const baseName = popAnchor.baseName;
+    const raf = requestAnimationFrame(() => {
+      const pop = popRef.current;
+      if (!pop) return;
+      const items = [...pop.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+      const current = items.find(el => el.dataset.picked === 'true') ?? items[0];
+      current?.focus();
+    });
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (popRef.current?.contains(target)) return;
+      const trig = triggerRefs.current[baseName];
+      if (trig?.contains(target)) return;
+      setPopAnchor(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        setPopAnchor(null);
+        triggerRefs.current[baseName]?.focus();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        const pop = popRef.current;
+        if (!pop) return;
+        const items = [...pop.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+        if (!items.length) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        let nextIdx = 0;
+        if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = items.length - 1;
+        else if (e.key === 'ArrowDown') nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+        else nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
+        items[nextIdx]?.focus();
+      }
+    };
+    const onScrollOrResize = () => setPopAnchor(null);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+    };
+  }, [popAnchor]);
+
+  const togglePopover = (baseName: string, btn: HTMLButtonElement) => {
+    if (popAnchor?.baseName === baseName) {
+      setPopAnchor(null);
+      return;
+    }
+    const r = btn.getBoundingClientRect();
+    const popW = 296;
+    const estH = 236;
+    const openUp = r.bottom + estH > window.innerHeight - 16 && r.top > estH;
+    const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.right - popW));
+    const top = openUp ? r.top - 8 : r.bottom + 8;
+    setPopAnchor({ baseName, top, left, openUp });
+  };
+
+  const popBase = popAnchor ? baseRows.find(b => b.name === popAnchor.baseName) ?? lines.find(l => !l.optimizedBase && l.name === popAnchor.baseName) ?? null : null;
+  const popCopies = popAnchor ? (copiesByBase.get(popAnchor.baseName) ?? []) : [];
+
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex h-9 items-center"><ConnStatus /></div>
-      {conn === 'down' && <DownBanner />}
-      <div>
-        <div className="mb-[8px] flex min-h-[32px] items-center justify-between gap-[12px]">
-          <div className="flex items-baseline gap-[12px]">
-            <span className="text-[14px] font-semibold">线路</span>
-            <span className="text-[12px] text-[var(--muted)]">
-              {key || src !== 'all' || proto !== 'all' ? `${shown.length} / ${lines.length} 条` : `${lines.length} 条 · 点击切换`}
+    <div className="page-grid">
+      <ConnStatus />
+      <DownBanner />
+      <PageHeader
+        title={tr('nodes.title')}
+        subtitle={tab === 'lines' ? tr('nodes.linesSubtitle', { count: baseRows.length }) : tr('nodes.sourcesSubtitle', { count: sources.length })}
+        actions={tab === 'lines' ? (
+          <>
+            <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" role="status" data-testid="node-test-progress">
+              {nodeTest ? tr('nodes.testedProgress', { done: nodeTest.done, total: nodeTest.total }) : test === 'running' ? tr('nodes.cfTesting') : ''}
             </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-[8px]">
-            <span className="text-[12px] text-[var(--muted)]" role="status" data-testid="node-test-progress">
-              {nodeTest ? `已测 ${nodeTest.done}/${nodeTest.total}` : test === 'running' ? '优选 IP 测速中' : ''}
-            </span>
-            <button type="button" onClick={() => nodeTest ? cancelTest() : testNodes(`set:${JSON.stringify(shown.filter(l => !l.optimizedBase).map(l => l.name))}`)}
-              disabled={!nodeTest && (!connected || busy || !shown.some(l => !l.skipped && !l.optimizedBase))}
-              className="btn h-[32px] text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="nodes-test-all">
-              {nodeTest ? '取消测试' : '测试全部延迟'}
-            </button>
-          </div>
+            <LiquidActionButton
+              state={nodeTest ? 'pending' : 'idle'}
+              onAction={() => (nodeTest ? cancelTest() : testNodes(`set:${JSON.stringify(baseRows.map(l => l.name))}`))}
+              disabled={!nodeTest && (!connected || busy || !baseRows.some(l => !l.skipped))}
+              pendingLabel={tr('nodes.cancelTest')}
+              data-testid="nodes-test-all"
+            >
+              {tr('nodes.testAll')}
+            </LiquidActionButton>
+          </>
+        ) : (
+          <GlassBtn variant="accent" size="md" onClick={() => setAddOpen('')}>{tr('nodes.addSub')}</GlassBtn>
+        )}
+      />
+      <Tabs<NodesTab> label={tr('nodes.tabsLabel')} value={tab} onChange={v => { setPopAnchor(null); setTab(v); }}
+        items={[{ value: 'lines', label: tr('nodes.tabLines'), badge: lines.length }, { value: 'sources', label: tr('nodes.tabSources'), badge: sources.length }]} />
+
+      {tab === 'sources' ? (
+        <div className="flex flex-col gap-[var(--sp-3)]">
+          {sources.length === 0 ? (
+            <Empty title={tr('nodes.emptySubTitle')} text={tr('nodes.emptySubText')} action={<GlassBtn variant="accent" size="md" onClick={() => setAddOpen('')}>{tr('nodes.addSub')}</GlassBtn>} />
+          ) : sources.map(s => <SourceCard key={s.id} s={s} />)}
+          <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('nodes.sourcesFooter')}</p>
         </div>
-        <p className="mb-[8px] text-[12px] text-[var(--muted)]">
-          {connected ? '延迟越低，响应通常越快；不代表下载速度。全部测试只测当前筛选结果（含其优选副本）。' : '连接 ofVPN 后可测试线路延迟，不测下载速度。'}
-        </p>
-        <input value={q} onChange={e => setQ(e.target.value)} placeholder="搜索线路原名、城市、协议或分组" aria-label="搜索线路"
-          className="fld mb-1.5 h-8 w-full px-2.5 text-[12.5px] text-[var(--text)] outline-none placeholder:text-[var(--muted)] placeholder:opacity-70" data-testid="node-search" />
-        <div className="mb-1.5 flex items-center gap-2">
-          <RubberSegment items={[{ value: 'all', label: '全部来源' }, { value: 'own', label: '自建' }, { value: 'ext', label: '第三方' }]}
-            value={src} onChange={v => setSrc(v as 'all' | 'own' | 'ext')} size="sm" radius={rCtrl} inset={2} stretch={80} squash={3} glide={75}
-            trackColor={t.track} thumbColor={t.elevated} textColor={t.muted} activeTextColor={t.text} aria-label="来源筛选" />
-          <GlideSelect value={proto} onChange={setProto} ariaLabel="协议筛选"
-            options={[{ value: 'all', label: '全部协议' }, ...protos.map(p => ({ value: p, label: p }))]}
-            size="sm" radius={rCtrl} glideDuration={200} popDuration={180} rememberPosition align="left" menuWidth={160}
-            accentColor={t.ok} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} />
-        </div>
-        <div className="flex flex-col gap-0.5">
-          {!key && src === 'all' && proto === 'all' && <button type="button" onClick={() => setNodeId(AUTO_ID)}
-            className={`flex h-9 w-full items-center gap-2 rounded-[4px] px-2.5 text-left ${autoMode ? 'bg-[var(--sel)]' : 'hover:bg-[var(--hover)]'}`}>
-            <span className="text-[14px] font-semibold">自动选择（推荐）</span>
-            {autoMode && <span className="text-[11px] text-[var(--ok)]">· 当前</span>}
-          </button>}
-          {shown.length === 0 && (
-            <div className="py-6 text-center text-[12.5px] text-[var(--muted)]">没有匹配的线路</div>
-          )}
-          {baseRows.map(n => {
-            const on = n.id === selectedId;
-            const bandwidthKey = bandwidthKeys.get(n.id);
-            const copies = copiesByBase.get(n.name) ?? [];
-            const open = openGroups.has(n.name);
-            const toggleCopies = () => setOpenGroups(cur => {
-              const next = new Set(cur);
-              if (next.has(n.name)) next.delete(n.name); else next.add(n.name);
-              return next;
-            });
-            return (
-              <Fragment key={n.id}>
-              <div className={`flex items-center gap-[8px] rounded-[4px] ${on ? 'bg-[var(--sel)]' : ''}`} data-testid="node-row" data-node-id={n.id}>
-                  <button type="button" onClick={() => !n.skipped && setNodeId(n.id)} disabled={n.skipped}
-                    className={`flex h-[36px] min-w-0 flex-1 items-center gap-[8px] rounded-[4px] px-[8px] text-left transition-colors duration-150 hover:bg-[var(--hover)] ${n.skipped ? 'cursor-not-allowed' : ''}`} data-testid="node-select">
-                    <span className="shrink-0 text-[14px] font-semibold text-[var(--text)]" data-testid="node-location">{n.city}</span>
-                    {n.name && <span className="min-w-0 truncate text-[11.5px] font-normal text-[var(--muted)]" data-testid="node-original-name">{n.name}</span>}
-                    {n.id === nodeId && conn === 'on' && <span className="shrink-0 text-[11px] text-[var(--ok)]">· 使用中</span>}
-                    <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                      {copies.length > 0 && <span className="rounded-[3px] bg-[var(--ok-bg)] px-1 text-[10.5px] text-[var(--ok)]" data-testid="node-optimized-tag">已优选</span>}
-                      <span className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">{n.proto}</span>
-                      {n.skipped ? <span className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--sel)] px-2 text-[11.5px] text-[var(--muted)]">暂不可用</span>
-                        : nodeTest?.pending.includes(n.id) || (test === 'running' && !tested.includes(n.id)) ? <RowSpinner />
-                        : n.delayTestFailed ? (n.delayTestReason === 'google'
-                          ? <span title={`Google 测试目标未通过；备用目标 ${n.delayFallbackMs ?? '—'} ms。自动选择仍只按 Google 目标评估`} data-testid="node-test-google" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">Google 不通</span>
-                          : <span title="主测试目标和复核目标都未通过；可切换到这条线路后用网页验证" data-testid="node-test-line" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--bad-bg)] px-2 text-[11.5px] text-[var(--bad)]">线路不通</span>)
-                        : <MsPill ms={n.ms} />}
-                    </span>
-                  </button>
-                {bandwidthKey && raw?.settings.hy2Bandwidth?.[bandwidthKey] && (
-                  <span title="已在 设置 → 高级设置 中设置 Brutal 带宽" data-testid="hy2-brutal-tag"
-                    className="rounded-[3px] border border-[var(--line2)] px-1 text-[10.5px] text-[var(--muted)]">Brutal</span>
-                )}
-                {copies.length > 0 ? (
-                  <button type="button" onClick={() => testNodes(`group:${n.name}`)} disabled={n.skipped || !connected || busy}
-                    aria-label={`测试 ${n.name} 整组`}
-                    className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test-group">
-                    测整组
-                  </button>
-                ) : (
-                  <button type="button" onClick={() => testNodes(n.id)} disabled={n.skipped || !connected || busy}
-                    aria-label={`测试延迟：${n.name || n.city}`}
-                    className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-test">
-                    测延迟
-                  </button>
-                )}
-                {copies.length > 0 && (
-                  <button type="button" onClick={toggleCopies} aria-expanded={open} data-testid="node-copies-toggle"
-                    className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px]">{open ? '收起' : `优选 ${copies.length}`}</button>
-                )}
-              </div>
-              {open && copies.map(c => {
-                const delta = c.ms !== null && n.ms !== null ? n.ms - c.ms : null;
-                return (
-                  <div key={c.id} className="flex items-center gap-[8px] pl-[24px]" data-testid="node-copy" data-node-id={c.id}>
-                    <button type="button" onClick={() => !c.skipped && setNodeId(c.id)} disabled={c.skipped}
-                      className={`flex h-[32px] min-w-0 flex-1 items-center gap-[8px] rounded-[4px] px-[8px] text-left transition-colors duration-150 hover:bg-[var(--hover)] ${c.skipped ? 'cursor-not-allowed' : ''}`}>
-                      <span className="shrink-0 rounded-[3px] bg-[var(--ok-bg)] px-1 text-[10.5px] text-[var(--ok)]">优选{c.optimizedIndex}</span>
-                      <span className="mono min-w-0 truncate text-[11.5px] text-[var(--muted)]" title={c.optimizedIp ?? undefined}>{c.optimizedIp}</span>
-                      <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                        {nodeTest?.pending.includes(c.id) || (test === 'running' && !tested.includes(c.id)) ? <RowSpinner />
-                          : c.delayTestFailed ? (c.delayTestReason === 'google'
-                            ? <span title={`Google 测试目标未通过；备用目标 ${c.delayFallbackMs ?? '—'} ms`} className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--warn-bg)] px-2 text-[11.5px] text-[var(--warn)]">Google 不通</span>
-                            : <span title="主测试目标和复核目标都未通过" className="inline-flex h-[20px] min-w-[52px] items-center justify-center rounded-full bg-[var(--bad-bg)] px-2 text-[11.5px] text-[var(--bad)]">线路不通</span>)
-                          : <MsPill ms={c.ms} />}
-                        {delta !== null && (
-                          <span className={`tnum text-[11px] ${delta > 0 ? 'text-[var(--ok)]' : delta < 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`} data-testid="node-copy-delta">
-                            {delta === 0 ? '持平' : `${delta > 0 ? '快' : '慢'} ${Math.abs(Math.round(delta))} ms`}
-                          </span>
-                        )}
+      ) : (
+        <>
+          {/* 单行紧凑工具栏：高频来源分段 + 协议下拉 + Apple 胶囊搜索框 */}
+          <div className="flex flex-wrap items-center gap-[var(--sp-2)]">
+            {srcOptions.length <= 5 ? (
+              <SegmentedControl<string>
+                label={tr('nodes.allSources')}
+                value={effectiveSrc}
+                onChange={setSrc}
+                items={srcOptions.map(o => ({ value: o.id, label: o.name }))}
+              />
+            ) : (
+              <GlideSelect
+                value={effectiveSrc}
+                onChange={setSrc}
+                options={srcOptions.map(o => ({ value: o.id, label: o.name }))}
+                size="md"
+                radius={rCtrl}
+                glideDuration={180}
+                popDuration={160}
+                rememberPosition
+                menuWidth={180}
+                accentColor={t.accent}
+                surfaceColor={t.elevated}
+                highlightColor={t.track}
+                textColor={t.text}
+                ariaLabel={tr('nodes.allSources')}
+              />
+            )}
+            <GlideSelect
+              value={effectiveProto}
+              onChange={setProto}
+              options={[
+                { value: 'all', label: tr('nodes.allProtos') },
+                ...protos.map(p => ({ value: p, label: p })),
+              ]}
+              size="md"
+              radius={rCtrl}
+              glideDuration={180}
+              popDuration={160}
+              rememberPosition
+              menuWidth={156}
+              accentColor={t.accent}
+              surfaceColor={t.elevated}
+              highlightColor={t.track}
+              textColor={t.text}
+              ariaLabel={tr('nodes.allProtos')}
+            />
+            <GlassSearchPill
+              value={q}
+              onChange={setQ}
+              placeholder={tr('nodes.searchPlaceholder')}
+              ariaLabel={tr('nodes.searchAria')}
+              clearLabel={tr('common.clear')}
+              inputTestId="node-search"
+              className="min-w-[180px] flex-1"
+            />
+          </div>
+
+          <div className="card flex flex-col gap-[2px] p-[var(--sp-2)]">
+            {!key && effectiveSrc === 'all' && effectiveProto === 'all' && (
+              <button type="button" onClick={() => setNodeId(AUTO_ID)} data-testid="nodes-auto"
+                className={`list-row w-full text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
+                <span className="text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
+                <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('home.autoDesc')}</span>
+                {autoMode && <span className="ml-auto pr-1 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.current')}</span>}
+              </button>
+            )}
+            {baseRows.length === 0 && <Empty title={tr('nodes.emptyMatchTitle')} text={tr('nodes.emptyMatchText')} />}
+            {baseRows.map(n => {
+              const bandwidthKey = bandwidthKeys.get(n.id);
+              const copies = copiesByBase.get(n.name) ?? [];
+              const activeCopy = copies.find(c => c.id === selectedId) ?? null;
+              const inUseCopy = copies.find(c => c.id === nodeId) ?? null;
+              const on = n.id === selectedId || activeCopy !== null;
+              const inUse = conn === 'on' && (n.id === nodeId || inUseCopy !== null);
+              const open = popAnchor?.baseName === n.name;
+              const tail = lineTail(n.city, n.name, n.proto);
+              // 方案 B：将协议自然融入左侧线路副标题（如 CF WS · VLESS 或 Hysteria2），右侧仅保留单列定宽延迟玻璃胶囊
+              const subMeta = tail ? `${tail} · ${n.proto}` : n.proto;
+              const displayRow = activeCopy ?? inUseCopy ?? n;
+              const isTesting = nodeTest?.pending.includes(displayRow.id) || (test === 'running' && !tested.includes(displayRow.id));
+              const canTest = !displayRow.skipped && connected && !busy;
+              const runRowTest = () => testNodes(copies.length > 0 ? `group:${n.name}` : n.id);
+              const testAria = copies.length > 0
+                ? tr('nodes.testGroupAria', { name: n.name })
+                : tr('nodes.testOneAria', { name: n.name || n.city });
+              const testTitle = copies.length > 0 ? tr('nodes.testGroup') : tr('nodes.testOne');
+              const msTone = displayRow.ms === null ? 'pill-mute' : displayRow.ms >= 120 ? 'pill-warn' : 'pill-ok';
+
+              return (
+                <div
+                  key={n.id}
+                  className={`cv-row group flex min-h-[42px] items-center gap-[var(--sp-2)] rounded-[var(--r-ctrl)] pr-2 transition-colors duration-100 hover:bg-[var(--hover)] ${on ? 'bg-[var(--sel)]' : ''}`}
+                  data-testid="node-row"
+                  data-node-id={n.id}
+                >
+                  <button
+                    type="button"
+                    onClick={() => !n.skipped && setNodeId(n.id)}
+                    disabled={n.skipped}
+                    className={`flex h-[42px] min-w-0 flex-1 cursor-pointer items-center gap-[var(--sp-2)] overflow-hidden rounded-[var(--r-ctrl)] px-[var(--sp-2)] text-left ${n.skipped ? 'cursor-not-allowed opacity-60' : ''}`}
+                    data-testid="node-select"
+                  >
+                    <span className="min-w-0 max-w-[65%] truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
+                    <span className="min-w-0 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="node-original-name">{subMeta}</span>
+                    {bandwidthKey && raw?.settings.hy2Bandwidth?.[bandwidthKey] && (
+                      <span title={tr('nodes.brutalTooltip')} data-testid="hy2-brutal-tag" className="tag shrink-0">Brutal</span>
+                    )}
+                    {inUse && (
+                      <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">
+                        {inUseCopy ? `${tr('nodes.optTag', { index: inUseCopy.optimizedIndex ?? '' })} · ${tr('common.inUse')}` : tr('common.inUse')}
                       </span>
+                    )}
+                  </button>
+
+                  <div className="flex shrink-0 items-center gap-[var(--sp-2)]">
+                    {/* 方案 1：优选锚定玻璃浮层触发器（宽度恒定不跳变，绝不撑散列表） */}
+                    {copies.length > 0 && (
+                      <button
+                        ref={el => { triggerRefs.current[n.name] = el; }}
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation();
+                          togglePopover(n.name, e.currentTarget);
+                        }}
+                        aria-expanded={open}
+                        aria-haspopup="menu"
+                        data-testid="node-copies-toggle"
+                        data-cap="icon-end"
+                        className="pill pill-info ms-pill-btn !min-w-0 shrink-0"
+                        style={{ ['--cap-h' as string]: '24px', ['--cap-icon' as string]: '10px' }}
+                      >
+                        <span data-cap-label>{tr('nodes.optCount', { count: copies.length })}</span>
+                        <svg
+                          data-cap-icon
+                          width="10"
+                          height="10"
+                          viewBox="0 0 12 12"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className={`transition-transform duration-180 ${open ? 'rotate-180' : ''}`}
+                          aria-hidden="true"
+                        >
+                          <path d="M2.5 4.5 6 8l3.5-3.5" />
+                        </svg>
+                      </button>
+                    )}
+
+                    {/* 右侧单列严格 76px 定宽延迟 / 不可用状态胶囊 */}
+                    {displayRow.skipped ? (
+                      <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
+                    ) : isTesting ? (
+                      <RowSpinner />
+                    ) : displayRow.delayTestFailed ? (() => {
+                      const failLabel = displayRow.delayTestReason === 'google' ? tr('nodes.targetLimited') : tr('nodes.lineDown');
+                      return (
+                        <button
+                          type="button"
+                          onClick={runRowTest}
+                          disabled={!canTest}
+                          aria-label={`${failLabel} · ${testAria}`}
+                          title={displayRow.delayTestReason === 'google' ? tr('nodes.googleFailTooltip', { ms: displayRow.delayFallbackMs ?? '—' }) : tr('nodes.lineDownTooltip')}
+                          data-testid={displayRow.delayTestReason === 'google' ? 'node-test-google' : 'node-test-line'}
+                          className={`ms-pill ms-pill-btn ${displayRow.delayTestReason === 'google' ? 'pill-warn' : 'pill-bad'}`}
+                        >
+                          <span data-cap-label>{failLabel}</span>
+                        </button>
+                      );
+                    })() : (() => {
+                      const msLabel = displayRow.ms === null ? '—' : `${displayRow.ms} ms`;
+                      return (
+                        <button
+                          type="button"
+                          onClick={runRowTest}
+                          disabled={!canTest}
+                          aria-label={`${msLabel} · ${testAria}`}
+                          title={testTitle}
+                          data-testid={copies.length > 0 ? 'node-test-group' : 'node-test'}
+                          className={`ms-pill ms-pill-btn tnum ${msTone}`}
+                        >
+                          <span data-cap-label>{msLabel}</span>
+                        </button>
+                      );
+                    })()}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {/* 方案 1：优选 IP 锚定 WebGL2 玻璃浮层 Popover（与下拉菜单完全同源，零裁切、自动上下避让） */}
+      {popAnchor && popBase && popCopies.length > 0 && createPortal(
+        <div
+          ref={popRef}
+          role="menu"
+          data-testid="node-copies-popover"
+          data-liquid-popup={useGlPopup ? 'webgl2' : undefined}
+          className={`${useGlPopup ? 'gl-popup-panel opt-popover-anim' : 'opt-popover-glass'} fixed z-50 w-[296px] rounded-[var(--r-menu)] p-2`}
+          style={{
+            left: popAnchor.left,
+            top: popAnchor.openUp ? undefined : popAnchor.top,
+            bottom: popAnchor.openUp ? window.innerHeight - popAnchor.top : undefined,
+            transformOrigin: popAnchor.openUp ? 'bottom right' : 'top right',
+          }}
+        >
+          {useGlPopup && <LiquidGlassSurface enabled={useGlPopup} variant="popup" radius={14} engaged />}
+          <div className="relative z-[1]">
+            <div className="mb-1 flex items-center justify-between border-b border-[var(--line)] px-2 pt-0.5 pb-1.5 text-[length:var(--fs-micro)] text-[var(--muted)]">
+              <span className="truncate font-medium">{popBase.city} · {tr('nodes.optPopoverTitle')}</span>
+              <span className="shrink-0">{tr('nodes.optPopoverHint')}</span>
+            </div>
+
+            <div className="flex flex-col gap-0.5">
+              {/* 默认原线路 */}
+              <button
+                type="button"
+                role="menuitem"
+                data-picked={selectedId === popBase.id ? 'true' : undefined}
+                onClick={() => { if (!popBase.skipped) setNodeId(popBase.id); setPopAnchor(null); triggerRefs.current[popAnchor.baseName]?.focus(); }}
+                style={useGlPopup ? { ['--gl-i' as string]: 0 } : undefined}
+                className={`${useGlPopup ? 'gl-menu-item' : ''} flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-ctrl)] px-2.5 py-2 text-left transition-colors duration-120 hover:bg-[var(--hover)] ${
+                  selectedId === popBase.id ? 'bg-[var(--accent-soft)]' : ''
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="text-[length:var(--fs-caption)] font-semibold text-[var(--text)]">{tr('nodes.optBaseRoute')}</div>
+                  <div className="text-[length:var(--fs-micro)] text-[var(--muted)]">{tr('nodes.optBaseDesc')}</div>
+                </div>
+                <span className="tnum shrink-0 text-[length:var(--fs-caption)] text-[var(--muted)]">
+                  {popBase.ms === null ? '—' : `${popBase.ms} ms`}{selectedId === popBase.id ? ' ✓' : ''}
+                </span>
+              </button>
+
+              {/* 优选 IP 列表 */}
+              {popCopies.map((c, ci) => {
+                const delta = c.ms !== null && popBase.ms !== null ? popBase.ms - c.ms : null;
+                const picked = selectedId === c.id;
+                const copyTesting = nodeTest?.pending.includes(c.id) || (test === 'running' && !tested.includes(c.id));
+                const canCopyTest = !c.skipped && connected && !busy;
+                return (
+                  <div
+                    key={c.id}
+                    data-testid="node-copy"
+                    data-node-id={c.id}
+                    style={useGlPopup ? { ['--gl-i' as string]: Math.min(ci + 1, 6) } : undefined}
+                    className={`${useGlPopup ? 'gl-menu-item' : ''} flex items-center justify-between gap-2 rounded-[var(--r-ctrl)] pr-1.5 transition-colors duration-120 hover:bg-[var(--hover)] ${
+                      picked ? 'bg-[var(--accent-soft)]' : ''
+                    }`}
+                  >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-picked={picked ? 'true' : undefined}
+                    disabled={c.skipped}
+                    onClick={() => { if (!c.skipped) setNodeId(c.id); setPopAnchor(null); triggerRefs.current[popAnchor.baseName]?.focus(); }}
+                    className="flex min-w-0 flex-1 cursor-pointer flex-col px-2.5 py-2 text-left disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-[5px] bg-[var(--ok-bg)] px-1.5 py-0.5 text-[length:var(--fs-micro)] leading-none font-semibold text-[var(--ok)]">
+                        {tr('nodes.optTag', { index: c.optimizedIndex ?? '' })}
+                      </span>
+                      <span className="tnum truncate text-[length:var(--fs-caption)] font-medium text-[var(--text)]" title={c.optimizedIp ?? undefined}>
+                        {c.optimizedIp}
+                      </span>
+                    </div>
+                    {delta !== null && (
+                      <span
+                        data-testid="node-copy-delta"
+                        className={`tnum mt-0.5 text-[length:var(--fs-micro)] ${delta > 0 ? 'text-[var(--ok)]' : delta < 0 ? 'text-[var(--warn)]' : 'text-[var(--muted)]'}`}
+                      >
+                        {delta === 0 ? tr('common.flat') : delta > 0 ? tr('common.faster', { ms: Math.abs(Math.round(delta)) }) : tr('common.slower', { ms: Math.abs(Math.round(delta)) })}
+                      </span>
+                    )}
+                  </button>
+
+                  {copyTesting ? (
+                    <RowSpinner />
+                  ) : c.delayTestFailed ? (
+                    <button
+                      type="button"
+                      onClick={e => { e.stopPropagation(); testNodes(c.id); }}
+                      disabled={!canCopyTest}
+                      aria-label={`${tr('nodes.lineDown')} · ${tr('nodes.testOneAria', { name: c.name })}`}
+                      title={tr('nodes.testOne')}
+                      data-testid="node-copy-test"
+                      className="ms-pill pill-bad ms-pill-btn !w-auto !min-w-[60px]"
+                    >
+                      <span data-cap-label>{tr('nodes.lineDown')}</span>
                     </button>
-                    <button type="button" onClick={() => testNodes(c.id)} disabled={c.skipped || !connected || busy}
-                      aria-label={`测试延迟：${c.name}`}
-                      className="btn btn-fixed mr-[4px] h-[28px] shrink-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50" data-testid="node-copy-test">
-                      测延迟
-                    </button>
+                  ) : (() => {
+                    const copyMsLabel = c.ms === null ? '—' : `${c.ms} ms`;
+                    return (
+                      <button
+                        type="button"
+                        onClick={e => { e.stopPropagation(); testNodes(c.id); }}
+                        disabled={!canCopyTest}
+                        aria-label={`${copyMsLabel} · ${tr('nodes.testOneAria', { name: c.name })}`}
+                        title={tr('nodes.testOne')}
+                        data-testid="node-copy-test"
+                        className={`tnum shrink-0 cursor-pointer rounded-full px-2 py-1 text-[length:var(--fs-caption)] font-semibold transition-colors hover:bg-[var(--hover)] ${
+                          c.ms === null ? 'text-[var(--muted)]' : 'text-[var(--ok)]'
+                        }`}
+                      >
+                        {copyMsLabel}{picked ? ' ✓' : ''}
+                      </button>
+                    );
+                  })()}
                   </div>
                 );
               })}
-              </Fragment>
-            );
-          })}
-        </div>
-      </div>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

@@ -128,19 +128,97 @@ pub fn set_autostart(_enable: bool) -> Result<(), String> {
     Ok(()) // no-op outside Windows
 }
 
-/// Reads the clipboard as text (CF_UNICODETEXT). Called once per window focus, only to decide
-/// whether to *offer* an import; the content is never logged or sent to the UI.
 #[cfg(windows)]
-pub fn read_clipboard_text() -> Option<String> {
-    // Tests and dev builds can inject clipboard text without touching the real clipboard.
-    // Unset in production, so the Windows clipboard path below is unchanged.
-    if let Some(p) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
-        return std::fs::read_to_string(p).ok();
+pub const CLIPBOARD_READER_ARG: &str = "--read-clipboard";
+#[cfg(windows)]
+const MAX_CLIPBOARD_UTF16: usize = 2 * 1024 * 1024;
+
+#[cfg(windows)]
+pub fn read_clipboard_text(app_exe: &std::path::Path) -> Option<String> {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(path) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        return std::fs::read_to_string(path).ok();
     }
+    let mut command = std::process::Command::new(app_exe);
+    command.arg(CLIPBOARD_READER_ARG);
+    match collect_clipboard_reader(&mut command, 3_000) {
+        Ok(text) if !text.is_empty() => Some(text),
+        Ok(_) => None,
+        Err(error) => {
+            log::warn!("clipboard reader: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32) -> std::io::Result<String> {
+    use std::io::{self, Read};
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use std::process::Stdio;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
+
+    let mut child = command
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    // Drain concurrently so long clipboard text cannot block the child on a full pipe.
+    let reader = std::thread::spawn(move || {
+        const MAX_BYTES: u64 = (3 * MAX_CLIPBOARD_UTF16) as u64;
+        let mut text = String::new();
+        let size = stdout.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+        if size as u64 > MAX_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard text is too large"));
+        }
+        Ok(text)
+    });
+    let waited = unsafe { WaitForSingleObject(child.as_raw_handle() as _, timeout_ms) };
+    if waited != WAIT_OBJECT_0 {
+        let error = if waited == WAIT_TIMEOUT {
+            io::Error::new(io::ErrorKind::TimedOut, "clipboard reader timed out")
+        } else {
+            io::Error::last_os_error()
+        };
+        if child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        let _ = reader.join();
+        return Err(error);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("clipboard reader exited with {status}")));
+    }
+    reader.join().map_err(|_| io::Error::other("clipboard output reader failed"))?
+}
+
+#[cfg(windows)]
+pub fn write_clipboard_reader_reply() -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(any(test, debug_assertions))]
+    let text = match std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        Some(path) => Some(std::fs::read_to_string(path)?),
+        None => read_windows_clipboard_text(),
+    };
+    #[cfg(not(any(test, debug_assertions)))]
+    let text = read_windows_clipboard_text();
+    if let Some(text) = text {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(text.as_bytes())?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_windows_clipboard_text() -> Option<String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13;
-    const MAX_CHARS: usize = 2 * 1024 * 1024;
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return None;
@@ -153,7 +231,7 @@ pub fn read_clipboard_text() -> Option<String> {
             if p.is_null() {
                 None
             } else {
-                let max = (GlobalSize(h as _) / 2).min(MAX_CHARS);
+                let max = (GlobalSize(h as _) / 2).min(MAX_CLIPBOARD_UTF16);
                 let mut n = 0;
                 while n < max && *p.add(n) != 0 {
                     n += 1;
@@ -170,7 +248,7 @@ pub fn read_clipboard_text() -> Option<String> {
 
 /// Non-Windows: development hook only (`OFVPN_DEV_CLIPBOARD_FILE`).
 #[cfg(not(windows))]
-pub fn read_clipboard_text() -> Option<String> {
+pub fn read_clipboard_text(_app_exe: &std::path::Path) -> Option<String> {
     std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE").and_then(|p| std::fs::read_to_string(p).ok())
 }
 
@@ -456,9 +534,12 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 }
 
 /// 提权启动本地已验签的 NSIS 更新安装程序（传入 `/UPDATE`）。
+/// 调用方应先通过 `updater::verify_and_lock_installer_before_exec` 持有 `FILE_SHARE_READ` 句柄，
+/// 在 `ShellExecuteExW` 完成提权与进程创建前阻止同权限进程替换安装包文件。
 #[cfg(windows)]
 pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     if !path.is_file()
@@ -471,18 +552,25 @@ pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
     let params = wide("/UPDATE");
     let dir = path.parent().map(|d| wide(&d.to_string_lossy())).unwrap_or_default();
     let dir_ptr = if dir.is_empty() { std::ptr::null() } else { dir.as_ptr() };
-    let h = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            dir_ptr,
-            SW_SHOWNORMAL,
-        )
-    };
-    if (h as isize) <= 32 {
-        return Err(format!("ShellExecuteW runas failed (code {})", h as isize));
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.lpDirectory = dir_ptr;
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) == 0 {
+            let err = GetLastError();
+            if err == ERROR_CANCELLED {
+                return Err("update elevation cancelled by user (UAC)".into());
+            }
+            return Err(format!("ShellExecuteExW runas failed (code {err})"));
+        }
+        if !info.hProcess.is_null() {
+            CloseHandle(info.hProcess);
+        }
     }
     Ok(())
 }
@@ -498,6 +586,33 @@ pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{is_allowed_external_url, is_conflicting_tun_adapter};
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_reader_rejects_output_when_child_fails() {
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/D", "/C", "echo partial data & exit /b 23"]);
+        let error = super::collect_clipboard_reader(&mut command, 3_000).unwrap_err();
+        assert!(error.to_string().contains("23"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_reader_collects_text_from_a_successful_child() {
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/D", "/C", "echo clipboard sample"]);
+        let text = super::collect_clipboard_reader(&mut command, 3_000).unwrap();
+        assert_eq!(text, "clipboard sample\r\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_reader_times_out_when_child_does_not_respond() {
+        let mut command = std::process::Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]);
+        let error = super::collect_clipboard_reader(&mut command, 100).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn tun_conflict_classifier_spares_ofvpn_and_physical_nics() {

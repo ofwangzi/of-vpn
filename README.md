@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
 
-**[Try the interactive UI demo in your browser](https://ofwangzi.github.io/of-vpn/)** *(mock data, no installation required)*
+**[Try the interactive UI demo in your browser](https://ofwangzi.github.io/of-vpn/)** *(mock data, no installation required — switch Apple Liquid Glass / Windows 11 Fluent 2, Light / Dark themes, English / Chinese, and Main / Tray / Onboarding views live)*
 
 </div>
 
@@ -26,18 +26,22 @@ English | [简体中文](README.zh-CN.md)
 
 | Security & Engineering Pillar | How ofVPN Implements It |
 | --- | --- |
-| **Strict privilege separation** | Standard-user Tauri v2 UI (no UAC prompts on launch) + isolated `LocalSystem` Windows service over an ACL-hardened named pipe |
+| **Strict privilege separation** | Standard-user Tauri v2 UI (no UAC prompts on launch) + isolated `LocalSystem` Windows service over an ACL-hardened named pipe (`\\.\pipe\ofvpn-core`) |
+| **Dual native appearance & full i18n** | Switch seamlessly between **Apple Liquid Glass** (default) and **Windows 11 Fluent 2** with offline NOAA sunrise/sunset auto-theme and full English / Simplified Chinese localization |
 | **Tamper-resistant official core** | Unmodified official `SagerNet/sing-box` pinned in `scripts/assets.lock` and SHA-256 verified before every launch |
 | **Hardware-grade leak protection** | Windows Filtering Platform (WFP) firewall kill switch + pre-flight TUN/system-proxy conflict checks |
-| **Safer policy-group failover** | Sequential fallback with dual-target probing and explicit user confirmation before switching across different exit IPs |
+| **Safer failover & startup reconnect** | Dual-target policy-group failover with cross-IP confirmation, flexible fixed-exit chaining, and history-locked startup auto-connect that never switches lines silently |
 | **Built-in Cloudflare IP optimization** | TLS-handshake latency testing generating local optimized copies without mutating your subscriptions |
-| **Verifiable supply chain** | Ed25519-signed in-app updates, published `SHA256SUMS.txt`, and GitHub Build Provenance Attestations |
+| **Verifiable supply chain** | Ed25519-signed in-app updates with TOCTOU-locked installer verification, published `SHA256SUMS.txt`, and GitHub Build Provenance Attestations |
 
 ## Key Features
 
+- **Dual Appearance Systems & Full Bilingual UI (v0.5.0)**
+  - Switch instantaneously between **Apple Liquid Glass** (shared WebGL2 refraction glass + grouped inset surfaces, default) and **Windows 11 Fluent 2** (native Mica backdrop + Snap Layouts), with custom schedule or offline NOAA sunrise/sunset auto-theme switching.
+  - Full **English / Simplified Chinese** localization across the main window, tray popup, native Windows tray menu, and structured backend error/warning channels.
 - **Privilege-Separated Architecture**
-  - The desktop UI runs with standard user privileges under strict Tauri v2 CSP & ACL capabilities (no remote assets, no CDN fonts, no arbitrary shell/fs access).
-  - Only `ofvpn-service` runs as a Windows service (`LocalSystem`) to manage the TUN interface and Windows Filtering Platform (WFP) kill-switch rules, communicating over an ACL-hardened named pipe (`\\.\pipe\ofvpn`).
+  - The desktop UI runs with standard user privileges under strict Tauri v2 CSP & ACL capabilities (purely local bundled assets & self-hosted variable fonts, no remote CDN requests, no arbitrary shell/fs access).
+  - Only `ofvpn-service` runs as a Windows service (`LocalSystem`) to manage the TUN interface and Windows Filtering Platform (WFP) kill-switch rules, communicating over an ACL-hardened, owner-verified named pipe (`\\.\pipe\ofvpn-core`).
 - **Pinned & Verified Official Core**
   - Bundles the official [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.7` release and official `geosite-cn` / `geoip-cn` rule sets locked in [`scripts/assets.lock`](scripts/assets.lock).
   - Both the build pipeline and `ofvpn-service` verify the binary's SHA-256 hash before launching.
@@ -47,7 +51,7 @@ English | [简体中文](README.zh-CN.md)
   - Never imports remote routing rules or scripts from subscriptions; never silently enables insecure TLS.
 - **Flexible Routing & Traffic Takeover**
   - Supports **TUN**, **System Proxy**, or **Both**, with pre-flight conflict checks for other active TUN adapters or external system proxies.
-  - Built-in mainland China split routing, custom domain / IP CIDR / process rules, **Named Policy Groups** (sequential failover with cross-IP confirmation, or latency-based auto-select), and optional fixed residential/ISP exit chaining.
+  - Built-in mainland China split routing, custom domain / IP CIDR / process rules, **Named Policy Groups** (sequential failover with cross-IP confirmation, or latency-based auto-select), **Fixed Exit Chaining** (supports custom SOCKS5/HTTP or selecting an existing imported node as the second hop with entry-source filtering), and opt-in **History-Locked Auto-Connect on Startup** (reconnects strictly to the last successfully connected line and aborts instead of switching lines if unavailable).
 - **Cloudflare Optimized IPs**
   - Built-in TLS-handshake latency testing for Cloudflare edge IPs, generating local optimized copies without mutating your original subscriptions.
 - **Local-First Privacy & Signed Auto-Updates**
@@ -63,7 +67,7 @@ English | [简体中文](README.zh-CN.md)
 │    └─ ofvpn-client (Rust): subscriptions, speedtest, config gen,    │
 │       Windows Credential Manager / DPAPI secrets, clash_api client  │
 └─────────────────────────────────┬───────────────────────────────────┘
-                                  │ Named Pipe (\\.\pipe\ofvpn)
+                                  │ Named Pipe (\\.\pipe\ofvpn-core)
                                   │ ACL: SYSTEM + Installing User SID
 ┌─────────────────────────────────▼───────────────────────────────────┐
 │  ofvpn-service (Windows Service, LocalSystem)                       │
@@ -126,14 +130,16 @@ npm test
 npm run build
 ```
 
-### UI Preview Mode (Mock Backend)
+### UI Preview Mode & GitHub Pages Demo (Mock Backend)
 
-You can develop and preview the UI in any browser without running the Windows service:
+You can develop and preview the UI in any browser without running the Windows service (the same mock build powers the live [GitHub Pages demo](https://ofwangzi.github.io/of-vpn/), automatically deployed from `main` via `.github/workflows/pages.yml`):
 
 ```bash
 cd ui
 VITE_BACKEND=mock npm run dev
 ```
+
+Supported preview query parameters include `?style=classic|win11`, `?theme=light|dark`, `?lang=en|zh`, `?view=main|tray|onboard`, and `?demo=0` (hide preview control bar).
 
 ### Build Windows Installer
 
@@ -155,6 +161,8 @@ Please read [SECURITY.md](SECURITY.md) for our security model, supported version
 - ofVPN's own source code is released under the [MIT License](LICENSE).
 - Bundled official [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) and [`sing-geosite`](https://github.com/SagerNet/sing-geosite) / [`sing-geoip`](https://github.com/SagerNet/sing-geoip) binaries & rule sets are distributed unmodified as an aggregate under **GPL-3.0-or-later** (see [`licenses/GPL-3.0-sing-box.txt`](licenses/GPL-3.0-sing-box.txt) and [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt)).
 - Adapted visual components in `ui/src/components/rb/` are sourced from [React Bits](https://github.com/DavidHDev/react-bits) under **MIT + Commons Clause v1.0** (see [`licenses/REACT-BITS-LICENSE.md`](licenses/REACT-BITS-LICENSE.md)).
+- WebGL2 Liquid Glass primitives in `ui/src/components/liquid-glass/` and `ui/src/ui/gl/` are adapted from [`bilalgursen/liquid-glass`](https://github.com/bilalgursen/liquid-glass) under the **MIT License**.
+- Self-hosted variable fonts (`@fontsource-variable/noto-sans-sc` and `@fontsource-variable/plus-jakarta-sans`) are distributed under **SIL Open Font License 1.1** (see [`licenses/OFL-1.1.txt`](licenses/OFL-1.1.txt)).
 - Full attribution and license details are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 > **Disclaimer:** ofVPN is an independent third-party client and is not affiliated with, endorsed by, or officially associated with SagerNet or `sing-box`.

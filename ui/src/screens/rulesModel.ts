@@ -2,6 +2,7 @@
 // the backend validates again and is authoritative), and list operations. No React here, so
 // `npm test` can run it with plain Node.
 import type { Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
+import { getLocale, type Locale } from '../i18n/index.ts';
 
 export const KIND_LABEL: Record<RuleKind, string> = {
   domain: '域名',
@@ -11,15 +12,45 @@ export const KIND_LABEL: Record<RuleKind, string> = {
   processName: '进程名',
   processPath: '进程路径',
 };
+const KIND_LABEL_EN: Record<RuleKind, string> = {
+  domain: 'Domain',
+  domainSuffix: 'Domain Suffix',
+  domainKeyword: 'Domain Keyword',
+  ipCidr: 'IP / CIDR',
+  processName: 'Process Name',
+  processPath: 'Process Path',
+};
 export const KIND_HINT: Record<RuleKind, string> = {
-  domain: '完全一样的域名，例如 www.example.com',
-  domainSuffix: '这个域名和它所有子域名，例如 example.com',
-  domainKeyword: '域名里包含这段文字，例如 example',
-  ipCidr: '一个 IP 或网段，例如 10.0.0.0/8。按域名访问的连接，只有没被域名规则和「国内直连」命中时，才经远端 DNS（走代理）解析出 IP 再匹配；想让某个国内网站走代理，请加域名规则',
-  processName: '程序文件名，例如 WeChat.exe',
-  processPath: '程序完整路径，例如 C:\\Program Files\\App\\app.exe',
+  domain: '精确匹配完整域名，例如 www.example.com',
+  domainSuffix: '匹配该域名及其所有子域名，例如 example.com',
+  domainKeyword: '匹配包含该关键词的域名，例如 example',
+  ipCidr: '匹配单个 IP 或网段，例如 10.0.0.0/8（按域名访问的网站请优先使用域名规则）',
+  processName: '匹配程序文件名，例如 WeChat.exe',
+  processPath: '匹配程序完整路径，例如 C:\\Program Files\\App\\app.exe',
+};
+const KIND_HINT_EN: Record<RuleKind, string> = {
+  domain: 'Exact full domain match, e.g. www.example.com',
+  domainSuffix: 'Match this domain and all subdomains, e.g. example.com',
+  domainKeyword: 'Match domains containing this keyword, e.g. example',
+  ipCidr: 'Match an IP or CIDR block, e.g. 10.0.0.0/8 (prefer domain rules for websites)',
+  processName: 'Match app executable name, e.g. WeChat.exe',
+  processPath: 'Match full executable path, e.g. C:\\Program Files\\App\\app.exe',
 };
 export const ACTION_LABEL: Record<RuleAction, string> = { direct: '直连', proxy: '走代理', reject: '拦截' };
+const ACTION_LABEL_EN: Record<RuleAction, string> = { direct: 'Direct', proxy: 'Proxy', reject: 'Block' };
+
+/** 按当前界面语言返回规则类型名称映射。 */
+export function localizedKindLabel(locale: Locale = getLocale()): Record<RuleKind, string> {
+  return locale === 'en' ? KIND_LABEL_EN : KIND_LABEL;
+}
+/** 按当前界面语言返回规则类型填写提示映射。 */
+export function localizedKindHint(locale: Locale = getLocale()): Record<RuleKind, string> {
+  return locale === 'en' ? KIND_HINT_EN : KIND_HINT;
+}
+/** 按当前界面语言返回规则动作名称映射。 */
+export function localizedActionLabel(locale: Locale = getLocale()): Record<RuleAction, string> {
+  return locale === 'en' ? ACTION_LABEL_EN : ACTION_LABEL;
+}
 export const KINDS = Object.keys(KIND_LABEL) as RuleKind[];
 export const ACTIONS = Object.keys(ACTION_LABEL) as RuleAction[];
 export const MAX_RULES = 500;
@@ -106,55 +137,58 @@ function domainMatches(kind: RuleKind, v: string, host: string): boolean {
 
 /** Leak guard for rules routed 直连 (same checks as the service-side audit). */
 export function checkDirect(kind: RuleKind, v: string): string | null {
+  const en = getLocale() === 'en';
   if (kind === 'ipCidr') {
     const c = parseCidr(v);
     if (!c) return null;
     const min = c.v6 ? 16 : 8;
-    if (c.prefix < min) return `${v} 范围太大（短于 /${min}），相当于全部直连`;
-    if (TUNNEL_NETS.some(n => overlaps(parseCidr(n)!, c))) return `${v} 与隧道内部地址（虚拟 IP / TUN）重叠`;
+    if (c.prefix < min) return en ? `${v} is too broad (shorter than /${min}) and would bypass almost all traffic` : `${v} 范围太大（短于 /${min}），相当于全部直连`;
+    if (TUNNEL_NETS.some(n => overlaps(parseCidr(n)!, c))) return en ? `${v} overlaps internal tunnel addresses (virtual IP / TUN)` : `${v} 与隧道内部地址（虚拟 IP / TUN）重叠`;
     const dns = PUBLIC_DNS_NETS.map(n => parseCidr(n)!).find(n => overlaps(n, c));
-    if (dns) return `${v} 和公共 DNS 的地址段 ${fmtCidr(dns)} 重叠，直连会让应用的加密 DNS 绕过隧道`;
+    if (dns) return en ? `${v} overlaps public DNS range ${fmtCidr(dns)}; routing it direct would leak encrypted DNS` : `${v} 和公共 DNS 的地址段 ${fmtCidr(dns)} 重叠，直连会让应用的加密 DNS 绕过隧道`;
     return null;
   }
   if (kind === 'domain' || kind === 'domainSuffix' || kind === 'domainKeyword') {
-    if (kind === 'domainKeyword' && [...v].length < 3) return '直连的关键词至少 3 个字符，太短会匹配几乎所有网站';
-    if (kind === 'domainSuffix' && !v.includes('.') && GENERIC_TLDS.includes(v)) return `后缀 ${v} 太宽，相当于大部分网站直连`;
+    if (kind === 'domainKeyword' && [...v].length < 3) return en ? 'Direct keywords must be at least 3 characters to avoid matching almost every site' : '直连的关键词至少 3 个字符，太短会匹配几乎所有网站';
+    if (kind === 'domainSuffix' && !v.includes('.') && GENERIC_TLDS.includes(v)) return en ? `Suffix "${v}" is too broad and would route most websites direct` : `后缀 ${v} 太宽，相当于大部分网站直连`;
     const h = DOH_HOSTS.find(h => domainMatches(kind, v, h));
-    if (h) return `会匹配公共加密 DNS（${h}），直连会让应用的 DNS 绕过隧道`;
+    if (h) return en ? `Matches public encrypted DNS (${h}); routing it direct would bypass the tunnel` : `会匹配公共加密 DNS（${h}），直连会让应用的 DNS 绕过隧道`;
   }
   if (kind === 'processName' || kind === 'processPath') {
     const name = v.split(/[\\/]/).pop() ?? v;
-    if (DNS_PROCESSES.includes(name.toLowerCase())) return `${name} 负责系统或其他程序的 DNS，直连会让所有应用的 DNS 绕过隧道`;
+    if (DNS_PROCESSES.includes(name.toLowerCase())) return en ? `${name} handles system or app DNS; routing it direct would bypass the tunnel` : `${name} 负责系统或其他程序的 DNS，直连会让所有应用的 DNS 绕过隧道`;
   }
   return null;
 }
 
 function checkDomain(v: string, partial: boolean): string | null {
-  if (!v) return '请填写域名';
-  if (Array.from(v).some(ch => ch.charCodeAt(0) > 0x7f)) return '域名只能用英文字母、数字和 -（中文域名请写成 xn-- 形式）';
-  if (!/^[a-z0-9.-]+$/.test(v)) return '域名里有不支持的字符（不要带 http://、路径、端口或 *）';
+  const en = getLocale() === 'en';
+  if (!v) return en ? 'Please enter a domain' : '请填写域名';
+  if (Array.from(v).some(ch => ch.charCodeAt(0) > 0x7f)) return en ? 'Domains only support ASCII letters, digits, and hyphens (use punycode xn-- for IDNs)' : '域名仅支持英文字母、数字和连字符（中文域名请使用 xn-- 编码形式）';
+  if (!/^[a-z0-9.-]+$/.test(v)) return en ? 'Domain contains unsupported characters (omit http://, path, port, or *)' : '域名包含不支持的字符（请勿包含 http://、路径、端口或 *）';
   if (partial) return null;
-  if (v.length > 253 || v.split('.').some(l => !l || l.length > 63 || l.startsWith('-') || l.endsWith('-'))) return '域名格式不对';
+  if (v.length > 253 || v.split('.').some(l => !l || l.length > 63 || l.startsWith('-') || l.endsWith('-'))) return en ? 'Invalid domain format' : '域名格式不正确';
   return null;
 }
 
 /** Validates + normalizes one rule's value. Returns the stored value or an error sentence. */
 export function normalizeValue(kind: RuleKind, action: RuleAction, raw: string): { value: string } | { error: string } {
+  const en = getLocale() === 'en';
   const t = raw.trim();
-  if ([...t].length > 260) return { error: '内容太长' };
+  if ([...t].length > 260) return { error: en ? 'Input is too long' : '输入内容过长' };
   let v: string;
   if (kind === 'domain') v = t.replace(/\.+$/, '').toLowerCase();
   else if (kind === 'domainSuffix') v = t.replace(/^(\*\.)+/, '').replace(/^\.+/, '').replace(/\.+$/, '').toLowerCase();
   else if (kind === 'domainKeyword') v = t.toLowerCase();
   else if (kind === 'ipCidr') {
     const c = parseCidr(t);
-    if (!c) return { error: 'IP/CIDR 格式不对（例如 10.0.0.0/8 或 192.168.1.20）' };
+    if (!c) return { error: en ? 'Invalid IP or CIDR format (e.g. 10.0.0.0/8 or 192.168.1.20)' : 'IP 或网段格式不正确（例如 10.0.0.0/8 或 192.168.1.20）' };
     v = fmtCidr(c);
   } else if (kind === 'processName') {
-    if (!t || /[\\/:*?"<>|]/.test(t)) return { error: '进程名只写文件名，例如 WeChat.exe（要按完整路径请选「进程路径」）' };
+    if (!t || /[\\/:*?"<>|]/.test(t)) return { error: en ? 'Enter only the file name, e.g. WeChat.exe (use "Process Path" for full paths)' : '进程名仅需填写文件名，例如 WeChat.exe（按完整路径匹配请选择「进程路径」）' };
     v = t;
   } else {
-    if (!/^[A-Za-z]:\\./.test(t) || /[/*?"<>|]/.test(t) || t.split('\\').includes('..')) return { error: '进程路径要写完整路径，例如 C:\\Program Files\\App\\app.exe' };
+    if (!/^[A-Za-z]:\\./.test(t) || /[/*?"<>|]/.test(t) || t.split('\\').includes('..')) return { error: en ? 'Enter a full process path, e.g. C:\\Program Files\\App\\app.exe' : '请填写完整进程路径，例如 C:\\Program Files\\App\\app.exe' };
     v = t;
   }
   if (kind === 'domain' || kind === 'domainSuffix' || kind === 'domainKeyword') {
@@ -163,12 +197,12 @@ export function normalizeValue(kind: RuleKind, action: RuleAction, raw: string):
   }
   if (kind === 'domain' || kind === 'domainSuffix') {
     const sfx = PRIVATE_DNS_SUFFIXES.find(p => v === p || v.endsWith(`.${p}`));
-    if (sfx) return { error: `以 .${sfx} 结尾的局域网名字由 ofVPN 在本机直接答复「不存在」（防止发到公网 DNS），这条规则不会生效。局域网设备请用 IP 访问，局域网地址本来就直连` };
+    if (sfx) return { error: en ? `Local domains ending in .${sfx} are handled locally; use the device IP directly (LAN IPs are direct by default)` : `以 .${sfx} 结尾的局域网域名由本机直接拦截处理，无需添加规则；访问局域网设备请直接使用 IP（局域网 IP 默认直连）` };
   }
   if (kind === 'processName' || kind === 'processPath') {
     const name = (v.split(/[\\/]/).pop() ?? '').toLowerCase();
-    if (!name) return { error: '进程名不能为空' };
-    if (RESERVED.includes(name)) return { error: '这是 ofVPN 自己的进程，不能加规则' };
+    if (!name) return { error: en ? 'Process name cannot be empty' : '进程名不能为空' };
+    if (RESERVED.includes(name)) return { error: en ? 'Cannot add rules for ofVPN\'s own processes' : '这是 ofVPN 自己的进程，不能加规则' };
   }
   if (action === 'direct') {
     const e = checkDirect(kind, v);
@@ -179,29 +213,30 @@ export function normalizeValue(kind: RuleKind, action: RuleAction, raw: string):
 
 /** Whole-table check, same messages as the backend ("第 N 条规则：…"). */
 export function validateRouting(r: Routing): string | null {
-  if (r.rules.length > MAX_RULES) return `规则最多 ${MAX_RULES} 条`;
+  const en = getLocale() === 'en';
+  if (r.rules.length > MAX_RULES) return en ? `Up to ${MAX_RULES} rules allowed` : `规则最多 ${MAX_RULES} 条`;
   const groups = r.groups ?? [];
-  if (groups.length > 32) return '策略组最多 32 个';
+  if (groups.length > 32) return en ? 'Up to 32 policy groups allowed' : '策略组最多 32 个';
   const ids = new Set<string>();
   for (const [i, g] of groups.entries()) {
-    if (!/^[A-Za-z0-9_-]{1,48}$/.test(g.id)) return `第 ${i + 1} 个策略组：id 无效`;
-    if (ids.has(g.id)) return `第 ${i + 1} 个策略组：id 重复`;
+    if (!/^[A-Za-z0-9_-]{1,48}$/.test(g.id)) return en ? `Policy group #${i + 1}: invalid ID` : `第 ${i + 1} 个策略组：id 无效`;
+    if (ids.has(g.id)) return en ? `Policy group #${i + 1}: duplicate ID` : `第 ${i + 1} 个策略组：id 重复`;
     ids.add(g.id);
-    if (!g.name.trim() || [...g.name.trim()].length > 40) return `第 ${i + 1} 个策略组：名称需为 1–40 个字`;
-    if (!g.members.length || g.members.length > 100) return `策略组 ${g.name}：需选择 1–100 条线路`;
-    if (new Set(g.members.map(m => m.trim())).size !== g.members.length || g.members.some(m => !m.trim())) return `策略组 ${g.name}：成员为空或重复`;
-    if (g.manualMember && !g.members.some(m => m === g.manualMember)) return `策略组 ${g.name}：固定成员不在组内`;
+    if (!g.name.trim() || [...g.name.trim()].length > 40) return en ? `Policy group #${i + 1}: name must be 1–40 characters` : `第 ${i + 1} 个策略组：名称需为 1–40 个字`;
+    if (!g.members.length || g.members.length > 100) return en ? `Policy group "${g.name}": select 1–100 lines` : `策略组 ${g.name}：需选择 1–100 条线路`;
+    if (new Set(g.members.map(m => m.trim())).size !== g.members.length || g.members.some(m => !m.trim())) return en ? `Policy group "${g.name}": empty or duplicate members` : `策略组 ${g.name}：成员为空或重复`;
+    if (g.manualMember && !g.members.some(m => m === g.manualMember)) return en ? `Policy group "${g.name}": pinned member is not in this group` : `策略组 ${g.name}：固定成员不在组内`;
   }
   const seen: UserRule[] = [];
   for (const [i, x] of r.rules.entries()) {
     const n = normalizeValue(x.kind, x.action, x.value);
-    if ('error' in n) return `第 ${i + 1} 条规则：${n.error}`;
+    if ('error' in n) return en ? `Rule #${i + 1}: ${n.error}` : `第 ${i + 1} 条规则：${n.error}`;
     if (x.group) {
-      if (x.action !== 'proxy') return `第 ${i + 1} 条规则：只有「走代理」规则可以选择策略组`;
-      if (!ids.has(x.group)) return `第 ${i + 1} 条规则：策略组不存在`;
+      if (x.action !== 'proxy') return en ? `Rule #${i + 1}: only "Proxy" rules can use a policy group` : `第 ${i + 1} 条规则：只有「走代理」规则可以选择策略组`;
+      if (!ids.has(x.group)) return en ? `Rule #${i + 1}: policy group does not exist` : `第 ${i + 1} 条规则：策略组不存在`;
     }
-    if (seen.some(s => s.id === x.id)) return `第 ${i + 1} 条规则：id 重复`;
-    if (seen.some(s => s.kind === x.kind && s.value.toLowerCase() === n.value.toLowerCase())) return `第 ${i + 1} 条规则：和前面的规则重复`;
+    if (seen.some(s => s.id === x.id)) return en ? `Rule #${i + 1}: duplicate ID` : `第 ${i + 1} 条规则：id 重复`;
+    if (seen.some(s => s.kind === x.kind && s.value.toLowerCase() === n.value.toLowerCase())) return en ? `Rule #${i + 1}: duplicates an earlier rule` : `第 ${i + 1} 条规则：和前面的规则重复`;
     seen.push({ ...x, value: n.value });
   }
   return null;
@@ -302,5 +337,8 @@ export function remove(list: UserRule[], id: string): UserRule[] {
 export function summary(r: Routing | undefined): string {
   if (!r) return '';
   const on = r.rules.filter(x => x.enabled).length;
+  if (getLocale() === 'en') {
+    return `${r.cnDirect ? 'China Direct' : 'Global Proxy'} · ${on ? `${on} custom rule${on === 1 ? '' : 's'}` : 'No custom rules'}`;
+  }
   return `${r.cnDirect ? '国内直连' : '全局代理'} · ${on ? `${on} 条自定义规则` : '没有自定义规则'}`;
 }

@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { tr } from '../i18n';
 
 type Props = {
   children: ReactNode;
@@ -24,9 +25,9 @@ export default class ErrorBoundary extends Component<Props, State> {
     return (
       <div className={`grid place-items-center p-6 ${wrap}`} role="alert">
         <div className="flex flex-col items-center gap-2.5 rounded-[var(--r-card)] border border-[var(--line2)] bg-[var(--surface)] px-6 py-5 text-center">
-          <div className="text-[14px] font-semibold">这一页显示出了问题</div>
-          <div className="max-w-[320px] text-[12px] leading-relaxed text-[var(--muted)]">连接与断网保护不受影响。重新加载窗口即可恢复界面。</div>
-          <button type="button" className="btn mt-1 h-8 px-4 text-[12.5px]" onClick={() => location.reload()}>重新加载</button>
+          <div className="text-[length:var(--fs-body)] font-semibold">{tr('err.renderTitle')}</div>
+          <div className="max-w-[320px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('err.renderDesc')}</div>
+          <button type="button" className="btn mt-1 h-8 px-4 text-[length:var(--fs-caption)]" onClick={() => location.reload()}>{tr('err.reload')}</button>
         </div>
       </div>
     );

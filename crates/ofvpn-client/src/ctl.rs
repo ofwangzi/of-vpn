@@ -235,7 +235,10 @@ pub struct UiNode {
     pub optimized_ip: Option<String>,
     pub hy2_bandwidth_key: Option<String>,
     pub geo: [f64; 2],
+    /// 分组语义来源（所有自建源统一为 `"own"`，第三方源为订阅 `id`）。
     pub src: String,
+    /// 真实订阅源 `id`，用于在多个自建 VPS 来源之间精确筛选与展示来源名称。
+    pub source_id: String,
     pub insecure: bool,
     /// insecure and the source did not allow it, or a pin unsupported by this core, etc.
     pub skipped: bool,
@@ -1144,16 +1147,28 @@ impl Ctl {
 
     // ── state ──
 
-    fn all_nodes(g: &Inner) -> Vec<Node> {
+    fn all_nodes_with_source(g: &Inner) -> (Vec<Node>, HashMap<String, String>) {
         // own first, then third-party in settings order; unique tags across sources
         let mut out = Vec::new();
+        let mut src_ids = Vec::new();
         for m in g.settings.sources.iter().filter(|m| m.enabled) {
             if let Some(ns) = g.parsed.get(&m.id) {
-                out.extend(ns.iter().cloned());
+                for n in ns {
+                    out.push(n.clone());
+                    src_ids.push(m.id.clone());
+                }
             }
         }
         subscription::dedupe_names(&mut out);
-        out
+        let mut by_name = HashMap::with_capacity(out.len());
+        for (n, sid) in out.iter().zip(src_ids) {
+            by_name.insert(n.name.clone(), sid);
+        }
+        (out, by_name)
+    }
+
+    fn all_nodes(g: &Inner) -> Vec<Node> {
+        Self::all_nodes_with_source(g).0
     }
 
     /// 返回包含本地 CF 优选副本在内的全量已展开节点列表，供手动点选与配置生成保持同口径。
@@ -1246,7 +1261,7 @@ impl Ctl {
         let has_upload_key = g.has_upload_key;
         let core =
             CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
-        let nodes = Self::all_nodes(&g);
+        let (nodes, source_ids) = Self::all_nodes_with_source(&g);
         let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
         let ui_nodes: Vec<UiNode> = cfip::expand_indexed(&nodes, &g.settings.cf_selection(), &cf_ips)
             .into_iter()
@@ -1273,6 +1288,12 @@ impl Ctl {
                     None => (None, None),
                 };
                 let opt_ip = copy.as_ref().map(|_| n.server.clone());
+                let real_source_id = opt_base
+                    .as_deref()
+                    .and_then(|b| source_ids.get(b))
+                    .or_else(|| source_ids.get(&n.name))
+                    .cloned()
+                    .unwrap_or_else(|| if n.is_own() { OWN.into() } else { n.source.clone() });
                 UiNode {
                     id: n.name.clone(),
                     name: n.name.clone(),
@@ -1289,6 +1310,7 @@ impl Ctl {
                     hy2_bandwidth_key: n.hy2_bandwidth_key(),
                     geo: [gg.lon, gg.lat],
                     src: if n.is_own() { OWN.into() } else { n.source.clone() },
+                    source_id: real_source_id,
                     insecure: n.is_insecure(),
                     skipped: reason.is_some(),
                     skip_reason: reason,
@@ -1991,9 +2013,10 @@ impl Ctl {
         platform::write_clipboard_text(&text).map_err(|e| ue(&e))?;
         let h = hash_hex(&text);
         self.lock().settings.clipboard_seen = Some(h.clone()); // don't offer to re-import our own copy
+        let app_exe = self.paths.app_exe.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(30));
-            if platform::read_clipboard_text().map(|c| hash_hex(&c)) == Some(h) {
+            if platform::read_clipboard_text(&app_exe).map(|c| hash_hex(&c)) == Some(h) {
                 let _ = platform::write_clipboard_text("");
             }
         });
@@ -2030,7 +2053,7 @@ impl Ctl {
 
     /// Called once per window focus. Reads the clipboard, never logs or returns its content.
     pub fn clipboard_check(&self) -> Option<ClipOffer> {
-        let text = platform::read_clipboard_text()?;
+        let text = platform::read_clipboard_text(&self.paths.app_exe)?;
         let h = hash_hex(&text);
         let offer = classify(&text)?;
         // Hash the URLs we already have *before* taking the lock: this runs on every window focus
@@ -2065,7 +2088,7 @@ impl Ctl {
     /// still the content that was offered). Nothing is imported here.
     pub fn clipboard_take(&self) -> Option<String> {
         let want = self.lock().clip_offer.take()?;
-        let text = platform::read_clipboard_text()?;
+        let text = platform::read_clipboard_text(&self.paths.app_exe)?;
         (hash_hex(&text) == want).then_some(text)
     }
 
@@ -2281,12 +2304,96 @@ impl Ctl {
         Ok(())
     }
 
-    pub fn save_isp(&self, isp: IspSettings, password: Option<String>) -> Result<(), UserError> {
+    /// 判断节点是否符合当前链式代理的前置入口约束（不与出口节点重合且属于允许的入口来源范围）。
+    fn node_in_isp_entry(
+        isp: &IspSettings,
+        node: &Node,
+        source_ids: &HashMap<String, String>,
+    ) -> bool {
+        if !isp.enabled {
+            return true;
+        }
+        if isp.exit_kind == "node" && isp.exit_node.as_deref() == Some(node.name.as_str()) {
+            return false;
+        }
+        match isp.scope.as_str() {
+            "all" => true,
+            "sources" => {
+                let base = node.name.split_once("-优选").map(|(b, _)| b).unwrap_or(node.name.as_str());
+                let sid = source_ids
+                    .get(&node.name)
+                    .or_else(|| source_ids.get(base))
+                    .map(String::as_str)
+                    .unwrap_or(node.source.as_str());
+                isp.entry_sources.iter().any(|s| s == sid)
+            }
+            _ => node.is_own(),
+        }
+    }
+
+    pub fn save_isp(&self, mut isp: IspSettings, password: Option<String>) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        if isp.enabled
-            && (!["socks", "http"].contains(&isp.protocol.as_str()) || isp.server.trim().is_empty() || isp.port == 0)
-        {
-            return Err(code("ISP_INPUT", "isp input"));
+        if !["server", "node"].contains(&isp.exit_kind.as_str()) {
+            isp.exit_kind = "server".into();
+        }
+        if !["own", "sources", "all"].contains(&isp.scope.as_str()) {
+            isp.scope = "own".into();
+        }
+        isp.exit_node = isp.exit_node.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        isp.entry_group = isp.entry_group.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        isp.entry_sources = isp
+            .entry_sources
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if isp.enabled {
+            let g = self.lock();
+            if isp.exit_kind == "server" {
+                if !["socks", "http"].contains(&isp.protocol.as_str()) || isp.server.trim().is_empty() || isp.port == 0 {
+                    return Err(code("ISP_INPUT", "isp input"));
+                }
+            } else {
+                let exit_tag = isp
+                    .exit_node
+                    .as_deref()
+                    .ok_or_else(|| code("ISP_EXIT_NODE_MISSING", "missing exit node"))?;
+                let nodes = Self::expanded_nodes(&g);
+                if !nodes.iter().any(|n| n.name == exit_tag) {
+                    return Err(logged(UserError {
+                        code: "ISP_EXIT_NODE_UNAVAILABLE",
+                        msg: format!("所选出口线路「{exit_tag}」不存在或所属订阅已停用"),
+                        detail: "exit node missing".into(),
+                    }));
+                }
+            }
+            if let Some(gid) = &isp.entry_group {
+                if !g.settings.routing.groups.iter().any(|grp| grp.id == *gid) {
+                    return Err(code("ISP_ENTRY_GROUP_MISSING", "entry group missing"));
+                }
+            }
+            match isp.scope.as_str() {
+                "own" => {
+                    if !g.settings.sources.iter().any(|m| m.enabled && m.is_own()) {
+                        return Err(code("ISP_SCOPE_NO_OWN", "no enabled own source for scope=own"));
+                    }
+                }
+                "sources" => {
+                    let valid_src = isp
+                        .entry_sources
+                        .iter()
+                        .any(|id| g.settings.sources.iter().any(|m| m.enabled && m.id == *id));
+                    if !valid_src {
+                        return Err(code("ISP_SCOPE_NO_SOURCES", "no enabled entry source for scope=sources"));
+                    }
+                }
+                _ => {
+                    if !g.settings.sources.iter().any(|m| m.enabled) {
+                        return Err(code("ISP_SCOPE_NO_ENABLED", "no enabled source for scope=all"));
+                    }
+                }
+            }
         }
         let isp_has_password = match password {
             Some(p) if p.is_empty() => {
@@ -2306,6 +2413,40 @@ impl Ctl {
             }
             g.settings.isp =
                 IspSettings { server: isp.server.trim().into(), username: isp.username.trim().into(), ..isp };
+            // 若当前手动选中的线路被新链式代理的入口范围排除（或与出口节点冲突），自动回退避免重应用报错失败。
+            if g.settings.isp.enabled {
+                if let Some(sel) = g.settings.selected.clone() {
+                    let (_, source_ids) = Self::all_nodes_with_source(&g);
+                    let nodes = Self::expanded_nodes(&g);
+                    let core = CoreVersion::parse(&g.settings.core_version)
+                        .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
+                    let still_valid = nodes
+                        .iter()
+                        .find(|n| n.name == sel)
+                        .is_some_and(|n| {
+                            Self::node_skip_reason(&g, n, &core).is_none()
+                                && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                        });
+                    if !still_valid {
+                        let has_auto = nodes.iter().any(|n| {
+                            !n.is_insecure()
+                                && Self::node_skip_reason(&g, n, &core).is_none()
+                                && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                        });
+                        g.settings.selected = if has_auto {
+                            None
+                        } else {
+                            nodes
+                                .iter()
+                                .find(|n| {
+                                    Self::node_skip_reason(&g, n, &core).is_none()
+                                        && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                                })
+                                .map(|n| n.name.clone())
+                        };
+                    }
+                }
+            }
             g.settings.clone()
         };
         self.save_settings(&s);
@@ -2391,6 +2532,8 @@ impl Ctl {
             let mut s = g.settings.clone();
             s.last_listen = None;
             s.clipboard_seen = None;
+            s.last_connected_line = None;
+            s.last_update_check_at = None;
             s
         };
         let mut secrets = backup::BackupSecrets::default();
@@ -2492,11 +2635,13 @@ impl Ctl {
         if let Err(e) = s.save(&self.paths.config_dir.join("settings.json")) {
             return Err(self.backup_rollback_error(&changes, &e.to_string(), restore_autostart));
         }
+        let has_isp_password = b.secrets.isp_password.is_some();
+        let has_upload_key = b.secrets.upload_key.is_some();
         {
             let mut g = self.lock();
             g.settings = s;
-            g.isp_has_password = self.secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
-            g.has_upload_key = self.secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
+            g.isp_has_password = has_isp_password;
+            g.has_upload_key = has_upload_key;
         }
         // no network: re-parse whatever bodies the backup did carry, so the line list is there
         // immediately instead of after a manual refresh
@@ -2598,24 +2743,48 @@ impl Ctl {
         // Cloudflare range math, `generate()` and the kill-switch audit are all slow, and this runs
         // on every connect attempt while the UI keeps calling `get_state` (which needs the same
         // lock). Holding it here stalled the whole window during a connect.
-        let (settings, nodes, pins) = {
+        let (settings, nodes, base_source_ids, pins) = {
             let g = self.lock();
-            (g.settings.clone(), Self::all_nodes(&g), g.pins.clone())
+            let (ns, sids) = Self::all_nodes_with_source(&g);
+            (g.settings.clone(), ns, sids, g.pins.clone())
         };
         let core = CoreVersion::parse(&settings.core_version).ok_or("内核版本设置无效")?;
         let cf_ips: Vec<Ipv4Addr> = settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
         // Every source is optimized by shape (VLESS + TLS + WS/gRPC on a domain); copies stay
         // local and inherit the source, so a third-party copy only joins auto when that source does.
-        let all = cfip::expand(&nodes, &settings.cf_selection(), &cf_ips);
+        let expanded = cfip::expand_indexed(&nodes, &settings.cf_selection(), &cf_ips);
+        let mut node_sources = BTreeMap::new();
+        let all: Vec<Node> = expanded
+            .into_iter()
+            .map(|(n, copy)| {
+                let base_name = copy.as_ref().map(|(_, orig)| orig.as_str()).unwrap_or(n.name.as_str());
+                if let Some(sid) = base_source_ids.get(base_name) {
+                    node_sources.insert(n.name.clone(), sid.clone());
+                }
+                n
+            })
+            .collect();
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut o = GenOptions::new(core, secret, self.paths.install_dir.join("rules").to_string_lossy().into_owned());
         o.manual_selection = settings.selected.clone();
         o.clash_listen = listen.into();
         o.hy2_bandwidth = settings.hy2_bandwidth.clone();
+        o.node_sources = node_sources;
         let own_count = all.iter().filter(|n| n.is_own()).count();
+        let isp_entry_has_own = settings.isp.enabled
+            && settings.isp.scope == "sources"
+            && settings
+                .isp
+                .entry_sources
+                .iter()
+                .any(|id| settings.sources.iter().any(|m| m.enabled && m.is_own() && m.id == *id));
         for m in settings.sources.iter().filter(|m| !m.is_own() && m.enabled) {
-            // no own nodes at all → the user's third-party sources drive auto
-            if m.in_auto || own_count == 0 {
+            // 无自建节点，或链式入口仅勾选了第三方来源时，允许对应第三方安全节点参与自动选线
+            let forced_entry_auto = settings.isp.enabled
+                && settings.isp.scope == "sources"
+                && !isp_entry_has_own
+                && settings.isp.entry_sources.iter().any(|id| id == &m.id);
+            if m.in_auto || own_count == 0 || forced_entry_auto {
                 o.auto_sources.insert(m.id.clone());
             }
             if m.allow_insecure {
@@ -2626,6 +2795,11 @@ impl Ctl {
             let i = &settings.isp;
             o.isp_exit = Some(IspExit {
                 enabled: true,
+                exit_kind: i.exit_kind.clone(),
+                exit_node: i.exit_node.clone(),
+                scope: i.scope.clone(),
+                entry_sources: i.entry_sources.clone(),
+                entry_group: i.entry_group.clone(),
                 protocol: i.protocol.clone(),
                 server: i.server.clone(),
                 port: i.port,
@@ -2702,6 +2876,54 @@ impl Ctl {
     // ── connection ──
 
     pub fn connect(&self) {
+        self.connect_inner(false, None);
+    }
+
+    /// 开机静默启动（`--tray`）时按历史记录自动连回上次连接成功的线路。
+    ///
+    /// 安全边界：
+    /// - 仅在用户显式开启 `autostart` 与 `autoConnectOnStart` 时触发；
+    /// - 仅连回上次真实连接成功的线路（`lastConnectedLine`），绝不在历史线路失效或与链式入口冲突时擅自切换；
+    /// - 仅尝试一次，失败不重试、不弹出阻塞告警，且失败后恢复原有的选线偏好（不永久篡改 `selected`）。
+    pub fn auto_connect_on_startup(&self) -> Result<(), String> {
+        let (target, prev_selected) = {
+            let mut g = self.lock();
+            if !g.settings.autostart || !g.settings.auto_connect_on_start {
+                return Ok(());
+            }
+            if matches!(g.conn.as_str(), "connecting" | "on") {
+                return Ok(());
+            }
+            let Some(last) = g.settings.last_connected_line.clone() else {
+                log::info!("autostart connect skipped: no previously connected line recorded");
+                return Ok(());
+            };
+            let core = CoreVersion::parse(&g.settings.core_version)
+                .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
+            let (_, source_ids) = Self::all_nodes_with_source(&g);
+            let nodes = Self::expanded_nodes(&g);
+            let usable = nodes.iter().find(|n| n.name == last).is_some_and(|n| {
+                Self::node_skip_reason(&g, n, &core).is_none()
+                    && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+            });
+            if !usable {
+                let msg = format!("上次连接成功的线路「{last}」当前不可用，已跳过开机自动连接");
+                log::warn!("autostart connect aborted: {msg}");
+                drop(g);
+                self.toast("开机自动连接已跳过", Some(msg.clone()), "warn");
+                return Err(msg);
+            }
+            // 本次开机连接锁定上次成功线路，避免回退自动选线擅自切换；同时记录原偏好供失败时无痕恢复。
+            let prev = g.settings.selected.clone();
+            g.settings.selected = Some(last.clone());
+            (last, prev)
+        };
+        log::info!("autostart connect: restoring last connected line '{target}'");
+        self.connect_inner(true, Some((target, prev_selected)));
+        Ok(())
+    }
+
+    fn connect_inner(&self, silent_error: bool, restore_selected_on_fail: Option<(String, Option<String>)>) {
         let (retry, epoch) = {
             let mut g = self.lock();
             if matches!(g.conn.as_str(), "connecting" | "on") {
@@ -2730,6 +2952,11 @@ impl Ctl {
                 if g.gen != epoch || g.conn == "off" {
                     return;
                 }
+                if let Some((locked, prev)) = &restore_selected_on_fail {
+                    if g.settings.selected.as_deref() == Some(locked.as_str()) {
+                        g.settings.selected = prev.clone();
+                    }
+                }
                 g.conn_stage = String::new();
                 if retry {
                     g.conn = "down".into();
@@ -2751,7 +2978,9 @@ impl Ctl {
                         me.restore_system_proxy();
                     }
                 }
-                me.toast(&u.msg, None, "bad");
+                if !silent_error {
+                    me.toast(&u.msg, None, "bad");
+                }
                 me.emit();
             }
         });
@@ -2941,6 +3170,10 @@ impl Ctl {
             // Remembered so a UI restart can re-attach to this core instead of showing 未连接
             // over a live tunnel (see `adopt_running_core`).
             g.settings.last_listen = Some(listen.clone());
+            // 记录最近一次真实连接成功的线路，供「开机自动连回上次线路」使用。
+            if let Some(sel) = g.settings.selected.clone() {
+                g.settings.last_connected_line = Some(sel);
+            }
             g.gen += 1;
             g.reset_group_runtime();
             g.group_available = group_members.into_iter().collect();
@@ -3163,6 +3396,19 @@ impl Ctl {
             let u = UserError::from_code("SWITCH_FAILED", "selector rejected the line");
             log::warn!("{}: {}", u.code, u.detail);
             self.toast(&u.msg, None, "warn");
+        } else if target != TAG_AUTO {
+            let updated = {
+                let mut g = self.lock();
+                if g.conn == "on" && g.settings.last_connected_line.as_deref() != Some(target.as_str()) {
+                    g.settings.last_connected_line = Some(target);
+                    Some(g.settings.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = updated {
+                self.save_settings(&s);
+            }
         }
     }
 
@@ -3181,7 +3427,7 @@ impl Ctl {
                 let eligible = nodes.iter().any(|n| !n.is_insecure() && Self::node_skip_reason(&g, n, &core).is_none()
                     && (n.is_own() || !has_own || g.settings.source(&n.source).is_some_and(|m| m.in_auto)));
                 if !eligible {
-                    return Err(UserError { code: "NO_AUTO_LINES", msg: "当前没有可自动选择的安全线路，请手动选择".into(), detail: "no node is eligible for automatic selection".into() });
+                    return Err(code("NO_AUTO_LINES", "no node is eligible for automatic selection"));
                 }
             }
             if let Some(i) = &id {
@@ -3338,11 +3584,25 @@ impl Ctl {
                             }
                         }
                     }
+                    let mut save_last_line = None;
                     if g.active != active {
                         active_fails = 0;
-                        g.active = active;
+                        g.active = active.clone();
                         active_changed = true;
                         changed = true;
+                    }
+                    if g.conn == "on" {
+                        if let Some(ref cur) = active {
+                            if g.settings.last_connected_line.as_deref() != Some(cur.as_str()) {
+                                g.settings.last_connected_line = Some(cur.clone());
+                                save_last_line = Some(g.settings.clone());
+                                changed = true;
+                            }
+                        }
+                    }
+                    drop(g);
+                    if let Some(s) = save_last_line {
+                        me.save_settings(&s);
                     }
                 }
                 // ISP exit: periodic re-probe recovers (or pauses) without a reconnect (FR06).
@@ -3533,7 +3793,7 @@ impl Ctl {
                 return Err(code("NOT_CONNECTED", "node delay requires a running Clash API"));
             }
             if g.test == "running" || g.node_test.is_some() {
-                return Err(logged(UserError { code: "TEST_BUSY", msg: "正在测速，请等待完成或先取消".into(), detail: "a speed test is already running".into() }));
+                return Err(code("TEST_BUSY", "a speed test is already running"));
             }
             let mut nodes = Self::node_test_targets(&g);
             if let Some(id) = id {
@@ -3550,7 +3810,7 @@ impl Ctl {
                     nodes.retain(|n| n.name == id);
                 }
                 if nodes.is_empty() {
-                    return Err(logged(UserError { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表".into(), detail: "no eligible target for the requested set".into() }));
+                    return Err(code("NODE_UNAVAILABLE", "no eligible target for the requested set"));
                 }
             }
             if nodes.is_empty() {
@@ -4498,7 +4758,7 @@ impl Ctl {
         let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
-            .redirects(5);
+            .redirects(0);
         if let Some(proxy) = via_proxy.and_then(|p| ureq::Proxy::new(format!("http://127.0.0.1:{p}")).ok()) {
             builder = builder.proxy(proxy);
         }
@@ -4746,7 +5006,7 @@ impl Ctl {
         }
     }
 
-    /// 安装前二次校验摘要与签名 → 必要时安全断开连接并确认服务放行 → 拉起安装程序。
+    /// 安全断开连接并确认服务放行 → 持只读共享锁复验签名与 SHA-256 → 持锁状态下提权拉起安装程序。
     pub fn install_update(&self) -> Result<bool, UserError> {
         let (manifest, path) = {
             let g = self.lock();
@@ -4763,6 +5023,7 @@ impl Ctl {
             (manifest, path)
         };
 
+        // 先做一次快速前置检查（避免安装器已缺失或损坏时白白断开当前连接）
         if let Err(e) = updater::verify_installer_before_exec(
             &path,
             &manifest,
@@ -4785,10 +5046,31 @@ impl Ctl {
             }
         }
 
+        // 断开完成后立即以 FILE_SHARE_READ 锁定安装包并再次校验签名与 SHA-256，
+        // 持有该句柄直至安装器完成提权启动，消除本地 TOCTOU 替换窗口。
+        let _locked_installer = match updater::verify_and_lock_installer_before_exec(
+            &path,
+            &manifest,
+            &self.update_pubkey_hex,
+            self.update_allow_http_loopback,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                let mut g = self.lock();
+                g.update.status = "error".into();
+                g.update.downloaded_path = None;
+                g.update.error = Some(user_error::msg("UPDATE_SIG_INVALID").into());
+                drop(g);
+                self.emit();
+                return Err(code("UPDATE_SIG_INVALID", e));
+            }
+        };
+
         let res = match &self.update_installer_launcher {
             Some(f) => f(&path),
             None => platform::launch_installer_update(&path),
         };
+        drop(_locked_installer);
         res.map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
         Ok(true)
     }

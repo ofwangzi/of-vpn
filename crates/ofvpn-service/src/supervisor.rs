@@ -399,7 +399,7 @@ impl Supervisor {
         self.cfg.work_dir.join("config.json")
     }
 
-    fn spawn(&self) -> Result<Child, String> {
+    fn spawn(&self, gen: u64) -> Result<Child, String> {
         let mut cmd = command(&self.cfg.singbox);
         #[cfg(windows)]
         {
@@ -425,16 +425,14 @@ impl Supervisor {
         }
         if let Some(err) = child.stderr.take() {
             let me = self.clone();
-            std::thread::spawn(move || me.consume_stderr(err));
+            std::thread::spawn(move || me.consume_stderr(err, gen));
         }
         Ok(child)
     }
 
-    /// Keeps a short tail to notice a Hysteria2 pin mismatch (a stable marker goes on the status
-    /// for the client to classify) and forwards every complete line to the service log — the core
-    /// runs as SYSTEM with its stdout discarded, so without this its own warnings (rejected
-    /// config, dead node, TLS failure) vanished with the process.
-    fn consume_stderr(&self, mut err: std::process::ChildStderr) {
+    /// 持续读取子进程 stderr 并写入服务日志，同时识别 Hysteria2 SPKI 指纹不匹配；
+    /// 仅当进程代次 `gen` 仍为当前代次时才回写 `last_error`，防止旧进程尾行污染新连接状态。
+    fn consume_stderr(&self, mut err: impl Read, gen: u64) {
         let mut acc = String::new();
         let mut pending = String::new();
         let mut buf = [0u8; 1024];
@@ -454,7 +452,9 @@ impl Supervisor {
                     }
                     if ofvpn_core::user_error::is_hy2_pin_mismatch(&acc) {
                         let mut g = self.inner.lock().unwrap();
-                        g.status.last_error = Some("certificate public key sha256 mismatch".into());
+                        if g.generation == gen {
+                            g.status.last_error = Some("certificate public key sha256 mismatch".into());
+                        }
                     }
                     pending.push_str(&chunk);
                     while let Some(i) = pending.find('\n') {
@@ -567,9 +567,19 @@ impl Supervisor {
                     Some(p) => p,
                     None => {
                         drop(g);
-                        let mut p = self.pin(&config)?;
-                        p.version = version.clone();
-                        p
+                        match self.pin(&config) {
+                            Ok(mut p) => {
+                                p.version = version.clone();
+                                p
+                            }
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&staged);
+                                if !was_wanted {
+                                    let _ = self.disarm();
+                                }
+                                return Err(e);
+                            }
+                        }
                     }
                 }
             }
@@ -610,10 +620,21 @@ impl Supervisor {
             let _ = std::fs::remove_file(staged);
             return Err(format!("write config: {e}"));
         }
-        let child = self.spawn()?;
-        let gen = {
+        let next_gen = {
             let mut g = self.inner.lock().unwrap();
             g.generation += 1;
+            g.generation
+        };
+        let child = match self.spawn(next_gen) {
+            Ok(c) => c,
+            Err(e) => {
+                // 启动失败时立即清除含明文节点凭据的 config.json，杜绝凭据在停机态残留磁盘。
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        let gen = {
+            let mut g = self.inner.lock().unwrap();
             g.status = CoreStatus {
                 running: true,
                 pid: Some(child.id()),
@@ -633,7 +654,7 @@ impl Supervisor {
             }
             g.child = Some(child);
             g.pins = Some(pins);
-            g.generation
+            next_gen
         };
         let me = self.clone();
         std::thread::spawn(move || me.monitor(gen));
@@ -778,7 +799,7 @@ impl Supervisor {
                 Some(p) => Self::check_core(&mut p.core, &want),
                 None => Err("core pins missing".into()),
             };
-            match verified.and_then(|_| self.spawn()) {
+            match verified.and_then(|_| self.spawn(gen)) {
                 Ok(child) => {
                     g.status.running = true;
                     g.status.pid = Some(child.id());
@@ -945,6 +966,62 @@ mod tests {
         assert!(s.verify_binary().unwrap_err().contains("mismatch"));
         assert!(s.start(good(), false).is_err());
         assert!(!s.status().running);
+    }
+
+    #[test]
+    fn stale_stderr_from_previous_generation_never_pollutes_new_status() {
+        let s = Supervisor::new(SupervisorConfig {
+            singbox: std::env::current_exe().unwrap(),
+            expected_sha256: "00".repeat(32),
+            work_dir: std::env::temp_dir().join("ofvpn-sup-gen-test"),
+            max_restarts: 0,
+            rules_dir: "/opt/ofvpn/rules".into(),
+            rule_sha256: vec![],
+            protected_dir: None,
+            owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
+        });
+        {
+            let mut g = s.inner.lock().unwrap();
+            g.generation = 2;
+            g.status.last_error = None;
+        }
+        let err_msg = b"tls: certificate public key sha256 mismatch\n";
+        s.consume_stderr(&err_msg[..], 1);
+        assert_eq!(s.status().last_error, None, "旧代次进程的 stderr 绝不能污染新连接状态");
+        s.consume_stderr(&err_msg[..], 2);
+        assert_eq!(s.status().last_error.as_deref(), Some("certificate public key sha256 mismatch"));
+    }
+
+    #[test]
+    fn failed_spawn_removes_plaintext_config_from_disk() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-sup-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_core = dir.join("missing-core-bin.exe");
+        let staged = dir.join("config.check.json");
+        std::fs::write(&staged, br#"{"outbounds":[{"password":"secret-value"}]}"#).unwrap();
+        let dummy_pin_file = dir.join("pin.bin");
+        std::fs::write(&dummy_pin_file, b"ok").unwrap();
+        let pins = Pins {
+            core: std::fs::File::open(&dummy_pin_file).unwrap(),
+            _rules: Vec::new(),
+            rule_paths: BTreeSet::new(),
+            version: "1.14.7".into(),
+        };
+        let s = Supervisor::new(SupervisorConfig {
+            singbox: fake_core,
+            expected_sha256: "00".repeat(32),
+            work_dir: dir.clone(),
+            max_restarts: 0,
+            rules_dir: dir.clone(),
+            rule_sha256: vec![],
+            protected_dir: None,
+            owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
+        });
+        assert!(s.launch(&staged, "1.14.7".into(), pins).is_err());
+        assert!(!dir.join("config.json").exists(), "启动失败后不得把含明文凭据的 config.json 残留在磁盘上");
+        assert!(!staged.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Kill switch lifecycle with a fake core (shell script; Unix only): armed on Start, still

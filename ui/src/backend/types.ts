@@ -13,6 +13,8 @@ export interface UiNode {
   /** Hysteria2 Brutal bandwidth key (own Hysteria2 lines only) */
   hy2BandwidthKey?: string | null;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
+  /** 真实订阅源 id（多个自建 VPS 来源时用于精确筛选）；旧后端可能缺省 */
+  sourceId?: string;
 }
 export interface UserInfo { upload?: number | null; download?: number | null; total?: number | null; expire?: number | null }
 export interface UiSource {
@@ -60,7 +62,21 @@ export interface UiCfLine {
   sourceName: string;
   selfHosted: boolean;
 }
-export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }export type UiStyle = 'win11' | 'classic';
+export type IspExitKind = 'server' | 'node';
+export type IspScope = 'own' | 'sources' | 'all';
+export interface IspSettings {
+  enabled: boolean;
+  exitKind?: IspExitKind;
+  exitNode?: string | null;
+  scope?: IspScope;
+  entrySources?: string[];
+  entryGroup?: string | null;
+  protocol: 'socks' | 'http' | string;
+  server: string;
+  port: number;
+  username: string;
+}
+export type UiStyle = 'win11' | 'classic';
 /** P0-1 routing rules (settings.routing). Order = priority; first enabled match wins. */
 export type RuleKind = 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr' | 'processName' | 'processPath';
 export type RuleAction = 'direct' | 'proxy' | 'reject';
@@ -75,9 +91,30 @@ export interface TrafficSettings { mode: TrafficMode; proxyPort: number; /** 允
 /** P0-2 DNS policy (settings.dns): preset ids only. */
 export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean }
 export interface Hy2Bandwidth { upMbps: number; downMbps: number }
-export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: 'system' | 'light' | 'dark'; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+/** 主题自动切换计划（theme === 'auto' 时生效） */
+export interface ThemeSchedule { mode: 'custom' | 'sun'; darkStart: string; darkEnd: string; lat: number | null; lon: number | null; city: string | null }
+export type ThemeMode = 'system' | 'light' | 'dark' | 'auto';
+export type LanguageMode = 'system' | 'zh-CN' | 'en';
+export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: ThemeMode; themeSchedule?: ThemeSchedule; uiStyle: UiStyle; language?: LanguageMode; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+  autoConnectOnStart?: boolean; lastConnectedLine?: string | null;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
-  routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string }
+  routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string;
+  autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null }
+/** 应用更新状态（对应 ofvpn_client::updater::UiUpdateState） */
+export interface UiUpdateState {
+  status: 'idle' | 'checking' | 'latest' | 'downloading' | 'ready' | 'error' | string;
+  hasBadge: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  notes: string | null;
+  pubDate: string | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadedPath: string | null;
+  lastCheckedAt: number | null;
+  error: string | null;
+  releaseUrl: string;
+}
 /** 配置方案: a named bundle of what is in effect — enabled subscriptions, line, rules, mode, DNS. */
 export interface Profile {
   id: string; name: string; createdAt: number;
@@ -116,6 +153,8 @@ export interface AppState {
   nodeTest: { pending: string[]; done: number; total: number } | null;
   /** takeover of the running core; null while off */
   appliedMode: TrafficMode | null; proxyDrift: boolean; serviceRepair: 'idle' | 'running';
+  /** 应用更新状态 */
+  update?: UiUpdateState;
 }
 export interface Preview { format: '订阅地址' | 'Clash YAML' | '分享链接' | '无法识别' | string; ok: number; protos: [string, number][];
   skipped: string[]; insecure: number; ignored: string[]; error: string | null; errorCode?: string | null; suggestedName: string | null }
@@ -203,6 +242,20 @@ export interface Api {
   repairService(): Promise<void>;
   /** 恢复系统代理 after another program changed it while connected. */
   restoreSystemProxy(): Promise<void>;
+  /** 检查应用更新 */
+  checkUpdate(): Promise<UiUpdateState>;
+  /** 下载更新安装包 */
+  downloadUpdate(): Promise<void>;
+  /** 取消更新下载 */
+  cancelUpdateDownload(): Promise<void>;
+  /** 校验签名、断开连接并安装更新 */
+  installUpdate(): Promise<void>;
+  /** 组装脱敏摘要并打开 GitHub 反馈 Issue 页面 */
+  openFeedbackIssue(category?: string, summary?: string): Promise<string>;
+  /** 打开 GitHub 发行说明页面 */
+  openReleasePage(): Promise<string>;
+  /** 自动主题切换时同步原生窗口底色与标题栏明暗 */
+  syncWindowTheme(mode: 'light' | 'dark'): Promise<void>;
   on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
 }
 

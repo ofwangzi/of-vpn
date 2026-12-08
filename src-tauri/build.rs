@@ -50,6 +50,13 @@ const COMMANDS: &[&str] = &[
     "hide_window",
     "quit_app",
     "get_chrome",
+    "check_update",
+    "download_update",
+    "cancel_update_download",
+    "install_update",
+    "open_feedback_issue",
+    "open_release_page",
+    "sync_window_theme",
     "repair_service",
     "restore_system_proxy",
 ];

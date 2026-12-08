@@ -61,11 +61,21 @@ export const api: Api = {
   getChrome: () => invoke('get_chrome'),
   repairService: () => invoke('repair_service'),
   restoreSystemProxy: () => invoke('restore_system_proxy'),
+  checkUpdate: () => invoke('check_update'),
+  downloadUpdate: () => invoke('download_update'),
+  cancelUpdateDownload: () => invoke('cancel_update_download'),
+  installUpdate: () => invoke('install_update'),
+  openFeedbackIssue: (category, summary) => invoke('open_feedback_issue', { category: category ?? null, summary: summary ?? null }),
+  openReleasePage: () => invoke('open_release_page'),
+  syncWindowTheme: mode => invoke('sync_window_theme', { mode }),
   on(ev: string, cb: (x: never) => void) {
     // window-scoped listener: `visibility` is emitted to this window only; state/toast/traffic are broadcast
     let un: (() => void) | undefined;
     let dead = false;
-    win().listen(ev, e => cb(e.payload as never)).then(f => { if (dead) f(); else un = f; });
+    win().listen(ev, e => { if (!dead) cb(e.payload as never); }).then(
+      f => { if (dead) f(); else un = f; },
+      () => {},
+    );
     return () => { dead = true; un?.(); };
   },
 } as Api;

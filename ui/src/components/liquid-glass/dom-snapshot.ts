@@ -1,0 +1,532 @@
+// 精简自 bilalgursen/liquid-glass (MIT)：将 DOM 子树快照绘制到 Canvas2D 供 WebGL 玻璃折射与环境反射采样。
+
+type Box = { x: number; y: number; w: number; h: number }
+type Drawable = HTMLImageElement | HTMLCanvasElement
+
+const isVisibleColor = (c: string) => !!c && c !== 'transparent' && !/rgba\(.*,\s*0\)$/.test(c) && !/\/\s*0\)$/.test(c)
+
+function splitTop(text: string, sep: string) {
+  const parts: string[] = []
+  let depth = 0, start = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '(') depth++
+    else if (ch === ')') depth--
+    else if (ch === sep && depth === 0) { parts.push(text.slice(start, i)); start = i + 1 }
+  }
+  parts.push(text.slice(start))
+  return parts.map((p) => p.trim()).filter(Boolean)
+}
+
+const lengthOf = (token: string, span: number) => (token.endsWith('%') ? (span * parseFloat(token)) / 100 : parseFloat(token) || 0)
+
+function along(token: string | undefined, free: number) {
+  if (!token) return free / 2
+  const calc = /^calc\(([-\d.]+)% ([+-]) ([\d.]+)px\)$/.exec(token)
+  if (calc) return (free * Number(calc[1])) / 100 + (calc[2] === '-' ? -1 : 1) * Number(calc[3])
+  if (/^-?[\d.]/.test(token)) return lengthOf(token, free)
+  return token === 'left' || token === 'top' ? 0 : token === 'right' || token === 'bottom' ? free : free / 2
+}
+
+function placeOf(position: string, freeX: number, freeY: number): [number, number] {
+  let [a, b, c, d] = splitTop(position, ' ')
+  if (d) return [a === 'right' ? freeX - along(b, freeX) : along(b, freeX), c === 'bottom' ? freeY - along(d, freeY) : along(d, freeY)]
+  if (a === 'top' || a === 'bottom' || b === 'left' || b === 'right') [a, b] = [b, a]
+  return [along(a, freeX), along(b, freeY)]
+}
+
+const verdicts = new WeakMap<Drawable, { key: string; ok: boolean }>()
+
+function isClean(source: Drawable, key = '') {
+  const known = verdicts.get(source)
+  if (known && known.key === key) return known.ok
+  let ok = false
+  try {
+    const probe = document.createElement('canvas')
+    probe.width = probe.height = 1
+    const ctx = probe.getContext('2d', { willReadFrequently: true })
+    if (ctx) { ctx.drawImage(source, 0, 0, 1, 1); ctx.getImageData(0, 0, 1, 1); ok = true }
+  } catch { /* 跨域或坏图直接忽略 */ }
+  verdicts.set(source, { key, ok })
+  return ok
+}
+
+const waiting = new WeakMap<HTMLImageElement, Set<() => void>>()
+
+function isLoaded(image: HTMLImageElement, onStale?: () => void) {
+  if (image.complete) return image.naturalWidth > 0
+  if (!onStale) return false
+  let callbacks = waiting.get(image)
+  if (!callbacks) {
+    const pending = (callbacks = new Set())
+    waiting.set(image, pending)
+    image.addEventListener('load', () => { waiting.delete(image); pending.forEach((fn) => fn()) }, { once: true })
+  }
+  callbacks.add(onStale)
+  return false
+}
+
+const isSameOrigin = (src: string) => {
+  try {
+    const url = new URL(src, location.href)
+    return url.protocol === 'data:' || url.protocol === 'blob:' || url.origin === location.origin
+  } catch { return false }
+}
+
+const copies = new Map<string, HTMLImageElement>()
+
+function imageCopy(src: string) {
+  let img = copies.get(src)
+  if (!img) {
+    if (copies.size > 200) copies.clear()
+    img = new Image()
+    if (!isSameOrigin(src)) img.crossOrigin = 'anonymous'
+    img.decoding = 'async'
+    img.src = src
+    copies.set(src, img)
+  }
+  return img
+}
+
+function drawFitted(ctx: CanvasRenderingContext2D, source: Drawable, sw: number, sh: number, box: Box, radius: number, style: CSSStyleDeclaration) {
+  const fit = style.objectFit
+  let w = box.w, h = box.h
+  if (fit !== 'fill') {
+    const contain = Math.min(box.w / sw, box.h / sh)
+    const k = fit === 'cover' ? Math.max(box.w / sw, box.h / sh) : fit === 'none' ? 1 : fit === 'scale-down' ? Math.min(1, contain) : contain
+    w = sw * k; h = sh * k
+  }
+  const [ox, oy] = placeOf(style.objectPosition, box.w - w, box.h - h)
+  const clips = radius > 0 || w > box.w + 0.5 || h > box.h + 0.5
+  if (clips) { ctx.save(); ctx.beginPath(); ctx.roundRect(box.x, box.y, box.w, box.h, radius); ctx.clip() }
+  ctx.drawImage(source, box.x + ox, box.y + oy, w, h)
+  if (clips) ctx.restore()
+}
+
+const svgCache = new WeakMap<Element, { key: string; image: HTMLImageElement }>()
+let svgTaints = false
+
+function drawSvg(ctx: CanvasRenderingContext2D, svg: SVGSVGElement, color: string, box: Box, onStale: (() => void) | undefined, cacheKey: string) {
+  if (svgTaints) return
+  const key = `${color}|${cacheKey}|${Math.round(box.w)}x${Math.round(box.h)}`
+  let entry = svgCache.get(svg)
+  if (!entry || entry.key !== key) {
+    const clone = svg.cloneNode(true) as SVGSVGElement
+    const originals = [svg, ...svg.querySelectorAll('*')]
+    const clones = [clone, ...clone.querySelectorAll('*')]
+    originals.forEach((orig, i) => {
+      const s = getComputedStyle(orig)
+      const t = clones[i] as SVGElement
+      t.removeAttribute('class')
+      t.style.fill = s.fill
+      t.style.stroke = s.stroke
+      t.style.animation = 'none'
+    })
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+    clone.setAttribute('width', String(box.w))
+    clone.setAttribute('height', String(box.h))
+    clone.style.color = color
+    const image = new Image()
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(clone))}`
+    entry = { key, image }
+    svgCache.set(svg, entry)
+  }
+  if (!isLoaded(entry.image, onStale)) return
+  if (isClean(entry.image)) ctx.drawImage(entry.image, box.x, box.y, box.w, box.h)
+  else svgTaints = true
+}
+
+type Stop = { color: string; at: number | null; px: boolean }
+type Gradient =
+  | { kind: 'linear'; stops: Stop[]; angle: number; corner: string }
+  | { kind: 'radial'; stops: Stop[]; circle: boolean; extent: string; size: string[]; at: string }
+type BackgroundImage = { kind: 'url'; src: string } | Gradient
+
+function parseStops(args: string[], currentColor: string): Stop[] | null {
+  const stops: Stop[] = []
+  for (const arg of args) {
+    const tokens = splitTop(arg, ' ')
+    const pos: string[] = []
+    while (tokens.length && /^-?[\d.]+(%|px)$/.test(tokens[tokens.length - 1])) pos.unshift(tokens.pop() as string)
+    if (!tokens.length) continue
+    const color = tokens.join(' ').replace(/currentcolor/gi, currentColor)
+    if (!pos.length) stops.push({ color, at: null, px: false })
+    for (const p of pos) stops.push({ color, at: parseFloat(p), px: p.endsWith('px') })
+  }
+  return stops.length > 1 ? stops : null
+}
+
+function parseImage(text: string, currentColor: string): BackgroundImage | null {
+  const url = /^url\((['"]?)(.*)\1\)$/.exec(text)
+  if (url) return { kind: 'url', src: url[2] }
+  const grad = /^(linear|radial)-gradient\(([\s\S]*)\)$/.exec(text)
+  if (!grad) return null
+  const args = splitTop(grad[2], ',')
+  const first = args[0] ?? ''
+  const head = first.replace(/\bin\s+[\w-]+(\s+\w+\s+hue)?/i, '').trim()
+  const spaceOnly = head === '' && first !== ''
+  if (grad[1] === 'linear') {
+    let angle = Math.PI, corner = '', isDir = spaceOnly
+    if (/^to\s/.test(head)) {
+      const v = /top/.test(head) ? 't' : /bottom/.test(head) ? 'b' : ''
+      const hz = /left/.test(head) ? 'l' : /right/.test(head) ? 'r' : ''
+      if (v && hz) corner = v + hz
+      else angle = ({ t: 0, r: Math.PI / 2, b: Math.PI, l: Math.PI * 1.5 } as Record<string, number>)[v || hz] ?? Math.PI
+      isDir = true
+    } else if (/^-?[\d.]+(deg|grad|rad|turn)$/.test(head)) {
+      const n = parseFloat(head)
+      angle = head.endsWith('turn') ? n * Math.PI * 2 : head.endsWith('grad') ? (n * Math.PI) / 200 : head.endsWith('rad') ? n : (n * Math.PI) / 180
+      isDir = true
+    }
+    const stops = parseStops(isDir ? args.slice(1) : args, currentColor)
+    return stops && { kind: 'linear', stops, angle, corner }
+  }
+  const isShape = spaceOnly || /^(circle|ellipse|closest-|farthest-|at\s|-?[\d.]+(px|%))/.test(head)
+  const [shape = '', at = 'center'] = isShape ? head.split(/\s*\bat\s+/) : []
+  const size = shape.match(/-?[\d.]+(px|%)/g) ?? []
+  const stops = parseStops(isShape ? args.slice(1) : args, currentColor)
+  return stops && { kind: 'radial', stops, circle: /circle/.test(shape) || size.length === 1, extent: /(closest|farthest)-(side|corner)/.exec(shape)?.[0] ?? 'farthest-corner', size, at }
+}
+
+const parsed = new Map<string, (BackgroundImage | null)[]>()
+
+function imagesOf(style: CSSStyleDeclaration) {
+  const value = style.backgroundImage
+  const key = /currentcolor/i.test(value) ? `${value}|${style.color}` : value
+  let images = parsed.get(key)
+  if (!images) {
+    if (parsed.size > 300) parsed.clear()
+    images = splitTop(value, ',').map((img) => parseImage(img, style.color))
+    parsed.set(key, images)
+  }
+  return images
+}
+
+function clearOf(color: string) {
+  const legacy = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/.exec(color)
+  if (legacy) return `rgba(${legacy[1]}, ${legacy[2]}, ${legacy[3]}, 0)`
+  const modern = /^([a-z-]+\([^/)]+?)\s*(\/[^)]*)?\)$/.exec(color)
+  return modern ? `${modern[1]} / 0)` : color
+}
+
+function rampOf(stops: Stop[], length: number) {
+  const at = stops.map((s) => (s.at === null ? null : s.px ? s.at / Math.max(length, 1e-6) : s.at / 100))
+  if (at[0] === null) at[0] = 0
+  if (at[at.length - 1] === null) at[at.length - 1] = 1
+  for (let i = 1; i < at.length; i++) {
+    if (at[i] === null) {
+      let j = i
+      while (at[j] === null) j++
+      const a = at[i - 1] as number, b = Math.max(at[j] as number, a)
+      for (let k = i; k < j; k++) at[k] = a + ((b - a) * (k - i + 1)) / (j - i + 1)
+    }
+    at[i] = Math.max(at[i] as number, at[i - 1] as number)
+  }
+  const list: [number, string][] = []
+  stops.forEach((stop, i) => {
+    const p = at[i] as number, before = stops[i - 1], after = stops[i + 1]
+    const fades = !isVisibleColor(stop.color)
+    const fromBefore = fades && !!before && isVisibleColor(before.color)
+    const toAfter = fades && !!after && isVisibleColor(after.color)
+    if (fromBefore) list.push([p, clearOf(before.color)])
+    if (toAfter) list.push([p, clearOf(after.color)])
+    if (!fromBefore && !toAfter) list.push([p, stop.color])
+  })
+  const from = list[0][0], to = list[list.length - 1][0]
+  const span = Math.max(to - from, 0.02 / Math.max(length, 1e-6))
+  return { from, to: from + span, stops: list.map(([p, c]): [number, string] => [Math.min(1, Math.max(0, (p - from) / span)), c]) }
+}
+
+function fillGradient(ctx: CanvasRenderingContext2D, g: Gradient, w: number, h: number) {
+  if (g.kind === 'linear') {
+    let angle = g.angle
+    if (g.corner) {
+      const base = Math.atan2(h, w)
+      angle = ({ tr: base, br: Math.PI - base, bl: Math.PI + base, tl: -base } as Record<string, number>)[g.corner] ?? base
+    }
+    const sin = Math.sin(angle), cos = Math.cos(angle)
+    const len = Math.abs(w * sin) + Math.abs(h * cos)
+    const ramp = rampOf(g.stops, len)
+    const x = (t: number) => w / 2 + sin * len * (t - 0.5)
+    const y = (t: number) => h / 2 - cos * len * (t - 0.5)
+    const fill = ctx.createLinearGradient(x(ramp.from), y(ramp.from), x(ramp.to), y(ramp.to))
+    for (const [p, c] of ramp.stops) fill.addColorStop(p, c)
+    ctx.fillStyle = fill
+    ctx.fillRect(0, 0, w, h)
+    return
+  }
+  const [cx, cy] = placeOf(g.at, w, h)
+  const dx = [Math.abs(cx), Math.abs(w - cx)], dy = [Math.abs(cy), Math.abs(h - cy)]
+  const pick = g.extent.startsWith('closest') ? Math.min : Math.max
+  let rx = pick(...dx), ry = pick(...dy)
+  if (g.size.length) { rx = lengthOf(g.size[0], w); ry = g.size[1] ? lengthOf(g.size[1], h) : rx }
+  else if (g.circle) rx = ry = g.extent.endsWith('corner') ? Math.hypot(rx, ry) : pick(rx, ry)
+  else if (g.extent.endsWith('corner')) { rx *= Math.SQRT2; ry *= Math.SQRT2 }
+  if (rx < 0.01 || ry < 0.01) return
+  const ramp = rampOf(g.stops, rx)
+  const inner = Math.max(0, rx * ramp.from)
+  const fill = ctx.createRadialGradient(0, 0, inner, 0, 0, Math.max(rx * ramp.to, inner + 1e-3))
+  for (const [p, c] of ramp.stops) fill.addColorStop(p, c)
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(1, ry / rx)
+  ctx.fillStyle = fill
+  ctx.fillRect(-cx, (-cy * rx) / ry, w, (h * rx) / ry)
+  ctx.restore()
+}
+
+function paintBackgrounds(ctx: CanvasRenderingContext2D, style: CSSStyleDeclaration, area: Box, bounds: Box, onStale?: () => void) {
+  const images = imagesOf(style), sizes = splitTop(style.backgroundSize, ','), positions = splitTop(style.backgroundPosition, ','), repeats = splitTop(style.backgroundRepeat, ',')
+  for (let n = images.length - 1; n >= 0; n--) {
+    const image = images[n]
+    if (!image) continue
+    let source: HTMLImageElement | null = null, tw = area.w, th = area.h
+    if (image.kind === 'url') {
+      source = imageCopy(image.src)
+      if (!isLoaded(source, onStale) || !isClean(source)) continue
+      tw = source.naturalWidth; th = source.naturalHeight
+    }
+    const size = sizes[n % sizes.length] ?? 'auto'
+    if (size === 'cover' || size === 'contain') {
+      const k = (size === 'cover' ? Math.max : Math.min)(area.w / tw, area.h / th)
+      tw *= k; th *= k
+    } else {
+      const [sw = 'auto', sh = 'auto'] = splitTop(size, ' '), ratio = tw / th
+      if (sw !== 'auto') tw = lengthOf(sw, area.w)
+      if (sh !== 'auto') th = lengthOf(sh, area.h)
+      if (source && sw !== 'auto' && sh === 'auto') th = tw / ratio
+      if (source && sw === 'auto' && sh !== 'auto') tw = th * ratio
+    }
+    if (!(tw >= 0.5 && th >= 0.5)) continue
+    const [ox, oy] = placeOf(positions[n % positions.length] ?? '0% 0%', area.w - tw, area.h - th)
+    const repeat = repeats[n % repeats.length] ?? 'repeat', [rx, ry = rx] = repeat.split(' ')
+    const tx = repeat !== 'repeat-y' && rx !== 'no-repeat', ty = repeat !== 'repeat-x' && ry !== 'no-repeat'
+    const x0 = area.x + ox, y0 = area.y + oy
+    const i0 = tx ? Math.floor((bounds.x - x0) / tw) : 0, i1 = tx ? Math.floor((bounds.x + bounds.w - x0 - 0.01) / tw) : 0
+    const j0 = ty ? Math.floor((bounds.y - y0) / th) : 0, j1 = ty ? Math.floor((bounds.y + bounds.h - y0 - 0.01) / th) : 0
+    if ((i1 - i0 + 1) * (j1 - j0 + 1) > 400) continue
+    try {
+      for (let j = j0; j <= j1; j++) {
+        for (let i = i0; i <= i1; i++) {
+          ctx.save(); ctx.translate(x0 + i * tw, y0 + j * th)
+          if (source) ctx.drawImage(source, 0, 0, tw, th)
+          else fillGradient(ctx, image as Gradient, tw, th)
+          ctx.restore()
+        }
+      }
+    } catch { ctx.restore() }
+  }
+}
+
+function drawText(ctx: CanvasRenderingContext2D, node: Text, style: CSSStyleDeclaration, ox: number, oy: number, lang: string | undefined, isVisible: (r: DOMRect) => boolean, range: Range) {
+  const raw = node.textContent ?? ''
+  let text = raw.replace(/\s+/g, ' ').trim()
+  if (!text) return
+  range.selectNodeContents(node)
+  const lines = [...range.getClientRects()].filter((r) => r.width > 0.5)
+  if (!lines.some(isVisible)) return
+  const tr = style.textTransform
+  if (tr === 'uppercase') text = text.toLocaleUpperCase(lang)
+  else if (tr === 'lowercase') text = text.toLocaleLowerCase(lang)
+  else if (tr === 'capitalize') text = text.replace(/(^|\s)(\S)/g, (_, g: string, l: string) => g + l.toUpperCase())
+  const rtl = style.direction === 'rtl'
+  ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+  if ('letterSpacing' in ctx) ctx.letterSpacing = style.letterSpacing === 'normal' ? '0px' : style.letterSpacing
+  ctx.direction = rtl ? 'rtl' : 'ltr'
+  ctx.textAlign = 'left'
+  ctx.fillStyle = style.color
+  ctx.textBaseline = 'alphabetic'
+  const m = ctx.measureText('Hgİş')
+  const ascent = m.fontBoundingBoxAscent, descent = m.fontBoundingBoxDescent, space = ctx.measureText(' ').width
+  const words = text.split(' ')
+  let next = 0
+  lines.forEach((rect, i) => {
+    let line = ''
+    if (i === lines.length - 1) line = words.slice(next).join(' ')
+    else while (next < words.length) {
+      const cand = line ? `${line} ${words[next]}` : words[next]
+      if (line && ctx.measureText(cand).width > rect.width + 1) break
+      line = cand; next++
+    }
+    if (!line || !isVisible(rect)) return
+    const lead = i === 0 && !rtl && /^\s/.test(raw) && rect.width - ctx.measureText(line).width > space * 0.5 ? space : 0
+    ctx.fillText(line, rect.left - ox + lead, rect.top - oy + (rect.height - (ascent + descent)) / 2 + ascent)
+  })
+}
+
+let scratch: HTMLCanvasElement | undefined
+
+function blurBackdrop(ctx: CanvasRenderingContext2D, box: Box, radius: number, blurPx: number) {
+  const m = ctx.getTransform(), sx = m.a, sy = m.d
+  const left = Math.max(0, Math.floor(box.x * sx + m.e)), top = Math.max(0, Math.floor(box.y * sy + m.f))
+  const w = Math.min(ctx.canvas.width, Math.ceil((box.x + box.w) * sx + m.e)) - left
+  const h = Math.min(ctx.canvas.height, Math.ceil((box.y + box.h) * sy + m.f)) - top
+  if (w < 1 || h < 1) return
+  const pad = Math.ceil(blurPx * sx * 3)
+  scratch ??= document.createElement('canvas')
+  scratch.width = w + 2 * pad; scratch.height = h + 2 * pad
+  const copy = scratch.getContext('2d')
+  if (!copy) return
+  copy.imageSmoothingEnabled = false
+  copy.drawImage(ctx.canvas, left, top, w, h, pad, pad, w, h)
+  copy.drawImage(scratch, pad, pad, 1, h, 0, pad, pad, h)
+  copy.drawImage(scratch, pad + w - 1, pad, 1, h, pad + w, pad, pad, h)
+  copy.drawImage(scratch, 0, pad, w + 2 * pad, 1, 0, 0, w + 2 * pad, pad)
+  copy.drawImage(scratch, 0, pad + h - 1, w + 2 * pad, 1, 0, pad + h, w + 2 * pad, pad)
+  ctx.save(); ctx.beginPath(); ctx.roundRect(box.x, box.y, box.w, box.h, radius); ctx.clip()
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.clearRect(left, top, w, h)
+  ctx.filter = `blur(${blurPx * sx}px)`
+  ctx.drawImage(scratch, left - pad, top - pad)
+  ctx.restore()
+}
+
+function layerOf(style: CSSStyleDeclaration, inFlexOrGrid: boolean): [number, number] {
+  const pos = style.position !== 'static'
+  const z = (pos || inFlexOrGrid) && style.zIndex !== 'auto' ? parseInt(style.zIndex, 10) || 0 : 0
+  if (z) return [z < 0 ? 0 : 3, z]
+  const stacks = pos || style.opacity !== '1' || style.transform !== 'none' || style.filter !== 'none' || style.isolation === 'isolate' || (style.backdropFilter || 'none') !== 'none'
+  return [stacks ? 2 : 1, 0]
+}
+
+export type DomSnapshotOptions = {
+  origin: { left: number; top: number }
+  region?: { left: number; top: number; right: number; bottom: number }
+  pinnedIn?: { left: number; top: number; right: number; bottom: number }
+  skip?: (element: Element) => boolean
+  onStale?: () => void
+  cacheKey?: string
+  found?: { pinned: Element[]; touched: boolean; loose: boolean }
+}
+
+function clipShape(value: string, box: Box): Path2D | null {
+  const inset = value && value !== 'none' ? /^inset\((.*)\)$/s.exec(value) : null
+  if (!inset) return null
+  const [sides, round = ''] = inset[1].split(/\s+round\s+/)
+  const t = sides.trim().split(/\s+/)
+  const top = lengthOf(t[0], box.h), right = lengthOf(t[1] ?? t[0], box.w)
+  const bottom = lengthOf(t[2] ?? t[0], box.h), left = lengthOf(t[3] ?? t[1] ?? t[0], box.w)
+  const w = Math.max(0, box.w - left - right), h = Math.max(0, box.h - top - bottom)
+  const shape = new Path2D()
+  shape.roundRect(box.x + left, box.y + top, w, h, Math.min(round ? lengthOf(round.trim().split(/\s+/)[0], Math.min(w, h)) : 0, w / 2, h / 2))
+  return shape
+}
+
+const isEmpty = (r: DOMRect) => r.width <= 0 || r.height <= 0 || (r.width <= 1 && r.height <= 1)
+
+let locale: { of: string; is: string | undefined } | undefined
+function localeOf(lang: string) {
+  if (locale?.of === lang) return locale.is
+  let is: string | undefined
+  try { is = Intl.getCanonicalLocales(lang)[0] } catch { /* 使用默认区域 */ }
+  return (locale = { of: lang, is }).is
+}
+
+export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: DomSnapshotOptions) {
+  const { origin, region, pinnedIn, skip, onStale, cacheKey = document.documentElement.className, found } = options
+  const originX = origin.left, originY = origin.top
+  const deferred: { element: Element; opacity: number }[] = []
+  const intersects = (r: DOMRect) => !region || (r.right > region.left && r.left < region.right && r.bottom > region.top && r.top < region.bottom)
+  const lang = localeOf(document.documentElement.lang), range = document.createRange()
+
+  const walk = (element: Element, parentOpacity: number, isDeferred = false, style = getComputedStyle(element), measured?: DOMRect) => {
+    if (skip?.(element) || style.display === 'none' || style.visibility === 'hidden') return
+    const opacity = parentOpacity * Number(style.opacity)
+    if (opacity < 0.01) return
+    if (!isDeferred && element !== root && (style.position === 'fixed' || style.position === 'sticky')) {
+      deferred.push({ element, opacity: parentOpacity })
+      found?.pinned.push(element)
+      return
+    }
+    const drawChildren = () => {
+      const inFlexOrGrid = /flex|grid/.test(style.display)
+      const children: { node: ChildNode; childStyle: CSSStyleDeclaration | null; layer: number; z: number; rect?: DOMRect }[] = []
+      for (const node of element.childNodes) {
+        if (!(node instanceof Element)) { children.push({ node, childStyle: null, layer: 1, z: 0 }); continue }
+        const cs = getComputedStyle(node)
+        let rect: DOMRect | undefined
+        if (cs.position !== 'fixed' && cs.position !== 'sticky' && cs.display !== 'contents') {
+          rect = node.getBoundingClientRect()
+          if (isEmpty(rect) || !intersects(rect)) continue
+        }
+        const [layer, z] = layerOf(cs, inFlexOrGrid)
+        children.push({ node, childStyle: cs, layer, z, rect })
+      }
+      children.sort((a, b) => a.layer - b.layer || a.z - b.z)
+      for (const { node, childStyle, rect } of children) {
+        if (childStyle) walk(node as Element, opacity, false, childStyle, rect)
+        else if (node.nodeType === Node.TEXT_NODE) { ctx.globalAlpha = opacity; drawText(ctx, node as Text, style, originX, originY, lang, intersects, range) }
+      }
+    }
+    if (style.display === 'contents') return drawChildren()
+    const rect = measured ?? element.getBoundingClientRect()
+    if (isEmpty(rect) || !intersects(rect)) return
+    if (found) {
+      if (isDeferred) found.touched = true
+      else if (!found.loose) {
+        const inline = (element as HTMLElement).style as CSSStyleDeclaration | undefined
+        found.loose = style.animationName !== 'none' || (style.backgroundImage !== 'none' && style.backgroundAttachment.includes('fixed')) || (!!inline && !!(inline.transform || inline.translate || inline.rotate || inline.scale))
+      }
+    }
+    const box: Box = { x: rect.left - originX, y: rect.top - originY, w: rect.width, h: rect.height }
+    const shape = clipShape(style.clipPath, box)
+    if (shape) { ctx.save(); ctx.clip(shape) }
+    try { paintBox(element, style, rect, box, opacity, drawChildren) } finally { if (shape) ctx.restore() }
+  }
+
+  const paintBox = (element: Element, style: CSSStyleDeclaration, rect: DOMRect, box: Box, opacity: number, drawChildren: () => void) => {
+    const radius = Math.min(parseFloat(style.borderTopLeftRadius) || 0, rect.width / 2, rect.height / 2)
+    const backdropBlur = /blur\(([\d.]+)px\)/.exec(style.backdropFilter)
+    if (backdropBlur) blurBackdrop(ctx, box, radius, Number(backdropBlur[1]))
+    ctx.globalAlpha = opacity
+    const hasBox = style.backgroundClip !== 'text'
+    if (hasBox && isVisibleColor(style.backgroundColor)) {
+      ctx.beginPath(); ctx.roundRect(box.x, box.y, box.w, box.h, radius); ctx.fillStyle = style.backgroundColor; ctx.fill()
+    }
+    if (hasBox && style.backgroundImage !== 'none') {
+      const bounds = { ...box }
+      if (region) {
+        bounds.x = Math.max(box.x, region.left - originX); bounds.y = Math.max(box.y, region.top - originY)
+        bounds.w = Math.min(box.x + box.w, region.right - originX) - bounds.x; bounds.h = Math.min(box.y + box.h, region.bottom - originY) - bounds.y
+      }
+      const area: Box = style.backgroundAttachment.includes('fixed') ? { x: -originX, y: -originY, w: innerWidth, h: innerHeight } : box
+      ctx.save(); ctx.beginPath(); ctx.roundRect(box.x, box.y, box.w, box.h, radius); ctx.clip()
+      paintBackgrounds(ctx, style, area, bounds, onStale)
+      ctx.restore()
+    }
+    const bw = parseFloat(style.borderTopWidth) || 0
+    if (bw > 0 && style.borderTopStyle !== 'none' && isVisibleColor(style.borderTopColor)) {
+      ctx.beginPath(); ctx.roundRect(box.x + bw / 2, box.y + bw / 2, box.w - bw, box.h - bw, Math.max(0, radius - bw / 2))
+      ctx.lineWidth = bw; ctx.strokeStyle = style.borderTopColor; ctx.setLineDash(style.borderTopStyle === 'dashed' ? [4, 3] : [])
+      ctx.stroke(); ctx.setLineDash([])
+    }
+    if (element instanceof SVGSVGElement) return drawSvg(ctx, element, style.color, box, onStale, cacheKey)
+    if (element instanceof HTMLCanvasElement) { if (element.width && element.height && isClean(element)) ctx.drawImage(element, box.x, box.y, box.w, box.h); return }
+    if (element instanceof HTMLImageElement) {
+      const src = element.currentSrc || element.src
+      if (!src) return
+      const img = element.complete && element.naturalWidth && isClean(element, src) ? element : imageCopy(src)
+      if (isLoaded(img, onStale) && isClean(img, src)) drawFitted(ctx, img, img.naturalWidth, img.naturalHeight, box, radius, style)
+      return
+    }
+    const clips = element !== root && style.overflow !== 'visible' && element !== document.body && element !== document.documentElement
+    if (clips) { ctx.save(); ctx.beginPath(); ctx.roundRect(box.x, box.y, box.w, box.h, radius); ctx.clip() }
+    drawChildren()
+    if (clips) ctx.restore()
+  }
+
+  walk(root, 1)
+  for (const item of deferred) {
+    if (pinnedIn) {
+      const r = item.element.getBoundingClientRect()
+      if (!(r.right > pinnedIn.left && r.left < pinnedIn.right && r.bottom > pinnedIn.top && r.top < pinnedIn.bottom)) continue
+    }
+    walk(item.element, item.opacity, true)
+  }
+  ctx.globalAlpha = 1
+}
+
+export function drawAround(ctx: CanvasRenderingContext2D, root: Element, box: { left: number; top: number; width: number; height: number }, reach: number, options: Pick<DomSnapshotOptions, 'skip' | 'onStale'>) {
+  drawDom(ctx, root, {
+    ...options,
+    origin: box,
+    region: { left: box.left - reach, top: box.top - reach, right: box.left + box.width + reach, bottom: box.top + box.height + reach },
+  })
+}

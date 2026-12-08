@@ -13,7 +13,17 @@ use std::path::Path;
 #[serde(rename_all = "camelCase", default)]
 pub struct IspSettings {
     pub enabled: bool,
-    /// "socks" | "http"
+    /// 出口方式："server"（手动 SOCKS5/HTTP 服务器）| "node"（订阅线路链式出口）
+    pub exit_kind: String,
+    /// 当 `exit_kind == "node"` 时的出口线路名称
+    pub exit_node: Option<String>,
+    /// 入口作用范围："own"（仅自建）| "sources"（指定订阅来源）| "all"（全部线路）
+    pub scope: String,
+    /// 当 `scope == "sources"` 时生效的入口订阅来源 ID 列表
+    pub entry_sources: Vec<String>,
+    /// 可选：指定入口策略组 ID（留空时走默认入口集合 `proxy`）
+    pub entry_group: Option<String>,
+    /// "socks" | "http"（`exit_kind == "server"` 时有效）
     pub protocol: String,
     pub server: String,
     pub port: u16,
@@ -24,6 +34,11 @@ impl Default for IspSettings {
     fn default() -> Self {
         IspSettings {
             enabled: false,
+            exit_kind: "server".into(),
+            exit_node: None,
+            scope: "own".into(),
+            entry_sources: Vec::new(),
+            entry_group: None,
             protocol: "socks".into(),
             server: String::new(),
             port: 1080,
@@ -206,19 +221,70 @@ pub struct Profile {
     pub dns: DnsSettings,
 }
 
+/// 自动深浅色切换计划：支持自定义深色时段（`custom`）或按本地经纬度离线计算日出日落（`sun`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThemeSchedule {
+    /// "custom"（固定时间段） | "sun"（离线计算日出日落）
+    pub mode: String,
+    /// 深色开始时间（HH:MM，默认 19:00）
+    pub dark_start: String,
+    /// 深色结束时间（HH:MM，默认 07:00）
+    pub dark_end: String,
+    /// 日出日落模式纬度（None = 使用默认东八区/时区估算）
+    pub lat: Option<f64>,
+    /// 日出日落模式经度（None = 使用默认东八区/时区估算）
+    pub lon: Option<f64>,
+    /// 所选预设城市名称（仅界面回显，不用于联网）
+    pub city: Option<String>,
+}
+
+impl Default for ThemeSchedule {
+    fn default() -> Self {
+        ThemeSchedule {
+            mode: "custom".into(),
+            dark_start: "19:00".into(),
+            dark_end: "07:00".into(),
+            lat: None,
+            lon: None,
+            city: None,
+        }
+    }
+}
+
+fn valid_hhmm(s: &str) -> bool {
+    let Some((h, m)) = s.split_once(':') else { return false };
+    if h.len() != 2 || m.len() != 2 {
+        return false;
+    }
+    matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(hh), Ok(mm)) if hh < 24 && mm < 60)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub hy2_bandwidth: BTreeMap<String, Hy2Bandwidth>,
     pub theme: String,
-    /// "win11" | "classic" — window / control language; default Windows 11. User can switch until a style is confirmed.
+    /// 主题自动切换计划（`theme == "auto"` 时生效）。
+    #[serde(default)]
+    pub theme_schedule: ThemeSchedule,
+    /// "classic" (Apple 风格，默认) | "win11" (Windows 11) — 窗口与控件风格语言，支持随时切换。
     #[serde(default = "default_ui_style")]
     pub ui_style: String,
+    /// 界面语言："system"（默认，跟随系统）| "zh-CN" | "en"
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Upload optimized IPs to the subscription service. Default OFF.
     pub sync_sub: bool,
     /// "off" | "daily" | "weekly"
     pub schedule: String,
     pub autostart: bool,
+    /// 开机静默启动时是否按历史记录自动连回上次连接成功的线路（默认关闭，需用户显式开启）。
+    #[serde(default)]
+    pub auto_connect_on_start: bool,
+    /// 最近一次真实连接成功的线路名（由后端自动记录，仅用于开机按历史恢复，不可由 UI 直接 patch）。
+    #[serde(default)]
+    pub last_connected_line: Option<String>,
     pub isp: IspSettings,
     /// "auto" | "none" | "only"
     pub cf_mode: String,
@@ -276,7 +342,8 @@ pub struct Settings {
     pub skipped_update_version: Option<String>,
 }
 
-fn default_ui_style() -> String { "win11".into() }
+fn default_ui_style() -> String { "classic".into() }
+fn default_language() -> String { "system".into() }
 fn default_node_dns_fallback() -> String { "ask".into() }
 fn default_node_test_fallback() -> String { DEFAULT_NODE_TEST_FALLBACK.into() }
 fn default_auto_check_update() -> bool { true }
@@ -286,10 +353,14 @@ impl Default for Settings {
         Settings {
             hy2_bandwidth: BTreeMap::new(),
             theme: "system".into(),
-            ui_style: "win11".into(),
+            theme_schedule: ThemeSchedule::default(),
+            ui_style: "classic".into(),
+            language: "system".into(),
             sync_sub: false,
             schedule: "weekly".into(),
             autostart: false,
+            auto_connect_on_start: false,
+            last_connected_line: None,
             isp: IspSettings::default(),
             cf_mode: "auto".into(),
             cf_names: Vec::new(),
@@ -318,7 +389,7 @@ impl Default for Settings {
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion"];
+    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -365,7 +436,10 @@ impl Settings {
         // config is always generated for exactly that version, whatever an old settings file says.
         self.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
         if self.ui_style != "classic" && self.ui_style != "win11" {
-            self.ui_style = "win11".into();
+            self.ui_style = "classic".into();
+        }
+        if !["system", "zh-CN", "en"].contains(&self.language.as_str()) {
+            self.language = "system".into();
         }
         if !["ask", "allow", "never"].contains(&self.node_dns_fallback.as_str()) {
             self.node_dns_fallback = "ask".into();
@@ -394,6 +468,43 @@ impl Settings {
         if self.skipped_update_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
             self.skipped_update_version = None;
         }
+        if !["system", "light", "dark", "auto"].contains(&self.theme.as_str()) {
+            self.theme = "system".into();
+        }
+        if !["custom", "sun"].contains(&self.theme_schedule.mode.as_str()) {
+            self.theme_schedule.mode = "custom".into();
+        }
+        if !valid_hhmm(&self.theme_schedule.dark_start) {
+            self.theme_schedule.dark_start = "19:00".into();
+        }
+        if !valid_hhmm(&self.theme_schedule.dark_end) {
+            self.theme_schedule.dark_end = "07:00".into();
+        }
+        if self.theme_schedule.lat.is_some_and(|v| !v.is_finite() || !(-90.0..=90.0).contains(&v)) {
+            self.theme_schedule.lat = None;
+        }
+        if self.theme_schedule.lon.is_some_and(|v| !v.is_finite() || !(-180.0..=180.0).contains(&v)) {
+            self.theme_schedule.lon = None;
+        }
+        if self.theme_schedule.city.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.theme_schedule.city = None;
+        }
+        if self.last_connected_line.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.last_connected_line = None;
+        }
+        if !["server", "node"].contains(&self.isp.exit_kind.as_str()) {
+            self.isp.exit_kind = "server".into();
+        }
+        if !["own", "sources", "all"].contains(&self.isp.scope.as_str()) {
+            self.isp.scope = "own".into();
+        }
+        if self.isp.exit_node.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.isp.exit_node = None;
+        }
+        if self.isp.entry_group.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.isp.entry_group = None;
+        }
+        self.isp.entry_sources.retain(|s| !s.trim().is_empty());
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -433,11 +544,25 @@ impl Settings {
             }
         }
         let s: Settings = serde_json::from_value(cur).map_err(|e| e.to_string())?;
-        if !["system", "light", "dark"].contains(&s.theme.as_str()) {
+        if !["system", "light", "dark", "auto"].contains(&s.theme.as_str()) {
             return Err("bad theme".into());
+        }
+        if !["custom", "sun"].contains(&s.theme_schedule.mode.as_str()) {
+            return Err("bad themeSchedule.mode".into());
+        }
+        if !valid_hhmm(&s.theme_schedule.dark_start) || !valid_hhmm(&s.theme_schedule.dark_end) {
+            return Err("bad themeSchedule time".into());
+        }
+        if s.theme_schedule.lat.is_some_and(|v| !v.is_finite() || !(-90.0..=90.0).contains(&v))
+            || s.theme_schedule.lon.is_some_and(|v| !v.is_finite() || !(-180.0..=180.0).contains(&v))
+        {
+            return Err("bad themeSchedule coordinates".into());
         }
         if !["win11", "classic"].contains(&s.ui_style.as_str()) {
             return Err("bad uiStyle".into());
+        }
+        if !["system", "zh-CN", "en"].contains(&s.language.as_str()) {
+            return Err("bad language".into());
         }
         if !["off", "daily", "weekly"].contains(&s.schedule.as_str()) {
             return Err("bad schedule".into());
@@ -557,9 +682,9 @@ mod tests {
         assert!(!s.isp.enabled);
         let p = s.patched(&json!({"syncSub": true, "theme": "dark"})).unwrap();
         assert!(p.sync_sub);
-        assert_eq!(s.ui_style, "win11");
-        let p2 = s.patched(&json!({"uiStyle": "classic"})).unwrap();
-        assert_eq!(p2.ui_style, "classic");
+        assert_eq!(s.ui_style, "classic");
+        let p2 = s.patched(&json!({"uiStyle": "win11"})).unwrap();
+        assert_eq!(p2.ui_style, "win11");
         assert!(s.patched(&json!({"cfIps": []})).is_err());
         assert!(s.patched(&json!({"theme": "neon"})).is_err());
         assert!(s.patched(&json!({"uiStyle": "fluent"})).is_err());
@@ -580,7 +705,15 @@ mod tests {
         assert!(s.patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "regex", "value": "x", "action": "direct"}]}})).is_err());
         assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
-        assert_eq!(no_style.ui_style, "win11");
+        assert_eq!(no_style.ui_style, "classic");
+        assert_eq!(no_style.language, "system");
+        let p_en = s.patched(&json!({"language": "en"})).unwrap();
+        assert_eq!(p_en.language, "en");
+        let p_zh = s.patched(&json!({"language": "zh-CN"})).unwrap();
+        assert_eq!(p_zh.language, "zh-CN");
+        assert!(s.patched(&json!({"language": "fr"})).is_err());
+        let bad_lang = Settings::from_value(json!({"language": "invalid"}));
+        assert_eq!(bad_lang.language, "system");
     }
 
     #[test]
@@ -756,5 +889,57 @@ mod tests {
         let mut raw = serde_json::to_value(Settings::default()).unwrap();
         raw["nodeTestFallback"] = json!("ftp://broken");
         assert_eq!(Settings::from_value(raw).node_test_fallback, DEFAULT_NODE_TEST_FALLBACK);
+    }
+
+    #[test]
+    fn auto_theme_and_schedule_validate() {
+        let s = Settings::default();
+        assert_eq!(s.theme_schedule.mode, "custom");
+        assert_eq!(s.theme_schedule.dark_start, "19:00");
+        assert_eq!(s.theme_schedule.dark_end, "07:00");
+
+        let p = s
+            .patched(&json!({
+                "theme": "auto",
+                "themeSchedule": {
+                    "mode": "custom",
+                    "darkStart": "20:30",
+                    "darkEnd": "06:15"
+                }
+            }))
+            .unwrap();
+        assert_eq!(p.theme, "auto");
+        assert_eq!(p.theme_schedule.mode, "custom");
+        assert_eq!(p.theme_schedule.dark_start, "20:30");
+        assert_eq!(p.theme_schedule.dark_end, "06:15");
+
+        let p_sun = p
+            .patched(&json!({
+                "themeSchedule": {
+                    "mode": "sun",
+                    "lat": 39.9042,
+                    "lon": 116.4074,
+                    "city": "北京"
+                }
+            }))
+            .unwrap();
+        assert_eq!(p_sun.theme_schedule.mode, "sun");
+        assert_eq!(p_sun.theme_schedule.city.as_deref(), Some("北京"));
+        assert!((p_sun.theme_schedule.lat.unwrap() - 39.9042).abs() < 1e-6);
+
+        // 非法时段或坐标必须被拒绝
+        assert!(s.patched(&json!({"themeSchedule": {"mode": "lunar"}})).is_err());
+        assert!(s.patched(&json!({"themeSchedule": {"darkStart": "25:00"}})).is_err());
+        assert!(s.patched(&json!({"themeSchedule": {"darkEnd": "7:00"}})).is_err());
+        assert!(s.patched(&json!({"themeSchedule": {"lat": 95.0}})).is_err());
+        assert!(s.patched(&json!({"themeSchedule": {"lon": -181.0}})).is_err());
+
+        // 损坏的磁盘字段回退到默认值
+        let mut raw = serde_json::to_value(Settings::default()).unwrap();
+        raw["theme"] = json!("auto");
+        raw["themeSchedule"] = json!({"mode": "broken", "darkStart": "99:99", "lat": 999.0});
+        let loaded = Settings::from_value(raw);
+        assert_eq!(loaded.theme, "auto");
+        assert_eq!(loaded.theme_schedule, ThemeSchedule::default());
     }
 }

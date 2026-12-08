@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#安装使用)
 
-**[点击直接在浏览器体验交互式 UI 演示](https://ofwangzi.github.io/of-vpn/)** *（内置示例数据，无需安装）*
+**[点击直接在浏览器体验交互式 UI 演示](https://ofwangzi.github.io/of-vpn/)** *（内置示例数据，无需安装 — 支持实时切换 Apple Liquid Glass / Windows 11 Fluent 2 双外观、浅/深色主题、中/英双语及主窗/托盘/引导页视图）*
 
 </div>
 
@@ -26,18 +26,22 @@
 
 | 核心工程能力 | ofVPN 的实现方式 |
 | --- | --- |
-| **彻底的权限分离** | 普通用户权限 Tauri v2 界面（启动无 UAC 弹窗）+ 受 ACL 保护命名管道通信的独立 `LocalSystem` 服务 |
+| **彻底的权限分离** | 普通用户权限 Tauri v2 界面（启动无 UAC 弹窗）+ 受 ACL 保护且校验服务端属主的命名管道（`\\.\pipe\ofvpn-core`）通信的独立 `LocalSystem` 服务 |
+| **双原生外观与全双语** | 即时切换 **Apple Liquid Glass**（默认）与 **Windows 11 Fluent 2** 双外观，内置离线 NOAA 日出日落自动主题与全通道中/英双语本地化 |
 | **官方原版防篡改内核** | 锁定官方原版 `SagerNet/sing-box`，哈希固化于 `scripts/assets.lock`，每次启动内核前强制校验 SHA-256 |
 | **系统级防泄漏保护** | Windows 防火墙（WFP）断线保护 Kill Switch + 连接前其他虚拟网卡与系统代理冲突预检 |
-| **防串 IP 的策略组回退** | 双目标探测顺序回退，跨不同出口 IP 切换前主动暂停并等待用户确认，降低账号风控风险 |
+| **防串 IP 回退与安全自连** | 双目标探测顺序回退并支持跨 IP 切换确认；固定出口支持指定已有节点串联；开机自动连接严格锁定上次成功线路，不可用时绝不擅自切线 |
 | **内置 Cloudflare 优选 IP** | 基于轻量 TLS 握手实测延迟，在本地生成优选副本，绝不篡改原始订阅 |
-| **可验证的发布供应链** | Ed25519 签名应用内更新、公开 `SHA256SUMS.txt` 与 GitHub 构建出处证明（Build Attestation） |
+| **可验证的发布供应链** | Ed25519 签名应用内更新与防 TOCTOU 持锁校验、公开 `SHA256SUMS.txt` 与 GitHub 构建出处证明（Build Attestation） |
 
 ## 核心特性
 
+- **双外观设计系统与全通道双语（v0.5.0）**
+  - 支持在 **Apple Liquid Glass**（单共享 WebGL2 折射液态玻璃 + 分组内嵌卡片，默认）与 **Windows 11 Fluent 2**（原生 Mica 材质 + Snap Layouts）之间即时切换，支持按自定义时段或内置城市离线 NOAA 日出日落自动切换明暗主题。
+  - 完整覆盖 **简体中文 / English** 双语本地化，包括主窗口、托盘弹窗、Windows 原生托盘菜单以及后端结构化错误码与提示文案。
 - **权限分离的安全架构**
-  - 桌面界面以普通用户权限运行，启用严格 Tauri v2 CSP 与命令级 ACL 白名单（纯本地静态资源，无外链 CDN 字体，不向 WebView 暴露任意 Shell 或文件系统权限）。
-  - 仅 `ofvpn-service` 以 `LocalSystem` 运行，用于托管虚拟网卡（TUN）与 Windows 防火墙（WFP）断线保护；前后端通过受 ACL 保护的命名管道（`\\.\pipe\ofvpn`）通信。
+  - 桌面界面以普通用户权限运行，启用严格 Tauri v2 CSP 与命令级 ACL 白名单（纯本地静态资源与自托管可变字体，无外链 CDN 请求，不向 WebView 暴露任意 Shell 或文件系统权限）。
+  - 仅 `ofvpn-service` 以 `LocalSystem` 运行，用于托管虚拟网卡（TUN）与 Windows 防火墙（WFP）断线保护；前后端通过受 ACL 保护且校验服务端属主的命名管道（`\\.\pipe\ofvpn-core`）通信。
 - **锁定并校验官方内核**
   - 内置锁定版本的官方 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.7` 及官方 `geosite-cn` / `geoip-cn` 规则集，所有文件哈希固化于 [`scripts/assets.lock`](scripts/assets.lock)。
   - 构建阶段与服务启动内核前均执行强校验，拒绝任何哈希不匹配的二进制文件。
@@ -47,7 +51,7 @@
   - 严格只解析节点信息，忽略第三方订阅夹带的远程规则或脚本，绝不静默降级为跳过 TLS 校验。
 - **灵活接管与精细分流**
   - 支持 **虚拟网卡（TUN）**、**仅系统代理** 与 **两者都开** 三种接管模式，连接前自动执行其他 TUN 网卡及外部系统代理冲突预检。
-  - 内置中国大陆直连分流、自定义域名 / IP CIDR / 进程规则、**命名策略组**（支持顺序回退与跨 IP 切换确认、按延迟自动选最快）及可选固定出口串联。
+  - 内置中国大陆直连分流、自定义域名 / IP CIDR / 进程规则、**命名策略组**（支持顺序回退与跨 IP 切换确认、按延迟自动选最快）、**固定出口链式代理**（支持手填 SOCKS5/HTTP 或直接选用已导入节点作为第二跳并按订阅来源筛选入口），以及可选的**开机按历史线路自动连接**（仅连回上次真实连接成功的线路，若已失效或与链式入口冲突则直接中止，绝不擅自切线）。
 - **Cloudflare 优选 IP**
   - 内置基于轻量 TLS 握手的优选 IP 测速，为符合条件的线路在本地生成优选副本，不改动原始订阅。
 - **隐私优先与签名自动更新**
@@ -63,7 +67,7 @@
 │    └─ ofvpn-client（Rust）：订阅解析、测速、配置生成、         │
 │       Windows 凭据管理器 / DPAPI 密钥管理、clash_api 客户端    │
 └──────────────────────────────┬────────────────────────────────┘
-                               │ 命名管道（\\.\pipe\ofvpn）
+                               │ 命名管道（\\.\pipe\ofvpn-core）
                                │ ACL：仅限 SYSTEM 与安装用户 SID
 ┌──────────────────────────────▼────────────────────────────────┐
 │  ofvpn-service（Windows 系统服务，LocalSystem）               │
@@ -126,14 +130,16 @@ npm test
 npm run build
 ```
 
-### 浏览器原型预览（Mock 后端）
+### 浏览器原型预览与 GitHub Pages 在线演示（Mock 后端）
 
-无需安装 Windows 服务，即可在浏览器中直接预览和调试界面：
+无需安装 Windows 服务，即可在浏览器中直接预览和调试界面（同一套 Mock 构建由 `.github/workflows/pages.yml` 在 `main` 分支更新后自动发布至 [GitHub Pages 在线演示](https://ofwangzi.github.io/of-vpn/)）：
 
 ```bash
 cd ui
 VITE_BACKEND=mock npm run dev
 ```
+
+在线预览支持常用查询参数：`?style=classic|win11`、`?theme=light|dark`、`?lang=zh|en`、`?view=main|tray|onboard`、`?demo=0`（隐藏底部演示控制栏）。
 
 ### 打包 Windows 安装包
 
@@ -155,6 +161,8 @@ cd ..\src-tauri; npx tauri build --bundles nsis
 - ofVPN 自身源代码基于 [MIT License](LICENSE) 开源。
 - 随安装包附带的官方原版 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) 与 [`sing-geosite`](https://github.com/SagerNet/sing-geosite) / [`sing-geoip`](https://github.com/SagerNet/sing-geoip) 规则集以未修改形式按聚合方式分发，遵守原项目 **GPL-3.0-or-later** 协议（详见 [`licenses/GPL-3.0-sing-box.txt`](licenses/GPL-3.0-sing-box.txt) 与 [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt)）。
 - `ui/src/components/rb/` 中部分改编动效组件源自 [React Bits](https://github.com/DavidHDev/react-bits)，遵守 **MIT + Commons Clause v1.0**（详见 [`licenses/REACT-BITS-LICENSE.md`](licenses/REACT-BITS-LICENSE.md)）。
+- `ui/src/components/liquid-glass/` 与 `ui/src/ui/gl/` 中的 WebGL2 液态玻璃组件改编自 [`bilalgursen/liquid-glass`](https://github.com/bilalgursen/liquid-glass)，遵守 **MIT License**。
+- 本地打包的可变字体（`@fontsource-variable/noto-sans-sc` 与 `@fontsource-variable/plus-jakarta-sans`）遵守 **SIL Open Font License 1.1**（详见 [`licenses/OFL-1.1.txt`](licenses/OFL-1.1.txt)）。
 - 完整第三方版权与协议清单请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 > **免责声明：** ofVPN 为独立第三方客户端，与 SagerNet 或 `sing-box` 官方无任何隶属、合作或背书关系。

@@ -900,6 +900,18 @@ fn multiple_self_sources_are_distinct_and_reveal_is_self_only() {
     assert!(!st.sources[2].own && st.sources[2].kind == "third");
     assert!(st.nodes.iter().any(|n| n.src == "own"), "self nodes stay in the own group");
     assert!(st.nodes.iter().any(|n| n.src == "t1"));
+    assert!(
+        st.nodes.iter().any(|n| n.src == "own" && n.source_id == "sA"),
+        "sA nodes retain distinct source_id for source filtering"
+    );
+    assert!(
+        st.nodes.iter().any(|n| n.src == "own" && n.source_id == "sB"),
+        "sB nodes retain distinct source_id for source filtering"
+    );
+    assert!(
+        st.nodes.iter().any(|n| n.src == "t1" && n.source_id == "t1"),
+        "third-party nodes retain source_id matching src"
+    );
     assert_eq!(ctl.reveal_source("sA").unwrap(), "https://a.example/sub");
     assert_eq!(ctl.reveal_source("sB").unwrap(), "https://b.example/sub");
     assert_eq!(ctl.reveal_source("t1").unwrap_err().code, "NOT_SELF_SOURCE");
@@ -1073,6 +1085,7 @@ fn full_client_configs_validate() {
     let variants = [
         ("plain", false, None, None),
         ("isp", true, None, None),
+        ("chain-sub", false, None, None),
         ("rules", false, Some(json!({"cnDirect": true, "rules": rules.clone()})), None),
         ("global", true, Some(json!({"cnDirect": false, "rules": rules.clone()})), None),
         ("tun", false, None, Some(json!({"traffic": {"mode": "tun", "proxyPort": 17890}}))),
@@ -1109,8 +1122,28 @@ fn full_client_configs_validate() {
                 server: "203.0.113.10".into(),
                 port: 1080,
                 username: "demo".into(),
+                ..Default::default()
             };
             ctl.save_isp(cfg, Some("fake-isp-pw".into())).unwrap();
+        }
+        if variant == "chain-sub" {
+            let exit_tag = ctl
+                .state()
+                .nodes
+                .iter()
+                .find(|n| n.source_id == sid && !n.skipped)
+                .expect("third-party usable exit node")
+                .name
+                .clone();
+            let cfg = IspSettings {
+                enabled: true,
+                exit_kind: "node".into(),
+                exit_node: Some(exit_tag),
+                scope: "sources".into(),
+                entry_sources: vec![OWN.into()],
+                ..Default::default()
+            };
+            ctl.save_isp(cfg, None).unwrap();
         }
         if let Some(r) = &routing {
             ctl.set_settings(&json!({ "routing": r })).unwrap();
@@ -1169,8 +1202,14 @@ fn full_client_configs_validate() {
         // insecure third-party node exists (allowed) but never in auto
         let auto = obs.iter().find(|o| o["tag"] == "auto").unwrap();
         assert!(!auto["outbounds"].as_array().unwrap().iter().any(|t| t == "香港 02"));
-        // ISP exit: only our own nodes are generated (ISP account never goes via third parties)
-        assert_eq!(obs.iter().any(|o| o["tag"] == "香港 02"), !isp, "{variant}");
+        // ISP exit (scope=own) or chain-sub (entry_sources=[own]): third-party node is excluded from entry pool
+        let own_entry_only = isp || variant == "chain-sub";
+        assert_eq!(obs.iter().any(|o| o["tag"] == "香港 02"), !own_entry_only, "{variant}");
+        if variant == "chain-sub" {
+            let chain_exit = obs.iter().find(|o| o["tag"] == "isp-exit").expect("chain-sub isp-exit outbound");
+            assert_eq!(chain_exit["detour"], "proxy");
+            assert_eq!(cfg["route"]["final"], "isp-exit");
+        }
         let nodes: Vec<&Value> = obs.iter().filter(|o| o["server_port"].is_u64() && o["tag"] != "isp-exit").collect();
         let pinned: Vec<&&Value> = nodes.iter().filter(|o| o["server"] == "198.51.100.50").collect();
         if variant == "plain" {
@@ -1191,7 +1230,7 @@ fn full_client_configs_validate() {
             assert!(o["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok(), "{variant}: every node server is an IP");
             assert!(o.get("domain_resolver").is_none());
         }
-        let final_out = if isp { "isp-exit" } else { "proxy" };
+        let final_out = if isp || variant == "chain-sub" { "isp-exit" } else { "proxy" };
         assert_eq!(cfg["route"]["final"], final_out, "{variant}: final never direct");
         let rr = cfg["route"]["rules"].as_array().unwrap();
         let cn = json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" });
@@ -2808,5 +2847,210 @@ fn feedback_issue_url_excludes_sensitive_data_and_validates_category() {
         assert!(!url.contains(secret_piece), "issue URL leaked secret piece {secret_piece}: {url}");
     }
 
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn isp_custom_scope_and_cross_subscription_chain_validate() {
+    let d = tmp("isp-cross-sub");
+    let (ctl, _, _) = mk(&d);
+    // 仅有第三方订阅 A 与 B（无自建 VPS）
+    ctl.import("trojan://pw@198.51.100.11:443#SubA-Entry", false, Some("订阅 A".into())).unwrap();
+    ctl.import("trojan://pw@198.51.100.22:443#SubB-Exit", false, Some("订阅 B".into())).unwrap();
+    let st = ctl.state();
+    let src_a = st.sources.iter().find(|s| s.name == "订阅 A").unwrap().id.clone();
+
+    // 作用范围 = own 但没有自建源 -> 拒绝
+    assert!(ctl
+        .save_isp(
+            IspSettings {
+                enabled: true,
+                scope: "own".into(),
+                server: "203.0.113.10".into(),
+                port: 1080,
+                ..Default::default()
+            },
+            None,
+        )
+        .is_err());
+
+    // 纯第三方订阅可选择 scope = all 开启固定出口服务器
+    ctl.save_isp(
+        IspSettings {
+            enabled: true,
+            scope: "all".into(),
+            server: "203.0.113.10".into(),
+            port: 1080,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let built_all = ctl.build_config("127.0.0.1:19090").unwrap();
+    assert_eq!(built_all.config["route"]["final"], "isp-exit");
+
+    // 跨订阅链式代理：订阅 A 入口 -> 订阅 B 线路作为出口
+    ctl.save_isp(
+        IspSettings {
+            enabled: true,
+            exit_kind: "node".into(),
+            exit_node: Some("SubB-Exit".into()),
+            scope: "sources".into(),
+            entry_sources: vec![src_a.clone()],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let built_chain = ctl.build_config("127.0.0.1:19091").unwrap();
+    let outbounds = built_chain.config["outbounds"].as_array().unwrap();
+    let exit_ob = outbounds.iter().find(|o| o["tag"] == "isp-exit").unwrap();
+    assert_eq!(exit_ob["type"], "trojan");
+    assert_eq!(exit_ob["server"], "198.51.100.22");
+    assert_eq!(exit_ob["detour"], "proxy");
+    let proxy_ob = outbounds.iter().find(|o| o["tag"] == "proxy").unwrap();
+    let proxy_members: Vec<&str> = proxy_ob["outbounds"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(proxy_members.contains(&"SubA-Entry"));
+    assert!(!proxy_members.contains(&"SubB-Exit"), "出口节点绝不进入前置入口防环路");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn autostart_history_reconnect_obeys_safety_boundaries() {
+    let d = tmp("autostart-history");
+    let (ctl, _, svc) = mk(&d);
+    ctl.import(
+        "trojan://pw@198.51.100.31:443#Line-One\ntrojan://pw@198.51.100.32:443#Line-Two",
+        false,
+        Some("订阅".into()),
+    )
+    .unwrap();
+
+    // 默认关闭：即便开启开机启动，也不会自动建连
+    assert!(!ctl.lock().settings.auto_connect_on_start);
+    ctl.auto_connect_on_startup().unwrap();
+    assert!(svc.started.lock().unwrap().is_empty());
+
+    // 显式开启但尚无成功连接历史：不盲目建连
+    {
+        let mut g = ctl.lock();
+        g.settings.autostart = true;
+        g.settings.auto_connect_on_start = true;
+    }
+    ctl.auto_connect_on_startup().unwrap();
+    assert!(svc.started.lock().unwrap().is_empty());
+
+    // 历史记录指向不存在的线路：严格中止，绝不静默切换到 Line-One / Line-Two
+    {
+        let mut g = ctl.lock();
+        g.settings.last_connected_line = Some("Deleted-Line".into());
+    }
+    assert!(ctl.auto_connect_on_startup().is_err());
+    assert!(svc.started.lock().unwrap().is_empty());
+
+    // 历史记录指向存在的 Line-Two：锁定只连回 Line-Two 并发起单次连接
+    {
+        let mut g = ctl.lock();
+        g.settings.last_connected_line = Some("Line-Two".into());
+    }
+    ctl.auto_connect_on_startup().unwrap();
+    for _ in 0..100 {
+        if !svc.started.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started = svc.started.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    let proxy_default = started[0]["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "proxy")
+        .and_then(|o| o["default"].as_str());
+    assert_eq!(proxy_default, Some("Line-Two"));
+    drop(started);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn save_isp_falls_back_selected_node_excluded_by_entry_scope() {
+    let d = tmp("isp-selected-fallback");
+    let (ctl, _, _) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.11:443#SubA-Entry", false, Some("订阅 A".into())).unwrap();
+    ctl.import("trojan://pw@198.51.100.22:443#SubB-Exit", false, Some("订阅 B".into())).unwrap();
+    let st = ctl.state();
+    let src_a = st.sources.iter().find(|s| s.name == "订阅 A").unwrap().id.clone();
+
+    // 用户先手动选中订阅 B 的节点，再启用仅允许订阅 A 作为入口且订阅 B 节点作为出口的链式代理
+    ctl.select_node(Some("SubB-Exit".into())).unwrap();
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("SubB-Exit"));
+
+    ctl.save_isp(
+        IspSettings {
+            enabled: true,
+            exit_kind: "node".into(),
+            exit_node: Some("SubB-Exit".into()),
+            scope: "sources".into(),
+            entry_sources: vec![src_a],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_ne!(ctl.lock().settings.selected.as_deref(), Some("SubB-Exit"), "被入口范围排除或作为出口的选中项应自动回退");
+    let built = ctl.build_config("127.0.0.1:19092").unwrap();
+    assert_eq!(built.config["route"]["final"], "isp-exit");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn autostart_history_reconnect_rejects_isp_conflict_and_restores_selection_on_fail() {
+    let d = tmp("autostart-isp-conflict");
+    let (ctl, _, svc) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.41:443#Entry-Line", false, Some("订阅 A".into())).unwrap();
+    ctl.import("trojan://pw@198.51.100.42:443#Exit-Line", false, Some("订阅 B".into())).unwrap();
+    let src_a = ctl.state().sources.iter().find(|s| s.name == "订阅 A").unwrap().id.clone();
+
+    // 开启链式出口：Exit-Line 被设为第二跳出口，此时若 last_connected_line 仍指向 Exit-Line，严禁擅自回退到 Entry-Line
+    ctl.save_isp(
+        IspSettings {
+            enabled: true,
+            exit_kind: "node".into(),
+            exit_node: Some("Exit-Line".into()),
+            scope: "sources".into(),
+            entry_sources: vec![src_a],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.autostart = true;
+        g.settings.auto_connect_on_start = true;
+        g.settings.selected = None;
+        g.settings.last_connected_line = Some("Exit-Line".into());
+    }
+    assert!(ctl.auto_connect_on_startup().is_err(), "历史线路已作为链式出口时必须跳过开机自动连接");
+    assert!(svc.started.lock().unwrap().is_empty());
+    assert_eq!(ctl.lock().settings.selected, None, "跳过开机连接时不得篡改原有自动选线偏好");
+
+    // FakeSvc 验证配置后会返回启动失败：结束后应无痕恢复原 selected = None，不永久锁死单节点
+    {
+        let mut g = ctl.lock();
+        g.settings.last_connected_line = Some("Entry-Line".into());
+    }
+    ctl.auto_connect_on_startup().unwrap();
+    for _ in 0..100 {
+        if ctl.lock().conn == "off" && !svc.started.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(svc.started.lock().unwrap().len(), 1);
+    assert_eq!(ctl.lock().conn, "off");
+    assert_eq!(ctl.lock().settings.selected, None, "开机自动连接失败后必须恢复原有选线偏好");
     let _ = std::fs::remove_dir_all(&d);
 }
