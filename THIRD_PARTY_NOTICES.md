@@ -35,14 +35,28 @@ ofVPN invokes the unmodified official `sing-box` executable as a separate OS pro
 - **License Text:** [`licenses/REACT-BITS-LICENSE.md`](licenses/REACT-BITS-LICENSE.md)
 - **Adapted Files:**
   - `ui/src/components/rb/Counter/Counter.tsx`
-  - `ui/src/components/rb/DecryptedText/DecryptedText.tsx`
-  - `ui/src/components/rb/GlassSurface/GlassSurface.tsx`
-  - `ui/src/components/rb/Grainient/Grainient.tsx`
-  - `ui/src/components/rb/MagicBento/MagicBento.tsx`
   - `ui/src/components/rb/Orb/Orb.tsx`
   - `ui/src/components/rb/ShinyText/ShinyText.tsx`
-  - `ui/src/components/rb/SpotlightCard/SpotlightCard.tsx`
   - `ui/src/components/rb/Stepper/Stepper.tsx`
+
+### Liquid Glass UI (`bilalgursen/liquid-glass`)
+- **License:** MIT License (`MIT`)
+- **Upstream:** https://github.com/bilalgursen/liquid-glass
+- **Vendored & Adapted Files:**
+  - `ui/src/components/liquid-glass/dom-snapshot.ts`
+  - `ui/src/components/liquid-glass/engine.ts`
+  - `ui/src/components/liquid-glass/glass-layer.tsx`
+  - `ui/src/components/liquid-glass/glass-card.tsx`
+  - `ui/src/components/liquid-glass/glass-button.tsx`
+  - `ui/src/ui/gl/NativeGlass.tsx`
+  - `ui/src/ui/gl/physics.ts`
+  - `ui/src/ui/gl/runtime.ts`
+  - `ui/src/ui/gl/LiquidSwitch.tsx`
+  - `ui/src/ui/gl/LiquidSegmented.tsx`
+  - `ui/src/ui/gl/LiquidGlassSurface.tsx`
+  - `ui/src/ui/gl/LiquidNavIndicator.tsx`
+  - `ui/src/ui/gl/LiquidButtonBridge.tsx`
+  - `ui/src/ui/gl/LiquidActionButton.tsx`
 
 ---
 
@@ -60,7 +74,16 @@ ofVPN invokes the unmodified official `sing-box` executable as a separate OS pro
 
 ---
 
-## 4. Data Assets
+## 4. Bundled Fonts & Data Assets
 
+### Variable Fonts (`@fontsource-variable/noto-sans-sc`, `@fontsource-variable/plus-jakarta-sans`)
+- **Copyright:** Google Inc. (Noto Sans SC); Copyright 2020 The Plus Jakarta Sans Project Authors (Plus Jakarta Sans)
+- **License:** SIL Open Font License 1.1 (`OFL-1.1`)
+- **Upstream:**
+  - https://github.com/fontsource/font-files (Noto Sans SC & Plus Jakarta Sans variable font subsets)
+  - https://github.com/tokotype/PlusJakartaSans
+- **License Text:** [`licenses/OFL-1.1.txt`](licenses/OFL-1.1.txt)
+
+### Data Assets
 - **Natural Earth 110m Land Data** (`ui/src/worldDots.ts`): Public Domain — https://www.naturalearthdata.com/
 - **Cloudflare Public IPv4 Ranges** (`crates/ofvpn-core/assets/cf-ips-v4.txt`): Publicly published ranges from https://www.cloudflare.com/ips-v4
