@@ -59,17 +59,35 @@ const SOURCES: UiSource[] = [
 const CF = ['198.51.100.12', '198.51.100.27', '198.51.100.33', '198.51.100.48', '198.51.100.61'];
 
 const onboard = q.get('view') === 'onboard';
+const stress = q.get('stress');
+const makeInitialNodes = (): UiNode[] => {
+  if (onboard || stress === 'empty') return [];
+  const base = [...OWN_NODES, ...EXT_NODES];
+  if (stress === 'timeout') {
+    return base.map(n => ({ ...n, ms: null, delayTestFailed: true, delayTestReason: 'line', delayFallbackMs: null }));
+  }
+  if (stress === '500') {
+    const cities = ['东京', '新加坡', '洛杉矶', '法兰克福', '香港', '圣何塞', '首尔', '大阪', '西雅图', '伦敦'];
+    const protos = ['REALITY', 'CF WS', 'Hysteria2', 'Trojan', 'VMess'];
+    return Array.from({ length: 500 }, (_, i) => {
+      const city = cities[i % cities.length];
+      const proto = protos[i % protos.length];
+      return own(`stress-${i}`, `${city} #${String(i + 1).padStart(3, '0')}`, proto, 28 + (i * 7) % 160, [-118.2, 34.0]);
+    });
+  }
+  return base;
+};
 const state: AppState = {
   conn: pick('conn', ['off', 'connecting', 'on', 'down'] as const, 'on'),
   since: Date.now() - (2 * 3600 + 14 * 60 + 36) * 1000,
   selected: 'lax-r', active: 'lax-r', exitIp: '203.0.113.42',
-  nodes: onboard ? [] : [...OWN_NODES, ...EXT_NODES],
-  sources: onboard ? [] : SOURCES,
+  nodes: makeInitialNodes(),
+  sources: onboard || stress === 'empty' ? [] : SOURCES,
   test: pick('test', ['idle', 'running', 'done', 'error'] as const, 'idle'), tested: [],
   cfIps: CF.map((ip, i) => ({ ip, ms: [31, 34, 36, 39, 42][i], mbps: [88, 81, 79, 74, 70][i] })),
   prevCfIps: CF.map((ip, i) => ({ ip, ms: [34, 33, 41, 39, 47][i], mbps: null })),
   cfTestedAt: now() - 86400,
-  settings: { theme: pick('theme', ['system', 'light', 'dark', 'auto'] as const, 'system'), themeSchedule: { mode: 'custom', darkStart: '19:00', darkEnd: '07:00', lat: null, lon: null, city: null }, uiStyle: MOCK_STYLE, syncSub: false, schedule: 'weekly', autostart: true,
+  settings: { theme: pick('theme', ['system', 'light', 'dark', 'auto'] as const, 'system'), themeSchedule: { mode: 'custom', darkStart: '19:00', darkEnd: '07:00', lat: null, lon: null, city: null }, uiStyle: MOCK_STYLE, language: pick('lang', ['system', 'zh-CN', 'en'] as const, 'system'), syncSub: false, schedule: 'weekly', autostart: true, autoConnectOnStart: false, lastConnectedLine: '洛杉矶 REALITY',
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
     autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null,
     // ?rules=0 starts with an empty table
@@ -83,7 +101,7 @@ const state: AppState = {
     dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0' },
     nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
     uploadBase: q.get('upbase') ?? '' },
-  isp: { enabled: q.get('isp') === '1', protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
+  isp: { enabled: q.get('isp') === '1', exitKind: 'server', exitNode: null, scope: 'own', entrySources: [], entryGroup: null, protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.5.0',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
   dnsFallbackOffer: q.get('dnsfall') === '1' ? { hosts: 3 } : null,
@@ -101,17 +119,17 @@ const state: AppState = {
   // 优选 IP fixtures: the CF WS/gRPC lines gain, REALITY / Hysteria2 cannot be re-fronted, and
   // one line got slower after 优选 (that happens — the page must not pretend otherwise).
   cfLines: [
-    { node: '圣何塞 CF WS', server: 'sjc.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 58, bestIp: '104.16.12.34', bestMs: 22, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
-    { node: '洛杉矶 CF WS', server: 'lax.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 64, bestIp: '104.16.12.34', bestMs: 26, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
-    { node: '西雅图 CF WS', server: 'sea.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 71, bestIp: '104.16.12.34', bestMs: 34, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
-    { node: '达拉斯 CF WS', server: 'dfw.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 82, bestIp: '104.16.12.34', bestMs: 47, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
-    { node: '阿什本 CF gRPC', server: 'ash.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 96, bestIp: '104.16.12.34', bestMs: 88, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
-    { node: '法兰克福 CF gRPC', server: 'fra.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 143, bestIp: '104.16.12.34', bestMs: 151, at: now() - 300, sourceName: '自建 VPS', selfHosted: true },
-    { node: '洛杉矶 REALITY', server: 'lax-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 42, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
-    { node: '芝加哥 REALITY', server: 'chi-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 58, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
-    { node: '迈阿密 REALITY', server: 'mia-r.example.invalid', port: 443, capable: false, active: false, reason: 'REALITY 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 71, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
-    { node: '东京 Hysteria2', server: 'nrt.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 67, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
-    { node: '新加坡 Hysteria2', server: 'sin.example.invalid', port: 8443, capable: false, active: false, reason: 'Hysteria2 换不了 IP（需要 VLESS + TLS + WS/gRPC）', baseMs: 74, bestIp: null, bestMs: null, at: null, sourceName: '自建 VPS', selfHosted: true },
+    { node: '圣何塞 CF WS', server: 'sjc.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 58, bestIp: '104.16.12.34', bestMs: 22, at: now() - 300, sourceName: '自建订阅', selfHosted: true },
+    { node: '洛杉矶 CF WS', server: 'lax.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 64, bestIp: '104.16.12.34', bestMs: 26, at: now() - 300, sourceName: '自建订阅', selfHosted: true },
+    { node: '西雅图 CF WS', server: 'sea.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 71, bestIp: '104.16.12.34', bestMs: 34, at: now() - 300, sourceName: '自建订阅', selfHosted: true },
+    { node: '达拉斯 CF WS', server: 'dfw.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 82, bestIp: '104.16.12.34', bestMs: 47, at: now() - 300, sourceName: '自建订阅', selfHosted: true },
+    { node: '阿什本 CF gRPC', server: 'ash.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 96, bestIp: '104.16.12.34', bestMs: 88, at: now() - 300, sourceName: '自建订阅', selfHosted: true },
+    { node: '法兰克福 CF gRPC', server: 'fra.example.invalid', port: 443, capable: true, active: true, reason: '', baseMs: 143, bestIp: '104.16.12.34', bestMs: 151, at: now() - 300, sourceName: '自建订阅', selfHosted: true },
+    { node: '洛杉矶 REALITY', server: 'lax-r.example.invalid', port: 443, capable: false, active: false, reason: '该协议暂不支持优选加速', baseMs: 42, bestIp: null, bestMs: null, at: null, sourceName: '自建订阅', selfHosted: true },
+    { node: '芝加哥 REALITY', server: 'chi-r.example.invalid', port: 443, capable: false, active: false, reason: '该协议暂不支持优选加速', baseMs: 58, bestIp: null, bestMs: null, at: null, sourceName: '自建订阅', selfHosted: true },
+    { node: '迈阿密 REALITY', server: 'mia-r.example.invalid', port: 443, capable: false, active: false, reason: '该协议暂不支持优选加速', baseMs: 71, bestIp: null, bestMs: null, at: null, sourceName: '自建订阅', selfHosted: true },
+    { node: '东京 Hysteria2', server: 'nrt.example.invalid', port: 8443, capable: false, active: false, reason: '该协议暂不支持优选加速', baseMs: 67, bestIp: null, bestMs: null, at: null, sourceName: '自建订阅', selfHosted: true },
+    { node: '新加坡 Hysteria2', server: 'sin.example.invalid', port: 8443, capable: false, active: false, reason: '该协议暂不支持优选加速', baseMs: 74, bestIp: null, bestMs: null, at: null, sourceName: '自建订阅', selfHosted: true },
   ],
 };
 // demo fixtures: 「家里」 matches what the mock starts with (so it shows 当前), 「公司」 differs
@@ -149,22 +167,32 @@ const markSkipped = () => {
 };
 markSkipped();
 
-// stats: 8 days of hourly buckets (fictitious)
+// stats: 8 days of hourly buckets (fictitious, 模拟真实作息波动曲线：凌晨低谷、夜间备份上传、晚间高峰)
 const H0 = Math.floor(Date.now() / 3600e3);
 const LAT24 = [44, 43, 41, 40, 39, 41, 46, 52, 58, 55, 49, 47, 45, 48, 53, 61, 66, 59, 51, 47, 44, 43, 42, 42];
 const DAY_DOWN = [2.6, 4.9, 3.1, 3.6, 2.4, 4.1, 3.8, 3.2];
+// 24 小时自然下载/上传权重（均已按平均值 1.0 归一化，保持每日总流量一致）
+const DOWN_WEIGHT = [0.22, 0.14, 0.10, 0.08, 0.11, 0.18, 0.38, 0.85, 1.18, 1.38, 1.15, 0.92, 1.04, 1.48, 1.24, 1.16, 1.32, 1.08, 1.56, 1.82, 1.94, 1.72, 1.25, 0.70];
+const UP_WEIGHT   = [0.40, 0.30, 1.45, 2.10, 0.45, 0.25, 0.42, 0.75, 1.20, 1.40, 1.05, 0.80, 0.95, 1.55, 1.10, 1.25, 0.98, 0.85, 1.15, 1.32, 1.65, 1.28, 0.85, 0.50];
 const stats: Stats = {
   hours: Array.from({ length: 8 * 24 }, (_, i) => {
     const h = H0 - (8 * 24 - 1 - i);
-    const d = DAY_DOWN[Math.floor(i / 24)] * 1e9 / 24;
+    const localHour = new Date(h * 3600e3).getHours();
+    const base = (DAY_DOWN[Math.floor(i / 24)] * 1e9) / 24;
     const lat = LAT24[i % 24];
-    return { h, up: Math.round(d * 0.11), down: Math.round(d), latSum: lat * 10, latN: 10 };
+    return {
+      h,
+      up: Math.round(base * 0.11 * UP_WEIGHT[localHour]),
+      down: Math.round(base * DOWN_WEIGHT[localHour]),
+      latSum: lat * 10,
+      latN: 10,
+    };
   }),
   groupSecs: { REALITY: 46 * 600, 'CF WS': 31 * 600, 'CF gRPC': 15 * 600, Hysteria2: 8 * 600 },
   failover: [
     { at: Date.now() - 2 * 3600e3, from: '芝加哥 REALITY', to: '洛杉矶 REALITY', why: '3 次超时' },
     { at: Date.now() - 6 * 3600e3, from: '东京 Hysteria2', to: '圣何塞 CF WS', why: '丢包 20%' },
-    { at: Date.now() - 20 * 3600e3, from: '西雅图 CF WS', to: '阿什本 CF gRPC', why: '握手失败' },
+    { at: Date.now() - 18 * 3600e3, from: '西雅图 CF WS', to: '阿什本 CF gRPC', why: '握手失败' },
     { at: Date.now() - 3 * 86400e3, from: '迈阿密 REALITY', to: '芝加哥 REALITY', why: '延迟过高' },
   ],
 };
@@ -320,8 +348,13 @@ export const api: Api = {
     const pv = mockPreview(input);
     if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
     const id = `s${Date.now()}`;
-    state.sources.push({ id, name: name || (ownSrc ? (/^https:/.test(input) ? new URL(input).host : '我的 VPS') : '新订阅'), own: ownSrc, kind: ownSrc ? 'self' : 'third', format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
-      masked: /^https:/.test(input) ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: /^https:/.test(input) ? 'url' : 'inline', count: pv.ok,
+    const trimmed = input.trim();
+    const parsedHost = (() => {
+      if (!/^https:\/\/\S+$/.test(trimmed)) return null;
+      try { return new URL(trimmed).host; } catch { return null; }
+    })();
+    state.sources.push({ id, name: name || (ownSrc ? (parsedHost || '我的 VPS') : '新订阅'), own: ownSrc, kind: ownSrc ? 'self' : 'third', format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
+      masked: parsedHost ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: parsedHost ? 'url' : 'inline', count: pv.ok,
       skipped: pv.skipped.length, skippedLabels: pv.skipped, updatedAt: now(), userinfo: null, enabled: true, auto: ownSrc, allowInsecure: false, insecureCount: pv.insecure, lastError: null });
     if (ownSrc && !state.nodes.some(n => n.src === 'own')) state.nodes.unshift(...OWN_NODES);
     state.sources.sort((a, b) => Number(b.own) - Number(a.own));
@@ -555,7 +588,7 @@ export const api: Api = {
     state.serviceRepair = 'idle';
     const uac = q.get('uac');
     if (uac === 'deny') { push(); throw { code: 'SERVICE_INSTALL_DENIED', msg: '没有得到管理员授权，核心服务没有安装或修复，电脑上什么都没改。需要时再点「安装/修复核心服务」，并在 Windows 弹窗里选「是」' }; }
-    if (uac === 'fail') { push(); throw { code: 'SERVICE_INSTALL_FAILED', msg: '核心服务没能安装或修复。请再点一次「安装/修复核心服务」；还不行请重新安装 ofVPN' }; }
+    if (uac === 'fail') { push(); throw { code: 'SERVICE_INSTALL_FAILED', msg: '核心服务安装或修复失败，请再次尝试；若仍异常，请重新安装 ofVPN' }; }
     state.service = 'ok'; push();
     toast({ title: '核心服务已安装好', description: '可以连接了。', tone: 'ok' });
   },

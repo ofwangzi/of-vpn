@@ -1,17 +1,38 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { useRef, type CSSProperties, type ReactNode } from 'react';
+import { useApp } from '../store';
+import { useLiquidGlass, type GlassVariant } from './liquidGlass';
 
 /**
- * 浮层玻璃材质（Apple Liquid Glass 清晰档 / Windows 11 Fluent Acrylic）。
- * 规则：仅用于浮在内容之上的功能层（状态胶囊、托盘外壳、临时浮层提示）；
- * 内容卡片与列表永远实底，不叠玻璃。采用纯 CSS 清晰毛玻璃 + 1px 顶部高光，
- * 避免 SVG 位移滤镜在浅色模式下产生边缘脏色与文字发糊。
+ * 浮层玻璃材质容器：
+ * - Apple 风格：基于 Snell 定律的真实液态玻璃折射 + 3 通道色散 + 双侧菲涅尔高光（WebView2 / Chromium）；
+ * - Windows 11 风格：保持原生 Fluent Acrylic 毛玻璃；
+ * - 规则：仅用于悬浮于内容之上的功能层（首页状态胶囊、浮层提示等），内容卡片永远保持实底。
  */
 export function Glass({ w, h, r, children, tint = 'clear', className = '', style }: {
-  w: number | string; h: number | string; r: number; children?: ReactNode; tint?: 'clear' | 'regular' | 'card'; className?: string; style?: CSSProperties;
+  w: number | string;
+  h: number | string;
+  r: number;
+  children?: ReactNode;
+  tint?: 'clear' | 'regular' | 'card';
+  className?: string;
+  style?: CSSProperties;
 }) {
-  const cls = tint === 'card' || tint === 'regular' ? 'glass-surface-card' : 'glass-surface';
+  const { uiStyle, mode, visible, reducedTransparency } = useApp();
+  const ref = useRef<HTMLDivElement>(null);
+  const apple = uiStyle !== 'win11';
+  const variant: GlassVariant = tint === 'card' ? 'regular' : tint;
+
+  useLiquidGlass(ref, {
+    enabled: apple && visible && !reducedTransparency,
+    variant,
+    radius: r,
+    mode,
+  });
+
+  const cls = tint === 'clear' ? 'glass-surface' : 'glass-surface-card';
   return (
     <div
+      ref={ref}
       className={`${cls} relative flex items-center overflow-hidden ${className}`}
       style={{
         width: typeof w === 'number' ? `${w}px` : w,

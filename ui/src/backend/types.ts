@@ -62,7 +62,21 @@ export interface UiCfLine {
   sourceName: string;
   selfHosted: boolean;
 }
-export interface IspSettings { enabled: boolean; protocol: 'socks' | 'http' | string; server: string; port: number; username: string }export type UiStyle = 'win11' | 'classic';
+export type IspExitKind = 'server' | 'node';
+export type IspScope = 'own' | 'sources' | 'all';
+export interface IspSettings {
+  enabled: boolean;
+  exitKind?: IspExitKind;
+  exitNode?: string | null;
+  scope?: IspScope;
+  entrySources?: string[];
+  entryGroup?: string | null;
+  protocol: 'socks' | 'http' | string;
+  server: string;
+  port: number;
+  username: string;
+}
+export type UiStyle = 'win11' | 'classic';
 /** P0-1 routing rules (settings.routing). Order = priority; first enabled match wins. */
 export type RuleKind = 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr' | 'processName' | 'processPath';
 export type RuleAction = 'direct' | 'proxy' | 'reject';
@@ -80,7 +94,9 @@ export interface Hy2Bandwidth { upMbps: number; downMbps: number }
 /** 主题自动切换计划（theme === 'auto' 时生效） */
 export interface ThemeSchedule { mode: 'custom' | 'sun'; darkStart: string; darkEnd: string; lat: number | null; lon: number | null; city: string | null }
 export type ThemeMode = 'system' | 'light' | 'dark' | 'auto';
-export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: ThemeMode; themeSchedule?: ThemeSchedule; uiStyle: UiStyle; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+export type LanguageMode = 'system' | 'zh-CN' | 'en';
+export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: ThemeMode; themeSchedule?: ThemeSchedule; uiStyle: UiStyle; language?: LanguageMode; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
+  autoConnectOnStart?: boolean; lastConnectedLine?: string | null;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
   routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string;
   autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null }

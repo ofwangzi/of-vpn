@@ -16,13 +16,13 @@ const TONE: Record<'err' | 'warn' | 'info', string> = {
 };
 
 export default function Logs({ embedded = false }: { embedded?: boolean } = {}) {
-  const { logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, logsAuto, setLogsAuto, openSettings, visible } = useApp();
+  const { logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, logsAuto, setLogsAuto, openSettings, visible, tr } = useApp();
   const [tab, setTab] = useState<'service' | 'app'>('service');
   const [q, setQ] = useState('');
   const box = useRef<HTMLDivElement | null>(null);
   const follow = useRef(true);
 
-  // 组件挂载即拉取日志，解决嵌进「设置 → 诊断与日志」后一直卡在「读取中…」的问题
+  // 组件挂载即拉取日志，解决嵌进「设置 → 高级」后一直卡在「读取中…」的问题
   useEffect(() => {
     if (!visible) return;
     void loadLogs();
@@ -55,22 +55,22 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   const body = curErr ? (
     <div className="flex flex-col items-center gap-2 py-6 text-center" data-testid="logs-error">
       <span className="text-[length:var(--fs-caption)] text-[var(--bad)]">{curErr}</span>
-      <button type="button" onClick={refresh} className="btn btn-sm">重试</button>
+      <button type="button" onClick={refresh} className="btn btn-sm">{tr('common.retry')}</button>
     </div>
   ) : !cur ? (
-    <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">读取中…</div>
+    <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('common.reading')}</div>
   ) : lines.length === 0 ? (
     <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="logs-empty">
-      {q.trim() ? '没有匹配的行。' : tab === 'service' ? '还没有日志。连接一次之后再看。' : '还没有客户端异常记录。'}
+      {q.trim() ? tr('logs.emptyMatch') : tab === 'service' ? tr('logs.emptyService') : tr('logs.emptyApp')}
     </div>
   ) : (
-    <div ref={box} onScroll={onScroll} data-testid="logs-body" id="logs-panel" role="tabpanel"
+    <div ref={box} onScroll={onScroll} data-testid="logs-body" id="logs-panel" role="region" aria-label={tab === 'service' ? tr('logs.serviceRegionAria') : tr('logs.appRegionAria')}
       className="scroll-thin mono max-h-[min(46vh,360px)] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-[length:var(--fs-caption)] leading-[1.6] select-text">
       {cur.truncated && (
-        <div className="mb-1 text-[var(--muted)]">… 更早的日志已省略（{cur.path}）</div>
+        <div className="mb-1 text-[var(--muted)]">{tr('logs.truncated', { path: cur.path })}</div>
       )}
       {lines.map((l, i) => (
-        <div key={i} className={`whitespace-pre-wrap break-words ${TONE[levelOf(l)]}`}>{l}</div>
+        <div key={i} className={`cv-row whitespace-pre-wrap break-words ${TONE[levelOf(l)]}`}>{l}</div>
       ))}
     </div>
   );
@@ -78,16 +78,16 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   return (
     <div className={`flex flex-col gap-[var(--sp-3)] ${embedded ? '' : 'pb-4'}`}>
       <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)]">
-        {!embedded && <SubPageHeader title="运行日志" backLabel="诊断与日志" root={{ label: '设置', onClick: () => openSettings() }} onBack={() => openSettings('diagnostics')} />}
+        {!embedded && <SubPageHeader title={tr('settings.logsTitle')} backLabel={tr('settings.catAdvanced')} root={{ label: tr('nav.settings'), onClick: () => openSettings() }} onBack={() => openSettings('advanced')} />}
         <div className="flex flex-wrap items-center gap-[var(--sp-2)]">
-          <SegmentedControl<'service' | 'app'> label="日志来源" value={tab} onChange={setTab}
-            items={[{ value: 'service', label: '服务日志' }, { value: 'app', label: '客户端日志' }]} />
-          <input value={q} onChange={e => setQ(e.target.value)} placeholder="过滤关键字…" aria-label="过滤日志"
-            className="fld mono h-[30px] w-40 px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
-          <button type="button" onClick={refresh} className="btn h-[30px] px-2.5 text-[length:var(--fs-caption)]" data-testid="logs-refresh">刷新</button>
+          <SegmentedControl<'service' | 'app'> label={tr('logs.sourceAria')} value={tab} onChange={setTab}
+            items={[{ value: 'service', label: tr('logs.serviceTab') }, { value: 'app', label: tr('logs.appTab') }]} />
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder={tr('logs.filterPlaceholder')} aria-label={tr('logs.filterAria')}
+            className="fld h-[32px] w-40 px-2.5 text-[length:var(--fs-body)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
+          <button type="button" onClick={refresh} className="btn" data-testid="logs-refresh">{tr('common.refresh')}</button>
           <label className="ml-1 flex cursor-pointer items-center gap-2 text-[length:var(--fs-caption)] text-[var(--muted)]">
-            <StyleSwitch checked={logsAuto} onChange={setLogsAuto} label="自动刷新" />
-            自动刷新
+            <StyleSwitch checked={logsAuto} onChange={setLogsAuto} label={tr('logs.autoRefresh')} />
+            {tr('logs.autoRefresh')}
           </label>
         </div>
       </div>
@@ -95,10 +95,8 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
       {body}
 
       <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-        {tab === 'service'
-          ? '后台服务（含连接组件）的日志。断线保护失效、连接组件重启、节点握手失败等问题的原因都在这里。'
-          : '客户端（UI 与控制层）记录的异常警告，已自动对订阅链接与敏感令牌脱敏。'}
-        {cur?.path ? <> 文件：<span className="mono select-text">{cur.path}</span>{tab === 'service' ? '（仅管理员可直接打开）' : ''}。</> : null}
+        {tab === 'service' ? tr('logs.serviceFooter') : tr('logs.appFooter')}
+        {cur?.path ? <>{tr('logs.locationPrefix')}<span className="mono select-text">{cur.path}</span>{tab === 'service' ? tr('logs.adminOnly') : ''}.</> : null}
       </div>
     </div>
   );

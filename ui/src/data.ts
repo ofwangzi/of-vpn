@@ -28,4 +28,3 @@ export interface ExtNode {
 
 /** own node groups in display order (known groups first, then any others present) */
 export const grp = (g: string) => { const i = GROUPS.indexOf(g); return i < 0 ? GROUPS.length : i; };
-export const groupsOf = (ns: { group: string }[]) => [...new Set(ns.map(n => n.group))].sort((a, b) => grp(a) - grp(b) || a.localeCompare(b));

@@ -73,6 +73,7 @@ jobs:
         working-directory: ui
         run: |
           npm ci
+          npm run lint
           npm test
           npx tsc -b
           npm run build

@@ -1,15 +1,16 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type LanguageMode, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC } from './screens/trafficModel';
 import { AUTO_ID, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
+import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trToast, type DictKey, type Locale } from './i18n';
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
 
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
-export type SettingsSection = 'general' | 'network' | 'profiles' | 'diagnostics' | 'advanced';
+export type SettingsSection = 'general' | 'network' | 'advanced';
 export type NodesTab = 'lines' | 'sources';
 export type TestState = AppState['test'];
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
@@ -31,29 +32,32 @@ function useSystemDark() {
   return dark;
 }
 
+function useSystemReducedTransparency() {
+  const [reduced, setReduced] = useState(() => matchMedia('(prefers-reduced-transparency: reduce)').matches);
+  useEffect(() => {
+    const m = matchMedia('(prefers-reduced-transparency: reduce)');
+    const f = () => setReduced(m.matches);
+    m.addEventListener('change', f);
+    return () => m.removeEventListener('change', f);
+  }, []);
+  return reduced;
+}
+
 const GB = 1024 ** 3;
-export function relTime(s: number | null | undefined): string {
-  if (!s) return '从未';
-  const d = Math.max(0, Date.now() / 1000 - s);
-  if (d < 60) return '刚刚';
-  if (d < 3600) return `${Math.floor(d / 60)} 分钟前`;
-  if (d < 86400) return `${Math.floor(d / 3600)} 小时前`;
-  const t = new Date(s * 1000);
-  const hm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
-  if (d < 2 * 86400) return `昨天 ${hm}`;
-  return `${t.getMonth() + 1}月${t.getDate()}日`;
+export function relTime(s: number | null | undefined, locale?: Locale): string {
+  return trRelTime(s, locale);
 }
 const ymd = (s: number) => { const t = new Date(s * 1000); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`; };
 
-function toSource(s: UiSource): Source {
+function toSource(s: UiSource, locale: Locale): Source {
   const u = s.userinfo;
   const used = u ? ((u.upload ?? 0) + (u.download ?? 0)) / GB : 0;
   return {
-    id: s.id, name: s.name, own: s.own, kind: s.kind, format: s.format, url: s.masked, origin: s.origin, count: s.count, updated: relTime(s.updatedAt),
+    id: s.id, name: s.name, own: s.own, kind: s.kind, format: s.format, url: s.masked, origin: s.origin, count: s.count, updated: trRelTime(s.updatedAt, locale),
     traffic: u?.total ? { used: Math.round(used * 10) / 10, total: Math.round((u.total / GB) * 10) / 10 } : undefined,
     expire: u?.expire ? ymd(u.expire) : undefined,
     enabled: s.enabled, auto: s.auto, allowInsecure: s.allowInsecure, insecureCount: s.insecureCount, lastError: s.lastError,
-    skipped: s.skipped ? `已跳过 ${s.skipped} 条` : undefined,
+    skipped: s.skipped ? trBase('subs.skippedTag', { count: s.skipped }, locale) : undefined,
   };
 }
 
@@ -79,9 +83,40 @@ function useStore() {
   const [styleOverride, setStyleOverride] = useState<UiStyle | null>(null);
   const uiStyle: UiStyle = styleOverride ?? (st?.settings.uiStyle === 'win11' ? 'win11' : 'classic');
   const win11 = uiStyle === 'win11';
+  const sysReducedTrans = useSystemReducedTransparency();
+  const [reducedTransOverride, setReducedTransOverride] = useState<boolean | null>(() => {
+    const fromUrl = q.get('rt');
+    if (fromUrl === '1' || fromUrl === 'true') return true;
+    if (fromUrl === '0' || fromUrl === 'false') return false;
+    try {
+      const saved = localStorage.getItem('ofvpn.reducedTransparency');
+      if (saved === '1') return true;
+      if (saved === '0') return false;
+    } catch { /* private mode */ }
+    return null;
+  });
+  const reducedTransparency = reducedTransOverride ?? sysReducedTrans;
+  const setReducedTransparency = useCallback((next: boolean) => {
+    setReducedTransOverride(next);
+    try { localStorage.setItem('ofvpn.reducedTransparency', next ? '1' : '0'); } catch { /* private mode */ }
+  }, []);
+  const [langOverride, setLangOverride] = useState<LanguageMode | null>(() => {
+    const fromUrl = q.get('lang');
+    if (fromUrl === 'system' || fromUrl === 'zh-CN' || fromUrl === 'en') return fromUrl;
+    try {
+      const saved = localStorage.getItem('ofvpn.language');
+      if (saved === 'system' || saved === 'zh-CN' || saved === 'en') return saved;
+    } catch { /* private mode */ }
+    return null;
+  });
+  const langMode: LanguageMode = langOverride ?? (st?.settings.language ?? 'system');
+  const locale: Locale = resolveLocale(langMode);
+  useLayoutEffect(() => { setCurrentLocale(locale); }, [locale]);
+  const tr = useCallback((key: DictKey, vars?: Record<string, string | number>) => trBase(key, vars, locale), [locale]);
   const t: Tok = tokensFor(uiStyle, mode) ?? TOK[mode];
-  const rCtrl = win11 ? 4 : 8;
-  const rCard = win11 ? 8 : 12;
+  const rCtrl = win11 ? 4 : 10;
+  const rCard = win11 ? 8 : 16;
+  const rModal = win11 ? 8 : 20;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
   const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
@@ -91,8 +126,8 @@ function useStore() {
     setPage('nodes');
   }, []);
   const normSection = (s?: string | null): SettingsSection => {
-    if (s === 'network' || s === 'profiles' || s === 'diagnostics' || s === 'advanced' || s === 'general') return s;
-    if (s === 'reset') return 'advanced';
+    if (s === 'network' || s === 'advanced' || s === 'general') return s;
+    if (s === 'reset' || s === 'diagnostics') return 'advanced';
     return 'general';
   };
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => normSection(q.get('section')));
@@ -101,7 +136,6 @@ function useStore() {
     setPage('settings');
   }, []);
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [now, setNow] = useState(() => Date.now());
   const [visible, setVisible] = useState(!document.hidden);
   const tid = useRef(1);
 
@@ -112,70 +146,140 @@ function useStore() {
   const dropToast = useCallback((id: number) => setToasts(ts => ts.filter(x => x.id !== id)), []);
   /** run a backend call; errors become a toast (never logged with payloads) */
   const toastRef = useRef(toast);
-  const call = useCallback(async function <T>(p: Promise<T>, fallback = '出了点问题，请再试一次'): Promise<T | undefined> {
+  const call = useCallback(async function <T>(p: Promise<T>, fallback = trBase('err.short')): Promise<T | undefined> {
     try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return undefined; }
   }, []);
 
   // ── backend subscription ──
   useEffect(() => {
+    let alive = true;
+    let gotPush = false;
     const offs = [
-      api.on('state', s => { setSt(s); setThemeOverride(null); setScheduleOverride(null); setStyleOverride(null); }),
-      api.on('toast', x => toast(x)),
-      api.on('visibility', v => setVisible(v)),
+      api.on('state', s => {
+        if (!alive) return;
+        gotPush = true;
+        setSt(s);
+        // 仅在后端状态已追平乐观设置时清理 override，避免测速进度等无关推送把外观瞬间回弹
+        setThemeOverride(cur => (cur === null || s.settings.theme === cur ? null : cur));
+        setScheduleOverride(cur => (cur === null || JSON.stringify(s.settings.themeSchedule) === JSON.stringify(cur) ? null : cur));
+        setStyleOverride(cur => (cur === null || s.settings.uiStyle === cur ? null : cur));
+        if (!q.get('lang')) {
+          setLangOverride(cur => (cur === null || s.settings.language === cur ? null : cur));
+          if (s.settings.language) {
+            try { localStorage.setItem('ofvpn.language', s.settings.language); } catch { /* private mode */ }
+          }
+        }
+      }),
+      api.on('toast', x => { if (alive) toast(trToast(x)); }),
+      api.on('visibility', v => { if (alive) setVisible(v); }),
     ];
     api.getState().then(s => {
-      setSt(s);
+      if (!alive) return;
+      if (!gotPush) setSt(s);
+      if (!q.get('lang') && s.settings.language) {
+        setLangOverride(cur => (cur === null || s.settings.language === cur ? null : cur));
+        try { localStorage.setItem('ofvpn.language', s.settings.language); } catch { /* private mode */ }
+      }
       // 首次运行且没有订阅 → 引导页；跳过过就不再弹（HIG：能跳过就跳过，跳过后不再重复）
       let skipped = false;
       try { skipped = localStorage.getItem('ofvpn.onboard.skipped') === '1'; } catch { /* private mode */ }
       if (!q.get('view') && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
-    }, e => setLoadErr(userMsg(e, '暂时打不开')));
+    }, e => { if (alive) setLoadErr(userMsg(e, trBase('err.loadState'))); });
     const vis = () => setVisible(!document.hidden);
     document.addEventListener('visibilitychange', vis);
-    return () => { offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
+    return () => { alive = false; offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
   }, [toast]);
 
-  useEffect(() => {
+  const prevModeRef = useRef<Mode | null>(null);
+  const vtSeqRef = useRef(0);
+  // 使用 useLayoutEffect 在首帧绘制前同步写入 theme-dark / theme-light，避免首屏闪白与 CSS 变量过渡卡死在旧主题色
+  useLayoutEffect(() => {
     const el = document.documentElement;
-    el.className = `theme-${mode}`;
-    el.dataset.style = uiStyle === 'win11' ? 'win11' : 'apple';
-    if (uiStyle !== 'win11') el.dataset.backdrop = 'solid';
-    else if (el.dataset.backdrop === 'solid') el.dataset.backdrop = 'mica';
-  }, [mode, uiStyle]);
+    const apply = () => {
+      el.classList.remove('theme-light', 'theme-dark');
+      el.classList.add(`theme-${mode}`);
+      el.lang = locale;
+      el.dataset.style = uiStyle === 'win11' ? 'win11' : 'apple';
+      el.dataset.reducedTransparency = reducedTransparency ? 'true' : 'false';
+      if (uiStyle !== 'win11') el.dataset.backdrop = 'solid';
+      else if (el.dataset.backdrop === 'solid') el.dataset.backdrop = 'mica';
+      document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.bg);
+    };
 
-  // 自动主题模式下，一旦跨过定时段或日出日落边界导致 mode 翻转，立刻同步原生窗口底色与标题栏明暗
+    const modeChanged = prevModeRef.current !== null && prevModeRef.current !== mode;
+    prevModeRef.current = mode;
+
+    // 仅在真正发生明暗切换、页面可见、未开启减弱动态且未处于截图冻结态时启用 340ms 整屏同步柔和溶隐
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => { finished: Promise<void> } };
+    const allowMotion = typeof window !== 'undefined'
+      && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      && !q.get('freeze')
+      && !document.hidden;
+
+    if (modeChanged && allowMotion && typeof doc.startViewTransition === 'function') {
+      const seq = ++vtSeqRef.current;
+      el.classList.add('theme-switching');
+      const vt = doc.startViewTransition(() => {
+        apply();
+        void el.offsetHeight;
+      });
+      vt.finished.catch(() => {}).finally(() => {
+        if (vtSeqRef.current === seq) el.classList.remove('theme-switching');
+      });
+      return;
+    }
+
+    if (modeChanged) {
+      // 不支持 View Transitions 时先强制刷新样式再分两帧恢复过渡，杜绝输入框闪白或颜色卡死
+      el.classList.add('theme-switching');
+      apply();
+      void el.offsetHeight;
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => el.classList.remove('theme-switching'));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+        el.classList.remove('theme-switching');
+      };
+    }
+
+    apply();
+  }, [mode, uiStyle, reducedTransparency, t.bg, locale]);
+
+  // 自动主题模式下，仅由主窗口同步原生窗口底色与标题栏明暗（托盘窗口无需重复调用，不随无关 state 推送重复触发）
+  const ready = st !== null;
   useEffect(() => {
-    if (themeMode !== 'auto' || !st) return;
+    if (view === 'tray' || themeMode !== 'auto' || !ready) return;
     api.syncWindowTheme(mode).catch(() => {});
-  }, [themeMode, mode, st]);
+  }, [view, themeMode, mode, ready]);
 
 
   const conn: Conn = st?.conn ?? 'off';
   const since = st?.since ?? null;
 
-  // 1s timer for the elapsed clock; stopped while hidden
-  useEffect(() => {
-    if (conn !== 'on' || !visible) return;
-    const f = requestAnimationFrame(() => setNow(Date.now()));
-    const h = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => { cancelAnimationFrame(f); clearInterval(h); };
-  }, [conn, visible]);
-
   // ── clipboard prompt: one read per window focus (in the backend); prompt only, never auto-import ──
   const [clip, setClipRaw] = useState<ClipOffer | null>(null);
+  const clipSeqRef = useRef(0);
   useEffect(() => {
     if (view === 'tray') return;
-    const check = () => { api.clipboardCheck().then(o => { if (o) setClipRaw(o); }, () => {}); };
+    let alive = true;
+    const check = () => {
+      const seq = ++clipSeqRef.current;
+      api.clipboardCheck().then(o => { if (alive && clipSeqRef.current === seq && o) setClipRaw(o); }, () => {});
+    };
     window.addEventListener('focus', check);
     if (document.hasFocus() || q.get('clip') === '1') check();
-    return () => window.removeEventListener('focus', check);
+    return () => { alive = false; window.removeEventListener('focus', check); };
   }, [view]);
   const [addOpen, setAddOpen] = useState<string | null>(() => {
     const k = q.get('add') as 'yaml' | 'links' | 'url' | null;
     return demo && k && k in demo.samples ? demo.samples[k] : null;
   });
-  const dismissClip = useCallback(() => { setClipRaw(null); api.clipboardDismiss().catch(() => {}); }, []);
+  const dismissClip = useCallback(() => { clipSeqRef.current++; setClipRaw(null); api.clipboardDismiss().catch(() => {}); }, []);
   const takeClip = useCallback(async () => {
+    clipSeqRef.current++;
     setClipRaw(null);
     const text = await call(api.clipboardTake());
     if (text) setAddOpen(text);
@@ -190,7 +294,7 @@ function useStore() {
   const extNodes: ExtNode[] = useMemo(() => (rawNodes ?? []).filter(n => n.src !== 'own').map(n => ({
     id: n.id, name: n.name, src: n.src, sourceId: n.sourceId ?? n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
   })), [rawNodes]);
-  const sources: Source[] = useMemo(() => (st?.sources ?? []).map(toSource), [st?.sources]);
+  const sources: Source[] = useMemo(() => (st?.sources ?? []).map(s => toSource(s, locale)), [st?.sources, locale]);
 
   const selectedId = st?.selected ?? null;
   const autoMode = selectedId == null;
@@ -203,8 +307,7 @@ function useStore() {
     ? { id: cur.id, name: cur.name, city: cur.city, proto: cur.proto, group: cur.group, ms: cur.ms, exit: st?.exitIp ?? '—', geo: cur.geo }
     : EMPTY_NODE;
   const manual = allNodes.find(n => n.id === selectedId);
-  const manualName = manual ? (manual.city && manual.city !== '—' ? manual.city : manual.name) : '这条线路';
-  const elapsed = conn === 'on' && since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
+  const manualName = manual ? (manual.city && manual.city !== '—' ? manual.city : manual.name) : tr('home.thisLine');
 
   // ── actions ──
   const setNodeId = useCallback((id: string) => {
@@ -221,54 +324,78 @@ function useStore() {
   const disconnect = useCallback(async () => {
     try {
       await api.disconnect();
-      toastRef.current({ title: '已断开 ofVPN', description: '现在使用本地网络上网' });
+      toastRef.current({ title: trBase('conn.disconnectedToast'), description: trBase('conn.disconnectedToastDesc') });
     } catch (e) {
-      toastRef.current({ title: userMsg(e, '没能断开连接'), tone: 'bad' });
+      toastRef.current({ title: userMsg(e, trBase('err.disconnect')), tone: 'bad' });
     }
   }, []);
   const [ask, setAsk] = useState<{ message: string; confirmLabel: string; title?: string; danger?: boolean; resolve: (v: boolean) => void } | null>(null);
-  const askConfirm = useCallback((message: string, confirmLabel = '确定', opts: { title?: string; danger?: boolean } = {}) => new Promise<boolean>(resolve => {
+  const askResolveRef = useRef<((v: boolean) => void) | null>(null);
+  const askConfirm = useCallback((message: string, confirmLabel = trBase('common.ok'), opts: { title?: string; danger?: boolean } = {}) => new Promise<boolean>(resolve => {
+    // 防止连续触发覆盖旧确认框导致前一个 Promise 永久挂起
+    const prev = askResolveRef.current;
+    askResolveRef.current = resolve;
+    if (prev) prev(false);
     setAsk({ message, confirmLabel, ...opts, resolve });
   }), []);
-  const answerAsk = useCallback((v: boolean) => setAsk(a => { a?.resolve(v); return null; }), []);
+  const answerAsk = useCallback((v: boolean) => {
+    const fn = askResolveRef.current;
+    askResolveRef.current = null;
+    setAsk(null);
+    fn?.(v);
+  }, []);
   const requestDisconnect = useCallback(() => { void disconnect(); }, [disconnect]);
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
-  const testNodes = useCallback((id?: string) => { call(api.testNodes(id), '没能测试线路延迟'); }, [call]);
-  const cancelTest = useCallback(() => { call(api.cancelTest(), '没能取消测速'); }, [call]);
+  const testNodes = useCallback((id?: string) => { call(api.testNodes(id), trBase('err.testNodes')); }, [call]);
+  const cancelTest = useCallback(() => { call(api.cancelTest(), trBase('err.cancelTest')); }, [call]);
   const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
   const setThemeMode = useCallback((m: ThemeMode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
   const setThemeSchedule = useCallback((s: ThemeSchedule) => { setScheduleOverride(s); setSettings({ themeSchedule: s }); }, [setSettings]);
-  const setUiStyle = useCallback((s: UiStyle) => { setStyleOverride(s); setSettings({ uiStyle: s }); }, [setSettings]);
+  const setUiStyle = useCallback((s: UiStyle) => {
+    if (typeof document !== 'undefined' && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      const el = document.documentElement;
+      el.dataset.styleSwitching = 'true';
+      window.setTimeout(() => { delete el.dataset.styleSwitching; }, 240);
+    }
+    setStyleOverride(s);
+    setSettings({ uiStyle: s });
+  }, [setSettings]);
+  const setLanguage = useCallback((m: LanguageMode) => {
+    setLangOverride(m);
+    try { localStorage.setItem('ofvpn.language', m); } catch { /* private mode */ }
+    setSettings({ language: m });
+  }, [setSettings]);
   const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
   const setSchedule = useCallback((v: string) => setSettings({ schedule: v as Settings['schedule'] }), [setSettings]);
   const setAutostart = useCallback((v: boolean) => setSettings({ autostart: v }), [setSettings]);
+  const setAutoConnectOnStart = useCallback((v: boolean) => setSettings({ autoConnectOnStart: v }), [setSettings]);
   /** 优选 IP 模式: 自动 = 所有符合条件的内核线路，关闭 = 一条都不换 */
   const setCfMode = useCallback((m: 'auto' | 'none') => setSettings({ cfMode: m }), [setSettings]);
   /** Saves the whole routing table; the backend validates again (errors become a toast). */
   const saveRouting = useCallback(async (routing: Routing) => {
     // setSettings resolves to void/null, so success is "did not throw"
-    try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, '规则没有保存'), tone: 'bad' }); return false; }
+    try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveRouting')), tone: 'bad' }); return false; }
   }, []);
   /** P0-2: takeover mode / DNS policy; resolves true when the backend accepted it. */
-  const saveTraffic = useCallback(async (traffic: TrafficSettings) => (await call(api.setSettings({ traffic }), '设置没有保存')) !== undefined, [call]);
+  const saveTraffic = useCallback(async (traffic: TrafficSettings) => (await call(api.setSettings({ traffic }), trBase('err.saveSettings'))) !== undefined, [call]);
   const saveDns = useCallback(async (dns: DnsSettings) => {
     try { await api.setSettings({ dns }); return true; }
-    catch (e) { toastRef.current({ title: userMsg(e, '设置没有保存'), tone: 'bad' }); return false; }
+    catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
   }, []);
-  const saveNodeDnsFallback = useCallback(async (v: 'ask' | 'allow' | 'never') => (await call(api.setSettings({ nodeDnsFallback: v }), '设置没有保存')) !== undefined, [call]);
-  const saveNodeTestFallback = useCallback(async (v: string) => (await call(api.setSettings({ nodeTestFallback: v }), '设置没有保存')) !== undefined, [call]);
-  const saveUploadBase = useCallback(async (v: string) => (await call(api.setSettings({ uploadBase: v }), '设置没有保存')) !== undefined, [call]);
+  const saveNodeDnsFallback = useCallback(async (v: 'ask' | 'allow' | 'never') => (await call(api.setSettings({ nodeDnsFallback: v }), trBase('err.saveSettings'))) !== undefined, [call]);
+  const saveNodeTestFallback = useCallback(async (v: string) => (await call(api.setSettings({ nodeTestFallback: v }), trBase('err.saveSettings'))) !== undefined, [call]);
+  const saveUploadBase = useCallback(async (v: string) => (await call(api.setSettings({ uploadBase: v }), trBase('err.saveSettings'))) !== undefined, [call]);
   const setAutoCheckUpdate = useCallback((v: boolean) => setSettings({ autoCheckUpdate: v }), [setSettings]);
   const skipUpdateVersion = useCallback((v: string | null) => setSettings({ skippedUpdateVersion: v }), [setSettings]);
-  const checkUpdate = useCallback(async () => await call(api.checkUpdate(), '检查更新失败'), [call]);
-  const downloadUpdate = useCallback(async () => (await call(api.downloadUpdate(), '下载更新失败')) !== undefined, [call]);
-  const cancelUpdateDownload = useCallback(() => call(api.cancelUpdateDownload(), '没能取消下载'), [call]);
-  const installUpdate = useCallback(async () => (await call(api.installUpdate(), '没能启动安装程序')) !== undefined, [call]);
-  const openFeedbackIssue = useCallback(async (category?: string, summary?: string) => await call(api.openFeedbackIssue(category, summary), '没能打开反馈页面'), [call]);
-  const openReleasePage = useCallback(async () => await call(api.openReleasePage(), '没能打开版本发布页'), [call]);
+  const checkUpdate = useCallback(async () => await call(api.checkUpdate(), trBase('err.checkUpdate')), [call]);
+  const downloadUpdate = useCallback(async () => (await call(api.downloadUpdate(), trBase('err.downloadUpdate'))) !== undefined, [call]);
+  const cancelUpdateDownload = useCallback(() => call(api.cancelUpdateDownload(), trBase('err.cancelDownload')), [call]);
+  const installUpdate = useCallback(async () => (await call(api.installUpdate(), trBase('err.installUpdate'))) !== undefined, [call]);
+  const openFeedbackIssue = useCallback(async (category?: string, summary?: string) => await call(api.openFeedbackIssue(category, summary), trBase('err.openFeedback')), [call]);
+  const openReleasePage = useCallback(async () => await call(api.openReleasePage(), trBase('err.openRelease')), [call]);
   /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
-  const repairService = useCallback(async () => (await call(api.repairService(), '核心服务没能安装或修复')) !== undefined, [call]);
+  const repairService = useCallback(async () => (await call(api.repairService(), trBase('err.repairService'))) !== undefined, [call]);
   const restoreSystemProxy = useCallback(() => call(api.restoreSystemProxy()), [call]);
   const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password))) !== undefined, [call]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
@@ -280,7 +407,7 @@ function useStore() {
       await api.setSource(id, p);
       return true;
     } catch (e) {
-      toastRef.current({ title: userMsg(e, '没能保存这条订阅'), tone: 'bad' });
+      toastRef.current({ title: userMsg(e, trBase('err.saveSource')), tone: 'bad' });
       return false;
     }
   }, []);
@@ -290,9 +417,9 @@ function useStore() {
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
   const revealSource = useCallback((id: string) => api.revealSource(id), []);
-  const selectGroupMember = useCallback(async (id: string, member: string) => (await call(api.selectGroupMember(id, member), '策略组没有切换')) !== undefined, [call]);
-  const resumeGroupAuto = useCallback(async (id: string) => (await call(api.resumeGroupAuto(id), '策略组没有恢复')) !== undefined, [call]);
-  const confirmGroupSwitch = useCallback(async (id: string, accept: boolean) => (await call(api.confirmGroupSwitch(id, accept), '操作没有生效')) !== undefined, [call]);
+  const selectGroupMember = useCallback(async (id: string, member: string) => (await call(api.selectGroupMember(id, member), trBase('err.switchGroup'))) !== undefined, [call]);
+  const resumeGroupAuto = useCallback(async (id: string) => (await call(api.resumeGroupAuto(id), trBase('err.resumeGroup'))) !== undefined, [call]);
+  const confirmGroupSwitch = useCallback(async (id: string, accept: boolean) => (await call(api.confirmGroupSwitch(id, accept), trBase('err.actionFailed'))) !== undefined, [call]);
   const copySource = useCallback((id: string) => call(api.copySourceUrl(id)), [call]);
   const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k))) !== undefined, [call]);
   const clearSubscription = useCallback(() => call(api.clearSubscription()), [call]);
@@ -300,96 +427,101 @@ function useStore() {
   const clearLocalData = useCallback(() => call(api.clearLocalData()), [call]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsErr, setStatsErr] = useState<string | null>(null);
+  const statsSeqRef = useRef(0);
   // 读失败必须可见：null 数据渲染成 0 会把"读不到"伪装成"没用过"
   const loadStats = useCallback(() => {
-    api.getStats().then(s => { setStats(s); setStatsErr(null); }, e => setStatsErr(userMsg(e, '读不到统计')));
+    const seq = ++statsSeqRef.current;
+    api.getStats().then(
+      s => { if (statsSeqRef.current === seq) { setStats(s); setStatsErr(null); } },
+      e => { if (statsSeqRef.current === seq) setStatsErr(userMsg(e, trBase('err.readStats'))); },
+    );
   }, []);
 
   // ── live connections (连接 page) ──
-  // Only polled while that page is open and connected: the list is a snapshot of the core's own
-  // state, and refreshing it in the background would be pure noise.
+  // 轮询生命周期统一由挂载中的 Connections 页面控制（含暂停态），此处仅提供防乱序拉取方法，杜绝双重轮询
   const [conns, setConns] = useState<UiConn[] | null>(null);
   const [connsErr, setConnsErr] = useState<string | null>(null);
+  const connsSeqRef = useRef(0);
   const loadConns = useCallback(async () => {
-    try { setConns(await api.getConnections()); setConnsErr(null); }
-    catch (e) { setConns([]); setConnsErr(userMsg(e, '读不到连接列表')); }
+    const seq = ++connsSeqRef.current;
+    try {
+      const next = await api.getConnections();
+      if (connsSeqRef.current === seq) { setConns(next); setConnsErr(null); }
+    } catch (e) {
+      if (connsSeqRef.current === seq) { setConns([]); setConnsErr(userMsg(e, trBase('err.readConns'))); }
+    }
   }, []);
   const liveConn = conn === 'on' || conn === 'down';
-  useEffect(() => {
-    if (page !== 'connections' || !visible || !liveConn) return;
-    let stop = false;
-    const tick = async () => { if (stop) return; await loadConns(); };
-    void tick();
-    const h = window.setInterval(tick, 2000);
-    return () => { stop = true; clearInterval(h); };
-  }, [page, visible, liveConn, loadConns]);
   const closeConn = useCallback(async (id: string) => {
-    await call(api.closeConnection(id), '没能断开这条连接');
+    await call(api.closeConnection(id), trBase('err.closeConn'));
     await loadConns();
   }, [call, loadConns]);
   const closeAllConns = useCallback(async () => {
-    await call(api.closeAllConnections(), '没能断开连接');
+    await call(api.closeAllConnections(), trBase('err.closeAllConns'));
     await loadConns();
   }, [call, loadConns]);
 
   // ── service log (日志 page) ──
-  // The service owns `core-data\service.log` (SYSTEM + Administrators only), so the client asks
-  // it for the tail over IPC instead of reading the file. Only fetched while that page is open,
-  // and only every 3 s while 自动刷新 is on — otherwise the list moves while the user reads it.
+  // 轮询生命周期统一由挂载中的 Logs 页面控制，此处仅提供防乱序拉取方法，杜绝双重轮询
   const [logs, setLogs] = useState<UiLog | null>(null);
   const [logsErr, setLogsErr] = useState<string | null>(null);
   const [appLogs, setAppLogs] = useState<UiLog | null>(null);
   const [appLogsErr, setAppLogsErr] = useState<string | null>(null);
   const [logsAuto, setLogsAuto] = useState(true);
+  const logsSeqRef = useRef(0);
+  const appLogsSeqRef = useRef(0);
   const loadLogs = useCallback(async (n = 500) => {
-    try { setLogs(await api.getLogs(n)); setLogsErr(null); }
-    catch (e) { setLogsErr(userMsg(e, '读不到日志')); }
+    const seq = ++logsSeqRef.current;
+    try {
+      const next = await api.getLogs(n);
+      if (logsSeqRef.current === seq) { setLogs(next); setLogsErr(null); }
+    } catch (e) {
+      if (logsSeqRef.current === seq) setLogsErr(userMsg(e, trBase('err.readLogs')));
+    }
   }, []);
   const loadAppLogs = useCallback(async (n = 500) => {
-    try { setAppLogs(await api.getAppLogs(n)); setAppLogsErr(null); }
-    catch (e) { setAppLogsErr(userMsg(e, '读不到客户端日志')); }
+    const seq = ++appLogsSeqRef.current;
+    try {
+      const next = await api.getAppLogs(n);
+      if (appLogsSeqRef.current === seq) { setAppLogs(next); setAppLogsErr(null); }
+    } catch (e) {
+      if (appLogsSeqRef.current === seq) setAppLogsErr(userMsg(e, trBase('err.readAppLogs')));
+    }
   }, []);
   const exportDiagnostics = useCallback(async () =>
-    await call(api.exportDiagnostics(), '没能导出诊断报告'), [call]);
-  useEffect(() => {
-    if (page !== 'logs' || !visible) return;
-    const f = requestAnimationFrame(() => { void loadLogs(); void loadAppLogs(); });
-    if (!logsAuto) return () => cancelAnimationFrame(f);
-    const h = window.setInterval(() => { void loadLogs(); void loadAppLogs(); }, 3000);
-    return () => { cancelAnimationFrame(f); clearInterval(h); };
-  }, [page, visible, logsAuto, loadLogs, loadAppLogs]);
+    await call(api.exportDiagnostics(), trBase('err.exportDiag')), [call]);
 
   // ── 配置方案 (profiles) ──
   // Which one is 当前 is derived by the backend (a stored flag would go stale on the first edit),
   // so nothing here caches it: the UI reads `activeProfile` off the state it already gets.
   const saveProfile = useCallback(async (name: string, id?: string | null) =>
-    (await call(api.saveProfile(name, id ?? null), '没能保存方案')) !== undefined, [call]);
+    (await call(api.saveProfile(name, id ?? null), trBase('err.saveProfile'))) !== undefined, [call]);
   const applyProfile = useCallback(async (id: string) =>
-    (await call(api.applyProfile(id), '没能切换方案')) !== undefined, [call]);
+    (await call(api.applyProfile(id), trBase('err.applyProfile'))) !== undefined, [call]);
   const renameProfile = useCallback(async (id: string, name: string) =>
-    (await call(api.renameProfile(id, name), '没能改名')) !== undefined, [call]);
+    (await call(api.renameProfile(id, name), trBase('err.renameProfile'))) !== undefined, [call]);
   const deleteProfile = useCallback(async (id: string) =>
-    (await call(api.deleteProfile(id), '没能删除方案')) !== undefined, [call]);
+    (await call(api.deleteProfile(id), trBase('err.deleteProfile'))) !== undefined, [call]);
 
   // ── 深链 (clash:// / ofvpn://) ──
   // The prompt only appears when a link arrived; accepting it goes through the same import path as
   // 添加订阅, so a link can never do something the UI could not do by hand.
-  const acceptLink = useCallback(async () => await call(api.acceptLink(), '没能添加这个订阅'), [call]);
-  const dismissLink = useCallback(async () => { await call(api.dismissLink(), '没能关掉这个提示'); }, [call]);
+  const acceptLink = useCallback(async () => await call(api.acceptLink(), trBase('err.acceptLink')), [call]);
+  const dismissLink = useCallback(async () => { await call(api.dismissLink(), trBase('err.dismissLink')); }, [call]);
 
   // ── 节点解析兜底确认 ──
   // 境外 DoH 全不可达且无钉扎时的一次性同意；remember 把选择写进设置，弹窗不再重复。
   const answerDnsFallback = useCallback(async (allow: boolean, remember: boolean) => {
-    await call(api.answerDnsFallback(allow, remember), '没能提交这个选择');
+    await call(api.answerDnsFallback(allow, remember), trBase('err.submit'));
   }, [call]);
 
   // ── 备份 / 恢复 ──
   // The file is written by the backend (there is no file dialog plugin), so the UI shows the path
   // it got back. A restore returns what it could not bring back instead of a bare "成功".
   const exportBackup = useCallback(async (withSecrets: boolean) =>
-    await call(api.exportBackup(withSecrets), '没能导出备份'), [call]);
+    await call(api.exportBackup(withSecrets), trBase('err.exportBackup')), [call]);
   const importBackup = useCallback(async (json: string) =>
-    await call(api.importBackup(json), '没能恢复这个备份'), [call]);
+    await call(api.importBackup(json), trBase('err.importBackup')), [call]);
 
   // mock-only demo controls (DemoPanel, screenshot automation). `demo` is null in production.
   const setConn = useCallback((c: Conn) => demo?.setConn(c), []);
@@ -398,11 +530,13 @@ function useStore() {
 
   return {
     ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
-    themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, rCtrl, rCard, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
-    elapsed, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
+    themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, rCtrl, rCard, rModal, langMode, setLanguage, locale, tr, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
+    since, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
     autostart: st?.settings.autostart ?? false, setAutostart,
+    autoConnectOnStart: st?.settings.autoConnectOnStart ?? false, setAutoConnectOnStart,
+    lastConnectedLine: st?.settings.lastConnectedLine ?? null,
     routing: st?.settings.routing ?? DEFAULT_ROUTING, saveRouting,
     traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, saveTraffic, dns: st?.settings.dns ?? DEFAULT_DNS, saveDns,
     appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
@@ -457,5 +591,14 @@ export const fmtElapsed = (s: number) =>
   [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map(n => String(n).padStart(2, '0')).join(':');
 
 export function useReducedMotion() {
-  return useMemo(() => matchMedia('(prefers-reduced-motion: reduce)').matches, []);
+  const [reduced, setReduced] = useState(() => (typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)').matches : false));
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => setReduced(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
+  return reduced;
 }

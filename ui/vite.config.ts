@@ -15,6 +15,7 @@ export default defineConfig(({ mode }) => {
       },
     },
     define: { 'import.meta.env.VITE_BACKEND': JSON.stringify(mock ? 'mock' : 'tauri') },
-    build: { outDir: mock ? 'dist-mock' : 'dist', sourcemap: false },
+    // 禁用资产内联为 data: URI，确保所有 .woff2 字体子集作为同源静态文件输出，严格遵守 CSP `font-src 'self'`。
+    build: { outDir: mock ? 'dist-mock' : 'dist', sourcemap: false, assetsInlineLimit: 0 },
   }
 })

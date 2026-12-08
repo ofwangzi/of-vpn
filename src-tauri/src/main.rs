@@ -210,21 +210,85 @@ async fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.test_nodes(id)).await.map_err(task_err)?
 }
+struct TrayMenuItems {
+    open: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
+/// 根据设置值与系统默认区域解析托盘右键菜单语言（"zh-CN" | "en"）。
+fn resolve_tray_lang(setting: &str) -> &'static str {
+    match setting {
+        "zh-CN" => "zh-CN",
+        "en" => "en",
+        _ => detect_system_lang(),
+    }
+}
+
+#[cfg(windows)]
+fn detect_system_lang() -> &'static str {
+    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let name = String::from_utf16_lossy(&buf[..(len as usize - 1)]).to_ascii_lowercase();
+        if name.starts_with("zh") {
+            return "zh-CN";
+        }
+        return "en";
+    }
+    "zh-CN"
+}
+
+#[cfg(not(windows))]
+fn detect_system_lang() -> &'static str {
+    for k in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            let low = v.to_ascii_lowercase();
+            if !low.is_empty() && low != "c" && low != "posix" {
+                return if low.starts_with("zh") { "zh-CN" } else { "en" };
+            }
+        }
+    }
+    "zh-CN"
+}
+
+fn tray_labels(lang: &str) -> (&'static str, &'static str) {
+    match resolve_tray_lang(lang) {
+        "en" => ("Open ofVPN", "Quit (Disconnect)"),
+        _ => ("打开 ofVPN", "退出（断开连接）"),
+    }
+}
+
+fn apply_tray_language(app: &AppHandle, lang: &str) {
+    if let Some(items) = app.try_state::<TrayMenuItems>() {
+        let (open_lbl, quit_lbl) = tray_labels(lang);
+        let _ = items.open.set_text(open_lbl);
+        let _ = items.quit.set_text(quit_lbl);
+    }
+}
+
 #[tauri::command]
 async fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
     let ctl = c.inner().clone();
     let patch_theme = patch.get("theme").is_some()
         || patch.get("themeSchedule").is_some()
         || patch.get("uiStyle").is_some();
+    let patch_lang = patch.get("language").is_some();
     let patch_clone = patch.clone();
     let s = tauri::async_runtime::spawn_blocking(move || -> R<Option<Value>> {
         ctl.set_settings(&patch_clone)?;
-        Ok(patch_theme.then(|| ctl.state().settings))
+        Ok((patch_theme || patch_lang).then(|| ctl.state().settings))
     })
     .await
     .map_err(task_err)??;
     if let Some(s) = s {
-        chrome::apply_for_theme(&app, &chrome::theme_of(&s), &chrome::style_of(&s));
+        if patch_theme {
+            chrome::apply_for_theme(&app, &chrome::theme_of(&s), &chrome::style_of(&s));
+        }
+        if patch_lang {
+            let lang = s.get("language").and_then(Value::as_str).unwrap_or("system");
+            apply_tray_language(&app, lang);
+        }
     }
     Ok(())
 }
@@ -238,10 +302,23 @@ async fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.save_upload_key(key)).await.map_err(task_err)?
 }
+fn sync_app_appearance_and_tray(app: &AppHandle, s: &Value) {
+    chrome::apply_for_theme(app, &chrome::theme_of(s), &chrome::style_of(s));
+    let lang = s.get("language").and_then(Value::as_str).unwrap_or("system");
+    apply_tray_language(app, lang);
+}
+
 #[tauri::command]
-async fn reset_config(c: State<'_, Ctl>) -> R<()> {
+async fn reset_config(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.reset_config()).await.map_err(task_err)?
+    let s = tauri::async_runtime::spawn_blocking(move || -> R<Value> {
+        c.reset_config()?;
+        Ok(c.state().settings)
+    })
+    .await
+    .map_err(task_err)??;
+    sync_app_appearance_and_tray(&app, &s);
+    Ok(())
 }
 /// 导出备份: writes the file itself (the UI has no file dialog) and returns where it went.
 #[tauri::command]
@@ -251,14 +328,28 @@ async fn export_backup(c: State<'_, Ctl>, with_secrets: bool) -> R<ExportReport>
 }
 /// 恢复备份: the UI reads the picked file and hands the text over.
 #[tauri::command]
-async fn import_backup(c: State<'_, Ctl>, json: String) -> R<ImportReport> {
+async fn import_backup(app: AppHandle, c: State<'_, Ctl>, json: String) -> R<ImportReport> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.import_backup(&json)).await.map_err(task_err)?
+    let (report, s) = tauri::async_runtime::spawn_blocking(move || -> R<(ImportReport, Value)> {
+        let report = c.import_backup(&json)?;
+        Ok((report, c.state().settings))
+    })
+    .await
+    .map_err(task_err)??;
+    sync_app_appearance_and_tray(&app, &s);
+    Ok(report)
 }
 #[tauri::command]
-async fn clear_local_data(c: State<'_, Ctl>) -> R<()> {
+async fn clear_local_data(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.clear_local_data()).await.map_err(task_err)?
+    let s = tauri::async_runtime::spawn_blocking(move || -> R<Value> {
+        c.clear_local_data()?;
+        Ok(c.state().settings)
+    })
+    .await
+    .map_err(task_err)??;
+    sync_app_appearance_and_tray(&app, &s);
+    Ok(())
 }
 #[tauri::command]
 async fn clipboard_check(c: State<'_, Ctl>) -> R<Option<ClipOffer>> {
@@ -308,9 +399,11 @@ fn hide_window(w: WebviewWindow) {
     let _ = w.emit_to(w.label(), "visibility", false);
 }
 #[tauri::command]
-fn quit_app(app: AppHandle, c: State<'_, Ctl>) {
-    c.shutdown();
+async fn quit_app(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
+    let ctl = c.inner().clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || ctl.shutdown()).await;
     app.exit(0);
+    Ok(())
 }
 
 /// 安装/修复核心服务: UAC prompt + wait, off the UI thread.
@@ -416,13 +509,19 @@ fn toggle_tray(app: &AppHandle, icon: tauri::Rect) {
         if y < my {
             y = iy + ih + 8.0; // taskbar at the top
         }
-        x = x.clamp(mx + 8.0, mx + mw - size.width as f64 - 8.0);
-        y = y.clamp(my + 8.0, my + mh - size.height as f64 - 8.0);
+        x = clamp_tray_axis(x, mx, mw, size.width as f64);
+        y = clamp_tray_axis(y, my, mh, size.height as f64);
     }
     let _ = w.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
     let _ = w.show();
     let _ = w.set_focus();
     let _ = w.emit_to(w.label(), "visibility", true);
+}
+
+fn clamp_tray_axis(pos: f64, origin: f64, monitor_size: f64, window_size: f64) -> f64 {
+    let near_edge = origin + 8.0;
+    let far_edge = origin + monitor_size - window_size - 8.0;
+    pos.clamp(near_edge, far_edge.max(near_edge))
 }
 
 fn paths(app: &AppHandle) -> Paths {
@@ -468,6 +567,14 @@ fn spawn_handoff(app: AppHandle) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The clipboard reader must exit before taking the UI's single-instance lock.
+    #[cfg(windows)]
+    if args.len() == 1 && args[0] == ofvpn_client::platform::CLIPBOARD_READER_ARG {
+        if ofvpn_client::platform::write_clipboard_reader_reply().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let start_in_tray = args.iter().any(|a| a == "--tray");
     // `clash://install-config?url=…` from a provider's page, or `ofvpn://…`.
     let link = args.iter().find(|a| ofvpn_client::deeplink::looks_like(a)).cloned();
@@ -581,8 +688,11 @@ fn main() {
             app.manage(ctl);
             chrome::install(&handle, &theme, &style);
 
-            let open = MenuItem::with_id(app, "open", "打开 ofVPN", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出（断开连接）", true, None::<&str>)?;
+            let lang = st.get("language").and_then(Value::as_str).unwrap_or("system");
+            let (open_lbl, quit_lbl) = tray_labels(lang);
+            let open = MenuItem::with_id(app, "open", open_lbl, true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
+            app.manage(TrayMenuItems { open: open.clone(), quit: quit.clone() });
             let menu = Menu::with_items(app, &[&open, &quit])?;
             TrayIconBuilder::with_id("ofvpn")
                 .icon(app.default_window_icon().cloned().ok_or("no icon")?)
@@ -619,6 +729,12 @@ fn main() {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }
+                // 开机静默启动后延迟 2 秒按历史记录单次尝试恢复连接（需用户显式开启）
+                let ctl_boot = app.state::<Ctl>().inner().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let _ = ctl_boot.auto_connect_on_startup();
+                });
             }
             Ok(())
         })
@@ -643,4 +759,22 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running ofVPN");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_tray_axis;
+
+    #[test]
+    fn tray_larger_than_its_monitor_anchors_to_the_near_edge() {
+        assert_eq!(clamp_tray_axis(500.0, 0.0, 768.0, 840.0), 8.0);
+        assert_eq!(clamp_tray_axis(500.0, -1200.0, 540.0, 540.0), -1192.0);
+    }
+
+    #[test]
+    fn tray_that_fits_is_clamped_within_monitor_margins() {
+        assert_eq!(clamp_tray_axis(500.0, 0.0, 1080.0, 840.0), 232.0);
+        assert_eq!(clamp_tray_axis(-100.0, 0.0, 1080.0, 840.0), 8.0);
+        assert_eq!(clamp_tray_axis(100.0, 0.0, 1080.0, 840.0), 100.0);
+    }
 }

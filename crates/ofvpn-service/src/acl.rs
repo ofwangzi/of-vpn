@@ -374,8 +374,13 @@ mod win {
     }
 
     unsafe fn set_tree(p: &Path, skip: &Path, owner: PSID, dacl: *mut ACL) -> Result<(), String> {
-        if p == skip {
+        if p.to_string_lossy().eq_ignore_ascii_case(&skip.to_string_lossy()) {
             return Ok(());
+        }
+        // 先检查符号链接/联接点，拒绝后再修改安全描述符，防止 SetNamedSecurityInfoW 跟随链接改写外部目标权限。
+        let meta = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("{}: links / junctions are not allowed in the install dir", p.display()));
         }
         let rc = SetNamedSecurityInfoW(
             wide_path(p).as_ptr(),
@@ -389,8 +394,7 @@ mod win {
         if rc != ERROR_SUCCESS {
             return Err(format!("{}: cannot set permissions ({rc})", p.display()));
         }
-        let meta = std::fs::symlink_metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        if meta.is_dir() {
             for e in std::fs::read_dir(p).map_err(|e| format!("{}: {e}", p.display()))? {
                 let e = e.map_err(|e| format!("{}: {e}", p.display()))?;
                 set_tree(&e.path(), skip, owner, dacl)?;

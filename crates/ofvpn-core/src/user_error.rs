@@ -48,6 +48,9 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec {
         code: "NO_AUTO_LINE", msg: "没有可以自动选择的线路。请手动选一条，或者在订阅里打开『参与自动选择』"
     },
+    ErrorSpec {
+        code: "NO_AUTO_LINES", msg: "当前没有可自动选择的安全线路，请手动选择"
+    },
     ErrorSpec { code: "CORE_TOO_OLD", msg: "需要更新 ofVPN 才能用这条线路" },
     ErrorSpec {
         code: "KILLSWITCH_AUDIT", msg: "安全检查没通过，为了保护你没有连接。请更新或重新安装 ofVPN"
@@ -135,6 +138,14 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "EMPTY_INPUT", msg: "请先粘贴订阅链接或线路链接" },
     ErrorSpec { code: "NO_OWN_SUB", msg: "请先导入自己的 ofVPN 订阅" },
     ErrorSpec { code: "ISP_INPUT", msg: "请把地址和端口填完整" },
+    ErrorSpec { code: "ISP_EXIT_NODE_MISSING", msg: "请先选择一条订阅线路作为链式出口" },
+    ErrorSpec { code: "ISP_EXIT_NODE_UNAVAILABLE", msg: "所选出口线路不存在或所属订阅已停用" },
+    ErrorSpec { code: "ISP_ENTRY_GROUP_MISSING", msg: "所选入口策略组不存在" },
+    ErrorSpec { code: "ISP_SCOPE_NO_OWN", msg: "当前没有已启用的自建订阅，请将作用范围切换为「指定订阅」或「全部线路」" },
+    ErrorSpec { code: "ISP_SCOPE_NO_SOURCES", msg: "请至少选择一个已启用的入口订阅来源" },
+    ErrorSpec { code: "ISP_SCOPE_NO_ENABLED", msg: "请先导入并启用至少一个订阅来源" },
+    ErrorSpec { code: "TEST_BUSY", msg: "正在测速，请等待完成或先取消" },
+    ErrorSpec { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表" },
     ErrorSpec { code: "CF_EMPTY", msg: "没有测到能用的地址，请检查网络后再试" },
     ErrorSpec { code: "SWITCH_FAILED", msg: "没能换到这条线路，它这次用不了" },
     ErrorSpec { code: "NOT_CONNECTED", msg: "还没有连接。连接后才能看这台电脑上的连接" },

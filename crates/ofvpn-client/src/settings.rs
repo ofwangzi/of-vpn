@@ -13,7 +13,17 @@ use std::path::Path;
 #[serde(rename_all = "camelCase", default)]
 pub struct IspSettings {
     pub enabled: bool,
-    /// "socks" | "http"
+    /// 出口方式："server"（手动 SOCKS5/HTTP 服务器）| "node"（订阅线路链式出口）
+    pub exit_kind: String,
+    /// 当 `exit_kind == "node"` 时的出口线路名称
+    pub exit_node: Option<String>,
+    /// 入口作用范围："own"（仅自建）| "sources"（指定订阅来源）| "all"（全部线路）
+    pub scope: String,
+    /// 当 `scope == "sources"` 时生效的入口订阅来源 ID 列表
+    pub entry_sources: Vec<String>,
+    /// 可选：指定入口策略组 ID（留空时走默认入口集合 `proxy`）
+    pub entry_group: Option<String>,
+    /// "socks" | "http"（`exit_kind == "server"` 时有效）
     pub protocol: String,
     pub server: String,
     pub port: u16,
@@ -24,6 +34,11 @@ impl Default for IspSettings {
     fn default() -> Self {
         IspSettings {
             enabled: false,
+            exit_kind: "server".into(),
+            exit_node: None,
+            scope: "own".into(),
+            entry_sources: Vec::new(),
+            entry_group: None,
             protocol: "socks".into(),
             server: String::new(),
             port: 1080,
@@ -256,11 +271,20 @@ pub struct Settings {
     /// "classic" (Apple 风格，默认) | "win11" (Windows 11) — 窗口与控件风格语言，支持随时切换。
     #[serde(default = "default_ui_style")]
     pub ui_style: String,
+    /// 界面语言："system"（默认，跟随系统）| "zh-CN" | "en"
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Upload optimized IPs to the subscription service. Default OFF.
     pub sync_sub: bool,
     /// "off" | "daily" | "weekly"
     pub schedule: String,
     pub autostart: bool,
+    /// 开机静默启动时是否按历史记录自动连回上次连接成功的线路（默认关闭，需用户显式开启）。
+    #[serde(default)]
+    pub auto_connect_on_start: bool,
+    /// 最近一次真实连接成功的线路名（由后端自动记录，仅用于开机按历史恢复，不可由 UI 直接 patch）。
+    #[serde(default)]
+    pub last_connected_line: Option<String>,
     pub isp: IspSettings,
     /// "auto" | "none" | "only"
     pub cf_mode: String,
@@ -319,6 +343,7 @@ pub struct Settings {
 }
 
 fn default_ui_style() -> String { "classic".into() }
+fn default_language() -> String { "system".into() }
 fn default_node_dns_fallback() -> String { "ask".into() }
 fn default_node_test_fallback() -> String { DEFAULT_NODE_TEST_FALLBACK.into() }
 fn default_auto_check_update() -> bool { true }
@@ -330,9 +355,12 @@ impl Default for Settings {
             theme: "system".into(),
             theme_schedule: ThemeSchedule::default(),
             ui_style: "classic".into(),
+            language: "system".into(),
             sync_sub: false,
             schedule: "weekly".into(),
             autostart: false,
+            auto_connect_on_start: false,
+            last_connected_line: None,
             isp: IspSettings::default(),
             cf_mode: "auto".into(),
             cf_names: Vec::new(),
@@ -361,7 +389,7 @@ impl Default for Settings {
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "themeSchedule", "uiStyle", "syncSub", "schedule", "autostart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion"];
+    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -409,6 +437,9 @@ impl Settings {
         self.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
         if self.ui_style != "classic" && self.ui_style != "win11" {
             self.ui_style = "classic".into();
+        }
+        if !["system", "zh-CN", "en"].contains(&self.language.as_str()) {
+            self.language = "system".into();
         }
         if !["ask", "allow", "never"].contains(&self.node_dns_fallback.as_str()) {
             self.node_dns_fallback = "ask".into();
@@ -458,6 +489,22 @@ impl Settings {
         if self.theme_schedule.city.as_deref().is_some_and(|s| s.trim().is_empty()) {
             self.theme_schedule.city = None;
         }
+        if self.last_connected_line.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.last_connected_line = None;
+        }
+        if !["server", "node"].contains(&self.isp.exit_kind.as_str()) {
+            self.isp.exit_kind = "server".into();
+        }
+        if !["own", "sources", "all"].contains(&self.isp.scope.as_str()) {
+            self.isp.scope = "own".into();
+        }
+        if self.isp.exit_node.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.isp.exit_node = None;
+        }
+        if self.isp.entry_group.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            self.isp.entry_group = None;
+        }
+        self.isp.entry_sources.retain(|s| !s.trim().is_empty());
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -513,6 +560,9 @@ impl Settings {
         }
         if !["win11", "classic"].contains(&s.ui_style.as_str()) {
             return Err("bad uiStyle".into());
+        }
+        if !["system", "zh-CN", "en"].contains(&s.language.as_str()) {
+            return Err("bad language".into());
         }
         if !["off", "daily", "weekly"].contains(&s.schedule.as_str()) {
             return Err("bad schedule".into());
@@ -656,6 +706,14 @@ mod tests {
         assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert_eq!(no_style.ui_style, "classic");
+        assert_eq!(no_style.language, "system");
+        let p_en = s.patched(&json!({"language": "en"})).unwrap();
+        assert_eq!(p_en.language, "en");
+        let p_zh = s.patched(&json!({"language": "zh-CN"})).unwrap();
+        assert_eq!(p_zh.language, "zh-CN");
+        assert!(s.patched(&json!({"language": "fr"})).is_err());
+        let bad_lang = Settings::from_value(json!({"language": "invalid"}));
+        assert_eq!(bad_lang.language, "system");
     }
 
     #[test]

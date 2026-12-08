@@ -153,6 +153,38 @@ pub fn verify_manifest_signature(
         .map_err(|_| "Ed25519 signature verification failed".to_string())
 }
 
+/// 手动跟踪有限次数的安全重定向，禁止由 `https://` 降级跳转到 `http://` 或非回环明文地址。
+fn get_checked(
+    agent: &ureq::Agent,
+    raw_url: &str,
+    allow_http_loopback: bool,
+) -> Result<ureq::Response, String> {
+    validate_download_url(raw_url, allow_http_loopback)?;
+    let mut current = url::Url::parse(raw_url.trim()).map_err(|_| "invalid update URL".to_string())?;
+    for hop in 0..=5 {
+        let resp = agent.get(current.as_str()).call().map_err(|e| format!("{e}"))?;
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            if hop == 5 {
+                return Err("too many redirects".into());
+            }
+            let loc = resp
+                .header("location")
+                .ok_or_else(|| format!("redirect HTTP {} missing Location header", resp.status()))?;
+            let next = current
+                .join(loc.trim())
+                .map_err(|_| "redirect URL is malformed".to_string())?;
+            validate_download_url(next.as_str(), allow_http_loopback)?;
+            if current.scheme() == "https" && next.scheme() != "https" {
+                return Err("redirect downgrade from https to non-https is forbidden".into());
+            }
+            current = next;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("too many redirects".into())
+}
+
 /// 按序轮询更新源列表，首个拉取且通过 Ed25519 验签的清单即返回。
 pub fn fetch_manifest(
     agent: &ureq::Agent,
@@ -165,11 +197,7 @@ pub fn fetch_manifest(
     }
     let mut last_err = String::from("no update endpoint succeeded");
     for ep in endpoints {
-        if let Err(e) = validate_download_url(ep, allow_http_loopback) {
-            last_err = format!("{ep}: {e}");
-            continue;
-        }
-        let resp = match agent.get(ep).call() {
+        let resp = match get_checked(agent, ep, allow_http_loopback) {
             Ok(r) => r,
             Err(e) => {
                 last_err = format!("{ep}: {e}");
@@ -204,13 +232,26 @@ pub fn fetch_manifest(
     Err(last_err)
 }
 
-/// 验证落盘文件的精确字节长度与 SHA-256 摘要。
-pub fn verify_file_digest(path: &Path, expected_sha256: &str, expected_size: u64) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+/// 以只读共享锁打开本地安装包（Windows 下禁止写入、重命名与删除），消除校验后到 UAC 提权执行前的 TOCTOU 窗口。
+fn open_locked_installer(path: &Path) -> Result<std::fs::File, String> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0x1); // FILE_SHARE_READ: 允许 OS 映射执行，拒绝同权限进程写入/替换/删除
+    }
+    o.open(path).map_err(|e| format!("open {}: {e}", path.display()))
+}
+
+/// 通过已打开的锁定文件句柄校验精确字节长度与 SHA-256 摘要。
+fn verify_open_file_digest(f: &mut std::fs::File, path: &Path, expected_sha256: &str, expected_size: u64) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let meta = f.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?;
     if !meta.is_file() || meta.len() != expected_size {
         return Err(format!("size mismatch: got {}, want {expected_size}", meta.len()));
     }
-    let mut f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.seek(SeekFrom::Start(0)).map_err(|e| format!("seek {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -225,6 +266,12 @@ pub fn verify_file_digest(path: &Path, expected_sha256: &str, expected_size: u64
         return Err("sha256 mismatch".into());
     }
     Ok(())
+}
+
+/// 验证落盘文件的精确字节长度与 SHA-256 摘要。
+pub fn verify_file_digest(path: &Path, expected_sha256: &str, expected_size: u64) -> Result<(), String> {
+    let mut f = open_locked_installer(path)?;
+    verify_open_file_digest(&mut f, path, expected_sha256, expected_size)
 }
 
 pub fn installer_filename(version: &str) -> String {
@@ -265,11 +312,7 @@ pub fn download_and_verify(
             let _ = std::fs::remove_file(&part_path);
             return Err("cancelled".into());
         }
-        if let Err(e) = validate_download_url(&url, allow_http_loopback) {
-            last_err = e;
-            continue;
-        }
-        let resp = match agent.get(&url).call() {
+        let resp = match get_checked(agent, &url, allow_http_loopback) {
             Ok(r) => r,
             Err(e) => {
                 last_err = format!("request failed: {e}");
@@ -351,6 +394,20 @@ pub fn download_and_verify(
     Err(last_err)
 }
 
+/// 在提权拉起安装程序前的最后一道防线：同时复验清单签名与本地磁盘文件的 SHA-256，
+/// 并返回持有的只读共享锁句柄（Windows 下在启动子进程完成前保持打开以杜绝 TOCTOU 替换）。
+pub fn verify_and_lock_installer_before_exec(
+    path: &Path,
+    manifest: &UpdateManifest,
+    pubkey_hex: &str,
+    allow_http_loopback: bool,
+) -> Result<std::fs::File, String> {
+    verify_manifest_signature(manifest, pubkey_hex, allow_http_loopback)?;
+    let mut f = open_locked_installer(path)?;
+    verify_open_file_digest(&mut f, path, &manifest.sha256, manifest.size)?;
+    Ok(f)
+}
+
 /// 在提权拉起安装程序前的最后一道防线：同时复验清单签名与本地磁盘文件的 SHA-256。
 pub fn verify_installer_before_exec(
     path: &Path,
@@ -358,8 +415,7 @@ pub fn verify_installer_before_exec(
     pubkey_hex: &str,
     allow_http_loopback: bool,
 ) -> Result<(), String> {
-    verify_manifest_signature(manifest, pubkey_hex, allow_http_loopback)?;
-    verify_file_digest(path, &manifest.sha256, manifest.size)
+    verify_and_lock_installer_before_exec(path, manifest, pubkey_hex, allow_http_loopback).map(|_| ())
 }
 
 fn cleanup_old_files(dir: &Path, keep_name: &str) {
@@ -476,7 +532,7 @@ mod tests {
             }
         });
 
-        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build();
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).redirects(0).build();
         let endpoints = vec![
             format!("http://{addr}/missing.json"),
             format!("http://{addr}/latest.json"),
@@ -504,5 +560,45 @@ mod tests {
         let _ = std::net::TcpStream::connect(addr);
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_installer_handle_blocks_toctou_overwrite_until_released() {
+        let body = b"signed-installer-bytes-for-lock-test";
+        let (manifest, pub_hex) = test_sign([11u8; 32], "0.5.1", body, "https://github.com/ofwangzi/of-vpn/releases/download/v0.5.1/setup.exe");
+        let dir = std::env::temp_dir().join(format!("ofvpn-upd-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ofVPN_0.5.1_x64-setup.exe");
+        std::fs::write(&path, body).unwrap();
+
+        let locked = verify_and_lock_installer_before_exec(&path, &manifest, &pub_hex, false).unwrap();
+        // 持有锁定句柄期间，其他写入或替换尝试必须被 Windows 共享锁拒绝
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        drop(locked);
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_to_non_loopback_http_is_refused() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 302 Found\r\nLocation: http://evil.example/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).redirects(0).build();
+        let err = get_checked(&agent, &format!("http://{addr}/latest.json"), true).unwrap_err();
+        assert!(err.contains("forbidden"), "unexpected error: {err}");
+        let _ = srv.join();
     }
 }

@@ -165,10 +165,11 @@ impl Backup {
             ofvpn_core::traffic::validate_dns(&p.dns).map_err(|_| "备份的配置方案 DNS 无效".to_string())?;
             p.routing = ofvpn_core::rules::validate(&p.routing).map_err(|_| "备份的配置方案分流规则无效".to_string())?;
         }
-        // Runtime state, not configuration: the port of a core that is gone, and the hash of a
-        // clipboard prompt that belongs to this machine.
+        // 本机运行时状态不随备份迁移：旧内核监听端口、剪贴板去重哈希、上次连接线路与更新检查时间戳。
         settings.last_listen = None;
         settings.clipboard_seen = None;
+        settings.last_connected_line = None;
+        settings.last_update_check_at = None;
         let secrets: BackupSecrets = match obj.get("secrets") {
             None => BackupSecrets::default(),
             Some(v) => serde_json::from_value(v.clone()).map_err(|_| "备份密钥段损坏，未恢复任何内容".to_string())?,
@@ -246,6 +247,8 @@ mod tests {
         s.sources.push(SourceMeta { id: "t1".into(), name: "朋友的".into(), origin: "inline".into(), format: "links".into(), ..Default::default() });
         s.profiles.push(Profile { id: "p1".into(), name: "家里".into(), created_at: 5, ..Default::default() });
         s.last_listen = Some("127.0.0.1:51234".into());
+        s.last_connected_line = Some("东京 REALITY".into());
+        s.last_update_check_at = Some(1_794_743_160);
         s
     }
 
@@ -286,6 +289,8 @@ mod tests {
         let back = Backup::parse(&Backup::new(sample(), BackupSecrets::default()).to_json()).unwrap();
         assert_eq!(back.settings.last_listen, None);
         assert_eq!(back.settings.clipboard_seen, None);
+        assert_eq!(back.settings.last_connected_line, None);
+        assert_eq!(back.settings.last_update_check_at, None);
     }
 
     #[test]

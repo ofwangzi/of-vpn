@@ -1,29 +1,47 @@
-export const DOWN_COPY = '连接中断时，断开 ofVPN 可改用本地网络上网。';
+import { tr, trBackendText, trErrorCode } from './i18n';
+
+export const downCopy = () => tr('conn.downCopy');
 /** Sentinel for the automatic-selection row. Never sent as a line id. */
 export const AUTO_ID = '__auto__';
 
 const TECH = /parse error:|unsupported:|http error:|io error:|json error:|secret store error:|invalid input:|https?:\/\/|panicked/i;
 
-function msgOf(e: unknown): string | null {
-  if (!e || typeof e !== 'object' || !('msg' in e) || typeof (e as { msg: unknown }).msg !== 'string') return null;
-  const m = (e as { msg: string }).msg.trim();
-  return m || null;
+function parsedErrorOf(e: unknown): { code?: string; msg?: string } | null {
+  if (!e || typeof e !== 'object') return null;
+  const o = e as { code?: unknown; msg?: unknown };
+  const code = typeof o.code === 'string' && o.code.trim() ? o.code.trim() : undefined;
+  const msg = typeof o.msg === 'string' && o.msg.trim() ? o.msg.trim() : undefined;
+  return code || msg ? { code, msg } : null;
 }
 
-/** Toast / inline error text. Only the Chinese `msg` is shown. The fallback always says what to do next. */
-export function userMsg(e: unknown, fallback = '出了点问题，请再试一次；如果一直这样，可在「设置 → 诊断与日志」导出诊断报告'): string {
-  const direct = msgOf(e);
-  if (direct) return direct;
+function formatParsed(p: { code?: string; msg?: string }): string | null {
+  if (p.code) {
+    const byCode = trErrorCode(p.code);
+    if (byCode) return byCode;
+  }
+  return p.msg ? trBackendText(p.msg) : null;
+}
+
+/** Toast / inline error text. The fallback always says what to do next in the active locale. */
+export function userMsg(e: unknown, fallback = tr('err.default')): string {
+  const direct = parsedErrorOf(e);
+  if (direct) {
+    const out = formatParsed(direct);
+    if (out) return out;
+  }
   if (typeof e === 'string') {
     const m = e.trim();
     if (m.startsWith('{')) {
       try {
-        const parsed = msgOf(JSON.parse(m) as unknown);
-        if (parsed) return parsed;
+        const parsed = parsedErrorOf(JSON.parse(m) as unknown);
+        if (parsed) {
+          const out = formatParsed(parsed);
+          if (out) return out;
+        }
       } catch { /* not json */ }
     }
     // Tauri may surface `Display`, which is the Chinese sentence. Never pass a technical string through.
-    if (m && !TECH.test(m)) return m;
+    if (m && !TECH.test(m)) return trBackendText(m);
   }
   return fallback;
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CN_DNS, DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC, FIRST_CONNECT_NOTE, PROXY_ONLY_SHORT, PROXY_ONLY_WARNING, REMOTE_DNS, dnsSummary, validateCustomDns, validateDns, validatePort, validateProbeUrl, validateTraffic } from '../src/screens/trafficModel.ts';
+import { CN_DNS, DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC, FIRST_CONNECT_NOTE, PROXY_ONLY_SHORT, PROXY_ONLY_WARNING, REMOTE_DNS, dnsSummary, validateCustomDns, validateDns, validatePort, validateProbeUrl, validateTraffic, validateUploadBase } from '../src/screens/trafficModel.ts';
 
 test('P0-2 defaults: TUN, hijack and fake IP on', () => {
   assert.equal(DEFAULT_TRAFFIC.mode, 'tun');
@@ -56,4 +56,20 @@ test('probe fallback URL validates like the backend and empty means disabled', (
     assert.ok('error' in validateProbeUrl(bad), bad);
   }
   assert.match(DEFAULT_NODE_TEST_FALLBACK, /^https:\/\//);
+});
+
+test('validateUploadBase rejects whitespace/newlines and normalizes trailing slashes', () => {
+  assert.deepEqual(validateUploadBase(''), { url: '' });
+  assert.deepEqual(validateUploadBase('  https://sub.example.com///  '), { url: 'https://sub.example.com' });
+  assert.deepEqual(validateUploadBase('https://sub.example.com/api/'), { url: 'https://sub.example.com/api' });
+  for (const bad of [
+    'http://sub.example.com',
+    'https://sub.example.com/\nfoo',
+    'https://sub.example.com/with space',
+    'https://u:p@sub.example.com',
+    'https://sub.example.com?a=1',
+    'https://sub.example.com#hash',
+  ]) {
+    assert.ok('error' in validateUploadBase(bad), bad);
+  }
 });

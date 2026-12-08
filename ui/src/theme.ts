@@ -24,24 +24,24 @@ export interface Tok {
 const PALETTE: Record<'apple' | 'win11', Record<Mode, Tok>> = {
   apple: {
     light: {
-      bg: '#F3F2EC', sidebar: '#EBE9E2', surface: '#FFFFFF', elevated: '#FFFFFF',
-      text: '#161618', muted: '#58585E', faint: '#86868B',
-      accent: '#0D7E73', accentInk: '#FFFFFF',
-      ok: '#157A4B', bad: '#C42B27', warn: '#945B08', info: '#0066CC',
-      track: '#D8D6CE', trackOn: '#0D7E73', line: 'rgba(22,22,24,0.085)',
+      bg: '#F5F5F7', sidebar: '#ECEEF2', surface: '#FFFFFF', elevated: '#FFFFFF',
+      text: '#1D1D1F', muted: '#5C5C62', faint: '#6E6E74',
+      accent: '#3B82C4', accentInk: '#FFFFFF',
+      ok: '#2B7550', bad: '#AE3C38', warn: '#9E601D', info: '#26649E',
+      track: '#D6D8DF', trackOn: '#3B82C4', line: 'rgba(29,29,31,0.08)',
     },
     dark: {
-      bg: '#141518', sidebar: '#1B1D22', surface: '#22252B', elevated: '#2A2E36',
-      text: '#F5F5F7', muted: '#A9ABB3', faint: '#7E8088',
-      accent: '#38CDBB', accentInk: '#062522',
-      ok: '#4ADE9B', bad: '#F5817D', warn: '#F2B94B', info: '#64B5F6',
-      track: '#353942', trackOn: '#38CDBB', line: 'rgba(255,255,255,0.085)',
+      bg: '#161618', sidebar: '#1C1C1E', surface: '#202023', elevated: '#2C2C30',
+      text: '#F2F2F5', muted: '#B6B6BE', faint: '#A2A2AB',
+      accent: '#73B8F8', accentInk: '#050D17',
+      ok: '#68D39A', bad: '#F08A84', warn: '#E2A556', info: '#73B8F8',
+      track: '#34343A', trackOn: '#73B8F8', line: 'rgba(255,255,255,0.068)',
     },
   },
   win11: {
     light: {
       bg: '#F3F3F3', sidebar: '#EEEEEE', surface: '#FFFFFF', elevated: '#FFFFFF',
-      text: '#1A1A1A', muted: '#5C5C5C', faint: '#767676',
+      text: '#1A1A1A', muted: '#5C5C5C', faint: '#666666',
       accent: '#0067C0', accentInk: '#FFFFFF',
       ok: '#0F7B0F', bad: '#C42B1C', warn: '#9D5D00', info: '#0067C0',
       track: '#D1D1D1', trackOn: '#0067C0', line: 'rgba(0,0,0,0.075)',

@@ -1,30 +1,34 @@
 import { useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { validateUploadBase } from './trafficModel';
+import { trCfReason, trSourceName } from '../i18n';
 import { useApp } from '../store';
 import type { UiCfLine } from '../backend';
 import { MiniSwitch, UploadKeyField } from '../ui/Subs';
 import { ConnStatus } from '../ui/shared';
 import { PageHeader, SegmentedControl } from '../ui/kit';
+import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
 import { Panel, Row as SettingRow } from '../ui/Win';
 
-const fmtAgo = (secs: number | null): string => {
-  if (!secs) return '还没测过';
+import type { DictKey } from '../i18n';
+
+const fmtAgo = (secs: number | null, tr: (k: DictKey, v?: Record<string, string | number>) => string): string => {
+  if (!secs) return tr('home.notTested');
   const s = Math.max(0, Math.floor(Date.now() / 1000) - secs);
-  if (s < 60) return '刚刚';
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
-  return `${Math.floor(s / 86400)} 天前`;
+  if (s < 60) return tr('common.justNow');
+  if (s < 3600) return tr('common.minutesAgo', { n: Math.floor(s / 60) });
+  if (s < 86400) return tr('common.hoursAgo', { n: Math.floor(s / 3600) });
+  return tr('common.daysAgo', { n: Math.floor(s / 86400) });
 };
 const ms = (v: number) => (v >= 100 ? Math.round(v) : Math.round(v * 10) / 10);
 
 function IpList() {
-  const { cfIps, prevCfIps, t } = useApp();
+  const { cfIps, prevCfIps, t, tr } = useApp();
   const max = Math.max(50, ...cfIps.map(x => x.ms));
   return (
     <div className="flex flex-col gap-[8px]" data-testid="cf-ips">
       <div className="grid grid-cols-[18px_116px_1fr_60px_68px_48px] items-center gap-2 border-b border-[var(--line)] pb-1.5 text-[length:var(--fs-caption)] text-[var(--muted)]" aria-hidden="true">
-        <span>#</span><span>地址</span><span>相对耗时</span><span className="text-right">延迟</span><span className="text-right">带宽</span><span className="text-right">较上次</span>
+        <span>#</span><span>{tr('opt.colAddr')}</span><span>{tr('opt.colRel')}</span><span className="text-right">{tr('opt.colLatency')}</span><span className="text-right">{tr('opt.colBw')}</span><span className="text-right">{tr('opt.colDelta')}</span>
       </div>
       {cfIps.map((x, i) => {
         const prev = prevCfIps.find(p => p.ip === x.ip)?.ms;
@@ -32,14 +36,14 @@ function IpList() {
         return (
           <div key={x.ip} className="grid grid-cols-[18px_116px_1fr_60px_68px_48px] items-center gap-2 text-[length:var(--fs-caption)] leading-none">
             <span className={`tnum ${i === 0 ? 'font-semibold text-[var(--accent)]' : 'text-[var(--muted)]'}`}>{i + 1}</span>
-            <span className="mono tnum font-medium">{x.ip}</span>
+            <span className="tnum font-medium">{x.ip}</span>
             <span className="h-[6px] overflow-hidden rounded-full bg-[var(--sel)]">
               <span className="block h-full rounded-full" style={{ width: `${Math.min(100, (x.ms / max) * 100)}%`, background: i === 0 ? t.ok : 'var(--muted)' }} />
             </span>
             <span className={`tnum text-right ${i === 0 ? 'font-semibold text-[var(--ok)]' : ''}`}>{ms(x.ms)} ms</span>
             <span className="tnum text-right text-[var(--muted)]">{x.mbps ? `${ms(x.mbps)} Mbps` : '—'}</span>
             <span className={`tnum text-right ${d < 0 ? 'text-[var(--ok)]' : d > 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>
-              {prev === undefined ? '' : d === 0 ? '持平' : `${d > 0 ? '+' : ''}${ms(d)}`}
+              {prev === undefined ? '' : d === 0 ? tr('common.flat') : `${d > 0 ? '+' : ''}${ms(d)}`}
             </span>
           </div>
         );
@@ -50,6 +54,7 @@ function IpList() {
 
 /** 双向真实对比条：变快显示翡翠绿缩短段，变慢显示珊瑚红溢出段，绝不把变慢的线路画成全绿。 */
 function Row({ r, max }: { r: UiCfLine; max: number }) {
+  const { tr, locale } = useApp();
   const gain = r.baseMs !== null && r.bestMs !== null ? r.baseMs - r.bestMs : null;
   const pct = gain !== null && r.baseMs ? Math.round((gain / r.baseMs) * 100) : null;
   const slower = gain !== null && gain < 0;
@@ -62,26 +67,30 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
       <div className="min-w-0">
         <div className="flex items-center gap-1.5">
           <span className={`truncate text-[length:var(--fs-body)] font-medium ${r.capable ? '' : 'text-[var(--muted)]'}`}>{r.node}</span>
-          {r.sourceName && <span className="shrink-0 text-[length:var(--fs-caption)] text-[var(--muted)]">{r.sourceName}</span>}
-          {r.active && <span className="tag shrink-0 border-0 bg-[var(--ok-bg)] text-[var(--ok)]">已优选</span>}
+          {r.sourceName && <span className="shrink-0 text-[length:var(--fs-caption)] text-[var(--muted)]">{trSourceName(r.sourceName, locale)}</span>}
+          {r.active && <span className="tag shrink-0 border-0 bg-[var(--ok-bg)] text-[var(--ok)]">{tr('opt.tagOptimized')}</span>}
         </div>
-        <div className="mono mt-0.5 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={r.server}>{r.reason || r.server}</div>
+        <div className="tnum mt-0.5 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={r.server}>{r.reason ? trCfReason(r.reason, locale) : r.server}</div>
       </div>
 
       {r.active && r.baseMs !== null && r.bestMs !== null ? (
         <>
           <div className="tnum text-right text-[length:var(--fs-caption)] leading-tight">
             <div>{ms(r.baseMs)} → <span className="font-semibold text-[var(--text)]">{ms(r.bestMs)}</span> ms</div>
-            <div className={`mt-0.5 font-medium ${gain! > 0 ? 'text-[var(--ok)]' : gain! < 0 ? 'text-[var(--bad)]' : 'text-[var(--muted)]'}`}>
-              {gain! === 0 ? '持平' : `${gain! > 0 ? '快' : '慢'} ${ms(Math.abs(gain!))} ms`}
+            <div className={`mt-0.5 font-medium ${gain! > 0 ? 'text-[var(--ok)]' : gain! < 0 ? 'text-[var(--warn)]' : 'text-[var(--muted)]'}`}>
+              {gain! === 0 ? tr('common.flat') : gain! > 0 ? tr('common.faster', { ms: ms(Math.abs(gain!)) }) : tr('common.slower', { ms: ms(Math.abs(gain!)) })}
               {pct !== null && gain !== 0 ? ` · ${Math.abs(pct)}%` : ''}
             </div>
           </div>
           <span className="relative block h-[6px] overflow-hidden rounded-full bg-[var(--sel)]" title={`${r.bestIp ?? ''}`}>
             {slower ? (
               <>
-                <span className="absolute inset-y-0 left-0 rounded-full bg-[var(--bad)]" style={{ width: `${bestW}%` }} />
-                <span className="absolute inset-y-0 left-0 rounded-l-full bg-[var(--muted)] opacity-55" style={{ width: `${baseW}%` }} />
+                {/* 原延迟基线用与加速行同源的中性灰，仅在右端独立用温和琥珀色标出退步增量（不叠色不发脏） */}
+                <span className="absolute inset-y-0 left-0 rounded-l-full bg-[var(--muted)] opacity-40" style={{ width: `${baseW}%` }} />
+                <span
+                  className="absolute inset-y-0 rounded-r-full bg-[var(--warn)]"
+                  style={{ left: `${baseW}%`, width: `${Math.max(2, bestW - baseW)}%` }}
+                />
               </>
             ) : (
               <>
@@ -95,7 +104,7 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
         <>
           <div className="tnum text-right text-[length:var(--fs-caption)] text-[var(--muted)]">{r.baseMs !== null ? `${ms(r.baseMs)} ms` : '—'}</div>
           <div className="text-[length:var(--fs-caption)] text-[var(--muted)]">
-            {r.capable ? '还没测过这条线路的对比' : '不会生成「-优选」副本'}
+            {r.capable ? tr('opt.notCompared') : tr('opt.notSupported')}
           </div>
         </>
       )}
@@ -104,18 +113,27 @@ function Row({ r, max }: { r: UiCfLine; max: number }) {
 }
 
 export default function Optimize() {
-  const { cfLines, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, testProgress, nodeTest, conn, appliedMode, traffic, rCtrl, t, schedule, setSchedule, syncSub, setSyncSub, hasUploadKey, toast, uploadBase, saveUploadBase } = useApp();
+  const { cfLines, cfTestedAt, cfIps, cfMode, setCfMode, runTest, cancelTest, test, testProgress, nodeTest, conn, appliedMode, traffic, rCtrl, t, schedule, setSchedule, syncSub, setSyncSub, hasUploadKey, toast, uploadBase, saveUploadBase, tr, locale } = useApp();
   const usingTun = conn !== 'off' && (appliedMode ? appliedMode !== 'proxy' : traffic.mode !== 'proxy');
   const [upDraft, setUpDraft] = useState<string | null>(null);
   const [upErr, setUpErr] = useState<string | null>(null);
+  const [upSaving, setUpSaving] = useState(false);
   const upValue = upDraft ?? uploadBase;
+  const upUnchanged = upValue.trim() === uploadBase.trim();
   const saveUpBase = async () => {
-    const v = validateUploadBase(upValue);
+    if (upSaving || upUnchanged) return;
+    const submitted = upValue;
+    const v = validateUploadBase(submitted);
     if ('error' in v) { setUpErr(v.error); return; }
     setUpErr(null);
-    if (await saveUploadBase(v.url)) {
-      setUpDraft(null);
-      toast({ title: '写回地址已保存', description: v.url ? '测速后会向该地址上传前 5 个 IP' : '写回已关闭', tone: 'ok' });
+    setUpSaving(true);
+    try {
+      if (await saveUploadBase(v.url)) {
+        setUpDraft(cur => (cur === submitted ? null : cur));
+        toast({ title: tr('opt.syncBaseSaved'), description: v.url ? tr('opt.syncBaseSavedOn') : tr('opt.syncBaseSavedOff'), tone: 'ok' });
+      }
+    } finally {
+      setUpSaving(false);
     }
   };
   const active = cfLines.filter(l => l.active);
@@ -123,7 +141,7 @@ export default function Optimize() {
     const m = new Map<string, string[]>();
     for (const r of cfLines) {
       if (r.capable) continue;
-      const k = r.reason || '这条线路不会多出「-优选」副本';
+      const k = r.reason ? trCfReason(r.reason, locale) : tr('opt.unsupportedDefault');
       const arr = m.get(k) ?? [];
       arr.push(r.node);
       m.set(k, arr);
@@ -137,73 +155,78 @@ export default function Optimize() {
   const avgPct = measured.length
     ? Math.round(measured.reduce((a, l) => a + (l.baseMs ? (1 - (l.bestMs ?? 0) / l.baseMs) : 0), 0) / measured.length * 100)
     : null;
-  const schedLabel = schedule === 'daily' ? '每天测速' : schedule === 'weekly' ? '每周测速' : '不定时测速';
+  const schedLabel = schedule === 'daily' ? tr('opt.schedDaily') : schedule === 'weekly' ? tr('opt.schedWeekly') : tr('opt.schedOff');
 
   return (
-    <div className="flex flex-col gap-[var(--sp-4)] pb-4">
+    <div className="page-grid">
       <ConnStatus />
       <PageHeader
-        title="优选 IP"
-        subtitle={`测速并挑选 Cloudflare 官方优选地址 · 上次测速 ${fmtAgo(cfTestedAt)}`}
+        title={tr('opt.title')}
+        subtitle={tr('opt.subtitle', { ago: fmtAgo(cfTestedAt, tr) })}
         actions={
           <>
             {test === 'running' && testProgress && (
               <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-progress">
-                {testProgress.stage === 'nodes' ? `线路延迟 ${testProgress.done}/${testProgress.total}`
-                  : testProgress.stage === 'latency' ? `地址段握手 ${testProgress.done}/${testProgress.total}`
-                  : `下载排名 ${testProgress.done}/${testProgress.total}`}
+                {testProgress.stage === 'nodes' ? tr('opt.stageNodes', { done: testProgress.done, total: testProgress.total })
+                  : testProgress.stage === 'latency' ? tr('opt.stageLatency', { done: testProgress.done, total: testProgress.total })
+                  : tr('opt.stageDownload', { done: testProgress.done, total: testProgress.total })}
               </span>
             )}
-            <button type="button" onClick={test === 'running' ? cancelTest : runTest} disabled={nodeTest !== null}
-              className={`${test === 'running' ? 'btn' : 'btn-accent'} disabled:cursor-not-allowed disabled:opacity-50`} data-testid="cf-run">
-              {nodeTest ? '线路测速中' : test === 'running' ? '取消测速' : '立即测速'}
-            </button>
+            <LiquidActionButton
+              state={test === 'running' ? 'pending' : 'idle'}
+              onAction={test === 'running' ? cancelTest : runTest}
+              disabled={nodeTest !== null}
+              pendingLabel={tr('opt.cancelSpeed')}
+              data-testid="cf-run"
+            >
+              {nodeTest ? tr('opt.nodeTesting') : tr('opt.runSpeed')}
+            </LiquidActionButton>
           </>
         }
       />
 
-      <Panel title={`选中的地址 · 前 ${Math.max(cfIps.length, 5)}`} right={
+      <Panel title={tr('opt.selectedTitle', { count: Math.max(cfIps.length, 5) })} right={
         <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">
-          {cfMode === 'none' ? '优选已关闭' : '按本次下载测试结果排序'}
+          {cfMode === 'none' ? tr('opt.offNote') : tr('opt.sortedNote')}
         </span>
       }>
         {cfIps.length ? <IpList /> : (
           <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-empty">
-            还没有测过。点「立即测速」，会在 Cloudflare 官方地址段里挑 5 个最快的地址。
+            {tr('opt.emptyIps')}
           </div>
         )}
         <div className="mt-3 border-t border-[var(--line)] pt-2.5 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-          为符合条件的自建线路生成本地优选副本，原始线路始终保留。
+          {tr('opt.localCopyNote')}
           {usingTun && (
             <div className="mt-1 text-[var(--warn)]" data-testid="cf-tun-hint">
-              当前已开启虚拟网卡，如正在大流量下载，建议先断开再测以获得更稳结果。
+              {tr('opt.tunWarn')}
             </div>
           )}
         </div>
       </Panel>
 
-      <Panel title="线路收益对比" right={
+      <Panel title={tr('opt.gainTitle')} right={
         <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-summary">
-          {active.length} 条生效
-          {avgPct !== null ? avgPct === 0 ? ' · 平均耗时持平' : ` · 平均耗时${avgPct > 0 ? '减少' : '增加'} ${Math.abs(avgPct)}%` : ''}
+          {tr('opt.activeSummary', { count: active.length })}
+          {avgPct !== null ? avgPct === 0 ? tr('opt.avgFlat') : avgPct > 0 ? tr('opt.avgReduced', { pct: Math.abs(avgPct) }) : tr('opt.avgIncreased', { pct: Math.abs(avgPct) }) : ''}
         </span>
       }>
         {cfLines.length ? (
           <div>
-            {cfLines.filter(r => r.capable).map(r => <Row key={r.node} r={r} max={max} />)}
+            {cfLines.filter(r => r.capable).map((r, i) => <Row key={`${r.node}-${i}`} r={r} max={max} />)}
             {unsupportedGroups.length > 0 && (
               <details className="group mt-1 border-t border-[var(--line)] pt-2" data-testid="cf-unsupported">
                 <summary className="flex min-h-[28px] cursor-pointer items-center gap-1.5 text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
                   <svg aria-hidden="true" className="shrink-0 transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
                     <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
-                  还有 {cfLines.filter(r => !r.capable).length} 条线路不支持优选
+                  {tr('opt.unsupportedMore', { count: cfLines.filter(r => !r.capable).length })}
                 </summary>
                 <div className="mt-1.5 flex flex-col gap-2 pb-1">
                   {unsupportedGroups.map(([reason, names]) => (
                     <div key={reason} className="flex flex-col gap-0.5 text-[length:var(--fs-caption)] leading-snug">
                       <span className="text-[var(--muted)]">{reason}</span>
-                      <span className="text-[var(--text)] opacity-85">{names.join('、')}</span>
+                      <span className="text-[var(--text)] opacity-85">{names.join(', ')}</span>
                     </div>
                   ))}
                 </div>
@@ -212,76 +235,59 @@ export default function Optimize() {
           </div>
         ) : (
           <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-nolines">
-            自建订阅里还没有线路。导入订阅之后，这里会列出每条线路的适用情况与收益。
+            {tr('opt.noLines')}
           </div>
         )}
       </Panel>
 
-      <Panel title="生效范围">
-        <SettingRow label="对所有符合条件的线路生效" hint={measured.length > 0 ? `本次对比 ${measured.length} 条：${faster} 条变快，${slower} 条变慢。关闭后全部回退原始地址。` : '关掉之后，所有线路按原始地址连接，已测地址仍保留。'}>
-          <SegmentedControl<'auto' | 'none'> label="优选生效范围" value={cfMode === 'none' ? 'none' : 'auto'} onChange={setCfMode}
-            items={[{ value: 'auto', label: '自动' }, { value: 'none', label: '关闭' }]} />
+      <Panel title={tr('opt.scopeTitle')}>
+        <SettingRow label={tr('opt.scopeLabel')} hint={measured.length > 0 ? tr('opt.scopeMeasuredHint', { total: measured.length, faster, slower }) : tr('opt.scopeOffHint')}>
+          <SegmentedControl<'auto' | 'none'> label={tr('opt.scopeAria')} value={cfMode === 'none' ? 'none' : 'auto'} onChange={setCfMode}
+            items={[{ value: 'auto', label: tr('opt.modeAuto') }, { value: 'none', label: tr('opt.modeOff') }]} />
         </SettingRow>
       </Panel>
 
-      {/* 低频的定时测速与写回订阅收进可展开折叠卡，保持页面紧凑 */}
-      <details className="card group">
-        <summary className="flex cursor-pointer items-center justify-between gap-3 px-[var(--sp-4)] py-[var(--sp-3)]">
+      {/* 低频的定时测速与结果同步单独成卡，保持页面紧凑 */}
+      <div className="card">
+        <div className="flex items-center justify-between gap-3 px-[var(--sp-4)] py-[var(--sp-3)]">
           <span className="flex items-center gap-2 text-[length:var(--fs-body)] font-medium">
-            <svg aria-hidden="true" className="shrink-0 text-[var(--muted)] transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
-              <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            自动化与订阅写回
+            {tr('opt.syncTitle')}
           </span>
-          <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{schedLabel} · {syncSub ? '已开启写回' : '未开启写回'}</span>
-        </summary>
+          <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{schedLabel} · {syncSub ? tr('opt.syncOn') : tr('opt.syncOff')}</span>
+        </div>
         <div className="border-t border-[var(--line)] px-[var(--sp-4)] pb-[var(--sp-4)]">
-          <SettingRow label="定时测速" hint="定时在 Cloudflare 官方地址段中测速，更新本机优选结果。">
+          <SettingRow label={tr('opt.schedLabel')} hint={tr('opt.schedHint')}>
             <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={rCtrl} glideDuration={180} popDuration={160} rememberPosition align="right" menuWidth={140}
-              options={[{ value: 'off', label: '关闭' }, { value: 'daily', label: '每天' }, { value: 'weekly', label: '每周' }]}
-              accentColor={t.accent} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel="定时测速" />
+              options={[{ value: 'off', label: tr('opt.optOff') }, { value: 'daily', label: tr('opt.optDaily') }, { value: 'weekly', label: tr('opt.optWeekly') }]}
+              accentColor={t.accent} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel={tr('opt.schedLabel')} />
           </SettingRow>
-          <SettingRow label="上传优选结果" hint="开启后，测速成功会将前 5 个 IP 上传并写入自建订阅。">
-            <MiniSwitch checked={syncSub} label="上传优选结果" onChange={v => {
-              if (v && !uploadBase.trim()) { toast({ title: '还没有写回地址', description: '先在下面填写写回地址', tone: 'warn' }); return; }
-              if (v && !hasUploadKey) { toast({ title: '还没有上传密钥', description: '先在下面保存上传密钥', tone: 'warn' }); return; }
+          <SettingRow label={tr('opt.syncSwitchLabel')} hint={tr('opt.syncSwitchHint')}>
+            <MiniSwitch checked={syncSub} label={tr('opt.syncSwitchLabel')} onChange={v => {
+              if (v && !uploadBase.trim()) { toast({ title: tr('opt.noSyncBaseTitle'), description: tr('opt.noSyncBaseDesc'), tone: 'warn' }); return; }
+              if (v && !hasUploadKey) { toast({ title: tr('opt.noSyncKeyTitle'), description: tr('opt.noSyncKeyDesc'), tone: 'warn' }); return; }
               setSyncSub(v);
             }} />
           </SettingRow>
           <div className="border-t border-[var(--line)] py-2.5">
-            <span className="mb-1.5 block text-[length:var(--fs-body)] font-medium">写回地址</span>
+            <span className="mb-1.5 block text-[length:var(--fs-body)] font-medium">{tr('opt.syncBaseLabel')}</span>
             <div className="flex items-center gap-2">
-              <input data-testid="upload-base" value={upValue} onChange={e => { setUpDraft(e.target.value); setUpErr(null); }}
+              <input data-testid="upload-base" aria-label={tr('opt.syncBaseLabel')} inputMode="url" autoComplete="off" spellCheck={false} value={upValue} onChange={e => { setUpDraft(e.target.value); setUpErr(null); }}
                 onKeyDown={e => { if (e.key === 'Enter') void saveUpBase(); }}
                 placeholder="https://sub.example.com"
-                className="fld mono h-[32px] min-w-0 flex-1 px-2.5 text-[length:var(--fs-caption)] outline-none" />
+                className="fld mono h-[32px] min-w-0 flex-1 px-2.5 text-[length:var(--fs-caption)] outline-none placeholder:text-[var(--muted)]" />
               <button type="button" data-testid="upload-base-save" onClick={() => void saveUpBase()}
-                disabled={upValue.trim() === uploadBase.trim()} className="btn shrink-0 disabled:opacity-50">保存</button>
+                disabled={upSaving || upUnchanged} className="btn shrink-0 disabled:opacity-50">{upSaving ? tr('common.saving') : tr('common.save')}</button>
             </div>
             {upErr
               ? <p role="alert" className="mt-1 text-[length:var(--fs-caption)] text-[var(--bad)]">{upErr}</p>
-              : <p className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">测速成功后只把前 5 个 IP 发送到 <span className="mono">{upValue ? `${upValue.replace(/\/$/, '')}/upload` : '{写回地址}/upload'}</span>；不会改本机订阅。</p>}
+              : <p className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('opt.syncBaseNotePrefix')}<span className="mono">{upValue ? `${upValue.replace(/\/$/, '')}/upload` : `${tr('opt.syncBasePlaceholderToken')}/upload`}</span>{tr('opt.syncBaseNoteSuffix')}</p>}
           </div>
           <div className="border-t border-[var(--line)] pt-2.5">
-            <span className="mb-1.5 block text-[length:var(--fs-body)] font-medium">上传密钥</span>
+            <span className="mb-1.5 block text-[length:var(--fs-body)] font-medium">{tr('opt.syncKeyLabel')}</span>
             <UploadKeyField />
           </div>
         </div>
-      </details>
-
-      <details className="group px-0.5 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]" data-testid="cf-method">
-        <summary className="flex cursor-pointer items-center gap-1.5 hover:text-[var(--text)]">
-          <svg aria-hidden="true" className="shrink-0 transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          测试方法与适用线路说明
-        </summary>
-        <div className="mt-[8px] space-y-[6px] pl-4">
-          <p>本机直接测量 Cloudflare 官方地址的 TLS 握手耗时，再用小文件下载结果排序。测试结果会随当前网络变化。</p>
-          <p>仅支持以域名连接的 VLESS + TLS + WS/gRPC 线路；固定 IP、REALITY 和 Hysteria2 线路不适用。</p>
-          <p>线路对比使用原始地址和第 1 个优选地址的直连 443 端口 TLS 握手耗时；非 443 端口不参与对比。</p>
-        </div>
-      </details>
+      </div>
     </div>
   );
 }

@@ -72,7 +72,10 @@ export const api: Api = {
     // window-scoped listener: `visibility` is emitted to this window only; state/toast/traffic are broadcast
     let un: (() => void) | undefined;
     let dead = false;
-    win().listen(ev, e => cb(e.payload as never)).then(f => { if (dead) f(); else un = f; });
+    win().listen(ev, e => { if (!dead) cb(e.payload as never); }).then(
+      f => { if (dead) f(); else un = f; },
+      () => {},
+    );
     return () => { dead = true; un?.(); };
   },
 } as Api;

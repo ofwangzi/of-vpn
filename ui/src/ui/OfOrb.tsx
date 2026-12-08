@@ -3,6 +3,7 @@ import Orb from '../components/rb/Orb/Orb';
 import { useApp } from '../store';
 import type { Mode } from '../theme';
 import { Glass } from './Glass';
+import { computeTextInset } from './capsuleOptics';
 import { ORB, type OrbState, type useOrbSpeech } from './orbState';
 
 const _q = new URLSearchParams(location.search);
@@ -57,19 +58,20 @@ export function OrbBubble({ msg, compact = false, glass = false }: { msg: Return
   const color = shown.tone === 'bad' ? 'var(--bad)' : shown.tone === 'ok' ? 'var(--text)' : 'var(--muted)';
   const motion = { opacity: vis ? 1 : 0, transform: vis ? 'none' : 'translateY(4px) scale(0.97)', transformOrigin: 'bottom left' } as const;
   if (glass) {
-    // 浮在地图上的液态玻璃气泡（不放在玻璃胶囊里，避免玻璃叠玻璃）
+    // 浮在地图上的液态玻璃气泡（采用胶囊圆弧文字边距补偿，保证文字远离圆角拐角）
+    const padX = computeTextInset(34, 0.42);
     return (
       <div role="status" aria-live="polite" className="pg-anim transition-[opacity,transform] duration-200 ease-out" style={motion}>
-        <Glass w="fit-content" h="auto" r={uiStyle === "classic" ? 11 : 8} tint="regular" style={{ maxWidth: 360, minHeight: 34 }}>
+        <Glass w="fit-content" h="auto" r={uiStyle === "classic" ? 17 : 8} tint="regular" style={{ maxWidth: 360, minHeight: 34, padding: `6px ${padX}px` }}>
           {/* 完整显示整句，最多两行，不截断 */}
-          <span className="block px-1.5 py-0.5 text-[length:var(--fs-caption)] leading-[1.45] font-medium" style={{ color, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{shown.text}</span>
+          <span className="block text-[length:var(--fs-caption)] leading-[1.45] font-medium" style={{ color, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{shown.text}</span>
         </Glass>
       </div>
     );
   }
   return (
     <div role="status" aria-live="polite"
-      className={`pg-anim relative inline-flex max-w-full items-center border border-[var(--line2)] bg-[var(--elevated)] transition-[opacity,transform] duration-200 ease-out ${uiStyle === "classic" ? "rounded-[10px] rounded-tl-[4px] shadow-[0_6px_18px_-10px_rgba(0,0,0,0.35)]" : "rounded-[8px]"} ${compact ? 'px-2.5 py-1 text-[length:var(--fs-caption)]' : 'px-3 py-1.5 text-[length:var(--fs-caption)]'}`}
+      className={`pg-anim relative inline-flex max-w-full items-center border border-[var(--line2)] bg-[var(--elevated)] transition-[opacity,transform] duration-200 ease-out ${uiStyle === "classic" ? "rounded-[12px] rounded-tl-[4px] shadow-[0_6px_18px_-10px_rgba(0,0,0,0.35)]" : "rounded-[8px]"} ${compact ? 'px-2.5 py-1 text-[length:var(--fs-caption)]' : 'px-3 py-1.5 text-[length:var(--fs-caption)]'}`}
       style={{ ...motion, transformOrigin: 'top left', color }}>
       <span className="whitespace-normal">{shown.text}</span>
     </div>

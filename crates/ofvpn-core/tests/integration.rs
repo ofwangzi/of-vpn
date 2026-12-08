@@ -144,6 +144,7 @@ fn isp_exit_detours_via_proxy() {
         port: 1080,
         username: Some("u".into()),
         password: Some(Secret::new("fake")),
+        ..Default::default()
     });
     let g = generate(&r.nodes, &o).unwrap();
     let isp = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "isp-exit").unwrap();
@@ -235,9 +236,45 @@ fn third_party_policy() {
         port: 1080,
         username: None,
         password: None,
+        ..Default::default()
     });
-    let g = generate(&[own, t1], &o).unwrap();
+    let g = generate(&[own.clone(), t1.clone()], &o).unwrap();
     assert_eq!(g.node_tags, vec!["own"]);
+
+    // 作用范围 = all：第三方节点也可作为入口
+    o.isp_exit = Some(IspExit {
+        enabled: true,
+        scope: "all".into(),
+        protocol: "socks".into(),
+        server: "203.0.113.50".into(),
+        port: 1080,
+        ..Default::default()
+    });
+    let g_all = generate(&[own.clone(), t1.clone()], &o).unwrap();
+    assert_eq!(g_all.node_tags, vec!["own", "t1"]);
+    assert!(audit(&g_all.config).is_empty());
+
+    // 跨订阅链式代理：入口指定来源 src1，出口选另一个订阅的节点 t2（严防环路且通过审计）
+    let t2 = tp("trojan://pw@203.0.113.60:443#exit-b", "src2");
+    let mut o_chain = opts("1.14.4");
+    o_chain.auto_sources.insert("src1".into());
+    o_chain.node_sources.insert("t1".into(), "src1".into());
+    o_chain.node_sources.insert("exit-b".into(), "src2".into());
+    o_chain.isp_exit = Some(IspExit {
+        enabled: true,
+        exit_kind: "node".into(),
+        exit_node: Some("exit-b".into()),
+        scope: "sources".into(),
+        entry_sources: vec!["src1".into()],
+        ..Default::default()
+    });
+    let g_chain = generate(&[own, t1, t2], &o_chain).unwrap();
+    assert_eq!(g_chain.node_tags, vec!["t1"], "出口节点和未选来源不进入前置入口");
+    let exit_ob = g_chain.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "isp-exit").unwrap();
+    assert_eq!(exit_ob["type"], "trojan");
+    assert_eq!(exit_ob["detour"], "proxy");
+    assert_eq!(g_chain.config["route"]["final"], "isp-exit");
+    assert!(audit(&g_chain.config).is_empty(), "链式订阅出口必须通过 kill-switch 审计");
 }
 
 const PK: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
@@ -421,6 +458,7 @@ fn dns_goes_through_tunnel() {
         port: 1080,
         username: None,
         password: None,
+        ..Default::default()
     });
     for o in [opts("1.14.4"), o] {
         let g = generate(&r.nodes, &o).unwrap();
@@ -700,7 +738,7 @@ fn user_rules_and_global_mode() {
     // ISP exit: a 代理 rule follows the ISP exit like final does
     let mut o2 = opts("1.14.4");
     o2.routing = Routing { cn_direct: true, rules: vec![urule("b", Domain, "x.example", Proxy)], groups: Vec::new() };
-    o2.isp_exit = Some(IspExit { enabled: true, protocol: "socks".into(), server: "203.0.113.9".into(), port: 1080, username: None, password: None });
+    o2.isp_exit = Some(IspExit { enabled: true, protocol: "socks".into(), server: "203.0.113.9".into(), port: 1080, username: None, password: None, ..Default::default() });
     let g = generate(&r.nodes, &o2).unwrap();
     assert!(g.config["route"]["rules"].as_array().unwrap().contains(&json!({ "domain": ["x.example"], "outbound": "isp-exit" })));
     assert_eq!(g.config["route"]["final"], "isp-exit");
@@ -1348,4 +1386,33 @@ fn hy2_subscription_defaults_bandwidth_and_port_hopping_generate_clean_config() 
     assert_eq!(ob2["up_mbps"], 120);
     assert_eq!(ob2["down_mbps"], 500);
     assert_eq!(ob2["server_ports"], serde_json::json!(["20000:50000"]));
+}
+
+#[test]
+fn auto_policy_group_excludes_insecure_nodes_and_passes_audit() {
+    let mut nodes = parse_subscription(
+        "trojan://pw@203.0.113.10:443?sni=safe.example#Safe-Node\n\
+         trojan://pw@203.0.113.11:443?sni=bad.example&allowInsecure=1#Insecure-Node",
+    )
+    .unwrap()
+    .nodes;
+    for n in &mut nodes {
+        n.source = "third1".into();
+    }
+    let mut o = opts("1.14.7");
+    o.auto_sources.insert("third1".into());
+    o.insecure_sources.insert("third1".into());
+    o.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+        id: "ai".into(),
+        name: "AI Auto".into(),
+        kind: ofvpn_core::rules::GroupKind::Auto,
+        members: vec!["Safe-Node".into(), "Insecure-Node".into()],
+        manual_member: None,
+    });
+    let g = generate(&nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "自动策略组剔除不安全节点后必须通过断网保护审计: {:?}", audit(&g.config));
+    let grp = g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == "group-ai").unwrap();
+    let members: Vec<&str> = grp["outbounds"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(members, vec!["Safe-Node"]);
+    assert!(g.warnings.iter().any(|w| w.contains("Insecure-Node")));
 }
