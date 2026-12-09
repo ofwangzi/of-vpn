@@ -1082,8 +1082,9 @@ html.theme-switching * {
   .ctx-menu button:hover, .ctx-menu button[data-active] { background: var(--hover); }
   .fluent-tip { font-size: var(--fs-footnote); }
   .glass-toast [role=status] {
-    backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4);
-    box-shadow: inset 0 1px 0 var(--glass-sheen), var(--glass-shadow) !important;
+    border: 1px solid var(--line2);
+    backdrop-filter: blur(20px) saturate(1.4); -webkit-backdrop-filter: blur(20px) saturate(1.4);
+    box-shadow: inset 0 1px 0 var(--glass-sheen), var(--shadow-2) !important;
   }
 }
 
@@ -1177,8 +1178,11 @@ html[data-reduced-transparency="true"] {
 html[data-reduced-transparency="true"] :is(.glass-surface, .glass-surface-card, .tray-glass-bg, .apple-sidebar-glass, .apple-caption-glass, .opt-popover-glass, .dialog-panel, .nav-indicator, .glass-toast [role=status]) {
   backdrop-filter: none !important; -webkit-backdrop-filter: none !important;
 }
+html[data-reduced-transparency="true"] .glass-toast [role=status] {
+  background: var(--elevated) !important;
+}
 @media (prefers-reduced-transparency: reduce) {
-  html:not([data-reduced-transparency="false"]) :is(.glass-surface, .glass-surface-card, .tray-glass-bg, .apple-sidebar-glass, .apple-caption-glass, .dialog-panel) {
+  html:not([data-reduced-transparency="false"]) :is(.glass-surface, .glass-surface-card, .tray-glass-bg, .apple-sidebar-glass, .apple-caption-glass, .dialog-panel, .glass-toast [role=status]) {
     background: color-mix(in srgb, var(--surface) 97%, transparent);
     backdrop-filter: none !important; -webkit-backdrop-filter: none !important;
   }
@@ -1193,7 +1197,7 @@ html[data-reduced-transparency="true"] :is(.glass-surface, .glass-surface-card, 
     --ok-bg: Canvas; --bad-bg: Canvas; --warn-bg: Canvas; --sel: Highlight; --hover: Canvas; --track: Canvas;
     --thumb-off: CanvasText; --shadow: none;
   }
-  :is(.apple-sidebar-glass, .apple-caption-glass, .opt-popover-glass, .gl-popup-panel, .glass-surface, .glass-surface-card, .tray-glass-bg, .dialog-panel, .nav-indicator) {
+  :is(.apple-sidebar-glass, .apple-caption-glass, .opt-popover-glass, .gl-popup-panel, .glass-surface, .glass-surface-card, .tray-glass-bg, .dialog-panel, .nav-indicator, .glass-toast [role=status]) {
     backdrop-filter: none !important; -webkit-backdrop-filter: none !important; box-shadow: none !important; background: Canvas !important;
   }
   :is(.apple-sidebar-glass, .apple-caption-glass, .opt-popover-glass, .gl-popup-panel, [data-gs="trigger"], .btn, .btn-accent, .card, .fld, .search-pill, .ms-pill, .pill, .tag, .app-switch) {

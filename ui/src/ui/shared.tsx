@@ -207,7 +207,8 @@ export function Toasts({ width = 356, prompts = true }: { width?: number; prompt
             icon={x.tone === 'bad' ? <span style={{ color: t.bad }}><IWarn /></span> : x.tone === 'warn' ? <span style={{ color: t.warn }}><IWarn /></span> : undefined}
             /* 成功提示自动消失；警告与错误需要用户知道，留在原地直到手动关闭（HIG：避免自动消失的定时元素） */
             duration={x.tone === 'ok' ? 4000 : 0} fuse="bottom" slideMs={320} settleBounce={0.16} swipeDistance={40} pauseOnHover width={width} radius={win11 ? 8 : 16}
-            background={mode === 'dark' ? (win11 ? 'rgba(37,40,48,0.72)' : 'rgba(28,32,42,0.52)') : (win11 ? 'rgba(255,255,255,0.78)' : 'rgba(255,255,255,0.48)')} color={t.text} fuseColor={x.tone === 'bad' ? t.bad : x.tone === 'ok' ? t.ok : t.warn}
+            /* Toast 外层含位移动画与合成层，WebView2 下 backdrop-filter 可能失效，需使用高不透明度浮层底色确保文字绝不与底层卡片叠字 */
+            background={mode === 'dark' ? (win11 ? 'rgba(43,43,48,0.97)' : 'rgba(36,36,42,0.96)') : (win11 ? 'rgba(255,255,255,0.97)' : 'rgba(255,255,255,0.96)')} color={t.text} fuseColor={x.tone === 'bad' ? t.bad : x.tone === 'ok' ? t.ok : t.warn}
             closeButton onClose={() => dropToast(x.id)} />
         </div>
       ))}
