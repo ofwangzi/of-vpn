@@ -4,6 +4,16 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.5.1] - 2026-12-09
+
+### Security
+
+- **升级 Rust 传递依赖 `cookie`（`0.18.2` → `0.18.3`）。** 消除 GitHub Dependabot 告警 `CVE-2026-140014`（`GHSA-8wcq-xq25-7fhm`）。
+
+### Changed
+
+- 同步前端 Mock 预览与工作区版本至 `0.5.1` 并产出正式 Windows NSIS 安装包构建。
+
 ## [0.5.0] - 2026-12-09
 
 ### Added
