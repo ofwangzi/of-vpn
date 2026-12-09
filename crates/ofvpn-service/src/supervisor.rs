@@ -584,8 +584,10 @@ impl Supervisor {
                 }
             }
         };
-        // Switch cores WITHOUT disarming: the armed firewall keeps blocking meanwhile.
-        self.stop_core();
+        // Switch cores WITHOUT disarming: the armed firewall keeps blocking meanwhile, and
+        // `wanted` stays `was_wanted` so concurrent `Request::Status` probes never misreport
+        // a momentary kill-switch loss during a config reapply.
+        self.stop_core(was_wanted);
         let res = self.launch(&staged, version, pins);
         if res.is_ok() && !tun {
             // proxy only: drop the kill switch (and its crash marker), keep just the guard
@@ -818,7 +820,7 @@ impl Supervisor {
     pub fn stop(&self) -> CoreStatus {
         // One Start/Stop at a time (see `Supervisor::ops`).
         let _ops = self.ops.lock().unwrap();
-        let st = self.stop_core();
+        let st = self.stop_core(false);
         if let Err(e) = self.disarm() {
             let mut g = self.inner.lock().unwrap();
             g.status.wanted = true;
@@ -857,7 +859,9 @@ impl Supervisor {
 
     /// Stops only the core process; the firewall stays exactly as it is. Used when switching
     /// configs (the kill switch must keep blocking while the core is replaced).
-    fn stop_core(&self) -> CoreStatus {
+    /// Pass `keep_wanted = true` during a hot reload so concurrent status probes never observe
+    /// a transient `wanted == false` window and fire a false "protection lost" alert.
+    fn stop_core(&self, keep_wanted: bool) -> CoreStatus {
         let mut g = self.inner.lock().unwrap();
         g.generation += 1;
         if let Some(mut c) = g.child.take() {
@@ -866,7 +870,12 @@ impl Supervisor {
         }
         g.pins = None;
         let last_error = g.status.last_error.take();
-        g.status = CoreStatus { last_error, core_version: g.status.core_version.clone(), ..Default::default() };
+        g.status = CoreStatus {
+            wanted: keep_wanted,
+            last_error,
+            core_version: g.status.core_version.clone(),
+            ..Default::default()
+        };
         // Config contains node credentials: don't leave it on disk while stopped.
         let _ = std::fs::remove_file(self.config_path());
         g.status.clone()
@@ -1142,9 +1151,9 @@ mod tests {
         assert!(s2.restore_protection());
         assert!(s2.kill_switch_armed() && s2.status().wanted && s2.status().running);
         assert_eq!(s2.fw.lock().unwrap().armed(), s.fw.lock().unwrap().armed());
-        s.stop_core(); // the "crashed" process's core
+        s.stop_core(false); // the "crashed" process's core
                        // ...without a usable config: still re-armed and wanted (UI: down, blocked)
-        s2.stop_core();
+        s2.stop_core(false);
         let s3 = sup(dir.join("core-ok"));
         assert!(s3.restore_protection());
         assert!(s3.kill_switch_armed() && s3.status().wanted && !s3.status().running && s3.status().protected);
@@ -1219,6 +1228,39 @@ mod tests {
         assert!(s.status().running, "校验失败不应停掉旧核");
         s.stop();
         assert!(s.inner.lock().unwrap().pins.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_core_preserves_wanted_during_hot_switch() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-sup-hot-wanted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: dir.join("sing-box.exe"),
+            expected_sha256: "00".repeat(32),
+            work_dir: dir.clone(),
+            max_restarts: 0,
+            rules_dir: dir.clone(),
+            rule_sha256: vec![],
+            protected_dir: None,
+            owner_sid: None,
+        });
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.status.wanted = true;
+            g.status.running = true;
+        }
+        // 热替换内核期间保留 wanted = true，避免并发 probe_service 误报「断网保护已失效」
+        let during_reload = sup.stop_core(true);
+        assert!(during_reload.wanted, "热替换停旧核时 wanted 必须保持 true");
+        assert!(!during_reload.running);
+        assert!(sup.status().wanted);
+
+        // 显式断开时置 wanted = false
+        let after_stop = sup.stop_core(false);
+        assert!(!after_stop.wanted, "显式停核时 wanted 应清为 false");
+        assert!(!sup.status().wanted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
