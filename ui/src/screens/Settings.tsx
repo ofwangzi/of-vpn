@@ -8,6 +8,7 @@ import { SUN_CITY_PRESETS } from '../themeSchedule';
 import { StyleSwitch } from '../ui/fluent';
 import { PageHeader, Section, Row, SegmentedControl, Tabs, Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '../ui/kit';
 import { VersionStatus } from '../ui/Win';
+import { ReleaseNotes } from '../ui/ReleaseNotes';
 import { DEFAULT_NODE_TEST_FALLBACK, validateProbeUrl } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
@@ -177,7 +178,7 @@ function UpdateSectionRows() {
             </svg>
             {tr('settings.viewNotes', { ver: update.latestVersion ?? '' })}
           </summary>
-          <pre className="mt-2 whitespace-pre-wrap break-words rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] p-2.5 leading-relaxed text-[var(--text)]">{update.notes}</pre>
+          <ReleaseNotes notes={update.notes} locale={locale} />
         </details>
       )}
       <Row label={tr('settings.feedbackLabel')} hint={tr('settings.feedbackHint')}>
