@@ -12,7 +12,7 @@ import { ReleaseNotes } from '../ui/ReleaseNotes';
 import { DEFAULT_NODE_TEST_FALLBACK, validateProbeUrl } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
-import { DnsPanel, ServicePanel, TrafficPanel } from './TrafficPanels';
+import { DnsPanel, ServicePanel, SplitTunnelPanel, TrafficPanel } from './TrafficPanels';
 import Isp from './Isp';
 import AdvancedPanel from './Advanced';
 import Logs from './Logs';
@@ -358,6 +358,7 @@ export default function Settings() {
 
         {settingsSection === 'network' && <>
           <TrafficPanel />
+          <SplitTunnelPanel />
           <Isp embedded />
           <DnsPanel />
           <AdvancedPanel>
@@ -388,11 +389,11 @@ export default function Settings() {
           <Section title={tr('settings.resetTitle')} hint={tr('settings.resetHint')}>
             <Row label={tr('settings.resetConfigLabel')} hint={tr('settings.resetConfigHint')}>
               <HoldButton {...hb} doneLabel={tr('settings.resetConfigDone')} ariaLabel={tr('settings.resetConfigLabel')} holdHint={tr('settings.resetConfigHoldHint')}
-                onHold={async () => { if ((await resetConfig()) !== undefined) toast({ title: tr('settings.resetConfigToast'), description: tr('settings.resetConfigToastDesc'), tone: 'warn' }); }}>{tr('settings.resetConfigLabel')}</HoldButton>
+                onHold={async () => { if (await resetConfig()) toast({ title: tr('settings.resetConfigToast'), description: tr('settings.resetConfigToastDesc'), tone: 'warn' }); }}>{tr('settings.resetConfigLabel')}</HoldButton>
             </Row>
             <Row label={tr('settings.clearDataLabel')} hint={<span className="text-[var(--bad)]">{tr('settings.clearDataHint')}</span>}>
               <HoldButton {...hb} doneLabel={tr('settings.clearDataDone')} ariaLabel={tr('settings.clearDataLabel')} holdHint={tr('settings.clearDataHoldHint')}
-                onHold={async () => { if ((await clearLocalData()) !== undefined) toast({ title: tr('settings.clearDataToast'), description: tr('settings.clearDataToastDesc'), tone: 'warn' }); }}>{tr('settings.clearDataBtn')}</HoldButton>
+                onHold={async () => { if (await clearLocalData()) toast({ title: tr('settings.clearDataToast'), description: tr('settings.clearDataToastDesc'), tone: 'warn' }); }}>{tr('settings.clearDataBtn')}</HoldButton>
             </Row>
           </Section>
         </>}

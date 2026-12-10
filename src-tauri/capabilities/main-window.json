@@ -21,6 +21,7 @@
     "allow-export-diagnostics",
     "allow-save-profile",
     "allow-apply-profile",
+    "allow-apply-pending-reload",
     "allow-rename-profile",
     "allow-delete-profile",
     "allow-preview-import",

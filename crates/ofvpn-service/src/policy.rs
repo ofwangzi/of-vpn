@@ -34,6 +34,39 @@ fn resolver(parent: &Value, key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Restrict the two generated intersections. Child matchers carry no actions or nesting.
+fn logical_dns_rule(rule: &Value, split_dns: bool) -> Result<(), String> {
+    keys(rule, &["type", "mode", "rules", "action", "server", "rcode"], "dns.rule")?;
+    let [first, second] = array(rule, "rules")? else { return Err("expected two logical DNS matchers".into()) };
+    if rule["type"] != "logical" || rule["mode"] != "and" {
+        return Err("unsupported logical DNS rule".into());
+    }
+    let domain = &["domain", "domain_suffix", "domain_keyword"];
+    if rule["server"] == ofvpn_core::singbox::DNS_REMOTE {
+        keys(first, domain, "dns.rule.proxy")?;
+        keys(second, &["domain", "domain_suffix", "query_type"], "dns.rule.real_ip")?;
+        if rule["action"] == "route" && rule.get("rcode").is_none()
+            && first.as_object().is_some_and(|obj| obj.len() == 1)
+            && (second["domain"].is_array() || second["domain_suffix"].is_array())
+            && second["query_type"].as_array().is_some_and(|q| q.len() == 2 && q[0] == "A" && q[1] == "AAAA")
+        {
+            return Ok(());
+        }
+    } else if split_dns {
+        keys(first, &["domain_suffix"], "dns.rule.split_scope")?;
+        keys(second, domain, "dns.rule.split_match")?;
+        let route = rule["action"] == "route"
+            && rule["server"] == ofvpn_core::split_tunnel::DNS_TAG && rule.get("rcode").is_none();
+        let reject = rule["action"] == "predefined" && rule["rcode"] == "NXDOMAIN" && rule.get("server").is_none();
+        if (route || reject) && first["domain_suffix"].is_array()
+            && second.as_object().is_some_and(|obj| obj.len() == 1)
+        {
+            return Ok(());
+        }
+    }
+    Err("unsupported logical DNS rule".into())
+}
+
 pub fn validate(config: &Value) -> Result<(), String> {
     keys(config, &["log", "dns", "inbounds", "outbounds", "route", "experimental"], "$")?;
     optional(config, "log", &["level", "timestamp", "disabled"], "$")?;
@@ -46,7 +79,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
     optional(exp, "clash_api", &["external_controller", "secret", "access_control_allow_origin", "access_control_allow_private_network"], "$.experimental")?;
 
     for i in array(config, "inbounds")? {
-        keys(i, &["type", "tag", "interface_name", "address", "mtu", "auto_route", "strict_route", "stack", "listen", "listen_port"], "inbound")?;
+        keys(i, &["type", "tag", "interface_name", "address", "mtu", "auto_route", "strict_route", "stack", "listen", "listen_port", "route_address"], "inbound")?;
         if i["type"] == "tun" && i.get("interface_name").is_some_and(|n| n != "ofVPN") {
             return Err("tun interface_name must be ofVPN".into());
         }
@@ -55,7 +88,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
         keys(o, &["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "tls", "transport",
             "password", "username", "security", "alter_id", "method", "congestion_control", "udp_relay_mode", "obfs",
             "up_mbps", "down_mbps", "server_ports", "hop_interval",
-            "outbounds", "default", "interrupt_exist_connections", "url", "interval", "tolerance", "detour", "domain_resolver"], "outbound")?;
+            "outbounds", "default", "interrupt_exist_connections", "url", "interval", "tolerance", "detour", "domain_resolver", "bind_interface"], "outbound")?;
         resolver(o, "domain_resolver")?;
         optional(o, "tls", &["enabled", "server_name", "alpn", "insecure", "utls", "reality", "certificate_public_key_sha256", "certificate_sha256"], "outbound")?;
         let tls = &o["tls"];
@@ -67,11 +100,17 @@ pub fn validate(config: &Value) -> Result<(), String> {
     }
 
     optional(config, "dns", &["servers", "rules", "final"], "$")?;
-    for s in array(&config["dns"], "servers")? {
-        keys(s, &["type", "tag", "server", "server_port", "path", "detour", "inet4_range", "inet6_range", "domain_resolver"], "dns.server")?;
+    let dns_servers = array(&config["dns"], "servers")?;
+    for s in dns_servers {
+        keys(s, &["type", "tag", "server", "server_port", "path", "detour", "inet4_range", "inet6_range", "domain_resolver", "bind_interface"], "dns.server")?;
         resolver(s, "domain_resolver")?;
     }
+    let split_dns = dns_servers.iter().any(|server| server["tag"] == ofvpn_core::split_tunnel::DNS_TAG);
     for r in array(&config["dns"], "rules")? {
+        if r.get("type").is_some() {
+            logical_dns_rule(r, split_dns)?;
+            continue;
+        }
         keys(r, &["domain", "domain_suffix", "domain_keyword", "query_type", "rule_set", "action", "server", "rcode"], "dns.rule")?;
         if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "predefined"))) {
             return Err("unsupported DNS action".into());
@@ -80,8 +119,11 @@ pub fn validate(config: &Value) -> Result<(), String> {
     optional(config, "route", &["rules", "rule_set", "final", "auto_detect_interface", "default_domain_resolver", "find_process"], "$")?;
     resolver(&config["route"], "default_domain_resolver")?;
     for r in array(&config["route"], "rules")? {
-        keys(r, &["domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "ip_version", "process_name", "process_path",
+        keys(r, &["inbound", "domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "ip_version", "process_name", "process_path",
             "port", "protocol", "rule_set", "action", "outbound", "server", "strategy"], "route.rule")?;
+        if r.get("inbound").is_some() && r["outbound"] != ofvpn_core::split_tunnel::DATA_TAG {
+            return Err("inbound-specific routing is reserved for the private split".into());
+        }
         if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "reject" | "sniff" | "hijack-dns" | "resolve"))) {
             return Err("unsupported route action".into());
         }
@@ -96,6 +138,21 @@ pub fn validate(config: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn real_ip_rule_does_not_allow_hidden_dns_forwarding() {
+        let real = json!({
+            "type":"logical", "mode":"and", "action":"route", "server":"dns-remote",
+            "rules":[{"domain":["app.example"]},{"domain":["app.example"],"query_type":["A","AAAA"]}]
+        });
+        assert!(validate(&json!({"dns":{"rules":[real.clone()]}})).is_ok());
+        let mut outside = real.clone();
+        outside["server"] = json!("dns-cn");
+        assert!(validate(&json!({"dns":{"rules":[outside]}})).is_err());
+        let mut nested = real;
+        nested["rules"][0]["server"] = json!("dns-cn");
+        assert!(validate(&json!({"dns":{"rules":[nested]}})).is_err());
+    }
 
     #[test]
     fn privileged_and_future_fields_are_rejected_at_every_boundary() {

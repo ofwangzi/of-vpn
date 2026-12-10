@@ -162,10 +162,21 @@ pub trait EventSink: Send + Sync + 'static {
 
 /// Abstraction over the elevated service (real: named pipe + UAC install; tests: fake).
 pub trait CoreBackend: Send + Sync + 'static {
+    fn has_active_connections(&self, clash: &ClashClient) -> Result<bool, String> {
+        clash.has_active_connections().map_err(|e| e.to_string())
+    }
     fn call(&self, req: &Request) -> Result<Response, String>;
     /// Tests inject readiness here; production probes the authenticated Clash endpoint.
     fn is_ready(&self, clash: &ClashClient) -> bool {
         clash.alive()
+    }
+    /// Returns whether the live primary selector needed a change.
+    fn select_primary_if_needed(&self, clash: &ClashClient, target: &str) -> Result<bool, String> {
+        if clash.now(TAG_PROXY).map_err(|e| e.to_string())?.as_deref() == Some(target) {
+            return Ok(false);
+        }
+        clash.select(TAG_PROXY, target).map_err(|e| e.to_string())?;
+        Ok(true)
     }
     /// Install / repair the service (Windows: UAC prompt). Blocking.
     fn install(&self) -> Result<(), String>;
@@ -348,9 +359,39 @@ struct PendingGroupSwitch {
 
 struct BuiltConfig {
     config: Value,
+    fingerprint: [u8; 32],
+    reload_safety: Option<reload::ReloadSafety>,
+    primary_selector: usize,
+    profile: Option<String>,
+    selected: Option<String>,
     warnings: Vec<String>,
     traffic: TrafficSettings,
     group_members: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Reload {
+    WhenIdle,
+    Now,
+}
+
+/// Configuration inputs that can change outside the settings operation lock while the user
+/// applies a pending reload. Keep the retry only if they still describe the same intent.
+#[derive(PartialEq)]
+struct PendingReloadRetry {
+    routing: ofvpn_core::rules::Routing,
+    cf_ips: Vec<CfIp>,
+    pins: BTreeMap<String, IpAddr>,
+}
+
+impl PendingReloadRetry {
+    fn snapshot(g: &Inner) -> Self {
+        Self {
+            routing: g.settings.routing.clone(),
+            cf_ips: g.settings.cf_ips.clone(),
+            pins: nodepin::usable(&g.pins),
+        }
+    }
 }
 
 /// 优选 IP, per line: whether the feature can touch this line at all, whether it does right now,
@@ -437,6 +478,7 @@ pub struct AppState {
     pub tested: Vec<String>,
     /// What the connect is doing right now; "" unless connecting.
     pub conn_stage: String,
+    pub pending_reload: bool,
     /// Speed-test progress of the current stage (nodes / latency / download); None unless running.
     pub test_progress: Option<TestProgress>,
     pub node_test: Option<NodeTestProgress>,
@@ -532,6 +574,12 @@ impl DelayProbe {
 
 const PROBE_PRIMARY: &str = "https://www.gstatic.com/generate_204";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeedtestOrigin {
+    Manual,
+    Scheduled,
+}
+
 #[derive(Default)]
 struct Inner {
     settings: Settings,
@@ -542,9 +590,13 @@ struct Inner {
     since: Option<u64>,
     active: Option<String>,
     exit_ip: Option<String>,
+    exit_ip_pending: Option<u64>,
+    exit_ip_worker: bool,
     delays: HashMap<String, u32>,
     test: String,
     tested: Vec<String>,
+    /// Keep a deferred run due without repeating the proxy delay stage on each scheduler tick.
+    scheduled_cf_deferred: bool,
     /// Set while a speed test runs; 取消 flips it and the workers stop taking new work.
     test_cancel: Option<Arc<AtomicBool>>,
     node_test: Option<NodeTestProgress>,
@@ -572,6 +624,14 @@ struct Inner {
     service: String,
     protection_lost: bool,
     gen: u64,
+    /// A settings/source change arrived since the last worker pass. Disconnect cancels it.
+    reapply_pending: Option<Reload>,
+    /// The running core is allowed to keep serving connections while an update waits.
+    pending_reload: bool,
+    /// 推迟重载后连续探测 Clash `/connections` 失败的次数，达到上限后回退为立即应用，防永久挂起。
+    deferred_reload_probe_errs: u8,
+    /// Exactly one worker owns the queue, including while waiting on connection_ops.
+    reapply_worker: bool,
     clash: Option<Arc<ClashClient>>,
     stats: Stats,
     clip_offer: Option<String>,
@@ -583,6 +643,9 @@ struct Inner {
     pins: nodepin::Pins,
     /// Takeover of the running core (set when it is up, cleared on disconnect).
     applied: Option<TrafficSettings>,
+    /// From the last successful Start in this UI session. An adopted core has unknown settings.
+    applied_fingerprint: Option<[u8; 32]>,
+    applied_reload_safety: Option<reload::ReloadSafety>,
     /// Profile whose settings the RUNNING core was started with (None while off). The UI badge
     /// must reflect the running config, not the saved intent — a failed reapply keeps the old one.
     running_profile: Option<String>,
@@ -602,9 +665,9 @@ struct Inner {
 }
 
 impl Inner {
-    /// A new connection epoch invalidates every learned group fact: a pending prompt, fail
-    /// counters and exit IPs all describe a tunnel that no longer exists.
+    /// A new connection epoch invalidates measured delays and group state from the old tunnel.
     fn reset_group_runtime(&mut self) {
+        self.node_delays.clear();
         self.group_fails.clear();
         self.group_current.clear();
         self.group_available.clear();
@@ -625,6 +688,8 @@ pub struct Ctl {
     /// One node-pin run at a time: the start-up background re-pin and a connect's `pin_missing`
     /// share it, so the late one re-checks the pins instead of racing a second full DoH round.
     repin_ops: Arc<Mutex<()>>,
+    /// A newer exit request interrupts the old probe's retry delay.
+    exit_ip_wake: Arc<Condvar>,
     /// The connect thread waits here for the user's answer to a [`DnsFallbackOffer`].
     dns_fallback_answer: Arc<(Mutex<Option<bool>>, Condvar)>,
     sink: Arc<dyn EventSink>,
@@ -637,6 +702,10 @@ pub struct Ctl {
     /// Does this machine have an IPv6 route? None = ask the OS ([`platform::has_global_ipv6`]);
     /// unit tests inject a fixed answer so the generated config is deterministic.
     ipv6_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(test)]
+    exit_ip_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    #[cfg(test)]
+    cf_speedtest: Option<CfSpeedtest>,
     /// Current user's system proxy (P0-2 takeover modes with a system proxy).
     sysproxy: Arc<SysProxy>,
     /// 测试注入的订阅拉取器；生产环境为 None，直接调用 `subscription::fetch_with_proxy`。
@@ -661,6 +730,8 @@ pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Syn
 pub type SubFetcher = Arc<dyn Fn(&Secret, Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> + Send + Sync>;
 type InstallerLauncher = Arc<dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync>;
 type ExternalUrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+#[cfg(test)]
+type CfSpeedtest = Arc<dyn Fn(&[cfip::Cidr4], &SpeedtestOptions) -> Vec<cfip::IpResult> + Send + Sync>;
 
 fn mask_url(u: &str) -> String {
     match url::Url::parse(u) {
@@ -774,6 +845,7 @@ impl Ctl {
             connection_ops: Arc::new(Mutex::new(())),
             data_ops: Arc::new(Mutex::new(())),
             repin_ops: Arc::new(Mutex::new(())),
+            exit_ip_wake: Arc::new(Condvar::new()),
             dns_fallback_answer: Arc::new((Mutex::new(None), Condvar::new())),
             inner: Arc::new(Mutex::new(Inner {
                 settings,
@@ -793,6 +865,10 @@ impl Ctl {
             pin_resolver: if cfg!(test) { Some(Arc::new(|_: &str| Some(std::net::IpAddr::from([198, 51, 100, 77])))) } else { None },
             // Tests get "IPv6 works" so the generated configs stay deterministic.
             ipv6_probe: if cfg!(test) { Some(Arc::new(|| true)) } else { None },
+            #[cfg(test)]
+            exit_ip_probe: None,
+            #[cfg(test)]
+            cf_speedtest: None,
             sysproxy: Arc::new(SysProxy::platform(paths_cfg.join("sysproxy-backup.json"))),
             sub_fetcher: None,
             tun_conflict_probe: if cfg!(test) { Some(Arc::new(|| None)) } else { None },
@@ -906,10 +982,10 @@ impl Ctl {
     }
 
     /// 探测除 ofVPN 自身以外的活跃 TUN 虚拟网卡。
-    fn detect_tun_conflict(&self) -> Option<String> {
+    fn detect_tun_conflict(&self, allowed_interface: Option<&str>) -> Option<String> {
         match &self.tun_conflict_probe {
             Some(f) => f(),
-            None => platform::detect_conflicting_tun(),
+            None => platform::detect_conflicting_tun(allowed_interface),
         }
     }
 
@@ -1138,7 +1214,7 @@ impl Ctl {
         if stale {
             let me = self.clone();
             std::thread::spawn(move || {
-                if me.repin() && matches!(me.lock().conn.as_str(), "on" | "down") {
+                if me.repin() {
                     me.reapply();
                 }
             });
@@ -1263,13 +1339,12 @@ impl Ctl {
             CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
         let (nodes, source_ids) = Self::all_nodes_with_source(&g);
         let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
-        let ui_nodes: Vec<UiNode> = cfip::expand_indexed(&nodes, &g.settings.cf_selection(), &cf_ips)
-            .into_iter()
+        let ui_nodes: Vec<UiNode> = cfip::iter_expanded(&nodes, &g.settings.cf_selection(), &cf_ips)
             .map(|(n, copy)| {
                 let gg = geo::lookup(&n.name);
                 // Explicit tests measure this exact tag; history is per tag too (originals and
                 // copies are compared side by side, so never mix their readings).
-                let delay_test = g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == &n);
+                let delay_test = g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n.as_ref());
                 let (explicit_ms, probe_reason, fallback_ms) = match delay_test.map(|t| &t.2) {
                     Some(DelayProbe::Ok(ms)) => (Some(*ms), None, None),
                     Some(DelayProbe::GoogleBlocked(fb)) => (None, Some("google".to_string()), Some(*fb)),
@@ -1283,13 +1358,9 @@ impl Ctl {
                     g.delays.get(&n.name).filter(|v| **v > 0).copied()
                 });
                 let reason = Self::node_skip_reason(&g, &n, &core);
-                let (opt_index, opt_base) = match &copy {
-                    Some((i, base)) => (Some(*i), Some(base.clone())),
-                    None => (None, None),
-                };
+                let (opt_index, opt_base) = copy.unzip();
                 let opt_ip = copy.as_ref().map(|_| n.server.clone());
                 let real_source_id = opt_base
-                    .as_deref()
                     .and_then(|b| source_ids.get(b))
                     .or_else(|| source_ids.get(&n.name))
                     .cloned()
@@ -1305,7 +1376,7 @@ impl Ctl {
                     delay_test_reason: probe_reason,
                     delay_fallback_ms: fallback_ms,
                     optimized_index: opt_index,
-                    optimized_base: opt_base,
+                    optimized_base: opt_base.map(str::to_owned),
                     optimized_ip: opt_ip,
                     hy2_bandwidth_key: n.hy2_bandwidth_key(),
                     geo: [gg.lon, gg.lat],
@@ -1394,6 +1465,7 @@ impl Ctl {
             test: g.test.clone(),
             tested: g.tested.clone(),
             conn_stage: g.conn_stage.clone(),
+            pending_reload: g.pending_reload,
             test_progress: if g.test == "running" {
                 Some(TestProgress { stage: g.test_stage.clone(), done: g.test_done, total: g.test_total })
             } else {
@@ -1858,7 +1930,7 @@ impl Ctl {
         }
         if any_updated {
             self.repin();
-            self.after_sources_changed();
+            self.sources_changed(if background { Reload::WhenIdle } else { Reload::Now });
         } else if !background && !errors.is_empty() {
             self.emit();
         }
@@ -2024,6 +2096,10 @@ impl Ctl {
     }
 
     fn after_sources_changed(&self) {
+        self.sources_changed(Reload::Now);
+    }
+
+    fn sources_changed(&self, reload: Reload) {
         {
             // Latency samples are keyed by node name. Without this, every subscription refresh left
             // the old names in memory forever (a refresh that renames the nodes leaked one entry per
@@ -2042,11 +2118,8 @@ impl Ctl {
             g.group_fails.clear();
             g.group_dead.clear();
         }
-        let reapply = matches!(self.lock().conn.as_str(), "on" | "down");
         self.emit();
-        if reapply {
-            self.reapply();
-        }
+        self.queue_reapply(reload);
     }
 
     // ── clipboard prompt ──
@@ -2231,9 +2304,8 @@ impl Ctl {
         Ok(())
     }
 
-    /// Switches to a profile: enables exactly its subscriptions, restores its line, rules,
-    /// takeover mode and DNS policy. A connected core is restarted through
-    /// [`Ctl::after_sources_changed`], because the node set itself changed.
+    /// Switches to a profile, including its subscriptions, line, rules, takeover and DNS.
+    /// Reuse the live core when its only change is the primary selector.
     pub fn apply_profile(&self, id: &str) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let s = {
@@ -2265,12 +2337,21 @@ impl Ctl {
             g.delays.retain(|k, _| live.contains(k));
         }
         self.emit();
+        // 先释放 data_ops 再等待 connection_ops，避免长耗时重载阻塞并发数据读写或破坏锁序。
+        drop(_data);
         // While connected the switch is only real once the core runs the new config: apply
         // synchronously so the caller's success toast / badge cannot precede the fact.
-        if matches!(self.lock().conn.as_str(), "on" | "down") {
+        if matches!(self.lock().conn.as_str(), "connecting" | "on" | "down") {
             let _op = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-            let epoch = self.lock().gen;
-            self.start_core(epoch).map_err(|e| UserError::from_code("SETTINGS_NOT_APPLIED", e))?;
+            let epoch = {
+                let g = self.lock();
+                matches!(g.conn.as_str(), "on" | "down").then_some(g.gen)
+            };
+            // A queued initial connect will build from the new profile. An in-flight one
+            // already held the lock and may have just finished applying the previous profile.
+            if let Some(epoch) = epoch {
+                self.reapply_core(epoch)?;
+            }
         }
         Ok(())
     }
@@ -2753,10 +2834,15 @@ impl Ctl {
         // Every source is optimized by shape (VLESS + TLS + WS/gRPC on a domain); copies stay
         // local and inherit the source, so a third-party copy only joins auto when that source does.
         let expanded = cfip::expand_indexed(&nodes, &settings.cf_selection(), &cf_ips);
+        let originals: HashSet<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
+        let mut optimized = HashSet::new();
         let mut node_sources = BTreeMap::new();
         let all: Vec<Node> = expanded
             .into_iter()
             .map(|(n, copy)| {
+                if copy.is_some() && !originals.contains(n.name.as_str()) {
+                    optimized.insert(n.name.clone());
+                }
                 let base_name = copy.as_ref().map(|(_, orig)| orig.as_str()).unwrap_or(n.name.as_str());
                 if let Some(sid) = base_source_ids.get(base_name) {
                     node_sources.insert(n.name.clone(), sid.clone());
@@ -2810,8 +2896,9 @@ impl Ctl {
         // the UI's own Cloudflare speed test must measure the real path, not the tunnel
         // minus public DNS ranges (Cloudflare's DoH lives inside its CDN ranges): the audit refuses
         // direct routes to them, and the app has no business reaching them outside the tunnel
+        let cf_ranges = cfip::bundled_ranges();
         let ranges: Vec<ofvpn_core::rules::Cidr> =
-            cfip::bundled_ranges().iter().filter_map(|c| ofvpn_core::rules::Cidr::parse(&c.to_string())).collect();
+            cf_ranges.iter().filter_map(|c| ofvpn_core::rules::Cidr::parse(&c.to_string())).collect();
         let dns: Vec<ofvpn_core::rules::Cidr> =
             ofvpn_core::rules::PUBLIC_DNS_NETS.iter().filter_map(|n| ofvpn_core::rules::Cidr::parse(n)).collect();
         let cidrs: Vec<String> = ofvpn_core::rules::subtract(&ranges, &dns).iter().map(|c| c.to_string()).collect();
@@ -2832,24 +2919,52 @@ impl Ctl {
         o.tun = traffic.mode.tun();
         o.mixed_port = traffic.mode.system_proxy().then_some(traffic.proxy_port);
         o.allow_lan = traffic.allow_lan;
+        o.split_tunnel.clone_from(&traffic.split_tunnel);
         o.ipv6 = traffic.ipv6;
+        o.preserve_connections = traffic.preserve_connections;
         let dns = &settings.dns;
         o.remote_dns = ofvpn_core::traffic::remote_spec(&dns.remote)?;
         o.cn_dns = ofvpn_core::traffic::cn_spec(&dns.cn)?;
         o.fakeip = dns.fakeip;
+        o.real_ip_domains.clone_from(&dns.real_ip_domains);
         o.dns_hijack = dns.hijack;
         // Unpinned names are skipped by the generator; with nothing left, say why (no CN fallback).
         let unpinned = |n: &Node| n.server.parse::<std::net::IpAddr>().is_err() && !o.pinned_ips.contains_key(&n.server.to_ascii_lowercase());
         if !all.is_empty() && all.iter().all(unpinned) {
             return Err(nodepin::ALL_UNRESOLVED.into());
         }
-        let gen = generate(&all, &o).map_err(|e| e.to_string())?;
+        let mut gen = generate(&all, &o).map_err(|e| e.to_string())?;
         let v = ofvpn_core::killswitch::audit_with(&gen.config, o.allow_lan);
         if !v.is_empty() {
             return Err(format!("断网保护检查未通过：{}", v.join("; ")));
         }
+        // The controller port is ephemeral and the main selector's choice can be changed
+        // through Clash. Everything else still has to match the running config exactly.
+        let primary_selector = gen.config["outbounds"].as_array().and_then(|outbounds| {
+            outbounds.iter().position(|o| o["type"] == "selector" && o["tag"] == TAG_PROXY)
+        }).ok_or("missing primary selector")?;
+        let addr = gen.config["experimental"]["clash_api"]["external_controller"].take();
+        let default = gen.config["outbounds"][primary_selector]["default"].take();
+        let mut digest = Sha256::new();
+        digest.update([u8::from(o.allow_lan)]);
+        serde_json::to_writer(&mut digest, &gen.config).map_err(|e| e.to_string())?;
+        // Pinning the first fallback member can leave JSON unchanged but pauses its watchdog.
+        let watchdog_pins: Vec<_> = settings.routing.groups.iter().filter_map(|group| {
+            Some((group.id.as_str(), group.manual_member.as_deref()?))
+        }).collect();
+        for pin in &watchdog_pins {
+            serde_json::to_writer(&mut digest, pin).map_err(|e| e.to_string())?;
+        }
+        let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins).ok();
+        gen.config["experimental"]["clash_api"]["external_controller"] = addr;
+        gen.config["outbounds"][primary_selector]["default"] = default;
         Ok(BuiltConfig {
             config: gen.config,
+            fingerprint: digest.finalize().into(),
+            reload_safety,
+            primary_selector,
+            profile: settings.active_profile().map(|p| p.id.clone()),
+            selected: settings.selected,
             warnings: gen.warnings,
             traffic,
             group_members: gen.group_members,
@@ -2858,13 +2973,13 @@ impl Ctl {
 
     /// A loopback port for clash_api. Never a fixed fallback: silently reusing 9090 would collide
     /// with Clash / mihomo (and with a second ofVPN) and fail the connect for a confusing reason.
-    fn free_port() -> Result<u16, String> {
+    fn free_port(previous: Option<u16>) -> Result<u16, String> {
         let mut last = String::new();
         for _ in 0..8 {
             match std::net::TcpListener::bind(("127.0.0.1", 0)) {
                 Ok(l) => match l.local_addr() {
-                    Ok(a) if a.port() >= 1024 => return Ok(a.port()),
-                    Ok(_) => last = "kernel gave a privileged port".into(),
+                    Ok(a) if a.port() >= 1024 && Some(a.port()) != previous => return Ok(a.port()),
+                    Ok(_) => last = "kernel did not assign a fresh unprivileged port".into(),
                     Err(e) => last = e.to_string(),
                 },
                 Err(e) => return Err(format!("没有可用的本机端口：{e}")),
@@ -3027,6 +3142,10 @@ impl Ctl {
     }
 
     fn start_core(&self, epoch: u64) -> Result<(), String> {
+        self.start_or_defer_core(epoch, Reload::Now)
+    }
+
+    fn start_or_defer_core(&self, epoch: u64, reload: Reload) -> Result<(), String> {
         if self.aborted(epoch) {
             return Err("cancelled".into());
         }
@@ -3037,16 +3156,19 @@ impl Ctl {
         // handing the socket over, so a core that never answers is retried once on a fresh port
         // instead of failing the connect.
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
-        let mut attempt = 0u32;
-        let (clash, listen, traffic, group_members) = loop {
-            attempt += 1;
-            let port = Self::free_port()?;
+        let mut previous_port = None;
+        let (clash, listen, built, target) = loop {
+            let first_attempt = previous_port.is_none();
+            let port = Self::free_port(previous_port)?;
+            previous_port = Some(port);
             let listen = format!("127.0.0.1:{port}");
-            let BuiltConfig { config, warnings, traffic, group_members } = self.build_config(&listen)?;
-            self.note_ipv6_downgrade(&traffic);
+            let mut built = self.build_config(&listen)?;
+            let traffic = &built.traffic;
+            self.note_ipv6_downgrade(traffic);
             // 连接前预检：避免与其他客户端的 TUN 网卡双开套娃，或纯 TUN 下被残留外部系统代理劫持/阻断
             if traffic.mode.tun() {
-                if let Some(other_tun) = self.detect_tun_conflict() {
+                let allowed = traffic.split_tunnel.as_ref().map(|split| split.interface.trim());
+                if let Some(other_tun) = self.detect_tun_conflict(allowed) {
                     return Err(format!("conflict: tun: {other_tun}"));
                 }
             }
@@ -3064,33 +3186,61 @@ impl Ctl {
                     return Err(format!("proxy port in use: {}", traffic.proxy_port));
                 }
             }
-            if attempt == 1 {
+            if first_attempt {
                 let new_warn = {
                     let mut g = self.lock();
-                    let changed = g.last_cfg_warnings != warnings;
-                    g.last_cfg_warnings = warnings.clone();
+                    let changed = g.last_cfg_warnings != built.warnings;
+                    if changed {
+                        g.last_cfg_warnings.clone_from(&built.warnings);
+                    }
                     changed
                 };
-                if new_warn && !warnings.is_empty() {
-                    let u = user_error::lines_skipped(warnings.len());
+                if new_warn && !built.warnings.is_empty() {
+                    let u = user_error::lines_skipped(built.warnings.len());
                     let mut buckets = Vec::new();
-                    for w in &warnings {
+                    for w in &built.warnings {
                         let b = user_error::warning_bucket(w);
                         if !buckets.contains(&b) {
                             buckets.push(b);
                         }
                     }
-                    log::warn!("{}: {}", u.code, warnings.join(" | "));
+                    log::warn!("{}: {}", u.code, built.warnings.join(" | "));
                     self.toast(&u.msg, Some(buckets.join("、")), "warn");
                 }
+            }
+            if self.reuse_running_config(epoch, &built)? {
+                return Ok(());
+            }
+            if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
+                return Ok(());
             }
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
             self.set_stage("启动内核");
             self.ensure_service()?;
-            match self.backend.call(&Request::Start { config, allow_lan: traffic.allow_lan })? {
-                Response::Status(CoreStatus { running: true, .. }) => {}
+            if self.aborted(epoch) {
+                return Err("cancelled".into());
+            }
+            let target = Self::configured_primary(&self.lock(), &built, false)?;
+            if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
+                return Ok(());
+            }
+            if self.aborted(epoch) {
+                return Err("cancelled".into());
+            }
+            match self.backend.call(&Request::Start { config: built.config.take(), allow_lan: traffic.allow_lan })? {
+                Response::Status(CoreStatus { running: true, .. }) => {
+                    let mut g = self.lock();
+                    g.applied_fingerprint = None;
+                    g.applied_reload_safety = None;
+                }
+                Response::Error { message } if first_attempt && message.starts_with(ipc::STARTUP_NOT_READY) => {
+                    if self.aborted(epoch) {
+                        return Err("cancelled".into());
+                    }
+                    continue;
+                }
                 Response::Error { message } => return Err(message),
                 _ => return Err("核心服务返回了意外结果".into()),
             }
@@ -3101,7 +3251,16 @@ impl Ctl {
             let stop_now = || {
                 let _ = self.backend.call(&Request::Stop);
             };
-            let clash = Arc::new(ClashClient::new(&listen, secret.clone()).map_err(|e| e.to_string())?);
+            let clash = match ClashClient::new(&listen, secret.clone()) {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    if self.aborted(epoch) {
+                        stop_now();
+                        return Err("cancelled".into());
+                    }
+                    return Err(e.to_string());
+                }
+            };
             let mut alive = false;
             for _ in 0..60 {
                 if self.backend.is_ready(&clash) {
@@ -3115,13 +3274,13 @@ impl Ctl {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if alive {
-                break (clash, listen, traffic, group_members);
+                break (clash, listen, built, target);
             }
             if self.aborted(epoch) {
                 stop_now();
                 return Err("cancelled".into());
             }
-            if attempt >= 2 {
+            if !first_attempt {
                 return Err("内核没有启动（clash_api 无响应）".into());
             }
             log::warn!("clash_api did not answer on {listen}, retrying on another loopback port");
@@ -3131,13 +3290,23 @@ impl Ctl {
             let _ = self.backend.call(&Request::Stop);
             return Err("cancelled".into());
         }
+        // The core may have restored a cached selector before reading its configured default.
+        let selection_applied = self.backend.select_primary_if_needed(&clash, &target).is_ok();
+        if !selection_applied {
+            self.toast(user_error::msg("SWITCH_FAILED"), None, "warn");
+        }
         // System proxy only once the listener answers (never point apps at a dead port first).
         // Failing to set it fails the connect: "connected" must mean traffic is taken over.
         self.set_stage("接管流量");
+        let BuiltConfig { traffic, group_members, fingerprint, reload_safety, profile, selected, .. } = built;
         if traffic.mode.system_proxy() {
             if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
                 if !self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy()) {
                     let _ = self.sysproxy.restore();
+                }
+                if self.aborted(epoch) {
+                    let _ = self.backend.call(&Request::Stop);
+                    return Err("cancelled".into());
                 }
                 return Err(format!("system proxy: {e}"));
             }
@@ -3150,19 +3319,24 @@ impl Ctl {
         let (gen, settings) = {
             let mut g = self.lock();
             if g.gen != epoch || g.conn == "off" {
-                // disconnected while starting: undo a system proxy this attempt just set
+                // disconnected while starting: undo a system proxy this attempt just set and stop core
                 let ours = g.applied.is_some();
                 drop(g);
                 if traffic.mode.system_proxy() && !ours {
                     self.restore_system_proxy();
                 }
+                let _ = self.backend.call(&Request::Stop);
                 return Err("cancelled".into());
             }
             g.clash = Some(clash.clone());
             g.conn = "on".into();
             g.conn_stage = String::new();
+            g.pending_reload = false;
+            g.deferred_reload_probe_errs = 0;
             g.applied = Some(traffic.clone());
-            g.running_profile = g.settings.active_profile().map(|p| p.id.clone());
+            g.applied_fingerprint = Some(fingerprint);
+            g.applied_reload_safety = reload_safety;
+            g.running_profile = if selection_applied && g.settings.selected == selected { profile } else { None };
             g.proxy_drift = false;
             if g.since.is_none() {
                 g.since = Some(now_ms());
@@ -3171,8 +3345,8 @@ impl Ctl {
             // over a live tunnel (see `adopt_running_core`).
             g.settings.last_listen = Some(listen.clone());
             // 记录最近一次真实连接成功的线路，供「开机自动连回上次线路」使用。
-            if let Some(sel) = g.settings.selected.clone() {
-                g.settings.last_connected_line = Some(sel);
+            if selection_applied && target != TAG_AUTO {
+                g.settings.last_connected_line = Some(target);
             }
             g.gen += 1;
             g.reset_group_runtime();
@@ -3180,7 +3354,6 @@ impl Ctl {
             (g.gen, g.settings.clone())
         };
         self.save_settings(&settings);
-        self.apply_selection(&clash);
         self.emit();
         self.spawn_monitor(gen, clash.clone());
         self.spawn_group_monitor(gen, clash.clone());
@@ -3188,6 +3361,85 @@ impl Ctl {
         self.spawn_exit_ip(gen);
         self.spawn_tunnel_repin(gen);
         Ok(())
+    }
+
+    fn reuse_running_config(&self, epoch: u64, built: &BuiltConfig) -> Result<bool, String> {
+        let clash = {
+            let g = self.lock();
+            if g.gen != epoch || g.conn != "on" || g.applied_fingerprint != Some(built.fingerprint) {
+                return Ok(false);
+            }
+            g.clash.clone()
+        };
+        let Some(clash) = clash else { return Ok(false) };
+        let traffic = &built.traffic;
+        if !matches!(self.backend.call(&Request::Status),
+            Ok(Response::Status(st)) if st.wanted && st.running && st.protected == traffic.mode.tun())
+            || !self.backend.is_ready(&clash)
+            || (traffic.mode.system_proxy() && !self.sysproxy.is_applied(traffic.proxy_port))
+        {
+            return Ok(false);
+        }
+        let target = {
+            let g = self.lock();
+            if g.gen != epoch || g.conn != "on" {
+                return Ok(false);
+            }
+            Self::configured_primary(&g, built, true)?
+        };
+        let changed = self.backend.select_primary_if_needed(&clash, &target)
+            .map_err(|e| format!("primary selector: {e}"))?;
+        let settings = {
+            let mut g = self.lock();
+            if g.gen != epoch || g.conn != "on" {
+                return Err("cancelled".into());
+            }
+            g.applied = Some(traffic.clone());
+            g.running_profile = if g.settings.selected == built.selected { built.profile.clone() } else { None };
+            if changed {
+                // 热切主线路后立即同步当前生效线路，避免随后的出口 IP 探测写入旧线路缓存。
+                g.active = (target != TAG_AUTO).then(|| target.clone());
+            }
+            g.conn_stage.clear();
+            g.pending_reload = false;
+            g.deferred_reload_probe_errs = 0;
+            if target != TAG_AUTO && g.settings.last_connected_line.as_deref() != Some(target.as_str()) {
+                g.settings.last_connected_line = Some(target);
+                Some(g.settings.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(settings) = settings {
+            self.save_settings(&settings);
+        }
+        self.emit();
+        if changed {
+            self.spawn_exit_ip(epoch);
+        }
+        Ok(true)
+    }
+
+    fn configured_primary(g: &Inner, built: &BuiltConfig, keep_recent: bool) -> Result<String, String> {
+        let selector = &built.config["outbounds"][built.primary_selector];
+        let default = selector["default"].as_str().ok_or("missing primary selector default")?;
+        // The generator may choose auto when the saved line is now used as a chained exit.
+        if default == TAG_AUTO {
+            return Ok(default.to_owned());
+        }
+        let members = selector["outbounds"].as_array().ok_or("missing primary selector members")?;
+        let allowed = |tag: &str| members.iter().any(|member| member == tag);
+        if keep_recent {
+            // A metadata-only update should not retune a manual line's valid optimized IP.
+            let optimized = format!("{default}-优选");
+            if let Some(last) = g.settings.last_connected_line.as_deref().filter(|last| {
+                (*last == default || last.strip_prefix(&optimized).is_some_and(|i| i.parse::<u8>().is_ok())) && allowed(last)
+            }) {
+                return Ok(last.to_owned());
+            }
+        }
+        let resolved = Self::resolve(g, default);
+        Ok(if allowed(&resolved) { resolved } else { default.to_owned() })
     }
 
     /// Once the tunnel is up: replace domestic fallback pins (and day-old ones) through the
@@ -3212,39 +3464,221 @@ impl Ctl {
         });
     }
 
-    /// Regenerates the config and restarts the core with it (selection / sources / CF IPs).
+    /// Fold settings/source changes into one pending pass, including changes made during Start.
     fn reapply(&self) {
-        let me = self.clone();
-        std::thread::spawn(move || {
-            let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-            // Coalesce queued changes by reading the latest settings when our turn arrives.
-            // A queued reapply must never resurrect a disconnected / still-connecting session.
-            if !matches!(me.lock().conn.as_str(), "on" | "down") {
+        self.queue_reapply(Reload::Now);
+    }
+
+    fn queue_reapply(&self, reload: Reload) {
+        {
+            let mut g = self.lock();
+            if !matches!(g.conn.as_str(), "connecting" | "on" | "down") {
                 return;
             }
-            let epoch = me.lock().gen;
-            if let Err(e) = me.start_core(epoch) {
-                let mut g = me.lock();
-                if g.gen != epoch || g.conn == "off" {
-                    return;
+            if g.reapply_pending != Some(Reload::Now) {
+                g.reapply_pending = Some(reload);
+            }
+            if g.reapply_worker {
+                return;
+            }
+            g.reapply_worker = true;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // RAII 守卫：即使工作线程内出现 panic 也必须复位 reapply_worker，避免后续重载永久停摆。
+            struct ReapplyWorkerGuard(Ctl);
+            impl Drop for ReapplyWorkerGuard {
+                fn drop(&mut self) {
+                    self.0.lock().reapply_worker = false;
                 }
-                g.conn_stage.clear();
-                drop(g);
-                // The service validates before stopping, so a rejected config leaves the old core.
-                let inner = user_error::classify_core(&e);
-                log::warn!("reapply {}: {}", inner.code, inner.detail);
-                let outer = UserError::from_code("SETTINGS_NOT_APPLIED", e);
-                let desc = (inner.code != "UNKNOWN" && inner.code != "SETTINGS_NOT_APPLIED" && inner.msg != outer.msg)
-                    .then_some(inner.msg);
-                me.toast(&outer.msg, desc, "warn");
+            }
+            let _guard = ReapplyWorkerGuard(me.clone());
+            loop {
+                let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+                let (epoch, reload) = {
+                    let mut g = me.lock();
+                    // If a connect is still queued behind us, it will build the latest config itself.
+                    let request = g.reapply_pending.take().filter(|_| matches!(g.conn.as_str(), "on" | "down"));
+                    let Some(reload) = request else {
+                        return;
+                    };
+                    (g.gen, reload)
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    me.reapply_core_with_mode(epoch, reload, None)
+                }));
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        if me.aborted(epoch) {
+                            continue;
+                        }
+                        let inner = user_error::classify_core(&error.detail);
+                        log::warn!("reapply {}: {}", inner.code, inner.detail);
+                        let desc = (inner.code != "UNKNOWN" && inner.msg != error.msg)
+                            .then_some(inner.msg);
+                        me.toast(&error.msg, desc, "warn");
+                    }
+                    Err(_) => {
+                        log::error!("reapply worker panicked; resetting worker state");
+                        return;
+                    }
+                }
             }
         });
+    }
+
+    /// Only postpone a candidate whose predecessors remain permitted. This avoids keeping
+    /// revoked credentials, removed nodes or relaxed network policy in the running tunnel.
+    fn defer_busy_reload(&self, epoch: u64, built: &BuiltConfig) -> bool {
+        let clash = {
+            let g = self.lock();
+            if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || g.protection_lost || g.proxy_drift {
+                return false;
+            }
+            let compatible = g.applied_reload_safety.as_ref().zip(built.reload_safety.as_ref())
+                .is_some_and(|(current, next)| current.may_wait_for_idle(next));
+            if !compatible {
+                return false;
+            }
+            g.clash.clone()
+        };
+        // 没有可用的 Clash 控制端时无法探测空闲或恢复待应用状态，不应推迟重载。
+        let Some(clash) = clash else {
+            return false;
+        };
+        let probe_err = match self.backend.has_active_connections(&clash) {
+            Ok(false) => return false,
+            Ok(true) => false,
+            Err(_) => true,
+        };
+        let mut g = self.lock();
+        if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") {
+            return false;
+        }
+        g.pending_reload = true;
+        g.deferred_reload_probe_errs = if probe_err { 1 } else { 0 };
+        g.conn_stage.clear();
+        drop(g);
+        self.emit();
+        true
+    }
+
+    fn resume_deferred_reload(&self, epoch: u64, clash: &ClashClient) {
+        const MAX_PROBE_ERRS: u8 = 3;
+        {
+            let g = self.lock();
+            if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.pending_reload || g.reapply_worker {
+                return;
+            }
+        }
+        let next_reload = match self.backend.has_active_connections(clash) {
+            Ok(true) => {
+                let mut g = self.lock();
+                if g.gen == epoch {
+                    g.deferred_reload_probe_errs = 0;
+                }
+                return;
+            }
+            Ok(false) => {
+                let mut g = self.lock();
+                if g.gen == epoch {
+                    g.deferred_reload_probe_errs = 0;
+                }
+                Reload::WhenIdle
+            }
+            Err(_) => {
+                let mut g = self.lock();
+                if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.pending_reload || g.reapply_worker {
+                    return;
+                }
+                g.deferred_reload_probe_errs = g.deferred_reload_probe_errs.saturating_add(1);
+                if g.deferred_reload_probe_errs < MAX_PROBE_ERRS {
+                    return;
+                }
+                g.deferred_reload_probe_errs = 0;
+                log::warn!("deferred reload: /connections probe failed {MAX_PROBE_ERRS} times, forcing reload");
+                Reload::Now
+            }
+        };
+        let eligible = {
+            let g = self.lock();
+            g.gen == epoch && matches!(g.conn.as_str(), "on" | "down") && g.pending_reload && !g.reapply_worker
+        };
+        if eligible {
+            self.queue_reapply(next_reload);
+        }
+    }
+
+    pub fn apply_pending_reload(&self) -> Result<(), UserError> {
+        let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = {
+            let g = self.lock();
+            (g.pending_reload && matches!(g.conn.as_str(), "on" | "down") && g.applied_reload_safety.is_some())
+                .then(|| (g.gen, PendingReloadRetry::snapshot(&g)))
+        };
+        if let Some((epoch, retry)) = pending {
+            self.reapply_core_with_mode(epoch, Reload::Now, Some(retry))?;
+        }
+        Ok(())
+    }
+
+    /// A rejected config may leave the previous core running, restore it, or leave it down.
+    fn reapply_core(&self, epoch: u64) -> Result<(), UserError> {
+        self.reapply_core_with_mode(epoch, Reload::Now, None)
+    }
+
+    fn reapply_core_with_mode(
+        &self,
+        epoch: u64,
+        reload: Reload,
+        retry: Option<PendingReloadRetry>,
+    ) -> Result<(), UserError> {
+        self.start_or_defer_core(epoch, reload).map_err(|reason| {
+            if self.aborted(epoch) {
+                return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
+            }
+            let (clash, applied) = {
+                let g = self.lock();
+                (g.clash.clone(), g.applied.clone())
+            };
+            let status = self.backend.call(&Request::Status);
+            let old_running = matches!(&status,
+                Ok(Response::Status(st)) if st.wanted && st.running
+                    && applied.as_ref().is_some_and(|a| a.mode.tun() == st.protected))
+                && clash.is_some_and(|c| self.backend.is_ready(&c))
+                && applied.as_ref().is_some_and(|a| !a.mode.system_proxy() || self.sysproxy.is_applied(a.proxy_port));
+            let protection_lost = applied.as_ref().is_some_and(|a| a.mode.tun())
+                && !matches!(&status, Ok(Response::Status(st)) if st.protected);
+            let mut g = self.lock();
+            if g.gen == epoch && g.conn != "off" {
+                g.conn_stage.clear();
+                g.pending_reload = g.pending_reload && old_running && g.applied_reload_safety.is_some() && g.reapply_pending.is_none()
+                    && retry.is_some_and(|retry| retry == PendingReloadRetry::snapshot(&g));
+                if !old_running {
+                    g.conn = "down".into();
+                    g.clash = None;
+                    g.running_profile = None;
+                    g.applied_fingerprint = None;
+                    g.applied_reload_safety = None;
+                    g.protection_lost = protection_lost;
+                    g.deferred_reload_probe_errs = 0;
+                }
+                drop(g);
+                self.emit();
+            }
+            let code = if old_running { "SETTINGS_KEPT_PREVIOUS" } else { "SETTINGS_NOT_APPLIED" };
+            UserError::from_code(code, reason)
+        })
     }
 
     pub fn disconnect(&self) {
         let (epoch, applied) = {
             let mut g = self.lock();
             let applied = g.applied.clone();
+            g.reapply_pending = None;
+            g.pending_reload = false;
+            g.deferred_reload_probe_errs = 0;
             g.gen += 1;
             g.reset_group_runtime();
             g.conn = "off".into();
@@ -3252,9 +3686,13 @@ impl Ctl {
             g.since = None;
             g.active = None;
             g.exit_ip = None;
+            g.exit_ip_pending = None;
+            self.exit_ip_wake.notify_one();
             g.running_profile = None;
             g.clash = None;
             g.applied = None;
+            g.applied_fingerprint = None;
+            g.applied_reload_safety = None;
             g.proxy_drift = false;
             (g.gen, applied)
         };
@@ -3384,26 +3822,41 @@ impl Ctl {
             .unwrap_or_else(|| id.to_string())
     }
 
-    fn apply_selection(&self, clash: &ClashClient) {
+    fn apply_selection(&self, clash: &ClashClient, expected_selected: &Option<String>) {
         let target = {
             let g = self.lock();
+            if &g.settings.selected != expected_selected {
+                return;
+            }
             match &g.settings.selected {
                 Some(id) => Self::resolve(&g, id),
                 None => TAG_AUTO.to_string(),
             }
         };
-        if clash.select(TAG_PROXY, &target).is_err() {
+        if self.backend.select_primary_if_needed(clash, &target).is_err() {
             let u = UserError::from_code("SWITCH_FAILED", "selector rejected the line");
             log::warn!("{}: {}", u.code, u.detail);
             self.toast(&u.msg, None, "warn");
-        } else if target != TAG_AUTO {
+        } else {
             let updated = {
                 let mut g = self.lock();
-                if g.conn == "on" && g.settings.last_connected_line.as_deref() != Some(target.as_str()) {
-                    g.settings.last_connected_line = Some(target);
-                    Some(g.settings.clone())
-                } else {
+                if &g.settings.selected != expected_selected || g.conn == "off" {
                     None
+                } else {
+                    // 同步当前生效线路与匹配方案，防止出口 IP 探测写入旧线路或方案徽章不同步。
+                    g.active = (target != TAG_AUTO).then(|| target.clone());
+                    if g.conn == "on" {
+                        g.running_profile = g.settings.active_profile().map(|p| p.id.clone());
+                    }
+                    if target != TAG_AUTO
+                        && g.conn == "on"
+                        && g.settings.last_connected_line.as_deref() != Some(target.as_str())
+                    {
+                        g.settings.last_connected_line = Some(target);
+                        Some(g.settings.clone())
+                    } else {
+                        None
+                    }
                 }
             };
             if let Some(s) = updated {
@@ -3415,7 +3868,7 @@ impl Ctl {
     /// None = automatic. Already-automatic is not a switch.
     pub fn select_node(&self, id: Option<String>) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let (settings, clash) = {
+        let (settings, apply_live) = {
             let mut g = self.lock();
             if g.settings.selected == id {
                 return Ok(());
@@ -3443,13 +3896,23 @@ impl Ctl {
                 }
             }
             g.settings.selected = id;
-            (g.settings.clone(), g.clash.clone())
+            (g.settings.clone(), matches!(g.conn.as_str(), "connecting" | "on" | "down"))
         };
         self.save_settings(&settings);
-        if let Some(c) = clash {
+        if apply_live {
             let me = self.clone();
+            let selected = settings.selected;
             std::thread::spawn(move || {
-                me.apply_selection(&c);
+                let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+                let clash = {
+                    let g = me.lock();
+                    if g.settings.selected != selected {
+                        return;
+                    }
+                    g.clash.clone()
+                };
+                let Some(c) = clash else { return };
+                me.apply_selection(&c, &selected);
                 me.emit();
                 // the exit changed with the line: refresh what websites see (FR07)
                 let gen = me.lock().gen;
@@ -3663,6 +4126,9 @@ impl Ctl {
                 if changed {
                     me.emit();
                 }
+                if tick.is_multiple_of(3) {
+                    me.resume_deferred_reload(gen, &clash);
+                }
             }
         });
     }
@@ -3702,51 +4168,112 @@ impl Ctl {
     }
 
     fn probe_exit_once(&self, agent: &ureq::Agent) -> Option<String> {
+        #[cfg(test)]
+        if let Some(probe) = &self.exit_ip_probe {
+            return probe();
+        }
+        use std::io::Read;
+        const MAX_IP_RESPONSE: usize = 128;
         let r = agent.get("https://checkip.amazonaws.com/").call().ok()?;
-        let ip = r.into_string().ok()?.trim().to_string();
-        ip.parse::<std::net::IpAddr>().is_ok().then_some(ip)
+        let mut body = String::new();
+        r.into_reader().take((MAX_IP_RESPONSE + 1) as u64).read_to_string(&mut body).ok()?;
+        if body.len() > MAX_IP_RESPONSE {
+            return None;
+        }
+        let ip = body.trim();
+        ip.parse::<IpAddr>().is_ok().then(|| ip.to_owned())
     }
 
     /// Exit IP through the tunnel (checkip.amazonaws.com is not on Cloudflare, so it is not
     /// affected by the speed-test bypass rule). With ISP exit enabled, failure = down.
     fn spawn_exit_ip(&self, gen: u64) {
+        {
+            let mut g = self.lock();
+            if g.gen != gen || !matches!(g.conn.as_str(), "on" | "down") {
+                return;
+            }
+            g.exit_ip_pending = Some(gen);
+            if g.exit_ip_worker {
+                self.exit_ip_wake.notify_one();
+                return;
+            }
+            g.exit_ip_worker = true;
+        }
         let me = self.clone();
         std::thread::spawn(move || {
-            let agent = me.exit_agent();
-            for attempt in 0..3 {
-                std::thread::sleep(Duration::from_secs(if attempt == 0 { 1 } else { 4 }));
-                if me.lock().gen != gen {
-                    return;
+            struct ExitIpWorkerGuard(Ctl);
+            impl Drop for ExitIpWorkerGuard {
+                fn drop(&mut self) {
+                    self.0.lock().exit_ip_worker = false;
                 }
-                if let Some(ip) = me.probe_exit_once(&agent) {
-                    let mut g = me.lock();
-                    if g.gen == gen {
-                        g.exit_ip = Some(ip.clone());
-                        if let Some(a) = g.active.clone() {
-                            g.node_exit_ips.insert(a, ip);
-                        }
+            }
+            let _guard = ExitIpWorkerGuard(me.clone());
+            loop {
+                let (gen, active, selected) = {
+                    let g = me.lock();
+                    if g.exit_ip_pending.is_none() {
+                        return;
                     }
-                    drop(g);
-                    me.emit();
+                    // Let a line switch settle and take the latest request at the end of the window.
+                    let (mut g, _) = me.exit_ip_wake.wait_timeout_while(
+                        g, Duration::from_secs(1), |state| state.exit_ip_pending.is_some(),
+                    ).unwrap_or_else(|p| p.into_inner());
+                    let Some(gen) = g.exit_ip_pending.take() else { continue };
+                    if g.gen != gen || !matches!(g.conn.as_str(), "on" | "down") || !g.conn_stage.is_empty() {
+                        continue;
+                    }
+                    (gen, g.active.clone(), g.settings.selected.clone())
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    me.refresh_exit_ip(gen, active, selected);
+                })).is_err() {
+                    log::error!("exit ip worker panicked; resetting worker state");
                     return;
                 }
             }
-            let isp = {
-                let mut g = me.lock();
-                if g.gen != gen {
-                    return;
-                }
-                let isp = g.settings.isp.enabled;
-                if isp {
-                    g.conn = "down".into();
-                }
-                isp
-            };
-            if isp {
-                me.toast(user_error::msg("PROTECTION_PAUSED"), None, "bad");
-            }
-            me.emit();
         });
+    }
+
+    fn refresh_exit_ip(&self, gen: u64, active: Option<String>, selected: Option<String>) {
+        let current = |g: &Inner| {
+            g.gen == gen && matches!(g.conn.as_str(), "on" | "down") && g.conn_stage.is_empty()
+                && g.exit_ip_pending.is_none() && g.active == active && g.settings.selected == selected
+        };
+        let agent = self.exit_agent();
+        for attempt in 0..3 {
+            let g = self.lock();
+            let g = if attempt == 0 {
+                g
+            } else {
+                self.exit_ip_wake.wait_timeout_while(g, Duration::from_secs(4), |g| current(g))
+                    .unwrap_or_else(|p| p.into_inner()).0
+            };
+            if !current(&g) {
+                return;
+            }
+            drop(g);
+            let ip = self.probe_exit_once(&agent);
+            let mut g = self.lock();
+            if !current(&g) {
+                return;
+            }
+            if let Some(ip) = ip {
+                g.exit_ip = Some(ip.clone());
+                if let Some(active) = active {
+                    g.node_exit_ips.insert(active, ip);
+                }
+                drop(g);
+                self.emit();
+                return;
+            }
+        }
+        let mut g = self.lock();
+        if current(&g) && g.settings.isp.enabled && g.conn == "on" {
+            g.conn = "down".into();
+            drop(g);
+            self.toast(user_error::msg("PROTECTION_PAUSED"), None, "bad");
+            self.emit();
+        }
     }
 
     // ── speed test ──
@@ -3943,28 +4470,40 @@ impl Ctl {
     }
 
     pub fn run_test(&self) {
-        let cancel = Arc::new(AtomicBool::new(false));
+        self.spawn_speedtest(SpeedtestOrigin::Manual);
+    }
+
+    fn spawn_speedtest(&self, origin: SpeedtestOrigin) {
         {
             let mut g = self.lock();
             if g.test == "running" || g.node_test.is_some() {
                 drop(g);
-                self.toast("正在测速，请等待完成或先取消", None, "warn");
+                if origin == SpeedtestOrigin::Manual {
+                    self.toast("正在测速，请等待完成或先取消", None, "warn");
+                }
                 return;
             }
             g.test = "running".into();
-            g.node_delays.clear();
+            if origin == SpeedtestOrigin::Manual {
+                // 仅手动全量测速时清空单线精细测速缓存，后台定时任务不应擦除用户手动测速结果。
+                g.node_delays.clear();
+            }
             g.tested.clear();
-            g.test_cancel = Some(cancel.clone());
+            g.test_cancel = Some(Arc::new(AtomicBool::new(false)));
         }
         self.emit();
         let me = self.clone();
         std::thread::spawn(move || {
-            let r = me.test_inner();
+            let r = me.test_inner(origin);
             let cancelled = r.as_ref().err().is_some_and(|e| e == "cancelled");
+            let deferred = matches!(&r, Ok(None));
             {
                 let mut g = me.lock();
+                if origin == SpeedtestOrigin::Scheduled {
+                    g.scheduled_cf_deferred = deferred;
+                }
                 g.test_cancel = None;
-                g.test = if cancelled {
+                g.test = if cancelled || deferred {
                     "idle".into()
                 } else if r.is_ok() {
                     "done".into()
@@ -3973,7 +4512,8 @@ impl Ctl {
                 };
             }
             match r {
-                Ok(msg) => me.toast("优选 IP 已更新", Some(msg), "ok"),
+                Ok(Some(msg)) => me.toast("优选 IP 已更新", Some(msg), "ok"),
+                Ok(None) => {}
                 Err(e) if e == "cancelled" => me.toast("已取消测速", Some("已经测到的结果不会保存".into()), "warn"),
                 Err(e) => {
                     let u = ue(&e);
@@ -4401,7 +4941,64 @@ impl Ctl {
         Ok(UiHealth { line: tag, targets })
     }
 
-    fn test_inner(&self) -> Result<String, String> {
+    fn scheduled_cf_path_open(g: &Inner) -> bool {
+        g.settings.schedule != "off" && g.conn_stage.is_empty()
+            && match g.conn.as_str() {
+                "off" => true,
+                "on" | "down" => g.applied.as_ref().is_some_and(|a| a.mode == Mode::Proxy),
+                _ => false,
+            }
+    }
+
+    /// Confirm the service's actual WFP state. The UI can say "off" before Stop completes or
+    /// before startup has adopted a previous service session.
+    fn scheduled_cf_epoch(&self) -> Option<u64> {
+        let epoch = {
+            let g = self.lock();
+            Self::scheduled_cf_path_open(&g).then_some(g.gen)?
+        };
+        let Ok(Response::Status(status)) = self.backend.call(&Request::Status) else { return None };
+        let g = self.lock();
+        (Self::scheduled_cf_path_open(&g) && g.gen == epoch && !status.protected
+            && (g.conn != "off" || (!status.wanted && !status.running)))
+            .then_some(epoch)
+    }
+
+    fn run_scheduled_test(&self) {
+        let deferred = {
+            let g = self.lock();
+            let interval = match g.settings.schedule.as_str() {
+                "daily" => 86_400,
+                "weekly" => 604_800,
+                _ => return,
+            };
+            if g.test == "running" || g.node_test.is_some()
+                || g.settings.cf_tested_at.is_some_and(|t| now_s().saturating_sub(t) < interval)
+            {
+                return;
+            }
+            let sel = g.settings.cf_selection();
+            let has_cf = g.settings.sources.iter().filter(|m| m.enabled)
+                .filter_map(|m| g.parsed.get(&m.id)).flatten().any(|n| sel.is_cf(n));
+            if !has_cf {
+                return;
+            }
+            g.scheduled_cf_deferred
+        };
+        if !deferred || self.scheduled_cf_epoch().is_some() {
+            self.spawn_speedtest(SpeedtestOrigin::Scheduled);
+        }
+    }
+
+    fn measure_cf_ips(&self, ranges: &[cfip::Cidr4], opts: &SpeedtestOptions) -> Vec<cfip::IpResult> {
+        #[cfg(test)]
+        if let Some(speedtest) = &self.cf_speedtest {
+            return speedtest(ranges, opts);
+        }
+        cfip::speedtest(ranges, opts)
+    }
+
+    fn test_inner(&self, origin: SpeedtestOrigin) -> Result<Option<String>, String> {
         let (clash, nodes, sel, cancel) = {
             let g = self.lock();
             (g.clash.clone(), Self::all_nodes(&g), g.settings.cf_selection(), g.test_cancel.clone())
@@ -4431,16 +5028,22 @@ impl Ctl {
         // 2) Cloudflare optimized IPs (所有已启用源中满足 CF 条件的节点)
         let has_cf = nodes.iter().any(|n| sel.is_cf(n));
         if !has_cf {
-            return Ok(if clash.is_some() {
+            return Ok(Some(if clash.is_some() {
                 "没有能优选的线路，只更新了延迟"
             } else {
                 "未连接时仅支持优选 Cloudflare IP，请先连接后再测节点延迟"
             }
-            .into());
+            .into()));
         }
         if cancelled() {
             return Err("cancelled".into());
         }
+        let scheduled_epoch = if origin == SpeedtestOrigin::Scheduled {
+            let Some(epoch) = self.scheduled_cf_epoch() else { return Ok(None) };
+            Some(epoch)
+        } else {
+            None
+        };
         let ranges = cfip::bundled_ranges();
         let me2 = self.clone();
         let cf_last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_millis(250)));
@@ -4468,9 +5071,12 @@ impl Ctl {
             })),
             ..SpeedtestOptions::default()
         };
-        let results = cfip::speedtest(&ranges, &opts);
+        let results = self.measure_cf_ips(&ranges, &opts);
         if cancelled() {
             return Err("cancelled".into());
+        }
+        if scheduled_epoch.is_some_and(|epoch| self.scheduled_cf_epoch() != Some(epoch)) {
+            return Ok(None);
         }
         if results.is_empty() {
             return Err(user_error::msg("CF_EMPTY").into());
@@ -4492,6 +5098,9 @@ impl Ctl {
             // what 优选 actually changes, per line (own CF-capable lines only)
             let lines = measure_cf_lines(&nodes, &sel, &pins, &ips, now_s());
             let mut g = self.lock();
+            if scheduled_epoch.is_some_and(|epoch| g.gen != epoch || !Self::scheduled_cf_path_open(&g)) {
+                return Ok(None);
+            }
             g.settings.prev_cf_ips = std::mem::replace(&mut g.settings.cf_ips, ips.clone());
             g.settings.cf_tested_at = Some(now_s());
             g.settings.cf_lines = lines;
@@ -4510,10 +5119,8 @@ impl Ctl {
                 }
             }
         }
-        if matches!(self.lock().conn.as_str(), "on" | "down") {
-            self.reapply();
-        }
-        Ok(msg)
+        self.queue_reapply(if origin == SpeedtestOrigin::Scheduled { Reload::WhenIdle } else { Reload::Now });
+        Ok(Some(msg))
     }
 
     fn upload(&self, ips: &[CfIp], ranges: &[cfip::Cidr4]) -> Result<(), String> {
@@ -4706,26 +5313,8 @@ impl Ctl {
         let me = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(600));
-            let (due_test, due_refresh, due_update) = {
+            let (due_refresh, due_update) = {
                 let g = me.lock();
-                let every = match g.settings.schedule.as_str() {
-                    "daily" => Some(86_400),
-                    "weekly" => Some(604_800),
-                    _ => None,
-                };
-                let sel = g.settings.cf_selection();
-                let has_cf = g
-                    .settings
-                    .sources
-                    .iter()
-                    .filter(|m| m.enabled)
-                    .filter_map(|m| g.parsed.get(&m.id))
-                    .flatten()
-                    .any(|n| sel.is_cf(n));
-                let due_test = every
-                    .is_some_and(|e| g.settings.cf_tested_at.is_none_or(|t| now_s().saturating_sub(t) >= e))
-                    && g.test != "running"
-                    && has_cf;
                 let due_refresh =
                     g.settings.sources.iter().any(|m| {
                         m.origin == "url" && m.updated_at.is_none_or(|t| now_s().saturating_sub(t) >= 12 * 3600)
@@ -4734,14 +5323,12 @@ impl Ctl {
                     && g.settings
                         .last_update_check_at
                         .is_none_or(|t| now_s().saturating_sub(t) >= updater::CHECK_INTERVAL_SECS);
-                (due_test, due_refresh, due_update)
+                (due_refresh, due_update)
             };
             if due_refresh {
                 me.refresh_background();
             }
-            if due_test {
-                me.run_test();
-            }
+            me.run_scheduled_test();
             if due_update {
                 let _ = me.check_update(false);
             }
@@ -5382,5 +5969,6 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
     out
 }
 
+mod reload;
 #[cfg(test)]
 mod tests;

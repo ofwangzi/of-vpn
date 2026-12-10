@@ -98,7 +98,7 @@ const state: AppState = {
     ] },
     // ?mode=proxy|both, ?hijack=0
     traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0' },
-    dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0' },
+    dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0', realIpDomains: [] },
     nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
     uploadBase: q.get('upbase') ?? '' },
   isp: { enabled: q.get('isp') === '1', exitKind: 'server', exitNode: null, scope: 'own', entrySources: [], entryGroup: null, protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
@@ -109,6 +109,7 @@ const state: AppState = {
   testProgress: null,
   nodeTest: null,
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
+  pendingReload: q.get('pendingreload') === '1',
   update: q.get('update') === 'ready'
     ? { status: 'ready', hasBadge: true, currentVersion: '0.5.1', latestVersion: '0.5.2', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.5.2_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
     : { status: 'latest', hasBadge: false, currentVersion: '0.5.1', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
@@ -411,7 +412,8 @@ export const api: Api = {
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
   selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },
   connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
-  disconnect: async () => { state.conn = 'off'; state.since = null; syncApplied(); push(); },
+  disconnect: async () => { state.conn = 'off'; state.since = null; state.pendingReload = false; syncApplied(); push(); },
+  applyPendingReload: async () => { state.pendingReload = false; push(); },
   cancelTest: async () => { testCancelled = true; },
   testNodes: async id => {
     if (state.test === 'running' || state.nodeTest) throw new Error('已有测速在进行，请稍后再试');

@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Transport, VlessSecurity};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -424,12 +425,16 @@ impl CfSelection {
     }
 }
 
-/// Returns original nodes plus `<name>-优选N` copies for each CF node (N = 1..=ips.len()).
-/// `None` marks an original line; `Some((index, base))` the index-th optimized copy (1-based).
-pub fn expand_indexed(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<(Node, Option<(u8, String)>)> {
-    let mut out: Vec<(Node, Option<(u8, String)>)> = nodes.iter().cloned().map(|n| (n, None)).collect();
-    for n in nodes.iter().filter(|n| sel.is_cf(n)) {
-        for (i, ip) in ips.iter().enumerate() {
+/// Visit borrowed originals first, followed by the optimized copies in base-node/IP order.
+/// A copy carries its one-based index and the original tag.
+pub fn iter_expanded<'a>(
+    nodes: &'a [Node],
+    sel: &'a CfSelection,
+    ips: &'a [Ipv4Addr],
+) -> impl Iterator<Item = (Cow<'a, Node>, Option<(u8, &'a str)>)> + 'a {
+    let originals = nodes.iter().map(|n| (Cow::Borrowed(n), None));
+    let copies = nodes.iter().filter(|n| !ips.is_empty() && sel.is_cf(n)).flat_map(move |n| {
+        ips.iter().enumerate().map(move |(i, ip)| {
             let mut c = n.clone();
             c.name = format!("{}-优选{}", n.name, i + 1);
             c.server = ip.to_string();
@@ -441,14 +446,21 @@ pub fn expand_indexed(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Ve
                     host.get_or_insert_with(|| n.server.clone());
                 }
             }
-            out.push((c, Some(((i + 1) as u8, n.name.clone()))));
-        }
-    }
-    out
+            (Cow::Owned(c), Some(((i + 1) as u8, n.name.as_str())))
+        })
+    });
+    originals.chain(copies)
+}
+
+/// Collects the original and optimized nodes with their copy metadata.
+pub fn expand_indexed(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<(Node, Option<(u8, String)>)> {
+    iter_expanded(nodes, sel, ips)
+        .map(|(node, copy)| (node.into_owned(), copy.map(|(index, base)| (index, base.to_owned()))))
+        .collect()
 }
 
 pub fn expand(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<Node> {
-    expand_indexed(nodes, sel, ips).into_iter().map(|(n, _)| n).collect()
+    iter_expanded(nodes, sel, ips).map(|(n, _)| n.into_owned()).collect()
 }
 
 #[cfg(test)]

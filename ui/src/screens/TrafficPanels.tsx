@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
-import type { TrafficMode } from '../backend';
+import type { SplitTunnelSettings, TrafficMode } from '../backend';
 import { Check } from './Nodes';
 import { ConnStatus } from '../ui/shared';
 import { PageHeader, SegmentedControl, Tabs, Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '../ui/kit';
@@ -114,7 +114,92 @@ export function TrafficPanel() {
             : traffic.allowLan ? <>{tr('traffic.allowLanSetPrefix')}<span className="tnum">{tr('traffic.lanIpPlaceholder')}:{traffic.proxyPort}</span></> : tr('traffic.allowLanOffHint')} />
         <Row label={<span data-testid="ipv6"><Check label={tr('traffic.useIpv6')} checked={traffic.ipv6} onChange={v => void saveTraffic({ ...traffic, ipv6: v })} /></span>}
           hint={traffic.ipv6 ? tr('traffic.ipv6OnHint') : ipv6OffNote(locale)} />
+        <Row label={<Check label={tr('traffic.preserveConnections')} checked={traffic.preserveConnections ?? false}
+          onChange={v => void saveTraffic({ ...traffic, preserveConnections: v })} />}
+          hint={tr('traffic.preserveConnectionsHint')} />
       </details>
+    </Panel>
+  );
+}
+
+const splitLines = (text: string) => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+
+function splitTunnelDraft(config: SplitTunnelSettings | null | undefined) {
+  return {
+    adapter: config?.interface ?? '',
+    ranges: config?.cidrs.join('\n') ?? '',
+    dnsServer: config?.dnsServer ?? '',
+    suffixes: config?.dnsSuffixes.join('\n') ?? '',
+  };
+}
+
+export function SplitTunnelPanel() {
+  const { traffic, saveTraffic, tr } = useApp();
+  const [draft, setDraft] = useState<ReturnType<typeof splitTunnelDraft> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const split = traffic.splitTunnel;
+  const save = async (splitTunnel: SplitTunnelSettings | null) => {
+    setSaving(true);
+    try {
+      if (await saveTraffic({ ...traffic, splitTunnel })) setDraft(null);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <Panel title={tr('traffic.splitTitle')}>
+      <Row label={split?.interface || tr('traffic.splitEmpty')} hint={<>
+        {tr('traffic.splitHint')}
+        <span className="mt-1 block">{tr('traffic.splitScope')}</span>
+        {traffic.mode === 'proxy' && <span className="mt-1 block">{tr('traffic.splitInactive')}</span>}
+        {split && <span className="mt-1 block break-words font-mono">{split.cidrs.join(', ')}</span>}
+      </>}>
+        {!draft && <button type="button" data-testid="split-tunnel-edit" onClick={() => setDraft(splitTunnelDraft(split))}
+          disabled={saving} className="btn disabled:opacity-50">{tr(split ? 'common.edit' : 'traffic.splitAdd')}</button>}
+      </Row>
+      {draft && <form data-testid="split-tunnel-form" className="mt-2 grid gap-3"
+        onSubmit={event => {
+          event.preventDefault();
+          void save({
+            interface: draft.adapter.trim(),
+            cidrs: splitLines(draft.ranges),
+            dnsServer: draft.dnsServer.trim() || null,
+            dnsSuffixes: splitLines(draft.suffixes),
+          });
+        }}>
+        <fieldset className="grid min-w-0 gap-3" disabled={saving}>
+          <label className="grid gap-1 text-sm font-medium">
+            {tr('traffic.splitInterface')}
+            <input className="fld w-full px-2 py-2 font-mono text-sm" value={draft.adapter} required
+              onChange={e => setDraft({ ...draft, adapter: e.target.value })} autoComplete="off" spellCheck={false} />
+            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitInterfaceHint')}</span>
+          </label>
+          <label className="grid gap-1 text-sm font-medium">
+            {tr('traffic.splitCidrs')}
+            <textarea className="fld w-full px-2 py-2 font-mono text-sm" rows={2} value={draft.ranges} required
+              placeholder="10.20.0.0/16" onChange={e => setDraft({ ...draft, ranges: e.target.value })} spellCheck={false} />
+            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitCidrsHint')}</span>
+          </label>
+          <label className="grid gap-1 text-sm font-medium">
+            {tr('traffic.splitDns')}
+            <input className="fld w-full px-2 py-2 font-mono text-sm" value={draft.dnsServer}
+              onChange={e => setDraft({ ...draft, dnsServer: e.target.value })} autoComplete="off" spellCheck={false} />
+            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitDnsHint')}</span>
+          </label>
+          <label className="grid gap-1 text-sm font-medium">
+            {tr('traffic.splitSuffixes')}
+            <textarea className="fld w-full px-2 py-2 font-mono text-sm" rows={2} value={draft.suffixes}
+              required={Boolean(draft.dnsServer.trim())} onChange={e => setDraft({ ...draft, suffixes: e.target.value })} spellCheck={false} />
+            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitSuffixesHint')}</span>
+          </label>
+        </fieldset>
+        <div className="flex flex-wrap gap-2">
+          <button type="submit" disabled={saving} className="btn-accent disabled:opacity-50">{tr(saving ? 'common.saving' : 'common.save')}</button>
+          <button type="button" disabled={saving} onClick={() => setDraft(null)} className="btn disabled:opacity-50">{tr('common.cancel')}</button>
+          {split && <button type="button" disabled={saving} onClick={() => void save(null)}
+            className="btn disabled:opacity-50">{tr('traffic.splitRemove')}</button>}
+        </div>
+      </form>}
     </Panel>
   );
 }
@@ -188,6 +273,18 @@ function DnsResolver({ kind, title, hint, presets }: { kind: 'remote' | 'cn'; ti
 
 export function DnsPanel() {
   const { t, rCtrl, dns, saveDns, traffic, askConfirm, nodeDnsFallback, saveNodeDnsFallback, locale, tr } = useApp();
+  const [domainsDraft, setDomainsDraft] = useState<string | null>(null);
+  const [savingDomains, setSavingDomains] = useState(false);
+  const savedDomains = (dns.realIpDomains ?? []).join('\n');
+  const domains = domainsDraft ?? savedDomains;
+  const saveDomains = async () => {
+    setSavingDomains(true);
+    try {
+      if (await saveDns({ ...dns, realIpDomains: splitLines(domains) })) setDomainsDraft(null);
+    } finally {
+      setSavingDomains(false);
+    }
+  };
   const setHijack = async (v: boolean) => {
     if (!v && !(await askConfirm(hijackOffAsk(locale), tr('dns.hijackOffBtn'), { title: tr('dns.hijackOffTitle') }))) return;
     await saveDns({ ...dns, hijack: v });
@@ -205,6 +302,20 @@ export function DnsPanel() {
         </div>
         <Row label={<span data-testid="dns-fakeip"><Check label={tr('dns.fakeipLabel')} checked={dns.fakeip} onChange={v => void saveDns({ ...dns, fakeip: v })} /></span>}
           hint={tr('dns.fakeipHint')} />
+        <form className="my-3 grid gap-2" onSubmit={e => { e.preventDefault(); void saveDomains(); }}>
+          <label className="grid gap-1 text-sm font-medium">
+            {tr('dns.realIpDomains')}
+            <textarea data-testid="dns-real-ip-domains" value={domains} onChange={e => setDomainsDraft(e.target.value)}
+              className="fld w-full px-2 py-2 font-mono text-sm" rows={3} maxLength={64 * 255}
+              placeholder={'example.net\n*.example.org'} spellCheck={false} disabled={savingDomains} />
+            <span className="text-xs font-normal text-[var(--muted)]">{tr('dns.realIpDomainsHint')}</span>
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="submit" data-testid="dns-real-ip-save" disabled={savingDomains || domains === savedDomains}
+              className="btn disabled:opacity-50">{tr(savingDomains ? 'common.saving' : 'common.save')}</button>
+            {!dns.fakeip && <span className="text-xs text-[var(--muted)]">{tr('dns.realIpDomainsInactive')}</span>}
+          </div>
+        </form>
         <Row label={<span data-testid="dns-hijack"><Check label={tr('dns.hijackLabel')} checked={dns.hijack} onChange={v => void setHijack(v)} /></span>}
           hint={dns.hijack ? tr('dns.hijackOnHint') : tr('dns.hijackOffHint')} />
         <Row label={tr('dns.fallbackLabel')}

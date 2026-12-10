@@ -21,6 +21,7 @@
 
 use crate::rules;
 use crate::singbox::{PRIVATE_DNS_SUFFIXES, TAG_AUTO, TAG_DIRECT, TAG_PROXY};
+use crate::split_tunnel;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -47,6 +48,9 @@ pub fn audit(config: &Value) -> Vec<String> {
 /// address is still refused (that would silently expose the proxy to one network only).
 pub fn audit_with(config: &Value, allow_lan: bool) -> Vec<String> {
     let mut v = audit_inbounds(config, allow_lan);
+    if let Err(e) = split_tunnel::audit(config) {
+        v.push(e);
+    }
     v.extend(audit_outbounds(config));
     let fin = config["route"]["final"].as_str().unwrap_or("");
     if !OutboundGraph::new(config).tunnel(fin, false) {
@@ -115,7 +119,8 @@ pub fn audit_outbounds(config: &Value) -> Vec<String> {
             errors.push(format!("duplicate outbound tag {tag}"));
         }
         let ty = o["type"].as_str().unwrap_or("");
-        if (ty == "direct" && tag != TAG_DIRECT) || (tag == TAG_DIRECT && ty != "direct") || (ty == "direct" && o.get("detour").is_some()) {
+        let direct_tag = tag == TAG_DIRECT || tag == split_tunnel::DATA_TAG;
+        if (ty == "direct") != direct_tag || (ty == "direct" && o.get("detour").is_some()) {
             errors.push("direct outbound must have its sole canonical tag and no detour".into());
         }
         if matches!(ty, "selector" | "urltest") && !graph.tunnel(tag, false) {
@@ -252,7 +257,7 @@ pub fn audit_dns_routing(config: &Value) -> Vec<String> {
         if only_dns && sniffed && (r["action"] == "hijack-dns" || r["outbound"].as_str().is_some_and(tunnel)) {
             return Vec::new();
         }
-        if r["outbound"] == TAG_DIRECT {
+        if r["outbound"] == TAG_DIRECT || r["outbound"] == split_tunnel::DATA_TAG {
             return vec!["DNS packets can be routed direct before they are hijacked or sent into the tunnel".into()];
         }
     }
@@ -437,6 +442,10 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
             continue;
         }
         let Some(server) = r["server"].as_str() else { continue };
+        if server == split_tunnel::DNS_TAG {
+            // The complete transport, scope and rule order are checked by split_tunnel::audit.
+            continue;
+        }
         if !is_outside(server) {
             continue;
         }

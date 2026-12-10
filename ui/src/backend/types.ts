@@ -87,9 +87,22 @@ export interface UserRule { id: string; kind: RuleKind; value: string; action: R
 export interface Routing { cnDirect: boolean; rules: UserRule[]; groups?: PolicyGroup[] }
 /** P0-2 takeover mode (settings.traffic). proxyPort: loopback mixed listener (127.0.0.1 only). */
 export type TrafficMode = 'tun' | 'proxy' | 'both';
-export interface TrafficSettings { mode: TrafficMode; proxyPort: number; /** 允许局域网连接: 0.0.0.0 listener */ allowLan: boolean; /** IPv6 in the tunnel */ ipv6: boolean }
+export interface SplitTunnelSettings {
+  interface: string;
+  cidrs: string[];
+  dnsServer?: string | null;
+  dnsSuffixes: string[];
+}
+export interface TrafficSettings {
+  mode: TrafficMode;
+  proxyPort: number;
+  allowLan: boolean;
+  ipv6: boolean;
+  preserveConnections?: boolean;
+  splitTunnel?: SplitTunnelSettings | null;
+}
 /** P0-2 DNS policy (settings.dns): preset ids only. */
-export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean }
+export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean; realIpDomains?: string[] }
 export interface Hy2Bandwidth { upMbps: number; downMbps: number }
 /** 主题自动切换计划（theme === 'auto' 时生效） */
 export interface ThemeSchedule { mode: 'custom' | 'sun'; darkStart: string; darkEnd: string; lat: number | null; lon: number | null; city: string | null }
@@ -153,6 +166,7 @@ export interface AppState {
   nodeTest: { pending: string[]; done: number; total: number } | null;
   /** takeover of the running core; null while off */
   appliedMode: TrafficMode | null; proxyDrift: boolean; serviceRepair: 'idle' | 'running';
+  pendingReload?: boolean;
   /** 应用更新状态 */
   update?: UiUpdateState;
 }
@@ -207,6 +221,7 @@ export interface Api {
   selectNode(id: string | null): Promise<void>;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
+  applyPendingReload(): Promise<void>;
   runTest(): Promise<void>;
   testNodes(id?: string): Promise<void>;
   cancelTest(): Promise<void>;

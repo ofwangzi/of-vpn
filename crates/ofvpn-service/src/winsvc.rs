@@ -801,16 +801,16 @@ fn service_main(_args: Vec<OsString>) {
                         if let Err(e) = sup.set_owner(&s) {
                             log::error!("owner reload: proxy guard could not be moved: {e}");
                         }
-                        *owner.lock().unwrap() = s;
+                        *owner.lock().unwrap_or_else(|p| p.into_inner()) = s;
                     }
                     Ok(_) | Err(_) => {
                         log::error!("owner reload: unusable owner SID in the registry, keeping the old one")
                     }
                 }
             }
-            owner.lock().unwrap().clone()
+            owner.lock().unwrap_or_else(|p| p.into_inner()).clone()
         };
-        let r = serve_pipe(current_owner, sup.clone(), stop.clone());
+        let r = serve_pipe(current_owner, dir.clone(), sup.clone(), stop.clone());
         // Orderly Stop / Shutdown only: filters and the "should protect" marker go away.
         // A crash never gets here, so the marker survives and the SCM restart re-arms.
         sup.stop();

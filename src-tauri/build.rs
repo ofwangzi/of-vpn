@@ -11,6 +11,7 @@ const COMMANDS: &[&str] = &[
     "export_diagnostics",
     "save_profile",
     "apply_profile",
+    "apply_pending_reload",
     "rename_profile",
     "delete_profile",
     "preview_import",

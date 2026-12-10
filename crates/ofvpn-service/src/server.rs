@@ -31,7 +31,13 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
 pub fn serve(sup: &Supervisor, reader: &mut impl BufRead, writer: &mut impl Write) {
     loop {
         let resp = match read_message::<Request>(reader) {
-            Ok(Some(req)) => handle(sup, req),
+            Ok(Some(req)) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(sup, req))) {
+                Ok(r) => r,
+                Err(_) => {
+                    log::error!("service request handler panicked; returning error to client");
+                    Response::Error { message: "internal service error".into() }
+                }
+            },
             Ok(None) => return,
             Err(_) => {
                 let _ =

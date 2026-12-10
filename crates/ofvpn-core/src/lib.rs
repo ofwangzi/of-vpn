@@ -31,6 +31,7 @@ pub mod ofvpn_format;
 pub mod rules;
 pub mod secrets;
 pub mod singbox;
+pub mod split_tunnel;
 pub mod subscription;
 pub mod traffic;
 pub mod upload;

@@ -67,6 +67,85 @@ fn logs_are_asked_from_the_service() {
 }
 
 #[test]
+fn queued_reapply_burst_uses_the_latest_config_once() {
+    let d = tmp("queued-reapply");
+    let (ctl, _, svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.lock().conn = "on".into();
+    let operation = ctl.connection_ops.lock().unwrap();
+    for fakeip in [false, true, false] {
+        ctl.set_settings(&json!({"dns": {"fakeip": fakeip}})).unwrap();
+    }
+    drop(operation);
+    wait_for("queued reapply finished", || !ctl.lock().reapply_worker);
+    let starts = svc.started.lock().unwrap();
+    assert_eq!(starts.len(), 1, "one pass even when the service rejects Start");
+    assert_eq!(starts[0]["experimental"]["cache_file"]["store_fakeip"], false);
+}
+
+#[test]
+fn reapply_keeps_changes_made_while_start_is_in_flight() {
+    use std::sync::mpsc;
+
+    let d = tmp("reapply-in-flight");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    let (built_tx, built_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    ctl.set_tun_conflict_probe(move || {
+        built_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap();
+        None
+    });
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.connect();
+    built_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The initial connect already snapped the old config, but is still marked connecting.
+    ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
+    release_tx.send(()).unwrap();
+    built_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The first reapply will advance the generation on success. Its worker must do one
+    // more pass for the latest edit, even if several updates arrive before that success.
+    let gen_before = ctl.lock().gen;
+    for ipv6 in [false, true, false] {
+        ctl.set_settings(&json!({"traffic": {"ipv6": ipv6}})).unwrap();
+    }
+    release_tx.send(()).unwrap();
+    built_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    release_tx.send(()).unwrap();
+    wait_for("last reapply finished", || !ctl.lock().reapply_worker);
+    assert_eq!(ctl.lock().gen, gen_before + 2);
+    let starts = svc.started.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert_eq!(starts[0]["experimental"]["cache_file"]["store_fakeip"], true);
+    assert_eq!(starts[1]["experimental"]["cache_file"]["store_fakeip"], false);
+    assert_eq!(starts[1]["inbounds"][0]["address"].as_array().unwrap().len(), 2);
+    assert_eq!(starts[2]["inbounds"][0]["address"].as_array().unwrap().len(), 1);
+    drop(starts);
+    ctl.disconnect();
+}
+
+#[test]
+fn disconnect_cancels_pending_reapply() {
+    let d = tmp("cancel-reapply");
+    let (ctl, _, svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.lock().conn = "on".into();
+    let operation = ctl.connection_ops.lock().unwrap();
+    ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
+    assert!(ctl.lock().reapply_pending.is_some());
+    let disconnect = { let ctl = ctl.clone(); std::thread::spawn(move || ctl.disconnect()) };
+    wait_for("disconnect cancelled queued changes", || ctl.lock().conn == "off");
+    assert!(ctl.lock().reapply_pending.is_none());
+    drop(operation);
+    disconnect.join().unwrap();
+    wait_for("cancelled worker exited", || !ctl.lock().reapply_worker);
+    assert!(svc.started.lock().unwrap().is_empty());
+}
+
+#[test]
 fn cancelled_start_cannot_stop_the_next_connection() {
     use std::sync::{Condvar, mpsc};
     struct Gated {
@@ -128,6 +207,45 @@ fn cancelled_start_cannot_stop_the_next_connection() {
     assert!(service.service.status.lock().unwrap().running);
     assert_eq!(*service.trace.lock().unwrap(), ["start", "stop", "start"], "old cleanup must precede the new Start");
     ctl.disconnect();
+}
+
+#[test]
+fn exit_ip_refresh_coalesces_requests_and_discards_the_stale_line_result() {
+    use std::sync::mpsc;
+
+    let d = tmp("exit-ip-coalesce");
+    let (mut ctl, _, _) = mk(&d);
+    let (probed_tx, probed_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    ctl.exit_ip_probe = Some(Arc::new(move || {
+        probed_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(8)).ok()
+    }));
+    let gen = {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.active = Some("old".into());
+        g.gen
+    };
+    ctl.spawn_exit_ip(gen);
+    probed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    ctl.lock().active = Some("new".into());
+    for _ in 0..20 {
+        ctl.spawn_exit_ip(gen);
+    }
+    assert!(probed_rx.recv_timeout(Duration::from_millis(1250)).is_err(), "only one request may be in flight");
+    release_tx.send(String::from("198.51.100.2")).unwrap();
+    probed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(ctl.lock().exit_ip.is_none(), "the previous line's IP is stale");
+    release_tx.send(String::from("198.51.100.3")).unwrap();
+    wait_for("latest exit IP request finished", || !ctl.lock().exit_ip_worker);
+
+    let g = ctl.lock();
+    assert_eq!(g.exit_ip.as_deref(), Some("198.51.100.3"));
+    assert_eq!(g.node_exit_ips, HashMap::from([("new".into(), "198.51.100.3".into())]));
+    assert!(probed_rx.try_recv().is_err(), "the burst is covered by one follow-up request");
 }
 
 #[test]
@@ -1092,6 +1210,21 @@ fn full_client_configs_validate() {
         ("proxy", false, None, Some(json!({"traffic": {"mode": "proxy", "proxyPort": 17890}}))),
         ("both", false, Some(json!({"cnDirect": true, "rules": rules})), Some(json!({"traffic": {"mode": "both", "proxyPort": 17890}}))),
         ("dns-alt", false, None, Some(json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}}))),
+        ("dns-real-ip", false, Some(json!({"cnDirect": true, "rules": rules.clone()})),
+            Some(json!({"dns": {"realIpDomains": ["www.baidu.com", "*.Hosts.Example.", "*.corp.example"]}}))),
+        ("split-dns-real-ip", false, Some(json!({"cnDirect": true, "rules": rules.clone()})), Some(json!({
+            "traffic": {"splitTunnel": {
+                "interface": "Enterprise Tunnel", "cidrs": ["10.20.0.0/24"],
+                "dnsServer": "10.20.0.53", "dnsSuffixes": ["corp.example", "branch.example"]
+            }},
+            "dns": {"realIpDomains": ["www.baidu.com", "*.Hosts.Example.", "*.corp.example", "*.branch.example"]}
+        }))),
+        ("split-tun", false, None, Some(json!({"traffic": {"splitTunnel": {
+            "interface": "Corp Tunnel",
+            "cidrs": ["10.72.1.10/24"],
+            "dnsServer": "10.72.1.53",
+            "dnsSuffixes": [".corp.local."]
+        }}}))),
         ("doh-hy2", false, None, Some(json!({"dns": {"remote": "https://dns.example/dns-query", "cn": "https://cn.example/dns-query"}}))),
     ];
     for (variant, isp, routing, extra) in variants {
@@ -1182,6 +1315,14 @@ fn full_client_configs_validate() {
         let started = svc.started.lock().unwrap();
         assert_eq!(started.len(), 1, "{variant}: config passed the real service validation");
         let cfg = &started[0];
+        if variant == "split-tun" {
+            let plan = ofvpn_service::fwplan::plan_for(cfg, &d.join("install/sing-box.exe"));
+            assert!(plan.is_kill_switch());
+            assert!(!ofvpn_service::fwplan::config_allows_lan(cfg));
+            assert!(!plan.rules.iter().any(|rule| rule.permit && rule.name == "ofVPN permit LAN"));
+            assert_eq!(cfg["inbounds"][0]["route_address"][0], "0.0.0.0/0");
+            assert!(cfg["inbounds"][0]["route_address"].as_array().unwrap().contains(&json!("10.72.1.0/24")));
+        }
         let s = cfg.to_string();
         assert!(!s.contains("certificate_sha256\""), "no 1.15-only field");
         assert!(s.contains("certificate_public_key_sha256"));
@@ -1234,7 +1375,14 @@ fn full_client_configs_validate() {
         assert_eq!(cfg["route"]["final"], final_out, "{variant}: final never direct");
         let rr = cfg["route"]["rules"].as_array().unwrap();
         let cn = json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": "direct" });
-        assert_eq!(rr.contains(&cn), variant != "global", "{variant}: 国内直连 switch");
+        let real_ip = matches!(variant, "dns-real-ip" | "split-dns-real-ip");
+        assert_eq!(rr.contains(&cn), variant != "global" && !real_ip, "{variant}: 国内直连 switch");
+        if real_ip {
+            assert!(rr.contains(&json!({ "rule_set": ["geosite-cn"], "outbound": "direct" })));
+            // With opaque encrypted applications, keep the tunnel as the fallback rather
+            // than treating a returned Chinese IP as equivalent to a Chinese domain.
+            assert!(rr.iter().all(|r| r["rule_set"].as_array().is_none_or(|sets| sets.iter().all(|s| s != "geoip-cn"))));
+        }
         if routing.is_some() {
             assert!(rr.contains(&json!({ "process_name": ["Game.exe"], "outbound": "direct" })));
             assert!(rr.contains(&json!({ "domain": ["www.baidu.com"], "outbound": final_out })));
@@ -1256,6 +1404,46 @@ fn full_client_configs_validate() {
             assert_eq!(rr[1], json!({"protocol": "dns", "outbound": "proxy"}));
         } else {
             assert_eq!(rr[1], json!({"protocol": "dns", "action": "hijack-dns"}), "{variant}: hijack on by default");
+        }
+        if variant == "dns-real-ip" {
+            let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+            // The private/PTR protections and explicit user order stand, including when
+            // a proxy matcher overlaps the wildcard exception or a built-in CN rule.
+            assert_eq!(dns_rules[0]["rcode"], "NXDOMAIN");
+            assert_eq!(dns_rules[1]["query_type"], json!(["PTR"]));
+            assert_eq!(dns_rules[2], json!({"domain_suffix":["corp.example"], "server":"dns-cn"}));
+            assert_eq!(dns_rules[3], json!({
+                "type":"logical", "mode":"and", "action":"route", "server":"dns-remote",
+                "rules":[{"domain":["www.baidu.com"]},{
+                    "domain":["www.baidu.com"], "domain_suffix":[".corp.example", ".hosts.example"], "query_type":["A","AAAA"]
+                }]
+            }));
+            assert_eq!(dns_rules[4]["server"], "dns-fakeip");
+            assert!(dns_rules.iter().any(|r| r["domain_keyword"] == json!(["adserver"]) && r["rcode"] == "NXDOMAIN"));
+            let fallback = &dns_rules[dns_rules.len() - 2];
+            assert_eq!(fallback["server"], "dns-remote");
+            assert_eq!(fallback["domain_suffix"], json!([".corp.example", ".hosts.example"]));
+            assert_eq!(dns_rules.last().unwrap()["server"], "dns-fakeip");
+            assert_eq!(cfg["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == "dns-remote").unwrap()["detour"], "proxy");
+        }
+        if variant == "split-dns-real-ip" {
+            let dns = &cfg["dns"];
+            let dns_rules = dns["rules"].as_array().unwrap();
+            let namespace = json!({"domain_suffix": ["corp.example", "branch.example"]});
+            assert_eq!(dns_rules[0]["query_type"], json!(["PTR"]));
+            assert_eq!(dns_rules[1], json!({
+                "type":"logical","mode":"and",
+                "rules":[namespace, {"domain_suffix":["corp.example"]}],
+                "action":"route","server":"dns-local-split",
+            }));
+            assert_eq!(dns_rules[3], json!({
+                "type":"logical","mode":"and",
+                "rules":[namespace, {"domain_keyword":["adserver"]}],
+                "action":"predefined","rcode":"NXDOMAIN",
+            }));
+            assert_eq!(dns_rules[4], json!({"domain_suffix":["corp.example","branch.example"],"action":"route","server":"dns-local-split"}));
+            assert_eq!(dns_rules[dns_rules.len() - 2]["server"], "dns-remote");
+            assert_eq!(dns_rules.last().unwrap()["server"], "dns-fakeip");
         }
         if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
             std::fs::create_dir_all(&dir).unwrap();
@@ -1383,8 +1571,10 @@ fn dns_fallback_consent_flow() {
     wait_for("consent offer", || ctl.state().dns_fallback_offer.is_some());
     assert!(svc.started.lock().unwrap().is_empty());
     ctl.answer_dns_fallback(false, false);
-    wait_for("refused after decline", || ctl.state().conn == "off" && ctl.state().dns_fallback_offer.is_none());
-    assert!(sink.toasts.lock().unwrap().iter().any(|x| x.title == nodepin::ALL_UNRESOLVED));
+    wait_for("refused after decline", || {
+        ctl.state().conn == "off" && ctl.state().dns_fallback_offer.is_none()
+            && sink.toasts.lock().unwrap().iter().any(|x| x.title == nodepin::ALL_UNRESOLVED)
+    });
     assert_eq!(ctl.state().settings["nodeDnsFallback"], json!("ask"));
 
     // allow + remember: the fallback resolves, the connect goes through, choice is stored
@@ -1412,9 +1602,23 @@ struct RunningSvc {
     install: Mutex<Result<(), String>>,
     installs: AtomicUsize,
 }
+impl RunningSvc {
+    fn new(dir: &std::path::Path) -> Self {
+        Self {
+            rules: dir.join("install/rules"),
+            started: Mutex::default(),
+            status: Mutex::default(),
+            install: Mutex::new(Ok(())),
+            installs: AtomicUsize::new(0),
+        }
+    }
+}
 impl CoreBackend for RunningSvc {
     fn is_ready(&self, _: &ClashClient) -> bool {
         self.status.lock().unwrap().running
+    }
+    fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> {
+        Ok(false)
     }
     fn call(&self, req: &Request) -> Result<Response, String> {
         Ok(match req {
@@ -1451,6 +1655,278 @@ fn wait_for(what: &str, f: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("timeout: {what}");
+}
+
+#[test]
+fn compatible_background_reload_waits_for_connections_but_revocation_and_apply_now_do_not() {
+    type BeforeStartError = Box<dyn FnOnce() + Send>;
+    struct ActiveCore {
+        service: RunningSvc,
+        active: AtomicUsize,
+        next_start_error: Mutex<Option<BeforeStartError>>,
+    }
+    impl CoreBackend for ActiveCore {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            if matches!(req, Request::Start { .. }) {
+                if let Some(on_error) = self.next_start_error.lock().unwrap().take() {
+                    on_error();
+                    return Ok(Response::Error { message: "transient restart failure".into() });
+                }
+            }
+            let mut response = self.service.call(req)?;
+            if let Response::Status(status) = &mut response {
+                status.protected = status.running;
+            }
+            Ok(response)
+        }
+        fn has_active_connections(&self, _: &ClashClient) -> Result<bool, String> {
+            match self.active.load(Ordering::SeqCst) {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err("connection status unavailable".into()),
+            }
+        }
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> { Ok(false) }
+        fn install(&self) -> Result<(), String> { Ok(()) }
+    }
+
+    let d = tmp("idle-reload");
+    let (mut ctl, _, _) = mk(&d);
+    let service = Arc::new(ActiveCore {
+        service: RunningSvc::new(&d),
+        active: AtomicUsize::new(1),
+        next_start_error: Mutex::default(),
+    });
+    ctl.backend = service.clone();
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.set_ipv6_probe(|| false);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.connect();
+    wait_for("initial tunnel", || ctl.lock().conn == "on");
+
+    let append_node = |tag: &str| {
+        let mut g = ctl.lock();
+        let nodes = g.parsed.values_mut().next().unwrap();
+        let mut node = nodes[0].clone();
+        node.name = tag.to_owned();
+        nodes.push(node);
+    };
+    let run_background = || {
+        ctl.sources_changed(Reload::WhenIdle);
+        wait_for("reload worker completed", || !ctl.lock().reapply_worker);
+    };
+    let starts = || service.service.started.lock().unwrap().len();
+
+    append_node("Two");
+    run_background();
+    assert!(ctl.state().pending_reload);
+    assert_eq!(starts(), 1, "an open but idle connection still prevents a restart");
+    append_node("Three");
+    run_background();
+    assert_eq!(starts(), 1, "another background update supersedes the pending update");
+    service.active.store(0, Ordering::SeqCst);
+    let (epoch, clash) = {
+        let g = ctl.lock();
+        (g.gen, g.clash.clone().unwrap())
+    };
+    ctl.resume_deferred_reload(epoch, &clash);
+    wait_for("queued reload applied on idle", || !ctl.lock().reapply_worker);
+    assert!(!ctl.state().pending_reload);
+    assert_eq!(starts(), 2);
+    {
+        let configs = service.service.started.lock().unwrap();
+        let outbounds = configs[1]["outbounds"].as_array().unwrap();
+        assert!(outbounds.iter().any(|o| o["tag"] == "Three"));
+    }
+
+    service.active.store(2, Ordering::SeqCst);
+    append_node("Four");
+    run_background();
+    assert!(ctl.state().pending_reload, "an unavailable snapshot is not idle");
+    *service.next_start_error.lock().unwrap() = Some(Box::new(|| {}));
+    assert_eq!(ctl.apply_pending_reload().unwrap_err().code, "SETTINGS_KEPT_PREVIOUS");
+    assert!(ctl.state().pending_reload, "live previous core can retry the same pending change");
+    assert_eq!(starts(), 2);
+    ctl.apply_pending_reload().unwrap();
+    assert!(!ctl.state().pending_reload);
+    assert_eq!(starts(), 3, "explicit apply may interrupt current traffic");
+
+    service.active.store(1, Ordering::SeqCst);
+    append_node("Temporary");
+    run_background();
+    assert!(ctl.state().pending_reload);
+    ctl.lock().parsed.values_mut().next().unwrap().pop();
+    run_background();
+    assert!(!ctl.state().pending_reload, "returning to the applied config clears the pending flag");
+    assert_eq!(starts(), 3);
+
+    ctl.lock().parsed.values_mut().next().unwrap()[0].server = "198.51.100.99".into();
+    run_background();
+    assert!(!ctl.state().pending_reload);
+    assert_eq!(starts(), 4, "replacing an old endpoint is not a compatible addition");
+
+    append_node("Five");
+    run_background();
+    assert!(ctl.state().pending_reload);
+    let inner = Arc::downgrade(&ctl.inner);
+    *service.next_start_error.lock().unwrap() = Some(Box::new(move || {
+        // Race an in-flight config change not serialized by data_ops (wan CF measurement,
+        // pin cache refresh, or manual fallback group state).
+        inner.upgrade().unwrap().lock().unwrap().settings.cf_ips.push(CfIp {
+            ip: "104.16.0.8".into(), ms: 20.0, mbps: None,
+        });
+    }));
+    assert_eq!(ctl.apply_pending_reload().unwrap_err().code, "SETTINGS_KEPT_PREVIOUS");
+    assert!(!ctl.state().pending_reload, "retry must not advertise a superseded pending change");
+    ctl.disconnect();
+}
+
+#[test]
+fn preserve_connections_is_opt_in_and_survives_partial_patches() {
+    let d = tmp("preserve-connections");
+    let (ctl, _, _) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    let primary_interrupts = || {
+        let built = ctl.build_config("127.0.0.1:8912").unwrap();
+        built.config["outbounds"][built.primary_selector]["interrupt_exist_connections"].as_bool().unwrap()
+    };
+    assert!(primary_interrupts());
+    ctl.set_settings(&json!({"traffic": {"preserveConnections": true}})).unwrap();
+    ctl.set_settings(&json!({"traffic": {"ipv6": false}})).unwrap();
+    assert!(!primary_interrupts());
+    ctl.save_profile("Keep sessions", None).unwrap();
+    let id = ctl.state().profiles[0].id.clone();
+    ctl.set_settings(&json!({"traffic": {"preserveConnections": false}})).unwrap();
+    assert!(primary_interrupts());
+    ctl.apply_profile(&id).unwrap();
+    assert!(!primary_interrupts());
+}
+
+#[test]
+fn reapply_reuses_the_running_tun_until_its_protection_or_config_changes() {
+    let d = tmp("reuse-running-tun");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.save_profile("TUN", None).unwrap();
+    let profile = ctl.lock().settings.profiles[0].id.clone();
+    ctl.connect();
+    wait_for("TUN is running", || ctl.lock().conn == "on");
+    svc.status.lock().unwrap().protected = true;
+    let (epoch, listen, clash) = {
+        let g = ctl.lock();
+        (g.gen, g.settings.last_listen.clone().unwrap(), g.clash.clone().unwrap())
+    };
+    for _ in 0..2 {
+        ctl.apply_profile(&profile).unwrap();
+        let g = ctl.lock();
+        assert_eq!(g.gen, epoch);
+        assert_eq!(g.settings.last_listen.as_ref(), Some(&listen));
+        assert!(Arc::ptr_eq(g.clash.as_ref().unwrap(), &clash));
+        assert_eq!(svc.started.lock().unwrap().len(), 1);
+    }
+    svc.status.lock().unwrap().protected = false;
+    ctl.apply_profile(&profile).unwrap();
+    assert_eq!(svc.started.lock().unwrap().len(), 2, "missing WFP protection requires a new Start");
+    assert_eq!(ctl.lock().gen, epoch + 1);
+
+    svc.status.lock().unwrap().protected = true;
+    ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
+    wait_for("changed config was applied", || !ctl.lock().reapply_worker);
+    assert_eq!(ctl.lock().gen, epoch + 2);
+    let starts = svc.started.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert_eq!(starts[2]["experimental"]["cache_file"]["store_fakeip"], false);
+    drop(starts);
+    ctl.disconnect();
+}
+
+#[test]
+fn start_retries_fresh_readiness_errors_once_and_leaves_rollback_alone() {
+    use std::collections::VecDeque;
+    use std::net::TcpListener;
+
+    struct Scripted {
+        service: RunningSvc,
+        errors: Mutex<VecDeque<String>>,
+        attempts: Mutex<Vec<String>>,
+        occupied: Mutex<Option<TcpListener>>,
+    }
+    impl CoreBackend for Scripted {
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn select_primary_if_needed(&self, clash: &ClashClient, target: &str) -> Result<bool, String> {
+            self.service.select_primary_if_needed(clash, target)
+        }
+        fn install(&self) -> Result<(), String> { self.service.install() }
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            if let Request::Start { config, .. } = req {
+                let addr = config["experimental"]["clash_api"]["external_controller"].as_str().unwrap();
+                self.attempts.lock().unwrap().push(addr.to_owned());
+                if let Some(message) = self.errors.lock().unwrap().pop_front() {
+                    if message.starts_with(ipc::STARTUP_NOT_READY) {
+                        *self.occupied.lock().unwrap() = Some(TcpListener::bind(addr).unwrap());
+                    }
+                    return Ok(Response::Error { message });
+                }
+            }
+            self.service.call(req)
+        }
+    }
+    let fresh_error = format!("{} local controller timed out", ipc::STARTUP_NOT_READY);
+    let d = tmp("retry-fresh-not-ready");
+    let (mut ctl, sink, _) = mk(&d);
+    ctl.set_tun_conflict_probe(|| None);
+    let svc = Arc::new(Scripted {
+        service: RunningSvc::new(&d),
+        errors: Mutex::new(VecDeque::from([fresh_error.clone()])),
+        attempts: Mutex::default(),
+        occupied: Mutex::default(),
+    });
+    ctl.backend = svc.clone();
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.connect();
+    wait_for("second port started", || ctl.lock().conn == "on");
+    let (epoch, listen) = {
+        let g = ctl.lock();
+        (g.gen, g.settings.last_listen.clone().unwrap())
+    };
+    {
+        let attempts = svc.attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(attempts[0], attempts[1]);
+        assert_eq!(attempts[1], listen);
+    }
+
+    let rollback = format!("reload failed ({fresh_error}); previous configuration restored");
+    svc.service.status.lock().unwrap().protected = true;
+    svc.errors.lock().unwrap().push_back(rollback);
+    ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
+    wait_for("rollback response handled", || !ctl.lock().reapply_worker);
+    assert_eq!(svc.attempts.lock().unwrap().len(), 3, "a nested readiness error is final after rollback");
+    assert_eq!(ctl.lock().gen, epoch);
+    assert_eq!(ctl.lock().settings.last_listen.as_ref(), Some(&listen));
+    assert!(svc.service.status.lock().unwrap().running);
+    assert_eq!(ctl.state().conn, "on");
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("SETTINGS_KEPT_PREVIOUS")));
+
+    ctl.set_settings(&json!({"dns": {"fakeip": true}})).unwrap();
+    wait_for("restored config recognized", || !ctl.lock().reapply_worker);
+    assert_eq!(svc.attempts.lock().unwrap().len(), 3);
+
+    svc.service.status.lock().unwrap().running = false;
+    svc.errors.lock().unwrap().push_back("reload failed; previous configuration unavailable".into());
+    ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
+    wait_for("failed recovery reached the UI", || !ctl.lock().reapply_worker);
+    assert_eq!(ctl.state().conn, "down");
+    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("SETTINGS_NOT_APPLIED")));
+    ctl.disconnect();
+
+    svc.errors.lock().unwrap().extend([fresh_error.clone(), fresh_error]);
+    ctl.connect();
+    wait_for("second readiness failure ended the attempt", || ctl.lock().conn == "off");
+    assert_eq!(svc.attempts.lock().unwrap().len(), 6, "at most one retry");
 }
 
 #[test]
@@ -2025,6 +2501,16 @@ fn cf_copy_selection_and_resolve_prefer_selected_and_node_delays() {
         assert_eq!(Ctl::resolve(&g, "CFLine-优选1"), "CFLine-优选1");
         assert_eq!(Ctl::resolve(&g, "CFLine"), "CFLine-优选2");
     }
+    let state = ctl.state();
+    let base = &state.nodes[0];
+    assert_eq!((base.name.as_str(), base.ms, base.optimized_index), ("CFLine", Some(90), None));
+    let copy = &state.nodes[1];
+    assert_eq!((copy.optimized_base.as_deref(), copy.optimized_index, copy.optimized_ip.as_deref()),
+        (Some("CFLine"), Some(1), Some("104.16.1.1")));
+    assert_eq!(copy.source_id, base.source_id);
+    assert_eq!(copy.ms, Some(55));
+    ctl.disconnect();
+    assert!(ctl.lock().node_delays.is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -2114,7 +2600,7 @@ fn offline_test_never_populates_delays_and_cf_rows_ignores_stale_delays() {
     let link_plain = "trojan://pw@203.0.113.10:443#PlainNode";
     ctl.import(link_plain, false, None).unwrap();
     ctl.lock().settings.cf_mode = "none".into();
-    let msg = ctl.test_inner().unwrap();
+    let msg = ctl.test_inner(SpeedtestOrigin::Manual).unwrap().unwrap();
     assert!(msg.contains("未连接"), "unexpected msg: {msg}");
     assert!(ctl.lock().delays.is_empty(), "未连接时不应写直连 TCPing 到 delays");
 
@@ -2124,6 +2610,115 @@ fn offline_test_never_populates_delays_and_cf_rows_ignores_stale_delays() {
     let rows = ctl.state().cf_lines;
     assert_eq!(rows.iter().find(|r| r.node == "CFDirect").unwrap().base_ms, None);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn scheduled_cf_defers_direct_probes_but_keeps_the_proxy_delays_and_retries_when_off() {
+    let d = tmp("scheduled-cf-deferred");
+    let (mut ctl, sink, _) = mk(&d);
+    let service = Arc::new(RunningSvc::new(&d));
+    ctl.backend = service.clone();
+    let probes = Arc::new(AtomicUsize::new(0));
+    ctl.cf_speedtest = Some(Arc::new({
+        let probes = probes.clone();
+        move |_, _| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            vec![cfip::IpResult { ip: [192, 0, 2, 1].into(), latency_us: 25_000, download_bps: None }]
+        }
+    }));
+    // Non-443 port keeps per-line gain measurements out of this local test.
+    ctl.import(
+        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
+        false,
+        None,
+    ).unwrap();
+    let api = NodeTestApi::new(|_| (200, r#"{"Sample":42}"#.into()));
+    api.attach(&ctl);
+    {
+        let mut g = ctl.lock();
+        g.settings.schedule = "daily".into();
+        g.applied = Some(TrafficSettings::default());
+    }
+    // The local applied TUN is enough to defer, even if the WFP status is unavailable.
+    ctl.run_scheduled_test();
+    wait_for("scheduled direct test deferred", || ctl.lock().scheduled_cf_deferred);
+    assert_eq!(ctl.state().nodes[0].ms, Some(42));
+    assert_eq!(api.requests.lock().unwrap().len(), 1);
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+    assert!(ctl.lock().settings.cf_tested_at.is_none());
+    assert!(sink.toasts.lock().unwrap().is_empty(), "deferral is silent");
+
+    ctl.run_scheduled_test();
+    assert_eq!(api.requests.lock().unwrap().len(), 1, "skip repeat proxy delay while the direct test is pending");
+    assert_eq!(ctl.lock().test, "idle");
+
+    // The UI may be off while previously installed filters still protect traffic.
+    ctl.lock().conn = "off".into();
+    service.status.lock().unwrap().protected = true;
+    ctl.run_scheduled_test();
+    assert_eq!(ctl.lock().test, "idle");
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+    ctl.disconnect();
+    ctl.run_scheduled_test();
+    wait_for("eligible scheduler tick completed", || ctl.lock().test == "done");
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert!(ctl.lock().settings.cf_tested_at.is_some());
+    assert!(!ctl.lock().scheduled_cf_deferred);
+    ctl.run_scheduled_test();
+    assert_eq!(ctl.lock().test, "done", "success consumes the pending schedule");
+}
+
+#[test]
+fn manual_cf_still_runs_with_tun_and_a_deferred_schedule() {
+    let d = tmp("manual-cf-with-tun");
+    let (mut ctl, _, _) = mk(&d);
+    let probes = Arc::new(AtomicUsize::new(0));
+    ctl.cf_speedtest = Some(Arc::new({
+        let probes = probes.clone();
+        move |_, _| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            vec![]
+        }
+    }));
+    ctl.import(
+        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
+        false,
+        None,
+    ).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings::default());
+        g.scheduled_cf_deferred = true;
+    }
+    ctl.run_test();
+    wait_for("manual direct test consumed the mock", || ctl.lock().test == "error");
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn scheduled_cf_does_not_publish_results_if_protection_changes_during_the_probe() {
+    let d = tmp("scheduled-cf-path-change");
+    let (mut ctl, _, _) = mk(&d);
+    let service = Arc::new(RunningSvc::new(&d));
+    ctl.backend = service.clone();
+    ctl.cf_speedtest = Some(Arc::new(move |_, _| {
+        service.status.lock().unwrap().protected = true;
+        vec![cfip::IpResult { ip: [192, 0, 2, 1].into(), latency_us: 25_000, download_bps: None }]
+    }));
+    ctl.import(
+        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
+        false,
+        None,
+    ).unwrap();
+    ctl.lock().settings.schedule = "weekly".into();
+    ctl.run_scheduled_test();
+    wait_for("results from changed path discarded", || ctl.lock().scheduled_cf_deferred);
+    let g = ctl.lock();
+    assert!(g.settings.cf_ips.is_empty());
+    assert!(g.settings.cf_tested_at.is_none());
+    assert_eq!(g.test, "idle");
 }
 
 #[test]
@@ -3053,4 +3648,387 @@ fn autostart_history_reconnect_rejects_isp_conflict_and_restores_selection_on_fa
     assert_eq!(ctl.lock().conn, "off");
     assert_eq!(ctl.lock().settings.selected, None, "开机自动连接失败后必须恢复原有选线偏好");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn profile_selected_during_initial_start_reaches_the_running_core() {
+    use std::sync::mpsc;
+
+    let d = tmp("profile-during-initial-start");
+    let (mut ctl, _, _) = mk(&d);
+    let service = Arc::new(RunningSvc::new(&d));
+    ctl.backend = service.clone();
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
+    ctl.save_profile("Real DNS", None).unwrap();
+    let profile = ctl.lock().settings.profiles[0].id.clone();
+    ctl.set_settings(&json!({"dns": {"fakeip": true}})).unwrap();
+
+    // The first Start has built the FakeIP config but has yet to publish it as running.
+    let (built, observed) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let first = Mutex::new(Some(gate));
+    ctl.set_tun_conflict_probe(move || {
+        if let Some(gate) = first.lock().unwrap().take() {
+            built.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+        None
+    });
+    ctl.connect();
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(ctl.lock().conn, "connecting");
+    let applying = {
+        let ctl = ctl.clone();
+        let profile = profile.clone();
+        std::thread::spawn(move || ctl.apply_profile(&profile))
+    };
+    wait_for("new profile saved during startup", || !ctl.lock().settings.dns.fakeip);
+    resume.send(()).unwrap();
+    applying.join().unwrap().unwrap();
+    wait_for("new profile applied", || ctl.lock().running_profile.as_ref() == Some(&profile));
+
+    let starts = service.started.lock().unwrap();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["experimental"]["cache_file"]["store_fakeip"], true);
+    assert_eq!(starts[1]["experimental"]["cache_file"]["store_fakeip"], false);
+    drop(starts);
+    ctl.disconnect();
+}
+
+#[test]
+fn line_only_profile_switch_uses_clash_and_publishes_only_success() {
+    struct ProtectedService {
+        starts: AtomicUsize,
+    }
+    impl CoreBackend for ProtectedService {
+        fn call(&self, request: &Request) -> Result<Response, String> {
+            Ok(match request {
+                Request::Status => Response::Status(CoreStatus {
+                    wanted: true,
+                    running: true,
+                    protected: true,
+                    ..Default::default()
+                }),
+                Request::Ping => Response::Pong { service_version: "test".into() },
+                Request::Stop => Response::Status(CoreStatus::default()),
+                Request::Start { .. } => {
+                    self.starts.fetch_add(1, Ordering::SeqCst);
+                    Response::Error { message: "unexpected cold Start".into() }
+                }
+                _ => unreachable!("unexpected request"),
+            })
+        }
+
+        fn install(&self) -> Result<(), String> {
+            Err("test service does not install".into())
+        }
+    }
+
+    let dir = tmp("line-only-profile");
+    let (mut ctl, _, _) = mk(&dir);
+    let svc = Arc::new(ProtectedService { starts: AtomicUsize::new(0) });
+    ctl.backend = svc.clone();
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.1".into())));
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.import(
+        "trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two",
+        false,
+        None,
+    ).unwrap();
+    let first_profile = {
+        let mut g = ctl.lock();
+        let p = Profile {
+            id: "one".into(),
+            name: "First line".into(),
+            sources: g.settings.enabled_source_ids(),
+            selected: Some("One".into()),
+            routing: g.settings.routing.clone(),
+            traffic: g.settings.traffic.clone(),
+            dns: g.settings.dns.clone(),
+            ..Default::default()
+        };
+        g.settings.selected.clone_from(&p.selected);
+        g.settings.profiles = vec![
+            p.clone(),
+            Profile { id: "two".into(), name: "Second line".into(), selected: Some("Two".into()), ..p.clone() },
+        ];
+        p
+    };
+    let switch_count = Arc::new(AtomicUsize::new(0));
+    let count = switch_count.clone();
+    let api = NodeTestApi::new(move |request| {
+        if request.starts_with("GET /version ") {
+            return (200, json!({ "version": "1.14.7" }).to_string());
+        }
+        if request.starts_with("GET /proxies/proxy ") {
+            let now = if count.load(Ordering::SeqCst) == 0 { "One" } else { "Two" };
+            return (200, json!({ "now": now, "all": ["auto", "One", "Two"] }).to_string());
+        }
+        if request.starts_with("PUT /proxies/proxy ") {
+            return if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                (204, String::new())
+            } else {
+                (400, json!({ "message": "Selector update error: not found" }).to_string())
+            };
+        }
+        (404, "{}".into())
+    });
+    let built = ctl.build_config(&api.listen).unwrap();
+    api.attach(&ctl);
+    let epoch = {
+        let mut g = ctl.lock();
+        g.applied = Some(built.traffic);
+        g.applied_fingerprint = Some(built.fingerprint);
+        g.running_profile = Some(first_profile.id.clone());
+        g.settings.last_listen = Some(api.listen.clone());
+        g.gen
+    };
+
+    ctl.apply_profile("two").unwrap();
+    assert_eq!(ctl.state().active_profile.as_deref(), Some("two"));
+    assert_eq!(ctl.lock().gen, epoch);
+    assert_eq!(ctl.lock().settings.last_listen.as_deref(), Some(api.listen.as_str()));
+    assert_eq!(ctl.lock().settings.last_connected_line.as_deref(), Some("Two"));
+    assert_eq!(switch_count.load(Ordering::SeqCst), 1);
+    assert_eq!(svc.starts.load(Ordering::SeqCst), 0);
+
+    ctl.apply_profile("two").unwrap();
+    assert_eq!(switch_count.load(Ordering::SeqCst), 1, "the live target is already selected");
+    assert!(ctl.apply_profile(&first_profile.id).is_err());
+    assert_eq!(switch_count.load(Ordering::SeqCst), 2);
+    assert_eq!(ctl.state().active_profile.as_deref(), Some("two"));
+    assert_eq!(ctl.lock().settings.last_connected_line.as_deref(), Some("Two"));
+    assert_eq!(ctl.lock().gen, epoch);
+    assert_eq!(svc.starts.load(Ordering::SeqCst), 0);
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn select_node_hot_switch_syncs_running_profile_and_active_without_polluting_old_exit_ip() {
+    let dir = tmp("select-node-sync-profile-exit-ip");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("203.0.113.2".into())));
+    ctl.import(
+        "trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two",
+        false,
+        None,
+    ).unwrap();
+    {
+        let mut g = ctl.lock();
+        let p = Profile {
+            id: "one".into(),
+            name: "First".into(),
+            sources: g.settings.enabled_source_ids(),
+            selected: Some("One".into()),
+            routing: g.settings.routing.clone(),
+            traffic: g.settings.traffic.clone(),
+            dns: g.settings.dns.clone(),
+            ..Default::default()
+        };
+        g.settings.selected = Some("One".into());
+        g.settings.profiles = vec![
+            p.clone(),
+            Profile { id: "two".into(), name: "Second".into(), selected: Some("Two".into()), ..p },
+        ];
+    }
+    let switched = Arc::new(AtomicUsize::new(0));
+    let sw = switched.clone();
+    let api = NodeTestApi::new(move |request| {
+        if request.starts_with("GET /proxies/proxy ") {
+            let now = if sw.load(Ordering::SeqCst) == 0 { "One" } else { "Two" };
+            return (200, json!({ "now": now, "all": ["auto", "One", "Two"] }).to_string());
+        }
+        if request.starts_with("PUT /proxies/proxy ") {
+            sw.fetch_add(1, Ordering::SeqCst);
+            return (204, String::new());
+        }
+        (404, "{}".into())
+    });
+    api.attach(&ctl);
+    {
+        let mut g = ctl.lock();
+        g.active = Some("One".into());
+        g.running_profile = Some("one".into());
+        g.node_exit_ips.insert("One".into(), "198.51.100.1".into());
+    }
+
+    ctl.select_node(Some("Two".into())).unwrap();
+    wait_for("hot switch updates active, running_profile and exit ip", || {
+        let g = ctl.lock();
+        g.active.as_deref() == Some("Two")
+            && g.running_profile.as_deref() == Some("two")
+            && g.exit_ip.as_deref() == Some("203.0.113.2")
+    });
+    assert_eq!(ctl.state().active_profile.as_deref(), Some("two"));
+    let g = ctl.lock();
+    assert_eq!(g.node_exit_ips.get("One").map(String::as_str), Some("198.51.100.1"));
+    assert_eq!(g.node_exit_ips.get("Two").map(String::as_str), Some("203.0.113.2"));
+    drop(g);
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_profile_and_apply_pending_reload_do_not_hold_data_ops_during_connection_ops() {
+    let dir = tmp("no-data-ops-while-reloading");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(
+        "trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two",
+        false,
+        None,
+    ).unwrap();
+    {
+        let mut g = ctl.lock();
+        let p = Profile {
+            id: "one".into(),
+            name: "First".into(),
+            sources: g.settings.enabled_source_ids(),
+            selected: Some("One".into()),
+            routing: g.settings.routing.clone(),
+            traffic: g.settings.traffic.clone(),
+            dns: g.settings.dns.clone(),
+            ..Default::default()
+        };
+        g.settings.selected = Some("One".into());
+        g.settings.profiles = vec![
+            p.clone(),
+            Profile { id: "two".into(), name: "Second".into(), selected: Some("Two".into()), ..p },
+        ];
+        g.conn = "on".into();
+        g.gen = 1;
+    }
+
+    // 1. apply_profile 在等待 connection_ops 期间必须已释放 data_ops
+    let conn_guard = ctl.connection_ops.lock().unwrap();
+    let ctl_bg = ctl.clone();
+    let t1 = std::thread::spawn(move || ctl_bg.apply_profile("two"));
+    wait_for("apply_profile persisted new selection", || {
+        ctl.lock().settings.selected.as_deref() == Some("Two")
+    });
+    // 带超时断言 rename_profile（需 data_ops），避免退化时永久挂死测试套件
+    let (r1_tx, r1_rx) = std::sync::mpsc::channel();
+    let ctl_r1 = ctl.clone();
+    std::thread::spawn(move || {
+        let _ = r1_tx.send(ctl_r1.rename_profile("one", "First-Renamed"));
+    });
+    r1_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply_profile must not hold data_ops while waiting on connection_ops")
+        .unwrap();
+    drop(conn_guard);
+    // FakeSvc 无运行内核时 apply_profile 应完整走完并返回 Err（而非 panic）
+    assert!(t1.join().unwrap().is_err());
+
+    // 2. apply_pending_reload 在等待 connection_ops 期间也不应持有 data_ops
+    let safety = ctl.build_config("127.0.0.1:19090").unwrap().reload_safety;
+    assert!(safety.is_some());
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.pending_reload = true;
+        g.applied_reload_safety = safety;
+    }
+    let conn_guard = ctl.connection_ops.lock().unwrap();
+    let ctl_bg = ctl.clone();
+    let t2 = std::thread::spawn(move || ctl_bg.apply_pending_reload());
+    let (r2_tx, r2_rx) = std::sync::mpsc::channel();
+    let ctl_r2 = ctl.clone();
+    std::thread::spawn(move || {
+        let _ = r2_tx.send(ctl_r2.rename_profile("one", "First-Renamed-2"));
+    });
+    r2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply_pending_reload must not hold data_ops while waiting on connection_ops")
+        .unwrap();
+    drop(conn_guard);
+    assert!(t2.join().unwrap().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defer_busy_reload_never_defers_without_clash_and_bounds_probe_errors() {
+    let dir = tmp("defer-reload-probe-bounds");
+    let (mut ctl, _, _) = mk(&dir);
+    let svc = Arc::new(RunningSvc::new(&dir));
+    ctl.backend = svc.clone();
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    let built = ctl.build_config("127.0.0.1:19090").unwrap();
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.gen = 1;
+        g.applied = Some(built.traffic.clone());
+        g.applied_reload_safety = built.reload_safety;
+        g.clash = None;
+    }
+    // 1. g.clash 为 None 时绝不能推迟重载（否则 monitor 永远无法唤醒它）
+    let next = ctl.build_config("127.0.0.1:19091").unwrap();
+    assert!(!ctl.defer_busy_reload(1, &next));
+    assert!(!ctl.lock().pending_reload);
+
+    // 2. /connections 连续返回 500 时，最多容忍有限次失败后必须强制触发 Reload::Now
+    let api = NodeTestApi::new(|req| {
+        if req.starts_with("GET /connections ") {
+            (500, r#"{"message":"busy"}"#.into())
+        } else {
+            (200, "{}".into())
+        }
+    });
+    api.attach(&ctl);
+    let clash = ctl.lock().clash.clone().unwrap();
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.gen = 1;
+        g.pending_reload = true;
+        g.deferred_reload_probe_errs = 0;
+    }
+    ctl.resume_deferred_reload(1, &clash);
+    assert_eq!(ctl.lock().deferred_reload_probe_errs, 1);
+    assert!(ctl.lock().reapply_pending.is_none());
+    ctl.resume_deferred_reload(1, &clash);
+    assert_eq!(ctl.lock().deferred_reload_probe_errs, 2);
+    assert!(ctl.lock().reapply_pending.is_none());
+
+    // 第 3 次失败后自动回退为强制重载，触发服务端重启并清除 pending_reload
+    ctl.resume_deferred_reload(1, &clash);
+    wait_for("forced reload started after bounded probe errors", || {
+        !svc.started.lock().unwrap().is_empty()
+    });
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scheduled_speedtest_preserves_manual_node_delays() {
+    let dir = tmp("scheduled-keeps-node-delays");
+    let (mut ctl, _, _) = mk(&dir);
+    let service = Arc::new(RunningSvc::new(&dir));
+    ctl.backend = service;
+    ctl.import(
+        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
+        false,
+        None,
+    ).unwrap();
+    let api = NodeTestApi::new(|_| (200, r#"{"Sample":42}"#.into()));
+    api.attach(&ctl);
+    {
+        let mut g = ctl.lock();
+        let sample = Ctl::all_nodes(&g).into_iter().find(|n| n.name == "Sample").unwrap();
+        g.settings.schedule = "daily".into();
+        g.applied = Some(TrafficSettings::default());
+        let epoch = g.gen;
+        g.node_delays.insert("Sample".into(), (epoch, sample, DelayProbe::Ok(33)));
+    }
+
+    ctl.run_scheduled_test();
+    wait_for("scheduled speedtest deferred cleanly", || {
+        let g = ctl.lock();
+        g.scheduled_cf_deferred && g.test == "idle"
+    });
+    assert_eq!(ctl.lock().node_delays.get("Sample").and_then(|(_, _, p)| p.ms()), Some(33));
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -32,6 +32,7 @@ export const api: Api = {
   selectNode: id => invoke('select_node', { id }),
   connect: () => invoke('connect'),
   disconnect: () => invoke('disconnect'),
+  applyPendingReload: () => invoke('apply_pending_reload'),
   runTest: () => invoke('run_test'),
   testNodes: id => invoke('test_nodes', { id: id ?? null }),
   cancelTest: () => invoke('cancel_test'),

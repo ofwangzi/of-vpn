@@ -63,7 +63,7 @@ function SourceCredentialRow({ s }: { s: Source }) {
         </button>
       )}
       <button type="button" onClick={async () => {
-        if ((await copySource(s.id)) !== undefined) {
+        if (await copySource(s.id)) {
           toast({ title: tr('subs.urlCopied'), description: tr('subs.urlCopiedDesc'), tone: 'ok' });
         }
       }} className="tbtn shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--accent)] hover:underline underline-offset-2">
@@ -196,7 +196,7 @@ export function SourceCard({ s }: { s: Source }) {
             <div className="ml-auto flex items-center gap-2">
               {s.origin === 'url' && (
                 <button type="button" disabled={busy} className="btn btn-sm"
-                  onClick={async () => { setBusy(true); const r = await refreshSource(s.id); setBusy(false); if (r !== undefined) toast({ title: tr('subs.updatedToast', { name: s.name }), tone: 'ok' }); }}>
+                  onClick={async () => { setBusy(true); const ok = await refreshSource(s.id); setBusy(false); if (ok) toast({ title: tr('subs.updatedToast', { name: s.name }), tone: 'ok' }); }}>
                   {busy ? tr('subs.updating') : tr('subs.updateNow')}
                 </button>
               )}
@@ -226,7 +226,7 @@ export function SourceCard({ s }: { s: Source }) {
               </div>
               <span className="shrink-0">
                 <HoldButton {...hb} doneLabel={tr('common.deleted')} ariaLabel={tr('subs.deleteAria', { name: s.name })} holdHint={tr('subs.deleteHoldHint')} onHold={async () => {
-                  if ((await removeSource(s.id)) !== undefined) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
+                  if (await removeSource(s.id)) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
                 }}>{tr('subs.deleteBtn')}</HoldButton>
               </span>
             </div>

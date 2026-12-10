@@ -178,6 +178,27 @@ export function ProxyDriftBanner({ compact = false }: { compact?: boolean }) {
   );
 }
 
+export function PendingReloadBanner() {
+  const { pendingReload, connStage, applyPendingReload, tr } = useApp();
+  const [busy, setBusy] = useState(false);
+  if (!pendingReload) return null;
+  const apply = async () => {
+    setBusy(true);
+    try { await applyPendingReload(); } finally { setBusy(false); }
+  };
+  return (
+    <div data-testid="pending-reload" className="mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 py-2">
+      <div role="status" className="min-w-0 flex-1 text-pretty">
+        <div className="text-sm font-semibold">{tr('banner.pendingReloadTitle')}</div>
+        <div className="text-xs text-[var(--muted)]">{tr('banner.pendingReloadDesc')}</div>
+      </div>
+      <button type="button" disabled={busy || Boolean(connStage)} onClick={() => void apply()} className="btn shrink-0 disabled:opacity-50">
+        {tr(busy ? 'banner.applyingReload' : 'banner.applyPendingReload')}
+      </button>
+    </div>
+  );
+}
+
 /** P0-2: connected in 仅系统代理 mode — say plainly what is not protected. */
 export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
   const { appliedMode, setPage, locale, tr } = useApp();
