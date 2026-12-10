@@ -308,6 +308,21 @@ async fn launch_caged(c: State<'_, Ctl>, id: String, spec: Value) -> R<ofvpn_cli
     tauri::async_runtime::spawn_blocking(move || ctl.launch_caged(&id, &spec)).await.map_err(task_err)?
 }
 #[tauri::command]
+async fn get_cage_telemetry(c: State<'_, Ctl>, id: String) -> R<ofvpn_client::ctl::CageTelemetryReport> {
+    let ctl = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctl.cage_telemetry(&id)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn ack_cage_host(c: State<'_, Ctl>, id: String, host: String) -> R<()> {
+    let ctl = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctl.ack_cage_host(&id, &host)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn clear_cage_telemetry(c: State<'_, Ctl>, id: String) -> R<()> {
+    let ctl = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctl.clear_cage_telemetry(&id)).await.map_err(task_err)?
+}
+#[tauri::command]
 async fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.save_upload_key(key)).await.map_err(task_err)?
@@ -655,6 +670,9 @@ fn main() {
             test_nodes,
             set_settings,
             launch_caged,
+            get_cage_telemetry,
+            ack_cage_host,
+            clear_cage_telemetry,
             save_isp,
             save_upload_key,
             reset_config,

@@ -4227,3 +4227,112 @@ fn repinning_seals_the_cage_at_once() {
     assert!(ctl.lock().cage_kick, "探活线程必须被叫醒");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// 流量情报、未知连接发现与诚实诊断端到端验证：
+/// * `connections()` 自动标注 `cageId` 与服务商/用途分类；
+/// * `cage_telemetry()` 汇总用途计数、诚实诊断与不含密钥/路径的脱敏报告；
+/// * `ack_cage_host()` 消除未知提醒；`clear_cage_telemetry()` 清空当次会话内存记录。
+#[test]
+fn cage_telemetry_classifies_hosts_tracks_unknowns_and_redacts_report() {
+    let d = tmp("cage-telemetry");
+    let (ctl, _, _) = mk(&d);
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": "203.0.113.42"
+    }]}))
+    .unwrap();
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /connections ") {
+            (
+                200,
+                json!({
+                    "connections": [
+                        {
+                            "id": "k1",
+                            "upload": 1200,
+                            "download": 8400,
+                            "chains": ["isp-exit", "cage-out-claude"],
+                            "metadata": {
+                                "network": "tcp",
+                                "type": "socks",
+                                "host": "api.anthropic.com",
+                                "destinationPort": "443",
+                                "processPath": "C:\\Users\\secret-user\\AppData\\Local\\claude.exe"
+                            }
+                        },
+                        {
+                            "id": "k2",
+                            "upload": 200,
+                            "download": 400,
+                            "chains": ["isp-exit", "cage-out-claude"],
+                            "metadata": {
+                                "network": "tcp",
+                                "type": "socks",
+                                "host": "statsig.anthropic.com",
+                                "destinationPort": "443",
+                                "processPath": "C:\\Users\\secret-user\\AppData\\Local\\claude.exe"
+                            }
+                        },
+                        {
+                            "id": "k3",
+                            "upload": 80,
+                            "download": 120,
+                            "chains": ["isp-exit", "cage-out-claude"],
+                            "metadata": {
+                                "network": "tcp",
+                                "type": "socks",
+                                "host": "mystery-plugin.example.invalid",
+                                "destinationPort": "443",
+                                "processPath": "C:\\Users\\secret-user\\AppData\\Local\\claude.exe"
+                            }
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        } else {
+            (200, "{}".into())
+        }
+    });
+    api.attach(&ctl);
+
+    let conns = ctl.connections().unwrap();
+    assert_eq!(conns.len(), 3);
+    assert!(conns.iter().all(|c| c.cage_id.as_deref() == Some("claude")));
+    assert_eq!(
+        conns.iter().find(|c| c.host == "api.anthropic.com").unwrap().intel.purpose,
+        ofvpn_core::intel::Purpose::Core
+    );
+    assert_eq!(
+        conns.iter().find(|c| c.host == "statsig.anthropic.com").unwrap().intel.purpose,
+        ofvpn_core::intel::Purpose::Telemetry
+    );
+
+    let report = ctl.cage_telemetry("claude").unwrap();
+    assert_eq!(report.summary.total, 3);
+    assert_eq!(report.summary.core, 1);
+    assert_eq!(report.summary.telemetry, 1);
+    assert_eq!(report.summary.unknown, 1);
+    assert_eq!(report.summary.unacked_unknown, 1);
+    assert!(!report.privacy_guide.is_empty());
+    // 未知主机排在第一位
+    assert_eq!(report.hosts[0].host, "mystery-plugin.example.invalid");
+    // 脱敏报告中绝不能出现本机用户名或进程完整路径
+    let serialized = report.redacted_report.to_string();
+    assert!(!serialized.contains("secret-user"), "脱敏报告泄漏了本机路径：{serialized}");
+    // UiCage 徽标计数同步反映未知主机数
+    let ui_cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap();
+    assert_eq!(ui_cage.observed_hosts, 3);
+    assert_eq!(ui_cage.unknown_hosts, 1);
+
+    // 标为已知后，未确认未知数清零
+    ctl.ack_cage_host("claude", "mystery-plugin.example.invalid").unwrap();
+    assert_eq!(ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap().unknown_hosts, 0);
+
+    // 清空当次观测记录
+    ctl.clear_cage_telemetry("claude").unwrap();
+    let ui_after = ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap();
+    assert_eq!(ui_after.observed_hosts, 0);
+    assert_eq!(ui_after.unknown_hosts, 0);
+    assert!(ctl.cage_telemetry("nope").is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -9,9 +9,10 @@
 use super::{now_s, Ctl};
 use crate::settings::Settings;
 use ofvpn_core::cage::{self, Cage, CageInstance};
-use ofvpn_core::clash::ClashClient;
+use ofvpn_core::clash::{ClashClient, Connection};
+use ofvpn_core::intel::{self, PrivacyGuideItem, Purpose, TrafficIntel};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,12 @@ const POLL: Duration = Duration::from_secs(20);
 /// 与主出口 IP 探测同一个目标：不在 Cloudflare 网段内，不受优选测速直连规则影响。
 const PROBE_URL: &str = "https://checkip.amazonaws.com/";
 const MAX_IP_RESPONSE: usize = 128;
+/// 每个笼在内存中最多保留的主机观测条数（防长期运行无限增长，绝不落盘）。
+const MAX_OBSERVED_HOSTS: usize = 128;
+/// 每个笼在内存中最多追踪的活跃连接 ID 数量（用于连接去重与流量增量计算）。
+const MAX_SEEN_CONNS: usize = 256;
+/// 每个观测主机最多记录的进程名数量。
+const MAX_HOST_PROCESSES: usize = 4;
 
 /// 笼从未被看护过（刚启动、还没探活）。
 pub(super) const STATE_BLOCKED: &str = "blocked";
@@ -51,6 +58,467 @@ pub(super) struct CageRuntime {
     /// 内核里实际选中的出口出站 tag。
     pub egress: Option<String>,
     pub checked_at: Option<u64>,
+}
+
+/// 单个被观测主机在本次会话内的脱敏摘要（仅存内存，断开或退出自动清空）。
+#[derive(Debug, Clone)]
+pub(super) struct ObservedHost {
+    pub host: String,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub hits: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub processes: Vec<String>,
+    pub intel: TrafficIntel,
+    pub acknowledged: bool,
+}
+
+/// 单个笼在当前会话内的流量观测存储（零持久化，有界内存）。
+#[derive(Debug, Clone, Default)]
+pub(super) struct CageTelemetryStore {
+    pub hosts: HashMap<String, ObservedHost>,
+    pub acked: HashSet<String>,
+    /// `conn_id -> (已累计 upload, 已累计 download)`，用于按连接去重和增量统计流量。
+    seen_conns: HashMap<String, (u64, u64)>,
+}
+
+impl CageTelemetryStore {
+    /// 未确认的未知主机数量（用于 UI 徽标提示）。
+    pub(super) fn unacked_unknown_count(&self) -> usize {
+        self.hosts
+            .values()
+            .filter(|h| h.intel.purpose == Purpose::Unknown && !h.acknowledged)
+            .count()
+    }
+}
+
+/// 前端展示用的单条笼观测主机记录。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiObservedHost {
+    pub host: String,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub hits: u64,
+    pub upload: u64,
+    pub download: u64,
+    pub processes: Vec<String>,
+    pub intel: TrafficIntel,
+    pub acknowledged: bool,
+}
+
+/// 笼内观测按用途聚合的统计计数。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CageSummary {
+    pub total: usize,
+    pub core: usize,
+    pub telemetry: usize,
+    pub error_reporting: usize,
+    pub infrastructure: usize,
+    pub unknown: usize,
+    pub unacked_unknown: usize,
+}
+
+/// 单项诚实保护诊断结果。
+///
+/// `status` 严格区分：
+/// * `"ok"` — 已验证生效；
+/// * `"warn"` — 存在降级、异常或待核查风险；
+/// * `"unverified"` — 尚未验证（例如未连接或未完成首测）；
+/// * `"unknown"` — 本地无法验证（例如网页内部指纹与平台服务端风控）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CageDiagItem {
+    pub check: String,
+    pub status: String,
+    pub detail_code: String,
+    pub params: HashMap<String, String>,
+}
+
+/// 单个笼的流量情报、诚实诊断与只读隐私参考报告。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CageTelemetryReport {
+    pub cage_id: String,
+    pub preset: Option<String>,
+    pub generated_at: u64,
+    pub summary: CageSummary,
+    pub hosts: Vec<UiObservedHost>,
+    pub diagnostics: Vec<CageDiagItem>,
+    pub privacy_guide: Vec<PrivacyGuideItem>,
+    /// 可直接复制/存档的脱敏 JSON 诊断摘要（不含任何密钥、订阅 URL 或本机路径）。
+    pub redacted_report: serde_json::Value,
+}
+
+/// 将 Clash API 返回的实时连接批量归并到各笼的内存观测表里。
+///
+/// 返回 `true` 表示主机数或未确认未知连接数发生了 UI 可见的变化。
+pub(super) fn ingest_connections(
+    stores: &mut HashMap<String, CageTelemetryStore>,
+    conns: &[Connection],
+    now: u64,
+) -> bool {
+    let mut visible_change = false;
+    for c in conns {
+        let Some(cage_id) = intel::cage_from_chains(&c.chains) else {
+            continue;
+        };
+        let host = intel::normalize_host(c.host());
+        if host.is_empty() {
+            continue;
+        }
+        let store = stores.entry(cage_id).or_default();
+        let (is_new_conn, delta_up, delta_down) = if c.id.is_empty() {
+            (true, c.upload, c.download)
+        } else if let Some((prev_up, prev_down)) = store.seen_conns.get_mut(&c.id) {
+            let du = c.upload.saturating_sub(*prev_up);
+            let dd = c.download.saturating_sub(*prev_down);
+            *prev_up = c.upload;
+            *prev_down = c.download;
+            (false, du, dd)
+        } else {
+            if store.seen_conns.len() >= MAX_SEEN_CONNS {
+                // 防止长会话连接 ID 集合无限膨胀；清理后仅影响极旧已断连接的去重键。
+                store.seen_conns.clear();
+            }
+            store.seen_conns.insert(c.id.clone(), (c.upload, c.download));
+            (true, c.upload, c.download)
+        };
+        let proc_name = c
+            .metadata
+            .process_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if let Some(entry) = store.hosts.get_mut(&host) {
+            entry.last_seen = entry.last_seen.max(now);
+            if is_new_conn {
+                entry.hits = entry.hits.saturating_add(1);
+            }
+            entry.upload = entry.upload.saturating_add(delta_up);
+            entry.download = entry.download.saturating_add(delta_down);
+            if !proc_name.is_empty()
+                && entry.processes.len() < MAX_HOST_PROCESSES
+                && !entry.processes.iter().any(|p| p.eq_ignore_ascii_case(&proc_name))
+            {
+                entry.processes.push(proc_name);
+            }
+        } else {
+            if store.hosts.len() >= MAX_OBSERVED_HOSTS {
+                if let Some(oldest) = store
+                    .hosts
+                    .iter()
+                    .min_by_key(|(_, h)| h.last_seen)
+                    .map(|(k, _)| k.clone())
+                {
+                    store.hosts.remove(&oldest);
+                }
+            }
+            let classified = intel::classify(&host);
+            let acknowledged = store.acked.contains(&host);
+            let mut processes = Vec::new();
+            if !proc_name.is_empty() {
+                processes.push(proc_name);
+            }
+            store.hosts.insert(
+                host.clone(),
+                ObservedHost {
+                    host,
+                    first_seen: now,
+                    last_seen: now,
+                    hits: 1,
+                    upload: delta_up,
+                    download: delta_down,
+                    processes,
+                    intel: classified,
+                    acknowledged,
+                },
+            );
+            visible_change = true;
+        }
+    }
+    visible_change
+}
+
+/// 构建单个笼的诚实诊断项：严格区分「已验证」「异常/降级」「尚未验证」「无法判断」。
+pub(super) fn build_diagnostics(
+    cage: &Cage,
+    rt: Option<&CageRuntime>,
+    connected: bool,
+    wfp_protected: bool,
+    summary: &CageSummary,
+) -> Vec<CageDiagItem> {
+    let mut items = Vec::with_capacity(5);
+    let state = rt.map(|r| r.state.as_str()).filter(|s| !s.is_empty()).unwrap_or(STATE_BLOCKED);
+    let reason = rt.map(|r| r.reason_code.as_str()).unwrap_or(REASON_NONE);
+
+    // 1. 出口 IP 钉定与漂移保护
+    let mut exit_params = HashMap::new();
+    if let Some(ip) = cage.pinned_ip {
+        exit_params.insert("pinned".into(), ip.to_string());
+    }
+    if let Some(ip) = rt.and_then(|r| r.exit_ip.as_ref()) {
+        exit_params.insert("ip".into(), ip.clone());
+    }
+    let (exit_status, exit_detail) = if !cage.enabled {
+        ("unverified", "cages.diag.exitDisabled")
+    } else if !connected {
+        ("unverified", "cages.diag.exitNotConnected")
+    } else if state == STATE_OPEN {
+        ("ok", "cages.diag.exitPinnedOk")
+    } else if state == STATE_TRIPPED && reason == REASON_DRIFT {
+        ("warn", "cages.diag.exitDrifted")
+    } else if state == STATE_TRIPPED {
+        ("warn", "cages.diag.exitUnreachable")
+    } else if state == STATE_UNAVAILABLE {
+        ("warn", "cages.diag.exitUnavailable")
+    } else {
+        ("unverified", "cages.diag.exitWaitingProbe")
+    };
+    items.push(CageDiagItem {
+        check: "exitPin".into(),
+        status: exit_status.into(),
+        detail_code: exit_detail.into(),
+        params: exit_params,
+    });
+
+    // 2. 进程级绑定边界
+    let (bind_status, bind_detail) = if !cage.process_bound {
+        ("warn", "cages.diag.bindOff")
+    } else if !cfg!(windows) {
+        ("unverified", "cages.diag.bindWindowsOnly")
+    } else if connected && wfp_protected {
+        ("ok", "cages.diag.bindActive")
+    } else {
+        ("unverified", "cages.diag.bindWaiting")
+    };
+    items.push(CageDiagItem {
+        check: "processBinding".into(),
+        status: bind_status.into(),
+        detail_code: bind_detail.into(),
+        params: HashMap::new(),
+    });
+
+    // 3. 防泄漏规则（IPv6/QUIC 拦截 + 笼 DNS + 出生即封闭 + WFP 断网保护）
+    let (leak_status, leak_detail) = if !connected {
+        ("unverified", "cages.diag.leakNotConnected")
+    } else if wfp_protected {
+        ("ok", "cages.diag.leakActive")
+    } else {
+        ("warn", "cages.diag.leakNoWfp")
+    };
+    items.push(CageDiagItem {
+        check: "leakGuard".into(),
+        status: leak_status.into(),
+        detail_code: leak_detail.into(),
+        params: HashMap::new(),
+    });
+
+    // 4. 未知连接发现
+    let mut unk_params = HashMap::new();
+    unk_params.insert("n".into(), summary.unacked_unknown.to_string());
+    unk_params.insert("total".into(), summary.total.to_string());
+    let (unk_status, unk_detail) = if summary.unacked_unknown > 0 {
+        ("warn", "cages.diag.unknownFound")
+    } else if summary.total > 0 {
+        ("ok", "cages.diag.unknownClean")
+    } else {
+        ("unverified", "cages.diag.unknownNone")
+    };
+    items.push(CageDiagItem {
+        check: "unknownTraffic".into(),
+        status: unk_status.into(),
+        detail_code: unk_detail.into(),
+        params: unk_params,
+    });
+
+    // 5. 浏览器指纹与平台风控（诚实标注本地无法验证，绝不虚假宣称已生效）
+    items.push(CageDiagItem {
+        check: "clientFingerprint".into(),
+        status: "unknown".into(),
+        detail_code: "cages.diag.fingerprintUnknown".into(),
+        params: HashMap::new(),
+    });
+
+    items
+}
+
+/// 生成单个笼的实时流量情报与诚实诊断报告（不含任何密钥、订阅链接或本机路径）。
+pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, String> {
+    if !cage::valid_id(id) {
+        return Err("无效的笼标识".into());
+    }
+    // 锁外拉取一次最新活跃连接，保证打开面板即可看到最新观测与未知连接发现。
+    let clash = me.lock().clash.clone();
+    let live_conns = clash.and_then(|c| c.connections().ok());
+    let now = now_s();
+    let (report, changed) = {
+        let mut g = me.lock();
+        let changed = live_conns
+            .as_deref()
+            .is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now));
+        let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到这个隔离笼")?;
+        let rt = g.cage_runtime.get(id).cloned();
+        let connected = matches!(g.conn.as_str(), "on" | "down");
+        let tun_active = g.applied.as_ref().map_or(g.settings.traffic.mode.tun(), |t| t.mode.tun());
+        let wfp_protected = connected && g.service == "ok" && !g.protection_lost && tun_active;
+        let port = g.settings.cage_ports.get(id).copied();
+
+        let mut hosts: Vec<UiObservedHost> = g
+            .cage_telemetry
+            .get(id)
+            .map(|s| {
+                s.hosts
+                    .values()
+                    .map(|h| UiObservedHost {
+                        host: h.host.clone(),
+                        first_seen: h.first_seen,
+                        last_seen: h.last_seen,
+                        hits: h.hits,
+                        upload: h.upload,
+                        download: h.download,
+                        processes: h.processes.clone(),
+                        intel: h.intel.clone(),
+                        acknowledged: h.acknowledged,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 未确认的未知主机排最前，其次按最近出现时间倒序、主机名升序稳定排序。
+        hosts.sort_by(|a, b| {
+            let a_prio = a.intel.purpose == Purpose::Unknown && !a.acknowledged;
+            let b_prio = b.intel.purpose == Purpose::Unknown && !b.acknowledged;
+            b_prio
+                .cmp(&a_prio)
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+                .then_with(|| a.host.cmp(&b.host))
+        });
+
+        let mut summary = CageSummary { total: hosts.len(), ..Default::default() };
+        for h in &hosts {
+            match h.intel.purpose {
+                Purpose::Core => summary.core += 1,
+                Purpose::Telemetry => summary.telemetry += 1,
+                Purpose::ErrorReporting => summary.error_reporting += 1,
+                Purpose::Infrastructure => summary.infrastructure += 1,
+                Purpose::Unknown => {
+                    summary.unknown += 1;
+                    if !h.acknowledged {
+                        summary.unacked_unknown += 1;
+                    }
+                }
+            }
+        }
+
+        let diagnostics = build_diagnostics(&cage, rt.as_ref(), connected, wfp_protected, &summary);
+        let privacy_guide = intel::preset_privacy_guide(cage.preset.as_deref());
+        let redacted_report = serde_json::json!({
+            "schema": "ofvpn-cage-diagnostics-v1",
+            "generatedAt": now,
+            "cage": {
+                "id": cage.id,
+                "preset": cage.preset,
+                "enabled": cage.enabled,
+                "processBound": cage.process_bound,
+                "port": port,
+                "state": rt.as_ref().map(|r| r.state.as_str()).filter(|s| !s.is_empty()).unwrap_or(STATE_BLOCKED),
+                "reasonCode": rt.as_ref().map(|r| r.reason_code.as_str()).unwrap_or(REASON_NONE),
+                "pinnedIp": cage.pinned_ip.map(|ip| ip.to_string()),
+                "measuredExitIp": rt.as_ref().and_then(|r| r.exit_ip.clone()),
+            },
+            "protection": {
+                "connected": connected,
+                "wfpProtected": wfp_protected,
+            },
+            "summary": summary,
+            "diagnostics": diagnostics.iter().map(|d| serde_json::json!({
+                "check": d.check,
+                "status": d.status,
+                "detailCode": d.detail_code,
+            })).collect::<Vec<_>>(),
+            "observedHosts": hosts.iter().map(|h| serde_json::json!({
+                "host": h.host,
+                "vendor": h.intel.vendor,
+                "purpose": h.intel.purpose,
+                "confidence": h.intel.confidence,
+                "mixedUse": h.intel.mixed_use,
+                "basisCode": h.intel.basis_code,
+                "acknowledged": h.acknowledged,
+                "hits": h.hits,
+                "upload": h.upload,
+                "download": h.download,
+            })).collect::<Vec<_>>(),
+        });
+
+        (
+            CageTelemetryReport {
+                cage_id: cage.id,
+                preset: cage.preset,
+                generated_at: now,
+                summary,
+                hosts,
+                diagnostics,
+                privacy_guide,
+                redacted_report,
+            },
+            changed,
+        )
+    };
+    if changed {
+        me.emit();
+    }
+    Ok(report)
+}
+
+/// 将某笼观测到的未知主机在本次会话内标记为「已知」。
+pub(super) fn ack_host(me: &Ctl, id: &str, raw_host: &str) -> Result<(), String> {
+    if !cage::valid_id(id) {
+        return Err("无效的笼标识".into());
+    }
+    let host = intel::normalize_host(raw_host);
+    if host.is_empty() {
+        return Err("主机名不能为空".into());
+    }
+    let changed = {
+        let mut g = me.lock();
+        if !g.settings.cages.iter().any(|c| c.id == id) {
+            return Err("找不到这个隔离笼".into());
+        }
+        let store = g.cage_telemetry.entry(id.to_owned()).or_default();
+        let inserted = store.acked.insert(host.clone());
+        let updated = store.hosts.get_mut(&host).is_some_and(|h| {
+            let prev = h.acknowledged;
+            h.acknowledged = true;
+            !prev
+        });
+        inserted || updated
+    };
+    if changed {
+        me.emit();
+    }
+    Ok(())
+}
+
+/// 清空某笼本次会话内的全部内存观测记录。
+pub(super) fn clear_telemetry(me: &Ctl, id: &str) -> Result<(), String> {
+    if !cage::valid_id(id) {
+        return Err("无效的笼标识".into());
+    }
+    let changed = {
+        let mut g = me.lock();
+        if !g.settings.cages.iter().any(|c| c.id == id) {
+            return Err("找不到这个隔离笼".into());
+        }
+        g.cage_telemetry.remove(id).is_some()
+    };
+    if changed {
+        me.emit();
+    }
+    Ok(())
 }
 
 pub(super) struct Assigned {
@@ -124,6 +592,20 @@ fn run(me: &Ctl, gen: u64, clash: Arc<ClashClient>) {
         let Some(probe_port) = probe_port else { continue };
         for cage in cages.iter().filter(|c| c.enabled) {
             check_one(me, gen, &clash, cage, probe_port);
+        }
+        // 顺带在锁外采样一次活跃连接，持续更新各笼的未知连接发现与流量统计。
+        if let Ok(conns) = clash.connections() {
+            let now = now_s();
+            let changed = {
+                let mut g = me.lock();
+                if g.gen != gen {
+                    return;
+                }
+                ingest_connections(&mut g.cage_telemetry, &conns, now)
+            };
+            if changed {
+                me.emit();
+            }
         }
     }
 }
@@ -406,8 +888,24 @@ fn browser_exe(which: &str) -> Result<std::path::PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::needs_browser_dir_grant;
+    use super::*;
+    use ofvpn_core::clash::Metadata;
     use std::path::Path;
+
+    fn mk_conn(id: &str, host: &str, chain: &str, up: u64, down: u64) -> Connection {
+        Connection {
+            id: id.into(),
+            upload: up,
+            download: down,
+            chains: vec!["LosAngeles-REALITY".into(), chain.into()],
+            metadata: Metadata {
+                host: host.into(),
+                process_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn system_program_files_browsers_do_not_require_dacl_write() {
@@ -430,5 +928,75 @@ mod tests {
             Path::new(r"C:\Program Files Extra\Chrome\chrome.exe"),
             &roots,
         ));
+    }
+
+    #[test]
+    fn ingest_deduplicates_connections_accumulates_bytes_and_caps_memory() {
+        let mut stores = HashMap::new();
+        let batch1 = vec![
+            mk_conn("c1", "api.anthropic.com", "cage-out-claude", 100, 400),
+            mk_conn("c2", "mystery.plugin.invalid", "cage-out-claude", 50, 20),
+            // 非笼连接必须被忽略
+            mk_conn("c3", "example.com", "proxy", 999, 999),
+        ];
+        assert!(ingest_connections(&mut stores, &batch1, 1000));
+        let st = stores.get("claude").expect("claude telemetry store");
+        assert_eq!(st.hosts.len(), 2);
+        assert_eq!(st.unacked_unknown_count(), 1);
+        assert_eq!(st.hosts["api.anthropic.com"].hits, 1);
+        assert_eq!(st.hosts["api.anthropic.com"].upload, 100);
+        assert_eq!(st.hosts["api.anthropic.com"].processes, vec!["chrome.exe"]);
+
+        // 同一连接 c1 持续增长流量：hits 不重复累加，仅增量追加字节数
+        let batch2 = vec![mk_conn("c1", "api.anthropic.com", "cage-out-claude", 260, 1000)];
+        assert!(!ingest_connections(&mut stores, &batch2, 1020));
+        let st = &stores["claude"];
+        assert_eq!(st.hosts["api.anthropic.com"].hits, 1);
+        assert_eq!(st.hosts["api.anthropic.com"].upload, 260);
+        assert_eq!(st.hosts["api.anthropic.com"].download, 1000);
+
+        // 超过 MAX_OBSERVED_HOSTS 时必须淘汰最久未见的条目，保持内存有界
+        let flood: Vec<Connection> = (0..(MAX_OBSERVED_HOSTS + 10))
+            .map(|i| mk_conn(&format!("f-{i}"), &format!("h{i}.example.invalid"), "cage-out-claude", 1, 1))
+            .collect();
+        assert!(ingest_connections(&mut stores, &flood, 2000));
+        assert!(stores["claude"].hosts.len() <= MAX_OBSERVED_HOSTS);
+    }
+
+    #[test]
+    fn honest_diagnostics_distinguish_ok_warn_unverified_and_unknown() {
+        let cage = Cage {
+            id: "claude".into(),
+            preset: Some("claude".into()),
+            enabled: true,
+            egress: cage::CageEgress::IspExit,
+            pinned_ip: Some("203.0.113.42".parse().unwrap()),
+            process_bound: true,
+        };
+        let rt_open = CageRuntime {
+            state: STATE_OPEN.into(),
+            reason_code: REASON_NONE.into(),
+            exit_ip: Some("203.0.113.42".into()),
+            egress: Some("isp-exit".into()),
+            checked_at: Some(100),
+        };
+        let summary_warn = CageSummary { total: 2, core: 1, unknown: 1, unacked_unknown: 1, ..Default::default() };
+        let diags = build_diagnostics(&cage, Some(&rt_open), true, true, &summary_warn);
+        let status_of = |k: &str| diags.iter().find(|d| d.check == k).unwrap().status.as_str();
+        assert_eq!(status_of("exitPin"), "ok");
+        assert_eq!(status_of("leakGuard"), "ok");
+        assert_eq!(status_of("unknownTraffic"), "warn");
+        // 指纹/风控必须诚实标 unknown，绝不谎报 ok
+        assert_eq!(status_of("clientFingerprint"), "unknown");
+
+        // 未连接且关闭进程绑定：出口与防泄漏为 unverified，进程绑定诚实标 warn
+        let unbound = Cage { process_bound: false, ..cage };
+        let diags_off = build_diagnostics(&unbound, None, false, false, &CageSummary::default());
+        let status_off = |k: &str| diags_off.iter().find(|d| d.check == k).unwrap().status.as_str();
+        assert_eq!(status_off("exitPin"), "unverified");
+        assert_eq!(status_off("processBinding"), "warn");
+        assert_eq!(status_off("leakGuard"), "unverified");
+        assert_eq!(status_off("unknownTraffic"), "unverified");
+        assert_eq!(status_off("clientFingerprint"), "unknown");
     }
 }

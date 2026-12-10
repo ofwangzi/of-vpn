@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
-import type { RuleAction, UiConn } from '../backend';
+import type { RuleAction, TrafficPurpose, UiConn } from '../backend';
+import type { DictKey } from '../i18n';
 import { Dialog, Empty, Section } from '../ui/kit';
 import { GlassBtn, GlassSearchPill } from '../ui/gl/NativeGlass';
 import { ACTIONS, connectionRuleTargets, localizedActionLabel, localizedKindLabel, routingForConnection, type ConnectionRuleTarget } from './rulesModel';
@@ -76,17 +77,44 @@ function ConnectionRuleDialog({ targets, onClose }: { targets: ConnectionRuleTar
   );
 }
 
+const PURPOSE_KEYS: Record<TrafficPurpose, DictKey> = {
+  core: 'intel.purpose.core',
+  telemetry: 'intel.purpose.telemetry',
+  errorReporting: 'intel.purpose.errorReporting',
+  infrastructure: 'intel.purpose.infrastructure',
+  unknown: 'intel.purpose.unknown',
+};
+
+function purposeTone(p: TrafficPurpose): string {
+  if (p === 'core') return 'var(--ok)';
+  if (p === 'telemetry' || p === 'errorReporting') return 'var(--warn, var(--bad))';
+  if (p === 'unknown') return 'var(--muted)';
+  return 'var(--muted)';
+}
+
+type ConnScopeFilter = 'all' | 'cage' | 'telemetry' | 'unknown';
+
 function Row({ c, onClose, onRule }: { c: UiConn; onClose: (id: string) => void; onRule: (targets: ConnectionRuleTarget[]) => void }) {
   const { tr } = useApp();
   const total = c.up + c.down;
   const targets = connectionRuleTargets(c);
+  const intel = c.intel;
+  const intelTip = intel
+    ? [intel.vendor, tr(`intel.basis.${intel.basisCode}` as DictKey), intel.mixedUse ? tr('intel.mixedUse') : ''].filter(Boolean).join(' · ')
+    : undefined;
   return (
     <div className="cv-row group grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto] items-center gap-3 border-t border-[var(--line)] py-2.5 first:border-t-0"
       data-testid="conn-row" data-host={c.host}>
       <div className="min-w-0">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-[length:var(--fs-body)] font-medium" title={c.dest}>{c.host || '—'}</span>
           <span className="tag uppercase">{c.network}</span>
+          {c.cageId && <span className="tag text-[var(--accent)]">{tr('conns.cageTag', { id: c.cageId })}</span>}
+          {intel && (intel.purpose !== 'unknown' || c.cageId) && (
+            <span className="tag" style={{ color: purposeTone(intel.purpose) }} title={intelTip}>
+              {tr(PURPOSE_KEYS[intel.purpose])}
+            </span>
+          )}
         </div>
         <div className="tnum mt-0.5 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={c.processPath || undefined}>
           {c.process ? `${c.process} · ` : ''}{c.chain || 'direct'}{c.rule ? ` · ${c.rule}` : ''}
@@ -114,6 +142,7 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
   const { conn, since, conns, connsErr, loadConns, closeConn, closeAllConns, askConfirm, visible, tr } = useApp();
   const [ruleTargets, setRuleTargets] = useState<ConnectionRuleTarget[] | null>(null);
   const [q, setQ] = useState('');
+  const [scope, setScope] = useState<ConnScopeFilter>('all');
   // 冻结快照绑定当前连接会话 since：断网/断开或重连后自动失效，不残留旧会话且避免 effect 内同步 setState
   const [frozenSnap, setFrozenSnap] = useState<{ session: number | null; list: UiConn[] } | null>(null);
   const live = conn === 'on' || conn === 'down';
@@ -132,15 +161,23 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
 
   const list = useMemo(() => (paused && frozen ? frozen : (conns ?? [])), [paused, frozen, conns]);
   const filtered = useMemo(() => {
+    const scoped = list.filter(c => {
+      if (scope === 'cage') return !!c.cageId;
+      if (scope === 'telemetry') return c.intel?.purpose === 'telemetry' || c.intel?.purpose === 'errorReporting';
+      if (scope === 'unknown') return (c.intel?.purpose ?? 'unknown') === 'unknown';
+      return true;
+    });
     const needle = q.trim().toLowerCase();
-    if (!needle) return list;
-    return list.filter(c =>
+    if (!needle) return scoped;
+    return scoped.filter(c =>
       c.host.toLowerCase().includes(needle)
       || c.dest.toLowerCase().includes(needle)
       || c.process.toLowerCase().includes(needle)
       || c.chain.toLowerCase().includes(needle)
-      || c.rule.toLowerCase().includes(needle));
-  }, [list, q]);
+      || c.rule.toLowerCase().includes(needle)
+      || (c.cageId ?? '').toLowerCase().includes(needle)
+      || (c.intel?.vendor ?? '').toLowerCase().includes(needle));
+  }, [list, q, scope]);
   const { up, down } = useMemo(() => filtered.reduce((a, c) => ({ up: a.up + c.up, down: a.down + c.down }), { up: 0, down: 0 }), [filtered]);
 
   const togglePause = () => {
@@ -194,6 +231,20 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
               )}
             </div>
           }>
+          {list.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="conns-scope-filter">
+              {([
+                ['all', 'conns.filterAll'],
+                ['cage', 'conns.filterCage'],
+                ['telemetry', 'conns.filterTelemetry'],
+                ['unknown', 'conns.filterUnknown'],
+              ] as const).map(([key, labelKey]) => (
+                <GlassBtn key={key} variant={scope === key ? 'accent' : 'clear'} size="xs" elevation="inset" onClick={() => setScope(key)}>
+                  {tr(labelKey)}
+                </GlassBtn>
+              ))}
+            </div>
+          )}
           {connsErr ? (
             <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--bad)]" data-testid="conns-error">{connsErr}</div>
           ) : filtered.length === 0 ? (

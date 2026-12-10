@@ -305,6 +305,10 @@ pub struct UiConn {
     pub down: u64,
     /// seconds since the connection was opened
     pub age: u64,
+    /// 若该连接经由某个严格出口隔离笼出站，记录对应笼 ID；普通流量为 None。
+    pub cage_id: Option<String>,
+    /// 内置只读流量情报（服务商、用途、可信度、混合用途与依据码）。
+    pub intel: ofvpn_core::intel::TrafficIntel,
 }
 
 /// Tail of the service log, as handed over by the service (the client cannot read
@@ -482,6 +486,10 @@ pub struct UiCage {
     /// 内核里实际选中的出口出站 tag。
     pub egress: Option<String>,
     pub checked_at: Option<u64>,
+    /// 本次会话内已观测到的主机数量。
+    pub observed_hosts: usize,
+    /// 本次会话内尚未确认的未知主机数量（用于 UI 提醒）。
+    pub unknown_hosts: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -634,6 +642,8 @@ struct Inner {
     group_dead: HashSet<String>,
     /// 严格出口笼的运行期状态（探活 / 钉定 / 熔断），随连接纪元重置。
     cage_runtime: HashMap<String, cages::CageRuntime>,
+    /// 严格出口笼的当次会话内存流量观测（绝不落盘，断开或重置连接纪元时清空）。
+    cage_telemetry: HashMap<String, cages::CageTelemetryStore>,
     /// 笼设置变了（重新钉定 / 改出口 / 启用）：让探活线程立刻醒来重探，而不是等满 20 秒。
     cage_kick: bool,
     /// Exit IP learned for a node while it was the globally active line; used to decide whether
@@ -701,6 +711,7 @@ impl Inner {
         self.group_dead.clear();
         self.node_exit_ips.clear();
         self.cage_runtime.clear();
+        self.cage_telemetry.clear();
     }
 }
 
@@ -1535,6 +1546,7 @@ impl Ctl {
             group_status,
             cages: g.settings.cages.iter().map(|c| {
                 let rt = g.cage_runtime.get(&c.id);
+                let tel = g.cage_telemetry.get(&c.id);
                 UiCage {
                     id: c.id.clone(),
                     port: g.settings.cage_ports.get(&c.id).copied(),
@@ -1544,6 +1556,8 @@ impl Ctl {
                     pinned_ip: c.pinned_ip.map(|p| p.to_string()),
                     egress: rt.and_then(|r| r.egress.clone()),
                     checked_at: rt.and_then(|r| r.checked_at),
+                    observed_hosts: tel.map_or(0, |t| t.hosts.len()),
+                    unknown_hosts: tel.map_or(0, cages::CageTelemetryStore::unacked_unknown_count),
                 }
             }).collect(),
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
@@ -1564,6 +1578,13 @@ impl Ctl {
         let clash = self.lock().clash.clone().ok_or_else(|| code("NOT_CONNECTED", "not connected"))?;
         let list = clash.connections().map_err(|e| ue_core(&e.to_string()))?;
         let now = now_s();
+        let cage_changed = {
+            let mut g = self.lock();
+            cages::ingest_connections(&mut g.cage_telemetry, &list, now)
+        };
+        if cage_changed {
+            self.emit();
+        }
         let mut out: Vec<UiConn> = list
             .iter()
             .map(|c| {
@@ -1574,9 +1595,12 @@ impl Ctl {
                     .next()
                     .unwrap_or_default()
                     .to_string();
+                let host = c.host().to_string();
+                let cage_id = ofvpn_core::intel::cage_from_chains(&c.chains);
+                let intel = ofvpn_core::intel::classify(&host);
                 UiConn {
                     id: c.id.clone(),
-                    host: c.host().to_string(),
+                    host,
                     dest: c.dest(),
                     network: c.metadata.network.clone(),
                     kind: c.metadata.kind.clone(),
@@ -1588,6 +1612,8 @@ impl Ctl {
                     up: c.upload,
                     down: c.download,
                     age: c.age_secs(now),
+                    cage_id,
+                    intel,
                 }
             })
             .collect();
@@ -2313,6 +2339,7 @@ impl Ctl {
                 .collect();
             let clash = {
                 let mut g = self.lock();
+                g.cage_telemetry.retain(|id, _| new.cages.iter().any(|c| c.id == *id));
                 g.cage_kick = true;
                 g.clash.clone()
             };
@@ -3069,6 +3096,21 @@ impl Ctl {
     /// 在笼里启动浏览器 / CLI：入口指向笼的 loopback 端口，DNS 与 WebRTC 不再另走它途。
     pub fn launch_caged(&self, id: &str, spec: &Value) -> Result<cages::Launched, UserError> {
         cages::launch(self, id, spec).map_err(|e| code("CAGE_LAUNCH_FAILED", e))
+    }
+
+    /// 获取指定笼的当次会话流量情报、未知连接列表、诚实诊断与脱敏报告摘要。
+    pub fn cage_telemetry(&self, id: &str) -> Result<cages::CageTelemetryReport, UserError> {
+        cages::telemetry(self, id).map_err(|e| code("NO_SUCH_CAGE", e))
+    }
+
+    /// 将指定笼观测到的未知主机在本次会话中标记为「已知」。
+    pub fn ack_cage_host(&self, id: &str, host: &str) -> Result<(), UserError> {
+        cages::ack_host(self, id, host).map_err(|e| code("NO_SUCH_CAGE", e))
+    }
+
+    /// 清空指定笼本次会话的内存流量观测记录。
+    pub fn clear_cage_telemetry(&self, id: &str) -> Result<(), UserError> {
+        cages::clear_telemetry(self, id).map_err(|e| code("NO_SUCH_CAGE", e))
     }
 
     /// 端口分配是运行期状态：只改当前设置里的那两张表（不覆盖并发到达的用户 patch），有变化才落盘。
@@ -6100,7 +6142,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
 }
 
 mod cages;
-pub use cages::Launched;
+pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
 #[cfg(test)]
 mod tests;
