@@ -39,6 +39,8 @@ fn check(code: u32, what: &str) -> Result<(), String> {
 pub struct Wfp {
     engine: HANDLE,
     filters: Vec<u64>,
+    /// 本服务已登记到系统 AppContainer 环回豁免列表的容器 SID（规范二进制字节）。
+    managed_loopback_sids: Vec<Vec<u8>>,
 }
 
 // The engine handle is an opaque RPC binding usable from any thread; all access goes through
@@ -58,7 +60,7 @@ impl Wfp {
         let mut engine: HANDLE = null_mut();
         // SAFETY: valid pointers for the duration of the call.
         check(unsafe { FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut engine) }, "FwpmEngineOpen0")?;
-        let mut w = Wfp { engine, filters: Vec::new() };
+        let mut w = Wfp { engine, filters: Vec::new(), managed_loopback_sids: Vec::new() };
         w.txn(|| {
             let mut service_name = wide(crate::SERVICE_NAME);
             let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
@@ -88,11 +90,13 @@ impl Wfp {
             }
             Ok(())
         })?;
-        w.filters = w.txn(|| w.owned_filters())?;
+        let (filters, pkg_sids) = w.txn(|| w.owned_filters())?;
+        w.filters = filters;
+        w.managed_loopback_sids = pkg_sids;
         Ok(w)
     }
 
-    fn owned_filters(&self) -> Result<Vec<u64>, String> {
+    fn owned_filters(&self) -> Result<(Vec<u64>, Vec<Vec<u8>>), String> {
         struct EnumHandle(HANDLE, HANDLE);
         impl Drop for EnumHandle {
             fn drop(&mut self) {
@@ -106,6 +110,7 @@ impl Wfp {
         check(unsafe { FwpmFilterCreateEnumHandle0(self.engine, null(), &mut handle) }, "FwpmFilterCreateEnumHandle0")?;
         let _enumeration = EnumHandle(self.engine, handle);
         let mut ids = Vec::new();
+        let mut pkg_sids = Vec::new();
         loop {
             let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
             let mut count = 0;
@@ -124,6 +129,22 @@ impl Wfp {
                         && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
                         && same_guid(&f.subLayerKey, &SUBLAYER_KEY) {
                         ids.push(f.filterId);
+                        if f.numFilterConditions > 0 && !f.filterCondition.is_null() {
+                            // SAFETY: 过滤器条目包含 numFilterConditions 个连续条件结构。
+                            let conds = unsafe { std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize) };
+                            for c in conds {
+                                if same_guid(&c.fieldKey, &FWPM_CONDITION_ALE_PACKAGE_ID)
+                                    && c.conditionValue.r#type == FWP_SID
+                                {
+                                    let sid = unsafe { c.conditionValue.Anonymous.sid } as windows_sys::Win32::Security::PSID;
+                                    if let Some(bytes) = sid_bytes(sid) {
+                                        if !pkg_sids.contains(&bytes) {
+                                            pkg_sids.push(bytes);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -134,7 +155,7 @@ impl Wfp {
                 break;
             }
         }
-        Ok(ids)
+        Ok((ids, pkg_sids))
     }
 
     pub fn has_persisted_filters() -> Result<bool, String> {
@@ -181,8 +202,16 @@ impl Wfp {
 
     /// Atomically replaces the installed filters with `plan`.
     pub fn apply(&mut self, plan: &Plan) -> Result<(), String> {
-        let new = self.txn(|| {
-            let old = self.owned_filters()?;
+        let desired_sids = plan_package_sids(plan)?;
+        // Windows 内核的 AppContainer 网络隔离默认在独立子层阻止容器访问 127.0.0.1；
+        // 必须先为目标笼容器增量开启环回豁免，否则即便本子层放行，容器仍无法连上笼口。
+        let added_sids: Vec<Vec<u8>> =
+            desired_sids.iter().filter(|s| !self.managed_loopback_sids.contains(s)).cloned().collect();
+        if !added_sids.is_empty() {
+            sync_loopback_exemptions(&[], &added_sids)?;
+        }
+        let result = self.txn(|| {
+            let (old, persisted_sids) = self.owned_filters()?;
             self.delete(&old)?;
             let mut ids = Vec::new();
             for r in &plan.rules {
@@ -190,16 +219,66 @@ impl Wfp {
                     ids.push(add_filter(self.engine, layer, r)?);
                 }
             }
-            Ok(ids)
-        })?;
+            Ok((ids, persisted_sids))
+        });
+        let (new, persisted_sids) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                if !added_sids.is_empty() {
+                    let _ = sync_loopback_exemptions(&added_sids, &[]);
+                }
+                return Err(e);
+            }
+        };
+        let mut previously_managed = self.managed_loopback_sids.clone();
+        for sid in persisted_sids {
+            if !previously_managed.contains(&sid) {
+                previously_managed.push(sid);
+            }
+        }
+        let stale: Vec<Vec<u8>> =
+            previously_managed.iter().filter(|s| !desired_sids.contains(s)).cloned().collect();
+        if !stale.is_empty() {
+            if let Err(e) = sync_loopback_exemptions(&stale, &desired_sids) {
+                log::warn!("failed to remove stale AppContainer loopback exemptions: {e}");
+                for sid in desired_sids {
+                    if !previously_managed.contains(&sid) {
+                        previously_managed.push(sid);
+                    }
+                }
+                self.managed_loopback_sids = previously_managed;
+            } else {
+                self.managed_loopback_sids = desired_sids;
+            }
+        } else {
+            self.managed_loopback_sids = desired_sids;
+        }
         self.filters = new;
         Ok(())
     }
 
     /// Removes our filters explicitly; a failed transaction keeps the previous set intact.
     pub fn clear(&mut self) -> Result<(), String> {
-        self.txn(|| self.delete(&self.owned_filters()?))?;
+        let persisted_sids = self.txn(|| {
+            let (ids, pkg_sids) = self.owned_filters()?;
+            self.delete(&ids)?;
+            Ok(pkg_sids)
+        })?;
         self.filters.clear();
+        let mut to_remove = self.managed_loopback_sids.clone();
+        for sid in persisted_sids {
+            if !to_remove.contains(&sid) {
+                to_remove.push(sid);
+            }
+        }
+        if !to_remove.is_empty() {
+            if let Err(e) = sync_loopback_exemptions(&to_remove, &[]) {
+                log::warn!("failed to clear AppContainer loopback exemptions: {e}");
+                self.managed_loopback_sids = to_remove;
+            } else {
+                self.managed_loopback_sids.clear();
+            }
+        }
         Ok(())
     }
 }
@@ -243,9 +322,198 @@ mod tests {
         let mut recovered = Wfp::open().unwrap();
         assert!(!recovered.filters.is_empty());
         recovered.clear().unwrap();
-        assert!(recovered.owned_filters().unwrap().is_empty());
+        assert!(recovered.owned_filters().unwrap().0.is_empty());
         Wfp::uninstall().unwrap();
     }
+
+    #[test]
+    fn loopback_exemption_reconciliation_preserves_third_party_entries() {
+        let third_party = (vec![1, 2, 3, 4], 7u32);
+        let cage_a = vec![10, 20, 30, 40];
+        let cage_b = vec![50, 60, 70, 80];
+
+        // 1. 无托管容器且无目标容器时，保持原样且不触发写入。
+        let (next, changed) = reconcile_loopback_exemptions(std::slice::from_ref(&third_party), &[], &[]);
+        assert!(!changed);
+        assert_eq!(next, vec![third_party.clone()]);
+
+        // 2. 新增两个笼容器：保留第三方条目及其 Attributes，并追加新容器。
+        let (next, changed) = reconcile_loopback_exemptions(
+            std::slice::from_ref(&third_party),
+            &[],
+            &[cage_a.clone(), cage_b.clone()],
+        );
+        assert!(changed);
+        assert_eq!(next, vec![third_party.clone(), (cage_a.clone(), 0), (cage_b.clone(), 0)]);
+
+        // 3. 再次同步同一集合：幂等，不触发写入。
+        let (same, changed) = reconcile_loopback_exemptions(
+            &next,
+            &[cage_a.clone(), cage_b.clone()],
+            &[cage_a.clone(), cage_b.clone()],
+        );
+        assert!(!changed);
+        assert_eq!(same, next);
+
+        // 4. 移除 cage_a，仅保留第三方与 cage_b。
+        let (after_drop, changed) = reconcile_loopback_exemptions(
+            &next,
+            &[cage_a.clone(), cage_b.clone()],
+            std::slice::from_ref(&cage_b),
+        );
+        assert!(changed);
+        assert_eq!(after_drop, vec![third_party.clone(), (cage_b.clone(), 0)]);
+
+        // 5. 彻底清理：所有 ofVPN 托管容器移除，第三方条目完好无损。
+        let (cleared, changed) = reconcile_loopback_exemptions(
+            &after_drop,
+            std::slice::from_ref(&cage_b),
+            &[],
+        );
+        assert!(changed);
+        assert_eq!(cleared, vec![third_party]);
+    }
+}
+
+/// 复制合法 Windows SID 的规范二进制字节。
+fn sid_bytes(sid: windows_sys::Win32::Security::PSID) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::{GetLengthSid, IsValidSid};
+    if sid.is_null() {
+        return None;
+    }
+    // SAFETY: 仅在指针非空且通过 IsValidSid 校验后按 GetLengthSid 读取。
+    if unsafe { IsValidSid(sid) } == 0 {
+        return None;
+    }
+    let len = unsafe { GetLengthSid(sid) } as usize;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: 合法 Windows SID 连续占用 len 字节。
+    Some(unsafe { std::slice::from_raw_parts(sid as *const u8, len) }.to_vec())
+}
+
+/// 按容器名推导对应的 AppContainer SID 字节（不要求容器配置已预先创建）。
+fn derive_package_sid(name: &str) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+    use windows_sys::Win32::Security::PSID;
+    let w = wide(name);
+    let mut sid: PSID = null_mut();
+    // SAFETY: w 以 NUL 结尾；返回的 SID 由 LocalFree 释放。
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(w.as_ptr(), &mut sid) };
+    if hr != 0 || sid.is_null() {
+        return Err(format!("cage guard: cannot derive the AppContainer SID of '{name}' (0x{hr:08x})"));
+    }
+    let bytes = sid_bytes(sid);
+    // SAFETY: sid 来自 DeriveAppContainerSidFromAppContainerName。
+    unsafe { LocalFree(sid) };
+    bytes.ok_or_else(|| format!("cage guard: invalid AppContainer SID derived for '{name}'"))
+}
+
+/// 从过滤计划中提取所有进程绑定笼的 AppContainer SID（去重、保序）。
+fn plan_package_sids(plan: &Plan) -> Result<Vec<Vec<u8>>, String> {
+    let mut names = Vec::new();
+    for r in &plan.rules {
+        for c in &r.conds {
+            if let Cond::Package(name) = c {
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in &names {
+        let bytes = derive_package_sid(name)?;
+        if !out.contains(&bytes) {
+            out.push(bytes);
+        }
+    }
+    Ok(out)
+}
+
+/// 计算新的 AppContainer 环回豁免列表：
+/// 保留所有第三方原有条目（含原 Attributes），移除属于 `previously_managed` 但不在 `desired` 的条目，
+/// 并追加缺失的 `desired` 条目。返回 `(目标列表, 相对现有列表是否有变更)`。
+fn reconcile_loopback_exemptions(
+    existing: &[(Vec<u8>, u32)],
+    previously_managed: &[Vec<u8>],
+    desired: &[Vec<u8>],
+) -> (Vec<(Vec<u8>, u32)>, bool) {
+    let mut next: Vec<(Vec<u8>, u32)> = Vec::with_capacity(existing.len() + desired.len());
+    for (sid, attrs) in existing {
+        if previously_managed.contains(sid) && !desired.contains(sid) {
+            continue;
+        }
+        if !next.iter().any(|(kept, _)| kept == sid) {
+            next.push((sid.clone(), *attrs));
+        }
+    }
+    for sid in desired {
+        if !next.iter().any(|(kept, _)| kept == sid) {
+            next.push((sid.clone(), 0));
+        }
+    }
+    let changed = next.len() != existing.len() || next.iter().zip(existing.iter()).any(|(a, b)| a != b);
+    (next, changed)
+}
+
+/// 增量同步系统 AppContainer 环回豁免列表，仅操作本服务托管的容器 SID。
+fn sync_loopback_exemptions(previously_managed: &[Vec<u8>], desired: &[Vec<u8>]) -> Result<(), String> {
+    use windows_sys::Win32::NetworkManagement::WindowsFirewall::{
+        NetworkIsolationGetAppContainerConfig, NetworkIsolationSetAppContainerConfig,
+    };
+    use windows_sys::Win32::Security::{PSID, SID_AND_ATTRIBUTES};
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+
+    if previously_managed.is_empty() && desired.is_empty() {
+        return Ok(());
+    }
+    let mut count: u32 = 0;
+    let mut raw: *mut SID_AND_ATTRIBUTES = null_mut();
+    // SAFETY: 读取当前系统环回豁免列表，返回的数组及其中每个 Sid 需用 HeapFree(GetProcessHeap()) 释放。
+    let rc = unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut raw) };
+    if rc != 0 {
+        return Err(format!("NetworkIsolationGetAppContainerConfig failed: 0x{rc:08x}"));
+    }
+    let mut existing = Vec::new();
+    if count > 0 && !raw.is_null() {
+        // SAFETY: 成功调用返回的数组含 count 项。
+        let slice = unsafe { std::slice::from_raw_parts(raw, count as usize) };
+        for item in slice {
+            if let Some(bytes) = sid_bytes(item.Sid) {
+                existing.push((bytes, item.Attributes));
+            }
+        }
+        // SAFETY: 按微软文档约定，逐项释放 Sid 后再释放外层数组指针。
+        let heap = unsafe { GetProcessHeap() };
+        for item in slice {
+            if !item.Sid.is_null() {
+                unsafe { HeapFree(heap, 0, item.Sid as *const c_void) };
+            }
+        }
+        unsafe { HeapFree(heap, 0, raw as *const c_void) };
+    } else if !raw.is_null() {
+        // SAFETY: 防御性释放非空 0 长度缓冲区。
+        let heap = unsafe { GetProcessHeap() };
+        unsafe { HeapFree(heap, 0, raw as *const c_void) };
+    }
+
+    let (mut next, changed) = reconcile_loopback_exemptions(&existing, previously_managed, desired);
+    if !changed {
+        return Ok(());
+    }
+    let mut entries: Vec<SID_AND_ATTRIBUTES> = next
+        .iter_mut()
+        .map(|(sid, attrs)| SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr() as PSID, Attributes: *attrs })
+        .collect();
+    let ptr = if entries.is_empty() { null_mut() } else { entries.as_mut_ptr() };
+    // SAFETY: `next` 与 `entries` 在调用期间保持有效且不被重分配。
+    let rc = unsafe { NetworkIsolationSetAppContainerConfig(entries.len() as u32, ptr) };
+    drop(entries);
+    drop(next);
+    check(rc, "NetworkIsolationSetAppContainerConfig")
 }
 
 /// Owns everything the condition array points to until FwpmFilterAdd0 returns.
@@ -258,6 +526,8 @@ struct CondStore {
     app_ids: Vec<*mut FWP_BYTE_BLOB>,
     /// Self-relative security descriptors (LocalAlloc'ed) + the blobs pointing at them.
     sds: Vec<(Box<FWP_BYTE_BLOB>, *mut c_void)>,
+    /// AppContainer SIDs (LocalAlloc'ed by DeriveAppContainerSidFromAppContainerName).
+    sids: Vec<windows_sys::Win32::Security::PSID>,
 }
 
 impl Drop for CondStore {
@@ -271,7 +541,29 @@ impl Drop for CondStore {
             // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
             unsafe { windows_sys::Win32::Foundation::LocalFree(sd) };
         }
+        for sid in self.sids.drain(..) {
+            // SAFETY: allocated by DeriveAppContainerSidFromAppContainerName.
+            unsafe { windows_sys::Win32::Foundation::LocalFree(sid) };
+        }
     }
+}
+
+/// `FWPM_CONDITION_ALE_PACKAGE_ID`: the connecting process runs inside the AppContainer whose
+/// profile is `name`. The SID is derived from the name alone, so the profile does not have to
+/// exist yet — the client creates it when it launches the app, and a process that is not in a
+/// container has no package id at all and never matches.
+fn package_cond(store: &mut CondStore, name: &str) -> Result<FWPM_FILTER_CONDITION0, String> {
+    use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+    use windows_sys::Win32::Security::PSID;
+    let w = wide(name);
+    let mut sid: PSID = null_mut();
+    // SAFETY: `w` is NUL-terminated; the SID is freed by CondStore.
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(w.as_ptr(), &mut sid) };
+    if hr != 0 || sid.is_null() {
+        return Err(format!("cage guard: cannot derive the AppContainer SID of '{name}' (0x{hr:08x})"));
+    }
+    store.sids.push(sid);
+    Ok(cond(FWPM_CONDITION_ALE_PACKAGE_ID, FWP_MATCH_EQUAL, FWP_SID, FWP_CONDITION_VALUE0_0 { sid: sid as *mut _ }))
 }
 
 /// `FWPM_CONDITION_ALE_USER_ID` matches when an access check of the connecting process's token
@@ -356,6 +648,7 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
                 cond(FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, FWP_UINT16, FWP_CONDITION_VALUE0_0 { uint16: *p })
             }
             Cond::User(sid) => user_cond(&mut store, sid)?,
+            Cond::Package(name) => package_cond(&mut store, name)?,
         });
     }
     let mut name = wide(&r.name);

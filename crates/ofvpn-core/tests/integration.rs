@@ -1427,6 +1427,7 @@ fn cage_instance(id: &str, egress: ofvpn_core::cage::CageEgress, port: u16) -> o
             enabled: true,
             egress,
             pinned_ip: None,
+            process_bound: true,
         },
         port,
     }

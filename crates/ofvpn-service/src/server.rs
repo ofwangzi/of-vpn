@@ -8,10 +8,12 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong { service_version: env!("CARGO_PKG_VERSION").into() },
         Request::Status => Response::Status(sup.status()),
-        Request::Start { config, allow_lan } => match sup.start(config, allow_lan) {
-            Ok(st) => Response::Status(st),
-            Err(message) => Response::Error { message },
-        },
+        Request::Start { config, allow_lan, bound_cages, client_exe } => {
+            match sup.start(config, allow_lan, crate::supervisor::Binding { bound_cages, client_exe }) {
+                Ok(st) => Response::Status(st),
+                Err(message) => Response::Error { message },
+            }
+        }
         Request::Stop => Response::Status(sup.stop()),
         Request::Logs { lines } => match crate::logging::log_path() {
             // The client is unprivileged and `core-data` is SYSTEM + Administrators only, so it

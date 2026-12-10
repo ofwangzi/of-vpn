@@ -367,6 +367,8 @@ struct BuiltConfig {
     warnings: Vec<String>,
     traffic: TrafficSettings,
     group_members: BTreeMap<String, Vec<String>>,
+    /// 进程级绑定的笼 id：服务侧据此把笼口守卫从「同用户」收紧成「本笼 AppContainer」。
+    bound_cages: Vec<String>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -3042,6 +3044,11 @@ impl Ctl {
         for pin in &watchdog_pins {
             serde_json::to_writer(&mut digest, pin).map_err(|e| e.to_string())?;
         }
+        // 进程级绑定不在配置里（sing-box 不认未知字段），但它决定服务侧装哪种守卫：
+        // 只改绑定也必须重新下发，否则笼口会停在旧的守卫上。
+        let bound_cages: Vec<String> =
+            settings.cages.iter().filter(|c| c.enabled && c.process_bound).map(|c| c.id.clone()).collect();
+        serde_json::to_writer(&mut digest, &bound_cages).map_err(|e| e.to_string())?;
         let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins).ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
@@ -3055,6 +3062,7 @@ impl Ctl {
             warnings: gen.warnings,
             traffic,
             group_members: gen.group_members,
+            bound_cages,
         })
     }
 
@@ -3344,7 +3352,12 @@ impl Ctl {
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
-            match self.backend.call(&Request::Start { config: built.config.take(), allow_lan: traffic.allow_lan })? {
+            match self.backend.call(&Request::Start {
+                config: built.config.take(),
+                allow_lan: traffic.allow_lan,
+                bound_cages: built.bound_cages.clone(),
+                client_exe: std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()),
+            })? {
                 Response::Status(CoreStatus { running: true, .. }) => {
                     let mut g = self.lock();
                     g.applied_fingerprint = None;

@@ -31,7 +31,7 @@ impl CoreBackend for FakeSvc {
     fn call(&self, req: &Request) -> Result<Response, String> {
         Ok(match req {
             Request::Ping => Response::Pong { service_version: "test".into() },
-            Request::Start { config, allow_lan } => {
+            Request::Start { config, allow_lan, .. } => {
                 ofvpn_service::supervisor::validate_config(config, &self.rules, *allow_lan)?;
                 self.started.lock().unwrap().push(config.clone());
                 Response::Error { message: "fake service: validated, not started".into() }
@@ -183,7 +183,8 @@ fn cancelled_start_cannot_stop_the_next_connection() {
     let d = tmp("cancelled-start");
     let (next_start_tx, next_start_rx) = mpsc::channel();
     let service = Arc::new(Gated {
-        service: RunningSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]), status: Mutex::new(CoreStatus::default()), install: Mutex::new(Ok(())), installs: AtomicUsize::new(0) },
+        service: RunningSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]),
+        bound: Mutex::new(vec![]), status: Mutex::new(CoreStatus::default()), install: Mutex::new(Ok(())), installs: AtomicUsize::new(0) },
         first: (Mutex::new(false), Condvar::new()), starts: AtomicUsize::new(0), next_start: next_start_tx, trace: Mutex::new(vec![]),
     });
     let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
@@ -1546,6 +1547,7 @@ fn dns_fallback_consent_flow() {
     let svc = Arc::new(RunningSvc {
         rules: d.join("install").join("rules"),
         started: Mutex::new(vec![]),
+        bound: Mutex::new(vec![]),
         status: Mutex::new(CoreStatus::default()),
         install: Mutex::new(Ok(())),
         installs: AtomicUsize::new(0),
@@ -1598,6 +1600,8 @@ fn dns_fallback_consent_flow() {
 struct RunningSvc {
     rules: PathBuf,
     started: Mutex<Vec<Value>>,
+    /// `bound_cages` of every `Start` the client sent, in order.
+    bound: Mutex<Vec<Vec<String>>>,
     status: Mutex<CoreStatus>,
     install: Mutex<Result<(), String>>,
     installs: AtomicUsize,
@@ -1607,6 +1611,7 @@ impl RunningSvc {
         Self {
             rules: dir.join("install/rules"),
             started: Mutex::default(),
+            bound: Mutex::default(),
             status: Mutex::default(),
             install: Mutex::new(Ok(())),
             installs: AtomicUsize::new(0),
@@ -1623,9 +1628,10 @@ impl CoreBackend for RunningSvc {
     fn call(&self, req: &Request) -> Result<Response, String> {
         Ok(match req {
             Request::Ping => Response::Pong { service_version: "test".into() },
-            Request::Start { config, allow_lan } => {
+            Request::Start { config, allow_lan, bound_cages, .. } => {
                 ofvpn_service::supervisor::validate_config(config, &self.rules, *allow_lan)?;
                 self.started.lock().unwrap().push(config.clone());
+                self.bound.lock().unwrap().push(bound_cages.clone());
                 let st = CoreStatus { running: true, wanted: true, ..Default::default() };
                 *self.status.lock().unwrap() = st.clone();
                 Response::Status(st)
@@ -1937,6 +1943,7 @@ fn takeover_modes_drive_the_system_proxy() {
     let svc = Arc::new(RunningSvc {
         rules: d.join("install").join("rules"),
         started: Mutex::new(vec![]),
+        bound: Mutex::new(vec![]),
         status: Mutex::new(CoreStatus::default()),
         install: Mutex::new(Ok(())),
         installs: AtomicUsize::new(0),
@@ -2045,6 +2052,7 @@ fn repair_service_reports_uac_denied_and_failure() {
     let svc = Arc::new(RunningSvc {
         rules: d.join("install").join("rules"),
         started: Mutex::new(vec![]),
+        bound: Mutex::new(vec![]),
         status: Mutex::new(CoreStatus::default()),
         install: Mutex::new(Err("需要管理员授权才能安装或修复 ofVPN 核心服务（UAC 被拒绝）".into())),
         installs: AtomicUsize::new(0),
@@ -4064,6 +4072,41 @@ fn cage_gets_a_stable_loopback_port_and_starts_blocked() {
     ofvpn_service::supervisor::validate_config(&cfg.clone(), &d.join("install/rules"), false).unwrap();
     let _ = svc;
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 进程级绑定不在 sing-box 配置里（内核不认未知字段），所以它必须随 `Start` 一起下发；
+/// 只翻转这个开关也必须重新下发，否则服务侧会停在旧的守卫上。
+#[test]
+fn process_binding_travels_with_start_and_a_toggle_forces_a_new_start() {
+    let d = tmp("cage-binding");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    let cage = |bound: bool| {
+        json!({"cages": [{
+            "id": "claude", "preset": "claude", "enabled": true,
+            "egress": { "node": "One" }, "processBound": bound
+        }]})
+    };
+    // 新建笼默认就是进程绑定的
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": { "node": "One" }
+    }]}))
+    .unwrap();
+    assert!(ctl.lock().settings.cages[0].process_bound);
+    ctl.save_profile("TUN", None).unwrap();
+    ctl.connect();
+    wait_for("TUN is running", || ctl.lock().conn == "on");
+    svc.status.lock().unwrap().protected = true;
+    assert_eq!(svc.bound.lock().unwrap().last().unwrap(), &vec!["claude".to_string()]);
+
+    let epoch = ctl.lock().gen;
+    ctl.set_settings(&cage(false)).unwrap();
+    wait_for("binding change was applied", || !ctl.lock().reapply_worker);
+    assert_eq!(svc.bound.lock().unwrap().last().unwrap(), &Vec::<String>::new());
+    assert!(ctl.lock().gen > epoch, "the binding toggle alone has to restart the core");
+    ctl.disconnect();
 }
 
 fn g_port(cfg: &Value, tag: &str) -> u16 {

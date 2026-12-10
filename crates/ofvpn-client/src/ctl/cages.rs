@@ -293,17 +293,21 @@ pub struct Launched {
 /// 在笼里启动一个浏览器：`spec` = `{"kind":"browser","browser":"chrome"|"edge","url":…}`。
 ///
 /// 只做两件事：把入口指向笼的 loopback 端口，并让 DNS / WebRTC 不再另走它途。应用自己拿不到
-/// 别的出口——笼本身才是边界，端口对同一用户下的其它进程是可达的（UI 必须如实说明）。
+/// 别的出口——笼本身才是边界。
+///
+/// 笼开了进程级绑定时，浏览器必须放进本笼的 AppContainer（`ofvpn.cage.<id>`）里启动：服务侧
+/// 只按这个名字推导出的容器 SID 放行笼口，容器外的任何进程——包括同一用户的普通进程——都连不上。
+/// 启动失败一律报错，绝不退回普通启动。
 ///
 /// 这里只接受浏览器：任意 `program` + 任意 `args` 等于把"执行任意程序"的能力交给渲染进程，
 /// 与本应用"零 shell 权限"的边界相悖。命令行应用由 UI 生成代理环境变量命令、用户自己粘贴到
-/// 终端执行（见 `Cages.tsx`），一样是进笼。
+/// 终端执行（见 `Cages.tsx`）——但那只能用在没开进程绑定的笼上。
 pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Launched, String> {
-    let (port, connected) = {
+    let (port, connected, bound) = {
         let g = me.lock();
-        g.settings.cages.iter().find(|c| c.id == id && c.enabled).ok_or("这个笼不存在或没有启用")?;
+        let cage = g.settings.cages.iter().find(|c| c.id == id && c.enabled).ok_or("这个笼不存在或没有启用")?;
         let port = g.settings.cage_ports.get(id).copied().ok_or("这个笼还没有分配端口，请先连接")?;
-        (port, matches!(g.conn.as_str(), "on" | "down"))
+        (port, matches!(g.conn.as_str(), "on" | "down"), cage.process_bound)
     };
     if !connected {
         return Err("ofVPN 没有连接，笼端口没有在监听".into());
@@ -311,27 +315,65 @@ pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Lau
     if spec["kind"].as_str() != Some("browser") {
         return Err("只支持在笼里启动浏览器".into());
     }
-    let mut command = std::process::Command::new(browser_exe(spec["browser"].as_str().unwrap_or("chrome"))?);
+    let program = browser_exe(spec["browser"].as_str().unwrap_or("chrome"))?;
+    let profile_dir = me.paths.config_dir.join("cage-profiles").join(id);
     let mut args: Vec<String> = vec![
         // 只走笼：DNS 交给代理（本地一律 NOTFOUND，保留 loopback），WebRTC 不允许绕过代理的 UDP。
         format!("--proxy-server=socks5://127.0.0.1:{port}"),
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into(),
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
-        format!("--user-data-dir={}", me.paths.config_dir.join("cage-profiles").join(id).display()),
+        format!("--user-data-dir={}", profile_dir.display()),
         "--no-first-run".into(),
         // 固定出口在境外：界面语言跟着中文走会与出口 IP 的地区信号打架。
         "--lang=en-US".into(),
     ];
+    if bound {
+        // 浏览器自己的沙箱会给子进程另开一个容器身份，那样网络进程就不带本笼的容器 SID，
+        // 笼口不会放行它。整个浏览器已经在 AppContainer 里，进程隔离由容器承担。
+        args.push("--no-sandbox".into());
+    }
     if let Some(url) = spec["url"].as_str().and_then(https_url) {
         args.push(url);
     }
-    command.args(&args);
-    command.spawn().map_err(|e| format!("启动失败：{e}"))?;
-    Ok(Launched {
-        program: command.get_program().to_string_lossy().into_owned(),
-        args,
-        env: Vec::new(),
-        port,
+    if bound {
+        std::fs::create_dir_all(&profile_dir).map_err(|e| format!("无法准备笼的配置目录：{e}"))?;
+        let container = crate::appcontainer::ensure(&cage::app_container_name(id))?;
+        // 容器默认读不到用户目录里的任何文件：笼自己的配置目录给完全权限；
+        // 浏览器安装在系统 Program Files 下时 Windows 已默认对 ALL APPLICATION PACKAGES 授权读执行，
+        // 且非提权客户端无权改写系统目录 DACL，仅用户目录（如 %LOCALAPPDATA%）需要显式补读执行权限。
+        crate::appcontainer::grant_dir(&profile_dir, &container, GENERIC_ALL)?;
+        if let Some(dir) = program.parent() {
+            let roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+                .into_iter()
+                .filter_map(|k| std::env::var(k).ok())
+                .collect();
+            let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+            if needs_browser_dir_grant(&program, &root_refs) {
+                if let Err(e) = crate::appcontainer::grant_dir(dir, &container, GENERIC_READ | GENERIC_EXECUTE) {
+                    log::warn!("cage: failed to grant browser dir {} to AppContainer: {e}", dir.display());
+                }
+            }
+        }
+        crate::appcontainer::spawn(&container, &program, &args)?;
+    } else {
+        std::process::Command::new(&program).args(&args).spawn().map_err(|e| format!("启动失败：{e}"))?;
+    }
+    Ok(Launched { program: program.to_string_lossy().into_owned(), args, env: Vec::new(), port })
+}
+
+/// 授予容器目录的权限位（与 `ACCESS_MASK` 的 GENERIC_* 一致）。
+const GENERIC_ALL: u32 = 0x1000_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_EXECUTE: u32 = 0x2000_0000;
+
+/// 浏览器安装在系统 `Program Files` 目录时，Windows 已默认授予 `ALL APPLICATION PACKAGES`
+/// 只读执行权限，且非提权客户端无权改写系统目录 DACL；仅用户目录安装才需要补只读执行权限。
+fn needs_browser_dir_grant(program: &std::path::Path, system_roots: &[&str]) -> bool {
+    let norm = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
+    let prog = norm(&program.to_string_lossy());
+    !system_roots.iter().filter(|r| !r.is_empty()).any(|root| {
+        let prefix = norm(root);
+        prog == prefix || prog.starts_with(&format!("{prefix}\\"))
     })
 }
 
@@ -360,4 +402,33 @@ fn browser_exe(which: &str) -> Result<std::path::PathBuf, String> {
         }
     }
     Err(format!("没有找到 {}", if which == "chrome" { "Chrome" } else { "Edge" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_browser_dir_grant;
+    use std::path::Path;
+
+    #[test]
+    fn system_program_files_browsers_do_not_require_dacl_write() {
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)\"];
+        assert!(!needs_browser_dir_grant(
+            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            &roots,
+        ));
+        assert!(!needs_browser_dir_grant(
+            Path::new(r"c:/program files (x86)/Microsoft/Edge/Application/msedge.exe"),
+            &roots,
+        ));
+        // 用户目录安装仍需要给 AppContainer 补只读执行权限
+        assert!(needs_browser_dir_grant(
+            Path::new(r"C:\Users\alice\AppData\Local\Google\Chrome\Application\chrome.exe"),
+            &roots,
+        ));
+        // 避免前缀误伤（Program Files Extra 不是 Program Files）
+        assert!(needs_browser_dir_grant(
+            Path::new(r"C:\Program Files Extra\Chrome\chrome.exe"),
+            &roots,
+        ));
+    }
 }

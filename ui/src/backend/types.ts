@@ -114,6 +114,8 @@ export interface Cage {
   egress: { node: string } | 'ispExit';
   /** 钉定的唯一出口 IP；null = 还没钉（首次探活通过时自动钉定） */
   pinnedIp: string | null;
+  /** 进程级绑定：只有跑在本笼 AppContainer 里的进程能连笼口；关掉就退回"同用户任意进程可达" */
+  processBound: boolean;
 }
 /** 笼的运行期状态（mirrors ofvpn_client::ctl::UiCage）。 */
 export interface UiCage {

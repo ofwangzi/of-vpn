@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { api, type Cage, type UiCage } from '../backend';
 import type { DictKey } from '../i18n';
 import { useApp } from '../store';
-import { Copyable } from '../ui/fluent';
+import { Copyable, StyleSwitch } from '../ui/fluent';
 import { GlassBtn } from '../ui/gl/NativeGlass';
 import { Panel, Row } from '../ui/Win';
 
@@ -113,7 +113,7 @@ export default function Cages() {
 
       <Panel title={tr('cages.addTitle')} right={
         <GlassBtn size="xs" disabled={!nextId || !canEgress || cages.length >= MAX_CAGES} onClick={() => save(
-          [...cages, { id: nextId, preset, enabled: true, egress: ispOn ? 'ispExit' : { node: nodes[0]?.name ?? '' }, pinnedIp: null }],
+          [...cages, { id: nextId, preset, enabled: true, egress: ispOn ? 'ispExit' : { node: nodes[0]?.name ?? '' }, pinnedIp: null, processBound: true }],
           tr('cages.saveFailed'),
         )}>{tr('cages.add')}</GlassBtn>
       }>
@@ -175,6 +175,13 @@ export default function Cages() {
                 {nodes.map(n => <option key={n.id} value={n.name}>{n.name}</option>)}
               </select>
             </Row>
+            <Row label={tr('cages.bound')} hint={tr('cages.boundHint')}>
+              <StyleSwitch
+                checked={cage.processBound}
+                onChange={v => save(cages.map(c => c.id === cage.id ? { ...c, processBound: v } : c), tr('cages.saveFailed'))}
+                label={tr('cages.bound')}
+              />
+            </Row>
             <Row label={tr('cages.launch')} hint={connected ? tr('cages.launchHint') : tr('cages.notConnected')}>
               <div className="flex flex-wrap items-center gap-2">
                 <GlassBtn size="xs" disabled={busy === cage.id || !cage.enabled || !connected} onClick={() => launch(cage.id, 'chrome', url)}>Chrome</GlassBtn>
@@ -182,16 +189,20 @@ export default function Cages() {
               </div>
             </Row>
             <Row label={tr('cages.cli')} hint={tr('cages.cliHint')}>
-              <div className="flex min-w-0 flex-col gap-2">
-                <input
-                  className="fld h-[34px] w-[140px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
-                  value={cli}
-                  onChange={e => setCli(e.target.value)}
-                  aria-label={tr('cages.cliLabel')}
-                />
-                <Copyable text={cmds.ps} label={tr('cages.cliPowerShell')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.ps}</Copyable>
-                <Copyable text={cmds.cmd} label={tr('cages.cliCmd')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.cmd}</Copyable>
-              </div>
+              {cage.processBound ? (
+                <p className="min-w-0 text-[length:var(--fs-caption)] leading-relaxed text-[var(--bad)]">{tr('cages.cliBound')}</p>
+              ) : (
+                <div className="flex min-w-0 flex-col gap-2">
+                  <input
+                    className="fld h-[34px] w-[140px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
+                    value={cli}
+                    onChange={e => setCli(e.target.value)}
+                    aria-label={tr('cages.cliLabel')}
+                  />
+                  <Copyable text={cmds.ps} label={tr('cages.cliPowerShell')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.ps}</Copyable>
+                  <Copyable text={cmds.cmd} label={tr('cages.cliCmd')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.cmd}</Copyable>
+                </div>
+              )}
             </Row>
           </Panel>
         );

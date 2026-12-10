@@ -31,6 +31,12 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+/// Cage / probe port: only a process running inside the cage's AppContainer may connect …
+pub const WEIGHT_CAGE_PACKAGE: u8 = 18;
+/// … and every other process — including an ordinary process of the same user — is refused.
+/// Above [`WEIGHT_PROXY_OWNER`] and the loopback permit on purpose: a bound cage must not be
+/// reachable through the generic loopback exception.
+pub const WEIGHT_CAGE_BLOCK: u8 = 17;
 /// Local proxy port: the owner's processes may connect …
 pub const WEIGHT_PROXY_OWNER: u8 = 16;
 /// … nobody else may (above the loopback permit).
@@ -127,6 +133,10 @@ pub enum Cond {
     RemotePort(u16),
     /// `FWPM_CONDITION_ALE_USER_ID`: the connecting process runs as this user SID.
     User(String),
+    /// `FWPM_CONDITION_ALE_PACKAGE_ID`: the connecting process runs inside the AppContainer with
+    /// this profile name. The SID is derived from the name by [`crate::wfp`], so client and
+    /// service agree on the identity without exchanging anything but the cage id.
+    Package(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,36 +293,75 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16
 /// Name of the catch-all block rule: present iff the plan is a kill switch (TUN).
 const BLOCK_ALL: &str = "ofVPN block everything else";
 
+/// Rule names of the three port guards. Classified by exact name (see [`guard_kind`]) so that
+/// rewording a label can never silently drop a guard from a plan or from the recovery marker.
+pub const NAME_PROXY_PERMIT: &str = "ofVPN permit local proxy (owner)";
+pub const NAME_PROXY_BLOCK: &str = "ofVPN block local proxy (other users)";
+pub const NAME_CAGE_PERMIT: &str = "ofVPN permit cage port (bound process)";
+pub const NAME_CAGE_BLOCK: &str = "ofVPN block cage port (other processes)";
+pub const NAME_PROBE_PERMIT: &str = "ofVPN permit cage probe (client)";
+pub const NAME_PROBE_BLOCK: &str = "ofVPN block cage probe (other processes)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardKind {
+    /// Local proxy / unbound cage: the owner's processes.
+    Proxy,
+    /// Bound cage: processes inside the cage's AppContainer.
+    Cage,
+    /// Cage probe: the client executable itself.
+    Probe,
+}
+
+pub fn guard_kind(r: &Rule) -> Option<GuardKind> {
+    match r.name.as_str() {
+        NAME_PROXY_PERMIT | NAME_PROXY_BLOCK => Some(GuardKind::Proxy),
+        NAME_CAGE_PERMIT | NAME_CAGE_BLOCK => Some(GuardKind::Cage),
+        NAME_PROBE_PERMIT | NAME_PROBE_BLOCK => Some(GuardKind::Probe),
+        _ => None,
+    }
+}
+
 impl Plan {
     /// True when the plan contains the kill switch (not just the proxy guard).
     pub fn is_kill_switch(&self) -> bool {
         self.rules.iter().any(|r| r.name == BLOCK_ALL)
     }
 
-    /// The same plan without proxy-guard rules.
+    /// The same plan without any port guard (system proxy, cages, probe).
     pub fn without_guard(&self) -> Plan {
-        Plan { rules: self.rules.iter().filter(|r| !r.name.contains("local proxy")).cloned().collect() }
+        Plan { rules: self.rules.iter().filter(|r| guard_kind(r).is_none()).cloned().collect() }
     }
 
-    /// The same plan with its proxy guard (if any) bound to `owner_sid` instead (same ports).
-    /// Used when a repair by another user changes the service owner while the guard is armed.
+    /// The same plan with its *owner* guard bound to `owner_sid` instead (same ports). Used when
+    /// a repair by another user changes the service owner while the guard is armed. Cage and
+    /// probe guards identify a container / an image, not an account, and stay untouched.
     pub fn with_guard_owner(&self, owner_sid: &str) -> Plan {
-        let ports = self.guard_ports();
+        let ports = self.guard_ports_of(GuardKind::Proxy);
         if ports.is_empty() {
             return self.clone();
         }
-        let mut plan = self.without_guard();
+        let mut plan =
+            Plan { rules: self.rules.iter().filter(|r| guard_kind(r) != Some(GuardKind::Proxy)).cloned().collect() };
         for port in ports {
             plan.rules.extend(proxy_guard(port, owner_sid));
         }
         plan
     }
 
-    /// Every local proxy port this plan guards.
+    /// Every guarded port of one kind.
+    pub fn guard_ports_of(&self, kind: GuardKind) -> BTreeSet<u16> {
+        self.rules
+            .iter()
+            .filter(|r| guard_kind(r) == Some(kind))
+            .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None }))
+            .collect()
+    }
+
+    /// Every port this plan guards, whatever the kind.
     pub fn guard_ports(&self) -> BTreeSet<u16> {
         self.rules
             .iter()
-            .filter(|r| r.name.contains("local proxy"))
+            .filter(|r| guard_kind(r).is_some())
             .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None }))
             .collect()
     }
@@ -333,6 +382,30 @@ pub fn proxy_ports(config: &Value) -> Vec<u16> {
         .collect()
 }
 
+/// `(cage id, port)` of every `cage-in-<id>` listener.
+pub fn cage_ports(config: &Value) -> Vec<(String, u16)> {
+    config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["type"] == "mixed")
+        .filter_map(|i| {
+            let id = i["tag"].as_str()?.strip_prefix(ofvpn_core::cage::IN_PREFIX).filter(|id| ofvpn_core::cage::valid_id(id))?;
+            Some((id.to_string(), i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok())?))
+        })
+        .collect()
+}
+
+/// Port of the `cage-probe-in` listener (the client measures a cage's exit through it).
+pub fn probe_port(config: &Value) -> Option<u16> {
+    config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["type"] == "mixed" && i["tag"] == ofvpn_core::cage::TAG_PROBE_IN)
+        .find_map(|i| i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()))
+}
+
 /// The local proxy guard (see the module docs): per family, permit the owner's connections to
 /// the loopback proxy port, block everyone else's. TCP and UDP (SOCKS5 UDP associate).
 pub fn proxy_guard(port: u16, owner_sid: &str) -> Vec<Rule> {
@@ -340,7 +413,7 @@ pub fn proxy_guard(port: u16, owner_sid: &str) -> Vec<Rule> {
     for (family, net) in [(Family::V4, "127.0.0.0/8"), (Family::V6, "::1/128")] {
         let n = Net::parse(net).expect("static prefix");
         v.push(Rule {
-            name: "ofVPN permit local proxy (owner)".into(),
+            name: NAME_PROXY_PERMIT.into(),
             family,
             permit: true,
             weight: WEIGHT_PROXY_OWNER,
@@ -348,13 +421,101 @@ pub fn proxy_guard(port: u16, owner_sid: &str) -> Vec<Rule> {
             connect_only: true,
         });
         v.push(Rule {
-            name: "ofVPN block local proxy (other users)".into(),
+            name: NAME_PROXY_BLOCK.into(),
             family,
             permit: false,
             weight: WEIGHT_PROXY_BLOCK,
             conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port)],
             connect_only: true,
         });
+    }
+    v
+}
+
+/// 进程级绑定：笼口只放行本笼 AppContainer（`ofvpn.cage.<id>`）里的进程，其余一律拒绝。
+/// 权重高于 loopback 放行与 owner 放行，同一用户的普通进程也连不上这个笼。
+pub fn cage_guard(container: &str, port: u16) -> Vec<Rule> {
+    let mut v = Vec::new();
+    for (family, net) in [(Family::V4, "127.0.0.0/8"), (Family::V6, "::1/128")] {
+        let n = Net::parse(net).expect("static prefix");
+        v.push(Rule {
+            name: NAME_CAGE_PERMIT.into(),
+            family,
+            permit: true,
+            weight: WEIGHT_CAGE_PACKAGE,
+            conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port), Cond::Package(container.to_string())],
+            connect_only: true,
+        });
+        v.push(Rule {
+            name: NAME_CAGE_BLOCK.into(),
+            family,
+            permit: false,
+            weight: WEIGHT_CAGE_BLOCK,
+            conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port)],
+            connect_only: true,
+        });
+    }
+    v
+}
+
+/// 探活口只放行客户端自己的可执行文件（按镜像路径），其余一律拒绝。
+pub fn probe_guard(port: u16, client_exe: &Path) -> Vec<Rule> {
+    let mut v = Vec::new();
+    for (family, net) in [(Family::V4, "127.0.0.0/8"), (Family::V6, "::1/128")] {
+        let n = Net::parse(net).expect("static prefix");
+        v.push(Rule {
+            name: NAME_PROBE_PERMIT.into(),
+            family,
+            permit: true,
+            weight: WEIGHT_CAGE_PACKAGE,
+            conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port), Cond::App(client_exe.to_path_buf())],
+            connect_only: true,
+        });
+        v.push(Rule {
+            name: NAME_PROBE_BLOCK.into(),
+            family,
+            permit: false,
+            weight: WEIGHT_CAGE_BLOCK,
+            conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port)],
+            connect_only: true,
+        });
+    }
+    v
+}
+
+/// Every port guard this config's listeners need:
+/// * system proxy and cages the user left unbound: the owner SID (first-phase behaviour);
+/// * bound cages: the cage's AppContainer only;
+/// * the probe port: the client executable only — or, when the client did not say which image it
+///   is (an older client), the owner guard it had before, never anything wider.
+///
+/// Every `mixed` listener ends up guarded by exactly one of the three.
+pub fn guards(config: &Value, owner_sid: &str, bound: &BTreeSet<String>, client_exe: Option<&Path>) -> Vec<Rule> {
+    let mut v = Vec::new();
+    for inbound in config["inbounds"].as_array().into_iter().flatten() {
+        if inbound["type"] != "mixed" {
+            continue;
+        }
+        let Some(port) = inbound["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0) else {
+            continue;
+        };
+        let tag = inbound["tag"].as_str().unwrap_or("");
+        if tag == ofvpn_core::cage::TAG_PROBE_IN {
+            v.extend(match client_exe {
+                Some(exe) => probe_guard(port, exe),
+                None => proxy_guard(port, owner_sid),
+            });
+        } else if let Some(id) =
+            tag.strip_prefix(ofvpn_core::cage::IN_PREFIX).filter(|id| ofvpn_core::cage::valid_id(id))
+        {
+            v.extend(if bound.contains(id) {
+                cage_guard(&ofvpn_core::cage::app_container_name(id), port)
+            } else {
+                proxy_guard(port, owner_sid)
+            });
+        } else {
+            v.extend(proxy_guard(port, owner_sid));
+        }
     }
     v
 }
@@ -367,13 +528,19 @@ pub struct Marker {
     pub allow_lan: bool,
     /// 允许局域网连接: the local proxy port permitted for LAN peers (None = loopback only).
     pub lan_port: Option<u16>,
-    /// Preserve every local proxy guard through a crash, before a replacement core is started.
-    /// One entry per guarded port (system proxy, each cage, the cage probe).
+    /// Preserve every owner guard through a crash, before a replacement core is started: one
+    /// entry per port (system proxy, unbound cages, a probe port without a known client image).
     pub guards: Vec<(u16, String)>,
+    /// Process-bound cages: `(port, AppContainer name)`. Without them a restarted service would
+    /// re-arm these ports with the wider owner guard.
+    pub cages: Vec<(u16, String)>,
+    /// The cage probe port and the client executable allowed to use it.
+    pub probe: Option<(u16, String)>,
 }
 
-/// Version written by [`Marker::to_json`]. v1 guarded exactly one port.
-pub const MARKER_VERSION: u64 = 2;
+/// Version written by [`Marker::to_json`]. v1 guarded exactly one port, v2 had no process
+/// binding (every cage port was an owner guard).
+pub const MARKER_VERSION: u64 = 3;
 /// 系统代理 + 每个笼 + 探活入口：超过这个数量的守卫端口记录一律不认。
 const MAX_GUARD_PORTS: usize = ofvpn_core::cage::MAX_CAGES + 2;
 
@@ -391,19 +558,38 @@ impl Marker {
             .iter()
             .filter(|r| r.name.ends_with("permit LAN proxy port"))
             .find_map(|r| r.conds.iter().find_map(|c| if let Cond::LocalPort(p) = c { Some(*p) } else { None }));
+        let port_of = |r: &Rule| r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None });
         let mut guards: Vec<(u16, String)> = plan
             .rules
             .iter()
-            .filter(|r| r.name.contains("local proxy") && r.permit)
+            .filter(|r| r.name == NAME_PROXY_PERMIT)
             .filter_map(|r| {
-                let port = r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None })?;
                 let sid = r.conds.iter().find_map(|c| if let Cond::User(s) = c { Some(s.clone()) } else { None })?;
-                Some((port, sid))
+                Some((port_of(r)?, sid))
             })
             .collect();
         guards.sort();
         guards.dedup();
-        Marker { tun, allow_lan, lan_port, guards }
+        let mut cages: Vec<(u16, String)> = plan
+            .rules
+            .iter()
+            .filter(|r| r.name == NAME_CAGE_PERMIT)
+            .filter_map(|r| {
+                let name = r.conds.iter().find_map(|c| if let Cond::Package(n) = c { Some(n.clone()) } else { None })?;
+                Some((port_of(r)?, name))
+            })
+            .collect();
+        cages.sort();
+        cages.dedup();
+        let probe = plan
+            .rules
+            .iter()
+            .filter(|r| r.name == NAME_PROBE_PERMIT)
+            .find_map(|r| {
+                let exe = r.conds.iter().find_map(|c| if let Cond::App(p) = c { Some(p.to_string_lossy().into_owned()) } else { None })?;
+                Some((port_of(r)?, exe))
+            });
+        Marker { tun, allow_lan, lan_port, guards, cages, probe }
     }
 
     pub fn plan(&self, singbox: &Path) -> Plan {
@@ -411,31 +597,39 @@ impl Marker {
         for (port, sid) in &self.guards {
             plan.rules.extend(proxy_guard(*port, sid));
         }
+        for (port, container) in &self.cages {
+            plan.rules.extend(cage_guard(container, *port));
+        }
+        if let Some((port, exe)) = &self.probe {
+            plan.rules.extend(probe_guard(*port, Path::new(exe)));
+        }
         plan
     }
 
     pub fn to_json(&self) -> Value {
         serde_json::json!({ "v": MARKER_VERSION, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan, "lanPort": self.lan_port,
-            "guardPorts": self.guards.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "guardOwners": self.guards.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>() })
+            "guardPorts": self.guards.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "guardOwners": self.guards.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            "cagePorts": self.cages.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "cageContainers": self.cages.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "probePort": self.probe.as_ref().map(|(p, _)| *p), "probeExe": self.probe.as_ref().map(|(_, e)| e.as_str()) })
     }
 
     /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN. A v1 record
-    /// (one guarded port) is still understood; anything else restores no guard at all, and the
-    /// caller additionally drops the loopback permit for a record it does not recognise.
+    /// (one guarded port) and a v2 record (no process binding) are still understood; anything
+    /// else restores no guard at all, and the caller additionally drops the loopback permit for
+    /// a record it does not recognise.
     pub fn from_json(v: &Value) -> Marker {
         let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).filter(usable_tun_net).collect();
-        let guards = match v["v"].as_u64() {
-            Some(MARKER_VERSION) => {
+        let port = |p: &Value| p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
+        let version = v["v"].as_u64();
+        let guards = match version {
+            Some(MARKER_VERSION) | Some(2) => {
                 let (ports, owners) = (v["guardPorts"].as_array(), v["guardOwners"].as_array());
                 match (ports, owners) {
                     // 系统代理 + 每个笼 + 探活入口；再多出来的记录不可信，按"认不出来"处理。
                     (Some(ports), Some(owners)) if ports.len() == owners.len() && ports.len() <= MAX_GUARD_PORTS => ports
                         .iter()
                         .zip(owners)
-                        .filter_map(|(p, o)| {
-                            let port = p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)?;
-                            Some((port, o.as_str()?.to_string()))
-                        })
+                        .filter_map(|(p, o)| Some((port(p)?, o.as_str()?.to_string())))
                         .collect(),
                     _ => Vec::new(),
                 }
@@ -449,7 +643,41 @@ impl Marker {
                 .collect(),
             _ => Vec::new(),
         };
-        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards }
+        // 绑定记录只认 v3：容器名必须是我们自己的命名空间，路径必须是绝对路径。
+        let cages = match version {
+            Some(MARKER_VERSION) => {
+                let (ports, names) = (v["cagePorts"].as_array(), v["cageContainers"].as_array());
+                match (ports, names) {
+                    (Some(ports), Some(names))
+                        if ports.len() == names.len() && ports.len() <= ofvpn_core::cage::MAX_CAGES =>
+                    {
+                        ports
+                            .iter()
+                            .zip(names)
+                            .filter_map(|(p, n)| {
+                                let name = n.as_str()?;
+                                let id = name.strip_prefix(ofvpn_core::cage::APP_CONTAINER_PREFIX)?;
+                                let port = port(p)?;
+                                ofvpn_core::cage::valid_id(id).then(|| (port, name.to_string()))
+                            })
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let probe = match version {
+            Some(MARKER_VERSION) => {
+                let exe = v["probeExe"].as_str().filter(|e| Path::new(e).is_absolute());
+                match (exe, port(&v["probePort"])) {
+                    (Some(exe), Some(port)) => Some((port, exe.to_string())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards, cages, probe }
     }
 }
 
@@ -793,5 +1021,98 @@ mod tests {
         assert_eq!(Marker::from_json(&v1).guards, vec![(17890, sid.to_string())]);
         let malformed = json!({ "v": 2, "tun": [], "guardPorts": [17890], "guardOwners": [] });
         assert!(Marker::from_json(&malformed).guards.is_empty());
+    }
+
+    fn cage_cfg() -> Value {
+        json!({ "inbounds": [
+            { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890 },
+            { "type": "mixed", "tag": "cage-in-claude", "listen": "127.0.0.1", "listen_port": 24001 },
+            { "type": "mixed", "tag": "cage-in-codex", "listen": "127.0.0.1", "listen_port": 24003 },
+            { "type": "mixed", "tag": "cage-probe-in", "listen": "127.0.0.1", "listen_port": 24002 },
+        ]})
+    }
+
+    /// 进程级绑定：绑定的笼口只放行本笼 AppContainer，探活口只放行客户端镜像；没绑定的笼
+    /// 退回第一期的 owner 守卫。每个监听端口恰好落进一种守卫里。
+    #[test]
+    fn bound_cages_and_the_probe_port_are_guarded_by_identity() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let exe = if cfg!(windows) {
+            Path::new(r"C:\Program Files\ofVPN\ofvpn.exe")
+        } else {
+            Path::new("/opt/ofvpn/ofvpn")
+        };
+        let cfg = cage_cfg();
+        assert_eq!(cage_ports(&cfg), vec![("claude".to_string(), 24001), ("codex".to_string(), 24003)]);
+        assert_eq!(probe_port(&cfg), Some(24002));
+        let bound: BTreeSet<String> = ["claude".to_string()].into_iter().collect();
+        let rules = guards(&cfg, sid, &bound, Some(exe));
+        let plan = Plan { rules: rules.clone() };
+        assert_eq!(plan.guard_ports(), [17890u16, 24001, 24002, 24003].into_iter().collect());
+        assert_eq!(plan.guard_ports_of(GuardKind::Proxy), [17890u16, 24003].into_iter().collect());
+        assert_eq!(plan.guard_ports_of(GuardKind::Cage), [24001u16].into_iter().collect());
+        assert_eq!(plan.guard_ports_of(GuardKind::Probe), [24002u16].into_iter().collect());
+        for f in [Family::V4, Family::V6] {
+            let permit = rules.iter().find(|r| r.family == f && r.name == NAME_CAGE_PERMIT).unwrap();
+            let block = rules.iter().find(|r| r.family == f && r.name == NAME_CAGE_BLOCK).unwrap();
+            assert!(permit.conds.contains(&Cond::Package("ofvpn.cage.claude".into())));
+            assert!(permit.conds.contains(&Cond::RemotePort(24001)));
+            assert!(!permit.conds.iter().any(|c| matches!(c, Cond::User(_))), "绑定后不再按用户放行");
+            assert!(!block.conds.iter().any(|c| matches!(c, Cond::Package(_) | Cond::User(_))));
+            assert!(permit.weight > block.weight);
+            // 高于 owner 放行（也就高于更低的 loopback 放行）：同一用户的普通进程也连不上这个笼口。
+            assert!(block.weight > WEIGHT_PROXY_OWNER);
+            assert!(permit.connect_only && block.connect_only);
+            let probe = rules.iter().find(|r| r.family == f && r.name == NAME_PROBE_PERMIT).unwrap();
+            assert!(probe.conds.contains(&Cond::App(exe.to_path_buf())) && probe.conds.contains(&Cond::RemotePort(24002)));
+            assert!(rules.iter().any(|r| r.family == f && r.name == NAME_PROBE_BLOCK && r.conds.contains(&Cond::RemotePort(24002))));
+        }
+        // 未绑定的笼退回 owner 守卫。
+        assert!(rules.iter().any(|r| r.name == NAME_PROXY_PERMIT
+            && r.conds.contains(&Cond::User(sid.into()))
+            && r.conds.contains(&Cond::RemotePort(24003))));
+        // 客户端没报镜像（老客户端）时探活口退回 owner 守卫：绝不比第一期更宽。
+        let fallback = guards(&cfg, sid, &bound, None);
+        assert!(fallback.iter().any(|r| r.name == NAME_PROXY_PERMIT && r.conds.contains(&Cond::RemotePort(24002))));
+        assert!(!fallback.iter().any(|r| guard_kind(r) == Some(GuardKind::Probe)));
+        // 不存在的笼 id 造不出任何规则。
+        let unknown: BTreeSet<String> = ["nope".to_string(), "Bad Id".to_string()].into_iter().collect();
+        assert!(guards(&cfg, sid, &unknown, Some(exe)).iter().all(|r| guard_kind(r) != Some(GuardKind::Cage)));
+    }
+
+    /// 崩溃恢复：绑定信息必须随守卫一起写进 marker，否则重启后的服务会把笼口重新放宽成
+    /// 「同用户任意进程可达」。
+    #[test]
+    fn the_marker_keeps_process_binding_through_a_crash() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let exe = if cfg!(windows) {
+            Path::new(r"C:\Program Files\ofVPN\ofvpn.exe")
+        } else {
+            Path::new("/opt/ofvpn/ofvpn")
+        };
+        let cfg = cage_cfg();
+        let bound: BTreeSet<String> = ["claude".to_string()].into_iter().collect();
+        let mut plan = plan_for(&cfg, Path::new("sing-box.exe"));
+        plan.rules.extend(guards(&cfg, sid, &bound, Some(exe)));
+        let marker = Marker::of(&plan);
+        assert_eq!(marker.cages, vec![(24001, "ofvpn.cage.claude".to_string())]);
+        assert_eq!(marker.probe, Some((24002, exe.to_string_lossy().into_owned())));
+        let back = Marker::from_json(&marker.to_json());
+        assert_eq!(back, marker);
+        // 规则顺序不影响过滤结果（WFP 按权重裁决），恢复出来的规则集合必须与原计划完全一致。
+        let mut want: Vec<String> = plan.rules.iter().map(|r| format!("{r:?}")).collect();
+        let mut got: Vec<String> = back.plan(Path::new("sing-box.exe")).rules.iter().map(|r| format!("{r:?}")).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        // 伪造的容器名、相对路径一律不认。
+        let forged = json!({ "v": 3, "tun": [], "cagePorts": [24001], "cageContainers": ["evil.container"], "probePort": 24002, "probeExe": "ofvpn.exe" });
+        let m = Marker::from_json(&forged);
+        assert!(m.cages.is_empty() && m.probe.is_none());
+        // 上一版写的 v2 记录没有绑定信息：笼口按 owner 守卫恢复。
+        let v2 = json!({ "v": 2, "tun": [], "guardPorts": [17890, 24001, 24002], "guardOwners": [sid, sid, sid] });
+        let m = Marker::from_json(&v2);
+        assert!(m.cages.is_empty() && m.probe.is_none());
+        assert_eq!(m.guards.len(), 3);
     }
 }

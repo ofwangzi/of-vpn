@@ -102,7 +102,7 @@ const state: AppState = {
     nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
     uploadBase: q.get('upbase') ?? '',
     cages: q.get('cages') === '0' ? [] : [
-      { id: 'claude', preset: 'claude', enabled: true, egress: { node: '洛杉矶 REALITY' }, pinnedIp: '203.0.113.42' },
+      { id: 'claude', preset: 'claude', enabled: true, egress: { node: '洛杉矶 REALITY' }, pinnedIp: '203.0.113.42', processBound: q.get('cagebound') !== '0' },
     ],
     cagePorts: { claude: 24001 }, cageProbePort: 24002 },
   isp: { enabled: q.get('isp') === '1', exitKind: 'server', exitNode: null, scope: 'own', entrySources: [], entryGroup: null, protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },

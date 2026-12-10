@@ -46,6 +46,16 @@ pub enum Request {
         /// flag) stays loopback-only and is refused otherwise.
         #[serde(default)]
         allow_lan: bool,
+        /// Cages whose port is bound to their AppContainer (`ofvpn.cage.<id>`): only processes
+        /// running inside that container may connect. Ids that the config has no `cage-in-<id>`
+        /// inbound for are ignored. Empty (an older client) = every cage keeps the first-phase
+        /// "any process of the owner" guard.
+        #[serde(default)]
+        bound_cages: Vec<String>,
+        /// The client's own executable: the only image allowed to use the `cage-probe-in` port.
+        /// The service checks it against the install dir before trusting it.
+        #[serde(default)]
+        client_exe: Option<String>,
     },
     Stop,
     /// Tail of the service log. The client runs unprivileged and `core-data` is SYSTEM +
@@ -422,7 +432,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let req = Request::Start { config: serde_json::json!({"a": 1}), allow_lan: false };
+        let req = Request::Start { config: serde_json::json!({"a": 1}), allow_lan: false, bound_cages: vec!["claude".into()], client_exe: Some(r"C:\Program Files\ofVPN\ofvpn.exe".into()) };
         let bytes = encode(&req).unwrap();
         assert!(std::str::from_utf8(&bytes).unwrap().starts_with(r#"{"op":"start""#));
         let back: Request = read_message(&mut &bytes[..]).unwrap().unwrap();
@@ -445,5 +455,15 @@ mod tests {
     fn rejects_garbage() {
         assert!(read_message::<Request>(&mut &b"{\"op\":\"rm -rf\"}\n"[..]).is_err());
         assert!(read_message::<Request>(&mut &b""[..]).unwrap().is_none());
+    }
+
+    /// 旧客户端（没有进程绑定字段）发来的 Start 仍然要能读懂：绑定字段缺省 = 不绑定。
+    #[test]
+    fn an_old_client_start_still_parses() {
+        let req: Request = read_message(&mut &b"{\"op\":\"start\",\"config\":{},\"allow_lan\":false}\n"[..]).unwrap().unwrap();
+        assert_eq!(
+            req,
+            Request::Start { config: serde_json::json!({}), allow_lan: false, bound_cages: Vec::new(), client_exe: None }
+        );
     }
 }
