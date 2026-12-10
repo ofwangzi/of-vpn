@@ -436,8 +436,15 @@ pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
 }
 
 /// 检测系统当前是否存在处于 `Up` 状态的其他代理软件虚拟网卡；若命中则返还可读标识。
+/// 大小写不敏感判断该网卡是否为已显式配置的共存网卡。
+fn is_allowed_split_interface(alias: &str, allowed_interface: Option<&str>) -> bool {
+    allowed_interface.is_some_and(|allowed| {
+        alias.eq_ignore_ascii_case(allowed) || alias.to_lowercase() == allowed.to_lowercase()
+    })
+}
+
 #[cfg(windows)]
-pub fn detect_conflicting_tun() -> Option<String> {
+pub fn detect_conflicting_tun(allowed_interface: Option<&str>) -> Option<String> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 
@@ -459,7 +466,7 @@ pub fn detect_conflicting_tun() -> Option<String> {
             }
             let alias = utf16_z(&row.Alias);
             let desc = utf16_z(&row.Description);
-            if is_conflicting_tun_adapter(&alias, &desc) {
+            if !is_allowed_split_interface(&alias, allowed_interface) && is_conflicting_tun_adapter(&alias, &desc) {
                 Some(if !alias.is_empty() { alias } else { desc })
             } else {
                 None
@@ -471,7 +478,7 @@ pub fn detect_conflicting_tun() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-pub fn detect_conflicting_tun() -> Option<String> {
+pub fn detect_conflicting_tun(_allowed_interface: Option<&str>) -> Option<String> {
     None
 }
 
@@ -635,5 +642,14 @@ mod tests {
         assert!(!is_allowed_external_url("https://evil.example/https://github.com/ofwangzi/of-vpn"));
         assert!(!is_allowed_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_allowed_external_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn allowed_split_interface_matching_is_case_insensitive() {
+        assert!(super::is_allowed_split_interface("Ethernet", Some("ethernet")));
+        assert!(super::is_allowed_split_interface("Wi-Fi", Some("WI-FI")));
+        assert!(super::is_allowed_split_interface("公司 VPN", Some("公司 vpn")));
+        assert!(!super::is_allowed_split_interface("Ethernet 2", Some("Ethernet")));
+        assert!(!super::is_allowed_split_interface("Ethernet", None));
     }
 }

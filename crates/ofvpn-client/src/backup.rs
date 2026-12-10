@@ -163,6 +163,10 @@ impl Backup {
             }
             ofvpn_core::traffic::validate_traffic(&p.traffic).map_err(|_| "备份的配置方案接管方式无效".to_string())?;
             ofvpn_core::traffic::validate_dns(&p.dns).map_err(|_| "备份的配置方案 DNS 无效".to_string())?;
+            ofvpn_core::traffic::validate_split_dns(&p.traffic, &p.dns)?;
+            p.traffic.split_tunnel = p.traffic.split_tunnel.take().map(|split| split.normalized()).transpose()?;
+            p.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&p.dns.real_ip_domains)
+                .map_err(|_| "备份的配置方案真实 IP 域名无效".to_string())?;
             p.routing = ofvpn_core::rules::validate(&p.routing).map_err(|_| "备份的配置方案分流规则无效".to_string())?;
         }
         // 本机运行时状态不随备份迁移：旧内核监听端口、剪贴板去重哈希、上次连接线路与更新检查时间戳。

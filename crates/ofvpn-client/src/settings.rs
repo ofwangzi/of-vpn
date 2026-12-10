@@ -427,6 +427,19 @@ impl Settings {
         }
         let mut s: Settings = serde_json::from_value(raw).unwrap_or_default();
         s.normalize();
+        if ofvpn_core::traffic::validate_split_dns(&s.traffic, &s.dns).is_err() {
+            s.dns.hijack = true;
+        }
+        s.traffic.split_tunnel = s.traffic.split_tunnel.and_then(|split| split.normalized().ok());
+        s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains).unwrap_or_default();
+        for profile in &mut s.profiles {
+            if ofvpn_core::traffic::validate_split_dns(&profile.traffic, &profile.dns).is_err() {
+                profile.dns.hijack = true;
+            }
+            profile.traffic.split_tunnel = profile.traffic.split_tunnel.take().and_then(|split| split.normalized().ok());
+            profile.dns.real_ip_domains =
+                ofvpn_core::traffic::normalize_real_ip_domains(&profile.dns.real_ip_domains).unwrap_or_default();
+        }
         s
     }
 
@@ -539,6 +552,14 @@ impl Settings {
                         overrides.insert(key.clone(), bandwidth.clone());
                     }
                 }
+            } else if k == "dns" {
+                let updates = v.as_object().ok_or("DNS 设置格式有误")?;
+                let current = cur[k].as_object_mut().ok_or("DNS 设置格式有误")?;
+                current.extend(updates.clone());
+            } else if k == "traffic" {
+                let updates = v.as_object().ok_or("流量接管设置格式有误")?;
+                let current = cur[k].as_object_mut().ok_or("流量接管设置格式有误")?;
+                current.extend(updates.clone());
             } else {
                 cur[k] = v.clone();
             }
@@ -583,6 +604,9 @@ impl Settings {
         s.routing = ofvpn_core::rules::validate(&s.routing)?;
         ofvpn_core::traffic::validate_traffic(&s.traffic)?;
         ofvpn_core::traffic::validate_dns(&s.dns)?;
+        ofvpn_core::traffic::validate_split_dns(&s.traffic, &s.dns)?;
+        s.traffic.split_tunnel = s.traffic.split_tunnel.map(|split| split.normalized()).transpose()?;
+        s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains)?;
         Ok(s)
     }
 
@@ -745,6 +769,11 @@ mod tests {
         assert_eq!((p.dns.remote.as_str(), p.dns.cn.as_str(), p.dns.fakeip, p.dns.hijack), ("google", "dnspod", false, false));
         assert!(s.patched(&json!({"dns": {"remote": "9.9.9.11"}})).is_err(), "presets only");
         assert!(s.patched(&json!({"dns": {"remote": "alidns"}})).is_err(), "a CN resolver can't be the remote one");
+        let saved = p.patched(&json!({"dns": {"realIpDomains": ["CAM.Example.", "*.device.example"]}})).unwrap();
+        assert_eq!(saved.dns.remote, "google");
+        assert!(!saved.dns.fakeip);
+        assert_eq!(saved.dns.real_ip_domains, ["*.device.example", "cam.example"]);
+        assert!(saved.patched(&json!({"dns": {"realIpDomains": ["*.local"]}})).is_err());
         // a broken section on disk falls back to the defaults, the rest is kept
         let d = std::env::temp_dir().join(format!("ofvpn-settings-p02-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -844,6 +873,30 @@ mod tests {
         let legacy: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert!(legacy.profiles.is_empty());
         assert_eq!(legacy.theme, "dark");
+    }
+
+    #[test]
+    fn split_dns_requires_hijack_only_when_tun_is_enabled() {
+        let split = json!({
+            "interface": "Company Ethernet",
+            "cidrs": ["10.72.1.10/24"],
+            "dnsServer": "10.72.1.53",
+            "dnsSuffixes": [".Corp.Local."]
+        });
+        let original = Settings::default();
+        let bad = json!({"traffic":{"splitTunnel":split},"dns":{"hijack":false}});
+        assert!(original.patched(&bad).unwrap_err().contains("DNS 接管"));
+        let proxy = original.patched(&json!({
+            "traffic":{"mode":"proxy","splitTunnel":split},
+            "dns":{"hijack":false}
+        })).unwrap();
+        assert_eq!(proxy.traffic.split_tunnel.as_ref().unwrap().dns_suffixes, ["corp.local"]);
+        assert!(proxy.patched(&json!({"traffic":{"mode":"tun"}})).is_err());
+        let active = proxy.patched(&json!({"traffic":{"mode":"tun"}, "dns":{"hijack":true}})).unwrap();
+        let saved = active.traffic.split_tunnel.as_ref().unwrap();
+        assert_eq!(saved.cidrs, ["10.72.1.0/24"]);
+        assert_eq!(saved.dns_server.as_deref(), Some("10.72.1.53"));
+        assert!(Settings::from_value(bad).dns.hijack);
     }
 
     /// Concurrent savers (UI thread + background refresh) must never leave an unparseable

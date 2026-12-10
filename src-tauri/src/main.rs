@@ -100,6 +100,11 @@ async fn apply_profile(c: State<'_, Ctl>, id: String) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.apply_profile(&id)).await.map_err(task_err)?
 }
 #[tauri::command]
+async fn apply_pending_reload(c: State<'_, Ctl>) -> R<()> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.apply_pending_reload()).await.map_err(task_err)?
+}
+#[tauri::command]
 async fn rename_profile(c: State<'_, Ctl>, id: String, name: String) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.rename_profile(&id, &name)).await.map_err(task_err)?
@@ -621,6 +626,7 @@ fn main() {
             export_diagnostics,
             save_profile,
             apply_profile,
+            apply_pending_reload,
             rename_profile,
             delete_profile,
             preview_import,
