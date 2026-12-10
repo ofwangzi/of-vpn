@@ -32,6 +32,7 @@ for (const [pkg, filter] of [
   ['ofvpn-client', 'full_client_configs_validate'],
   ['ofvpn-client', 'explicitly_allowed_manual_only_source_connects_without_auto'],
   ['ofvpn-core', 'ipv6_rejection_is_independent_of_subscription_node_names'],
+  ['ofvpn-core', 'cage_starts_blocked_and_owns_its_traffic_end_to_end'],
 ]) {
   run(cargo, ['test', '-q', '--offline', '-p', pkg, filter]);
 }

@@ -11,12 +11,14 @@
 //! * [`clash`] — clash_api client (status, delay tests, node selection, traffic).
 //! * [`geo`] — node name → exit city/coordinates for the map.
 //! * [`ipinfo`] — optional, explicitly triggered IP registration lookup (api.ip.sb).
+//! * [`cage`] — strict exit cage: a loopback proxy pinned to exactly one egress.
 //! * [`killswitch`] — kill-switch policy description (TUN strict_route + firewall plan).
 //! * [`traffic`] — takeover mode (TUN / system proxy / both) and the DNS presets (P0-2).
 //!
 //! Secrets (subscription URL/token, upload key, clash secret) are wrapped in [`secrets::Secret`],
 //! whose `Debug`/`Display` never print the value.
 
+pub mod cage;
 pub mod cfip;
 pub mod clash;
 pub mod clash_yaml;

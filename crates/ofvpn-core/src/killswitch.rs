@@ -19,6 +19,7 @@
 //! [`audit`] checks a generated config for kill-switch invariants (used in tests and before
 //! handing a config to the core), including the DNS invariants of [`audit_dns`].
 
+use crate::cage;
 use crate::rules;
 use crate::singbox::{PRIVATE_DNS_SUFFIXES, TAG_AUTO, TAG_DIRECT, TAG_PROXY};
 use crate::split_tunnel;
@@ -58,6 +59,7 @@ pub fn audit_with(config: &Value, allow_lan: bool) -> Vec<String> {
     }
     v.extend(audit_routes(config));
     v.extend(audit_groups(config));
+    v.extend(audit_cages(config));
     v.extend(audit_dns_routing(config));
     v.extend(audit_dns(config));
     v
@@ -123,7 +125,9 @@ pub fn audit_outbounds(config: &Value) -> Vec<String> {
         if (ty == "direct") != direct_tag || (ty == "direct" && o.get("detour").is_some()) {
             errors.push("direct outbound must have its sole canonical tag and no detour".into());
         }
-        if matches!(ty, "selector" | "urltest") && !graph.tunnel(tag, false) {
+        // Cage selectors deliberately contain `cage-block`; audit_cages checks their shape.
+        let is_cage = cage::is_outbound_tag(tag) || tag == cage::TAG_PROBE;
+        if matches!(ty, "selector" | "urltest") && !is_cage && !graph.tunnel(tag, false) {
             errors.push(format!("group {tag} has a direct, unknown or cyclic outbound"));
         }
         if tag == TAG_AUTO && (ty != "urltest" || !graph.tunnel(tag, true)) {
@@ -354,6 +358,225 @@ pub fn audit_groups(config: &Value) -> Vec<String> {
             if t.starts_with("group-") && !groups.contains(t) {
                 v.push(format!("route rule targets missing policy group {t}"));
             }
+        }
+    }
+    v
+}
+
+/// Strict exit cages (see [`crate::cage`]). A cage is the only path to a pinned egress, so its
+/// shape is verified here instead of trusted: blocked by default, no detour, at most one real
+/// egress, reachable only through its own loopback inbound, and its rules placed ahead of every
+/// rule that could take the traffic elsewhere (DNS hijack, private→direct, user rules, CN split).
+pub fn audit_cages(config: &Value) -> Vec<String> {
+    let mut v = Vec::new();
+    let graph = OutboundGraph::new(config);
+    let outbounds: Vec<&Value> = config["outbounds"].as_array().into_iter().flatten().collect();
+    let inbounds: Vec<&Value> = config["inbounds"].as_array().into_iter().flatten().collect();
+    let rules: Vec<&Value> = config["route"]["rules"].as_array().into_iter().flatten().collect();
+    fn members_of(o: &Value) -> Vec<&str> {
+        o["outbounds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+    }
+
+    let mut cage_ids: HashSet<String> = HashSet::new();
+    for o in &outbounds {
+        let tag = o["tag"].as_str().unwrap_or("");
+        if !tag.starts_with("cage-") {
+            continue;
+        }
+        if tag == cage::TAG_BLOCK {
+            if o["type"] != "block" {
+                v.push("cage-block must be a block outbound".into());
+            }
+            continue;
+        }
+        if tag == cage::TAG_PROBE {
+            if o["type"] != "selector" {
+                v.push("cage-probe must be a selector".into());
+                continue;
+            }
+            let members = members_of(o);
+            let blocked_only = members.len() == 1 && members[0] == cage::TAG_BLOCK;
+            if members.is_empty() {
+                v.push("cage-probe has no member".into());
+            } else if !blocked_only && members.iter().any(|m| !graph.tunnel(m, false)) {
+                v.push("cage-probe may only contain tunnel outbounds".into());
+            }
+            if blocked_only && o["default"].as_str() != Some(cage::TAG_BLOCK) {
+                v.push("a blocked cage-probe must default to cage-block".into());
+            }
+            continue;
+        }
+        if !cage::is_outbound_tag(tag) {
+            v.push(format!("outbound {tag} squats the cage namespace"));
+            continue;
+        }
+        let id = &tag[cage::OUT_PREFIX.len()..];
+        cage_ids.insert(id.to_string());
+        if o["type"] != "selector" {
+            v.push(format!("cage {tag} must be a selector"));
+            continue;
+        }
+        if o.get("detour").is_some() {
+            v.push(format!("cage {tag} must not have a detour"));
+        }
+        if o["interrupt_exist_connections"] != true {
+            v.push(format!("cage {tag} must interrupt existing connections when it is switched"));
+        }
+        if o["default"].as_str() != Some(cage::TAG_BLOCK) {
+            v.push(format!("cage {tag} must start blocked (default cage-block)"));
+        }
+        let members = members_of(o);
+        let blocks = members.iter().filter(|m| **m == cage::TAG_BLOCK).count();
+        if blocks != 1 {
+            v.push(format!("cage {tag} must contain cage-block exactly once"));
+        }
+        let real: Vec<&&str> = members.iter().filter(|m| **m != cage::TAG_BLOCK).collect();
+        if real.len() > 1 {
+            v.push(format!("cage {tag} must pin at most one egress"));
+        }
+        for m in &real {
+            if !graph.tunnel(m, false) {
+                v.push(format!("cage {tag} egress {m} is not a tunnel outbound"));
+            }
+        }
+        let in_tag = cage::inbound_tag(id);
+        if !inbounds.iter().any(|i| i["tag"].as_str() == Some(in_tag.as_str())) {
+            v.push(format!("cage {tag} has no {in_tag} inbound"));
+        }
+    }
+    if !cage_ids.is_empty() && !outbounds.iter().any(|o| o["tag"].as_str() == Some(cage::TAG_BLOCK)) {
+        v.push("cage-block outbound is missing".into());
+    }
+
+    let mut probe_inbound = false;
+    let mut cage_ports: HashSet<u64> = HashSet::new();
+    for i in &inbounds {
+        let tag = i["tag"].as_str().unwrap_or("");
+        if tag == cage::TAG_PROBE_IN || cage::is_inbound_tag(tag) {
+            // 笼口必须只在本机回环上：allow_lan 只放行用户自己的系统代理监听，笼端口绝不暴露给局域网。
+            let loopback = i["listen"]
+                .as_str()
+                .and_then(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback());
+            if !loopback {
+                v.push(format!("cage inbound {tag} must listen on a loopback address"));
+            }
+            match i["listen_port"].as_u64() {
+                Some(port) if !cage_ports.insert(port) => v.push(format!("cage inbound {tag} reuses port {port}")),
+                None => v.push(format!("cage inbound {tag} has no valid listen_port")),
+                _ => {}
+            }
+        }
+        if tag == cage::TAG_PROBE_IN {
+            probe_inbound = true;
+            if i["type"] != "mixed" {
+                v.push("cage-probe-in must be a mixed listener".into());
+            }
+            continue;
+        }
+        if cage::is_inbound_tag(tag) {
+            if i["type"] != "mixed" {
+                v.push(format!("cage inbound {tag} must be a mixed listener"));
+            }
+            let id = &tag[cage::IN_PREFIX.len()..];
+            if !cage_ids.contains(id) {
+                v.push(format!("cage inbound {tag} has no matching {}", cage::outbound_tag(id)));
+            }
+            continue;
+        }
+        if tag.starts_with("cage-") {
+            v.push(format!("inbound {tag} squats the cage namespace"));
+        }
+    }
+    if !cage_ids.is_empty() && !probe_inbound {
+        v.push("cages need the cage-probe-in inbound".into());
+    }
+    if probe_inbound && !outbounds.iter().any(|o| o["tag"].as_str() == Some(cage::TAG_PROBE)) {
+        v.push("cage-probe-in has no cage-probe outbound".into());
+    }
+    if cage_ids.len() > cage::MAX_CAGES {
+        v.push(format!("at most {} cages are allowed", cage::MAX_CAGES));
+    }
+    // 每个笼口必须有一条无条件兜底规则（只按 inbound 匹配、直达本笼出站）。少了它，笼口流量会跌进
+    // 后面的私网直连 / 用户规则 / 国内分流，从别的出口出去——这正是「看起来像笼却不受看护」的样子。
+    let fallback = |tag: &str, want: &str| {
+        rules.iter().any(|r| {
+            r["outbound"].as_str() == Some(want)
+                && r.get("action").is_none()
+                && r["inbound"].as_array().is_some_and(|a| a.len() == 1 && a[0].as_str() == Some(tag))
+                && r.as_object().is_some_and(|o| o.len() == 2)
+        })
+    };
+    for id in &cage_ids {
+        let (in_tag, out_tag) = (cage::inbound_tag(id), cage::outbound_tag(id));
+        if !fallback(&in_tag, &out_tag) {
+            v.push(format!("cage inbound {in_tag} has no unconditional fallback rule to {out_tag}"));
+        }
+    }
+    if probe_inbound && !fallback(cage::TAG_PROBE_IN, cage::TAG_PROBE) {
+        v.push("cage-probe-in has no unconditional fallback rule to cage-probe".into());
+    }
+
+    let sniff_at = rules.iter().position(|r| r["action"].as_str() == Some("sniff"));
+    let first_other = rules.iter().position(|r| {
+        let cage_rule = r["inbound"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|t| t.as_str().is_some_and(|t| t.starts_with("cage-"))));
+        !cage_rule && r["action"].as_str() != Some("sniff")
+    });
+    for (idx, r) in rules.iter().enumerate() {
+        let inbound_tags: Vec<&str> = r["inbound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let cage_tags: Vec<&str> = inbound_tags.iter().copied().filter(|t| t.starts_with("cage-")).collect();
+        if !cage_tags.is_empty() {
+            if cage_tags.len() != inbound_tags.len() {
+                v.push(format!("route rule mixes cage and other inbounds: {r}"));
+            }
+            for t in &cage_tags {
+                if *t == cage::TAG_PROBE_IN {
+                    let ok = match (r["action"].as_str(), r["outbound"].as_str()) {
+                        (Some("reject"), None) => true,
+                        (None, Some(o)) => o == cage::TAG_PROBE,
+                        _ => false,
+                    };
+                    if !ok {
+                        v.push(format!("cage-probe-in may only reject or route to cage-probe: {r}"));
+                    }
+                    continue;
+                }
+                if !cage::is_inbound_tag(t) {
+                    v.push(format!("route rule references unknown cage inbound {t}"));
+                    continue;
+                }
+                let id = &t[cage::IN_PREFIX.len()..];
+                let out = r["outbound"].as_str();
+                let ok = match (r["action"].as_str(), out) {
+                    (Some("reject"), None) => true,
+                    (None, Some(o)) => o == cage::outbound_tag(id),
+                    _ => false,
+                };
+                if !ok {
+                    v.push(format!("cage rule for {t} may only reject or route to {}: {r}", cage::outbound_tag(id)));
+                }
+            }
+            if let Some(first) = first_other {
+                if idx > first {
+                    v.push(format!("cage rule must precede every non-cage rule: {r}"));
+                }
+            }
+            match sniff_at {
+                Some(at) if idx > at => {}
+                _ => v.push(format!("cage rule must come after the sniff rule: {r}")),
+            }
+        }
+        if let Some(o) = r["outbound"].as_str() {
+            if (cage::is_outbound_tag(o) || o == cage::TAG_PROBE) && cage_tags.is_empty() {
+                v.push(format!("cage outbound {o} is only reachable through a cage inbound: {r}"));
+            }
+        }
+    }
+    for r in config["dns"]["rules"].as_array().into_iter().flatten() {
+        if r.get("inbound").is_some() {
+            v.push(format!("DNS rules must not match by inbound: {r}"));
         }
     }
     v

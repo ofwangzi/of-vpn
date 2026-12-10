@@ -464,6 +464,24 @@ pub struct NodeTestProgress {
     pub total: usize,
 }
 
+/// Runtime status of one strict exit cage (the cage itself lives in `settings.cages`).
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UiCage {
+    pub id: String,
+    /// loopback 端口：浏览器 / CLI 就是通过它进笼的。
+    pub port: Option<u16>,
+    /// "blocked" | "open" | "tripped" | "unavailable"
+    pub state: String,
+    /// 原因码（noCoreCage / noEgress / probeUnavailable / openFailed / unreachable / drift）；空 = 正常。
+    pub reason_code: String,
+    pub exit_ip: Option<String>,
+    pub pinned_ip: Option<String>,
+    /// 内核里实际选中的出口出站 tag。
+    pub egress: Option<String>,
+    pub checked_at: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
@@ -510,6 +528,8 @@ pub struct AppState {
     pub cf_lines: Vec<UiCfLine>,
     /// Runtime status of every policy group.
     pub group_status: Vec<UiGroupStatus>,
+    /// Runtime status of every strict exit cage.
+    pub cages: Vec<UiCage>,
     /// A `clash://` / `ofvpn://` link is waiting for the user to confirm it. Never imported by
     /// itself: it came from a web page.
     pub link_offer: Option<LinkOffer>,
@@ -610,6 +630,10 @@ struct Inner {
     group_available: HashMap<String, Vec<String>>,
     group_pending: HashMap<String, PendingGroupSwitch>,
     group_dead: HashSet<String>,
+    /// 严格出口笼的运行期状态（探活 / 钉定 / 熔断），随连接纪元重置。
+    cage_runtime: HashMap<String, cages::CageRuntime>,
+    /// 笼设置变了（重新钉定 / 改出口 / 启用）：让探活线程立刻醒来重探，而不是等满 20 秒。
+    cage_kick: bool,
     /// Exit IP learned for a node while it was the globally active line; used to decide whether
     /// a failover stays on the same public IP (unknown counts as "different").
     node_exit_ips: HashMap<String, String>,
@@ -674,6 +698,7 @@ impl Inner {
         self.group_pending.clear();
         self.group_dead.clear();
         self.node_exit_ips.clear();
+        self.cage_runtime.clear();
     }
 }
 
@@ -690,6 +715,8 @@ pub struct Ctl {
     repin_ops: Arc<Mutex<()>>,
     /// A newer exit request interrupts the old probe's retry delay.
     exit_ip_wake: Arc<Condvar>,
+    /// Wakes the cage probe thread early (paired with `Inner.cage_kick`).
+    cage_wake: Arc<Condvar>,
     /// The connect thread waits here for the user's answer to a [`DnsFallbackOffer`].
     dns_fallback_answer: Arc<(Mutex<Option<bool>>, Condvar)>,
     sink: Arc<dyn EventSink>,
@@ -846,6 +873,7 @@ impl Ctl {
             data_ops: Arc::new(Mutex::new(())),
             repin_ops: Arc::new(Mutex::new(())),
             exit_ip_wake: Arc::new(Condvar::new()),
+            cage_wake: Arc::new(Condvar::new()),
             dns_fallback_answer: Arc::new((Mutex::new(None), Condvar::new())),
             inner: Arc::new(Mutex::new(Inner {
                 settings,
@@ -891,6 +919,14 @@ impl Ctl {
         if let Err(e) = s.save(&self.paths.config_dir.join("settings.json")) {
             log::warn!("settings save failed: {}", e.kind());
         }
+    }
+
+    /// 在 data_ops 下把此刻的实时设置落盘。快照在 data_ops 里取，所以不会用旧快照盖掉并发达到的
+    /// 用户 patch（`set_settings` / `save_profile` / `apply_profile` 都是"改实时设置 + 同一把锁里写盘"）。
+    fn persist_settings(&self) {
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = self.lock().settings.clone();
+        self.save_settings(&snapshot);
     }
 
     fn toast(&self, title: &str, desc: Option<String>, tone: &str) {
@@ -1495,6 +1531,19 @@ impl Ctl {
             },
             cf_lines,
             group_status,
+            cages: g.settings.cages.iter().map(|c| {
+                let rt = g.cage_runtime.get(&c.id);
+                UiCage {
+                    id: c.id.clone(),
+                    port: g.settings.cage_ports.get(&c.id).copied(),
+                    state: rt.map(|r| r.state.as_str()).filter(|s| !s.is_empty()).unwrap_or(cages::STATE_BLOCKED).to_owned(),
+                    reason_code: rt.map(|r| r.reason_code.clone()).unwrap_or_default(),
+                    exit_ip: rt.and_then(|r| r.exit_ip.clone()),
+                    pinned_ip: c.pinned_ip.map(|p| p.to_string()),
+                    egress: rt.and_then(|r| r.egress.clone()),
+                    checked_at: rt.and_then(|r| r.checked_at),
+                }
+            }).collect(),
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
             dns_fallback_offer: g.dns_fallback_offer.clone(),
             update: g.update.clone(),
@@ -2249,12 +2298,42 @@ impl Ctl {
             g.settings = new.clone();
         }
         self.save_settings(&new);
+        if old.cages != new.cages {
+            // 重新钉定 / 换出口：立刻把这个笼封死并切断它的连接，别让它在最多 20 秒的探活间隔里
+            // 继续用旧出口；同时叫醒探活线程。
+            let reseal: Vec<String> = new
+                .cages
+                .iter()
+                .filter_map(|c| {
+                    let before = old.cages.iter().find(|o| o.id == c.id)?;
+                    (before.pinned_ip != c.pinned_ip || before.egress != c.egress).then(|| c.id.clone())
+                })
+                .collect();
+            let clash = {
+                let mut g = self.lock();
+                g.cage_kick = true;
+                g.clash.clone()
+            };
+            self.cage_wake.notify_all();
+            if let Some(clash) = clash {
+                if !reseal.is_empty() {
+                    // clash_api 调用不能在 data_ops 里做：交给一条不带任何锁的线程。
+                    let me = self.clone();
+                    std::thread::spawn(move || {
+                        for id in reseal {
+                            cages::reseal(&me, &clash, &id);
+                        }
+                    });
+                }
+            }
+        }
         let reapply =
             old.core_version != new.core_version || old.cf_mode != new.cf_mode
             || old.cf_names != new.cf_names
             || old.routing != new.routing
             || old.traffic != new.traffic
             || old.dns != new.dns
+            || old.cages != new.cages
             || old.hy2_bandwidth != new.hy2_bandwidth;
         if reapply {
             self.after_sources_changed();
@@ -2933,6 +3012,14 @@ impl Ctl {
         if !all.is_empty() && all.iter().all(unpinned) {
             return Err(nodepin::ALL_UNRESOLVED.into());
         }
+        // 严格出口笼：端口在这里定下来并写回设置，热重载 / 重启后保持不变。
+        let taken: Vec<u16> = listen.rsplit(':').next().and_then(|p| p.parse().ok()).into_iter().chain(o.mixed_port).collect();
+        let assigned = cages::assign(&settings, &taken)?;
+        if let Some(assigned) = &assigned {
+            o.cages = assigned.instances.clone();
+            o.cage_probe_port = Some(assigned.probe_port);
+            self.remember_cage_ports(&assigned.instances, assigned.probe_port);
+        }
         let mut gen = generate(&all, &o).map_err(|e| e.to_string())?;
         let v = ofvpn_core::killswitch::audit_with(&gen.config, o.allow_lan);
         if !v.is_empty() {
@@ -2969,6 +3056,34 @@ impl Ctl {
             traffic,
             group_members: gen.group_members,
         })
+    }
+
+    /// 在笼里启动浏览器 / CLI：入口指向笼的 loopback 端口，DNS 与 WebRTC 不再另走它途。
+    pub fn launch_caged(&self, id: &str, spec: &Value) -> Result<cages::Launched, UserError> {
+        cages::launch(self, id, spec).map_err(|e| code("CAGE_LAUNCH_FAILED", e))
+    }
+
+    /// 端口分配是运行期状态：只改当前设置里的那两张表（不覆盖并发到达的用户 patch），有变化才落盘。
+    fn remember_cage_ports(&self, instances: &[ofvpn_core::cage::CageInstance], probe_port: u16) {
+        let changed = {
+            let mut g = self.lock();
+            let mut changed = g.settings.cage_probe_port != Some(probe_port);
+            if changed {
+                g.settings.cage_probe_port = Some(probe_port);
+            }
+            for inst in instances {
+                if g.settings.cage_ports.get(&inst.cage.id) != Some(&inst.port) {
+                    g.settings.cage_ports.insert(inst.cage.id.clone(), inst.port);
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            // 这里在 connection_ops 里，不能再拿 data_ops（锁序）；交给一条不带任何锁的线程去落盘。
+            let me = self.clone();
+            std::thread::spawn(move || me.persist_settings());
+        }
     }
 
     /// A loopback port for clash_api. Never a fixed fallback: silently reusing 9090 would collide
@@ -3357,8 +3472,9 @@ impl Ctl {
         self.emit();
         self.spawn_monitor(gen, clash.clone());
         self.spawn_group_monitor(gen, clash.clone());
-        self.spawn_traffic(gen, clash);
+        self.spawn_traffic(gen, clash.clone());
         self.spawn_exit_ip(gen);
+        cages::spawn(self, gen, clash);
         self.spawn_tunnel_repin(gen);
         Ok(())
     }
@@ -5250,8 +5366,9 @@ impl Ctl {
         self.emit();
         self.spawn_monitor(gen, clash.clone());
         self.spawn_group_monitor(gen, clash.clone());
-        self.spawn_traffic(gen, clash);
+        self.spawn_traffic(gen, clash.clone());
         self.spawn_exit_ip(gen);
+        cages::spawn(self, gen, clash);
     }
 
     /// 独立的策略组巡检线程（每 6 秒检查一次组内切线与恢复），不与主探活循环互相阻塞。
@@ -5969,6 +6086,8 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
     out
 }
 
+mod cages;
+pub use cages::Launched;
 mod reload;
 #[cfg(test)]
 mod tests;

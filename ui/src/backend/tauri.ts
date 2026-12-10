@@ -37,6 +37,7 @@ export const api: Api = {
   testNodes: id => invoke('test_nodes', { id: id ?? null }),
   cancelTest: () => invoke('cancel_test'),
   setSettings: patch => invoke('set_settings', { patch }),
+  launchCaged: (id, spec) => invoke('launch_caged', { id, spec }),
   saveProfile: (name, id) => invoke('save_profile', { name, id: id ?? null }),
   applyProfile: id => invoke('apply_profile', { id }),
   renameProfile: (id, name) => invoke('rename_profile', { id, name }),

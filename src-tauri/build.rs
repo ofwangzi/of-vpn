@@ -34,6 +34,7 @@ const COMMANDS: &[&str] = &[
     "run_test",
     "test_nodes",
     "set_settings",
+    "launch_caged",
     "save_isp",
     "save_upload_key",
     "reset_config",

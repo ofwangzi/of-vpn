@@ -108,11 +108,28 @@ export interface Hy2Bandwidth { upMbps: number; downMbps: number }
 export interface ThemeSchedule { mode: 'custom' | 'sun'; darkStart: string; darkEnd: string; lat: number | null; lon: number | null; city: string | null }
 export type ThemeMode = 'system' | 'light' | 'dark' | 'auto';
 export type LanguageMode = 'system' | 'zh-CN' | 'en';
+/** 严格出口笼（mirrors ofvpn_core::cage::Cage）。`egress`: `{ node: '<线路名>' }` 或 `"ispExit"`。 */
+export interface Cage {
+  id: string; preset: string | null; enabled: boolean;
+  egress: { node: string } | 'ispExit';
+  /** 钉定的唯一出口 IP；null = 还没钉（首次探活通过时自动钉定） */
+  pinnedIp: string | null;
+}
+/** 笼的运行期状态（mirrors ofvpn_client::ctl::UiCage）。 */
+export interface UiCage {
+  id: string; port: number | null;
+  state: 'blocked' | 'open' | 'tripped' | 'unavailable' | string;
+  reasonCode: string; exitIp: string | null; pinnedIp: string | null; egress: string | null; checkedAt: number | null;
+}
+/** 启动器实际执行的命令与环境（mirrors ofvpn_client::ctl::Launched）。 */
+export interface Launched { program: string; args: string[]; env: [string, string][]; port: number }
 export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: ThemeMode; themeSchedule?: ThemeSchedule; uiStyle: UiStyle; language?: LanguageMode; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   autoConnectOnStart?: boolean; lastConnectedLine?: string | null;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
   routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string;
-  autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null }
+  autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null;
+  /** 严格出口笼；空 = 不启用 */
+  cages?: Cage[]; cagePorts?: Record<string, number>; cageProbePort?: number | null }
 /** 应用更新状态（对应 ofvpn_client::updater::UiUpdateState） */
 export interface UiUpdateState {
   status: 'idle' | 'checking' | 'latest' | 'downloading' | 'ready' | 'error' | string;
@@ -154,6 +171,8 @@ export interface AppState {
   /** 优选 IP per line (own subscription only), most relevant first */
   cfLines: UiCfLine[];
   groupStatus: UiGroupStatus[];
+  /** 严格出口笼的运行期状态 */
+  cages: UiCage[];
   /** third-party lines that would qualify but are never optimized */
   /** a deep link waiting for the user to confirm it; never imported by itself */
   linkOffer: LinkOffer | null;
@@ -226,6 +245,8 @@ export interface Api {
   testNodes(id?: string): Promise<void>;
   cancelTest(): Promise<void>;
   setSettings(patch: Partial<Settings>): Promise<void>;
+  /** 在笼里启动浏览器：入口指向笼的 loopback 端口。只接受 Chrome / Edge。 */
+  launchCaged(id: string, spec: { kind: 'browser'; browser: 'chrome' | 'edge'; url?: string }): Promise<Launched>;
   /** 配置方案: snapshot the current setup; `id` overwrites that profile (更新) */
   saveProfile(name: string, id?: string | null): Promise<void>;
   applyProfile(id: string): Promise<void>;

@@ -89,6 +89,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   UPDATE_DISCONNECT_FAILED: 'Could not disconnect before installing update. Disconnect manually and retry.',
   UPDATE_INSTALL_FAILED: 'Failed to launch installer. Download it manually from the Releases page.',
   OPEN_URL_FAILED: 'Could not open browser link. Please try again later.',
+  CAGE_LAUNCH_FAILED: 'Could not launch this app inside the cage. Make sure the cage is connected and the browser or program is installed.',
   UNKNOWN: 'Something went wrong. Please try again.',
 };
 
@@ -232,6 +233,7 @@ export function trIgnoredPart(part: string, locale: Locale = getLocale()): strin
 
 /** 后端配置生成警告分桶（user_error::warning_bucket）中文 → 英文映射。 */
 const WARNING_BUCKET_EN: Record<string, string> = {
+  '已钉定出口 IP': 'Pinned exit IP',
   '线路证书已更新': 'Line certificate changed',
   '不安全的线路': 'Insecure lines',
   '无法确认服务器身份': 'Unable to verify server identity',

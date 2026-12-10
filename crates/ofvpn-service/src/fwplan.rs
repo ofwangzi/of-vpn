@@ -27,6 +27,7 @@
 //! WinINet / system-proxy apps keep working without credential prompts.
 
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
@@ -199,6 +200,10 @@ pub fn config_allows_lan(config: &Value) -> bool {
 /// drop — so the service permits exactly that port from the LAN ranges.
 pub fn lan_proxy_port(config: &Value) -> Option<u16> {
     config["inbounds"].as_array().into_iter().flatten().find_map(|i| {
+        // 笼口（cage-in-* / cage-probe-in）只监听回环，永远不该被当成"允许局域网连接"的那个端口放行。
+        if i["tag"].as_str().is_some_and(|t| t.starts_with("cage-")) {
+            return None;
+        }
         let wildcard = i["listen"]
             .as_str()
             .and_then(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().ok())
@@ -289,34 +294,43 @@ impl Plan {
         Plan { rules: self.rules.iter().filter(|r| !r.name.contains("local proxy")).cloned().collect() }
     }
 
-    /// The same plan with its proxy guard (if any) bound to `owner_sid` instead (same port).
+    /// The same plan with its proxy guard (if any) bound to `owner_sid` instead (same ports).
     /// Used when a repair by another user changes the service owner while the guard is armed.
     pub fn with_guard_owner(&self, owner_sid: &str) -> Plan {
-        let port = self
-            .rules
+        let ports = self.guard_ports();
+        if ports.is_empty() {
+            return self.clone();
+        }
+        let mut plan = self.without_guard();
+        for port in ports {
+            plan.rules.extend(proxy_guard(port, owner_sid));
+        }
+        plan
+    }
+
+    /// Every local proxy port this plan guards.
+    pub fn guard_ports(&self) -> BTreeSet<u16> {
+        self.rules
             .iter()
             .filter(|r| r.name.contains("local proxy"))
-            .find_map(|r| r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None }));
-        match port {
-            Some(port) => {
-                let mut plan = self.without_guard();
-                plan.rules.extend(proxy_guard(port, owner_sid));
-                plan
-            }
-            None => self.clone(),
-        }
+            .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None }))
+            .collect()
     }
 }
 
-/// Port of the loopback `mixed` inbound (system-proxy mode), if any.
-pub fn proxy_port(config: &Value) -> Option<u16> {
+/// Ports of every `mixed` inbound (system proxy, cages and the cage probe). A config may have
+/// several, and each one is guarded before the core is allowed to listen.
+pub fn proxy_ports(config: &Value) -> Vec<u16> {
     config["inbounds"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|i| i["type"] == "mixed")
-        .and_then(|i| i["listen_port"].as_u64())
-        .and_then(|p| u16::try_from(p).ok())
+        .filter(|i| i["type"] == "mixed")
+        .filter_map(|i| i["listen_port"].as_u64())
+        .filter_map(|p| u16::try_from(p).ok())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The local proxy guard (see the module docs): per family, permit the owner's connections to
@@ -353,9 +367,15 @@ pub struct Marker {
     pub allow_lan: bool,
     /// 允许局域网连接: the local proxy port permitted for LAN peers (None = loopback only).
     pub lan_port: Option<u16>,
-    /// Preserve the local proxy guard through a crash, before a replacement core is started.
-    pub guard: Option<(u16, String)>,
+    /// Preserve every local proxy guard through a crash, before a replacement core is started.
+    /// One entry per guarded port (system proxy, each cage, the cage probe).
+    pub guards: Vec<(u16, String)>,
 }
+
+/// Version written by [`Marker::to_json`]. v1 guarded exactly one port.
+pub const MARKER_VERSION: u64 = 2;
+/// 系统代理 + 每个笼 + 探活入口：超过这个数量的守卫端口记录一律不认。
+const MAX_GUARD_PORTS: usize = ofvpn_core::cage::MAX_CAGES + 2;
 
 impl Marker {
     pub fn of(plan: &Plan) -> Marker {
@@ -371,33 +391,65 @@ impl Marker {
             .iter()
             .filter(|r| r.name.ends_with("permit LAN proxy port"))
             .find_map(|r| r.conds.iter().find_map(|c| if let Cond::LocalPort(p) = c { Some(*p) } else { None }));
-        let guard = plan.rules.iter().filter(|r| r.name.contains("local proxy") && r.permit).find_map(|r| {
-            let port = r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None })?;
-            let sid = r.conds.iter().find_map(|c| if let Cond::User(s) = c { Some(s.clone()) } else { None })?;
-            Some((port, sid))
-        });
-        Marker { tun, allow_lan, lan_port, guard }
+        let mut guards: Vec<(u16, String)> = plan
+            .rules
+            .iter()
+            .filter(|r| r.name.contains("local proxy") && r.permit)
+            .filter_map(|r| {
+                let port = r.conds.iter().find_map(|c| if let Cond::RemotePort(p) = c { Some(*p) } else { None })?;
+                let sid = r.conds.iter().find_map(|c| if let Cond::User(s) = c { Some(s.clone()) } else { None })?;
+                Some((port, sid))
+            })
+            .collect();
+        guards.sort();
+        guards.dedup();
+        Marker { tun, allow_lan, lan_port, guards }
     }
 
     pub fn plan(&self, singbox: &Path) -> Plan {
         let mut plan = build(singbox, &self.tun, self.allow_lan, self.lan_port);
-        if let Some((port, sid)) = &self.guard {
+        for (port, sid) in &self.guards {
             plan.rules.extend(proxy_guard(*port, sid));
         }
         plan
     }
 
     pub fn to_json(&self) -> Value {
-        serde_json::json!({ "v": 1, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan, "lanPort": self.lan_port,
-            "guardPort": self.guard.as_ref().map(|(p, _)| p), "guardOwner": self.guard.as_ref().map(|(_, s)| s) })
+        serde_json::json!({ "v": MARKER_VERSION, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan, "lanPort": self.lan_port,
+            "guardPorts": self.guards.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "guardOwners": self.guards.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>() })
     }
 
-    /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN.
+    /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN. A v1 record
+    /// (one guarded port) is still understood; anything else restores no guard at all, and the
+    /// caller additionally drops the loopback permit for a record it does not recognise.
     pub fn from_json(v: &Value) -> Marker {
         let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).filter(usable_tun_net).collect();
-        let guard = v["guardPort"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)
-            .zip(v["guardOwner"].as_str().map(String::from));
-        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guard }
+        let guards = match v["v"].as_u64() {
+            Some(MARKER_VERSION) => {
+                let (ports, owners) = (v["guardPorts"].as_array(), v["guardOwners"].as_array());
+                match (ports, owners) {
+                    // 系统代理 + 每个笼 + 探活入口；再多出来的记录不可信，按"认不出来"处理。
+                    (Some(ports), Some(owners)) if ports.len() == owners.len() && ports.len() <= MAX_GUARD_PORTS => ports
+                        .iter()
+                        .zip(owners)
+                        .filter_map(|(p, o)| {
+                            let port = p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)?;
+                            Some((port, o.as_str()?.to_string()))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+            Some(1) => v["guardPort"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .zip(v["guardOwner"].as_str().map(String::from))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards }
     }
 }
 
@@ -540,6 +592,12 @@ mod tests {
         c["inbounds"][0]["listen"] = "127.0.0.1".into();
         assert_eq!(lan_proxy_port(&c), None);
         assert!(!plan_for(&c, Path::new("sing-box.exe")).rules.iter().any(|r| r.name.ends_with("permit LAN proxy port")));
+        // a cage port is never the LAN proxy port, even if it somehow bound the wildcard address
+        let mut cage = c.clone();
+        cage["inbounds"][0]["tag"] = json!("cage-in-claude");
+        cage["inbounds"][0]["listen"] = json!("0.0.0.0");
+        assert_eq!(lan_proxy_port(&cage), None);
+        assert!(!plan_for(&cage, Path::new("sing-box.exe")).rules.iter().any(|r| r.name.ends_with("permit LAN proxy port")));
     }
 
     #[test]
@@ -674,8 +732,8 @@ mod tests {
     fn proxy_guard_lets_only_the_owner_reach_the_proxy_port() {
         let sid = "S-1-5-21-1-2-3-1001";
         let mixed = json!({ "inbounds": [{ "type": "mixed", "listen": "127.0.0.1", "listen_port": 17890 }] });
-        assert_eq!(proxy_port(&mixed), Some(17890));
-        assert_eq!(proxy_port(&json!({ "inbounds": [{ "type": "tun" }] })), None);
+        assert_eq!(proxy_ports(&mixed), vec![17890]);
+        assert!(proxy_ports(&json!({ "inbounds": [{ "type": "tun" }] })).is_empty());
         let g = proxy_guard(17890, sid);
         assert_eq!(g.len(), 4);
         for f in [Family::V4, Family::V6] {
@@ -708,5 +766,32 @@ mod tests {
             .all(|r| r.conds.contains(&Cond::RemotePort(17890))));
         assert_eq!(ks.with_guard_owner("S-1-5-21-9-9-9-1002"), ks, "no guard, nothing to move");
         assert_eq!(Marker::from_json(&Marker::of(&both).to_json()).plan(Path::new("sing-box.exe")), both, "the crash marker restores the guard too");
+    }
+
+    #[test]
+    fn every_mixed_inbound_is_guarded_and_restored() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let cfg = json!({ "inbounds": [
+            { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890 },
+            { "type": "mixed", "tag": "cage-in-claude", "listen": "127.0.0.1", "listen_port": 24001 },
+            { "type": "mixed", "tag": "cage-probe-in", "listen": "127.0.0.1", "listen_port": 24002 },
+            { "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"] },
+        ]});
+        assert_eq!(proxy_ports(&cfg), vec![17890, 24001, 24002]);
+        let mut plan = plan_for(&cfg, Path::new("sing-box.exe"));
+        for port in proxy_ports(&cfg) {
+            plan.rules.extend(proxy_guard(port, sid));
+        }
+        assert_eq!(plan.guard_ports(), [17890u16, 24001, 24002].into_iter().collect());
+        let marker = Marker::of(&plan);
+        assert_eq!(marker.guards.len(), 3);
+        assert_eq!(Marker::from_json(&marker.to_json()).plan(Path::new("sing-box.exe")), plan);
+        let moved = plan.with_guard_owner("S-1-5-21-9-9-9-1002");
+        assert_eq!(moved.guard_ports(), plan.guard_ports());
+        assert!(!moved.rules.iter().any(|r| r.conds.contains(&Cond::User(sid.into()))));
+        let v1 = json!({ "v": 1, "tun": [], "allowLan": false, "lanPort": null, "guardPort": 17890, "guardOwner": sid });
+        assert_eq!(Marker::from_json(&v1).guards, vec![(17890, sid.to_string())]);
+        let malformed = json!({ "v": 2, "tun": [], "guardPorts": [17890], "guardOwners": [] });
+        assert!(Marker::from_json(&malformed).guards.is_empty());
     }
 }

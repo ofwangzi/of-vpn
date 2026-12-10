@@ -21,6 +21,7 @@
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
 use crate::error::{Error, Result};
+use crate::cage;
 use crate::rules::{self, Routing};
 use crate::traffic;
 use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
@@ -37,7 +38,7 @@ pub const TAG_PROXY: &str = "proxy";
 pub const TAG_AUTO: &str = "auto";
 pub const TAG_DIRECT: &str = "direct";
 pub const TAG_ISP: &str = "isp-exit";
-const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP, split_tunnel::DATA_TAG];
+const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP, split_tunnel::DATA_TAG, cage::TAG_BLOCK, cage::TAG_PROBE, cage::TAG_PROBE_IN];
 
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
@@ -126,6 +127,10 @@ pub struct GenOptions {
     /// the UI's own Cloudflare speedtest bypass the tunnel). Must not reference `direct` for
     /// anything other than app-internal traffic.
     pub pre_rules: Vec<Value>,
+    /// Strict exit cages with the loopback port picked for this start (see [`crate::cage`]).
+    pub cages: Vec<cage::CageInstance>,
+    /// Loopback port of the shared probe inbound. Required while any cage is enabled.
+    pub cage_probe_port: Option<u16>,
     /// User routing rules + the 国内直连 switch (see [`crate::rules`]).
     pub routing: Routing,
     /// Third-party sources (by id) whose secure nodes may join `auto`. Own nodes (empty source)
@@ -184,6 +189,8 @@ impl GenOptions {
             log_level: "warn".into(),
             cache_file: Some("cache.db".into()),
             pre_rules: Vec::new(),
+            cages: Vec::new(),
+            cage_probe_port: None,
             routing: Routing::default(),
             auto_sources: BTreeSet::new(),
             insecure_sources: BTreeSet::new(),
@@ -236,7 +243,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     let mut exit_node_ob: Option<Value> = None;
 
     for n in nodes {
-        if RESERVED.contains(&n.name.as_str()) {
+        if RESERVED.contains(&n.name.as_str()) || cage::is_reserved_name(&n.name) {
             warnings.push(format!("node '{}': name is reserved, skipped", n.name));
             continue;
         }
@@ -415,6 +422,62 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         final_out = TAG_ISP;
     }
 
+    // Strict exit cages (see crate::cage). Every cage is a loopback proxy whose whole port
+    // traffic can only leave through one pinned egress, and it is generated *blocked*: the
+    // client measures the real egress IP through the probe inbound before it opens the cage.
+    let enabled_cages: Vec<&cage::CageInstance> = opts.cages.iter().filter(|c| c.cage.enabled).collect();
+    let mut cage_rules = Vec::new();
+    let mut cage_inbounds = Vec::new();
+    if !enabled_cages.is_empty() {
+        let probe_port = opts
+            .cage_probe_port
+            .ok_or_else(|| Error::Invalid("cage probe port is required while a cage is enabled".into()))?;
+        outbounds.push(json!({ "type": "block", "tag": cage::TAG_BLOCK }));
+        let mut probe_members: Vec<Value> = Vec::new();
+        for inst in &enabled_cages {
+            let in_tag = cage::inbound_tag(&inst.cage.id);
+            let out_tag = cage::outbound_tag(&inst.cage.id);
+            let egress = match &inst.cage.egress {
+                cage::CageEgress::Node(tag) if tags.contains(tag) => Some(tag.clone()),
+                cage::CageEgress::IspExit if isp.is_some() => Some(TAG_ISP.to_string()),
+                _ => None,
+            };
+            let mut members = vec![Value::from(cage::TAG_BLOCK)];
+            if let Some(tag) = &egress {
+                members.insert(0, Value::from(tag.as_str()));
+                if !probe_members.iter().any(|m| m.as_str() == Some(tag.as_str())) {
+                    probe_members.push(Value::from(tag.as_str()));
+                }
+            } else {
+                // Fail closed: the cage stays blocked for good instead of silently picking
+                // another exit.
+                warnings.push(format!("cage '{}': pinned egress is unavailable, cage stays blocked", inst.cage.id));
+            }
+            outbounds.push(json!({
+                "type": "selector", "tag": out_tag, "outbounds": members,
+                "default": cage::TAG_BLOCK, "interrupt_exist_connections": true,
+            }));
+            cage_inbounds.push(json!({ "type": "mixed", "tag": in_tag, "listen": "127.0.0.1", "listen_port": inst.port }));
+            // IPv6 先拒：排在 DNS 规则之前，否则发往 IPv6 地址的 DNS 查询会绕过这条拒绝。
+            cage_rules.push(json!({ "inbound": [in_tag], "ip_version": 6, "action": "reject" }));
+            cage_rules.push(json!({ "inbound": [in_tag], "protocol": "quic", "action": "reject" }));
+            cage_rules.push(json!({ "inbound": [in_tag], "protocol": "dns", "outbound": out_tag }));
+            cage_rules.push(json!({ "inbound": [in_tag], "outbound": out_tag }));
+        }
+        if probe_members.is_empty() {
+            probe_members.push(Value::from(cage::TAG_BLOCK));
+        }
+        let probe_default = probe_members[0].clone();
+        outbounds.push(json!({
+            "type": "selector", "tag": cage::TAG_PROBE, "outbounds": probe_members, "default": probe_default,
+        }));
+        cage_inbounds.push(json!({
+            "type": "mixed", "tag": cage::TAG_PROBE_IN, "listen": "127.0.0.1", "listen_port": probe_port,
+        }));
+        cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "ip_version": 6, "action": "reject" }));
+        cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "outbound": cage::TAG_PROBE }));
+    }
+
     let rules_dir = std::path::Path::new(&opts.rules_dir);
     let rule_path = |f: &str| rules_dir.join(f).to_string_lossy().into_owned();
     let dns_rule = if opts.dns_hijack {
@@ -429,7 +492,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     } else {
         None
     };
-    let mut route_rules = vec![json!({ "action": "sniff" }), dns_rule];
+    // Cage rules come right after `sniff` and before everything else: a cage must not be
+    // reachable by the DNS hijack rule, by private→direct, by user rules or by the CN split.
+    let mut route_rules = vec![json!({ "action": "sniff" })];
+    route_rules.extend(cage_rules);
+    route_rules.push(dns_rule);
     if let Some(split) = &split {
         route_rules.push(split.raw_dns_block());
     } else {
@@ -542,6 +609,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         let listen = if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
         inbounds.push(json!({ "type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": port }));
     }
+    inbounds.extend(cage_inbounds);
     let mut dns_servers = Vec::new();
     let mut remote = json!({ "type": "https", "tag": DNS_REMOTE, "detour": TAG_PROXY });
     let remote_needs_boot = fill_doh_server(&mut remote, &opts.remote_dns, Some(DNS_REMOTE_BOOT));
@@ -674,6 +742,26 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
     }
     if o.allow_lan && o.mixed_port.is_none() {
         return Err(Error::Invalid("allow_lan needs the local proxy listener".into()));
+    }
+    cage::validate(o.cages.iter().map(|c| &c.cage)).map_err(Error::Invalid)?;
+    if o.cages.iter().any(|c| c.cage.enabled) {
+        let probe = o
+            .cage_probe_port
+            .ok_or_else(|| Error::Invalid("cage probe port is required while a cage is enabled".into()))?;
+        let mut ports = vec![probe, addr.port()];
+        ports.extend(o.cages.iter().filter(|c| c.cage.enabled).map(|c| c.port));
+        ports.extend(o.mixed_port);
+        for p in &ports {
+            if *p < traffic::MIN_PROXY_PORT {
+                return Err(Error::Invalid(format!("cage port {p} must be >= 1024")));
+            }
+        }
+        let mut seen = HashSet::new();
+        for p in ports {
+            if !seen.insert(p) {
+                return Err(Error::Invalid(format!("port {p} is used twice (cages, probe, system proxy and clash_api must differ)")));
+            }
+        }
     }
     // Preset IPs need no resolution; custom URLs must be valid HTTPS DoH endpoints and are
     // bootstrapped through in-tunnel resolvers (see generate / audit_dns).

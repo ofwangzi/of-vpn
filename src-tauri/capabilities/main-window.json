@@ -44,6 +44,7 @@
     "allow-run-test",
     "allow-test-nodes",
     "allow-set-settings",
+    "allow-launch-caged",
     "allow-save-isp",
     "allow-save-upload-key",
     "allow-reset-config",

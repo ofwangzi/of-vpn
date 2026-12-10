@@ -4032,3 +4032,155 @@ fn scheduled_speedtest_preserves_manual_node_delays() {
     ctl.disconnect();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 严格出口笼：笼口是稳定的 loopback 端口（热重载后已启动的浏览器仍指向同一个口），
+/// 生成的配置要通过服务端真实策略校验，并且出生即封死。
+#[test]
+fn cage_gets_a_stable_loopback_port_and_starts_blocked() {
+    let d = tmp("cage-ports");
+    let (ctl, _, svc) = mk(&d);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": { "node": "One" }
+    }]}))
+    .unwrap();
+
+    let built = ctl.build_config("127.0.0.1:9099").unwrap();
+    let cfg = &built.config;
+    let port = {
+        let g = ctl.lock();
+        *g.settings.cage_ports.get("claude").expect("port written back")
+    };
+    assert!(g_port(cfg, "cage-in-claude") == port, "inbound uses the assigned port");
+    assert_eq!(cfg["outbounds"].as_array().unwrap().iter().filter(|o| o["tag"] == "cage-out-claude").map(|o| o["default"].as_str().unwrap()).collect::<Vec<_>>(), vec!["cage-block"]);
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    assert_eq!(rules[0]["action"], "sniff");
+    assert!(rules[1..].iter().any(|r| r["inbound"] == json!(["cage-in-claude"])));
+    // a rebuild (settings change / hot reload) must not move the port
+    let again = ctl.build_config("127.0.0.1:9099").unwrap();
+    assert_eq!(g_port(&again.config, "cage-in-claude"), port);
+
+    // the real service-side policy has to accept it
+    ofvpn_service::supervisor::validate_config(&cfg.clone(), &d.join("install/rules"), false).unwrap();
+    let _ = svc;
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn g_port(cfg: &Value, tag: &str) -> u16 {
+    cfg["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == tag).map(|i| i["listen_port"].as_u64().unwrap() as u16).unwrap()
+}
+
+/// 笼的命名空间与出口选择是策略边界：一个改坏的手写设置不能悄悄变成"不设防"。
+#[test]
+fn broken_cage_settings_are_refused() {
+    let d = tmp("cage-bad");
+    let (ctl, _, _) = mk(&d);
+    for bad in [
+        json!([{ "id": "Bad", "enabled": true }]),
+        json!([{ "id": "probe", "enabled": true }]),
+        json!([{ "id": "claude", "enabled": true, "egress": { "node": "proxy" } }]),
+        json!([{ "id": "claude", "enabled": true }, { "id": "claude", "enabled": true }]),
+    ] {
+        assert!(ctl.set_settings(&json!({ "cages": bad })).is_err(), "{bad}");
+    }
+    assert!(ctl.lock().settings.cages.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 笼不是"渲染进程的执行器"：后端只认 Chrome / Edge，且只有连接着（端口真的在监听）才启动。
+#[test]
+fn a_cage_never_becomes_an_arbitrary_process_launcher() {
+    let d = tmp("cage-launch");
+    let (ctl, _, _) = mk(&d);
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit"
+    }]}))
+    .unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.cage_ports.insert("claude".into(), 24001);
+    }
+    // 未连接：笼端口没有在监听，点"启动"不能假装成功。
+    assert!(ctl.launch_caged("claude", &json!({ "kind": "browser", "browser": "chrome" })).is_err());
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+    }
+    // 任意 program / args 的执行面必须不存在。
+    assert!(ctl.launch_caged("claude", &json!({ "kind": "cli", "program": "powershell.exe", "args": ["-c", "whoami"] })).is_err());
+    assert!(ctl.launch_caged("claude", &json!({ "kind": "browser", "browser": "firefox" })).is_err());
+    assert!(ctl.launch_caged("nope", &json!({ "kind": "browser", "browser": "chrome" })).is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 钉定出口 IP 的落盘必须排在 `data_ops` 里，并且写的是此刻的实时设置：探活线程手里的旧快照
+/// 一旦抢在用户 patch 前面写盘，用户的设置就会被悄悄回滚。
+#[test]
+fn pinning_persists_live_settings_under_data_ops() {
+    let d = tmp("cage-persist");
+    let (ctl, _, _) = mk(&d);
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit"
+    }]}))
+    .unwrap();
+    let file = d.join("cfg").join("settings.json");
+
+    // 探活线程在锁外读到的旧快照里还没有钉定值，用户 patch 已经进了实时设置。
+    let stale = ctl.lock().settings.clone();
+    ctl.lock().settings.cages[0].pinned_ip = Some("203.0.113.42".parse().unwrap());
+    assert!(stale.cages[0].pinned_ip.is_none());
+
+    // 落盘要排在 data_ops 后面：用户正在改设置时，探活线程不能插队。
+    let data = ctl.data_ops.clone();
+    let held = data.lock().unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (me, flag) = (ctl.clone(), done.clone());
+    let writer = std::thread::spawn(move || {
+        me.persist_settings();
+        flag.store(true, Ordering::SeqCst);
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!done.load(Ordering::SeqCst), "persist_settings must wait for data_ops");
+    drop(held);
+    writer.join().unwrap();
+
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(on_disk["cages"][0]["pinnedIp"], json!("203.0.113.42"), "盘上必须是实时设置，不能是旧快照");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 重新钉定 / 换出口不能等到下一轮探活（最多 20 秒）：笼必须立刻封死、切掉它自己的存量连接，
+/// 并叫醒探活线程。
+#[test]
+fn repinning_seals_the_cage_at_once() {
+    let d = tmp("cage-reseal");
+    let (ctl, _, _) = mk(&d);
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /connections ") {
+            (200, r#"{"connections":[{"id":"conn-1","chains":["cage-out-claude"]}]}"#.into())
+        } else {
+            (200, "{}".into())
+        }
+    });
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": "203.0.113.42"
+    }]}))
+    .unwrap();
+    api.attach(&ctl);
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": null
+    }]}))
+    .unwrap();
+
+    // tag 在 URL 里是百分号编码的（`cage-out-claude` → `cage%2Dout%2Dclaude`）。
+    wait_for("cage sealed on repin", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("PUT /proxies/cage") && r.contains("claude"))
+    });
+    wait_for("cage connections cut", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("DELETE /connections/conn"))
+    });
+    let cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").expect("cage in state");
+    assert_eq!(cage.state, "blocked", "重新钉定后必须回到等待探活");
+    assert!(ctl.lock().cage_kick, "探活线程必须被叫醒");
+    let _ = std::fs::remove_dir_all(&d);
+}
