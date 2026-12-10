@@ -284,6 +284,20 @@ impl ClashClient {
         Ok(self.get("/connections")?.into_json::<ConnectionList>()?.connections)
     }
 
+    /// Conservative quick check before an automatic reconfiguration. Unlike a traffic counter,
+    /// a live connection remains busy even if it has not transferred data for a while.
+    pub fn has_active_connections(&self) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Activity {
+            connections: Vec<serde::de::IgnoredAny>,
+        }
+        let snapshot: Activity = self.agent.get(&format!("{}/connections", self.base))
+            .timeout(Duration::from_secs(1))
+            .set("Authorization", &self.auth())
+            .call().map_err(map_err)?.into_json()?;
+        Ok(!snapshot.connections.is_empty())
+    }
+
     /// Closes one connection by id (`DELETE /connections/{id}`).
     pub fn close_connection(&self, id: &str) -> Result<()> {
         self.agent

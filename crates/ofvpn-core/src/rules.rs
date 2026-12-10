@@ -319,7 +319,7 @@ pub fn check_direct_matcher(key: &str, v: &str) -> Option<String> {
     check_direct(kind, v)
 }
 
-fn check_domain(v: &str, allow_partial: bool) -> Result<(), String> {
+pub(crate) fn check_domain(v: &str, allow_partial: bool) -> Result<(), String> {
     if v.is_empty() {
         return Err("请填写域名".into());
     }
@@ -387,7 +387,8 @@ pub fn normalize(r: &UserRule) -> Result<UserRule, String> {
             raw.to_string()
         }
     };
-    if matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix) {
+    // An explicit reject may narrow a corporate DNS suffix delegated to the private resolver.
+    if r.action != RuleAction::Reject && matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix) {
         if let Some(sfx) = crate::singbox::PRIVATE_DNS_SUFFIXES.iter().find(|p| r.value == **p || r.value.ends_with(&format!(".{p}"))) {
             return Err(format!(
                 "以 .{sfx} 结尾的局域网名字由 ofVPN 在本机直接答复「不存在」（防止发到公网 DNS），这条规则不会生效。局域网设备请用 IP 访问，局域网地址本来就直连"
@@ -550,6 +551,12 @@ fn route_rule(r: &UserRule, proxy_out: &str, direct_out: &str) -> Value {
 /// DNS rules mirroring the enabled *domain* user rules, in order: direct → `cn_dns`, proxy →
 /// fake-IP for A/AAAA and `remote_dns` (through the tunnel) for the rest, reject → NXDOMAIN.
 pub fn dns_rules(rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &str) -> Vec<Value> {
+    dns_rules_with_real_ip(rules, cn_dns, fakeip, remote_dns, None)
+}
+
+pub(crate) fn dns_rules_with_real_ip(
+    rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &str, real_ip: Option<&Value>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     for r in rules.iter().filter(|r| r.enabled) {
         if !matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword) {
@@ -559,6 +566,17 @@ pub fn dns_rules(rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &st
         match r.action {
             RuleAction::Direct => out.push(json!({ k: v, "server": cn_dns })),
             RuleAction::Proxy => {
+                if let Some(real_ip) = real_ip {
+                    // Intersect with this particular rule before taking its FakeIP branch.
+                    // The surrounding rule order still decides which user action wins.
+                    out.push(json!({
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [{ k: v.clone() }, real_ip],
+                        "action": "route",
+                        "server": remote_dns,
+                    }));
+                }
                 out.push(json!({ k: v.clone(), "query_type": ["A", "AAAA"], "server": fakeip }));
                 out.push(json!({ k: v, "server": remote_dns }));
             }
@@ -643,11 +661,12 @@ mod tests {
         assert!(err(ProcessPath, r"C:\Windows\System32\svchost.exe", Direct).contains("DNS"));
         assert!(err(ProcessName, "cloudflared.exe", Direct).contains("DNS"));
         assert!(normalize(&rule(ProcessName, "svchost.exe", Proxy)).is_ok());
-        // LAN-only names are answered NXDOMAIN locally: a rule for them would never work
+        // Unassigned LAN names remain local. Reject also applies inside assigned private DNS suffixes.
         for v in ["nas.lan", "printer.local", "home.arpa", "x.home.arpa", "lan"] {
-            for a in [Direct, Proxy, Reject] {
+            for a in [Direct, Proxy] {
                 assert!(err(DomainSuffix, v, a).contains("局域网"), "{v}");
             }
+            assert!(normalize(&rule(DomainSuffix, v, Reject)).is_ok());
         }
         assert!(normalize(&rule(DomainSuffix, "lan.example", Direct)).is_ok());
         assert!(err(DomainSuffix, "dns.google", Direct).contains("加密 DNS"));

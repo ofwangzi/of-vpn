@@ -25,6 +25,7 @@ use crate::rules::{self, Routing};
 use crate::traffic;
 use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
 use crate::secrets::Secret;
+use crate::split_tunnel::{self, SplitTunnelSettings};
 use crate::version::CoreVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -36,7 +37,7 @@ pub const TAG_PROXY: &str = "proxy";
 pub const TAG_AUTO: &str = "auto";
 pub const TAG_DIRECT: &str = "direct";
 pub const TAG_ISP: &str = "isp-exit";
-const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP];
+const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP, split_tunnel::DATA_TAG];
 
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
@@ -112,6 +113,7 @@ pub struct GenOptions {
     pub urltest_url: String,
     pub urltest_interval: String,
     pub urltest_tolerance: u32,
+    pub preserve_connections: bool,
     pub tun_interface: String,
     pub tun_mtu: u32,
     /// None = omit `stack` (sing-box default). Valid on 1.14.4.
@@ -149,11 +151,13 @@ pub struct GenOptions {
     /// on the LAN can point at this machine. Off = loopback only (default, and what the audit
     /// enforces unless the flag is passed through).
     pub allow_lan: bool,
+    pub split_tunnel: Option<SplitTunnelSettings>,
     /// IPv6 in the tunnel. Off: the TUN gets no IPv6 address, AAAA queries are answered empty
     /// (apps fall back to IPv4 immediately) and any leftover IPv6 route is rejected.
     pub ipv6: bool,
     /// A/AAAA → fake IPs (default). Off: answered by `dns-remote` through the tunnel.
     pub fakeip: bool,
+    pub real_ip_domains: Vec<String>,
     /// DNS packets are answered by sing-box (default). Off: they are routed through `proxy` as
     /// ordinary traffic — never `direct`, not even to a LAN resolver.
     pub dns_hijack: bool,
@@ -172,6 +176,7 @@ impl GenOptions {
             urltest_url: "https://www.gstatic.com/generate_204".into(),
             urltest_interval: "5m".into(),
             urltest_tolerance: 50,
+            preserve_connections: false,
             tun_interface: "ofVPN".into(),
             tun_mtu: 9000,
             tun_stack: None,
@@ -188,8 +193,10 @@ impl GenOptions {
             tun: true,
             mixed_port: None,
             allow_lan: false,
+            split_tunnel: None,
             ipv6: true,
             fakeip: true,
+            real_ip_domains: Vec::new(),
             dns_hijack: true,
         }
     }
@@ -206,6 +213,14 @@ pub struct Generated {
 
 pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     validate_opts(opts)?;
+    let split = opts.split_tunnel.as_ref().filter(|_| opts.tun)
+        .map(SplitTunnelSettings::normalized).transpose().map_err(Error::Invalid)?;
+    if let Some(split) = &split {
+        split.validate_ipv6(opts.ipv6).map_err(Error::Invalid)?;
+        if split.dns_server.is_some() && !opts.dns_hijack {
+            return Err(Error::Invalid("使用企业 DNS 时需要启用 DNS 接管".into()));
+        }
+    }
     let mut warnings = Vec::new();
     let mut outbounds = Vec::new();
     let mut tags = Vec::new();
@@ -366,13 +381,16 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     outbounds.push(json!({
         "type": "selector", "tag": TAG_PROXY, "outbounds": selector_members,
         "default": manual.map(String::as_str).unwrap_or(TAG_AUTO),
-        "interrupt_exist_connections": true,
+        "interrupt_exist_connections": !opts.preserve_connections,
     }));
     // A name that reaches `direct` without an earlier `resolve` (process rules, IP rules) is
     // resolved through the tunnel: a "chrome.exe → 直连" rule must not hand every name the
     // browser looks up to the CN resolver. CN-split / user direct-domain names are resolved by
     // the CN resolver explicitly (`resolve` with the same matcher, see below and `rules`).
     outbounds.push(json!({ "type": "direct", "tag": TAG_DIRECT, "domain_resolver": { "server": DNS_REMOTE } }));
+    if let Some(split) = &split {
+        outbounds.push(split.outbound());
+    }
 
     let mut final_out = TAG_PROXY;
     if let Some(isp) = isp {
@@ -406,11 +424,17 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         json!({ "protocol": "dns", "outbound": TAG_PROXY })
     };
     let fakeip_server = if opts.fakeip { DNS_FAKEIP } else { DNS_REMOTE };
-    let mut route_rules = vec![
-        json!({ "action": "sniff" }),
-        dns_rule,
-        json!({ "ip_is_private": true, "outbound": TAG_DIRECT }),
-    ];
+    let real_ip = if opts.fakeip {
+        real_ip_matcher(&traffic::normalize_real_ip_domains(&opts.real_ip_domains).map_err(Error::Invalid)?)
+    } else {
+        None
+    };
+    let mut route_rules = vec![json!({ "action": "sniff" }), dns_rule];
+    if let Some(split) = &split {
+        route_rules.push(split.raw_dns_block());
+    } else {
+        route_rules.push(json!({ "ip_is_private": true, "outbound": TAG_DIRECT }));
+    }
     if !opts.ipv6 {
         // 关闭 IPv6: LAN IPv6 already went direct above; everything else is dropped instead of
         // being sent over a path the user switched off (a broken v6 route is the usual reason).
@@ -426,30 +450,49 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     // switchable system rule 国内直连. Off = global mode; final never changes.
     let routing = rules::validate(&opts.routing).map_err(Error::Invalid)?;
     route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_CN));
+    if let Some(split) = &split {
+        route_rules.push(split.data_rule());
+    }
     if routing.cn_direct {
         // CN names are resolved where their DNS goes (dns-cn), then sent direct
         route_rules.push(json!({ "rule_set": ["geosite-cn"], "action": "resolve", "server": DNS_CN }));
-        route_rules.push(json!({ "rule_set": ["geosite-cn", "geoip-cn"], "outbound": TAG_DIRECT }));
+        // A real answer can be used without a recoverable host (ECH, an application cache,
+        // or a protocol that carries no name). Do not treat a CN IP alone as proof that
+        // the destination is a CN domain; that could override a proxy-domain decision.
+        let cn_sets = if real_ip.is_some() { vec!["geosite-cn"] } else { vec!["geosite-cn", "geoip-cn"] };
+        route_rules.push(json!({ "rule_set": cn_sets, "outbound": TAG_DIRECT }));
     }
     // IP rules for connections made by name: only what no domain rule and no CN rule took is
     // resolved — through the tunnel — so mainland sites still open while the tunnel is down.
     route_rules.extend(rules::ip_rules_by_name(&routing.rules, final_out, TAG_DIRECT, DNS_REMOTE));
-    let mut dns_rules = vec![
-        // LAN-only names and reverse lookups never leave the machine: answer NXDOMAIN
-        // locally instead of asking a public resolver (or the proxy's).
-        json!({ "domain_suffix": PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN" }),
-        json!({ "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" }),
-    ];
+    // LAN-only names and reverse lookups stay local unless the user assigned a private DNS
+    // server to a narrower suffix such as corp.local.
+    let private_names = json!({ "domain_suffix": PRIVATE_DNS_SUFFIXES, "action": "predefined", "rcode": "NXDOMAIN" });
+    let split_dns = split.as_ref().and_then(SplitTunnelSettings::dns_rule);
+    let mut dns_rules = Vec::new();
+    if split_dns.is_none() {
+        dns_rules.push(private_names.clone());
+    }
+    dns_rules.push(json!({ "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" }));
     if !opts.ipv6 {
         // "no AAAA records": an empty NOERROR answer makes apps fall back to IPv4 immediately
         // instead of waiting on a v6 path that is switched off.
         dns_rules.push(json!({ "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR" }));
     }
-    dns_rules.extend(rules::dns_rules(&routing.rules, DNS_CN, fakeip_server, DNS_REMOTE));
+    let user_dns = rules::dns_rules_with_real_ip(&routing.rules, DNS_CN, fakeip_server, DNS_REMOTE, real_ip.as_ref());
+    if let Some((split, split_dns)) = split.as_ref().zip(split_dns) {
+        dns_rules.extend(split.scoped_dns_rules(&routing.rules));
+        dns_rules.extend([split_dns, private_names]);
+    }
+    dns_rules.extend(user_dns);
     if routing.cn_direct {
         dns_rules.push(json!({ "rule_set": ["geosite-cn"], "server": DNS_CN }));
     }
     if opts.fakeip {
+        if let Some(mut real_ip) = real_ip {
+            real_ip["server"] = json!(DNS_REMOTE);
+            dns_rules.push(real_ip);
+        }
         dns_rules.push(json!({ "query_type": ["A", "AAAA"], "server": DNS_FAKEIP }));
     }
     let rule_sets = if routing.cn_direct {
@@ -487,6 +530,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     if let Some(stack) = &opts.tun_stack {
         tun["stack"] = json!(stack);
     }
+    if let Some(split) = &split {
+        tun["route_address"] = json!(split.capture_routes(opts.ipv6));
+    }
     let mut inbounds = Vec::new();
     if opts.tun {
         inbounds.push(tun);
@@ -509,6 +555,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     let mut cn = json!({ "type": "https", "tag": DNS_CN });
     fill_doh_server(&mut cn, &opts.cn_dns, Some(DNS_REMOTE));
     dns_servers.push(cn);
+    if let Some(server) = split.as_ref().and_then(SplitTunnelSettings::dns_transport) {
+        dns_servers.push(server);
+    }
     if opts.fakeip {
         let mut fake = json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15" });
         if opts.ipv6 {
@@ -538,6 +587,30 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         "experimental": experimental,
     });
     Ok(Generated { config, node_tags: tags, group_members, warnings })
+}
+
+fn real_ip_matcher(domains: &[String]) -> Option<Value> {
+    if domains.is_empty() {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut suffixes = Vec::new();
+    for domain in domains {
+        if let Some(suffix) = domain.strip_prefix('*') {
+            // A leading dot matches subdomains without matching the parent itself.
+            suffixes.push(suffix);
+        } else {
+            names.push(domain.as_str());
+        }
+    }
+    let mut matcher = json!({ "query_type": ["A", "AAAA"] });
+    if !names.is_empty() {
+        matcher["domain"] = json!(names);
+    }
+    if !suffixes.is_empty() {
+        matcher["domain_suffix"] = json!(suffixes);
+    }
+    Some(matcher)
 }
 
 /// 将 DoH 预设 IP 或自定义 `https://...` URL 填充为 sing-box 1.14.4 支持的

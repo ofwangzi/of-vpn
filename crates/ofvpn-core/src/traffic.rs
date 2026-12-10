@@ -43,6 +43,7 @@ impl Mode {
 /// Default local port of the mixed listener (high, unlikely to collide with Clash's 7890/7897).
 pub const DEFAULT_PROXY_PORT: u16 = 17890;
 pub const MIN_PROXY_PORT: u16 = 1024;
+pub const MAX_REAL_IP_DOMAINS: usize = 64;
 
 /// A DNS choice: id stored in settings, label for the UI, DoH server by IP (certificates of
 /// all of these carry the IP, so no name has to be resolved to reach them).
@@ -92,11 +93,23 @@ pub struct TrafficSettings {
     /// IPv6 in the tunnel (default on). Off: no IPv6 address on the TUN, empty AAAA answers,
     /// leftover IPv6 is rejected (for networks where IPv6 is broken or leaks).
     pub ipv6: bool,
+    /// When TUN is on, capture only these explicit private destinations for a named adapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_tunnel: Option<crate::split_tunnel::SplitTunnelSettings>,
+    /// Let existing connections finish on their previous outbound after a primary line switch.
+    pub preserve_connections: bool,
 }
 
 impl Default for TrafficSettings {
     fn default() -> Self {
-        TrafficSettings { mode: Mode::Tun, proxy_port: DEFAULT_PROXY_PORT, allow_lan: false, ipv6: true }
+        TrafficSettings {
+            mode: Mode::Tun,
+            proxy_port: DEFAULT_PROXY_PORT,
+            allow_lan: false,
+            ipv6: true,
+            split_tunnel: None,
+            preserve_connections: false,
+        }
     }
 }
 
@@ -111,6 +124,9 @@ pub struct DnsSettings {
     /// A/AAAA answered with fake IPs (faster, routing by name); off = real answers from the
     /// remote resolver through the tunnel.
     pub fakeip: bool,
+    /// Exact names and wildcard subdomains that need real A/AAAA records.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub real_ip_domains: Vec<String>,
     /// TUN: DNS packets to any server are answered by ofVPN. Off = DNS packets are routed through
     /// the tunnel as ordinary traffic (never direct, even to a LAN resolver).
     pub hijack: bool,
@@ -118,7 +134,13 @@ pub struct DnsSettings {
 
 impl Default for DnsSettings {
     fn default() -> Self {
-        DnsSettings { remote: "cloudflare".into(), cn: "alidns".into(), fakeip: true, hijack: true }
+        DnsSettings {
+            remote: "cloudflare".into(),
+            cn: "alidns".into(),
+            fakeip: true,
+            real_ip_domains: Vec::new(),
+            hijack: true,
+        }
     }
 }
 
@@ -129,6 +151,19 @@ pub fn validate_traffic(t: &TrafficSettings) -> Result<(), String> {
     // 允许局域网连接 widens the only inbound that can carry it; TUN-only mode has no listener.
     if t.allow_lan && !t.mode.system_proxy() {
         return Err("局域网共享要用「系统代理」接管方式".into());
+    }
+    if let Some(split) = &t.split_tunnel {
+        let split = split.normalized()?;
+        if t.mode.tun() {
+            split.validate_ipv6(t.ipv6)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_split_dns(t: &TrafficSettings, d: &DnsSettings) -> Result<(), String> {
+    if t.mode.tun() && t.split_tunnel.as_ref().is_some_and(|split| split.dns_server.is_some()) && !d.hijack {
+        return Err("使用企业 DNS 时需要启用 DNS 接管".into());
     }
     Ok(())
 }
@@ -173,7 +208,33 @@ pub fn cn_spec(choice: &str) -> Result<String, String> {
 pub fn validate_dns(d: &DnsSettings) -> Result<(), String> {
     remote_spec(&d.remote)?;
     cn_spec(&d.cn)?;
+    normalize_real_ip_domains(&d.real_ip_domains)?;
     Ok(())
+}
+
+pub fn normalize_real_ip_domains(domains: &[String]) -> Result<Vec<String>, String> {
+    if domains.len() > MAX_REAL_IP_DOMAINS {
+        return Err(format!("真实 IP 域名最多 {MAX_REAL_IP_DOMAINS} 条"));
+    }
+    let mut normalized = Vec::with_capacity(domains.len());
+    for (i, entry) in domains.iter().enumerate() {
+        let entry = entry.trim().to_ascii_lowercase();
+        let entry = entry.strip_suffix('.').unwrap_or(&entry);
+        let name = entry.strip_prefix("*.").unwrap_or(entry);
+        crate::rules::check_domain(name, false).map_err(|e| format!("第 {} 条真实 IP 域名：{e}", i + 1))?;
+        if name.len() > 253 || name.rsplit_once('.').is_none_or(|(_, tld)| !tld.bytes().any(|b| b.is_ascii_alphabetic())) {
+            return Err(format!("第 {} 条真实 IP 域名：请输入完整域名，例如 example.com", i + 1));
+        }
+        if crate::singbox::PRIVATE_DNS_SUFFIXES.iter().any(|suffix| {
+            name == *suffix || name.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+        }) {
+            return Err(format!("第 {} 条真实 IP 域名：局域网域名不能交给远端 DNS", i + 1));
+        }
+        normalized.push(entry.to_owned());
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -210,6 +271,19 @@ mod tests {
             assert!(p.server.parse::<std::net::IpAddr>().is_ok(), "{}: DoH by IP", p.id);
         }
         assert!(REMOTE_DNS.iter().all(|r| !is_cn_server(r.server)));
+    }
+
+    #[test]
+    fn real_ip_domains_are_canonical_and_bounded() {
+        let names = ["  *.Hosts.Example. ", "Cam.Example.", "cam.example"].map(str::to_owned);
+        assert_eq!(normalize_real_ip_domains(&names).unwrap(), ["*.hosts.example", "cam.example"]);
+        for bad in [
+            "*", "*.com", "https://host.example", "10.0.0.1", "192.168.1.1:443", "bad..example",
+            "foo.*.example", "*.host.local", "device.home.arpa", "-host.example",
+        ] {
+            assert!(normalize_real_ip_domains(&[bad.into()]).is_err(), "{bad}");
+        }
+        assert!(normalize_real_ip_domains(&vec!["host.example".into(); MAX_REAL_IP_DOMAINS + 1]).is_err());
     }
 
     /// The UI keeps the same presets (ui/src/screens/trafficModel.ts).

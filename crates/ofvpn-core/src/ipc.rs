@@ -22,6 +22,8 @@ pub const PIPE_CLIENT_ACCESS: u32 = 0x0012_0083;
 /// "another program is squatting the pipe name" (no point reinstalling the service) from "the
 /// service is not installed" (worth a repair).
 pub const ERR_UNVERIFIED: &str = "the ofVPN service could not be verified on this pipe";
+/// A fresh Start whose child exited early or failed to open its local controller.
+pub const STARTUP_NOT_READY: &str = "core startup not ready:";
 /// Hard cap on one message (configs are a few tens of KB).
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 

@@ -405,6 +405,8 @@ impl Marker {
 /// other platforms (development only) it just records the plan.
 #[derive(Default)]
 pub struct Firewall {
+    #[cfg(all(test, windows))]
+    simulate: bool,
     #[cfg(windows)]
     wfp: Option<crate::wfp::Wfp>,
     armed: Option<Plan>,
@@ -414,11 +416,23 @@ pub struct Firewall {
 }
 
 impl Firewall {
+    /// Exercise the service transaction without touching host filters. The separate, explicitly
+    /// elevated Windows firewall tests still use the default WFP backend.
+    #[cfg(all(test, windows))]
+    pub(crate) fn simulated() -> Self {
+        Self { simulate: true, ..Self::default() }
+    }
+
     /// Installs (or atomically replaces) the block filters. Idempotent for the same plan.
     pub fn arm(&mut self, plan: Plan) -> Result<(), String> {
         #[cfg(test)]
         self.log.push("arm");
         if self.armed.as_ref() == Some(&plan) {
+            return Ok(());
+        }
+        #[cfg(all(test, windows))]
+        if self.simulate {
+            self.armed = Some(plan);
             return Ok(());
         }
         #[cfg(windows)]
@@ -438,6 +452,11 @@ impl Firewall {
     pub fn disarm(&mut self) -> Result<(), String> {
         #[cfg(test)]
         self.log.push("disarm");
+        #[cfg(all(test, windows))]
+        if self.simulate {
+            self.armed = None;
+            return Ok(());
+        }
         #[cfg(windows)]
         {
             // A previous process may own persistent filters even when this instance has not
@@ -634,7 +653,9 @@ mod tests {
     fn firewall_state() {
         let mut fw = Firewall::default();
         assert!(fw.armed().is_none());
-        let p = plan_for(&cfg(true), Path::new("sing-box.exe"));
+        // WFP resolves the app condition against an executable present on this machine.
+        let exe = std::env::current_exe().unwrap();
+        let p = plan_for(&cfg(true), &exe);
         fw.arm(p.clone()).unwrap();
         fw.arm(p.clone()).unwrap();
         assert_eq!(fw.armed(), Some(&p));

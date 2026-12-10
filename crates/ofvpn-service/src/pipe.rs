@@ -11,21 +11,28 @@ use ofvpn_core::ipc::PIPE_NAME;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TokenIsAppContainer,
+    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
@@ -116,6 +123,152 @@ impl Drop for PipeSd {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0 as _) };
     }
+}
+
+/// Windows 标准完整性级别下限（SECURITY_MANDATORY_MEDIUM_RID），拒绝 Low/Untrusted 沙箱进程。
+const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x0000_2000;
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: 该句柄由 OpenProcess / OpenProcessToken 创建并归本结构独占。
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn normalize_win_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\??\"))
+        .unwrap_or(&raw);
+    stripped.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// 校验客户端进程镜像路径必须严格位于受保护安装目录下的 `ofvpn.exe`。
+fn matches_allowed_client(actual_image: &Path, install_dir: &Path) -> bool {
+    let expected = install_dir.join("ofvpn.exe");
+    normalize_win_path(actual_image) == normalize_win_path(&expected)
+}
+
+fn integrity_rid_allowed(rid: u32) -> bool {
+    rid >= SECURITY_MANDATORY_MEDIUM_RID
+}
+
+fn query_process_image(proc_handle: HANDLE) -> Result<PathBuf, String> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` 与 `len` 配对有效，`proc_handle` 具备 PROCESS_QUERY_LIMITED_INFORMATION 权限。
+        let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            return Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(122) && buf.len() < 32768 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return Err(format!("QueryFullProcessImageNameW failed: {err}"));
+    }
+}
+
+/// 校验进程令牌：拒绝 AppContainer 沙箱与低于 Medium Integrity 的受限进程。
+fn verify_process_token(proc_handle: HANDLE) -> Result<(), String> {
+    let mut raw_tok: HANDLE = std::ptr::null_mut();
+    // SAFETY: `proc_handle` 为有效进程句柄，`raw_tok` 由 OwnedHandle 托管释放。
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut raw_tok) } == 0 {
+        return Err(format!("OpenProcessToken failed: {}", io::Error::last_os_error()));
+    }
+    let tok = OwnedHandle(raw_tok);
+
+    let mut is_app_container: u32 = 0;
+    let mut need: u32 = 0;
+    // SAFETY: 固定 4 字节缓冲区与长度匹配。
+    let ok = unsafe {
+        GetTokenInformation(
+            tok.0,
+            TokenIsAppContainer,
+            (&mut is_app_container as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut need,
+        )
+    };
+    if ok == 0 {
+        return Err(format!("TokenIsAppContainer query failed: {}", io::Error::last_os_error()));
+    }
+    if is_app_container != 0 {
+        return Err("AppContainer process is not permitted".into());
+    }
+
+    let mut il_need: u32 = 0;
+    // SAFETY: 先查询所需缓冲区大小。
+    unsafe { GetTokenInformation(tok.0, TokenIntegrityLevel, std::ptr::null_mut(), 0, &mut il_need) };
+    if il_need == 0 || il_need > 4096 {
+        return Err("TokenIntegrityLevel size invalid".into());
+    }
+    let mut il_buf = vec![0u8; il_need as usize];
+    // SAFETY: `il_buf` 长度精确等于 `il_need`。
+    let ok = unsafe {
+        GetTokenInformation(tok.0, TokenIntegrityLevel, il_buf.as_mut_ptr().cast(), il_need, &mut il_need)
+    };
+    if ok == 0 {
+        return Err(format!("TokenIntegrityLevel query failed: {}", io::Error::last_os_error()));
+    }
+    if (il_need as usize) < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
+        return Err("TokenIntegrityLevel buffer truncated".into());
+    }
+    // SAFETY: `il_buf` 承载由内核填充的 TOKEN_MANDATORY_LABEL 结构。
+    let label = unsafe { &*(il_buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    if label.Label.Sid.is_null() {
+        return Err("missing integrity SID".into());
+    }
+    // SAFETY: `label.Label.Sid` 来自内核返回的有效 SID。
+    let count_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+    if count_ptr.is_null() {
+        return Err("invalid integrity SID".into());
+    }
+    let count = unsafe { *count_ptr } as u32;
+    if count == 0 {
+        return Err("empty integrity SID".into());
+    }
+    // SAFETY: 索引 `count - 1` 在有效子权限范围内。
+    let rid_ptr = unsafe { GetSidSubAuthority(label.Label.Sid, count - 1) };
+    if rid_ptr.is_null() {
+        return Err("missing integrity RID".into());
+    }
+    let rid = unsafe { *rid_ptr };
+    if !integrity_rid_allowed(rid) {
+        return Err(format!("integrity level 0x{rid:x} below Medium"));
+    }
+    Ok(())
+}
+
+/// 在 `ConnectNamedPipe` 后验证对端客户端进程：
+/// 1. 取得对端 PID 并打开只读查询句柄；
+/// 2. 拒绝 AppContainer 与低于 Medium Integrity 的进程；
+/// 3. 要求客户端可执行镜像必须精确等于受保护安装目录下的 `ofvpn.exe`。
+fn verify_pipe_client(pipe: HANDLE, install_dir: &Path) -> Result<(), String> {
+    let mut pid: u32 = 0;
+    // SAFETY: `pipe` 是已连接的命名管道句柄。
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
+        return Err(format!("GetNamedPipeClientProcessId failed: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: 仅申请最小查询权限，句柄由 OwnedHandle 释放。
+    let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw_proc.is_null() {
+        return Err(format!("OpenProcess({pid}) failed: {}", io::Error::last_os_error()));
+    }
+    let proc_handle = OwnedHandle(raw_proc);
+    verify_process_token(proc_handle.0)?;
+    let image = query_process_image(proc_handle.0)?;
+    if !matches_allowed_client(&image, install_dir) {
+        return Err(format!("unexpected client image: {}", image.display()));
+    }
+    Ok(())
 }
 
 /// A pipe name stays alive while any instance of it is open, and its DACL belongs to the name and
@@ -237,7 +390,12 @@ fn wait_before_retry(
 /// leave the service with no pipe and no diagnostic at all. After the deadline the service exits
 /// (and SCM restarts it) unless the kill switch is armed, in which case it keeps protecting and
 /// retries every [`RETRY_PROTECTED`]. The kill switch / core are not touched by any of this.
-pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicBool>) -> io::Result<()> {
+pub fn serve_pipe(
+    owner: impl Fn() -> String,
+    install_dir: PathBuf,
+    sup: Supervisor,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
     let mut sid = owner();
     let mut sd = PipeSd::new(&sid)?;
     let name = wide(PIPE_NAME);
@@ -327,6 +485,15 @@ pub fn serve_pipe(owner: impl Fn() -> String, sup: Supervisor, stop: Arc<AtomicB
             || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if !connected || stop.load(Ordering::SeqCst) {
             unsafe { CloseHandle(h) };
+            continue;
+        }
+        if let Err(why) = verify_pipe_client(h, &install_dir) {
+            log::warn!("pipe: rejected unauthorized client connection: {why}");
+            // SAFETY: `h` 为已连接命名管道句柄，断开并释放后不再服务该连接。
+            unsafe {
+                DisconnectNamedPipe(h);
+                CloseHandle(h);
+            }
             continue;
         }
         // SAFETY: h is a valid, owned pipe handle; File takes ownership and closes it.
@@ -457,5 +624,33 @@ mod tests {
         let t = Instant::now();
         assert!(!sleep_interruptible(Duration::from_secs(5), &stop));
         assert!(t.elapsed() < Duration::from_secs(1), "a Stop must not wait for the whole delay");
+    }
+
+    #[test]
+    fn client_image_and_integrity_checks() {
+        let dir = Path::new(r"C:\Program Files\ofVPN");
+        assert!(matches_allowed_client(Path::new(r"C:\Program Files\ofVPN\ofvpn.exe"), dir));
+        assert!(matches_allowed_client(Path::new(r"\\?\C:\program files\ofvpn\OFVPN.EXE"), dir));
+        assert!(!matches_allowed_client(Path::new(r"C:\Users\alice\Downloads\ofvpn.exe"), dir));
+        assert!(!matches_allowed_client(Path::new(r"C:\Program Files\ofVPN\evil.exe"), dir));
+        assert!(!matches_allowed_client(Path::new(r"C:\Program Files\ofVPN\sub\ofvpn.exe"), dir));
+
+        assert!(!integrity_rid_allowed(0x0000));
+        assert!(!integrity_rid_allowed(0x1000));
+        assert!(integrity_rid_allowed(0x2000));
+        assert!(integrity_rid_allowed(0x3000));
+        assert!(integrity_rid_allowed(0x4000));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_process_token_and_image_queries_succeed() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let cur = unsafe { GetCurrentProcess() };
+        verify_process_token(cur).expect("test runner should run at Medium+ integrity outside AppContainer");
+        let img = query_process_image(cur).expect("current process image path should resolve");
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(normalize_win_path(&img), normalize_win_path(&exe));
+        assert!(!matches_allowed_client(&img, Path::new(r"C:\Program Files\ofVPN")));
     }
 }

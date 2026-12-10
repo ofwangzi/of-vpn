@@ -120,7 +120,8 @@ const ERRORS: &[ErrorSpec] = &[
         code: "SECRET_STORE", msg: "没能把信息安全保存到本机，请重试；还不行请重启电脑"
     },
     ErrorSpec { code: "SETTINGS_CORRUPT", msg: "设置文件损坏了，请在设置里『恢复默认设置』" },
-    ErrorSpec { code: "SETTINGS_NOT_APPLIED", msg: "刚才的修改没生效，仍在用之前的设置" },
+    ErrorSpec { code: "SETTINGS_NOT_APPLIED", msg: "刚才的修改没有生效" },
+    ErrorSpec { code: "SETTINGS_KEPT_PREVIOUS", msg: "刚才的修改没有生效，之前的配置正在运行" },
     ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书已更新，请刷新订阅" },
     ErrorSpec { code: LINES_SKIPPED, msg: "有 N 条线路这次用不了，已略过" },
     ErrorSpec { code: "NO_SUCH_LINE", msg: "没有这条线路" },
@@ -130,6 +131,10 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "LINE_NO_PIN", msg: "这条线路无法确认对方服务器身份，已略过" },
     ErrorSpec { code: "NO_SUCH_SUB", msg: "没有这个订阅" },
     ErrorSpec { code: "CANNOT_CHANGE", msg: "这项不能这样改" },
+    ErrorSpec { code: "REAL_IP_DOMAINS_INVALID", msg: "请检查真实 IP 名单。最多填写 64 个完整域名或带星号的子域名后缀。" },
+    ErrorSpec { code: "SPLIT_TUNNEL_INVALID", msg: "请检查共存网卡名称、私有网段和内网 DNS。网段不能重叠，内网 DNS 必须位于其中一个网段内。" },
+    ErrorSpec { code: "SPLIT_TUNNEL_NEEDS_DNS", msg: "使用内网 DNS 时，请开启「统一处理应用的 DNS 查询」。" },
+    ErrorSpec { code: "SPLIT_TUNNEL_ADAPTER_DOWN", msg: "指定的共存网卡不可用。请检查网卡名称及连接状态。" },
     ErrorSpec { code: "NO_SUB_URL", msg: "没有订阅链接" },
     ErrorSpec { code: "NOT_SELF_SOURCE", msg: "只有自建 VPS 订阅可以查看链接" },
     ErrorSpec { code: "IP_INFO_FAILED", msg: "查询归属失败，请检查网络后重试" },
@@ -274,6 +279,18 @@ fn classify_kind(raw: &str, kind: Kind) -> UserError {
 fn pick_code(l: &str, kind: Kind) -> &'static str {
     if is_hy2_pin_mismatch(l) {
         return "HY2_PIN_MISMATCH";
+    }
+    if l.contains("真实 ip 域名") {
+        return "REAL_IP_DOMAINS_INVALID";
+    }
+    if l.contains("需要启用 dns 接管") {
+        return "SPLIT_TUNNEL_NEEDS_DNS";
+    }
+    if l.contains("共存网卡") && l.contains("不存在或未连接") {
+        return "SPLIT_TUNNEL_ADAPTER_DOWN";
+    }
+    if l.contains("共存配置") || l.contains("共存网段") || l.contains("共存网卡") || l.contains("企业 dns") {
+        return "SPLIT_TUNNEL_INVALID";
     }
     if l.contains("install location unsafe") {
         return "SERVICE_LOCATION_UNSAFE";
