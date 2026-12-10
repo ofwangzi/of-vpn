@@ -174,6 +174,9 @@ impl Backup {
         settings.clipboard_seen = None;
         settings.last_connected_line = None;
         settings.last_update_check_at = None;
+        // 笼端口是本机 loopback 分配结果：换机器后重新分配，避免把别的机器上的端口带过来。
+        settings.cage_ports.clear();
+        settings.cage_probe_port = None;
         let secrets: BackupSecrets = match obj.get("secrets") {
             None => BackupSecrets::default(),
             Some(v) => serde_json::from_value(v.clone()).map_err(|_| "备份密钥段损坏，未恢复任何内容".to_string())?,

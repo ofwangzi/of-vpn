@@ -303,6 +303,11 @@ async fn save_isp(c: State<'_, Ctl>, isp: IspSettings, password: Option<String>)
     tauri::async_runtime::spawn_blocking(move || c.save_isp(isp, password)).await.map_err(task_err)?
 }
 #[tauri::command]
+async fn launch_caged(c: State<'_, Ctl>, id: String, spec: Value) -> R<ofvpn_client::ctl::Launched> {
+    let ctl = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctl.launch_caged(&id, &spec)).await.map_err(task_err)?
+}
+#[tauri::command]
 async fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.save_upload_key(key)).await.map_err(task_err)?
@@ -649,6 +654,7 @@ fn main() {
             run_test,
             test_nodes,
             set_settings,
+            launch_caged,
             save_isp,
             save_upload_key,
             reset_config,

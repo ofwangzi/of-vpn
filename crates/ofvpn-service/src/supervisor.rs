@@ -327,17 +327,30 @@ pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Res
     crate::policy::validate(config)?;
     // Inbounds: "TUN", "TUN + loopback mixed" or "loopback mixed" only (types, loopback
     // listen and strict_route are enforced by killswitch::audit above; re-checked here).
+    // Cage listeners (`cage-in-*` / `cage-probe-in`) are extra loopback mixed inbounds: their
+    // shape, ports, pairing outbound and route rules are checked by `killswitch::audit_cages`,
+    // so they are excluded from the counts below instead of being allowed by a looser rule.
     let inbounds = config["inbounds"].as_array().ok_or("no inbounds")?;
-    if inbounds.is_empty() || inbounds.len() > 2 || inbounds.iter().any(|i| i["type"] != "tun" && i["type"] != "mixed")
+    let is_cage = |i: &Value| {
+        i["tag"].as_str().is_some_and(|t| t == ofvpn_core::cage::TAG_PROBE_IN || ofvpn_core::cage::is_inbound_tag(t))
+    };
+    if inbounds.iter().any(|i| is_cage(i) && i["type"] != "mixed") {
+        return Err("a cage inbound must be a mixed listener".into());
+    }
+    let plain: Vec<&Value> = inbounds.iter().filter(|i| !is_cage(i)).collect();
+    if plain.is_empty() || plain.len() > 2 || plain.iter().any(|i| i["type"] != "tun" && i["type"] != "mixed")
     {
         return Err("only a tun inbound and/or one loopback mixed inbound are allowed".into());
     }
-    if inbounds.iter().filter(|i| i["type"] == "mixed").count() > 1 {
+    if plain.iter().filter(|i| i["type"] == "mixed").count() > 1 {
         return Err("at most one mixed inbound is allowed".into());
     }
     for ob in config["outbounds"].as_array().ok_or("no outbounds")? {
         let ty = ob["type"].as_str().unwrap_or("");
-        if !ALLOWED_OUTBOUNDS.contains(&ty) {
+        // `block` is only ever the cage's own "封死" outbound: `killswitch::audit_cages` refuses
+        // any other tag carrying that type, and a block outbound can only drop traffic.
+        let cage_block = ty == "block" && ob["tag"] == ofvpn_core::cage::TAG_BLOCK;
+        if !ALLOWED_OUTBOUNDS.contains(&ty) && !cage_block {
             return Err(format!("outbound type {ty:?} not allowed"));
         }
     }
@@ -682,15 +695,19 @@ impl Supervisor {
         // only the owner's processes may connect to it (review round 3, item 2). Fail closed.
         let tun = fwplan::has_tun(config);
         let owner = self.owner.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let guard = match fwplan::proxy_port(config) {
-            Some(port) => match owner.as_deref() {
-                Some(sid) => fwplan::proxy_guard(port, sid),
-                None => {
-                    let _ = std::fs::remove_file(&staged);
-                    return Err("local proxy guard (firewall) could not be enabled: owner unknown".into());
+        let guard = {
+            let ports = fwplan::proxy_ports(config);
+            if ports.is_empty() {
+                Vec::new()
+            } else {
+                match owner.as_deref() {
+                    Some(sid) => ports.iter().flat_map(|port| fwplan::proxy_guard(*port, sid)).collect(),
+                    None => {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err("local proxy guard (firewall) could not be enabled: owner unknown".into());
+                    }
                 }
-            },
-            None => Vec::new(),
+            }
         };
         let old_hash = self.inner.lock().unwrap_or_else(|p| p.into_inner()).accepted_hash;
         let saved = old_hash.and_then(|hash| {
@@ -923,7 +940,7 @@ impl Supervisor {
         if let Some(sid) = self.owner.lock().unwrap_or_else(|p| p.into_inner()).as_deref() {
             plan = plan.with_guard_owner(sid);
         }
-        if value["v"] != 1 {
+        if !matches!(value["v"].as_u64(), Some(1) | Some(fwplan::MARKER_VERSION)) {
             // A corrupt/missing recovery record must not expose an unknown old local proxy
             // port through the generic loopback exception. A valid Start replaces this plan.
             plan.rules.retain(|r| r.conds != vec![fwplan::Cond::Loopback]);
@@ -1153,6 +1170,28 @@ mod tests {
         validate_config(c, Path::new("/opt/ofvpn/rules"), false)
     }
 
+    /// 笼只放宽它自己的那两处（loopback mixed 监听 + `cage-block` 出站）；别的形状一律照旧拒绝。
+    #[test]
+    fn cage_exceptions_do_not_widen_the_rest() {
+        let mut two_mixed = good();
+        two_mixed["inbounds"] = json!([
+            {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890},
+            {"type": "mixed", "tag": "mixed-in-2", "listen": "127.0.0.1", "listen_port": 17891}
+        ]);
+        assert!(check(&two_mixed).is_err(), "two plain mixed listeners stay refused");
+
+        let mut foreign_block = good();
+        foreign_block["outbounds"].as_array_mut().unwrap().push(json!({"type": "block", "tag": "not-a-cage"}));
+        assert!(check(&foreign_block).is_err(), "block is reserved for cage-block");
+
+        let mut cage_socks = good();
+        cage_socks["inbounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "socks", "tag": "cage-in-claude", "listen": "127.0.0.1", "listen_port": 24001}));
+        assert!(check(&cage_socks).is_err(), "a cage listener must be mixed");
+    }
+
     #[test]
     fn recovery_keeps_only_still_authorized_nodes_and_policy() {
         let old = good();
@@ -1270,7 +1309,7 @@ mod tests {
         // A TUN-to-proxy transition must keep an existing kill switch throughout startup.
         // Seed its state on the simulated firewall, without ever creating a TUN on the host.
         let mut plan = fwplan::plan_for(&good(), &sup.cfg.singbox);
-        plan.rules.extend(fwplan::proxy_guard(fwplan::proxy_port(&cfg).unwrap(), "S-1-5-21-1-2-3-1001"));
+        plan.rules.extend(fwplan::proxy_guard(fwplan::proxy_ports(&cfg)[0], "S-1-5-21-1-2-3-1001"));
         sup.arm(plan).unwrap();
         let mut pending = cfg;
         pending["experimental"]["clash_api"]["external_controller"] = json!("127.0.0.1:0");

@@ -67,6 +67,48 @@ fn logical_dns_rule(rule: &Value, split_dns: bool) -> Result<(), String> {
     Err("unsupported logical DNS rule".into())
 }
 
+/// `inbound`-scoped routing is reserved: the private split may reach `local-split`, a cage may
+/// only reach its own paired cage outbound (or reject), and nothing else may be selected at all.
+fn inbound_scoped_rule(rule: &Value) -> Result<(), String> {
+    let inbound = &rule["inbound"];
+    let tags: Vec<&str> = match inbound {
+        Value::Array(a) if a.iter().all(Value::is_string) => a.iter().filter_map(Value::as_str).collect(),
+        Value::Array(_) => return Err("inbound array must contain only strings".into()),
+        Value::String(s) => vec![s.as_str()],
+        _ => return Err("inbound must be a string or an array".into()),
+    };
+    if tags.is_empty() {
+        return Err("inbound must not be empty".into());
+    }
+    let out = rule["outbound"].as_str();
+    let action = rule["action"].as_str();
+    for tag in tags {
+        if let Some(id) = tag.strip_prefix(ofvpn_core::cage::IN_PREFIX).filter(|id| ofvpn_core::cage::valid_id(id)) {
+            let want = ofvpn_core::cage::outbound_tag(id);
+            let ok = match (action, out) {
+                (Some("reject"), None) => true,
+                (None, Some(o)) => o == want,
+                _ => false,
+            };
+            if !ok {
+                return Err(format!("cage inbound {tag} may only reject or route to {want}"));
+            }
+        } else if tag == ofvpn_core::cage::TAG_PROBE_IN {
+            let ok = match (action, out) {
+                (Some("reject"), None) => true,
+                (None, Some(o)) => o == ofvpn_core::cage::TAG_PROBE,
+                _ => false,
+            };
+            if !ok {
+                return Err("cage-probe-in may only reject or route to cage-probe".into());
+            }
+        } else if out != Some(ofvpn_core::split_tunnel::DATA_TAG) {
+            return Err("inbound-specific routing is reserved for the private split".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(config: &Value) -> Result<(), String> {
     keys(config, &["log", "dns", "inbounds", "outbounds", "route", "experimental"], "$")?;
     optional(config, "log", &["level", "timestamp", "disabled"], "$")?;
@@ -121,8 +163,8 @@ pub fn validate(config: &Value) -> Result<(), String> {
     for r in array(&config["route"], "rules")? {
         keys(r, &["inbound", "domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "ip_version", "process_name", "process_path",
             "port", "protocol", "rule_set", "action", "outbound", "server", "strategy"], "route.rule")?;
-        if r.get("inbound").is_some() && r["outbound"] != ofvpn_core::split_tunnel::DATA_TAG {
-            return Err("inbound-specific routing is reserved for the private split".into());
+        if r.get("inbound").is_some() {
+            inbound_scoped_rule(r)?;
         }
         if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "reject" | "sniff" | "hijack-dns" | "resolve"))) {
             return Err("unsupported route action".into());
@@ -152,6 +194,34 @@ mod tests {
         let mut nested = real;
         nested["rules"][0]["server"] = json!("dns-cn");
         assert!(validate(&json!({"dns":{"rules":[nested]}})).is_err());
+    }
+
+    #[test]
+    fn cage_rules_may_only_reach_their_own_outbound() {
+        let ok = json!({"route":{"rules":[
+            {"inbound":["cage-in-claude"],"protocol":"dns","outbound":"cage-out-claude"},
+            {"inbound":["cage-in-claude"],"protocol":"quic","action":"reject"},
+            {"inbound":["cage-in-claude"],"ip_version":6,"action":"reject"},
+            {"inbound":["cage-in-claude"],"outbound":"cage-out-claude"},
+            {"inbound":["cage-probe-in"],"outbound":"cage-probe"},
+        ]}});
+        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+        for bad in [
+            json!({"route":{"rules":[{"inbound":["cage-in-claude"],"outbound":"direct"}]}}),
+            json!({"route":{"rules":[{"inbound":["cage-in-claude"],"outbound":"proxy"}]}}),
+            json!({"route":{"rules":[{"inbound":["cage-in-claude"],"outbound":"cage-out-other"}]}}),
+            json!({"route":{"rules":[{"inbound":["cage-in-claude"],"action":"route","outbound":"cage-out-claude"}]}}),
+            json!({"route":{"rules":[{"inbound":["cage-in-claude"],"action":"sniff"}]}}),
+            json!({"route":{"rules":[{"inbound":["cage-probe-in"],"outbound":"proxy"}]}}),
+            json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"cage-out-claude"}]}}),
+            json!({"route":{"rules":[{"inbound":["cage-in-Bad"],"outbound":"cage-out-Bad"}]}}),
+            json!({"route":{"rules":[{"inbound":[],"outbound":"cage-out-claude"}]}}),
+        ] {
+            assert!(validate(&bad).is_err(), "{bad}");
+        }
+        // the private split keeps its own reservation
+        assert!(validate(&json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"local-split"}]}})).is_ok());
+        assert!(validate(&json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"direct"}]}})).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
 
 export type Conn = AppState['conn'];
-export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules';
+export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
 export type View = 'main' | 'tray' | 'onboard';
 export type SettingsSection = 'general' | 'network' | 'advanced';
 export type NodesTab = 'lines' | 'sources';
@@ -119,7 +119,7 @@ function useStore() {
   const rModal = win11 ? 8 : 20;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const, 'home'));
+  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules', 'cages'] as const, 'home'));
   const [nodesTab, setNodesTab] = useState<NodesTab>(pick('tab', ['lines', 'sources'] as const, 'lines'));
   const openNodes = useCallback((tab: NodesTab = 'lines') => {
     setNodesTab(tab);

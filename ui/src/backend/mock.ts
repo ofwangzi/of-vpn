@@ -100,7 +100,11 @@ const state: AppState = {
     traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0' },
     dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0', realIpDomains: [] },
     nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
-    uploadBase: q.get('upbase') ?? '' },
+    uploadBase: q.get('upbase') ?? '',
+    cages: q.get('cages') === '0' ? [] : [
+      { id: 'claude', preset: 'claude', enabled: true, egress: { node: '洛杉矶 REALITY' }, pinnedIp: '203.0.113.42' },
+    ],
+    cagePorts: { claude: 24001 }, cageProbePort: 24002 },
   isp: { enabled: q.get('isp') === '1', exitKind: 'server', exitNode: null, scope: 'own', entrySources: [], entryGroup: null, protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
   ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.5.1',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
@@ -114,6 +118,9 @@ const state: AppState = {
     ? { status: 'ready', hasBadge: true, currentVersion: '0.5.1', latestVersion: '0.5.2', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.5.2_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
     : { status: 'latest', hasBadge: false, currentVersion: '0.5.1', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
   profiles: [], activeProfile: null,
+  cages: q.get('cages') === '0' ? [] : [
+    { id: 'claude', port: 24001, state: q.get('cagetrip') === '1' ? 'tripped' : 'open', reasonCode: q.get('cagetrip') === '1' ? 'drift' : '', exitIp: q.get('cagetrip') === '1' ? '198.51.100.7' : '203.0.113.42', pinnedIp: '203.0.113.42', egress: '洛杉矶 REALITY', checkedAt: now() - 12 },
+  ],
   groupStatus: q.get('groupfail') === '1'
     ? [{ id: 'ai', current: '洛杉矶 REALITY', state: 'pending', pendingTo: '东京 Hysteria2', fromIp: '149.28.202.220', toIp: '203.0.113.42' }]
     : [{ id: 'ai', current: '洛杉矶 REALITY', state: 'ok', pendingTo: null, fromIp: null, toIp: null }],
@@ -473,6 +480,11 @@ export const api: Api = {
     state.tested = state.nodes.map(n => n.id);
     state.test = 'done'; state.cfTestedAt = now(); push();
     toast({ title: '优选 IP 已更新', description: '仅测 Cloudflare 官方 IP 段，保留前 5 个', tone: 'ok' });
+  },
+  launchCaged: async (id, spec) => {
+    const cage = state.cages.find(c => c.id === id);
+    const port = cage?.port ?? 24001;
+    return { program: spec.browser === 'edge' ? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' : 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', args: [`--proxy-server=socks5://127.0.0.1:${port}`, '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', ...(spec.url ? [spec.url] : [])], env: [], port };
   },
   setSettings: async p => {
     // same contract as the real backend: whole table validated, stored normalized, errors in Chinese

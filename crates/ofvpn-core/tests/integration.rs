@@ -1416,3 +1416,254 @@ fn auto_policy_group_excludes_insecure_nodes_and_passes_audit() {
     assert_eq!(members, vec!["Safe-Node"]);
     assert!(g.warnings.iter().any(|w| w.contains("Insecure-Node")));
 }
+
+// ---------- strict exit cages (see ofvpn_core::cage) ----------
+
+fn cage_instance(id: &str, egress: ofvpn_core::cage::CageEgress, port: u16) -> ofvpn_core::cage::CageInstance {
+    ofvpn_core::cage::CageInstance {
+        cage: ofvpn_core::cage::Cage {
+            id: id.into(),
+            preset: Some(id.into()),
+            enabled: true,
+            egress,
+            pinned_ip: None,
+        },
+        port,
+    }
+}
+
+fn outbound_of(c: &serde_json::Value, tag: &str) -> serde_json::Value {
+    c["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == tag).unwrap().clone()
+}
+
+fn mutate_outbound(c: &serde_json::Value, tag: &str, f: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
+    let mut c = c.clone();
+    for o in c["outbounds"].as_array_mut().unwrap() {
+        if o["tag"] == tag {
+            f(o);
+            break;
+        }
+    }
+    c
+}
+
+fn mutate_route_rule(c: &serde_json::Value, idx: usize, f: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
+    let mut c = c.clone();
+    f(&mut c["route"]["rules"][idx]);
+    c
+}
+
+#[test]
+fn cage_starts_blocked_and_owns_its_traffic_end_to_end() {
+    use ofvpn_core::cage::{CageEgress, TAG_BLOCK, TAG_PROBE, TAG_PROBE_IN};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let egress = r.nodes[0].name.clone();
+    let mut o = opts("1.14.7");
+    o.cages = vec![cage_instance("claude", CageEgress::Node(egress.clone()), 24001)];
+    o.cage_probe_port = Some(24002);
+    let g = generate(&r.nodes, &o).unwrap();
+    let c = &g.config;
+    assert!(audit(c).is_empty(), "{:?}", audit(c));
+
+    let inbounds = c["inbounds"].as_array().unwrap();
+    let cage_in = inbounds.iter().find(|i| i["tag"] == "cage-in-claude").unwrap();
+    assert_eq!(cage_in["type"], "mixed");
+    assert_eq!(cage_in["listen"], "127.0.0.1");
+    assert_eq!(cage_in["listen_port"], 24001);
+    assert_eq!(inbounds.iter().find(|i| i["tag"] == TAG_PROBE_IN).unwrap()["listen_port"], 24002);
+
+    assert_eq!(outbound_of(c, TAG_BLOCK)["type"], "block");
+    let sel = outbound_of(c, "cage-out-claude");
+    assert_eq!(sel["type"], "selector");
+    assert_eq!(sel["outbounds"], json!([egress, TAG_BLOCK]));
+    assert_eq!(sel["default"], TAG_BLOCK, "a cage must start blocked");
+    assert_eq!(sel["interrupt_exist_connections"], true);
+    assert_eq!(outbound_of(c, TAG_PROBE)["outbounds"], json!([egress]));
+
+    let rules = c["route"]["rules"].as_array().unwrap();
+    assert_eq!(rules[0]["action"], "sniff");
+    // IPv6 与 QUIC 先拒，DNS 再进笼：否则发往 IPv6 的 DNS 查询会绕过 IPv6 拒绝。
+    assert_eq!(rules[1], json!({ "inbound": ["cage-in-claude"], "ip_version": 6, "action": "reject" }));
+    assert_eq!(rules[2], json!({ "inbound": ["cage-in-claude"], "protocol": "quic", "action": "reject" }));
+    assert_eq!(rules[3], json!({ "inbound": ["cage-in-claude"], "protocol": "dns", "outbound": "cage-out-claude" }));
+    assert_eq!(rules[4], json!({ "inbound": ["cage-in-claude"], "outbound": "cage-out-claude" }));
+    assert_eq!(rules[5], json!({ "inbound": [TAG_PROBE_IN], "ip_version": 6, "action": "reject" }));
+    assert_eq!(rules[6], json!({ "inbound": [TAG_PROBE_IN], "outbound": TAG_PROBE }));
+    for rule in rules.iter().skip(1).take(6) {
+        assert_ne!(rule["outbound"], "direct", "{rule}");
+    }
+    if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("cage-blocked.json"), serde_json::to_vec_pretty(c).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn cage_with_unavailable_egress_stays_blocked() {
+    use ofvpn_core::cage::{CageEgress, TAG_BLOCK};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let mut o = opts("1.14.7");
+    o.cages = vec![cage_instance("claude", CageEgress::Node("no-such-node".into()), 24001)];
+    o.cage_probe_port = Some(24002);
+    let g = generate(&r.nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    assert!(g.warnings.iter().any(|w| w.contains("stays blocked")), "{:?}", g.warnings);
+    let sel = outbound_of(&g.config, "cage-out-claude");
+    assert_eq!(sel["outbounds"], json!([TAG_BLOCK]));
+    assert_eq!(sel["default"], TAG_BLOCK);
+}
+
+#[test]
+fn cage_can_pin_the_global_fixed_exit() {
+    use ofvpn_core::cage::{CageEgress, TAG_BLOCK};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let mut o = opts("1.14.7");
+    o.isp_exit = Some(IspExit {
+        enabled: true,
+        scope: "all".into(),
+        protocol: "socks".into(),
+        server: "203.0.113.50".into(),
+        port: 1080,
+        ..Default::default()
+    });
+    o.cages = vec![cage_instance("claude", CageEgress::IspExit, 24001)];
+    o.cage_probe_port = Some(24002);
+    let g = generate(&r.nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    assert_eq!(outbound_of(&g.config, "cage-out-claude")["outbounds"], json!(["isp-exit", TAG_BLOCK]));
+}
+
+#[test]
+fn cage_tampering_is_rejected_by_the_audit() {
+    use ofvpn_core::cage::{CageEgress, TAG_BLOCK};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let egress = r.nodes[0].name.clone();
+    let mut o = opts("1.14.7");
+    o.cages = vec![cage_instance("claude", CageEgress::Node(egress.clone()), 24001)];
+    o.cage_probe_port = Some(24002);
+    let base = generate(&r.nodes, &o).unwrap().config;
+    assert!(audit(&base).is_empty(), "{:?}", audit(&base));
+
+    let opened = mutate_outbound(&base, "cage-out-claude", |ob| ob["default"] = json!(egress));
+    assert!(audit(&opened).iter().any(|e| e.contains("must start blocked")), "{:?}", audit(&opened));
+
+    let sticky = mutate_outbound(&base, "cage-out-claude", |ob| ob["interrupt_exist_connections"] = json!(false));
+    assert!(audit(&sticky).iter().any(|e| e.contains("must interrupt")), "{:?}", audit(&sticky));
+
+    let leaky = mutate_outbound(&base, "cage-out-claude", |ob| ob["outbounds"] = json!(["direct", TAG_BLOCK]));
+    assert!(audit(&leaky).iter().any(|e| e.contains("is not a tunnel outbound")), "{:?}", audit(&leaky));
+
+    let detoured = mutate_outbound(&base, "cage-out-claude", |ob| ob["detour"] = json!("proxy"));
+    assert!(audit(&detoured).iter().any(|e| e.contains("must not have a detour")), "{:?}", audit(&detoured));
+
+    let to_direct = mutate_route_rule(&base, 4, |rule| rule["outbound"] = json!("direct"));
+    assert!(audit(&to_direct).iter().any(|e| e.contains("may only reject or route to")), "{:?}", audit(&to_direct));
+
+    let hijacked = mutate_route_rule(&base, 1, |rule| rule["outbound"] = json!("proxy"));
+    assert!(audit(&hijacked).iter().any(|e| e.contains("may only reject or route to")), "{:?}", audit(&hijacked));
+
+    let foreign = base["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|r| r.get("inbound").is_none() && r["action"] != "sniff")
+        .unwrap();
+    let stolen = mutate_route_rule(&base, foreign, |rule| rule["outbound"] = json!("cage-out-claude"));
+    assert!(audit(&stolen).iter().any(|e| e.contains("only reachable through a cage inbound")), "{:?}", audit(&stolen));
+
+    let mut late = base.clone();
+    {
+        let rules = late["route"]["rules"].as_array_mut().unwrap();
+        let cage_rules: Vec<serde_json::Value> = rules.drain(1..7).collect();
+        rules.extend(cage_rules);
+    }
+    assert!(audit(&late).iter().any(|e| e.contains("must precede every non-cage rule")), "{:?}", audit(&late));
+
+    let mut dns_by_inbound = base.clone();
+    dns_by_inbound["dns"]["rules"][0]["inbound"] = json!(["cage-in-claude"]);
+    assert!(audit(&dns_by_inbound).iter().any(|e| e.contains("must not match by inbound")), "{:?}", audit(&dns_by_inbound));
+}
+
+/// 笼的形状缺口：少了无条件兜底规则、笼口不只在回环上、端口撞车、笼太多、探活入口没有出站——
+/// 任何一种都会让「看起来像笼」的入站把流量交给别的出口，必须在审计里被点名。
+#[test]
+fn cage_shape_gaps_are_rejected_by_the_audit() {
+    use ofvpn_core::cage::{CageEgress, TAG_PROBE, TAG_PROBE_IN};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let egress = r.nodes[0].name.clone();
+    let mut o = opts("1.14.7");
+    o.cages = vec![cage_instance("claude", CageEgress::Node(egress.clone()), 24001)];
+    o.cage_probe_port = Some(24002);
+    let base = generate(&r.nodes, &o).unwrap().config;
+    assert!(audit(&base).is_empty(), "{:?}", audit(&base));
+
+    // 没有兜底规则：笼口流量会跌进后面的私网直连 / 国内分流 / 主代理。
+    let mut no_fallback = base.clone();
+    {
+        let rules = no_fallback["route"]["rules"].as_array_mut().unwrap();
+        rules.retain(|r| r != &json!({ "inbound": ["cage-in-claude"], "outbound": "cage-out-claude" }));
+    }
+    assert!(
+        audit(&no_fallback).iter().any(|e| e.contains("no unconditional fallback rule to cage-out-claude")),
+        "{:?}",
+        audit(&no_fallback)
+    );
+
+    let mut no_probe_fallback = base.clone();
+    {
+        let rules = no_probe_fallback["route"]["rules"].as_array_mut().unwrap();
+        rules.retain(|r| r != &json!({ "inbound": [TAG_PROBE_IN], "outbound": TAG_PROBE }));
+    }
+    assert!(
+        audit(&no_probe_fallback).iter().any(|e| e.contains("cage-probe-in has no unconditional fallback rule")),
+        "{:?}",
+        audit(&no_probe_fallback)
+    );
+
+    // 允许局域网连接只放行用户自己的系统代理监听：笼口绑定通配地址依然被点名。
+    let mut exposed = base.clone();
+    for i in exposed["inbounds"].as_array_mut().unwrap() {
+        if i["tag"] == "cage-in-claude" || i["tag"] == TAG_PROBE_IN {
+            i["listen"] = json!("0.0.0.0");
+        }
+    }
+    assert!(
+        audit_with(&exposed, true).iter().any(|e| e.contains("cage inbound cage-in-claude must listen on a loopback address")),
+        "{:?}",
+        audit_with(&exposed, true)
+    );
+
+    let mut clash = base.clone();
+    for i in clash["inbounds"].as_array_mut().unwrap() {
+        if i["tag"] == TAG_PROBE_IN {
+            i["listen_port"] = json!(24001);
+        }
+    }
+    assert!(audit(&clash).iter().any(|e| e.contains("reuses port 24001")), "{:?}", audit(&clash));
+
+    let mut too_many = base.clone();
+    for n in 2..=ofvpn_core::cage::MAX_CAGES + 1 {
+        let id = format!("c{n}");
+        too_many["outbounds"].as_array_mut().unwrap().push(json!({
+            "type": "selector", "tag": ofvpn_core::cage::outbound_tag(&id),
+            "outbounds": [egress, ofvpn_core::cage::TAG_BLOCK],
+            "default": ofvpn_core::cage::TAG_BLOCK, "interrupt_exist_connections": true,
+        }));
+        too_many["inbounds"].as_array_mut().unwrap().push(json!({
+            "type": "mixed", "tag": ofvpn_core::cage::inbound_tag(&id), "listen": "127.0.0.1", "listen_port": 24010 + n as u64,
+        }));
+        too_many["route"]["rules"].as_array_mut().unwrap().insert(1, json!({
+            "inbound": [ofvpn_core::cage::inbound_tag(&id)], "outbound": ofvpn_core::cage::outbound_tag(&id),
+        }));
+    }
+    assert!(audit(&too_many).iter().any(|e| e.contains("at most 8 cages")), "{:?}", audit(&too_many));
+
+    let mut orphan_probe = base.clone();
+    orphan_probe["outbounds"].as_array_mut().unwrap().retain(|o| o["tag"] != TAG_PROBE);
+    assert!(audit(&orphan_probe).iter().any(|e| e.contains("cage-probe-in has no cage-probe outbound")), "{:?}", audit(&orphan_probe));
+}

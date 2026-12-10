@@ -1,6 +1,7 @@
 //! Non-secret, persisted app settings (`settings.json` in the app config dir). Secrets live in
 //! the secret store (Credential Manager / DPAPI), never here.
 
+use ofvpn_core::cage::Cage;
 use ofvpn_core::cfip::CfSelection;
 use ofvpn_core::rules::Routing;
 use ofvpn_core::singbox::Hy2Bandwidth;
@@ -286,6 +287,16 @@ pub struct Settings {
     #[serde(default)]
     pub last_connected_line: Option<String>,
     pub isp: IspSettings,
+    /// 严格出口笼：每个笼把一个 AI 应用钉死在唯一出口上。空 = 不启用。
+    #[serde(default)]
+    pub cages: Vec<Cage>,
+    /// 运行期端口分配（笼 id → loopback 端口）。由后端在生成配置时写回，保证热重载与重启后
+    /// 已启动的浏览器 / CLI 仍指向同一端口；UI 不可 patch。
+    #[serde(default)]
+    pub cage_ports: BTreeMap<String, u16>,
+    /// 运行期探活入口 `cage-probe-in` 的端口，同样由后端写回；UI 不可 patch。
+    #[serde(default)]
+    pub cage_probe_port: Option<u16>,
     /// "auto" | "none" | "only"
     pub cf_mode: String,
     pub cf_names: Vec<String>,
@@ -362,6 +373,9 @@ impl Default for Settings {
             auto_connect_on_start: false,
             last_connected_line: None,
             isp: IspSettings::default(),
+            cages: Vec::new(),
+            cage_ports: BTreeMap::new(),
+            cage_probe_port: None,
             cf_mode: "auto".into(),
             cf_names: Vec::new(),
             cf_ips: Vec::new(),
@@ -389,7 +403,7 @@ impl Default for Settings {
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion"];
+    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion", "cages"];
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
@@ -423,6 +437,11 @@ impl Settings {
             });
             if bad_dns {
                 o.remove("dns");
+            }
+            // A cage list in a shape this build cannot read would fail the whole struct and reset
+            // every other setting; drop just that section instead (no cage = nothing is caged).
+            if o.get("cages").is_some_and(|c| serde_json::from_value::<Vec<Cage>>(c.clone()).is_err()) {
+                o.remove("cages");
             }
         }
         let mut s: Settings = serde_json::from_value(raw).unwrap_or_default();
@@ -518,6 +537,13 @@ impl Settings {
             self.isp.entry_group = None;
         }
         self.isp.entry_sources.retain(|s| !s.trim().is_empty());
+        // Ports belong to cages that still exist; a renamed / deleted cage must not keep a port
+        // reserved in the persisted table.
+        let ids: std::collections::HashSet<&str> = self.cages.iter().map(|c| c.id.as_str()).collect();
+        self.cage_ports.retain(|id, _| ids.contains(id.as_str()));
+        if self.cages.is_empty() {
+            self.cage_probe_port = None;
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -607,6 +633,7 @@ impl Settings {
         ofvpn_core::traffic::validate_split_dns(&s.traffic, &s.dns)?;
         s.traffic.split_tunnel = s.traffic.split_tunnel.map(|split| split.normalized()).transpose()?;
         s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains)?;
+        ofvpn_core::cage::validate(s.cages.iter()).map_err(|e| format!("严格出口笼设置无效：{e}"))?;
         Ok(s)
     }
 
