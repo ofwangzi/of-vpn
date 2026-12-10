@@ -12,6 +12,7 @@ import { GlassCard } from '../components/liquid-glass/glass-card';
 import { LiquidNavIndicator } from '../ui/gl/LiquidNavIndicator';
 import { IGear, IHome, ICf, IGlobe, INodes, IStats } from '../ui/icons';
 import { AddSubDialog } from '../ui/Subs';
+import { PendingReloadBanner } from '../ui/shared';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { IS_MOCK } from '../backend';
 import Home from './Home';
@@ -433,6 +434,7 @@ export default function MainWindow() {
             className="px-[var(--sp-4)] pt-[46px] pb-[28px] min-[640px]:px-[var(--sp-6)]"
           >
             <ErrorBoundary className="h-full">
+              <PendingReloadBanner />
               <Suspense fallback={<div className="py-12 text-center text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('common.loading')}</div>}>
                 <PageFade key={page}>
                   {page === 'home' && <Home />}

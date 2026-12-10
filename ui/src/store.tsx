@@ -149,6 +149,10 @@ function useStore() {
   const call = useCallback(async function <T>(p: Promise<T>, fallback = trBase('err.short')): Promise<T | undefined> {
     try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return undefined; }
   }, []);
+  /** 执行无返回值的后端命令并显式返回布尔成功态，避免依赖 IPC 将 void 序列化为 null 的巧合。 */
+  const callVoid = useCallback(async (p: Promise<unknown>, fallback = trBase('err.short')): Promise<boolean> => {
+    try { await p; return true; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return false; }
+  }, []);
 
   // ── backend subscription ──
   useEffect(() => {
@@ -378,26 +382,30 @@ function useStore() {
     try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveRouting')), tone: 'bad' }); return false; }
   }, []);
   /** P0-2: takeover mode / DNS policy; resolves true when the backend accepted it. */
-  const saveTraffic = useCallback(async (traffic: TrafficSettings) => (await call(api.setSettings({ traffic }), trBase('err.saveSettings'))) !== undefined, [call]);
+  const saveTraffic = useCallback(async (traffic: TrafficSettings) => {
+    try { await api.setSettings({ traffic }); return true; }
+    catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
+  }, []);
   const saveDns = useCallback(async (dns: DnsSettings) => {
     try { await api.setSettings({ dns }); return true; }
     catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
   }, []);
-  const saveNodeDnsFallback = useCallback(async (v: 'ask' | 'allow' | 'never') => (await call(api.setSettings({ nodeDnsFallback: v }), trBase('err.saveSettings'))) !== undefined, [call]);
-  const saveNodeTestFallback = useCallback(async (v: string) => (await call(api.setSettings({ nodeTestFallback: v }), trBase('err.saveSettings'))) !== undefined, [call]);
-  const saveUploadBase = useCallback(async (v: string) => (await call(api.setSettings({ uploadBase: v }), trBase('err.saveSettings'))) !== undefined, [call]);
+  const saveNodeDnsFallback = useCallback((v: 'ask' | 'allow' | 'never') => callVoid(api.setSettings({ nodeDnsFallback: v }), trBase('err.saveSettings')), [callVoid]);
+  const saveNodeTestFallback = useCallback((v: string) => callVoid(api.setSettings({ nodeTestFallback: v }), trBase('err.saveSettings')), [callVoid]);
+  const saveUploadBase = useCallback((v: string) => callVoid(api.setSettings({ uploadBase: v }), trBase('err.saveSettings')), [callVoid]);
   const setAutoCheckUpdate = useCallback((v: boolean) => setSettings({ autoCheckUpdate: v }), [setSettings]);
   const skipUpdateVersion = useCallback((v: string | null) => setSettings({ skippedUpdateVersion: v }), [setSettings]);
   const checkUpdate = useCallback(async () => await call(api.checkUpdate(), trBase('err.checkUpdate')), [call]);
-  const downloadUpdate = useCallback(async () => (await call(api.downloadUpdate(), trBase('err.downloadUpdate'))) !== undefined, [call]);
+  const downloadUpdate = useCallback(() => callVoid(api.downloadUpdate(), trBase('err.downloadUpdate')), [callVoid]);
   const cancelUpdateDownload = useCallback(() => call(api.cancelUpdateDownload(), trBase('err.cancelDownload')), [call]);
-  const installUpdate = useCallback(async () => (await call(api.installUpdate(), trBase('err.installUpdate'))) !== undefined, [call]);
+  const installUpdate = useCallback(() => callVoid(api.installUpdate(), trBase('err.installUpdate')), [callVoid]);
   const openFeedbackIssue = useCallback(async (category?: string, summary?: string) => await call(api.openFeedbackIssue(category, summary), trBase('err.openFeedback')), [call]);
   const openReleasePage = useCallback(async () => await call(api.openReleasePage(), trBase('err.openRelease')), [call]);
   /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
-  const repairService = useCallback(async () => (await call(api.repairService(), trBase('err.repairService'))) !== undefined, [call]);
-  const restoreSystemProxy = useCallback(() => call(api.restoreSystemProxy()), [call]);
-  const saveIsp = useCallback(async (isp: IspSettings, password?: string | null) => (await call(api.saveIsp(isp, password))) !== undefined, [call]);
+  const repairService = useCallback(() => callVoid(api.repairService(), trBase('err.repairService')), [callVoid]);
+  const restoreSystemProxy = useCallback(() => callVoid(api.restoreSystemProxy()), [callVoid]);
+  const applyPendingReload = useCallback(() => callVoid(api.applyPendingReload()), [callVoid]);
+  const saveIsp = useCallback((isp: IspSettings, password?: string | null) => callVoid(api.saveIsp(isp, password)), [callVoid]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
   const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p)); }, [call]);
   /** 编辑订阅: replace the URL or the pasted body in place. Resolves false on failure so the
@@ -411,20 +419,20 @@ function useStore() {
       return false;
     }
   }, []);
-  const removeSource = useCallback((id: string) => call(api.removeSource(id)), [call]);
-  const refreshSource = useCallback((id?: string) => call(api.refreshSources(id)), [call]);
+  const removeSource = useCallback((id: string) => callVoid(api.removeSource(id)), [callVoid]);
+  const refreshSource = useCallback((id?: string) => callVoid(api.refreshSources(id)), [callVoid]);
   const importSource = useCallback((input: string, own: boolean, name?: string) => api.importSource(input, own, name), []);
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
   const revealSource = useCallback((id: string) => api.revealSource(id), []);
-  const selectGroupMember = useCallback(async (id: string, member: string) => (await call(api.selectGroupMember(id, member), trBase('err.switchGroup'))) !== undefined, [call]);
-  const resumeGroupAuto = useCallback(async (id: string) => (await call(api.resumeGroupAuto(id), trBase('err.resumeGroup'))) !== undefined, [call]);
-  const confirmGroupSwitch = useCallback(async (id: string, accept: boolean) => (await call(api.confirmGroupSwitch(id, accept), trBase('err.actionFailed'))) !== undefined, [call]);
-  const copySource = useCallback((id: string) => call(api.copySourceUrl(id)), [call]);
-  const saveUploadKey = useCallback(async (k: string | null) => (await call(api.saveUploadKey(k))) !== undefined, [call]);
-  const clearSubscription = useCallback(() => call(api.clearSubscription()), [call]);
-  const resetConfig = useCallback(() => call(api.resetConfig()), [call]);
-  const clearLocalData = useCallback(() => call(api.clearLocalData()), [call]);
+  const selectGroupMember = useCallback((id: string, member: string) => callVoid(api.selectGroupMember(id, member), trBase('err.switchGroup')), [callVoid]);
+  const resumeGroupAuto = useCallback((id: string) => callVoid(api.resumeGroupAuto(id), trBase('err.resumeGroup')), [callVoid]);
+  const confirmGroupSwitch = useCallback((id: string, accept: boolean) => callVoid(api.confirmGroupSwitch(id, accept), trBase('err.actionFailed')), [callVoid]);
+  const copySource = useCallback((id: string) => callVoid(api.copySourceUrl(id)), [callVoid]);
+  const saveUploadKey = useCallback((k: string | null) => callVoid(api.saveUploadKey(k)), [callVoid]);
+  const clearSubscription = useCallback(() => callVoid(api.clearSubscription()), [callVoid]);
+  const resetConfig = useCallback(() => callVoid(api.resetConfig()), [callVoid]);
+  const clearLocalData = useCallback(() => callVoid(api.clearLocalData()), [callVoid]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsErr, setStatsErr] = useState<string | null>(null);
   const statsSeqRef = useRef(0);
@@ -494,14 +502,14 @@ function useStore() {
   // ── 配置方案 (profiles) ──
   // Which one is 当前 is derived by the backend (a stored flag would go stale on the first edit),
   // so nothing here caches it: the UI reads `activeProfile` off the state it already gets.
-  const saveProfile = useCallback(async (name: string, id?: string | null) =>
-    (await call(api.saveProfile(name, id ?? null), trBase('err.saveProfile'))) !== undefined, [call]);
-  const applyProfile = useCallback(async (id: string) =>
-    (await call(api.applyProfile(id), trBase('err.applyProfile'))) !== undefined, [call]);
-  const renameProfile = useCallback(async (id: string, name: string) =>
-    (await call(api.renameProfile(id, name), trBase('err.renameProfile'))) !== undefined, [call]);
-  const deleteProfile = useCallback(async (id: string) =>
-    (await call(api.deleteProfile(id), trBase('err.deleteProfile'))) !== undefined, [call]);
+  const saveProfile = useCallback((name: string, id?: string | null) =>
+    callVoid(api.saveProfile(name, id ?? null), trBase('err.saveProfile')), [callVoid]);
+  const applyProfile = useCallback((id: string) =>
+    callVoid(api.applyProfile(id), trBase('err.applyProfile')), [callVoid]);
+  const renameProfile = useCallback((id: string, name: string) =>
+    callVoid(api.renameProfile(id, name), trBase('err.renameProfile')), [callVoid]);
+  const deleteProfile = useCallback((id: string) =>
+    callVoid(api.deleteProfile(id), trBase('err.deleteProfile')), [callVoid]);
 
   // ── 深链 (clash:// / ofvpn://) ──
   // The prompt only appears when a link arrived; accepting it goes through the same import path as
@@ -540,6 +548,7 @@ function useStore() {
     routing: st?.settings.routing ?? DEFAULT_ROUTING, saveRouting,
     traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, saveTraffic, dns: st?.settings.dns ?? DEFAULT_DNS, saveDns,
     appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
+    pendingReload: st?.pendingReload ?? false, applyPendingReload,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, visible,
     sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource, selectGroupMember, resumeGroupAuto, confirmGroupSwitch,

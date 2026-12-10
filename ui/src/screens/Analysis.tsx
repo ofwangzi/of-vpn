@@ -57,8 +57,9 @@ function useChartWidth(fallback = 396) {
 
 function fmtAt(ms: number, wd: string[], todayLabel: string, yesterdayLabel: string) {
   const d = new Date(ms), now = new Date();
-  const day0 = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = Math.round((day0(now) - day0(d)) / 86400e3);
+  // 按自然日历差计算天数，避免夏令时（23h/25h）造成毫秒除法偏移。
+  const utcDay = (x: Date) => Date.UTC(x.getFullYear(), x.getMonth(), x.getDate());
+  const diff = Math.round((utcDay(now) - utcDay(d)) / 86400e3);
   const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return `${diff === 0 ? todayLabel : diff === 1 ? yesterdayLabel : wd[d.getDay()]} ${hm}`;
 }
@@ -122,35 +123,46 @@ function derive(
   const nowH = Math.floor(Date.now() / 3600e3);
   const byH = new Map(hours.map(h => [h.h, h]));
 
-  let lastLat = 0;
-  const LAT24 = Array.from({ length: 24 }, (_, i) => {
+  // 仅保留真实延迟采样，无采样的时段输出 null，不前向填充、不污染统计摘要。
+  const LAT24: { t: string; v: number | null }[] = Array.from({ length: 24 }, (_, i) => {
     const h = nowH - 23 + i;
     const b = byH.get(h);
-    if (b && b.latN) lastLat = Math.round(b.latSum / b.latN);
+    const v = b && b.latN > 0 ? Math.round(b.latSum / b.latN) : null;
     return {
       t: i === 23 ? nowLabel : `${pad(new Date(h * 3600e3).getHours())}:00`,
-      v: lastLat,
+      v,
     };
   });
-  const hasLat = hours.some(h => h.latN > 0 && h.h > nowH - 24);
+  const hasLat = LAT24.some(d => d.v !== null && d.v > 0);
 
-  const HOURS24: TrafficPoint[] = Array.from({ length: 24 }, (_, i) => {
-    const h = nowH - 23 + i;
-    const b = byH.get(h);
-    const hh = new Date(h * 3600e3).getHours();
+  const nowDate = new Date();
+  const y = nowDate.getFullYear();
+  const m = nowDate.getMonth();
+  const day = nowDate.getDate();
+  const curHour = nowDate.getHours();
+  // 「今日」按本地自然日 00:00–23:00 聚合，确保柱状图之和与顶部「今日」KPI 严格一致。
+  const HOURS24: TrafficPoint[] = Array.from({ length: 24 }, (_, hh) => {
+    const startMs = new Date(y, m, day, hh, 0, 0, 0).getTime();
+    const endMs = new Date(y, m, day, hh + 1, 0, 0, 0).getTime();
+    let up = 0, down = 0;
+    for (const h of hours) {
+      const ts = h.h * 3600e3;
+      if (ts >= startMs && ts < endMs) { up += h.up; down += h.down; }
+    }
+    const isNow = hh === curHour;
     return {
-      label: i === 23 ? nowLabel : `${pad(hh)}:00`,
-      short: i === 23 ? nowLabel : String(hh),
-      up: (b?.up ?? 0) / GBy,
-      down: (b?.down ?? 0) / GBy,
+      label: isNow ? nowLabel : `${pad(hh)}:00`,
+      short: isNow ? nowLabel : String(hh),
+      up: up / GBy,
+      down: down / GBy,
     };
   });
 
-  const today0 = new Date();
-  today0.setHours(0, 0, 0, 0);
+  // 按日历天计算近 7 天起止时间戳，避免夏令时切换日出现 23/25 小时错位。
   const WEEK: TrafficPoint[] = Array.from({ length: 7 }, (_, k) => {
-    const start = today0.getTime() - (6 - k) * 86400e3;
-    const end = start + 86400e3;
+    const offset = 6 - k;
+    const start = new Date(y, m, day - offset, 0, 0, 0, 0).getTime();
+    const end = new Date(y, m, day - offset + 1, 0, 0, 0, 0).getTime();
     let up = 0, down = 0;
     for (const h of hours) {
       const ts = h.h * 3600e3;
@@ -230,13 +242,12 @@ function TrafficMirrorChart({
   const toUnit = (gb: number) => (isDay ? gb * 1024 : gb);
   const downs = data.map(d => toUnit(d.down));
   const ups = data.map(d => toUnit(d.up));
-  const maxDown = niceCeil(Math.max(1, ...downs));
-  const maxUp = niceCeil(Math.max(0.1, ...ups));
+  // 上下行共享同一比例尺与对称区间，确保相同字节数具有相同视觉高度且无幽灵零柱。
+  const maxTraffic = niceCeil(Math.max(1, ...downs, ...ups));
 
   const H = 160;
-  const padX = 4, padT = 10, midY = 96, gap = 4;
-  const downSpan = midY - padT - gap / 2;
-  const upSpan = 36;
+  const padX = 4, padT = 10, midY = 74, gap = 4;
+  const barSpan = midY - padT - gap / 2;
   const plotW = Math.max(80, W - padX * 2);
   const step = plotW / Math.max(1, data.length);
   const barW = isDay ? Math.min(8.5, Math.max(5, step * 0.52)) : Math.min(20, step * 0.36);
@@ -259,12 +270,14 @@ function TrafficMirrorChart({
             </linearGradient>
           </defs>
 
+          <line x1={padX} x2={W - padX} y1={midY} y2={midY} stroke="var(--line)" strokeOpacity="0.55" />
+
           {data.map((d, i) => {
             const cx = padX + step * (i + 0.5);
             const dv = downs[i];
             const uv = ups[i];
-            const dh = dv > 0 ? Math.max(barW, (dv / maxDown) * downSpan) : barW;
-            const uh = uv > 0 ? Math.max(barW, (uv / maxUp) * upSpan) : 0;
+            const dh = dv > 0 ? Math.max(barW, (dv / maxTraffic) * barSpan) : 0;
+            const uh = uv > 0 ? Math.max(barW, (uv / maxTraffic) * barSpan) : 0;
             const isHovered = hoverIdx === i;
             const isDimmed = hoverIdx !== null && !isHovered;
             const w = isHovered ? barW * 1.18 : barW;
@@ -292,15 +305,17 @@ function TrafficMirrorChart({
                     ['--bar-i' as string]: Math.min(i, 16),
                   }}
                 >
-                  <rect
-                    x={x}
-                    y={dY}
-                    width={w}
-                    height={dh}
-                    rx={r}
-                    ry={r}
-                    fill={`url(#${uid}-down)`}
-                  />
+                  {dh > 0 && (
+                    <rect
+                      x={x}
+                      y={dY}
+                      width={w}
+                      height={dh}
+                      rx={r}
+                      ry={r}
+                      fill={`url(#${uid}-down)`}
+                    />
+                  )}
                   {uh > 0 && (
                     <rect
                       x={x}
@@ -472,7 +487,7 @@ function LatencyTrendChart({
   scrubHint,
   locale,
 }: {
-  data: { t: string; v: number }[];
+  data: { t: string; v: number | null }[];
   failovers: FailoverItem[];
   highlightedFoId: number | null;
   smoothText: string;
@@ -488,7 +503,7 @@ function LatencyTrendChart({
   const svgRef = useRef<SVGSVGElement>(null);
   const [scrubIdx, setScrubIdx] = useState<number | null>(null);
 
-  const vals = data.map(d => d.v).filter(v => v > 0);
+  const vals = data.map(d => d.v).filter((v): v is number => v !== null && v > 0);
   const rawMin = vals.length ? Math.min(...vals) : 30;
   const rawMax = vals.length ? Math.max(...vals) : 70;
   const yMin = Math.max(0, Math.floor((rawMin - 8) / 10) * 10);
@@ -505,12 +520,29 @@ function LatencyTrendChart({
   const xOf = (i: number) => padL + (i / Math.max(1, data.length - 1)) * plotW;
   const yOf = (v: number) => padT + ((yMax - Math.max(yMin, Math.min(yMax, v))) / (yMax - yMin)) * plotH;
 
-  const pts = data.map((d, i) => ({ x: xOf(i), y: yOf(d.v || avg || yMin), ...d }));
-  const lineD = monotonePath(pts);
-  const areaD = pts.length ? `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${baseY.toFixed(1)} L${pts[0].x.toFixed(1)},${baseY.toFixed(1)} Z` : '';
+  const pts = data.map((d, i) => ({ x: xOf(i), y: d.v !== null && d.v > 0 ? yOf(d.v) : null, ...d }));
+  // 按连续有效采样切分折线段，在缺失时段自然断开，绝不虚构连接线。
+  const segments: { x: number; y: number; idx: number }[][] = [];
+  let curSeg: { x: number; y: number; idx: number }[] = [];
+  pts.forEach((p, idx) => {
+    if (p.y !== null) {
+      curSeg.push({ x: p.x, y: p.y, idx });
+    } else if (curSeg.length > 0) {
+      segments.push(curSeg);
+      curSeg = [];
+    }
+  });
+  if (curSeg.length > 0) segments.push(curSeg);
 
-  const peakIdx = data.reduce((bi, d, i) => (d.v > data[bi].v ? i : bi), 0);
-  const minIdx = data.reduce((bi, d, i) => (d.v > 0 && (data[bi].v <= 0 || d.v < data[bi].v) ? i : bi), 0);
+  let peakIdx: number | null = null;
+  let minIdx: number | null = null;
+  let lastValidIdx: number | null = null;
+  data.forEach((d, i) => {
+    if (d.v === null || d.v <= 0) return;
+    lastValidIdx = i;
+    if (peakIdx === null || d.v > (data[peakIdx].v ?? 0)) peakIdx = i;
+    if (minIdx === null || d.v < (data[minIdx].v ?? Infinity)) minIdx = i;
+  });
 
   const foIn24 = failovers.filter(f => f.in24h && f.latIdx !== null);
   const foByIdx = new Map(foIn24.map(f => [f.latIdx!, f]));
@@ -519,7 +551,7 @@ function LatencyTrendChart({
   const tones = data.map((d, i): 'low' | 'high' | 'bad' => {
     const fo = foByIdx.get(i);
     if (fo && fo.tone === 'bad') return 'bad';
-    if ((fo && fo.tone === 'warn') || d.v >= elevatedThreshold) return 'high';
+    if ((fo && fo.tone === 'warn') || (d.v !== null && d.v >= elevatedThreshold)) return 'high';
     return 'low';
   });
   const toneColor = (tone: 'low' | 'high' | 'bad') => (tone === 'bad' ? 'var(--lat-bad)' : tone === 'high' ? 'var(--lat-high)' : 'var(--lat-low)');
@@ -594,16 +626,37 @@ function LatencyTrendChart({
             <line x1={padL} x2={W - padR} y1={yOf(avg)} y2={yOf(avg)} stroke="var(--faint)" strokeOpacity="0.45" strokeDasharray="4 4" />
           )}
 
-          <path d={areaD} fill={`url(#${uid}-grad)`} mask={`url(#${uid}-mask)`} />
-          <path d={lineD} fill="none" stroke={`url(#${uid}-grad)`} strokeWidth="2.2" strokeLinecap="round" />
+          {segments.map((seg, si) => {
+            if (seg.length === 1) {
+              return (
+                <circle
+                  key={`solo-${si}`}
+                  cx={seg[0].x}
+                  cy={seg[0].y}
+                  r={3.2}
+                  fill={toneColor(tones[seg[0].idx])}
+                  stroke="var(--surface)"
+                  strokeWidth={1.5}
+                />
+              );
+            }
+            const segLine = monotonePath(seg);
+            const segArea = `${segLine} L${seg[seg.length - 1].x.toFixed(1)},${baseY.toFixed(1)} L${seg[0].x.toFixed(1)},${baseY.toFixed(1)} Z`;
+            return (
+              <g key={`seg-${si}`}>
+                <path d={segArea} fill={`url(#${uid}-grad)`} mask={`url(#${uid}-mask)`} />
+                <path d={segLine} fill="none" stroke={`url(#${uid}-grad)`} strokeWidth="2.2" strokeLinecap="round" />
+              </g>
+            );
+          })}
 
           {/* 峰谷直标：严格使用 12px 清晰字号并防止超出左右边界 */}
-          {pts[peakIdx] && pts[peakIdx].v > 0 && (
+          {peakIdx !== null && pts[peakIdx]?.y !== null && pts[peakIdx].v !== null && (
             <g>
-              <circle cx={pts[peakIdx].x} cy={pts[peakIdx].y} r={3.6} fill="var(--surface)" stroke="var(--lat-high)" strokeWidth={2.2} />
+              <circle cx={pts[peakIdx].x} cy={pts[peakIdx].y!} r={3.6} fill="var(--surface)" stroke="var(--lat-high)" strokeWidth={2.2} />
               <text
                 x={Math.max(padL + 42, Math.min(W - padR - 42, pts[peakIdx].x))}
-                y={pts[peakIdx].y - 10}
+                y={pts[peakIdx].y! - 10}
                 textAnchor="middle"
                 fontSize="12"
                 fontWeight="600"
@@ -614,12 +667,12 @@ function LatencyTrendChart({
               </text>
             </g>
           )}
-          {pts[minIdx] && pts[minIdx].v > 0 && minIdx !== peakIdx && (
+          {minIdx !== null && minIdx !== peakIdx && pts[minIdx]?.y !== null && pts[minIdx].v !== null && (
             <g>
-              <circle cx={pts[minIdx].x} cy={pts[minIdx].y} r={3.2} fill="var(--surface)" stroke="var(--lat-low)" strokeWidth={2} />
+              <circle cx={pts[minIdx].x} cy={pts[minIdx].y!} r={3.2} fill="var(--surface)" stroke="var(--lat-low)" strokeWidth={2} />
               <text
                 x={Math.max(padL + 24, Math.min(W - padR - 24, pts[minIdx].x))}
-                y={Math.min(baseY - 2, pts[minIdx].y + 16)}
+                y={Math.min(baseY - 2, pts[minIdx].y! + 16)}
                 textAnchor="middle"
                 fontSize="12"
                 fontWeight="600"
@@ -634,19 +687,20 @@ function LatencyTrendChart({
           {foIn24.map(f => {
             const p = pts[f.latIdx!];
             if (!p) return null;
+            const py = p.y ?? baseY;
             const col = f.tone === 'bad' ? 'var(--lat-bad)' : 'var(--lat-high)';
             const lit = highlightedFoId === f.id;
             return (
               <g key={f.id}>
-                <line x1={p.x} x2={p.x} y1={p.y} y2={baseY} stroke={col} strokeOpacity="0.34" strokeDasharray="2 2" />
-                <circle cx={p.x} cy={p.y} r={10} fill={col} opacity={lit ? 0.26 : 0} style={{ transition: 'opacity 150ms ease' }} />
-                <circle cx={p.x} cy={p.y} r={4} fill={col} stroke="var(--surface)" strokeWidth={2} />
+                <line x1={p.x} x2={p.x} y1={py} y2={baseY} stroke={col} strokeOpacity="0.34" strokeDasharray="2 2" />
+                <circle cx={p.x} cy={py} r={10} fill={col} opacity={lit ? 0.26 : 0} style={{ transition: 'opacity 150ms ease' }} />
+                <circle cx={p.x} cy={py} r={4} fill={col} stroke="var(--surface)" strokeWidth={2} />
               </g>
             );
           })}
 
-          {pts.length > 0 && (
-            <circle cx={pts[pts.length - 1].x} cy={pts[pts.length - 1].y} r={3.6} fill={toneColor(tones[tones.length - 1])} stroke="var(--surface)" strokeWidth={1.5} />
+          {lastValidIdx !== null && pts[lastValidIdx]?.y !== null && (
+            <circle cx={pts[lastValidIdx].x} cy={pts[lastValidIdx].y!} r={3.6} fill={toneColor(tones[lastValidIdx])} stroke="var(--surface)" strokeWidth={1.5} />
           )}
 
           {[0, 6, 12, 18, data.length - 1].map(i => (
@@ -667,7 +721,9 @@ function LatencyTrendChart({
           {activePt && activeIdx !== null && (
             <g className="pointer-events-none">
               <line x1={activePt.x} x2={activePt.x} y1={padT} y2={baseY} stroke="var(--line2)" strokeDasharray="3 3" />
-              <circle cx={activePt.x} cy={activePt.y} r={4.8} fill={toneColor(tones[activeIdx])} stroke="var(--surface)" strokeWidth={2.2} />
+              {activePt.y !== null && (
+                <circle cx={activePt.x} cy={activePt.y} r={4.8} fill={toneColor(tones[activeIdx])} stroke="var(--surface)" strokeWidth={2.2} />
+              )}
             </g>
           )}
 
@@ -680,8 +736,8 @@ function LatencyTrendChart({
             style={{ left: `${Math.max(20, Math.min(78, (activePt.x / W) * 100))}%` }}
           >
             <div className="tnum flex items-center gap-1.5 font-semibold text-[var(--text)]">
-              <span>{activePt.t} · {activePt.v > 0 ? `${activePt.v} ms` : '—'}</span>
-              {activePt.v > 0 && (
+              <span>{activePt.t} · {activePt.v !== null && activePt.v > 0 ? `${activePt.v} ms` : '—'}</span>
+              {activePt.v !== null && activePt.v > 0 && (
                 <span style={{ color: activePt.v < elevatedThreshold ? 'var(--ok)' : 'var(--warn)' }}>
                   {activePt.v < elevatedThreshold ? smoothText : elevatedText}
                 </span>
@@ -692,7 +748,7 @@ function LatencyTrendChart({
                 <span className="size-[7px] shrink-0 rounded-full" style={{ background: activeFo.tone === 'bad' ? 'var(--lat-bad)' : 'var(--lat-high)' }} />
                 <span>{eventTipFmt(trFailoverWhy(activeFo.why, locale))}</span>
               </div>
-            ) : activePt.v > 0 ? (
+            ) : activePt.v !== null && activePt.v > 0 ? (
               <div className="tnum mt-0.5 text-[var(--muted)]">
                 {vsAvgFmt(`${activePt.v - avg >= 0 ? '+' : ''}${activePt.v - avg}`)}
               </div>
@@ -867,7 +923,7 @@ export default function Analysis() {
   const totalHours = Math.round((onlineSecs / 3600) * 10) / 10;
 
   const cnt = { locale, tabular: true, duration: 0.4, bounce: 0.1, stagger: 0.025, motionBlur: false, intro: false, fontSize: 24, fontWeight: 600 } as const;
-  const latVals = LAT24.map(d => d.v).filter(Boolean);
+  const latVals = LAT24.map(d => d.v).filter((v): v is number => v !== null && v > 0);
   const latMin = latVals.length ? Math.min(...latVals) : 0;
   const latAvg = latVals.length ? Math.round(latVals.reduce((a, b) => a + b, 0) / latVals.length) : 0;
   const latMax = latVals.length ? Math.max(...latVals) : 0;
