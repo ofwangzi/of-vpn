@@ -23,11 +23,24 @@ export interface UiSource {
   enabled: boolean; auto: boolean; allowInsecure: boolean; insecureCount: number; lastError: string | null;
 }
 export interface CfIp { ip: string; ms: number; mbps: number | null }
+export type TrafficPurpose = 'core' | 'telemetry' | 'errorReporting' | 'infrastructure' | 'unknown';
+export type TrafficConfidence = 'confirmed' | 'likely' | 'unknown';
+/** 本地只读流量情报分类（mirrors ofvpn_core::intel::TrafficIntel）。 */
+export interface TrafficIntel {
+  vendor: string;
+  purpose: TrafficPurpose;
+  confidence: TrafficConfidence;
+  mixedUse: boolean;
+  basisCode: string;
+  verifiedAt: string;
+}
 /** One live connection (mirrors ofvpn_client::ctl::UiConn). */
 export interface UiConn {
   id: string; host: string; dest: string; network: string; kind: string;
   process: string; processPath: string; chain: string; rule: string;
   up: number; down: number; age: number;
+  cageId?: string | null;
+  intel?: TrafficIntel;
 }
 /** Tail of the service log (mirrors ofvpn_client::ctl::UiLog). The client cannot read
  *  core-data\service.log itself, so the service hands over the tail. */
@@ -114,12 +127,61 @@ export interface Cage {
   egress: { node: string } | 'ispExit';
   /** 钉定的唯一出口 IP；null = 还没钉（首次探活通过时自动钉定） */
   pinnedIp: string | null;
+  /** 进程级绑定：只有跑在本笼 AppContainer 里的进程能连笼口；关掉就退回"同用户任意进程可达" */
+  processBound: boolean;
 }
 /** 笼的运行期状态（mirrors ofvpn_client::ctl::UiCage）。 */
 export interface UiCage {
   id: string; port: number | null;
   state: 'blocked' | 'open' | 'tripped' | 'unavailable' | string;
   reasonCode: string; exitIp: string | null; pinnedIp: string | null; egress: string | null; checkedAt: number | null;
+  observedHosts?: number;
+  unknownHosts?: number;
+}
+/** 笼内单条主机观测记录（mirrors ofvpn_client::ctl::UiObservedHost）。 */
+export interface UiObservedHost {
+  host: string;
+  firstSeen: number;
+  lastSeen: number;
+  hits: number;
+  upload: number;
+  download: number;
+  processes: string[];
+  intel: TrafficIntel;
+  acknowledged: boolean;
+}
+export interface CageSummary {
+  total: number;
+  core: number;
+  telemetry: number;
+  errorReporting: number;
+  infrastructure: number;
+  unknown: number;
+  unackedUnknown: number;
+}
+export interface CageDiagItem {
+  check: string;
+  status: 'ok' | 'warn' | 'unverified' | 'unknown' | string;
+  detailCode: string;
+  params: Record<string, string>;
+}
+export interface PrivacyGuideItem {
+  id: string;
+  setting: string;
+  purpose: TrafficPurpose;
+  descCode: string;
+  impactCode: string;
+  envSnippet: string | null;
+}
+export interface CageTelemetryReport {
+  cageId: string;
+  preset: string | null;
+  generatedAt: number;
+  summary: CageSummary;
+  hosts: UiObservedHost[];
+  diagnostics: CageDiagItem[];
+  privacyGuide: PrivacyGuideItem[];
+  redactedReport: Record<string, unknown>;
 }
 /** 启动器实际执行的命令与环境（mirrors ofvpn_client::ctl::Launched）。 */
 export interface Launched { program: string; args: string[]; env: [string, string][]; port: number }
@@ -247,6 +309,12 @@ export interface Api {
   setSettings(patch: Partial<Settings>): Promise<void>;
   /** 在笼里启动浏览器：入口指向笼的 loopback 端口。只接受 Chrome / Edge。 */
   launchCaged(id: string, spec: { kind: 'browser'; browser: 'chrome' | 'edge'; url?: string }): Promise<Launched>;
+  /** 读取单个笼的当次会话流量情报、未知连接发现与诚实诊断报告。 */
+  getCageTelemetry(id: string): Promise<CageTelemetryReport>;
+  /** 将指定笼内观测到的未知主机在本次会话中标为已知。 */
+  ackCageHost(id: string, host: string): Promise<void>;
+  /** 清空指定笼本次会话的内存观测记录。 */
+  clearCageTelemetry(id: string): Promise<void>;
   /** 配置方案: snapshot the current setup; `id` overwrites that profile (更新) */
   saveProfile(name: string, id?: string | null): Promise<void>;
   applyProfile(id: string): Promise<void>;

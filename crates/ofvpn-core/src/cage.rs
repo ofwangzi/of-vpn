@@ -38,8 +38,13 @@ pub enum CageEgress {
     IspExit,
 }
 
+/// AppContainer profile name of a cage: the identity the WFP layer binds the cage port to.
+/// Both the client (which creates the profile and launches the app inside it) and the service
+/// (which derives the SID and permits it on the cage port) compute it from the cage id alone.
+pub const APP_CONTAINER_PREFIX: &str = "ofvpn.cage.";
+
 /// A configured cage (persisted with the user's settings).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Cage {
     pub id: String,
@@ -49,6 +54,23 @@ pub struct Cage {
     /// The egress IP measured the first time the cage was opened. A different measurement
     /// trips the cage instead of letting the application see a new exit.
     pub pinned_ip: Option<IpAddr>,
+    /// 进程级绑定：只有跑在本笼 AppContainer 里的进程能连这个笼口（WFP 按容器 SID 放行），
+    /// 同一用户的其它进程一律拒绝。关掉它就退回"同用户任意进程可达"的第一期行为。
+    pub process_bound: bool,
+}
+
+impl Default for Cage {
+    fn default() -> Self {
+        Cage {
+            id: String::new(),
+            preset: None,
+            enabled: false,
+            egress: CageEgress::default(),
+            pinned_ip: None,
+            // 默认开：新建与升级上来的笼都按进程绑定。
+            process_bound: true,
+        }
+    }
 }
 
 /// A cage plus the loopback port picked for this start (never persisted).
@@ -64,6 +86,11 @@ pub fn inbound_tag(id: &str) -> String {
 
 pub fn outbound_tag(id: &str) -> String {
     format!("{OUT_PREFIX}{id}")
+}
+
+/// AppContainer profile name of cage `id` (see [`APP_CONTAINER_PREFIX`]).
+pub fn app_container_name(id: &str) -> String {
+    format!("{APP_CONTAINER_PREFIX}{id}")
 }
 
 pub fn is_inbound_tag(tag: &str) -> bool {
@@ -160,5 +187,17 @@ mod tests {
             let c = Cage { egress: CageEgress::Node(fake.into()), ..cage("a") };
             assert!(validate([&c]).is_err(), "{fake}");
         }
+    }
+
+    /// 进程级绑定默认开：升级上来的旧设置（没有这个字段）也必须按绑定处理。
+    #[test]
+    fn process_binding_defaults_to_on() {
+        let upgraded: Cage = serde_json::from_str(r#"{"id":"claude","enabled":true}"#).unwrap();
+        assert!(upgraded.process_bound, "旧设置缺字段时必须默认绑定");
+        assert!(Cage::default().process_bound);
+        let off: Cage = serde_json::from_str(r#"{"id":"claude","processBound":false}"#).unwrap();
+        assert!(!off.process_bound, "用户可以逐笼关掉");
+        assert_eq!(app_container_name("claude"), "ofvpn.cage.claude");
+        assert_eq!(app_container_name("a-b"), format!("{APP_CONTAINER_PREFIX}a-b"));
     }
 }

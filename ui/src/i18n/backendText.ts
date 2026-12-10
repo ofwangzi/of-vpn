@@ -90,6 +90,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   UPDATE_INSTALL_FAILED: 'Failed to launch installer. Download it manually from the Releases page.',
   OPEN_URL_FAILED: 'Could not open browser link. Please try again later.',
   CAGE_LAUNCH_FAILED: 'Could not launch this app inside the cage. Make sure the cage is connected and the browser or program is installed.',
+  NO_SUCH_CAGE: 'That cage no longer exists. Refresh and try again.',
   UNKNOWN: 'Something went wrong. Please try again.',
 };
 
