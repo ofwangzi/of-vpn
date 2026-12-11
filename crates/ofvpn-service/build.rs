@@ -41,7 +41,7 @@ fn main() {
     // Fall back to the legacy per-OS keys for the two targets that predate canonical naming;
     // any other target without a canonical line fails the build (fail-closed, never guess a hash).
     let exe_sha = exe_sha
-        .or_else(|| match (target_os.as_str(), arch) {
+        .or(match (target_os.as_str(), arch) {
             ("windows", "amd64") => legacy_win,
             ("linux", "amd64") => legacy_linux,
             _ => None,
