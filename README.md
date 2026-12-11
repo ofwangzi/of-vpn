@@ -85,6 +85,13 @@ English | [简体中文](README.zh-CN.md)
 
 > **Note:** Releases are signed for in-app auto-updates via Ed25519 and include GitHub Build Provenance Attestations, while the Windows `.exe` installer does not yet carry a commercial Authenticode certificate — Windows SmartScreen may show a warning on first install. You can verify any release installer with `SHA256SUMS.txt` or `gh attestation verify ofVPN_<version>_x64-setup.exe -R ofwangzi/of-vpn`.
 
+### System Requirements & Compatibility Notes
+
+- **OS / arch:** Windows 10/11, x64 only for now (Windows on ARM is tracked in issue #25). The minimum Windows 10 build has not been formally tested; Windows 10 21H2 or newer is recommended, and older builds may see degraded window materials (Mica/Fluent) or AppContainer/WFP behavior differences.
+- **Administrator rights required:** the installer is per-machine and installs into `Program Files\ofVPN` (custom install directories via `/D=` are not supported). This is deliberate — the LocalSystem service must run from a directory only administrators can write to. Machines without admin rights (some corporate/school PCs) cannot install ofVPN.
+- **WebView2:** the installer uses the download bootstrapper, so first install needs network access if the WebView2 runtime is not already present (Windows 11 ships it; most Windows 10 installs have it via Edge). Fully offline first installs are not supported yet.
+- **Window size:** the UI minimum window is 980×640; on small laptop screens with 150% display scaling it may fill most of the screen.
+
 ## Repository Layout
 
 ```text
