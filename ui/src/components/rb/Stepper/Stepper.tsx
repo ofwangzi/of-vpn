@@ -85,7 +85,7 @@ const THEMES: Record<'dark' | 'light', Record<string, string>> = {
     '--stepper-ink': '#1D1D1F',
     '--stepper-muted': 'rgba(29, 29, 31, 0.56)',
     '--stepper-faint': 'rgba(24, 24, 27, 0.16)',
-    '--stepper-solid': '#3B82C4',
+    '--stepper-solid': '#2E6FA9',
     '--stepper-solid-ink': '#FFFFFF',
     '--stepper-hover': 'brightness(0.97)',
     '--stepper-hover-fill': 'rgba(24, 24, 27, 0.04)',

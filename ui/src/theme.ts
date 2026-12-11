@@ -26,9 +26,9 @@ const PALETTE: Record<'apple' | 'win11', Record<Mode, Tok>> = {
     light: {
       bg: '#F5F5F7', sidebar: '#ECEEF2', surface: '#FFFFFF', elevated: '#FFFFFF',
       text: '#1D1D1F', muted: '#5C5C62', faint: '#6E6E74',
-      accent: '#3B82C4', accentInk: '#FFFFFF',
+      accent: '#2E6FA9', accentInk: '#FFFFFF',
       ok: '#2B7550', bad: '#AE3C38', warn: '#9E601D', info: '#26649E',
-      track: '#D6D8DF', trackOn: '#3B82C4', line: 'rgba(29,29,31,0.08)',
+      track: '#D6D8DF', trackOn: '#2E6FA9', line: 'rgba(29,29,31,0.08)',
     },
     dark: {
       bg: '#161618', sidebar: '#1C1C1E', surface: '#202023', elevated: '#2C2C30',
