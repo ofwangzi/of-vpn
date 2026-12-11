@@ -117,7 +117,7 @@ export function DownBanner({ compact = false }: { compact?: boolean }) {
   return (
     <div data-testid="down-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'flex-wrap px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
-      <div className="min-w-0 flex-1 leading-snug">
+      <div className="min-w-0 flex-1 leading-snug" data-selectable>
         <div className="font-semibold">{protectedMode ? tr('banner.downProtectedTitle') : tr('banner.downProxyTitle')}</div>
         <p className="mt-[4px] text-[length:var(--fs-caption)] text-[var(--text)]">{protectedMode ? tr('banner.downProtectedDesc') : tr('banner.downProxyDesc')}</p>
       </div>
@@ -151,7 +151,7 @@ export function ProtectionBanner({ compact = false }: { compact?: boolean }) {
   return (
     <div className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1" data-selectable>
         <div className="font-semibold">{tr('banner.protLostTitle')}</div>
         <div className="mt-0.5 text-[var(--text)] opacity-80">{tr('banner.protLostDesc')}</div>
       </div>
@@ -169,7 +169,7 @@ export function ProxyDriftBanner({ compact = false }: { compact?: boolean }) {
   return (
     <div data-testid="proxy-drift" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1" data-selectable>
         <div className="font-semibold text-[var(--warn)]">{tr('banner.driftTitle')}</div>
         {!compact && <div className="mt-0.5 text-[var(--text)] opacity-80">{tr('banner.driftDesc')}</div>}
       </div>
