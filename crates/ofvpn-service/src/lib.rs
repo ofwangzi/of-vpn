@@ -27,9 +27,9 @@ pub mod wfp;
 #[cfg(windows)]
 pub mod winsvc;
 
-/// sha256 of the pinned sing-box executable for this platform (from scripts/assets.lock).
-pub const PINNED_EXE_SHA256: &str =
-    if cfg!(windows) { env!("OFVPN_CORE_EXE_SHA256_WINDOWS") } else { env!("OFVPN_CORE_EXE_SHA256_LINUX") };
+/// sha256 of the pinned sing-box executable for this target OS+arch (from scripts/assets.lock,
+/// selected in build.rs via CARGO_CFG_TARGET_OS/ARCH).
+pub const PINNED_EXE_SHA256: &str = env!("OFVPN_CORE_EXE_SHA256");
 pub const PINNED_CORE_VERSION: &str = env!("OFVPN_CORE_PINNED_VERSION");
 pub const SERVICE_NAME: &str = "ofVPNCore";
 

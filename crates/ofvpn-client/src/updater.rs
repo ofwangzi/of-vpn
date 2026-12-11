@@ -274,8 +274,18 @@ pub fn verify_file_digest(path: &Path, expected_sha256: &str, expected_size: u64
     verify_open_file_digest(&mut f, path, expected_sha256, expected_size)
 }
 
+/// Installer asset arch suffix for this build target, matching the NSIS bundle naming
+/// (`ofVPN_<version>_<arch>-setup.exe`). Unknown arches fall back to x64 so existing
+/// x64 installs keep updating exactly as before.
+pub fn installer_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "x64",
+    }
+}
+
 pub fn installer_filename(version: &str) -> String {
-    format!("ofVPN_{version}_x64-setup.exe")
+    format!("ofVPN_{version}_{}-setup.exe", installer_arch())
 }
 
 /// 下载并校验安装包；若本地已存在同版本且摘要完全匹配的包则直接复用。
@@ -579,6 +589,16 @@ mod tests {
         drop(locked);
         assert!(std::fs::OpenOptions::new().write(true).open(&path).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_filename_carries_target_arch() {
+        let name = installer_filename("9.9.9");
+        assert_eq!(name, format!("ofVPN_9.9.9_{}-setup.exe", installer_arch()));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(name, "ofVPN_9.9.9_x64-setup.exe");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(name, "ofVPN_9.9.9_arm64-setup.exe");
     }
 
     #[test]
