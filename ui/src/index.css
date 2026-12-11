@@ -149,11 +149,14 @@ html:not([data-style="win11"]).theme-light {
   --btn-glass-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.96), inset 0 0 0 0.5px rgba(29, 29, 31, 0.10), 0 1px 3px rgba(29, 29, 31, 0.055);
   --btn-accent-sheen: none;
   --btn-accent-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.36), inset 0 0 0 0.5px rgba(255, 255, 255, 0.16), 0 2px 8px -3px color-mix(in srgb, var(--accent) 44%, transparent);
-  /* Apple Liquid Glass 浅色清透令牌（仅功能层，内容层保持纯白实底） */
-  --glass-bg: rgba(255, 255, 255, 0.14);
-  --glass-bg-card: rgba(255, 255, 255, 0.64);
-  --glass-bg-tray: rgba(255, 255, 255, 0.68);
-  --glass-bg-modal: rgba(255, 255, 255, 0.78);
+  /* Apple Liquid Glass 浅色清透令牌（仅功能层，内容层保持纯白实底）。
+     不透明度下限（#34）：承托文字的玻璃表面不低于 0.52，避免复杂/高亮桌面背景
+     把正文对比度拉到 AA 以下；需要更透时走「降低透明度」开关的反向不适用，
+     这里的下限是默认态的可读性保底。 */
+  --glass-bg: rgba(255, 255, 255, 0.52);
+  --glass-bg-card: rgba(255, 255, 255, 0.72);
+  --glass-bg-tray: rgba(255, 255, 255, 0.76);
+  --glass-bg-modal: rgba(255, 255, 255, 0.85);
   --glass-bg-lens: rgba(255, 255, 255, 0.28);
   --glass-border: rgba(255, 255, 255, 0.56);
   --glass-sheen: rgba(255, 255, 255, 0.85);
@@ -221,10 +224,10 @@ html:not([data-style="win11"]).theme-dark {
   --btn-accent-sheen: none;
   --btn-accent-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.32), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12), 0 2px 10px -3px rgba(0, 0, 0, 0.42);
   /* Apple 深色烟熏玻璃：彻底去发光，仅保留极克制 45° 定向微反光 */
-  --glass-bg: rgba(34, 34, 38, 0.64);
-  --glass-bg-card: rgba(34, 34, 38, 0.72);
-  --glass-bg-tray: rgba(30, 30, 34, 0.78);
-  --glass-bg-modal: rgba(32, 32, 36, 0.84);
+  --glass-bg: rgba(34, 34, 38, 0.68);
+  --glass-bg-card: rgba(34, 34, 38, 0.76);
+  --glass-bg-tray: rgba(30, 30, 34, 0.82);
+  --glass-bg-modal: rgba(32, 32, 36, 0.88);
   /* 拖动瞬态液态透镜：真清透低浑浊 + 极细冷暖棱镜折射边，绝不发灰厚重 */
   --glass-bg-lens: rgba(255, 255, 255, 0.055);
   --glass-border: rgba(255, 255, 255, 0.075);
@@ -1182,6 +1185,14 @@ html[data-reduced-transparency="true"] .glass-toast [role=status] {
   background: var(--elevated) !important;
 }
 @media (prefers-reduced-transparency: reduce) {
+  html:not([data-reduced-transparency="false"]) :is(.glass-surface, .glass-surface-card, .tray-glass-bg, .apple-sidebar-glass, .apple-caption-glass, .dialog-panel, .glass-toast [role=status]) {
+    background: color-mix(in srgb, var(--surface) 97%, transparent);
+    backdrop-filter: none !important; -webkit-backdrop-filter: none !important;
+  }
+}
+/* 系统要求更高对比度时，玻璃表面按降低透明度同等处理（#34）。
+   Windows 对比度主题走 forced-colors，此处覆盖 macOS/浏览器侧偏好。 */
+@media (prefers-contrast: more) {
   html:not([data-reduced-transparency="false"]) :is(.glass-surface, .glass-surface-card, .tray-glass-bg, .apple-sidebar-glass, .apple-caption-glass, .dialog-panel, .glass-toast [role=status]) {
     background: color-mix(in srgb, var(--surface) 97%, transparent);
     backdrop-filter: none !important; -webkit-backdrop-filter: none !important;
