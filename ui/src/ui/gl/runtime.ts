@@ -15,7 +15,7 @@ interface GlassTokens {
 
 const TOKENS: Record<GlassThemeName, GlassTokens> = {
   light: {
-    surface: '#FFFFFF', track: '#D6D8DF', accent: '#3B82C4', accentInk: '#FFFFFF',
+    surface: '#FFFFFF', track: '#D6D8DF', accent: '#2E6FA9', accentInk: '#FFFFFF',
     frostCenter: '#FFFFFF', frostEdge: '#E8EBF0', text: '#1D1D1F', textMuted: '#5C5C62',
     segTrack: 'rgba(29, 29, 31, 0.082)', segFrostCenter: '#FFFFFF', segFrostEdge: '#EEF0F4',
   },
