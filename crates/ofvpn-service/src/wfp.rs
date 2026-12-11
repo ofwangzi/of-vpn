@@ -24,6 +24,12 @@ const PROVIDER_KEY: GUID = GUID::from_u128(0x6f8c1d2a_4b3e_4c71_9a0e_0f5e1d7c2b1
 /// {6f8c1d2a-4b3e-4c71-9a0e-0f5e1d7c2b11}
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x6f8c1d2a_4b3e_4c71_9a0e_0f5e1d7c2b11);
 
+/// 注册表中记录本服务托管 AppContainer 环回豁免 SID 的值名（位于服务 Parameters 键下，仅 SYSTEM+Administrators 可写）。
+const LOOPBACK_EXEMPT_REG_KEY: &str = r"SYSTEM\CurrentControlSet\Services\ofVPNCore\Parameters";
+const LOOPBACK_EXEMPT_REG_VALUE: &str = "LoopbackExemptSids";
+/// 防止异常注册表内容无限膨胀的安全上限。
+const MAX_PERSISTED_LOOPBACK_SIDS: usize = ofvpn_core::cage::MAX_CAGES * 4;
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -36,11 +42,19 @@ fn check(code: u32, what: &str) -> Result<(), String> {
     }
 }
 
+struct OwnedFilters {
+    ids: Vec<u64>,
+    pkg_sids: Vec<Vec<u8>>,
+    has_kill_switch: bool,
+}
+
 pub struct Wfp {
     engine: HANDLE,
     filters: Vec<u64>,
     /// 本服务已登记到系统 AppContainer 环回豁免列表的容器 SID（规范二进制字节）。
     managed_loopback_sids: Vec<Vec<u8>>,
+    /// 持久化过滤器中是否包含整机断网保护（`fwplan::BLOCK_ALL`），用于区分全隧道 Kill Switch 与仅端口 guard。
+    has_kill_switch: bool,
 }
 
 // The engine handle is an opaque RPC binding usable from any thread; all access goes through
@@ -60,7 +74,7 @@ impl Wfp {
         let mut engine: HANDLE = null_mut();
         // SAFETY: valid pointers for the duration of the call.
         check(unsafe { FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut engine) }, "FwpmEngineOpen0")?;
-        let mut w = Wfp { engine, filters: Vec::new(), managed_loopback_sids: Vec::new() };
+        let mut w = Wfp { engine, filters: Vec::new(), managed_loopback_sids: Vec::new(), has_kill_switch: false };
         w.txn(|| {
             let mut service_name = wide(crate::SERVICE_NAME);
             let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
@@ -90,13 +104,14 @@ impl Wfp {
             }
             Ok(())
         })?;
-        let (filters, pkg_sids) = w.txn(|| w.owned_filters())?;
-        w.filters = filters;
-        w.managed_loopback_sids = pkg_sids;
+        let owned = w.txn(|| w.owned_filters())?;
+        w.filters = owned.ids;
+        w.managed_loopback_sids = merge_sid_lists(&owned.pkg_sids, &load_persisted_loopback_sids());
+        w.has_kill_switch = owned.has_kill_switch;
         Ok(w)
     }
 
-    fn owned_filters(&self) -> Result<(Vec<u64>, Vec<Vec<u8>>), String> {
+    fn owned_filters(&self) -> Result<OwnedFilters, String> {
         struct EnumHandle(HANDLE, HANDLE);
         impl Drop for EnumHandle {
             fn drop(&mut self) {
@@ -111,6 +126,8 @@ impl Wfp {
         let _enumeration = EnumHandle(self.engine, handle);
         let mut ids = Vec::new();
         let mut pkg_sids = Vec::new();
+        let mut has_ks = false;
+        let ks_name = wide(crate::fwplan::BLOCK_ALL);
         loop {
             let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
             let mut count = 0;
@@ -129,6 +146,9 @@ impl Wfp {
                         && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
                         && same_guid(&f.subLayerKey, &SUBLAYER_KEY) {
                         ids.push(f.filterId);
+                        if !has_ks && wide_eq(f.displayData.name, &ks_name) {
+                            has_ks = true;
+                        }
                         if f.numFilterConditions > 0 && !f.filterCondition.is_null() {
                             // SAFETY: 过滤器条目包含 numFilterConditions 个连续条件结构。
                             let conds = unsafe { std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize) };
@@ -155,11 +175,21 @@ impl Wfp {
                 break;
             }
         }
-        Ok((ids, pkg_sids))
+        Ok(OwnedFilters { ids, pkg_sids, has_kill_switch: has_ks })
     }
 
-    pub fn has_persisted_filters() -> Result<bool, String> {
-        Ok(!Self::open()?.filters.is_empty())
+    /// 持久化过滤器中是否包含全量断网保护（`BLOCK_ALL`），避免仅系统代理模式的端口 guard 在崩溃重启后误触发整机断网。
+    pub fn has_persisted_kill_switch() -> Result<bool, String> {
+        Ok(Self::open()?.has_kill_switch)
+    }
+
+    /// 服务重启且不存在 `protect.json` 与 Kill Switch 时，清理无主的旧端口 guard 及残留的环回豁免。
+    pub fn clear_orphaned_guards() -> Result<(), String> {
+        let mut w = Self::open()?;
+        if (!w.filters.is_empty() || !w.managed_loopback_sids.is_empty()) && !w.has_kill_switch {
+            w.clear()?;
+        }
+        Ok(())
     }
 
     /// Installer recovery path, including when the service is already stopped. Only our
@@ -208,34 +238,35 @@ impl Wfp {
         let added_sids: Vec<Vec<u8>> =
             desired_sids.iter().filter(|s| !self.managed_loopback_sids.contains(s)).cloned().collect();
         if !added_sids.is_empty() {
-            sync_loopback_exemptions(&[], &added_sids)?;
+            // 先写后改（Write-Ahead）：即使在登记环回豁免与提交 WFP 事务之间发生崩溃，重启后也能按清单补清。
+            let ahead = merge_sid_lists(&self.managed_loopback_sids, &added_sids);
+            save_persisted_loopback_sids(&ahead);
+            if let Err(e) = sync_loopback_exemptions(&[], &added_sids) {
+                save_persisted_loopback_sids(&self.managed_loopback_sids);
+                return Err(e);
+            }
         }
         let result = self.txn(|| {
-            let (old, persisted_sids) = self.owned_filters()?;
-            self.delete(&old)?;
+            let owned = self.owned_filters()?;
+            self.delete(&owned.ids)?;
             let mut ids = Vec::new();
             for r in &plan.rules {
                 for layer in layers(r.family).into_iter().take(if r.connect_only { 1 } else { 2 }) {
                     ids.push(add_filter(self.engine, layer, r)?);
                 }
             }
-            Ok((ids, persisted_sids))
+            Ok((ids, owned.pkg_sids))
         });
         let (new, persisted_sids) = match result {
             Ok(v) => v,
             Err(e) => {
-                if !added_sids.is_empty() {
-                    let _ = sync_loopback_exemptions(&added_sids, &[]);
+                if !added_sids.is_empty() && sync_loopback_exemptions(&added_sids, &[]).is_ok() {
+                    save_persisted_loopback_sids(&self.managed_loopback_sids);
                 }
                 return Err(e);
             }
         };
-        let mut previously_managed = self.managed_loopback_sids.clone();
-        for sid in persisted_sids {
-            if !previously_managed.contains(&sid) {
-                previously_managed.push(sid);
-            }
-        }
+        let mut previously_managed = merge_sid_lists(&self.managed_loopback_sids, &persisted_sids);
         let stale: Vec<Vec<u8>> =
             previously_managed.iter().filter(|s| !desired_sids.contains(s)).cloned().collect();
         if !stale.is_empty() {
@@ -253,31 +284,36 @@ impl Wfp {
         } else {
             self.managed_loopback_sids = desired_sids;
         }
+        save_persisted_loopback_sids(&self.managed_loopback_sids);
         self.filters = new;
+        self.has_kill_switch = plan.is_kill_switch();
         Ok(())
     }
 
     /// Removes our filters explicitly; a failed transaction keeps the previous set intact.
     pub fn clear(&mut self) -> Result<(), String> {
         let persisted_sids = self.txn(|| {
-            let (ids, pkg_sids) = self.owned_filters()?;
-            self.delete(&ids)?;
-            Ok(pkg_sids)
+            let owned = self.owned_filters()?;
+            self.delete(&owned.ids)?;
+            Ok(owned.pkg_sids)
         })?;
         self.filters.clear();
-        let mut to_remove = self.managed_loopback_sids.clone();
-        for sid in persisted_sids {
-            if !to_remove.contains(&sid) {
-                to_remove.push(sid);
-            }
-        }
+        self.has_kill_switch = false;
+        let to_remove = merge_sid_lists(
+            &merge_sid_lists(&self.managed_loopback_sids, &persisted_sids),
+            &load_persisted_loopback_sids(),
+        );
         if !to_remove.is_empty() {
             if let Err(e) = sync_loopback_exemptions(&to_remove, &[]) {
                 log::warn!("failed to clear AppContainer loopback exemptions: {e}");
                 self.managed_loopback_sids = to_remove;
+                save_persisted_loopback_sids(&self.managed_loopback_sids);
             } else {
                 self.managed_loopback_sids.clear();
+                save_persisted_loopback_sids(&[]);
             }
+        } else {
+            save_persisted_loopback_sids(&[]);
         }
         Ok(())
     }
@@ -285,6 +321,24 @@ impl Wfp {
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+/// 比较 NUL 结尾的 Win32 UTF-16 指针与已知带 NUL 结尾的宽切片是否完全一致。
+fn wide_eq(ptr: *const u16, expected_nul: &[u16]) -> bool {
+    if ptr.is_null() || expected_nul.is_empty() {
+        return false;
+    }
+    for (i, &want) in expected_nul.iter().enumerate() {
+        // SAFETY: 只要前一项不为 0，NUL 结尾字符串就仍可安全读取下一项。
+        let got = unsafe { *ptr.add(i) };
+        if got != want {
+            return false;
+        }
+        if want == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 impl Drop for Wfp {
@@ -322,7 +376,7 @@ mod tests {
         let mut recovered = Wfp::open().unwrap();
         assert!(!recovered.filters.is_empty());
         recovered.clear().unwrap();
-        assert!(recovered.owned_filters().unwrap().0.is_empty());
+        assert!(recovered.owned_filters().unwrap().ids.is_empty());
         Wfp::uninstall().unwrap();
     }
 
@@ -372,6 +426,137 @@ mod tests {
         );
         assert!(changed);
         assert_eq!(cleared, vec![third_party]);
+    }
+
+    #[test]
+    fn wide_eq_matches_exact_nul_terminated_filter_names() {
+        let block = wide(crate::fwplan::BLOCK_ALL);
+        let guard = wide(crate::fwplan::NAME_CAGE_BLOCK);
+        assert!(wide_eq(block.as_ptr(), &block));
+        assert!(!wide_eq(guard.as_ptr(), &block));
+        assert!(!wide_eq(null(), &block));
+    }
+
+    #[test]
+    fn persisted_loopback_sid_codec_round_trips_dedups_and_ignores_corrupt_entries() {
+        let sid_a = vec![1u8, 2, 0xab, 0xcd];
+        let sid_b = vec![0x10, 0x20, 0x30];
+        let encoded = encode_sid_list(&[sid_a.clone(), sid_b.clone(), sid_a.clone()]);
+        assert_eq!(encoded, "0102abcd,102030");
+        assert_eq!(decode_sid_list(&encoded), vec![sid_a.clone(), sid_b.clone()]);
+        // 非法 hex、空项与重复项不得破坏正常条目
+        assert_eq!(decode_sid_list(" ,0102abcd,not-hex,102030,0102ABCD,"), vec![sid_a.clone(), sid_b.clone()]);
+        assert_eq!(
+            merge_sid_lists(std::slice::from_ref(&sid_a), &[sid_a.clone(), sid_b.clone()]),
+            vec![sid_a, sid_b]
+        );
+    }
+}
+
+/// 合并两份 SID 字节列表并保序去重。
+fn merge_sid_lists(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for sid in a.iter().chain(b.iter()) {
+        if !sid.is_empty() && !out.contains(sid) {
+            out.push(sid.clone());
+        }
+    }
+    out
+}
+
+/// 将 SID 字节列表编码为逗号分隔的小写十六进制字符串（写入受 SYSTEM+Admins 保护的服务参数注册表）。
+fn encode_sid_list(sids: &[Vec<u8>]) -> String {
+    let mut seen: Vec<&[u8]> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    for sid in sids {
+        if sid.is_empty() || seen.contains(&sid.as_slice()) {
+            continue;
+        }
+        seen.push(sid.as_slice());
+        parts.push(hex::encode(sid));
+        if parts.len() >= MAX_PERSISTED_LOOPBACK_SIDS {
+            break;
+        }
+    }
+    parts.join(",")
+}
+
+/// 解析注册表中持久化的 SID 十六进制列表，自动跳过损坏或重复条目并限制上限。
+fn decode_sid_list(raw: &str) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(bytes) = hex::decode(trimmed) else {
+            continue;
+        };
+        if !bytes.is_empty() && !out.contains(&bytes) {
+            out.push(bytes);
+            if out.len() >= MAX_PERSISTED_LOOPBACK_SIDS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 读取服务参数注册表中持久化的受管环回豁免 SID 清单；缺失或无法访问时返回空。
+fn load_persisted_loopback_sids() -> Vec<Vec<u8>> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    let key = wide(LOOPBACK_EXEMPT_REG_KEY);
+    let val = wide(LOOPBACK_EXEMPT_REG_VALUE);
+    // SAFETY: key / val 以 NUL 结尾，buf 容量至少 len 字节。
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+        )
+    };
+    if rc != ERROR_SUCCESS || len < 2 {
+        return Vec::new();
+    }
+    let n = (len as usize / 2).saturating_sub(1);
+    decode_sid_list(&String::from_utf16_lossy(&buf[..n]))
+}
+
+/// 将受管环回豁免 SID 清单写入服务参数注册表；为空时删除该注册表值。
+fn save_persisted_loopback_sids(sids: &[Vec<u8>]) {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_SZ};
+    let key = wide(LOOPBACK_EXEMPT_REG_KEY);
+    let val = wide(LOOPBACK_EXEMPT_REG_VALUE);
+    if sids.is_empty() {
+        // SAFETY: key / val 以 NUL 结尾。
+        let rc = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr()) };
+        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+            log::warn!("failed to clear persisted loopback exemption SID list: {rc}");
+        }
+        return;
+    }
+    let data = wide(&encode_sid_list(sids));
+    // SAFETY: key / val / data 以 NUL 结尾，长度按字节计。
+    let rc = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            val.as_ptr(),
+            REG_SZ,
+            data.as_ptr() as *const c_void,
+            (data.len() * 2) as u32,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        log::warn!("failed to persist loopback exemption SID list: {rc}");
     }
 }
 

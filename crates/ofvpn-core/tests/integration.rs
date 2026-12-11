@@ -1490,8 +1490,9 @@ fn cage_starts_blocked_and_owns_its_traffic_end_to_end() {
     assert_eq!(rules[3], json!({ "inbound": ["cage-in-claude"], "protocol": "dns", "outbound": "cage-out-claude" }));
     assert_eq!(rules[4], json!({ "inbound": ["cage-in-claude"], "outbound": "cage-out-claude" }));
     assert_eq!(rules[5], json!({ "inbound": [TAG_PROBE_IN], "ip_version": 6, "action": "reject" }));
-    assert_eq!(rules[6], json!({ "inbound": [TAG_PROBE_IN], "outbound": TAG_PROBE }));
-    for rule in rules.iter().skip(1).take(6) {
+    assert_eq!(rules[6], json!({ "inbound": [TAG_PROBE_IN], "protocol": "quic", "action": "reject" }));
+    assert_eq!(rules[7], json!({ "inbound": [TAG_PROBE_IN], "outbound": TAG_PROBE }));
+    for rule in rules.iter().skip(1).take(7) {
         assert_ne!(rule["outbound"], "direct", "{rule}");
     }
     if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
@@ -1514,6 +1515,14 @@ fn cage_with_unavailable_egress_stays_blocked() {
     let sel = outbound_of(&g.config, "cage-out-claude");
     assert_eq!(sel["outbounds"], json!([TAG_BLOCK]));
     assert_eq!(sel["default"], TAG_BLOCK);
+    if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("cage-unavailable.json"),
+            serde_json::to_vec_pretty(&g.config).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -1535,6 +1544,52 @@ fn cage_can_pin_the_global_fixed_exit() {
     let g = generate(&r.nodes, &o).unwrap();
     assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
     assert_eq!(outbound_of(&g.config, "cage-out-claude")["outbounds"], json!(["isp-exit", TAG_BLOCK]));
+    if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("cage-isp.json"),
+            serde_json::to_vec_pretty(&g.config).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// 仅系统代理模式 + 多笼并行（分别指向独立节点与全局固定出口）必须通过全部审计并被官方 sing-box 接受。
+#[test]
+fn cage_proxy_only_with_multiple_cages_validates() {
+    use ofvpn_core::cage::{CageEgress, TAG_BLOCK, TAG_PROBE};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let egress = r.nodes[0].name.clone();
+    let mut o = opts("1.14.7");
+    o.tun = false;
+    o.mixed_port = Some(17890);
+    o.isp_exit = Some(IspExit {
+        enabled: true,
+        scope: "all".into(),
+        protocol: "socks".into(),
+        server: "203.0.113.50".into(),
+        port: 1080,
+        ..Default::default()
+    });
+    o.cages = vec![
+        cage_instance("claude", CageEgress::IspExit, 24001),
+        cage_instance("codex", CageEgress::Node(egress.clone()), 24003),
+    ];
+    o.cage_probe_port = Some(24002);
+    let g = generate(&r.nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    assert_eq!(outbound_of(&g.config, "cage-out-claude")["outbounds"], json!(["isp-exit", TAG_BLOCK]));
+    assert_eq!(outbound_of(&g.config, "cage-out-codex")["outbounds"], json!([egress, TAG_BLOCK]));
+    assert_eq!(outbound_of(&g.config, TAG_PROBE)["outbounds"], json!(["isp-exit", egress]));
+    if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("cage-proxy-multi.json"),
+            serde_json::to_vec_pretty(&g.config).unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -1579,7 +1634,7 @@ fn cage_tampering_is_rejected_by_the_audit() {
     let mut late = base.clone();
     {
         let rules = late["route"]["rules"].as_array_mut().unwrap();
-        let cage_rules: Vec<serde_json::Value> = rules.drain(1..7).collect();
+        let cage_rules: Vec<serde_json::Value> = rules.drain(1..8).collect();
         rules.extend(cage_rules);
     }
     assert!(audit(&late).iter().any(|e| e.contains("must precede every non-cage rule")), "{:?}", audit(&late));
@@ -1667,4 +1722,39 @@ fn cage_shape_gaps_are_rejected_by_the_audit() {
     let mut orphan_probe = base.clone();
     orphan_probe["outbounds"].as_array_mut().unwrap().retain(|o| o["tag"] != TAG_PROBE);
     assert!(audit(&orphan_probe).iter().any(|e| e.contains("cage-probe-in has no cage-probe outbound")), "{:?}", audit(&orphan_probe));
+
+    // P0-1 回归：笼出口绝不能指向 auto/proxy 等 selector/urltest 组，不能与主 mixed 代理撞端口，
+    // 且单字符串形式的 inbound 规则也不能绕过笼规则顺序审计。
+    for group in ["auto", "proxy"] {
+        let dynamic_egress = mutate_outbound(&base, "cage-out-claude", |ob| ob["outbounds"] = json!([group, ofvpn_core::cage::TAG_BLOCK]));
+        assert!(
+            audit(&dynamic_egress).iter().any(|e| e.contains("must be a concrete outbound")),
+            "{group}: {:?}",
+            audit(&dynamic_egress)
+        );
+    }
+    let mut collides_main = base.clone();
+    collides_main["inbounds"].as_array_mut().unwrap().push(json!({
+        "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890
+    }));
+    for i in collides_main["inbounds"].as_array_mut().unwrap() {
+        if i["tag"] == "cage-in-claude" {
+            i["listen_port"] = json!(17890);
+        }
+    }
+    assert!(
+        audit(&collides_main).iter().any(|e| e.contains("reuses port 17890")),
+        "{:?}",
+        audit(&collides_main)
+    );
+    let mut string_inbound_late = base.clone();
+    string_inbound_late["route"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "inbound": "cage-in-claude", "action": "reject" }));
+    assert!(
+        audit(&string_inbound_late).iter().any(|e| e.contains("must precede every non-cage rule")),
+        "{:?}",
+        audit(&string_inbound_late)
+    );
 }

@@ -424,7 +424,7 @@ export default function Nodes() {
                 data-picked={selectedId === popBase.id ? 'true' : undefined}
                 onClick={() => { if (!popBase.skipped) setNodeId(popBase.id); setPopAnchor(null); triggerRefs.current[popAnchor.baseName]?.focus(); }}
                 style={useGlPopup ? { ['--gl-i' as string]: 0 } : undefined}
-                className={`${useGlPopup ? 'gl-menu-item' : ''} flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-ctrl)] px-2.5 py-2 text-left transition-colors duration-120 hover:bg-[var(--hover)] ${
+                className={`${useGlPopup ? 'gl-menu-item' : ''} flex w-full cursor-pointer items-center justify-between gap-2 ${win11 ? 'rounded-[4px]' : 'rounded-[7px]'} px-2.5 py-2 text-left transition-colors duration-120 hover:bg-[var(--hover)] ${
                   selectedId === popBase.id ? 'bg-[var(--accent-soft)]' : ''
                 }`}
               >
@@ -449,7 +449,7 @@ export default function Nodes() {
                     data-testid="node-copy"
                     data-node-id={c.id}
                     style={useGlPopup ? { ['--gl-i' as string]: Math.min(ci + 1, 6) } : undefined}
-                    className={`${useGlPopup ? 'gl-menu-item' : ''} flex items-center justify-between gap-2 rounded-[var(--r-ctrl)] pr-1.5 transition-colors duration-120 hover:bg-[var(--hover)] ${
+                    className={`${useGlPopup ? 'gl-menu-item' : ''} flex items-center justify-between gap-2 ${win11 ? 'rounded-[4px]' : 'rounded-[7px]'} pr-1.5 transition-colors duration-120 hover:bg-[var(--hover)] ${
                       picked ? 'bg-[var(--accent-soft)]' : ''
                     }`}
                   >

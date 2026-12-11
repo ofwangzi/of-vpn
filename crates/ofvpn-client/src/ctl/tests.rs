@@ -4334,5 +4334,152 @@ fn cage_telemetry_classifies_hosts_tracks_unknowns_and_redacts_report() {
     assert_eq!(ui_after.observed_hosts, 0);
     assert_eq!(ui_after.unknown_hosts, 0);
     assert!(ctl.cage_telemetry("nope").is_err());
+
+    // P1-3 回归：断开连接切换纪元期间，锁外延迟返回的旧连接结果不得污染已重置的观测表。
+    let (in_req_tx, in_req_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let in_req_tx = std::sync::Mutex::new(Some(in_req_tx));
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let slow_api = NodeTestApi::new(move |request| {
+        if request.starts_with("GET /connections ") {
+            if let Some(tx) = in_req_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            (
+                200,
+                json!({
+                    "connections": [{
+                        "id": "stale-1",
+                        "upload": 100,
+                        "download": 200,
+                        "chains": ["isp-exit", "cage-out-claude"],
+                        "metadata": { "network": "tcp", "type": "socks", "host": "stale-session.example.invalid", "destinationPort": "443" }
+                    }]
+                })
+                .to_string(),
+            )
+        } else {
+            (200, "{}".into())
+        }
+    });
+    slow_api.attach(&ctl);
+    let ctl_bg = ctl.clone();
+    let worker = std::thread::spawn(move || ctl_bg.cage_telemetry("claude"));
+    in_req_rx.recv_timeout(Duration::from_secs(5)).expect("telemetry reached clash /connections");
+    // 模拟在 HTTP 返回前用户断开并推进了连接纪元
+    {
+        let mut g = ctl.lock();
+        g.conn = "off".into();
+        g.gen += 1;
+        g.clash = None;
+        g.cage_telemetry.clear();
+    }
+    let _ = release_tx.send(());
+    let report = worker.join().unwrap().unwrap();
+    assert_eq!(report.summary.total, 0, "旧纪元的延迟连接列表绝不能写回断开后的会话");
+    assert_eq!(ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap().observed_hosts, 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// P0-B 回归：休眠唤醒或网卡切换且 IPv6 可用性未变时，已启用的隔离环境必须立刻封回 `cage-block`、
+/// 切断存量连接并唤醒探活线程，不允许保留最长 20 秒的漂移放行窗口。
+#[test]
+fn network_resume_reseals_enabled_cages_and_wakes_probe() {
+    let d = tmp("cage-resume-reseal");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.net_resume_debounce = Duration::ZERO;
+    ctl.set_ipv6_probe(|| false);
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /connections ") {
+            (200, r#"{"connections":[{"id":"resume-conn-1","chains":["isp-exit","cage-out-claude"]}]}"#.into())
+        } else {
+            (200, "{}".into())
+        }
+    });
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": "203.0.113.42"
+    }]}))
+    .unwrap();
+    api.attach(&ctl);
+    {
+        let mut g = ctl.lock();
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
+        g.cage_kick = false;
+        g.cage_runtime.insert(
+            "claude".into(),
+            cages::CageRuntime {
+                state: "open".into(),
+                reason_code: String::new(),
+                exit_ip: Some("203.0.113.42".into()),
+                egress: Some("isp-exit".into()),
+                checked_at: Some(1),
+            },
+        );
+    }
+
+    ctl.on_network_or_power_resume("power");
+
+    wait_for("cage sealed on resume", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("PUT /proxies/cage") && r.contains("claude"))
+    });
+    wait_for("cage connections cut on resume", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("DELETE /connections/resume"))
+    });
+    let cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").expect("cage in state");
+    assert_eq!(cage.state, "blocked", "休眠唤醒后必须先回到等待探活状态");
+    assert!(ctl.lock().cage_kick, "探活线程必须立刻被唤醒复测出口 IP");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// P1-A 回归：切换 `processBound` 必须立即封笼并切断存量连接，同时 `ReloadSafety` 必须将其视为
+/// 安全策略变更而拒绝延迟重载。
+#[test]
+fn toggling_process_bound_reseals_cage_and_refuses_deferred_reload() {
+    let d = tmp("cage-bound-reseal");
+    let (ctl, _, _) = mk(&d);
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /connections ") {
+            (200, r#"{"connections":[{"id":"bound-conn-1","chains":["isp-exit","cage-out-claude"]}]}"#.into())
+        } else {
+            (200, "{}".into())
+        }
+    });
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit",
+        "pinnedIp": "203.0.113.42", "processBound": false
+    }]}))
+    .unwrap();
+    api.attach(&ctl);
+    ctl.lock().cage_kick = false;
+
+    // 1. 切换 processBound: false -> true 必须立即触发 reseal 并切断旧连接。
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit",
+        "pinnedIp": "203.0.113.42", "processBound": true
+    }]}))
+    .unwrap();
+
+    wait_for("cage sealed on processBound toggle", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("PUT /proxies/cage") && r.contains("claude"))
+    });
+    wait_for("cage connections cut on processBound toggle", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("DELETE /connections/bound"))
+    });
+    assert!(ctl.lock().cage_kick);
+
+    // 2. ReloadSafety::capture 纳入 bound_cages：其余配置完全一致时，bound_cages 变化也必须禁止延迟重载。
+    let dummy_cfg = json!({
+        "inbounds": [],
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": { "rules": [] }
+    });
+    let empty_opt = std::collections::HashSet::new();
+    let unbound = super::reload::ReloadSafety::capture(&dummy_cfg, &empty_opt, &[], false, &[], &[]).unwrap();
+    let bound =
+        super::reload::ReloadSafety::capture(&dummy_cfg, &empty_opt, &[], false, &[], &["claude".to_string()]).unwrap();
+    assert!(!unbound.may_wait_for_idle(&bound), "收紧进程级绑定不得因活跃连接而延迟重载");
+    assert!(!bound.may_wait_for_idle(&unbound), "放宽进程级绑定同样属于策略变更，不得延迟重载");
+    assert!(bound.may_wait_for_idle(&bound));
     let _ = std::fs::remove_dir_all(&d);
 }

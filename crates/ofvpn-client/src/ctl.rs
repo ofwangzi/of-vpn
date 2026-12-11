@@ -1575,12 +1575,20 @@ impl Ctl {
     /// What the core is carrying right now (Clash-style connection list). Read-only: the core
     /// owns these; closing one only drops that socket.
     pub fn connections(&self) -> Result<Vec<UiConn>, UserError> {
-        let clash = self.lock().clash.clone().ok_or_else(|| code("NOT_CONNECTED", "not connected"))?;
+        let (clash, gen) = {
+            let g = self.lock();
+            (g.clash.clone().ok_or_else(|| code("NOT_CONNECTED", "not connected"))?, g.gen)
+        };
         let list = clash.connections().map_err(|e| ue_core(&e.to_string()))?;
         let now = now_s();
+        // 锁外拉取期间若已断开或切换连接纪元，绝不把旧会话的连接写回已重置的观测表。
         let cage_changed = {
             let mut g = self.lock();
-            cages::ingest_connections(&mut g.cage_telemetry, &list, now)
+            if g.gen == gen && matches!(g.conn.as_str(), "on" | "down") {
+                cages::ingest_connections(&mut g.cage_telemetry, &list, now)
+            } else {
+                false
+            }
         };
         if cage_changed {
             self.emit();
@@ -2327,16 +2335,36 @@ impl Ctl {
         }
         self.save_settings(&new);
         if old.cages != new.cages {
-            // 重新钉定 / 换出口：立刻把这个笼封死并切断它的连接，别让它在最多 20 秒的探活间隔里
-            // 继续用旧出口；同时叫醒探活线程。
+            // 重新钉定 / 换出口 / 切换进程级绑定：立刻把这个笼封死并切断它的存量连接，
+            // 别让它在最多 20 秒的探活间隔或未绑定旧连接里继续用旧出口；同时叫醒探活线程。
             let reseal: Vec<String> = new
                 .cages
                 .iter()
                 .filter_map(|c| {
                     let before = old.cages.iter().find(|o| o.id == c.id)?;
-                    (before.pinned_ip != c.pinned_ip || before.egress != c.egress).then(|| c.id.clone())
+                    (before.pinned_ip != c.pinned_ip
+                        || before.egress != c.egress
+                        || before.process_bound != c.process_bound)
+                        .then(|| c.id.clone())
                 })
                 .collect();
+            // 被删除的隔离环境：在后台尽力清理其系统 AppContainer 配置，避免长期残留。
+            let removed: Vec<String> = old
+                .cages
+                .iter()
+                .filter(|o| !new.cages.iter().any(|c| c.id == o.id))
+                .map(|o| o.id.clone())
+                .collect();
+            if !removed.is_empty() {
+                std::thread::spawn(move || {
+                    for id in removed {
+                        let name = ofvpn_core::cage::app_container_name(&id);
+                        if let Err(e) = crate::appcontainer::delete(&name) {
+                            log::warn!("cage {id}: failed to delete AppContainer profile {name}: {e}");
+                        }
+                    }
+                });
+            }
             let clash = {
                 let mut g = self.lock();
                 g.cage_telemetry.retain(|id, _| new.cages.iter().any(|c| c.id == *id));
@@ -3076,7 +3104,8 @@ impl Ctl {
         let bound_cages: Vec<String> =
             settings.cages.iter().filter(|c| c.enabled && c.process_bound).map(|c| c.id.clone()).collect();
         serde_json::to_writer(&mut digest, &bound_cages).map_err(|e| e.to_string())?;
-        let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins).ok();
+        let reload_safety =
+            reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins, &bound_cages).ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
         Ok(BuiltConfig {
@@ -5944,9 +5973,48 @@ impl Ctl {
         if target_v6 != cur_v6 {
             log::info!("resume ({reason}): ipv6 availability changed ({cur_v6} -> {target_v6}), reapplying");
             self.reapply();
-        } else if self.lock().gen == gen {
-            log::info!("resume ({reason}): refreshing exit ip");
-            self.spawn_exit_ip(gen);
+        } else {
+            let resume_cages = {
+                let mut g = self.lock();
+                if g.gen != gen {
+                    None
+                } else {
+                    let ids: Vec<String> = g
+                        .settings
+                        .cages
+                        .iter()
+                        .filter(|c| c.enabled)
+                        .map(|c| c.id.clone())
+                        .collect();
+                    let clash = if ids.is_empty() {
+                        None
+                    } else {
+                        g.cage_kick = true;
+                        g.clash.clone()
+                    };
+                    Some((ids, clash))
+                }
+            };
+            if let Some((ids, clash)) = resume_cages {
+                log::info!("resume ({reason}): refreshing exit ip");
+                self.spawn_exit_ip(gen);
+                if !ids.is_empty() {
+                    self.cage_wake.notify_all();
+                    if let Some(clash) = clash {
+                        // 休眠唤醒 / 切网后上游线路出口 IP 可能已漂移：立即封死笼口并切断存量连接，
+                        // 等待探活线程确认新出口 IP 与锁定值一致后再重新放行。
+                        let me = self.clone();
+                        std::thread::spawn(move || {
+                            if me.lock().gen != gen {
+                                return;
+                            }
+                            for id in ids {
+                                cages::reseal(&me, &clash, &id);
+                            }
+                        });
+                    }
+                }
+            }
         }
     }
 

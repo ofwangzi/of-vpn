@@ -145,8 +145,8 @@ Supported preview query parameters include `?style=classic|win11`, `?theme=light
 
 ```powershell
 # 1. Fetch pinned sing-box.exe and rule-sets, then stage into src-tauri/bundle-resources/
-# 2. Build release ofvpn-service.exe and place it in src-tauri/bundle-resources/
-cargo build --release -p ofvpn-service
+# 2. Build release ofvpn-service.exe (static CRT so clean Windows needs no VC++ Redistributable) and place it in src-tauri/bundle-resources/
+$env:RUSTFLAGS = "-C target-feature=+crt-static"; cargo build --release -p ofvpn-service; Remove-Item Env:RUSTFLAGS
 # 3. Build frontend and NSIS installer
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis

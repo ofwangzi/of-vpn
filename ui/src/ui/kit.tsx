@@ -211,7 +211,7 @@ function SegmentedControlFallback<T extends string>({ items, value, onChange, la
       {ind && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-[var(--r-ctrl-inner)]"
+          className="pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-[var(--r-seg-inner)]"
           style={{
             width: ind.w,
             zIndex: 1,
@@ -232,7 +232,7 @@ function SegmentedControlFallback<T extends string>({ items, value, onChange, la
           ref={el => { btnRefs.current[it.value] = el; }}
           onClick={() => { if (it.value !== value) onChange(it.value); }}
           onKeyDown={e => onKey(e, i)}
-          className={`relative z-[2] inline-flex cursor-pointer items-center justify-center rounded-[var(--r-ctrl-inner)] whitespace-nowrap font-medium transition-colors duration-150 ${itemHCls} ${
+          className={`relative z-[2] inline-flex cursor-pointer items-center justify-center rounded-[var(--r-seg-inner)] whitespace-nowrap font-medium transition-colors duration-150 ${itemHCls} ${
             it.value === value ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'
           }`}
         >
@@ -413,9 +413,9 @@ export function Dialog({ title, description, onClose, children, footer, width = 
             {description && <p className="mt-[2px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{description}</p>}
           </div>
           <button type="button" onClick={onClose} aria-label={tr('common.close')}
-            className={`grid h-7 w-7 shrink-0 cursor-pointer place-items-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${win11 ? 'rounded-[var(--r-ctrl-inner)]' : 'rounded-full'}`}>✕</button>
+            className={`grid h-7 w-7 shrink-0 cursor-pointer place-items-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${win11 ? 'rounded-[var(--r-ctrl)]' : 'rounded-full'}`}>✕</button>
         </div>
-        {children && <div className={`scroll-thin overscroll-contain relative z-[1] min-h-0 flex-1 px-[var(--sp-5)] py-[var(--sp-3)] ${scroll ? 'overflow-y-auto' : 'overflow-visible'}`}>{children}</div>}
+        {children && <div className={`scroll-thin overscroll-contain relative z-[2] min-h-0 flex-1 px-[var(--sp-5)] py-[var(--sp-3)] ${scroll ? 'overflow-y-auto' : 'overflow-visible'}`}>{children}</div>}
         {footer && <div className="dialog-footer relative z-[1] flex shrink-0 items-center justify-end gap-[var(--sp-2)] px-[var(--sp-5)] pb-[var(--sp-4)]">{footer}</div>}
       </div>
     </div>

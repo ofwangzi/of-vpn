@@ -157,12 +157,44 @@ const RULES: &[Rule] = &[
         basis_code: "officialAiService",
     },
     Rule {
+        domain: "bard.google.com",
+        vendor: "Google AI",
+        purpose: Purpose::Core,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "officialAiService",
+    },
+    Rule {
         domain: "ai.google.dev",
         vendor: "Google AI",
         purpose: Purpose::Core,
         confidence: Confidence::Confirmed,
         mixed_use: false,
         basis_code: "officialAiService",
+    },
+    Rule {
+        domain: "googleusercontent.com",
+        vendor: "Google",
+        purpose: Purpose::Infrastructure,
+        confidence: Confidence::Likely,
+        mixed_use: true,
+        basis_code: "sharedInfrastructure",
+    },
+    Rule {
+        domain: "marketplace.visualstudio.com",
+        vendor: "Microsoft",
+        purpose: Purpose::Infrastructure,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "codeAndUpdates",
+    },
+    Rule {
+        domain: "open-vsx.org",
+        vendor: "Eclipse Open VSX",
+        purpose: Purpose::Infrastructure,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "codeAndUpdates",
     },
     // ── AI 平台核心业务与身份认证 ──
     Rule {
@@ -191,6 +223,14 @@ const RULES: &[Rule] = &[
     },
     Rule {
         domain: "clau.de",
+        vendor: "Anthropic",
+        purpose: Purpose::Core,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "officialAiService",
+    },
+    Rule {
+        domain: "claudeusercontent.com",
         vendor: "Anthropic",
         purpose: Purpose::Core,
         confidence: Confidence::Confirmed,
@@ -228,6 +268,22 @@ const RULES: &[Rule] = &[
         confidence: Confidence::Confirmed,
         mixed_use: false,
         basis_code: "staticAssetsCdn",
+    },
+    Rule {
+        domain: "arkoselabs.com",
+        vendor: "Arkose Labs",
+        purpose: Purpose::Infrastructure,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "securityChallenge",
+    },
+    Rule {
+        domain: "funcaptcha.com",
+        vendor: "Arkose Labs",
+        purpose: Purpose::Infrastructure,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "securityChallenge",
     },
     Rule {
         domain: "cursor.com",
@@ -268,6 +324,14 @@ const RULES: &[Rule] = &[
         confidence: Confidence::Confirmed,
         mixed_use: false,
         basis_code: "officialAiService",
+    },
+    Rule {
+        domain: "twimg.com",
+        vendor: "X / xAI",
+        purpose: Purpose::Infrastructure,
+        confidence: Confidence::Likely,
+        mixed_use: true,
+        basis_code: "staticAssetsCdn",
     },
     // ── 已知可选遥测 / 统计分析 / 特性开关 ──
     Rule {
@@ -819,6 +883,20 @@ mod tests {
         assert_eq!(ip.purpose, Purpose::Unknown);
         assert_eq!(ip.basis_code, "ipLiteral");
         assert!(ip.verified_at.is_empty());
+
+        // 五大 AI 平台常见资源、扩展市场与人机校验域名覆盖核验
+        assert_eq!(classify("www.claudeusercontent.com").purpose, Purpose::Core);
+        assert_eq!(classify("bard.google.com").purpose, Purpose::Core);
+        let arkose = classify("tcr9i.chat.openai.com.arkoselabs.com");
+        assert_eq!(arkose.purpose, Purpose::Infrastructure);
+        assert_eq!(arkose.basis_code, "securityChallenge");
+        assert_eq!(classify("cdn.funcaptcha.com").basis_code, "securityChallenge");
+        let guc = classify("lh3.googleusercontent.com");
+        assert_eq!(guc.purpose, Purpose::Infrastructure);
+        assert!(guc.mixed_use);
+        assert_eq!(classify("marketplace.visualstudio.com").basis_code, "codeAndUpdates");
+        assert_eq!(classify("open-vsx.org").basis_code, "codeAndUpdates");
+        assert_eq!(classify("abs.twimg.com").basis_code, "staticAssetsCdn");
     }
 
     #[test]

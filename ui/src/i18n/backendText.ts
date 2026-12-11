@@ -214,6 +214,8 @@ const EXACT_EN: Record<string, string> = {
   '演示模式下不会退出或启动安装程序': 'Preview mode does not quit or launch the installer.',
   '已准备反馈页面（演示模式）': 'Feedback page prepared (preview mode)',
   '已准备发行说明页面（演示模式）': 'Release notes page prepared (preview mode)',
+  '已锁定出口 IP': 'Pinned exit IP',
+  '已钉定出口 IP': 'Pinned exit IP',
 };
 
 /** 按稳定错误码返回对应英文提示（中文模式返回 null，交由后端中文文案原样展示）。 */

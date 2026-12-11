@@ -66,6 +66,28 @@ pub fn ensure(_name: &str) -> Result<Container, String> {
     Err("进程级绑定只在 Windows 上可用".into())
 }
 
+/// 删除名为 `name` 的 AppContainer 配置（删除隔离环境时清理系统残留）。
+/// 配置原本不存在（`ERROR_FILE_NOT_FOUND`）按已清理成功处理。
+#[cfg(windows)]
+pub fn delete(name: &str) -> Result<(), String> {
+    use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+    const HR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+    let profile = wide(name);
+    // SAFETY: profile 以 NUL 结尾。
+    let hr = unsafe { DeleteAppContainerProfile(profile.as_ptr()) };
+    if hr == 0 || hr == HR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!("无法删除笼的 AppContainer 配置 '{name}'（0x{hr:08x}）"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn delete(_name: &str) -> Result<(), String> {
+    Ok(())
+}
+
 /// 让容器里的进程能读写 `dir`（笼自己的浏览器配置目录）。`mask` 是授予的权限。
 #[cfg(windows)]
 pub fn grant_dir(dir: &Path, container: &Container, mask: u32) -> Result<(), String> {

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
 
@@ -60,6 +61,7 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
   const [phase, setPhase] = useState<Phase>('closed');
   const [active, setActive] = useState<number | null>(null);
   const [side, setSide] = useState<'top' | 'bottom'>(placement);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number; width: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -73,9 +75,24 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
   const popOut = Math.round((popDuration * 2) / 3);
 
   useLayoutEffect(() => {
-    if (phase !== 'open' || !menuRef.current || !rootRef.current) return;
-    const r = rootRef.current.getBoundingClientRect(), need = menuRef.current.offsetHeight + MENU_GAP;
-    setSide(placement === 'bottom' && r.bottom + need > window.innerHeight ? 'top' : placement === 'top' && r.top - need < 0 ? 'bottom' : placement);
+    if (phase !== 'open' || !menuRef.current || !triggerRef.current) return;
+    const syncPos = () => {
+      const el = menuRef.current, tr = triggerRef.current;
+      if (!el || !tr) return;
+      const r = tr.getBoundingClientRect();
+      const mh = el.offsetHeight || 120;
+      const w = Math.max(menuWidth, r.width);
+      const nextSide: 'top' | 'bottom' =
+        placement === 'bottom' && r.bottom + mh + MENU_GAP > window.innerHeight && r.top - mh - MENU_GAP >= 8 ? 'top'
+        : placement === 'top' && r.top - mh - MENU_GAP < 8 && r.bottom + mh + MENU_GAP <= window.innerHeight ? 'bottom'
+        : placement;
+      setSide(nextSide);
+      const rawLeft = align === 'right' ? r.right - w : r.left;
+      const left = Math.max(8, Math.min(rawLeft, window.innerWidth - w - 8));
+      const top = nextSide === 'bottom' ? r.bottom + 4 : Math.max(8, r.top - mh - 4);
+      setMenuPos({ left, top, width: w });
+    };
+    syncPos();
     const p = pillRef.current;
     if (p) {
       p.style.transition = 'none';
@@ -83,6 +100,12 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
       p.style.opacity = '0';
       requestAnimationFrame(() => { if (p) p.style.transition = ''; });
     }
+    window.addEventListener('resize', syncPos);
+    window.addEventListener('scroll', syncPos, true);
+    return () => {
+      window.removeEventListener('resize', syncPos);
+      window.removeEventListener('scroll', syncPos, true);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
 
@@ -107,10 +130,10 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
     setActive(null);
     clearTimeout(closeTimer.current);
     const el = menuRef.current;
-    if (mode === 'instant' || !el) return setPhase('closed');
+    if (mode === 'instant' || !el) { setMenuPos(null); return setPhase('closed'); }
     el.style.transitionDuration = ''; el.dataset.state = 'closed';
     setPhase('closing');
-    closeTimer.current = setTimeout(() => setPhase('closed'), popOut + 20);
+    closeTimer.current = setTimeout(() => { setMenuPos(null); setPhase('closed'); }, popOut + 20);
   };
   const pick = (i: number, viaKey: boolean) => {
     const it = items[i];
@@ -140,7 +163,10 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
 
   useEffect(() => {
     if (phase === 'closed') return;
-    const onDown = (e: PointerEvent) => { if (rootRef.current && !rootRef.current.contains(e.target as Node)) close('pop'); };
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) close('pop');
+    };
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -182,18 +208,57 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
   };
 
   const isApple = typeof document !== 'undefined' && document.documentElement.dataset.style !== 'win11';
+  const vars = {
+    '--gs-accent': accentColor, '--gs-surface': surfaceColor, '--gs-highlight': highlightColor, '--gs-text': textColor,
+    '--gs-radius': `${radius}px`, '--gs-inner-radius': `${radius <= 4 ? 2.5 : Math.max(3, radius - 4)}px`, '--gs-chip': `${S.chip}px`,
+    '--gs-row': `${S.row}px`, '--gs-font': `${S.font}px`, '--gs-menu-w': `${menuWidth}px`,
+    '--gs-pop': `${popDuration}ms`, '--gs-pop-out': `${popOut}ms`, '--gs-glide': `${glideDuration}ms`,
+    '--gs-origin': `${side === 'bottom' ? 'top' : 'bottom'} ${align}`,
+  } as CSSProperties;
+  const menuNode = phase !== 'closed' ? (
+    <div
+      ref={menuRef} data-gs="menu" data-state={phase === 'closing' ? 'closed' : 'open'} data-side={side} data-align={align}
+      onClick={e => e.stopPropagation()}
+      style={{
+        ...vars,
+        left: menuPos?.left ?? -9999,
+        top: menuPos?.top ?? -9999,
+        width: menuPos?.width ?? menuWidth,
+        visibility: menuPos ? 'visible' : 'hidden',
+      }}
+      className={`fixed z-[120] p-1.5 [border-radius:var(--gs-radius)] ${isApple ? 'gs-menu-apple' : '[background:var(--gs-surface)] [box-shadow:0_4px_16px_color-mix(in_srgb,#000_22%,transparent)]'} [transform-origin:var(--gs-origin)] data-[state=open]:animate-[gs-menu-in_140ms_cubic-bezier(0.22,1,0.36,1)_both] data-[state=closed]:pointer-events-none data-[state=closed]:opacity-0 data-[state=closed]:transition-opacity data-[state=closed]:duration-100 motion-reduce:animate-none!`}
+    >
+      <div
+        id={`${id}-list`} role="listbox" aria-label={ariaLabel} className="group/list relative z-[1] grid touch-none gap-px"
+        data-live={active !== null ? '' : undefined}
+        onPointerOver={onListOver} onPointerLeave={() => { if (!scrub.current && !rememberPosition) setActive(null); }}
+        onPointerDown={onListDown} onPointerMove={onListMove} onPointerUp={onListUp} onPointerCancel={onListUp} onLostPointerCapture={onListUp}
+      >
+        <span
+          ref={pillRef} data-gs="pill" aria-hidden="true"
+          className={`pointer-events-none absolute top-0 right-0 left-0 opacity-0 [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] ${isApple ? '[background:color-mix(in_srgb,var(--text)_8%,transparent)]' : '[background:var(--gs-highlight)]'} [transition:transform_var(--gs-glide)_cubic-bezier(0.22,1.08,0.36,1),opacity_120ms_ease] motion-reduce:[transition:opacity_120ms_ease]`}
+        />
+        {items.map((it, i) => (
+          <div
+            key={it.value} id={`${id}-${i}`} data-gs="item" role="option" aria-selected={i === selected} data-index={i}
+            className="relative z-[1] flex cursor-pointer items-center gap-2 pr-2 pl-2.5 select-none [-webkit-tap-highlight-color:transparent] [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] [color:var(--gs-text)] [font-size:var(--gs-font)] [transition:background-color_120ms_ease] aria-selected:[background:color-mix(in_srgb,var(--gs-highlight)_60%,transparent)] group-data-[live]/list:aria-selected:bg-transparent"
+          >
+            <span className="min-w-0 flex-1 truncate font-medium">{it.label}</span>
+            {showTags && it.tag ? <span className="shrink-0 [color:color-mix(in_srgb,var(--gs-text)_55%,transparent)] [font-size:calc(var(--gs-font)_-_2px)]">{it.tag}</span> : null}
+            <span className="inline-flex shrink-0 invisible [color:var(--gs-accent)] data-[on]:visible" data-on={i === selected ? '' : undefined} aria-hidden="true">
+              <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2.5} />
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  ) : null;
   return (
     <div
       ref={rootRef}
       className={`group relative inline-block data-[disabled]:opacity-50${className ? ` ${className}` : ''}`}
       data-size={size} data-disabled={disabled ? '' : undefined}
-      style={{
-        '--gs-accent': accentColor, '--gs-surface': surfaceColor, '--gs-highlight': highlightColor, '--gs-text': textColor,
-        '--gs-radius': `${radius}px`, '--gs-inner-radius': `${Math.max(3, radius - 4)}px`, '--gs-chip': `${S.chip}px`,
-        '--gs-row': `${S.row}px`, '--gs-font': `${S.font}px`, '--gs-menu-w': `${menuWidth}px`,
-        '--gs-pop': `${popDuration}ms`, '--gs-pop-out': `${popOut}ms`, '--gs-glide': `${glideDuration}ms`,
-        '--gs-origin': `${side === 'bottom' ? 'top' : 'bottom'} ${align}`,
-      } as CSSProperties}
+      style={vars}
       onAnimationEnd={e => { if (e.animationName === 'gs-swap' && rootRef.current) delete rootRef.current.dataset.swap; }}
     >
       <style href="glide-select" precedence="default">{STYLE}</style>
@@ -211,36 +276,7 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
           <HugeiconsIcon icon={ArrowDown01Icon} size={12} strokeWidth={2.5} />
         </span>
       </button>
-      {phase !== 'closed' ? (
-        <div
-          ref={menuRef} data-gs="menu" data-state={phase === 'closing' ? 'closed' : 'open'} data-side={side} data-align={align}
-          className={`absolute z-20 min-w-full p-1.5 [width:var(--gs-menu-w)] [border-radius:var(--gs-radius)] ${isApple ? 'gs-menu-apple' : '[background:var(--gs-surface)] [box-shadow:0_4px_16px_color-mix(in_srgb,#000_22%,transparent)]'} [transform-origin:var(--gs-origin)] data-[state=open]:animate-[gs-menu-in_140ms_cubic-bezier(0.22,1,0.36,1)_both] data-[state=closed]:pointer-events-none data-[state=closed]:opacity-0 data-[state=closed]:transition-opacity data-[state=closed]:duration-100 data-[side=bottom]:top-[calc(100%+4px)] data-[side=top]:bottom-[calc(100%+4px)] data-[align=left]:left-0 data-[align=right]:right-0 motion-reduce:animate-none!`}
-        >
-          <div
-            id={`${id}-list`} role="listbox" aria-label={ariaLabel} className="group/list relative z-[1] grid touch-none gap-px"
-            data-live={active !== null ? '' : undefined}
-            onPointerOver={onListOver} onPointerLeave={() => { if (!scrub.current && !rememberPosition) setActive(null); }}
-            onPointerDown={onListDown} onPointerMove={onListMove} onPointerUp={onListUp} onPointerCancel={onListUp} onLostPointerCapture={onListUp}
-          >
-            <span
-              ref={pillRef} data-gs="pill" aria-hidden="true"
-              className={`pointer-events-none absolute top-0 right-0 left-0 opacity-0 [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] ${isApple ? '[background:color-mix(in_srgb,var(--text)_8%,transparent)]' : '[background:var(--gs-highlight)]'} [transition:transform_var(--gs-glide)_cubic-bezier(0.22,1.08,0.36,1),opacity_120ms_ease] motion-reduce:[transition:opacity_120ms_ease]`}
-            />
-            {items.map((it, i) => (
-              <div
-                key={it.value} id={`${id}-${i}`} data-gs="item" role="option" aria-selected={i === selected} data-index={i}
-                className="relative z-[1] flex cursor-pointer items-center gap-2 pr-2 pl-2.5 select-none [-webkit-tap-highlight-color:transparent] [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] [color:var(--gs-text)] [font-size:var(--gs-font)] [transition:background-color_120ms_ease] aria-selected:[background:color-mix(in_srgb,var(--gs-highlight)_60%,transparent)] group-data-[live]/list:aria-selected:bg-transparent"
-              >
-                <span className="min-w-0 flex-1 truncate font-medium">{it.label}</span>
-                {showTags && it.tag ? <span className="shrink-0 [color:color-mix(in_srgb,var(--gs-text)_55%,transparent)] [font-size:calc(var(--gs-font)_-_2px)]">{it.tag}</span> : null}
-                <span className="inline-flex shrink-0 invisible [color:var(--gs-accent)] data-[on]:visible" data-on={i === selected ? '' : undefined} aria-hidden="true">
-                  <HugeiconsIcon icon={Tick02Icon} size={13} strokeWidth={2.5} />
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
+      {menuNode && typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode}
     </div>
   );
 };

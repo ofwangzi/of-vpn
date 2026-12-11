@@ -475,6 +475,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             "type": "mixed", "tag": cage::TAG_PROBE_IN, "listen": "127.0.0.1", "listen_port": probe_port,
         }));
         cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "ip_version": 6, "action": "reject" }));
+        cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "protocol": "quic", "action": "reject" }));
         cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "outbound": cage::TAG_PROBE }));
     }
 

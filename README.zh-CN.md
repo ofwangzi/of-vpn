@@ -145,8 +145,8 @@ VITE_BACKEND=mock npm run dev
 
 ```powershell
 # 1. 拉取锁定版 sing-box.exe 与规则集并放入 src-tauri/bundle-resources/
-# 2. 编译 Release 版系统服务并复制到 src-tauri/bundle-resources/
-cargo build --release -p ofvpn-service
+# 2. 静态链接 CRT 编译 Release 版系统服务（无需额外安装 VC++ 运行库）并复制到 src-tauri/bundle-resources/
+$env:RUSTFLAGS = "-C target-feature=+crt-static"; cargo build --release -p ofvpn-service; Remove-Item Env:RUSTFLAGS
 # 3. 构建前端并生成 NSIS 安装包
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis

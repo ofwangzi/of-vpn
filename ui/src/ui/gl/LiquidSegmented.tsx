@@ -116,7 +116,7 @@ export function LiquidSegmented<T extends string>({
             }
           }
           const rest = { w: Math.max(20, s.cw.x), h: Math.max(18, th - PAD * 2) }, big = { w: rest.w + 12, h: th + 8 };
-          const o = { ...scaleOptics(sliderOptics, big.h / 120), refraction: 20, magnification: 0.14, dispersion: 0.16, cornerRadius: Math.min(999, Math.max(7, radius - 2) + s.press.x * 16) };
+          const o = { ...scaleOptics(sliderOptics, big.h / 120), refraction: 20, magnification: 0.14, dispersion: 0.16, cornerRadius: Math.min(999, Math.max(7, radius - PAD) + s.press.x * 16) };
           return { ...pressedLens(s.press.x, rest, big, 0.94, o), x: s.cx.x, y: MARGIN + th / 2, stretchX: 1, stretchY: 1, shiftX: 0, frostCenter: tokens.segFrostCenter, frostEdge: tokens.segFrostEdge };
         },
       };
@@ -221,7 +221,7 @@ export function LiquidSegmented<T extends string>({
           aria-checked={it.value === value} tabIndex={it.value === value ? 0 : -1}
           onClick={() => { if (skipClickRef.current) { skipClickRef.current = false; return; } if (it.value !== value) onChange(it.value); }}
           onKeyDown={e => onKey(e, i)}
-          className={`relative z-10 inline-flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-ctrl-inner)] font-medium whitespace-nowrap transition-opacity duration-75 ${itemHCls} ${it.value === displayVal ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}
+          className={`relative z-10 inline-flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-seg-inner)] font-medium whitespace-nowrap transition-opacity duration-75 ${itemHCls} ${it.value === displayVal ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'}`}
           style={{ opacity: lensEngaged ? 0 : 1 }}
         >
           {it.label}

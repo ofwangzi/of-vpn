@@ -352,16 +352,24 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
     if !cage::valid_id(id) {
         return Err("无效的笼标识".into());
     }
-    // 锁外拉取一次最新活跃连接，保证打开面板即可看到最新观测与未知连接发现。
-    let clash = me.lock().clash.clone();
+    // 锁外拉取一次最新活跃连接，保证打开面板即可看到最新观测与未知连接发现；
+    // 同时记录当前连接纪元，防止锁外等待期间断开连接后把旧连接污染回空白会话。
+    let (clash, gen) = {
+        let g = me.lock();
+        (g.clash.clone(), g.gen)
+    };
     let live_conns = clash.and_then(|c| c.connections().ok());
     let now = now_s();
     let (report, changed) = {
         let mut g = me.lock();
-        let changed = live_conns
-            .as_deref()
-            .is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now));
-        let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到这个隔离笼")?;
+        let changed = if g.gen == gen && matches!(g.conn.as_str(), "on" | "down") {
+            live_conns
+                .as_deref()
+                .is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now))
+        } else {
+            false
+        };
+        let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到该隔离环境")?;
         let rt = g.cage_runtime.get(id).cloned();
         let connected = matches!(g.conn.as_str(), "on" | "down");
         let tun_active = g.applied.as_ref().map_or(g.settings.traffic.mode.tun(), |t| t.mode.tun());
@@ -718,7 +726,7 @@ fn pin(me: &Ctl, gen: u64, id: &str, ip: &str) -> bool {
     if saved {
         // 在 data_ops 下把实时设置落盘：不会用旧快照盖掉并发达到的用户 patch。
         me.persist_settings();
-        me.toast("已钉定出口 IP", Some(format!("{id} → {ip}")), "ok");
+        me.toast("已锁定出口 IP", Some(format!("{id} → {ip}")), "ok");
     }
     true
 }
@@ -797,26 +805,11 @@ pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Lau
     if spec["kind"].as_str() != Some("browser") {
         return Err("只支持在笼里启动浏览器".into());
     }
-    let program = browser_exe(spec["browser"].as_str().unwrap_or("chrome"))?;
-    let profile_dir = me.paths.config_dir.join("cage-profiles").join(id);
-    let mut args: Vec<String> = vec![
-        // 只走笼：DNS 交给代理（本地一律 NOTFOUND，保留 loopback），WebRTC 不允许绕过代理的 UDP。
-        format!("--proxy-server=socks5://127.0.0.1:{port}"),
-        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into(),
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
-        format!("--user-data-dir={}", profile_dir.display()),
-        "--no-first-run".into(),
-        // 固定出口在境外：界面语言跟着中文走会与出口 IP 的地区信号打架。
-        "--lang=en-US".into(),
-    ];
-    if bound {
-        // 浏览器自己的沙箱会给子进程另开一个容器身份，那样网络进程就不带本笼的容器 SID，
-        // 笼口不会放行它。整个浏览器已经在 AppContainer 里，进程隔离由容器承担。
-        args.push("--no-sandbox".into());
-    }
-    if let Some(url) = spec["url"].as_str().and_then(https_url) {
-        args.push(url);
-    }
+    let browser = spec["browser"].as_str().unwrap_or("chrome");
+    let program = browser_exe(browser)?;
+    let profile_dir = browser_profile_dir(&me.paths.config_dir, id, browser);
+    let url = spec["url"].as_str().and_then(https_url);
+    let args = browser_args(port, &profile_dir, bound, url);
     if bound {
         std::fs::create_dir_all(&profile_dir).map_err(|e| format!("无法准备笼的配置目录：{e}"))?;
         let container = crate::appcontainer::ensure(&cage::app_container_name(id))?;
@@ -841,6 +834,39 @@ pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Lau
         std::process::Command::new(&program).args(&args).spawn().map_err(|e| format!("启动失败：{e}"))?;
     }
     Ok(Launched { program: program.to_string_lossy().into_owned(), args, env: Vec::new(), port })
+}
+
+/// 按 `(cage id, browser)` 隔离浏览器配置目录，避免同一隔离环境下同时/交替使用
+/// Chrome 与 Edge 时共享 `user-data-dir` 导致锁冲突或配置损坏。
+fn browser_profile_dir(config_dir: &std::path::Path, id: &str, browser: &str) -> std::path::PathBuf {
+    config_dir.join("cage-profiles").join(id).join(browser)
+}
+
+/// 生成隔离浏览器启动参数：强制走专属笼口、禁本地 DNS、禁非代理 WebRTC UDP、
+/// 禁 QUIC 与后台联网噪音；进程级绑定时由外层 AppContainer 承担沙箱。
+fn browser_args(port: u16, profile_dir: &std::path::Path, bound: bool, url: Option<String>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        // 只走笼：DNS 交给代理（本地一律 NOTFOUND，保留 loopback），WebRTC 不允许绕过代理的 UDP。
+        format!("--proxy-server=socks5://127.0.0.1:{port}"),
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
+        "--disable-quic".into(),
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-background-networking".into(),
+        // 固定出口在境外：界面语言跟着中文走会与出口 IP 的地区信号打架。
+        "--lang=en-US".into(),
+    ];
+    if bound {
+        // 浏览器自己的沙箱会给子进程另开一个容器身份，那样网络进程就不带本笼的容器 SID，
+        // 笼口不会放行它。整个浏览器已经在 AppContainer 里，进程隔离由容器承担。
+        args.push("--no-sandbox".into());
+    }
+    if let Some(u) = url {
+        args.push(u);
+    }
+    args
 }
 
 /// 授予容器目录的权限位（与 `ACCESS_MASK` 的 GENERIC_* 一致）。
@@ -905,6 +931,34 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn browser_launch_isolates_profiles_per_browser_and_hardens_flags() {
+        let base = Path::new(r"C:\ofvpn-cfg");
+        let chrome_dir = browser_profile_dir(base, "claude", "chrome");
+        let edge_dir = browser_profile_dir(base, "claude", "edge");
+        assert_ne!(chrome_dir, edge_dir, "Chrome 与 Edge 不得共用同一个 user-data-dir");
+        assert!(chrome_dir.ends_with(Path::new("cage-profiles").join("claude").join("chrome")));
+        assert!(edge_dir.ends_with(Path::new("cage-profiles").join("claude").join("edge")));
+
+        let bound_args = browser_args(24001, &chrome_dir, true, Some("https://claude.ai".into()));
+        for required in [
+            "--proxy-server=socks5://127.0.0.1:24001",
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-quic",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--lang=en-US",
+            "--no-sandbox",
+            "https://claude.ai",
+        ] {
+            assert!(bound_args.iter().any(|a| a == required), "缺少启动参数 {required}: {bound_args:?}");
+        }
+        let unbound_args = browser_args(24001, &edge_dir, false, None);
+        assert!(!unbound_args.iter().any(|a| a == "--no-sandbox"), "未绑定模式不应关闭浏览器自身沙箱");
     }
 
     #[test]

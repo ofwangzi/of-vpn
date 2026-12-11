@@ -389,6 +389,16 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
             }
             continue;
         }
+        let is_concrete_egress = |m: &str| {
+            m != TAG_AUTO
+                && m != TAG_PROXY
+                && graph.tunnel(m, false)
+                && graph
+                    .nodes
+                    .get(m)
+                    .and_then(|node| node["type"].as_str())
+                    .is_some_and(|ty| !matches!(ty, "selector" | "urltest"))
+        };
         if tag == cage::TAG_PROBE {
             if o["type"] != "selector" {
                 v.push("cage-probe must be a selector".into());
@@ -398,8 +408,8 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
             let blocked_only = members.len() == 1 && members[0] == cage::TAG_BLOCK;
             if members.is_empty() {
                 v.push("cage-probe has no member".into());
-            } else if !blocked_only && members.iter().any(|m| !graph.tunnel(m, false)) {
-                v.push("cage-probe may only contain tunnel outbounds".into());
+            } else if !blocked_only && members.iter().any(|m| !is_concrete_egress(m)) {
+                v.push("cage-probe may only contain concrete tunnel outbounds".into());
             }
             if blocked_only && o["default"].as_str() != Some(cage::TAG_BLOCK) {
                 v.push("a blocked cage-probe must default to cage-block".into());
@@ -437,6 +447,15 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
         for m in &real {
             if !graph.tunnel(m, false) {
                 v.push(format!("cage {tag} egress {m} is not a tunnel outbound"));
+            } else if **m == TAG_AUTO
+                || **m == TAG_PROXY
+                || graph
+                    .nodes
+                    .get(**m)
+                    .and_then(|node| node["type"].as_str())
+                    .is_some_and(|ty| matches!(ty, "selector" | "urltest"))
+            {
+                v.push(format!("cage {tag} egress {m} must be a concrete outbound, not a selector/urltest group"));
             }
         }
         let in_tag = cage::inbound_tag(id);
@@ -449,7 +468,15 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
     }
 
     let mut probe_inbound = false;
-    let mut cage_ports: HashSet<u64> = HashSet::new();
+    // 纳入所有非笼 mixed 入站端口，防止笼端口或探活端口与主系统代理端口撞车。
+    let mut used_ports: HashSet<u64> = inbounds
+        .iter()
+        .filter(|i| {
+            let tag = i["tag"].as_str().unwrap_or("");
+            i["type"] == "mixed" && tag != cage::TAG_PROBE_IN && !cage::is_inbound_tag(tag)
+        })
+        .filter_map(|i| i["listen_port"].as_u64())
+        .collect();
     for i in &inbounds {
         let tag = i["tag"].as_str().unwrap_or("");
         if tag == cage::TAG_PROBE_IN || cage::is_inbound_tag(tag) {
@@ -461,8 +488,8 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
             if !loopback {
                 v.push(format!("cage inbound {tag} must listen on a loopback address"));
             }
-            match i["listen_port"].as_u64() {
-                Some(port) if !cage_ports.insert(port) => v.push(format!("cage inbound {tag} reuses port {port}")),
+            match i["listen_port"].as_u64().filter(|p| (1..=65535).contains(p)) {
+                Some(port) if !used_ports.insert(port) => v.push(format!("cage inbound {tag} reuses port {port}")),
                 None => v.push(format!("cage inbound {tag} has no valid listen_port")),
                 _ => {}
             }
@@ -517,15 +544,20 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
         v.push("cage-probe-in has no unconditional fallback rule to cage-probe".into());
     }
 
+    fn inbound_tags_of(r: &Value) -> Vec<&str> {
+        match &r["inbound"] {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            Value::String(s) => vec![s.as_str()],
+            _ => Vec::new(),
+        }
+    }
     let sniff_at = rules.iter().position(|r| r["action"].as_str() == Some("sniff"));
     let first_other = rules.iter().position(|r| {
-        let cage_rule = r["inbound"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|t| t.as_str().is_some_and(|t| t.starts_with("cage-"))));
+        let cage_rule = inbound_tags_of(r).iter().any(|t| t.starts_with("cage-"));
         !cage_rule && r["action"].as_str() != Some("sniff")
     });
     for (idx, r) in rules.iter().enumerate() {
-        let inbound_tags: Vec<&str> = r["inbound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let inbound_tags = inbound_tags_of(r);
         let cage_tags: Vec<&str> = inbound_tags.iter().copied().filter(|t| t.starts_with("cage-")).collect();
         if !cage_tags.is_empty() {
             if cage_tags.len() != inbound_tags.len() {

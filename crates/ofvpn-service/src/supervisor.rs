@@ -169,6 +169,8 @@ struct Inner {
     /// Hash of the last config which reached readiness. The only persistent credential-bearing
     /// copy stays in the service's existing protected config.json.
     accepted_hash: Option<[u8; 32]>,
+    /// 上一次成功启动生效的进程级绑定策略，用于热重载失败回滚时防止安全边界静默降级。
+    accepted_binding: Option<Binding>,
     status: CoreStatus,
     generation: u64,
 }
@@ -407,6 +409,7 @@ impl Supervisor {
                 child: None,
                 pins: None,
                 accepted_hash: None,
+                accepted_binding: None,
                 status: CoreStatus::default(),
                 generation: 0,
             })),
@@ -575,16 +578,16 @@ impl Supervisor {
         let _ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
         let mut previous = None;
         let result = self.apply_locked(&config, allow_lan, &binding, epoch, &mut previous);
-        let (Err(reason), Some(bytes)) = (&result, previous) else { return result };
+        let (Err(reason), Some((bytes, old_binding))) = (&result, previous) else { return result };
         if self.disconnect_epoch.load(Ordering::Acquire) != epoch {
             return Err("cancelled".into());
         }
         let old: Value = serde_json::from_slice(&bytes).map_err(|_| "previous config unreadable")?;
         drop(bytes);
-        let message = if Self::same_recovery_policy(&old, &config) {
+        let message = if Self::same_recovery_policy(&old, &config) && Self::same_recovery_binding(&old_binding, &binding) {
             // Recheck ACLs, pinned core / rule hashes and sing-box check before restoring the
             // exact previous credentials, selectors and controller address.
-            match self.apply_locked(&old, allow_lan, &binding, epoch, &mut None) {
+            match self.apply_locked(&old, allow_lan, &old_binding, epoch, &mut None) {
                 Ok(_) => format!("reload failed ({reason}); previous configuration restored"),
                 Err(e) => format!("reload failed ({reason}); previous configuration could not be restored ({e})"),
             }
@@ -593,6 +596,15 @@ impl Supervisor {
         };
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.last_error = Some(message.clone());
         Err(message)
+    }
+
+    /// 进程级绑定变更属于网络边界策略变更（不在 sing-box JSON 内）：回滚时不得用更弱的新绑定覆盖旧绑定，
+    /// 也不得静默还原与用户最新安全意图冲突的绑定集合。
+    fn same_recovery_binding(old: &Binding, new: &Binding) -> bool {
+        fn norm(b: &Binding) -> (BTreeSet<&str>, Option<&str>) {
+            (b.bound_cages.iter().map(String::as_str).collect(), b.client_exe.as_deref())
+        }
+        norm(old) == norm(new)
     }
 
     fn same_recovery_policy(old: &Value, new: &Value) -> bool {
@@ -642,7 +654,7 @@ impl Supervisor {
         allow_lan: bool,
         binding: &Binding,
         epoch: u64,
-        previous: &mut Option<Vec<u8>>,
+        previous: &mut Option<(Vec<u8>, Binding)>,
     ) -> Result<CoreStatus, String> {
         let cancelled = || self.disconnect_epoch.load(Ordering::Acquire) != epoch;
         if cancelled() {
@@ -735,9 +747,15 @@ impl Supervisor {
                 }
             }
         };
-        let old_hash = self.inner.lock().unwrap_or_else(|p| p.into_inner()).accepted_hash;
+        let (old_hash, old_binding) = {
+            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (g.accepted_hash, g.accepted_binding.clone())
+        };
         let saved = old_hash.and_then(|hash| {
-            std::fs::read(self.config_path()).ok().filter(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == hash)
+            let bytes = std::fs::read(self.config_path())
+                .ok()
+                .filter(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == hash)?;
+            Some((bytes, old_binding.unwrap_or_default()))
         });
         let old_plan = self.fw.lock().unwrap_or_else(|p| p.into_inner()).armed().cloned();
         let mut target = if tun {
@@ -833,7 +851,9 @@ impl Supervisor {
                 }
             }
         } else {
-            self.inner.lock().unwrap_or_else(|p| p.into_inner()).accepted_hash = Some(config_hash);
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.accepted_hash = Some(config_hash);
+            g.accepted_binding = Some(binding.clone());
         }
         res.map(|_| self.status())
     }
@@ -975,25 +995,50 @@ impl Supervisor {
     /// "down", traffic stays blocked until they reconnect or disconnect.
     pub fn restore_protection(&self) -> bool {
         let raw = std::fs::read(self.marker_path()).ok();
+        #[cfg(all(test, windows))]
+        let simulated = self.fw.lock().unwrap_or_else(|p| p.into_inner()).is_simulated();
+        #[cfg(all(not(test), windows))]
+        let simulated = false;
         #[cfg(windows)]
-        let persisted = match crate::wfp::Wfp::has_persisted_filters() {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("cannot inspect persistent firewall protection: {e}");
-                let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                g.status.wanted = true;
-                g.status.last_error = Some("persistent firewall recovery could not be verified".into());
-                return true;
+        let persisted = if simulated {
+            false
+        } else {
+            match crate::wfp::Wfp::has_persisted_kill_switch() {
+                Ok(v) => v,
+                Err(e) => {
+                    log::error!("cannot inspect persistent firewall protection: {e}");
+                    let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    g.status.wanted = true;
+                    g.status.last_error = Some("persistent firewall recovery could not be verified".into());
+                    return true;
+                }
             }
         };
         #[cfg(not(windows))]
         let persisted = false;
         if raw.is_none() && !persisted {
+            // 仅系统代理模式崩溃重启后可能遗留无主的端口 guard（不含 BLOCK_ALL），顺手清理而不误锁整机断网。
+            #[cfg(windows)]
+            if !simulated {
+                if let Err(e) = crate::wfp::Wfp::clear_orphaned_guards() {
+                    log::warn!("failed to clear orphaned local proxy guards: {e}");
+                }
+            }
             return false;
         }
         let raw = raw.unwrap_or_default();
         let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-        let marker = fwplan::Marker::from_json(&value);
+        let mut marker = fwplan::Marker::from_json(&value);
+        // 深度防御：恢复前对持久化 marker 里的 probeExe 做与实时 Start 相同的安装目录校验，拒绝非法镜像。
+        if let Some((port, exe)) = marker.probe.clone() {
+            match self.client_exe(Some(&exe)) {
+                Ok(Some(verified)) => marker.probe = Some((port, verified.to_string_lossy().into_owned())),
+                Ok(None) | Err(_) => {
+                    log::warn!("restore_protection: ignoring unverified probeExe in marker");
+                    marker.probe = None;
+                }
+            }
+        }
         let mut plan = marker.plan(&self.cfg.singbox);
         if let Some(sid) = self.owner.lock().unwrap_or_else(|p| p.into_inner()).as_deref() {
             plan = plan.with_guard_owner(sid);
@@ -1182,6 +1227,7 @@ impl Supervisor {
         }
         g.pins = None;
         g.accepted_hash = None;
+        g.accepted_binding = None;
         let last_error = g.status.last_error.take();
         g.status = CoreStatus {
             wanted: keep_wanted,
@@ -1897,6 +1943,66 @@ mod tests {
         // 没有加固目录时，旧客户端拿不到任何镜像：探活口退回第一期的 owner 守卫。
         let loose = Supervisor::new(SupervisorConfig { protected_dir: None, ..sup.cfg.clone() });
         assert_eq!(loose.client_exe(None).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1-1 回归：进程级绑定变化属于网络边界变化，不能复用旧配置回滚并静默降级绑定策略。
+    #[test]
+    fn recovery_policy_refuses_binding_downgrade_or_drift() {
+        let bound_a = Binding { bound_cages: vec!["claude".into(), "codex".into()], client_exe: Some("/opt/ofvpn/ofvpn".into()) };
+        let same_reordered = Binding { bound_cages: vec!["codex".into(), "claude".into()], client_exe: Some("/opt/ofvpn/ofvpn".into()) };
+        let downgraded = Binding { bound_cages: vec![], client_exe: Some("/opt/ofvpn/ofvpn".into()) };
+        let changed_exe = Binding { bound_cages: vec!["claude".into(), "codex".into()], client_exe: Some("/tmp/other".into()) };
+        assert!(Supervisor::same_recovery_binding(&bound_a, &same_reordered));
+        assert!(!Supervisor::same_recovery_binding(&bound_a, &downgraded));
+        assert!(!Supervisor::same_recovery_binding(&bound_a, &changed_exe));
+    }
+
+    /// P1-5 回归：restore_protection 在向 WFP 下发恢复计划前必须重新验证 marker 中的 probeExe，
+    /// 安装目录外的伪造可执行路径不得进入恢复后的探活守卫规则。
+    #[test]
+    fn restore_protection_drops_unverified_probe_exe_from_marker() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-sup-restore-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let install = dir.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        let outside = dir.join("evil.exe");
+        std::fs::write(&outside, b"evil").unwrap();
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: dir.join("sing-box.exe"),
+            expected_sha256: "00".repeat(32),
+            work_dir: dir.clone(),
+            max_restarts: 0,
+            rules_dir: dir.clone(),
+            rule_sha256: vec![],
+            protected_dir: Some(install),
+            owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
+        });
+        #[cfg(windows)]
+        {
+            *sup.fw.lock().unwrap_or_else(|p| p.into_inner()) = Firewall::simulated();
+        }
+        let marker = json!({
+            "v": fwplan::MARKER_VERSION,
+            "tun": ["172.19.0.1/30"],
+            "probePort": 24002,
+            "probeExe": outside.to_string_lossy(),
+        });
+        std::fs::write(sup.marker_path(), marker.to_string()).unwrap();
+        assert!(sup.restore_protection());
+        let armed = sup.fw.lock().unwrap().armed().cloned().expect("kill switch armed");
+        assert!(
+            armed.rules.iter().all(|r| fwplan::guard_kind(r) != Some(fwplan::GuardKind::Probe)),
+            "未通过安装目录校验的 probeExe 绝不得下发到 WFP 探活守卫"
+        );
+        // P1-2 回归：无 marker 且无持久化 Kill Switch 时，restore_protection 绝不误触发整机断网。
+        let _ = std::fs::remove_file(sup.marker_path());
+        #[cfg(windows)]
+        {
+            *sup.fw.lock().unwrap_or_else(|p| p.into_inner()) = Firewall::simulated();
+        }
+        assert!(!sup.restore_protection());
+        assert!(sup.fw.lock().unwrap().armed().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

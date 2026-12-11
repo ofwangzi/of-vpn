@@ -138,7 +138,7 @@ export default function Tray() {
           {tr('tray.openMain')}
         </GlassBtn>
         <button type="button" onClick={() => { api.quitApp().catch(() => {}); }}
-          className="btn-ghost h-[32px] shrink-0 px-3 hover:bg-[var(--bad-bg)] hover:text-[var(--bad)]">{tr('tray.quit')}</button>
+          className={`btn-ghost h-[32px] shrink-0 px-3 hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] ${apple ? '!rounded-[12px]' : ''}`}>{tr('tray.quit')}</button>
       </div>
     </div>
   );

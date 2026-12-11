@@ -38,8 +38,8 @@ function Hero({ subtitle }: { subtitle: string }) {
   const [ref, w] = useWidth<HTMLDivElement>();
   const os = orbStateOf(conn, test);
   const apple = uiStyle !== 'win11';
-  // 双风格统一 Hero 内部光球/标题/按钮光学间距，切换风格仅变材质与圆角、内部元素 0px 零位移
-  const heroRadius = apple ? Math.round(CAPSULE_H / 2) : 8;
+  // 双风格统一 Hero 内部光球/标题/按钮光学间距；Apple 保持独立全圆胶囊 37px，Win11 按 R=8、d=13 线性过渡至 6px
+  const heroRadius = apple ? Math.round(CAPSULE_H / 2) : 6;
   const heroOptics = computeCapsuleMetrics({
     height: CAPSULE_H,
     outerRadius: Math.round(CAPSULE_H / 2),

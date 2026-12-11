@@ -337,6 +337,108 @@ const syncMockCageCounts = (id: string) => {
     rt.unknownHosts = hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length;
   }
 };
+/** 为每条出口线路生成稳定且彼此区分的 RFC 5737 模拟出口 IP，便于验证换线与重新锁定流程。 */
+const mockEgressIp = (egress: string): string => {
+  if (egress === '洛杉矶 REALITY') return '203.0.113.42';
+  if (egress === 'ispExit') return '203.0.113.10';
+  let h = 0;
+  for (let i = 0; i < egress.length; i++) h = (h * 31 + egress.charCodeAt(i)) >>> 0;
+  return `203.0.113.${11 + (h % 220)}`;
+};
+const mockCageProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const syncMockCages = (prevCages: import('./types').Cage[], nextCages: import('./types').Cage[]) => {
+  const ports = { ...(state.settings.cagePorts ?? {}) };
+  const usedPorts = new Set<number>([state.settings.cageProbePort ?? 24002, ...Object.values(ports)]);
+  const allocPort = () => {
+    let p = 24001;
+    while (usedPorts.has(p)) p++;
+    usedPorts.add(p);
+    return p;
+  };
+  const nextIds = new Set(nextCages.map(c => c.id));
+  for (const id of Object.keys(ports)) {
+    if (!nextIds.has(id)) delete ports[id];
+  }
+  for (const [id, timer] of mockCageProbeTimers) {
+    if (!nextIds.has(id)) { clearTimeout(timer); mockCageProbeTimers.delete(id); }
+  }
+  for (const id of [...mockCageHosts.keys()]) {
+    if (!nextIds.has(id)) mockCageHosts.delete(id);
+  }
+
+  const prevRtMap = new Map(state.cages.map(r => [r.id, r]));
+  const prevCfgMap = new Map(prevCages.map(c => [c.id, c]));
+  const connected = state.conn === 'on' || state.conn === 'down';
+
+  state.cages = nextCages.map(cfg => {
+    const port = ports[cfg.id] ?? (ports[cfg.id] = allocPort());
+    const egressName = cfg.egress === 'ispExit' ? 'ispExit' : cfg.egress.node;
+    const prevCfg = prevCfgMap.get(cfg.id);
+    const prevRt = prevRtMap.get(cfg.id);
+    const changed = !prevCfg || prevCfg.pinnedIp !== cfg.pinnedIp || JSON.stringify(prevCfg.egress) !== JSON.stringify(cfg.egress) || prevCfg.processBound !== cfg.processBound || prevCfg.enabled !== cfg.enabled;
+    const hosts = mockCageHosts.get(cfg.id) ?? [];
+    const observedHosts = hosts.length;
+    const unknownHosts = hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length;
+
+    if (!cfg.enabled || !connected) {
+      const oldTimer = mockCageProbeTimers.get(cfg.id);
+      if (oldTimer) { clearTimeout(oldTimer); mockCageProbeTimers.delete(cfg.id); }
+      return { id: cfg.id, port: connected ? port : null, state: 'blocked', reasonCode: '', exitIp: null, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: prevRt?.checkedAt ?? null, observedHosts, unknownHosts };
+    }
+
+    const egressNode = cfg.egress === 'ispExit' ? null : cfg.egress.node;
+    const egressOk = egressNode === null ? state.isp.enabled : state.nodes.some(n => !n.skipped && !n.optimizedIndex && n.name === egressNode);
+    if (!egressOk) {
+      return { id: cfg.id, port, state: 'unavailable', reasonCode: 'noEgress', exitIp: null, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: now(), observedHosts, unknownHosts };
+    }
+
+    // 未锁定或刚触发重锁/换线：先立即封死阻断，模拟异步探活后自动锁定新出口 IP 并放行
+    if (!cfg.pinnedIp || changed) {
+      const oldTimer = mockCageProbeTimers.get(cfg.id);
+      if (oldTimer) clearTimeout(oldTimer);
+      const targetIp = mockEgressIp(egressName);
+      const needsPin = !cfg.pinnedIp;
+      const timer = setTimeout(() => {
+        mockCageProbeTimers.delete(cfg.id);
+        const curCfg = (state.settings.cages ?? []).find(x => x.id === cfg.id);
+        const curRt = state.cages.find(x => x.id === cfg.id);
+        if (!curCfg || !curRt || !curCfg.enabled || (state.conn !== 'on' && state.conn !== 'down')) return;
+        const curEgress = curCfg.egress === 'ispExit' ? 'ispExit' : curCfg.egress.node;
+        if (curEgress !== egressName) return;
+        if (!curCfg.pinnedIp) curCfg.pinnedIp = targetIp;
+        curRt.pinnedIp = curCfg.pinnedIp;
+        curRt.exitIp = targetIp;
+        curRt.checkedAt = now();
+        if (curCfg.pinnedIp === targetIp) {
+          curRt.state = 'open';
+          curRt.reasonCode = '';
+        } else {
+          curRt.state = 'tripped';
+          curRt.reasonCode = 'drift';
+        }
+        push();
+      }, 550);
+      mockCageProbeTimers.set(cfg.id, timer);
+      return {
+        id: cfg.id,
+        port,
+        state: 'blocked',
+        reasonCode: '',
+        exitIp: null,
+        pinnedIp: needsPin ? null : cfg.pinnedIp,
+        egress: egressName,
+        checkedAt: prevRt?.checkedAt ?? null,
+        observedHosts,
+        unknownHosts,
+      };
+    }
+
+    return prevRt
+      ? { ...prevRt, port, egress: egressName, pinnedIp: cfg.pinnedIp, observedHosts, unknownHosts }
+      : { id: cfg.id, port, state: 'open', reasonCode: '', exitIp: cfg.pinnedIp, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: now(), observedHosts, unknownHosts };
+  });
+  state.settings.cagePorts = ports;
+};
 
 /** 日志 page demo data (the real tail comes from the service). */
 const LOG_PATH = 'C:\\Program Files\\ofVPN\\core-data\\service.log';
@@ -630,7 +732,10 @@ export const api: Api = {
       }
       p = { ...p, hy2Bandwidth: merged };
     }
-    Object.assign(state.settings, p); syncApplied(); push();
+    const prevCages = state.settings.cages ?? [];
+    Object.assign(state.settings, p);
+    if (p.cages) syncMockCages(prevCages, p.cages);
+    syncApplied(); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
   },
   saveProfile: async (name, id) => {
