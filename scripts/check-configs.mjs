@@ -11,8 +11,21 @@ const windows = process.platform === 'win32';
 const core = join(root, 'bin', windows ? 'sing-box.exe' : 'sing-box');
 const cargo = process.env.CARGO || (windows ? join(process.env.USERPROFILE, '.cargo', 'bin', 'cargo.exe') : 'cargo');
 const lockName = windows ? 'sing-box.exe' : 'sing-box-linux-bin';
-const pin = readFileSync(join(root, 'scripts', 'assets.lock'), 'utf8').split(/\r?\n/)
-  .find(line => line.startsWith(`${lockName} `))?.trim().split(/\s+/)[2];
+const lock = new Map(readFileSync(join(root, 'scripts', 'assets.lock'), 'utf8').split(/\r?\n/)
+  .filter(line => line && !line.startsWith('#'))
+  .map(line => { const [name, , sha256] = line.trim().split(/\s+/); return [name, sha256]; }));
+// Canonical per-target exe keys (read by build.rs) duplicate the legacy keys (read by
+// release.yml / fetch-assets.sh / this script) for the same extracted executable. The
+// hashes are synced by hand, so fail here instead of at runtime when only one is updated.
+for (const [legacy, canonical] of [
+  ['sing-box.exe', 'sing-box-windows-amd64-exe'],
+  ['sing-box-linux-bin', 'sing-box-linux-amd64-exe'],
+]) {
+  if (lock.get(legacy) !== lock.get(canonical)) {
+    throw new Error(`assets.lock hash mismatch: ${legacy} (${lock.get(legacy) ?? 'missing'}) !== ${canonical} (${lock.get(canonical) ?? 'missing'})`);
+  }
+}
+const pin = lock.get(lockName);
 if (!existsSync(core) || !pin || createHash('sha256').update(readFileSync(core)).digest('hex') !== pin) {
   throw new Error('The pinned core is missing or its SHA-256 does not match assets.lock');
 }
