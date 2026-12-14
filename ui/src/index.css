@@ -799,17 +799,12 @@ html.theme-switching * {
     pointer-events: none;
     z-index: 30;
   }
-  /* A full-height navigation panel sits closer to the window than a floating card. */
   .apple-sidebar-depth {
-    --glass-card-shadow: 1px 0 2px -1px rgb(29 29 31 / 0.15), 3px 1px 9px -5px rgb(29 29 31 / 0.12);
-  }
-  .theme-dark .apple-sidebar-depth {
-    --glass-card-shadow: 1px 0 2px -1px rgb(0 0 0 / 0.32), 3px 1px 9px -5px rgb(0 0 0 / 0.24);
+    --glass-card-shadow: none;
   }
 
   .apple-sidebar-glass {
     background: var(--glass-bg-card);
-    box-shadow: var(--glass-shadow);
     backdrop-filter: blur(22px) saturate(1.45);
     -webkit-backdrop-filter: blur(22px) saturate(1.45);
   }
