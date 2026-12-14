@@ -32,10 +32,13 @@ function useSystemDark() {
   return dark;
 }
 
+// Either system preference requests the same fallback. An explicit app setting still wins.
+const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce), (prefers-contrast: more)';
+
 function useSystemReducedTransparency() {
-  const [reduced, setReduced] = useState(() => matchMedia('(prefers-reduced-transparency: reduce)').matches);
+  const [reduced, setReduced] = useState(() => matchMedia(REDUCED_TRANSPARENCY_QUERY).matches);
   useEffect(() => {
-    const m = matchMedia('(prefers-reduced-transparency: reduce)');
+    const m = matchMedia(REDUCED_TRANSPARENCY_QUERY);
     const f = () => setReduced(m.matches);
     m.addEventListener('change', f);
     return () => m.removeEventListener('change', f);
