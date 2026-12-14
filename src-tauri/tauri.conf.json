@@ -98,6 +98,8 @@
       },
       "nsis": {
         "installMode": "perMachine",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": true,
         "template": "windows/installer.nsi",
         "installerHooks": "windows/hooks.nsh"
       }
