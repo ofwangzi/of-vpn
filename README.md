@@ -153,8 +153,11 @@ Supported preview query parameters include `?style=classic|win11`, `?theme=light
 
 ```powershell
 # 1. Fetch pinned sing-box.exe and rule-sets, then stage into src-tauri/bundle-resources/
-# 2. Build release ofvpn-service.exe and place it in src-tauri/bundle-resources/
-cargo build --release -p ofvpn-service
+# 2. Build just the x64 service with a static CRT; verify the staged executable.
+cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+if ($LASTEXITCODE) { throw 'Service build failed' }
+Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe src-tauri/bundle-resources/ -ErrorAction Stop
+./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
 # 3. Build frontend and NSIS installer
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis
