@@ -3062,13 +3062,12 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     // 1. 活跃第三方 TUN 网卡：TUN 模式连接被拦截，核心未启动，提示 CONFLICT_TUN_ADAPTER
     ctl.set_tun_conflict_probe(|| Some("Mihomo".into()));
     ctl.connect();
-    wait_for("tun conflict returns conn to off", || ctl.state().conn == "off");
+    // The connect worker sets conn to off before it emits the conflict toast.
+    wait_for("tun conflict returns conn to off and reports CONFLICT_TUN_ADAPTER", || {
+        ctl.state().conn == "off"
+            && sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_TUN_ADAPTER"))
+    });
     assert_eq!(svc.started.lock().unwrap().len(), 0);
-    assert!(
-        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_TUN_ADAPTER")),
-        "{:?}",
-        *sink.toasts.lock().unwrap()
-    );
 
     // 2. 清除 TUN 冲突，但存在残留外部死代理：纯 TUN 模式被拦截并提示 CONFLICT_EXTERNAL_PROXY
     ctl.set_tun_conflict_probe(|| None);
@@ -3082,13 +3081,11 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     ctl.set_sysproxy(SysProxy::new(Box::new(backend), d.join("cfg/sysproxy-backup.json")));
     sink.toasts.lock().unwrap().clear();
     ctl.connect();
-    wait_for("external proxy conflict returns conn to off", || ctl.state().conn == "off");
+    wait_for("external proxy conflict returns conn to off and reports CONFLICT_EXTERNAL_PROXY", || {
+        ctl.state().conn == "off"
+            && sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY"))
+    });
     assert_eq!(svc.started.lock().unwrap().len(), 0);
-    assert!(
-        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY")),
-        "{:?}",
-        *sink.toasts.lock().unwrap()
-    );
 
     // 3. 切为系统代理模式（Mode::Proxy）时不受纯 TUN 的外部代理预检拦截，可正常推进到服务校验
     ctl.set_settings(&json!({ "traffic": { "mode": "proxy", "proxyPort": 17890 } })).unwrap();
