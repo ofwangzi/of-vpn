@@ -20,8 +20,7 @@
 ;     again on uninstall — but only when they still point at this install;
 ;   * remove the service on a real uninstall (not on /UPDATE).
 
-; Previous install location (set by the ofVPN installer template, see installer.nsi "ofVPN
-; PATCH"): differs from $INSTDIR when an install outside Program Files is being migrated.
+; Previous location: used for comparison only, never as an execution path.
 Var OfvpnOldDir
 
 ; ---------------------------------------------------------------------------------------------
@@ -266,15 +265,6 @@ FunctionEnd
 
   !insertmacro OfvpnRegisterScheme "clash"
   !insertmacro OfvpnRegisterScheme "ofvpn"
-  ; Migrated from an install outside Program Files (e.g. an older build installed elsewhere):
-  ; nothing was run from there and nothing is deleted there (it may be user-writable — deleting
-  ; in it as administrator is as risky as running from it); it is no longer used: the shortcuts
-  ; and the uninstall entry now point here. The user removes the old folder.
-  ${IfNot} ${Silent}
-  ${AndIf} $OfvpnOldDir != ""
-  ${AndIf} $OfvpnOldDir != "$INSTDIR"
-    MessageBox MB_ICONINFORMATION|MB_OK "$(OfvpnMigrated)"
-  ${EndIf}
   ; An older per-user copy of this account (installed before installs went to Program Files):
   ; migrate has already removed its ofvpn-service.exe (its unchecked "repair" is gone). Its
   ; folder is user-writable, so NOTHING in it is ever run from this elevated installer (that
