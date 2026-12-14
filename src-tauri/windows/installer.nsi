@@ -297,7 +297,7 @@ FunctionEnd
 {{/each}}
 
 LangString OfvpnWebviewConsent ${LANG_ENGLISH} "Microsoft Edge WebView2 Runtime is not installed. ofVPN needs this Microsoft component to display its interface.$\n$\nChoose OK to connect to Microsoft and install WebView2. If the online installer fails, Setup will try the larger standalone download (about 300 MB).$\n$\nChoose Cancel to quit without changing ofVPN."
-LangString OfvpnWebviewConsent ${LANG_SIMPCHINESE} "此电脑缺少 Microsoft Edge WebView2。ofVPN 需要这个组件才能显示界面。$\n$\n点击“确定”，将联网从微软下载并安装 WebView2。如果在线安装失败，将自动尝试下载完整安装包（约 300 MB）。$\n$\n点击“取消”将退出安装，不会更改 ofVPN。"
+LangString OfvpnWebviewConsent ${LANG_SIMPCHINESE} "此电脑缺少 Microsoft Edge WebView2。$\nofVPN 需要它来显示界面。$\n$\n点击“确定”，将联网从微软下载并安装 WebView2。如果在线安装失败，将自动尝试下载完整安装包（约 300 MB）。$\n$\n点击“取消”将退出安装，不会更改 ofVPN。"
 LangString OfvpnWebviewOnline ${LANG_ENGLISH} "Downloading the online installer…"
 LangString OfvpnWebviewOnline ${LANG_SIMPCHINESE} "正在从微软下载 WebView2 安装程序…"
 LangString OfvpnWebviewFallback ${LANG_ENGLISH} "Downloading the standalone installer…"
