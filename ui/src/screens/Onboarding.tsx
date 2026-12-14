@@ -27,7 +27,7 @@ function StyleChoiceCard({ value, active, title, desc, selectedLabel, onPick }: 
       {/* 迷你桌面窗体示意 */}
       <div className={`relative flex h-[54px] w-full overflow-hidden border border-[var(--line2)] bg-[var(--surface)] ${isApple ? 'rounded-[10px]' : 'rounded-[4px]'}`}>
         <div className="flex w-[30%] flex-col gap-1 border-r border-[var(--line)] bg-[var(--sidebar)] p-1.5">
-          <span className="h-1.5 w-6 rounded-full" style={{ background: isApple ? '#3B82C4' : '#0067C0' }} />
+          <span className="h-1.5 w-6 rounded-full" style={{ background: isApple ? '#2E6FA9' : '#0067C0' }} />
           <span className={`relative h-2.5 w-full ${isApple ? 'rounded-[4px] bg-[var(--surface)] shadow-xs' : 'rounded-[2px] bg-[var(--sel)]'}`}>
             {!isApple && <span className="absolute top-0.5 bottom-0.5 left-0 w-[2px] rounded-full bg-[#0067C0]" />}
           </span>
@@ -36,7 +36,7 @@ function StyleChoiceCard({ value, active, title, desc, selectedLabel, onPick }: 
         <div className="flex flex-1 flex-col justify-between p-1.5">
           <div className={`flex h-5 items-center justify-between border border-[var(--line)] px-1.5 ${isApple ? 'rounded-[7px] bg-[var(--bg)]' : 'rounded-[3px] bg-[var(--bg)]'}`}>
             <span className="size-2.5 rounded-full" style={{ background: isApple ? '#68A8E8' : '#4CC2FF' }} />
-            <span className={`h-2.5 w-6 ${isApple ? 'rounded-full bg-[#3B82C4]' : 'rounded-[2px] bg-[#0067C0]'}`} />
+            <span className={`h-2.5 w-6 ${isApple ? 'rounded-full bg-[#2E6FA9]' : 'rounded-[2px] bg-[#0067C0]'}`} />
           </div>
           <div className="grid grid-cols-2 gap-1">
             <span className={`h-3 bg-[var(--bg)] ${isApple ? 'rounded-[4px]' : 'rounded-[2px]'}`} />
