@@ -3522,7 +3522,7 @@ fn isp_custom_scope_and_cross_subscription_chain_validate() {
 #[test]
 fn autostart_history_reconnect_obeys_safety_boundaries() {
     let d = tmp("autostart-history");
-    let (ctl, _, svc) = mk(&d);
+    let (ctl, sink, svc) = mk(&d);
     ctl.import(
         "trojan://pw@198.51.100.31:443#Line-One\ntrojan://pw@198.51.100.32:443#Line-Two",
         false,
@@ -3556,6 +3556,7 @@ fn autostart_history_reconnect_obeys_safety_boundaries() {
     {
         let mut g = ctl.lock();
         g.settings.last_connected_line = Some("Line-Two".into());
+        g.settings.selected = Some("Line-One".into());
     }
     ctl.auto_connect_on_startup().unwrap();
     for _ in 0..100 {
@@ -3574,6 +3575,10 @@ fn autostart_history_reconnect_obeys_safety_boundaries() {
         .and_then(|o| o["default"].as_str());
     assert_eq!(proxy_default, Some("Line-Two"));
     drop(started);
+    wait_for("non-blocking startup failure notice", ||
+        sink.toasts.lock().unwrap().iter().any(|toast| toast.title == "开机自动连接失败"));
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Line-One"));
+    assert_eq!(svc.started.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&d);
 }
 

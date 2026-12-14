@@ -3164,7 +3164,7 @@ impl Ctl {
     /// 安全边界：
     /// - 仅在用户显式开启 `autostart` 与 `autoConnectOnStart` 时触发；
     /// - 仅连回上次真实连接成功的线路（`lastConnectedLine`），绝不在历史线路失效或与链式入口冲突时擅自切换；
-    /// - 仅尝试一次，失败不重试、不弹出阻塞告警，且失败后恢复原有的选线偏好（不永久篡改 `selected`）。
+    /// - 仅尝试一次，失败时给出非阻塞通知，并恢复原有的选线偏好（不永久篡改 `selected`）。
     pub fn auto_connect_on_startup(&self) -> Result<(), String> {
         let (target, prev_selected) = {
             let mut g = self.lock();
@@ -3203,7 +3203,7 @@ impl Ctl {
         Ok(())
     }
 
-    fn connect_inner(&self, silent_error: bool, restore_selected_on_fail: Option<(String, Option<String>)>) {
+    fn connect_inner(&self, startup_attempt: bool, restore_selected_on_fail: Option<(String, Option<String>)>) {
         let (retry, epoch) = {
             let mut g = self.lock();
             if matches!(g.conn.as_str(), "connecting" | "on") {
@@ -3258,7 +3258,9 @@ impl Ctl {
                         me.restore_system_proxy();
                     }
                 }
-                if !silent_error {
+                if startup_attempt {
+                    me.toast("开机自动连接失败", Some(u.msg), "warn");
+                } else {
                     me.toast(&u.msg, None, "bad");
                 }
                 me.emit();
