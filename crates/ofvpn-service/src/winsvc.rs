@@ -28,7 +28,9 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    LocalFree, ERROR_FILE_NOT_FOUND, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SUCCESS,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ProgressInvokeNever, TreeSetNamedSecurityInfoW,
     SDDL_REVISION_1, SE_FILE_OBJECT, TREE_SEC_INFO_RESET,
@@ -367,6 +369,52 @@ fn apply_new_owner(svc: &Service, dir: &Path) -> Result<(), InstallError> {
     }
 }
 
+// A fresh install has no service until the desktop user opts in. Other SCM
+// failures (including access denied) must not be reported as a fresh install.
+fn migration_service<T>(opened: windows_service::Result<T>) -> windows_service::Result<Option<T>> {
+    match opened {
+        Ok(svc) => Ok(Some(svc)),
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// StartService acknowledges a request, not the transition to SERVICE_RUNNING.
+// Even ERROR_SERVICE_ALREADY_RUNNING must be confirmed against this handle.
+fn confirm_migration_start(
+    start: windows_service::Result<()>,
+    mut state: impl FnMut() -> windows_service::Result<ServiceState>,
+    timeout: Duration,
+) -> windows_service::Result<()> {
+    match start {
+        Ok(()) => {}
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) => {}
+        Err(e) => return Err(e),
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match state()? {
+            ServiceState::Running => return Ok(()),
+            ServiceState::StartPending if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            ServiceState::StartPending => {
+                return Err(windows_service::Error::Winapi(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "service migration timed out waiting for Running",
+                )));
+            }
+            other => {
+                return Err(windows_service::Error::Winapi(std::io::Error::other(format!(
+                    "service migration expected Running, got {other:?}"
+                ))));
+            }
+        }
+    }
+}
+
 /// `migrate` (elevated, run by the NSIS installer after copying files): harden the new
 /// Program Files install dir and, if an older install registered the service elsewhere (e.g. a
 /// per-user install under %LOCALAPPDATA%), re-point it here, keeping its owner SID, and
@@ -374,13 +422,29 @@ fn apply_new_owner(svc: &Service, dir: &Path) -> Result<(), InstallError> {
 pub fn migrate() -> Result<(), InstallError> {
     let dir = prepare_install_dir()?;
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    if let Ok(svc) = mgr.open_service(SERVICE_NAME, SVC_ACCESS) {
-        let previous = svc.query_config().ok().and_then(|c| binary_of(&c.executable_path.to_string_lossy()));
-        repoint(&svc, dir.join("ofvpn-service.exe"))?;
-        configure_recovery(&svc)?;
-        if read_owner_sid().is_ok() {
-            let _ = svc.start::<&str>(&[]);
+    if let Some(svc) = migration_service(mgr.open_service(SERVICE_NAME, SVC_ACCESS))? {
+        let previous = binary_of(&svc.query_config()?.executable_path.to_string_lossy());
+        let owner = read_owner_sid().map_err(windows_service::Error::Winapi)?;
+        if !valid_sid(&owner) {
+            return Err(windows_service::Error::Winapi(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid service owner during migration",
+            ))
+            .into());
         }
+        let exe = dir.join("ofvpn-service.exe");
+        let same = previous.as_ref().is_some_and(|old| old.as_os_str().eq_ignore_ascii_case(exe.as_os_str()));
+        repoint(&svc, exe)?;
+        // repoint's stop is best effort. Never count a still-running old image as the new service.
+        if !same && svc.query_status()?.current_state != ServiceState::Stopped {
+            return Err(windows_service::Error::Winapi(std::io::Error::other("old service did not stop")).into());
+        }
+        configure_recovery(&svc)?;
+        confirm_migration_start(
+            svc.start::<&str>(&[]),
+            || svc.query_status().map(|s| s.current_state),
+            Duration::from_secs(15),
+        )?;
         if let Some(old) = previous {
             disarm_old_copy(&old);
         }
@@ -832,4 +896,42 @@ fn service_main(_args: Vec<OsString>) {
         wait_hint: Duration::default(),
         process_id: None,
     });
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SERVICE_DISABLED};
+
+    fn winapi(code: u32) -> windows_service::Error {
+        windows_service::Error::Winapi(std::io::Error::from_raw_os_error(code as i32))
+    }
+
+    #[test]
+    fn only_a_missing_registration_is_a_fresh_install() {
+        assert_eq!(migration_service(Ok(42)).unwrap(), Some(42));
+        assert_eq!(migration_service::<()>(Err(winapi(ERROR_SERVICE_DOES_NOT_EXIST))).unwrap(), None);
+        let denied = migration_service::<()>(Err(winapi(ERROR_ACCESS_DENIED))).unwrap_err();
+        assert_eq!(InstallError::from(denied).exit_code(), 1);
+    }
+
+    #[test]
+    fn start_and_query_failures_reach_the_installer() {
+        let err = confirm_migration_start(Err(winapi(ERROR_SERVICE_DISABLED)), || unreachable!(), Duration::ZERO);
+        assert_eq!(InstallError::from(err.unwrap_err()).exit_code(), 1);
+        let err = confirm_migration_start(Ok(()), || Err(winapi(ERROR_ACCESS_DENIED)), Duration::ZERO);
+        assert_eq!(InstallError::from(err.unwrap_err()).exit_code(), 1);
+    }
+
+    #[test]
+    fn only_running_confirms_a_start_or_already_running_race() {
+        let already = || Err(winapi(ERROR_SERVICE_ALREADY_RUNNING));
+        confirm_migration_start(already(), || Ok(ServiceState::Running), Duration::ZERO).unwrap();
+        assert!(confirm_migration_start(already(), || Ok(ServiceState::Stopped), Duration::ZERO).is_err());
+        assert!(confirm_migration_start(Ok(()), || Ok(ServiceState::StopPending), Duration::ZERO).is_err());
+        let timeout = confirm_migration_start(Ok(()), || Ok(ServiceState::StartPending), Duration::ZERO);
+        assert!(matches!(timeout, Err(windows_service::Error::Winapi(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+        let mut states = [ServiceState::StartPending, ServiceState::Running].into_iter();
+        confirm_migration_start(Ok(()), || Ok(states.next().unwrap()), Duration::from_secs(2)).unwrap();
+    }
 }
