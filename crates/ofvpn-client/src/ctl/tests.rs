@@ -3611,6 +3611,164 @@ fn isp_custom_scope_and_cross_subscription_chain_validate() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The fake clock does not sleep or probe an interface. The backend rejects any accidental
+// install/repair or other unsolicited operation instead of touching the host.
+struct BootSvc {
+    service: Arc<FakeSvc>,
+    online: AtomicBool,
+    polls: AtomicUsize,
+    replies: Mutex<VecDeque<Result<Response, String>>>,
+}
+
+impl CoreBackend for BootSvc {
+    fn call(&self, req: &Request) -> Result<Response, String> {
+        match req {
+            Request::Status => {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                self.replies.lock().unwrap().pop_front().unwrap_or_else(|| Err("starting".into()))
+            }
+            Request::Start { .. } | Request::Stop => self.service.call(req),
+            _ => panic!("unexpected startup request"),
+        }
+    }
+    fn startup_route_ready(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
+    }
+    fn install(&self) -> Result<(), String> {
+        panic!("startup should never prompt for repair")
+    }
+}
+
+fn boot_case(name: &str) -> (Ctl, Arc<Sink>, Arc<BootSvc>, startup::Plan) {
+    let (mut ctl, sink, service) = mk(&tmp(name));
+    ctl.import(
+        "trojan://pw@198.51.100.31:443#Manual\ntrojan://pw@198.51.100.32:443#Last",
+        false,
+        Some("订阅".into()),
+    ).unwrap();
+    let backend = Arc::new(BootSvc {
+        service,
+        online: AtomicBool::new(true),
+        polls: AtomicUsize::new(0),
+        replies: Mutex::new(VecDeque::new()),
+    });
+    ctl.backend = backend.clone();
+    let plan = {
+        let mut g = ctl.lock();
+        g.settings.autostart = true;
+        g.settings.auto_connect_on_start = true;
+        g.settings.selected = Some("Manual".into());
+        g.settings.last_connected_line = Some("Last".into());
+        startup::Plan::capture(&g).unwrap().unwrap()
+    };
+    (ctl, sink, backend, plan)
+}
+
+#[test]
+fn autostart_waits_for_route_and_authenticated_idle_service_before_a_single_attempt() {
+    let (ctl, sink, backend, plan) = boot_case("boot-readiness");
+    backend.online.store(false, Ordering::SeqCst);
+    backend.replies.lock().unwrap().extend([
+        Err("not yet".into()), Ok(Response::Status(CoreStatus::default())), Ok(Response::Status(CoreStatus::default())),
+    ]);
+    let now = std::cell::Cell::new(Instant::now());
+    let start = now.get();
+    assert!(plan.wait(&ctl, || now.get(), |step| {
+        assert!(backend.service.started.lock().unwrap().is_empty());
+        assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+        now.set(now.get() + step);
+        backend.online.store(true, Ordering::SeqCst);
+    }).unwrap());
+    assert_eq!(now.get() - start, Duration::from_secs(1));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 2);
+    ctl.connect_inner(Some(plan));
+    wait_for("startup failure feedback", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "开机自动连接失败"));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 3);
+    let started = backend.service.started.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    let primary = started[0]["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "proxy").unwrap();
+    assert_eq!(primary["default"], "Last");
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn autostart_deadline_unverified_pipe_and_existing_protection_never_start_or_stop() {
+    let (ctl, _, backend, plan) = boot_case("boot-timeout");
+    let now = std::cell::Cell::new(Instant::now());
+    let start = now.get();
+    let advance = |step| now.set(now.get() + step);
+    assert_eq!(plan.wait(&ctl, || now.get(), advance), Err(user_error::msg("SERVICE_NOT_RUNNING")));
+    assert_eq!(now.get() - start, startup::WINDOW);
+    backend.online.store(false, Ordering::SeqCst);
+    assert!(plan.wait(&ctl, || now.get(), advance).is_err());
+    assert_eq!(now.get() - start, startup::WINDOW * 2);
+    backend.online.store(true, Ordering::SeqCst);
+    backend.replies.lock().unwrap().push_back(Err(ipc::ERR_UNVERIFIED.into()));
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| panic!("must not retry")), Err(user_error::msg("SERVICE_IPC")));
+    for st in [
+        CoreStatus { wanted: true, ..Default::default() },
+        CoreStatus { protected: true, ..Default::default() },
+        CoreStatus { running: true, ..Default::default() },
+    ] {
+        backend.replies.lock().unwrap().push_back(Ok(Response::Status(st)));
+        assert_eq!(plan.wait(&ctl, Instant::now, |_| panic!("active session")), Ok(false));
+    }
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn autostart_cancelled_by_settings_disconnect_shutdown_or_a_replaced_line() {
+    let (ctl, _, backend, plan) = boot_case("boot-cancel");
+    backend.online.store(false, Ordering::SeqCst);
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.lock().settings.auto_connect_on_start = false), Ok(false));
+    ctl.lock().settings.auto_connect_on_start = true;
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.lock().settings.selected = None), Ok(false));
+    ctl.lock().settings.selected = Some("Manual".into());
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.disconnect()), Ok(false));
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 1, "only explicit disconnect stops");
+    let plan = startup::Plan::capture(&ctl.lock()).unwrap().unwrap();
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.shutdown()), Ok(false));
+    let mut g = ctl.lock();
+    let plan = startup::Plan::capture(&g).unwrap().unwrap();
+    g.parsed.values_mut().flatten().find(|n| n.name == "Last").unwrap().server = "198.51.100.99".into();
+    assert!(plan.validate(&g).is_err(), "a same-named replacement is not the original node");
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn autostart_service_change_before_dispatch_cannot_stop_another_session() {
+    let (ctl, sink, backend, plan) = boot_case("boot-race");
+    backend.replies.lock().unwrap().extend([
+        Ok(Response::Status(CoreStatus::default())),
+        Ok(Response::Status(CoreStatus { protected: true, ..Default::default() })),
+    ]);
+    assert!(plan.wait(&ctl, Instant::now, |_| panic!("already ready")).unwrap());
+    ctl.connect_inner(Some(plan));
+    wait_for("startup stopped before dispatch", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "开机自动连接已跳过"));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 2);
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn autostart_lost_route_before_dispatch_keeps_the_manual_preference() {
+    let (ctl, sink, backend, plan) = boot_case("boot-route-race");
+    backend.replies.lock().unwrap().extend([
+        Ok(Response::Status(CoreStatus::default())), Ok(Response::Status(CoreStatus::default())),
+    ]);
+    assert!(plan.wait(&ctl, Instant::now, |_| panic!("already ready")).unwrap());
+    backend.online.store(false, Ordering::SeqCst);
+    ctl.connect_inner(Some(plan));
+    wait_for("lost route feedback", || sink.toasts.lock().unwrap().iter()
+        .any(|t| t.description.as_deref() == Some(startup::NETWORK_PENDING)));
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
 #[test]
 fn autostart_history_reconnect_obeys_safety_boundaries() {
     let d = tmp("autostart-history");

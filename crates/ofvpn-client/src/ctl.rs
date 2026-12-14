@@ -166,6 +166,13 @@ pub trait CoreBackend: Send + Sync + 'static {
         clash.has_active_connections().map_err(|e| e.to_string())
     }
     fn call(&self, req: &Request) -> Result<Response, String>;
+    /// Startup must never infer service readiness from the mere existence of a pipe.
+    fn startup_status(&self, _timeout: Duration) -> Result<Response, String> {
+        self.call(&Request::Status)
+    }
+    fn startup_route_ready(&self) -> bool {
+        true
+    }
     /// Tests inject readiness here; production probes the authenticated Clash endpoint.
     fn is_ready(&self, clash: &ClashClient) -> bool {
         clash.alive()
@@ -187,6 +194,13 @@ pub struct IpcBackend {
 }
 
 impl CoreBackend for IpcBackend {
+    fn startup_status(&self, timeout: Duration) -> Result<Response, String> {
+        ipc::call_timeout(&Request::Status, timeout).map_err(|e| e.to_string())
+    }
+    #[cfg(windows)]
+    fn startup_route_ready(&self) -> bool {
+        startup::route_ready()
+    }
     fn call(&self, req: &Request) -> Result<Response, String> {
         ipc::call(req).map_err(|e| e.to_string())
     }
@@ -3079,7 +3093,12 @@ impl Ctl {
         }
     }
 
+    #[cfg(test)]
     fn build_config(&self, listen: &str) -> Result<BuiltConfig, String> {
+        self.build_for_connect(listen, None)
+    }
+
+    fn build_for_connect(&self, listen: &str, startup: Option<&startup::Plan>) -> Result<BuiltConfig, String> {
         // Snapshot under the lock, then do the work outside it. The Credential Manager read, the
         // Cloudflare range math, `generate()` and the kill-switch audit are all slow, and this runs
         // on every connect attempt while the UI keeps calling `get_state` (which needs the same
@@ -3087,7 +3106,13 @@ impl Ctl {
         let (settings, nodes, base_source_ids, pins) = {
             let g = self.lock();
             let (ns, sids) = Self::all_nodes_with_source(&g);
-            (g.settings.clone(), ns, sids, g.pins.clone())
+            let mut settings = g.settings.clone();
+            if let Some(plan) = startup {
+                plan.validate(&g)?;
+                // Only override the generated config. Never persist a provisional selection.
+                settings.selected = Some(plan.target().to_owned());
+            }
+            (settings, ns, sids, g.pins.clone())
         };
         let core = CoreVersion::parse(&settings.core_version).ok_or("内核版本设置无效")?;
         let cf_ips: Vec<Ipv4Addr> = settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
@@ -3344,57 +3369,37 @@ impl Ctl {
     // ── connection ──
 
     pub fn connect(&self) {
-        self.connect_inner(false, None);
+        self.connect_inner(None);
     }
 
-    /// 开机静默启动（`--tray`）时按历史记录自动连回上次连接成功的线路。
-    ///
-    /// 安全边界：
-    /// - 仅在用户显式开启 `autostart` 与 `autoConnectOnStart` 时触发；
-    /// - 仅连回上次真实连接成功的线路（`lastConnectedLine`），绝不在历史线路失效或与链式入口冲突时擅自切换；
-    /// - 仅尝试一次，失败不重试、不弹出阻塞告警，且失败后恢复原有的选线偏好（不永久篡改 `selected`）。
+    /// Snapshot the user's login intent before yielding to any worker. Readiness polling is
+    /// bounded and cancellable; the sole Start must still target the same recorded line.
     pub fn auto_connect_on_startup(&self) -> Result<(), String> {
-        let (target, prev_selected) = {
-            let mut g = self.lock();
-            if !g.settings.autostart || !g.settings.auto_connect_on_start {
-                return Ok(());
-            }
-            if matches!(g.conn.as_str(), "connecting" | "on") {
-                return Ok(());
-            }
-            let Some(last) = g.settings.last_connected_line.clone() else {
-                log::info!("autostart connect skipped: no previously connected line recorded");
-                return Ok(());
-            };
-            let core = CoreVersion::parse(&g.settings.core_version)
-                .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
-            let (_, source_ids) = Self::all_nodes_with_source(&g);
-            let nodes = Self::expanded_nodes(&g);
-            let usable = nodes.iter().find(|n| n.name == last).is_some_and(|n| {
-                Self::node_skip_reason(&g, n, &core).is_none()
-                    && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
-            });
-            if !usable {
-                let msg = format!("上次连接成功的线路「{last}」当前不可用，已跳过开机自动连接");
-                log::warn!("autostart connect aborted: {msg}");
-                drop(g);
+        let captured = startup::Plan::capture(&self.lock());
+        let plan = match captured {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Ok(()),
+            Err(msg) => {
                 self.toast("开机自动连接已跳过", Some(msg.clone()), "warn");
                 return Err(msg);
             }
-            // 本次开机连接锁定上次成功线路，避免回退自动选线擅自切换；同时记录原偏好供失败时无痕恢复。
-            let prev = g.settings.selected.clone();
-            g.settings.selected = Some(last.clone());
-            (last, prev)
         };
-        log::info!("autostart connect: restoring last connected line '{target}'");
-        self.connect_inner(true, Some((target, prev_selected)));
+        let me = self.clone();
+        std::thread::spawn(move || match plan.wait(&me, Instant::now, std::thread::park_timeout) {
+            Ok(true) => me.connect_inner(Some(plan)),
+            Err(reason) if plan.pending(&me.lock()) => me.toast("开机自动连接失败", Some(reason.into()), "warn"),
+            _ => {}
+        });
         Ok(())
     }
 
-    fn connect_inner(&self, silent_error: bool, restore_selected_on_fail: Option<(String, Option<String>)>) {
+    fn connect_inner(&self, mut startup: Option<startup::Plan>) {
         let (retry, epoch) = {
             let mut g = self.lock();
             if matches!(g.conn.as_str(), "connecting" | "on") {
+                return;
+            }
+            if startup.as_ref().is_some_and(|plan| !plan.pending(&g)) {
                 return;
             }
             // `down` means protection is already holding. A failed retry must not Stop the core
@@ -3413,20 +3418,19 @@ impl Ctl {
         let me = self.clone();
         std::thread::spawn(move || {
             let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(e) = me.start_core(epoch) {
+            if let Err(e) = me.start_or_defer_core(epoch, Reload::Now, startup.as_mut()) {
                 let u = user_error::classify_core(&e);
                 log::warn!("start_core {}: {}", u.code, u.detail);
                 let mut g = me.lock();
                 if g.gen != epoch || g.conn == "off" {
                     return;
                 }
-                if let Some((locked, prev)) = &restore_selected_on_fail {
-                    if g.settings.selected.as_deref() == Some(locked.as_str()) {
-                        g.settings.selected = prev.clone();
-                    }
-                }
                 g.conn_stage = String::new();
-                if retry {
+                if startup.as_ref().is_some_and(|plan| !plan.sent_start) {
+                    // No Start was sent. In particular, don't Stop a session we did not create.
+                    g.conn = "off".into();
+                    drop(g);
+                } else if retry {
                     g.conn = "down".into();
                     drop(g);
                 } else {
@@ -3446,7 +3450,14 @@ impl Ctl {
                         me.restore_system_proxy();
                     }
                 }
-                if !silent_error {
+                if startup.is_some() {
+                    if e == "开机自动连接已跳过" {
+                        me.toast("开机自动连接已跳过", None, "warn");
+                    } else {
+                        let reason = if e == startup::NETWORK_PENDING || e == user_error::msg("SWITCH_FAILED") { e } else { u.msg };
+                        me.toast("开机自动连接失败", Some(reason), "warn");
+                    }
+                } else {
                     me.toast(&u.msg, None, "bad");
                 }
                 me.emit();
@@ -3494,11 +3505,9 @@ impl Ctl {
         Err("核心服务没有响应".into())
     }
 
-    fn start_core(&self, epoch: u64) -> Result<(), String> {
-        self.start_or_defer_core(epoch, Reload::Now)
-    }
-
-    fn start_or_defer_core(&self, epoch: u64, reload: Reload) -> Result<(), String> {
+    fn start_or_defer_core(
+        &self, epoch: u64, reload: Reload, mut startup: Option<&mut startup::Plan>,
+    ) -> Result<(), String> {
         if self.aborted(epoch) {
             return Err("cancelled".into());
         }
@@ -3516,7 +3525,7 @@ impl Ctl {
             previous_port = Some(port);
             let listen = format!("127.0.0.1:{port}");
             let policy_revision = self.lock().cage_revision;
-            let mut built = self.build_config(&listen)?;
+            let mut built = self.build_for_connect(&listen, startup.as_deref())?;
             let traffic = &built.traffic;
             self.note_ipv6_downgrade(traffic);
             // 连接前预检：避免与其他客户端的 TUN 网卡双开套娃，或纯 TUN 下被残留外部系统代理劫持/阻断
@@ -3562,7 +3571,7 @@ impl Ctl {
                     self.toast(&u.msg, Some(buckets.join("、")), "warn");
                 }
             }
-            if self.reuse_running_config(epoch, &built)? {
+            if startup.is_none() && self.reuse_running_config(epoch, &built)? {
                 return Ok(());
             }
             if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
@@ -3572,18 +3581,50 @@ impl Ctl {
                 return Err("cancelled".into());
             }
             self.set_stage("启动内核");
-            self.ensure_service()?;
+            if startup.is_none() {
+                self.ensure_service()?;
+            }
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
-            let target = Self::configured_primary(&self.lock(), &built, false)?;
+            let target = if let Some(plan) = startup.as_deref() {
+                // The generator can fall back to auto for a missing pin or a newly chained line.
+                // Neither auto nor a faster optimized copy is an acceptable login substitute.
+                if built.config["outbounds"][built.primary_selector]["default"].as_str() != Some(plan.target()) {
+                    return Err("开机自动连接已跳过".into());
+                }
+                plan.target().to_owned()
+            } else {
+                Self::configured_primary(&self.lock(), &built, false)?
+            };
             if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
                 return Ok(());
             }
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
-            if !built.cage_listeners.ports.is_empty()
+            if let Some(plan) = startup.as_deref_mut() {
+                // Pins/config generation can take time. Recheck the verified service and the
+                // user's intent immediately before dispatch, without prompting for elevation.
+                let Ok(Response::Status(st)) = self.backend.startup_status(ipc::PING_TIMEOUT) else {
+                    return Err("核心服务没有响应".into());
+                };
+                if st.running || st.wanted || st.protected {
+                    return Err("开机自动连接已跳过".into());
+                }
+                if !built.cage_listeners.ports.is_empty() && st.cage_protocol != ipc::CAGE_PROTOCOL {
+                    return Err("服务版本不支持隔离环境状态确认，请更新 ofVPN 服务".into());
+                }
+                if !self.backend.startup_route_ready() {
+                    return Err(startup::NETWORK_PENDING.into());
+                }
+                let g = self.lock();
+                if g.gen != epoch || g.conn != "connecting" {
+                    return Err("cancelled".into());
+                }
+                plan.validate(&g)?;
+                plan.sent_start = true;
+            } else if !built.cage_listeners.ports.is_empty()
                 && !matches!(self.backend.call(&Request::Status), Ok(Response::Status(s)) if s.cage_protocol == ipc::CAGE_PROTOCOL) {
                 return Err("服务版本不支持隔离环境状态确认，请更新 ofVPN 服务".into());
             }
@@ -3610,7 +3651,7 @@ impl Ctl {
                     g.applied_reload_safety = None;
                     session
                 }
-                Response::Error { message } if first_attempt && message.starts_with(ipc::STARTUP_NOT_READY) => {
+                Response::Error { message } if startup.is_none() && first_attempt && message.starts_with(ipc::STARTUP_NOT_READY) => {
                     if self.aborted(epoch) {
                         return Err("cancelled".into());
                     }
@@ -3655,7 +3696,7 @@ impl Ctl {
                 stop_now();
                 return Err("cancelled".into());
             }
-            if !first_attempt {
+            if !first_attempt || startup.is_some() {
                 return Err("内核没有启动（clash_api 无响应）".into());
             }
             log::warn!("clash_api did not answer on {listen}, retrying on another loopback port");
@@ -3668,6 +3709,9 @@ impl Ctl {
         // The core may have restored a cached selector before reading its configured default.
         let selection_applied = self.backend.select_primary_if_needed(&clash, &target).is_ok();
         if !selection_applied {
+            if startup.is_some() {
+                return Err(user_error::msg("SWITCH_FAILED").into());
+            }
             self.toast(user_error::msg("SWITCH_FAILED"), None, "warn");
         }
         // System proxy only once the listener answers (never point apps at a dead port first).
@@ -4018,7 +4062,7 @@ impl Ctl {
         reload: Reload,
         retry: Option<PendingReloadRetry>,
     ) -> Result<(), UserError> {
-        self.start_or_defer_core(epoch, reload).map_err(|reason| {
+        self.start_or_defer_core(epoch, reload, None).map_err(|reason| {
             if self.aborted(epoch) {
                 return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
             }
@@ -6208,7 +6252,12 @@ impl Ctl {
 
     /// Stop the core (quit). The kill switch is explicit-disconnect only.
     pub fn shutdown(&self) {
-        if self.lock().conn != "off" {
+        let mut g = self.lock();
+        if g.conn == "off" {
+            g.gen += 1; // Cancel queued login intent without stopping an unowned session.
+            drop(g);
+        } else {
+            drop(g);
             self.disconnect();
         }
         self.save_stats();
@@ -6401,5 +6450,6 @@ mod cages;
 mod env_check;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
+mod startup;
 #[cfg(test)]
 mod tests;
