@@ -28,9 +28,9 @@ impl ReloadSafety {
         policy.update([u8::from(allow_lan)]);
         let object = config.as_object().ok_or("invalid core config")?;
         for (key, value) in object.iter().filter(|(key, _)| key.as_str() != "outbounds") {
-            serde_json::to_writer(&mut policy, &(key, value)).map_err(|e| e.to_string())?;
+            policy.update(serde_json::to_vec(&(key, value)).map_err(|e| e.to_string())?);
         }
-        serde_json::to_writer(&mut policy, watchdog_pins).map_err(|e| e.to_string())?;
+        policy.update(serde_json::to_vec(watchdog_pins).map_err(|e| e.to_string())?);
 
         let list = config["outbounds"].as_array().ok_or("missing outbounds")?;
         let mut outbounds = HashMap::with_capacity(list.len());
@@ -49,7 +49,7 @@ impl ReloadSafety {
                 if (group && key == "outbounds") || (retunable && key == "server") {
                     continue;
                 }
-                serde_json::to_writer(&mut fixed, &(key, value)).map_err(|e| e.to_string())?;
+                fixed.update(serde_json::to_vec(&(key, value)).map_err(|e| e.to_string())?);
             }
             let mut members = HashSet::new();
             if group {
