@@ -32,13 +32,19 @@ function useSystemDark() {
   return dark;
 }
 
+const REDUCED_TRANSPARENCY_QUERIES = ['(prefers-reduced-transparency: reduce)', '(prefers-contrast: more)'];
+
 function useSystemReducedTransparency() {
-  const [reduced, setReduced] = useState(() => matchMedia('(prefers-reduced-transparency: reduce)').matches);
+  // 系统「降低透明度」与「更高对比度」都应让玻璃表面退到近实底：
+  // 后者若只靠 CSS @media，store 恒写入 data-reduced-transparency="false"
+  // 会被 :not([data-reduced-transparency="false"]) 挡掉而永不生效（#38）。
+  // 两者合并进同一系统信号，应用内开关仍可显式覆盖（override 优先）。
+  const [reduced, setReduced] = useState(() => REDUCED_TRANSPARENCY_QUERIES.some((q) => matchMedia(q).matches));
   useEffect(() => {
-    const m = matchMedia('(prefers-reduced-transparency: reduce)');
-    const f = () => setReduced(m.matches);
-    m.addEventListener('change', f);
-    return () => m.removeEventListener('change', f);
+    const ms = REDUCED_TRANSPARENCY_QUERIES.map((q) => matchMedia(q));
+    const f = () => setReduced(ms.some((m) => m.matches));
+    ms.forEach((m) => m.addEventListener('change', f));
+    return () => ms.forEach((m) => m.removeEventListener('change', f));
   }, []);
   return reduced;
 }
