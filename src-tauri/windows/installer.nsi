@@ -556,10 +556,14 @@ LangString OfvpnServiceBusy ${LANG_ENGLISH} "The connection service (ofVPNCore) 
 LangString OfvpnServiceBusy ${LANG_SIMPCHINESE} "ofVPN 的连接组件（ofVPNCore 服务）30 秒内没有完全停下，相关文件仍被占用，现在继续会失败或留下新旧混杂的文件。$\n$\n可以稍等片刻后点「重试」；如果一直不行，请重启电脑后再运行。点「取消」放弃（不会改动当前版本）。"
 LangString OfvpnBusyAbort ${LANG_ENGLISH} "Cancelled: the ofVPN connection service is still running. No files were changed."
 LangString OfvpnBusyAbort ${LANG_SIMPCHINESE} "已取消：ofVPN 的连接组件还在运行，没有改动任何文件。"
-LangString OfvpnUnsafeDirectory ${LANG_ENGLISH} "For the connection service to run safely, ofVPN must be installed in Program Files. Rerun Setup and use the default location."
-LangString OfvpnUnsafeDirectory ${LANG_SIMPCHINESE} "ofVPN 必须安装在 Program Files 里，连接组件才能安全运行。请重新运行安装程序，使用默认安装位置。"
-LangString OfvpnPermissions ${LANG_ENGLISH} "ofVPN is installed, but Setup could not secure its installation directory (code $0). The connection service will not start. Run Setup again."
-LangString OfvpnPermissions ${LANG_SIMPCHINESE} "ofVPN 已安装，但没能设置好安装文件夹的权限（代码 $0），连接组件会拒绝启动。请重新运行安装程序。"
+LangString OfvpnUnsafeDirectory ${LANG_ENGLISH} "ofVPN files were copied, but the connection service rejected the installation location (code $0). Setup is incomplete. Run Setup again using the default Program Files folder."
+LangString OfvpnUnsafeDirectory ${LANG_SIMPCHINESE} "ofVPN 文件已复制，但连接服务不接受此安装位置（代码 $0）。安装未完成。请使用默认的 Program Files 文件夹重新安装。"
+LangString OfvpnPermissions ${LANG_ENGLISH} "ofVPN files were copied, but the connection service could not secure the installation folder (code $0). Setup is incomplete. Check folder permissions and run Setup again."
+LangString OfvpnPermissions ${LANG_SIMPCHINESE} "ofVPN 文件已复制，但连接服务未能确认安装目录权限安全（代码 $0）。安装未完成。请检查文件夹权限后重新安装。"
+LangString OfvpnServiceSetupFailed ${LANG_ENGLISH} "ofVPN files were copied, but connection service setup failed (code $0). Setup is incomplete. Restart Windows and run Setup again. If the problem persists, include the code when reporting it."
+LangString OfvpnServiceSetupFailed ${LANG_SIMPCHINESE} "ofVPN 文件已复制，但连接服务配置失败（代码 $0）。安装未完成。请重启 Windows 后重新安装；如果仍然失败，请在反馈时附上此代码。"
+LangString OfvpnInstallIncomplete ${LANG_ENGLISH} "Setup is incomplete. Files have been kept for recovery."
+LangString OfvpnInstallIncomplete ${LANG_SIMPCHINESE} "安装未完成，已保留文件供后续修复。"
 LangString OfvpnMigrated ${LANG_ENGLISH} "ofVPN was moved to $INSTDIR.$\n$\nOld location: $OfvpnOldDir$\nSetup did not run or delete anything in the old directory. After checking the new installation, you may remove the old directory. Your settings and nodes were preserved."
 LangString OfvpnMigrated ${LANG_SIMPCHINESE} "ofVPN 已迁移到 $INSTDIR（只能装在这里）。$\n$\n旧版位置：$OfvpnOldDir$\n旧文件夹已不再使用，安装程序没有运行也没有删除里面的任何文件。确认新版正常后，请手动删除旧文件夹。你的设置和节点不受影响。"
 LangString OfvpnOldVersion ${LANG_ENGLISH} "Found an older per-user copy of ofVPN in $1\${PRODUCTNAME}. The new version is installed in $INSTDIR.$\n$\nYou can remove the old copy in Settings > Apps. Your settings and nodes will not be affected."
@@ -915,6 +919,10 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
 
+  !ifmacrodef NSIS_HOOK_POSTINSTALL
+    !insertmacro NSIS_HOOK_POSTINSTALL
+  !endif
+
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateOrUpdateStartMenuShortcut
@@ -926,10 +934,6 @@ Section Install
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
   ${EndIf}
-
-  !ifmacrodef NSIS_HOOK_POSTINSTALL
-    !insertmacro NSIS_HOOK_POSTINSTALL
-  !endif
 
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
