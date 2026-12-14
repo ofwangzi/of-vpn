@@ -769,6 +769,12 @@ fn main() {
                 ctl_watch.on_network_or_power_resume(reason);
             }));
             let st = ctl.state().settings;
+            #[cfg(windows)]
+            if !start_in_tray && link.is_none() && st.get("autostart").and_then(Value::as_bool) == Some(true) {
+                if let Err(e) = ofvpn_client::platform::repair_missing_installed_autostart() {
+                    log::warn!("could not restore the configured startup registration: {e}");
+                }
+            }
             let theme = chrome::theme_of(&st);
             let style = chrome::style_of(&st);
             app.manage(ctl);
