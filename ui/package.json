@@ -4,6 +4,9 @@
   "version": "0.5.1",
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=22.12.0 <25"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
