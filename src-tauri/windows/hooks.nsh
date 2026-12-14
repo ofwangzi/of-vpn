@@ -240,15 +240,32 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  !insertmacro OfvpnRegisterScheme "clash"
-  !insertmacro OfvpnRegisterScheme "ofvpn"
+  ; An nsExec launch failure, timeout, or non-zero child status must not
+  ; reach the success page, /R relaunch or shortcut/protocol registration.
+  ; Keep copied files and the uninstaller available for recovery.
   nsExec::Exec '"$INSTDIR\ofvpn-service.exe" migrate'
   Pop $0
-  ${If} $0 == 3
-    MessageBox MB_ICONEXCLAMATION|MB_OK "$(OfvpnUnsafeDirectory)" /SD IDOK
-  ${ElseIf} $0 != 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "$(OfvpnPermissions)" /SD IDOK
+  ${If} $0 != "0"
+    ${If} $0 == "3"
+      StrCpy $1 "$(OfvpnUnsafeDirectory)"
+    ${ElseIf} $0 == "4"
+      StrCpy $1 "$(OfvpnPermissions)"
+    ${Else}
+      StrCpy $1 "$(OfvpnServiceSetupFailed)"
+    ${EndIf}
+    DetailPrint "$1"
+    SetErrorLevel 2
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+    ${OrIf} $UpdateMode = 1
+      Quit
+    ${EndIf}
+    MessageBox MB_ICONSTOP|MB_OK "$1" /SD IDOK
+    Abort "$(OfvpnInstallIncomplete)"
   ${EndIf}
+
+  !insertmacro OfvpnRegisterScheme "clash"
+  !insertmacro OfvpnRegisterScheme "ofvpn"
   ; Migrated from an install outside Program Files (e.g. an older build installed elsewhere):
   ; nothing was run from there and nothing is deleted there (it may be user-writable — deleting
   ; in it as administrator is as risky as running from it); it is no longer used: the shortcuts
