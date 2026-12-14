@@ -178,6 +178,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_LANGDLL_REGISTRY_KEY "${MANUPRODUCTKEY}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "Installer Language"
 
+; NSIS applies a new $LANGUAGE to $(LangString) only after .onInit returns.
+; Run interactive preflight in the first GUI callback, before any wizard page.
+!define MUI_CUSTOMFUNCTION_GUIINIT OfvpnInteractivePreflight
+
 ; Installer pages, must be ordered as they appear
 ; 1. Welcome Page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -436,6 +440,24 @@ Function .onInit
 
   !insertmacro SetContext
 
+  ; Silent runs skip .onGUIInit. Keep passive and updater runs on their
+  ; original path too, without a second preflight if their GUI initializes.
+  ${If} ${Silent}
+  ${OrIf} $PassiveMode == 1
+  ${OrIf} $UpdateMode == 1
+    Call OfvpnPreflight
+  ${EndIf}
+FunctionEnd
+
+Function OfvpnInteractivePreflight
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+  ${AndIf} $UpdateMode != 1
+    Call OfvpnPreflight
+  ${EndIf}
+FunctionEnd
+
+Function OfvpnPreflight
   ; ofVPN PATCH 2: the install location is fixed. `/D=<dir>` (which NSIS puts into $INSTDIR
   ; before .onInit) is refused, and the previous location is not restored.
   !if "${INSTALLMODE}" != "perMachine"
