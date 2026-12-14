@@ -11,8 +11,32 @@ const windows = process.platform === 'win32';
 const core = join(root, 'bin', windows ? 'sing-box.exe' : 'sing-box');
 const cargo = process.env.CARGO || (windows ? join(process.env.USERPROFILE, '.cargo', 'bin', 'cargo.exe') : 'cargo');
 const lockName = windows ? 'sing-box.exe' : 'sing-box-linux-bin';
-const pin = readFileSync(join(root, 'scripts', 'assets.lock'), 'utf8').split(/\r?\n/)
-  .find(line => line.startsWith(`${lockName} `))?.trim().split(/\s+/)[2];
+const lock = new Map();
+for (const line of readFileSync(join(root, 'scripts', 'assets.lock'), 'utf8').split(/\r?\n/)) {
+  if (!line || line.startsWith('#')) continue;
+  const [name, , sha256] = line.trim().split(/\s+/);
+  if (lock.has(name)) throw new Error(`assets.lock has duplicate ${name} lines`);
+  lock.set(name, sha256);
+}
+// Canonical per-target exe keys (read by build.rs) duplicate the legacy keys (read by
+// release.yml / fetch-assets.sh / this script) for the same extracted executable. The
+// hashes are synced by hand, so fail here instead of at runtime when only one is updated.
+for (const [legacy, canonical] of [
+  ['sing-box.exe', 'sing-box-windows-amd64-exe'],
+  ['sing-box-linux-bin', 'sing-box-linux-amd64-exe'],
+]) {
+  // Both keys must exist and be well-formed: comparing only for equality would let a
+  // platform pass when *both* of its hashes were deleted (undefined === undefined).
+  for (const key of [legacy, canonical]) {
+    if (!/^[0-9a-f]{64}$/.test(lock.get(key) ?? '')) {
+      throw new Error(`assets.lock lacks a valid sha256 for ${key} (${lock.get(key) ?? 'missing'})`);
+    }
+  }
+  if (lock.get(legacy) !== lock.get(canonical)) {
+    throw new Error(`assets.lock hash mismatch: ${legacy} (${lock.get(legacy)}) !== ${canonical} (${lock.get(canonical)})`);
+  }
+}
+const pin = lock.get(lockName);
 if (!existsSync(core) || !pin || createHash('sha256').update(readFileSync(core)).digest('hex') !== pin) {
   throw new Error('The pinned core is missing or its SHA-256 does not match assets.lock');
 }

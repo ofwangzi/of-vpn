@@ -9,6 +9,11 @@ sing-box-windows-amd64 https://github.com/SagerNet/sing-box/releases/download/v1
 # ofvpn-service before every launch — compiled in via crates/ofvpn-service/build.rs).
 sing-box.exe - 60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663
 sing-box-linux-bin - ad30edb02d7341fdadc7ec9d84e4a31206a001c6a6f99347bac3c3d1a18de39a
+# Canonical per-target exe keys (sing-box-<os>-<arch>-exe), selected by crates/ofvpn-service/build.rs
+# via CARGO_CFG_TARGET_OS/ARCH. The two legacy keys above stay for release.yml / check-configs.mjs /
+# fetch-assets.sh; keep hashes in sync. New targets (e.g. windows-arm64) only add a line here.
+sing-box-windows-amd64-exe - 60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663
+sing-box-linux-amd64-exe - ad30edb02d7341fdadc7ec9d84e4a31206a001c6a6f99347bac3c3d1a18de39a
 # Rule sets: SagerNet/sing-geosite and SagerNet/sing-geoip, branch rule-set, pinned commits.
 geosite-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-cn.srs 54066c73eb8ecd1e02ff317d330832be641963a954daf4c936272cc8dde9f561
 geoip-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geoip/66c864fcfe1535549e0658569cb514dbd35756ba/geoip-cn.srs 29ed29ad2fee7a60dc1a94d73d6812a277e02aff46822689c8368be9caf45ed8
