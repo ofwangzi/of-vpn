@@ -168,9 +168,9 @@ Function ${un}OfvpnReleaseCore
       Goto done
     ${EndIf}
     ${If} $R9 == "uninstall"
-      MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "ofVPN 现在处于连接状态（或断网保护开着）。$\n$\n卸载会移除连接组件，断网保护也会一起撤掉（这是卸载的本意，不会保留）：之后所有流量都直接走本机网络，不再经过 ofVPN，也不再被拦截。$\n$\n建议先在 ofVPN 里点「断开」，再点「重试」。点「忽略」立即卸载并撤掉断网保护，点「中止」取消卸载。" IDRETRY connected_check IDIGNORE stop_service
+      MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "$(OfvpnConnectedUninstall)" IDRETRY connected_check IDIGNORE stop_service
     ${Else}
-      MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "ofVPN 现在处于连接状态（或断网保护开着）。升级需要停止连接组件，期间断网保护会撤掉，流量可能不经过 ofVPN 直接发出。$\n$\n请先在 ofVPN 里点「断开」，然后点「重试」继续升级；点「取消」放弃升级（不会改动当前版本）。升级完成后再重新连接。" IDRETRY connected_check
+      MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$(OfvpnConnectedUpgrade)" IDRETRY connected_check
     ${EndIf}
     StrCpy $R9 cancel
     Goto done
@@ -203,7 +203,7 @@ Function ${un}OfvpnReleaseCore
     Sleep 500
     IntOp $R2 $R2 + 1
   ${Loop}
-  MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "ofVPN 的连接组件（ofVPNCore 服务）30 秒内没有完全停下，相关文件仍被占用，现在继续会失败或留下新旧混杂的文件。$\n$\n可以稍等片刻后点「重试」；如果一直不行，请重启电脑后再运行。点「取消」放弃（不会改动当前版本）。" /SD IDCANCEL IDRETRY stop_service
+  MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$(OfvpnServiceBusy)" /SD IDCANCEL IDRETRY stop_service
   StrCpy $R9 cancel
 
   done:
@@ -225,7 +225,7 @@ FunctionEnd
   Call OfvpnReleaseCore
   Pop $0
   ${If} $0 != "ok"
-    Abort "已取消：ofVPN 的连接组件还在运行，没有改动任何文件。"
+    Abort "$(OfvpnBusyAbort)"
   ${EndIf}
 !macroend
 
@@ -245,9 +245,9 @@ FunctionEnd
   nsExec::Exec '"$INSTDIR\ofvpn-service.exe" migrate'
   Pop $0
   ${If} $0 == 3
-    MessageBox MB_ICONEXCLAMATION|MB_OK "ofVPN 必须安装在 Program Files 里，连接组件才能安全运行。请重新运行安装程序，使用默认安装位置。" /SD IDOK
+    MessageBox MB_ICONEXCLAMATION|MB_OK "$(OfvpnUnsafeDirectory)" /SD IDOK
   ${ElseIf} $0 != 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "ofVPN 已安装，但没能设置好安装文件夹的权限（代码 $0），连接组件会拒绝启动。请重新运行安装程序。" /SD IDOK
+    MessageBox MB_ICONEXCLAMATION|MB_OK "$(OfvpnPermissions)" /SD IDOK
   ${EndIf}
   ; Migrated from an install outside Program Files (e.g. an older build installed elsewhere):
   ; nothing was run from there and nothing is deleted there (it may be user-writable — deleting
@@ -256,7 +256,7 @@ FunctionEnd
   ${IfNot} ${Silent}
   ${AndIf} $OfvpnOldDir != ""
   ${AndIf} $OfvpnOldDir != "$INSTDIR"
-    MessageBox MB_ICONINFORMATION|MB_OK "ofVPN 已迁移到 $INSTDIR（只能装在这里）。$\n$\n旧版位置：$OfvpnOldDir$\n旧文件夹已不再使用，安装程序没有运行也没有删除里面的任何文件。确认新版正常后，请手动删除旧文件夹。你的设置和节点不受影响。"
+    MessageBox MB_ICONINFORMATION|MB_OK "$(OfvpnMigrated)"
   ${EndIf}
   ; An older per-user copy of this account (installed before installs went to Program Files):
   ; migrate has already removed its ofvpn-service.exe (its unchecked "repair" is gone). Its
@@ -268,7 +268,7 @@ FunctionEnd
     ${If} $1 != ""
     ${AndIf} ${FileExists} "$1\${PRODUCTNAME}\${MAINBINARYNAME}.exe"
     ${AndIf} "$1\${PRODUCTNAME}" != "$INSTDIR"
-      MessageBox MB_ICONINFORMATION|MB_OK "发现旧版 ofVPN（按用户安装在 $1\${PRODUCTNAME}）。新版已装到 $INSTDIR，旧版已不再使用。$\n$\n请稍后在「设置 → 应用」里卸载旧版 ofVPN（安装位置是上面这个文件夹的那一个）。你的设置和节点不会受影响。"
+      MessageBox MB_ICONINFORMATION|MB_OK "$(OfvpnOldVersion)"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -283,7 +283,7 @@ FunctionEnd
   Call un.OfvpnReleaseCore
   Pop $0
   ${If} $0 != "ok"
-    Abort "已取消：ofVPN 的连接组件还在运行，没有改动任何文件。"
+    Abort "$(OfvpnBusyAbort)"
   ${EndIf}
   ${If} $UpdateMode <> 1
     ; Clean up per-user WinINet proxy leftover and HKCU Run autostart before uninstalling files.
@@ -294,8 +294,8 @@ FunctionEnd
     nsExec::Exec '"$INSTDIR\ofvpn-service.exe" uninstall'
     Pop $0
     ${If} $0 != 0
-      MessageBox MB_ICONEXCLAMATION|MB_OK "没能移除 ofVPN 的连接组件或防火墙保护（代码 $0）。为了保留修复和解除保护的能力，本次卸载已停止。请重启后重试。" /SD IDOK
-      Abort "连接组件或防火墙清理失败，保留文件以便修复。"
+      MessageBox MB_ICONEXCLAMATION|MB_OK "$(OfvpnCleanupFailed)" /SD IDOK
+      Abort "$(OfvpnCleanupAbort)"
     ${EndIf}
   ${EndIf}
 !macroend
