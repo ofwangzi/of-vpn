@@ -2300,6 +2300,12 @@ mod tests {
         {
             *sup.fw.lock().unwrap_or_else(|p| p.into_inner()) = Firewall::simulated();
         }
+        // On non-Windows, restart with a fresh in-memory firewall just as the
+        // simulated Windows firewall above restarts with no retained filters.
+        #[cfg(not(windows))]
+        {
+            *sup.fw.lock().unwrap_or_else(|p| p.into_inner()) = Firewall::default();
+        }
         assert!(!sup.restore_protection());
         assert!(sup.fw.lock().unwrap().armed().is_none());
         let _ = std::fs::remove_dir_all(&dir);
