@@ -80,6 +80,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   PROFILE_NAME: 'Profile name cannot be empty or exceed 40 characters.',
   NO_SUCH_PROFILE: 'Profile not found.',
   BACKUP_INVALID: 'Could not read this backup file.',
+  BACKUP_CREDENTIAL_READ: 'Could not read local credentials. No changes were made. Please try again.',
   NO_LINK: 'This link has already been handled.',
   IMPORT_TOO_LARGE: 'Subscription content exceeds 4 MB. Use a subscription URL instead.',
   BACKUP_WRITE: 'Failed to write backup to disk. Check available disk space.',

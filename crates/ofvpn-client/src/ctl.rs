@@ -218,6 +218,12 @@ struct SecretChange {
     after: Option<Secret>,
 }
 
+// A missing entry is valid. A failed read must abort before writing any file or
+// applying a restore. Store errors may contain sensitive details; never log them.
+fn backup_read_error(_: ofvpn_core::error::Error) -> UserError {
+    code("BACKUP_CREDENTIAL_READ", "backup credential read failed")
+}
+
 fn key_url(id: &str) -> String {
     format!("source.{id}.url")
 }
@@ -2856,17 +2862,17 @@ impl Ctl {
             for m in &settings.sources {
                 // an inline source *is* its body: without it there is nothing to restore
                 if m.origin == "inline" {
-                    if let Ok(Some(b)) = self.secrets.big.get(&key_body(&m.id)) {
+                    if let Some(b) = self.secrets.big.get(&key_body(&m.id)).map_err(backup_read_error)? {
                         secrets.bodies.insert(m.id.clone(), b.expose().to_string());
                     }
-                } else if let Ok(Some(u)) = self.secrets.small.get(&key_url(&m.id)) {
+                } else if let Some(u) = self.secrets.small.get(&key_url(&m.id)).map_err(backup_read_error)? {
                     secrets.urls.insert(m.id.clone(), u.expose().to_string());
                 }
             }
-            if let Ok(Some(k)) = self.secrets.small.get(keys::UPLOAD_KEY) {
+            if let Some(k) = self.secrets.small.get(keys::UPLOAD_KEY).map_err(backup_read_error)? {
                 secrets.upload_key = Some(k.expose().to_string());
             }
-            if let Ok(Some(p)) = self.secrets.small.get(keys::ISP_PASSWORD) {
+            if let Some(p) = self.secrets.small.get(keys::ISP_PASSWORD).map_err(backup_read_error)? {
                 secrets.isp_password = Some(p.expose().to_string());
             }
         }
@@ -2912,17 +2918,21 @@ impl Ctl {
         for id in ids {
             changes.push(SecretChange {
                 big: false, key: key_url(&id),
-                before: self.secrets.small.get(&key_url(&id)).map_err(|e| ue(&e.to_string()))?,
+                before: self.secrets.small.get(&key_url(&id)).map_err(backup_read_error)?,
                 after: b.secrets.urls.get(&id).cloned().map(Secret::new),
             });
             changes.push(SecretChange {
                 big: true, key: key_body(&id),
-                before: self.secrets.big.get(&key_body(&id)).map_err(|e| ue(&e.to_string()))?,
+                before: self.secrets.big.get(&key_body(&id)).map_err(backup_read_error)?,
                 after: b.secrets.bodies.get(&id).cloned().map(Secret::new),
             });
         }
         for (key, value) in [(keys::UPLOAD_KEY, &b.secrets.upload_key), (keys::ISP_PASSWORD, &b.secrets.isp_password)] {
-            changes.push(SecretChange { big: false, key: key.into(), before: self.secrets.small.get(key).map_err(|e| ue(&e.to_string()))?, after: value.clone().map(Secret::new) });
+            changes.push(SecretChange {
+                big: false, key: key.into(),
+                before: self.secrets.small.get(key).map_err(backup_read_error)?,
+                after: value.clone().map(Secret::new),
+            });
         }
         report.restored_secrets = b.secrets.urls.len() + b.secrets.bodies.len()
             + usize::from(b.secrets.upload_key.is_some()) + usize::from(b.secrets.isp_password.is_some());

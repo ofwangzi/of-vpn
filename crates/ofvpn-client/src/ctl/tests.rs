@@ -300,6 +300,64 @@ fn explicitly_allowed_manual_only_source_connects_without_auto() {
 }
 
 #[test]
+fn backup_distinguishes_missing_credentials_from_store_errors() {
+    #[derive(Clone)]
+    struct ReadFailure {
+        key: String,
+        reads: Arc<AtomicUsize>,
+    }
+    impl SecretStore for ReadFailure {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if key == self.key {
+                return Err(ofvpn_core::error::Error::Secret("synthetic-sensitive-detail".into()));
+            }
+            Ok(Some(Secret::new("synthetic-value")))
+        }
+        fn set(&self, _: &str, _: &Secret) -> ofvpn_core::error::Result<()> {
+            panic!("a failed snapshot must not change credentials")
+        }
+        fn delete(&self, _: &str) -> ofvpn_core::error::Result<()> {
+            panic!("a failed snapshot must not delete credentials")
+        }
+    }
+
+    let d = tmp("backup-credential-read");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.lock().settings.sources = vec![
+        SourceMeta { id: OWN.into(), origin: "url".into(), ..Default::default() },
+        SourceMeta { id: "t1".into(), origin: "inline".into(), ..Default::default() },
+    ];
+    let original = ctl.secrets.clone();
+    let incoming = backup::Backup::new(Settings::default(), backup::BackupSecrets::default()).to_json();
+    let reads = Arc::new(AtomicUsize::new(0));
+    for key in [key_url(OWN), key_body("t1"), keys::UPLOAD_KEY.into(), keys::ISP_PASSWORD.into()] {
+        let store = ReadFailure { key, reads: reads.clone() };
+        ctl.secrets = Arc::new(Secrets { small: Box::new(store.clone()), big: Box::new(store) });
+        let err = ctl.export_backup(true).unwrap_err();
+        assert_eq!(err.code, "BACKUP_CREDENTIAL_READ");
+        assert!(!err.detail.contains("synthetic-sensitive-detail"));
+        assert!(!d.join("cfg/backups").exists(), "no partial backup may be written");
+        let err = ctl.import_backup(&incoming).unwrap_err();
+        assert_eq!(err.code, "BACKUP_CREDENTIAL_READ");
+        assert!(!err.detail.contains("synthetic-sensitive-detail"));
+        assert_eq!(ctl.lock().settings.sources.len(), 2);
+    }
+
+    // Opting out skips storage entirely. A healthy but empty store still yields a valid backup.
+    let before = reads.load(Ordering::SeqCst);
+    assert!(!ctl.export_backup(false).unwrap().with_secrets);
+    assert_eq!(reads.load(Ordering::SeqCst), before);
+    ctl.secrets = original;
+    let report = ctl.export_backup(true).unwrap();
+    assert!(!report.with_secrets);
+    let saved = backup::Backup::parse(&std::fs::read_to_string(report.path).unwrap()).unwrap();
+    assert!(saved.secrets.is_empty());
+    assert_eq!(saved.settings.sources.len(), 2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn failed_backup_write_restores_previous_secrets_and_settings() {
     #[derive(Clone, Default)]
     struct Fallible {
