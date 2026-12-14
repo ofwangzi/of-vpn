@@ -741,12 +741,8 @@ fn main() {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }
-                // 开机静默启动后延迟 2 秒按历史记录单次尝试恢复连接（需用户显式开启）
-                let ctl_boot = app.state::<Ctl>().inner().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    let _ = ctl_boot.auto_connect_on_startup();
-                });
+                // Capture the user's selection now; the controller waits asynchronously.
+                let _ = app.state::<Ctl>().auto_connect_on_startup();
             }
             Ok(())
         })
