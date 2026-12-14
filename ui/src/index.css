@@ -14,8 +14,8 @@
   --font-display: "Plus Jakarta Sans Variable", "Noto Sans SC Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-mono: "SF Mono", "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, Menlo, monospace;
 
-  /* 6-step type scale + hero numeric（严格下限 11px，图表轴与图例统一 12px） */
-  --fs-micro: 11px;
+  /* 6-step type scale + hero numeric（严格下限 12px，图表轴与图例统一 12px） */
+  --fs-micro: 12px;
   --fs-caption: 12px;
   --fs-footnote: 12px;
   --fs-body: 14px;
@@ -110,9 +110,9 @@ html:not([data-style="win11"]).theme-light {
   --text: #1D1D1F;
   --muted: #5C5C62;
   --faint: #6E6E74;
-  --accent: #3B82C4;
-  --accent-hover: #2E6FA9;
-  --accent-soft: rgba(59, 130, 196, 0.12);
+  --accent: #2E6FA9;
+  --accent-hover: #265E8F;
+  --accent-soft: rgba(46, 111, 169, 0.12);
   --accent-ink: #FFFFFF;
   /* 低疲劳语义色：克制饱和度，浅底明度均衡不刺眼且通过 APCA 对比度校验 */
   --ok: #2B7550; --ok-bg: rgba(62, 155, 107, 0.11);
@@ -130,7 +130,7 @@ html:not([data-style="win11"]).theme-light {
   --lat-high: #D48B3B;
   --lat-bad: #CF5652;
   --track: #D6D8DF;
-  --track-on: #3B82C4;
+  --track-on: #2E6FA9;
   --thumb-off: #FFFFFF;
   --hover: rgba(29, 29, 31, 0.045);
   --sel: rgba(29, 29, 31, 0.065);
