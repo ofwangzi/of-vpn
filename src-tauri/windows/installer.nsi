@@ -532,17 +532,19 @@ LangString choowHowToInstall 0 ""
   !include "{{this}}"
 {{/each}}
 
-LangString OfvpnWebviewConsent ${LANG_ENGLISH} "Microsoft Edge WebView2 is missing. It is a required Microsoft component that displays the ofVPN interface.$\n$\nClick OK to download and install WebView2 over the internet, then continue setting up ofVPN. Click Cancel to quit without installing ofVPN."
-LangString OfvpnWebviewConsent ${LANG_SIMPCHINESE} "此电脑未安装 Microsoft Edge WebView2。这是用于显示 ofVPN 界面的必要组件。$\n$\n点「确定」联网下载并安装 WebView2，然后继续安装 ofVPN。点「取消」退出安装器，ofVPN 不会安装。"
-LangString OfvpnWebviewFallback ${LANG_ENGLISH} "Trying the Microsoft standalone WebView2 installer. This download is larger."
-LangString OfvpnWebviewFallback ${LANG_SIMPCHINESE} "正在尝试微软 WebView2 独立安装包，本次下载较大。"
-LangString OfvpnWebviewFailed ${LANG_ENGLISH} "WebView2 could not be installed through either download method. Open the Microsoft download page? Choose the x64 Evergreen Standalone Installer, install it, then run ofVPN Setup again."
-LangString OfvpnWebviewFailed ${LANG_SIMPCHINESE} "两种方式都未能安装 WebView2。要打开微软下载页吗？请选择 x64 常青独立安装程序，安装后重新运行 ofVPN 安装器。"
-LangString OfvpnWebviewStop ${LANG_ENGLISH} "WebView2 is missing. ofVPN Setup cannot continue."
-LangString OfvpnWebviewStop ${LANG_SIMPCHINESE} "缺少 WebView2，ofVPN 安装无法继续。"
-LangString OfvpnWebviewBadSignature ${LANG_ENGLISH} "The downloaded file did not pass Microsoft signature verification. It will not be run."
-LangString OfvpnWebviewBadSignature ${LANG_SIMPCHINESE} "下载的文件未通过微软签名验证，不会运行。"
-LangString OfvpnFixedDirectory ${LANG_ENGLISH} "ofVPN can only be installed in Program Files ($PROGRAMFILES64${PRODUCTNAME}). A custom location set with /D= is not supported."
+LangString OfvpnWebviewConsent ${LANG_ENGLISH} "Microsoft Edge WebView2 Runtime is not installed. ofVPN needs this Microsoft component to display its interface.$\n$\nChoose OK to connect to Microsoft and install WebView2. If the online installer fails, Setup will try the larger standalone download (about 300 MB).$\n$\nChoose Cancel to quit without changing ofVPN."
+LangString OfvpnWebviewConsent ${LANG_SIMPCHINESE} "未检测到 Microsoft Edge WebView2 运行时。这是 ofVPN 显示界面必需的微软组件。$\n$\n点「确定」将联网从微软下载并安装 WebView2。在线安装失败时，将自动尝试下载独立安装包（约 300 MB）。$\n$\n点「取消」将退出安装器，不会安装或更改 ofVPN。"
+LangString OfvpnWebviewOnline ${LANG_ENGLISH} "Downloading the online installer…"
+LangString OfvpnWebviewOnline ${LANG_SIMPCHINESE} "正在下载在线安装程序…"
+LangString OfvpnWebviewFallback ${LANG_ENGLISH} "Downloading the standalone installer…"
+LangString OfvpnWebviewFallback ${LANG_SIMPCHINESE} "正在下载独立安装包…"
+LangString OfvpnWebviewVerify ${LANG_ENGLISH} "Verifying and installing WebView2…"
+LangString OfvpnWebviewVerify ${LANG_SIMPCHINESE} "正在验证签名并安装 WebView2…"
+LangString OfvpnWebviewFailed ${LANG_ENGLISH} "WebView2 setup failed. ofVPN has not been changed.$\n$\nOpen the Microsoft download page? Install the x64 Evergreen Standalone Installer, then run ofVPN Setup again."
+LangString OfvpnWebviewFailed ${LANG_SIMPCHINESE} "WebView2 安装失败，ofVPN 未更改。$\n$\n要打开微软下载页吗？请选择 x64 常青独立安装程序，安装后重新运行 ofVPN 安装器。"
+LangString OfvpnWebviewStop ${LANG_ENGLISH} "WebView2 is missing. Run ofVPN Setup interactively to install it."
+LangString OfvpnWebviewStop ${LANG_SIMPCHINESE} "缺少 WebView2，请手动打开 ofVPN 安装器来安装此组件。"
+LangString OfvpnFixedDirectory ${LANG_ENGLISH} "ofVPN can only be installed in Program Files ($PROGRAMFILES64\${PRODUCTNAME}). A custom location set with /D= is not supported."
 LangString OfvpnFixedDirectory ${LANG_SIMPCHINESE} "ofVPN 只能安装到 Program Files（$PROGRAMFILES64\${PRODUCTNAME}），不支持用 /D= 指定其他安装目录。"
 LangString OfvpnNeedsX64 ${LANG_ENGLISH} "ofVPN requires 64-bit Windows."
 LangString OfvpnNeedsX64 ${LANG_SIMPCHINESE} "ofVPN 需要 64 位 Windows。"
@@ -560,7 +562,7 @@ LangString OfvpnPermissions ${LANG_ENGLISH} "ofVPN is installed, but Setup could
 LangString OfvpnPermissions ${LANG_SIMPCHINESE} "ofVPN 已安装，但没能设置好安装文件夹的权限（代码 $0），连接组件会拒绝启动。请重新运行安装程序。"
 LangString OfvpnMigrated ${LANG_ENGLISH} "ofVPN was moved to $INSTDIR.$\n$\nOld location: $OfvpnOldDir$\nSetup did not run or delete anything in the old directory. After checking the new installation, you may remove the old directory. Your settings and nodes were preserved."
 LangString OfvpnMigrated ${LANG_SIMPCHINESE} "ofVPN 已迁移到 $INSTDIR（只能装在这里）。$\n$\n旧版位置：$OfvpnOldDir$\n旧文件夹已不再使用，安装程序没有运行也没有删除里面的任何文件。确认新版正常后，请手动删除旧文件夹。你的设置和节点不受影响。"
-LangString OfvpnOldVersion ${LANG_ENGLISH} "Found an older per-user copy of ofVPN in $1${PRODUCTNAME}. The new version is installed in $INSTDIR.$\n$\nYou can remove the old copy in Settings > Apps. Your settings and nodes will not be affected."
+LangString OfvpnOldVersion ${LANG_ENGLISH} "Found an older per-user copy of ofVPN in $1\${PRODUCTNAME}. The new version is installed in $INSTDIR.$\n$\nYou can remove the old copy in Settings > Apps. Your settings and nodes will not be affected."
 LangString OfvpnOldVersion ${LANG_SIMPCHINESE} "发现旧版 ofVPN（按用户安装在 $1\${PRODUCTNAME}）。新版已装到 $INSTDIR，旧版已不再使用。$\n$\n请稍后在「设置 → 应用」里卸载旧版 ofVPN（安装位置是上面这个文件夹的那一个）。你的设置和节点不会受影响。"
 LangString OfvpnCleanupFailed ${LANG_ENGLISH} "Setup could not remove the connection service or firewall protection (code $0). Uninstall stopped to preserve repair options. Restart Windows and try again."
 LangString OfvpnCleanupFailed ${LANG_SIMPCHINESE} "没能移除 ofVPN 的连接组件或防火墙保护（代码 $0）。为了保留修复和解除保护的能力，本次卸载已停止。请重启后重试。"
@@ -584,7 +586,11 @@ Function .onInit
   ${EndIf}
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
-    !insertmacro MUI_LANGDLL_DISPLAY
+    ${IfNot} ${Silent}
+    ${AndIf} $PassiveMode != 1
+    ${AndIf} $UpdateMode != 1
+      !insertmacro MUI_LANGDLL_DISPLAY
+    ${EndIf}
   !endif
 
   !insertmacro SetContext
@@ -644,18 +650,10 @@ Function .onInit
   ${EndIf}
   !endif
 
+  ; PageLeaveReinstall can launch an existing uninstaller. Resolve WebView2
+  ; BEFORE any wizard page, including on /UPDATE, not in the later file section.
   !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
-    ${If} $UpdateMode != 1
-    ${AndIfNot} ${Silent}
-    ${AndIf} $PassiveMode != 1
-      Call OfvpnFindWebview
-      ${If} $4 == ""
-          MessageBox MB_ICONINFORMATION|MB_OKCANCEL "$(OfvpnWebviewConsent)" /SD IDCANCEL IDOK ofvpn_webview_allowed
-          SetErrorLevel 2
-          Quit
-      ${EndIf}
-      ofvpn_webview_allowed:
-    ${EndIf}
+    Call OfvpnRequireWebview
   !endif
 FunctionEnd
 
@@ -674,86 +672,105 @@ Function OfvpnFindWebview
   ${EndIf}
 FunctionEnd
 
-; $6 is a downloaded executable in the installer-owned temporary directory.
-; Never execute an unsigned or non-Microsoft payload, including a fallback download.
+!if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
+; The bundled NSISdl plugin only speaks HTTP. Use Windows' system curl,
+; ignoring any per-user curl configuration, with HTTPS-only redirects.
+; $5 is a fixed Microsoft URL, $6 is an installer-owned temporary path.
+Function OfvpnFetchWebview
+  nsExec::ExecToStack /TIMEOUT=930000 '"$SYSDIR\curl.exe" --disable --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-redirs 8 --connect-timeout 15 --speed-limit 1024 --speed-time 25 --max-time $9 --output "$6" "$5"'
+  Pop $1
+  Pop $8
+FunctionEnd
+
+; Lock the downloaded file against replacement across signature verification
+; and execution. Pass the path as data, never PowerShell source code.
 Function OfvpnInstallVerifiedWebview
   StrCpy $1 1
   System::Call 'Kernel32::SetEnvironmentVariableW(w "OFVPN_INTERNAL_WEBVIEW_PAYLOAD", w "$6") i.r7'
   ${If} $7 = 0
     Return
   ${EndIf}
-  DetailPrint "$(installingWebview2)"
-  nsExec::ExecToStack /TIMEOUT=300000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference = $\'Stop$\'; $$p = $$env:OFVPN_INTERNAL_WEBVIEW_PAYLOAD; try { $$f = [IO.File]::Open($$p, 3, 1, 1); try { $$s = Get-AuthenticodeSignature -LiteralPath $$p; if ($$s.Status -ne $\'Valid$\' -or !$$s.SignerCertificate -or $$s.SignerCertificate.GetNameInfo(0,$$false) -ne $\'Microsoft Corporation$\') { exit 17 }; $$r = Start-Process -FilePath $$p -ArgumentList $\'/silent /install$\' -WindowStyle Hidden -Wait -PassThru; exit $$r.ExitCode } finally { $$f.Dispose() } } catch { exit 1 }"'
+  nsExec::ExecToStack /TIMEOUT=300000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference = $\'Stop$\'; $$env:PSModulePath = $$PSHOME + $\'\Modules$\'; $$p = $$env:OFVPN_INTERNAL_WEBVIEW_PAYLOAD; try { $$f = [IO.File]::Open($$p, 3, 1, 1); try { $$s = Get-AuthenticodeSignature -LiteralPath $$p; if ($$s.Status -ne $\'Valid$\' -or !$$s.SignerCertificate -or $$s.SignerCertificate.GetNameInfo(0,$$false) -ne $\'Microsoft Corporation$\') { exit 17 }; $$r = Start-Process -FilePath $$p -ArgumentList $\'/silent /install$\' -WindowStyle Hidden -Wait -PassThru; exit $$r.ExitCode } finally { $$f.Dispose() } } catch { exit 1 }"'
   Pop $1
   Pop $8
   System::Call 'Kernel32::SetEnvironmentVariableW(w "OFVPN_INTERNAL_WEBVIEW_PAYLOAD", p 0)'
-  ${If} $1 == "17"
-    DetailPrint "$(OfvpnWebviewBadSignature)"
-  ${EndIf}
   Call OfvpnFindWebview
   ${If} $4 == ""
     StrCpy $1 1
   ${EndIf}
 FunctionEnd
 
+; Never interpret "error"/"timeout" from nsExec as a numeric zero.
+Function OfvpnTryWebview
+  Banner::show /set 76 "Microsoft Edge WebView2" "$7"
+  Call OfvpnFetchWebview
+  Banner::destroy
+  ${If} $1 == "0"
+    Banner::show /set 76 "Microsoft Edge WebView2" "$(OfvpnWebviewVerify)"
+    Call OfvpnInstallVerifiedWebview
+    Banner::destroy
+  ${EndIf}
+  Delete "$6"
+FunctionEnd
+
+Function OfvpnRequireWebview
+  Call OfvpnFindWebview
+  ${If} $4 != ""
+    Return
+  ${EndIf}
+
+  ; An unattended installer cannot collect consent. Do not fetch a runtime
+  ; silently, leave an earlier installation intact and return failure.
+  ${If} ${Silent}
+  ${OrIf} $PassiveMode = 1
+  ${OrIf} $UpdateMode = 1
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+
+  MessageBox MB_ICONINFORMATION|MB_OKCANCEL|MB_DEFBUTTON2 "$(OfvpnWebviewConsent)" /SD IDCANCEL IDOK ofvpn_webview_allowed
+  SetErrorLevel 2
+  Quit
+
+  ofvpn_webview_allowed:
+    InitPluginsDir
+    StrCpy $5 "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+    StrCpy $6 "$PLUGINSDIR\WebView2Online.exe"
+    StrCpy $7 "$(OfvpnWebviewOnline)"
+    StrCpy $9 90
+    Call OfvpnTryWebview
+    ${If} $1 == "0"
+      Return
+    ${EndIf}
+
+    ; Same official publisher, different installation path. This package
+    ; contains the runtime; it is not an independent regional mirror.
+    StrCpy $5 "https://go.microsoft.com/fwlink/?linkid=2124701"
+    StrCpy $6 "$PLUGINSDIR\WebView2StandaloneX64.exe"
+    StrCpy $7 "$(OfvpnWebviewFallback)"
+    StrCpy $9 900
+    Call OfvpnTryWebview
+    ${If} $1 == "0"
+      Return
+    ${EndIf}
+
+    MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$(OfvpnWebviewFailed)" /SD IDNO IDNO ofvpn_webview_fail
+    ExecShell "open" "https://developer.microsoft.com/microsoft-edge/webview2/#download-section"
+  ofvpn_webview_fail:
+    SetErrorLevel 2
+    Quit
+FunctionEnd
+!endif
+
 Section WebView2
   Call OfvpnFindWebview
   ${If} $4 == ""
-    ; Webview2 installation
-    ;
-    ; Skip if updating
+    !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
+      ; It was present at preflight but disappeared while the wizard ran.
+      SetErrorLevel 2
+      Abort "$(OfvpnWebviewStop)"
+    !endif
     ${If} $UpdateMode <> 1
-      !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
-        InitPluginsDir
-        StrCpy $6 "$PLUGINSDIR\WebView2Online.exe"
-        DetailPrint "$(webview2Downloading)"
-        NSISdl::download /TIMEOUT=20000 "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$6"
-        Pop $0
-        ${If} $0 == "cancel"
-          Delete "$6"
-          SetErrorLevel 2
-          Quit
-        ${EndIf}
-        ${If} $0 == "success"
-          Call OfvpnInstallVerifiedWebview
-          Delete "$6"
-          ${If} $1 = 0
-            DetailPrint "$(webview2InstallSuccess)"
-            Goto webview2_done
-          ${EndIf}
-        ${EndIf}
-
-        ; Same official publisher, but an independent setup path: this file needs
-        ; no subsequent runtime download. Do not label it as a regional mirror.
-        Delete "$6"
-        StrCpy $6 "$PLUGINSDIR\WebView2StandaloneX64.exe"
-        DetailPrint "$(OfvpnWebviewFallback)"
-        NSISdl::download /TIMEOUT=25000 "https://go.microsoft.com/fwlink/?linkid=2124701" "$6"
-        Pop $0
-        ${If} $0 == "cancel"
-          Delete "$6"
-          SetErrorLevel 2
-          Quit
-        ${EndIf}
-        ${If} $0 == "success"
-          Call OfvpnInstallVerifiedWebview
-          Delete "$6"
-          ${If} $1 = 0
-            DetailPrint "$(webview2InstallSuccess)"
-            Goto webview2_done
-          ${EndIf}
-        ${EndIf}
-        Delete "$6"
-        ${IfNot} ${Silent}
-        ${AndIf} $PassiveMode != 1
-          MessageBox MB_ICONEXCLAMATION|MB_YESNO "$(OfvpnWebviewFailed)" /SD IDNO IDNO ofvpn_webview_fail
-          ExecShell "open" "https://developer.microsoft.com/microsoft-edge/webview2/#download-section"
-        ${EndIf}
-        ofvpn_webview_fail:
-        SetErrorLevel 2
-        Abort "$(OfvpnWebviewStop)"
-      !endif
-
       !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
         Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         File "/oname=$TEMP\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
@@ -940,8 +957,6 @@ Function un.onInit
     !insertmacro MULTIUSER_UNINIT
   !endif
 
-  !insertmacro MUI_UNGETLANGUAGE
-
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -950,6 +965,11 @@ Function un.onInit
   ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
+  ${EndIf}
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+  ${AndIf} $UpdateMode != 1
+    !insertmacro MUI_UNGETLANGUAGE
   ${EndIf}
 FunctionEnd
 
