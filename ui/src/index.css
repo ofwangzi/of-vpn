@@ -799,9 +799,12 @@ html.theme-switching * {
     pointer-events: none;
     z-index: 30;
   }
+  .apple-sidebar-depth {
+    --glass-card-shadow: none;
+  }
+
   .apple-sidebar-glass {
     background: var(--glass-bg-card);
-    box-shadow: var(--glass-shadow);
     backdrop-filter: blur(22px) saturate(1.45);
     -webkit-backdrop-filter: blur(22px) saturate(1.45);
   }
