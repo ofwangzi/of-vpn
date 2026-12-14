@@ -8,7 +8,7 @@
 use crate::cfip::{in_ranges, Cidr4};
 use crate::error::{Error, Result};
 use crate::secrets::Secret;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use sha2::Sha256;
 use std::net::Ipv4Addr;

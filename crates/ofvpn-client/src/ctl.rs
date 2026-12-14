@@ -3071,13 +3071,13 @@ impl Ctl {
         let default = gen.config["outbounds"][primary_selector]["default"].take();
         let mut digest = Sha256::new();
         digest.update([u8::from(o.allow_lan)]);
-        serde_json::to_writer(&mut digest, &gen.config).map_err(|e| e.to_string())?;
+        digest.update(serde_json::to_vec(&gen.config).map_err(|e| e.to_string())?);
         // Pinning the first fallback member can leave JSON unchanged but pauses its watchdog.
         let watchdog_pins: Vec<_> = settings.routing.groups.iter().filter_map(|group| {
             Some((group.id.as_str(), group.manual_member.as_deref()?))
         }).collect();
         for pin in &watchdog_pins {
-            serde_json::to_writer(&mut digest, pin).map_err(|e| e.to_string())?;
+            digest.update(serde_json::to_vec(pin).map_err(|e| e.to_string())?);
         }
         let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins).ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
