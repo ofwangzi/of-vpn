@@ -166,6 +166,7 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "PROFILE_NAME", msg: "方案名字不能为空，也不要超过 40 个字" },
     ErrorSpec { code: "NO_SUCH_PROFILE", msg: "没有这个方案" },
     ErrorSpec { code: "BACKUP_INVALID", msg: "这个备份文件读不了" },
+    ErrorSpec { code: "BACKUP_CREDENTIAL_READ", msg: "无法读取本机凭据，已取消操作，请重试" },
     ErrorSpec { code: "NO_LINK", msg: "这个链接已经处理过了" },
     ErrorSpec { code: "IMPORT_TOO_LARGE", msg: "这个订阅太大了（超过 4 MB），请用订阅链接而不是整份内容" },
     ErrorSpec { code: "BACKUP_WRITE", msg: "备份没能写到磁盘，请检查磁盘空间" },
