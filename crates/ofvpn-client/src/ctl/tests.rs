@@ -40,6 +40,7 @@ impl CoreBackend for FakeSvc {
                 self.stops.fetch_add(1, Ordering::SeqCst);
                 Response::Status(CoreStatus::default())
             }
+            Request::CageLease { session, .. } if *session == TEST_SESSION => Response::CageAck,
             Request::Logs { .. } => Response::Logs {
                 lines: vec!["2026-11-15 10:00:00Z INFO  ofvpn_service::core: started".into()],
                 path: "C:\\ProgramData\\ofVPN\\core-data\\service.log".into(),
@@ -299,6 +300,64 @@ fn explicitly_allowed_manual_only_source_connects_without_auto() {
 }
 
 #[test]
+fn backup_distinguishes_missing_credentials_from_store_errors() {
+    #[derive(Clone)]
+    struct ReadFailure {
+        key: String,
+        reads: Arc<AtomicUsize>,
+    }
+    impl SecretStore for ReadFailure {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if key == self.key {
+                return Err(ofvpn_core::error::Error::Secret("synthetic-sensitive-detail".into()));
+            }
+            Ok(Some(Secret::new("synthetic-value")))
+        }
+        fn set(&self, _: &str, _: &Secret) -> ofvpn_core::error::Result<()> {
+            panic!("a failed snapshot must not change credentials")
+        }
+        fn delete(&self, _: &str) -> ofvpn_core::error::Result<()> {
+            panic!("a failed snapshot must not delete credentials")
+        }
+    }
+
+    let d = tmp("backup-credential-read");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.lock().settings.sources = vec![
+        SourceMeta { id: OWN.into(), origin: "url".into(), ..Default::default() },
+        SourceMeta { id: "t1".into(), origin: "inline".into(), ..Default::default() },
+    ];
+    let original = ctl.secrets.clone();
+    let incoming = backup::Backup::new(Settings::default(), backup::BackupSecrets::default()).to_json();
+    let reads = Arc::new(AtomicUsize::new(0));
+    for key in [key_url(OWN), key_body("t1"), keys::UPLOAD_KEY.into(), keys::ISP_PASSWORD.into()] {
+        let store = ReadFailure { key, reads: reads.clone() };
+        ctl.secrets = Arc::new(Secrets { small: Box::new(store.clone()), big: Box::new(store) });
+        let err = ctl.export_backup(true).unwrap_err();
+        assert_eq!(err.code, "BACKUP_CREDENTIAL_READ");
+        assert!(!err.detail.contains("synthetic-sensitive-detail"));
+        assert!(!d.join("cfg/backups").exists(), "no partial backup may be written");
+        let err = ctl.import_backup(&incoming).unwrap_err();
+        assert_eq!(err.code, "BACKUP_CREDENTIAL_READ");
+        assert!(!err.detail.contains("synthetic-sensitive-detail"));
+        assert_eq!(ctl.lock().settings.sources.len(), 2);
+    }
+
+    // Opting out skips storage entirely. A healthy but empty store still yields a valid backup.
+    let before = reads.load(Ordering::SeqCst);
+    assert!(!ctl.export_backup(false).unwrap().with_secrets);
+    assert_eq!(reads.load(Ordering::SeqCst), before);
+    ctl.secrets = original;
+    let report = ctl.export_backup(true).unwrap();
+    assert!(!report.with_secrets);
+    let saved = backup::Backup::parse(&std::fs::read_to_string(report.path).unwrap()).unwrap();
+    assert!(saved.secrets.is_empty());
+    assert_eq!(saved.settings.sources.len(), 2);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn failed_backup_write_restores_previous_secrets_and_settings() {
     #[derive(Clone, Default)]
     struct Fallible {
@@ -382,6 +441,8 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 /// Local authenticated Clash API; never starts a core or contacts a real node.
+const TEST_SESSION: ipc::CoreSession = ipc::CoreSession { pid: 17, instance: 42 };
+
 struct NodeTestApi {
     listen: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -427,6 +488,9 @@ impl NodeTestApi {
         let mut g = ctl.lock();
         g.conn = "on".into();
         g.clash = Some(Arc::new(ClashClient::new(&self.listen, Secret::new("test-secret")).unwrap()));
+        if g.settings.cages.iter().any(|c| c.enabled) {
+            g.core_session = Some(TEST_SESSION);
+        }
     }
 }
 impl Drop for NodeTestApi {
@@ -1612,7 +1676,7 @@ impl RunningSvc {
             rules: dir.join("install/rules"),
             started: Mutex::default(),
             bound: Mutex::default(),
-            status: Mutex::default(),
+            status: Mutex::new(CoreStatus { cage_protocol: ipc::CAGE_PROTOCOL, ..Default::default() }),
             install: Mutex::new(Ok(())),
             installs: AtomicUsize::new(0),
         }
@@ -1632,7 +1696,12 @@ impl CoreBackend for RunningSvc {
                 ofvpn_service::supervisor::validate_config(config, &self.rules, *allow_lan)?;
                 self.started.lock().unwrap().push(config.clone());
                 self.bound.lock().unwrap().push(bound_cages.clone());
-                let st = CoreStatus { running: true, wanted: true, ..Default::default() };
+                let st = CoreStatus {
+                    running: true, wanted: true, cage_protocol: ipc::CAGE_PROTOCOL,
+                    pid: Some(TEST_SESSION.pid), session: Some(TEST_SESSION),
+                    cage_ids: ofvpn_service::fwplan::cage_ports(config).into_iter().map(|(id, _)| id).collect(),
+                    ..Default::default()
+                };
                 *self.status.lock().unwrap() = st.clone();
                 Response::Status(st)
             }
@@ -2267,6 +2336,32 @@ fn cf_rows_say_which_lines_优选_applies_to_and_why_not() {
 
 /// 备份 / 恢复: the whole setup travels, secrets only when asked, and a source that comes back
 /// without its URL is restored disabled with the reason on it instead of failing on every refresh.
+#[test]
+fn cage_backup_requires_local_desktop_rebinding_and_strips_ports() {
+    let d = tmp("backup-cage");
+    let (ctl, _, _) = mk(&d);
+    {
+        let mut g = ctl.lock();
+        g.settings.cages.push(ofvpn_core::cage::Cage {
+            id:"cursor".into(), enabled:true, mode:ofvpn_core::cage::CageMode::DesktopApp,
+            app_path: Some("C:/PrivateExample/Cursor.exe".into()),
+            pinned_region:Some(ofvpn_core::cage::PinnedRegion{city:"PrivateExample".into(),..Default::default()}),
+            ..Default::default()
+        });
+        g.settings.cage_ports.insert("cursor".into(),24001);
+        g.settings.cage_probe_port = Some(24002);
+    }
+    let export = ctl.export_backup(false).unwrap();
+    let text = std::fs::read_to_string(export.path).unwrap();
+    assert!(!text.contains("PrivateExample"));
+    let restored = crate::backup::Backup::parse(&text).unwrap().settings;
+    assert!(restored.cage_ports.is_empty());
+    assert!(restored.cage_probe_port.is_none());
+    assert!(!restored.cages[0].enabled);
+    assert!(ctl.lock().settings.cages[0].enabled);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_backup_restores_the_setup_and_says_what_it_could_not() {
     let d = tmp("backup");
@@ -3516,6 +3611,164 @@ fn isp_custom_scope_and_cross_subscription_chain_validate() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The fake clock does not sleep or probe an interface. The backend rejects any accidental
+// install/repair or other unsolicited operation instead of touching the host.
+struct BootSvc {
+    service: Arc<FakeSvc>,
+    online: AtomicBool,
+    polls: AtomicUsize,
+    replies: Mutex<VecDeque<Result<Response, String>>>,
+}
+
+impl CoreBackend for BootSvc {
+    fn call(&self, req: &Request) -> Result<Response, String> {
+        match req {
+            Request::Status => {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                self.replies.lock().unwrap().pop_front().unwrap_or_else(|| Err("starting".into()))
+            }
+            Request::Start { .. } | Request::Stop => self.service.call(req),
+            _ => panic!("unexpected startup request"),
+        }
+    }
+    fn startup_route_ready(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
+    }
+    fn install(&self) -> Result<(), String> {
+        panic!("startup should never prompt for repair")
+    }
+}
+
+fn boot_case(name: &str) -> (Ctl, Arc<Sink>, Arc<BootSvc>, startup::Plan) {
+    let (mut ctl, sink, service) = mk(&tmp(name));
+    ctl.import(
+        "trojan://pw@198.51.100.31:443#Manual\ntrojan://pw@198.51.100.32:443#Last",
+        false,
+        Some("订阅".into()),
+    ).unwrap();
+    let backend = Arc::new(BootSvc {
+        service,
+        online: AtomicBool::new(true),
+        polls: AtomicUsize::new(0),
+        replies: Mutex::new(VecDeque::new()),
+    });
+    ctl.backend = backend.clone();
+    let plan = {
+        let mut g = ctl.lock();
+        g.settings.autostart = true;
+        g.settings.auto_connect_on_start = true;
+        g.settings.selected = Some("Manual".into());
+        g.settings.last_connected_line = Some("Last".into());
+        startup::Plan::capture(&g).unwrap().unwrap()
+    };
+    (ctl, sink, backend, plan)
+}
+
+#[test]
+fn autostart_waits_for_route_and_authenticated_idle_service_before_a_single_attempt() {
+    let (ctl, sink, backend, plan) = boot_case("boot-readiness");
+    backend.online.store(false, Ordering::SeqCst);
+    backend.replies.lock().unwrap().extend([
+        Err("not yet".into()), Ok(Response::Status(CoreStatus::default())), Ok(Response::Status(CoreStatus::default())),
+    ]);
+    let now = std::cell::Cell::new(Instant::now());
+    let start = now.get();
+    assert!(plan.wait(&ctl, || now.get(), |step| {
+        assert!(backend.service.started.lock().unwrap().is_empty());
+        assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+        now.set(now.get() + step);
+        backend.online.store(true, Ordering::SeqCst);
+    }).unwrap());
+    assert_eq!(now.get() - start, Duration::from_secs(1));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 2);
+    ctl.connect_inner(Some(plan));
+    wait_for("startup failure feedback", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "开机自动连接失败"));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 3);
+    let started = backend.service.started.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    let primary = started[0]["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "proxy").unwrap();
+    assert_eq!(primary["default"], "Last");
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn autostart_deadline_unverified_pipe_and_existing_protection_never_start_or_stop() {
+    let (ctl, _, backend, plan) = boot_case("boot-timeout");
+    let now = std::cell::Cell::new(Instant::now());
+    let start = now.get();
+    let advance = |step| now.set(now.get() + step);
+    assert_eq!(plan.wait(&ctl, || now.get(), advance), Err(user_error::msg("SERVICE_NOT_RUNNING")));
+    assert_eq!(now.get() - start, startup::WINDOW);
+    backend.online.store(false, Ordering::SeqCst);
+    assert!(plan.wait(&ctl, || now.get(), advance).is_err());
+    assert_eq!(now.get() - start, startup::WINDOW * 2);
+    backend.online.store(true, Ordering::SeqCst);
+    backend.replies.lock().unwrap().push_back(Err(ipc::ERR_UNVERIFIED.into()));
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| panic!("must not retry")), Err(user_error::msg("SERVICE_IPC")));
+    for st in [
+        CoreStatus { wanted: true, ..Default::default() },
+        CoreStatus { protected: true, ..Default::default() },
+        CoreStatus { running: true, ..Default::default() },
+    ] {
+        backend.replies.lock().unwrap().push_back(Ok(Response::Status(st)));
+        assert_eq!(plan.wait(&ctl, Instant::now, |_| panic!("active session")), Ok(false));
+    }
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn autostart_cancelled_by_settings_disconnect_shutdown_or_a_replaced_line() {
+    let (ctl, _, backend, plan) = boot_case("boot-cancel");
+    backend.online.store(false, Ordering::SeqCst);
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.lock().settings.auto_connect_on_start = false), Ok(false));
+    ctl.lock().settings.auto_connect_on_start = true;
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.lock().settings.selected = None), Ok(false));
+    ctl.lock().settings.selected = Some("Manual".into());
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.disconnect()), Ok(false));
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 1, "only explicit disconnect stops");
+    let plan = startup::Plan::capture(&ctl.lock()).unwrap().unwrap();
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.shutdown()), Ok(false));
+    let mut g = ctl.lock();
+    let plan = startup::Plan::capture(&g).unwrap().unwrap();
+    g.parsed.values_mut().flatten().find(|n| n.name == "Last").unwrap().server = "198.51.100.99".into();
+    assert!(plan.validate(&g).is_err(), "a same-named replacement is not the original node");
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn autostart_service_change_before_dispatch_cannot_stop_another_session() {
+    let (ctl, sink, backend, plan) = boot_case("boot-race");
+    backend.replies.lock().unwrap().extend([
+        Ok(Response::Status(CoreStatus::default())),
+        Ok(Response::Status(CoreStatus { protected: true, ..Default::default() })),
+    ]);
+    assert!(plan.wait(&ctl, Instant::now, |_| panic!("already ready")).unwrap());
+    ctl.connect_inner(Some(plan));
+    wait_for("startup stopped before dispatch", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "开机自动连接已跳过"));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 2);
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn autostart_lost_route_before_dispatch_keeps_the_manual_preference() {
+    let (ctl, sink, backend, plan) = boot_case("boot-route-race");
+    backend.replies.lock().unwrap().extend([
+        Ok(Response::Status(CoreStatus::default())), Ok(Response::Status(CoreStatus::default())),
+    ]);
+    assert!(plan.wait(&ctl, Instant::now, |_| panic!("already ready")).unwrap());
+    backend.online.store(false, Ordering::SeqCst);
+    ctl.connect_inner(Some(plan));
+    wait_for("lost route feedback", || sink.toasts.lock().unwrap().iter()
+        .any(|t| t.description.as_deref() == Some(startup::NETWORK_PENDING)));
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
 #[test]
 fn autostart_history_reconnect_obeys_safety_boundaries() {
     let d = tmp("autostart-history");
@@ -4057,6 +4310,8 @@ fn cage_gets_a_stable_loopback_port_and_starts_blocked() {
         *g.settings.cage_ports.get("claude").expect("port written back")
     };
     assert!(g_port(cfg, "cage-in-claude") == port, "inbound uses the assigned port");
+    assert_eq!(built.cage_listeners.ports.get("claude"), Some(&port));
+    assert!(ctl.state().cages[0].port.is_none(), "building a candidate does not make its port live");
     assert_eq!(cfg["outbounds"].as_array().unwrap().iter().filter(|o| o["tag"] == "cage-out-claude").map(|o| o["default"].as_str().unwrap()).collect::<Vec<_>>(), vec!["cage-block"]);
     let rules = cfg["route"]["rules"].as_array().unwrap();
     assert_eq!(rules[0]["action"], "sniff");
@@ -4189,13 +4444,77 @@ fn pinning_persists_live_settings_under_data_ops() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn cage_v3_failed_settings_commit_preserves_policy_and_revision() {
+    let dir = tmp("v3-save-commit");
+    let (ctl, _, _) = mk(&dir);
+    // A directory in place of the file gives a deterministic write error on Windows and Unix.
+    std::fs::create_dir_all(dir.join("cfg/settings.json")).unwrap();
+    let before = ctl.lock().settings.clone();
+    let revision = ctl.lock().cage_revision;
+    let e = ctl.set_settings(&json!({
+        "cages": [{"id":"work","enabled":true,"egress":"ispExit"}]
+    })).unwrap_err();
+    assert_eq!(e.code, "SETTINGS_SAVE_FAILED");
+    let g = ctl.lock();
+    assert_eq!(g.settings, before);
+    assert_eq!(g.cage_revision, revision);
+    assert!(!g.reapply_worker && !g.cage_sealing);
+}
+
+#[test]
+fn cage_v3_background_snapshot_preserves_committed_pin() {
+    let dir = tmp("v3-snapshot");
+    let (ctl, _, _) = mk(&dir);
+    let config = |ip: Option<&str>| json!({
+        "cages": [{"id":"work","enabled":true,"egress":"ispExit","pinnedIp":ip}]
+    });
+    ctl.set_settings(&config(None)).unwrap();
+    let earlier = ctl.lock().settings.clone();
+    ctl.set_settings(&config(Some("203.0.113.7"))).unwrap();
+    ctl.save_settings(&earlier);
+    assert_eq!(Settings::load(&dir.join("cfg/settings.json")), ctl.lock().settings);
+}
+
+#[test]
+fn cage_v3_main_check_requires_explicit_verified_listener() {
+    let dir = tmp("v3-no-probe");
+    let (ctl, _, _) = mk(&dir);
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings { mode: Mode::Tun, ..Default::default() });
+        g.core_session = Some(TEST_SESSION);
+    }
+    assert_eq!(ctl.run_env_check("main").unwrap_err().code, "ENV_CHECK_ROUTE_UNVERIFIED");
+}
+
+#[test]
+fn cage_v3_adoption_reconciles_both_sides_even_when_saved_list_empty() {
+    let settings = Settings::default();
+    let mut status = CoreStatus { cage_protocol: ipc::CAGE_PROTOCOL, ..Default::default() };
+    assert!(!cages::adoption_requires_refresh(&settings, &status));
+    status.desktop_ids.push("work".into());
+    assert!(cages::adoption_requires_refresh(&settings, &status));
+    status.desktop_ids.clear();
+    status.cage_ids.push("cli".into());
+    assert!(cages::adoption_requires_refresh(&settings, &status));
+    status.cage_ids.clear();
+    status.cage_protocol = ipc::CAGE_PROTOCOL - 1;
+    assert!(cages::adoption_requires_refresh(&settings, &status));
+}
+
 /// 重新钉定 / 换出口不能等到下一轮探活（最多 20 秒）：笼必须立刻封死、切掉它自己的存量连接，
 /// 并叫醒探活线程。
 #[test]
 fn repinning_seals_the_cage_at_once() {
     let d = tmp("cage-reseal");
     let (ctl, _, _) = mk(&d);
-    let api = NodeTestApi::new(|request| {
+    let cut = std::sync::atomic::AtomicBool::new(false);
+    let api = NodeTestApi::new(move |request| {
+        if request.starts_with("DELETE /connections/") { cut.store(true, Ordering::SeqCst); }
+        if request.starts_with("GET /proxies/") { return (200, r#"{"now":"cage-block"}"#.into()); }
+        if request.starts_with("GET /connections ") && cut.load(Ordering::SeqCst) { return (200, r#"{"connections":[]}"#.into()); }
         if request.starts_with("GET /connections ") {
             (200, r#"{"connections":[{"id":"conn-1","chains":["cage-out-claude"]}]}"#.into())
         } else {
@@ -4219,6 +4538,7 @@ fn repinning_seals_the_cage_at_once() {
     wait_for("cage connections cut", || {
         api.requests.lock().unwrap().iter().any(|r| r.starts_with("DELETE /connections/conn"))
     });
+    wait_for("cage seal confirmed", || ctl.lock().cage_kick);
     let cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").expect("cage in state");
     assert_eq!(cage.state, "blocked", "重新钉定后必须回到等待探活");
     assert!(ctl.lock().cage_kick, "探活线程必须被叫醒");
@@ -4315,6 +4635,7 @@ fn cage_telemetry_classifies_hosts_tracks_unknowns_and_redacts_report() {
     assert_eq!(report.hosts[0].host, "mystery-plugin.example.invalid");
     // 脱敏报告中绝不能出现本机用户名或进程完整路径
     let serialized = report.redacted_report.to_string();
+    assert!(!serialized.contains("mystery-plugin.example.invalid") && !serialized.contains("pinnedIp"));
     assert!(!serialized.contains("secret-user"), "脱敏报告泄漏了本机路径：{serialized}");
     // UiCage 徽标计数同步反映未知主机数
     let ui_cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap();
@@ -4331,5 +4652,181 @@ fn cage_telemetry_classifies_hosts_tracks_unknowns_and_redacts_report() {
     assert_eq!(ui_after.observed_hosts, 0);
     assert_eq!(ui_after.unknown_hosts, 0);
     assert!(ctl.cage_telemetry("nope").is_err());
+
+    // P1-3 回归：断开连接切换纪元期间，锁外延迟返回的旧连接结果不得污染已重置的观测表。
+    let (in_req_tx, in_req_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let in_req_tx = std::sync::Mutex::new(Some(in_req_tx));
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let slow_api = NodeTestApi::new(move |request| {
+        if request.starts_with("GET /connections ") {
+            if let Some(tx) = in_req_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            (
+                200,
+                json!({
+                    "connections": [{
+                        "id": "stale-1",
+                        "upload": 100,
+                        "download": 200,
+                        "chains": ["isp-exit", "cage-out-claude"],
+                        "metadata": { "network": "tcp", "type": "socks", "host": "stale-session.example.invalid", "destinationPort": "443" }
+                    }]
+                })
+                .to_string(),
+            )
+        } else {
+            (200, "{}".into())
+        }
+    });
+    slow_api.attach(&ctl);
+    let ctl_bg = ctl.clone();
+    let worker = std::thread::spawn(move || ctl_bg.cage_telemetry("claude"));
+    in_req_rx.recv_timeout(Duration::from_secs(5)).expect("telemetry reached clash /connections");
+    // 模拟在 HTTP 返回前用户断开并推进了连接纪元
+    {
+        let mut g = ctl.lock();
+        g.conn = "off".into();
+        g.gen += 1;
+        g.clash = None;
+        g.cage_telemetry.clear();
+    }
+    let _ = release_tx.send(());
+    let report = worker.join().unwrap().unwrap();
+    assert_eq!(report.summary.total, 0, "旧纪元的延迟连接列表绝不能写回断开后的会话");
+    assert_eq!(ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap().observed_hosts, 0);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// P0-B 回归：休眠唤醒或网卡切换且 IPv6 可用性未变时，已启用的隔离环境必须立刻封回 `cage-block`、
+/// 切断存量连接并唤醒探活线程，不允许保留最长 20 秒的漂移放行窗口。
+#[test]
+fn network_resume_reseals_enabled_cages_and_wakes_probe() {
+    let d = tmp("cage-resume-reseal");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.net_resume_debounce = Duration::ZERO;
+    ctl.set_ipv6_probe(|| false);
+    let cut = std::sync::atomic::AtomicBool::new(false);
+    let api = NodeTestApi::new(move |request| {
+        if request.starts_with("DELETE /connections/") { cut.store(true, Ordering::SeqCst); }
+        if request.starts_with("GET /proxies/") { return (200, r#"{"now":"cage-block"}"#.into()); }
+        if request.starts_with("GET /connections ") && cut.load(Ordering::SeqCst) { return (200, r#"{"connections":[]}"#.into()); }
+        if request.starts_with("GET /connections ") {
+            (200, r#"{"connections":[{"id":"resume-conn-1","chains":["isp-exit","cage-out-claude"]}]}"#.into())
+        } else {
+            (200, "{}".into())
+        }
+    });
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": "203.0.113.42"
+    }]}))
+    .unwrap();
+    api.attach(&ctl);
+    {
+        let mut g = ctl.lock();
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
+        g.cage_kick = false;
+        g.cage_runtime.insert(
+            "claude".into(),
+            cages::CageRuntime {
+                state: "open".into(),
+                reason_code: String::new(),
+                exit_ip: Some("203.0.113.42".into()),
+                egress: Some("isp-exit".into()),
+                checked_at: Some(1),
+            },
+        );
+    }
+
+    ctl.on_network_or_power_resume("power");
+
+    wait_for("cage sealed on resume", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("PUT /proxies/cage") && r.contains("claude"))
+    });
+    wait_for("cage connections cut on resume", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("DELETE /connections/resume"))
+    });
+    wait_for("cage seal confirmed", || ctl.lock().cage_kick);
+    let cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").expect("cage in state");
+    assert_eq!(cage.state, "blocked", "休眠唤醒后必须先回到等待探活状态");
+    assert!(ctl.lock().cage_kick, "探活线程必须立刻被唤醒复测出口 IP");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// P1-A 回归：切换 `processBound` 必须立即封笼并切断存量连接，同时 `ReloadSafety` 必须将其视为
+/// 安全策略变更而拒绝延迟重载。
+#[test]
+fn toggling_process_bound_reseals_cage_and_refuses_deferred_reload() {
+    let d = tmp("cage-bound-reseal");
+    let (ctl, _, _) = mk(&d);
+    let cut = std::sync::atomic::AtomicBool::new(false);
+    let api = NodeTestApi::new(move |request| {
+        if request.starts_with("DELETE /connections/") { cut.store(true, Ordering::SeqCst); }
+        if request.starts_with("GET /proxies/") { return (200, r#"{"now":"cage-block"}"#.into()); }
+        if request.starts_with("GET /connections ") && cut.load(Ordering::SeqCst) { return (200, r#"{"connections":[]}"#.into()); }
+        if request.starts_with("GET /connections ") {
+            (200, r#"{"connections":[{"id":"bound-conn-1","chains":["isp-exit","cage-out-claude"]}]}"#.into())
+        } else {
+            (200, "{}".into())
+        }
+    });
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit",
+        "pinnedIp": "203.0.113.42", "processBound": false
+    }]}))
+    .unwrap();
+    api.attach(&ctl);
+    ctl.lock().cage_kick = false;
+
+    // 1. 切换 processBound: false -> true 必须立即触发 reseal 并切断旧连接。
+    ctl.set_settings(&json!({"cages": [{
+        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit",
+        "pinnedIp": "203.0.113.42", "processBound": true
+    }]}))
+    .unwrap();
+
+    wait_for("cage sealed on processBound toggle", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("PUT /proxies/cage") && r.contains("claude"))
+    });
+    wait_for("cage connections cut on processBound toggle", || {
+        api.requests.lock().unwrap().iter().any(|r| r.starts_with("DELETE /connections/bound"))
+    });
+    wait_for("cage seal confirmed", || ctl.lock().cage_kick);
+    assert!(ctl.lock().cage_kick);
+
+    // 2. ReloadSafety::capture 纳入 bound_cages：其余配置完全一致时，bound_cages 变化也必须禁止延迟重载。
+    let dummy_cfg = json!({
+        "inbounds": [],
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": { "rules": [] }
+    });
+    let empty_opt = std::collections::HashSet::new();
+    let unbound = super::reload::ReloadSafety::capture(&dummy_cfg, &empty_opt, &[], false, &[], &[], &[]).unwrap();
+    let bound = super::reload::ReloadSafety::capture(
+        &dummy_cfg,
+        &empty_opt,
+        &[],
+        false,
+        &[],
+        &["claude".to_string()],
+        &[],
+    )
+    .unwrap();
+    let app_bound = super::reload::ReloadSafety::capture(
+        &dummy_cfg,
+        &empty_opt,
+        &[],
+        false,
+        &[],
+        &[],
+        &[ipc::DesktopBinding { id: "cursor".into(), path: r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe".into() }],
+    )
+    .unwrap();
+    assert!(!unbound.may_wait_for_idle(&bound), "收紧进程级绑定不得因活跃连接而延迟重载");
+    assert!(!bound.may_wait_for_idle(&unbound), "放宽进程级绑定同样属于策略变更，不得延迟重载");
+    assert!(!unbound.may_wait_for_idle(&app_bound), "新增桌面应用透明隔离不得延迟重载");
+    assert!(bound.may_wait_for_idle(&bound));
     let _ = std::fs::remove_dir_all(&d);
 }

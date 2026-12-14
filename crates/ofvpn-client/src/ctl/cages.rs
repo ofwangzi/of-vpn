@@ -1,10 +1,5 @@
-//! 严格出口笼的运行期看护：分配端口、探活、钉定出口 IP、漂移即熔断。
-//!
-//! 笼在内核里出生即封死（selector 的 `default` 是 `cage-block`），只有探活确认出口 IP 与钉定值
-//! 一致之后，客户端才通过 clash_api 打开它。任何不确定——探活失败、钉定出口不可用、出口 IP
-//! 漂移——都保持封死：宁可让 AI 应用连不上，也不能让它从别的 IP 出去。
-//!
-//! 锁序：所有 HTTP / clash_api 调用都在锁外完成，`Inner` 只在写状态的那一瞬被持有。
+//! 出口检查、持久化钉定和连接回收。出口异常时必须核对阻断结果。
+//! 网络调用不持有 Inner。独立的探活锁覆盖共享选择器，提交锁只覆盖开关和落盘。
 
 use super::{now_s, Ctl};
 use crate::settings::Settings;
@@ -17,7 +12,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 两次探活之间的间隔。出口 IP 漂移的代价是封号，20 秒足够短。
+/// 一轮探活结束后的等待时间。多环境串行执行，实际间隔还包括所有探针耗时。
 const POLL: Duration = Duration::from_secs(20);
 /// 与主出口 IP 探测同一个目标：不在 Cloudflare 网段内，不受优选测速直连规则影响。
 const PROBE_URL: &str = "https://checkip.amazonaws.com/";
@@ -31,6 +26,8 @@ const MAX_HOST_PROCESSES: usize = 4;
 
 /// 笼从未被看护过（刚启动、还没探活）。
 pub(super) const STATE_BLOCKED: &str = "blocked";
+/// No new launches or checks while controller and service acknowledgements are pending.
+pub(super) const STATE_CLOSING: &str = "closing";
 /// 探活通过，笼已打开，出口 IP 与钉定值一致。
 pub(super) const STATE_OPEN: &str = "open";
 /// 探活失败或出口 IP 漂移，笼已熔断并切断存量连接。
@@ -86,10 +83,7 @@ pub(super) struct CageTelemetryStore {
 impl CageTelemetryStore {
     /// 未确认的未知主机数量（用于 UI 徽标提示）。
     pub(super) fn unacked_unknown_count(&self) -> usize {
-        self.hosts
-            .values()
-            .filter(|h| h.intel.purpose == Purpose::Unknown && !h.acknowledged)
-            .count()
+        self.hosts.values().filter(|h| h.intel.purpose == Purpose::Unknown && !h.acknowledged).count()
     }
 }
 
@@ -186,14 +180,7 @@ pub(super) fn ingest_connections(
             store.seen_conns.insert(c.id.clone(), (c.upload, c.download));
             (true, c.upload, c.download)
         };
-        let proc_name = c
-            .metadata
-            .process_path
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let proc_name = c.metadata.process_path.rsplit(['\\', '/']).next().unwrap_or_default().trim().to_string();
         if let Some(entry) = store.hosts.get_mut(&host) {
             entry.last_seen = entry.last_seen.max(now);
             if is_new_conn {
@@ -209,12 +196,7 @@ pub(super) fn ingest_connections(
             }
         } else {
             if store.hosts.len() >= MAX_OBSERVED_HOSTS {
-                if let Some(oldest) = store
-                    .hosts
-                    .iter()
-                    .min_by_key(|(_, h)| h.last_seen)
-                    .map(|(k, _)| k.clone())
-                {
+                if let Some(oldest) = store.hosts.iter().min_by_key(|(_, h)| h.last_seen).map(|(k, _)| k.clone()) {
                     store.hosts.remove(&oldest);
                 }
             }
@@ -292,7 +274,7 @@ pub(super) fn build_diagnostics(
     } else if !cfg!(windows) {
         ("unverified", "cages.diag.bindWindowsOnly")
     } else if connected && wfp_protected {
-        ("ok", "cages.diag.bindActive")
+        ("unverified", "cages.diag.bindActive")
     } else {
         ("unverified", "cages.diag.bindWaiting")
     };
@@ -307,7 +289,7 @@ pub(super) fn build_diagnostics(
     let (leak_status, leak_detail) = if !connected {
         ("unverified", "cages.diag.leakNotConnected")
     } else if wfp_protected {
-        ("ok", "cages.diag.leakActive")
+        ("unverified", "cages.diag.leakActive")
     } else {
         ("warn", "cages.diag.leakNoWfp")
     };
@@ -352,21 +334,26 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
     if !cage::valid_id(id) {
         return Err("隔离环境编号无效".into());
     }
-    // 锁外拉取一次最新活跃连接，保证打开面板即可看到最新观测与未知连接发现。
-    let clash = me.lock().clash.clone();
+    // 锁外拉取一次最新活跃连接，保证打开面板即可看到最新观测与未知连接发现；
+    // 同时记录当前连接纪元，防止锁外等待期间断开连接后把旧连接污染回空白会话。
+    let (clash, gen, revision) = {
+        let g = me.lock();
+        (g.clash.clone(), g.gen, g.cage_revision)
+    };
     let live_conns = clash.and_then(|c| c.connections().ok());
     let now = now_s();
     let (report, changed) = {
         let mut g = me.lock();
-        let changed = live_conns
-            .as_deref()
-            .is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now));
-        let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到此隔离环境")?;
-        let rt = g.cage_runtime.get(id).cloned();
-        let connected = matches!(g.conn.as_str(), "on" | "down");
+        let changed = if g.gen == gen && g.cage_revision == revision && matches!(g.conn.as_str(), "on" | "down") {
+            live_conns.as_deref().is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now))
+        } else {
+            false
+        };
+        let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到该隔离环境")?;
+        let rt = g.cage_runtime.get(id).filter(|r| r.state != STATE_OPEN || live(&g, &cage)).cloned();
+        let connected = g.conn == "on" && !g.protection_lost;
         let tun_active = g.applied.as_ref().map_or(g.settings.traffic.mode.tun(), |t| t.mode.tun());
         let wfp_protected = connected && g.service == "ok" && !g.protection_lost && tun_active;
-        let port = g.settings.cage_ports.get(id).copied();
 
         let mut hosts: Vec<UiObservedHost> = g
             .cage_telemetry
@@ -392,10 +379,7 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
         hosts.sort_by(|a, b| {
             let a_prio = a.intel.purpose == Purpose::Unknown && !a.acknowledged;
             let b_prio = b.intel.purpose == Purpose::Unknown && !b.acknowledged;
-            b_prio
-                .cmp(&a_prio)
-                .then_with(|| b.last_seen.cmp(&a.last_seen))
-                .then_with(|| a.host.cmp(&b.host))
+            b_prio.cmp(&a_prio).then_with(|| b.last_seen.cmp(&a.last_seen)).then_with(|| a.host.cmp(&b.host))
         });
 
         let mut summary = CageSummary { total: hosts.len(), ..Default::default() };
@@ -417,18 +401,15 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
         let diagnostics = build_diagnostics(&cage, rt.as_ref(), connected, wfp_protected, &summary);
         let privacy_guide = intel::preset_privacy_guide(cage.preset.as_deref());
         let redacted_report = serde_json::json!({
-            "schema": "ofvpn-cage-diagnostics-v1",
+            "schema": "ofvpn-cage-diagnostics-v2",
             "generatedAt": now,
             "cage": {
-                "id": cage.id,
-                "preset": cage.preset,
+                "mode": cage.mode,
                 "enabled": cage.enabled,
                 "processBound": cage.process_bound,
-                "port": port,
                 "state": rt.as_ref().map(|r| r.state.as_str()).filter(|s| !s.is_empty()).unwrap_or(STATE_BLOCKED),
                 "reasonCode": rt.as_ref().map(|r| r.reason_code.as_str()).unwrap_or(REASON_NONE),
-                "pinnedIp": cage.pinned_ip.map(|ip| ip.to_string()),
-                "measuredExitIp": rt.as_ref().and_then(|r| r.exit_ip.clone()),
+                "hasPin": cage.pinned_ip.is_some(),
             },
             "protection": {
                 "connected": connected,
@@ -439,18 +420,6 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
                 "check": d.check,
                 "status": d.status,
                 "detailCode": d.detail_code,
-            })).collect::<Vec<_>>(),
-            "observedHosts": hosts.iter().map(|h| serde_json::json!({
-                "host": h.host,
-                "vendor": h.intel.vendor,
-                "purpose": h.intel.purpose,
-                "confidence": h.intel.confidence,
-                "mixedUse": h.intel.mixed_use,
-                "basisCode": h.intel.basis_code,
-                "acknowledged": h.acknowledged,
-                "hits": h.hits,
-                "upload": h.upload,
-                "download": h.download,
             })).collect::<Vec<_>>(),
         });
 
@@ -563,7 +532,134 @@ pub(super) fn spawn(ctl: &Ctl, gen: u64, clash: Arc<ClashClient>) {
     std::thread::spawn(move || {
         let worker = me.clone();
         // 一条线程 panic 不该让笼永远停在旧状态上：与其它后台线程一样兜住。
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run(&worker, gen, clash)));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || run(&worker, gen, clash))).is_err() {
+            let mut g = me.lock();
+            if g.gen == gen {
+                invalidate(&mut g, true);
+                drop(g);
+                schedule_reseal(&me);
+                me.emit();
+            }
+        }
+    });
+}
+
+use ofvpn_core::ipc::{CagePhase, CoreSession, CoreStatus, Request, Response, CAGE_LEASE_SECS, CAGE_PROTOCOL};
+
+/// An adopted controller has no trustworthy local listener map. Rebuild whenever either
+/// side has cages, including a disabled/deleted last desktop binding still held by the service.
+pub(super) fn adoption_requires_refresh(settings: &Settings, status: &CoreStatus) -> bool {
+    status.cage_protocol != CAGE_PROTOCOL
+        || !status.cage_ids.is_empty()
+        || !status.desktop_ids.is_empty()
+        || settings.cages.iter().any(|c| c.enabled)
+}
+
+pub(super) fn policy_changed(old: &[Cage], new: &[Cage]) -> bool {
+    let key = |c: &Cage| (c.id.clone(), c.egress.clone(), c.mode, c.app_path.clone(), c.process_bound);
+    !old.iter().filter(|c| c.enabled).map(key).eq(new.iter().filter(|c| c.enabled).map(key))
+}
+
+pub(super) fn live(g: &super::Inner, cage: &Cage) -> bool {
+    cage.enabled
+        && g.core_session.is_some()
+        && !g.cage_sealing
+        && !g.cage_stale
+        && !g.protection_lost
+        && g.conn == "on"
+        && g.cage_runtime.get(&cage.id).is_some_and(|rt| {
+            rt.state == STATE_OPEN
+                && rt.checked_at.is_some_and(|t| now_s().saturating_sub(t) < CAGE_LEASE_SECS)
+                && cage.pinned_ip.is_some()
+                && rt.exit_ip.as_deref().and_then(|s| s.parse().ok()) == cage.pinned_ip
+        })
+}
+
+/// Invalidate before changing the settings. Carry old ids across rapid edits.
+pub(super) fn invalidate(g: &mut super::Inner, stale: bool) {
+    g.cage_revision = g.cage_revision.wrapping_add(1);
+    g.cage_runtime.clear();
+    g.cage_kick = false;
+    if g.clash.is_none() {
+        return;
+    }
+    g.cage_pending.extend(g.settings.cages.iter().filter(|c| c.enabled).map(|c| c.id.clone()));
+    g.cage_sealing = !g.cage_pending.is_empty();
+    for id in &g.cage_pending {
+        g.cage_runtime.insert(id.clone(), runtime(STATE_CLOSING, REASON_NONE, None, None));
+    }
+    g.cage_stale |= stale;
+}
+
+fn session_is_current(me: &Ctl, session: CoreSession) -> bool {
+    matches!(me.backend.call(&Request::Status), Ok(Response::Status(st)) if st.active_session() == Some(session))
+}
+
+fn lease_ack(me: &Ctl, id: &str, session: CoreSession, phase: CagePhase) -> Option<bool> {
+    let response = me.backend.call(&Request::CageLease { id: id.into(), session, phase }).ok()?;
+    Some(matches!(response, Response::CageAck))
+}
+
+fn lease(me: &Ctl, id: &str, session: CoreSession, phase: CagePhase) -> bool {
+    lease_ack(me, id, session, phase) == Some(true)
+}
+
+type Epoch = (u64, u64);
+
+pub(super) fn manual_drift(me: &Ctl, epoch: Epoch, expected: &Cage, ip: String) -> bool {
+    let _guard = me.cage_gate.lock().unwrap_or_else(|p| p.into_inner());
+    let (next, clash, session) = {
+        let mut g = me.lock();
+        if !current(&g, epoch, expected) || !live(&g, expected) {
+            return false;
+        }
+        let Some(clash) = g.clash.clone() else { return false };
+        g.cage_revision = g.cage_revision.wrapping_add(1);
+        g.cage_runtime.remove(&expected.id);
+        ((g.gen, g.cage_revision), clash, g.core_session)
+    };
+    close(me, next, &clash, &expected.id, session, Some(ip), REASON_DRIFT);
+    let g = me.lock();
+    (g.gen, g.cage_revision) == next
+}
+
+pub(super) fn schedule_reseal(me: &Ctl) {
+    let (epoch, clash, session) = {
+        let g = me.lock();
+        if !g.cage_sealing {
+            return;
+        }
+        let Some(clash) = g.clash.clone() else { return };
+        ((g.gen, g.cage_revision), clash, g.core_session)
+    };
+    let me = me.clone();
+    std::thread::spawn(move || {
+        let _guard = me.cage_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let ids = {
+            let g = me.lock();
+            if (g.gen, g.cage_revision) != epoch || !g.cage_sealing {
+                return;
+            }
+            g.cage_pending.clone()
+        };
+        for id in ids {
+            let g = me.lock();
+            if (g.gen, g.cage_revision) != epoch {
+                return;
+            }
+            drop(g);
+            close(&me, epoch, &clash, &id, session, None, REASON_NONE);
+        }
+        let mut g = me.lock();
+        if (g.gen, g.cage_revision) != epoch {
+            return;
+        }
+        g.cage_pending.clear();
+        g.cage_sealing = false;
+        g.cage_kick = true;
+        drop(g);
+        me.cage_wake.notify_all();
+        me.emit();
     });
 }
 
@@ -582,27 +678,27 @@ fn run(me: &Ctl, gen: u64, clash: Arc<ClashClient>) {
             g.cage_kick = false;
         }
         first = false;
-        let (cages, probe_port) = {
+        let (epoch, cages, probe_port) = {
             let g = me.lock();
-            if g.gen != gen || !matches!(g.conn.as_str(), "on" | "down") {
+            if g.gen != gen {
                 return;
             }
-            (g.settings.cages.clone(), g.settings.cage_probe_port)
+            if g.cage_sealing || g.cage_stale || g.conn == "connecting" {
+                continue;
+            }
+            ((gen, g.cage_revision), g.settings.cages.clone(), g.cage_listeners.probe)
         };
-        let Some(probe_port) = probe_port else { continue };
+        let Some(port) = probe_port else { continue };
         for cage in cages.iter().filter(|c| c.enabled) {
-            check_one(me, gen, &clash, cage, probe_port);
+            check_one(me, epoch, &clash, cage, port);
         }
-        // 顺带在锁外采样一次活跃连接，持续更新各笼的未知连接发现与流量统计。
         if let Ok(conns) = clash.connections() {
-            let now = now_s();
-            let changed = {
-                let mut g = me.lock();
-                if g.gen != gen {
-                    return;
-                }
-                ingest_connections(&mut g.cage_telemetry, &conns, now)
-            };
+            let mut g = me.lock();
+            if (g.gen, g.cage_revision) != epoch {
+                continue;
+            }
+            let changed = ingest_connections(&mut g.cage_telemetry, &conns, now_s());
+            drop(g);
             if changed {
                 me.emit();
             }
@@ -610,115 +706,169 @@ fn run(me: &Ctl, gen: u64, clash: Arc<ClashClient>) {
     }
 }
 
-fn check_one(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, probe_port: u16) {
-    let out_tag = cage::outbound_tag(&cage.id);
-    let members = match clash.group_members(&out_tag) {
-        Ok(m) => m,
-        Err(e) => {
-            log::warn!("cage {}: outbound group not available: {e}", cage.id);
-            return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_NO_CORE_CAGE, None, None));
-        }
+fn current(g: &super::Inner, epoch: Epoch, expected: &Cage) -> bool {
+    (g.gen, g.cage_revision) == epoch
+        && !g.cage_sealing
+        && !g.cage_stale
+        && expected.enabled
+        && g.settings.cages.contains(expected)
+}
+
+fn probe(clash: &ClashClient, cage: &Cage, port: u16) -> Result<(String, IpAddr), &'static str> {
+    let group = cage::outbound_tag(&cage.id);
+    let members = clash.group_members(&group).map_err(|_| REASON_NO_CORE_CAGE)?;
+    let egress = match &cage.egress {
+        cage::CageEgress::IspExit => ofvpn_core::singbox::TAG_ISP,
+        cage::CageEgress::Node(n) => n,
     };
-    let egress: Vec<&String> = members.iter().filter(|m| m.as_str() != cage::TAG_BLOCK).collect();
-    let Some(egress) = (egress.len() == 1).then(|| egress[0].clone()) else {
-        return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_NO_EGRESS, None, None));
-    };
-    if let Err(e) = clash.select(cage::TAG_PROBE, &egress) {
-        log::warn!("cage {}: probe selector not selectable: {e}", cage.id);
-        return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_PROBE_UNAVAILABLE, None, None));
+    if members.len() != 2 || !members.iter().any(|m| m == cage::TAG_BLOCK) || !members.iter().any(|m| m == egress) {
+        return Err(REASON_NO_EGRESS);
     }
-    // 探活要花几秒：期间用户可能停用了笼、换了出口或点了重新钉定，那这一轮的结论就作废。
-    let Some(ip) = probe_ip(probe_port) else {
-        if let Some(cage) = current(me, gen, cage) {
-            trip(me, gen, clash, &cage, &egress, None, REASON_UNREACHABLE);
+    let selected = || clash.now(cage::TAG_PROBE).ok().flatten().as_deref() == Some(egress);
+    if clash.select(cage::TAG_PROBE, egress).is_err() || !selected() {
+        return Err(REASON_PROBE_UNAVAILABLE);
+    }
+    let ip = probe_ip(port).ok_or(REASON_UNREACHABLE)?;
+    if !selected() {
+        return Err(REASON_PROBE_UNAVAILABLE);
+    }
+    Ok((egress.to_owned(), ip))
+}
+
+fn check_one(me: &Ctl, epoch: Epoch, clash: &ClashClient, cage: &Cage, port: u16) {
+    let _probe = me.cage_probe_gate.lock().unwrap_or_else(|p| p.into_inner());
+    let (session, retry_seal) = {
+        let g = me.lock();
+        if !current(&g, epoch, cage) {
+            return;
+        }
+        (g.core_session, g.cage_runtime.get(&cage.id).is_some_and(|r| r.reason_code == "sealUnconfirmed"))
+    };
+    if retry_seal {
+        let _guard = me.cage_gate.lock().unwrap_or_else(|p| p.into_inner());
+        if current(&me.lock(), epoch, cage) {
+            close(me, epoch, clash, &cage.id, session, None, REASON_NONE);
         }
         return;
+    }
+    let can_probe = {
+        let g = me.lock();
+        g.conn == "on" && !g.protection_lost
+    } && session.is_some_and(|s| session_is_current(me, s));
+    let result = if can_probe { probe(clash, cage, port) } else { Err(REASON_PROBE_UNAVAILABLE) };
+    // Never hold the seal gate for the external IP request.
+    let _guard = me.cage_gate.lock().unwrap_or_else(|p| p.into_inner());
+    if !current(&me.lock(), epoch, cage) {
+        return;
+    }
+    let fail = |reason, ip| close(me, epoch, clash, &cage.id, session, ip, reason);
+    let (egress, ip) = match result {
+        Ok(v) => v,
+        Err(reason) => return fail(reason, None),
     };
-    let Some(cage) = current(me, gen, cage) else { return };
-    match cage.pinned_ip.map(|p| p.to_string()) {
-        None => {
-            // 首次通过：把实测出口钉成唯一允许的出口，然后再开门。
-            if !pin(me, gen, &cage.id, &ip) {
-                return;
-            }
-            open(me, gen, clash, &cage, &egress, &ip);
+    if cage.pinned_ip.is_some_and(|p| p != ip) {
+        return fail(REASON_DRIFT, Some(ip.to_string()));
+    }
+    let Some(session) = session else { return fail(REASON_PROBE_UNAVAILABLE, None) };
+    if !session_is_current(me, session) {
+        return fail(REASON_PROBE_UNAVAILABLE, None);
+    }
+    let mut expected = cage.clone();
+    if cage.pinned_ip.is_none() {
+        if !pin(me, epoch, cage, ip) {
+            return fail(REASON_OPEN_FAILED, None);
         }
-        Some(pinned) if pinned == ip => open(me, gen, clash, &cage, &egress, &ip),
-        Some(pinned) => {
-            log::warn!("cage {}: exit IP drifted: pinned {pinned}, measured {ip}", cage.id);
-            trip(me, gen, clash, &cage, &egress, Some(ip.clone()), REASON_DRIFT)
-        }
+        expected.pinned_ip = Some(ip);
     }
-}
-
-/// 实时设置里的这个笼是否还和探活开始时一样（仍启用、出口与钉定值都没动）。
-fn current(me: &Ctl, gen: u64, expected: &Cage) -> Option<Cage> {
-    let g = me.lock();
-    if g.gen != gen {
-        return None;
+    let valid = || {
+        let g = me.lock();
+        current(&g, epoch, &expected) && g.conn == "on" && !g.protection_lost
+    };
+    let tag = cage::outbound_tag(&cage.id);
+    let selected = || clash.now(&tag).ok().flatten().as_deref() == Some(&egress);
+    let phase = if cage.mode == cage::CageMode::Cli { CagePhase::CliOpen } else { CagePhase::Open };
+    if !valid()
+        || !lease(me, &cage.id, session, CagePhase::Opening)
+        || (!selected() && clash.select(&tag, &egress).is_err())
+        || !selected()
+        || !valid()
+        || !lease(me, &cage.id, session, phase)
+        || !valid()
+    {
+        return fail(REASON_OPEN_FAILED, None);
     }
-    let cage = g.settings.cages.iter().find(|c| c.id == expected.id)?;
-    (cage.enabled && cage.egress == expected.egress && cage.pinned_ip == expected.pinned_ip).then(|| cage.clone())
+    record(me, epoch, &cage.id, runtime(STATE_OPEN, REASON_NONE, Some(ip.to_string()), Some(egress)));
 }
 
-fn open(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, egress: &str, ip: &str) {
-    let out_tag = cage::outbound_tag(&cage.id);
-    let already = clash.now(&out_tag).ok().flatten().as_deref() == Some(egress);
-    if !already {
-        if let Err(e) = clash.select(&out_tag, egress) {
-            log::warn!("cage {}: could not open: {e}", cage.id);
-            return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_OPEN_FAILED, None, Some(egress.into())));
-        }
+fn close(me: &Ctl, epoch: Epoch, clash: &ClashClient, id: &str, session: Option<CoreSession>, ip: Option<String>, reason: &str) {
+    // Revoke the UI's live state before waiting for IPC or any controller request. The
+    // service revokes its CLI lookup before the potentially slow drain, under the same token.
+    record(me, epoch, id, runtime(STATE_CLOSING, reason, ip.clone(), None));
+    let closed = session.is_some_and(|session| {
+        acknowledge_seal(|phase| lease_ack(me, id, session, phase), || seal(clash, id))
+    });
+    let (state, reason) = if !closed {
+        (STATE_UNAVAILABLE, "sealUnconfirmed")
+    } else if reason.is_empty() {
+        (STATE_BLOCKED, reason)
+    } else {
+        (STATE_TRIPPED, reason)
+    };
+    record(me, epoch, id, runtime(state, reason, ip, None));
+}
+
+fn acknowledge_seal(mut update: impl FnMut(CagePhase) -> Option<bool>, drain: impl FnOnce() -> bool) -> bool {
+    // An explicit rejection means this generation may no longer own the controller.
+    // On a transport outage, still try to shut the captured controller locally.
+    if update(CagePhase::Closing) == Some(false) {
+        return false;
     }
-    record(me, gen, &cage.id, runtime(STATE_OPEN, REASON_NONE, Some(ip.to_owned()), Some(egress.to_owned())));
+    let drained = drain();
+    let phase = if drained { CagePhase::Closed } else { CagePhase::Unconfirmed };
+    update(phase) == Some(true) && drained
 }
 
-fn trip(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, egress: &str, ip: Option<String>, reason: &str) {
-    seal(clash, &cage.id);
-    record(me, gen, &cage.id, runtime(STATE_TRIPPED, reason, ip, Some(egress.to_owned())));
+fn seal(clash: &ClashClient, id: &str) -> bool {
+    let tag = cage::outbound_tag(id);
+    confirm_seal(
+        clash.select(&tag, cage::TAG_BLOCK).is_ok(),
+        || clash.cage_connection_ids(&tag).ok(),
+        |id| clash.close_connection(id).is_ok(),
+        || clash.now(&tag).ok().flatten().as_deref() == Some(cage::TAG_BLOCK),
+    )
 }
 
-/// 把一个笼切回 `cage-block` 并切断它自己的存量连接。
-fn seal(clash: &ClashClient, id: &str) {
-    let out_tag = cage::outbound_tag(id);
-    if let Err(e) = clash.select(&out_tag, cage::TAG_BLOCK) {
-        log::warn!("cage {id}: could not close: {e}");
+fn confirm_seal(
+    selected: bool,
+    mut active_ids: impl FnMut() -> Option<Vec<String>>,
+    mut cut: impl FnMut(&str) -> bool,
+    blocked: impl FnOnce() -> bool,
+) -> bool {
+    let Some(ids) = active_ids() else { return false };
+    let mut closed = true;
+    for id in ids {
+        closed &= !id.is_empty() && cut(&id);
     }
-    // 只切断这个笼自己的连接；`close_all()` 会连用户正常隧道里的连接一起打断。
-    if let Ok(connections) = clash.connections() {
-        for c in connections.iter().filter(|c| c.chains.iter().any(|t| t == &out_tag)) {
-            let _ = clash.close_connection(&c.id);
-        }
-    }
+    selected && closed && blocked() && active_ids().is_some_and(|v| v.is_empty())
 }
 
-/// 用户改了出口或清掉钉定值：不等下一轮探活，立刻把这个笼封死并回到「等待探活」。
-pub(super) fn reseal(me: &Ctl, clash: &ClashClient, id: &str) {
-    seal(clash, id);
-    let gen = me.lock().gen;
-    record(me, gen, id, runtime(STATE_BLOCKED, REASON_NONE, None, None));
-}
-
-/// 记录首次实测到的出口 IP。返回 false = 纪元已变或这个 IP 读不出来，调用方应停止开门。
-fn pin(me: &Ctl, gen: u64, id: &str, ip: &str) -> bool {
-    let Ok(addr) = ip.parse::<IpAddr>() else { return false };
-    let saved = {
+fn pin(me: &Ctl, epoch: Epoch, expected: &Cage, ip: IpAddr) -> bool {
+    let result = {
+        let _data = me.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let _write = me.settings_io.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = me.lock();
-        if g.gen != gen {
+        if !current(&g, epoch, expected) {
             return false;
         }
-        match g.settings.cages.iter_mut().find(|c| c.id == id) {
-            Some(c) if c.pinned_ip.is_none() => {
-                c.pinned_ip = Some(addr);
-                true
-            }
-            _ => false,
-        }
+        let mut settings = g.settings.clone();
+        let Some(c) = settings.cages.iter_mut().find(|c| c.id == expected.id) else { return false };
+        c.pinned_ip = Some(ip);
+        // Commit the pin once, instead of hoping a second write can undo a cancelled first one.
+        me.write_settings(&settings).map(|()| g.settings = settings)
     };
-    if saved {
-        // 在 data_ops 下把实时设置落盘：不会用旧快照盖掉并发达到的用户 patch。
-        me.persist_settings();
-        me.toast("已钉定出口 IP", Some(format!("{id} → {ip}")), "ok");
+    if let Err(e) = result {
+        me.toast(&e.msg, None, "warn");
+        return false;
     }
     true
 }
@@ -727,14 +877,15 @@ fn runtime(state: &str, reason_code: &str, exit_ip: Option<String>, egress: Opti
     CageRuntime { state: state.into(), reason_code: reason_code.into(), exit_ip, egress, checked_at: Some(now_s()) }
 }
 
-fn record(me: &Ctl, gen: u64, id: &str, next: CageRuntime) {
+fn record(me: &Ctl, epoch: Epoch, id: &str, next: CageRuntime) {
     let changed = {
         let mut g = me.lock();
-        if g.gen != gen {
+        if (g.gen, g.cage_revision) != epoch {
             return;
         }
         let changed = g.cage_runtime.get(id).is_none_or(|cur| {
-            cur.state != next.state
+            cur.checked_at != next.checked_at
+                || cur.state != next.state
                 || cur.reason_code != next.reason_code
                 || cur.exit_ip != next.exit_ip
                 || cur.egress != next.egress
@@ -748,7 +899,7 @@ fn record(me: &Ctl, gen: u64, id: &str, next: CageRuntime) {
 }
 
 /// 通过探活入口（`cage-probe-in`，与笼完全隔离）取当前出口 IP。
-fn probe_ip(port: u16) -> Option<String> {
+fn probe_ip(port: u16) -> Option<IpAddr> {
     use std::io::Read;
     let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).ok()?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).proxy(proxy).build();
@@ -759,7 +910,7 @@ fn probe_ip(port: u16) -> Option<String> {
         return None;
     }
     let ip = body.trim();
-    ip.parse::<IpAddr>().is_ok().then(|| ip.to_owned())
+    ip.parse::<IpAddr>().ok()
 }
 
 /// 启动器实际做了什么，原样交回 UI（UI 可以把命令与环境展示给用户复核）。
@@ -785,38 +936,26 @@ pub struct Launched {
 /// 与本应用"零 shell 权限"的边界相悖。命令行应用由 UI 生成代理环境变量命令、用户自己粘贴到
 /// 终端执行（见 `Cages.tsx`）——但那只能用在没开进程绑定的笼上。
 pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Launched, String> {
-    let (port, connected, bound) = {
+    let (port, connected, cage) = {
         let g = me.lock();
-        let cage = g.settings.cages.iter().find(|c| c.id == id && c.enabled).ok_or("此隔离环境不存在或未启用")?;
-        let port = g.settings.cage_ports.get(id).copied().ok_or("尚未给此环境分配代理端口，请先连接")?;
-        (port, matches!(g.conn.as_str(), "on" | "down"), cage.process_bound)
+        let cage =
+            g.settings.cages.iter().find(|c| c.id == id && c.enabled).cloned().ok_or("此隔离环境不存在或未启用")?;
+        let port = g.cage_listeners.ports.get(id).copied().ok_or("尚未给此环境分配代理端口，请先连接")?;
+        (port, live(&g, &cage) && cage.mode == cage::CageMode::Browser, cage)
     };
+    let bound = cage.process_bound && cage.mode == cage::CageMode::Browser;
     if !connected {
-        return Err("ofVPN 尚未连接，专用代理端口没有监听".into());
+        return Err("请先选择已验证出口的浏览器环境".into());
     }
     if spec["kind"].as_str() != Some("browser") {
         return Err("只支持从隔离环境启动浏览器".into());
     }
-    let program = browser_exe(spec["browser"].as_str().unwrap_or("chrome"))?;
-    let profile_dir = me.paths.config_dir.join("cage-profiles").join(id);
-    let mut args: Vec<String> = vec![
-        // 只走笼：DNS 交给代理（本地一律 NOTFOUND，保留 loopback），WebRTC 不允许绕过代理的 UDP。
-        format!("--proxy-server=socks5://127.0.0.1:{port}"),
-        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into(),
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
-        format!("--user-data-dir={}", profile_dir.display()),
-        "--no-first-run".into(),
-        // 固定出口在境外：界面语言跟着中文走会与出口 IP 的地区信号打架。
-        "--lang=en-US".into(),
-    ];
-    if bound {
-        // 浏览器自己的沙箱会给子进程另开一个容器身份，那样网络进程就不带本笼的容器 SID，
-        // 笼口不会放行它。整个浏览器已经在 AppContainer 里，进程隔离由容器承担。
-        args.push("--no-sandbox".into());
-    }
-    if let Some(url) = spec["url"].as_str().and_then(https_url) {
-        args.push(url);
-    }
+    let browser = spec["browser"].as_str().unwrap_or("chrome");
+    let program = browser_exe(browser)?;
+    let profile_dir = browser_profile_dir(&me.paths.config_dir, id, browser);
+    let url = spec["url"].as_str().and_then(https_url);
+    let args = browser_args(port, &profile_dir, url);
+    let env: Vec<(String, String)> = Vec::new();
     if bound {
         std::fs::create_dir_all(&profile_dir).map_err(|e| format!("无法准备隔离环境的配置目录：{e}"))?;
         let container = crate::appcontainer::ensure(&cage::app_container_name(id))?;
@@ -836,11 +975,41 @@ pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Lau
                 }
             }
         }
-        crate::appcontainer::spawn(&container, &program, &args)?;
+        crate::appcontainer::spawn(&container, &program, &args, &env)?;
     } else {
-        std::process::Command::new(&program).args(&args).spawn().map_err(|e| format!("启动失败：{e}"))?;
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args);
+        for (k, v) in &env {
+            cmd.env(k, v);
+        }
+        cmd.spawn().map_err(|e| format!("启动失败：{e}"))?;
     }
-    Ok(Launched { program: program.to_string_lossy().into_owned(), args, env: Vec::new(), port })
+    Ok(Launched { program: program.to_string_lossy().into_owned(), args, env, port })
+}
+
+/// 按 `(cage id, browser)` 隔离浏览器配置目录，避免同一隔离环境下同时/交替使用
+/// Chrome 与 Edge 时共享 `user-data-dir` 导致锁冲突或配置损坏。
+fn browser_profile_dir(config_dir: &std::path::Path, id: &str, browser: &str) -> std::path::PathBuf {
+    config_dir.join("cage-profiles").join(id).join(browser)
+}
+
+/// 保留浏览器自己的沙箱、系统时区和默认语言。
+fn browser_args(port: u16, profile_dir: &std::path::Path, url: Option<String>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        // 只走笼：DNS 交给代理（本地一律 NOTFOUND，保留 loopback），WebRTC 不允许绕过代理的 UDP。
+        format!("--proxy-server=socks5://127.0.0.1:{port}"),
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".into(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
+        "--disable-quic".into(),
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-background-networking".into(),
+    ];
+    if let Some(u) = url {
+        args.push(u);
+    }
+    args
 }
 
 /// 授予容器目录的权限位（与 `ACCESS_MASK` 的 GENERIC_* 一致）。
@@ -908,12 +1077,81 @@ mod tests {
     }
 
     #[test]
+    fn cage_v3_seal_requires_both_drain_and_service_ack() {
+        let mut phases = Vec::new();
+        assert!(acknowledge_seal(|phase| { phases.push(phase); Some(true) }, || true));
+        assert_eq!(phases, [CagePhase::Closing, CagePhase::Closed]);
+        assert!(!acknowledge_seal(|phase| (phase == CagePhase::Closing).then_some(true), || true));
+        assert!(!acknowledge_seal(|_| Some(true), || false));
+        assert!(!acknowledge_seal(|_| Some(false), || panic!("stale session")));
+        let mut attempted = false;
+        assert!(!acknowledge_seal(|_| None, || { attempted = true; true }));
+        assert!(attempted);
+    }
+
+    #[test]
+    fn cage_seal_requires_readback_and_drain_and_never_closes_an_empty_id() {
+        let verify = |selected, blocked, delete_ok, remaining: Option<Vec<String>>| {
+            let mut snapshots = [Some(vec!["own".into()]), remaining].into_iter();
+            confirm_seal(selected, || snapshots.next().flatten(), |id| id == "own" && delete_ok, || blocked)
+        };
+        assert!(verify(true, true, true, Some(vec![])));
+        assert!(!verify(false, true, true, Some(vec![])));
+        assert!(!verify(true, false, true, Some(vec![])));
+        assert!(!verify(true, true, false, Some(vec![])));
+        assert!(!verify(true, true, true, None));
+        assert!(!verify(true, true, true, Some(vec!["new".into()])));
+        assert!(!confirm_seal(true, || Some(vec![String::new()]), |_| panic!("empty id"), || true));
+    }
+
+    #[test]
+    fn cage_epoch_invalidates_identical_recreated_cages_and_changed_bindings() {
+        let mut g = super::super::Inner::default();
+        let cage = Cage { id: "test".into(), enabled: true, ..Default::default() };
+        g.settings.cages.push(cage.clone());
+        let epoch = (g.gen, g.cage_revision);
+        assert!(current(&g, epoch, &cage));
+        invalidate(&mut g, false);
+        assert!(!current(&g, epoch, &cage));
+        let mut changed = cage.clone();
+        changed.process_bound = !cage.process_bound;
+        assert!(policy_changed(std::slice::from_ref(&cage), &[changed]));
+        g.cage_sealing = true;
+        assert!(!current(&g, (g.gen, g.cage_revision), &cage));
+        g.cage_sealing = false;
+        g.cage_stale = true;
+        assert!(!current(&g, (g.gen, g.cage_revision), &cage));
+    }
+
+    #[test]
+    fn browser_launch_isolates_profiles_per_browser_and_hardens_flags() {
+        let base = Path::new(r"C:\ofvpn-cfg");
+        let chrome_dir = browser_profile_dir(base, "claude", "chrome");
+        let edge_dir = browser_profile_dir(base, "claude", "edge");
+        assert_ne!(chrome_dir, edge_dir, "Chrome 与 Edge 不得共用同一个 user-data-dir");
+        assert!(chrome_dir.ends_with(Path::new("cage-profiles").join("claude").join("chrome")));
+        assert!(edge_dir.ends_with(Path::new("cage-profiles").join("claude").join("edge")));
+
+        let bound_args = browser_args(24001, &chrome_dir, Some("https://claude.ai".into()));
+        for required in [
+            "--proxy-server=socks5://127.0.0.1:24001",
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-quic",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "https://claude.ai",
+        ] {
+            assert!(bound_args.iter().any(|a| a == required), "缺少启动参数 {required}: {bound_args:?}");
+        }
+        assert!(!bound_args.iter().any(|arg| arg == "--no-sandbox" || arg.starts_with("--lang=")));
+    }
+
+    #[test]
     fn system_program_files_browsers_do_not_require_dacl_write() {
         let roots = [r"C:\Program Files", r"C:\Program Files (x86)\"];
-        assert!(!needs_browser_dir_grant(
-            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            &roots,
-        ));
+        assert!(!needs_browser_dir_grant(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), &roots,));
         assert!(!needs_browser_dir_grant(
             Path::new(r"c:/program files (x86)/Microsoft/Edge/Application/msedge.exe"),
             &roots,
@@ -924,10 +1162,7 @@ mod tests {
             &roots,
         ));
         // 避免前缀误伤（Program Files Extra 不是 Program Files）
-        assert!(needs_browser_dir_grant(
-            Path::new(r"C:\Program Files Extra\Chrome\chrome.exe"),
-            &roots,
-        ));
+        assert!(needs_browser_dir_grant(Path::new(r"C:\Program Files Extra\Chrome\chrome.exe"), &roots,));
     }
 
     #[test]
@@ -972,6 +1207,7 @@ mod tests {
             egress: cage::CageEgress::IspExit,
             pinned_ip: Some("203.0.113.42".parse().unwrap()),
             process_bound: true,
+            ..Default::default()
         };
         let rt_open = CageRuntime {
             state: STATE_OPEN.into(),
@@ -984,7 +1220,7 @@ mod tests {
         let diags = build_diagnostics(&cage, Some(&rt_open), true, true, &summary_warn);
         let status_of = |k: &str| diags.iter().find(|d| d.check == k).unwrap().status.as_str();
         assert_eq!(status_of("exitPin"), "ok");
-        assert_eq!(status_of("leakGuard"), "ok");
+        assert_eq!(status_of("leakGuard"), "unverified");
         assert_eq!(status_of("unknownTraffic"), "warn");
         // 指纹/风控必须诚实标 unknown，绝不谎报 ok
         assert_eq!(status_of("clientFingerprint"), "unknown");

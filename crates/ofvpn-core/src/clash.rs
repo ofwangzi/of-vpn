@@ -280,6 +280,17 @@ impl ClashClient {
     }
 
     /// Every live connection the core is tracking (`GET /connections`).
+    /// Unlike UI telemetry, a missing list, chain or id is not proof of zero connections.
+    pub fn cage_connection_ids(&self, tag: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Entry { id: String, chains: Vec<String> }
+        #[derive(Deserialize)]
+        struct Snapshot { connections: Vec<Entry> }
+        let snapshot = self.get("/connections")?.into_json::<Snapshot>()?;
+        Ok(snapshot.connections.into_iter()
+            .filter(|c| c.chains.iter().any(|t| t == tag)).map(|c| c.id).collect())
+    }
+
     pub fn connections(&self) -> Result<Vec<Connection>> {
         Ok(self.get("/connections")?.into_json::<ConnectionList>()?.connections)
     }

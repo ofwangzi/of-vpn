@@ -3,7 +3,7 @@
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import { normalizeValue, validateRouting } from '../screens/rulesModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
-import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
+import type { Api, AppState, Chrome, Demo, ClipOffer, DetectedDesktopApp, EnvCheckReport, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -106,7 +106,7 @@ const state: AppState = {
     ],
     cagePorts: { claude: 24001 }, cageProbePort: 24002 },
   isp: { enabled: q.get('isp') === '1', exitKind: 'server', exitNode: null, scope: 'own', entrySources: [], entryGroup: null, protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
-  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.5.1',
+  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.6.0',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
   dnsFallbackOffer: q.get('dnsfall') === '1' ? { hosts: 3 } : null,
   connStage: '',
@@ -115,8 +115,8 @@ const state: AppState = {
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
   pendingReload: q.get('pendingreload') === '1',
   update: q.get('update') === 'ready'
-    ? { status: 'ready', hasBadge: true, currentVersion: '0.5.1', latestVersion: '0.5.2', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.5.2_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
-    : { status: 'latest', hasBadge: false, currentVersion: '0.5.1', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
+    ? { status: 'ready', hasBadge: true, currentVersion: '0.6.0', latestVersion: '0.6.1', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.6.1_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
+    : { status: 'latest', hasBadge: false, currentVersion: '0.6.0', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
   profiles: [], activeProfile: null,
   cages: q.get('cages') === '0' ? [] : [
     { id: 'claude', port: 24001, state: q.get('cagetrip') === '1' ? 'tripped' : 'open', reasonCode: q.get('cagetrip') === '1' ? 'drift' : '', exitIp: q.get('cagetrip') === '1' ? '198.51.100.7' : '203.0.113.42', pinnedIp: '203.0.113.42', egress: '洛杉矶 REALITY', checkedAt: now() - 12, observedHosts: 5, unknownHosts: 1 },
@@ -337,6 +337,108 @@ const syncMockCageCounts = (id: string) => {
     rt.unknownHosts = hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length;
   }
 };
+/** 为每条出口线路生成稳定且彼此区分的 RFC 5737 模拟出口 IP，便于验证换线与重新锁定流程。 */
+const mockEgressIp = (egress: string): string => {
+  if (egress === '洛杉矶 REALITY') return '203.0.113.42';
+  if (egress === 'ispExit') return '203.0.113.10';
+  let h = 0;
+  for (let i = 0; i < egress.length; i++) h = (h * 31 + egress.charCodeAt(i)) >>> 0;
+  return `203.0.113.${11 + (h % 220)}`;
+};
+const mockCageProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const syncMockCages = (prevCages: import('./types').Cage[], nextCages: import('./types').Cage[]) => {
+  const ports = { ...(state.settings.cagePorts ?? {}) };
+  const usedPorts = new Set<number>([state.settings.cageProbePort ?? 24002, ...Object.values(ports)]);
+  const allocPort = () => {
+    let p = 24001;
+    while (usedPorts.has(p)) p++;
+    usedPorts.add(p);
+    return p;
+  };
+  const nextIds = new Set(nextCages.map(c => c.id));
+  for (const id of Object.keys(ports)) {
+    if (!nextIds.has(id)) delete ports[id];
+  }
+  for (const [id, timer] of mockCageProbeTimers) {
+    if (!nextIds.has(id)) { clearTimeout(timer); mockCageProbeTimers.delete(id); }
+  }
+  for (const id of [...mockCageHosts.keys()]) {
+    if (!nextIds.has(id)) mockCageHosts.delete(id);
+  }
+
+  const prevRtMap = new Map(state.cages.map(r => [r.id, r]));
+  const prevCfgMap = new Map(prevCages.map(c => [c.id, c]));
+  const connected = state.conn === 'on' || state.conn === 'down';
+
+  state.cages = nextCages.map(cfg => {
+    const port = ports[cfg.id] ?? (ports[cfg.id] = allocPort());
+    const egressName = cfg.egress === 'ispExit' ? 'ispExit' : cfg.egress.node;
+    const prevCfg = prevCfgMap.get(cfg.id);
+    const prevRt = prevRtMap.get(cfg.id);
+    const changed = !prevCfg || prevCfg.pinnedIp !== cfg.pinnedIp || JSON.stringify(prevCfg.egress) !== JSON.stringify(cfg.egress) || prevCfg.processBound !== cfg.processBound || prevCfg.enabled !== cfg.enabled;
+    const hosts = mockCageHosts.get(cfg.id) ?? [];
+    const observedHosts = hosts.length;
+    const unknownHosts = hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length;
+
+    if (!cfg.enabled || !connected) {
+      const oldTimer = mockCageProbeTimers.get(cfg.id);
+      if (oldTimer) { clearTimeout(oldTimer); mockCageProbeTimers.delete(cfg.id); }
+      return { id: cfg.id, port: connected ? port : null, state: 'blocked', reasonCode: '', exitIp: null, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: prevRt?.checkedAt ?? null, observedHosts, unknownHosts };
+    }
+
+    const egressNode = cfg.egress === 'ispExit' ? null : cfg.egress.node;
+    const egressOk = egressNode === null ? state.isp.enabled : state.nodes.some(n => !n.skipped && !n.optimizedIndex && n.name === egressNode);
+    if (!egressOk) {
+      return { id: cfg.id, port, state: 'unavailable', reasonCode: 'noEgress', exitIp: null, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: now(), observedHosts, unknownHosts };
+    }
+
+    // 未锁定或刚触发重锁/换线：先立即封死阻断，模拟异步探活后自动锁定新出口 IP 并放行
+    if (!cfg.pinnedIp || changed) {
+      const oldTimer = mockCageProbeTimers.get(cfg.id);
+      if (oldTimer) clearTimeout(oldTimer);
+      const targetIp = mockEgressIp(egressName);
+      const needsPin = !cfg.pinnedIp;
+      const timer = setTimeout(() => {
+        mockCageProbeTimers.delete(cfg.id);
+        const curCfg = (state.settings.cages ?? []).find(x => x.id === cfg.id);
+        const curRt = state.cages.find(x => x.id === cfg.id);
+        if (!curCfg || !curRt || !curCfg.enabled || (state.conn !== 'on' && state.conn !== 'down')) return;
+        const curEgress = curCfg.egress === 'ispExit' ? 'ispExit' : curCfg.egress.node;
+        if (curEgress !== egressName) return;
+        if (!curCfg.pinnedIp) curCfg.pinnedIp = targetIp;
+        curRt.pinnedIp = curCfg.pinnedIp;
+        curRt.exitIp = targetIp;
+        curRt.checkedAt = now();
+        if (curCfg.pinnedIp === targetIp) {
+          curRt.state = 'open';
+          curRt.reasonCode = '';
+        } else {
+          curRt.state = 'tripped';
+          curRt.reasonCode = 'drift';
+        }
+        push();
+      }, 550);
+      mockCageProbeTimers.set(cfg.id, timer);
+      return {
+        id: cfg.id,
+        port,
+        state: 'blocked',
+        reasonCode: '',
+        exitIp: null,
+        pinnedIp: needsPin ? null : cfg.pinnedIp,
+        egress: egressName,
+        checkedAt: prevRt?.checkedAt ?? null,
+        observedHosts,
+        unknownHosts,
+      };
+    }
+
+    return prevRt
+      ? { ...prevRt, port, egress: egressName, pinnedIp: cfg.pinnedIp, observedHosts, unknownHosts }
+      : { id: cfg.id, port, state: 'open', reasonCode: '', exitIp: cfg.pinnedIp, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: now(), observedHosts, unknownHosts };
+  });
+  state.settings.cagePorts = ports;
+};
 
 /** 日志 page demo data (the real tail comes from the service). */
 const LOG_PATH = 'C:\\Program Files\\ofVPN\\core-data\\service.log';
@@ -548,13 +650,13 @@ export const api: Api = {
       },
       {
         check: 'processBinding',
-        status: !cfg.processBound ? 'warn' : connected && wfpProtected ? 'ok' : 'unverified',
+        status: !cfg.processBound ? 'warn' : 'unverified',
         detailCode: !cfg.processBound ? 'cages.diag.bindOff' : connected && wfpProtected ? 'cages.diag.bindActive' : 'cages.diag.bindWaiting',
         params: {},
       },
       {
         check: 'leakGuard',
-        status: !connected ? 'unverified' : wfpProtected ? 'ok' : 'warn',
+        status: !connected || wfpProtected ? 'unverified' : 'warn',
         detailCode: !connected ? 'cages.diag.leakNotConnected' : wfpProtected ? 'cages.diag.leakActive' : 'cages.diag.leakNoWfp',
         params: {},
       },
@@ -580,7 +682,7 @@ export const api: Api = {
       hosts,
       diagnostics,
       privacyGuide,
-      redactedReport: { schema: 'ofvpn-cage-diagnostics-v1', cageId: id, summary, diagnostics: diagnostics.map(d => ({ check: d.check, status: d.status })) },
+      redactedReport: { schema: 'ofvpn-cage-diagnostics-v2', summary, diagnostics: diagnostics.map(d => ({ check: d.check, status: d.status })) },
     };
   },
   ackCageHost: async (id, host) => {
@@ -596,6 +698,53 @@ export const api: Api = {
     syncMockCageCounts(id);
     push();
   },
+  runEnvCheck: async (target): Promise<EnvCheckReport> => {
+    await new Promise(r => setTimeout(r, 350));
+    if (state.conn !== 'on') {
+      throw { code: 'ENV_CHECK_FAILED', msg: 'ofVPN 尚未连接，请先连接后再运行环境体检' };
+    }
+    const cfg = target === 'main' ? undefined : (state.settings.cages ?? []).find(c => 'cage:' + c.id === target);
+    const ip = cfg?.pinnedIp ?? state.exitIp ?? '203.0.113.42';
+    const report: EnvCheckReport = {
+      target,
+      checkedAt: now(),
+      overall: 'warn',
+      httpCoverage: 60,
+      exit: {
+        ip,
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Los Angeles',
+        timezone: 'America/Los_Angeles',
+        asn: 'AS7922',
+        org: 'Comcast Cable Communications',
+        ipType: 'unknown',
+        source: 'ipwho.is',
+      },
+      platforms: [
+        { id: 'claude', name: 'Claude', url: 'https://claude.ai/', status: 'ok', httpStatus: 200, latencyMs: 118, detailCode: 'envCheck.platform.reachable' },
+        { id: 'openai', name: 'OpenAI / ChatGPT', url: 'https://chatgpt.com/', status: 'ok', httpStatus: 200, latencyMs: 105, detailCode: 'envCheck.platform.reachable' },
+        { id: 'gemini', name: 'Google Gemini', url: 'https://generativelanguage.googleapis.com/', status: 'ok', httpStatus: 404, latencyMs: 84, detailCode: 'envCheck.platform.reachable' },
+        { id: 'cursor', name: 'Cursor', url: 'https://api2.cursor.sh/', status: 'ok', httpStatus: 200, latencyMs: 92, detailCode: 'envCheck.platform.reachable' },
+        { id: 'grok', name: 'xAI / Grok', url: 'https://grok.com/', status: 'challenge', httpStatus: 403, latencyMs: 141, detailCode: 'envCheck.platform.challenge' },
+      ],
+      items: [
+        { id: 'regionSupport', status: 'ok', detailCode: cfg ? 'envCheck.item.ipMatched' : 'envCheck.item.ipMeasured', params: {} },
+        { id: 'ipPurity', status: 'unknown', detailCode: 'envCheck.item.ipUnknown', params: {} },
+        { id: 'dnsConsistency', status: 'unknown', detailCode: 'envCheck.item.dnsNotMeasured', params: {} },
+        { id: 'ipv6Guard', status: 'unknown', detailCode: 'envCheck.item.ipv6NotMeasured', params: {} },
+        { id: 'envAlignment', status: 'unknown', detailCode: 'envCheck.item.envNotMeasured', params: {} },
+        { id: 'isolationGuard', status: 'unknown', detailCode: 'envCheck.item.guardNotMeasured', params: {} },
+      ],
+    };
+    return report;
+  },
+  pickDesktopApp: async () => null,
+  detectDesktopAgents: async (): Promise<DetectedDesktopApp[]> => [
+    { id: 'cursor', name: 'Cursor', preset: 'cursor', recommendedMode: 'desktopApp', path: 'C:\\Users\\demo\\AppData\\Local\\Programs\\cursor\\Cursor.exe' },
+    { id: 'claude', name: 'Claude Desktop', preset: 'claude', recommendedMode: 'desktopApp', path: 'C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\claude.exe' },
+    { id: 'vscode', name: 'VS Code', preset: 'custom', recommendedMode: 'desktopApp', path: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe' },
+  ],
   setSettings: async p => {
     // same contract as the real backend: whole table validated, stored normalized, errors in Chinese
     if (p.routing) {
@@ -630,7 +779,10 @@ export const api: Api = {
       }
       p = { ...p, hy2Bandwidth: merged };
     }
-    Object.assign(state.settings, p); syncApplied(); push();
+    const prevCages = state.settings.cages ?? [];
+    Object.assign(state.settings, p);
+    if (p.cages) syncMockCages(prevCages, p.cages);
+    syncApplied(); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
   },
   saveProfile: async (name, id) => {

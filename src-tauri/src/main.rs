@@ -323,6 +323,59 @@ async fn clear_cage_telemetry(c: State<'_, Ctl>, id: String) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || ctl.clear_cage_telemetry(&id)).await.map_err(task_err)?
 }
 #[tauri::command]
+async fn run_env_check(c: State<'_, Ctl>, target: String) -> R<ofvpn_core::env_check::EnvCheckReport> {
+    let ctl = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctl.run_env_check(&target)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn detect_desktop_agents(c: State<'_, Ctl>) -> R<Vec<ofvpn_core::env_check::DetectedDesktopApp>> {
+    let ctl = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctl.detect_desktop_agents()).await.map_err(task_err)
+}
+/// A single local executable. Picking a path never executes the file or grants WebView filesystem access.
+#[tauri::command]
+async fn pick_desktop_app(window: WebviewWindow) -> R<Option<String>> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            CommDlgExtendedError, GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+            OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let owner = window.hwnd().map_err(task_err)?.0 as usize;
+        tauri::async_runtime::spawn_blocking(move || {
+            let filter: Vec<u16> = "Windows (*.exe)\0*.exe\0\0".encode_utf16().collect();
+            let mut path = vec![0u16; 32768];
+            // SAFETY: remaining fields are optional/null. Both buffers live throughout the synchronous call.
+            let mut dialog = OPENFILENAMEW {
+                lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+                hwndOwner: owner as _,
+                lpstrFilter: filter.as_ptr(),
+                lpstrFile: path.as_mut_ptr(),
+                nMaxFile: path.len() as u32,
+                Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT,
+                ..unsafe { std::mem::zeroed() }
+            };
+            if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+                let err = unsafe { CommDlgExtendedError() };
+                return if err == 0 { Ok(None) } else { Err(task_err(format!("File dialog error {err}"))) };
+            }
+            let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+            let value = String::from_utf16(&path[..len]).map_err(task_err)?;
+            if !value.to_ascii_lowercase().ends_with(".exe") {
+                return Err(task_err("Expected a Windows executable"));
+            }
+            Ok(Some(value))
+        })
+        .await
+        .map_err(task_err)?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Ok(None)
+    }
+}
+#[tauri::command]
 async fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.save_upload_key(key)).await.map_err(task_err)?
@@ -673,6 +726,9 @@ fn main() {
             get_cage_telemetry,
             ack_cage_host,
             clear_cage_telemetry,
+            run_env_check,
+            detect_desktop_agents,
+            pick_desktop_app,
             save_isp,
             save_upload_key,
             reset_config,
@@ -713,6 +769,12 @@ fn main() {
                 ctl_watch.on_network_or_power_resume(reason);
             }));
             let st = ctl.state().settings;
+            #[cfg(windows)]
+            if !start_in_tray && link.is_none() && st.get("autostart").and_then(Value::as_bool) == Some(true) {
+                if let Err(e) = ofvpn_client::platform::repair_missing_installed_autostart() {
+                    log::warn!("could not restore the configured startup registration: {e}");
+                }
+            }
             let theme = chrome::theme_of(&st);
             let style = chrome::style_of(&st);
             app.manage(ctl);
@@ -759,12 +821,8 @@ fn main() {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }
-                // 开机静默启动后延迟 2 秒按历史记录单次尝试恢复连接（需用户显式开启）
-                let ctl_boot = app.state::<Ctl>().inner().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    let _ = ctl_boot.auto_connect_on_startup();
-                });
+                // Capture the user's selection now; the controller waits asynchronously.
+                let _ = app.state::<Ctl>().auto_connect_on_startup();
             }
             Ok(())
         })
@@ -787,8 +845,13 @@ fn main() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running ofVPN");
+        .build(tauri::generate_context!())
+        .expect("error while building ofVPN")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                ofvpn_client::platform::stop_network_watcher();
+            }
+        });
 }
 
 #[cfg(test)]

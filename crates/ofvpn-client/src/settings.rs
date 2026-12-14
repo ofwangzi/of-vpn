@@ -633,7 +633,10 @@ impl Settings {
         ofvpn_core::traffic::validate_split_dns(&s.traffic, &s.dns)?;
         s.traffic.split_tunnel = s.traffic.split_tunnel.map(|split| split.normalized()).transpose()?;
         s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains)?;
-        ofvpn_core::cage::validate(s.cages.iter()).map_err(|e| format!("严格出口笼设置无效：{e}"))?;
+        if !s.traffic.mode.tun() && s.cages.iter().any(|c| c.enabled && c.mode == ofvpn_core::cage::CageMode::DesktopApp) {
+            return Err("桌面应用分流需要 TUN，请先开启 TUN 或停用桌面应用分流".into());
+        }
+        ofvpn_core::cage::validate(s.cages.iter()).map_err(|e| format!("应用出口隔离设置无效：{e}"))?;
         Ok(s)
     }
 

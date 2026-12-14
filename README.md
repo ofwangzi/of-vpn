@@ -99,7 +99,7 @@ crates/
   ofvpn-core/      Subscription parser, sing-box config generator, CF speedtest, kill-switch audit, secrets
   ofvpn-client/    Headless client controller: sources, failover monitor, updater, scheduler, IPC client
   ofvpn-service/   Windows LocalSystem service supervising sing-box.exe and WFP firewall rules
-  ofvpn-cli/       Developer CLI for parsing, config generation, and local testing (not shipped)
+  ofvpn-cli/       ofvpn-dev for local testing, ofvpn-run for verified Cage CLI sessions
 src-tauri/         Tauri v2 desktop shell: IPC commands, tray, native chrome, capabilities, NSIS hooks
 ui/                React 19 + TypeScript + Tailwind CSS v4 frontend (production Tauri + mock backend)
 scripts/           Pinned asset fetcher (SHA-256 verified), config validator, version sync, update signer
@@ -152,11 +152,13 @@ Supported preview query parameters include `?style=classic|win11`, `?theme=light
 
 ```powershell
 # 1. Fetch pinned sing-box.exe and rule-sets, then stage into src-tauri/bundle-resources/
-# 2. Build just the x64 service with a static CRT; verify the staged executable.
-cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
-if ($LASTEXITCODE) { throw 'Service build failed' }
-Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe src-tauri/bundle-resources/ -ErrorAction Stop
-./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+# 2. Build the x64 service and runner with a static CRT, then verify both staged helpers.
+cargo build --release --locked -p ofvpn-service -p ofvpn-cli --bin ofvpn-service --bin ofvpn-run --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+if ($LASTEXITCODE) { throw 'Helper build failed' }
+foreach ($exe in 'ofvpn-service.exe', 'ofvpn-run.exe') {
+    Copy-Item "target/x86_64-pc-windows-msvc/release/$exe" src-tauri/bundle-resources/ -ErrorAction Stop
+    ./scripts/check-service-runtime.ps1 "./src-tauri/bundle-resources/$exe"
+}
 # 3. Build frontend and NSIS installer
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis
