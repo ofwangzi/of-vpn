@@ -763,8 +763,13 @@ fn main() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running ofVPN");
+        .build(tauri::generate_context!())
+        .expect("error while building ofVPN")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                ofvpn_client::platform::stop_network_watcher();
+            }
+        });
 }
 
 #[cfg(test)]

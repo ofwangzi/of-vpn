@@ -313,105 +313,159 @@ pub fn has_global_ipv6() -> bool {
     UdpSocket::bind("[::]:0").and_then(|s| s.connect("[2001:4860:4860::8888]:53")).is_ok()
 }
 
-/// 监听 Windows 网卡变更（`NotifyIpInterfaceChange`）和系统睡眠唤醒事件（`WM_POWERBROADCAST`）。
+/// An HWND_MESSAGE window does not receive broadcasts. Subscribe explicitly instead;
+/// both native callbacks feed the controller's existing leading/trailing debounce.
 #[cfg(windows)]
-pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>) {
-    use core::ffi::c_void;
-    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+mod network_watcher {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::{mpsc, Arc, Mutex};
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+        CancelMibChangeNotify2, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
     };
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Power::{
+        RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+        HPOWERNOTIFY,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
-        RegisterClassW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG,
-        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_POWERBROADCAST, WNDCLASSW,
+        DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     };
 
-    type Cb = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
+    struct Watcher {
+        tx: mpsc::Sender<&'static str>,
+        worker: std::thread::JoinHandle<()>,
+    }
+    static WATCHER: Mutex<Option<Watcher>> = Mutex::new(None);
 
-    unsafe extern "system" fn ip_iface_cb(
-        ctx: *const c_void,
-        _row: *const MIB_IPINTERFACE_ROW,
-        _ty: MIB_NOTIFICATION_TYPE,
-    ) {
-        if ctx.is_null() {
-            return;
+    // No pointer to Rust-owned context crosses either callback boundary. Keep
+    // potentially blocking work (including cancellation) off OS callback threads.
+    fn notify(reason: &'static str) {
+        if let Some(watcher) = WATCHER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = watcher.tx.send(reason);
         }
-        let cb = &*(ctx as *const Cb);
-        cb("network");
     }
 
-    unsafe extern "system" fn power_wndproc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if msg == WM_POWERBROADCAST {
-            let ev = wparam as u32;
-            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Cb;
-                if !ptr.is_null() {
-                    (*ptr)("power");
+    unsafe extern "system" fn interface_changed(
+        _: *const c_void,
+        _: *const MIB_IPINTERFACE_ROW,
+        _: MIB_NOTIFICATION_TYPE,
+    ) {
+        notify("network");
+    }
+
+    unsafe extern "system" fn power_changed(_: *const c_void, event: u32, _: *const c_void) -> u32 {
+        if matches!(event, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
+            notify("power");
+        }
+        0
+    }
+
+    struct Notifications {
+        power: HPOWERNOTIFY,
+        interface: HANDLE,
+    }
+
+    impl Notifications {
+        fn register(params: &mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) -> Self {
+            // SAFETY: the descriptor stays alive on the worker until both registrations are dropped.
+            let power = unsafe { RegisterSuspendResumeNotification(std::ptr::from_mut(params).cast(), DEVICE_NOTIFY_CALLBACK) };
+            if power == 0 {
+                log::warn!("RegisterSuspendResumeNotification failed: {}", std::io::Error::last_os_error());
+            }
+            let mut interface = null_mut();
+            let rc = unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(interface_changed), null(), 0, &mut interface) };
+            if rc != 0 {
+                log::warn!("NotifyIpInterfaceChange failed: {rc}");
+                interface = null_mut();
+            }
+            Self { power, interface }
+        }
+    }
+
+    impl Drop for Notifications {
+        fn drop(&mut self) {
+            if self.power != 0 && unsafe { UnregisterSuspendResumeNotification(self.power) } == 0 {
+                log::warn!("UnregisterSuspendResumeNotification failed: {}", std::io::Error::last_os_error());
+            }
+            if !self.interface.is_null() {
+                let rc = unsafe { CancelMibChangeNotify2(self.interface) };
+                if rc != 0 {
+                    log::warn!("CancelMibChangeNotify2 failed: {rc}");
                 }
             }
         }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    let cb_net = on_change.clone();
-    std::thread::spawn(move || unsafe {
-        let mut handle: HANDLE = std::ptr::null_mut();
-        let ctx = Box::into_raw(Box::new(cb_net)) as *const c_void;
-        let rc = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_iface_cb), ctx, 0, &mut handle);
-        if rc != 0 {
-            let _ = Box::from_raw(ctx as *mut Cb);
-            log::warn!("NotifyIpInterfaceChange failed: {rc}");
-        }
-    });
-
-    std::thread::spawn(move || unsafe {
-        let hinst = GetModuleHandleW(std::ptr::null());
-        let cls: Vec<u16> = "OfvpnPowerWatcher\0".encode_utf16().collect();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(power_wndproc),
-            hInstance: hinst,
-            lpszClassName: cls.as_ptr(),
-            ..std::mem::zeroed()
-        };
-        RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            cls.as_ptr(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            log::warn!("CreateWindowExW for power watcher failed");
+    pub fn spawn_network_watcher(on_change: Arc<dyn Fn(&'static str) + Send + Sync>) {
+        let mut slot = WATCHER.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
             return;
         }
-        let ctx = Box::into_raw(Box::new(on_change)) as isize;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx);
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(power_changed), Context: null_mut() };
+            let _notifications = Notifications::register(&mut params);
+            for reason in rx {
+                on_change(reason);
+            }
+        });
+        *slot = Some(Watcher { tx, worker });
+    }
+
+    pub fn stop_network_watcher() {
+        // Drop the lock before waiting; Windows may be finishing a callback.
+        let watcher = WATCHER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(Watcher { tx, worker }) = watcher {
+            drop(tx);
+            let _ = worker.join();
         }
-    });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::PBT_APMSUSPEND;
+
+        #[test]
+        fn windows_accepts_power_notification_registration_and_teardown() {
+            let mut params = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(power_changed), Context: null_mut() };
+            let mut registration = Notifications::register(&mut params);
+            assert_ne!(registration.power, 0);
+            let power = std::mem::take(&mut registration.power);
+            assert_ne!(unsafe { UnregisterSuspendResumeNotification(power) }, 0);
+        }
+
+        #[test]
+        fn one_watcher_dispatches_only_resume_and_interface_events_then_stops() {
+            let (tx, rx) = mpsc::channel();
+            spawn_network_watcher(Arc::new(move |reason| { let _ = tx.send(reason); }));
+            spawn_network_watcher(Arc::new(|_| panic!("duplicate watcher")));
+            unsafe {
+                power_changed(null(), PBT_APMSUSPEND, null());
+                power_changed(null(), PBT_APMRESUMEAUTOMATIC, null());
+                power_changed(null(), PBT_APMRESUMESUSPEND, null());
+                interface_changed(null(), null(), 0);
+            }
+            stop_network_watcher();
+            stop_network_watcher();
+            let events: Vec<_> = rx.try_iter().collect();
+            assert_eq!(events.iter().filter(|&&reason| reason == "power").count(), 2);
+            assert!(events.contains(&"network"));
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        }
+    }
 }
+
+#[cfg(windows)]
+pub use network_watcher::{spawn_network_watcher, stop_network_watcher};
 
 #[cfg(not(windows))]
 pub fn spawn_network_watcher(_on_change: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>) {}
+
+#[cfg(not(windows))]
+pub fn stop_network_watcher() {}
 
 /// 判断网卡别名或描述是否属于其他代理软件创建的活跃 TUN 虚拟网卡（显式排除 `ofVPN` 自身网卡）。
 pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
