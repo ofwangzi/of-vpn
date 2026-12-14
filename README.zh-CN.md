@@ -152,8 +152,11 @@ VITE_BACKEND=mock npm run dev
 
 ```powershell
 # 1. 拉取锁定版 sing-box.exe 与规则集并放入 src-tauri/bundle-resources/
-# 2. 编译 Release 版系统服务并复制到 src-tauri/bundle-resources/
-cargo build --release -p ofvpn-service
+# 2. 仅为 x64 服务静态链接 CRT，检查即将打包的服务程序。
+cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+if ($LASTEXITCODE) { throw '服务编译失败' }
+Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe src-tauri/bundle-resources/ -ErrorAction Stop
+./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
 # 3. 构建前端并生成 NSIS 安装包
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis
