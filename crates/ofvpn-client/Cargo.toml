@@ -22,7 +22,7 @@ ed25519-dalek = "2"
 
 [dev-dependencies]
 ofvpn-service = { path = "../ofvpn-service" }
-base64 = "0.22"
+base64 = "0.23"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

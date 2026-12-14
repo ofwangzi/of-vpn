@@ -2236,7 +2236,7 @@ dependencies = [
 name = "ofvpn-client"
 version = "0.5.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "ed25519-dalek",
  "hex",
  "log",
@@ -2255,7 +2255,7 @@ dependencies = [
 name = "ofvpn-core"
 version = "0.5.1"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "hex",
  "hmac",
  "libc",
