@@ -774,6 +774,19 @@ impl Marker {
     }
 }
 
+/// A failed WFP transaction keeps the old plan; a later exemption cleanup failure does not.
+#[derive(Debug)]
+pub(crate) struct DisarmError {
+    pub filters_removed: bool,
+    pub message: String,
+}
+
+impl From<String> for DisarmError {
+    fn from(message: String) -> Self {
+        Self { filters_removed: false, message }
+    }
+}
+
 /// Armed/disarmed state of the layer-2 kill switch. On Windows this drives [`crate::wfp`]; on
 /// other platforms (development only) it just records the plan.
 #[derive(Default)]
@@ -786,6 +799,10 @@ pub struct Firewall {
     /// Every arm/disarm, for tests that must prove the filters never went away.
     #[cfg(test)]
     pub log: Vec<&'static str>,
+    #[cfg(test)]
+    pub(crate) fail_next_arm: bool,
+    #[cfg(test)]
+    pub(crate) fail_next_disarm: Option<DisarmError>,
 }
 
 impl Firewall {
@@ -805,6 +822,10 @@ impl Firewall {
     pub fn arm(&mut self, plan: Plan) -> Result<(), String> {
         #[cfg(test)]
         self.log.push("arm");
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_arm) {
+            return Err("simulated re-arm failure".into());
+        }
         if self.armed.as_ref() == Some(&plan) {
             return Ok(());
         }
@@ -828,11 +849,34 @@ impl Firewall {
 
     /// Removes every filter. Only for explicit disconnect / service stop.
     pub fn disarm(&mut self) -> Result<(), String> {
+        self.disarm_tracked().map_err(|e| e.message)
+    }
+
+    pub(crate) fn disarm_tracked(&mut self) -> Result<(), DisarmError> {
+        let result = self.clear_owned();
+        if result.as_ref().is_err_and(|e| !e.filters_removed) {
+            return result;
+        }
+        // Never let the same-plan shortcut reuse deleted filters. Keep the WFP handle
+        // (and managed SID retry data) until the entire cleanup has succeeded.
+        self.armed = None;
+        #[cfg(windows)]
+        if result.is_ok() {
+            self.wfp = None;
+        }
+        result
+    }
+
+    fn clear_owned(&mut self) -> Result<(), DisarmError> {
         #[cfg(test)]
-        self.log.push("disarm");
+        {
+            self.log.push("disarm");
+            if let Some(e) = self.fail_next_disarm.take() {
+                return Err(e);
+            }
+        }
         #[cfg(all(test, windows))]
         if self.simulate {
-            self.armed = None;
             return Ok(());
         }
         #[cfg(windows)]
@@ -843,12 +887,9 @@ impl Firewall {
                 self.wfp = Some(crate::wfp::Wfp::open()?);
             }
             if let Some(w) = self.wfp.as_mut() {
-                w.clear()?;
+                w.clear_tracked()?;
             }
         }
-        #[cfg(windows)]
-        { self.wfp = None; }
-        self.armed = None;
         Ok(())
     }
 

@@ -1111,19 +1111,34 @@ impl Supervisor {
 
     fn disarm(&self) -> Result<(), String> {
         let mut fw = self.fw.lock().unwrap_or_else(|p| p.into_inner());
-        fw.disarm()?;
+        let pending = match fw.disarm_tracked() {
+            Ok(()) => None,
+            Err(e) if e.filters_removed => Some(e.message),
+            Err(e) => return Err(e.message),
+        };
+        // A committed disconnect must not become a request to reconnect on restart.
+        // Pending exemptions have their own durable ledger, independent of this marker.
         if let Err(e) = std::fs::remove_file(self.marker_path()) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("remove protection marker: {e}"));
+                let detail = pending.map(|p| format!("{p}; ")).unwrap_or_default();
+                return Err(format!("{detail}remove protection marker: {e}"));
             }
         }
-        Ok(())
+        pending.map_or(Ok(()), Err)
+    }
+
+    fn recovery_failed(&self, message: &str) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.status.wanted = true;
+        g.status.last_error = Some(message.into());
+        false // winsvc treats true as a confirmed restoration.
     }
 
     /// Service start: if the previous service process died while protecting (marker present,
     /// no orderly Stop), re-arm the same filters at once, then try to bring the tunnel back from
     /// the last config (re-validated as usual). If that fails, stay armed + wanted: the user sees
-    /// "down", traffic stays blocked until they reconnect or disconnect.
+    /// "down", traffic stays blocked until they reconnect or disconnect. If inspection or
+    /// re-arming itself fails, keep recovery intent but never claim success or launch the core.
     pub fn restore_protection(&self) -> bool {
         let raw = std::fs::read(self.marker_path()).ok();
         #[cfg(all(test, windows))]
@@ -1138,10 +1153,7 @@ impl Supervisor {
                 Ok(v) => v,
                 Err(e) => {
                     log::error!("cannot inspect persistent firewall protection: {e}");
-                    let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    g.status.wanted = true;
-                    g.status.last_error = Some("persistent firewall recovery could not be verified".into());
-                    return true;
+                    return self.recovery_failed("persistent firewall recovery could not be verified");
                 }
             }
         };
@@ -1153,6 +1165,7 @@ impl Supervisor {
             if !simulated {
                 if let Err(e) = crate::wfp::Wfp::clear_orphaned_guards() {
                     log::warn!("failed to clear orphaned local proxy guards: {e}");
+                    return self.recovery_failed("orphaned firewall cleanup pending; retry disconnect");
                 }
             }
             return false;
@@ -1179,8 +1192,10 @@ impl Supervisor {
             // port through the generic loopback exception. A valid Start replaces this plan.
             plan.rules.retain(|r| r.conds != vec![fwplan::Cond::Loopback]);
         }
-        if let Err(e) = self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(plan) {
+        let rearmed = self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(plan);
+        if let Err(e) = rearmed {
             log::error!("kill switch: re-arm after restart failed: {e}");
+            return self.recovery_failed("kill switch re-arm failed; protection unconfirmed");
         }
         {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1333,15 +1348,14 @@ impl Supervisor {
         self.disconnect_epoch.fetch_add(1, Ordering::AcqRel);
         // One Start/Stop at a time (see `Supervisor::ops`).
         let _ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-        let st = self.stop_core(false);
-        if let Err(e) = self.disarm() {
-            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.status.wanted = true;
-            g.status.last_error = Some(format!("persistent firewall could not be cleared; retry disconnect: {e}"));
-            let st = g.status.clone();
-            drop(g);
-            return self.status_of(st);
-        }
+        // Clients require !running && !wanted && !protected before acknowledging Stop.
+        self.stop_core(true);
+        let cleanup = self.disarm();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.status.wanted = cleanup.is_err();
+        g.status.last_error = cleanup.err().map(|e| format!("firewall cleanup incomplete; retry disconnect: {e}"));
+        let st = g.status.clone();
+        drop(g);
         self.status_of(st)
     }
 
@@ -1450,6 +1464,47 @@ impl Supervisor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recovery_status_rearm_and_partial_disarm_are_not_success() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-recovery-status-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: dir.join("unused"), expected_sha256: String::new(), work_dir: dir.clone(),
+            max_restarts: 0, rules_dir: dir.clone(), rule_sha256: vec![], protected_dir: None, owner_sid: None,
+        });
+        #[cfg(windows)]
+        { *sup.fw.lock().unwrap() = Firewall::simulated(); }
+        let marker = json!({ "v": fwplan::MARKER_VERSION, "tun": ["172.19.0.1/30"], "appCages": [] });
+        std::fs::write(sup.marker_path(), marker.to_string()).unwrap();
+        sup.fw.lock().unwrap().fail_next_arm = true;
+        assert!(!sup.restore_protection());
+        let failed = sup.status();
+        assert!(failed.wanted && !failed.running && !failed.protected);
+        assert!(failed.last_error.unwrap().contains("re-arm failed"));
+        assert!(sup.marker_path().exists());
+        assert!(sup.restore_protection());
+        assert!(sup.kill_switch_armed());
+
+        // Rollback of the filter transaction preserves both the intent and the armed plan.
+        sup.fw.lock().unwrap().fail_next_disarm = Some("transaction failed".to_string().into());
+        let blocked = sup.stop();
+        assert!(blocked.wanted && blocked.protected && sup.marker_path().exists());
+
+        // Filters gone, but managed exemptions remain: no false success or stale armed plan.
+        sup.fw.lock().unwrap().fail_next_disarm = Some(fwplan::DisarmError {
+            filters_removed: true, message: "managed loopback cleanup pending".into(),
+        });
+        let pending = sup.stop();
+        assert!(pending.wanted && !pending.running && !pending.protected);
+        assert!(pending.last_error.unwrap().contains("loopback cleanup pending"));
+        assert!(!sup.marker_path().exists());
+        assert!(sup.fw.lock().unwrap().armed().is_none());
+        let done = sup.stop();
+        assert!(!done.wanted && !done.running && !done.protected && done.last_error.is_none());
+        assert_eq!(done, sup.status());
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn cage_v3_closing_revokes_cli_and_probe_without_extending_deadline() {

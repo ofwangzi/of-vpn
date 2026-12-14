@@ -9,7 +9,7 @@
 //! * Re-arming (new config) swaps old for new filters inside one transaction, so there is no
 //!   window without filters.
 
-use crate::fwplan::{Cond, Family, Net, Plan, Rule};
+use crate::fwplan::{Cond, DisarmError, Family, Net, Plan, Rule};
 use std::ffi::c_void;
 use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
@@ -106,7 +106,7 @@ impl Wfp {
         })?;
         let owned = w.txn(|| w.owned_filters())?;
         w.filters = owned.ids;
-        w.managed_loopback_sids = merge_sid_lists(&owned.pkg_sids, &load_persisted_loopback_sids());
+        w.managed_loopback_sids = merge_sid_lists(&owned.pkg_sids, &load_persisted_loopback_sids()?);
         w.has_kill_switch = owned.has_kill_switch;
         Ok(w)
     }
@@ -292,31 +292,40 @@ impl Wfp {
 
     /// Removes our filters explicitly; a failed transaction keeps the previous set intact.
     pub fn clear(&mut self) -> Result<(), String> {
-        let persisted_sids = self.txn(|| {
+        self.clear_tracked().map_err(|e| e.message)
+    }
+
+    pub(crate) fn clear_tracked(&mut self) -> Result<(), DisarmError> {
+        let mut pending = merge_sid_lists(&self.managed_loopback_sids, &load_persisted_loopback_sids()?);
+        self.txn(|| {
             let owned = self.owned_filters()?;
-            self.delete(&owned.ids)?;
-            Ok(owned.pkg_sids)
+            pending = merge_sid_lists(&pending, &owned.pkg_sids);
+            // Preserve the full retry set before deleting the last durable evidence of ownership.
+            if !pending.is_empty() {
+                try_save_persisted_loopback_sids(&pending)?;
+            }
+            self.delete(&owned.ids)
         })?;
         self.filters.clear();
         self.has_kill_switch = false;
-        let to_remove = merge_sid_lists(
-            &merge_sid_lists(&self.managed_loopback_sids, &persisted_sids),
-            &load_persisted_loopback_sids(),
-        );
-        if !to_remove.is_empty() {
-            if let Err(e) = sync_loopback_exemptions(&to_remove, &[]) {
-                log::warn!("failed to clear AppContainer loopback exemptions: {e}");
-                self.managed_loopback_sids = to_remove;
-                save_persisted_loopback_sids(&self.managed_loopback_sids);
-            } else {
-                self.managed_loopback_sids.clear();
-                save_persisted_loopback_sids(&[]);
-            }
-        } else {
-            save_persisted_loopback_sids(&[]);
-        }
-        Ok(())
+        self.managed_loopback_sids = pending;
+        finish_loopback_cleanup(&mut self.managed_loopback_sids,
+            |sids| sync_loopback_exemptions(sids, &[]), || try_save_persisted_loopback_sids(&[]))
     }
+}
+
+// Only forget managed SIDs after both Windows and the retry ledger acknowledge cleanup.
+fn finish_loopback_cleanup(
+    pending: &mut Vec<Vec<u8>>,
+    remove: impl FnOnce(&[Vec<u8>]) -> Result<(), String>,
+    forget: impl FnOnce() -> Result<(), String>,
+) -> Result<(), DisarmError> {
+    remove(pending).and_then(|()| forget()).map_err(|e| DisarmError {
+        filters_removed: true,
+        message: format!("managed loopback cleanup pending: {e}"),
+    })?;
+    pending.clear();
+    Ok(())
 }
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
@@ -378,6 +387,26 @@ mod tests {
         recovered.clear().unwrap();
         assert!(recovered.owned_filters().unwrap().ids.is_empty());
         Wfp::uninstall().unwrap();
+    }
+
+    #[test]
+    fn recovery_status_loopback_failures_keep_retry_set_until_both_steps_succeed() {
+        let original = vec![vec![1, 2], vec![3, 4]];
+        let mut pending = original.clone();
+        let e = finish_loopback_cleanup(&mut pending, |sids| {
+            assert_eq!(sids, original);
+            Err("sync failed".into())
+        }, || panic!("must not forget failed cleanup")).unwrap_err();
+        assert!(e.filters_removed && e.message.contains("sync failed"));
+        assert_eq!(pending, original);
+        let e = finish_loopback_cleanup(&mut pending, |_| Ok(()), || Err("ledger failed".into())).unwrap_err();
+        assert!(e.filters_removed && e.message.contains("ledger failed"));
+        assert_eq!(pending, original);
+        finish_loopback_cleanup(&mut pending, |sids| {
+            assert_eq!(sids, original);
+            Ok(())
+        }, || Ok(())).unwrap();
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -502,11 +531,12 @@ fn decode_sid_list(raw: &str) -> Vec<Vec<u8>> {
     out
 }
 
-/// 读取服务参数注册表中持久化的受管环回豁免 SID 清单；缺失或无法访问时返回空。
-fn load_persisted_loopback_sids() -> Vec<Vec<u8>> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+/// Only an absent ledger is empty. Read faults must not turn into a false clean result.
+fn load_persisted_loopback_sids() -> Result<Vec<Vec<u8>>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-    let mut buf = vec![0u16; 2048];
+    // At most 68 bytes per Windows SID, hex-encoded plus a separator or NUL.
+    let mut buf = vec![0u16; MAX_PERSISTED_LOOPBACK_SIDS * (68 * 2 + 1)];
     let mut len = (buf.len() * 2) as u32;
     let key = wide(LOOPBACK_EXEMPT_REG_KEY);
     let val = wide(LOOPBACK_EXEMPT_REG_VALUE);
@@ -522,26 +552,38 @@ fn load_persisted_loopback_sids() -> Vec<Vec<u8>> {
             &mut len,
         )
     };
+    if matches!(rc, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(Vec::new());
+    }
     if rc != ERROR_SUCCESS || len < 2 {
-        return Vec::new();
+        return Err(format!("read managed loopback ledger: {rc}"));
     }
     let n = (len as usize / 2).saturating_sub(1);
-    decode_sid_list(&String::from_utf16_lossy(&buf[..n]))
+    Ok(decode_sid_list(&String::from_utf16_lossy(&buf[..n])))
 }
 
 /// 将受管环回豁免 SID 清单写入服务参数注册表；为空时删除该注册表值。
 fn save_persisted_loopback_sids(sids: &[Vec<u8>]) {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    if let Err(e) = try_save_persisted_loopback_sids(sids) {
+        log::warn!("{e}");
+    }
+}
+
+fn try_save_persisted_loopback_sids(sids: &[Vec<u8>]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_SZ};
     let key = wide(LOOPBACK_EXEMPT_REG_KEY);
     let val = wide(LOOPBACK_EXEMPT_REG_VALUE);
     if sids.is_empty() {
         // SAFETY: key / val 以 NUL 结尾。
         let rc = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr()) };
-        if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-            log::warn!("failed to clear persisted loopback exemption SID list: {rc}");
+        if !matches!(rc, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Err(format!("clear managed loopback ledger: {rc}"));
         }
-        return;
+        return Ok(());
+    }
+    if sids.len() > MAX_PERSISTED_LOOPBACK_SIDS {
+        return Err("managed loopback ledger capacity exceeded".into());
     }
     let data = wide(&encode_sid_list(sids));
     // SAFETY: key / val / data 以 NUL 结尾，长度按字节计。
@@ -555,9 +597,7 @@ fn save_persisted_loopback_sids(sids: &[Vec<u8>]) {
             (data.len() * 2) as u32,
         )
     };
-    if rc != ERROR_SUCCESS {
-        log::warn!("failed to persist loopback exemption SID list: {rc}");
-    }
+    check(rc, "persist managed loopback ledger")
 }
 
 /// 复制合法 Windows SID 的规范二进制字节。
