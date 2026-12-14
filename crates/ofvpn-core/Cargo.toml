@@ -17,7 +17,7 @@ hex = "0.4"
 percent-encoding = "2"
 url = "2"
 rand = "0.8"
-thiserror = "1"
+thiserror = "2"
 log = "0.4"
 serde_yaml = "0.9"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
