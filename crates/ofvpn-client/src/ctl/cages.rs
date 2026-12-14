@@ -350,7 +350,7 @@ pub(super) fn build_diagnostics(
 /// 生成单个笼的实时流量情报与诚实诊断报告（不含任何密钥、订阅链接或本机路径）。
 pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, String> {
     if !cage::valid_id(id) {
-        return Err("无效的笼标识".into());
+        return Err("隔离环境编号无效".into());
     }
     // 锁外拉取一次最新活跃连接，保证打开面板即可看到最新观测与未知连接发现。
     let clash = me.lock().clash.clone();
@@ -361,7 +361,7 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
         let changed = live_conns
             .as_deref()
             .is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now));
-        let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到这个隔离笼")?;
+        let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到此隔离环境")?;
         let rt = g.cage_runtime.get(id).cloned();
         let connected = matches!(g.conn.as_str(), "on" | "down");
         let tun_active = g.applied.as_ref().map_or(g.settings.traffic.mode.tun(), |t| t.mode.tun());
@@ -477,7 +477,7 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
 /// 将某笼观测到的未知主机在本次会话内标记为「已知」。
 pub(super) fn ack_host(me: &Ctl, id: &str, raw_host: &str) -> Result<(), String> {
     if !cage::valid_id(id) {
-        return Err("无效的笼标识".into());
+        return Err("隔离环境编号无效".into());
     }
     let host = intel::normalize_host(raw_host);
     if host.is_empty() {
@@ -486,7 +486,7 @@ pub(super) fn ack_host(me: &Ctl, id: &str, raw_host: &str) -> Result<(), String>
     let changed = {
         let mut g = me.lock();
         if !g.settings.cages.iter().any(|c| c.id == id) {
-            return Err("找不到这个隔离笼".into());
+            return Err("找不到此隔离环境".into());
         }
         let store = g.cage_telemetry.entry(id.to_owned()).or_default();
         let inserted = store.acked.insert(host.clone());
@@ -506,12 +506,12 @@ pub(super) fn ack_host(me: &Ctl, id: &str, raw_host: &str) -> Result<(), String>
 /// 清空某笼本次会话内的全部内存观测记录。
 pub(super) fn clear_telemetry(me: &Ctl, id: &str) -> Result<(), String> {
     if !cage::valid_id(id) {
-        return Err("无效的笼标识".into());
+        return Err("隔离环境编号无效".into());
     }
     let changed = {
         let mut g = me.lock();
         if !g.settings.cages.iter().any(|c| c.id == id) {
-            return Err("找不到这个隔离笼".into());
+            return Err("找不到此隔离环境".into());
         }
         g.cage_telemetry.remove(id).is_some()
     };
@@ -787,15 +787,15 @@ pub struct Launched {
 pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Launched, String> {
     let (port, connected, bound) = {
         let g = me.lock();
-        let cage = g.settings.cages.iter().find(|c| c.id == id && c.enabled).ok_or("这个笼不存在或没有启用")?;
-        let port = g.settings.cage_ports.get(id).copied().ok_or("这个笼还没有分配端口，请先连接")?;
+        let cage = g.settings.cages.iter().find(|c| c.id == id && c.enabled).ok_or("此隔离环境不存在或未启用")?;
+        let port = g.settings.cage_ports.get(id).copied().ok_or("尚未给此环境分配代理端口，请先连接")?;
         (port, matches!(g.conn.as_str(), "on" | "down"), cage.process_bound)
     };
     if !connected {
-        return Err("ofVPN 没有连接，笼端口没有在监听".into());
+        return Err("ofVPN 尚未连接，专用代理端口没有监听".into());
     }
     if spec["kind"].as_str() != Some("browser") {
-        return Err("只支持在笼里启动浏览器".into());
+        return Err("只支持从隔离环境启动浏览器".into());
     }
     let program = browser_exe(spec["browser"].as_str().unwrap_or("chrome"))?;
     let profile_dir = me.paths.config_dir.join("cage-profiles").join(id);
@@ -818,7 +818,7 @@ pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Lau
         args.push(url);
     }
     if bound {
-        std::fs::create_dir_all(&profile_dir).map_err(|e| format!("无法准备笼的配置目录：{e}"))?;
+        std::fs::create_dir_all(&profile_dir).map_err(|e| format!("无法准备隔离环境的配置目录：{e}"))?;
         let container = crate::appcontainer::ensure(&cage::app_container_name(id))?;
         // 容器默认读不到用户目录里的任何文件：笼自己的配置目录给完全权限；
         // 浏览器安装在系统 Program Files 下时 Windows 已默认对 ALL APPLICATION PACKAGES 授权读执行，
