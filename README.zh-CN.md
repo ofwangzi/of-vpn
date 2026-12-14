@@ -152,13 +152,13 @@ VITE_BACKEND=mock npm run dev
 
 ```powershell
 # 1. 拉取锁定版 sing-box.exe 与规则集并放入 src-tauri/bundle-resources/
-# 2. 静态链接 CRT 构建 Windows 服务与隔离 CLI 启动器，再复制到打包目录。
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
-try {
-  cargo build --release --locked -p ofvpn-service -p ofvpn-cli --bin ofvpn-service --bin ofvpn-run --target x86_64-pc-windows-msvc
-  if ($LASTEXITCODE -ne 0) { throw "Windows service/runner build failed" }
-} finally { Remove-Item Env:RUSTFLAGS }
-Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe, target/x86_64-pc-windows-msvc/release/ofvpn-run.exe src-tauri/bundle-resources/
+# 2. 为 x64 服务和命令行启动器静态链接 CRT，并检查即将打包的两个程序。
+cargo build --release --locked -p ofvpn-service -p ofvpn-cli --bin ofvpn-service --bin ofvpn-run --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+if ($LASTEXITCODE) { throw 'Helper build failed' }
+foreach ($exe in 'ofvpn-service.exe', 'ofvpn-run.exe') {
+    Copy-Item "target/x86_64-pc-windows-msvc/release/$exe" src-tauri/bundle-resources/ -ErrorAction Stop
+    ./scripts/check-service-runtime.ps1 "./src-tauri/bundle-resources/$exe"
+}
 # 3. 构建前端并生成 NSIS 安装包
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis

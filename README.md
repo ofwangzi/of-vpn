@@ -152,13 +152,13 @@ Supported preview query parameters include `?style=classic|win11`, `?theme=light
 
 ```powershell
 # 1. Fetch pinned sing-box.exe and rule-sets, then stage into src-tauri/bundle-resources/
-# 2. Build and stage the Windows service and Cage CLI runner with static CRT.
-$env:RUSTFLAGS = "-C target-feature=+crt-static"
-try {
-  cargo build --release --locked -p ofvpn-service -p ofvpn-cli --bin ofvpn-service --bin ofvpn-run --target x86_64-pc-windows-msvc
-  if ($LASTEXITCODE -ne 0) { throw "Windows service/runner build failed" }
-} finally { Remove-Item Env:RUSTFLAGS }
-Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe, target/x86_64-pc-windows-msvc/release/ofvpn-run.exe src-tauri/bundle-resources/
+# 2. Build the x64 service and runner with a static CRT, then verify both staged helpers.
+cargo build --release --locked -p ofvpn-service -p ofvpn-cli --bin ofvpn-service --bin ofvpn-run --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+if ($LASTEXITCODE) { throw 'Helper build failed' }
+foreach ($exe in 'ofvpn-service.exe', 'ofvpn-run.exe') {
+    Copy-Item "target/x86_64-pc-windows-msvc/release/$exe" src-tauri/bundle-resources/ -ErrorAction Stop
+    ./scripts/check-service-runtime.ps1 "./src-tauri/bundle-resources/$exe"
+}
 # 3. Build frontend and NSIS installer
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis
