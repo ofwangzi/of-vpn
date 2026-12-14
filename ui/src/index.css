@@ -801,10 +801,10 @@ html.theme-switching * {
   }
   /* A full-height navigation panel sits closer to the window than a floating card. */
   .apple-sidebar-depth {
-    --glass-card-shadow: 2px 1px 8px -3px rgb(29 29 31 / 0.14);
+    --glass-card-shadow: 1px 0 2px -1px rgb(29 29 31 / 0.15), 3px 1px 9px -5px rgb(29 29 31 / 0.12);
   }
   .theme-dark .apple-sidebar-depth {
-    --glass-card-shadow: 2px 1px 8px -3px rgb(0 0 0 / 0.32);
+    --glass-card-shadow: 1px 0 2px -1px rgb(0 0 0 / 0.32), 3px 1px 9px -5px rgb(0 0 0 / 0.24);
   }
 
   .apple-sidebar-glass {
