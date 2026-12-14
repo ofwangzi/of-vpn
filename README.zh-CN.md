@@ -85,6 +85,13 @@
 
 > **提示：** 应用内自动更新受 Ed25519 签名保护且每个 Release 均附带 GitHub 构建出处证明（Build Provenance Attestation），但安装包本身目前尚未购买商业 Authenticode 代码签名证书，首次安装时 Windows SmartScreen 可能会弹出提示。安装前可对照 `SHA256SUMS.txt` 或运行 `gh attestation verify ofVPN_<version>_x64-setup.exe -R ofwangzi/of-vpn` 核验安装包真实性。
 
+### 系统要求与兼容性说明
+
+- **系统 / 架构：** 目前仅支持 Windows 10/11 x64（Windows on ARM 见 issue #25）。Windows 10 最低 build 尚未正式实测，建议 21H2 或更新版本；更旧版本可能出现窗口材质（Mica/Fluent）降级或 AppContainer/WFP 行为差异。
+- **需要管理员权限：** 安装包为 per-machine 模式，固定安装到 `Program Files\ofVPN`（不支持 `/D=` 指定目录）。这是有意为之——LocalSystem 服务必须运行在仅管理员可写的目录中。无管理员权限的机器（部分公司/学校电脑）无法安装。
+- **WebView2：** 安装包使用在线引导程序（download bootstrapper），若系统尚无 WebView2 运行时，首次安装需要联网下载（Windows 11 内置，多数 Windows 10 已随 Edge 装好）。完全离线的首次安装暂不支持。
+- **窗口尺寸：** 界面最小窗口 980×640，小屏笔记本在 150% 显示缩放下可能占满大部分屏幕。
+
 ## 目录结构
 
 ```text
