@@ -525,7 +525,7 @@ export const api: Api = {
   },
   getCageTelemetry: async id => {
     const cfg = (state.settings.cages ?? []).find(c => c.id === id);
-    if (!cfg) throw { code: 'NO_SUCH_CAGE', msg: '找不到这个隔离笼，请刷新后重试' };
+    if (!cfg) throw { code: 'NO_SUCH_CAGE', msg: '找不到此隔离环境，请刷新后重试' };
     const rt = state.cages.find(c => c.id === id);
     const hosts = (mockCageHosts.get(id) ?? []).map(h => ({ ...h, intel: { ...h.intel }, processes: [...h.processes] }));
     const summary = {

@@ -94,7 +94,11 @@ jobs:
         run: npm ci
 
       - name: Build ofvpn-service
-        run: cargo build --release -p ofvpn-service --target x86_64-pc-windows-msvc
+        # NSIS starts this standalone binary before the UI on a fresh Windows
+        # install. Do not assume the VC++ Redistributable is installed.
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
 
       - name: Stage bundle resources
         shell: bash
@@ -122,6 +126,10 @@ jobs:
             echo "actual   $got" >&2
             exit 1
           fi
+
+      - name: Verify staged service runtime dependencies
+        shell: pwsh
+        run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
 
       - name: Build Tauri app
         shell: bash
