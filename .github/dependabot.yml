@@ -12,8 +12,8 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     ignore:
-      # @types/node 的大版本必须与 workflows 的 node-version（24 LTS）一致，
-      # 否则类型会声明运行时不存在的 API。升 Node 运行时时再放开（见 #21）。
+      # @types/node 的大版本必须与 workflows 的 node-version（22）一致，
+      # 否则类型会声明运行时不存在的 API。升 Node 运行时（ci/pages/release 的 node-version）时同步放开并升类型（见 #21）。
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
 
