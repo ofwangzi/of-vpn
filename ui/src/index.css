@@ -799,6 +799,14 @@ html.theme-switching * {
     pointer-events: none;
     z-index: 30;
   }
+  /* A full-height navigation panel sits closer to the window than a floating card. */
+  .apple-sidebar-depth {
+    --glass-card-shadow: 2px 1px 8px -3px rgb(29 29 31 / 0.14);
+  }
+  .theme-dark .apple-sidebar-depth {
+    --glass-card-shadow: 2px 1px 8px -3px rgb(0 0 0 / 0.32);
+  }
+
   .apple-sidebar-glass {
     background: var(--glass-bg-card);
     box-shadow: var(--glass-shadow);

@@ -359,7 +359,7 @@ export default function MainWindow() {
                 aria-hidden="true"
                 tint={0.78}
                 blur={5}
-                className="pointer-events-none absolute inset-0 z-0 rounded-[16px]"
+                className="apple-sidebar-depth pointer-events-none absolute inset-0 z-0 rounded-[16px]"
               />
             )}
             {apple && reducedTransparency && (
