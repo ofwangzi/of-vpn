@@ -875,9 +875,18 @@ fn service_main(_args: Vec<OsString>) {
             owner.lock().unwrap_or_else(|p| p.into_inner()).clone()
         };
         let r = serve_pipe(current_owner, dir.clone(), sup.clone(), stop.clone());
-        // Orderly Stop / Shutdown only: filters and the "should protect" marker go away.
-        // A crash never gets here, so the marker survives and the SCM restart re-arms.
-        sup.stop();
+        let stopped = sup.stop();
+        if stopped.running || stopped.wanted || stopped.protected {
+            log::error!(
+                "service_stop cleanup=unconfirmed running={} wanted={} protected={} has_error={}",
+                stopped.running,
+                stopped.wanted,
+                stopped.protected,
+                stopped.last_error.is_some()
+            );
+        }
+        // SCM STOPPED reports the service lifecycle, not firewall cleanup. Preserve pipe errors,
+        // but do not make an explicit stop trigger the configured non-crash restart actions.
         r
     };
     let code = match run() {
