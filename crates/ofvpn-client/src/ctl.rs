@@ -307,6 +307,8 @@ pub struct UiConn {
     pub age: u64,
     /// 若该连接经由某个严格出口隔离笼出站，记录对应笼 ID；普通流量为 None。
     pub cage_id: Option<String>,
+    /// Only an outbound selector observed in the raw chain, never inferred from an inbound.
+    pub cage_route_id: Option<String>,
     /// 内置只读流量情报（服务商、用途、可信度、混合用途与依据码）。
     pub intel: ofvpn_core::intel::TrafficIntel,
 }
@@ -361,7 +363,14 @@ struct PendingGroupSwitch {
     to_ip: Option<String>,
 }
 
+#[derive(Default)]
+struct CageListeners {
+    ports: HashMap<String,u16>,
+    probe: Option<u16>,
+}
+
 struct BuiltConfig {
+    cage_listeners: CageListeners,
     config: Value,
     fingerprint: [u8; 32],
     reload_safety: Option<reload::ReloadSafety>,
@@ -373,6 +382,8 @@ struct BuiltConfig {
     group_members: BTreeMap<String, Vec<String>>,
     /// 进程级绑定的笼 id：服务侧据此把笼口守卫从「同用户」收紧成「本笼 AppContainer」。
     bound_cages: Vec<String>,
+    /// 桌面应用透明隔离的可执行文件路径列表：服务侧据此通过 WFP 仅锁网络出站。
+    app_cages: Vec<ipc::DesktopBinding>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -474,10 +485,11 @@ pub struct NodeTestProgress {
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UiCage {
+    pub runner_path: Option<String>,
     pub id: String,
     /// loopback 端口：浏览器 / CLI 就是通过它进笼的。
     pub port: Option<u16>,
-    /// "blocked" | "open" | "tripped" | "unavailable"
+    /// "blocked" | "closing" | "open" | "tripped" | "unavailable"
     pub state: String,
     /// 原因码（noCoreCage / noEgress / probeUnavailable / openFailed / unreachable / drift）；空 = 正常。
     pub reason_code: String,
@@ -490,6 +502,10 @@ pub struct UiCage {
     pub observed_hosts: usize,
     /// 本次会话内尚未确认的未知主机数量（用于 UI 提醒）。
     pub unknown_hosts: usize,
+    pub mode: ofvpn_core::cage::CageMode,
+    pub app_path: Option<String>,
+    pub align_env: bool,
+    pub pinned_region: Option<ofvpn_core::cage::PinnedRegion>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -646,6 +662,13 @@ struct Inner {
     cage_telemetry: HashMap<String, cages::CageTelemetryStore>,
     /// 笼设置变了（重新钉定 / 改出口 / 启用）：让探活线程立刻醒来重探，而不是等满 20 秒。
     cage_kick: bool,
+    cage_revision: u64,
+    // Assigned with the controller, never looked up afresh by an older operation.
+    core_session: Option<ipc::CoreSession>,
+    cage_listeners: CageListeners,
+    cage_sealing: bool,
+    cage_stale: bool,
+    cage_pending: HashSet<String>,
     /// Exit IP learned for a node while it was the globally active line; used to decide whether
     /// a failover stays on the same public IP (unknown counts as "different").
     node_exit_ips: HashMap<String, String>,
@@ -710,6 +733,13 @@ impl Inner {
         self.group_pending.clear();
         self.group_dead.clear();
         self.node_exit_ips.clear();
+        self.cage_revision = self.cage_revision.wrapping_add(1);
+        self.cage_sealing = false;
+        self.cage_stale = false;
+        self.cage_pending.clear();
+        self.cage_kick = false;
+        self.core_session = None;
+        self.cage_listeners = CageListeners::default();
         self.cage_runtime.clear();
         self.cage_telemetry.clear();
     }
@@ -723,6 +753,9 @@ pub struct Ctl {
     connection_ops: Arc<Mutex<()>>,
     /// Serializes settings + secret mutations, including backup rollback / commit.
     data_ops: Arc<Mutex<()>>,
+    /// Lock before taking a persistence snapshot, not just before replacing the file.
+    /// A writer may already hold data_ops OR connection_ops; never acquire either here.
+    settings_io: Arc<Mutex<()>>,
     /// One node-pin run at a time: the start-up background re-pin and a connect's `pin_missing`
     /// share it, so the late one re-checks the pins instead of racing a second full DoH round.
     repin_ops: Arc<Mutex<()>>,
@@ -730,6 +763,8 @@ pub struct Ctl {
     exit_ip_wake: Arc<Condvar>,
     /// Wakes the cage probe thread early (paired with `Inner.cage_kick`).
     cage_wake: Arc<Condvar>,
+    cage_gate: Arc<Mutex<()>>,
+    cage_probe_gate: Arc<Mutex<()>>,
     /// The connect thread waits here for the user's answer to a [`DnsFallbackOffer`].
     dns_fallback_answer: Arc<(Mutex<Option<bool>>, Condvar)>,
     sink: Arc<dyn EventSink>,
@@ -884,9 +919,12 @@ impl Ctl {
         let ctl = Ctl {
             connection_ops: Arc::new(Mutex::new(())),
             data_ops: Arc::new(Mutex::new(())),
+            settings_io: Arc::default(),
             repin_ops: Arc::new(Mutex::new(())),
             exit_ip_wake: Arc::new(Condvar::new()),
             cage_wake: Arc::new(Condvar::new()),
+            cage_gate: Arc::default(),
+            cage_probe_gate: Arc::default(),
             dns_fallback_answer: Arc::new((Mutex::new(None), Condvar::new())),
             inner: Arc::new(Mutex::new(Inner {
                 settings,
@@ -928,9 +966,25 @@ impl Ctl {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn save_settings(&self, s: &Settings) {
-        if let Err(e) = s.save(&self.paths.config_dir.join("settings.json")) {
-            log::warn!("settings save failed: {}", e.kind());
+    /// Called under settings_io. User edits must commit to disk before publishing their effects.
+    fn write_settings(&self, s: &Settings) -> Result<(), UserError> {
+        s.save(&self.paths.config_dir.join("settings.json"))
+            .map_err(|e| code("SETTINGS_SAVE_FAILED", e.kind().to_string()))
+    }
+
+    /// Best-effort background metadata updates cannot roll back a newer pin, edit or restore.
+    /// Never write a snapshot captured before acquiring the writer lock unless still current.
+    fn save_settings(&self, snapshot: &Settings) {
+        let result = {
+            let _write = self.settings_io.lock().unwrap_or_else(|p| p.into_inner());
+            let newer = {
+                let g = self.lock();
+                (&g.settings != snapshot).then(|| g.settings.clone())
+            };
+            self.write_settings(newer.as_ref().unwrap_or(snapshot))
+        };
+        if let Err(e) = result {
+            self.toast(&e.msg, None, "warn");
         }
     }
 
@@ -1545,11 +1599,15 @@ impl Ctl {
             cf_lines,
             group_status,
             cages: g.settings.cages.iter().map(|c| {
-                let rt = g.cage_runtime.get(&c.id);
+                let rt = g.cage_runtime.get(&c.id).filter(|rt| rt.state != cages::STATE_OPEN || cages::live(&g, c));
                 let tel = g.cage_telemetry.get(&c.id);
                 UiCage {
+                    runner_path: (c.mode == ofvpn_core::cage::CageMode::Cli).then(|| {
+                        let p = std::env::current_exe().ok()?.with_file_name("ofvpn-run.exe");
+                        p.is_file().then(|| p.to_string_lossy().into_owned())
+                    }).flatten(),
                     id: c.id.clone(),
-                    port: g.settings.cage_ports.get(&c.id).copied(),
+                    port: g.cage_listeners.ports.get(&c.id).copied(),
                     state: rt.map(|r| r.state.as_str()).filter(|s| !s.is_empty()).unwrap_or(cages::STATE_BLOCKED).to_owned(),
                     reason_code: rt.map(|r| r.reason_code.clone()).unwrap_or_default(),
                     exit_ip: rt.and_then(|r| r.exit_ip.clone()),
@@ -1558,6 +1616,10 @@ impl Ctl {
                     checked_at: rt.and_then(|r| r.checked_at),
                     observed_hosts: tel.map_or(0, |t| t.hosts.len()),
                     unknown_hosts: tel.map_or(0, cages::CageTelemetryStore::unacked_unknown_count),
+                    mode: c.mode,
+                    app_path: c.app_path.clone(),
+                    align_env: c.align_env,
+                    pinned_region: c.pinned_region.clone(),
                 }
             }).collect(),
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
@@ -1575,12 +1637,20 @@ impl Ctl {
     /// What the core is carrying right now (Clash-style connection list). Read-only: the core
     /// owns these; closing one only drops that socket.
     pub fn connections(&self) -> Result<Vec<UiConn>, UserError> {
-        let clash = self.lock().clash.clone().ok_or_else(|| code("NOT_CONNECTED", "not connected"))?;
+        let (clash, gen, revision) = {
+            let g = self.lock();
+            (g.clash.clone().ok_or_else(|| code("NOT_CONNECTED", "not connected"))?, g.gen, g.cage_revision)
+        };
         let list = clash.connections().map_err(|e| ue_core(&e.to_string()))?;
         let now = now_s();
+        // 锁外拉取期间若已断开或切换连接纪元，绝不把旧会话的连接写回已重置的观测表。
         let cage_changed = {
             let mut g = self.lock();
-            cages::ingest_connections(&mut g.cage_telemetry, &list, now)
+            if g.gen == gen && g.cage_revision == revision && matches!(g.conn.as_str(), "on" | "down") {
+                cages::ingest_connections(&mut g.cage_telemetry, &list, now)
+            } else {
+                return Ok(Vec::new());
+            }
         };
         if cage_changed {
             self.emit();
@@ -1613,6 +1683,9 @@ impl Ctl {
                     down: c.download,
                     age: c.age_secs(now),
                     cage_id,
+                    cage_route_id: c.chains.iter().find_map(|tag| {
+                        tag.strip_prefix(ofvpn_core::cage::OUT_PREFIX).filter(|id| ofvpn_core::cage::valid_id(id)).map(str::to_owned)
+                    }),
                     intel,
                 }
             })
@@ -2295,11 +2368,42 @@ impl Ctl {
             let g = self.lock();
             (g.settings.clone(), g.settings.patched(patch).map_err(|e| ue(&e))?)
         };
+        #[cfg(windows)]
+        let new = if patch.get("cages").is_some() {
+            let mut new = new;
+            for c in new.cages.iter_mut().filter(|c| c.enabled && c.mode == ofvpn_core::cage::CageMode::DesktopApp) {
+                let raw = c.app_path.as_deref().unwrap_or_default().trim();
+                let path = std::path::Path::new(raw);
+                if raw.as_bytes().get(1) != Some(&b':') || !path.is_absolute() || !path.is_file() {
+                    return Err(ue("桌面应用不存在，请重新选择本机程序"));
+                }
+                let resolved = path.canonicalize().map_err(|_| ue("无法核对程序路径，请重新选择"))?;
+                let resolved = resolved.to_str().ok_or_else(|| ue("此路径无法用于程序分流"))?;
+                let normalized = resolved.trim_start_matches(r"\\?\");
+                if !normalized.eq_ignore_ascii_case(&raw.replace('/', "\\")) {
+                    return Err(ue("请直接选择实际程序文件，不能使用快捷方式或链接"));
+                }
+                c.app_path = Some(normalized.to_owned());
+            }
+            new
+        } else { new };
         if old.autostart != new.autostart {
             platform::set_autostart(new.autostart).map_err(|e| ue(&e))?;
         }
-        {
+        let commit = || -> Result<Settings, UserError> {
+            let _write = self.settings_io.lock().unwrap_or_else(|p| p.into_inner());
             let mut g = self.lock();
+            // Preserve monitor metadata that changed while paths/autostart were being checked.
+            let new = if g.settings == old {
+                new
+            } else {
+                let mut rebased = g.settings.patched(patch).map_err(|e| ue(&e))?;
+                if patch.get("cages").is_some() {
+                    rebased.cages = new.cages;
+                }
+                rebased
+            };
+            self.write_settings(&new)?;
             if old.routing != new.routing {
                 // 策略组编辑或删除后，立即清理待确认弹窗与失效计数，并移除被删/成员已变更组的运行时快照。
                 g.group_pending.clear();
@@ -2323,38 +2427,41 @@ impl Ctl {
                         && new.skipped_update_version.as_deref() != Some(v)
                 });
             }
+            if old.cages != new.cages {
+                let policy_change = cages::policy_changed(&old.cages, &new.cages);
+                if policy_change { g.applied_fingerprint = None; }
+                cages::invalidate(&mut g, policy_change);
+            }
             g.settings = new.clone();
-        }
-        self.save_settings(&new);
+            Ok(new)
+        };
+        let new = commit().inspect_err(|_| {
+            if patch.get("autostart").and_then(Value::as_bool).is_some_and(|v| v != old.autostart)
+                && platform::set_autostart(old.autostart).is_err()
+            {
+                self.toast("开机启动设置未能还原，请检查系统设置", None, "warn");
+            }
+        })?;
         if old.cages != new.cages {
-            // 重新钉定 / 换出口：立刻把这个笼封死并切断它的连接，别让它在最多 20 秒的探活间隔里
-            // 继续用旧出口；同时叫醒探活线程。
-            let reseal: Vec<String> = new
+            cages::schedule_reseal(self);
+            // 被删除的隔离环境：在后台尽力清理其系统 AppContainer 配置，避免长期残留。
+            let removed: Vec<String> = old
                 .cages
                 .iter()
-                .filter_map(|c| {
-                    let before = old.cages.iter().find(|o| o.id == c.id)?;
-                    (before.pinned_ip != c.pinned_ip || before.egress != c.egress).then(|| c.id.clone())
-                })
+                .filter(|o| !new.cages.iter().any(|c| c.id == o.id))
+                .map(|o| o.id.clone())
                 .collect();
-            let clash = {
-                let mut g = self.lock();
-                g.cage_telemetry.retain(|id, _| new.cages.iter().any(|c| c.id == *id));
-                g.cage_kick = true;
-                g.clash.clone()
-            };
-            self.cage_wake.notify_all();
-            if let Some(clash) = clash {
-                if !reseal.is_empty() {
-                    // clash_api 调用不能在 data_ops 里做：交给一条不带任何锁的线程。
-                    let me = self.clone();
-                    std::thread::spawn(move || {
-                        for id in reseal {
-                            cages::reseal(&me, &clash, &id);
+            if !removed.is_empty() {
+                std::thread::spawn(move || {
+                    for id in removed {
+                        let name = ofvpn_core::cage::app_container_name(&id);
+                        if let Err(e) = crate::appcontainer::delete(&name) {
+                            log::warn!("cage {id}: failed to delete AppContainer profile {name}: {e}");
                         }
-                    });
-                }
+                    }
+                });
             }
+            self.lock().cage_telemetry.retain(|id, _| new.cages.iter().any(|c| c.id == *id));
         }
         let reapply =
             old.core_version != new.core_version || old.cf_mode != new.cf_mode
@@ -2419,6 +2526,9 @@ impl Ctl {
         let s = {
             let mut g = self.lock();
             let p = g.settings.profile(id).cloned().ok_or_else(|| code("NO_SUCH_PROFILE", "no profile"))?;
+            if !p.traffic.mode.tun() && g.settings.cages.iter().any(|c| c.enabled && c.mode == ofvpn_core::cage::CageMode::DesktopApp) {
+                return Err(ue("请先停用桌面应用分流，再切换到仅代理方案"));
+            }
             // a source the profile lists but that has since been deleted is simply skipped
             for m in g.settings.sources.iter_mut() {
                 m.enabled = p.sources.iter().any(|x| x == &m.id);
@@ -2692,16 +2802,23 @@ impl Ctl {
     /// 重置配置: settings back to defaults, keeping sources, saved profiles and secrets.
     pub fn reset_config(&self) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let s = {
+        {
+            let _write = self.settings_io.lock().unwrap_or_else(|p| p.into_inner());
             let mut g = self.lock();
-            let sources = std::mem::take(&mut g.settings.sources);
-            // a profile is user data, not a setting: resetting the config must not delete them
-            let profiles = std::mem::take(&mut g.settings.profiles);
-            g.settings = Settings { sources, profiles, ..Settings::default() };
-            g.settings.clone()
-        };
+            let next = Settings {
+                sources: g.settings.sources.clone(),
+                profiles: g.settings.profiles.clone(),
+                ..Settings::default()
+            };
+            self.write_settings(&next)?;
+            if !g.settings.cages.is_empty() {
+                cages::invalidate(&mut g, true);
+                g.applied_fingerprint = None;
+            }
+            g.settings = next;
+        }
+        cages::schedule_reseal(self);
         let _ = platform::set_autostart(false);
-        self.save_settings(&s);
         self.after_sources_changed();
         Ok(())
     }
@@ -2723,6 +2840,15 @@ impl Ctl {
             s.clipboard_seen = None;
             s.last_connected_line = None;
             s.last_update_check_at = None;
+            s.cage_ports.clear();
+            s.cage_probe_port = None;
+            for cage in &mut s.cages {
+                cage.pinned_region = None;
+                cage.app_path = None;
+                if cage.mode == ofvpn_core::cage::CageMode::DesktopApp {
+                    cage.enabled = false;
+                }
+            }
             s
         };
         let mut secrets = backup::BackupSecrets::default();
@@ -2801,6 +2927,15 @@ impl Ctl {
         report.restored_secrets = b.secrets.urls.len() + b.secrets.bodies.len()
             + usize::from(b.secrets.upload_key.is_some()) + usize::from(b.secrets.isp_password.is_some());
         let mut s = b.settings;
+        s.cage_ports.clear();
+        s.cage_probe_port = None;
+        for cage in &mut s.cages {
+            cage.pinned_region = None;
+            cage.app_path = None;
+            if cage.mode == ofvpn_core::cage::CageMode::DesktopApp {
+                cage.enabled = false;
+            }
+        }
         for m in s.sources.iter_mut() {
             let restored = if m.origin == "inline" { b.secrets.bodies.contains_key(&m.id) } else { b.secrets.urls.contains_key(&m.id) };
             if !restored {
@@ -2821,6 +2956,7 @@ impl Ctl {
                 return Err(self.backup_rollback_error(&changes, &e, restore_autostart));
             }
         }
+        let writer = self.settings_io.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = s.save(&self.paths.config_dir.join("settings.json")) {
             return Err(self.backup_rollback_error(&changes, &e.to_string(), restore_autostart));
         }
@@ -2828,10 +2964,14 @@ impl Ctl {
         let has_upload_key = b.secrets.upload_key.is_some();
         {
             let mut g = self.lock();
+            cages::invalidate(&mut g, true);
+            g.applied_fingerprint = None;
             g.settings = s;
             g.isp_has_password = has_isp_password;
             g.has_upload_key = has_upload_key;
         }
+        drop(writer);
+        cages::schedule_reseal(self);
         // no network: re-parse whatever bodies the backup did carry, so the line list is there
         // immediately instead of after a manual refresh
         self.load_cached();
@@ -2875,6 +3015,7 @@ impl Ctl {
         }
         let _ = self.secrets.big.delete(keys::NODE_IPS);
         let _ = platform::set_autostart(false);
+        let writer = self.settings_io.lock().unwrap_or_else(|p| p.into_inner());
         {
             let mut g = self.lock();
             g.settings = Settings::default();
@@ -2891,6 +3032,7 @@ impl Ctl {
         for f in ["settings.json", "stats.json"] {
             let _ = std::fs::remove_file(self.paths.config_dir.join(f));
         }
+        drop(writer);
         self.emit();
         Ok(())
     }
@@ -3073,13 +3215,35 @@ impl Ctl {
         }
         // 进程级绑定不在配置里（sing-box 不认未知字段），但它决定服务侧装哪种守卫：
         // 只改绑定也必须重新下发，否则笼口会停在旧的守卫上。
-        let bound_cages: Vec<String> =
-            settings.cages.iter().filter(|c| c.enabled && c.process_bound).map(|c| c.id.clone()).collect();
+        let bound_cages: Vec<String> = settings
+            .cages
+            .iter()
+            .filter(|c| c.enabled && c.process_bound && c.mode == ofvpn_core::cage::CageMode::Browser)
+            .map(|c| c.id.clone())
+            .collect();
+        let app_cages: Vec<_> = o.cages.iter()
+            .filter(|i| i.cage.enabled && i.cage.mode == ofvpn_core::cage::CageMode::DesktopApp)
+            .map(|i| ipc::DesktopBinding { id: i.cage.id.clone(), path: i.cage.app_path.clone().unwrap_or_default() })
+            .collect();
         digest.update(serde_json::to_vec(&bound_cages).map_err(|e| e.to_string())?);
-        let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins).ok();
+        digest.update(serde_json::to_vec(&app_cages).map_err(|e| e.to_string())?);
+        let reload_safety = reload::ReloadSafety::capture(
+            &gen.config,
+            &optimized,
+            &cf_ranges,
+            o.allow_lan,
+            &watchdog_pins,
+            &bound_cages,
+            &app_cages,
+        )
+        .ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
         Ok(BuiltConfig {
+            cage_listeners: CageListeners {
+                ports: o.cages.iter().map(|i| (i.cage.id.clone(),i.port)).collect(),
+                probe: o.cage_probe_port,
+            },
             config: gen.config,
             fingerprint: digest.finalize().into(),
             reload_safety,
@@ -3090,12 +3254,26 @@ impl Ctl {
             traffic,
             group_members: gen.group_members,
             bound_cages,
+            app_cages,
         })
     }
 
     /// 在笼里启动浏览器 / CLI：入口指向笼的 loopback 端口，DNS 与 WebRTC 不再另走它途。
     pub fn launch_caged(&self, id: &str, spec: &Value) -> Result<cages::Launched, UserError> {
         cages::launch(self, id, spec).map_err(|e| code("CAGE_LAUNCH_FAILED", e))
+    }
+
+    /// 主动运行 AI 环境与出口纯净度体检（`target` = `"main"` 或具体隔离环境 ID）。
+    pub fn run_env_check(&self, target: &str) -> Result<ofvpn_core::env_check::EnvCheckReport, UserError> {
+        env_check::run_env_check(self, target).map_err(|e| {
+            let key = if e == env_check::ROUTE_UNVERIFIED { env_check::ROUTE_UNVERIFIED } else { "ENV_CHECK_FAILED" };
+            code(key, e)
+        })
+    }
+
+    /// 扫描本机已安装的常见桌面 Agent / AI IDE（只读路径检查，不启动任何外部程序）。
+    pub fn detect_desktop_agents(&self) -> Vec<ofvpn_core::env_check::DetectedDesktopApp> {
+        env_check::detect_desktop_agents()
     }
 
     /// 获取指定笼的当次会话流量情报、未知连接列表、诚实诊断与脱敏报告摘要。
@@ -3322,11 +3500,12 @@ impl Ctl {
         // instead of failing the connect.
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut previous_port = None;
-        let (clash, listen, built, target) = loop {
+        let (clash, listen, built, target, policy_revision, core_session) = loop {
             let first_attempt = previous_port.is_none();
             let port = Self::free_port(previous_port)?;
             previous_port = Some(port);
             let listen = format!("127.0.0.1:{port}");
+            let policy_revision = self.lock().cage_revision;
             let mut built = self.build_config(&listen)?;
             let traffic = &built.traffic;
             self.note_ipv6_downgrade(traffic);
@@ -3394,16 +3573,32 @@ impl Ctl {
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
-            match self.backend.call(&Request::Start {
+            if !built.cage_listeners.ports.is_empty()
+                && !matches!(self.backend.call(&Request::Status), Ok(Response::Status(s)) if s.cage_protocol == ipc::CAGE_PROTOCOL) {
+                return Err("服务版本不支持隔离环境状态确认，请更新 ofVPN 服务".into());
+            }
+            let core_session = match self.backend.call(&Request::Start {
                 config: built.config.take(),
                 allow_lan: traffic.allow_lan,
                 bound_cages: built.bound_cages.clone(),
                 client_exe: std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()),
+                app_cages: built.app_cages.clone(),
             })? {
-                Response::Status(CoreStatus { running: true, .. }) => {
+                Response::Status(st) if st.running => {
+                    let session = st.active_session();
+                    let ports = &built.cage_listeners.ports;
+                    if (!ports.is_empty() && session.is_none()) || st.cage_ids.len() != ports.len()
+                        || !ports.keys().all(|id| st.cage_ids.contains(id))
+                        || (!built.app_cages.is_empty() && !st.protected)
+                        || st.desktop_ids.len() != built.app_cages.len()
+                        || !built.app_cages.iter().all(|a| st.desktop_ids.contains(&a.id))
+                    {
+                        return Err("服务未确认隔离环境或桌面应用绑定".into());
+                    }
                     let mut g = self.lock();
                     g.applied_fingerprint = None;
                     g.applied_reload_safety = None;
+                    session
                 }
                 Response::Error { message } if first_attempt && message.starts_with(ipc::STARTUP_NOT_READY) => {
                     if self.aborted(epoch) {
@@ -3413,7 +3608,7 @@ impl Ctl {
                 }
                 Response::Error { message } => return Err(message),
                 _ => return Err("核心服务返回了意外结果".into()),
-            }
+            };
             // The service has accepted Start, so it may already have armed the kill switch. From
             // here an early exit must stop it again: the caller's failure path returns without a
             // Stop when the user pressed 断开 during this start (`conn == "off"`), and that used to
@@ -3444,7 +3639,7 @@ impl Ctl {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if alive {
-                break (clash, listen, built, target);
+                break (clash, listen, built, target, policy_revision, core_session);
             }
             if self.aborted(epoch) {
                 stop_now();
@@ -3468,7 +3663,7 @@ impl Ctl {
         // System proxy only once the listener answers (never point apps at a dead port first).
         // Failing to set it fails the connect: "connected" must mean traffic is taken over.
         self.set_stage("接管流量");
-        let BuiltConfig { traffic, group_members, fingerprint, reload_safety, profile, selected, .. } = built;
+        let BuiltConfig { traffic, group_members, fingerprint, reload_safety, profile, selected, cage_listeners, .. } = built;
         if traffic.mode.system_proxy() {
             if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
                 if !self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy()) {
@@ -3518,8 +3713,15 @@ impl Ctl {
             if selection_applied && target != TAG_AUTO {
                 g.settings.last_connected_line = Some(target);
             }
+            let stale = g.cage_revision != policy_revision;
             g.gen += 1;
             g.reset_group_runtime();
+            g.cage_listeners = cage_listeners;
+            g.core_session = core_session;
+            if stale {
+                g.applied_fingerprint = None;
+                g.cage_stale = true;
+            }
             g.group_available = group_members.into_iter().collect();
             (g.gen, g.settings.clone())
         };
@@ -3531,6 +3733,7 @@ impl Ctl {
         self.spawn_exit_ip(gen);
         cages::spawn(self, gen, clash);
         self.spawn_tunnel_repin(gen);
+        if self.lock().cage_stale { self.reapply(); }
         Ok(())
     }
 
@@ -5311,28 +5514,54 @@ impl Ctl {
         let new = if ok { "ok" } else { "missing" };
         // While connected: is the layer-2 kill switch really armed? (service crashed and not yet
         // restarted, or could not re-arm → warn; never silently)
-        let (connected, applied) = {
+        let (connected, applied, session, gen) = {
             let g = self.lock();
-            (matches!(g.conn.as_str(), "on" | "down"), g.applied.clone())
+            (matches!(g.conn.as_str(), "on" | "down"), g.applied.clone(), g.core_session, g.gen)
         };
         // System proxy only: no kill switch exists, so it cannot be "lost". Unknown (not yet
         // applied) counts as TUN: warn rather than stay silent.
         let tun_expected = applied.as_ref().is_none_or(|a| a.mode.tun());
-        let lost = connected
-            && tun_expected
-            && match self.backend.call(&Request::Status) {
-                Ok(Response::Status(st)) => !st.wanted || !st.protected,
-                _ => true,
-            };
-        let (changed, became_lost, recovered) = {
+        let status = if connected && (tun_expected || session.is_some()) {
+            match self.backend.call(&Request::Status) {
+                Ok(Response::Status(st)) => Some(st),
+                _ => None,
+            }
+        } else { None };
+        let lost = connected && tun_expected && status.as_ref().is_none_or(|st| !st.wanted || !st.protected);
+        let current = status.as_ref().and_then(CoreStatus::active_session);
+        let replaced = connected && session.is_some() && current.is_some() && current != session;
+        let (changed, became_lost, recovered, reset) = {
             let mut g = self.lock();
-            let c = g.service != new || g.protection_lost != lost;
+            if gen != g.gen || g.core_session != session || !g.conn_stage.is_empty() {
+                return; // A late status reply does not belong to a replacement controller.
+            }
+            let reset = replaced || (lost && !g.protection_lost)
+                || (connected && session.is_some() && current.is_none()
+                    && g.cage_runtime.values().any(|r| r.state == cages::STATE_OPEN));
+            if reset {
+                cages::invalidate(&mut g, replaced);
+                if replaced {
+                    // Watchdog restart or rollback: require a fresh Start, never hand the new
+                    // identity to a worker that captured the previous controller.
+                    g.applied_fingerprint = None;
+                    g.core_session = None;
+                    g.cage_pending.clear();
+                    g.cage_sealing = false;
+                    g.cage_runtime.clear();
+                }
+            }
+            let c = reset || g.service != new || g.protection_lost != lost;
             let became = lost && !g.protection_lost;
             let rec = !lost && g.protection_lost;
             g.service = new.into();
             g.protection_lost = lost;
-            (c, became, rec)
+            (c, became, rec, reset)
         };
+        if replaced {
+            self.reapply();
+        } else if reset {
+            cages::schedule_reseal(self);
+        }
         // drift guard: another program took the system proxy over while we are connected
         let drift = connected
             && applied.as_ref().is_some_and(|a| a.mode.system_proxy() && !self.sysproxy.is_applied(a.proxy_port));
@@ -5409,6 +5638,15 @@ impl Ctl {
             g.applied = Some(traffic.clone());
             g.gen += 1;
             g.reset_group_runtime();
+            g.core_session = st.active_session();
+            if cages::adoption_requires_refresh(&g.settings, &st) {
+                cages::invalidate(&mut g, true);
+                // Only the service knows which listeners still exist after an interrupted edit.
+                g.cage_pending = st.cage_ids.iter().chain(&st.desktop_ids).cloned().collect();
+                g.cage_runtime.retain(|id, _| st.cage_ids.contains(id) || st.desktop_ids.contains(id));
+                g.cage_sealing = !g.cage_pending.is_empty();
+                g.applied_fingerprint = None;
+            }
             (g.gen, traffic)
         };
         // Windows may have dropped our system proxy while the app was gone.
@@ -5423,7 +5661,12 @@ impl Ctl {
         self.spawn_group_monitor(gen, clash.clone());
         self.spawn_traffic(gen, clash.clone());
         self.spawn_exit_ip(gen);
-        cages::spawn(self, gen, clash);
+        if self.lock().cage_stale {
+            cages::schedule_reseal(self);
+            self.reapply();
+        } else {
+            cages::spawn(self, gen, clash);
+        }
     }
 
     /// 独立的策略组巡检线程（每 6 秒检查一次组内切线与恢复），不与主探活循环互相阻塞。
@@ -5935,18 +6178,21 @@ impl Ctl {
             }
             g.last_net_resume = Some(Instant::now());
             g.net_resume_trailing = None;
+            cages::invalidate(&mut g, false);
             let cur_v6 = g.applied.as_ref().map(|a| a.ipv6).unwrap_or(false);
             (g.gen, g.settings.traffic.ipv6, cur_v6)
         };
         let (gen, want_v6, cur_v6) = snapshot;
+        cages::schedule_reseal(self);
         let avail_v6 = self.ipv6_available();
         let target_v6 = want_v6 && avail_v6;
         if target_v6 != cur_v6 {
             log::info!("resume ({reason}): ipv6 availability changed ({cur_v6} -> {target_v6}), reapplying");
             self.reapply();
-        } else if self.lock().gen == gen {
-            log::info!("resume ({reason}): refreshing exit ip");
-            self.spawn_exit_ip(gen);
+        } else {
+            if self.lock().gen == gen {
+                self.spawn_exit_ip(gen);
+            }
         }
     }
 
@@ -6142,6 +6388,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
 }
 
 mod cages;
+mod env_check;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
 #[cfg(test)]

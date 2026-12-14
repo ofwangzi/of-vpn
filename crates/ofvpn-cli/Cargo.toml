@@ -1,5 +1,6 @@
 [package]
 name = "ofvpn-cli"
+default-run = "ofvpn-dev"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +9,7 @@ homepage.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "ofvpn"
+name = "ofvpn-dev"
 path = "src/main.rs"
 
 [dependencies]

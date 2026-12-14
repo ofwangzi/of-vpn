@@ -23,7 +23,7 @@ function GroupEditorFields({
   onSave: () => void;
   nameRef: RefObject<HTMLInputElement | null>;
 }) {
-  const { raw, tr } = useApp();
+  const { raw, tr, win11 } = useApp();
   const nodes = (raw?.nodes ?? []).filter(n => !n.optimizedIndex && !n.skipped);
   const toggle = (nodeName: string) => setDraft({
     ...draft,
@@ -56,7 +56,7 @@ function GroupEditorFields({
           <div className="mb-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('groups.pickMembers')}</div>
           <div className="scroll-thin max-h-[210px] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--surface)]/75 p-1.5">
             {nodes.length ? nodes.map(n => (
-              <div key={n.id} className="rounded-[var(--r-ctrl-inner)] px-2 py-1 hover:bg-[var(--hover)]">
+              <div key={n.id} className={`${win11 ? 'rounded-[3.5px]' : 'rounded-[5px]'} px-2 py-1 hover:bg-[var(--hover)]`}>
                 <Check label={`${n.city} · ${n.name}`} checked={draft.members.includes(n.name)} onChange={() => toggle(n.name)} />
               </div>
             )) : <p className="p-2 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('groups.noMembers')}</p>}

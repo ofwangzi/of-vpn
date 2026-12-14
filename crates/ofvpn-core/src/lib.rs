@@ -23,6 +23,7 @@ pub mod cage;
 pub mod cfip;
 pub mod clash;
 pub mod clash_yaml;
+pub mod env_check;
 pub mod error;
 pub mod geo;
 pub mod intel;

@@ -5,7 +5,7 @@ mod readiness;
 mod split_interface;
 
 use crate::fwplan::{self, Firewall};
-use ofvpn_core::ipc::CoreStatus;
+use ofvpn_core::ipc::{CoreSession, CoreStatus, DesktopBinding};
 use ofvpn_core::killswitch;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,6 +25,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub struct Binding {
     pub bound_cages: Vec<String>,
     pub client_exe: Option<String>,
+    /// 桌面应用透明隔离列表（可执行文件绝对路径）：WFP 按镜像仅锁网络出站。
+    pub app_cages: Vec<DesktopBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,13 +164,85 @@ fn sha256_reader(f: &mut std::fs::File) -> std::io::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
+use ofvpn_core::ipc::{CagePhase, CAGE_LEASE_SECS};
+use std::time::Instant;
+
+#[derive(Default)]
+struct CageLeases {
+    main: Option<SocketAddr>,
+    ports: HashMap<String, u16>,
+    deadlines: HashMap<String, (Instant, CagePhase)>,
+}
+
+impl CageLeases {
+    fn update(&mut self, id: String, phase: CagePhase, now: Instant) -> bool {
+        if !self.ports.contains_key(&id) { return false; }
+        if phase == CagePhase::Closed {
+            self.deadlines.remove(&id);
+            return true;
+        }
+        if self.expired(now) { return false; }
+        let deadline = match phase {
+            CagePhase::Unconfirmed => now,
+            CagePhase::Opening => {
+                if matches!(self.deadlines.get(&id), Some((_, CagePhase::Closing))) {
+                    return false;
+                }
+                now + Duration::from_secs(15)
+            }
+            // Revoke new CLI launches before waiting for controller I/O. Never extend a lease.
+            CagePhase::Closing => {
+                let limit = now + Duration::from_secs(15);
+                self.deadlines.get(&id).map_or(limit, |(old, _)| limit.min(*old))
+            }
+            CagePhase::Open | CagePhase::CliOpen => {
+                if !matches!(self.deadlines.get(&id), Some((_, CagePhase::Opening))) {
+                    return false;
+                }
+                now + Duration::from_secs(CAGE_LEASE_SECS)
+            }
+            CagePhase::Closed => unreachable!()
+        };
+        self.deadlines.insert(id, (deadline, phase));
+        true
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.deadlines.values().any(|(deadline, _)| now >= *deadline)
+    }
+
+    fn probe_listener(&self, id: Option<&str>, port: u16, now: Instant) -> Option<SocketAddr> {
+        if self.expired(now) {
+            return None;
+        }
+        if let Some(id) = id {
+            if !matches!(self.deadlines.get(id)?.1, CagePhase::Open | CagePhase::CliOpen)
+                || self.ports.get(id) != Some(&port)
+            {
+                return None;
+            }
+            Some(([127, 0, 0, 1], port).into())
+        } else {
+            self.main.filter(|addr| addr.port() == port)
+        }
+    }
+
+    fn cli_port(&self, id: &str, now: Instant) -> Option<u16> {
+        if self.expired(now) || self.deadlines.get(id)?.1 != CagePhase::CliOpen { return None; }
+        self.ports.get(id).copied()
+    }
+}
+
 struct Inner {
+    leases: CageLeases,
     child: Option<Child>,
     /// Pins of the running (or last started) core; released by stop_core.
     pins: Option<Pins>,
     /// Hash of the last config which reached readiness. The only persistent credential-bearing
     /// copy stays in the service's existing protected config.json.
     accepted_hash: Option<[u8; 32]>,
+    /// 上一次成功启动生效的进程级绑定策略，用于热重载失败回滚时防止安全边界静默降级。
+    accepted_binding: Option<Binding>,
     status: CoreStatus,
     generation: u64,
 }
@@ -398,15 +472,43 @@ pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Res
     Ok(())
 }
 
+// audit_cages establishes the complete, ordered rule shape. Extract only the unique
+// unconditional fallback for each image to compare the IPC intent with the actual policy.
+fn desktop_bindings(config: &Value) -> Vec<DesktopBinding> {
+    config["route"]["rules"].as_array().into_iter().flatten().filter_map(|r| {
+        if r.as_object()?.len() != 2 { return None; }
+        let id = r["outbound"].as_str()?.strip_prefix(ofvpn_core::cage::OUT_PREFIX)?;
+        let path = r["process_path"].as_array()?.first()?.as_str()?;
+        Some(DesktopBinding { id: id.into(), path: path.into() })
+    }).collect()
+}
+
+pub fn validate_desktop_bindings(config: &Value, binding: &Binding) -> Result<(), String> {
+    let mut expected = binding.app_cages.clone();
+    let mut actual = desktop_bindings(config);
+    expected.sort();
+    actual.sort();
+    if actual != expected || actual.len() > ofvpn_core::cage::MAX_CAGES ||
+        (!actual.is_empty() && !fwplan::has_tun(config)) ||
+        actual.windows(2).any(|a| a[0].id == a[1].id) ||
+        actual.iter().any(|a| binding.bound_cages.contains(&a.id) ||
+            !ofvpn_core::cage::valid_id(&a.id) || !ofvpn_core::cage::valid_app_path(&a.path)) {
+        return Err("desktop application bindings do not match the active TUN policy".into());
+    }
+    Ok(())
+}
+
 impl Supervisor {
     pub fn new(cfg: SupervisorConfig) -> Self {
         Supervisor {
             owner: Arc::new(Mutex::new(cfg.owner_sid.clone())),
             cfg,
             inner: Arc::new(Mutex::new(Inner {
+                leases: CageLeases::default(),
                 child: None,
                 pins: None,
                 accepted_hash: None,
+                accepted_binding: None,
                 status: CoreStatus::default(),
                 generation: 0,
             })),
@@ -575,16 +677,16 @@ impl Supervisor {
         let _ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
         let mut previous = None;
         let result = self.apply_locked(&config, allow_lan, &binding, epoch, &mut previous);
-        let (Err(reason), Some(bytes)) = (&result, previous) else { return result };
+        let (Err(reason), Some((bytes, old_binding))) = (&result, previous) else { return result };
         if self.disconnect_epoch.load(Ordering::Acquire) != epoch {
             return Err("cancelled".into());
         }
         let old: Value = serde_json::from_slice(&bytes).map_err(|_| "previous config unreadable")?;
         drop(bytes);
-        let message = if Self::same_recovery_policy(&old, &config) {
+        let message = if Self::same_recovery_policy(&old, &config) && Self::same_recovery_binding(&old_binding, &binding) {
             // Recheck ACLs, pinned core / rule hashes and sing-box check before restoring the
             // exact previous credentials, selectors and controller address.
-            match self.apply_locked(&old, allow_lan, &binding, epoch, &mut None) {
+            match self.apply_locked(&old, allow_lan, &old_binding, epoch, &mut None) {
                 Ok(_) => format!("reload failed ({reason}); previous configuration restored"),
                 Err(e) => format!("reload failed ({reason}); previous configuration could not be restored ({e})"),
             }
@@ -593,6 +695,19 @@ impl Supervisor {
         };
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.last_error = Some(message.clone());
         Err(message)
+    }
+
+    /// 进程级绑定变更属于网络边界策略变更（不在 sing-box JSON 内）：回滚时不得用更弱的新绑定覆盖旧绑定，
+    /// 也不得静默还原与用户最新安全意图冲突的绑定集合。
+    fn same_recovery_binding(old: &Binding, new: &Binding) -> bool {
+        fn norm(b: &Binding) -> (BTreeSet<&str>, Option<&str>, BTreeSet<&DesktopBinding>) {
+            (
+                b.bound_cages.iter().map(String::as_str).collect(),
+                b.client_exe.as_deref(),
+                b.app_cages.iter().collect(),
+            )
+        }
+        norm(old) == norm(new)
     }
 
     fn same_recovery_policy(old: &Value, new: &Value) -> bool {
@@ -642,13 +757,25 @@ impl Supervisor {
         allow_lan: bool,
         binding: &Binding,
         epoch: u64,
-        previous: &mut Option<Vec<u8>>,
+        previous: &mut Option<(Vec<u8>, Binding)>,
     ) -> Result<CoreStatus, String> {
         let cancelled = || self.disconnect_epoch.load(Ordering::Acquire) != epoch;
         if cancelled() {
             return Err("cancelled".into());
         }
         validate_config(config, &self.cfg.rules_dir, allow_lan)?;
+        validate_desktop_bindings(config, binding)?;
+        #[cfg(windows)]
+        for app in &binding.app_cages {
+            let path = Path::new(&app.path);
+            if !path.is_absolute() || !path.is_file() || !app.path.as_bytes().get(1).is_some_and(|b| *b == b':') {
+                return Err("desktop executable is unavailable; choose it again".into());
+            }
+            let actual = std::fs::canonicalize(path).map_err(|_| "desktop executable unavailable")?;
+            if actual.to_string_lossy().trim_start_matches(r"\\?\") != app.path {
+                return Err("desktop executable path changed; choose it again".into());
+            }
+        }
         #[cfg(windows)]
         split_interface::verify(config)?;
         let controller: SocketAddr = config["experimental"]["clash_api"]["external_controller"]
@@ -713,7 +840,7 @@ impl Supervisor {
                 return Err(e);
             }
         };
-        let guard = {
+        let mut guard = {
             let ports = fwplan::proxy_ports(config);
             if ports.is_empty() {
                 Vec::new()
@@ -735,9 +862,19 @@ impl Supervisor {
                 }
             }
         };
-        let old_hash = self.inner.lock().unwrap_or_else(|p| p.into_inner()).accepted_hash;
+        let tun_nets = fwplan::tun_nets(config);
+        for app in &binding.app_cages {
+            guard.extend(fwplan::desktop_app_guard(Path::new(&app.path), &tun_nets));
+        }
+        let (old_hash, old_binding) = {
+            let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (g.accepted_hash, g.accepted_binding.clone())
+        };
         let saved = old_hash.and_then(|hash| {
-            std::fs::read(self.config_path()).ok().filter(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == hash)
+            let bytes = std::fs::read(self.config_path())
+                .ok()
+                .filter(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) == hash)?;
+            Some((bytes, old_binding.unwrap_or_default()))
         });
         let old_plan = self.fw.lock().unwrap_or_else(|p| p.into_inner()).armed().cloned();
         let mut target = if tun {
@@ -833,7 +970,19 @@ impl Supervisor {
                 }
             }
         } else {
-            self.inner.lock().unwrap_or_else(|p| p.into_inner()).accepted_hash = Some(config_hash);
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.leases.ports = fwplan::cage_ports(config).into_iter().collect();
+            g.leases.main = config["inbounds"].as_array().into_iter().flatten()
+                .find(|i| i["type"] == "mixed" && i["tag"] == "mixed-in")
+                .and_then(|i| Some(SocketAddr::new(
+                    i["listen"].as_str()?.parse().ok()?,
+                    u16::try_from(i["listen_port"].as_u64()?).ok()?,
+                )));
+            g.status.cage_ids = g.leases.ports.keys().cloned().collect();
+            g.status.cage_ids.sort_unstable();
+            g.accepted_hash = Some(config_hash);
+            g.accepted_binding = Some(binding.clone());
+            g.status.desktop_ids = binding.app_cages.iter().map(|a| a.id.clone()).collect();
         }
         res.map(|_| self.status())
     }
@@ -862,12 +1011,14 @@ impl Supervisor {
             g.status = CoreStatus {
                 running: true,
                 pid: Some(child.id()),
+                session: Some(CoreSession::new(child.id())),
                 since: Some(now()),
                 restarts: 0,
                 last_error: None,
                 core_version: Some(pins.version.clone()),
                 wanted: true,
                 protected: false,
+                ..CoreStatus::default()
             };
             // Defensive: `Child` has no Drop that kills, so overwriting it orphans the previous
             // core (it keeps the TUN adapter and the listening ports, and `stop_core` can no
@@ -975,30 +1126,55 @@ impl Supervisor {
     /// "down", traffic stays blocked until they reconnect or disconnect.
     pub fn restore_protection(&self) -> bool {
         let raw = std::fs::read(self.marker_path()).ok();
+        #[cfg(all(test, windows))]
+        let simulated = self.fw.lock().unwrap_or_else(|p| p.into_inner()).is_simulated();
+        #[cfg(all(not(test), windows))]
+        let simulated = false;
         #[cfg(windows)]
-        let persisted = match crate::wfp::Wfp::has_persisted_filters() {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("cannot inspect persistent firewall protection: {e}");
-                let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                g.status.wanted = true;
-                g.status.last_error = Some("persistent firewall recovery could not be verified".into());
-                return true;
+        let persisted = if simulated {
+            false
+        } else {
+            match crate::wfp::Wfp::has_persisted_kill_switch() {
+                Ok(v) => v,
+                Err(e) => {
+                    log::error!("cannot inspect persistent firewall protection: {e}");
+                    let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    g.status.wanted = true;
+                    g.status.last_error = Some("persistent firewall recovery could not be verified".into());
+                    return true;
+                }
             }
         };
         #[cfg(not(windows))]
         let persisted = false;
         if raw.is_none() && !persisted {
+            // 仅系统代理模式崩溃重启后可能遗留无主的端口 guard（不含 BLOCK_ALL），顺手清理而不误锁整机断网。
+            #[cfg(windows)]
+            if !simulated {
+                if let Err(e) = crate::wfp::Wfp::clear_orphaned_guards() {
+                    log::warn!("failed to clear orphaned local proxy guards: {e}");
+                }
+            }
             return false;
         }
         let raw = raw.unwrap_or_default();
         let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-        let marker = fwplan::Marker::from_json(&value);
+        let mut marker = fwplan::Marker::from_json(&value);
+        // 深度防御：恢复前对持久化 marker 里的 probeExe 做与实时 Start 相同的安装目录校验，拒绝非法镜像。
+        if let Some((port, exe)) = marker.probe.clone() {
+            match self.client_exe(Some(&exe)) {
+                Ok(Some(verified)) => marker.probe = Some((port, verified.to_string_lossy().into_owned())),
+                Ok(None) | Err(_) => {
+                    log::warn!("restore_protection: ignoring unverified probeExe in marker");
+                    marker.probe = None;
+                }
+            }
+        }
         let mut plan = marker.plan(&self.cfg.singbox);
         if let Some(sid) = self.owner.lock().unwrap_or_else(|p| p.into_inner()).as_deref() {
             plan = plan.with_guard_owner(sid);
         }
-        if !matches!(value["v"].as_u64(), Some(1) | Some(2) | Some(fwplan::MARKER_VERSION)) {
+        if !matches!(value["v"].as_u64(), Some(1) | Some(2) | Some(3) | Some(fwplan::MARKER_VERSION)) {
             // A corrupt/missing recovery record must not expose an unknown old local proxy
             // port through the generic loopback exception. A valid Start replaces this plan.
             plan.rules.retain(|r| r.conds != vec![fwplan::Cond::Loopback]);
@@ -1012,7 +1188,21 @@ impl Supervisor {
             g.status.last_error = Some("service restarted; kill switch restored".into());
         }
         let last = std::fs::read(self.config_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        if let Some(cfg) = last {
+        if let Some(mut cfg) = last {
+            // Pre-fix configurations persisted selectors. Do not restore that option for cages.
+            if !fwplan::cage_ports(&cfg).is_empty() {
+                if let Some(exp) = cfg["experimental"].as_object_mut() {
+                    exp.remove("cache_file");
+                }
+            }
+            let apps = desktop_bindings(&cfg);
+            let mut paths: Vec<_> = apps.iter().map(|a| a.path.clone()).collect();
+            paths.sort();
+            if paths != marker.app_cages || (value["v"] == fwplan::MARKER_VERSION
+                && value["appCages"].as_array().is_none_or(|a| a.len() != paths.len())) {
+                log::warn!("restore: inconsistent desktop policy; waiting for a fresh Start");
+                return true;
+            }
             // The accepted config carries the user's choice: a wildcard mixed listener only ever
             // gets there when 允许局域网连接 was on, so no extra state has to be persisted.
             // The process binding is not in the config (sing-box would reject an unknown key),
@@ -1025,6 +1215,7 @@ impl Supervisor {
                     .filter_map(|(_, name)| name.strip_prefix(ofvpn_core::cage::APP_CONTAINER_PREFIX).map(str::to_string))
                     .collect(),
                 client_exe: marker.probe.as_ref().map(|(_, exe)| exe.clone()),
+                app_cages: apps,
             };
             if let Err(e) = self.start(cfg, lan, binding) {
                 log::warn!("restore: core not restarted ({e}); staying blocked");
@@ -1047,7 +1238,16 @@ impl Supervisor {
             if !current(&g) {
                 return;
             }
+            // An abandoned or unconfirmed selector cannot be trusted. Keep WFP armed,
+            // recycle the managed core once and start with all selectors blocked.
+            let expired = g.leases.expired(Instant::now());
             if let Some(child) = g.child.as_mut() {
+                if expired {
+                    log::error!("cage lease expired or seal unconfirmed, resetting managed core");
+                    if let Err(e) = child.kill() {
+                        log::error!("managed core reset failed: {e}");
+                    }
+                }
                 let why = match child.try_wait() {
                     Ok(None) => {
                         // A sustained healthy run restores the budget for future crashes.
@@ -1067,9 +1267,11 @@ impl Supervisor {
                         format!("core wait error: {e}")
                     }
                 };
+                g.leases.deadlines.clear();
                 g.child = None;
                 g.status.running = false;
                 g.status.pid = None;
+                g.status.session = None;
                 g.status.last_error = Some(why);
                 if g.status.restarts >= self.cfg.max_restarts {
                     return;
@@ -1105,6 +1307,7 @@ impl Supervisor {
                     }
                     g.status.running = true;
                     g.status.pid = Some(child.id());
+                    g.status.session = Some(CoreSession::new(child.id()));
                     g.status.since = Some(now());
                     g.child = Some(child);
                     delay = CORE_STATUS_POLL;
@@ -1181,7 +1384,10 @@ impl Supervisor {
             let _ = c.wait();
         }
         g.pins = None;
+        g.leases = CageLeases::default();
+        g.status.desktop_ids.clear();
         g.accepted_hash = None;
+        g.accepted_binding = None;
         let last_error = g.status.last_error.take();
         g.status = CoreStatus {
             wanted: keep_wanted,
@@ -1194,12 +1400,47 @@ impl Supervisor {
         g.status.clone()
     }
 
+    pub fn cage_lease(&self, id: String, session: CoreSession, phase: CagePhase) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.status.running || !g.status.wanted || g.status.session != Some(session)
+            || g.status.pid != Some(session.pid) { return false; }
+        if phase == CagePhase::CliOpen && g.accepted_binding.as_ref().is_none_or(|b|
+            b.bound_cages.contains(&id) || b.app_cages.iter().any(|a| a.id == id)) {
+            return false;
+        }
+        g.leases.update(id, phase, Instant::now())
+    }
+
+    pub fn probe_ready(&self, session: CoreSession, id: Option<&str>, port: u16) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.status.running || !g.status.wanted || g.status.session != Some(session)
+            || g.status.pid != Some(session.pid)
+        {
+            return false;
+        }
+        let Some(addr) = g.leases.probe_listener(id, port, Instant::now()) else { return false };
+        #[cfg(windows)]
+        { readiness::owns_listener(addr, session.pid) }
+        #[cfg(not(windows))]
+        { let _ = addr; true }
+    }
+
+    pub fn cage_cli_port(&self, id: &str) -> Option<u16> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.status.running || !g.status.wanted { return None; }
+        let port = g.leases.cli_port(id, Instant::now())?;
+        #[cfg(windows)]
+        if !readiness::owns_listener(([127,0,0,1],port).into(), g.status.pid?) { return None; }
+        Some(port)
+    }
+
     pub fn status(&self) -> CoreStatus {
         let st = self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.clone();
         self.status_of(st)
     }
 
     fn status_of(&self, mut st: CoreStatus) -> CoreStatus {
+        st.cage_protocol = ofvpn_core::ipc::CAGE_PROTOCOL;
         st.protected = self.kill_switch_armed();
         st
     }
@@ -1209,6 +1450,92 @@ impl Supervisor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cage_v3_closing_revokes_cli_and_probe_without_extending_deadline() {
+        let now = Instant::now();
+        let mut leases = CageLeases { main: Some(([127, 0, 0, 1], 22000).into()), ..Default::default() };
+        leases.ports.insert("work".into(), 22001);
+        assert!(leases.probe_listener(None, 22000, now).is_some());
+        assert!(leases.probe_listener(None, 22001, now).is_none());
+        assert!(leases.update("work".into(), CagePhase::Opening, now));
+        assert!(leases.update("work".into(), CagePhase::CliOpen, now));
+        assert_eq!(leases.cli_port("work", now), Some(22001));
+        assert!(leases.probe_listener(Some("work"), 22001, now).is_some());
+        let deadline = leases.deadlines["work"].0;
+        let near_end = deadline - Duration::from_secs(1);
+        assert!(leases.update("work".into(), CagePhase::Closing, near_end));
+        assert!(leases.probe_listener(Some("work"), 22001, near_end).is_none());
+        assert_eq!(leases.cli_port("work", near_end), None);
+        assert!(!leases.update("work".into(), CagePhase::Opening, near_end));
+        assert!(leases.expired(deadline));
+        assert!(leases.update("work".into(), CagePhase::Closed, deadline));
+        assert!(!leases.expired(deadline));
+    }
+
+    #[test]
+    fn cage_v3_service_accepts_only_the_committed_session() {
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: "unused".into(), expected_sha256: String::new(), work_dir: "unused".into(),
+            max_restarts: 0, rules_dir: "unused".into(), rule_sha256: vec![],
+            protected_dir: None, owner_sid: None,
+        });
+        let token = CoreSession { pid: 18, instance: 100 };
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.status = CoreStatus {
+                running: true, wanted: true, session: Some(token), pid: Some(token.pid), ..Default::default()
+            };
+            g.leases.ports.insert("work".into(), 22001);
+        }
+        assert!(sup.cage_lease("work".into(), token, CagePhase::Opening));
+        assert!(sup.cage_lease("work".into(), token, CagePhase::Open));
+        let other = CoreSession { instance: 101, ..token };
+        assert!(!sup.cage_lease("work".into(), other, CagePhase::Closed));
+        assert_eq!(sup.inner.lock().unwrap().leases.deadlines["work"].1, CagePhase::Open);
+    }
+
+    #[test]
+    fn cage_lease_lifecycle_denies_unverified_cli() {
+        let mut leases = CageLeases::default();
+        let now = Instant::now();
+        leases.ports.insert("app".into(), 24001);
+        assert!(!leases.update("other".into(), CagePhase::Opening, now));
+        assert!(!leases.update("app".into(), CagePhase::CliOpen, now));
+        assert!(leases.update("app".into(), CagePhase::Opening, now));
+        assert_eq!(leases.cli_port("app", now), None);
+        assert!(leases.update("app".into(), CagePhase::Open, now));
+        assert_eq!(leases.cli_port("app", now), None);
+        assert!(leases.update("app".into(), CagePhase::Opening, now));
+        assert!(leases.update("app".into(), CagePhase::CliOpen, now));
+        assert_eq!(leases.cli_port("app", now), Some(24001));
+        let late = now + Duration::from_secs(CAGE_LEASE_SECS);
+        assert_eq!(leases.cli_port("app", late), None);
+        assert!(leases.expired(late));
+        assert!(!leases.update("app".into(), CagePhase::Opening, late));
+        assert!(leases.update("app".into(), CagePhase::Closed, late));
+        assert_eq!(leases.cli_port("app", late), None);
+        assert!(leases.update("app".into(), CagePhase::Unconfirmed, late));
+        assert!(leases.expired(late));
+    }
+
+    #[test]
+    fn cage_binding_must_match_policy_exactly() {
+        let app = DesktopBinding { id: "cursor".into(), path: r"C:\Apps\Cursor.exe".into() };
+        let cfg = serde_json::json!({
+            "inbounds":[{"type":"tun"}],
+            "route":{"rules":[{"process_path":[app.path], "outbound":"cage-out-cursor"}]}
+        });
+        let mut b = Binding { app_cages: vec![app], ..Default::default() };
+        assert!(validate_desktop_bindings(&cfg,&b).is_ok());
+        assert!(validate_desktop_bindings(&cfg,&Binding::default()).is_err());
+        assert!(validate_desktop_bindings(&serde_json::json!({}),&b).is_err());
+        b.bound_cages.push("cursor".into());
+        assert!(validate_desktop_bindings(&cfg,&b).is_err());
+        b.bound_cages.clear();
+        b.app_cages[0].path = r"C:\Apps\other.exe".into();
+        assert!(validate_desktop_bindings(&cfg,&b).is_err());
+    }
 
     fn good() -> Value {
         json!({
@@ -1897,6 +2224,84 @@ mod tests {
         // 没有加固目录时，旧客户端拿不到任何镜像：探活口退回第一期的 owner 守卫。
         let loose = Supervisor::new(SupervisorConfig { protected_dir: None, ..sup.cfg.clone() });
         assert_eq!(loose.client_exe(None).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1-1 回归：进程级绑定变化属于网络边界变化，不能复用旧配置回滚并静默降级绑定策略。
+    #[test]
+    fn recovery_policy_refuses_binding_downgrade_or_drift() {
+        let bound_a = Binding {
+            bound_cages: vec!["claude".into(), "codex".into()],
+            client_exe: Some("/opt/ofvpn/ofvpn".into()),
+            app_cages: vec![DesktopBinding { id: "cursor".into(), path: "/opt/cursor/cursor".into() }],
+        };
+        let same_reordered = Binding {
+            bound_cages: vec!["codex".into(), "claude".into()],
+            client_exe: Some("/opt/ofvpn/ofvpn".into()),
+            app_cages: vec![DesktopBinding { id: "cursor".into(), path: "/opt/cursor/cursor".into() }],
+        };
+        let downgraded = Binding { bound_cages: vec![], client_exe: Some("/opt/ofvpn/ofvpn".into()), app_cages: vec![] };
+        let changed_exe = Binding {
+            bound_cages: vec!["claude".into(), "codex".into()],
+            client_exe: Some("/tmp/other".into()),
+            app_cages: vec![DesktopBinding { id: "cursor".into(), path: "/opt/cursor/cursor".into() }],
+        };
+        let dropped_app = Binding {
+            bound_cages: vec!["claude".into(), "codex".into()],
+            client_exe: Some("/opt/ofvpn/ofvpn".into()),
+            app_cages: vec![],
+        };
+        assert!(Supervisor::same_recovery_binding(&bound_a, &same_reordered));
+        assert!(!Supervisor::same_recovery_binding(&bound_a, &downgraded));
+        assert!(!Supervisor::same_recovery_binding(&bound_a, &changed_exe));
+        assert!(!Supervisor::same_recovery_binding(&bound_a, &dropped_app));
+    }
+
+    /// P1-5 回归：restore_protection 在向 WFP 下发恢复计划前必须重新验证 marker 中的 probeExe，
+    /// 安装目录外的伪造可执行路径不得进入恢复后的探活守卫规则。
+    #[test]
+    fn restore_protection_drops_unverified_probe_exe_from_marker() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-sup-restore-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let install = dir.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        let outside = dir.join("evil.exe");
+        std::fs::write(&outside, b"evil").unwrap();
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: dir.join("sing-box.exe"),
+            expected_sha256: "00".repeat(32),
+            work_dir: dir.clone(),
+            max_restarts: 0,
+            rules_dir: dir.clone(),
+            rule_sha256: vec![],
+            protected_dir: Some(install),
+            owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
+        });
+        #[cfg(windows)]
+        {
+            *sup.fw.lock().unwrap_or_else(|p| p.into_inner()) = Firewall::simulated();
+        }
+        let marker = json!({
+            "v": fwplan::MARKER_VERSION,
+            "tun": ["172.19.0.1/30"],
+            "probePort": 24002,
+            "probeExe": outside.to_string_lossy(),
+        });
+        std::fs::write(sup.marker_path(), marker.to_string()).unwrap();
+        assert!(sup.restore_protection());
+        let armed = sup.fw.lock().unwrap().armed().cloned().expect("kill switch armed");
+        assert!(
+            armed.rules.iter().all(|r| fwplan::guard_kind(r) != Some(fwplan::GuardKind::Probe)),
+            "未通过安装目录校验的 probeExe 绝不得下发到 WFP 探活守卫"
+        );
+        // P1-2 回归：无 marker 且无持久化 Kill Switch 时，restore_protection 绝不误触发整机断网。
+        let _ = std::fs::remove_file(sup.marker_path());
+        #[cfg(windows)]
+        {
+            *sup.fw.lock().unwrap_or_else(|p| p.into_inner()) = Firewall::simulated();
+        }
+        assert!(!sup.restore_protection());
+        assert!(sup.fw.lock().unwrap().armed().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

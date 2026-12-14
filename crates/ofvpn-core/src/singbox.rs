@@ -463,6 +463,15 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             cage_rules.push(json!({ "inbound": [in_tag], "protocol": "quic", "action": "reject" }));
             cage_rules.push(json!({ "inbound": [in_tag], "protocol": "dns", "outbound": out_tag }));
             cage_rules.push(json!({ "inbound": [in_tag], "outbound": out_tag }));
+            // Desktop routing only applies to an exact process identity found by the core.
+            if opts.tun && inst.cage.mode == cage::CageMode::DesktopApp {
+                if let Some(app_path) = inst.cage.app_path.as_deref().map(str::trim).filter(|p| cage::valid_app_path(p)) {
+                    cage_rules.push(json!({ "process_path": [app_path], "ip_version": 6, "action": "reject" }));
+                    cage_rules.push(json!({ "process_path": [app_path], "protocol": "quic", "action": "reject" }));
+                    cage_rules.push(json!({ "process_path": [app_path], "protocol": "dns", "outbound": out_tag }));
+                    cage_rules.push(json!({ "process_path": [app_path], "outbound": out_tag }));
+                }
+            }
         }
         if probe_members.is_empty() {
             probe_members.push(Value::from(cage::TAG_BLOCK));
@@ -475,6 +484,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             "type": "mixed", "tag": cage::TAG_PROBE_IN, "listen": "127.0.0.1", "listen_port": probe_port,
         }));
         cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "ip_version": 6, "action": "reject" }));
+        cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "protocol": "quic", "action": "reject" }));
         cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "outbound": cage::TAG_PROBE }));
     }
 
@@ -580,7 +590,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             "access_control_allow_private_network": false,
         }),
     );
-    if let Some(cf) = &opts.cache_file {
+    // sing-box restores a cached selector before its configured default. Never persist an open cage.
+    if let Some(cf) = opts.cache_file.as_ref().filter(|_| enabled_cages.is_empty()) {
         experimental.insert("cache_file".into(), json!({ "enabled": true, "path": cf, "store_fakeip": opts.fakeip }));
     }
 
@@ -744,6 +755,9 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
         return Err(Error::Invalid("allow_lan needs the local proxy listener".into()));
     }
     cage::validate(o.cages.iter().map(|c| &c.cage)).map_err(Error::Invalid)?;
+    if !o.tun && o.cages.iter().any(|i| i.cage.enabled && i.cage.mode == cage::CageMode::DesktopApp) {
+        return Err(Error::Invalid("desktop app routing requires TUN".into()));
+    }
     if o.cages.iter().any(|c| c.cage.enabled) {
         let probe = o
             .cage_probe_port

@@ -66,6 +66,28 @@ pub fn ensure(_name: &str) -> Result<Container, String> {
     Err("进程级绑定只在 Windows 上可用".into())
 }
 
+/// 删除名为 `name` 的 AppContainer 配置（删除隔离环境时清理系统残留）。
+/// 配置原本不存在（`ERROR_FILE_NOT_FOUND`）按已清理成功处理。
+#[cfg(windows)]
+pub fn delete(name: &str) -> Result<(), String> {
+    use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+    const HR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+    let profile = wide(name);
+    // SAFETY: profile 以 NUL 结尾。
+    let hr = unsafe { DeleteAppContainerProfile(profile.as_ptr()) };
+    if hr == 0 || hr == HR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!("无法删除笼的 AppContainer 配置 '{name}'（0x{hr:08x}）"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn delete(_name: &str) -> Result<(), String> {
+    Ok(())
+}
+
 /// 让容器里的进程能读写 `dir`（笼自己的浏览器配置目录）。`mask` 是授予的权限。
 #[cfg(windows)]
 pub fn grant_dir(dir: &Path, container: &Container, mask: u32) -> Result<(), String> {
@@ -141,17 +163,18 @@ pub fn grant_dir(_dir: &Path, _container: &Container, _mask: u32) -> Result<(), 
     Err("进程级绑定只在 Windows 上可用".into())
 }
 
-/// 在容器里启动 `program`。成功返回新进程的 PID。
+/// 在容器里启动 `program`，可附带进程级环境变量覆盖（如 `TZ` / `LANG`，不修改宿主机环境）。
+/// 成功返回新进程的 PID。
 #[cfg(windows)]
-pub fn spawn(container: &Container, program: &Path, args: &[String]) -> Result<u32, String> {
+pub fn spawn(container: &Container, program: &Path, args: &[String], extra_env: &[(String, String)]) -> Result<u32, String> {
     use core::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
-        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
     };
     let cap_string = wide(CAPABILITY_INTERNET_CLIENT);
     let mut cap_sid = std::ptr::null_mut();
@@ -209,7 +232,12 @@ pub fn spawn(container: &Container, program: &Path, args: &[String]) -> Result<u
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList = list;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: application / command_line 以 NUL 结尾且在调用期间有效；STARTUPINFOEXW 的首字段
+    let env_block = (!extra_env.is_empty()).then(|| build_unicode_env_block(extra_env));
+    let (flags, env_ptr) = match &env_block {
+        Some(buf) => (EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, buf.as_ptr() as *const c_void),
+        None => (EXTENDED_STARTUPINFO_PRESENT, std::ptr::null()),
+    };
+    // SAFETY: application / command_line / env_block 均以 NUL 结尾且在调用期间有效；STARTUPINFOEXW 的首字段
     // 就是 STARTUPINFOW，这正是 EXTENDED_STARTUPINFO_PRESENT 要求的传法。
     let created = unsafe {
         CreateProcessW(
@@ -218,13 +246,14 @@ pub fn spawn(container: &Container, program: &Path, args: &[String]) -> Result<u
             std::ptr::null(),
             std::ptr::null(),
             0,
-            EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
+            flags,
+            env_ptr,
             std::ptr::null(),
             &startup.StartupInfo,
             &mut process,
         )
     };
+    drop(env_block);
     unsafe {
         DeleteProcThreadAttributeList(list);
         LocalFree(cap_sid);
@@ -241,8 +270,41 @@ pub fn spawn(container: &Container, program: &Path, args: &[String]) -> Result<u
 }
 
 #[cfg(not(windows))]
-pub fn spawn(_container: &Container, _program: &Path, _args: &[String]) -> Result<u32, String> {
+pub fn spawn(_container: &Container, _program: &Path, _args: &[String], _extra_env: &[(String, String)]) -> Result<u32, String> {
     Err("进程级绑定只在 Windows 上可用".into())
+}
+
+/// 合并当前进程环境与追加/覆盖项，编码为 `CreateProcessW(CREATE_UNICODE_ENVIRONMENT)` 所需的
+/// UTF-16 双 NUL 结尾环境块（按大小写无关去重排序）。
+#[cfg(windows)]
+fn build_unicode_env_block(extra: &[(String, String)]) -> Vec<u16> {
+    let base: Vec<(String, String)> = std::env::vars().collect();
+    encode_unicode_env_block(&base, extra)
+}
+
+#[cfg(windows)]
+fn encode_unicode_env_block(base: &[(String, String)], extra: &[(String, String)]) -> Vec<u16> {
+    let mut entries: Vec<(String, String)> = base.to_vec();
+    for (k, v) in extra {
+        if let Some(pos) = entries.iter().position(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            entries[pos] = (k.clone(), v.clone());
+        } else {
+            entries.push((k.clone(), v.clone()));
+        }
+    }
+    entries.sort_by_key(|a| a.0.to_ascii_uppercase());
+    let mut buf = Vec::new();
+    for (k, v) in entries {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        buf.extend(k.encode_utf16());
+        buf.push(b'=' as u16);
+        buf.extend(v.encode_utf16());
+        buf.push(0);
+    }
+    buf.push(0);
+    buf
 }
 
 /// `CreateProcessW` 的命令行：程序名在前，每个参数按 MS 规则加引号。
@@ -303,5 +365,17 @@ mod tests {
         // 结尾的反斜杠必须翻倍，否则会把收尾引号吃掉
         assert_eq!(quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
         assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unicode_env_block_merges_and_terminates_with_double_nul() {
+        let base = vec![("PATH".into(), r"C:\Windows".into()), ("tz".into(), "Asia/Shanghai".into())];
+        let extra = vec![("TZ".into(), "America/Los_Angeles".into()), ("LANG".into(), "en_US.UTF-8".into())];
+        let block = super::encode_unicode_env_block(&base, &extra);
+        assert!(block.ends_with(&[0, 0]));
+        let decoded = String::from_utf16(&block[..block.len() - 1]).unwrap();
+        let lines: Vec<&str> = decoded.split('\0').filter(|s| !s.is_empty()).collect();
+        assert_eq!(lines, vec!["LANG=en_US.UTF-8", r"PATH=C:\Windows", "TZ=America/Los_Angeles"]);
     }
 }

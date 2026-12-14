@@ -120,6 +120,7 @@ const ERRORS: &[ErrorSpec] = &[
         code: "SECRET_STORE", msg: "没能把信息安全保存到本机，请重试；还不行请重启电脑"
     },
     ErrorSpec { code: "SETTINGS_CORRUPT", msg: "设置文件损坏了，请在设置里『恢复默认设置』" },
+    ErrorSpec { code: "SETTINGS_SAVE_FAILED", msg: "无法保存设置，请检查磁盘空间和配置目录权限后重试" },
     ErrorSpec { code: "SETTINGS_NOT_APPLIED", msg: "刚才的修改没有生效" },
     ErrorSpec { code: "SETTINGS_KEPT_PREVIOUS", msg: "刚才的修改没有生效，之前的配置正在运行" },
     ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书已更新，请刷新订阅" },
@@ -167,8 +168,10 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "UPDATE_DISCONNECT_FAILED", msg: "安装更新前无法自动断开当前连接，请先手动断开再重试" },
     ErrorSpec { code: "UPDATE_INSTALL_FAILED", msg: "没能启动安装程序，请前往发布页手动下载安装" },
     ErrorSpec { code: "OPEN_URL_FAILED", msg: "无法打开浏览器链接，请稍后再试" },
-    ErrorSpec { code: "CAGE_LAUNCH_FAILED", msg: "未能从隔离环境启动应用，请确认环境可用且浏览器或程序已安装" },
-    ErrorSpec { code: "NO_SUCH_CAGE", msg: "找不到此隔离环境，请刷新后重试" },
+    ErrorSpec { code: "CAGE_LAUNCH_FAILED", msg: "未能启动隔离浏览器，请确认 ofVPN 已连接且浏览器已安装" },
+    ErrorSpec { code: "NO_SUCH_CAGE", msg: "找不到该隔离环境，请刷新后重试" },
+    ErrorSpec { code: "ENV_CHECK_FAILED", msg: "环境体检未能完成，请确认 ofVPN 已连接且出口线路可用" },
+    ErrorSpec { code: "ENV_CHECK_ROUTE_UNVERIFIED", msg: "当前主线路没有可核对的代理入口，未发起体检" },
     ErrorSpec { code: "UNKNOWN", msg: "出了点问题，请再试一次" },
 ];
 

@@ -23,6 +23,8 @@ impl ReloadSafety {
         cf_ranges: &[ofvpn_core::cfip::Cidr4],
         allow_lan: bool,
         watchdog_pins: &[(&str, &str)],
+        bound_cages: &[String],
+        app_cages: &[ofvpn_core::ipc::DesktopBinding],
     ) -> Result<Self, String> {
         let mut policy = Sha256::new();
         policy.update([u8::from(allow_lan)]);
@@ -31,6 +33,9 @@ impl ReloadSafety {
             policy.update(serde_json::to_vec(&(key, value)).map_err(|e| e.to_string())?);
         }
         policy.update(serde_json::to_vec(watchdog_pins).map_err(|e| e.to_string())?);
+        // 进程级绑定与桌面应用透明隔离变化会直接收紧/放宽 WFP 守卫，属于安全策略变更，不得因存在活跃连接而被延迟重载。
+        policy.update(serde_json::to_vec(bound_cages).map_err(|e| e.to_string())?);
+        policy.update(serde_json::to_vec(app_cages).map_err(|e| e.to_string())?);
 
         let list = config["outbounds"].as_array().ok_or("missing outbounds")?;
         let mut outbounds = HashMap::with_capacity(list.len());

@@ -1,6 +1,5 @@
 ﻿import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { StyleSwitch } from './fluent';
-import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
 import { demo, type Preview } from '../backend';
 import { downCopy, userMsg } from '../copy';
@@ -148,17 +147,11 @@ function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
 }
 
 export function SourceCard({ s }: { s: Source }) {
-  const { t, rCtrl, win11, patchSource, removeSource, refreshSource, toast, askConfirm, locale, tr } = useApp();
+  const { patchSource, removeSource, refreshSource, toast, askConfirm, locale, tr } = useApp();
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const detailsId = `source-details-${s.id}`;
-  const hb = {
-    holdTime: 1400, releaseTime: 180, pressScale: 0.98, wave: false, glow: false,
-    size: 'sm' as const, radius: win11 ? rCtrl : 9999, fillDirection: 'right' as const, resetAfter: 1200,
-    backgroundColor: t.bg, className: '',
-    fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
-  };
   return (
     <div className="card" data-testid="source-card" data-source-id={s.id}>
       <div className="flex items-center gap-3 px-4">
@@ -225,9 +218,10 @@ export function SourceCard({ s }: { s: Source }) {
                 {tr('subs.deleteHint', { name: s.name })}
               </div>
               <span className="shrink-0">
-                <HoldButton {...hb} doneLabel={tr('common.deleted')} ariaLabel={tr('subs.deleteAria', { name: s.name })} holdHint={tr('subs.deleteHoldHint')} onHold={async () => {
+                <button type="button" className="btn-danger" data-testid="delete-subscription" aria-label={tr('subs.deleteAria', { name: s.name })} onClick={async () => {
+                  if (!await askConfirm(tr('subs.deleteHint', { name: s.name }), tr('subs.deleteBtn'), { title: tr('subs.deleteAria', { name: s.name }), danger: true })) return;
                   if (await removeSource(s.id)) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
-                }}>{tr('subs.deleteBtn')}</HoldButton>
+                }}>{tr('subs.deleteBtn')}</button>
               </span>
             </div>
           </div>
@@ -306,7 +300,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
       <textarea ref={textRef} aria-label={tr('subs.inputAria')} value={text} onChange={e => setText(e.target.value)} spellCheck={false} placeholder={tr('subs.inputPlaceholder')}
         className="fld mono scroll-thin h-[132px] w-full resize-none px-3 py-2 text-[length:var(--fs-caption)] leading-[1.55] text-[var(--text)] outline-none" />
 
-      <div className="mt-[var(--sp-3)] rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--bg)] px-3.5 py-3">
+      <div className="mt-[var(--sp-3)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3.5 py-3">
         <div className="flex items-center gap-2 text-[length:var(--fs-caption)]">
           <span className="text-[var(--muted)]">{tr('subs.detectedAs')}</span>
           <Tag tone={recognised ? 'text' : 'muted'}>{effectiveChecking ? tr('subs.detecting') : effectivePv.error ? tr('subs.cannotImport') : trPreviewFormat(effectivePv.format, locale)}</Tag>
@@ -348,7 +342,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
         <input value={effectiveName} maxLength={40} autoComplete="off" onChange={e => { setName(e.target.value); setNameTouched(true); }} className="fld h-[32px] flex-1 px-2.5 text-[length:var(--fs-body)] text-[var(--text)] outline-none" />
       </label>
 
-      <div className="mt-[var(--sp-3)] flex items-start gap-2 rounded-[var(--r-card)] bg-[var(--sel)] px-3 py-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+      <div className="mt-[var(--sp-3)] flex items-start gap-2 rounded-[var(--r-ctrl)] bg-[var(--sel)] px-3 py-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
         <span className="mt-[2px] shrink-0"><ILock /></span>
         <span>{tr('subs.addPrivacyNote', { downCopy: downCopy() })}</span>
       </div>
@@ -361,7 +355,7 @@ function PromptBtn({ children, onClick, primary, disabled, t }: {
 }) {
   return (
     <button type="button" onClick={onClick} disabled={disabled}
-      className="h-[30px] shrink-0 cursor-pointer rounded-[var(--r-ctrl)] px-3 text-[length:var(--fs-caption)] font-medium transition-[opacity,transform] duration-[160ms] ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50"
+      className="h-[30px] shrink-0 cursor-pointer rounded-[var(--r-card-inner)] px-3 text-[length:var(--fs-caption)] font-medium transition-[opacity,transform] duration-[160ms] ease-[var(--ease-out)] active:scale-[0.97] disabled:opacity-50"
       style={primary
         ? { background: t.accent, color: t.accentInk }
         : { background: t.elevated, color: t.text, boxShadow: `inset 0 0 0 1px ${t.line}` }}>

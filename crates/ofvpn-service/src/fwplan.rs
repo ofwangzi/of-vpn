@@ -31,24 +31,41 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+/// Microsoft WFP 规范硬上限：`FWP_UINT8` 类型的过滤器权重必须在 `0..=15` 闭区间内，
+/// 任何 `> 15` 的值都会被 Windows BFE 直接拒绝并返回 `FWP_E_INVALID_WEIGHT (0x80320025)`。
+pub const MAX_WFP_WEIGHT: u8 = 15;
+
 /// Cage / probe port: only a process running inside the cage's AppContainer may connect …
-pub const WEIGHT_CAGE_PACKAGE: u8 = 18;
-/// … and every other process — including an ordinary process of the same user — is refused.
+pub const WEIGHT_CAGE_PACKAGE: u8 = 15;
+/// … and every other process — including an ordinary process of the same user — is refused;
+/// also blocks all other outbound/inbound traffic of that AppContainer.
 /// Above [`WEIGHT_PROXY_OWNER`] and the loopback permit on purpose: a bound cage must not be
-/// reachable through the generic loopback exception.
-pub const WEIGHT_CAGE_BLOCK: u8 = 17;
+/// reachable through the generic loopback exception, and the container cannot escape to it either.
+pub const WEIGHT_CAGE_BLOCK: u8 = 14;
 /// Local proxy port: the owner's processes may connect …
-pub const WEIGHT_PROXY_OWNER: u8 = 16;
+pub const WEIGHT_PROXY_OWNER: u8 = 13;
 /// … nobody else may (above the loopback permit).
-pub const WEIGHT_PROXY_BLOCK: u8 = 15;
+pub const WEIGHT_PROXY_BLOCK: u8 = 12;
 /// Loopback, the pinned core and the tunnel: above everything else (incl. the LAN DNS block).
-pub const WEIGHT_PERMIT_CORE: u8 = 14;
+pub const WEIGHT_PERMIT_CORE: u8 = 10;
 /// DNS / mDNS / LLMNR ports: blocked even towards LAN while protecting (the core's own DNS goes
 /// through the tunnel; a plain query to the router would be forwarded to the ISP).
-pub const WEIGHT_BLOCK_DNS: u8 = 12;
+pub const WEIGHT_BLOCK_DNS: u8 = 8;
 /// DHCP, NDP, LAN.
-pub const WEIGHT_PERMIT: u8 = 10;
+pub const WEIGHT_PERMIT: u8 = 6;
 pub const WEIGHT_BLOCK: u8 = 0;
+
+// 编译期守卫：任何超出 WFP FWP_UINT8 合法区间（0..=15）或破坏层级顺序的修改都直接拒绝编译。
+const _: () = {
+    assert!(WEIGHT_CAGE_PACKAGE <= MAX_WFP_WEIGHT);
+    assert!(WEIGHT_CAGE_PACKAGE > WEIGHT_CAGE_BLOCK);
+    assert!(WEIGHT_CAGE_BLOCK > WEIGHT_PROXY_OWNER);
+    assert!(WEIGHT_PROXY_OWNER > WEIGHT_PROXY_BLOCK);
+    assert!(WEIGHT_PROXY_BLOCK > WEIGHT_PERMIT_CORE);
+    assert!(WEIGHT_PERMIT_CORE > WEIGHT_BLOCK_DNS);
+    assert!(WEIGHT_BLOCK_DNS > WEIGHT_PERMIT);
+    assert!(WEIGHT_PERMIT > WEIGHT_BLOCK);
+};
 /// Remote ports never permitted by the LAN / DHCP / NDP permits: DNS, mDNS, LLMNR.
 pub const DNS_PORTS: &[u16] = &[53, 5353, 5355];
 
@@ -291,7 +308,7 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16
 }
 
 /// Name of the catch-all block rule: present iff the plan is a kill switch (TUN).
-const BLOCK_ALL: &str = "ofVPN block everything else";
+pub(crate) const BLOCK_ALL: &str = "ofVPN block everything else";
 
 /// Rule names of the three port guards. Classified by exact name (see [`guard_kind`]) so that
 /// rewording a label can never silently drop a guard from a plan or from the recovery marker.
@@ -299,8 +316,11 @@ pub const NAME_PROXY_PERMIT: &str = "ofVPN permit local proxy (owner)";
 pub const NAME_PROXY_BLOCK: &str = "ofVPN block local proxy (other users)";
 pub const NAME_CAGE_PERMIT: &str = "ofVPN permit cage port (bound process)";
 pub const NAME_CAGE_BLOCK: &str = "ofVPN block cage port (other processes)";
+pub const NAME_CAGE_EGRESS_BLOCK: &str = "ofVPN block cage egress (container)";
 pub const NAME_PROBE_PERMIT: &str = "ofVPN permit cage probe (client)";
 pub const NAME_PROBE_BLOCK: &str = "ofVPN block cage probe (other processes)";
+pub const NAME_APP_CAGE_TUN: &str = "ofVPN permit desktop cage tunnel";
+pub const NAME_APP_CAGE_BLOCK: &str = "ofVPN block desktop cage direct";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardKind {
@@ -310,13 +330,16 @@ pub enum GuardKind {
     Cage,
     /// Cage probe: the client executable itself.
     Probe,
+    /// Desktop Agent transparent cage: network-only lock by executable path (no AppContainer).
+    DesktopApp,
 }
 
 pub fn guard_kind(r: &Rule) -> Option<GuardKind> {
     match r.name.as_str() {
         NAME_PROXY_PERMIT | NAME_PROXY_BLOCK => Some(GuardKind::Proxy),
-        NAME_CAGE_PERMIT | NAME_CAGE_BLOCK => Some(GuardKind::Cage),
+        NAME_CAGE_PERMIT | NAME_CAGE_BLOCK | NAME_CAGE_EGRESS_BLOCK => Some(GuardKind::Cage),
         NAME_PROBE_PERMIT | NAME_PROBE_BLOCK => Some(GuardKind::Probe),
+        NAME_APP_CAGE_TUN | NAME_APP_CAGE_BLOCK => Some(GuardKind::DesktopApp),
         _ => None,
     }
 }
@@ -432,8 +455,12 @@ pub fn proxy_guard(port: u16, owner_sid: &str) -> Vec<Rule> {
     v
 }
 
-/// 进程级绑定：笼口只放行本笼 AppContainer（`ofvpn.cage.<id>`）里的进程，其余一律拒绝。
-/// 权重高于 loopback 放行与 owner 放行，同一用户的普通进程也连不上这个笼。
+/// 进程级绑定（双向收口）：
+/// 1. 入向守卫：笼口只放行本笼 AppContainer（`ofvpn.cage.<id>`）里的进程，其余进程一律拒绝；
+/// 2. 出向锁死：本笼 AppContainer 除自身笼口（权重 15）外，禁止直连公网、DNS、局域网、TUN 或主代理等
+///    其他回环端口（权重 14，高于 owner 守卫与 loopback/TUN/LAN 放行）。
+///
+/// 无论整机处于 TUN 模式还是仅系统代理模式，容器流量都只能从专属笼口出去。
 pub fn cage_guard(container: &str, port: u16) -> Vec<Rule> {
     let mut v = Vec::new();
     for (family, net) in [(Family::V4, "127.0.0.0/8"), (Family::V6, "::1/128")] {
@@ -453,6 +480,14 @@ pub fn cage_guard(container: &str, port: u16) -> Vec<Rule> {
             weight: WEIGHT_CAGE_BLOCK,
             conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port)],
             connect_only: true,
+        });
+        v.push(Rule {
+            name: NAME_CAGE_EGRESS_BLOCK.into(),
+            family,
+            permit: false,
+            weight: WEIGHT_CAGE_BLOCK,
+            conds: vec![Cond::Package(container.to_string())],
+            connect_only: false,
         });
     }
     v
@@ -478,6 +513,33 @@ pub fn probe_guard(port: u16, client_exe: &Path) -> Vec<Rule> {
             weight: WEIGHT_CAGE_BLOCK,
             conds: vec![Cond::RemoteAddr(n), Cond::RemotePort(port)],
             connect_only: true,
+        });
+    }
+    v
+}
+
+/// No blanket loopback exception: do not grant the main proxy, control API, or another
+/// cage's port to the desktop image. Local stdio tools are unaffected.
+pub fn desktop_app_guard(app_path: &Path, tun: &[Net]) -> Vec<Rule> {
+    let mut v = Vec::new();
+    for family in [Family::V4, Family::V6] {
+        v.push(Rule {
+            name: NAME_APP_CAGE_BLOCK.into(),
+            family,
+            permit: false,
+            weight: WEIGHT_CAGE_BLOCK,
+            conds: vec![Cond::App(app_path.to_path_buf())],
+            connect_only: false,
+        });
+    }
+    for n in tun {
+        v.push(Rule {
+            name: NAME_APP_CAGE_TUN.into(),
+            family: n.family(),
+            permit: true,
+            weight: WEIGHT_CAGE_PACKAGE,
+            conds: vec![Cond::App(app_path.to_path_buf()), Cond::LocalAddr(*n)],
+            connect_only: false,
         });
     }
     v
@@ -536,11 +598,13 @@ pub struct Marker {
     pub cages: Vec<(u16, String)>,
     /// The cage probe port and the client executable allowed to use it.
     pub probe: Option<(u16, String)>,
+    /// Desktop Agent transparent cages: executable paths locked to loopback + TUN only.
+    pub app_cages: Vec<String>,
 }
 
-/// Version written by [`Marker::to_json`]. v1 guarded exactly one port, v2 had no process
-/// binding (every cage port was an owner guard).
-pub const MARKER_VERSION: u64 = 3;
+/// Version written by [`Marker::to_json`]. v1 guarded one port, v2 had no process binding,
+/// v3 added AppContainer & probe image binding, v4 adds desktop app network-only locks.
+pub const MARKER_VERSION: u64 = 4;
 /// 系统代理 + 每个笼 + 探活入口：超过这个数量的守卫端口记录一律不认。
 const MAX_GUARD_PORTS: usize = ofvpn_core::cage::MAX_CAGES + 2;
 
@@ -589,7 +653,15 @@ impl Marker {
                 let exe = r.conds.iter().find_map(|c| if let Cond::App(p) = c { Some(p.to_string_lossy().into_owned()) } else { None })?;
                 Some((port_of(r)?, exe))
             });
-        Marker { tun, allow_lan, lan_port, guards, cages, probe }
+        let mut app_cages: Vec<String> = plan
+            .rules
+            .iter()
+            .filter(|r| r.name == NAME_APP_CAGE_BLOCK)
+            .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::App(p) = c { Some(p.to_string_lossy().into_owned()) } else { None }))
+            .collect();
+        app_cages.sort();
+        app_cages.dedup();
+        Marker { tun, allow_lan, lan_port, guards, cages, probe, app_cages }
     }
 
     pub fn plan(&self, singbox: &Path) -> Plan {
@@ -603,6 +675,9 @@ impl Marker {
         if let Some((port, exe)) = &self.probe {
             plan.rules.extend(probe_guard(*port, Path::new(exe)));
         }
+        for app in &self.app_cages {
+            plan.rules.extend(desktop_app_guard(Path::new(app), &self.tun));
+        }
         plan
     }
 
@@ -610,19 +685,20 @@ impl Marker {
         serde_json::json!({ "v": MARKER_VERSION, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan, "lanPort": self.lan_port,
             "guardPorts": self.guards.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "guardOwners": self.guards.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
             "cagePorts": self.cages.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "cageContainers": self.cages.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-            "probePort": self.probe.as_ref().map(|(p, _)| *p), "probeExe": self.probe.as_ref().map(|(_, e)| e.as_str()) })
+            "probePort": self.probe.as_ref().map(|(p, _)| *p), "probeExe": self.probe.as_ref().map(|(_, e)| e.as_str()),
+            "appCages": self.app_cages })
     }
 
     /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN. A v1 record
-    /// (one guarded port) and a v2 record (no process binding) are still understood; anything
-    /// else restores no guard at all, and the caller additionally drops the loopback permit for
-    /// a record it does not recognise.
+    /// (one guarded port), v2 (no process binding) and v3 (without desktop app cages) are still
+    /// understood; anything else restores no guard at all, and the caller additionally drops the
+    /// loopback permit for a record it does not recognise.
     pub fn from_json(v: &Value) -> Marker {
         let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).filter(usable_tun_net).collect();
         let port = |p: &Value| p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
         let version = v["v"].as_u64();
         let guards = match version {
-            Some(MARKER_VERSION) | Some(2) => {
+            Some(MARKER_VERSION) | Some(3) | Some(2) => {
                 let (ports, owners) = (v["guardPorts"].as_array(), v["guardOwners"].as_array());
                 match (ports, owners) {
                     // 系统代理 + 每个笼 + 探活入口；再多出来的记录不可信，按"认不出来"处理。
@@ -643,9 +719,9 @@ impl Marker {
                 .collect(),
             _ => Vec::new(),
         };
-        // 绑定记录只认 v3：容器名必须是我们自己的命名空间，路径必须是绝对路径。
+        // 绑定记录从 v3 起支持：容器名必须是我们自己的命名空间，路径必须是绝对路径。
         let cages = match version {
-            Some(MARKER_VERSION) => {
+            Some(MARKER_VERSION) | Some(3) => {
                 let (ports, names) = (v["cagePorts"].as_array(), v["cageContainers"].as_array());
                 match (ports, names) {
                     (Some(ports), Some(names))
@@ -668,8 +744,11 @@ impl Marker {
             _ => Vec::new(),
         };
         let probe = match version {
-            Some(MARKER_VERSION) => {
-                let exe = v["probeExe"].as_str().filter(|e| Path::new(e).is_absolute());
+            Some(MARKER_VERSION) | Some(3) => {
+                let exe = v["probeExe"].as_str().filter(|e| {
+                    let p = Path::new(e);
+                    p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                });
                 match (exe, port(&v["probePort"])) {
                     (Some(exe), Some(port)) => Some((port, exe.to_string())),
                     _ => None,
@@ -677,7 +756,21 @@ impl Marker {
             }
             _ => None,
         };
-        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards, cages, probe }
+        let mut app_cages: Vec<String> = match version {
+            Some(MARKER_VERSION) => v["appCages"]
+                .as_array()
+                .filter(|a| a.len() <= ofvpn_core::cage::MAX_CAGES)
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str())
+                .filter(|p| ofvpn_core::cage::valid_app_path(p))
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        app_cages.sort();
+        app_cages.dedup();
+        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards, cages, probe, app_cages }
     }
 }
 
@@ -701,6 +794,11 @@ impl Firewall {
     #[cfg(all(test, windows))]
     pub(crate) fn simulated() -> Self {
         Self { simulate: true, ..Self::default() }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn is_simulated(&self) -> bool {
+        self.simulate
     }
 
     /// Installs (or atomically replaces) the block filters. Idempotent for the same plan.
@@ -1055,6 +1153,7 @@ mod tests {
         for f in [Family::V4, Family::V6] {
             let permit = rules.iter().find(|r| r.family == f && r.name == NAME_CAGE_PERMIT).unwrap();
             let block = rules.iter().find(|r| r.family == f && r.name == NAME_CAGE_BLOCK).unwrap();
+            let egress_block = rules.iter().find(|r| r.family == f && r.name == NAME_CAGE_EGRESS_BLOCK).unwrap();
             assert!(permit.conds.contains(&Cond::Package("ofvpn.cage.claude".into())));
             assert!(permit.conds.contains(&Cond::RemotePort(24001)));
             assert!(!permit.conds.iter().any(|c| matches!(c, Cond::User(_))), "绑定后不再按用户放行");
@@ -1063,6 +1162,14 @@ mod tests {
             // 高于 owner 放行（也就高于更低的 loopback 放行）：同一用户的普通进程也连不上这个笼口。
             assert!(block.weight > WEIGHT_PROXY_OWNER);
             assert!(permit.connect_only && block.connect_only);
+            // 容器自身出站必须被单向锁死：高于 owner/loopback/TUN/LAN，仅次于自身笼口的放行规则。
+            assert!(!egress_block.permit);
+            assert_eq!(egress_block.conds, vec![Cond::Package("ofvpn.cage.claude".into())]);
+            assert!(!egress_block.connect_only);
+            assert!(permit.weight > egress_block.weight);
+            assert!(egress_block.weight > WEIGHT_PROXY_OWNER);
+            assert!(egress_block.weight > WEIGHT_PERMIT_CORE);
+            assert_eq!(guard_kind(egress_block), Some(GuardKind::Cage));
             let probe = rules.iter().find(|r| r.family == f && r.name == NAME_PROBE_PERMIT).unwrap();
             assert!(probe.conds.contains(&Cond::App(exe.to_path_buf())) && probe.conds.contains(&Cond::RemotePort(24002)));
             assert!(rules.iter().any(|r| r.family == f && r.name == NAME_PROBE_BLOCK && r.conds.contains(&Cond::RemotePort(24002))));
@@ -1105,14 +1212,59 @@ mod tests {
         want.sort();
         got.sort();
         assert_eq!(got, want);
-        // 伪造的容器名、相对路径一律不认。
+        // 伪造的容器名、相对路径、含 `..` 遍历的路径一律不认。
         let forged = json!({ "v": 3, "tun": [], "cagePorts": [24001], "cageContainers": ["evil.container"], "probePort": 24002, "probeExe": "ofvpn.exe" });
         let m = Marker::from_json(&forged);
         assert!(m.cages.is_empty() && m.probe.is_none());
+        let traversal = if cfg!(windows) { r"C:\Program Files\ofVPN\..\evil.exe" } else { "/opt/ofvpn/../evil" };
+        let forged_dotdot = json!({ "v": 3, "tun": [], "probePort": 24002, "probeExe": traversal });
+        assert!(Marker::from_json(&forged_dotdot).probe.is_none());
         // 上一版写的 v2 记录没有绑定信息：笼口按 owner 守卫恢复。
         let v2 = json!({ "v": 2, "tun": [], "guardPorts": [17890, 24001, 24002], "guardOwners": [sid, sid, sid] });
         let m = Marker::from_json(&v2);
         assert!(m.cages.is_empty() && m.probe.is_none());
         assert_eq!(m.guards.len(), 3);
+    }
+
+    /// 回归测试：Windows BFE 要求 `FWP_UINT8` 权重严格落在 `0..=15`，否则 `FwpmFilterAdd0`
+    /// 直接返回 `FWP_E_INVALID_WEIGHT (0x80320025)`。遍历所有规则组合确保永不越界且层级严格单调。
+    #[test]
+    fn every_rule_weight_fits_wfp_uint8_range_0_to_15() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let exe = if cfg!(windows) {
+            Path::new(r"C:\Program Files\ofVPN\ofvpn.exe")
+        } else {
+            Path::new("/opt/ofvpn/ofvpn")
+        };
+        let cfg = json!({
+            "inbounds": [
+                { "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"] },
+                { "type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 17890 },
+                { "type": "mixed", "tag": "cage-in-claude", "listen": "127.0.0.1", "listen_port": 24001 },
+                { "type": "mixed", "tag": "cage-in-codex", "listen": "127.0.0.1", "listen_port": 24003 },
+                { "type": "mixed", "tag": "cage-probe-in", "listen": "127.0.0.1", "listen_port": 24002 },
+            ],
+            "route": { "rules": [{ "ip_is_private": true, "outbound": "direct" }] }
+        });
+        let bound: BTreeSet<String> = ["claude".to_string()].into_iter().collect();
+        let mut plan = plan_for(&cfg, Path::new("sing-box.exe"));
+        plan.rules.extend(guards(&cfg, sid, &bound, Some(exe)));
+        let desktop_exe = if cfg!(windows) {
+            Path::new(r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe")
+        } else {
+            Path::new("/opt/cursor/cursor")
+        };
+        plan.rules.extend(desktop_app_guard(desktop_exe, &tun_nets(&cfg)));
+        let marker = Marker::of(&plan);
+        assert_eq!(marker.app_cages, vec![desktop_exe.to_string_lossy().into_owned()]);
+        assert_eq!(Marker::from_json(&marker.to_json()), marker);
+        for r in &plan.rules {
+            assert!(
+                r.weight <= MAX_WFP_WEIGHT,
+                "WFP FWP_UINT8 weight {} exceeds 15 on rule '{}'",
+                r.weight,
+                r.name
+            );
+        }
     }
 }
