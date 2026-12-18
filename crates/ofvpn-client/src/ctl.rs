@@ -1010,19 +1010,35 @@ impl Ctl {
         self.repin_locked()
     }
 
+    fn repin_after_import(&self) {
+        let _run = self.repin_ops.lock().unwrap_or_else(|p| p.into_inner());
+        self.repin_hosts_locked(true);
+    }
+
     /// The actual pin run; callers hold [`Self::repin_ops`]. While connected, queries go
     /// through the tunnel (see [`Self::tunnel_doh`]), so a refresh never hands node names to
     /// an outside resolver.
     fn repin_locked(&self) -> bool {
-        let (hosts, before) = {
+        self.repin_hosts_locked(false)
+    }
+
+    fn repin_hosts_locked(&self, keep_fresh: bool) -> bool {
+        let (hosts, pending, before) = {
             let g = self.lock();
-            (Self::node_hosts(&g), nodepin::usable(&g.pins))
+            let hosts = Self::node_hosts(&g);
+            let now = now_s();
+            let pending: Vec<String> = hosts.iter().filter(|h| {
+                !keep_fresh || g.pins.get(h.as_str()).is_none_or(|pin| {
+                    pin.via != nodepin::PinVia::Foreign || now.saturating_sub(pin.at) >= nodepin::REFRESH_AFTER
+                })
+            }).cloned().collect();
+            (hosts, pending, nodepin::usable(&g.pins))
         };
         let fresh = match &self.pin_resolver {
-            Some(r) => nodepin::resolve_all(&hosts, &**r),
+            Some(r) => nodepin::resolve_all(&pending, &**r),
             None => {
                 let doh = self.tunnel_doh();
-                nodepin::resolve_all(&hosts, &|h: &str| doh.resolve(h))
+                nodepin::resolve_all(&pending, &|h: &str| doh.resolve(h))
             }
         };
         self.store_pins(&hosts, &fresh, nodepin::PinVia::Foreign);
@@ -1848,7 +1864,7 @@ impl Ctl {
             g.settings.clone()
         };
         self.save_settings(&settings);
-        self.repin();
+        self.repin_after_import();
         self.after_sources_changed();
         Ok(preview)
     }

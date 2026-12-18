@@ -1512,6 +1512,26 @@ fn protection_lost_is_reported() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn import_queries_new_hosts_without_requerying_fresh_foreign_pins() {
+    let d = tmp("incremental-pin-import");
+    let (mut ctl, _, _) = mk(&d);
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = Arc::clone(&calls);
+    ctl.set_pin_resolver(Arc::new(move |h: &str| {
+        observed.lock().unwrap().push(h.into());
+        Some("198.51.100.50".parse().unwrap())
+    }));
+    ctl.import("trojan://dummy@one.example.invalid:443#One", false, Some("one".into())).unwrap();
+    ctl.import("trojan://dummy@two.example.invalid:443#Two", false, Some("two".into())).unwrap();
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &["one.example.invalid", "two.example.invalid"],
+    );
+    let pins = nodepin::usable(&ctl.lock().pins);
+    assert!(pins.contains_key("one.example.invalid") && pins.contains_key("two.example.invalid"));
+}
+
 /// Round 2 item 3: with the fallback set to "never", if no node name can be pinned through
 /// foreign DoH, connecting is refused with a clear message — no silent CN / plain DNS fallback.
 #[test]
