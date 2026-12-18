@@ -229,7 +229,7 @@ pub fn parse_subscription(body: &str) -> Result<ParseReport> {
             Ok(node) => report.nodes.push(node),
             Err(e) => {
                 report.warnings.push(format!("line {}: skipped: {e}", i + 1));
-                report.skipped.push(proto_label(line.split("://").next().unwrap_or("")));
+                report.skipped.push(skipped_label(line.split("://").next().unwrap_or(""), &e));
             }
         }
     }
@@ -376,20 +376,39 @@ pub(crate) fn non_empty(q: &HashMap<String, String>, k: &str) -> Option<String> 
     q.get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+/// Some subscription exporters write an explicit "none" for the optional flow.
+pub(crate) fn vless_flow(raw: Option<String>) -> Result<Option<String>> {
+    match raw.as_deref() {
+        None | Some("" | "none") => Ok(None),
+        Some("xtls-rprx-vision") => Ok(raw),
+        Some(_) => Err(Error::Unsupported("VLESS flow".into())),
+    }
+}
+
+const VLESS_ENCRYPTION_UNSUPPORTED: &str = "VLESS Encryption is not supported by this core";
+
+pub(crate) fn skipped_label(protocol: &str, error: &Error) -> String {
+    if matches!(error, Error::Unsupported(reason) if reason == VLESS_ENCRYPTION_UNSUPPORTED) {
+        "VLESS Encryption".into()
+    } else {
+        proto_label(protocol)
+    }
+}
+
+/// No available VLESS outbound option represents Xray VLESS Encryption. Do not
+/// silently drop authentication material or put it into diagnostic warnings.
+pub(crate) fn validate_vless_encryption(raw: Option<&str>) -> Result<()> {
+    match raw {
+        None | Some("" | "none") => Ok(()),
+        Some(_) => Err(Error::Unsupported(VLESS_ENCRYPTION_UNSUPPORTED.into())),
+    }
+}
+
 fn parse_vless(link: &str) -> Result<Node> {
     let c = common(link)?;
     let q = &c.q;
-    if let Some(enc) = non_empty(q, "encryption") {
-        if enc != "none" {
-            return Err(Error::Unsupported(format!("vless encryption={enc}")));
-        }
-    }
-    let flow = non_empty(q, "flow");
-    if let Some(f) = &flow {
-        if f != "xtls-rprx-vision" {
-            return Err(Error::Unsupported(format!("flow {f}")));
-        }
-    }
+    validate_vless_encryption(non_empty(q, "encryption").as_deref())?;
+    let flow = vless_flow(non_empty(q, "flow"))?;
     let fp = non_empty(q, "fp");
     let sni = non_empty(q, "sni").or_else(|| non_empty(q, "peer"));
     // A missing `security` means none (VLESS default). Such a node is plaintext and therefore
@@ -762,5 +781,25 @@ mod tests {
         }
         assert!(parse_link("hysteria2://pw@hop.example.com:443?mport=50000-20000#Bad").is_err());
         assert_eq!(parse_hy2_mbps(" 150 Mbps "), Some(150));
+    }
+}
+
+#[cfg(test)]
+mod explicit_vless_flow_tests {
+    use super::*;
+
+    #[test]
+    fn vless_ws_tls_explicit_none_has_no_vision_flow() {
+        let root = "vless://11111111-2222-4333-8444-555555555555@proxy.example.invalid:443";
+        for suffix in ["", "&flow=none", "&flow="] {
+            let n = parse_link(&format!("{root}?type=ws&security=tls&encryption=none&host=proxy.example.invalid{suffix}#Demo"))
+                .unwrap();
+            assert!(matches!(n.kind, NodeKind::Vless { flow: None, security: VlessSecurity::Tls { .. }, transport: Transport::Ws { .. }, .. }));
+        }
+        assert!(parse_link(&format!("{root}?type=ws&security=tls&flow=xtls-rprx-vision")).is_err());
+        let report = parse_subscription(&format!("{root}?type=tcp&flow=xtls-rprx-vision&encryption=example-private-value")).unwrap();
+        assert_eq!(report.skipped, ["VLESS Encryption"]);
+        assert!(report.warnings[0].contains("VLESS Encryption"));
+        assert!(!report.warnings[0].contains("private-value"));
     }
 }

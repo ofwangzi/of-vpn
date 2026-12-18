@@ -72,6 +72,7 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
     }
     let kind = match ty.as_str() {
         "vless" => {
+            crate::subscription::validate_vless_encryption(s(p, "encryption").as_deref())?;
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vless uuid".into()))?;
             validate_uuid(&uuid)?;
             let security = if let Some(r) = p.get("reality-opts") {
@@ -87,10 +88,7 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
             } else {
                 VlessSecurity::None
             };
-            let flow = s(p, "flow");
-            if flow.as_deref().is_some_and(|f| f != "xtls-rprx-vision") {
-                return Err(Error::Unsupported("vless flow".into()));
-            }
+            let flow = crate::subscription::vless_flow(s(p, "flow"))?;
             let transport = transport(p)?;
             // Same rules as the share-link path (`subscription::parse_link`): a combination the
             // generator cannot express has to be skipped here too, otherwise it reaches the
@@ -209,7 +207,7 @@ pub fn parse(body: &str) -> Result<ParseReport> {
             Err(e) => {
                 let name = s(p, "name").map(|n| format!(" ({n})")).unwrap_or_default();
                 r.warnings.push(format!("proxy {}{name}: skipped: {e}", i + 1));
-                r.skipped.push(crate::subscription::proto_label(&s(p, "type").unwrap_or_default()));
+                r.skipped.push(crate::subscription::skipped_label(&s(p, "type").unwrap_or_default(), &e));
             }
         }
     }
@@ -304,5 +302,22 @@ rules:
             }
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod vless_flow_tests {
+    use super::*;
+
+    #[test]
+    fn vless_clash_explicit_none_does_not_disable_tls_or_change_transport() {
+        let body = "proxies:\n  - {type: vless, server: 198.51.100.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555, network: ws, tls: true, flow: none, encryption: none}";
+        let valid = parse(body).unwrap();
+        assert!(matches!(valid.nodes[0].kind, NodeKind::Vless { flow: None, security: VlessSecurity::Tls { .. }, transport: Transport::Ws { .. }, .. }));
+        let invalid = parse(&body.replace("encryption: none", "encryption: example-private-value")).unwrap();
+        assert!(invalid.nodes.is_empty());
+        assert_eq!(invalid.skipped, ["VLESS Encryption"]);
+        assert!(invalid.warnings[0].contains("VLESS Encryption"));
+        assert!(!invalid.warnings[0].contains("private-value"));
     }
 }
