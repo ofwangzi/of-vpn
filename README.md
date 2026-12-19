@@ -8,11 +8,12 @@ English | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ofwangzi/of-vpn?sort=semver)](https://github.com/ofwangzi/of-vpn/releases)
-[![Live UI Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/)
+[![Live UI Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/demo/)
+[![Website](https://img.shields.io/badge/Website-ofwangzi.github.io%2Fof--vpn-1150F0.svg)](https://ofwangzi.github.io/of-vpn/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
 
-**[Try the interactive UI demo in your browser](https://ofwangzi.github.io/of-vpn/)** *(mock data, no installation required — switch Apple Liquid Glass / Windows 11 Fluent 2, Light / Dark themes, English / Chinese, and Main / Tray / Onboarding views live)*
+**[Try the interactive UI demo in your browser](https://ofwangzi.github.io/of-vpn/demo/)** *(mock data, no installation required — switch Apple Liquid Glass / Windows 11 Fluent 2, Light / Dark themes, English / Chinese, and Main / Tray / Onboarding views live)*
 
 </div>
 
@@ -139,7 +140,7 @@ npm run build
 
 ### UI Preview Mode & GitHub Pages Demo (Mock Backend)
 
-You can develop and preview the UI in any browser without running the Windows service (the same mock build powers the live [GitHub Pages demo](https://ofwangzi.github.io/of-vpn/), automatically deployed from `main` via `.github/workflows/pages.yml`):
+You can develop and preview the UI in any browser without running the Windows service (the same mock build powers the live [GitHub Pages demo](https://ofwangzi.github.io/of-vpn/demo/), automatically deployed from `main` via `.github/workflows/pages.yml`):
 
 ```bash
 cd ui

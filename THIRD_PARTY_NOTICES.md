@@ -87,3 +87,14 @@ ofVPN invokes the unmodified official `sing-box` executable as a separate OS pro
 ### Data Assets
 - **Natural Earth 110m Land Data** (`ui/src/worldDots.ts`): Public Domain — https://www.naturalearthdata.com/
 - **Cloudflare Public IPv4 Ranges** (`crates/ofvpn-core/assets/cf-ips-v4.txt`): Publicly published ranges from https://www.cloudflare.com/ips-v4
+
+---
+
+## 5. Project Website (`site/`, not shipped in the app)
+
+### three.js (`mrdoob/three.js`)
+- **Version:** `r149` (`site/assets/vendor/three.min.js`, unmodified build from the `three@0.149.0` npm package)
+- **Copyright:** Copyright 2010-2023 Three.js Authors
+- **License:** MIT License
+- **Upstream:** https://github.com/mrdoob/three.js
+- The website loads the Noto Serif SC web font from Google Fonts (SIL Open Font License 1.1); it is not bundled in this repository.

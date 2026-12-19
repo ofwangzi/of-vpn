@@ -1,10 +1,12 @@
-name: Deploy UI Demo (GitHub Pages)
+name: Deploy Website and UI Demo (GitHub Pages)
 
 on:
   push:
     branches: [main]
     paths:
       - "ui/**"
+      - "site/**"
+      - "CHANGELOG.md"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -39,13 +41,22 @@ jobs:
           npm ci
           npm run build
 
+      # The official website (site/) is served at the root; the mock UI demo lives under /demo/.
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp -R site/. _site/
+          cp -R ui/dist-mock _site/demo
+          cp CHANGELOG.md _site/CHANGELOG.md
+          touch _site/.nojekyll
+
       - name: Setup Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: ui/dist-mock
+          path: _site
 
   deploy:
     needs: build
