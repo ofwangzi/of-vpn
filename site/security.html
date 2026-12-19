@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>安全模型 · ofVPN</title>
+<meta name="title-zh" content="安全模型 · ofVPN">
+<meta name="title-en" content="Security model · ofVPN">
+<meta name="description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
+<meta name="theme-color" content="#0838d6">
+<meta property="og:title" content="Security model · ofVPN">
+<meta property="og:description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/png" href="assets/icon.png">
+<link rel="apple-touch-icon" href="assets/icon@2x.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;900&amp;display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/site.css">
+<script>document.documentElement.classList.add('js');try{var l=localStorage.getItem('ofvpn-lang')||(/^zh/i.test(navigator.language||'')?'zh':'en');if(l==='en'){document.documentElement.classList.add('en');document.documentElement.lang='en'}}catch(e){}</script>
+</head>
+<body>
+<header class="top">
+ <a class="mark" href="./" aria-label="ofVPN"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+ <nav aria-label="站点"><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="download.html"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html" aria-current="page"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a></nav>
+ <div class="tools">
+  <a class="tool" href="https://github.com/ofwangzi/of-vpn" aria-label="GitHub" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49l-.01-1.7c-2.78.62-3.37-1.38-3.37-1.38-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.4 9.4 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg></a>
+  <button class="tool" type="button" data-lang-toggle aria-label="切换语言 / Switch language"><span class="zh">EN</span><span class="en">中文</span></button>
+  <a class="get" href="download.html"><span class="zh">下载</span><span class="en">Download</span></a>
+  <button class="tool menu-btn" type="button" aria-expanded="false" aria-controls="sheet" aria-label="菜单 / Menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16M4 16h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+ </div>
+</header>
+<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-label="菜单 / Menu" tabindex="-1">
+ <button class="tool close" type="button" aria-label="关闭 / Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+ <a href="./"><span class="zh">首页</span><span class="en">Home</span></a><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="download.html"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html" aria-current="page"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a><a href="https://github.com/ofwangzi/of-vpn" rel="noopener">GitHub</a>
+</div>
+<section class="page-hero"><canvas class="light" data-forms="3" data-morph="3" aria-hidden="true"></canvas>
+ <div class="in"><p class="eyebrow"><span class="zh">安全</span><span class="en">Security</span></p><h1><span class="zh">安全模型</span><span class="en">Security model</span></h1><p class="sub"><span class="zh">每一层只拿它需要的权限。下面的内容整理自仓库里的 SECURITY.md 和 README。</span><span class="en">Each layer holds only the privilege it needs. This page follows SECURITY.md and the README in the repository.</span></p></div>
+</section><main class="body"><section class="sec reveal" id="apart"><h2><span class="k">01</span><span class="zh">权限分离</span><span class="en">Privilege separation</span></h2><div>
+<div class="arch">
+<div class="box"><span class="who"><span class="zh">普通用户</span><span class="en">standard user</span></span><h3><span class="zh">ofVPN 界面</span><span class="en">ofVPN app</span></h3><p><span class="zh">Tauri v2 + React，只加载本地资源，命令级 ACL 白名单。<code>ofvpn-client</code> 负责订阅、测速、配置生成和凭据。</span><span class="en">Tauri v2 + React, local assets only, per-command ACL allow-lists. <code>ofvpn-client</code> handles subscriptions, speed tests, config generation and secrets.</span></p></div>
+<div class="pipe">\\.\pipe\ofvpn-core · <span class="zh">仅 SYSTEM 与安装用户</span><span class="en">SYSTEM and the installing user only</span></div>
+<div class="box svc"><span class="who">LocalSystem</span><h3>ofvpn-service</h3><p><span class="zh">审计配置并执行 <code>sing-box check</code>，管理 WFP 断线保护，校验 SHA-256 后托管官方 <code>sing-box.exe</code>。</span><span class="en">Audits the config and runs <code>sing-box check</code>, enforces the WFP kill switch, and supervises the official <code>sing-box.exe</code> after checking its SHA-256.</span></p></div>
+</div>
+<p><span class="zh">界面在普通用户权限下运行，CSP 为 <code>default-src 'self'</code>，不加载远程脚本或字体，不向 WebView 暴露任意 Shell 或文件系统。</span><span class="en">The UI runs as a standard user under a <code>default-src 'self'</code> CSP, loads no remote scripts or fonts, and exposes no arbitrary shell or file-system access to the WebView.</span></p>
+<p><span class="zh">服务只接受结构化请求，还会核对连接进程确实是已安装的 <code>ofvpn.exe</code>，且完整性级别不低于 Medium，拒绝 AppContainer 和低完整性进程。</span><span class="en">The service accepts only structured requests and checks that the connecting process is the installed <code>ofvpn.exe</code> at Medium integrity or higher, rejecting AppContainer and low-integrity processes.</span></p>
+</div></section><section class="sec reveal" id="core"><h2><span class="k">02</span><span class="zh">锁定的官方内核</span><span class="en">A pinned official core</span></h2><div>
+<p><span class="zh">服务只运行官方 <code>SagerNet/sing-box</code>，版本和 SHA-256 在构建时写进 <code>scripts/assets.lock</code>，每次启动前重新校验。官方 geosite-cn / geoip-cn 规则集同样锁定哈希。</span><span class="en">The service runs only the official <code>SagerNet/sing-box</code>, whose version and SHA-256 are written into <code>scripts/assets.lock</code> at build time and checked again before every launch. The official geosite-cn / geoip-cn rule sets are hash-locked the same way.</span></p>
+</div></section><section class="sec reveal" id="guard"><h2><span class="k">03</span><span class="zh">配置审计与断线保护</span><span class="en">Config audit and kill switch</span></h2><div>
+<ul class="list">
+<li><span class="zh">每份生成的配置先经过 <code>killswitch::audit</code>，再由服务内的 <code>sing-box check</code> 验证，通过后才启用。</span><span class="en">Every generated config passes <code>killswitch::audit</code> and then <code>sing-box check</code> inside the service before it is used.</span></li>
+<li><span class="zh">断线保护是 Windows 筛选平台（WFP）防火墙规则。</span><span class="en">The kill switch is built from Windows Filtering Platform (WFP) firewall rules.</span></li>
+<li><span class="zh">本地 <code>clash_api</code> 只绑定 <code>127.0.0.1</code>，用每次安装随机生成的 32 字节密钥，密钥存在 DPAPI。</span><span class="en">The local <code>clash_api</code> binds to <code>127.0.0.1</code> only, with a random 32-byte secret per install stored with DPAPI.</span></li>
+</ul>
+</div></section><section class="sec reveal" id="secrets"><h2><span class="k">04</span><span class="zh">凭据只在本机</span><span class="en">Secrets stay local</span></h2><div>
+<ul class="list">
+<li><span class="zh">订阅地址、上传令牌和代理凭据只保存在 Windows 凭据管理器 / DPAPI，不会以明文写进配置或日志。</span><span class="en">Subscription URLs, upload tokens and proxy credentials are kept only in Windows Credential Manager / DPAPI, never in plaintext configs or logs.</span></li>
+<li><span class="zh">拉取订阅强制 HTTPS，最多跟随 5 次 HTTPS 重定向，拒绝降级。</span><span class="en">Subscription fetches require HTTPS, follow at most 5 HTTPS redirects and refuse downgrades.</span></li>
+<li><span class="zh">诊断导出和问题反馈模板自动脱敏 URL、令牌、UUID 和密码。</span><span class="en">Diagnostic exports and issue templates redact URLs, tokens, UUIDs and passwords automatically.</span></li>
+</ul>
+</div></section><section class="sec reveal" id="supply"><h2><span class="k">05</span><span class="zh">签名更新与供应链</span><span class="en">Signed updates and supply chain</span></h2><div>
+<ul class="list">
+<li><span class="zh">应用内更新校验发布元数据的 Ed25519 签名，以及安装包的 SHA-256 和大小。</span><span class="en">In-app updates verify an Ed25519 signature over release metadata, plus the installer’s SHA-256 and size.</span></li>
+<li><span class="zh">安装前对文件加锁并再次校验，防止校验后被替换。</span><span class="en">Before installing, the file is locked and checked again so it cannot be swapped after the check.</span></li>
+<li><span class="zh">每个版本附 <code>SHA256SUMS.txt</code> 和 GitHub 构建出处证明，见<a href="download.html#verify">校验安装包</a>。</span><span class="en">Every release ships <code>SHA256SUMS.txt</code> and a GitHub build provenance attestation; see <a href="download.html#verify">Verify the installer</a>.</span></li>
+</ul>
+</div></section><section class="sec reveal" id="versions"><h2><span class="k">06</span><span class="zh">支持的版本</span><span class="en">Supported versions</span></h2><div>
+<table class="t"><thead><tr><th><span class="zh">版本</span><span class="en">Version</span></th><th><span class="zh">安全修复</span><span class="en">Security fixes</span></th></tr></thead><tbody>
+<tr><td><code>0.5.x</code></td><td><span class="zh">提供</span><span class="en">Yes</span></td></tr><tr><td><code>&lt; 0.5.0</code></td><td><span class="zh">不再提供</span><span class="en">No</span></td></tr></tbody></table>
+</div></section><section class="sec reveal" id="report"><h2><span class="k">07</span><span class="zh">报告漏洞</span><span class="en">Report a vulnerability</span></h2><div>
+<p><span class="zh">请<b>不要</b>在公开的 Issue 里报告安全漏洞，改用 GitHub 的私密漏洞报告。附上受影响的版本与 Windows 版本、问题描述和影响、最少的复现步骤，以及你想到的缓解办法。维护者会在 72 小时内确认收到。</span><span class="en">Please do <b>not</b> report security issues in public issues; use GitHub private vulnerability reporting instead. Include the affected version and Windows build, a description and impact, minimal steps to reproduce, and any mitigation you have in mind. Receipt is acknowledged within 72 hours.</span></p>
+<div class="btns"><a class="btn solid" href="https://github.com/ofwangzi/of-vpn/security/advisories/new" rel="noopener"><span class="zh">私密报告漏洞</span><span class="en">Report privately</span></a><a class="btn line" href="https://github.com/ofwangzi/of-vpn/blob/main/SECURITY.md" rel="noopener">SECURITY.md</a></div>
+</div></section></main>
+<footer class="foot">
+ <div class="brand"><a class="mark" href="./"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+  <p><span class="zh">面向 Windows 10 / 11 的安全优先代理客户端，基于 Tauri v2、Rust 与官方 sing-box 内核。</span><span class="en">A security-first proxy client for Windows 10 / 11, built on Tauri v2, Rust and the official sing-box core.</span></p></div>
+ <div><h4><span class="zh">产品</span><span class="en">Product</span></h4><ul>
+  <li><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a></li>
+  <li><a href="download.html"><span class="zh">下载</span><span class="en">Download</span></a></li>
+  <li><a data-demo href="demo/"><span class="zh">在浏览器体验界面</span><span class="en">Try the UI in your browser</span></a></li>
+  <li><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a></li></ul></div>
+ <div><h4><span class="zh">安全</span><span class="en">Security</span></h4><ul>
+  <li><a href="security.html"><span class="zh">安全模型</span><span class="en">Security model</span></a></li>
+  <li><a href="security.html#report"><span class="zh">报告漏洞</span><span class="en">Report a vulnerability</span></a></li>
+  <li><a href="download.html#verify"><span class="zh">校验安装包</span><span class="en">Verify the installer</span></a></li>
+  <li><a href="faq.html"><span class="zh">常见问题</span><span class="en">FAQ</span></a></li></ul></div>
+ <div><h4><span class="zh">项目</span><span class="en">Project</span></h4><ul>
+  <li><a href="https://github.com/ofwangzi/of-vpn" rel="noopener">GitHub</a></li>
+  <li><a href="https://github.com/ofwangzi/of-vpn/issues" rel="noopener"><span class="zh">问题反馈</span><span class="en">Issues</span></a></li>
+  <li><a href="https://github.com/ofwangzi/of-vpn/blob/main/LICENSE" rel="noopener">MIT License</a></li>
+  <li><a href="https://github.com/ofwangzi/of-vpn/blob/main/THIRD_PARTY_NOTICES.md" rel="noopener"><span class="zh">第三方声明</span><span class="en">Third-party notices</span></a></li></ul></div>
+ <p class="legal"><span class="zh">© 2026 ofwangzi · ofVPN 的源代码以 MIT 协议开源；随附的官方 sing-box 与规则集按 GPL-3.0-or-later 原样分发。ofVPN 是独立的第三方客户端，与 SagerNet、sing-box、Cloudflare 没有隶属关系。</span><span class="en">© 2026 ofwangzi · ofVPN’s source is released under the MIT License; the bundled official sing-box and rule sets are distributed unmodified under GPL-3.0-or-later. ofVPN is an independent third-party client, not affiliated with SagerNet, sing-box or Cloudflare.</span></p>
+</footer>
+<script src="assets/vendor/three.min.js"></script>
+<script src="assets/light.js"></script>
+<script src="assets/site.js"></script>
+</body>
+</html>
