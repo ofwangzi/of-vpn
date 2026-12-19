@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>下载 · ofVPN</title>
+<meta name="title-zh" content="下载 · ofVPN">
+<meta name="title-en" content="Download · ofVPN">
+<meta name="description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
+<meta name="theme-color" content="#0838d6">
+<meta property="og:title" content="Download · ofVPN">
+<meta property="og:description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
+<meta property="og:type" content="website">
+<link rel="icon" type="image/png" href="assets/icon.png">
+<link rel="apple-touch-icon" href="assets/icon@2x.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;900&amp;display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/site.css">
+<script>document.documentElement.classList.add('js');try{var l=localStorage.getItem('ofvpn-lang')||(/^zh/i.test(navigator.language||'')?'zh':'en');if(l==='en'){document.documentElement.classList.add('en');document.documentElement.lang='en'}}catch(e){}</script>
+</head>
+<body>
+<header class="top">
+ <a class="mark" href="./" aria-label="ofVPN"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+ <nav aria-label="站点"><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="download.html" aria-current="page"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a></nav>
+ <div class="tools">
+  <a class="tool" href="https://github.com/ofwangzi/of-vpn" aria-label="GitHub" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49l-.01-1.7c-2.78.62-3.37-1.38-3.37-1.38-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.4 9.4 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg></a>
+  <button class="tool" type="button" data-lang-toggle aria-label="切换语言 / Switch language"><span class="zh">EN</span><span class="en">中文</span></button>
+  <a class="get" href="download.html"><span class="zh">下载</span><span class="en">Download</span></a>
+  <button class="tool menu-btn" type="button" aria-expanded="false" aria-controls="sheet" aria-label="菜单 / Menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16M4 16h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+ </div>
+</header>
+<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-label="菜单 / Menu" tabindex="-1">
+ <button class="tool close" type="button" aria-label="关闭 / Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+ <a href="./"><span class="zh">首页</span><span class="en">Home</span></a><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="download.html" aria-current="page"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a><a href="https://github.com/ofwangzi/of-vpn" rel="noopener">GitHub</a>
+</div>
+<section class="page-hero"><canvas class="light" data-forms="0" data-morph="0" aria-hidden="true"></canvas>
+ <div class="in"><p class="eyebrow"><span class="zh">下载</span><span class="en">Download</span></p><h1><span class="zh">下载 ofVPN</span><span class="en">Download ofVPN</span></h1><p class="sub"><span class="zh">Windows 10 / 11，x64。安装包来自 GitHub Releases，附校验文件和构建出处证明。</span><span class="en">Windows 10 / 11, x64. Installers come from GitHub Releases with checksums and build provenance attestations.</span></p></div>
+</section><main class="body"><section class="sec reveal" id="get"><h2><span class="k">01</span><span class="zh">最新版本</span><span class="en">Latest version</span></h2><div>
+<div class="dl"><div class="card">
+<h3>ofVPN for Windows</h3>
+<p><span data-release="show" hidden>v<span data-release="version"></span> · <span data-release="date"></span> · <span data-release="size"></span> · </span>Windows 10 / 11 x64</p>
+<div class="btns"><a class="btn solid" data-release="exe" href="https://github.com/ofwangzi/of-vpn/releases/latest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="zh">下载安装包</span><span class="en">Download installer</span></a></div>
+<p class="meta"><span data-release="file">ofVPN_&lt;version&gt;_x64-setup.exe</span><br><a data-release="sums" href="https://github.com/ofwangzi/of-vpn/releases/latest">SHA256SUMS.txt</a> · <a href="https://github.com/ofwangzi/of-vpn/releases"><span class="zh">所有版本</span><span class="en">All releases</span></a></p>
+</div></div>
+<div class="note"><span class="zh"><b>首次安装时 Windows SmartScreen 可能会提示。</b>安装包目前还没有商业 Authenticode 代码签名证书；应用内更新用 Ed25519 签名保护，每个版本都附 <code>SHA256SUMS.txt</code> 和 GitHub 构建出处证明，可以先按下面的方法校验再安装。</span><span class="en"><b>Windows SmartScreen may warn on first install.</b> The installer does not carry a commercial Authenticode certificate yet; in-app updates are protected by Ed25519 signatures, and every release ships <code>SHA256SUMS.txt</code> and a GitHub build provenance attestation, so you can verify it first as shown below.</span></div>
+</div></section><section class="sec reveal" id="install"><h2><span class="k">02</span><span class="zh">安装</span><span class="en">Install</span></h2><div>
+<ol class="steps">
+<li><span class="zh">下载 <code>ofVPN_&lt;version&gt;_x64-setup.exe</code>。</span><span class="en">Download <code>ofVPN_&lt;version&gt;_x64-setup.exe</code>.</span></li>
+<li><span class="zh">运行安装程序。它会安装到 <code>Program Files\ofVPN</code>，并注册 <code>ofvpn-service</code> 服务。</span><span class="en">Run the installer. It installs into <code>Program Files\ofVPN</code> and registers the <code>ofvpn-service</code> service.</span></li>
+<li><span class="zh">打开 ofVPN，导入你的订阅链接或分享链接，然后连接。</span><span class="en">Open ofVPN, import your subscription URL or share links, and connect.</span></li>
+</ol>
+<p><span class="zh">之后的版本会在应用内提示更新，校验通过后安装。</span><span class="en">Later versions arrive as in-app updates and install after they pass verification.</span></p>
+</div></section><section class="sec reveal" id="requirements"><h2><span class="k">03</span><span class="zh">系统要求</span><span class="en">Requirements</span></h2><div>
+<table class="t"><tbody>
+<tr><th><span class="zh">系统</span><span class="en">System</span></th><td><span class="zh">Windows 10 / 11，仅 x64。建议 Windows 10 21H2 或更新；更早的版本没有正式测试过，窗口材质和防火墙行为可能不同。</span><span class="en">Windows 10 / 11, x64 only. Windows 10 21H2 or newer is recommended; older builds are untested and may differ in window materials and firewall behaviour.</span></td></tr>
+<tr><th><span class="zh">权限</span><span class="en">Rights</span></th><td><span class="zh">安装需要管理员权限。安装目录固定在 <code>Program Files\ofVPN</code>，因为系统服务必须从只有管理员能写入的目录运行。</span><span class="en">Installing needs administrator rights. The install folder is fixed at <code>Program Files\ofVPN</code> because the system service must run from a folder only administrators can write to.</span></td></tr>
+<tr><th>WebView2</th><td><span class="zh">Windows 11 自带；如果系统里没有，首次安装需要联网下载。暂不支持完全离线的首次安装。</span><span class="en">Built into Windows 11; if it is missing, the first install needs a network connection to fetch it. Fully offline first installs are not supported yet.</span></td></tr>
+<tr><th><span class="zh">屏幕</span><span class="en">Screen</span></th><td><span class="zh">最小窗口 980 × 640。</span><span class="en">Minimum window 980 × 640.</span></td></tr>
+</tbody></table>
+<p><span class="zh">Windows on ARM 和其他系统暂不支持，进展见 <a href="https://github.com/ofwangzi/of-vpn/issues">GitHub Issues</a>。</span><span class="en">Windows on ARM and other systems are not supported yet; follow progress in <a href="https://github.com/ofwangzi/of-vpn/issues">GitHub Issues</a>.</span></p>
+</div></section><section class="sec reveal" id="verify"><h2><span class="k">04</span><span class="zh">校验安装包</span><span class="en">Verify the installer</span></h2><div>
+<p><span class="zh">在 PowerShell 里算出安装包的 SHA-256，和同一版本的 <code>SHA256SUMS.txt</code> 对照：</span><span class="en">In PowerShell, compute the installer’s SHA-256 and compare it with <code>SHA256SUMS.txt</code> from the same release:</span></p>
+<pre><code>Get-FileHash .\ofVPN_&lt;version&gt;_x64-setup.exe -Algorithm SHA256</code></pre>
+<p><span class="zh">或者用 GitHub CLI 验证构建出处证明：</span><span class="en">Or check the build provenance attestation with the GitHub CLI:</span></p>
+<pre><code>gh attestation verify ofVPN_&lt;version&gt;_x64-setup.exe -R ofwangzi/of-vpn</code></pre>
+</div></section><section class="sec reveal" id="source"><h2><span class="k">05</span><span class="zh">从源码构建</span><span class="en">Build from source</span></h2><div>
+<p><span class="zh">需要 Windows 10 / 11 x64、Rust 稳定版、Node.js 和 npm，以及 WebView2。完整步骤在仓库的 README 里。</span><span class="en">You need Windows 10 / 11 x64, stable Rust, Node.js and npm, and WebView2. Full steps are in the repository README.</span></p>
+<div class="btns"><a class="btn line" href="https://github.com/ofwangzi/of-vpn#building-from-source" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49l-.01-1.7c-2.78.62-3.37-1.38-3.37-1.38-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.4 9.4 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg><span class="zh">构建说明</span><span class="en">Build guide</span></a></div>
+</div></section></main>
+<footer class="foot">
+ <div class="brand"><a class="mark" href="./"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+  <p><span class="zh">面向 Windows 10 / 11 的安全优先代理客户端，基于 Tauri v2、Rust 与官方 sing-box 内核。</span><span class="en">A security-first proxy client for Windows 10 / 11, built on Tauri v2, Rust and the official sing-box core.</span></p></div>
+ <div><h4><span class="zh">产品</span><span class="en">Product</span></h4><ul>
+  <li><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a></li>
+  <li><a href="download.html"><span class="zh">下载</span><span class="en">Download</span></a></li>
+  <li><a data-demo href="demo/"><span class="zh">在浏览器体验界面</span><span class="en">Try the UI in your browser</span></a></li>
+  <li><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a></li></ul></div>
+ <div><h4><span class="zh">安全</span><span class="en">Security</span></h4><ul>
+  <li><a href="security.html"><span class="zh">安全模型</span><span class="en">Security model</span></a></li>
+  <li><a href="security.html#report"><span class="zh">报告漏洞</span><span class="en">Report a vulnerability</span></a></li>
+  <li><a href="download.html#verify"><span class="zh">校验安装包</span><span class="en">Verify the installer</span></a></li>
+  <li><a href="faq.html"><span class="zh">常见问题</span><span class="en">FAQ</span></a></li></ul></div>
+ <div><h4><span class="zh">项目</span><span class="en">Project</span></h4><ul>
+  <li><a href="https://github.com/ofwangzi/of-vpn" rel="noopener">GitHub</a></li>
+  <li><a href="https://github.com/ofwangzi/of-vpn/issues" rel="noopener"><span class="zh">问题反馈</span><span class="en">Issues</span></a></li>
+  <li><a href="https://github.com/ofwangzi/of-vpn/blob/main/LICENSE" rel="noopener">MIT License</a></li>
+  <li><a href="https://github.com/ofwangzi/of-vpn/blob/main/THIRD_PARTY_NOTICES.md" rel="noopener"><span class="zh">第三方声明</span><span class="en">Third-party notices</span></a></li></ul></div>
+ <p class="legal"><span class="zh">© 2026 ofwangzi · ofVPN 的源代码以 MIT 协议开源；随附的官方 sing-box 与规则集按 GPL-3.0-or-later 原样分发。ofVPN 是独立的第三方客户端，与 SagerNet、sing-box、Cloudflare 没有隶属关系。</span><span class="en">© 2026 ofwangzi · ofVPN’s source is released under the MIT License; the bundled official sing-box and rule sets are distributed unmodified under GPL-3.0-or-later. ofVPN is an independent third-party client, not affiliated with SagerNet, sing-box or Cloudflare.</span></p>
+</footer>
+<script src="assets/vendor/three.min.js"></script>
+<script src="assets/light.js"></script>
+<script src="assets/site.js"></script>
+</body>
+</html>

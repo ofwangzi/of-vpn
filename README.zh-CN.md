@@ -8,11 +8,12 @@
 
 [![CI](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml/badge.svg)](https://github.com/ofwangzi/of-vpn/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ofwangzi/of-vpn?sort=semver)](https://github.com/ofwangzi/of-vpn/releases)
-[![在线体验](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/)
+[![在线体验](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/demo/)
+[![官网](https://img.shields.io/badge/%E5%AE%98%E7%BD%91-ofwangzi.github.io%2Fof--vpn-1150F0.svg)](https://ofwangzi.github.io/of-vpn/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#安装使用)
 
-**[点击直接在浏览器体验交互式 UI 演示](https://ofwangzi.github.io/of-vpn/)** *（内置示例数据，无需安装 — 支持实时切换 Apple Liquid Glass / Windows 11 Fluent 2 双外观、浅/深色主题、中/英双语及主窗/托盘/引导页视图）*
+**[点击直接在浏览器体验交互式 UI 演示](https://ofwangzi.github.io/of-vpn/demo/)** *（内置示例数据，无需安装 — 支持实时切换 Apple Liquid Glass / Windows 11 Fluent 2 双外观、浅/深色主题、中/英双语及主窗/托盘/引导页视图）*
 
 </div>
 
@@ -139,7 +140,7 @@ npm run build
 
 ### 浏览器原型预览与 GitHub Pages 在线演示（Mock 后端）
 
-无需安装 Windows 服务，即可在浏览器中直接预览和调试界面（同一套 Mock 构建由 `.github/workflows/pages.yml` 在 `main` 分支更新后自动发布至 [GitHub Pages 在线演示](https://ofwangzi.github.io/of-vpn/)）：
+无需安装 Windows 服务，即可在浏览器中直接预览和调试界面（同一套 Mock 构建由 `.github/workflows/pages.yml` 在 `main` 分支更新后自动发布至 [GitHub Pages 在线演示](https://ofwangzi.github.io/of-vpn/demo/)）：
 
 ```bash
 cd ui
