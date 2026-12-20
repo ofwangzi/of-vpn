@@ -4,25 +4,25 @@
 <meta charset="utf-8">
 
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>ofVPN · 安全优先的 Windows 代理客户端</title>
-<meta name="title-zh" content="ofVPN · 安全优先的 Windows 代理客户端">
-<meta name="title-en" content="ofVPN · A security-first proxy client for Windows">
-<meta name="description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
-<meta name="theme-color" content="#0838d6">
-<meta property="og:title" content="ofVPN · A security-first proxy client for Windows">
-<meta property="og:description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
+<title>ofVPN · 每个应用走哪条路，由你决定</title>
+<meta name="title-zh" content="ofVPN · 每个应用走哪条路，由你决定">
+<meta name="title-en" content="ofVPN · Every app takes the route you choose">
+<meta name="description" content="ofVPN：面向 Windows 10/11 的代理客户端。按规则决定每个应用走哪条线路、哪些直连；界面与系统服务权限分离，内置官方 sing-box 内核，WFP 断线保护，开源 MIT。">
+<meta name="theme-color" content="#121418">
+<meta property="og:title" content="ofVPN · Every app takes the route you choose">
+<meta property="og:description" content="ofVPN：面向 Windows 10/11 的代理客户端。按规则决定每个应用走哪条线路、哪些直连；界面与系统服务权限分离，内置官方 sing-box 内核，WFP 断线保护，开源 MIT。">
 <meta property="og:type" content="website">
 <link rel="icon" type="image/png" href="assets/icon.png">
 <link rel="apple-touch-icon" href="assets/icon@2x.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;900&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
 <link rel="stylesheet" href="assets/site.css">
 <script>document.documentElement.classList.add('js');try{var l=localStorage.getItem('ofvpn-lang')||(/^zh/i.test(navigator.language||'')?'zh':'en');if(l==='en'){document.documentElement.classList.add('en');document.documentElement.lang='en'}}catch(e){}</script>
 </head>
 <body class="home">
 <header class="top">
- <a class="mark" href="./" aria-label="ofVPN"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+ <a class="mark" href="./" aria-label="ofVPN"><img src="assets/icon.png" alt="" width="24" height="24"><span>ofVPN</span></a>
  <nav aria-label="站点"><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="docs.html"><span class="zh">文档</span><span class="en">Docs</span></a><a href="download.html"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a></nav>
  <div class="tools">
   <a class="tool" href="https://github.com/ofwangzi/of-vpn" aria-label="GitHub" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49l-.01-1.7c-2.78.62-3.37-1.38-3.37-1.38-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.4 9.4 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg></a>
@@ -35,62 +35,29 @@
  <button class="tool close" type="button" aria-label="关闭 / Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
  <a href="./" aria-current="page"><span class="zh">首页</span><span class="en">Home</span></a><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="docs.html"><span class="zh">文档</span><span class="en">Docs</span></a><a href="download.html"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a><a href="https://github.com/ofwangzi/of-vpn" rel="noopener">GitHub</a>
 </div>
-<canvas class="light" data-forms="0,1,2,3,4" aria-hidden="true"></canvas>
 <main>
-<section class="chap hero" data-m="0" id="hero">
- <div class="t">
-  <h1>ofVPN</h1>
-  <p class="lede"><span class="zh">安全优先的 Windows 代理客户端</span><span class="en">A security-first proxy client for Windows</span></p>
-  <p class="n"><span class="zh">界面和系统服务分开运行，内核用官方原版 sing-box，断线时由 Windows 防火墙拦住流量。订阅和凭据只留在你的电脑上。</span><span class="en">The app and the system service run apart, the core is the official sing-box, and when the line drops the Windows firewall holds traffic back. Subscriptions and credentials stay on your PC.</span></p>
-  <div class="btns"><a class="btn solid" href="download.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="zh">下载 Windows 版</span><span class="en">Download for Windows</span></a><a class="btn line" data-demo href="demo/"><span class="zh">在浏览器里试试界面</span><span class="en">Try the UI in your browser</span></a></div>
-  <ul class="facts"><li>Windows 10 / 11 · x64</li><li><span class="zh">开源 · MIT</span><span class="en">Open source · MIT</span></li><li>sing-box 1.14.7</li></ul>
-  <p class="n" style="font-size:14px;color:var(--faint)"><span class="zh">往下滑，这团光会变成它守护的东西。手指划过会拨开光，轻点会泛起涟漪。</span><span class="en">Scroll on and the light becomes what it guards. Drag to part it, tap for a ripple.</span></p>
+<section class="story" data-story>
+ <div class="stage" data-step="0">
+  <svg class="map" data-map aria-hidden="true"></svg>
+  <div class="copy"><section class="step on" data-s="0"><p class="num">WINDOWS 10 / 11 · x64</p><h1><span class="zh"><span class="nw">每个应用</span><span class="nw">走哪条路，</span><br><span class="nw">由你决定。</span></span><span class="en"><span class="nw">Every app takes </span><span class="nw">the route</span><br><span class="nw">you choose.</span></span></h1><p class="p"><span class="zh">ofVPN 是 Windows 上的代理客户端。它按规则把你的流量分开：该走线路的走线路，该直连的直连。</span><span class="en">ofVPN is a proxy client for Windows. It splits your traffic by rule: what should go through a line does, and what should go direct goes direct.</span></p><p class="hint"><span class="zh">往下滑，一条一条看</span><span class="en">Scroll to follow each line</span> <i>↓</i></p></section><section class="step" data-s="1"><p class="num"><b>01</b> / 05</p><h2><span class="zh">Chrome 走美国。</span><span class="en">Chrome goes via the US.</span></h2><p class="p"><span class="zh">按<b>进程名</b>写一条规则，这个应用的流量就交给你指定的线路或策略组。</span><span class="en">Write a rule by <b>process name</b>, and that app’s traffic goes to the line or policy group you pick.</span></p></section><section class="step" data-s="2"><p class="num"><b>02</b> / 05</p><h2><span class="zh">VS Code 走日本。</span><span class="en">VS Code goes via Japan.</span></h2><p class="p"><span class="zh">规则也能按<b>域名、域名后缀、IP 网段</b>来写。从上往下匹配，先命中先生效，最多 500 条。</span><span class="en">Rules can also match a <b>domain, domain suffix or IP range</b>. They are checked top to bottom and the first match wins, up to 500 rules.</span></p></section><section class="step" data-s="3"><p class="num"><b>03</b> / 05</p><h2><span class="zh">国内的，直连。</span><span class="en">China traffic goes direct.</span></h2><p class="p"><span class="zh">「国内直连」默认开启，国内网站和国内 IP <b>直接访问</b>，不绕远路。</span><span class="en">Bypass China Mainland is on by default, so sites and IPs in mainland China are <b>reached directly</b>, with no detour.</span></p></section><section class="step" data-s="4"><p class="num"><b>04</b> / 05</p><h2><span class="zh">走错了，当场改。</span><span class="en">Wrong route? Fix it on the spot.</span></h2><p class="p"><span class="zh">「分流 › 应用连接」每 2 秒刷新。点一条连接旁的「分流」，规则<b>加到最前面，立即生效</b>。</span><span class="en">Routing › Connections refreshes every 2 seconds. Tap Route next to a connection and the rule is <b>added at the top and takes effect at once</b>.</span></p></section><section class="step" data-s="5"><p class="num"><b>05</b> / 05</p><h2><span class="zh">线路断了，不偷偷直连。</span><span class="en">Lines down? Nothing leaks out.</span></h2><p class="p"><span class="zh">所有线路都断开时，其余流量<b>直接阻断</b>，不会回落直连。按规则直连的照常。</span><span class="en">When every line is down, the rest of your traffic is <b>blocked</b> rather than sent direct. Traffic your rules send direct carries on.</span></p></section></div>
  </div>
 </section>
-<section class="chap apart" data-m="1" id="apart">
- <div class="t">
-  <div class="v zh"><h2>分离</h2><p class="q">界面不提权，权限只给服务</p></div><div class="v en"><h2>Apart</h2><p class="q">The app never asks for admin. Only the service holds it.</p></div>
-  <p class="n"><span class="zh">你点开的界面以普通用户权限运行，启动时不弹 UAC。只有 <code>ofvpn-service</code> 作为 LocalSystem 服务管理虚拟网卡和防火墙；两者之间只有一条命名管道，只对 SYSTEM 和安装它的用户开放。</span><span class="en">The window you open runs as a standard user, with no UAC prompt on launch. Only <code>ofvpn-service</code> runs as a LocalSystem service to manage the TUN adapter and the firewall; between them is one named pipe, open only to SYSTEM and the user who installed it.</span></p>
-  <ul class="tag"><li>\\.\pipe\ofvpn-core</li><li>LocalSystem</li><li>Tauri v2</li></ul>
-  <a class="more" href="security.html#apart"><span class="zh">看完整的权限设计</span><span class="en">See the full privilege design</span></a>
- </div>
+<section class="xfer reveal">
+ <p class="eyebrow"><span class="zh">换乘</span><span class="en">Also on the line</span></p>
+ <h2><span class="zh">线路之外，还有三件事守着。</span><span class="en">Beyond routing, three things stand guard.</span></h2>
+ <ul><li><a href="security.html#apart"><span class="dot"></span><h3><span class="zh">权限分离</span><span class="en">Privilege separation</span></h3><p><span class="zh">界面以普通用户权限运行，不弹 UAC；只有 <code>ofvpn-service</code> 系统服务管理虚拟网卡和防火墙。</span><span class="en">The app runs as a standard user with no UAC prompt; only the <code>ofvpn-service</code> system service manages the TUN adapter and the firewall.</span></p><span class="go"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13m0 0-5-5m5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a></li><li><a href="security.html#core"><span class="dot"></span><h3><span class="zh">原版内核</span><span class="en">Official core</span></h3><p><span class="zh">内置官方 sing-box 1.14.7，不做修改。版本和 SHA-256 锁定，每次启动前重新校验。</span><span class="en">Bundles the official sing-box 1.14.7, unmodified. Its version and SHA-256 are locked and checked again before every launch.</span></p><span class="go"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13m0 0-5-5m5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a></li><li><a href="security.html#guard"><span class="dot"></span><h3><span class="zh">断线保护</span><span class="en">Kill switch</span></h3><p><span class="zh">断线保护用 Windows 筛选平台（WFP）防火墙规则。订阅和凭据只存在 Windows 凭据管理器 / DPAPI。</span><span class="en">The kill switch is built on Windows Filtering Platform (WFP) rules. Subscriptions and credentials stay in Windows Credential Manager / DPAPI.</span></p><span class="go"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13m0 0-5-5m5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></a></li></ul>
 </section>
-<section class="chap core" data-m="2" id="core">
- <div class="t">
-  <div class="v zh"><h2>原版</h2><p class="q">官方内核，一字不改，每次都校验</p></div><div class="v en"><h2>Untouched</h2><p class="q">The official core, unmodified, checked every time.</p></div>
-  <p class="n"><span class="zh">内置官方 SagerNet/sing-box 1.14.7，不做修改。版本和 SHA-256 锁在 <code>scripts/assets.lock</code>，构建时和每次启动内核前都会重新校验，哈希对不上就拒绝运行。</span><span class="en">ofVPN bundles the official SagerNet/sing-box 1.14.7, unmodified. Its version and SHA-256 are locked in <code>scripts/assets.lock</code> and checked again at build time and before every launch; a binary whose hash does not match is refused.</span></p>
-  <ul class="tag"><li>sing-box 1.14.7</li><li>SHA-256</li><li>assets.lock</li></ul>
-  <a class="more" href="security.html#core"><span class="zh">内核如何被锁定</span><span class="en">How the core is pinned</span></a>
- </div>
-</section>
-<section class="chap guard" data-m="3" id="guard">
- <div class="t">
-  <div class="v zh"><h2>守护</h2><p class="q">断线的时候，由防火墙拦住流量</p></div><div class="v en"><h2>Held</h2><p class="q">When the line drops, the firewall holds traffic back.</p></div>
-  <p class="n"><span class="zh">断线保护用的是 Windows 筛选平台（WFP）的防火墙规则，连接前还会检查其他虚拟网卡和系统代理有没有冲突。订阅、令牌和代理凭据只存在 Windows 凭据管理器 / DPAPI 里，导出诊断时自动脱敏。</span><span class="en">The kill switch is a set of Windows Filtering Platform (WFP) firewall rules, and before connecting ofVPN checks for other TUN adapters or system proxies that would conflict. Subscriptions, tokens and proxy credentials live only in Windows Credential Manager / DPAPI, and diagnostic exports are redacted automatically.</span></p>
-  <ul class="tag"><li><span class="zh">WFP 断线保护</span><span class="en">WFP kill switch</span></li><li>DPAPI</li><li><span class="zh">凭据管理器</span><span class="en">Credential Manager</span></li></ul>
-  <a class="more" href="security.html#guard"><span class="zh">断线保护与凭据</span><span class="en">Kill switch and secrets</span></a>
- </div>
-</section>
-<section class="chap route" data-m="4" id="route">
- <div class="t">
-  <div class="v zh"><h2>通路</h2><p class="q">线路坏了，换线之前先确认</p></div><div class="v en"><h2>Routes</h2><p class="q">When a line fails, the switch is confirmed first.</p></div>
-  <p class="n"><span class="zh">支持 VLESS、Hysteria2、VMess、Trojan、Shadowsocks、TUIC，可以导入分享链接或 Clash / mihomo 订阅。用虚拟网卡、系统代理或两者一起接管；策略组按顺序回退并跨 IP 确认，开机只重连上次成功的线路，不会悄悄换线。</span><span class="en">VLESS, Hysteria2, VMess, Trojan, Shadowsocks and TUIC, from share links or Clash / mihomo subscriptions. Take over traffic with TUN, the system proxy, or both; policy groups fail over in order with a cross-IP check, and startup reconnects only to the last line that worked, never switching silently.</span></p>
-  <ul class="tag"><li>TUN</li><li><span class="zh">系统代理</span><span class="en">System proxy</span></li><li><span class="zh">策略组</span><span class="en">Policy groups</span></li><li><span class="zh">Cloudflare 优选 IP</span><span class="en">Cloudflare IPs</span></li></ul>
-  <a class="more" href="features.html"><span class="zh">全部特性</span><span class="en">All features</span></a>
- </div>
-</section>
-<section class="chap begin last" data-m="5" id="begin">
- <div class="t">
-  <div class="v zh"><h2>开始</h2><p class="q">下载，导入你的订阅，连接</p></div><div class="v en"><h2>Begin</h2><p class="q">Download, import your subscription, connect.</p></div>
-  <p class="n"><span class="zh">ofVPN 是客户端，不附带线路；你需要自己的订阅链接或节点分享链接。</span><span class="en">ofVPN is a client and does not come with servers; you bring your own subscription or share links.</span></p>
-  <div class="btns"><a class="btn solid" data-release="exe" href="https://github.com/ofwangzi/of-vpn/releases/latest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="zh">下载安装包</span><span class="en">Download installer</span></a><a class="btn line" href="download.html"><span class="zh">安装说明与校验</span><span class="en">Install and verify</span></a></div>
-  <a class="more" href="docs.html"><span class="zh">读使用文档：从导入订阅到分流规则</span><span class="en">Read the user guide: from importing a subscription to routing rules</span></a>
-  <p class="ver"><span data-release="show" hidden>v<span data-release="version"></span> · <span data-release="date"></span> · </span>Windows 10 / 11 x64</p>
- </div>
+<section class="end reveal">
+ <div class="ray" aria-hidden="true"></div>
+ <h2><span class="zh">把路线交给你自己。</span><span class="en">Take the routes into your own hands.</span></h2>
+ <p class="p"><span class="zh">ofVPN 是客户端，不附带线路：导入你自己的订阅或分享链接就能用。开源免费，MIT 协议。</span><span class="en">ofVPN is a client and comes without servers: import your own subscription or share links. Free and open source under MIT.</span></p>
+ <div class="btns"><a class="btn solid" data-release="exe" href="https://github.com/ofwangzi/of-vpn/releases/latest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="zh">下载 Windows 版</span><span class="en">Download for Windows</span></a><a class="btn line" data-demo href="demo/"><span class="zh">在浏览器里试试界面</span><span class="en">Try the UI in your browser</span></a></div>
+ <p class="ver"><span data-release="show" hidden>v<span data-release="version"></span> · <span data-release="date"></span> · <span data-release="size"></span> · </span>Windows 10 / 11 x64</p>
+ <a class="more" href="docs.html"><span class="zh">读使用文档：从导入订阅到分流规则</span><span class="en">Read the user guide: from importing a subscription to routing rules</span></a>
 </section>
 </main>
 <footer class="foot">
- <div class="brand"><a class="mark" href="./"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+ <div class="brand"><a class="mark" href="./"><img src="assets/icon.png" alt="" width="24" height="24"><span>ofVPN</span></a>
   <p><span class="zh">面向 Windows 10 / 11 的安全优先代理客户端，基于 Tauri v2、Rust 与官方 sing-box 内核。</span><span class="en">A security-first proxy client for Windows 10 / 11, built on Tauri v2, Rust and the official sing-box core.</span></p></div>
  <div><h4><span class="zh">产品</span><span class="en">Product</span></h4><ul>
   <li><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a></li>
@@ -110,8 +77,6 @@
   <li><a href="https://github.com/ofwangzi/of-vpn/blob/main/THIRD_PARTY_NOTICES.md" rel="noopener"><span class="zh">第三方声明</span><span class="en">Third-party notices</span></a></li></ul></div>
  <p class="legal"><span class="zh">© 2026 ofwangzi · ofVPN 的源代码以 MIT 协议开源；随附的官方 sing-box 与规则集按 GPL-3.0-or-later 原样分发。ofVPN 是独立的第三方客户端，与 SagerNet、sing-box、Cloudflare 没有隶属关系。</span><span class="en">© 2026 ofwangzi · ofVPN’s source is released under the MIT License; the bundled official sing-box and rule sets are distributed unmodified under GPL-3.0-or-later. ofVPN is an independent third-party client, not affiliated with SagerNet, sing-box or Cloudflare.</span></p>
 </footer>
-<script src="assets/vendor/three.min.js"></script>
-<script src="assets/light.js"></script>
 <script src="assets/site.js"></script>
 </body>
 </html>

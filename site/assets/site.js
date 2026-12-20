@@ -1,4 +1,4 @@
-/* ofVPN site behaviour: language, header, menu, latest release, changelog, light. MIT License, part of ofVPN. */
+/* ofVPN site behaviour: language, header, menu, latest release, changelog, route map. MIT License, part of ofVPN. */
 (function () {
   const REPO = 'ofwangzi/of-vpn';
   const root = document.documentElement;
@@ -11,6 +11,7 @@
     const t = v ? v.getAttribute('data-title-' + (l === 'en' ? 'en' : 'zh')) : (document.querySelector('meta[name="title-' + (l === 'en' ? 'en' : 'zh') + '"]') || {}).content;
     if (t) document.title = t;
     if (save) try { localStorage.setItem('ofvpn-lang', l); } catch (e) {}
+    if (window.__ofvpnMap) window.__ofvpnMap();
   }
   let lang;
   try { lang = localStorage.getItem('ofvpn-lang'); } catch (e) {}
@@ -22,7 +23,7 @@
 
   /* header turns solid once the page moves */
   const top = document.querySelector('.top');
-  const solid = () => top && top.classList.toggle('solid', scrollY > 24 && !document.body.classList.contains('home'));
+  const solid = () => top && top.classList.toggle('solid', scrollY > 24);
   addEventListener('scroll', solid, { passive: true }); solid();
 
   /* small-screen menu */
@@ -114,37 +115,117 @@
     document.querySelectorAll('.reveal').forEach(el => io.observe(el));
   } else document.querySelectorAll('.reveal').forEach(el => el.classList.add('on'));
 
-  /* the light: one canvas per page, or one per view in the single-page preview */
-  function startLight(cv) {
-    if (!cv || cv.dataset.started || !window.runLight) return;
-    cv.dataset.started = '1';
-    const forms = (cv.dataset.forms || '0,1,2,3,4').split(',').map(Number);
-    if (cv.dataset.place !== 'side' && !cv.hasAttribute('data-morph')) {
-      const scope = cv.closest('[data-view]') || document;
-      const secs = [...scope.querySelectorAll('.chap[data-m]')];
-      let target = 0;
-      const read = () => {
-        if (!secs.length || !secs[0].getClientRects().length) return;
-        const mid = scrollY + innerHeight * .5;
-        const c = secs.map(s => { const r = s.getBoundingClientRect(); return scrollY + r.top + r.height * .5; });
-        let m = 0;
-        if (mid >= c[c.length - 1]) m = c.length - 1;
-        else for (let i = 0; i < c.length - 1; i++) if (mid >= c[i] && mid < c[i + 1]) {
-          const t = (mid - c[i]) / (c[i + 1] - c[i]);
-          const k = Math.max(0, Math.min(1, (t - .22) / .56));
-          m = i + k * k * (3 - 2 * k); break;
-        }
-        target = m;
-      };
-      addEventListener('scroll', read, { passive: true }); addEventListener('resize', read); read();
-      // past the last chapter the light steps back so the footer reads cleanly
-      const foot = document.querySelector('footer.foot');
-      const fade = () => { if (!foot) return 1; const r = foot.getBoundingClientRect(); return Math.max(.35, Math.min(1, (r.top - innerHeight * .25) / (innerHeight * .5))); };
-      runLight({ canvas: cv, place: 'home', forms, morph: () => target, fade });
-    } else {
-      const m = Number(cv.dataset.morph || forms[0]);
-      runLight({ canvas: cv, place: 'side', forms, morph: () => m });
+  /* home: the route map. Four apps, one ofVPN station, four exits; scrolling lights one line at a time. */
+  const NS = 'http://www.w3.org/2000/svg';
+  const APPS = [['Chrome', 'Chrome', 'chrome.exe'], ['VS Code', 'VS Code', 'Code.exe'], ['系统服务', 'System', 'svchost.exe'], ['Edge', 'Edge', 'msedge.exe']];
+  const EXITS = [['美国', 'US', '走线路', 'via line'], ['日本', 'Japan', '走线路', 'via line'], ['直连', 'Direct', '不走线路', 'no line', 1], ['新加坡', 'Singapore', '走线路', 'via line']];
+  function mk(t, a, p) { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); p.appendChild(e); return e; }
+  function tx(p, x, y, cls, s, anchor) { const t = mk('text', { x, y, class: cls, 'text-anchor': anchor || 'start' }, p); t.textContent = s; return t; }
+  function rounded(pts, r) {
+    let d = 'M' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+      const l1 = Math.hypot(b[0] - a[0], b[1] - a[1]), l2 = Math.hypot(c[0] - b[0], c[1] - b[1]);
+      const rr = Math.min(r, l1 / 2, l2 / 2);
+      const p1 = [b[0] + (a[0] - b[0]) * rr / l1, b[1] + (a[1] - b[1]) * rr / l1], p2 = [b[0] + (c[0] - b[0]) * rr / l2, b[1] + (c[1] - b[1]) * rr / l2];
+      d += ' L' + p1[0].toFixed(1) + ' ' + p1[1].toFixed(1) + ' Q' + b[0].toFixed(1) + ' ' + b[1].toFixed(1) + ' ' + p2[0].toFixed(1) + ' ' + p2[1].toFixed(1);
     }
+    const z = pts[pts.length - 1]; return d + ' L' + z[0].toFixed(1) + ' ' + z[1].toFixed(1);
+  }
+  function drawMap(svg) {
+    const stage = svg.closest('.stage');
+    if (!stage || !stage.getClientRects().length) return;
+    const en = root.classList.contains('en');
+    const W = stage.clientWidth, H = stage.clientHeight;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    const land = W >= 900 && W >= H;
+    let s0, s1, t0, t1, P;
+    if (land) { s0 = W * .06; s1 = W * .94; t0 = H * .58; t1 = H * .92; P = (s, t) => [s, t]; }
+    else { s0 = H * .43; s1 = H * .9; t0 = W * .12; t1 = W * .88; P = (s, t) => [t, s]; }
+    const gap = land ? 12 : 9, C = (s0 + s1) / 2 + (land ? W * .06 : 0), half = land ? 54 : 26, r = land ? 26 : 18, k = land ? 40 : 16;
+    const tC = (t0 + t1) / 2, ts = [0, 1, 2, 3].map(i => t0 + (t1 - t0) * i / 3);
+    stage.style.setProperty('--ln', (land ? 21 : 15) + 'px'); stage.style.setProperty('--ls', (land ? 11.5 : 10) + 'px');
+    const defs = mk('defs', {}, svg);
+    const A0 = P(s0, 0), A1 = P(s1, 0);
+    const g = mk('linearGradient', { id: 'ofvpn-grad', gradientUnits: 'userSpaceOnUse', x1: A0[0], y1: A0[1], x2: A1[0], y2: A1[1] }, defs);
+    mk('stop', { offset: '0', 'stop-color': '#53d9d9' }, g); mk('stop', { offset: '1', 'stop-color': '#3fb0f8' }, g);
+    const gL = mk('g', {}, svg), gT = mk('g', {}, svg), gO = mk('g', {}, svg);
+    for (let i = 0; i < 4; i++) {
+      const tA = ts[i], tB = tC + (i - 1.5) * gap, dI = Math.abs(tB - tA), a = C - half, b = C + half;
+      const din = Math.min(dI, (a - s0) * .8), dout = Math.min(dI, (s1 - b) * .8);
+      const inPts = [P(s0, tA), P(a - din - k, tA), P(a - k, tB), P(C, tB)];
+      const outPts = [P(C, tB), P(b + k, tB), P(b + dout + k, tA), P(s1, tA)];
+      const direct = !!EXITS[i][4], col = direct ? '#f2f0ea' : 'url(#ofvpn-grad)';
+      const G = mk('g', { class: 'ln' + (direct ? ' direct' : ''), 'data-i': i }, gL);
+      [['in', inPts], ['out', outPts]].forEach(([cl, pts]) => {
+        const sg = mk('g', { class: cl }, G), d = rounded(pts, r);
+        mk('path', { d, class: 'h1', stroke: col }, sg); mk('path', { d, class: 'h2', stroke: col }, sg);
+        mk('path', { d, class: 'body', stroke: col }, sg); mk('path', { d, class: 'core' }, sg);
+      });
+      const full = rounded(inPts.concat(outPts.slice(1)), r);
+      ['pulse wide', 'pulse'].forEach(cl => {
+        const pu = mk('path', { d: full, class: cl, pathLength: 1000 }, G);
+        pu.style.animationDelay = (-i * 1.1) + 's'; pu.style.animationDuration = (4 + i * .35) + 's';
+        if (direct) pu.style.stroke = '#f2f0ea';
+      });
+      const A = P(s0, tA), E = P(s1, tA);
+      mk('circle', { cx: A[0], cy: A[1], r: 5, class: 'term' }, gL); mk('circle', { cx: E[0], cy: E[1], r: 5, class: 'term' }, gL);
+      const la = mk('g', { class: 'lab', 'data-i': i }, gT), le = mk('g', { class: 'lab exit' + (direct ? ' direct' : ''), 'data-i': i }, gT);
+      const an = en ? APPS[i][1] : APPS[i][0], xn = en ? EXITS[i][1] : EXITS[i][0], xs = en ? EXITS[i][3] : EXITS[i][2];
+      if (land) {
+        tx(la, A[0], A[1] - 30, 'n', an); tx(la, A[0], A[1] - 13, 's', APPS[i][2]);
+        tx(le, E[0], E[1] - 30, 'n', xn, 'end'); tx(le, E[0], E[1] - 13, 's', xs, 'end');
+      } else {
+        tx(la, A[0], A[1] - 30, 'n', an, 'middle'); tx(la, A[0], A[1] - 14, 's', APPS[i][2], 'middle');
+        tx(le, E[0], E[1] + 28, 'n', xn, 'middle'); tx(le, E[0], E[1] + 44, 's', xs, 'middle');
+      }
+    }
+    const st = mk('g', { class: 'station' }, gO), span = gap * 3 + 16, len = half * 2, c = P(C, tC);
+    const w = land ? len : span, h = land ? span : len;
+    mk('rect', { x: c[0] - w / 2, y: c[1] - h / 2, width: w, height: h, rx: Math.min(w, h) / 2 }, st);
+    const sub = en ? 'routes by rule' : '按规则分流';
+    if (land) { tx(st, c[0], c[1] - h / 2 - 16, '', 'ofVPN', 'middle'); tx(st, c[0], c[1] + h / 2 + 24, 'sub', sub, 'middle'); }
+    else { tx(st, c[0] + w / 2 + 12, c[1] - 2, '', 'ofVPN'); tx(st, c[0] + w / 2 + 12, c[1] + 14, 'sub', sub); }
+    const sp = mk('g', { class: 'stop' }, gO), blocked = en ? 'BLOCKED' : '阻断';
+    for (let j = 0; j < 4; j++) {
+      if (EXITS[j][4]) continue;
+      const m = P(C + half + (land ? 22 : 12), tC + (j - 1.5) * gap);
+      mk('line', { x1: m[0] - (land ? 0 : 6), y1: m[1] - (land ? 6 : 0), x2: m[0] + (land ? 0 : 6), y2: m[1] + (land ? 6 : 0) }, sp);
+    }
+    if (land) { const mm = P(C + half + 22, tC - gap * 1.5 - 18); tx(sp, mm[0], mm[1] - 6, '', blocked, 'middle'); }
+    else tx(sp, tC - gap * 1.5 - 16, C + half + 16, '', blocked, 'end');
+  }
+  function startStory(story) {
+    if (!story || story.dataset.started) return;
+    story.dataset.started = '1';
+    const svg = story.querySelector('[data-map]'), stage = story.querySelector('.stage'), steps = [...story.querySelectorAll('.step')];
+    let cur = -1;
+    const read = () => {
+      if (!story.getClientRects().length) return;
+      const r = story.getBoundingClientRect(), total = story.offsetHeight - innerHeight;
+      const p = Math.min(1, Math.max(0, -r.top / total)), n = Math.min(5, Math.floor(p * 6.2));
+      if (n !== cur) { cur = n; stage.dataset.step = n; steps.forEach(s => s.classList.toggle('on', +s.dataset.s === n)); }
+    };
+    const redraw = () => drawMap(svg);
+    let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(redraw, 120); });
+    addEventListener('scroll', read, { passive: true });
+    const prev = window.__ofvpnMap; window.__ofvpnMap = () => { prev && prev(); redraw(); };
+    story.__redraw = redraw;
+    redraw(); read();
+  }
+
+  /* inner pages: the station of the section you are reading glows */
+  function startRail(scope) {
+    const secs = [...scope.querySelectorAll('.body > .sec')];
+    if (!secs.length || scope.__rail) return;
+    scope.__rail = 1;
+    const spy = () => {
+      if (!secs[0].getClientRects().length) return;
+      const y = innerHeight * .35; let here = secs[0];
+      for (const s of secs) if (s.getBoundingClientRect().top <= y) here = s;
+      secs.forEach(s => s.classList.toggle('here', s === here));
+    };
+    addEventListener('scroll', spy, { passive: true }); addEventListener('resize', spy); spy();
   }
 
   if (document.body.hasAttribute('data-spa')) {
@@ -156,14 +237,17 @@
       let view = views.find(v => v.dataset.view === h), target = null;
       if (!view) { target = document.getElementById(h); view = (target && target.closest('[data-view]')) || views[0]; }
       views.forEach(v => { v.hidden = v !== view; });
-      document.body.classList.toggle('home', view.dataset.view === 'home');
+      const isHome = view.dataset.view === 'home';
+      document.body.classList.toggle('home', isHome); document.body.classList.toggle('page', !isHome);
       navLinks.forEach(a => { if (a.getAttribute('href') === '#' + view.dataset.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
       setLang(lang);
-      startLight(view.querySelector('canvas.light'));
+      const story = view.querySelector('[data-story]');
+      if (story) { startStory(story); story.__redraw && story.__redraw(); }
+      startRail(view);
       if (target) target.scrollIntoView(); else scrollTo(0, 0);
       solid();
     }
     addEventListener('hashchange', route);
     route();
-  } else startLight(document.querySelector('canvas.light'));
+  } else { startStory(document.querySelector('[data-story]')); startRail(document); }
 })();

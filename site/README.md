@@ -14,12 +14,16 @@ Plain HTML, CSS and JavaScript, no build step. Every page carries both languages
 saved choice or browser language. The shared header and footer are repeated in each page,
 so change them in every file.
 
-- `assets/light.js` draws the white light that takes five forms: ring, binary pair, crystal,
-  cage and tunnel. The home page morphs through them on scroll; each inner page shows one.
-- `assets/site.js` handles language, menu, the latest release (GitHub API, with a fallback
-  link to `releases/latest`), the changelog and starting the light.
-- `assets/vendor/three.min.js` is three.js r149 (MIT), vendored so the site loads no
-  third-party scripts.
+The look is graphite with lines of light, drawn like a metro map at night.
+
+- The home page is a route map: four apps (taken from the sample connections in the mock UI)
+  pass through the ofVPN station to their exits. `assets/site.js` draws it as SVG, and
+  scrolling lights one line at a time, each with one sentence about a real routing feature.
+- Each inner page is one line running down the left edge; every section is a station, and
+  the station you are reading glows.
+- `assets/site.js` also handles language, menu, the latest release (GitHub API, with a
+  fallback link to `releases/latest`) and the changelog. There are no third-party scripts;
+  the fonts (Plus Jakarta Sans, Noto Sans SC) come from Google Fonts.
 
 Preview locally from the repository root:
 
