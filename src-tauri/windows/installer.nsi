@@ -86,7 +86,8 @@ ${StrLoc}
 Var PassiveMode
 Var UpdateMode
 Var NoShortcutMode
-Var WixMode
+Var OfvpnInstalledVersion
+Var OfvpnInitialVersion
 Var OldMainBinaryName
 
 Name "${PRODUCTNAME}"
@@ -194,248 +195,10 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
-; 4. Custom page to ask user if he wants to reinstall/uninstall
-;    only if a previous installation was detected
-Var ReinstallPageCheck
-Page custom PageReinstall PageLeaveReinstall
-
-; Find a previous WiX installation and set $R6 to its uninstall registry key, or to "" if none.
-;
-; A WiX installer stores the installation info in registry
-; using a UUID and so we have to loop through all keys under
-; `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`
-; and check if `DisplayName` and `Publisher` keys match ${PRODUCTNAME} and ${MANUFACTURER}
-;
-; This has a potential issue that there maybe another installation that matches
-; our ${PRODUCTNAME} and ${MANUFACTURER} but wasn't installed by our WiX installer,
-; however, this should be fine since the user will have to confirm the uninstallation
-; and they can chose to abort it if doesn't make sense.
-Function FindWixInstall
-  StrCpy $R6 ""
-  StrCpy $0 0
-  wix_loop:
-    EnumRegKey $1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" $0
-    StrCmp $1 "" wix_loop_done ; Exit loop if there is no more keys to loop on
-    IntOp $0 $0 + 1
-    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "DisplayName"
-    ReadRegStr $R1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "Publisher"
-    StrCmp "$R0$R1" "${PRODUCTNAME}${MANUFACTURER}" 0 wix_loop
-    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1" "UninstallString"
-    ${StrCase} $R1 $R0 "L"
-    ${StrLoc} $R0 $R1 "msiexec" ">"
-    StrCmp $R0 0 0 wix_loop_done
-    StrCpy $R6 "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$1"
-  wix_loop_done:
-FunctionEnd
-
-Function PageReinstall
-  ; Uninstall previous WiX installation if exists.
-  Call FindWixInstall
-  ${If} $R6 != ""
-    StrCpy $WixMode 1
-    Goto compare_version
-  ${EndIf}
-
-  ; Check if there is an existing installation, if not, abort the reinstall page
-  ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
-  ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-  ${IfThen} "$R0$R1" == "" ${|} Abort ${|}
-
-  ; ofVPN PATCH 3: only an install at the fixed Program Files path (admin-only, hardened by
-  ; `ofvpn-service migrate`) may have its uninstaller run from here. Anything else lives in a
-  ; folder that may be user-writable: running its uninstaller elevated would run user-controlled
-  ; code as administrator. Such an install is migrated instead — skip this page, install into
-  ; Program Files over its registry entries / shortcuts, tell the user to remove the old folder.
-  ${If} $R1 != "$\"$INSTDIR\uninstall.exe$\""
-  ${OrIf} $OfvpnOldDir != "$INSTDIR"
-    ${If} $OfvpnOldDir == ""
-    ${OrIf} $OfvpnOldDir == "$INSTDIR"
-      StrCpy $OfvpnOldDir $R1 ; only the uninstaller entry points elsewhere: name that
-    ${EndIf}
-    Abort
-  ${EndIf}
-
-  ; Compare this installar version with the existing installation
-  ; and modify the messages presented to the user accordingly
-  compare_version:
-  StrCpy $R4 "$(older)"
-  ${If} $WixMode = 1
-    ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
-  ${Else}
-    ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
-  ${EndIf}
-  ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
-
-  nsis_tauri_utils::SemverCompare "${VERSION}" $R0
-  Pop $R0
-
-  ; Read the install choice header through $R5 so a custom language file that only
-  ; defines the misspelled `choowHowToInstall` still shows its own text
-  ; TODO: remove the `choowHowToInstall` fallback in a future major version
-  StrCpy $R5 "$(chooseHowToInstall)"
-  ${IfThen} $R5 == "" ${|} StrCpy $R5 "$(choowHowToInstall)" ${|}
-
-  ; Reinstalling the same version
-  ${If} $R0 = 0
-    StrCpy $R1 "$(alreadyInstalledLong)"
-    StrCpy $R2 "$(addOrReinstall)"
-    StrCpy $R3 "$(uninstallApp)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
-  ; Upgrading
-  ${ElseIf} $R0 = 1
-    StrCpy $R1 "$(olderOrUnknownVersionInstalled)"
-    StrCpy $R2 "$(uninstallBeforeInstalling)"
-    StrCpy $R3 "$(dontUninstall)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$R5"
-  ; Downgrading
-  ${ElseIf} $R0 = -1
-    StrCpy $R1 "$(newerVersionInstalled)"
-    StrCpy $R2 "$(uninstallBeforeInstalling)"
-    !if "${ALLOWDOWNGRADES}" == "true"
-      StrCpy $R3 "$(dontUninstall)"
-    !else
-      StrCpy $R3 "$(dontUninstallDowngrade)"
-    !endif
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$R5"
-  ${Else}
-    Abort
-  ${EndIf}
-
-  ; Skip showing the page if passive
-  ;
-  ; Note that we don't call this earlier at the beginning
-  ; of this function because we need to populate some variables
-  ; related to current installed version if detected and whether
-  ; we are downgrading or not.
-  ${If} $PassiveMode = 1
-    Call PageLeaveReinstall
-  ${Else}
-    nsDialogs::Create 1018
-    Pop $R4
-    ${IfThen} $(^RTL) = 1 ${|} nsDialogs::SetRTL $(^RTL) ${|}
-
-    ${NSD_CreateLabel} 0 0 100% 24u $R1
-    Pop $R1
-
-    ${NSD_CreateRadioButton} 30u 50u -30u 8u $R2
-    Pop $R2
-    ${NSD_OnClick} $R2 PageReinstallUpdateSelection
-
-    ${NSD_CreateRadioButton} 30u 70u -30u 8u $R3
-    Pop $R3
-    ; Disable this radio button if downgrading and downgrades are disabled
-    !if "${ALLOWDOWNGRADES}" == "false"
-      ${IfThen} $R0 = -1 ${|} EnableWindow $R3 0 ${|}
-    !endif
-    ${NSD_OnClick} $R3 PageReinstallUpdateSelection
-
-    ; Check the first radio button if this the first time
-    ; we enter this page or if the second button wasn't
-    ; selected the last time we were on this page
-    ${If} $ReinstallPageCheck <> 2
-      SendMessage $R2 ${BM_SETCHECK} ${BST_CHECKED} 0
-    ${Else}
-      SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
-    ${EndIf}
-
-    ${NSD_SetFocus} $R2
-    nsDialogs::Show
-  ${EndIf}
-FunctionEnd
-Function PageReinstallUpdateSelection
-  ${NSD_GetState} $R2 $R1
-  ${If} $R1 == ${BST_CHECKED}
-    StrCpy $ReinstallPageCheck 1
-  ${Else}
-    StrCpy $ReinstallPageCheck 2
-  ${EndIf}
-FunctionEnd
-Function PageLeaveReinstall
-  ${NSD_GetState} $R2 $R1
-
-  ; If migrating from Wix, always uninstall
-  ${If} $WixMode = 1
-    Goto reinst_uninstall
-  ${EndIf}
-
-  ; In update mode, always proceeds without uninstalling
-  ${If} $UpdateMode = 1
-    Goto reinst_done
-  ${EndIf}
-
-  ; $R0 holds whether same(0)/upgrading(1)/downgrading(-1) version
-  ; $R1 holds the radio buttons state:
-  ;   1 => first choice was selected
-  ;   0 => second choice was selected
-  ${If} $R0 = 0 ; Same version, proceed
-    ${If} $R1 = 1              ; User chose to add/reinstall
-      Goto reinst_done
-    ${Else}                    ; User chose to uninstall
-      Goto reinst_uninstall
-    ${EndIf}
-  ${ElseIf} $R0 = 1 ; Upgrading
-    ${If} $R1 = 1              ; User chose to uninstall
-      Goto reinst_uninstall
-    ${Else}
-      Goto reinst_done         ; User chose NOT to uninstall
-    ${EndIf}
-  ${ElseIf} $R0 = -1 ; Downgrading
-    ${If} $R1 = 1              ; User chose to uninstall
-      Goto reinst_uninstall
-    ${Else}
-      Goto reinst_done         ; User chose NOT to uninstall
-    ${EndIf}
-  ${EndIf}
-
-  reinst_uninstall:
-    HideWindow
-    ClearErrors
-
-    ${If} $WixMode = 1
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ExecWait '$R1' $0
-    ${Else}
-      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
-      ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
-      StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
-      ExecWait '$R1' $0
-    ${EndIf}
-
-    BringToFront
-
-    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
-
-    ${If} $0 <> 0
-    ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ; User cancelled wix uninstaller? return to select un/reinstall page
-      ${If} $WixMode = 1
-      ${AndIf} $0 = 1602
-        Abort
-      ${EndIf}
-
-      ; User cancelled NSIS uninstaller? return to select un/reinstall page
-      ${If} $0 = 1
-        Abort
-      ${EndIf}
-
-      ; Other errors? show generic error message and return to select un/reinstall page
-      MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
-      Abort
-    ${EndIf}
-
-    ; The NSIS uninstaller was run in place (`_?=`), so it cannot delete itself
-    ; and the install directory, clean them up here once the uninstall succeeded
-    ; https://nsis.sourceforge.io/Docs/Chapter3.html#:~:text=path%20contains%20spaces.-,3.2.3%20Examples,-installer.exe%20/NCRC
-    ${If} $WixMode = 0
-    ${AndIf} $4 != ""
-      Delete "$4\uninstall.exe"
-      RMDir "$4"
-    ${EndIf}
-  reinst_done:
-FunctionEnd
-
+; ofVPN PATCH 3: the stock maintenance page defaults to executing the
+; previous uninstaller during an upgrade. v0.5.1 interprets that as a real
+; removal (service owner, autostart and core data). Use only in-place setup;
+; removal stays an explicit operation in Windows Settings.
 ; 5. Choose install directory page
 ; ofVPN PATCH 1: no directory page — fixed $PROGRAMFILES64\${PRODUCTNAME} (set in .onInit).
 
@@ -517,20 +280,135 @@ FunctionEnd
 !insertmacro MUI_UNPAGE_INSTFILES
 
 ;Languages
-; PageReinstall reads the misspelled `choowHowToInstall` as a fallback, and makensis warns
-; about a language string that is read but never set, so default it to an empty string for
-; every language. This runs before the language files are included, so a custom language
-; file that only defines the old spelling overrides the default and the fallback shows its
-; text. `0` as the language id means the language inserted right above.
-; TODO: remove the `choowHowToInstall` fallback in a future major version
 {{#each languages}}
 !insertmacro MUI_LANGUAGE "{{this}}"
-LangString choowHowToInstall 0 ""
 {{/each}}
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
   !include "{{this}}"
 {{/each}}
+
+LangString OfvpnWebviewConsent ${LANG_ENGLISH} "Microsoft Edge WebView2 Runtime is not installed. ofVPN needs this Microsoft component to display its interface.$\n$\nChoose OK to connect to Microsoft and install WebView2. If the online installer fails, Setup will try the larger standalone download (about 300 MB).$\n$\nChoose Cancel to quit without changing ofVPN."
+LangString OfvpnWebviewConsent ${LANG_SIMPCHINESE} "未检测到 Microsoft Edge WebView2 运行时。这是 ofVPN 显示界面必需的微软组件。$\n$\n点「确定」将联网从微软下载并安装 WebView2。在线安装失败时，将自动尝试下载独立安装包（约 300 MB）。$\n$\n点「取消」将退出安装器，不会安装或更改 ofVPN。"
+LangString OfvpnWebviewOnline ${LANG_ENGLISH} "Downloading the online installer…"
+LangString OfvpnWebviewOnline ${LANG_SIMPCHINESE} "正在下载在线安装程序…"
+LangString OfvpnWebviewFallback ${LANG_ENGLISH} "Downloading the standalone installer…"
+LangString OfvpnWebviewFallback ${LANG_SIMPCHINESE} "正在下载独立安装包…"
+LangString OfvpnWebviewVerify ${LANG_ENGLISH} "Verifying and installing WebView2…"
+LangString OfvpnWebviewVerify ${LANG_SIMPCHINESE} "正在验证签名并安装 WebView2…"
+LangString OfvpnWebviewFailed ${LANG_ENGLISH} "WebView2 setup failed. ofVPN has not been changed.$\n$\nOpen the Microsoft download page? Install the x64 Evergreen Standalone Installer, then run ofVPN Setup again."
+LangString OfvpnWebviewFailed ${LANG_SIMPCHINESE} "WebView2 安装失败，ofVPN 未更改。$\n$\n要打开微软下载页吗？请选择 x64 常青独立安装程序，安装后重新运行 ofVPN 安装器。"
+LangString OfvpnWebviewStop ${LANG_ENGLISH} "WebView2 is missing. Run ofVPN Setup interactively to install it."
+LangString OfvpnWebviewStop ${LANG_SIMPCHINESE} "缺少 WebView2，请手动打开 ofVPN 安装器来安装此组件。"
+LangString OfvpnFixedDirectory ${LANG_ENGLISH} "ofVPN can only be installed in Program Files ($PROGRAMFILES64\${PRODUCTNAME}). A custom location set with /D= is not supported."
+LangString OfvpnFixedDirectory ${LANG_SIMPCHINESE} "ofVPN 只能安装到 Program Files（$PROGRAMFILES64\${PRODUCTNAME}），不支持用 /D= 指定其他安装目录。"
+LangString OfvpnNeedsX64 ${LANG_ENGLISH} "ofVPN requires 64-bit Windows."
+LangString OfvpnNeedsX64 ${LANG_SIMPCHINESE} "ofVPN 需要 64 位 Windows。"
+LangString OfvpnConnectedUninstall ${LANG_ENGLISH} "ofVPN is connected or disconnect protection is active.$\n$\nUninstalling removes the connection service and disconnect protection. Traffic will then use your regular network without ofVPN protection.$\n$\nDisconnect in ofVPN and choose Retry. Ignore uninstalls now and removes protection. Abort cancels."
+LangString OfvpnConnectedUninstall ${LANG_SIMPCHINESE} "ofVPN 现在处于连接状态（或断网保护开着）。$\n$\n卸载会移除连接组件，断网保护也会一起撤掉（这是卸载的本意，不会保留）：之后所有流量都直接走本机网络，不再经过 ofVPN，也不再被拦截。$\n$\n建议先在 ofVPN 里点「断开」，再点「重试」。点「忽略」立即卸载并撤掉断网保护，点「中止」取消卸载。"
+LangString OfvpnConnectedUpgrade ${LANG_ENGLISH} "ofVPN is connected or disconnect protection is active. Upgrading stops the connection service and temporarily removes protection. Traffic may go directly to your network.$\n$\nDisconnect in ofVPN, then choose Retry. Cancel keeps the current version. Reconnect when the upgrade finishes."
+LangString OfvpnConnectedUpgrade ${LANG_SIMPCHINESE} "ofVPN 现在处于连接状态（或断网保护开着）。升级需要停止连接组件，期间断网保护会撤掉，流量可能不经过 ofVPN 直接发出。$\n$\n请先在 ofVPN 里点「断开」，然后点「重试」继续升级；点「取消」放弃升级（不会改动当前版本）。升级完成后再重新连接。"
+LangString OfvpnServiceBusy ${LANG_ENGLISH} "The connection service (ofVPNCore) did not stop within 30 seconds. Continuing could leave a mixed installation.$\n$\nGive it a moment, then choose Retry. If it still fails, restart Windows and rerun Setup. Cancel keeps the current version."
+LangString OfvpnServiceBusy ${LANG_SIMPCHINESE} "ofVPN 的连接组件（ofVPNCore 服务）30 秒内没有完全停下，相关文件仍被占用，现在继续会失败或留下新旧混杂的文件。$\n$\n可以稍等片刻后点「重试」；如果一直不行，请重启电脑后再运行。点「取消」放弃（不会改动当前版本）。"
+LangString OfvpnBusyAbort ${LANG_ENGLISH} "Cancelled: the ofVPN connection service is still running. No files were changed."
+LangString OfvpnBusyAbort ${LANG_SIMPCHINESE} "已取消：ofVPN 的连接组件还在运行，没有改动任何文件。"
+LangString OfvpnUnsafeDirectory ${LANG_ENGLISH} "ofVPN files were copied, but the connection service rejected the installation location (code $0). Setup is incomplete. Run Setup again using the default Program Files folder."
+LangString OfvpnUnsafeDirectory ${LANG_SIMPCHINESE} "ofVPN 文件已复制，但连接服务不接受此安装位置（代码 $0）。安装未完成。请使用默认的 Program Files 文件夹重新安装。"
+LangString OfvpnPermissions ${LANG_ENGLISH} "ofVPN files were copied, but the connection service could not secure the installation folder (code $0). Setup is incomplete. Check folder permissions and run Setup again."
+LangString OfvpnPermissions ${LANG_SIMPCHINESE} "ofVPN 文件已复制，但连接服务未能确认安装目录权限安全（代码 $0）。安装未完成。请检查文件夹权限后重新安装。"
+LangString OfvpnServiceSetupFailed ${LANG_ENGLISH} "ofVPN files were copied, but connection service setup failed (code $0). Setup is incomplete. Restart Windows and run Setup again. If the problem persists, include the code when reporting it."
+LangString OfvpnServiceSetupFailed ${LANG_SIMPCHINESE} "ofVPN 文件已复制，但连接服务配置失败（代码 $0）。安装未完成。请重启 Windows 后重新安装；如果仍然失败，请在反馈时附上此代码。"
+LangString OfvpnInstallIncomplete ${LANG_ENGLISH} "Setup is incomplete. Files have been kept for recovery."
+LangString OfvpnInstallIncomplete ${LANG_SIMPCHINESE} "安装未完成，已保留文件供后续修复。"
+LangString OfvpnUpgradeBlocked ${LANG_ENGLISH} "Setup cannot verify a supported ofVPN installation. It will not uninstall or overwrite it.$\n$\nUse the same or a newer installer for a standard installation of version 0.5.1 or later. For a different installation type, back up your settings and request migration help."
+LangString OfvpnUpgradeBlocked ${LANG_SIMPCHINESE} "无法确认现有 ofVPN 是否支持原地升级。安装器不会卸载或覆盖它。$\n$\n仅支持从默认目录安装的 0.5.1 及以上版本升级或修复，请使用相同或更高版本的安装包。其他情况请先备份设置，再咨询迁移方式。"
+LangString OfvpnInPlace ${LANG_ENGLISH} "ofVPN $OfvpnInstalledVersion is installed. Setup will replace the program files in place without running the old uninstaller.$\n$\nDisconnect ofVPN before continuing. Choose Cancel to quit without changing ofVPN."
+LangString OfvpnInPlace ${LANG_SIMPCHINESE} "已安装 ofVPN $OfvpnInstalledVersion。本次将原地覆盖程序文件，不运行旧版卸载程序。$\n$\n请先断开 ofVPN 连接再继续。点「取消」将退出，不会更改 ofVPN。"
+LangString OfvpnOldVersion ${LANG_ENGLISH} "Found an older per-user copy of ofVPN in $1\${PRODUCTNAME}. The new version is installed in $INSTDIR.$\n$\nYou can remove the old copy in Settings > Apps. Your settings and nodes will not be affected."
+LangString OfvpnOldVersion ${LANG_SIMPCHINESE} "发现旧版 ofVPN（按用户安装在 $1\${PRODUCTNAME}）。新版已装到 $INSTDIR，旧版已不再使用。$\n$\n请稍后在「设置 → 应用」里卸载旧版 ofVPN（安装位置是上面这个文件夹的那一个）。你的设置和节点不会受影响。"
+LangString OfvpnCleanupFailed ${LANG_ENGLISH} "Setup could not remove the connection service or firewall protection (code $0). Uninstall stopped to preserve repair options. Restart Windows and try again."
+LangString OfvpnCleanupFailed ${LANG_SIMPCHINESE} "没能移除 ofVPN 的连接组件或防火墙保护（代码 $0）。为了保留修复和解除保护的能力，本次卸载已停止。请重启后重试。"
+LangString OfvpnCleanupAbort ${LANG_ENGLISH} "Connection service or firewall cleanup failed. Files were kept for repair."
+LangString OfvpnCleanupAbort ${LANG_SIMPCHINESE} "连接组件或防火墙清理失败，保留文件以便修复。"
+
+; Read only. Never launch a registry command or delete a registry-supplied
+; filename. A stale location value alone can remain after a real uninstall.
+Function OfvpnRefuseUpgrade
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+    MessageBox MB_ICONSTOP|MB_OK "$(OfvpnUpgradeBlocked)" /SD IDOK
+  ${EndIf}
+  SetErrorLevel 2
+  Quit
+FunctionEnd
+
+Function OfvpnCheckUpgrade
+  ; A separate package (e.g. MSI) must not be uninstalled or superseded.
+  StrCpy $R0 0
+  ${Do}
+    EnumRegKey $R1 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" $R0
+    ${IfThen} $R1 == "" ${|} ${ExitDo} ${|}
+    IntOp $R0 $R0 + 1
+    ${If} $R1 != "${PRODUCTNAME}"
+      ReadRegStr $R2 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$R1" "DisplayName"
+      ${If} $R2 == "${PRODUCTNAME}"
+        ReadRegStr $R3 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$R1" "Publisher"
+        ${IfThen} $R3 == "${MANUFACTURER}" ${|} Call OfvpnRefuseUpgrade ${|}
+      ${EndIf}
+    ${EndIf}
+  ${Loop}
+
+  Call RestorePreviousInstallLocation
+  ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayName"
+  ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
+  ReadRegStr $R2 SHCTX "${UNINSTKEY}" "InstallLocation"
+  ReadRegStr $R3 SHCTX "${UNINSTKEY}" "Publisher"
+  ReadRegStr $R4 SHCTX "${UNINSTKEY}" "MainBinaryName"
+  ReadRegStr $OfvpnInstalledVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ${If} "$R0$R1$R2$R3$R4$OfvpnInstalledVersion" == ""
+    ; A missing record does not make an existing install a clean target.
+    ReadRegStr $R5 HKLM "SYSTEM\CurrentControlSet\Services\ofVPNCore" "ImagePath"
+    ReadRegStr $R6 HKCU "${UNINSTKEY}" "UninstallString"
+    ${If} $UpdateMode = 1
+    ${OrIf} "$R5$R6" != ""
+    ${OrIf} ${FileExists} "$INSTDIR\*.exe"
+    ${OrIf} ${FileExists} "$INSTDIR\core-data\*.*"
+      Call OfvpnRefuseUpgrade
+    ${EndIf}
+    ClearErrors
+    Return
+  ${EndIf}
+
+  ; Match the fixed per-machine NSIS record written by v0.5.1. The
+  ; UninstallString is compared as data only; it is never evaluated.
+  ${If} $OfvpnOldDir != "$INSTDIR"
+  ${OrIf} $R0 != "${PRODUCTNAME}"
+  ${OrIf} $R1 != "$\"$INSTDIR\uninstall.exe$\""
+  ${OrIf} $R2 != "$\"$INSTDIR$\""
+  ${OrIf} $R3 != "${MANUFACTURER}"
+  ${OrIf} $R4 != "${MAINBINARYNAME}.exe"
+  ${OrIf} $OfvpnInstalledVersion == ""
+  ${OrIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${OrIfNot} ${FileExists} "$INSTDIR\ofvpn-service.exe"
+  ${OrIfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+    Call OfvpnRefuseUpgrade
+  ${EndIf}
+
+  ; The plugin treats an unknown version as older. Bound on both sides.
+  nsis_tauri_utils::SemverCompare "0.5.1" "$OfvpnInstalledVersion"
+  Pop $R0
+  nsis_tauri_utils::SemverCompare "${VERSION}" "$OfvpnInstalledVersion"
+  Pop $R1
+  ${If} $R0 != "0"
+  ${AndIf} $R0 != "-1"
+    Call OfvpnRefuseUpgrade
+  ${EndIf}
+  ${If} $R1 != "0"
+  ${AndIf} $R1 != "1"
+    Call OfvpnRefuseUpgrade
+  ${EndIf}
+  ClearErrors
+FunctionEnd
 
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
@@ -549,7 +427,11 @@ Function .onInit
   ${EndIf}
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
-    !insertmacro MUI_LANGDLL_DISPLAY
+    ${IfNot} ${Silent}
+    ${AndIf} $PassiveMode != 1
+    ${AndIf} $UpdateMode != 1
+      !insertmacro MUI_LANGDLL_DISPLAY
+    ${EndIf}
   !endif
 
   !insertmacro SetContext
@@ -560,87 +442,155 @@ Function .onInit
     !error "ofVPN installs per machine only"
   !endif
   ${If} $INSTDIR != "${PLACEHOLDER_INSTALL_DIR}"
-    MessageBox MB_ICONSTOP|MB_OK "ofVPN 只能安装到 Program Files（$PROGRAMFILES64\${PRODUCTNAME}），不支持用 /D= 指定其他安装目录。" /SD IDOK
+    MessageBox MB_ICONSTOP|MB_OK "$(OfvpnFixedDirectory)" /SD IDOK
     SetErrorLevel 2
     Quit
   ${EndIf}
   ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP|MB_OK "ofVPN 需要 64 位 Windows。" /SD IDOK
+    MessageBox MB_ICONSTOP|MB_OK "$(OfvpnNeedsX64)" /SD IDOK
     SetErrorLevel 2
     Quit
   ${EndIf}
   StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
-  Call RestorePreviousInstallLocation
 
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
   !endif
 
-  ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
-  ; silent, passive and update
-  !if "${ALLOWDOWNGRADES}" == "false"
-  ${If} ${Silent}
-  ${OrIf} $PassiveMode = 1
-  ${OrIf} $UpdateMode = 1
-    ; Compare with the same installation the reinstall page would: a WiX one first
-    Call FindWixInstall
-    ${If} $R6 != ""
-      ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
-    ${Else}
-      ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
-    ${EndIf}
-    nsis_tauri_utils::SemverCompare "${VERSION}" $R0
-    Pop $R0
-    ; If downgrading
-    ${If} $R0 = -1
-      ${If} ${Silent}
-        System::Call 'kernel32::AttachConsole(i -1)i.r0'
-        ${If} $0 <> 0
-          System::Call 'kernel32::GetStdHandle(i -11)i.r0'
-          System::call 'kernel32::SetConsoleTextAttribute(i r0, i 0x0004)' ; set red color
-          FileWrite $0 "$(silentDowngrades)"
-        ${EndIf}
-      ${Else}
-        MessageBox MB_ICONSTOP "$(silentDowngrades)"
-      ${EndIf}
-      Abort
-    ${EndIf}
+  ; Decide before downloading a runtime, stopping the service, or writing files.
+  ; Keep /UPDATE distinct: manual upgrades must still ask WebView2 consent.
+  Call OfvpnCheckUpgrade
+  StrCpy $OfvpnInitialVersion "$OfvpnInstalledVersion"
+  ${If} $OfvpnInstalledVersion != ""
+  ${AndIfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+  ${AndIf} $UpdateMode != 1
+    MessageBox MB_ICONINFORMATION|MB_OKCANCEL|MB_DEFBUTTON2 "$(OfvpnInPlace)" /SD IDCANCEL IDOK ofvpn_upgrade_allowed
+    SetErrorLevel 2
+    Quit
+    ofvpn_upgrade_allowed:
   ${EndIf}
+
+  !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
+    Call OfvpnRequireWebview
   !endif
 FunctionEnd
 
-Section WebView2
-  ; Check if Webview2 is already installed and skip this section
+Function OfvpnFindWebview
   ${If} ${RunningX64}
     ReadRegStr $4 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${Else}
     ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${EndIf}
   ${If} $4 == ""
+  ${OrIf} $4 == "0.0.0.0"
     ReadRegStr $4 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${EndIf}
+  ${If} $4 == "0.0.0.0"
+    StrCpy $4 ""
+  ${EndIf}
+FunctionEnd
 
+!if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
+; The bundled NSISdl plugin only speaks HTTP. Use Windows' system curl,
+; ignoring any per-user curl configuration, with HTTPS-only redirects.
+; $5 is a fixed Microsoft URL, $6 is an installer-owned temporary path.
+Function OfvpnFetchWebview
+  nsExec::ExecToStack /TIMEOUT=930000 '"$SYSDIR\curl.exe" --disable --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-redirs 8 --connect-timeout 15 --speed-limit 1024 --speed-time 25 --max-time $9 --output "$6" "$5"'
+  Pop $1
+  Pop $8
+FunctionEnd
+
+; Lock the downloaded file against replacement across signature verification
+; and execution. Pass the path as data, never PowerShell source code.
+Function OfvpnInstallVerifiedWebview
+  StrCpy $1 1
+  System::Call 'Kernel32::SetEnvironmentVariableW(w "OFVPN_INTERNAL_WEBVIEW_PAYLOAD", w "$6") i.r7'
+  ${If} $7 = 0
+    Return
+  ${EndIf}
+  nsExec::ExecToStack /TIMEOUT=300000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$ErrorActionPreference = $\'Stop$\'; $$env:PSModulePath = $$PSHOME + $\'\Modules$\'; $$p = $$env:OFVPN_INTERNAL_WEBVIEW_PAYLOAD; try { $$f = [IO.File]::Open($$p, 3, 1, 1); try { $$s = Get-AuthenticodeSignature -LiteralPath $$p; if ($$s.Status -ne $\'Valid$\' -or !$$s.SignerCertificate -or $$s.SignerCertificate.GetNameInfo(0,$$false) -ne $\'Microsoft Corporation$\') { exit 17 }; $$r = Start-Process -FilePath $$p -ArgumentList $\'/silent /install$\' -WindowStyle Hidden -Wait -PassThru; exit $$r.ExitCode } finally { $$f.Dispose() } } catch { exit 1 }"'
+  Pop $1
+  Pop $8
+  System::Call 'Kernel32::SetEnvironmentVariableW(w "OFVPN_INTERNAL_WEBVIEW_PAYLOAD", p 0)'
+  Call OfvpnFindWebview
   ${If} $4 == ""
-    ; Webview2 installation
-    ;
-    ; Skip if updating
-    ${If} $UpdateMode <> 1
-      !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
-        Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        DetailPrint "$(webview2Downloading)"
-        NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Pop $0
-        ${If} $0 == "success"
-          DetailPrint "$(webview2DownloadSuccess)"
-        ${Else}
-          DetailPrint "$(webview2DownloadError)"
-          Abort "$(webview2AbortError)"
-        ${EndIf}
-        StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Goto install_webview2
-      !endif
+    StrCpy $1 1
+  ${EndIf}
+FunctionEnd
 
+; Never interpret "error"/"timeout" from nsExec as a numeric zero.
+Function OfvpnTryWebview
+  Banner::show /set 76 "Microsoft Edge WebView2" "$7"
+  Call OfvpnFetchWebview
+  Banner::destroy
+  ${If} $1 == "0"
+    Banner::show /set 76 "Microsoft Edge WebView2" "$(OfvpnWebviewVerify)"
+    Call OfvpnInstallVerifiedWebview
+    Banner::destroy
+  ${EndIf}
+  Delete "$6"
+FunctionEnd
+
+Function OfvpnRequireWebview
+  Call OfvpnFindWebview
+  ${If} $4 != ""
+    Return
+  ${EndIf}
+
+  ; An unattended installer cannot collect consent. Do not fetch a runtime
+  ; silently, leave an earlier installation intact and return failure.
+  ${If} ${Silent}
+  ${OrIf} $PassiveMode = 1
+  ${OrIf} $UpdateMode = 1
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+
+  MessageBox MB_ICONINFORMATION|MB_OKCANCEL|MB_DEFBUTTON2 "$(OfvpnWebviewConsent)" /SD IDCANCEL IDOK ofvpn_webview_allowed
+  SetErrorLevel 2
+  Quit
+
+  ofvpn_webview_allowed:
+    InitPluginsDir
+    StrCpy $5 "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+    StrCpy $6 "$PLUGINSDIR\WebView2Online.exe"
+    StrCpy $7 "$(OfvpnWebviewOnline)"
+    StrCpy $9 90
+    Call OfvpnTryWebview
+    ${If} $1 == "0"
+      Return
+    ${EndIf}
+
+    ; Same official publisher, different installation path. This package
+    ; contains the runtime; it is not an independent regional mirror.
+    StrCpy $5 "https://go.microsoft.com/fwlink/?linkid=2124701"
+    StrCpy $6 "$PLUGINSDIR\WebView2StandaloneX64.exe"
+    StrCpy $7 "$(OfvpnWebviewFallback)"
+    StrCpy $9 900
+    Call OfvpnTryWebview
+    ${If} $1 == "0"
+      Return
+    ${EndIf}
+
+    MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$(OfvpnWebviewFailed)" /SD IDNO IDNO ofvpn_webview_fail
+    ExecShell "open" "https://developer.microsoft.com/microsoft-edge/webview2/#download-section"
+  ofvpn_webview_fail:
+    SetErrorLevel 2
+    Quit
+FunctionEnd
+!endif
+
+Section WebView2
+  Call OfvpnFindWebview
+  ${If} $4 == ""
+    !if "${INSTALLWEBVIEW2MODE}" == "downloadBootstrapper"
+      ; It was present at preflight but disappeared while the wizard ran.
+      SetErrorLevel 2
+      Abort "$(OfvpnWebviewStop)"
+    !endif
+    ${If} $UpdateMode <> 1
       !if "${INSTALLWEBVIEW2MODE}" == "embedBootstrapper"
         Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         File "/oname=$TEMP\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
@@ -703,6 +653,11 @@ Section WebView2
 SectionEnd
 
 Section Install
+  ; A second installer may have changed the target while the wizard was open.
+  Call OfvpnCheckUpgrade
+  ${If} $OfvpnInitialVersion != "$OfvpnInstalledVersion"
+    Call OfvpnRefuseUpgrade
+  ${EndIf}
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
@@ -754,13 +709,8 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
   !endif
 
-  ; Remove old main binary if it doesn't match new main binary name
-  ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
-  ${If} $OldMainBinaryName != ""
-  ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
-    Delete "$INSTDIR\$OldMainBinaryName"
-  ${EndIf}
-
+  ; Only the known executable name is supported for in-place setup.
+  StrCpy $OldMainBinaryName "${MAINBINARYNAME}.exe"
   ; Save current MAINBINARYNAME for future updates
   WriteRegStr SHCTX "${UNINSTKEY}" "MainBinaryName" "${MAINBINARYNAME}.exe"
 
@@ -785,6 +735,10 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
 
+  !ifmacrodef NSIS_HOOK_POSTINSTALL
+    !insertmacro NSIS_HOOK_POSTINSTALL
+  !endif
+
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateOrUpdateStartMenuShortcut
@@ -796,10 +750,6 @@ Section Install
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
   ${EndIf}
-
-  !ifmacrodef NSIS_HOOK_POSTINSTALL
-    !insertmacro NSIS_HOOK_POSTINSTALL
-  !endif
 
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
@@ -827,8 +777,6 @@ Function un.onInit
     !insertmacro MULTIUSER_UNINIT
   !endif
 
-  !insertmacro MUI_UNGETLANGUAGE
-
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -837,6 +785,11 @@ Function un.onInit
   ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
+  ${EndIf}
+  ${IfNot} ${Silent}
+  ${AndIf} $PassiveMode != 1
+  ${AndIf} $UpdateMode != 1
+    !insertmacro MUI_UNGETLANGUAGE
   ${EndIf}
 FunctionEnd
 
@@ -961,7 +914,7 @@ Section Uninstall
   ${EndIf}
 SectionEnd
 
-; ofVPN PATCH 2: only remembers the previous location (for the migration notice); never
+; ofVPN PATCH 2: only reads the previous location for validation; never
 ; changes $INSTDIR.
 Function RestorePreviousInstallLocation
   ReadRegStr $OfvpnOldDir SHCTX "${MANUPRODUCTKEY}" ""
@@ -1001,13 +954,11 @@ Function CreateOrUpdateStartMenuShortcut
     Return
   ${EndIf}
 
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
-    ${EndIf}
+  ; Do not recreate shortcuts the user removed before an in-place upgrade.
+  ${If} $UpdateMode = 1
+  ${OrIf} $OfvpnInstalledVersion != ""
+  ${OrIf} $NoShortcutMode = 1
+    Return
   ${EndIf}
 
   !if "${STARTMENUFOLDER}" != ""
@@ -1030,13 +981,11 @@ Function CreateOrUpdateDesktopShortcut
     Return
   ${EndIf}
 
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
-    ${EndIf}
+  ; Do not recreate shortcuts the user removed before an in-place upgrade.
+  ${If} $UpdateMode = 1
+  ${OrIf} $OfvpnInstalledVersion != ""
+  ${OrIf} $NoShortcutMode = 1
+    Return
   ${EndIf}
 
   CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
