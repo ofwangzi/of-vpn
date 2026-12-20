@@ -52,6 +52,7 @@ jobs:
           mkdir -p src-tauri/bundle-resources/rules
           : > src-tauri/bundle-resources/sing-box.exe
           : > src-tauri/bundle-resources/ofvpn-service.exe
+          : > src-tauri/bundle-resources/ofvpn-run.exe
           : > src-tauri/bundle-resources/rules/geosite-cn.srs
           : > src-tauri/bundle-resources/rules/geoip-cn.srs
 
@@ -67,7 +68,7 @@ jobs:
           set -euo pipefail
           bash scripts/fetch-assets.sh windows
           bash scripts/fetch-assets.sh rules
-          node scripts/check-configs.mjs
+          node scripts/check-configs.mjs --loopback
 
       - name: tsc and UI build
         working-directory: ui

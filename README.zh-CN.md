@@ -100,7 +100,7 @@ crates/
   ofvpn-core/      订阅解析、sing-box 配置生成、CF 优选测速、防泄漏审计、凭据存储抽象
   ofvpn-client/    无界面核心控制器：订阅管理、故障切换监控、签名自动更新、定时任务、IPC 客户端
   ofvpn-service/   Windows LocalSystem 服务：内核生命周期托管与 WFP 防火墙规则管理
-  ofvpn-cli/       开发者本地调试 CLI（不随安装包发布）
+  ofvpn-cli/       本地调试工具 ofvpn-dev 和随安装包分发的隔离环境启动器 ofvpn-run
 src-tauri/         Tauri v2 桌面壳：IPC 命令、系统托盘、原生窗口外观、权限白名单、NSIS 安装钩子
 ui/                React 19 + TypeScript + Tailwind CSS v4 前端（支持生产 Tauri 与本地 Mock 预览）
 scripts/           锁定资产拉取与哈希校验、配置合规测试、版本号同步与更新签名脚本
@@ -153,11 +153,13 @@ VITE_BACKEND=mock npm run dev
 
 ```powershell
 # 1. 拉取锁定版 sing-box.exe 与规则集并放入 src-tauri/bundle-resources/
-# 2. 仅为 x64 服务静态链接 CRT，检查即将打包的服务程序。
-cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
-if ($LASTEXITCODE) { throw '服务编译失败' }
-Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe src-tauri/bundle-resources/ -ErrorAction Stop
-./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+# 2. 为 x64 服务和命令行启动器静态链接 CRT，并检查即将打包的两个程序。
+cargo build --release --locked -p ofvpn-service -p ofvpn-cli --bin ofvpn-service --bin ofvpn-run --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+if ($LASTEXITCODE) { throw 'Helper build failed' }
+foreach ($exe in 'ofvpn-service.exe', 'ofvpn-run.exe') {
+    Copy-Item "target/x86_64-pc-windows-msvc/release/$exe" src-tauri/bundle-resources/ -ErrorAction Stop
+    ./scripts/check-service-runtime.ps1 "./src-tauri/bundle-resources/$exe"
+}
 # 3. 构建前端并生成 NSIS 安装包
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis

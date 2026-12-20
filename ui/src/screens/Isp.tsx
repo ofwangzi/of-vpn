@@ -336,7 +336,7 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
             <span className="text-[var(--muted)]">{tr('isp.pathLabel')}</span>
             <span className="font-medium text-[var(--text)]">{tr('isp.pathEntry', { label: entryLabel })}</span>
             <span className="text-[var(--muted)]">→</span>
-            <span className="font-medium text-[var(--accent)]">{tr('isp.pathExit', { label: exitLabel })}</span>
+            <span className="font-medium text-[var(--info)]">{tr('isp.pathExit', { label: exitLabel })}</span>
           </div>
 
           <div className="mt-3 flex items-center gap-2.5 pt-1">

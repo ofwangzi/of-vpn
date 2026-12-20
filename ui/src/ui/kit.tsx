@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { tr } from '../i18n';
 import { useApp } from '../store';
@@ -211,7 +211,7 @@ function SegmentedControlFallback<T extends string>({ items, value, onChange, la
       {ind && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-[var(--r-ctrl-inner)]"
+          className="pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-[var(--r-seg-inner)]"
           style={{
             width: ind.w,
             zIndex: 1,
@@ -232,8 +232,8 @@ function SegmentedControlFallback<T extends string>({ items, value, onChange, la
           ref={el => { btnRefs.current[it.value] = el; }}
           onClick={() => { if (it.value !== value) onChange(it.value); }}
           onKeyDown={e => onKey(e, i)}
-          className={`relative z-[2] inline-flex cursor-pointer items-center justify-center rounded-[var(--r-ctrl-inner)] whitespace-nowrap font-medium transition-colors duration-150 ${itemHCls} ${
-            it.value === value ? 'font-semibold text-[var(--text)]' : 'text-[var(--muted)] hover:text-[var(--text)]'
+          className={`relative z-[2] inline-flex cursor-pointer items-center justify-center rounded-[var(--r-seg-inner)] whitespace-nowrap font-medium transition-colors duration-150 ${itemHCls} ${
+            it.value === value ? 'font-semibold text-[var(--text)]' : 'text-[color:var(--seg-label,var(--muted))] hover:text-[var(--text)]'
           }`}
         >
           {it.label}
@@ -338,7 +338,7 @@ export function Tag({ children }: { children: ReactNode }) {
 export function LinkButton({ children, onClick, tone = 'accent' }: { children: ReactNode; onClick: () => void; tone?: 'accent' | 'muted' }) {
   return (
     <button type="button" onClick={onClick}
-      className={`tbtn shrink-0 whitespace-nowrap text-[length:var(--fs-footnote)] font-medium ${tone === 'accent' ? 'text-[var(--accent)]' : 'text-[var(--muted)]'} hover:underline underline-offset-2`}>
+      className={`tbtn shrink-0 whitespace-nowrap text-[length:var(--fs-footnote)] font-medium ${tone === 'accent' ? 'text-[var(--info)]' : 'text-[var(--muted)]'} hover:underline underline-offset-2`}>
       {children}
     </button>
   );
@@ -347,14 +347,17 @@ export function LinkButton({ children, onClick, tone = 'accent' }: { children: R
 const dialogStack: symbol[] = [];
 
 /** 统一模态弹窗：圆角、阴影、进场动效、栈顶 Esc 响应与焦点陷阱全应用一致。 */
-export function Dialog({ title, description, onClose, children, footer, width = 480, initialFocus, testid, role = 'dialog', scrimClose = true, scroll = true }: {
+export function Dialog({ title, description, describeBody = false, onClose, children, footer, width = 480, initialFocus, testid, role = 'dialog', scrimClose = true, scroll = true }: {
   title: ReactNode; description?: ReactNode; onClose: () => void; children?: ReactNode; footer?: ReactNode;
+  /** Use only for a short text-only confirmation body, never a form or report. */
+  describeBody?: boolean;
   width?: number; initialFocus?: RefObject<HTMLElement | null>; testid?: string;
   role?: 'dialog' | 'alertdialog'; scrimClose?: boolean;
   /** false when the body is short: an overflow container would clip absolutely positioned menus. */
   scroll?: boolean;
 }) {
   const { win11, mode } = useApp();
+  const descriptionId = useId();
   const box = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -404,18 +407,19 @@ export function Dialog({ title, description, onClose, children, footer, width = 
     <div className="absolute inset-0 z-50 flex items-center justify-center p-6">
       <div aria-hidden="true" className={`dialog-scrim absolute inset-0 ${scrimBg}`} onClick={scrimClose ? onClose : undefined} />
       <div ref={box} role={role} aria-modal="true" aria-label={typeof title === 'string' ? title : tr('common.dialog')} data-testid={testid}
+        aria-describedby={description || (describeBody && children) ? descriptionId : undefined}
         onClick={e => e.stopPropagation()}
         className="dialog-panel relative z-[1] flex max-h-full w-full min-w-0 flex-col rounded-[var(--r-modal)] border border-[var(--line2)] bg-[var(--elevated)]"
         style={{ maxWidth: width, boxShadow: 'var(--shadow)' }}>
         <div className="relative z-[1] flex shrink-0 items-start justify-between gap-[var(--sp-3)] px-[var(--sp-5)] pt-[var(--sp-4)]">
           <div className="min-w-0">
             <h2 className="text-[length:var(--fs-callout)] font-semibold">{title}</h2>
-            {description && <p className="mt-[2px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{description}</p>}
+            {description && <p id={descriptionId} className="mt-[2px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{description}</p>}
           </div>
           <button type="button" onClick={onClose} aria-label={tr('common.close')}
-            className={`grid h-7 w-7 shrink-0 cursor-pointer place-items-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${win11 ? 'rounded-[var(--r-ctrl-inner)]' : 'rounded-full'}`}>✕</button>
+            className={`grid h-7 w-7 shrink-0 cursor-pointer place-items-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${win11 ? 'rounded-[var(--r-ctrl)]' : 'rounded-full'}`}>✕</button>
         </div>
-        {children && <div className={`scroll-thin overscroll-contain relative z-[1] min-h-0 flex-1 px-[var(--sp-5)] py-[var(--sp-3)] ${scroll ? 'overflow-y-auto' : 'overflow-visible'}`}>{children}</div>}
+        {children && <div id={describeBody && !description ? descriptionId : undefined} className={`scroll-thin overscroll-contain relative z-[2] min-h-0 flex-1 px-[var(--sp-5)] py-[var(--sp-3)] ${scroll ? 'overflow-y-auto' : 'overflow-visible'}`}>{children}</div>}
         {footer && <div className="dialog-footer relative z-[1] flex shrink-0 items-center justify-end gap-[var(--sp-2)] px-[var(--sp-5)] pb-[var(--sp-4)]">{footer}</div>}
       </div>
     </div>

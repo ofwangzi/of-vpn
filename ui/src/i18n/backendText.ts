@@ -43,6 +43,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   UPLOAD_FAILED: 'Upload failed.',
   UPLOAD_KEY_FORMAT: 'Invalid upload key format. Copy the complete key provided by your server.',
   SECRET_STORE: 'Could not securely save credentials locally. Retry or restart Windows.',
+  SETTINGS_SAVE_FAILED: 'Could not save settings. Check free disk space and configuration folder permissions, then retry.',
   SETTINGS_CORRUPT: 'Settings file is corrupted. Use "Reset Defaults" in Settings.',
   SETTINGS_NOT_APPLIED: 'The changes could not be applied.',
   SETTINGS_KEPT_PREVIOUS: 'The changes could not be applied. The previous configuration is running.',
@@ -79,6 +80,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   PROFILE_NAME: 'Profile name cannot be empty or exceed 40 characters.',
   NO_SUCH_PROFILE: 'Profile not found.',
   BACKUP_INVALID: 'Could not read this backup file.',
+  BACKUP_CREDENTIAL_READ: 'Could not read local credentials. No changes were made. Please try again.',
   NO_LINK: 'This link has already been handled.',
   IMPORT_TOO_LARGE: 'Subscription content exceeds 4 MB. Use a subscription URL instead.',
   BACKUP_WRITE: 'Failed to write backup to disk. Check available disk space.',
@@ -91,6 +93,8 @@ export const ERROR_CODE_EN: Record<string, string> = {
   OPEN_URL_FAILED: 'Could not open browser link. Please try again later.',
   CAGE_LAUNCH_FAILED: 'Could not launch this app inside the cage. Make sure the cage is connected and the browser or program is installed.',
   NO_SUCH_CAGE: 'That cage no longer exists. Refresh and try again.',
+  ENV_CHECK_ROUTE_UNVERIFIED: 'No verified proxy path is available for the main connection. No check was started.',
+  ENV_CHECK_FAILED: 'Environment check could not complete. Confirm ofVPN is connected and the exit line is reachable.',
   UNKNOWN: 'Something went wrong. Please try again.',
 };
 
@@ -205,6 +209,8 @@ const EXACT_EN: Record<string, string> = {
   '已切换策略组出口': 'Policy group exit switched',
   '已保持当前出口': 'Kept current exit',
   '开机自动连接已跳过': 'Startup auto-connect skipped',
+  '开机自动连接失败': 'Startup auto-connect failed',
+  '网络尚未就绪，请联网后手动连接': 'The network is not ready. Connect manually when online.',
   '这个链接打不开': 'Cannot open this link',
   '链接里的订阅地址不完整，请让提供方重新复制一次':
     'The subscription URL in the link is incomplete. Ask your provider to copy it again.',
@@ -214,6 +220,8 @@ const EXACT_EN: Record<string, string> = {
   '演示模式下不会退出或启动安装程序': 'Preview mode does not quit or launch the installer.',
   '已准备反馈页面（演示模式）': 'Feedback page prepared (preview mode)',
   '已准备发行说明页面（演示模式）': 'Release notes page prepared (preview mode)',
+  '已锁定出口 IP': 'Pinned exit IP',
+  '已钉定出口 IP': 'Pinned exit IP',
 };
 
 /** 按稳定错误码返回对应英文提示（中文模式返回 null，交由后端中文文案原样展示）。 */

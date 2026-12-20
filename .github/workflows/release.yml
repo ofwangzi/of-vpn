@@ -93,12 +93,12 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      - name: Build ofvpn-service
-        # NSIS starts this standalone binary before the UI on a fresh Windows
-        # install. Do not assume the VC++ Redistributable is installed.
+      - name: Build Windows service and CLI runner
         env:
+          # Link both standalone helpers statically; fresh Windows may have no
+          # VC++ Redistributable, which would otherwise prevent loading them.
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked -p ofvpn-service -p ofvpn-cli --bin ofvpn-service --bin ofvpn-run --target x86_64-pc-windows-msvc
 
       - name: Stage bundle resources
         shell: bash
@@ -110,6 +110,8 @@ jobs:
           cp -f target/x86_64-pc-windows-msvc/release/ofvpn-service.exe "$dest/ofvpn-service.exe"
           cp -f assets/rules/geosite-cn.srs assets/rules/geoip-cn.srs "$dest/rules/"
           test -s "$dest/sing-box.exe"
+          cp -f target/x86_64-pc-windows-msvc/release/ofvpn-run.exe "$dest/ofvpn-run.exe"
+          test -s "$dest/ofvpn-run.exe"
           test -s "$dest/ofvpn-service.exe"
           test -s "$dest/rules/geosite-cn.srs"
           test -s "$dest/rules/geoip-cn.srs"
@@ -127,9 +129,11 @@ jobs:
             exit 1
           fi
 
-      - name: Verify staged service runtime dependencies
+      - name: Verify staged runtime dependencies
         shell: pwsh
-        run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+        run: |
+          ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+          ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-run.exe
 
       - name: Build Tauri app
         shell: bash
