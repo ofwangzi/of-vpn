@@ -14,12 +14,24 @@ Plain HTML, CSS and JavaScript, no build step. Every page carries both languages
 saved choice or browser language. The shared header and footer are repeated in each page,
 so change them in every file.
 
-- `assets/light.js` draws the white light that takes five forms: ring, binary pair, crystal,
-  cage and tunnel. The home page morphs through them on scroll; each inner page shows one.
-- `assets/site.js` handles language, menu, the latest release (GitHub API, with a fallback
-  link to `releases/latest`), the changelog and starting the light.
-- `assets/vendor/three.min.js` is three.js r149 (MIT), vendored so the site loads no
-  third-party scripts.
+The look is one strand of light on graphite, with one set of rules for the whole site: one
+kind of light (a warm-white core with the icon's teal-to-blue flowing along it), one graphite
+ground with fine grain, one type scale, one easing, and one grid (copy on the left, the picture
+on the right; on phones the picture sits above the copy).
+
+- The top of the home page is a particle light: `assets/thread.js` (on three.js, vendored in
+  `assets/vendor/`) draws a single thread that slowly moves through five shapes and fades out
+  as you scroll. It loads on the home page only. For visitors who prefer reduced motion
+  it stays on one shape and barely moves; where the browser has no WebGL it is left out.
+- Below it, a route map explains what ofVPN is for: four apps (taken from the sample
+  connections in the mock UI) pass through ofVPN to their exits. `assets/site.js` draws it as
+  SVG, and scrolling lights one line at a time, each with one sentence about a real routing
+  feature.
+- Each inner page is one line running down the left edge; every section is a station, and
+  the station you are reading glows.
+- `assets/site.js` also handles language, menu, the latest release (GitHub API, with a
+  fallback link to `releases/latest`) and the changelog. Apart from three.js there are no
+  third-party scripts; the fonts (Plus Jakarta Sans, Noto Sans SC) come from Google Fonts.
 
 Preview locally from the repository root:
 

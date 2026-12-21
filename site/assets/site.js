@@ -1,4 +1,4 @@
-/* ofVPN site behaviour: language, header, menu, latest release, changelog, light. MIT License, part of ofVPN. */
+/* ofVPN site behaviour: language, header, menu, latest release, changelog, particle light, route map. MIT License, part of ofVPN. */
 (function () {
   const REPO = 'ofwangzi/of-vpn';
   const root = document.documentElement;
@@ -11,6 +11,7 @@
     const t = v ? v.getAttribute('data-title-' + (l === 'en' ? 'en' : 'zh')) : (document.querySelector('meta[name="title-' + (l === 'en' ? 'en' : 'zh') + '"]') || {}).content;
     if (t) document.title = t;
     if (save) try { localStorage.setItem('ofvpn-lang', l); } catch (e) {}
+    if (window.__ofvpnMap) window.__ofvpnMap();
   }
   let lang;
   try { lang = localStorage.getItem('ofvpn-lang'); } catch (e) {}
@@ -22,7 +23,7 @@
 
   /* header turns solid once the page moves */
   const top = document.querySelector('.top');
-  const solid = () => top && top.classList.toggle('solid', scrollY > 24 && !document.body.classList.contains('home'));
+  const solid = () => top && top.classList.toggle('solid', scrollY > 24);
   addEventListener('scroll', solid, { passive: true }); solid();
 
   /* small-screen menu */
@@ -114,37 +115,132 @@
     document.querySelectorAll('.reveal').forEach(el => io.observe(el));
   } else document.querySelectorAll('.reveal').forEach(el => el.classList.add('on'));
 
-  /* the light: one canvas per page, or one per view in the single-page preview */
-  function startLight(cv) {
-    if (!cv || cv.dataset.started || !window.runLight) return;
+  /* home, first screen: the particle light. It is only there to be looked at; it fades as the page moves on. */
+  const Q = new URLSearchParams(location.search);
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let lightOn = () => true;
+  function startLight() {
+    const cv = document.getElementById('gl');
+    if (!cv || cv.dataset.started || !window.THREE || !window.makeThread) return;
     cv.dataset.started = '1';
-    const forms = (cv.dataset.forms || '0,1,2,3,4').split(',').map(Number);
-    if (cv.dataset.place !== 'side' && !cv.hasAttribute('data-morph')) {
-      const scope = cv.closest('[data-view]') || document;
-      const secs = [...scope.querySelectorAll('.chap[data-m]')];
-      let target = 0;
-      const read = () => {
-        if (!secs.length || !secs[0].getClientRects().length) return;
-        const mid = scrollY + innerHeight * .5;
-        const c = secs.map(s => { const r = s.getBoundingClientRect(); return scrollY + r.top + r.height * .5; });
-        let m = 0;
-        if (mid >= c[c.length - 1]) m = c.length - 1;
-        else for (let i = 0; i < c.length - 1; i++) if (mid >= c[i] && mid < c[i + 1]) {
-          const t = (mid - c[i]) / (c[i + 1] - c[i]);
-          const k = Math.max(0, Math.min(1, (t - .22) / .56));
-          m = i + k * k * (3 - 2 * k); break;
-        }
-        target = m;
-      };
-      addEventListener('scroll', read, { passive: true }); addEventListener('resize', read); read();
-      // past the last chapter the light steps back so the footer reads cleanly
-      const foot = document.querySelector('footer.foot');
-      const fade = () => { if (!foot) return 1; const r = foot.getBoundingClientRect(); return Math.max(.35, Math.min(1, (r.top - innerHeight * .25) / (innerHeight * .5))); };
-      runLight({ canvas: cv, place: 'home', forms, morph: () => target, fade });
-    } else {
-      const m = Number(cv.dataset.morph || forms[0]);
-      runLight({ canvas: cv, place: 'side', forms, morph: () => m });
+    const coarse = matchMedia('(pointer: coarse)').matches;
+    let r, th;
+    try { r = new THREE.WebGLRenderer({ canvas: cv, antialias: false, powerPreference: 'high-performance' }); th = makeThread(THREE, r, coarse ? { N: 20000, size: 3.4 } : { N: 34000, size: 3.0 }); }
+    catch (e) { cv.style.display = 'none'; return; }
+    root.classList.add('gl');
+    let ratio = Math.min(devicePixelRatio || 1, 2);
+    const size = () => { r.setPixelRatio(ratio); r.setSize(innerWidth, innerHeight, false); th.resize(innerWidth, innerHeight, ratio); };
+    let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(size, 120); }); size();
+    const P = { x: 0, y: 0, s: 0, last: -1e9 }, tilt = [0, 0];
+    const mv = (x, y) => { P.x = x / innerWidth * 2 - 1; P.y = 1 - y / innerHeight * 2; P.last = performance.now(); };
+    addEventListener('mousemove', e => mv(e.clientX, e.clientY), { passive: true });
+    addEventListener('touchmove', e => { const t = e.touches[0]; mv(t.clientX, t.clientY); }, { passive: true });
+    // the shapes are only for looking at: ring, two loops, knot, ball, a line leaving; each stays eight seconds
+    const HOLD = 8, MOVE = 3.5, cyc = (HOLD + MOVE) * 5;
+    const morphAt = t => { const x = t % cyc, i = Math.floor(x / (HOLD + MOVE)), f = x - i * (HOLD + MOVE); let k = f < HOLD ? 0 : (f - HOLD) / MOVE; k = k * k * (3 - 2 * k); return i + k; };
+    let prev = performance.now(), T = +(Q.get('t') || 0), run = true, frames = 0, acc = 0, idle = 0;
+    document.addEventListener('visibilitychange', () => { run = !document.hidden; if (run) { prev = performance.now(); requestAnimationFrame(loop); } });
+    function loop(now) {
+      if (!run) return;
+      const raw = (now - prev) / 1000; prev = now; const dt = Math.min(raw, 1 / 30); T += dt;
+      if (frames < 200) { frames++; acc += raw; if (frames % 100 === 0) { if (acc / 100 > 1 / 42 && ratio > 1) { ratio = Math.max(1, ratio * .75); size(); } acc = 0; } }
+      const fade = lightOn() ? Math.max(0, Math.min(1, 1 - scrollY / (innerHeight * .75))) : 0;
+      cv.style.visibility = lightOn() ? '' : 'hidden';
+      const active = now - P.last < 140; P.s += ((active ? 1 : 0) - P.s) * Math.min(1, dt * (active ? 8 : 1.5));
+      let tx = P.x, ty = P.y; if (!active && now - P.last > 3000 && !reduceMotion) { tx = .3 * Math.sin(T * .21); ty = .18 * Math.sin(T * .29); }
+      tilt[0] += (tx - tilt[0]) * Math.min(1, dt * 1.4); tilt[1] += (ty - tilt[1]) * Math.min(1, dt * 1.4);
+      const m = Q.get('m') != null ? +Q.get('m') : (reduceMotion ? 0 : morphAt(T));
+      if (fade > 0) idle = 0;
+      if (idle < 8) { th.frame({ t: T, morph: m, motion: reduceMotion ? .3 : 1, ptrS: fade > 0 ? P.s : 0, ptr: [P.x, P.y], tilt, fade, lift: .35 + .65 * fade }); if (fade <= 0) idle++; }
+      requestAnimationFrame(loop);
     }
+    requestAnimationFrame(loop);
+  }
+
+  /* home: the route map. Four apps pass the ofVPN station to four exits, drawn top to bottom on every screen;
+     on a wide screen it stands in the right seven columns. Scrolling lights one line at a time. */
+  const NS = 'http://www.w3.org/2000/svg';
+  const APPS = [['Chrome', 'Chrome', 'chrome.exe'], ['VS Code', 'VS Code', 'Code.exe'], ['系统服务', 'System', 'svchost.exe'], ['Edge', 'Edge', 'msedge.exe']];
+  const EXITS = [['美国', 'US', '走线路', 'via line'], ['日本', 'Japan', '走线路', 'via line'], ['直连', 'Direct', '不走线路', 'no line', 1], ['新加坡', 'Singapore', '走线路', 'via line']];
+  function mk(t, a, p) { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); p.appendChild(e); return e; }
+  function tx(p, x, y, cls, s, anchor) { const t = mk('text', { x, y, class: cls, 'text-anchor': anchor || 'start' }, p); t.textContent = s; return t; }
+  function rounded(pts, r) {
+    let d = 'M' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+      const l1 = Math.hypot(b[0] - a[0], b[1] - a[1]), l2 = Math.hypot(c[0] - b[0], c[1] - b[1]), rr = Math.min(r, l1 / 2, l2 / 2);
+      d += ' L' + (b[0] + (a[0] - b[0]) * rr / l1).toFixed(1) + ' ' + (b[1] + (a[1] - b[1]) * rr / l1).toFixed(1) + ' Q' + b[0].toFixed(1) + ' ' + b[1].toFixed(1) + ' ' + (b[0] + (c[0] - b[0]) * rr / l2).toFixed(1) + ' ' + (b[1] + (c[1] - b[1]) * rr / l2).toFixed(1);
+    }
+    const z = pts[pts.length - 1]; return d + ' L' + z[0].toFixed(1) + ' ' + z[1].toFixed(1);
+  }
+  function drawMap(svg) {
+    const stage = svg.closest('.stage');
+    if (!stage || !stage.getClientRects().length) return;
+    const en = root.classList.contains('en'), W = stage.clientWidth, H = stage.clientHeight, wide = W >= 900 && W >= H;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    let x0, x1, y0, y1;
+    if (wide) { const pad = Math.max(22, Math.min(72, W * .05)), fL = Math.max(pad, (W - 1440) / 2 + pad), fR = W - fL, cw = fR - fL; x0 = fL + cw * .54; x1 = fR - cw * .03; y0 = H * .2; y1 = H * .84; }
+    else { x0 = W * .12; x1 = W * .88; y0 = H * .44; y1 = H * .9; }
+    const gap = wide ? 11 : 9, C = (y0 + y1) / 2, half = wide ? 30 : 26, r = wide ? 22 : 18, k = wide ? 22 : 16;
+    const xc = (x0 + x1) / 2, xs = [0, 1, 2, 3].map(i => x0 + (x1 - x0) * i / 3);
+    stage.style.setProperty('--ln', (wide ? 18 : 15) + 'px'); stage.style.setProperty('--ls', (wide ? 11 : 10) + 'px');
+    const defs = mk('defs', {}, svg), g = mk('linearGradient', { id: 'ofvpn-flow', gradientUnits: 'userSpaceOnUse', x1: 0, y1: y0, x2: 0, y2: y1 }, defs);
+    mk('stop', { offset: '0', 'stop-color': '#53d9d9' }, g); mk('stop', { offset: '1', 'stop-color': '#3fb0f8' }, g);
+    const gL = mk('g', {}, svg), gT = mk('g', {}, svg), gO = mk('g', {}, svg);
+    for (let i = 0; i < 4; i++) {
+      const X = xs[i], B = xc + (i - 1.5) * gap, dI = Math.abs(B - X), a = C - half, b = C + half;
+      const din = Math.min(dI, (a - y0) * .8), dout = Math.min(dI, (y1 - b) * .8);
+      const inP = [[X, y0], [X, a - din - k], [B, a - k], [B, C]], outP = [[B, C], [B, b + k], [X, b + dout + k], [X, y1]];
+      const direct = !!EXITS[i][4], G = mk('g', { class: 'ln' + (direct ? ' direct' : ''), 'data-i': i }, gL);
+      [['in', inP], ['out', outP]].forEach(([cl, pts]) => { const gg = mk('g', { class: cl }, G), d = rounded(pts, r); mk('path', { d, class: 'h1' }, gg); mk('path', { d, class: 'h2' }, gg); mk('path', { d, class: 'core' }, gg); });
+      const full = rounded(inP.concat(outP.slice(1)), r);
+      ['pulse wide', 'pulse'].forEach(cl => { const p = mk('path', { d: full, class: cl, pathLength: 1000, stroke: direct ? '#f2f0ea' : 'url(#ofvpn-flow)' }, G); p.style.animationDelay = (-i * 1.75) + 's'; });
+      mk('circle', { cx: X, cy: y0, r: 4.5, class: 'term' }, gL); mk('circle', { cx: X, cy: y1, r: 4.5, class: 'term' }, gL);
+      const la = mk('g', { class: 'lab', 'data-i': i }, gT), le = mk('g', { class: 'lab exit' + (direct ? ' direct' : ''), 'data-i': i }, gT);
+      tx(la, X, y0 - 28, 'n', en ? APPS[i][1] : APPS[i][0], 'middle'); tx(la, X, y0 - 12, 's', APPS[i][2], 'middle');
+      tx(le, X, y1 + 28, 'n', en ? EXITS[i][1] : EXITS[i][0], 'middle'); tx(le, X, y1 + 44, 's', en ? EXITS[i][3] : EXITS[i][2], 'middle');
+    }
+    const st = mk('g', { class: 'station' }, gO), w = gap * 3 + 16, h = half * 2;
+    mk('rect', { x: xc - w / 2, y: C - h / 2, width: w, height: h, rx: w / 2 }, st);
+    tx(st, xc + w / 2 + 12, C - 2, 't', 'ofVPN'); tx(st, xc + w / 2 + 12, C + 14, 's', en ? 'routes by rule' : '按规则分流');
+    const sp = mk('g', { class: 'stop' }, gO);
+    for (let j = 0; j < 4; j++) { if (EXITS[j][4]) continue; const mx = xc + (j - 1.5) * gap, my = C + half + 12; mk('line', { x1: mx - 6, y1: my, x2: mx + 6, y2: my }, sp); }
+    tx(sp, xc - gap * 1.5 - 14, C + half + 16, '', en ? 'BLOCKED' : '阻断', 'end');
+  }
+  function startStory(story) {
+    if (!story || story.dataset.started) return;
+    story.dataset.started = '1';
+    const svg = story.querySelector('[data-map]'), stage = story.querySelector('.stage'), steps = [...story.querySelectorAll('.step')];
+    let cur = -1;
+    const fixed = Q.get('step');
+    const read = () => {
+      if (!story.getClientRects().length) return;
+      const r = story.getBoundingClientRect(), total = story.offsetHeight - innerHeight;
+      const p = Math.min(1, Math.max(0, -r.top / total));
+      const n = fixed != null ? +fixed : Math.min(5, Math.floor(p * 6.2));
+      stage.classList.toggle('in', fixed != null || r.top < innerHeight * .35);
+      if (n !== cur) { cur = n; stage.dataset.step = n; steps.forEach(s => s.classList.toggle('on', +s.dataset.s === n)); }
+    };
+    const redraw = () => drawMap(svg);
+    let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(redraw, 120); });
+    addEventListener('scroll', read, { passive: true });
+    const prev = window.__ofvpnMap; window.__ofvpnMap = () => { prev && prev(); redraw(); };
+    story.__redraw = () => { redraw(); read(); };
+    redraw(); read();
+  }
+
+  /* inner pages: the station of the section you are reading glows */
+  function startRail(scope) {
+    const secs = [...scope.querySelectorAll('.body > .sec')];
+    if (!secs.length || scope.__rail) return;
+    scope.__rail = 1;
+    const spy = () => {
+      if (!secs[0].getClientRects().length) return;
+      const y = innerHeight * .35; let here = secs[0];
+      for (const s of secs) if (s.getBoundingClientRect().top <= y) here = s;
+      secs.forEach(s => s.classList.toggle('here', s === here));
+    };
+    addEventListener('scroll', spy, { passive: true }); addEventListener('resize', spy); spy();
   }
 
   if (document.body.hasAttribute('data-spa')) {
@@ -156,14 +252,19 @@
       let view = views.find(v => v.dataset.view === h), target = null;
       if (!view) { target = document.getElementById(h); view = (target && target.closest('[data-view]')) || views[0]; }
       views.forEach(v => { v.hidden = v !== view; });
-      document.body.classList.toggle('home', view.dataset.view === 'home');
+      const isHome = view.dataset.view === 'home';
+      document.body.classList.toggle('home', isHome); document.body.classList.toggle('page', !isHome);
       navLinks.forEach(a => { if (a.getAttribute('href') === '#' + view.dataset.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
       setLang(lang);
-      startLight(view.querySelector('canvas.light'));
+      lightOn = () => isHome;
+      if (isHome) startLight();
+      const story = view.querySelector('[data-story]');
+      if (story) { startStory(story); story.__redraw && story.__redraw(); }
+      startRail(view);
       if (target) target.scrollIntoView(); else scrollTo(0, 0);
       solid();
     }
     addEventListener('hashchange', route);
     route();
-  } else startLight(document.querySelector('canvas.light'));
+  } else { startLight(); startStory(document.querySelector('[data-story]')); startRail(document); }
 })();

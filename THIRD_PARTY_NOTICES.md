@@ -97,4 +97,5 @@ ofVPN invokes the unmodified official `sing-box` executable as a separate OS pro
 - **Copyright:** Copyright 2010-2023 Three.js Authors
 - **License:** MIT License
 - **Upstream:** https://github.com/mrdoob/three.js
-- The website loads the Noto Serif SC web font from Google Fonts (SIL Open Font License 1.1); it is not bundled in this repository.
+- Used only on the home page, to draw the particle light (`site/assets/thread.js`).
+- The website loads the Plus Jakarta Sans and Noto Sans SC web fonts from Google Fonts (SIL Open Font License 1.1); they are not bundled in this repository.

@@ -7,22 +7,23 @@
 <title>下载 · ofVPN</title>
 <meta name="title-zh" content="下载 · ofVPN">
 <meta name="title-en" content="Download · ofVPN">
-<meta name="description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
-<meta name="theme-color" content="#0838d6">
+<meta name="description" content="ofVPN：面向 Windows 10/11 的代理客户端。按规则决定每个应用走哪条线路、哪些直连；界面与系统服务权限分离，内置官方 sing-box 内核，WFP 断线保护，开源 MIT。">
+<meta name="theme-color" content="#121418">
 <meta property="og:title" content="Download · ofVPN">
-<meta property="og:description" content="ofVPN：面向 Windows 10/11 的安全优先代理客户端。界面与系统服务权限分离，内置官方 sing-box 内核并校验 SHA-256，WFP 防火墙断线保护，开源 MIT。">
+<meta property="og:description" content="ofVPN：面向 Windows 10/11 的代理客户端。按规则决定每个应用走哪条线路、哪些直连；界面与系统服务权限分离，内置官方 sing-box 内核，WFP 断线保护，开源 MIT。">
 <meta property="og:type" content="website">
 <link rel="icon" type="image/png" href="assets/icon.png">
 <link rel="apple-touch-icon" href="assets/icon@2x.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;900&amp;display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
 <link rel="stylesheet" href="assets/site.css">
 <script>document.documentElement.classList.add('js');try{var l=localStorage.getItem('ofvpn-lang')||(/^zh/i.test(navigator.language||'')?'zh':'en');if(l==='en'){document.documentElement.classList.add('en');document.documentElement.lang='en'}}catch(e){}</script>
 </head>
-<body>
+<body class="page">
+
 <header class="top">
- <a class="mark" href="./" aria-label="ofVPN"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+ <a class="mark" href="./" aria-label="ofVPN"><img src="assets/icon.png" alt="" width="24" height="24"><span>ofVPN</span></a>
  <nav aria-label="站点"><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="docs.html"><span class="zh">文档</span><span class="en">Docs</span></a><a href="download.html" aria-current="page"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a></nav>
  <div class="tools">
   <a class="tool" href="https://github.com/ofwangzi/of-vpn" aria-label="GitHub" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49l-.01-1.7c-2.78.62-3.37-1.38-3.37-1.38-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.4 9.4 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg></a>
@@ -35,8 +36,9 @@
  <button class="tool close" type="button" aria-label="关闭 / Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
  <a href="./"><span class="zh">首页</span><span class="en">Home</span></a><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="docs.html"><span class="zh">文档</span><span class="en">Docs</span></a><a href="download.html" aria-current="page"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a><a href="https://github.com/ofwangzi/of-vpn" rel="noopener">GitHub</a>
 </div>
-<section class="page-hero"><canvas class="light" data-forms="0" data-morph="0" aria-hidden="true"></canvas>
+<section class="page-hero">
  <div class="in"><p class="eyebrow"><span class="zh">下载</span><span class="en">Download</span></p><h1><span class="zh">下载 ofVPN</span><span class="en">Download ofVPN</span></h1><p class="sub"><span class="zh">Windows 10 / 11，x64。安装包来自 GitHub Releases，附校验文件和构建出处证明。</span><span class="en">Windows 10 / 11, x64. Installers come from GitHub Releases with checksums and build provenance attestations.</span></p></div>
+ <div class="ray" aria-hidden="true"></div>
 </section><main class="body"><section class="sec reveal" id="get"><h2><span class="k">01</span><span class="zh">最新版本</span><span class="en">Latest version</span></h2><div>
 <div class="dl"><div class="card">
 <h3>ofVPN for Windows</h3>
@@ -70,7 +72,7 @@
 <div class="btns"><a class="btn line" href="https://github.com/ofwangzi/of-vpn#building-from-source" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49l-.01-1.7c-2.78.62-3.37-1.38-3.37-1.38-.46-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.4 9.4 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.8-4.57 5.06.36.32.68.94.68 1.9l-.01 2.81c0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg><span class="zh">构建说明</span><span class="en">Build guide</span></a></div>
 </div></section></main>
 <footer class="foot">
- <div class="brand"><a class="mark" href="./"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="3.6"/></svg><span>ofVPN</span></a>
+ <div class="brand"><a class="mark" href="./"><img src="assets/icon.png" alt="" width="24" height="24"><span>ofVPN</span></a>
   <p><span class="zh">面向 Windows 10 / 11 的安全优先代理客户端，基于 Tauri v2、Rust 与官方 sing-box 内核。</span><span class="en">A security-first proxy client for Windows 10 / 11, built on Tauri v2, Rust and the official sing-box core.</span></p></div>
  <div><h4><span class="zh">产品</span><span class="en">Product</span></h4><ul>
   <li><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a></li>
@@ -90,8 +92,7 @@
   <li><a href="https://github.com/ofwangzi/of-vpn/blob/main/THIRD_PARTY_NOTICES.md" rel="noopener"><span class="zh">第三方声明</span><span class="en">Third-party notices</span></a></li></ul></div>
  <p class="legal"><span class="zh">© 2026 ofwangzi · ofVPN 的源代码以 MIT 协议开源；随附的官方 sing-box 与规则集按 GPL-3.0-or-later 原样分发。ofVPN 是独立的第三方客户端，与 SagerNet、sing-box、Cloudflare 没有隶属关系。</span><span class="en">© 2026 ofwangzi · ofVPN’s source is released under the MIT License; the bundled official sing-box and rule sets are distributed unmodified under GPL-3.0-or-later. ofVPN is an independent third-party client, not affiliated with SagerNet, sing-box or Cloudflare.</span></p>
 </footer>
-<script src="assets/vendor/three.min.js"></script>
-<script src="assets/light.js"></script>
+
 <script src="assets/site.js"></script>
 </body>
 </html>
