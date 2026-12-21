@@ -1,4 +1,4 @@
-/* ofVPN site behaviour: language, header, menu, latest release, changelog, route map. MIT License, part of ofVPN. */
+/* ofVPN site behaviour: language, header, menu, latest release, changelog, particle light, route map. MIT License, part of ofVPN. */
 (function () {
   const REPO = 'ofwangzi/of-vpn';
   const root = document.documentElement;
@@ -115,7 +115,50 @@
     document.querySelectorAll('.reveal').forEach(el => io.observe(el));
   } else document.querySelectorAll('.reveal').forEach(el => el.classList.add('on'));
 
-  /* home: the route map. Four apps, one ofVPN station, four exits; scrolling lights one line at a time. */
+  /* home, first screen: the particle light. It is only there to be looked at; it fades as the page moves on. */
+  const Q = new URLSearchParams(location.search);
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let lightOn = () => true;
+  function startLight() {
+    const cv = document.getElementById('gl');
+    if (!cv || cv.dataset.started || !window.THREE || !window.makeThread) return;
+    cv.dataset.started = '1';
+    const coarse = matchMedia('(pointer: coarse)').matches;
+    let r, th;
+    try { r = new THREE.WebGLRenderer({ canvas: cv, antialias: false, powerPreference: 'high-performance' }); th = makeThread(THREE, r, coarse ? { N: 20000, size: 3.4 } : { N: 34000, size: 3.0 }); }
+    catch (e) { cv.style.display = 'none'; return; }
+    root.classList.add('gl');
+    let ratio = Math.min(devicePixelRatio || 1, 2);
+    const size = () => { r.setPixelRatio(ratio); r.setSize(innerWidth, innerHeight, false); th.resize(innerWidth, innerHeight, ratio); };
+    let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(size, 120); }); size();
+    const P = { x: 0, y: 0, s: 0, last: -1e9 }, tilt = [0, 0];
+    const mv = (x, y) => { P.x = x / innerWidth * 2 - 1; P.y = 1 - y / innerHeight * 2; P.last = performance.now(); };
+    addEventListener('mousemove', e => mv(e.clientX, e.clientY), { passive: true });
+    addEventListener('touchmove', e => { const t = e.touches[0]; mv(t.clientX, t.clientY); }, { passive: true });
+    // the shapes are only for looking at: ring, two loops, knot, ball, a line leaving; each stays eight seconds
+    const HOLD = 8, MOVE = 3.5, cyc = (HOLD + MOVE) * 5;
+    const morphAt = t => { const x = t % cyc, i = Math.floor(x / (HOLD + MOVE)), f = x - i * (HOLD + MOVE); let k = f < HOLD ? 0 : (f - HOLD) / MOVE; k = k * k * (3 - 2 * k); return i + k; };
+    let prev = performance.now(), T = +(Q.get('t') || 0), run = true, frames = 0, acc = 0, idle = 0;
+    document.addEventListener('visibilitychange', () => { run = !document.hidden; if (run) { prev = performance.now(); requestAnimationFrame(loop); } });
+    function loop(now) {
+      if (!run) return;
+      const raw = (now - prev) / 1000; prev = now; const dt = Math.min(raw, 1 / 30); T += dt;
+      if (frames < 200) { frames++; acc += raw; if (frames % 100 === 0) { if (acc / 100 > 1 / 42 && ratio > 1) { ratio = Math.max(1, ratio * .75); size(); } acc = 0; } }
+      const fade = lightOn() ? Math.max(0, Math.min(1, 1 - scrollY / (innerHeight * .75))) : 0;
+      cv.style.visibility = lightOn() ? '' : 'hidden';
+      const active = now - P.last < 140; P.s += ((active ? 1 : 0) - P.s) * Math.min(1, dt * (active ? 8 : 1.5));
+      let tx = P.x, ty = P.y; if (!active && now - P.last > 3000 && !reduceMotion) { tx = .3 * Math.sin(T * .21); ty = .18 * Math.sin(T * .29); }
+      tilt[0] += (tx - tilt[0]) * Math.min(1, dt * 1.4); tilt[1] += (ty - tilt[1]) * Math.min(1, dt * 1.4);
+      const m = Q.get('m') != null ? +Q.get('m') : (reduceMotion ? 0 : morphAt(T));
+      if (fade > 0) idle = 0;
+      if (idle < 8) { th.frame({ t: T, morph: m, motion: reduceMotion ? .3 : 1, ptrS: fade > 0 ? P.s : 0, ptr: [P.x, P.y], tilt, fade, lift: .35 + .65 * fade }); if (fade <= 0) idle++; }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  }
+
+  /* home: the route map. Four apps pass the ofVPN station to four exits, drawn top to bottom on every screen;
+     on a wide screen it stands in the right seven columns. Scrolling lights one line at a time. */
   const NS = 'http://www.w3.org/2000/svg';
   const APPS = [['Chrome', 'Chrome', 'chrome.exe'], ['VS Code', 'VS Code', 'Code.exe'], ['系统服务', 'System', 'svchost.exe'], ['Edge', 'Edge', 'msedge.exe']];
   const EXITS = [['美国', 'US', '走线路', 'via line'], ['日本', 'Japan', '走线路', 'via line'], ['直连', 'Direct', '不走线路', 'no line', 1], ['新加坡', 'Singapore', '走线路', 'via line']];
@@ -125,92 +168,64 @@
     let d = 'M' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
     for (let i = 1; i < pts.length - 1; i++) {
       const a = pts[i - 1], b = pts[i], c = pts[i + 1];
-      const l1 = Math.hypot(b[0] - a[0], b[1] - a[1]), l2 = Math.hypot(c[0] - b[0], c[1] - b[1]);
-      const rr = Math.min(r, l1 / 2, l2 / 2);
-      const p1 = [b[0] + (a[0] - b[0]) * rr / l1, b[1] + (a[1] - b[1]) * rr / l1], p2 = [b[0] + (c[0] - b[0]) * rr / l2, b[1] + (c[1] - b[1]) * rr / l2];
-      d += ' L' + p1[0].toFixed(1) + ' ' + p1[1].toFixed(1) + ' Q' + b[0].toFixed(1) + ' ' + b[1].toFixed(1) + ' ' + p2[0].toFixed(1) + ' ' + p2[1].toFixed(1);
+      const l1 = Math.hypot(b[0] - a[0], b[1] - a[1]), l2 = Math.hypot(c[0] - b[0], c[1] - b[1]), rr = Math.min(r, l1 / 2, l2 / 2);
+      d += ' L' + (b[0] + (a[0] - b[0]) * rr / l1).toFixed(1) + ' ' + (b[1] + (a[1] - b[1]) * rr / l1).toFixed(1) + ' Q' + b[0].toFixed(1) + ' ' + b[1].toFixed(1) + ' ' + (b[0] + (c[0] - b[0]) * rr / l2).toFixed(1) + ' ' + (b[1] + (c[1] - b[1]) * rr / l2).toFixed(1);
     }
     const z = pts[pts.length - 1]; return d + ' L' + z[0].toFixed(1) + ' ' + z[1].toFixed(1);
   }
   function drawMap(svg) {
     const stage = svg.closest('.stage');
     if (!stage || !stage.getClientRects().length) return;
-    const en = root.classList.contains('en');
-    const W = stage.clientWidth, H = stage.clientHeight;
+    const en = root.classList.contains('en'), W = stage.clientWidth, H = stage.clientHeight, wide = W >= 900 && W >= H;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
-    const land = W >= 900 && W >= H;
-    let s0, s1, t0, t1, P;
-    if (land) { s0 = W * .06; s1 = W * .94; t0 = H * .58; t1 = H * .92; P = (s, t) => [s, t]; }
-    else { s0 = H * .43; s1 = H * .9; t0 = W * .12; t1 = W * .88; P = (s, t) => [t, s]; }
-    const gap = land ? 12 : 9, C = (s0 + s1) / 2 + (land ? W * .06 : 0), half = land ? 54 : 26, r = land ? 26 : 18, k = land ? 40 : 16;
-    const tC = (t0 + t1) / 2, ts = [0, 1, 2, 3].map(i => t0 + (t1 - t0) * i / 3);
-    stage.style.setProperty('--ln', (land ? 21 : 15) + 'px'); stage.style.setProperty('--ls', (land ? 11.5 : 10) + 'px');
-    const defs = mk('defs', {}, svg);
-    const A0 = P(s0, 0), A1 = P(s1, 0);
-    const g = mk('linearGradient', { id: 'ofvpn-grad', gradientUnits: 'userSpaceOnUse', x1: A0[0], y1: A0[1], x2: A1[0], y2: A1[1] }, defs);
+    let x0, x1, y0, y1;
+    if (wide) { const pad = Math.max(22, Math.min(72, W * .05)), fL = Math.max(pad, (W - 1440) / 2 + pad), fR = W - fL, cw = fR - fL; x0 = fL + cw * .54; x1 = fR - cw * .03; y0 = H * .2; y1 = H * .84; }
+    else { x0 = W * .12; x1 = W * .88; y0 = H * .44; y1 = H * .9; }
+    const gap = wide ? 11 : 9, C = (y0 + y1) / 2, half = wide ? 30 : 26, r = wide ? 22 : 18, k = wide ? 22 : 16;
+    const xc = (x0 + x1) / 2, xs = [0, 1, 2, 3].map(i => x0 + (x1 - x0) * i / 3);
+    stage.style.setProperty('--ln', (wide ? 18 : 15) + 'px'); stage.style.setProperty('--ls', (wide ? 11 : 10) + 'px');
+    const defs = mk('defs', {}, svg), g = mk('linearGradient', { id: 'ofvpn-flow', gradientUnits: 'userSpaceOnUse', x1: 0, y1: y0, x2: 0, y2: y1 }, defs);
     mk('stop', { offset: '0', 'stop-color': '#53d9d9' }, g); mk('stop', { offset: '1', 'stop-color': '#3fb0f8' }, g);
     const gL = mk('g', {}, svg), gT = mk('g', {}, svg), gO = mk('g', {}, svg);
     for (let i = 0; i < 4; i++) {
-      const tA = ts[i], tB = tC + (i - 1.5) * gap, dI = Math.abs(tB - tA), a = C - half, b = C + half;
-      const din = Math.min(dI, (a - s0) * .8), dout = Math.min(dI, (s1 - b) * .8);
-      const inPts = [P(s0, tA), P(a - din - k, tA), P(a - k, tB), P(C, tB)];
-      const outPts = [P(C, tB), P(b + k, tB), P(b + dout + k, tA), P(s1, tA)];
-      const direct = !!EXITS[i][4], col = direct ? '#f2f0ea' : 'url(#ofvpn-grad)';
-      const G = mk('g', { class: 'ln' + (direct ? ' direct' : ''), 'data-i': i }, gL);
-      [['in', inPts], ['out', outPts]].forEach(([cl, pts]) => {
-        const sg = mk('g', { class: cl }, G), d = rounded(pts, r);
-        mk('path', { d, class: 'h1', stroke: col }, sg); mk('path', { d, class: 'h2', stroke: col }, sg);
-        mk('path', { d, class: 'body', stroke: col }, sg); mk('path', { d, class: 'core' }, sg);
-      });
-      const full = rounded(inPts.concat(outPts.slice(1)), r);
-      ['pulse wide', 'pulse'].forEach(cl => {
-        const pu = mk('path', { d: full, class: cl, pathLength: 1000 }, G);
-        pu.style.animationDelay = (-i * 1.1) + 's'; pu.style.animationDuration = (4 + i * .35) + 's';
-        if (direct) pu.style.stroke = '#f2f0ea';
-      });
-      const A = P(s0, tA), E = P(s1, tA);
-      mk('circle', { cx: A[0], cy: A[1], r: 5, class: 'term' }, gL); mk('circle', { cx: E[0], cy: E[1], r: 5, class: 'term' }, gL);
+      const X = xs[i], B = xc + (i - 1.5) * gap, dI = Math.abs(B - X), a = C - half, b = C + half;
+      const din = Math.min(dI, (a - y0) * .8), dout = Math.min(dI, (y1 - b) * .8);
+      const inP = [[X, y0], [X, a - din - k], [B, a - k], [B, C]], outP = [[B, C], [B, b + k], [X, b + dout + k], [X, y1]];
+      const direct = !!EXITS[i][4], G = mk('g', { class: 'ln' + (direct ? ' direct' : ''), 'data-i': i }, gL);
+      [['in', inP], ['out', outP]].forEach(([cl, pts]) => { const gg = mk('g', { class: cl }, G), d = rounded(pts, r); mk('path', { d, class: 'h1' }, gg); mk('path', { d, class: 'h2' }, gg); mk('path', { d, class: 'core' }, gg); });
+      const full = rounded(inP.concat(outP.slice(1)), r);
+      ['pulse wide', 'pulse'].forEach(cl => { const p = mk('path', { d: full, class: cl, pathLength: 1000, stroke: direct ? '#f2f0ea' : 'url(#ofvpn-flow)' }, G); p.style.animationDelay = (-i * 1.75) + 's'; });
+      mk('circle', { cx: X, cy: y0, r: 4.5, class: 'term' }, gL); mk('circle', { cx: X, cy: y1, r: 4.5, class: 'term' }, gL);
       const la = mk('g', { class: 'lab', 'data-i': i }, gT), le = mk('g', { class: 'lab exit' + (direct ? ' direct' : ''), 'data-i': i }, gT);
-      const an = en ? APPS[i][1] : APPS[i][0], xn = en ? EXITS[i][1] : EXITS[i][0], xs = en ? EXITS[i][3] : EXITS[i][2];
-      if (land) {
-        tx(la, A[0], A[1] - 30, 'n', an); tx(la, A[0], A[1] - 13, 's', APPS[i][2]);
-        tx(le, E[0], E[1] - 30, 'n', xn, 'end'); tx(le, E[0], E[1] - 13, 's', xs, 'end');
-      } else {
-        tx(la, A[0], A[1] - 30, 'n', an, 'middle'); tx(la, A[0], A[1] - 14, 's', APPS[i][2], 'middle');
-        tx(le, E[0], E[1] + 28, 'n', xn, 'middle'); tx(le, E[0], E[1] + 44, 's', xs, 'middle');
-      }
+      tx(la, X, y0 - 28, 'n', en ? APPS[i][1] : APPS[i][0], 'middle'); tx(la, X, y0 - 12, 's', APPS[i][2], 'middle');
+      tx(le, X, y1 + 28, 'n', en ? EXITS[i][1] : EXITS[i][0], 'middle'); tx(le, X, y1 + 44, 's', en ? EXITS[i][3] : EXITS[i][2], 'middle');
     }
-    const st = mk('g', { class: 'station' }, gO), span = gap * 3 + 16, len = half * 2, c = P(C, tC);
-    const w = land ? len : span, h = land ? span : len;
-    mk('rect', { x: c[0] - w / 2, y: c[1] - h / 2, width: w, height: h, rx: Math.min(w, h) / 2 }, st);
-    const sub = en ? 'routes by rule' : '按规则分流';
-    if (land) { tx(st, c[0], c[1] - h / 2 - 16, '', 'ofVPN', 'middle'); tx(st, c[0], c[1] + h / 2 + 24, 'sub', sub, 'middle'); }
-    else { tx(st, c[0] + w / 2 + 12, c[1] - 2, '', 'ofVPN'); tx(st, c[0] + w / 2 + 12, c[1] + 14, 'sub', sub); }
-    const sp = mk('g', { class: 'stop' }, gO), blocked = en ? 'BLOCKED' : '阻断';
-    for (let j = 0; j < 4; j++) {
-      if (EXITS[j][4]) continue;
-      const m = P(C + half + (land ? 22 : 12), tC + (j - 1.5) * gap);
-      mk('line', { x1: m[0] - (land ? 0 : 6), y1: m[1] - (land ? 6 : 0), x2: m[0] + (land ? 0 : 6), y2: m[1] + (land ? 6 : 0) }, sp);
-    }
-    if (land) { const mm = P(C + half + 22, tC - gap * 1.5 - 18); tx(sp, mm[0], mm[1] - 6, '', blocked, 'middle'); }
-    else tx(sp, tC - gap * 1.5 - 16, C + half + 16, '', blocked, 'end');
+    const st = mk('g', { class: 'station' }, gO), w = gap * 3 + 16, h = half * 2;
+    mk('rect', { x: xc - w / 2, y: C - h / 2, width: w, height: h, rx: w / 2 }, st);
+    tx(st, xc + w / 2 + 12, C - 2, 't', 'ofVPN'); tx(st, xc + w / 2 + 12, C + 14, 's', en ? 'routes by rule' : '按规则分流');
+    const sp = mk('g', { class: 'stop' }, gO);
+    for (let j = 0; j < 4; j++) { if (EXITS[j][4]) continue; const mx = xc + (j - 1.5) * gap, my = C + half + 12; mk('line', { x1: mx - 6, y1: my, x2: mx + 6, y2: my }, sp); }
+    tx(sp, xc - gap * 1.5 - 14, C + half + 16, '', en ? 'BLOCKED' : '阻断', 'end');
   }
   function startStory(story) {
     if (!story || story.dataset.started) return;
     story.dataset.started = '1';
     const svg = story.querySelector('[data-map]'), stage = story.querySelector('.stage'), steps = [...story.querySelectorAll('.step')];
     let cur = -1;
+    const fixed = Q.get('step');
     const read = () => {
       if (!story.getClientRects().length) return;
       const r = story.getBoundingClientRect(), total = story.offsetHeight - innerHeight;
-      const p = Math.min(1, Math.max(0, -r.top / total)), n = Math.min(5, Math.floor(p * 6.2));
+      const p = Math.min(1, Math.max(0, -r.top / total));
+      const n = fixed != null ? +fixed : Math.min(5, Math.floor(p * 6.2));
+      stage.classList.toggle('in', fixed != null || r.top < innerHeight * .35);
       if (n !== cur) { cur = n; stage.dataset.step = n; steps.forEach(s => s.classList.toggle('on', +s.dataset.s === n)); }
     };
     const redraw = () => drawMap(svg);
     let rt; addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(redraw, 120); });
     addEventListener('scroll', read, { passive: true });
     const prev = window.__ofvpnMap; window.__ofvpnMap = () => { prev && prev(); redraw(); };
-    story.__redraw = redraw;
+    story.__redraw = () => { redraw(); read(); };
     redraw(); read();
   }
 
@@ -241,6 +256,8 @@
       document.body.classList.toggle('home', isHome); document.body.classList.toggle('page', !isHome);
       navLinks.forEach(a => { if (a.getAttribute('href') === '#' + view.dataset.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
       setLang(lang);
+      lightOn = () => isHome;
+      if (isHome) startLight();
       const story = view.querySelector('[data-story]');
       if (story) { startStory(story); story.__redraw && story.__redraw(); }
       startRail(view);
@@ -249,5 +266,5 @@
     }
     addEventListener('hashchange', route);
     route();
-  } else { startStory(document.querySelector('[data-story]')); startRail(document); }
+  } else { startLight(); startStory(document.querySelector('[data-story]')); startRail(document); }
 })();
