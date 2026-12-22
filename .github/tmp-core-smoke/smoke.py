@@ -30,3 +30,4 @@ for ver, core in CORES.items():
         bad += not ok
         print('PASS' if ok else 'FAIL', ver, f'round={rnd+1} ready={ready}s api={api!r} alive={alive} ports_freed={freed}', log, flush=True)
 print('failures:', bad); sys.exit(bool(bad))
+# rerun
