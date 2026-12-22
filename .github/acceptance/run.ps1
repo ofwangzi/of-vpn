@@ -103,8 +103,8 @@ function Drive([string]$File, [string[]]$Arguments, [string]$Label, [System.Coll
   $log = [System.Collections.Generic.List[string]]::new(); $seen = @{}; $unknown = $false; $aborted = $false
   $until = (Get-Date).AddSeconds($TimeoutSec); $idle = 0; $lastPage = ''; $same = 0
   while ((Get-Date) -lt $until) {
-    $pids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $p.Id -or $_.ProcessName -match '^(Un|Au)_' -or $_.ProcessName -eq 'uninstall' } | ForEach-Object Id)
-    if (-not $pids) { $idle++; if ($idle -gt 6) { break }; Start-Sleep -Milliseconds 500; continue }
+    $pids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $p.Id -or $_.ProcessName -match '^(Un|Au)(_|$)' -or $_.ProcessName -eq 'uninstall' -or $_.Path -like '*~nsu*' } | ForEach-Object Id)
+    if (-not $pids) { $idle++; if ($idle -gt $(if ($log.Count) { 6 } else { 40 })) { $log.Add("no window; recent processes: $((Get-Process | Where-Object { $_.StartTime -gt (Get-Date).AddMinutes(-1) } | ForEach-Object { "$($_.ProcessName)=$($_.Path)" }) -join '; ')"); break }; Start-Sleep -Milliseconds 500; continue }
     $idle = 0
     $wins = [W]::Top([int[]]$pids) | Where-Object Class -eq '#32770'
     $boxes = @(); $wizard = $null
