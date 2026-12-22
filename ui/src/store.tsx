@@ -318,7 +318,8 @@ function useStore() {
     call(api.selectNode(id));
   }, [call, st?.selected]);
   const selectAuto = useCallback(() => setNodeId(AUTO_ID), [setNodeId]);
-  const connect = useCallback(() => { call(api.connect()); }, [call]);
+  const connectAtRef = useRef(0);
+  const connect = useCallback(() => { connectAtRef.current = Date.now(); call(api.connect()); }, [call]);
   /** 断开不再二次确认：这是高频低风险操作，改用一条可读的 toast 说明现在的网络状态。 */
   const disconnect = useCallback(async () => {
     try {
@@ -343,7 +344,16 @@ function useStore() {
     setAsk(null);
     fn?.(v);
   }, []);
-  const requestDisconnect = useCallback(() => { void disconnect(); }, [disconnect]);
+  const connNow = st?.conn;
+  /** 连接中再点一次就是取消。双击「连接」的第二下不算取消。 */
+  const requestDisconnect = useCallback(() => {
+    if (connNow !== 'connecting') { void disconnect(); return; }
+    if (Date.now() - connectAtRef.current < 600) return;
+    api.disconnect().then(
+      () => toastRef.current({ title: trBase('conn.cancelledToast'), tone: 'ok' }),
+      e => toastRef.current({ title: userMsg(e, trBase('err.disconnect')), tone: 'bad' }),
+    );
+  }, [connNow, disconnect]);
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
   const testNodes = useCallback((id?: string) => { call(api.testNodes(id), trBase('err.testNodes')); }, [call]);
   const cancelTest = useCallback(() => { call(api.cancelTest(), trBase('err.cancelTest')); }, [call]);

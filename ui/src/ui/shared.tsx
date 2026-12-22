@@ -5,6 +5,7 @@ import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
 import { proxyOnlyShort } from '../screens/trafficModel';
+import { downState } from '../screens/downNotice';
 import { trConnStage } from '../i18n';
 import { fmtElapsed, useApp } from '../store';
 import { useRef, type ReactElement, type ReactNode } from 'react';
@@ -21,9 +22,8 @@ export function ConnSwitch() {
     <StyleSwitch
       checked={on}
       onChange={v => (v ? connect() : void requestDisconnect())}
-      disabled={conn === 'connecting'}
       size="lg"
-      label={on ? tr('conn.disconnectApp') : tr('conn.connectApp')}
+      label={conn === 'connecting' ? tr('conn.cancelConnect') : on ? tr('conn.disconnectApp') : tr('conn.connectApp')}
     />
   );
 }
@@ -33,8 +33,9 @@ export function ConnButton() {
   const { conn, connect, requestDisconnect, tr } = useApp();
   if (conn === 'connecting') {
     return (
-      <GlassBtn variant="clear" size="lg" disabled className="min-w-[100px] opacity-60">
-        {tr('conn.connecting')}
+      <GlassBtn variant="clear" size="lg" onClick={() => void requestDisconnect()} className="min-w-[100px]"
+        aria-label={tr('conn.cancelConnect')} data-testid="conn-cancel">
+        {tr('common.cancel')}
       </GlassBtn>
     );
   }
@@ -113,7 +114,7 @@ export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 
 export function DownBanner({ compact = false }: { compact?: boolean }) {
   const { conn, connect, requestDisconnect, protectionLost, appliedMode, tr } = useApp();
   if (conn !== 'down' || protectionLost) return null;
-  const protectedMode = appliedMode === 'tun' || appliedMode === 'both';
+  const protectedMode = downState(appliedMode, protectionLost) === 'protected';
   return (
     <div data-testid="down-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'flex-wrap px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
@@ -201,7 +202,7 @@ export function PendingReloadBanner() {
 
 /** P0-2: connected in 仅系统代理 mode — say plainly what is not protected. */
 export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
-  const { appliedMode, setPage, locale, tr } = useApp();
+  const { appliedMode, openSettings, locale, tr } = useApp();
   if (appliedMode !== 'proxy') return null;
   return (
     <div data-testid="proxy-only-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-caption)]'}`}>
@@ -213,7 +214,7 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
           <p className="mt-[4px]">{proxyOnlyShort(locale)}</p>
         </details>
       </div>
-      {!compact && <button type="button" onClick={() => setPage('network')} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('banner.goSettings')}</button>}
+      {!compact && <button type="button" onClick={() => openSettings('network')} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('banner.goSettings')}</button>}
     </div>
   );
 }

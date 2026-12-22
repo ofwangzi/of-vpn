@@ -422,7 +422,7 @@ export const api: Api = {
     if (n?.entryExcluded) throw { code: 'ISP_ENTRY_EXCLUDED', msg: '这条线路不在当前链式代理的入口范围内' };
     state.selected = id; state.active = id; push();
   },
-  connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
+  connect: async () => { state.conn = 'connecting'; push(); await wait(1600); if (state.conn !== 'connecting') return; state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
   disconnect: async () => { state.conn = 'off'; state.since = null; state.pendingReload = false; syncApplied(); push(); },
   applyPendingReload: async () => { state.pendingReload = false; push(); },
   cancelTest: async () => { testCancelled = true; },

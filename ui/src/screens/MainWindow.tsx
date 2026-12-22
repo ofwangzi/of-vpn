@@ -425,13 +425,14 @@ export default function MainWindow() {
           </aside>
         </div>
 
+        {/* 顶部 40px 留给窗口按钮和拖动区：内容不会滚到它们下面，避免误点关闭 */}
         {/* 右侧内容区：双风格统一画布起止坐标与零占位悬浮滚动条，切换风格 0px 位移 */}
-        <main className="relative z-[5] min-w-0 flex-1 overflow-hidden px-[var(--safe-x)]">
+        <main className="relative z-[5] min-w-0 flex-1 overflow-hidden px-[var(--safe-x)] pt-[40px]">
           <OverlayScrollArea
             enabled
             scrollRef={scrollRef}
             resetKey={page}
-            className="px-[var(--sp-4)] pt-[46px] pb-[28px] min-[640px]:px-[var(--sp-6)]"
+            className="px-[var(--sp-4)] pt-[6px] pb-[28px] min-[640px]:px-[var(--sp-6)]"
           >
             <ErrorBoundary className="h-full">
               <PendingReloadBanner />
