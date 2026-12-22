@@ -1,17 +1,14 @@
-# Test-only: builds an unsigned installer from the 0.6.0 development branch and keeps it as a
+# Test-only: builds an unsigned installer from this branch and keeps it as a
 # short-lived workflow artifact. Never tags, releases or signs anything.
 name: Acceptance build
 
 on:
   push:
     branches: [claude/project-thread-fp7jeh]
-    paths: [.github/workflows/acceptance-build.yml]
+    paths: [.github/workflows/acceptance-build.yml, crates/**, src-tauri/**, ui/**]
 
 permissions:
   contents: read
-
-env:
-  SOURCE_SHA: "8790909"
 
 jobs:
   build:
@@ -22,14 +19,7 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: claude/project-thread-5q4i2m
-          fetch-depth: 0
-      - name: Pin the source commit
-        run: |
-          set -euo pipefail
-          git checkout --detach "$SOURCE_SHA"
-          bash scripts/version.sh check
+      - run: bash scripts/version.sh check
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
@@ -52,6 +42,8 @@ jobs:
           bash scripts/fetch-assets.sh rules
       - run: npm ci
         working-directory: ui
+      - name: Test ofvpn-core on Windows
+        run: cargo test --locked -p ofvpn-core --lib
       - name: Build ofvpn-service
         env:
           RUSTFLAGS: -C target-feature=+crt-static
