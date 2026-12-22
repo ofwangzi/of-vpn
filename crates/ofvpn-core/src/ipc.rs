@@ -230,32 +230,50 @@ impl CloneStream for std::fs::File {
         self.try_clone()
     }
 }
+/// Opens the pipe, waiting until `deadline` for a free instance. The service listens on one
+/// instance at a time, so two callers can both see it free and only one gets it. The other one
+/// has to wait for the next instance: the service is busy for a moment, not missing.
 #[cfg(windows)]
-fn connect(deadline: Instant) -> Result<Stream> {
+fn open_pipe(name: &str, deadline: Instant) -> Result<Stream> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-    let left = deadline.saturating_duration_since(Instant::now());
-    let ms = left.as_millis().min(u32::MAX as u128) as u32;
-    let name = wide(PIPE_NAME);
-    // SAFETY: `name` is NUL-terminated and lives for the duration of the call.
-    let ok = unsafe { WaitNamedPipeW(name.as_ptr(), ms) };
-    if ok == 0 {
-        // SAFETY: reads the calling thread's last error, set by the call above.
-        let e = unsafe { GetLastError() };
-        return Err(Error::Invalid(match e {
-            ERROR_FILE_NOT_FOUND => "ofVPN service not reachable (not installed or stopped)".into(),
-            ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT => "ofVPN service is busy".to_string(),
-            _ => format!("ofVPN service not reachable (error {e})"),
-        }));
+    let wide_name = wide(name);
+    loop {
+        // At least 1 ms: 0 would mean "the default of the pipe" to WaitNamedPipeW.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = left.as_millis().clamp(1, u32::MAX as u128) as u32;
+        // SAFETY: `wide_name` is NUL-terminated and lives for the duration of the call.
+        let ok = unsafe { WaitNamedPipeW(wide_name.as_ptr(), ms) };
+        if ok == 0 {
+            // SAFETY: reads the calling thread's last error, set by the call above.
+            let e = unsafe { GetLastError() };
+            return Err(Error::Invalid(match e {
+                ERROR_FILE_NOT_FOUND => "ofVPN service not reachable (not installed or stopped)".into(),
+                ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT => "ofVPN service is busy".to_string(),
+                _ => format!("ofVPN service not reachable (error {e})"),
+            }));
+        }
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(PIPE_CLIENT_ACCESS)
+            // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: never lend the client token to a
+            // squatting server for impersonation, even before its owner is checked.
+            .custom_flags(0x0010_0000 | 0x0001_0000)
+            .open(name);
+        match opened {
+            Ok(f) => return Ok(f),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if Instant::now() >= deadline {
+                    return Err(Error::Invalid("ofVPN service is busy".into()));
+                }
+            }
+            Err(e) => return Err(Error::Invalid(format!("ofVPN service not reachable ({})", e.kind()))),
+        }
     }
-    let f = std::fs::OpenOptions::new()
-        .access_mode(PIPE_CLIENT_ACCESS)
-        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: never lend the client token to a
-        // squatting server for impersonation, even before its owner is checked.
-        .custom_flags(0x0010_0000 | 0x0001_0000)
-        .open(PIPE_NAME)
-        .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))?;
+}
+#[cfg(windows)]
+fn connect(deadline: Instant) -> Result<Stream> {
+    let f = open_pipe(PIPE_NAME, deadline)?;
     // The pipe name is machine-wide: any local user can create `\\.\pipe\ofvpn-core` first and
     // then receive everything this process sends — including `Start`, whose config carries every
     // node's password/UUID. The DACL only protects the *real* service's instance, so the client has
@@ -393,6 +411,68 @@ mod tests {
             b[8 + i * 4..12 + i * 4].copy_from_slice(&v.to_le_bytes());
         }
         buf
+    }
+
+    /// The app asks the service from two threads at the same moment when it starts. The service
+    /// listens on one instance at a time, so the slower caller must wait for the next one instead
+    /// of reporting a running service as missing.
+    #[cfg(windows)]
+    #[test]
+    fn simultaneous_callers_both_reach_the_pipe() {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Barrier};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
+        const ROUNDS: usize = 200;
+        let name = format!(r"\\.\pipe\ofvpn-test-{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready) = mpsc::channel();
+        let server = {
+            let (name, stop) = (wide(&name), stop.clone());
+            std::thread::spawn(move || {
+                // Keeps the last instances open, so the name never disappears between two rounds.
+                let mut open = std::collections::VecDeque::new();
+                loop {
+                    // SAFETY: the name is NUL-terminated; default security, byte mode, blocking.
+                    let h = unsafe { CreateNamedPipeW(name.as_ptr(), 3, 0, 255, 512, 512, 0, std::ptr::null()) };
+                    assert_ne!(h, INVALID_HANDLE_VALUE, "{}", std::io::Error::last_os_error());
+                    // SAFETY: `h` is a valid handle owned by nothing else.
+                    open.push_back(unsafe { OwnedHandle::from_raw_handle(h as _) });
+                    if open.len() > 4 {
+                        open.pop_front();
+                    }
+                    let _ = ready_tx.send(());
+                    // SAFETY: `h` stays open: it is the newest entry of `open`.
+                    unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            })
+        };
+        ready.recv().unwrap();
+        let gate = Arc::new(Barrier::new(2));
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let (name, gate) = (name.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let mut failed = Vec::new();
+                    for _ in 0..ROUNDS {
+                        gate.wait();
+                        if let Err(e) = open_pipe(&name, Instant::now() + Duration::from_secs(3)) {
+                            failed.push(e.to_string());
+                        }
+                    }
+                    failed
+                })
+            })
+            .collect();
+        let failed: Vec<String> = callers.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        stop.store(true, Ordering::SeqCst);
+        let _ = open_pipe(&name, Instant::now() + Duration::from_secs(3)); // wakes the server
+        server.join().unwrap();
+        assert!(failed.is_empty(), "{} of {} calls failed: {:?}", failed.len(), 2 * ROUNDS, failed.first());
     }
 
     /// The pipe-owner check is the only thing standing between a local squatter on

@@ -216,7 +216,7 @@ mod credman {
     use crate::error::Error;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
     use windows_sys::Win32::Security::Credentials::{
-        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+        CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
 
     const MAX_BLOB: usize = 2560;
@@ -237,6 +237,44 @@ mod credman {
         }
         fn target(&self, key: &str) -> Vec<u16> {
             format!("{}{}", self.prefix, key).encode_utf16().chain(Some(0)).collect()
+        }
+
+        /// Deletes every credential of this store for the current user (uninstall with "delete
+        /// the application data"). Per-source keys are not known in advance, so Windows is asked
+        /// for the names. Tries all of them, then reports the first failure.
+        pub fn delete_all(&self) -> Result<()> {
+            let filter = self.target("*");
+            let mut count = 0u32;
+            let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: filter is NUL-terminated; list is freed with CredFree below.
+            if unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut list) } == 0 {
+                let err = unsafe { GetLastError() };
+                return if err == ERROR_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(Error::Secret(format!("CredEnumerateW failed ({err})")))
+                };
+            }
+            // SAFETY: Windows returned `count` valid pointers with NUL-terminated target names.
+            let keys: Vec<String> = unsafe {
+                let keys = std::slice::from_raw_parts(list, count as usize)
+                    .iter()
+                    .filter(|c| (***c).Type == CRED_TYPE_GENERIC)
+                    .filter_map(|c| {
+                        let name = (**c).TargetName;
+                        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                        let name = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                        name.strip_prefix(&self.prefix).map(str::to_owned)
+                    })
+                    .collect();
+                CredFree(list as _);
+                keys
+            };
+            let mut result = Ok(());
+            for key in keys {
+                result = result.and(self.delete(&key));
+            }
+            result
         }
     }
 
@@ -442,6 +480,25 @@ mod tests {
     #[test]
     fn concurrent_dpapi_updates_preserve_every_acknowledged_key() {
         concurrent_updates(|p| Box::new(DpapiStore::new(p)), "dpapi");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_all_removes_only_its_own_credentials() {
+        let id = std::process::id();
+        let own = CredManStore::with_prefix(format!("ofVPN-test-{id}/"));
+        let other = CredManStore::with_prefix(format!("ofVPN-test-{id}-other/"));
+        let v = Secret::new("dummy");
+        for key in ["isp_password", "source.a1.url"] {
+            own.set(key, &v).unwrap();
+        }
+        other.set("keep", &v).unwrap();
+        own.delete_all().unwrap();
+        assert!(own.get("isp_password").unwrap().is_none());
+        assert!(own.get("source.a1.url").unwrap().is_none());
+        assert!(other.get("keep").unwrap().is_some());
+        own.delete_all().unwrap(); // nothing left is not an error
+        other.delete_all().unwrap();
     }
 
     #[test]

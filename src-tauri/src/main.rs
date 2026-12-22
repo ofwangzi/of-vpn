@@ -599,6 +599,17 @@ fn main() {
         return;
     }
 
+    // Uninstall with "delete the application data" ticked: the subscription URLs and passwords are
+    // in the Windows Credential Manager, outside the folders the uninstaller removes.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--delete-secrets") {
+        if let Err(e) = ofvpn_core::secrets::CredManStore::default().delete_all() {
+            log::warn!("saved credentials not deleted: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // One instance per session: the service pipe has a single owner and the app keeps running in
     // the tray, so a second launch (a link, or another double click) hands its intent over and
     // exits instead of starting a second controller that would lose the pipe.
