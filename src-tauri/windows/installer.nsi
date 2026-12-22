@@ -287,7 +287,7 @@ FunctionEnd
 {{#each languages}}
 !if "{{this}}" == "SimpChinese"
   !define MUI_TEXT_WELCOME_INFO_TITLE "欢迎安装 ofVPN"
-  !define MUI_TEXT_WELCOME_INFO_TEXT "安装位置：$\r$\n$INSTDIR$\r$\n$\r$\n如果 ofVPN 正在运行，请先断开连接并退出应用。$\r$\n$\r$\n点击“安装”继续。"
+  !define MUI_TEXT_WELCOME_INFO_TEXT "安装位置：$\r$\n$INSTDIR$\r$\n$\r$\n如果 ofVPN 正在运行，请先断开连接并退出应用。$\r$\n$\r$\n点击“下一步”继续。"
 !endif
 !insertmacro MUI_LANGUAGE "{{this}}"
 {{/each}}
@@ -332,6 +332,8 @@ LangString OfvpnUpgradeBlocked ${LANG_ENGLISH} "Setup cannot verify a supported 
 LangString OfvpnUpgradeBlocked ${LANG_SIMPCHINESE} "无法确认当前的 ofVPN 是否支持直接升级。安装已停止，原有版本未被卸载或覆盖。$\n$\n只有安装在默认位置的 ofVPN 0.5.1 及以上版本才支持直接升级或修复。请使用与当前版本相同或更新的安装包。$\n$\n如果仍无法安装，请先备份设置，再联系开发者。"
 LangString OfvpnInPlace ${LANG_ENGLISH} "ofVPN $OfvpnInstalledVersion is installed. Setup will replace the program files in place without running the old uninstaller.$\n$\nDisconnect ofVPN before continuing. Choose Cancel to quit without changing ofVPN."
 LangString OfvpnInPlace ${LANG_SIMPCHINESE} "检测到已安装 ofVPN $OfvpnInstalledVersion。可以直接升级或修复，无需先卸载。$\n$\n请先断开 ofVPN 连接，再点击“确定”继续。$\n点击“取消”退出安装，不会更改 ofVPN。"
+LangString OfvpnSecretsLeft ${LANG_ENGLISH} "The saved subscription links and passwords could not be deleted. ofVPN will still be uninstalled.$\n$\nTo delete them yourself, open Credential Manager in Windows, choose Windows Credentials, and remove the entries that start with ofVPN/."
+LangString OfvpnSecretsLeft ${LANG_SIMPCHINESE} "未能删除已保存的订阅地址和密码，ofVPN 仍会继续卸载。$\n$\n如需手动删除，请打开 Windows 的“凭据管理器”，选择“Windows 凭据”，删除以 ofVPN/ 开头的条目。"
 LangString OfvpnOldVersion ${LANG_ENGLISH} "Found an older per-user copy of ofVPN in $1\${PRODUCTNAME}. The new version is installed in $INSTDIR.$\n$\nYou can remove the old copy in Settings > Apps. Your settings and nodes will not be affected."
 LangString OfvpnOldVersion ${LANG_SIMPCHINESE} "新版 ofVPN 已安装到 $INSTDIR。此电脑上还保留着旧版，位置为：$\n$1\${PRODUCTNAME}$\n$\n如需移除旧版，请在 Windows“设置”中打开“应用”，核对安装位置后再卸载。"
 LangString OfvpnCleanupFailed ${LANG_ENGLISH} "Setup could not remove the connection service or firewall protection (code $0). Uninstall stopped to preserve repair options. Restart Windows and try again."
@@ -826,6 +828,17 @@ Section Uninstall
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+
+  ; "Delete the application data" also covers what the app keeps in the Windows Credential Manager.
+  ; Needs the program, so it runs before its removal, and after the app was closed.
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --delete-secrets'
+    Pop $0
+    ${If} $0 != "0"
+      MessageBox MB_ICONEXCLAMATION|MB_OK "$(OfvpnSecretsLeft)" /SD IDOK
+    ${EndIf}
+  ${EndIf}
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
