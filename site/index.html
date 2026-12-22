@@ -42,7 +42,7 @@
   <p class="lede"><span class="zh">安全优先的 Windows 代理客户端</span><span class="en">A security-first proxy client for Windows</span></p>
   <p class="n"><span class="zh">界面和系统服务分开运行，内核用官方原版 sing-box，断线时由 Windows 防火墙拦住流量。订阅和凭据只留在你的电脑上。</span><span class="en">The app and the system service run apart, the core is the official sing-box, and when the line drops the Windows firewall holds traffic back. Subscriptions and credentials stay on your PC.</span></p>
   <div class="btns"><a class="btn solid" href="download.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="zh">下载 Windows 版</span><span class="en">Download for Windows</span></a><a class="btn line" data-demo href="demo/"><span class="zh">在浏览器里试试界面</span><span class="en">Try the UI in your browser</span></a></div>
-  <ul class="facts"><li>Windows 10 / 11 · x64</li><li><span class="zh">开源 · MIT</span><span class="en">Open source · MIT</span></li><li>sing-box 1.14.7</li></ul>
+  <ul class="facts"><li>Windows 10 / 11 · x64</li><li><span class="zh">开源 · MIT</span><span class="en">Open source · MIT</span></li><li>sing-box 1.14.10</li></ul>
   <p class="n" style="font-size:14px;color:var(--faint)"><span class="zh">往下滑，这团光会变成它守护的东西。手指划过会拨开光，轻点会泛起涟漪。</span><span class="en">Scroll on and the light becomes what it guards. Drag to part it, tap for a ripple.</span></p>
  </div>
 </section>
@@ -57,8 +57,8 @@
 <section class="chap core" data-m="2" id="core">
  <div class="t">
   <div class="v zh"><h2>原版</h2><p class="q">官方内核，一字不改，每次都校验</p></div><div class="v en"><h2>Untouched</h2><p class="q">The official core, unmodified, checked every time.</p></div>
-  <p class="n"><span class="zh">内置官方 SagerNet/sing-box 1.14.7，不做修改。版本和 SHA-256 锁在 <code>scripts/assets.lock</code>，构建时和每次启动内核前都会重新校验，哈希对不上就拒绝运行。</span><span class="en">ofVPN bundles the official SagerNet/sing-box 1.14.7, unmodified. Its version and SHA-256 are locked in <code>scripts/assets.lock</code> and checked again at build time and before every launch; a binary whose hash does not match is refused.</span></p>
-  <ul class="tag"><li>sing-box 1.14.7</li><li>SHA-256</li><li>assets.lock</li></ul>
+  <p class="n"><span class="zh">内置官方 SagerNet/sing-box 1.14.10，不做修改。版本和 SHA-256 锁在 <code>scripts/assets.lock</code>，构建时和每次启动内核前都会重新校验，哈希对不上就拒绝运行。</span><span class="en">ofVPN bundles the official SagerNet/sing-box 1.14.10, unmodified. Its version and SHA-256 are locked in <code>scripts/assets.lock</code> and checked again at build time and before every launch; a binary whose hash does not match is refused.</span></p>
+  <ul class="tag"><li>sing-box 1.14.10</li><li>SHA-256</li><li>assets.lock</li></ul>
   <a class="more" href="security.html#core"><span class="zh">内核如何被锁定</span><span class="en">How the core is pinned</span></a>
  </div>
 </section>
