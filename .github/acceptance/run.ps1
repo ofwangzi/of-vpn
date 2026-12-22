@@ -57,7 +57,7 @@ public static class W {
     var seen = new SortedDictionary<string, int>(); var gate = new System.Threading.Barrier(2);
     System.Threading.ThreadStart one = () => { for (int i = 0; i < rounds; i++) { gate.SignalAndWait(); string r;
       if (!WaitNamedPipeW(name, 3000)) r = "wait error " + Marshal.GetLastWin32Error();
-      else { var h = CreateFileW(name, 0xC0000000, 0, IntPtr.Zero, 3, 0x00110000, IntPtr.Zero); if (h == (IntPtr)(-1)) r = "open error " + Marshal.GetLastWin32Error(); else { r = "opened"; CloseHandle(h); } }
+      else { var h = CreateFileW(name, 0x00120083, 0, IntPtr.Zero, 3, 0x00110000, IntPtr.Zero); if (h == (IntPtr)(-1)) r = "open error " + Marshal.GetLastWin32Error(); else { r = "opened"; CloseHandle(h); } }
       lock (seen) { int n; seen.TryGetValue(r, out n); seen[r] = n + 1; } System.Threading.Thread.Sleep(20); } };
     var a = new System.Threading.Thread(one); var b = new System.Threading.Thread(one); a.Start(); b.Start(); a.Join(); b.Join();
     var o = new List<string>(); foreach (var k in seen) o.Add(k.Key + " x" + k.Value); return string.Join(", ", o); }
@@ -353,23 +353,13 @@ switch ($Scenario) {
 }
 if ($Scenario -eq 'probe') {
   # Why did 0.6.0 say the service is not running while Windows says it is? The app asks once at
-  # start and again after 30 s, so a wrong first answer stays visible that long.
-  function Launches([string]$Label, [int]$Count) {
-    foreach ($i in 1..$Count) {
-      $p = Start-Process $Exe -PassThru; Start-Sleep 9; Snap "$Label-$i"; Say "$Label-$i service=$((ServiceInfo).state)"
-      if ($i -eq $Count) { Start-Sleep 32; Snap "$Label-$i-after-41s" }
-      if (-not $p.HasExited) { $p.Kill() }; Start-Sleep 2
-    }
-  }
-  function Logs($Label) { foreach ($f in @("$Dir\core-data\service.log") + @(Get-ChildItem $Cfg, $LocalCfg -Recurse -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object FullName)) { Say "--- $Label $f"; Get-Content $f -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Say "   $_" } } }
+  # start and again after 30 s, so a wrong first answer stays visible that long. Seen in 2 of 10 starts of
+  # 0.5.1 and 3 of 12 of 0.6.0 (run 51037884484). At start it asks twice at the same moment; this repeats that.
   Setup051
-  Launches 'old' 10
   Say "pipe race 0.5.1: $([W]::PipeRace('\\.\pipe\ofvpn-core', 200))"
   $r = Drive $New @() 'upgrade' $Up; Say "upgrade exit=$($r.code) service=$((ServiceInfo).state)"
-  Launches 'new' 12
-  Logs 'before race'
   Say "pipe race 0.6.0: $([W]::PipeRace('\\.\pipe\ofvpn-core', 200))"
-  Logs 'after race'
+  Say '--- service.log'; Get-Content "$Dir\core-data\service.log" -Tail 5 -ErrorAction SilentlyContinue | ForEach-Object { Say "   $_" }
 }
 $Results | ConvertTo-Json -Depth 6 | Set-Content "$Out\results-$Scenario.json"
 $bad = @($Results | Where-Object { -not $_.pass }).Count
