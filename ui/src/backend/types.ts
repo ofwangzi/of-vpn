@@ -13,6 +13,8 @@ export interface UiNode {
   /** Hysteria2 Brutal bandwidth key (own Hysteria2 lines only) */
   hy2BandwidthKey?: string | null;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
+  /** 不属于当前入口池，仍可用作链式出口。 */
+  entryExcluded: boolean;
   /** 真实订阅源 id（多个自建 VPS 来源时用于精确筛选）；旧后端可能缺省 */
   sourceId?: string;
 }
@@ -143,6 +145,7 @@ export interface ExportReport { path: string; bytes: number; sources: number; pr
 export interface ImportReport { sources: number; profiles: number; restoredSecrets: number; missingUrls: number }
 export interface AppState {
   conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;
+  connectionEpoch: number;
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
   cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
   settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;

@@ -82,7 +82,7 @@ function Hero({ subtitle }: { subtitle: string }) {
 
 /** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。默认直接展开不折叠。 */
 function Health() {
-  const { conn, node, toast, askConfirm, tr } = useApp();
+  const { conn, node, raw, toast, askConfirm, tr } = useApp();
   const [probes, setProbes] = useState<{ name: string; ms: number | null }[] | null>(null);
   const [probeErr, setProbeErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -126,7 +126,7 @@ function Health() {
       ).finally(() => { if (aliveRef.current && probeSeqRef.current === seq) setBusy(false); });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn, node.id]);
+  }, [conn, node.id, raw?.connectionEpoch, raw?.active]);
   useEffect(() => {
     ipSeqRef.current++;
     setInfo(null);
@@ -204,7 +204,7 @@ export default function Home() {
   ], [nodes, extNodes, sourceNameOf]);
 
   const quick = useMemo(() => {
-    const byMs = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
+    const byMs = [...rows].sort((a, b) => Number(a.skipped) - Number(b.skipped) || (a.ms ?? 1e9) - (b.ms ?? 1e9));
     const top = byMs.slice(0, 5);
     const cur = rows.find(r => r.id === selectedId);
     return cur && !top.some(r => r.id === cur.id) ? [cur, ...top] : top;
@@ -213,7 +213,7 @@ export default function Home() {
   /** 延迟三档以当前列表最快值为基准：+15ms 内为优，+60ms 内为一般，更慢为差。 */
   const fastest = useMemo(() => {
     let m = Infinity;
-    for (const r of quick) if (r.ms != null && r.ms < m) m = r.ms;
+    for (const r of quick) if (!r.skipped && r.ms != null && r.ms < m) m = r.ms;
     return Number.isFinite(m) ? m : null;
   }, [quick]);
   const tierOf = (ms: number | null): 'ok' | 'warn' | 'bad' => {
@@ -326,7 +326,7 @@ export default function Home() {
               const tail = lineTail(n.city, n.name);
               const detail = [n.name || n.city, n.srcName].filter(Boolean).join(' · ');
               return (
-                <button key={n.id} type="button" disabled={n.skipped} onClick={() => setNodeId(n.id)} data-testid="home-quick-row" title={detail}
+                <button key={n.id} type="button" disabled={n.skipped} onClick={() => setNodeId(n.id)} data-testid="home-quick-row" title={n.skipReason ? `${detail} · ${n.skipReason}` : detail}
                   className={`list-row w-full min-w-0 shrink-0 overflow-hidden py-1 text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
                   <span className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere] text-[length:var(--fs-callout)]">
                     <span className="font-semibold" data-testid="node-location">{n.city}</span>

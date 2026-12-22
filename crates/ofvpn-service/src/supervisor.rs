@@ -492,7 +492,7 @@ impl Supervisor {
         Ok(child)
     }
 
-    /// 持续读取子进程 stderr 并写入服务日志，同时识别 Hysteria2 SPKI 指纹不匹配；
+    /// 持续读取子进程 stderr，识别指纹不匹配和固定出口认证错误。状态里只保留固定标记。
     /// 仅当进程代次 `gen` 仍为当前代次时才回写 `last_error`，防止旧进程尾行污染新连接状态。
     fn consume_stderr(&self, mut err: impl Read, gen: u64) {
         let mut acc = String::new();
@@ -512,10 +512,19 @@ impl Supervisor {
                         }
                         acc.drain(..cut);
                     }
-                    if ofvpn_core::user_error::is_hy2_pin_mismatch(&acc) {
+                    let failure = acc.lines().rev().find_map(|line| {
+                        if ofvpn_core::user_error::is_isp_auth_failed(line) {
+                            Some("ISP_AUTH_FAILED")
+                        } else if ofvpn_core::user_error::is_hy2_pin_mismatch(line) {
+                            Some("certificate public key sha256 mismatch")
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(failure) = failure {
                         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                         if g.generation == gen {
-                            g.status.last_error = Some("certificate public key sha256 mismatch".into());
+                            g.status.last_error = Some(failure.into());
                         }
                     }
                     pending.push_str(&chunk);
@@ -1516,6 +1525,11 @@ mod tests {
         assert_eq!(s.status().last_error, None, "旧代次进程的 stderr 绝不能污染新连接状态");
         s.consume_stderr(&err_msg[..], 2);
         assert_eq!(s.status().last_error.as_deref(), Some("certificate public key sha256 mismatch"));
+        let auth = b"private.example using outbound/socks[isp-exit]: socks5: incorrect user name or password\n";
+        s.consume_stderr(&auth[..], 1);
+        assert_eq!(s.status().last_error.as_deref(), Some("certificate public key sha256 mismatch"));
+        s.consume_stderr(&auth[..], 2);
+        assert_eq!(s.status().last_error.as_deref(), Some("ISP_AUTH_FAILED"));
     }
 
     #[test]

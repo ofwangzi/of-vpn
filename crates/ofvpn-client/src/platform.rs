@@ -437,6 +437,7 @@ pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
 
 /// 检测系统当前是否存在处于 `Up` 状态的其他代理软件虚拟网卡；若命中则返还可读标识。
 /// 大小写不敏感判断该网卡是否为已显式配置的共存网卡。
+#[cfg(any(windows, test))]
 fn is_allowed_split_interface(alias: &str, allowed_interface: Option<&str>) -> bool {
     allowed_interface.is_some_and(|allowed| {
         alias.eq_ignore_ascii_case(allowed) || alias.to_lowercase() == allowed.to_lowercase()

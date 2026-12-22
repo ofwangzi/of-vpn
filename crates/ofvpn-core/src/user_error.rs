@@ -150,6 +150,10 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "ISP_EXIT_NODE_MISSING", msg: "请先选择一条订阅线路作为链式出口" },
     ErrorSpec { code: "ISP_EXIT_NODE_UNAVAILABLE", msg: "所选出口线路不存在或所属订阅已停用" },
     ErrorSpec { code: "ISP_ENTRY_GROUP_MISSING", msg: "所选入口策略组不存在" },
+    ErrorSpec { code: "ISP_ENTRY_EXCLUDED", msg: "这条线路不在当前链式代理的入口范围内" },
+    ErrorSpec { code: "ISP_PASSWORD_READ_FAILED", msg: "无法读取固定出口密码，请重新保存密码后重试" },
+    ErrorSpec { code: "ISP_AUTH_FAILED", msg: "固定出口拒绝了 SOCKS5 认证，请核对用户名和密码" },
+    ErrorSpec { code: "ISP_ROUTE_FAILED", msg: "固定出口连接异常，请检查入口线路和出口服务" },
     ErrorSpec { code: "ISP_SCOPE_NO_OWN", msg: "当前没有已启用的自建订阅，请将作用范围切换为「指定订阅」或「全部线路」" },
     ErrorSpec { code: "ISP_SCOPE_NO_SOURCES", msg: "请至少选择一个已启用的入口订阅来源" },
     ErrorSpec { code: "ISP_SCOPE_NO_ENABLED", msg: "请先导入并启用至少一个订阅来源" },
@@ -157,6 +161,7 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表" },
     ErrorSpec { code: "CF_EMPTY", msg: "没有测到能用的地址，请检查网络后再试" },
     ErrorSpec { code: "SWITCH_FAILED", msg: "没能换到这条线路，它这次用不了" },
+    ErrorSpec { code: "PROBE_FAILED", msg: "连接体检失败，请稍后重试" },
     ErrorSpec { code: "NOT_CONNECTED", msg: "还没有连接。连接后才能看这台电脑上的连接" },
     ErrorSpec { code: "PROFILE_NAME", msg: "方案名字不能为空，也不要超过 40 个字" },
     ErrorSpec { code: "NO_SUCH_PROFILE", msg: "没有这个方案" },
@@ -252,6 +257,12 @@ fn is_node_connection_error(l: &str) -> bool {
         || l.contains("tls handshake")
 }
 
+/// Only the reserved fixed exit. A subscription's own SOCKS node has different credentials.
+pub fn is_isp_auth_failed(raw: &str) -> bool {
+    raw == "ISP_AUTH_FAILED"
+        || raw.contains("outbound/socks[isp-exit]: socks5: incorrect user name or password")
+}
+
 /// Text for a failed `ofvpn-service install` (raw detail; classified by [`classify`]).
 pub fn install_exit_message(code: u32) -> String {
     match code {
@@ -283,6 +294,9 @@ pub fn classify_core(raw: &str) -> UserError {
 fn classify_kind(raw: &str, kind: Kind) -> UserError {
     let s = raw.trim();
     let l = s.to_ascii_lowercase();
+    if kind == Kind::Core && is_isp_auth_failed(s) {
+        return UserError::from_code("ISP_AUTH_FAILED", "ISP_AUTH_FAILED");
+    }
     if let Some(spec) = ERRORS.iter().find(|e| e.msg == s) {
         return UserError { code: spec.code, msg: spec.msg.to_string(), detail: s.to_string() };
     }
@@ -521,6 +535,8 @@ pub fn warning_bucket(warning: &str) -> &'static str {
         "线路证书指纹不匹配"
     } else if is_hy2_cert_pin_unsupported(&l) {
         "当前内核不支持 Hysteria2 证书固定"
+    } else if l.contains("excluded by isp/chain entry scope") {
+        "不在链式代理入口范围内"
     } else if l.contains("insecure") || l.contains("certificate verification") {
         "不安全的线路"
     } else if l.contains("pin") || l.contains("certificate") || l.contains("1.15") {
@@ -672,12 +688,18 @@ mod tests {
         assert_eq!(skip.code, "LINES_SKIPPED");
         assert_eq!(skip.msg, "有 3 条线路这次用不了，已略过");
         assert_eq!(warning_bucket("node 'a': skipped: certificate verification disabled (insecure)"), "不安全的线路");
+        assert_eq!(warning_bucket("node 'a': skipped: excluded by ISP/chain entry scope"), "不在链式代理入口范围内");
+        assert_eq!(warning_bucket("node 'a': unsupported: certificate pinning needs sing-box >= 1.15.0"), "当前内核不支持 Hysteria2 证书固定");
         assert_eq!(
             warning_bucket("node 'a': skipped: ISP exit only chains through own nodes"),
             "固定出口只能走自己的线路"
         );
         assert_eq!(classify("无法通过境外加密 DNS 解析节点地址").code, "NODE_DNS_FAILED");
         assert_eq!(classify_core("inbound authentication failed").code, "NODE_AUTH_FAILED");
+        let auth = classify_core("private.example using outbound/socks[isp-exit]: socks5: incorrect user name or password");
+        assert_eq!(auth.code, "ISP_AUTH_FAILED");
+        assert!(!auth.detail.contains("private.example"));
+        assert!(!is_isp_auth_failed("outbound/socks[other]: socks5: incorrect user name or password"));
         assert_eq!(classify_core("dial tcp: i/o timeout").code, "NODE_UNREACHABLE");
         assert_eq!(
             msg("SUB_PROXY_UNAVAILABLE"),

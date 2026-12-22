@@ -1069,6 +1069,9 @@ trojan://dummy@198.51.100.9:8443#C", false, None).unwrap();
     assert_eq!(st.group_status[0].pending_to.as_deref(), Some("B"));
     let reject_switch = NodeTestApi::new(|_| (503, "{}".into()));
     reject_switch.attach(&ctl);
+    assert_eq!(ctl.select_group_member("ai", "B").unwrap_err().code, "SWITCH_FAILED");
+    assert!(ctl.lock().settings.routing.groups[0].manual_member.is_none());
+    assert_eq!(ctl.resume_group_auto("ai").unwrap_err().code, "SWITCH_FAILED");
     assert!(ctl.confirm_group_switch("ai", true).is_err());
     assert_eq!(ctl.state().group_status[0].pending_to.as_deref(), Some("B"));
     assert_eq!(ctl.state().group_status[0].current.as_deref(), Some("A"));
@@ -1085,6 +1088,97 @@ trojan://dummy@198.51.100.9:8443#C", false, None).unwrap();
     };
     assert!(same_server, "same server address counts as the same exit IP");
     assert!(!different, "different servers need confirmation");
+}
+
+#[test]
+fn health_checks_auto_before_first_poll_and_distinguishes_sing_box_delay_errors() {
+    let d = tmp("health-auto");
+    let (ctl, _, _) = mk(&d);
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.7"}"#.into())
+        } else if request.contains("gstatic") {
+            (503, r#"{"message":"An error occurred in the delay test"}"#.into())
+        } else if request.contains("cloudflare") {
+            (504, r#"{"message":"timeout"}"#.into())
+        } else {
+            (200, r#"{"delay":82}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    let health = ctl.probe_health().unwrap();
+    assert_eq!(health.targets.iter().map(|t| t.ms).collect::<Vec<_>>(), [None, None, Some(82)]);
+    assert_eq!(api.requests.lock().unwrap().iter().filter(|r| r.starts_with("GET /proxies/proxy/delay?")).count(), 3);
+
+    let unavailable = NodeTestApi::new(|_| (503, r#"{"message":"unavailable"}"#.into()));
+    unavailable.attach(&ctl);
+    assert_eq!(ctl.probe_health().unwrap_err().code, "PROBE_FAILED");
+}
+
+#[test]
+fn chained_health_and_monitor_probe_the_applied_exit_even_with_fresh_entry_history() {
+    let d = tmp("health-chained");
+    let (mut ctl, sink, _) = mk(&d);
+    let service = Arc::new(RunningSvc::new(&d));
+    *service.status.lock().unwrap() = CoreStatus {
+        wanted: true, running: true, protected: true, pid: Some(1),
+        last_error: Some("ISP_AUTH_FAILED".into()), ..Default::default()
+    };
+    ctl.backend = service;
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("203.0.113.2".into())));
+    let healthy = Arc::new(AtomicBool::new(false));
+    let recovered = healthy.clone();
+    let api = NodeTestApi::new(move |req| {
+        if req.starts_with("GET /proxies ") {
+            (200, r#"{"proxies":{"Entry":{"history":[{"delay":22}]},"isp-exit":{"history":[{"delay":25}]}}}"#.into())
+        } else if req.starts_with("GET /proxies/proxy ") {
+            (200, r#"{"now":"Entry"}"#.into())
+        } else if req.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.7"}"#.into())
+        } else if req.starts_with("GET /proxies/isp%2Dexit/delay?") && !recovered.load(Ordering::SeqCst) {
+            (503, r#"{"message":"An error occurred in the delay test"}"#.into())
+        } else {
+            (200, r#"{"delay":22}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    let (gen, clash) = {
+        let mut g = ctl.lock();
+        g.active = Some("Entry".into());
+        g.applied_isp = true;
+        // The user turned off ISP, but reapply failed and the old core is still running.
+        assert!(!g.settings.isp.enabled);
+        (g.gen, g.clash.clone().unwrap())
+    };
+    let health = ctl.probe_health().unwrap();
+    assert_eq!(health.line, TAG_ISP);
+    assert!(health.targets.iter().all(|t| t.ms.is_none()));
+    ctl.refresh_exit_ip(gen, Some("Entry".into()), None);
+    assert!(ctl.lock().node_exit_ips.is_empty(), "do not attribute a second hop IP to an entry");
+    ctl.spawn_monitor(gen, clash);
+    wait_for("first poll", || ctl.lock().delays.contains_key("Entry"));
+    assert_eq!(ctl.state().conn, "on");
+    wait_for("two failed probes through ISP", || sink.toasts.lock().unwrap().iter()
+        .any(|t| t.title == user_error::msg("ISP_AUTH_FAILED")));
+    assert_eq!(ctl.state().conn, "down");
+    healthy.store(true, Ordering::SeqCst);
+    wait_for("ISP and public IP recovered", || ctl.state().conn == "on");
+    ctl.disconnect();
+}
+
+#[test]
+fn a_health_result_cannot_cross_a_selector_change() {
+    let d = tmp("health-stale");
+    let (ctl, _, _) = mk(&d);
+    let other = ctl.clone();
+    let api = NodeTestApi::new(move |_| {
+        other.lock().active = Some("Two".into());
+        (200, r#"{"delay":17}"#.into())
+    });
+    api.attach(&ctl);
+    ctl.lock().active = Some("One".into());
+    assert_eq!(ctl.probe_health().unwrap_err().code, "PROBE_FAILED");
+    assert_eq!(api.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -2534,6 +2628,15 @@ fn cf_copy_selection_and_resolve_prefer_selected_and_node_delays() {
         (Some("CFLine"), Some(1), Some("104.16.1.1")));
     assert_eq!(copy.source_id, base.source_id);
     assert_eq!(copy.ms, Some(55));
+    {
+        let mut g = ctl.lock();
+        g.settings.isp = IspSettings {
+            enabled: true, exit_kind: "node".into(), exit_node: Some("CFLine-优选2".into()),
+            scope: "all".into(), ..Default::default()
+        };
+        assert_eq!(Ctl::selection_target(&g, Some("CFLine")).unwrap(), "CFLine");
+        assert_eq!(Ctl::selection_target(&g, Some("CFLine-优选2")).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    }
     ctl.disconnect();
     assert!(ctl.lock().node_delays.is_empty());
     let _ = std::fs::remove_dir_all(&d);
@@ -3062,12 +3165,13 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     // 1. 活跃第三方 TUN 网卡：TUN 模式连接被拦截，核心未启动，提示 CONFLICT_TUN_ADAPTER
     ctl.set_tun_conflict_probe(|| Some("Mihomo".into()));
     ctl.connect();
-    // The connect worker sets conn to off before it emits the conflict toast.
-    wait_for("tun conflict returns conn to off and reports CONFLICT_TUN_ADAPTER", || {
-        ctl.state().conn == "off"
-            && sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_TUN_ADAPTER"))
-    });
+    wait_for("tun conflict returns conn to off", || ctl.state().conn == "off");
     assert_eq!(svc.started.lock().unwrap().len(), 0);
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_TUN_ADAPTER")),
+        "{:?}",
+        *sink.toasts.lock().unwrap()
+    );
 
     // 2. 清除 TUN 冲突，但存在残留外部死代理：纯 TUN 模式被拦截并提示 CONFLICT_EXTERNAL_PROXY
     ctl.set_tun_conflict_probe(|| None);
@@ -3081,11 +3185,13 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     ctl.set_sysproxy(SysProxy::new(Box::new(backend), d.join("cfg/sysproxy-backup.json")));
     sink.toasts.lock().unwrap().clear();
     ctl.connect();
-    wait_for("external proxy conflict returns conn to off and reports CONFLICT_EXTERNAL_PROXY", || {
-        ctl.state().conn == "off"
-            && sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY"))
-    });
+    wait_for("external proxy conflict returns conn to off", || ctl.state().conn == "off");
     assert_eq!(svc.started.lock().unwrap().len(), 0);
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY")),
+        "{:?}",
+        *sink.toasts.lock().unwrap()
+    );
 
     // 3. 切为系统代理模式（Mode::Proxy）时不受纯 TUN 的外部代理预检拦截，可正常推进到服务校验
     ctl.set_settings(&json!({ "traffic": { "mode": "proxy", "proxyPort": 17890 } })).unwrap();
@@ -3159,6 +3265,7 @@ fn check_groups_skips_unavailable_members_and_ignores_failed_select() {
 
     // 允许 clash.select 返回 204 后再次触发：自动跳过 X 切到 B
     select_ok.store(true, Ordering::Relaxed);
+    assert_eq!(ctl.select_group_member("ai", "X").unwrap_err().code, "NODE_UNAVAILABLE");
     ctl.check_groups(epoch, &clash);
     {
         let g = ctl.lock();
@@ -3470,6 +3577,37 @@ fn feedback_issue_url_excludes_sensitive_data_and_validates_category() {
 }
 
 #[test]
+fn isp_password_read_failure_never_becomes_anonymous_authentication() {
+    struct BrokenPasswordStore(FileStore);
+    impl SecretStore for BrokenPasswordStore {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            if key == keys::ISP_PASSWORD {
+                return Err(ofvpn_core::error::Error::Secret("private credential details".into()));
+            }
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> { self.0.set(key, value) }
+        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> { self.0.delete(key) }
+    }
+    let d = tmp("isp-password-read");
+    let (mut ctl, _, _) = mk(&d);
+    Arc::get_mut(&mut ctl.secrets).unwrap().small = Box::new(BrokenPasswordStore(FileStore::new(d.join("small.json"))));
+    ctl.import("trojan://pw@198.51.100.1:443#One\ntrojan://pw@198.51.100.2:443#Two", false, None).unwrap();
+    ctl.save_isp(IspSettings {
+        enabled: true, scope: "all".into(), server: "203.0.113.3".into(), username: "example".into(),
+        ..Default::default()
+    }, None).unwrap();
+    let error = ctl.build_config("127.0.0.1:19091").err().unwrap();
+    assert_eq!(error, user_error::msg("ISP_PASSWORD_READ_FAILED"));
+    assert_eq!(user_error::classify_core(&error).code, "ISP_PASSWORD_READ_FAILED");
+    ctl.save_isp(IspSettings {
+        enabled: true, scope: "all".into(), exit_kind: "node".into(), exit_node: Some("Two".into()),
+        ..Default::default()
+    }, None).unwrap();
+    assert!(ctl.build_config("127.0.0.1:19091").unwrap().isp_enabled);
+}
+
+#[test]
 fn isp_custom_scope_and_cross_subscription_chain_validate() {
     let d = tmp("isp-cross-sub");
     let (ctl, _, _) = mk(&d);
@@ -3594,6 +3732,35 @@ fn autostart_history_reconnect_obeys_safety_boundaries() {
 }
 
 #[test]
+fn rejected_live_selection_leaves_the_previous_line_and_can_be_retried() {
+    let d = tmp("switch-rejected");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("203.0.113.2".into())));
+    ctl.import("trojan://pw@198.51.100.1:443#One\ntrojan://pw@198.51.100.2:443#Two", false, None).unwrap();
+    ctl.select_node(Some("One".into())).unwrap();
+    let attempts = AtomicUsize::new(0);
+    let api = NodeTestApi::new(move |request| {
+        if request.starts_with("GET /proxies/proxy ") {
+            (200, r#"{"now":"One","all":["auto","One","Two"]}"#.into())
+        } else if request.starts_with("PUT /proxies/proxy ") && attempts.fetch_add(1, Ordering::SeqCst) > 0 {
+            (204, String::new())
+        } else {
+            (400, "{}".into())
+        }
+    });
+    api.attach(&ctl);
+    ctl.lock().active = Some("One".into());
+    assert_eq!(ctl.select_node(Some("Two".into())).unwrap_err().code, "SWITCH_FAILED");
+    assert_eq!(ctl.state().selected.as_deref(), Some("One"));
+    assert_eq!(ctl.state().active.as_deref(), Some("One"));
+    assert_eq!(Settings::load(&d.join("cfg/settings.json")).selected.as_deref(), Some("One"));
+    ctl.select_node(Some("Two".into())).unwrap();
+    assert_eq!(ctl.state().active.as_deref(), Some("Two"));
+    assert_eq!(ctl.state().selected.as_deref(), Some("Two"));
+    ctl.disconnect();
+}
+
+#[test]
 fn save_isp_falls_back_selected_node_excluded_by_entry_scope() {
     let d = tmp("isp-selected-fallback");
     let (ctl, _, _) = mk(&d);
@@ -3619,8 +3786,30 @@ fn save_isp_falls_back_selected_node_excluded_by_entry_scope() {
     )
     .unwrap();
     assert_ne!(ctl.lock().settings.selected.as_deref(), Some("SubB-Exit"), "被入口范围排除或作为出口的选中项应自动回退");
+    assert_eq!(ctl.select_node(Some("SubB-Exit".into())).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    let exit = ctl.state().nodes.into_iter().find(|n| n.id == "SubB-Exit").unwrap();
+    assert!(exit.entry_excluded && !exit.skipped);
+    assert_eq!(Ctl::node_test_targets(&ctl.lock()).iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["SubA-Entry"]);
     let built = ctl.build_config("127.0.0.1:19092").unwrap();
     assert_eq!(built.config["route"]["final"], "isp-exit");
+    ctl.import("trojan://pw@198.51.100.33:443#Outside", false, Some("订阅 C".into())).unwrap();
+    assert_eq!(ctl.select_node(Some("Outside".into())).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    // An enabled own source outside the entry pool must not disable third-party Auto.
+    ctl.secrets.big.set(&key_body(OWN), &Secret::new("trojan://pw@198.51.100.44:443#Own")).unwrap();
+    ctl.lock().settings.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+    ctl.load_cached();
+    assert_eq!(ctl.select_node(Some("Own".into())).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    ctl.select_node(Some("SubA-Entry".into())).unwrap();
+    ctl.select_node(None).unwrap();
+    let mut old = ctl.lock().settings.clone();
+    old.selected = Some("Outside".into());
+    old.save(&d.join("cfg/settings.json")).unwrap();
+    let (restored, _, _) = mk(&d);
+    assert_eq!(restored.state().selected, None, "recover a rejected selection saved by an older client");
+    let restored_cfg = restored.build_config("127.0.0.1:19092").unwrap().config;
+    assert_eq!(restored_cfg["route"]["final"], TAG_ISP);
+    let auto = restored_cfg["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == TAG_AUTO).unwrap();
+    assert_eq!(auto["outbounds"], json!(["SubA-Entry"]));
     let _ = std::fs::remove_dir_all(&d);
 }
 

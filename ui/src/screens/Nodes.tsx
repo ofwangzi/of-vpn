@@ -86,6 +86,10 @@ export default function Nodes() {
   // 若搜索仅命中优选副本，自动保留对应基础行以便用户展开选择；无任何可展示行时触发空态
   const matchedBases = useMemo(() => new Set(shown.filter(l => l.optimizedBase).map(l => l.optimizedBase!)), [shown]);
   const baseRows = filtered.filter(l => !l.optimizedBase && (!key || shown.includes(l) || matchedBases.has(l.name)));
+  // 测速按原线路名展开副本。原线路自身是出口时，仅提交仍能用作入口的副本。
+  const testableNames = baseRows.flatMap(l => l.skipped
+    ? (copiesByBase.get(l.name) ?? []).filter(c => !c.skipped).map(c => c.name)
+    : [l.name]);
   const srcOptions = [{ id: 'all', name: tr('nodes.allSources') }, ...sources.map(s => ({ id: s.id, name: s.name }))];
 
   // 点击外部、按 Esc/方向键或滚动窗口时管理优选玻璃浮层的完整键盘焦点流
@@ -176,8 +180,8 @@ export default function Nodes() {
             </span>
             <LiquidActionButton
               state={nodeTest ? 'pending' : 'idle'}
-              onAction={() => (nodeTest ? cancelTest() : testNodes(`set:${JSON.stringify(baseRows.map(l => l.name))}`))}
-              disabled={!nodeTest && (!connected || busy || !baseRows.some(l => !l.skipped))}
+              onAction={() => (nodeTest ? cancelTest() : testNodes(`set:${JSON.stringify(testableNames)}`))}
+              disabled={!nodeTest && (!connected || busy || !testableNames.length)}
               pendingLabel={tr('nodes.cancelTest')}
               data-testid="nodes-test-all"
             >
@@ -299,6 +303,7 @@ export default function Nodes() {
                     type="button"
                     onClick={() => !n.skipped && setNodeId(n.id)}
                     disabled={n.skipped}
+                    title={n.skipReason ?? undefined}
                     className={`flex h-[42px] min-w-0 flex-1 cursor-pointer items-center gap-[var(--sp-2)] overflow-hidden rounded-[var(--r-ctrl)] px-[var(--sp-2)] text-left ${n.skipped ? 'cursor-not-allowed opacity-60' : ''}`}
                     data-testid="node-select"
                   >
@@ -352,7 +357,7 @@ export default function Nodes() {
 
                     {/* 右侧单列严格 76px 定宽延迟 / 不可用状态胶囊 */}
                     {displayRow.skipped ? (
-                      <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
+                      <span title={displayRow.skipReason ?? undefined} className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
                     ) : isTesting ? (
                       <RowSpinner />
                     ) : displayRow.delayTestFailed ? (() => {
@@ -422,6 +427,8 @@ export default function Nodes() {
                 type="button"
                 role="menuitem"
                 data-picked={selectedId === popBase.id ? 'true' : undefined}
+                disabled={popBase.skipped}
+                title={popBase.skipReason ?? undefined}
                 onClick={() => { if (!popBase.skipped) setNodeId(popBase.id); setPopAnchor(null); triggerRefs.current[popAnchor.baseName]?.focus(); }}
                 style={useGlPopup ? { ['--gl-i' as string]: 0 } : undefined}
                 className={`${useGlPopup ? 'gl-menu-item' : ''} flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-ctrl)] px-2.5 py-2 text-left transition-colors duration-120 hover:bg-[var(--hover)] ${
@@ -433,13 +440,13 @@ export default function Nodes() {
                   <div className="text-[length:var(--fs-micro)] text-[var(--muted)]">{tr('nodes.optBaseDesc')}</div>
                 </div>
                 <span className="tnum shrink-0 text-[length:var(--fs-caption)] text-[var(--muted)]">
-                  {popBase.ms === null ? '—' : `${popBase.ms} ms`}{selectedId === popBase.id ? ' ✓' : ''}
+                  {popBase.skipped ? tr('home.unavailable') : popBase.ms === null ? '—' : `${popBase.ms} ms`}{selectedId === popBase.id ? ' ✓' : ''}
                 </span>
               </button>
 
               {/* 优选 IP 列表 */}
               {popCopies.map((c, ci) => {
-                const delta = c.ms !== null && popBase.ms !== null ? popBase.ms - c.ms : null;
+                const delta = !c.skipped && !popBase.skipped && c.ms !== null && popBase.ms !== null ? popBase.ms - c.ms : null;
                 const picked = selectedId === c.id;
                 const copyTesting = nodeTest?.pending.includes(c.id) || (test === 'running' && !tested.includes(c.id));
                 const canCopyTest = !c.skipped && connected && !busy;
@@ -458,6 +465,7 @@ export default function Nodes() {
                     role="menuitem"
                     data-picked={picked ? 'true' : undefined}
                     disabled={c.skipped}
+                    title={c.skipReason ?? undefined}
                     onClick={() => { if (!c.skipped) setNodeId(c.id); setPopAnchor(null); triggerRefs.current[popAnchor.baseName]?.focus(); }}
                     className="flex min-w-0 flex-1 cursor-pointer flex-col px-2.5 py-2 text-left disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -479,7 +487,9 @@ export default function Nodes() {
                     )}
                   </button>
 
-                  {copyTesting ? (
+                  {c.skipped ? (
+                    <span title={c.skipReason ?? undefined} className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
+                  ) : copyTesting ? (
                     <RowSpinner />
                   ) : c.delayTestFailed ? (
                     <button

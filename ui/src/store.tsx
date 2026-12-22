@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type LanguageMode, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC } from './screens/trafficModel';
 import { AUTO_ID, userMsg } from './copy';
-import { GROUPS, type ExtNode, type Node, type Source } from './data';
+import { GROUPS, lineChoices, type Node, type Source } from './data';
 import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trToast, type DictKey, type Locale } from './i18n';
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
@@ -32,13 +32,10 @@ function useSystemDark() {
   return dark;
 }
 
-// Either system preference requests the same fallback. An explicit app setting still wins.
-const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce), (prefers-contrast: more)';
-
 function useSystemReducedTransparency() {
-  const [reduced, setReduced] = useState(() => matchMedia(REDUCED_TRANSPARENCY_QUERY).matches);
+  const [reduced, setReduced] = useState(() => matchMedia('(prefers-reduced-transparency: reduce)').matches);
   useEffect(() => {
-    const m = matchMedia(REDUCED_TRANSPARENCY_QUERY);
+    const m = matchMedia('(prefers-reduced-transparency: reduce)');
     const f = () => setReduced(m.matches);
     m.addEventListener('change', f);
     return () => m.removeEventListener('change', f);
@@ -295,19 +292,14 @@ function useStore() {
   // ── view models ──
   const rawNodes = st?.nodes;
   const allNodes = useMemo(() => rawNodes ?? [], [rawNodes]);
-  const nodes: Node[] = useMemo(() => (rawNodes ?? []).filter(n => n.src === 'own').map(n => ({
-    id: n.id, name: n.name, city: n.city, proto: n.proto, group: n.group, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, skipped: n.skipped, skipReason: n.skipReason, sourceId: n.sourceId ?? n.src,
-  })), [rawNodes]);
-  const extNodes: ExtNode[] = useMemo(() => (rawNodes ?? []).filter(n => n.src !== 'own').map(n => ({
-    id: n.id, name: n.name, src: n.src, sourceId: n.sourceId ?? n.src, city: n.city, proto: n.proto, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason, delayFallbackMs: n.delayFallbackMs, optimizedIndex: n.optimizedIndex, optimizedBase: n.optimizedBase, optimizedIp: n.optimizedIp, exit: '—', geo: n.geo, insecure: n.insecure, skipped: n.skipped, skipReason: n.skipReason,
-  })), [rawNodes]);
+  const { nodes, extNodes, exitNodes } = useMemo(() => lineChoices(allNodes, locale), [allNodes, locale]);
   const sources: Source[] = useMemo(() => (st?.sources ?? []).map(s => toSource(s, locale)), [st?.sources, locale]);
 
   const selectedId = st?.selected ?? null;
   const autoMode = selectedId == null;
   const activeKey = st?.active ?? st?.selected ?? '';
   const cur = allNodes.find(n => n.id === activeKey || activeKey.startsWith(`${n.id}-优选`))
-    ?? allNodes.find(n => n.src === 'own')
+    ?? allNodes.find(n => !n.skipped && !n.entryExcluded)
     ?? null;
   const nodeId = cur?.id ?? '';
   const node: Node = cur
@@ -555,7 +547,7 @@ function useStore() {
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, visible,
     sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource, selectGroupMember, resumeGroupAuto, confirmGroupSwitch,
-    extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
+    extNodes, exitNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
     cfLines: st?.cfLines ?? [], groupStatus: st?.groupStatus ?? [],
     cfMode: st?.settings.cfMode ?? 'auto', setCfMode,
