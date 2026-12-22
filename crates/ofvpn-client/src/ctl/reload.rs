@@ -16,10 +16,13 @@ struct Outbound {
 
 impl ReloadSafety {
     /// The caller normalizes its ephemeral controller address and main selector default first.
-    /// Only genuine CF copies identified by the generator may change their verified CDN IP.
+    /// Only genuine CF copies identified by the generator may change their verified CDN IP, and
+    /// only nodes configured by name (`pinned_hosts`, tag to name) may change the address that
+    /// name resolved to: same server name and credentials, so the old address may keep serving.
     pub(super) fn capture(
         config: &Value,
         optimized: &HashSet<String>,
+        pinned_hosts: &HashMap<&str, String>,
         cf_ranges: &[ofvpn_core::cfip::Cidr4],
         allow_lan: bool,
         watchdog_pins: &[(&str, &str)],
@@ -47,6 +50,10 @@ impl ReloadSafety {
             fixed.update([u8::from(retunable)]);
             for (key, value) in options {
                 if (group && key == "outbounds") || (retunable && key == "server") {
+                    continue;
+                }
+                if let Some(host) = pinned_hosts.get(tag).filter(|_| key == "server") {
+                    fixed.update(serde_json::to_vec(&("server name", host)).map_err(|e| e.to_string())?);
                     continue;
                 }
                 fixed.update(serde_json::to_vec(&(key, value)).map_err(|e| e.to_string())?);
