@@ -34,14 +34,12 @@ function Field({
 }
 
 export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
-  const { t, rCtrl, isp, ispFail, conn, ispCfg, ispHasPassword, saveIsp, toast, sources, extNodes, routing, setPage, tr } = useApp();
+  const { t, rCtrl, isp, ispFail, conn, ispCfg, ispHasPassword, saveIsp, toast, sources, exitNodes: usableNodes, routing, setPage, tr } = useApp();
   const sel = { size: 'sm' as const, radius: rCtrl, glideDuration: 180, popDuration: 160, accentColor: t.accent, surfaceColor: t.elevated, highlightColor: t.track, textColor: t.text };
   const enabledSources = useMemo(() => sources.filter(s => s.enabled), [sources]);
   const hasOwn = enabledSources.some(s => s.own);
   const policyGroups = useMemo(() => routing.groups ?? [], [routing.groups]);
 
-  // 可作为链式出口的节点：仅排除跳过项，包含原始线路与优选副本
-  const usableNodes = useMemo(() => extNodes.filter(n => !n.skipped), [extNodes]);
   const sourceNameById = useMemo(
     () => new Map(sources.map(s => [s.id, s.name])),
     [sources],
@@ -336,7 +334,7 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
             <span className="text-[var(--muted)]">{tr('isp.pathLabel')}</span>
             <span className="font-medium text-[var(--text)]">{tr('isp.pathEntry', { label: entryLabel })}</span>
             <span className="text-[var(--muted)]">→</span>
-            <span className="font-medium text-[var(--accent)]">{tr('isp.pathExit', { label: exitLabel })}</span>
+            <span className="font-medium text-[var(--info)]">{tr('isp.pathExit', { label: exitLabel })}</span>
           </div>
 
           <div className="mt-3 flex items-center gap-2.5 pt-1">

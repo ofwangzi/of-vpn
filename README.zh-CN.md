@@ -92,7 +92,7 @@ crates/
   ofvpn-core/      订阅解析、sing-box 配置生成、CF 优选测速、防泄漏审计、凭据存储抽象
   ofvpn-client/    无界面核心控制器：订阅管理、故障切换监控、签名自动更新、定时任务、IPC 客户端
   ofvpn-service/   Windows LocalSystem 服务：内核生命周期托管与 WFP 防火墙规则管理
-  ofvpn-cli/       开发者本地调试 CLI（不随安装包发布）
+  ofvpn-cli/       本地调试工具 ofvpn-dev 和随安装包分发的隔离环境启动器 ofvpn-run
 src-tauri/         Tauri v2 桌面壳：IPC 命令、系统托盘、原生窗口外观、权限白名单、NSIS 安装钩子
 ui/                React 19 + TypeScript + Tailwind CSS v4 前端（支持生产 Tauri 与本地 Mock 预览）
 scripts/           锁定资产拉取与哈希校验、配置合规测试、版本号同步与更新签名脚本
@@ -145,8 +145,8 @@ VITE_BACKEND=mock npm run dev
 
 ```powershell
 # 1. 拉取锁定版 sing-box.exe 与规则集并放入 src-tauri/bundle-resources/
-# 2. 编译 Release 版系统服务并复制到 src-tauri/bundle-resources/
-cargo build --release -p ofvpn-service
+# 2. 静态链接 CRT 编译 Release 版系统服务（无需额外安装 VC++ 运行库）并复制到 src-tauri/bundle-resources/
+$env:RUSTFLAGS = "-C target-feature=+crt-static"; cargo build --release -p ofvpn-service; Remove-Item Env:RUSTFLAGS
 # 3. 构建前端并生成 NSIS 安装包
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis

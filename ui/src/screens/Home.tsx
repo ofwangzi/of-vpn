@@ -12,6 +12,7 @@ import { OrbBubble, OrbLive } from '../ui/OfOrb';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
 import { MsPill } from '../ui/Win';
 import { LinkButton, Metric, Section } from '../ui/kit';
+import { interruptionNotice } from './connectionEvidence';
 import { RowSpinner } from './Nodes';
 
 const HERO_H = 188;
@@ -32,14 +33,14 @@ function useWidth<T extends HTMLElement>() {
 }
 
 /** 首页顶部：点阵世界地图 + 底部柔和遮罩 + 清晰浮层状态胶囊。 */
-function Hero({ subtitle }: { subtitle: string }) {
+function Hero({ subtitle, compact }: { subtitle: string; compact: boolean }) {
   const { conn, node, test, t, mode, uiStyle, tr } = useApp();
   const speech = useOrbSpeech();
   const [ref, w] = useWidth<HTMLDivElement>();
   const os = orbStateOf(conn, test);
   const apple = uiStyle !== 'win11';
-  // 双风格统一 Hero 内部光球/标题/按钮光学间距，切换风格仅变材质与圆角、内部元素 0px 零位移
-  const heroRadius = apple ? Math.round(CAPSULE_H / 2) : 8;
+  // 双风格统一 Hero 内部光球/标题/按钮光学间距；Apple 保持独立全圆胶囊 37px，Win11 按 R=8、d=13 线性过渡至 6px
+  const heroRadius = apple ? Math.round(CAPSULE_H / 2) : 6;
   const heroOptics = computeCapsuleMetrics({
     height: CAPSULE_H,
     outerRadius: Math.round(CAPSULE_H / 2),
@@ -50,15 +51,15 @@ function Hero({ subtitle }: { subtitle: string }) {
     trailingIconKind: 'circle',
   });
   return (
-    <div ref={ref} className="relative shrink-0 overflow-hidden border border-[var(--line)] bg-[var(--surface)] shadow-[var(--card-shadow)]" style={{ height: HERO_H, borderRadius: 'var(--r-map)' }}>
-      {w > 0 && (
+    <div ref={ref} className="relative shrink-0 overflow-hidden border border-[var(--line)] bg-[var(--surface)] shadow-[var(--card-shadow)]" style={{ height: compact ? CAPSULE_H + 2 * CAPSULE_BOTTOM + 2 : HERO_H, borderRadius: 'var(--r-map)' }}>
+      {!compact && w > 0 && (
         <div className="absolute left-0" style={{ top: MAP_TOP }}>
           <WorldMap width={w} state={os} mode={mode} exitGeo={node.geo} exitLabel={tr('home.exitLabel', { city: node.city })} nodeKey={node.id} labels={false}
             band={{ top: 0, bottom: HERO_H - CAPSULE_BOTTOM - CAPSULE_H - 10 - MAP_TOP }} cover={HERO_H - MAP_TOP} />
         </div>
       )}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[106px]" style={{ background: 'var(--hero-scrim)' }} />
-      <div className="absolute left-4 z-10 max-w-[360px]" style={{ bottom: CAPSULE_BOTTOM + CAPSULE_H + 8 }}><OrbBubble msg={speech} glass /></div>
+      {!compact && <div className="absolute left-4 z-10 max-w-[360px]" style={{ bottom: CAPSULE_BOTTOM + CAPSULE_H + 8 }}><OrbBubble msg={speech} glass /></div>}
       {w > 0 && (
         <div className="absolute right-3 bottom-3 left-3 z-10">
           <Glass w={w - 24} h={CAPSULE_H} r={heroRadius} tint="clear" style={{ padding: 0 }}>
@@ -82,7 +83,7 @@ function Hero({ subtitle }: { subtitle: string }) {
 
 /** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。默认直接展开不折叠。 */
 function Health() {
-  const { conn, node, toast, askConfirm, tr } = useApp();
+  const { conn, node, raw, toast, askConfirm, tr } = useApp();
   const [probes, setProbes] = useState<{ name: string; ms: number | null }[] | null>(null);
   const [probeErr, setProbeErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -126,7 +127,7 @@ function Health() {
       ).finally(() => { if (aliveRef.current && probeSeqRef.current === seq) setBusy(false); });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn, node.id]);
+  }, [conn, node.id, raw?.connectionEpoch, raw?.active]);
   useEffect(() => {
     ipSeqRef.current++;
     setInfo(null);
@@ -188,6 +189,7 @@ export default function Home() {
   const {
     conn, node, nodes, extNodes, selectedId, autoMode, setNodeId, setPage, openNodes, openSettings,
     t, test, tested, sources, traffic, routing, cfIps, cfLines, cfTestedAt, stats, loadStats, service, locale, tr,
+    appliedMode, protectionLost, proxyDrift, pendingReload,
   } = useApp();
   const speed = useSpeed();
   const live = conn === 'on';
@@ -204,7 +206,7 @@ export default function Home() {
   ], [nodes, extNodes, sourceNameOf]);
 
   const quick = useMemo(() => {
-    const byMs = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
+    const byMs = [...rows].sort((a, b) => Number(a.skipped) - Number(b.skipped) || (a.ms ?? 1e9) - (b.ms ?? 1e9));
     const top = byMs.slice(0, 5);
     const cur = rows.find(r => r.id === selectedId);
     return cur && !top.some(r => r.id === cur.id) ? [cur, ...top] : top;
@@ -219,7 +221,7 @@ export default function Home() {
   /** 延迟三档以当前列表最快值为基准：+15ms 内为优，+60ms 内为一般，更慢为差。 */
   const fastest = useMemo(() => {
     let m = Infinity;
-    for (const r of quick) if (r.ms != null && r.ms < m) m = r.ms;
+    for (const r of quick) if (!r.skipped && r.ms != null && r.ms < m) m = r.ms;
     return Number.isFinite(m) ? m : null;
   }, [quick]);
   const tierOf = (ms: number | null): 'ok' | 'warn' | 'bad' => {
@@ -238,7 +240,7 @@ export default function Home() {
     : conn === 'connecting'
       ? tr('home.heroConnecting')
       : conn === 'down'
-        ? tr('home.heroDown')
+        ? tr(interruptionNotice(appliedMode, protectionLost).title)
         : autoMode ? tr('home.heroIdleAuto') : tr('home.heroIdleManual', { name: manualFullName });
 
   useEffect(() => { if (conn === 'on') loadStats(); }, [conn, loadStats]);
@@ -264,13 +266,14 @@ export default function Home() {
     return best;
   }, [cfLines, nodes, extNodes]);
   const badSources = sources.filter(s => s.lastError).length;
+  const compact = conn === 'down' || protectionLost || proxyDrift || pendingReload || service !== 'ok' || badSources > 0 || appliedMode === 'proxy';
   const modeLabel = traffic.mode === 'tun' ? tr('traffic.modeTun') : traffic.mode === 'proxy' ? tr('traffic.modeProxy') : tr('traffic.modeBoth');
   const ruleCount = routing.rules.filter(r => r.enabled).length;
 
   return (
     <div className="page-grid h-full min-h-0">
       <h1 className="sr-only">{tr('nav.home')}</h1>
-      <Hero subtitle={heroSubtitle} />
+      <Hero subtitle={heroSubtitle} compact={compact} />
       <ProtectionBanner />
       <ProxyDriftBanner />
       <ProxyOnlyBanner />
@@ -298,7 +301,7 @@ export default function Home() {
           : <span className="text-[var(--muted)]">—</span>}</Metric>
         <Metric label={tr('home.metricExitIp')}>{live
           ? <span
-              className={`min-w-0 truncate ${node.exit.length > 13 ? 'text-[20px] leading-[1.44]' : ''}`}
+              className={`min-w-0 select-text break-all ${node.exit.length > 15 ? 'text-[14px] leading-[1.35]' : 'text-[clamp(16px,1.8vw,22px)] leading-[1.3]'}`}
               title={node.exit}
             >
               {node.exit}
@@ -318,10 +321,10 @@ export default function Home() {
           : <span className="text-[var(--muted)]">—</span>}</Metric>
       </div>
 
-      <div className="grid-2-sym min-h-0 flex-1">
+      <div className="grid-2-sym flex-1">
         <Section title={tr('home.quickSwitch')} actions={<LinkButton onClick={() => openNodes('lines')}>{tr('home.manageAllLines')}</LinkButton>}
           className="flex min-h-0 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
-          <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
+          <div data-testid="home-quick" className="scroll-thin flex min-h-[132px] flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
             <button type="button" onClick={() => setNodeId(AUTO_ID)} data-testid="home-auto"
               className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
               <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
@@ -332,7 +335,7 @@ export default function Home() {
               const tail = lineTail(n.city, n.name);
               const showSrc = dupCities.has(n.city) && n.srcName;
               return (
-                <button key={n.id} type="button" disabled={n.skipped} onClick={() => setNodeId(n.id)} data-testid="home-quick-row"
+                <button key={n.id} type="button" disabled={n.skipped} title={n.skipReason ?? undefined} onClick={() => setNodeId(n.id)} data-testid="home-quick-row"
                   className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
                   <span className="min-w-0 max-w-[55%] truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
                   {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
@@ -355,16 +358,16 @@ export default function Home() {
           )}
         </Section>
 
-        <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
+        <div className="flex flex-col gap-[var(--sp-4)]">
           <Health />
 
-          <Section title={tr('home.overviewTitle')} className="flex min-h-0 flex-1 flex-col">
+          <Section title={tr('home.overviewTitle')} className="flex flex-1 flex-col">
             <div className="row">
               <div className="min-w-0">
                 <div className="row-label">{tr('home.takeoverMode')}</div>
-                <div className="row-hint">{tr('home.takeoverHint', { mode: modeLabel, count: ruleCount })}</div>
+                <div className="row-hint">{tr(live && !pendingReload && appliedMode === traffic.mode ? 'home.takeoverHint' : 'home.takeoverConfigured', { mode: modeLabel, count: ruleCount })}</div>
               </div>
-              <LinkButton onClick={() => setPage('network')}>{tr('home.change')}</LinkButton>
+              <LinkButton onClick={() => openSettings('network')}>{tr('home.change')}</LinkButton>
             </div>
             <div className="row">
               <div className="min-w-0">

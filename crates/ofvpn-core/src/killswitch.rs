@@ -389,6 +389,16 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
             }
             continue;
         }
+        let is_concrete_egress = |m: &str| {
+            m != TAG_AUTO
+                && m != TAG_PROXY
+                && graph.tunnel(m, false)
+                && graph
+                    .nodes
+                    .get(m)
+                    .and_then(|node| node["type"].as_str())
+                    .is_some_and(|ty| !matches!(ty, "selector" | "urltest"))
+        };
         if tag == cage::TAG_PROBE {
             if o["type"] != "selector" {
                 v.push("cage-probe must be a selector".into());
@@ -398,8 +408,8 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
             let blocked_only = members.len() == 1 && members[0] == cage::TAG_BLOCK;
             if members.is_empty() {
                 v.push("cage-probe has no member".into());
-            } else if !blocked_only && members.iter().any(|m| !graph.tunnel(m, false)) {
-                v.push("cage-probe may only contain tunnel outbounds".into());
+            } else if !blocked_only && members.iter().any(|m| !is_concrete_egress(m)) {
+                v.push("cage-probe may only contain concrete tunnel outbounds".into());
             }
             if blocked_only && o["default"].as_str() != Some(cage::TAG_BLOCK) {
                 v.push("a blocked cage-probe must default to cage-block".into());
@@ -437,6 +447,15 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
         for m in &real {
             if !graph.tunnel(m, false) {
                 v.push(format!("cage {tag} egress {m} is not a tunnel outbound"));
+            } else if **m == TAG_AUTO
+                || **m == TAG_PROXY
+                || graph
+                    .nodes
+                    .get(**m)
+                    .and_then(|node| node["type"].as_str())
+                    .is_some_and(|ty| matches!(ty, "selector" | "urltest"))
+            {
+                v.push(format!("cage {tag} egress {m} must be a concrete outbound, not a selector/urltest group"));
             }
         }
         let in_tag = cage::inbound_tag(id);
@@ -449,7 +468,15 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
     }
 
     let mut probe_inbound = false;
-    let mut cage_ports: HashSet<u64> = HashSet::new();
+    // 纳入所有非笼 mixed 入站端口，防止笼端口或探活端口与主系统代理端口撞车。
+    let mut used_ports: HashSet<u64> = inbounds
+        .iter()
+        .filter(|i| {
+            let tag = i["tag"].as_str().unwrap_or("");
+            i["type"] == "mixed" && tag != cage::TAG_PROBE_IN && !cage::is_inbound_tag(tag)
+        })
+        .filter_map(|i| i["listen_port"].as_u64())
+        .collect();
     for i in &inbounds {
         let tag = i["tag"].as_str().unwrap_or("");
         if tag == cage::TAG_PROBE_IN || cage::is_inbound_tag(tag) {
@@ -461,8 +488,8 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
             if !loopback {
                 v.push(format!("cage inbound {tag} must listen on a loopback address"));
             }
-            match i["listen_port"].as_u64() {
-                Some(port) if !cage_ports.insert(port) => v.push(format!("cage inbound {tag} reuses port {port}")),
+            match i["listen_port"].as_u64().filter(|p| (1..=65535).contains(p)) {
+                Some(port) if !used_ports.insert(port) => v.push(format!("cage inbound {tag} reuses port {port}")),
                 None => v.push(format!("cage inbound {tag} has no valid listen_port")),
                 _ => {}
             }
@@ -487,6 +514,9 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
         if tag.starts_with("cage-") {
             v.push(format!("inbound {tag} squats the cage namespace"));
         }
+    }
+    if !cage_ids.is_empty() && config["experimental"]["cache_file"]["enabled"] == true {
+        v.push("cage selectors must not restore a previously open exit from cache".into());
     }
     if !cage_ids.is_empty() && !probe_inbound {
         v.push("cages need the cage-probe-in inbound".into());
@@ -517,15 +547,49 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
         v.push("cage-probe-in has no unconditional fallback rule to cage-probe".into());
     }
 
+    fn inbound_tags_of(r: &Value) -> Vec<&str> {
+        match &r["inbound"] {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            Value::String(s) => vec![s.as_str()],
+            _ => Vec::new(),
+        }
+    }
+    fn process_paths_of(r: &Value) -> Vec<&str> {
+        match &r["process_path"] {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            Value::String(s) => vec![s.as_str()],
+            _ => Vec::new(),
+        }
+    }
+    // 收集通过 process_path 绑定到某笼出站的透明桌面应用路径，以便校验它们全部紧跟在 sniff 之后、
+    // 且只允许 reject 或指向本笼出站（严禁 direct）。
+    let mut desktop_cage_apps: HashSet<(String, String)> = HashSet::new();
+    for r in &rules {
+        if r.get("inbound").is_some() {
+            continue;
+        }
+        if let Some(out) = r["outbound"].as_str().filter(|o| cage::is_outbound_tag(o)) {
+            for p in process_paths_of(r) {
+                desktop_cage_apps.insert((p.to_string(), out.to_string()));
+            }
+        }
+    }
+    let desktop_paths: HashSet<&str> = desktop_cage_apps.iter().map(|(p, _)| p.as_str()).collect();
+    let is_desktop_cage_rule = |r: &Value| -> bool {
+        if r.get("inbound").is_some() {
+            return false;
+        }
+        let paths = process_paths_of(r);
+        !paths.is_empty() && paths.iter().all(|p| desktop_paths.contains(p))
+    };
+
     let sniff_at = rules.iter().position(|r| r["action"].as_str() == Some("sniff"));
     let first_other = rules.iter().position(|r| {
-        let cage_rule = r["inbound"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|t| t.as_str().is_some_and(|t| t.starts_with("cage-"))));
+        let cage_rule = inbound_tags_of(r).iter().any(|t| t.starts_with("cage-")) || is_desktop_cage_rule(r);
         !cage_rule && r["action"].as_str() != Some("sniff")
     });
     for (idx, r) in rules.iter().enumerate() {
-        let inbound_tags: Vec<&str> = r["inbound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let inbound_tags = inbound_tags_of(r);
         let cage_tags: Vec<&str> = inbound_tags.iter().copied().filter(|t| t.starts_with("cage-")).collect();
         if !cage_tags.is_empty() {
             if cage_tags.len() != inbound_tags.len() {
@@ -567,11 +631,67 @@ pub fn audit_cages(config: &Value) -> Vec<String> {
                 Some(at) if idx > at => {}
                 _ => v.push(format!("cage rule must come after the sniff rule: {r}")),
             }
+        } else if is_desktop_cage_rule(r) {
+            let paths = process_paths_of(r);
+            for p in &paths {
+                if !cage::valid_app_path(p) {
+                    v.push(format!("desktop cage rule references invalid app path {p}"));
+                }
+            }
+            let ok = match (r["action"].as_str(), r["outbound"].as_str()) {
+                (Some("reject"), None) => true,
+                (None, Some(o)) if cage::is_outbound_tag(o) => {
+                    let id = &o[cage::OUT_PREFIX.len()..];
+                    cage_ids.contains(id)
+                }
+                _ => false,
+            };
+            if !ok {
+                v.push(format!("desktop cage rule may only reject or route to its cage outbound: {r}"));
+            }
+            if let Some(first) = first_other {
+                if idx > first {
+                    v.push(format!("desktop cage rule must precede every non-cage rule: {r}"));
+                }
+            }
+            match sniff_at {
+                Some(at) if idx > at => {}
+                _ => v.push(format!("desktop cage rule must come after the sniff rule: {r}")),
+            }
         }
         if let Some(o) = r["outbound"].as_str() {
-            if (cage::is_outbound_tag(o) || o == cage::TAG_PROBE) && cage_tags.is_empty() {
+            if (cage::is_outbound_tag(o) || o == cage::TAG_PROBE) && cage_tags.is_empty() && !is_desktop_cage_rule(r) {
                 v.push(format!("cage outbound {o} is only reachable through a cage inbound: {r}"));
             }
+        }
+    }
+    // 每个桌面应用透明隔离路径必须有一条无条件兜底规则指向其专属笼出站。
+    if !desktop_cage_apps.is_empty() && !inbounds.iter().any(|i| i["type"] == "tun") {
+        v.push("desktop cage requires a TUN inbound".into());
+    }
+    let mut unique_apps = HashSet::new();
+    for (app_path, out_tag) in &desktop_cage_apps {
+        if !unique_apps.insert(app_path.replace('/', "\\").to_lowercase()) {
+            v.push("a desktop application must belong to exactly one cage".into());
+        }
+        let expected = [
+            serde_json::json!({"process_path":[app_path],"ip_version":6,"action":"reject"}),
+            serde_json::json!({"process_path":[app_path],"protocol":"quic","action":"reject"}),
+            serde_json::json!({"process_path":[app_path],"protocol":"dns","outbound":out_tag}),
+            serde_json::json!({"process_path":[app_path],"outbound":out_tag}),
+        ];
+        let actual: Vec<_> = rules.iter().copied().filter(|r| process_paths_of(r).contains(&app_path.as_str())).collect();
+        if !actual.iter().copied().eq(expected.iter()) {
+            v.push(format!("desktop cage {out_tag} requires the complete ordered process rule set"));
+        }
+        let has_fallback = rules.iter().any(|r| {
+            r["outbound"].as_str() == Some(out_tag.as_str())
+                && r.get("action").is_none()
+                && r["process_path"].as_array().is_some_and(|a| a.len() == 1 && a[0].as_str() == Some(app_path.as_str()))
+                && r.as_object().is_some_and(|o| o.len() == 2)
+        });
+        if !has_fallback {
+            v.push(format!("desktop cage app {app_path} has no unconditional fallback rule to {out_tag}"));
         }
     }
     for r in config["dns"]["rules"].as_array().into_iter().flatten() {

@@ -120,6 +120,7 @@ const ERRORS: &[ErrorSpec] = &[
         code: "SECRET_STORE", msg: "没能把信息安全保存到本机，请重试；还不行请重启电脑"
     },
     ErrorSpec { code: "SETTINGS_CORRUPT", msg: "设置文件损坏了，请在设置里『恢复默认设置』" },
+    ErrorSpec { code: "SETTINGS_SAVE_FAILED", msg: "无法保存设置，请检查磁盘空间和配置目录权限后重试" },
     ErrorSpec { code: "SETTINGS_NOT_APPLIED", msg: "刚才的修改没有生效" },
     ErrorSpec { code: "SETTINGS_KEPT_PREVIOUS", msg: "刚才的修改没有生效，之前的配置正在运行" },
     ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书已更新，请刷新订阅" },
@@ -146,6 +147,10 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "ISP_EXIT_NODE_MISSING", msg: "请先选择一条订阅线路作为链式出口" },
     ErrorSpec { code: "ISP_EXIT_NODE_UNAVAILABLE", msg: "所选出口线路不存在或所属订阅已停用" },
     ErrorSpec { code: "ISP_ENTRY_GROUP_MISSING", msg: "所选入口策略组不存在" },
+    ErrorSpec { code: "ISP_ENTRY_EXCLUDED", msg: "这条线路不在当前链式代理的入口范围内" },
+    ErrorSpec { code: "ISP_PASSWORD_READ_FAILED", msg: "无法读取固定出口密码，请重新保存密码后重试" },
+    ErrorSpec { code: "ISP_AUTH_FAILED", msg: "固定出口拒绝了 SOCKS5 认证，请核对用户名和密码" },
+    ErrorSpec { code: "ISP_ROUTE_FAILED", msg: "固定出口连接异常，请检查入口线路和出口服务" },
     ErrorSpec { code: "ISP_SCOPE_NO_OWN", msg: "当前没有已启用的自建订阅，请将作用范围切换为「指定订阅」或「全部线路」" },
     ErrorSpec { code: "ISP_SCOPE_NO_SOURCES", msg: "请至少选择一个已启用的入口订阅来源" },
     ErrorSpec { code: "ISP_SCOPE_NO_ENABLED", msg: "请先导入并启用至少一个订阅来源" },
@@ -153,6 +158,7 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表" },
     ErrorSpec { code: "CF_EMPTY", msg: "没有测到能用的地址，请检查网络后再试" },
     ErrorSpec { code: "SWITCH_FAILED", msg: "没能换到这条线路，它这次用不了" },
+    ErrorSpec { code: "PROBE_FAILED", msg: "连接体检失败，请稍后重试" },
     ErrorSpec { code: "NOT_CONNECTED", msg: "还没有连接。连接后才能看这台电脑上的连接" },
     ErrorSpec { code: "PROFILE_NAME", msg: "方案名字不能为空，也不要超过 40 个字" },
     ErrorSpec { code: "NO_SUCH_PROFILE", msg: "没有这个方案" },
@@ -167,8 +173,10 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "UPDATE_DISCONNECT_FAILED", msg: "安装更新前无法自动断开当前连接，请先手动断开再重试" },
     ErrorSpec { code: "UPDATE_INSTALL_FAILED", msg: "没能启动安装程序，请前往发布页手动下载安装" },
     ErrorSpec { code: "OPEN_URL_FAILED", msg: "无法打开浏览器链接，请稍后再试" },
-    ErrorSpec { code: "CAGE_LAUNCH_FAILED", msg: "没能在笼里启动这个应用，请确认笼已连接、浏览器或程序已安装" },
-    ErrorSpec { code: "NO_SUCH_CAGE", msg: "找不到这个隔离笼，请刷新后重试" },
+    ErrorSpec { code: "CAGE_LAUNCH_FAILED", msg: "未能启动隔离浏览器，请确认 ofVPN 已连接且浏览器已安装" },
+    ErrorSpec { code: "NO_SUCH_CAGE", msg: "找不到该隔离环境，请刷新后重试" },
+    ErrorSpec { code: "ENV_CHECK_FAILED", msg: "环境体检未能完成，请确认 ofVPN 已连接且出口线路可用" },
+    ErrorSpec { code: "ENV_CHECK_ROUTE_UNVERIFIED", msg: "当前主线路没有可核对的代理入口，未发起体检" },
     ErrorSpec { code: "UNKNOWN", msg: "出了点问题，请再试一次" },
 ];
 
@@ -237,6 +245,12 @@ pub fn is_hy2_pin_mismatch(raw: &str) -> bool {
         || (l.contains("public key") && l.contains("sha256") && l.contains("mismatch"))
 }
 
+/// Only the reserved fixed exit. A subscription's own SOCKS node has different credentials.
+pub fn is_isp_auth_failed(raw: &str) -> bool {
+    raw == "ISP_AUTH_FAILED"
+        || raw.contains("outbound/socks[isp-exit]: socks5: incorrect user name or password")
+}
+
 /// Text for a failed `ofvpn-service install` (raw detail; classified by [`classify`]).
 pub fn install_exit_message(code: u32) -> String {
     match code {
@@ -268,6 +282,9 @@ pub fn classify_core(raw: &str) -> UserError {
 fn classify_kind(raw: &str, kind: Kind) -> UserError {
     let s = raw.trim();
     let l = s.to_ascii_lowercase();
+    if kind == Kind::Core && is_isp_auth_failed(s) {
+        return UserError::from_code("ISP_AUTH_FAILED", "ISP_AUTH_FAILED");
+    }
     if let Some(spec) = ERRORS.iter().find(|e| e.msg == s) {
         return UserError { code: spec.code, msg: spec.msg.to_string(), detail: s.to_string() };
     }
@@ -501,6 +518,10 @@ pub fn warning_bucket(warning: &str) -> &'static str {
     let l = warning.to_ascii_lowercase();
     if is_hy2_pin_mismatch(&l) {
         "线路证书已更新"
+    } else if l.contains("certificate pinning needs") {
+        "内核暂不支持该证书指纹"
+    } else if l.contains("excluded by isp/chain entry scope") {
+        "不在链式代理入口范围内"
     } else if l.contains("insecure") || l.contains("certificate verification") {
         "不安全的线路"
     } else if l.contains("pin") || l.contains("certificate") || l.contains("1.15") {
@@ -629,12 +650,18 @@ mod tests {
         assert_eq!(skip.code, "LINES_SKIPPED");
         assert_eq!(skip.msg, "有 3 条线路这次用不了，已略过");
         assert_eq!(warning_bucket("node 'a': skipped: certificate verification disabled (insecure)"), "不安全的线路");
+        assert_eq!(warning_bucket("node 'a': skipped: excluded by ISP/chain entry scope"), "不在链式代理入口范围内");
+        assert_eq!(warning_bucket("node 'a': unsupported: certificate pinning needs sing-box >= 1.15.0"), "内核暂不支持该证书指纹");
         assert_eq!(
             warning_bucket("node 'a': skipped: ISP exit only chains through own nodes"),
             "固定出口只能走自己的线路"
         );
         assert_eq!(classify("无法通过境外加密 DNS 解析节点地址").code, "NODE_DNS_FAILED");
         assert_eq!(classify_core("inbound authentication failed").code, "NODE_AUTH_FAILED");
+        let auth = classify_core("private.example using outbound/socks[isp-exit]: socks5: incorrect user name or password");
+        assert_eq!(auth.code, "ISP_AUTH_FAILED");
+        assert!(!auth.detail.contains("private.example"));
+        assert!(!is_isp_auth_failed("outbound/socks[other]: socks5: incorrect user name or password"));
         assert_eq!(classify_core("dial tcp: i/o timeout").code, "NODE_UNREACHABLE");
         assert_eq!(
             msg("SUB_PROXY_UNAVAILABLE"),

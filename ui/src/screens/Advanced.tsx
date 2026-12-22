@@ -26,7 +26,7 @@ function BandwidthForm({ nodeKey, initial, onDone }: { nodeKey: string; initial?
     }
   };
   return (
-    <form className="mt-[8px] rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] p-[12px]"
+    <form className="mt-[8px] rounded-[var(--r-card-inner)] border border-[var(--line2)] bg-[var(--bg)] p-[12px]"
       onSubmit={e => { e.preventDefault(); if (valid(upload) && valid(download) && !saving) void save({ upMbps: Number(upload), downMbps: Number(download) }); }}>
       <div className="flex flex-wrap items-end gap-[12px]">
         <label className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('adv.uploadMbps')}

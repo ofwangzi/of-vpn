@@ -3,7 +3,7 @@
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import { normalizeValue, validateRouting } from '../screens/rulesModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
-import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
+import type { Api, AppState, Chrome, Demo, ClipOffer, DetectedDesktopApp, EnvCheckReport, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -26,9 +26,9 @@ if (typeof document !== 'undefined') {
 }
 
 const own = (id: string, city: string, group: string, ms: number, geo: [number, number]): UiNode =>
-  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', sourceId: 'own', insecure: false, skipped: false, skipReason: null });
+  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', sourceId: 'own', insecure: false, skipped: false, skipReason: null, entryExcluded: false });
 const ext = (id: string, src: string, city: string, proto: string, ms: number, geo: [number, number], insecure = false): UiNode =>
-  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, sourceId: src, insecure, skipped: false, skipReason: null });
+  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, sourceId: src, insecure, skipped: false, skipReason: null, entryExcluded: false });
 
 const OWN_NODES: UiNode[] = [
   own('lax-r', '洛杉矶', 'REALITY', 42, [-118.2, 34.0]), own('chi-r', '芝加哥', 'REALITY', 58, [-87.6, 41.9]),
@@ -79,6 +79,7 @@ const makeInitialNodes = (): UiNode[] => {
 };
 const state: AppState = {
   conn: pick('conn', ['off', 'connecting', 'on', 'down'] as const, 'on'),
+  connectionEpoch: 0,
   since: Date.now() - (2 * 3600 + 14 * 60 + 36) * 1000,
   selected: 'lax-r', active: 'lax-r', exitIp: '203.0.113.42',
   nodes: makeInitialNodes(),
@@ -167,10 +168,15 @@ if (state.sources.length) {
 const syncApplied = () => { state.appliedMode = state.conn === 'on' || state.conn === 'down' ? state.settings.traffic.mode : null; if (!state.appliedMode) state.proxyDrift = false; };
 syncApplied();
 const markSkipped = () => {
+  const { isp } = state;
   for (const n of state.nodes) {
     const s = state.sources.find(x => x.id === n.src);
     n.skipped = n.insecure && !(s?.allowInsecure);
     n.skipReason = n.skipped ? '不校验证书，已跳过' : null;
+    const inScope = isp.scope === 'all' || (isp.scope === 'sources'
+      ? isp.entrySources?.includes(n.sourceId ?? n.src)
+      : n.src === 'own');
+    n.entryExcluded = isp.enabled && (!inScope || (isp.exitKind === 'node' && isp.exitNode === n.id));
   }
 };
 markSkipped();
@@ -337,6 +343,108 @@ const syncMockCageCounts = (id: string) => {
     rt.unknownHosts = hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length;
   }
 };
+/** 为每条出口线路生成稳定且彼此区分的 RFC 5737 模拟出口 IP，便于验证换线与重新锁定流程。 */
+const mockEgressIp = (egress: string): string => {
+  if (egress === '洛杉矶 REALITY') return '203.0.113.42';
+  if (egress === 'ispExit') return '203.0.113.10';
+  let h = 0;
+  for (let i = 0; i < egress.length; i++) h = (h * 31 + egress.charCodeAt(i)) >>> 0;
+  return `203.0.113.${11 + (h % 220)}`;
+};
+const mockCageProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const syncMockCages = (prevCages: import('./types').Cage[], nextCages: import('./types').Cage[]) => {
+  const ports = { ...(state.settings.cagePorts ?? {}) };
+  const usedPorts = new Set<number>([state.settings.cageProbePort ?? 24002, ...Object.values(ports)]);
+  const allocPort = () => {
+    let p = 24001;
+    while (usedPorts.has(p)) p++;
+    usedPorts.add(p);
+    return p;
+  };
+  const nextIds = new Set(nextCages.map(c => c.id));
+  for (const id of Object.keys(ports)) {
+    if (!nextIds.has(id)) delete ports[id];
+  }
+  for (const [id, timer] of mockCageProbeTimers) {
+    if (!nextIds.has(id)) { clearTimeout(timer); mockCageProbeTimers.delete(id); }
+  }
+  for (const id of [...mockCageHosts.keys()]) {
+    if (!nextIds.has(id)) mockCageHosts.delete(id);
+  }
+
+  const prevRtMap = new Map(state.cages.map(r => [r.id, r]));
+  const prevCfgMap = new Map(prevCages.map(c => [c.id, c]));
+  const connected = state.conn === 'on' || state.conn === 'down';
+
+  state.cages = nextCages.map(cfg => {
+    const port = ports[cfg.id] ?? (ports[cfg.id] = allocPort());
+    const egressName = cfg.egress === 'ispExit' ? 'ispExit' : cfg.egress.node;
+    const prevCfg = prevCfgMap.get(cfg.id);
+    const prevRt = prevRtMap.get(cfg.id);
+    const changed = !prevCfg || prevCfg.pinnedIp !== cfg.pinnedIp || JSON.stringify(prevCfg.egress) !== JSON.stringify(cfg.egress) || prevCfg.processBound !== cfg.processBound || prevCfg.enabled !== cfg.enabled;
+    const hosts = mockCageHosts.get(cfg.id) ?? [];
+    const observedHosts = hosts.length;
+    const unknownHosts = hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length;
+
+    if (!cfg.enabled || !connected) {
+      const oldTimer = mockCageProbeTimers.get(cfg.id);
+      if (oldTimer) { clearTimeout(oldTimer); mockCageProbeTimers.delete(cfg.id); }
+      return { id: cfg.id, port: connected ? port : null, state: 'blocked', reasonCode: '', exitIp: null, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: prevRt?.checkedAt ?? null, observedHosts, unknownHosts };
+    }
+
+    const egressNode = cfg.egress === 'ispExit' ? null : cfg.egress.node;
+    const egressOk = egressNode === null ? state.isp.enabled : state.nodes.some(n => !n.skipped && !n.optimizedIndex && n.name === egressNode);
+    if (!egressOk) {
+      return { id: cfg.id, port, state: 'unavailable', reasonCode: 'noEgress', exitIp: null, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: now(), observedHosts, unknownHosts };
+    }
+
+    // 未锁定或刚触发重锁/换线：先立即封死阻断，模拟异步探活后自动锁定新出口 IP 并放行
+    if (!cfg.pinnedIp || changed) {
+      const oldTimer = mockCageProbeTimers.get(cfg.id);
+      if (oldTimer) clearTimeout(oldTimer);
+      const targetIp = mockEgressIp(egressName);
+      const needsPin = !cfg.pinnedIp;
+      const timer = setTimeout(() => {
+        mockCageProbeTimers.delete(cfg.id);
+        const curCfg = (state.settings.cages ?? []).find(x => x.id === cfg.id);
+        const curRt = state.cages.find(x => x.id === cfg.id);
+        if (!curCfg || !curRt || !curCfg.enabled || (state.conn !== 'on' && state.conn !== 'down')) return;
+        const curEgress = curCfg.egress === 'ispExit' ? 'ispExit' : curCfg.egress.node;
+        if (curEgress !== egressName) return;
+        if (!curCfg.pinnedIp) curCfg.pinnedIp = targetIp;
+        curRt.pinnedIp = curCfg.pinnedIp;
+        curRt.exitIp = targetIp;
+        curRt.checkedAt = now();
+        if (curCfg.pinnedIp === targetIp) {
+          curRt.state = 'open';
+          curRt.reasonCode = '';
+        } else {
+          curRt.state = 'tripped';
+          curRt.reasonCode = 'drift';
+        }
+        push();
+      }, 550);
+      mockCageProbeTimers.set(cfg.id, timer);
+      return {
+        id: cfg.id,
+        port,
+        state: 'blocked',
+        reasonCode: '',
+        exitIp: null,
+        pinnedIp: needsPin ? null : cfg.pinnedIp,
+        egress: egressName,
+        checkedAt: prevRt?.checkedAt ?? null,
+        observedHosts,
+        unknownHosts,
+      };
+    }
+
+    return prevRt
+      ? { ...prevRt, port, egress: egressName, pinnedIp: cfg.pinnedIp, observedHosts, unknownHosts }
+      : { id: cfg.id, port, state: 'open', reasonCode: '', exitIp: cfg.pinnedIp, pinnedIp: cfg.pinnedIp, egress: egressName, checkedAt: now(), observedHosts, unknownHosts };
+  });
+  state.settings.cagePorts = ports;
+};
 
 /** 日志 page demo data (the real tail comes from the service). */
 const LOG_PATH = 'C:\\Program Files\\ofVPN\\core-data\\service.log';
@@ -403,7 +511,7 @@ export const api: Api = {
       skipped: pv.skipped.length, skippedLabels: pv.skipped, updatedAt: now(), userinfo: null, enabled: true, auto: ownSrc, allowInsecure: false, insecureCount: pv.insecure, lastError: null });
     if (ownSrc && !state.nodes.some(n => n.src === 'own')) state.nodes.unshift(...OWN_NODES);
     state.sources.sort((a, b) => Number(b.own) - Number(a.own));
-    push();
+    markSkipped(); push();
     return pv;
   },
   refreshSources: async id => { await wait(500); state.sources.forEach(s => { if (!id || s.id === id) s.updatedAt = now(); }); push(); },
@@ -454,7 +562,12 @@ export const api: Api = {
   revealSource: async id => { const s = state.sources.find(x => x.id === id); if (!s || !s.own) throw { code: 'NOT_SELF_SOURCE', msg: '不是自建订阅' }; return 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9'; },
   copySourceUrl: async () => {},
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
-  selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },
+  selectNode: async id => {
+    const n = state.nodes.find(x => x.id === id);
+    if (n?.skipped) throw new Error(n.skipReason ?? '已跳过');
+    if (n?.entryExcluded) throw { code: 'ISP_ENTRY_EXCLUDED', msg: '这条线路不在当前链式代理的入口范围内' };
+    state.selected = id; state.active = id; push();
+  },
   connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
   disconnect: async () => { state.conn = 'off'; state.since = null; state.pendingReload = false; syncApplied(); push(); },
   applyPendingReload: async () => { state.pendingReload = false; push(); },
@@ -468,7 +581,7 @@ export const api: Api = {
     const set = setNames;
 
     const targets = state.nodes.filter(n => {
-      if (n.skipped) return false;
+      if (n.skipped || n.entryExcluded) return false;
       if (id === undefined || n.id === id || n.name === id) return true;
       if (groupBase !== null && (n.id === groupBase || n.name === groupBase || n.optimizedBase === groupBase)) return true;
       if (set !== null && (set.includes(n.id) || set.includes(n.name) || (n.optimizedBase != null && set.includes(n.optimizedBase)))) return true;
@@ -486,7 +599,7 @@ export const api: Api = {
         toast({ title: '线路测速已停止', description: '已保留完成的延迟结果', tone: 'warn' });
         return;
       }
-      if (state.nodes.includes(n) && !n.skipped) {
+      if (state.nodes.includes(n) && !n.skipped && !n.entryExcluded) {
         const failMode = q.get('nodefail');
         const failedNow = failMode === n.id || failMode === `google:${n.id}`;
         n.ms = failedNow ? null : Math.max(1, (n.ms ?? 40) + 4);
@@ -548,13 +661,13 @@ export const api: Api = {
       },
       {
         check: 'processBinding',
-        status: !cfg.processBound ? 'warn' : connected && wfpProtected ? 'ok' : 'unverified',
+        status: !cfg.processBound ? 'warn' : 'unverified',
         detailCode: !cfg.processBound ? 'cages.diag.bindOff' : connected && wfpProtected ? 'cages.diag.bindActive' : 'cages.diag.bindWaiting',
         params: {},
       },
       {
         check: 'leakGuard',
-        status: !connected ? 'unverified' : wfpProtected ? 'ok' : 'warn',
+        status: !connected || wfpProtected ? 'unverified' : 'warn',
         detailCode: !connected ? 'cages.diag.leakNotConnected' : wfpProtected ? 'cages.diag.leakActive' : 'cages.diag.leakNoWfp',
         params: {},
       },
@@ -580,7 +693,7 @@ export const api: Api = {
       hosts,
       diagnostics,
       privacyGuide,
-      redactedReport: { schema: 'ofvpn-cage-diagnostics-v1', cageId: id, summary, diagnostics: diagnostics.map(d => ({ check: d.check, status: d.status })) },
+      redactedReport: { schema: 'ofvpn-cage-diagnostics-v2', summary, diagnostics: diagnostics.map(d => ({ check: d.check, status: d.status })) },
     };
   },
   ackCageHost: async (id, host) => {
@@ -596,6 +709,53 @@ export const api: Api = {
     syncMockCageCounts(id);
     push();
   },
+  runEnvCheck: async (target): Promise<EnvCheckReport> => {
+    await new Promise(r => setTimeout(r, 350));
+    if (state.conn !== 'on') {
+      throw { code: 'ENV_CHECK_FAILED', msg: 'ofVPN 尚未连接，请先连接后再运行环境体检' };
+    }
+    const cfg = target === 'main' ? undefined : (state.settings.cages ?? []).find(c => 'cage:' + c.id === target);
+    const ip = cfg?.pinnedIp ?? state.exitIp ?? '203.0.113.42';
+    const report: EnvCheckReport = {
+      target,
+      checkedAt: now(),
+      overall: 'warn',
+      httpCoverage: 60,
+      exit: {
+        ip,
+        countryCode: 'US',
+        countryName: 'United States',
+        city: 'Los Angeles',
+        timezone: 'America/Los_Angeles',
+        asn: 'AS7922',
+        org: 'Comcast Cable Communications',
+        ipType: 'unknown',
+        source: 'ipwho.is',
+      },
+      platforms: [
+        { id: 'claude', name: 'Claude', url: 'https://claude.ai/', status: 'ok', httpStatus: 200, latencyMs: 118, detailCode: 'envCheck.platform.reachable' },
+        { id: 'openai', name: 'OpenAI / ChatGPT', url: 'https://chatgpt.com/', status: 'ok', httpStatus: 200, latencyMs: 105, detailCode: 'envCheck.platform.reachable' },
+        { id: 'gemini', name: 'Google Gemini', url: 'https://generativelanguage.googleapis.com/', status: 'ok', httpStatus: 404, latencyMs: 84, detailCode: 'envCheck.platform.reachable' },
+        { id: 'cursor', name: 'Cursor', url: 'https://api2.cursor.sh/', status: 'ok', httpStatus: 200, latencyMs: 92, detailCode: 'envCheck.platform.reachable' },
+        { id: 'grok', name: 'xAI / Grok', url: 'https://grok.com/', status: 'challenge', httpStatus: 403, latencyMs: 141, detailCode: 'envCheck.platform.challenge' },
+      ],
+      items: [
+        { id: 'regionSupport', status: 'ok', detailCode: cfg ? 'envCheck.item.ipMatched' : 'envCheck.item.ipMeasured', params: {} },
+        { id: 'ipPurity', status: 'unknown', detailCode: 'envCheck.item.ipUnknown', params: {} },
+        { id: 'dnsConsistency', status: 'unknown', detailCode: 'envCheck.item.dnsNotMeasured', params: {} },
+        { id: 'ipv6Guard', status: 'unknown', detailCode: 'envCheck.item.ipv6NotMeasured', params: {} },
+        { id: 'envAlignment', status: 'unknown', detailCode: 'envCheck.item.envNotMeasured', params: {} },
+        { id: 'isolationGuard', status: 'unknown', detailCode: 'envCheck.item.guardNotMeasured', params: {} },
+      ],
+    };
+    return report;
+  },
+  pickDesktopApp: async () => null,
+  detectDesktopAgents: async (): Promise<DetectedDesktopApp[]> => [
+    { id: 'cursor', name: 'Cursor', preset: 'cursor', recommendedMode: 'desktopApp', path: 'C:\\Users\\demo\\AppData\\Local\\Programs\\cursor\\Cursor.exe' },
+    { id: 'claude', name: 'Claude Desktop', preset: 'claude', recommendedMode: 'desktopApp', path: 'C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\claude.exe' },
+    { id: 'vscode', name: 'VS Code', preset: 'custom', recommendedMode: 'desktopApp', path: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe' },
+  ],
   setSettings: async p => {
     // same contract as the real backend: whole table validated, stored normalized, errors in Chinese
     if (p.routing) {
@@ -630,7 +790,10 @@ export const api: Api = {
       }
       p = { ...p, hy2Bandwidth: merged };
     }
-    Object.assign(state.settings, p); syncApplied(); push();
+    const prevCages = state.settings.cages ?? [];
+    Object.assign(state.settings, p);
+    if (p.cages) syncMockCages(prevCages, p.cages);
+    syncApplied(); push();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
   },
   saveProfile: async (name, id) => {
@@ -685,7 +848,17 @@ export const api: Api = {
     push();
     return { sources: state.sources.length, profiles: state.profiles.length, restoredSecrets: 0, missingUrls: 0 };
   },
-  saveIsp: async (isp, pw) => { state.isp = isp; if (pw) state.ispHasPassword = true; push(); },
+  saveIsp: async (isp, pw) => {
+    state.isp = isp;
+    if (pw) state.ispHasPassword = true;
+    markSkipped();
+    if (state.conn === 'on' || state.conn === 'down') state.connectionEpoch++;
+    if (state.nodes.some(n => n.id === state.selected && n.entryExcluded)) {
+      state.selected = null;
+      state.active = state.nodes.find(n => !n.entryExcluded && !n.skipped && !n.insecure)?.id ?? null;
+    }
+    push();
+  },
   saveUploadKey: async k => { state.hasUploadKey = !!k; push(); },
   resetConfig: async () => { push(); },
   clearLocalData: async () => { state.sources = []; state.nodes = []; push(); },

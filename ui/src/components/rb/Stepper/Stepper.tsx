@@ -242,7 +242,7 @@ export default function Stepper({
   return (
     <div
       {...rest}
-      className={`relative box-border flex w-[min(100%,var(--stepper-width))] max-w-full min-w-0 flex-col rounded-[var(--stepper-radius)] text-[color:var(--stepper-ink)] [-webkit-tap-highlight-color:transparent] [--stepper-tile-radius:max(4px,calc(var(--stepper-well-radius)-4px))] [--stepper-well-radius:max(6px,calc(var(--stepper-radius)-8px))] ${frame ? '[--stepper-bleed:20px] [--stepper-inset:12px] [--stepper-pad:8px] p-[var(--stepper-pad)] [background:var(--stepper-frame)] [box-shadow:var(--stepper-frame-shadow)] backdrop-blur-[20px] backdrop-saturate-[1.6]' : '[--stepper-bleed:8px] [--stepper-inset:0px] [--stepper-pad:0px]'} ${className}`.trim()}
+      className={`relative box-border flex w-[min(100%,var(--stepper-width))] max-w-full min-w-0 flex-col rounded-[var(--stepper-radius)] text-[color:var(--stepper-ink)] [-webkit-tap-highlight-color:transparent] [--stepper-tile-radius:max(calc(var(--stepper-well-radius)*0.5),calc(var(--stepper-well-radius)-4px))] [--stepper-well-radius:max(calc(var(--stepper-radius)*0.5),calc(var(--stepper-radius)-8px))] ${frame ? '[--stepper-bleed:20px] [--stepper-inset:12px] [--stepper-pad:8px] p-[var(--stepper-pad)] [background:var(--stepper-frame)] [box-shadow:var(--stepper-frame-shadow)] backdrop-blur-[20px] backdrop-saturate-[1.6]' : '[--stepper-bleed:8px] [--stepper-inset:0px] [--stepper-pad:0px]'} ${className}`.trim()}
       data-completed={completed ? '' : undefined}
       style={{
         ...(THEMES[theme] ?? THEMES.dark),

@@ -50,11 +50,12 @@ function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
 }
 
 export default function Tray() {
-  const { t, mode, conn, test, node, nodes, extNodes, sources, selectedId, setNodeId, setView, view, win11, reducedTransparency, dnsFallbackOffer, rCtrl, locale, tr } = useApp();
+  const { t, mode, conn, test, node, nodes, extNodes, sources, selectedId, setNodeId, setView, view, win11, reducedTransparency, dnsFallbackOffer, rCtrl, locale, tr, protectionLost, proxyDrift, appliedMode } = useApp();
   const apple = !win11;
   const shellRadius = win11 ? 8 : 24;
 
   const live = conn === 'on';
+  const compact = conn === 'down' || protectionLost || proxyDrift || appliedMode === 'proxy' || Boolean(dnsFallbackOffer);
   type Row = { id: string; label: string; originalName: string; ms: number | null; src: string };
   const own = sources.find(s => s.own);
   const ownRows: Row[] = nodes.filter(n => !n.skipped && !n.optimizedIndex).map(n => ({ id: n.id, label: n.city, originalName: lineTail(n.city, n.name), ms: n.ms, src: 'own' }));
@@ -89,13 +90,13 @@ export default function Tray() {
       </div>
 
       {/* 托盘主体：常规态一屏完整展示无滚动条；仅在多条告警横幅同时出现时允许内部滚动保可达性 */}
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden border-t border-[var(--line)] pt-2">
-        <div className="relative h-[64px] shrink-0 overflow-hidden">
+      <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto border-t border-[var(--line)] pt-2">
+        {!compact && <div className="relative h-[64px] shrink-0 overflow-hidden">
           <div className="absolute left-0" style={{ top: -8 }}>
             {/* 关闭城市标签避免与连线重叠，当前城市已在下方信息区中清晰展示 */}
             <WorldMap width={320} state={os} mode={mode} exitGeo={node.geo} exitLabel={node.city} nodeKey={node.id} dotR={0.85} labels={false} />
           </div>
-        </div>
+        </div>}
         <ProtectionBanner compact />
         <ProxyDriftBanner compact />
         <ProxyOnlyBanner compact />
@@ -118,7 +119,7 @@ export default function Tray() {
           </InfoRow>
           <InfoRow k={tr('home.metricExitIp')}><span className="tnum">{live ? node.exit : '—'}</span></InfoRow>
         </div>
-        <div className="flex min-h-0 flex-1 flex-col border-t border-[var(--line)] pt-2 pb-1" data-testid="tray-quick">
+        <div className="flex min-h-[138px] flex-1 flex-col border-t border-[var(--line)] pt-2 pb-1" data-testid="tray-quick">
           <div className="mb-1 shrink-0 px-1 text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('tray.quickSwitch')}</div>
           <div className="scroll-thin min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
             <NodeGlideList options={opts} value={selectedId ?? AUTO_ID} onChange={setNodeId} accentColor={t.ok} row={30}
@@ -138,7 +139,7 @@ export default function Tray() {
           {tr('tray.openMain')}
         </GlassBtn>
         <button type="button" onClick={() => { api.quitApp().catch(() => {}); }}
-          className="btn-ghost h-[32px] shrink-0 px-3 hover:bg-[var(--bad-bg)] hover:text-[var(--bad)]">{tr('tray.quit')}</button>
+          className={`btn-ghost h-[32px] shrink-0 px-3 hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] ${apple ? '!rounded-[12px]' : ''}`}>{tr('tray.quit')}</button>
       </div>
     </div>
   );

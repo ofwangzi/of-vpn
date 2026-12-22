@@ -33,11 +33,43 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// `Ping` is polled by the UI and must answer fast (a hung service is then reported, not waited on).
 pub const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Explicit association: the service verifies these against the final process routes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DesktopBinding {
+    pub id: String,
+    pub path: String,
+}
+
+pub const CAGE_PROTOCOL: u8 = 3;
+/// Unique per child, including watchdog restarts. PID alone can be recycled by Windows.
+/// This is a generation marker, not a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreSession {
+    pub pid: u32,
+    pub instance: u64,
+}
+
+impl CoreSession {
+    pub fn new(pid: u32) -> Self {
+        Self { pid, instance: rand::random() }
+    }
+}
+
+pub const CAGE_LEASE_SECS: u64 = 120;
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CagePhase { Opening, Open, CliOpen, Closing, Closed, Unconfirmed }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Ping,
     Status,
+    CageLease { id: String, session: CoreSession, phase: CagePhase },
+    /// Read-only preflight for manual checks, never extends a lease.
+    ProbeReady { session: CoreSession, id: Option<String>, port: u16 },
+    CagePort { id: String },
     /// `config` is the sing-box JSON document.
     Start {
         config: serde_json::Value,
@@ -56,6 +88,10 @@ pub enum Request {
         /// The service checks it against the install dir before trusting it.
         #[serde(default)]
         client_exe: Option<String>,
+        /// 桌面应用透明隔离列表（可执行文件绝对路径）：服务侧通过 WFP `ALE_APP_ID` 仅锁网络出站
+        /// （只允许匹配的 TUN 地址，不放行整个回环），不放入 AppContainer、不限制文件读写。
+        #[serde(default)]
+        app_cages: Vec<DesktopBinding>,
     },
     Stop,
     /// Tail of the service log. The client runs unprivileged and `core-data` is SYSTEM +
@@ -83,6 +119,21 @@ pub struct CoreStatus {
     /// lost (the UI warns). Older services don't send it (defaults to false).
     #[serde(default)]
     pub protected: bool,
+    #[serde(default)]
+    pub cage_protocol: u8,
+    #[serde(default)]
+    pub session: Option<CoreSession>,
+    #[serde(default)]
+    pub cage_ids: Vec<String>,
+    #[serde(default)]
+    pub desktop_ids: Vec<String>,
+}
+
+impl CoreStatus {
+    pub fn active_session(&self) -> Option<CoreSession> {
+        self.session.filter(|s| self.wanted && self.running && self.cage_protocol == CAGE_PROTOCOL
+            && self.pid == Some(s.pid))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -90,6 +141,8 @@ pub struct CoreStatus {
 pub enum Response {
     Pong { service_version: String },
     Status(CoreStatus),
+    CageAck,
+    CagePort { port: u16 },
     Logs {
         /// Oldest first, so the UI can append as-is.
         lines: Vec<String>,
@@ -124,7 +177,10 @@ pub fn read_message<T: for<'de> Deserialize<'de>>(r: &mut impl BufRead) -> Resul
 /// `Ping`). A service that stops reading, or a core check that never returns, surfaces as an error
 /// instead of a frozen UI.
 pub fn call(req: &Request) -> Result<Response> {
-    let t = if matches!(req, Request::Ping) { PING_TIMEOUT } else { DEFAULT_TIMEOUT };
+    let t = match req {
+        Request::Ping | Request::CageLease { .. } | Request::ProbeReady { .. } => PING_TIMEOUT,
+        _ => DEFAULT_TIMEOUT,
+    };
     call_timeout(req, t)
 }
 
@@ -432,7 +488,13 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let req = Request::Start { config: serde_json::json!({"a": 1}), allow_lan: false, bound_cages: vec!["claude".into()], client_exe: Some(r"C:\Program Files\ofVPN\ofvpn.exe".into()) };
+        let req = Request::Start {
+            config: serde_json::json!({"a": 1}),
+            allow_lan: false,
+            bound_cages: vec!["claude".into()],
+            client_exe: Some(r"C:\Program Files\ofVPN\ofvpn.exe".into()),
+            app_cages: vec![DesktopBinding { id: "cursor".into(), path: r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe".into() }],
+        };
         let bytes = encode(&req).unwrap();
         assert!(std::str::from_utf8(&bytes).unwrap().starts_with(r#"{"op":"start""#));
         let back: Request = read_message(&mut &bytes[..]).unwrap().unwrap();
@@ -463,7 +525,13 @@ mod tests {
         let req: Request = read_message(&mut &b"{\"op\":\"start\",\"config\":{},\"allow_lan\":false}\n"[..]).unwrap().unwrap();
         assert_eq!(
             req,
-            Request::Start { config: serde_json::json!({}), allow_lan: false, bound_cages: Vec::new(), client_exe: None }
+            Request::Start {
+                config: serde_json::json!({}),
+                allow_lan: false,
+                bound_cages: Vec::new(),
+                client_exe: None,
+                app_cages: Vec::new(),
+            }
         );
     }
 }

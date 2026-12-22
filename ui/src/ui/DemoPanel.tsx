@@ -3,7 +3,7 @@ import { useApp, type Conn, type Page, type View } from '../store';
 
 function DemoBtn({ on, children, onClick }: { on?: boolean; children: React.ReactNode; onClick: () => void }) {
   return (
-    <button onClick={onClick} className={`h-7 rounded-[var(--r-ctrl-inner)] px-2 text-[length:var(--fs-caption)] ${on ? 'bg-[var(--text)] text-[var(--bg)]' : 'bg-[var(--sel)] hover:bg-[var(--line2)]'}`}>{children}</button>
+    <button onClick={onClick} className={`h-7 rounded-[var(--r-card-inner)] px-2 text-[length:var(--fs-caption)] ${on ? 'bg-[var(--text)] text-[var(--bg)]' : 'bg-[var(--sel)] hover:bg-[var(--line2)]'}`}>{children}</button>
   );
 }
 

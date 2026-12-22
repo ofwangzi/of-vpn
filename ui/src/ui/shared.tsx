@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
+import { interruptionNotice } from '../screens/connectionEvidence';
 import { proxyOnlyShort } from '../screens/trafficModel';
 import { trConnStage } from '../i18n';
 import { fmtElapsed, useApp } from '../store';
@@ -113,13 +114,13 @@ export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 
 export function DownBanner({ compact = false }: { compact?: boolean }) {
   const { conn, connect, requestDisconnect, protectionLost, appliedMode, tr } = useApp();
   if (conn !== 'down' || protectionLost) return null;
-  const protectedMode = appliedMode === 'tun' || appliedMode === 'both';
+  const notice = interruptionNotice(appliedMode, protectionLost);
   return (
     <div data-testid="down-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'flex-wrap px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
       <span className="mt-[1px] shrink-0"><IWarn /></span>
       <div className="min-w-0 flex-1 leading-snug">
-        <div className="font-semibold">{protectedMode ? tr('banner.downProtectedTitle') : tr('banner.downProxyTitle')}</div>
-        <p className="mt-[4px] text-[length:var(--fs-caption)] text-[var(--text)]">{protectedMode ? tr('banner.downProtectedDesc') : tr('banner.downProxyDesc')}</p>
+        <div className="font-semibold">{tr(notice.title)}</div>
+        <p className="mt-[4px] text-[length:var(--fs-caption)] text-[var(--text)]">{tr(notice.description)}</p>
       </div>
       <div className={`flex shrink-0 gap-[8px] ${compact ? 'w-full justify-end' : ''}`}>
         <button type="button" onClick={connect} className="btn btn-sm">{compact ? tr('common.retry') : tr('banner.retryConnect')}</button>
@@ -134,7 +135,7 @@ export function ConfirmHost() {
   const cancel = useRef<HTMLButtonElement>(null);
   if (!ask) return null;
   return (
-    <Dialog title={ask.title ?? tr('common.confirmTitle')} onClose={() => answerAsk(false)} initialFocus={cancel} testid="confirm-dialog" width={400}
+    <Dialog title={ask.title ?? tr('common.confirmTitle')} describeBody onClose={() => answerAsk(false)} initialFocus={cancel} testid="confirm-dialog" width={400}
       footer={<>
         <button type="button" ref={cancel} onClick={() => answerAsk(false)} className="btn" data-testid="confirm-cancel">{tr('common.cancel')}</button>
         <button type="button" onClick={() => answerAsk(true)} className={ask.danger ? 'btn-danger' : 'btn-accent'} data-testid="confirm-ok">{ask.confirmLabel}</button>
@@ -201,8 +202,9 @@ export function PendingReloadBanner() {
 
 /** P0-2: connected in 仅系统代理 mode — say plainly what is not protected. */
 export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
-  const { appliedMode, setPage, locale, tr } = useApp();
-  if (appliedMode !== 'proxy') return null;
+  const { appliedMode, conn, openSettings, locale, tr } = useApp();
+  // DownBanner already explains proxy-only coverage while interrupted.
+  if (conn !== 'on' || appliedMode !== 'proxy') return null;
   return (
     <div data-testid="proxy-only-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-caption)]'}`}>
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
@@ -213,7 +215,7 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
           <p className="mt-[4px]">{proxyOnlyShort(locale)}</p>
         </details>
       </div>
-      {!compact && <button type="button" onClick={() => setPage('network')} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('banner.goSettings')}</button>}
+      {!compact && <button type="button" onClick={() => openSettings('network')} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('banner.goSettings')}</button>}
     </div>
   );
 }

@@ -1,5 +1,4 @@
-// Validate generated fixtures with the pinned official core. No service, TUN or network is
-// started: every native invocation is `check`. Works on Windows without Bash/Python.
+// Default: static checks only. --loopback also runs the pinned core against local mock exits.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -33,6 +32,10 @@ for (const [pkg, filter] of [
   ['ofvpn-client', 'explicitly_allowed_manual_only_source_connects_without_auto'],
   ['ofvpn-core', 'ipv6_rejection_is_independent_of_subscription_node_names'],
   ['ofvpn-core', 'cage_starts_blocked_and_owns_its_traffic_end_to_end'],
+  ['ofvpn-core', 'cage_with_unavailable_egress_stays_blocked'],
+  ['ofvpn-core', 'cage_can_pin_the_global_fixed_exit'],
+  ['ofvpn-core', 'cage_proxy_only_with_multiple_cages_validates'],
+  ['ofvpn-core', 'cage_desktop_app_transparent_routing_validates'],
 ]) {
   run(cargo, ['test', '-q', '--offline', '-p', pkg, filter]);
 }
@@ -52,3 +55,6 @@ for (const name of names) {
 }
 console.log(`${names.length} configurations accepted by ${run(core, ['version']).split(/\r?\n/)[0]}`);
 console.log(`Fixtures: ${out}`);
+if (process.argv.includes('--loopback')) {
+  process.stdout.write(run(process.execPath, [join(root, 'scripts', 'verify-cage-loopback.mjs'), out]));
+}

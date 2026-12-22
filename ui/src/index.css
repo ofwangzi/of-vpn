@@ -52,9 +52,11 @@
      窗口 24 → 悬浮侧栏/卡片/地图 16（24-8）→ 弹窗 20 → 弹出菜单 14 → 标准控件/菜单项 10（14-4）→ 分段滑块 7（10-3）→ 微标签 6；Hero 74px 状态条为全胶囊 37px） */
   --r-ctrl: 10px;
   --r-ctrl-inner: 7px;
+  --r-seg-inner: 7px;
   --r-tag: 6px;
   --r-menu: 14px;
   --r-card: 16px;
+  --r-card-inner: 8px;
   --r-sidebar: 16px;
   --r-modal: 20px;
   --r-window: 24px;
@@ -63,7 +65,7 @@
   --r-cta: 9999px;
   --r-pill: 9999px;
   --r-bar: 6px;
-  --r-toast-btn: 7px;
+  --r-toast-btn: 8px;
   --r-toast-close: 9999px;
 
   --dur-micro: 100ms;
@@ -119,6 +121,9 @@ html:not([data-style="win11"]).theme-light {
   --warn: #9E601D; --warn-bg: rgba(212, 139, 59, 0.13);
   --bad: #AE3C38; --bad-bg: rgba(207, 86, 82, 0.11);
   --info: #26649E; --info-bg: rgba(59, 130, 196, 0.11);
+  /* Small labels need extra contrast when the tinted pill sits on a selected row. */
+  --pill-ok-ink: #286F4C;
+  --pill-warn-ink: #985B18;
   /* 分析页图表低疲劳色阶（下载柔雾海蓝 / 上传薰衣草靛紫 / 第三雾青 / 中性灰；延迟三态纯净无脏色） */
   --chart-down: #3B82C4;
   --chart-down-soft: #7CB0DE;
@@ -246,9 +251,11 @@ html:not([data-style="win11"]).theme-dark {
 html[data-style="win11"] {
   --r-ctrl: 4px;
   --r-ctrl-inner: 3px;
+  --r-seg-inner: 2px;
   --r-tag: 4px;
   --r-menu: 8px;
   --r-card: 8px;
+  --r-card-inner: 4px;
   --r-sidebar: 0px;
   --r-modal: 8px;
   --r-window: 8px;
@@ -256,8 +263,8 @@ html[data-style="win11"] {
   --r-map: 8px;
   --r-cta: 4px;
   --r-bar: 4px;
-  --r-toast-btn: 5px;
-  --r-toast-close: 5px;
+  --r-toast-btn: 4px;
+  --r-toast-close: 4px;
 
   --dur-micro: 83ms;
   --dur-enter: 167ms;
@@ -297,6 +304,7 @@ html[data-style="win11"].theme-light {
   --lat-high: #C87E1E;
   --lat-bad: #C42B1C;
   --track: #D1D1D1;
+  --seg-label: #565656;
   --track-on: var(--accent);
   --thumb-off: #FFFFFF;
   --hover: rgba(0, 0, 0, 0.038);
@@ -756,7 +764,7 @@ html.theme-switching * {
 
   .list-row {
     display: flex; min-height: 40px; align-items: center; gap: var(--sp-2);
-    border-radius: var(--r-ctrl); padding: 0 var(--sp-2);
+    border-radius: var(--r-card-inner); padding: 0 var(--sp-2);
     cursor: pointer;
     transition: background var(--dur-micro) ease;
   }
@@ -901,9 +909,9 @@ html.theme-switching * {
     --cap-pad-text: 6px;
     min-width: 18px;
   }
-  .pill-ok { background-color: var(--ok-bg); color: var(--ok); }
+  .pill-ok { background-color: var(--ok-bg); color: var(--pill-ok-ink, var(--ok)); }
   .pill-bad { background-color: var(--bad-bg); color: var(--bad); }
-  .pill-warn { background-color: var(--warn-bg); color: var(--warn); }
+  .pill-warn { background-color: var(--warn-bg); color: var(--pill-warn-ink, var(--warn)); }
   .pill-info { background-color: var(--info-bg); color: var(--info); }
   .pill-mute { background-color: var(--sel); color: var(--muted); }
 
@@ -1066,7 +1074,7 @@ html.theme-switching * {
   .empty-title { font-size: var(--fs-callout); font-weight: 600; }
   .empty-text { max-width: 360px; font-size: var(--fs-footnote); color: var(--muted); }
 
-  /* Context menu & Overlays（同心：外框 --r-menu 14px，内边距 4px，菜单项 10px = --r-ctrl；Win11 保持 8px / 3px） */
+  /* Context menu & Overlays（Apple：R=14, 描边 1 + 内距 4 → d=5 → r=9；Win11：R=8, d=5 ∈ (4,10] → r=4） */
   .ctx-menu {
     position: fixed; z-index: 80; min-width: 168px; padding: var(--sp-1);
     border-radius: var(--r-menu); border: 1px solid var(--line2); background: var(--elevated);
@@ -1074,10 +1082,10 @@ html.theme-switching * {
   }
   .ctx-menu button {
     display: flex; width: 100%; align-items: center; min-height: var(--h-ctrl); padding: 0 var(--sp-3);
-    border: 0; border-radius: var(--r-ctrl); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
+    border: 0; border-radius: 9px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer;
   }
   html[data-style="win11"] .ctx-menu button {
-    border-radius: var(--r-ctrl-inner);
+    border-radius: 4px;
   }
   .ctx-menu button:hover, .ctx-menu button[data-active] { background: var(--hover); }
   .fluent-tip { font-size: var(--fs-footnote); }
@@ -1097,7 +1105,7 @@ html.theme-switching * {
   }
 }
 html:not([data-style="win11"]) [data-gs="menu"] { border-radius: var(--r-menu); }
-html:not([data-style="win11"]) :is([data-gs="item"], [data-gs="pill"]) { border-radius: var(--r-ctrl); }
+html:not([data-style="win11"]) :is([data-gs="item"], [data-gs="pill"]) { border-radius: 7px; }
 html:not([data-style="win11"]) :is([data-gs="trigger"], .hb-root) { border-radius: 9999px; }
 html:not([data-style="win11"]):not([data-reduced-transparency="true"]).theme-light :is([data-gs="trigger"], .hb-root) {
   position: relative; overflow: hidden; border-radius: 9999px; border: 1px solid rgba(15, 23, 42, 0.085);
@@ -1193,7 +1201,8 @@ html[data-reduced-transparency="true"] .glass-toast [role=status] {
     --text: CanvasText; --muted: CanvasText; --faint: GrayText;
     --bg: Canvas; --surface: Canvas; --elevated: Canvas; --sidebar: Canvas;
     --line: CanvasText; --line2: CanvasText; --accent: Highlight; --accent-ink: HighlightText;
-    --ok: CanvasText; --bad: CanvasText; --warn: CanvasText;
+    --ok: CanvasText; --bad: CanvasText; --warn: CanvasText; --info: LinkText;
+    --seg-label: CanvasText; --pill-ok-ink: CanvasText; --pill-warn-ink: CanvasText;
     --ok-bg: Canvas; --bad-bg: Canvas; --warn-bg: Canvas; --sel: Highlight; --hover: Canvas; --track: Canvas;
     --thumb-off: CanvasText; --shadow: none;
   }
@@ -1204,4 +1213,5 @@ html[data-reduced-transparency="true"] .glass-toast [role=status] {
     border: 1px solid CanvasText !important; box-shadow: none; filter: none;
   }
   :is(.nav-indicator, [data-testid="node-row"].bg-\[var\(--sel\)\]) { border: 2px solid Highlight !important; }
+  button[aria-pressed="true"] { text-decoration: underline 2px; text-underline-offset: 3px; }
 }

@@ -92,7 +92,7 @@ crates/
   ofvpn-core/      Subscription parser, sing-box config generator, CF speedtest, kill-switch audit, secrets
   ofvpn-client/    Headless client controller: sources, failover monitor, updater, scheduler, IPC client
   ofvpn-service/   Windows LocalSystem service supervising sing-box.exe and WFP firewall rules
-  ofvpn-cli/       Developer CLI for parsing, config generation, and local testing (not shipped)
+  ofvpn-cli/       ofvpn-dev for local testing, ofvpn-run for verified Cage CLI sessions
 src-tauri/         Tauri v2 desktop shell: IPC commands, tray, native chrome, capabilities, NSIS hooks
 ui/                React 19 + TypeScript + Tailwind CSS v4 frontend (production Tauri + mock backend)
 scripts/           Pinned asset fetcher (SHA-256 verified), config validator, version sync, update signer
@@ -145,8 +145,8 @@ Supported preview query parameters include `?style=classic|win11`, `?theme=light
 
 ```powershell
 # 1. Fetch pinned sing-box.exe and rule-sets, then stage into src-tauri/bundle-resources/
-# 2. Build release ofvpn-service.exe and place it in src-tauri/bundle-resources/
-cargo build --release -p ofvpn-service
+# 2. Build release ofvpn-service.exe (static CRT so clean Windows needs no VC++ Redistributable) and place it in src-tauri/bundle-resources/
+$env:RUSTFLAGS = "-C target-feature=+crt-static"; cargo build --release -p ofvpn-service; Remove-Item Env:RUSTFLAGS
 # 3. Build frontend and NSIS installer
 cd ui; npm run build
 cd ..\src-tauri; npx tauri build --bundles nsis

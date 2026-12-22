@@ -43,6 +43,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   UPLOAD_FAILED: 'Upload failed.',
   UPLOAD_KEY_FORMAT: 'Invalid upload key format. Copy the complete key provided by your server.',
   SECRET_STORE: 'Could not securely save credentials locally. Retry or restart Windows.',
+  SETTINGS_SAVE_FAILED: 'Could not save settings. Check free disk space and configuration folder permissions, then retry.',
   SETTINGS_CORRUPT: 'Settings file is corrupted. Use "Reset Defaults" in Settings.',
   SETTINGS_NOT_APPLIED: 'The changes could not be applied.',
   SETTINGS_KEPT_PREVIOUS: 'The changes could not be applied. The previous configuration is running.',
@@ -68,6 +69,10 @@ export const ERROR_CODE_EN: Record<string, string> = {
   ISP_EXIT_NODE_MISSING: 'Select a subscription line as the chained exit first.',
   ISP_EXIT_NODE_UNAVAILABLE: 'The selected exit line does not exist or its subscription is disabled.',
   ISP_ENTRY_GROUP_MISSING: 'The selected entry policy group does not exist.',
+  ISP_ENTRY_EXCLUDED: 'This line cannot be used as an entry for the current proxy chain.',
+  ISP_PASSWORD_READ_FAILED: 'Could not read the fixed exit password. Save it again and retry.',
+  ISP_AUTH_FAILED: 'The fixed exit rejected SOCKS5 authentication. Check the username and password.',
+  ISP_ROUTE_FAILED: 'Fixed exit connection failed. Check the entry line and exit service.',
   ISP_SCOPE_NO_OWN: 'No enabled self-hosted subscription found. Switch entry scope to "Selected Sources" or "All Lines".',
   ISP_SCOPE_NO_SOURCES: 'Select at least one enabled entry subscription source.',
   ISP_SCOPE_NO_ENABLED: 'Import and enable at least one subscription source first.',
@@ -75,6 +80,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   NODE_UNAVAILABLE: 'This line is unavailable or no longer exists. Refresh your line list.',
   CF_EMPTY: 'No usable Cloudflare IPs found. Check your network and retry.',
   SWITCH_FAILED: 'Could not switch to this line; it is currently unavailable.',
+  PROBE_FAILED: 'Connection health check failed. Try again later.',
   NOT_CONNECTED: 'Not connected yet. Connect first to view active connections.',
   PROFILE_NAME: 'Profile name cannot be empty or exceed 40 characters.',
   NO_SUCH_PROFILE: 'Profile not found.',
@@ -91,6 +97,8 @@ export const ERROR_CODE_EN: Record<string, string> = {
   OPEN_URL_FAILED: 'Could not open browser link. Please try again later.',
   CAGE_LAUNCH_FAILED: 'Could not launch this app inside the cage. Make sure the cage is connected and the browser or program is installed.',
   NO_SUCH_CAGE: 'That cage no longer exists. Refresh and try again.',
+  ENV_CHECK_ROUTE_UNVERIFIED: 'No verified proxy path is available for the main connection. No check was started.',
+  ENV_CHECK_FAILED: 'Environment check could not complete. Confirm ofVPN is connected and the exit line is reachable.',
   UNKNOWN: 'Something went wrong. Please try again.',
 };
 
@@ -115,6 +123,10 @@ const EXACT_EN: Record<string, string> = {
   '这条线路不存在或当前不可用，请刷新线路列表': ERROR_CODE_EN.NODE_UNAVAILABLE,
   '请先选择一条订阅线路作为链式出口': ERROR_CODE_EN.ISP_EXIT_NODE_MISSING,
   '所选入口策略组不存在': ERROR_CODE_EN.ISP_ENTRY_GROUP_MISSING,
+  '这条线路不在当前链式代理的入口范围内': ERROR_CODE_EN.ISP_ENTRY_EXCLUDED,
+  '无法读取固定出口密码，请重新保存密码后重试': ERROR_CODE_EN.ISP_PASSWORD_READ_FAILED,
+  '固定出口拒绝了 SOCKS5 认证，请核对用户名和密码': ERROR_CODE_EN.ISP_AUTH_FAILED,
+  '固定出口连接异常，请检查入口线路和出口服务': ERROR_CODE_EN.ISP_ROUTE_FAILED,
   '当前没有已启用的自建订阅，请将作用范围切换为「指定订阅」或「全部线路」': ERROR_CODE_EN.ISP_SCOPE_NO_OWN,
   '请至少选择一个已启用的入口订阅来源': ERROR_CODE_EN.ISP_SCOPE_NO_SOURCES,
   '请先导入并启用至少一个订阅来源': ERROR_CODE_EN.ISP_SCOPE_NO_ENABLED,
@@ -150,6 +162,7 @@ const EXACT_EN: Record<string, string> = {
   '请把地址和端口填完整': ERROR_CODE_EN.ISP_INPUT,
   '没有测到能用的地址，请检查网络后再试': ERROR_CODE_EN.CF_EMPTY,
   '没能换到这条线路，它这次用不了': ERROR_CODE_EN.SWITCH_FAILED,
+  '连接体检失败，请稍后重试': ERROR_CODE_EN.PROBE_FAILED,
   '还没有连接。连接后才能看这台电脑上的连接': ERROR_CODE_EN.NOT_CONNECTED,
   '方案名字不能为空，也不要超过 40 个字': ERROR_CODE_EN.PROFILE_NAME,
   '方案最多 20 个': 'You can save at most 20 profiles.',
@@ -214,6 +227,8 @@ const EXACT_EN: Record<string, string> = {
   '演示模式下不会退出或启动安装程序': 'Preview mode does not quit or launch the installer.',
   '已准备反馈页面（演示模式）': 'Feedback page prepared (preview mode)',
   '已准备发行说明页面（演示模式）': 'Release notes page prepared (preview mode)',
+  '已锁定出口 IP': 'Pinned exit IP',
+  '已钉定出口 IP': 'Pinned exit IP',
 };
 
 /** 按稳定错误码返回对应英文提示（中文模式返回 null，交由后端中文文案原样展示）。 */
@@ -241,6 +256,8 @@ const WARNING_BUCKET_EN: Record<string, string> = {
   '境外加密 DNS 解析失败': 'Foreign encrypted DNS lookup failed',
   '名称不可用': 'Reserved or duplicate name',
   '固定出口只能走自己的线路': 'Excluded by Fixed Exit entry scope',
+  '内核暂不支持该证书指纹': 'Certificate fingerprint unsupported by the current core',
+  '不在链式代理入口范围内': 'Outside the proxy chain’s entry scope',
   '这次用不了': 'Unavailable',
 };
 

@@ -1,0 +1,1705 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ofVPN 应用出口隔离（Cage 模式）使用教程</title>
+  <style>
+    :root {
+      --bg: #f5f6f8;
+      --surface: #ffffff;
+      --surface-soft: #f9fafb;
+      --line: #e5e7eb;
+      --line-strong: #d1d5db;
+      --text: #111827;
+      --text-secondary: #4b5563;
+      --muted: #6b7280;
+      --accent: #0071e3;
+      --accent-soft: #eef6ff;
+      --accent-border: #bfdbfe;
+      --ok: #15803d;
+      --ok-soft: #ecfdf5;
+      --ok-border: #bbf7d0;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --warn-border: #fde68a;
+      --bad: #c9302c;
+      --bad-soft: #fef2f2;
+      --bad-border: #fecaca;
+      --design: #4338ca;
+      --design-soft: #eef2ff;
+      --design-border: #c7d2fe;
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+      --shadow-sm: 0 1px 2px rgba(17, 24, 39, 0.04), 0 4px 14px rgba(17, 24, 39, 0.04);
+      --mono: ui-monospace, "Cascadia Code", Consolas, "SFMono-Regular", Menlo, monospace;
+      --sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 顶部栏 */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      color: var(--text);
+    }
+
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: #111827;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-sub {
+      color: var(--muted);
+      font-weight: 400;
+      font-size: 13px;
+      border-left: 1px solid var(--line-strong);
+      padding-left: 10px;
+    }
+
+    .mode-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+    }
+
+    .mode-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 6px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+    }
+
+    .mode-btn.active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 3px rgba(17, 24, 39, 0.08);
+    }
+
+    .mode-btn.design-active {
+      background: var(--design);
+      color: #ffffff;
+    }
+
+    /* 主布局 */
+    .layout {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 28px 24px 80px;
+      display: grid;
+      grid-template-columns: 232px minmax(0, 1fr);
+      gap: 32px;
+      align-items: start;
+    }
+
+    /* 左侧目录 */
+    .toc {
+      position: sticky;
+      top: 76px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 16px 14px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .toc-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 0 10px 10px;
+      border-bottom: 1px solid var(--line);
+      margin-bottom: 8px;
+    }
+
+    .toc a {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      color: var(--text-secondary);
+      text-decoration: none;
+      font-size: 13.5px;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .toc a:hover {
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .toc a.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .toc-num {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      width: 18px;
+      flex-shrink: 0;
+    }
+
+    .toc a.active .toc-num {
+      color: var(--accent);
+    }
+
+    /* 主内容区 */
+    main {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 32px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 28px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+
+    .hero-lead {
+      margin: 0 0 22px;
+      color: var(--text-secondary);
+      font-size: 15.5px;
+      max-width: 72ch;
+    }
+
+    .pill-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .pill-card {
+      background: var(--surface-soft);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+    }
+
+    .pill-card strong {
+      display: block;
+      font-size: 14px;
+      margin-bottom: 4px;
+      color: var(--text);
+    }
+
+    .pill-card p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+
+    /* 通用章节卡片 */
+    section.card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 28px 30px;
+      box-shadow: var(--shadow-sm);
+      scroll-margin-top: 76px;
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+
+    .sec-head h2 {
+      margin: 0;
+      font-size: 20px;
+      letter-spacing: -0.015em;
+    }
+
+    .sec-tag {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .sec-desc {
+      margin: 0 0 18px;
+      font-size: 14.5px;
+      color: var(--text-secondary);
+    }
+
+    /* 交互式向导 */
+    .wizard-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .chip-btn {
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 13.5px;
+      font-weight: 500;
+      padding: 8px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .chip-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .chip-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .wizard-panel {
+      background: var(--surface-soft);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 18px 20px;
+    }
+
+    .wizard-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--text-secondary);
+    }
+
+    .badge.ok {
+      color: var(--ok);
+      background: var(--ok-soft);
+      border-color: var(--ok-border);
+    }
+
+    .badge.warn {
+      color: var(--warn);
+      background: var(--warn-soft);
+      border-color: var(--warn-border);
+    }
+
+    .badge.bad {
+      color: var(--bad);
+      background: var(--bad-soft);
+      border-color: var(--bad-border);
+    }
+
+    .badge.accent {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+
+    .step-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .step-item {
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+    }
+
+    .step-num {
+      width: 26px;
+      height: 26px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 1px;
+    }
+
+    .step-item strong {
+      display: block;
+      font-size: 14px;
+      margin-bottom: 2px;
+    }
+
+    .step-item span {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+    }
+
+    /* 状态机沙盘 */
+    .sim-controls {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .sim-btn {
+      text-align: left;
+      border: 1px solid var(--line);
+      background: var(--surface-soft);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      cursor: pointer;
+      font: inherit;
+      transition: all 0.15s ease;
+    }
+
+    .sim-btn:hover {
+      border-color: var(--line-strong);
+      background: var(--surface);
+    }
+
+    .sim-btn.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+
+    .sim-btn .sim-k {
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+
+    .sim-btn .sim-t {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .sim-stage {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface-soft);
+      padding: 18px 20px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 14px;
+    }
+
+    .flow-diagram {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr auto 1fr;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .flow-node {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      text-align: center;
+    }
+
+    .flow-node .fn-label {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+
+    .flow-node .fn-val {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .flow-node .fn-sub {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+
+    .flow-arrow {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .flow-arrow.pass {
+      background: var(--ok-soft);
+      color: var(--ok);
+      border: 1px solid var(--ok-border);
+    }
+
+    .flow-arrow.block {
+      background: var(--bad-soft);
+      color: var(--bad);
+      border: 1px solid var(--bad-border);
+    }
+
+    .flow-arrow.wait {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border: 1px solid var(--warn-border);
+    }
+
+    .sim-explain {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    .explain-box {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      font-size: 13.5px;
+    }
+
+    .explain-box strong {
+      display: block;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    /* 双模式开关演示 */
+    .split-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+
+    .compare-box {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      background: var(--surface-soft);
+    }
+
+    .compare-box.recommended {
+      border-color: var(--ok-border);
+      background: linear-gradient(180deg, #f6fef9 0%, #ffffff 100%);
+    }
+
+    .compare-box h3 {
+      margin: 0 0 8px;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .compare-box ul {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+    }
+
+    .compare-box li + li {
+      margin-top: 6px;
+    }
+
+    .cli-demo {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      background: var(--surface-soft);
+    }
+
+    .cli-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .toggle-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .switch {
+      width: 42px;
+      height: 24px;
+      border-radius: 999px;
+      background: #d1d5db;
+      position: relative;
+      transition: background 0.18s ease;
+    }
+
+    .switch.on {
+      background: var(--accent);
+    }
+
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+      transition: transform 0.18s ease;
+    }
+
+    .switch.on::after {
+      transform: translateX(18px);
+    }
+
+    .cmd-input {
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 5px 10px;
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--text);
+      width: 150px;
+    }
+
+    .code-box {
+      position: relative;
+      background: #111827;
+      color: #f3f4f6;
+      border-radius: var(--radius-sm);
+      padding: 12px 74px 12px 14px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      overflow-x: auto;
+      word-break: break-all;
+      margin-top: 8px;
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.08);
+      color: #f9fafb;
+      font: inherit;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    .alert-box {
+      border-radius: var(--radius-sm);
+      padding: 12px 14px;
+      font-size: 13.5px;
+      border: 1px solid var(--bad-border);
+      background: var(--bad-soft);
+      color: #991b1b;
+    }
+
+    /* 流量情报交互预览 */
+    .intel-box {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface-soft);
+      padding: 16px 18px;
+    }
+
+    .diag-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .diag-row {
+      display: grid;
+      grid-template-columns: 120px 84px minmax(0, 1fr);
+      gap: 10px;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 9px 12px;
+      font-size: 13px;
+    }
+
+    .host-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .filter-btn {
+      border: 1px solid var(--line);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 12.5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .filter-btn.active {
+      background: var(--text);
+      color: #ffffff;
+      border-color: var(--text);
+    }
+
+    .host-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .host-item {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .host-name {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .host-meta {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-top: 3px;
+    }
+
+    .mini-btn {
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .mini-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* 表格 */
+    table.clean {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    table.clean th,
+    table.clean td {
+      text-align: left;
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+
+    table.clean th {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-soft);
+    }
+
+    code.inline {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      background: #f3f4f6;
+      border: 1px solid var(--line);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: #1f2937;
+    }
+
+    /* UI 改版参考标注（产品设计模式可见） */
+    .design-note {
+      display: none;
+      margin-top: 18px;
+      border: 1px solid var(--design-border);
+      background: var(--design-soft);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+      font-size: 13.5px;
+      color: #312e81;
+    }
+
+    body.show-design-notes .design-note {
+      display: block;
+    }
+
+    .design-note-title {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--design);
+      margin-bottom: 6px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .design-note ul {
+      margin: 0;
+      padding-left: 18px;
+    }
+
+    .design-note li + li {
+      margin-top: 4px;
+    }
+
+    /* 常见问题手风琴 */
+    details.faq {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-soft);
+      padding: 12px 16px;
+    }
+
+    details.faq + details.faq {
+      margin-top: 10px;
+    }
+
+    details.faq summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 14px;
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    details.faq summary::after {
+      content: "+";
+      font-family: var(--mono);
+      font-size: 16px;
+      color: var(--muted);
+    }
+
+    details.faq[open] summary::after {
+      content: "−";
+    }
+
+    details.faq p {
+      margin: 10px 0 0;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+    }
+
+    footer {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 24px 48px;
+      color: var(--muted);
+      font-size: 12.5px;
+      text-align: center;
+    }
+
+    @media (max-width: 960px) {
+      .layout {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .toc {
+        position: static;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 10px;
+      }
+      .toc-title {
+        display: none;
+      }
+      .pill-grid,
+      .sim-controls,
+      .split-grid,
+      .sim-explain {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .flow-diagram {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .flow-arrow {
+        justify-self: center;
+      }
+      .diag-row {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 4px;
+      }
+    }
+  </style>
+</head>
+<body class="show-design-notes">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark">of</span>
+        <span>应用出口隔离（Cage 模式）使用指南</span>
+        <span class="brand-sub">基于 ofVPN v0.5.1 真实实现</span>
+      </div>
+      <div class="mode-switch" role="group" aria-label="视图模式切换">
+        <button type="button" class="mode-btn" id="btnUserMode">纯使用教程</button>
+        <button type="button" class="mode-btn active design-active" id="btnDesignMode">教程 + UI 改版建议</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="toc" aria-label="目录">
+      <div class="toc-title">目录导航</div>
+      <a href="#what" class="active"><span class="toc-num">01</span>一句话搞懂是什么</a>
+      <a href="#wizard"><span class="toc-num">02</span>按场景选用法</a>
+      <a href="#quickstart"><span class="toc-num">03</span>完整 4 步上手流程</a>
+      <a href="#states"><span class="toc-num">04</span>4 种状态与熔断演示</a>
+      <a href="#binding"><span class="toc-num">05</span>进程级隔离：浏览器 vs CLI</a>
+      <a href="#intel"><span class="toc-num">06</span>诊断与流量情报怎么看</a>
+      <a href="#boundaries"><span class="toc-num">07</span>能防什么 / 不能防什么</a>
+      <a href="#ui-checklist"><span class="toc-num">08</span>给 UI 改版的 6 条抓手</a>
+      <a href="#faq"><span class="toc-num">09</span>常见问题排查</a>
+    </nav>
+
+    <main>
+      <!-- 01 Hero -->
+      <section class="hero" id="what">
+        <div class="eyebrow">侧边栏入口：隔离 → 应用出口隔离</div>
+        <h1>为什么需要「应用出口隔离」？</h1>
+        <p class="hero-lead">
+          平时开代理，如果自动测速切线、订阅节点换 IP、或者电脑休眠唤醒后线路抖动，正在登录的 <strong>Claude / OpenAI / Gemini / Cursor / Grok</strong> 就会突然看到你的出口 IP 变来变去，极易触发风控或封号。
+          <strong>Cage（应用出口隔离）</strong>就是给指定 AI 应用建一间「独立单向房间」：只能从你锁定的<strong>唯一一个出口 IP</strong>出去，一旦发现 IP 变了或线路挂了，宁可立刻断网熔断，也绝不切去别的 IP。
+        </p>
+        <div class="pill-grid">
+          <div class="pill-card">
+            <strong>1. 出生即封死，验证才开门</strong>
+            <p>刚建好或重启内核时默认完全阻断。只有探活确认出口 IP 与锁定值完全一致，才会自动放行。</p>
+          </div>
+          <div class="pill-card">
+            <strong>2. 漂移秒熔断，只断这一个</strong>
+            <p>每 20 秒持续复检（休眠唤醒/切网立即复检）。一旦 IP 漂移或节点不通，立刻切回阻断并只切断该隔离环境的连接，不影响你其他上网。</p>
+          </div>
+          <div class="pill-card">
+            <strong>3. 独立窗口 + 防火墙锁死</strong>
+            <p>浏览器带独立配置目录与防 DNS/WebRTC/QUIC 泄漏参数启动；开启「进程级隔离」后，由 Windows AppContainer + WFP 双向锁死，逃不出去也混不进来。</p>
+          </div>
+        </div>
+
+        <div class="design-note">
+          <div class="design-note-title">UI 改版参考 #1 · 降低首屏理解门槛</div>
+          <ul>
+            <li>当前顶部说明文字较长（1 段介绍 + 3 条技术边界列表），新手一进来容易被「AppContainer / 回环地址 / 探活」吓住。</li>
+            <li>建议改成：<strong>1 句人话总结 + 视觉化三步引导条（① 选出口并新建 → ② 等变绿「已放行」 → ③ 点 Chrome / Edge 打开）</strong>，把 3 条技术边界折叠进「安全边界说明」抽屉或问号浮层里。</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 02 按场景选用法 -->
+      <section class="card" id="wizard">
+        <div class="sec-head">
+          <h2>第 1 步：先选你的使用场景</h2>
+          <span class="sec-tag">交互式选型向导</span>
+        </div>
+        <p class="sec-desc">点击下面你最常用的方式，直接看对应开关怎么配、不要踩什么坑：</p>
+
+        <div class="wizard-tabs" role="tablist">
+          <button type="button" class="chip-btn active" data-scene="web">网页版 AI（Claude / ChatGPT / Gemini）</button>
+          <button type="button" class="chip-btn" data-scene="cli">命令行 CLI（Claude Code / Codex / Gemini CLI）</button>
+          <button type="button" class="chip-btn" data-scene="multi">同时隔离多个 AI / 多个账号</button>
+        </div>
+
+        <div class="wizard-panel" id="wizardPanel"></div>
+
+        <div class="design-note">
+          <div class="design-note-title">UI 改版参考 #2 · 新建时直接区分「网页浏览器」与「命令行工具」</div>
+          <ul>
+            <li>现在用户新建一个隔离环境后，默认开着「进程级隔离」，底下「命令行工具」区直接显示一段红色报错提示，让想用 Claude Code 的人以为功能坏了。</li>
+            <li>建议在「新建隔离环境」里提供场景选择：<strong>浏览器隔离（默认开进程级隔离）</strong> / <strong>命令行隔离（自动关进程级隔离并直接展开复制命令）</strong>，减少 80% 的困惑。</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 03 完整 4 步上手 -->
+      <section class="card" id="quickstart">
+        <div class="sec-head">
+          <h2>第 2 步：从零开始的 4 步操作</h2>
+          <span class="sec-tag">手把手实操</span>
+        </div>
+        <p class="sec-desc">打开 ofVPN 主窗口，点击左侧导航栏的 <strong>隔离</strong>，按下面顺序操作即可（整个过程大约 30 秒）：</p>
+
+        <ol class="step-list">
+          <li class="step-item">
+            <span class="step-num">1</span>
+            <div>
+              <strong>前置条件：先连上 ofVPN，并确认有可用出口</strong>
+              <span>如果你配了「固定出口（住宅/静态 IP）」，它是最理想的隔离出口；如果没有，也可以选一条出口 IP 长期不变的独享自建节点。<strong>注意：不要选会自动切换的节点组</strong>（系统也已禁止选 <code class="inline">auto / proxy</code>）。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">2</span>
+            <div>
+              <strong>在「新建隔离环境」里选一个预设，点「新建」</strong>
+              <span>可选预设：<code class="inline">Claude</code>、<code class="inline">OpenAI</code>、<code class="inline">Gemini</code>、<code class="inline">Cursor</code>、<code class="inline">Grok</code>、<code class="inline">自定义</code>（最多建 8 个）。选预设的好处是：启动浏览器时会自动打开对应官网，并附带该平台的官方隐私设置参考。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">3</span>
+            <div>
+              <strong>看卡片顶部状态：等它从「已阻断（等待验证）」变成绿色「已放行」</strong>
+              <span>新建后约几秒内，ofVPN 会通过独立探活通道测出该线路的真实出口 IP 并自动锁定（显示在「锁定出口 IP」一行），随后自动开门变成绿色 <strong>已放行</strong>，同时弹出「已锁定出口 IP」提示。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">4</span>
+            <div>
+              <strong>从卡片里的「启动隔离浏览器」点 Chrome 或 Edge</strong>
+              <span><strong>一定要从这里点按钮启动！</strong>不要直接点桌面上的日常 Chrome 图标——日常浏览器走的是普通代理，不会进入隔离环境。从这里打开的浏览器拥有独立书签/Cookie 目录（且 Chrome 与 Edge 互相隔离），登录一次后下次打开仍保持登录态。</span>
+            </div>
+          </li>
+        </ol>
+
+        <div class="design-note">
+          <div class="design-note-title">UI 改版参考 #3 · 把主操作「启动 Chrome / Edge」提到卡片最显眼位置</div>
+          <ul>
+            <li>当前卡片里把「状态 / 本地代理端口 / 锁定出口 IP / 出口线路 / 进程级隔离 / 启动隔离浏览器 / 命令行工具」平铺了 7 行，视觉权重完全一样，用户第一眼找不到「点哪里用」。</li>
+            <li>建议做信息分层：<strong>第一层（卡片头部/主区）</strong>只留：名称 + 绿/红状态灯 + 锁定出口 IP + 大号「打开 Chrome / Edge」主按钮；<strong>第二层（折叠/设置抽屉）</strong>放：本地端口号、出口线路切换、进程级隔离开关、重新锁定。</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 04 状态机交互演示 -->
+      <section class="card" id="states">
+        <div class="sec-head">
+          <h2>第 3 步：看懂 4 种状态与自动熔断机制</h2>
+          <span class="sec-tag">点击下方按钮模拟真实运行状态</span>
+        </div>
+        <p class="sec-desc">Cage 模式的核心不是「连得上」，而是<strong>「宁断不漏」</strong>。点击下面 4 个阶段，看流量到底怎么走、你该做什么：</p>
+
+        <div class="sim-controls" role="tablist">
+          <button type="button" class="sim-btn active" data-state="blocked">
+            <span class="sim-k">STAGE 1</span>
+            <span class="sim-t">已阻断（等待验证）</span>
+          </button>
+          <button type="button" class="sim-btn" data-state="open">
+            <span class="sim-k">STAGE 2</span>
+            <span class="sim-t">已放行（正常工作）</span>
+          </button>
+          <button type="button" class="sim-btn" data-state="tripped">
+            <span class="sim-k">STAGE 3</span>
+            <span class="sim-t">已熔断（IP 漂移/不通）</span>
+          </button>
+          <button type="button" class="sim-btn" data-state="unavailable">
+            <span class="sim-k">STAGE 4</span>
+            <span class="sim-t">出口不可用</span>
+          </button>
+        </div>
+
+        <div class="sim-stage" id="simStage"></div>
+
+        <div class="design-note">
+          <div class="design-note-title">UI 改版参考 #4 · 熔断状态需要直接给出「下一步操作按钮」</div>
+          <ul>
+            <li>现在一旦触发 IP 漂移变成红色「已熔断」，原因只显示在「状态」那一行的小字里，用户往往不知道是该等线路恢复，还是该点「重新锁定」或换一条「出口线路」。</li>
+            <li>建议当状态为「已熔断」或「出口不可用」时，在卡片顶部弹出一条紧凑的行动提示条，直接附带<strong>「接受新 IP 并重新锁定」</strong>或<strong>「更换出口线路」</strong>快捷按钮。</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 05 进程级隔离与 CLI -->
+      <section class="card" id="binding">
+        <div class="sec-head">
+          <h2>第 4 步：搞懂「进程级隔离」开关（浏览器 vs 命令行）</h2>
+          <span class="sec-tag">最容易让人困惑的核心开关</span>
+        </div>
+        <p class="sec-desc">很多人点开页面最懵的就是：<strong>为什么命令行区有一段红字说连不上？</strong>关键就在「进程级隔离」这个开关：</p>
+
+        <div class="split-grid">
+          <div class="compare-box recommended">
+            <h3>
+              <span>进程级隔离：开启（默认）</span>
+              <span class="badge ok">网页版 AI 强烈推荐</span>
+            </h3>
+            <ul>
+              <li>浏览器运行在专属 Windows <strong>AppContainer</strong> 容器（<code class="inline">ofvpn.cage.&lt;id&gt;</code>）里。</li>
+              <li><strong>双向防火墙锁死</strong>：外面程序连不进这个端口；容器里面的浏览器也绝不可能绕过代理去连主代理、其他隔离口、本机回环或直连公网/DNS 53（就算整机关掉 TUN 用仅系统代理模式也能锁死）。</li>
+              <li><strong>代价</strong>：你在外部终端手动粘贴命令启动的 <code class="inline">claude / codex</code> 没有这个容器身份，会被防火墙挡在门外。</li>
+            </ul>
+          </div>
+          <div class="compare-box">
+            <h3>
+              <span>进程级隔离：关闭</span>
+              <span class="badge warn">命令行 CLI 专用</span>
+            </h3>
+            <ul>
+              <li>本地端口 <code class="inline">127.0.0.1:&lt;port&gt;</code> 对同一 Windows 用户的其他程序开放（仍拦截其他 Windows 账户）。</li>
+              <li>你可以直接复制卡片下方生成的 <strong>PowerShell / CMD 代理命令</strong>，贴到自己的终端或 IDE 终端里运行 <code class="inline">claude</code>、<code class="inline">codex</code>、<code class="inline">gemini</code>。</li>
+              <li><strong>最佳实践</strong>：网页版和 CLI <strong>分开建两个隔离环境</strong>——例如 <code class="inline">claude</code>（开进程级隔离给浏览器）和 <code class="inline">claude-2</code>（关进程级隔离给终端 CLI），两边都可以绑同一条固定出口线路！</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="cli-demo">
+          <div class="cli-toolbar">
+            <label class="toggle-pill" id="boundToggle">
+              <span class="switch on" id="boundSwitch"></span>
+              <span>点我试切：进程级隔离 = <span id="boundLabel">开启</span></span>
+            </label>
+            <div style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-secondary);">
+              <span>CLI 命令名：</span>
+              <input type="text" class="cmd-input" id="cliNameInput" value="claude" aria-label="命令行程序名" />
+            </div>
+          </div>
+          <div id="cliPreviewArea"></div>
+        </div>
+
+        <div class="design-note">
+          <div class="design-note-title">UI 改版参考 #5 · 不要用刺眼红字吓退用网页版的用户</div>
+          <ul>
+            <li>当用户本来就只想用网页版 Claude（进程级隔离=开启），底下却常驻一整块「命令行工具」和一大段红色警告，视觉上像出错了一样。</li>
+            <li>建议：进程级隔离开启时，把「命令行工具」折叠成一行柔和的灰字提示（例如：「需要给终端 CLI 使用？可另建一个命令行隔离环境」附快捷按钮），而不是常驻红字；仅在关闭进程级隔离时才展开命令输入框与 PowerShell/CMD 复制框。</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 06 诊断与流量情报 -->
+      <section class="card" id="intel">
+        <div class="sec-head">
+          <h2>第 5 步：「流量情报与诊断」抽屉怎么用？</h2>
+          <span class="sec-tag">纯本地运行 · 零云端上报</span>
+        </div>
+        <p class="sec-desc">点击隔离卡片右上角的 <strong>流量情报与诊断</strong>，会展开三个实用板块（下方为真实数据样式，你可以直接点筛选和「标为已知」体验）：</p>
+
+        <div class="intel-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+            <strong style="font-size:13.5px;">① 5 项诚实保护诊断（严格区分「正常 / 异常 / 尚未验证 / 无法判断」）</strong>
+            <span class="badge accent">不虚报、不夸大</span>
+          </div>
+          <div class="diag-list">
+            <div class="diag-row">
+              <strong>出口锁定</strong>
+              <span class="badge ok">已验证</span>
+              <span style="color:var(--text-secondary);">当前出口 IP 203.0.113.42 与锁定值一致，持续探活中</span>
+            </div>
+            <div class="diag-row">
+              <strong>进程级隔离</strong>
+              <span class="badge ok">已验证</span>
+              <span style="color:var(--text-secondary);">已启用 AppContainer 与 WFP 双向守卫</span>
+            </div>
+            <div class="diag-row">
+              <strong>防泄漏守卫</strong>
+              <span class="badge ok">已验证</span>
+              <span style="color:var(--text-secondary);">已阻止 IPv6、QUIC 与本地 DNS 泄漏</span>
+            </div>
+            <div class="diag-row">
+              <strong>未知连接</strong>
+              <span class="badge warn" id="diagUnknownBadge">待关注</span>
+              <span style="color:var(--text-secondary);" id="diagUnknownText">本次会话发现 1 个未归类目标主机，建议核查</span>
+            </div>
+            <div class="diag-row">
+              <strong>客户端指纹与风控</strong>
+              <span class="badge">无法判断</span>
+              <span style="color:var(--text-secondary);">ofVPN 仅控制网络出口，无法判断浏览器指纹、账号历史或服务端风控策略</span>
+            </div>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+            <strong style="font-size:13.5px;">② 本次会话连接观察（仅存内存，退出清空）</strong>
+            <div class="host-filters" id="hostFilters">
+              <button type="button" class="filter-btn active" data-filter="all">全部 (4)</button>
+              <button type="button" class="filter-btn" data-filter="core">核心业务 (1)</button>
+              <button type="button" class="filter-btn" data-filter="telemetry">遥测/报错 (1)</button>
+              <button type="button" class="filter-btn" data-filter="infrastructure">基础设施 (1)</button>
+              <button type="button" class="filter-btn" data-filter="unknown">未知 (1)</button>
+            </div>
+          </div>
+          <div class="host-list" id="hostList"></div>
+
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:13px;color:var(--text-secondary);">
+            <strong>③ 官方隐私与遥测参考（只读）</strong>：针对 Claude / OpenAI / Gemini / Cursor / Grok，提供官方支持的隐私开关或 CLI 环境变量（例如 <code class="inline">$env:DISABLE_TELEMETRY='1'</code>、<code class="inline">$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'</code>），<strong>ofVPN 绝不私自篡改外部应用的配置文件</strong>，全部由你按需自行设置。
+          </div>
+        </div>
+
+        <div class="design-note">
+          <div class="design-note-title">UI 改版参考 #6 · 把诊断做成「一瞥可见的健康摘要」</div>
+          <ul>
+            <li>目前要看清楚 5 项诊断必须展开抽屉再逐行读三列文字，且和主机列表、隐私参考全叠在一个长抽屉里。</li>
+            <li>建议：卡片收起时用一个简洁的健康胶囊（如 <strong>4/4 网络项通过 · 1 未知连接</strong>）概括；点开抽屉后用 3 个轻量 Tab（<strong>保护诊断</strong> / <strong>连接观察</strong> / <strong>官方隐私参考</strong>）切换，不再上下滚很长。</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 07 诚实能力边界 -->
+      <section class="card" id="boundaries">
+        <div class="sec-head">
+          <h2>第 6 步：必须知道的能力边界（诚实清单）</h2>
+          <span class="sec-tag">避免误以为能防一切</span>
+        </div>
+        <table class="clean">
+          <thead>
+            <tr>
+              <th style="width:28%;">场景</th>
+              <th style="width:16%;">是否防护</th>
+              <th>真实行为与原因说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>主线路测速切线、订阅更新、故障切换</td>
+              <td><span class="badge ok">严格防护</span></td>
+              <td>隔离环境绑定具体出口或固定出口，不跟随主代理切线；主隧道出问题也不会把隔离流量导向别的节点。</td>
+            </tr>
+            <tr>
+              <td>电脑休眠唤醒 / Wi-Fi 与有线网卡切换</td>
+              <td><span class="badge ok">严格防护</span></td>
+              <td>唤醒或切网瞬间立即封死隔离口并切断存量连接，重新探活确认出口 IP 没漂移后才放行。</td>
+            </tr>
+            <tr>
+              <td>WebRTC 泄漏本机 IP、QUIC 绕行、IPv6 泄漏、本地 DNS 泄漏</td>
+              <td><span class="badge ok">严格防护</span></td>
+              <td>隔离浏览器自带防泄漏参数，核心路由强制拒绝 IPv6/QUIC 并把 DNS 走同一出口；进程级隔离下 WFP 封死容器所有非笼口出站。</td>
+            </tr>
+            <tr>
+              <td>仅系统代理模式（不开 TUN）下容器越狱</td>
+              <td><span class="badge ok">严格防护</span></td>
+              <td>已在 Windows Sandbox 真机验证：即使关闭整机 TUN，WFP 仍拦截 AppContainer 直连主代理、其他笼口、本机回环或公网/DNS 53。</td>
+            </tr>
+            <tr>
+              <td>本地 MCP 服务 / <code class="inline">localhost</code> 开发服务</td>
+              <td><span class="badge warn">不走隔离</span></td>
+              <td>隔离环境内刻意禁止访问本机回环直连；CLI 命令自动带 <code class="inline">NO_PROXY=localhost,127.0.0.1,::1</code> 让本地 MCP 走非隔离直连，避免被代理打断。</td>
+            </tr>
+            <tr>
+              <td>WSL2 里的 Linux CLI 工具</td>
+              <td><span class="badge bad">暂不支持</span></td>
+              <td>WSL2 使用独立虚拟网络栈，无法访问 Windows 本机回环端口，流量不会经过此隔离环境。</td>
+            </tr>
+            <tr>
+              <td>浏览器指纹、支付卡风控、账号注册历史、异常高频调用</td>
+              <td><span class="badge bad">无法控制</span></td>
+              <td>ofVPN 只保证「网络出口唯一且防泄漏」，不能保证 100% 不封号；但隔离浏览器的独立配置目录 + 统一 <code class="inline">en-US</code> 语言能减少环境割裂。</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- 08 给 UI 改版的 6 条抓手 -->
+      <section class="card" id="ui-checklist">
+        <div class="sec-head">
+          <h2>汇总：可以直接提给 UI 改版的 6 条优化抓手</h2>
+          <span class="sec-tag">供你核对并针对性提需求</span>
+        </div>
+        <p class="sec-desc">如果你现在正准备让 UI 优化这个页面，下面 6 条是最直接解决「不知道怎么用」的改动点（不影响底层任何安全机制）：</p>
+        <ol class="step-list">
+          <li class="step-item">
+            <span class="step-num">1</span>
+            <div>
+              <strong>新建流程场景化：先选「网页版（浏览器）」还是「命令行（CLI）」</strong>
+              <span>选网页版默认开「进程级隔离」并弱化命令行区块；选命令行默认关「进程级隔离」并直接突出显示可复制命令。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">2</span>
+            <div>
+              <strong>卡片分两层：常用操作在明面，低频配置进折叠区</strong>
+              <span>明面只留：标题、状态徽章（等待验证 / 已放行 / 已熔断）、已锁定出口 IP、大号「启动 Chrome / Edge」按钮、健康摘要；把端口号、换线路、进程级隔离开关、重新锁定收进「配置」折叠区。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">3</span>
+            <div>
+              <strong>熔断/异常态带内联修复按钮</strong>
+              <span>IP 漂移时直接并排给出「接受新 IP（重新锁定）」与「切换出口线路」，不再让用户自己猜去哪点。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">4</span>
+            <div>
+              <strong>把进程级隔离开启时的命令行红色大段警告改成轻量引导</strong>
+              <span>用中性灰/蓝提示代替报错红，提供一键「为 CLI 新建无绑定隔离环境」入口，减少视觉焦虑。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">5</span>
+            <div>
+              <strong>诊断抽屉拆成 3 个 Tab（保护诊断 / 连接观察 / 官方隐私参考）</strong>
+              <span>避免展开后卡片变得过长，也方便用户快速只看「未知连接」或只复制官方遥测关闭变量。</span>
+            </div>
+          </li>
+          <li class="step-item">
+            <span class="step-num">6</span>
+            <div>
+              <strong>首屏顶部加 3 步快速引导条，技术边界收进「了解边界」弹窗/折叠</strong>
+              <span>第一次打开页面为空时，引导条直接告诉用户「① 连上 ofVPN → ② 新建并等变绿 → ③ 点 Chrome 打开」，上手零门槛。</span>
+            </div>
+          </li>
+        </ol>
+      </section>
+
+      <!-- 09 FAQ -->
+      <section class="card" id="faq">
+        <div class="sec-head">
+          <h2>常见问题排查</h2>
+          <span class="sec-tag">FAQ</span>
+        </div>
+
+        <details class="faq">
+          <summary>点了 Chrome / Edge 按钮没反应，或者按钮是灰色的？</summary>
+          <p>检查三件事：① ofVPN 主开关必须处于<strong>已连接</strong>状态（未连接时本地隔离端口不监听，按钮会自动禁用）；② 该隔离环境不能处于「停用」状态；③ 本机需安装了 Chrome 或 Edge。另外，启动后浏览器如果出现短暂无法访问页面，看卡片状态是否还在「已阻断（等待验证）」——等几秒变成绿色「已放行」后刷新页面即可。</p>
+        </details>
+
+        <details class="faq">
+          <summary>在隔离浏览器里登录的 Claude 账号，关掉浏览器下次还要重新登录吗？</summary>
+          <p>不需要。每个隔离环境的每种浏览器都有独立且持久化的配置目录（<code class="inline">cage-profiles/&lt;id&gt;/chrome</code> 与 <code class="inline">cage-profiles/&lt;id&gt;/edge</code>），Cookie 和登录状态都会保留，而且不会和你的日常浏览器串号。</p>
+        </details>
+
+        <details class="faq">
+          <summary>为什么状态突然变成「已熔断」，而且打不开网页了？</summary>
+          <p>这是保护机制生效了，有两种原因：① <strong>出口线路暂时不可达</strong>（稍等线路恢复后 20 秒内会自动复通）；② <strong>实测出口 IP 发生了漂移</strong>（与最初锁定的 IP 不一致）。此时先检查你的固定出口/节点是否被服务商换了 IP；确认新 IP 安全可控后，点「重新锁定」即可重新探活放行。</p>
+        </details>
+
+        <details class="faq">
+          <summary>我既想用网页版 Claude，又想在终端用 Claude Code CLI，怎么配最安全？</summary>
+          <p>建<strong>两个</strong>隔离环境：第 1 个 <code class="inline">claude</code> 保持「进程级隔离：开启」，专门从卡片点 Chrome/Edge 用网页版；第 2 个 <code class="inline">claude-2</code> 关闭「进程级隔离」，复制卡片里的 PowerShell 命令到终端启动 <code class="inline">claude</code>。两个隔离环境选<strong>同一条出口线路</strong>，网页与 CLI 就能共享同一个干净固定出口 IP，同时浏览器仍然享有最高等级的 AppContainer 锁死保护。</p>
+        </details>
+
+        <details class="faq">
+          <summary>删掉一个隔离环境后，系统里会留下垃圾权限或防火墙规则吗？</summary>
+          <p>不会。停用/删除或断开连接时，ofVPN 会自动清除对应的 WFP 防火墙规则、移除该容器的 Windows 环回豁免条目（不碰任何第三方 UWP 应用），并在后台调用 <code class="inline">DeleteAppContainerProfile</code> 清理系统容器配置。</p>
+        </details>
+      </section>
+    </main>
+  </div>
+
+  <footer>
+    ofVPN 应用出口隔离（Cage 模式）本地交互式教程 · 完全离线运行 · 与当前仓库实现 1:1 对齐
+  </footer>
+
+  <script>
+    // 1. 顶部模式切换（纯使用教程 vs 教程 + UI 改版建议）
+    const btnUserMode = document.getElementById('btnUserMode');
+    const btnDesignMode = document.getElementById('btnDesignMode');
+    function setDesignMode(show) {
+      document.body.classList.toggle('show-design-notes', show);
+      btnUserMode.classList.toggle('active', !show);
+      btnDesignMode.classList.toggle('active', show);
+      btnDesignMode.classList.toggle('design-active', show);
+    }
+    btnUserMode.addEventListener('click', () => setDesignMode(false));
+    btnDesignMode.addEventListener('click', () => setDesignMode(true));
+
+    // 2. 场景选型向导
+    const SCENES = {
+      web: {
+        badges: [
+          { text: '进程级隔离：保持开启（推荐）', cls: 'ok' },
+          { text: '启动方式：点卡片里的 Chrome / Edge', cls: 'accent' },
+          { text: '出口建议：固定出口 / 独享静态节点', cls: '' }
+        ],
+        steps: [
+          { t: '先连接 ofVPN', d: '确保至少有一条可用节点，或者已启用「固定出口（住宅/静态 IP）」。' },
+          { t: '在「隔离」页选 Claude / OpenAI / Gemini 等预设并点「新建」', d: '默认会开启「进程级隔离」，无需改开关。' },
+          { t: '等状态变为绿色「已放行」后，点击卡片里的 Chrome 或 Edge 按钮', d: '浏览器会带着独立配置目录与防泄漏参数自动打开目标官网。以后每次都从这里启动，不要混用日常浏览器。' }
+        ]
+      },
+      cli: {
+        badges: [
+          { text: '进程级隔离：需要关闭', cls: 'warn' },
+          { text: '启动方式：复制 PowerShell / CMD 命令粘贴到终端', cls: 'accent' },
+          { text: '本地 MCP：自动走 NO_PROXY 直连', cls: 'ok' }
+        ],
+        steps: [
+          { t: '新建一个专门给终端用的隔离环境', d: '如果你已经在用网页版，建议另建一个（如 claude-2），让浏览器继续保留进程级隔离。' },
+          { t: '把该卡片里的「进程级隔离」开关切到关闭', d: '关闭后，本机终端进程才能连接该隔离端口，卡片下方会自动出现 PowerShell 与 CMD 代理命令。' },
+          { t: '等状态变为绿色「已放行」，点击命令框一键复制并在终端运行', d: '系统已自动注入 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 并清空 ALL_PROXY，避免冲突。注意不支持 WSL2 内部终端，请在 Windows 终端运行。' }
+        ]
+      },
+      multi: {
+        badges: [
+          { text: '最多同时建 8 个隔离环境', cls: 'accent' },
+          { text: '各环境独立端口 + 独立浏览器 Cookie 目录', cls: 'ok' },
+          { text: '互不串号、互不影响熔断', cls: 'ok' }
+        ],
+        steps: [
+          { t: '为不同平台或不同账号各建一个隔离环境', d: '例如 claude 绑定美西住宅 IP A，openai 绑定日本静态节点 B，claude-2 绑定另一条静态节点 C。' },
+          { t: '各自独立锁定出口 IP 与独立熔断', d: '如果日本节点 B 突发 IP 漂移，只有 openai 这个隔离环境会熔断，你的 claude 和日常上网完全不受影响。' },
+          { t: '善用 Chrome 与 Edge 分别启动', d: '即使在同一个隔离环境下，Chrome 与 Edge 也分属不同配置目录（cage-profiles/<id>/chrome 与 edge），不会发生数据库锁冲突。' }
+        ]
+      }
+    };
+
+    const wizardPanel = document.getElementById('wizardPanel');
+    function renderWizard(key) {
+      const s = SCENES[key];
+      document.querySelectorAll('.wizard-tabs .chip-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.scene === key);
+      });
+      wizardPanel.innerHTML = `
+        <div class="wizard-meta">
+          ${s.badges.map(b => `<span class="badge ${b.cls}">${b.text}</span>`).join('')}
+        </div>
+        <ol class="step-list">
+          ${s.steps.map((st, i) => `
+            <li class="step-item">
+              <span class="step-num">${i + 1}</span>
+              <div><strong>${st.t}</strong><span>${st.d}</span></div>
+            </li>
+          `).join('')}
+        </ol>
+      `;
+    }
+    document.querySelectorAll('.wizard-tabs .chip-btn').forEach(btn => {
+      btn.addEventListener('click', () => renderWizard(btn.dataset.scene));
+    });
+    renderWizard('web');
+
+    // 3. 4 状态沙盘模拟器
+    const STATES = {
+      blocked: {
+        arrow1: { cls: 'wait', text: '进入笼口 :24001' },
+        midTitle: 'cage-block（封死）',
+        midSub: '正在经独立探活口检测出口 IP…',
+        arrow2: { cls: 'block', text: '暂不放行' },
+        rightTitle: '目标出口（待确认）',
+        rightSub: '尚未核验 IP 一致性',
+        happening: '刚创建、刚连上、重连或电脑刚从休眠唤醒时，隔离环境默认处于「已阻断」状态，确保任何应用不会在核验完成前抢跑泄漏。',
+        action: '一般等待 2~5 秒即可自动变绿「已放行」。如果一直卡在等待验证，检查 ofVPN 是否已连接、所选线路能否访问公网。'
+      },
+      open: {
+        arrow1: { cls: 'pass', text: '容器身份放行 :24001' },
+        midTitle: 'cage-out-claude（已开门）',
+        midSub: '仅走绑定出口 · 拒绝 IPv6/QUIC',
+        arrow2: { cls: 'pass', text: '固定 IP 203.0.113.42' },
+        rightTitle: 'AI 服务端看到的 IP',
+        rightSub: '始终唯一：203.0.113.42',
+        happening: '首次探活通过并自动锁定出口 IP（或复测与原锁定值完全一致），隔离口已放行，后台每 20 秒继续静默巡检。',
+        action: '正常使用即可。点卡片中的 Chrome / Edge 启动浏览器，或展开「流量情报与诊断」查看实时访问的目标主机。'
+      },
+      tripped: {
+        arrow1: { cls: 'wait', text: '尝试连入 :24001' },
+        midTitle: 'cage-block（瞬间熔断）',
+        midSub: '已主动切断该环境所有存量连接',
+        arrow2: { cls: 'block', text: '严禁泄漏新 IP' },
+        rightTitle: '实测 IP 198.51.100.7 ≠ 锁定值',
+        rightSub: '主线路与其他隔离环境不受影响',
+        happening: '探活发现节点不可达，或实测出口 IP 发生漂移（例如原锁定 203.0.113.42，新测得 198.51.100.7）。ofVPN 在毫秒级切回阻断并掐断本隔离环境的旧连接。',
+        action: '① 如果是临时断网，等节点恢复后会自动复通；② 如果是出口 IP 真的变了，确认新 IP 安全后点击「重新锁定」，或切换到另一条更稳定的出口线路。'
+      },
+      unavailable: {
+        arrow1: { cls: 'wait', text: '进入笼口 :24001' },
+        midTitle: 'cage-block（持续封死）',
+        midSub: '缺少可用出口线路',
+        arrow2: { cls: 'block', text: '无法开门' },
+        rightTitle: '原绑定线路已消失或未启用',
+        rightSub: '例如订阅更新删掉了该节点',
+        happening: '该隔离环境绑定的节点在订阅更新后被删除，或者选了「全局固定出口」但你还没启用全局固定出口。为了安全，核心会保持完全封死，绝不偷偷回退到主代理。',
+        action: '在卡片的「出口线路」下拉框里重新选择一条有效线路（或去开启全局固定出口），保存后会自动重新探活锁定。'
+      }
+    };
+
+    const simStage = document.getElementById('simStage');
+    function renderState(key) {
+      const s = STATES[key];
+      document.querySelectorAll('.sim-controls .sim-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.state === key);
+      });
+      simStage.innerHTML = `
+        <div class="flow-diagram">
+          <div class="flow-node">
+            <div class="fn-label">隔离应用</div>
+            <div class="fn-val">Chrome / CLI</div>
+            <div class="fn-sub">socks5://127.0.0.1:24001</div>
+          </div>
+          <div class="flow-arrow ${s.arrow1.cls}">${s.arrow1.text}</div>
+          <div class="flow-node">
+            <div class="fn-label">ofVPN 隔离闸门</div>
+            <div class="fn-val">${s.midTitle}</div>
+            <div class="fn-sub">${s.midSub}</div>
+          </div>
+          <div class="flow-arrow ${s.arrow2.cls}">${s.arrow2.text}</div>
+          <div class="flow-node">
+            <div class="fn-label">外部视角</div>
+            <div class="fn-val">${s.rightTitle}</div>
+            <div class="fn-sub">${s.rightSub}</div>
+          </div>
+        </div>
+        <div class="sim-explain">
+          <div class="explain-box"><strong>底层正在发生什么</strong>${s.happening}</div>
+          <div class="explain-box"><strong>此时你应该做什么</strong>${s.action}</div>
+        </div>
+      `;
+    }
+    document.querySelectorAll('.sim-controls .sim-btn').forEach(btn => {
+      btn.addEventListener('click', () => renderState(btn.dataset.state));
+    });
+    renderState('blocked');
+
+    // 4. 进程级隔离开关与 CLI 命令演示
+    let isBound = true;
+    const boundToggle = document.getElementById('boundToggle');
+    const boundSwitch = document.getElementById('boundSwitch');
+    const boundLabel = document.getElementById('boundLabel');
+    const cliNameInput = document.getElementById('cliNameInput');
+    const cliPreviewArea = document.getElementById('cliPreviewArea');
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function renderCliPreview() {
+      boundSwitch.classList.toggle('on', isBound);
+      boundLabel.textContent = isBound ? '开启（浏览器容器锁死）' : '关闭（允许本机终端连入）';
+      const prog = cliNameInput.value.trim() || 'claude';
+      const psCmd = `$env:HTTP_PROXY='http://127.0.0.1:24001'; $env:HTTPS_PROXY='http://127.0.0.1:24001'; $env:NO_PROXY='localhost,127.0.0.1,::1'; Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue; ${prog}`;
+      const cmdCmd = `set HTTP_PROXY=http://127.0.0.1:24001&& set HTTPS_PROXY=http://127.0.0.1:24001&& set NO_PROXY=localhost,127.0.0.1,::1&& set ALL_PROXY=&& ${prog}`;
+      if (isBound) {
+        cliPreviewArea.innerHTML = `
+          <div class="alert-box">
+            <strong>当前界面实际表现：</strong>因为开启了「进程级隔离」，在普通 PowerShell / CMD 中手动粘贴命令启动的程序不具备 <code class="inline">ofvpn.cage.claude</code> 容器身份，连接 <code class="inline">127.0.0.1:24001</code> 会被 Windows WFP 防火墙直接返回 <code class="inline">AccessDenied</code>。<br/>
+            👉 <strong>请直接点上方「点我试切」模拟关闭开关</strong>，看看命令行可用时的真实命令格式。
+          </div>
+        `;
+      } else {
+        cliPreviewArea.innerHTML = `
+          <div style="font-size:13px;color:var(--text-secondary);margin-bottom:4px;"><strong>PowerShell 命令</strong>（点击右侧复制，粘贴到终端回车即可）：</div>
+          <div class="code-box"><code>${escapeHtml(psCmd)}</code><button type="button" class="copy-btn" data-copy="${escapeHtml(psCmd)}">复制</button></div>
+          <div style="font-size:13px;color:var(--text-secondary);margin:10px 0 4px;"><strong>CMD 命令提示符</strong>：</div>
+          <div class="code-box"><code>${escapeHtml(cmdCmd)}</code><button type="button" class="copy-btn" data-copy="${escapeHtml(cmdCmd)}">复制</button></div>
+        `;
+        cliPreviewArea.querySelectorAll('.copy-btn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const raw = btn.previousElementSibling.textContent;
+            try {
+              await navigator.clipboard.writeText(raw);
+              btn.textContent = '已复制';
+              setTimeout(() => { btn.textContent = '复制'; }, 1500);
+            } catch {
+              btn.textContent = '手动选中';
+            }
+          });
+        });
+      }
+    }
+    boundToggle.addEventListener('click', () => { isBound = !isBound; renderCliPreview(); });
+    cliNameInput.addEventListener('input', renderCliPreview);
+    renderCliPreview();
+
+    // 5. 流量情报抽屉交互演示
+    const DEMO_HOSTS = [
+      { host: 'api.anthropic.com', purpose: 'core', purposeLabel: '核心业务', cls: 'ok', conf: '明确', vendor: 'Anthropic', basis: 'AI 平台官方核心接口或推理服务', stats: 'chrome.exe · 6 次 · ↑ 42 KB ↓ 1.8 MB', acked: false },
+      { host: 'statsig.anthropic.com', purpose: 'telemetry', purposeLabel: '可选遥测', cls: 'warn', conf: '明确 · 混合用途', vendor: 'Anthropic / Statsig', basis: '官方遥测或功能灰度接口', stats: 'chrome.exe · 2 次 · ↑ 4 KB ↓ 12 KB', acked: false },
+      { host: 'challenges.cloudflare.com', purpose: 'infrastructure', purposeLabel: '基础设施', cls: '', conf: '明确', vendor: 'Cloudflare', basis: '安全验证与反滥用人机校验，拦截可能导致登录失败', stats: 'chrome.exe · 1 次 · ↑ 2 KB ↓ 28 KB', acked: false },
+      { host: 'mystery-plugin.example.invalid', purpose: 'unknown', purposeLabel: '未知连接', cls: 'bad', conf: '未知', vendor: '', basis: '未收录域名，请确认是否来自你安装的扩展或插件', stats: 'chrome.exe · 1 次 · ↑ 1 KB ↓ 3 KB', acked: false }
+    ];
+    let currentFilter = 'all';
+    const hostList = document.getElementById('hostList');
+    const diagUnknownBadge = document.getElementById('diagUnknownBadge');
+    const diagUnknownText = document.getElementById('diagUnknownText');
+
+    function renderHosts() {
+      const unacked = DEMO_HOSTS.filter(h => h.purpose === 'unknown' && !h.acked).length;
+      if (unacked === 0) {
+        diagUnknownBadge.className = 'badge ok';
+        diagUnknownBadge.textContent = '已验证';
+        diagUnknownText.textContent = '本次会话未发现未确认的未知目标主机';
+      } else {
+        diagUnknownBadge.className = 'badge warn';
+        diagUnknownBadge.textContent = '待关注';
+        diagUnknownText.textContent = `本次会话发现 ${unacked} 个未归类目标主机，建议核查`;
+      }
+
+      const list = DEMO_HOSTS.filter(h => currentFilter === 'all' || h.purpose === currentFilter);
+      hostList.innerHTML = list.map(h => `
+        <div class="host-item">
+          <div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="host-name">${h.host}</span>
+              <span class="badge ${h.cls}">${h.purposeLabel}</span>
+              <span class="badge">${h.conf}</span>
+              ${h.vendor ? `<span style="font-size:12px;color:var(--muted);">${h.vendor}</span>` : ''}
+            </div>
+            <div class="host-meta">${h.basis} · ${h.stats}</div>
+          </div>
+          ${h.purpose === 'unknown'
+            ? (h.acked
+                ? '<span class="badge">已确认</span>'
+                : `<button type="button" class="mini-btn" data-ack="${h.host}">标为已知</button>`)
+            : ''}
+        </div>
+      `).join('');
+
+      hostList.querySelectorAll('[data-ack]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = DEMO_HOSTS.find(x => x.host === btn.dataset.ack);
+          if (item) { item.acked = true; renderHosts(); }
+        });
+      });
+    }
+    document.querySelectorAll('#hostFilters .filter-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        currentFilter = btn.dataset.filter;
+        document.querySelectorAll('#hostFilters .filter-btn').forEach(b => b.classList.toggle('active', b === btn));
+        renderHosts();
+      });
+    });
+    renderHosts();
+
+    // 6. 滚动目录高亮
+    const tocLinks = Array.from(document.querySelectorAll('.toc a'));
+    const sections = tocLinks.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          tocLinks.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + entry.target.id));
+        }
+      }
+    }, { rootMargin: '-20% 0px -68% 0px' });
+    sections.forEach(sec => observer.observe(sec));
+  </script>
+</body>
+</html>

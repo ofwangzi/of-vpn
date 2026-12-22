@@ -223,8 +223,7 @@ impl ClashClient {
     }
 
     /// A real core answers `/version` with `{"version": …}`. Requiring that field (not just any
-    /// 2xx) keeps a foreign listener squatting the loopback port from passing as alive — the
-    /// 504-means-line-dead reading in `probe_ok` depends on this answer being genuine.
+    /// 2xx) keeps a foreign listener squatting the loopback port from passing as alive.
     pub fn alive(&self) -> bool {
         self.agent
             .get(&format!("{}/version", self.base))
@@ -270,16 +269,43 @@ impl ClashClient {
         Ok(self.get(&path)?.into_json()?)
     }
 
-    /// Live delay of one outbound (manual lines have no urltest history, so the monitor
-    /// probes the active tag directly). Err = untested / unreachable API, never "failed line".
+    /// Live delay in ms. Zero denotes an unsuccessful URL test, Err an inconclusive API call.
     pub fn proxy_delay(&self, tag: &str, url: &str, timeout_ms: u32) -> Result<u32> {
         #[derive(serde::Deserialize)]
         struct D { delay: u32 }
+        #[derive(serde::Deserialize)]
+        struct Failure { message: String }
         let path = format!("/proxies/{}/delay?url={}&timeout={timeout_ms}", enc(tag), enc(url));
-        Ok(self.get(&path)?.into_json::<D>()?.delay)
+        let response = self.agent.get(&format!("{}{}", self.base, path)).set("Authorization", &self.auth()).call();
+        match response {
+            Ok(r) => Ok(r.into_json::<D>()?.delay),
+            // sing-box 1.14.7 getProxyDelay returns 504 on deadline, or this exact 503
+            // for a failed URL test (e.g. EOF). A generic 503 is still an API failure.
+            Err(ureq::Error::Status(status @ (503 | 504), r)) => {
+                let failed = status == 504 || r.into_json::<Failure>()
+                    .is_ok_and(|e| e.message == "An error occurred in the delay test");
+                if failed && self.alive() {
+                    Ok(0)
+                } else {
+                    Err(Error::Http(format!("clash api HTTP {status}")))
+                }
+            }
+            Err(e) => Err(map_err(e)),
+        }
     }
 
     /// Every live connection the core is tracking (`GET /connections`).
+    /// Unlike UI telemetry, a missing list, chain or id is not proof of zero connections.
+    pub fn cage_connection_ids(&self, tag: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Entry { id: String, chains: Vec<String> }
+        #[derive(Deserialize)]
+        struct Snapshot { connections: Vec<Entry> }
+        let snapshot = self.get("/connections")?.into_json::<Snapshot>()?;
+        Ok(snapshot.connections.into_iter()
+            .filter(|c| c.chains.iter().any(|t| t == tag)).map(|c| c.id).collect())
+    }
+
     pub fn connections(&self) -> Result<Vec<Connection>> {
         Ok(self.get("/connections")?.into_json::<ConnectionList>()?.connections)
     }
