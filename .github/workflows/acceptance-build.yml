@@ -1,0 +1,82 @@
+# Test-only: builds an unsigned installer from the 0.6.0 development branch and keeps it as a
+# short-lived workflow artifact. Never tags, releases or signs anything.
+name: Acceptance build
+
+on:
+  push:
+    branches: [claude/project-thread-fp7jeh]
+    paths: [.github/workflows/acceptance-build.yml]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: f28c0d4
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: claude/project-thread-5q4i2m
+          fetch-depth: 0
+      - name: Pin the source commit
+        run: |
+          set -euo pipefail
+          git checkout --detach "$SOURCE_SHA"
+          bash scripts/version.sh check
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-10-16
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch pinned assets
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            bindir="${RUNNER_TEMP}/bin"
+            mkdir -p "$bindir"
+            printf '%s\n' '#!/bin/sh' 'exec python "$@"' > "$bindir/python3"
+            chmod +x "$bindir/python3"
+            export PATH="$bindir:$PATH"
+          fi
+          bash scripts/fetch-assets.sh windows
+          bash scripts/fetch-assets.sh rules
+      - run: npm ci
+        working-directory: ui
+      - name: Build ofvpn-service
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
+      - name: Stage bundle resources
+        run: |
+          set -euo pipefail
+          dest=src-tauri/bundle-resources
+          mkdir -p "$dest/rules"
+          cp -f bin/sing-box.exe "$dest/"
+          cp -f target/x86_64-pc-windows-msvc/release/ofvpn-service.exe "$dest/"
+          cp -f assets/rules/geosite-cn.srs assets/rules/geoip-cn.srs "$dest/rules/"
+      - shell: pwsh
+        run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+      - name: Build installer
+        run: node ui/node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc
+      - name: Collect
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe dist/
+          (cd dist && sha256sum *.exe | tee SHA256SUMS.txt)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ofvpn-060-test-installer
+          path: dist
+          retention-days: 7
+          if-no-files-found: error
