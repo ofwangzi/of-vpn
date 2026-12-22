@@ -88,7 +88,7 @@ const state: AppState = {
   prevCfIps: CF.map((ip, i) => ({ ip, ms: [34, 33, 41, 39, 47][i], mbps: null })),
   cfTestedAt: now() - 86400,
   settings: { theme: pick('theme', ['system', 'light', 'dark', 'auto'] as const, 'system'), themeSchedule: { mode: 'custom', darkStart: '19:00', darkEnd: '07:00', lat: null, lon: null, city: null }, uiStyle: MOCK_STYLE, language: pick('lang', ['system', 'zh-CN', 'en'] as const, 'system'), syncSub: false, schedule: 'weekly', autostart: true, autoConnectOnStart: false, lastConnectedLine: '洛杉矶 REALITY',
-    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.10', selected: 'lax-r',
+    cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
     autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null,
     // ?rules=0 starts with an empty table
     routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null }], rules: q.get('rules') === '0' ? [] : [
@@ -106,7 +106,7 @@ const state: AppState = {
     ],
     cagePorts: { claude: 24001 }, cageProbePort: 24002 },
   isp: { enabled: q.get('isp') === '1', exitKind: 'server', exitNode: null, scope: 'own', entrySources: [], entryGroup: null, protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
-  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.10', pinnedCoreVersion: '1.14.10', appVersion: '0.5.1',
+  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.5.1',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
   dnsFallbackOffer: q.get('dnsfall') === '1' ? { hosts: 3 } : null,
   connStage: '',
