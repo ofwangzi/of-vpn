@@ -913,11 +913,14 @@ impl Supervisor {
                 (marker, recover_saved_config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let persisted = self.fw.lock().unwrap_or_else(|p| p.into_inner()).has_persisted_filters();
+                let persisted = self.fw.lock().unwrap_or_else(|p| p.into_inner()).persisted();
                 match persisted {
-                    Ok(false) => return false,
-                    // Proxy-only sessions persist a guard without a TUN marker.
-                    Ok(true) => (None, true),
+                    Ok(fwplan::Persisted::Nothing) => return false,
+                    Ok(fwplan::Persisted::ProxyGuard) => {
+                        self.recover_proxy_only();
+                        return false;
+                    }
+                    Ok(fwplan::Persisted::KillSwitch) => (None, true),
                     Err(e) => {
                         log::error!("cannot inspect persistent firewall protection: {e}");
                         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -961,19 +964,43 @@ impl Supervisor {
             return true;
         }
 
-        let last = std::fs::read(self.config_path())
-            .map_err(|e| format!("cannot read last core configuration ({})", e.kind()))
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).map_err(|_| "last core configuration is invalid".into()))
-            .and_then(|cfg| {
-                // The accepted config records allow-LAN via a wildcard mixed listener.
-                let lan = fwplan::lan_proxy_port(&cfg).is_some();
-                self.start(cfg, lan)
-            });
+        let last = self.saved_config().and_then(|cfg| {
+            // The accepted config records allow-LAN via a wildcard mixed listener.
+            let lan = fwplan::lan_proxy_port(&cfg).is_some();
+            self.start(cfg, lan)
+        });
         if let Err(e) = last {
             log::warn!("restore: core not restarted ({e}); staying blocked");
             self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.last_error = Some(e);
         }
         true
+    }
+
+    fn saved_config(&self) -> Result<Value, String> {
+        let raw = std::fs::read(self.config_path())
+            .map_err(|e| format!("cannot read last core configuration ({})", e.kind()))?;
+        serde_json::from_slice(&raw).map_err(|_| "last core configuration is invalid".into())
+    }
+
+    /// A system-proxy session leaves only its port guard behind: the machine was never blocked,
+    /// so a restart must not start blocking it. Bring the core back, or clean up.
+    fn recover_proxy_only(&self) {
+        let last = self.saved_config().and_then(|cfg| {
+            if fwplan::has_tun(&cfg) {
+                return Err("last core configuration does not match the remaining firewall rules".into());
+            }
+            let lan = fwplan::lan_proxy_port(&cfg).is_some();
+            self.start(cfg, lan)
+        });
+        let Err(e) = last else { return };
+        log::warn!("restore: system-proxy core not restarted ({e}); removing its port guard");
+        let cleanup = self.disarm();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.status.wanted = cleanup.is_err();
+        g.status.last_error = Some(match cleanup {
+            Ok(()) => e,
+            Err(cleanup) => format!("{e}; firewall cleanup failed ({cleanup}); retry disconnect"),
+        });
     }
 
     fn monitor(&self, gen: u64, controller: SocketAddr, epoch: u64) {
@@ -1268,14 +1295,43 @@ mod tests {
         }
         assert!(!sup.stop().protected);
 
-        // A proxy guard can survive without a marker. Keep recovery for that case.
+        // The kill switch itself survived but its record did not: keep blocking.
         cfg["inbounds"] = json!([{"type": "mixed", "listen": "127.0.0.1", "listen_port": 17890}]);
         std::fs::write(sup.config_path(), cfg.to_string()).unwrap();
-        sup.fw.lock().unwrap().persisted_probe = Some(Ok(true));
+        sup.fw.lock().unwrap().persisted_probe = Some(Ok(fwplan::Persisted::KillSwitch));
         assert!(sup.restore_protection());
         assert_eq!(sup.fw.lock().unwrap().armed(), Some(&expected));
         assert!(sup.status().last_error.unwrap().contains("cannot read core binary"));
         sup.stop();
+        std::fs::remove_dir(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_proxy_guard_never_turns_into_a_machine_wide_block() {
+        let sup = simulated_recovery("restore-proxy-guard");
+        let mut cfg = good();
+        cfg["route"]["rule_set"] = json!([]);
+        let tun = cfg.to_string();
+        cfg["inbounds"] = json!([{"type": "mixed", "listen": "127.0.0.1", "listen_port": 17890}]);
+        // The core cannot start here (missing binary), whatever the saved config looks like.
+        for saved in [Some(cfg.to_string()), Some(tun), Some("{".into()), None] {
+            match &saved {
+                Some(text) => std::fs::write(sup.config_path(), text).unwrap(),
+                None => { let _ = std::fs::remove_file(sup.config_path()); }
+            }
+            sup.fw.lock().unwrap().persisted_probe = Some(Ok(fwplan::Persisted::ProxyGuard));
+            sup.fw.lock().unwrap().log.clear();
+            assert!(!sup.restore_protection());
+            assert_eq!(sup.fw.lock().unwrap().log, ["disarm"], "guard removed, nothing blocked: {saved:?}");
+            let st = sup.status();
+            assert!(!st.wanted && !st.running && !st.protected && st.last_error.is_some());
+        }
+
+        // A failed cleanup is reported, so the user can retry the disconnect.
+        sup.fw.lock().unwrap().fail_next_disarm = true;
+        assert!(!sup.restore_protection());
+        assert!(sup.status().wanted && sup.status().last_error.unwrap().contains("retry disconnect"));
+        assert!(!sup.stop().wanted);
         std::fs::remove_dir(&sup.cfg.work_dir).unwrap();
     }
 
