@@ -2524,77 +2524,57 @@ fn cf_copy_selection_and_resolve_prefer_selected_and_node_delays() {
 
 #[test]
 fn spawn_monitor_zero_delay_and_two_failures_threshold() {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let fail_probe = Arc::new(AtomicBool::new(false));
-    let stop_srv = Arc::new(AtomicBool::new(false));
-    let fail_flag = fail_probe.clone();
-    let stop_flag = stop_srv.clone();
-    let srv = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        while !stop_flag.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    let mut buf = [0u8; 2048];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let (status, body) = if first_line.contains("/version") {
-                        ("200 OK", r#"{"version":"1.14.4"}"#.to_string())
-                    } else if first_line.contains("/delay") {
-                        if fail_flag.load(Ordering::Relaxed) {
-                            ("504 Gateway Timeout", r#"{"message":"timeout"}"#.to_string())
-                        } else {
-                            ("200 OK", r#"{"delay":42}"#.to_string())
-                        }
-                    } else if first_line.contains("/proxies/proxy") {
-                        ("200 OK", r#"{"name":"proxy","now":"LineA"}"#.to_string())
-                    } else if first_line.contains("/proxies") {
-                        // LineA 历史 delay 为 0（尚未通过 urltest 测过）
-                        ("200 OK", r#"{"proxies":{"LineA":{"name":"LineA","history":[{"delay":0}]}}}"#.to_string())
-                    } else {
-                        ("200 OK", "{}".to_string())
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
+    let d = tmp("monitor-zero-delay");
+    let (ctl, _, _) = mk(&d);
+    // 监控线程每轮先请求一次 `/proxies`，此时上一轮的判定已经写入 conn。
+    // 在这里按轮次记录 conn，断言就不依赖任何固定等待时间。
+    let rounds: Arc<Mutex<Vec<String>>> = Arc::default();
+    let api = NodeTestApi::new({
+        let (ctl, rounds) = (ctl.clone(), rounds.clone());
+        move |request| {
+            if request.starts_with("GET /version ") {
+                (200, r#"{"version":"1.14.4"}"#.into())
+            } else if request.contains("/delay?") {
+                // 第 1 轮探活正常，之后每轮都超时
+                if rounds.lock().unwrap().len() <= 1 {
+                    (200, r#"{"delay":42}"#.into())
+                } else {
+                    (504, r#"{"message":"timeout"}"#.into())
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => break,
+            } else if request.starts_with("GET /proxies/proxy ") {
+                (200, r#"{"name":"proxy","now":"LineA"}"#.into())
+            } else if request.starts_with("GET /proxies ") {
+                let conn = ctl.lock().conn.clone();
+                rounds.lock().unwrap().push(conn);
+                // LineA 历史 delay 为 0（尚未通过 urltest 测过）
+                (200, r#"{"proxies":{"LineA":{"name":"LineA","history":[{"delay":0}]}}}"#.into())
+            } else {
+                (200, "{}".into())
             }
         }
     });
-
-    let d = tmp("monitor-zero-delay");
-    let (ctl, _, _) = mk(&d);
-    let clash = Arc::new(ClashClient::new(&addr.to_string(), Secret::new("s")).unwrap());
-    {
+    api.attach(&ctl);
+    let clash = {
         let mut g = ctl.lock();
-        g.conn = "on".into();
         g.gen = 1;
         g.active = Some("LineA".into());
-        g.clash = Some(clash.clone());
-    }
+        g.clash.clone().unwrap()
+    };
     ctl.spawn_monitor(1, clash);
-    std::thread::sleep(Duration::from_millis(3400));
-    assert_eq!(ctl.state().conn, "on", "历史延迟为 0 但实时探活正常时不应误判为 down");
 
-    fail_probe.store(true, Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(3200));
-    assert_eq!(ctl.state().conn, "on", "单次探活超时应防抖，不立刻置为 down");
-
-    std::thread::sleep(Duration::from_millis(3200));
-    assert_eq!(ctl.state().conn, "down", "连续 2 次探活失败后应置为 down");
+    // 第 4 轮开始时前 3 轮都已判定完；上限只用于防止测试挂死
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while rounds.lock().unwrap().len() < 4 {
+        assert!(Instant::now() < deadline, "监控线程未在限时内跑完 3 轮: {:?}", rounds.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let seen = rounds.lock().unwrap().clone();
+    assert_eq!(seen[1], "on", "历史延迟为 0 但实时探活正常时不应误判为 down");
+    assert_eq!(seen[2], "on", "单次探活超时应防抖，不立刻置为 down");
+    assert_eq!(seen[3], "down", "连续 2 次探活失败后应置为 down");
 
     ctl.lock().gen = 2;
-    stop_srv.store(true, Ordering::Relaxed);
-    let _ = srv.join();
+    drop(api);
     let _ = std::fs::remove_dir_all(&d);
 }
 
