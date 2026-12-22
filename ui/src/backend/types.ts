@@ -13,6 +13,8 @@ export interface UiNode {
   /** Hysteria2 Brutal bandwidth key (own Hysteria2 lines only) */
   hy2BandwidthKey?: string | null;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
+  /** 不属于当前入口池，仍可用作链式出口。 */
+  entryExcluded: boolean;
   /** 真实订阅源 id（多个自建 VPS 来源时用于精确筛选）；旧后端可能缺省 */
   sourceId?: string;
 }
@@ -23,24 +25,11 @@ export interface UiSource {
   enabled: boolean; auto: boolean; allowInsecure: boolean; insecureCount: number; lastError: string | null;
 }
 export interface CfIp { ip: string; ms: number; mbps: number | null }
-export type TrafficPurpose = 'core' | 'telemetry' | 'errorReporting' | 'infrastructure' | 'unknown';
-export type TrafficConfidence = 'confirmed' | 'likely' | 'unknown';
-/** 本地只读流量情报分类（mirrors ofvpn_core::intel::TrafficIntel）。 */
-export interface TrafficIntel {
-  vendor: string;
-  purpose: TrafficPurpose;
-  confidence: TrafficConfidence;
-  mixedUse: boolean;
-  basisCode: string;
-  verifiedAt: string;
-}
 /** One live connection (mirrors ofvpn_client::ctl::UiConn). */
 export interface UiConn {
   id: string; host: string; dest: string; network: string; kind: string;
   process: string; processPath: string; chain: string; rule: string;
   up: number; down: number; age: number;
-  cageId?: string | null;
-  intel?: TrafficIntel;
 }
 /** Tail of the service log (mirrors ofvpn_client::ctl::UiLog). The client cannot read
  *  core-data\service.log itself, so the service hands over the tail. */
@@ -121,77 +110,11 @@ export interface Hy2Bandwidth { upMbps: number; downMbps: number }
 export interface ThemeSchedule { mode: 'custom' | 'sun'; darkStart: string; darkEnd: string; lat: number | null; lon: number | null; city: string | null }
 export type ThemeMode = 'system' | 'light' | 'dark' | 'auto';
 export type LanguageMode = 'system' | 'zh-CN' | 'en';
-/** 严格出口笼（mirrors ofvpn_core::cage::Cage）。`egress`: `{ node: '<线路名>' }` 或 `"ispExit"`。 */
-export interface Cage {
-  id: string; preset: string | null; enabled: boolean;
-  egress: { node: string } | 'ispExit';
-  /** 钉定的唯一出口 IP；null = 还没钉（首次探活通过时自动钉定） */
-  pinnedIp: string | null;
-  /** 进程级绑定：只有跑在本笼 AppContainer 里的进程能连笼口；关掉就退回"同用户任意进程可达" */
-  processBound: boolean;
-}
-/** 笼的运行期状态（mirrors ofvpn_client::ctl::UiCage）。 */
-export interface UiCage {
-  id: string; port: number | null;
-  state: 'blocked' | 'open' | 'tripped' | 'unavailable' | string;
-  reasonCode: string; exitIp: string | null; pinnedIp: string | null; egress: string | null; checkedAt: number | null;
-  observedHosts?: number;
-  unknownHosts?: number;
-}
-/** 笼内单条主机观测记录（mirrors ofvpn_client::ctl::UiObservedHost）。 */
-export interface UiObservedHost {
-  host: string;
-  firstSeen: number;
-  lastSeen: number;
-  hits: number;
-  upload: number;
-  download: number;
-  processes: string[];
-  intel: TrafficIntel;
-  acknowledged: boolean;
-}
-export interface CageSummary {
-  total: number;
-  core: number;
-  telemetry: number;
-  errorReporting: number;
-  infrastructure: number;
-  unknown: number;
-  unackedUnknown: number;
-}
-export interface CageDiagItem {
-  check: string;
-  status: 'ok' | 'warn' | 'unverified' | 'unknown' | string;
-  detailCode: string;
-  params: Record<string, string>;
-}
-export interface PrivacyGuideItem {
-  id: string;
-  setting: string;
-  purpose: TrafficPurpose;
-  descCode: string;
-  impactCode: string;
-  envSnippet: string | null;
-}
-export interface CageTelemetryReport {
-  cageId: string;
-  preset: string | null;
-  generatedAt: number;
-  summary: CageSummary;
-  hosts: UiObservedHost[];
-  diagnostics: CageDiagItem[];
-  privacyGuide: PrivacyGuideItem[];
-  redactedReport: Record<string, unknown>;
-}
-/** 启动器实际执行的命令与环境（mirrors ofvpn_client::ctl::Launched）。 */
-export interface Launched { program: string; args: string[]; env: [string, string][]; port: number }
 export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: ThemeMode; themeSchedule?: ThemeSchedule; uiStyle: UiStyle; language?: LanguageMode; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
   autoConnectOnStart?: boolean; lastConnectedLine?: string | null;
   cfMode: string; cfNames: string[]; cfTestedAt: number | null; coreVersion: string; selected: string | null;
   routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string;
-  autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null;
-  /** 严格出口笼；空 = 不启用 */
-  cages?: Cage[]; cagePorts?: Record<string, number>; cageProbePort?: number | null }
+  autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null }
 /** 应用更新状态（对应 ofvpn_client::updater::UiUpdateState） */
 export interface UiUpdateState {
   status: 'idle' | 'checking' | 'latest' | 'downloading' | 'ready' | 'error' | string;
@@ -222,6 +145,7 @@ export interface ExportReport { path: string; bytes: number; sources: number; pr
 export interface ImportReport { sources: number; profiles: number; restoredSecrets: number; missingUrls: number }
 export interface AppState {
   conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;
+  connectionEpoch: number;
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
   cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
   settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;
@@ -233,8 +157,6 @@ export interface AppState {
   /** 优选 IP per line (own subscription only), most relevant first */
   cfLines: UiCfLine[];
   groupStatus: UiGroupStatus[];
-  /** 严格出口笼的运行期状态 */
-  cages: UiCage[];
   /** third-party lines that would qualify but are never optimized */
   /** a deep link waiting for the user to confirm it; never imported by itself */
   linkOffer: LinkOffer | null;
@@ -307,14 +229,6 @@ export interface Api {
   testNodes(id?: string): Promise<void>;
   cancelTest(): Promise<void>;
   setSettings(patch: Partial<Settings>): Promise<void>;
-  /** 在笼里启动浏览器：入口指向笼的 loopback 端口。只接受 Chrome / Edge。 */
-  launchCaged(id: string, spec: { kind: 'browser'; browser: 'chrome' | 'edge'; url?: string }): Promise<Launched>;
-  /** 读取单个笼的当次会话流量情报、未知连接发现与诚实诊断报告。 */
-  getCageTelemetry(id: string): Promise<CageTelemetryReport>;
-  /** 将指定笼内观测到的未知主机在本次会话中标为已知。 */
-  ackCageHost(id: string, host: string): Promise<void>;
-  /** 清空指定笼本次会话的内存观测记录。 */
-  clearCageTelemetry(id: string): Promise<void>;
   /** 配置方案: snapshot the current setup; `id` overwrites that profile (更新) */
   saveProfile(name: string, id?: string | null): Promise<void>;
   applyProfile(id: string): Promise<void>;

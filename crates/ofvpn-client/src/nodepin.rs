@@ -272,17 +272,29 @@ pub fn resolve_doh(host: &str) -> Option<IpAddr> {
     DohResolver::default().resolve(host)
 }
 
-/// Resolves `hosts` in parallel (bounded to 4 concurrent hosts) with `resolve`; returns only the ones that resolved.
+/// Resolve at most four hosts at once. A slow lookup must not keep completed workers
+/// idle or delay starting unrelated hosts in the next group.
 pub fn resolve_all(hosts: &[String], resolve: &(dyn Fn(&str) -> Option<IpAddr> + Sync)) -> BTreeMap<String, IpAddr> {
-    let mut out = BTreeMap::new();
-    for chunk in hosts.iter().take(MAX_HOSTS).collect::<Vec<_>>().chunks(4) {
-        let got: Vec<(String, Option<IpAddr>)> = std::thread::scope(|s| {
-            let hs: Vec<_> = chunk.iter().map(|h| s.spawn(move || ((*h).clone(), resolve(h)))).collect();
-            hs.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        out.extend(got.into_iter().filter_map(|(h, ip)| ip.map(|ip| (h, ip))));
-    }
-    out
+    use std::sync::atomic::AtomicUsize;
+    let hosts = &hosts[..hosts.len().min(MAX_HOSTS)];
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..hosts.len().min(4))
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || {
+                    let mut results = Vec::new();
+                    while let Some(host) = hosts.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Some(ip) = resolve(host) {
+                            results.push((host.clone(), ip));
+                        }
+                    }
+                    results
+                })
+            })
+            .collect();
+        workers.into_iter().filter_map(|worker| worker.join().ok()).flatten().collect()
+    })
 }
 
 /// Merges fresh results into `pins` for exactly `hosts`: resolved → new pin (marked `via`);
@@ -306,6 +318,25 @@ pub fn usable(pins: &Pins) -> BTreeMap<String, IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_hosts_do_not_wait_for_the_first_slow_host() {
+        let hosts: Vec<_> = (0..9).map(|i| format!("n{i}")).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::sync::Mutex::new(rx);
+        let ip = "198.51.100.9".parse().unwrap();
+        let result = resolve_all(&hosts, &|host| {
+            if host == "n0" && rx.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_err() {
+                return None;
+            }
+            if host == "n8" {
+                tx.send(()).unwrap();
+            }
+            Some(ip)
+        });
+        assert_eq!(result.len(), hosts.len());
+    }
+
 
     fn response(qtype: u16, answers: &[(u16, Vec<u8>)], rcode: u8) -> Vec<u8> {
         let mut m = build_query("n.example.com", qtype).unwrap();

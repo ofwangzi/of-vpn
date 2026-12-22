@@ -21,7 +21,6 @@
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
 use crate::error::{Error, Result};
-use crate::cage;
 use crate::rules::{self, Routing};
 use crate::traffic;
 use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
@@ -38,7 +37,7 @@ pub const TAG_PROXY: &str = "proxy";
 pub const TAG_AUTO: &str = "auto";
 pub const TAG_DIRECT: &str = "direct";
 pub const TAG_ISP: &str = "isp-exit";
-const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP, split_tunnel::DATA_TAG, cage::TAG_BLOCK, cage::TAG_PROBE, cage::TAG_PROBE_IN];
+const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP, split_tunnel::DATA_TAG];
 
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
@@ -127,10 +126,6 @@ pub struct GenOptions {
     /// the UI's own Cloudflare speedtest bypass the tunnel). Must not reference `direct` for
     /// anything other than app-internal traffic.
     pub pre_rules: Vec<Value>,
-    /// Strict exit cages with the loopback port picked for this start (see [`crate::cage`]).
-    pub cages: Vec<cage::CageInstance>,
-    /// Loopback port of the shared probe inbound. Required while any cage is enabled.
-    pub cage_probe_port: Option<u16>,
     /// User routing rules + the 国内直连 switch (see [`crate::rules`]).
     pub routing: Routing,
     /// Third-party sources (by id) whose secure nodes may join `auto`. Own nodes (empty source)
@@ -189,8 +184,6 @@ impl GenOptions {
             log_level: "warn".into(),
             cache_file: Some("cache.db".into()),
             pre_rules: Vec::new(),
-            cages: Vec::new(),
-            cage_probe_port: None,
             routing: Routing::default(),
             auto_sources: BTreeSet::new(),
             insecure_sources: BTreeSet::new(),
@@ -241,9 +234,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let mut exit_node_ob: Option<Value> = None;
+    let mut certificate_pin_error = None;
+    let mut has_other_entry_candidate = false;
 
     for n in nodes {
-        if RESERVED.contains(&n.name.as_str()) || cage::is_reserved_name(&n.name) {
+        if RESERVED.contains(&n.name.as_str()) {
             warnings.push(format!("node '{}': name is reserved, skipped", n.name));
             continue;
         }
@@ -268,15 +263,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             ));
             continue;
         }
-        // 链式订阅出口节点：单独构建为 `isp-exit`，严禁同时进入前置入口集合以杜绝 detour 环路。
-        if exit_node_want.is_some_and(|want| want == n.name) {
-            match node_outbound(n, opts) {
-                Ok(ob) => exit_node_ob = Some(ob),
-                Err(e) => return Err(Error::Invalid(format!("exit node '{}' unusable: {e}", n.name))),
-            }
-            continue;
-        }
-        if let Some(i) = isp {
+        let is_exit_node = exit_node_want.is_some_and(|want| want == n.name);
+        if let Some(i) = isp.filter(|_| !is_exit_node) {
             let allowed = match i.scope.as_str() {
                 "all" => true,
                 "sources" => {
@@ -290,6 +278,23 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 continue;
             }
         }
+        if let Some(error) = hy2_certificate_pin_version_error(n, &opts.core_version) {
+            if is_exit_node || opts.manual_selection.as_deref() == Some(n.name.as_str()) {
+                return Err(error);
+            }
+            warnings.push(error.to_string());
+            certificate_pin_error = Some(error);
+            continue;
+        }
+        // 链式订阅出口节点：单独构建为 `isp-exit`，严禁同时进入前置入口集合以杜绝 detour 环路。
+        if is_exit_node {
+            match node_outbound(n, opts) {
+                Ok(ob) => exit_node_ob = Some(ob),
+                Err(e) => return Err(Error::Invalid(format!("exit node '{}' unusable: {e}", n.name))),
+            }
+            continue;
+        }
+        has_other_entry_candidate = true;
         match node_outbound(n, opts) {
             Ok(ob) => {
                 tags.push(n.name.clone());
@@ -307,6 +312,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         return Err(Error::Invalid("selected exit node is not available".into()));
     }
     if tags.is_empty() {
+        if let Some(error) = certificate_pin_error.filter(|_| !has_other_entry_candidate) {
+            return Err(error);
+        }
         return Err(Error::Invalid("no usable nodes".into()));
     }
     // 若用户此前手动选中的节点本次被设为链式第二跳出口，自动回退以免冲突卡死。
@@ -422,62 +430,6 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         final_out = TAG_ISP;
     }
 
-    // Strict exit cages (see crate::cage). Every cage is a loopback proxy whose whole port
-    // traffic can only leave through one pinned egress, and it is generated *blocked*: the
-    // client measures the real egress IP through the probe inbound before it opens the cage.
-    let enabled_cages: Vec<&cage::CageInstance> = opts.cages.iter().filter(|c| c.cage.enabled).collect();
-    let mut cage_rules = Vec::new();
-    let mut cage_inbounds = Vec::new();
-    if !enabled_cages.is_empty() {
-        let probe_port = opts
-            .cage_probe_port
-            .ok_or_else(|| Error::Invalid("cage probe port is required while a cage is enabled".into()))?;
-        outbounds.push(json!({ "type": "block", "tag": cage::TAG_BLOCK }));
-        let mut probe_members: Vec<Value> = Vec::new();
-        for inst in &enabled_cages {
-            let in_tag = cage::inbound_tag(&inst.cage.id);
-            let out_tag = cage::outbound_tag(&inst.cage.id);
-            let egress = match &inst.cage.egress {
-                cage::CageEgress::Node(tag) if tags.contains(tag) => Some(tag.clone()),
-                cage::CageEgress::IspExit if isp.is_some() => Some(TAG_ISP.to_string()),
-                _ => None,
-            };
-            let mut members = vec![Value::from(cage::TAG_BLOCK)];
-            if let Some(tag) = &egress {
-                members.insert(0, Value::from(tag.as_str()));
-                if !probe_members.iter().any(|m| m.as_str() == Some(tag.as_str())) {
-                    probe_members.push(Value::from(tag.as_str()));
-                }
-            } else {
-                // Fail closed: the cage stays blocked for good instead of silently picking
-                // another exit.
-                warnings.push(format!("cage '{}': pinned egress is unavailable, cage stays blocked", inst.cage.id));
-            }
-            outbounds.push(json!({
-                "type": "selector", "tag": out_tag, "outbounds": members,
-                "default": cage::TAG_BLOCK, "interrupt_exist_connections": true,
-            }));
-            cage_inbounds.push(json!({ "type": "mixed", "tag": in_tag, "listen": "127.0.0.1", "listen_port": inst.port }));
-            // IPv6 先拒：排在 DNS 规则之前，否则发往 IPv6 地址的 DNS 查询会绕过这条拒绝。
-            cage_rules.push(json!({ "inbound": [in_tag], "ip_version": 6, "action": "reject" }));
-            cage_rules.push(json!({ "inbound": [in_tag], "protocol": "quic", "action": "reject" }));
-            cage_rules.push(json!({ "inbound": [in_tag], "protocol": "dns", "outbound": out_tag }));
-            cage_rules.push(json!({ "inbound": [in_tag], "outbound": out_tag }));
-        }
-        if probe_members.is_empty() {
-            probe_members.push(Value::from(cage::TAG_BLOCK));
-        }
-        let probe_default = probe_members[0].clone();
-        outbounds.push(json!({
-            "type": "selector", "tag": cage::TAG_PROBE, "outbounds": probe_members, "default": probe_default,
-        }));
-        cage_inbounds.push(json!({
-            "type": "mixed", "tag": cage::TAG_PROBE_IN, "listen": "127.0.0.1", "listen_port": probe_port,
-        }));
-        cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "ip_version": 6, "action": "reject" }));
-        cage_rules.push(json!({ "inbound": [cage::TAG_PROBE_IN], "outbound": cage::TAG_PROBE }));
-    }
-
     let rules_dir = std::path::Path::new(&opts.rules_dir);
     let rule_path = |f: &str| rules_dir.join(f).to_string_lossy().into_owned();
     let dns_rule = if opts.dns_hijack {
@@ -492,11 +444,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     } else {
         None
     };
-    // Cage rules come right after `sniff` and before everything else: a cage must not be
-    // reachable by the DNS hijack rule, by private→direct, by user rules or by the CN split.
-    let mut route_rules = vec![json!({ "action": "sniff" })];
-    route_rules.extend(cage_rules);
-    route_rules.push(dns_rule);
+    let mut route_rules = vec![json!({ "action": "sniff" }), dns_rule];
     if let Some(split) = &split {
         route_rules.push(split.raw_dns_block());
     } else {
@@ -609,7 +557,6 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         let listen = if opts.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
         inbounds.push(json!({ "type": "mixed", "tag": "mixed-in", "listen": listen, "listen_port": port }));
     }
-    inbounds.extend(cage_inbounds);
     let mut dns_servers = Vec::new();
     let mut remote = json!({ "type": "https", "tag": DNS_REMOTE, "detour": TAG_PROXY });
     let remote_needs_boot = fill_doh_server(&mut remote, &opts.remote_dns, Some(DNS_REMOTE_BOOT));
@@ -743,26 +690,6 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
     if o.allow_lan && o.mixed_port.is_none() {
         return Err(Error::Invalid("allow_lan needs the local proxy listener".into()));
     }
-    cage::validate(o.cages.iter().map(|c| &c.cage)).map_err(Error::Invalid)?;
-    if o.cages.iter().any(|c| c.cage.enabled) {
-        let probe = o
-            .cage_probe_port
-            .ok_or_else(|| Error::Invalid("cage probe port is required while a cage is enabled".into()))?;
-        let mut ports = vec![probe, addr.port()];
-        ports.extend(o.cages.iter().filter(|c| c.cage.enabled).map(|c| c.port));
-        ports.extend(o.mixed_port);
-        for p in &ports {
-            if *p < traffic::MIN_PROXY_PORT {
-                return Err(Error::Invalid(format!("cage port {p} must be >= 1024")));
-            }
-        }
-        let mut seen = HashSet::new();
-        for p in ports {
-            if !seen.insert(p) {
-                return Err(Error::Invalid(format!("port {p} is used twice (cages, probe, system proxy and clash_api must differ)")));
-            }
-        }
-    }
     // Preset IPs need no resolution; custom URLs must be valid HTTPS DoH endpoints and are
     // bootstrapped through in-tunnel resolvers (see generate / audit_dns).
     if !traffic::is_remote_server(&o.remote_dns) && traffic::normalize_doh_url(&o.remote_dns).is_err() {
@@ -794,6 +721,20 @@ fn isp_outbound(i: &IspExit, detour: &str) -> Result<Value> {
 /// pinned. Third-party Hy2 without a pin uses normal CA verification instead.
 fn is_unpinned_hy2(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Hysteria2 { certificate_sha256: None, public_key_sha256: None, .. })
+}
+
+/// Report a full-certificate pin the selected core cannot verify. Check before resolving the
+/// server name so an unsupported configuration has the same diagnosis on any network.
+pub fn hy2_certificate_pin_version_error(node: &Node, version: &CoreVersion) -> Option<Error> {
+    if matches!(&node.kind, NodeKind::Hysteria2 { certificate_sha256: Some(_), .. })
+        && !version.supports_certificate_sha256()
+    {
+        return Some(Error::Unsupported(format!(
+            "Hysteria2 certificate pinning needs sing-box >= {}, core is {version}",
+            CoreVersion::CERT_SHA256_MIN,
+        )));
+    }
+    None
 }
 
 fn tls_json(t: &Tls, server: &str) -> Value {
@@ -930,13 +871,6 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
         } => {
             let mut tls = json!({ "enabled": true, "server_name": sni.clone().unwrap_or_else(|| n.server.clone()) });
             if let Some(pin) = certificate_sha256 {
-                if !opts.core_version.supports_certificate_sha256() {
-                    return Err(Error::Unsupported(format!(
-                        "certificate pinning needs sing-box >= {}, core is {}",
-                        CoreVersion::CERT_SHA256_MIN,
-                        opts.core_version
-                    )));
-                }
                 tls["certificate_sha256"] = json!([pin]);
             }
             if let Some(pk) = public_key_sha256 {

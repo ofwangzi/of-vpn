@@ -303,26 +303,6 @@ async fn save_isp(c: State<'_, Ctl>, isp: IspSettings, password: Option<String>)
     tauri::async_runtime::spawn_blocking(move || c.save_isp(isp, password)).await.map_err(task_err)?
 }
 #[tauri::command]
-async fn launch_caged(c: State<'_, Ctl>, id: String, spec: Value) -> R<ofvpn_client::ctl::Launched> {
-    let ctl = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || ctl.launch_caged(&id, &spec)).await.map_err(task_err)?
-}
-#[tauri::command]
-async fn get_cage_telemetry(c: State<'_, Ctl>, id: String) -> R<ofvpn_client::ctl::CageTelemetryReport> {
-    let ctl = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || ctl.cage_telemetry(&id)).await.map_err(task_err)?
-}
-#[tauri::command]
-async fn ack_cage_host(c: State<'_, Ctl>, id: String, host: String) -> R<()> {
-    let ctl = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || ctl.ack_cage_host(&id, &host)).await.map_err(task_err)?
-}
-#[tauri::command]
-async fn clear_cage_telemetry(c: State<'_, Ctl>, id: String) -> R<()> {
-    let ctl = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || ctl.clear_cage_telemetry(&id)).await.map_err(task_err)?
-}
-#[tauri::command]
 async fn save_upload_key(c: State<'_, Ctl>, key: Option<String>) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.save_upload_key(key)).await.map_err(task_err)?
@@ -669,10 +649,6 @@ fn main() {
             run_test,
             test_nodes,
             set_settings,
-            launch_caged,
-            get_cage_telemetry,
-            ack_cage_host,
-            clear_cage_telemetry,
             save_isp,
             save_upload_key,
             reset_config,
@@ -713,6 +689,12 @@ fn main() {
                 ctl_watch.on_network_or_power_resume(reason);
             }));
             let st = ctl.state().settings;
+            #[cfg(windows)]
+            if !start_in_tray && link.is_none() && st.get("autostart").and_then(Value::as_bool) == Some(true) {
+                if let Err(e) = ofvpn_client::platform::repair_missing_installed_autostart() {
+                    log::warn!("could not restore the configured startup registration: {e}");
+                }
+            }
             let theme = chrome::theme_of(&st);
             let style = chrome::style_of(&st);
             app.manage(ctl);
@@ -759,12 +741,8 @@ fn main() {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }
-                // 开机静默启动后延迟 2 秒按历史记录单次尝试恢复连接（需用户显式开启）
-                let ctl_boot = app.state::<Ctl>().inner().clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                    let _ = ctl_boot.auto_connect_on_startup();
-                });
+                // Capture the user's selection now; the controller waits asynchronously.
+                let _ = app.state::<Ctl>().auto_connect_on_startup();
             }
             Ok(())
         })
@@ -787,8 +765,13 @@ fn main() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running ofVPN");
+        .build(tauri::generate_context!())
+        .expect("error while building ofVPN")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                ofvpn_client::platform::stop_network_watcher();
+            }
+        });
 }
 
 #[cfg(test)]

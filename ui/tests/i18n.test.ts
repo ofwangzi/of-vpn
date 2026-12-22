@@ -179,6 +179,14 @@ test('crates/ofvpn-core/src/user_error.rs 全部稳定错误码在 ERROR_CODE_EN
     trBackendText('NodeA → NodeB（未知 → 203.0.113.5）', 'en'),
     'NodeA → NodeB (Unknown → 203.0.113.5)',
   );
+  assert.equal(
+    trBackendText('线路证书指纹不匹配、当前内核不支持 Hysteria2 证书固定、线路网络连接失败', 'en'),
+    'Line certificate pin mismatch, Hysteria2 certificate pinning requires a newer core, Line connection failed',
+  );
+  const unsupported = '当前内核不支持 Hysteria2 证书固定。请选择提供方支持公钥固定的线路或换用其他线路，并保留证书校验。';
+  assert.equal(trBackendText(unsupported, 'en'), trErrorCode('HY2_CERT_PIN_UNSUPPORTED', 'en'));
+  assert.match(trBackendText(unsupported, 'en'), /public-key pinning.*Keep certificate verification enabled/);
+  assert.equal(trBackendText(unsupported, 'zh-CN'), unsupported);
   assert.equal(trBackendText('有 1 条线路这次用不了，已略过', 'en'), 'Skipped 1 unusable line');
   assert.equal(trBackendText('有 3 条线路这次用不了，已略过', 'en'), 'Skipped 3 unusable lines');
   assert.equal(trBackendText('已更新 1 条线路', 'en'), 'Updated 1 line');
@@ -187,4 +195,22 @@ test('crates/ofvpn-core/src/user_error.rs 全部稳定错误码在 ERROR_CODE_EN
   assert.equal(trErrorCode('ISP_EXIT_NODE_MISSING', 'en'), 'Select a subscription line as the chained exit first.');
   assert.equal(trErrorCode('TEST_BUSY', 'en'), 'A speed test is already running. Wait for it to finish or cancel it first.');
   assert.equal(trErrorCode('NODE_UNAVAILABLE', 'en'), 'This line is unavailable or no longer exists. Refresh your line list.');
+});
+
+test('连接体检、链式入口与出口密码的错误码和中文提示使用相同英文译文', () => {
+  for (const [code, message] of [
+    ['PROBE_FAILED', '连接体检失败，请稍后重试'],
+    ['ISP_ENTRY_EXCLUDED', '这条线路不在当前链式代理的入口范围内'],
+    ['ISP_PASSWORD_READ_FAILED', '无法读取固定出口密码，请重新保存密码后重试'],
+    ['ISP_AUTH_FAILED', '固定出口拒绝了 SOCKS5 认证，请核对用户名和密码'],
+    ['ISP_ROUTE_FAILED', '固定出口连接异常，请检查入口线路和出口服务'],
+  ]) {
+    assert.equal(trBackendText(message, 'zh-CN'), message);
+    assert.equal(trBackendText(message, 'en'), trErrorCode(code, 'en'));
+  }
+  assert.equal(
+    trBackendText('当前内核不支持 Hysteria2 证书固定、不在链式代理入口范围内', 'en'),
+    'Hysteria2 certificate pinning requires a newer core, Outside the proxy chain’s entry scope',
+  );
+  assert.equal(trBackendText('固定出口只能走自己的线路', 'en'), 'Excluded by Fixed Exit entry scope');
 });

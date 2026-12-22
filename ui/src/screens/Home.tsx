@@ -82,7 +82,7 @@ function Hero({ subtitle }: { subtitle: string }) {
 
 /** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。默认直接展开不折叠。 */
 function Health() {
-  const { conn, node, toast, askConfirm, tr } = useApp();
+  const { conn, node, raw, toast, askConfirm, tr } = useApp();
   const [probes, setProbes] = useState<{ name: string; ms: number | null }[] | null>(null);
   const [probeErr, setProbeErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -126,7 +126,7 @@ function Health() {
       ).finally(() => { if (aliveRef.current && probeSeqRef.current === seq) setBusy(false); });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn, node.id]);
+  }, [conn, node.id, raw?.connectionEpoch, raw?.active]);
   useEffect(() => {
     ipSeqRef.current++;
     setInfo(null);
@@ -204,22 +204,16 @@ export default function Home() {
   ], [nodes, extNodes, sourceNameOf]);
 
   const quick = useMemo(() => {
-    const byMs = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
+    const byMs = [...rows].sort((a, b) => Number(a.skipped) - Number(b.skipped) || (a.ms ?? 1e9) - (b.ms ?? 1e9));
     const top = byMs.slice(0, 5);
     const cur = rows.find(r => r.id === selectedId);
     return cur && !top.some(r => r.id === cur.id) ? [cur, ...top] : top;
   }, [rows, selectedId]);
 
-  const dupCities = useMemo(() => {
-    const c = new Map<string, number>();
-    for (const r of quick) c.set(r.city, (c.get(r.city) ?? 0) + 1);
-    return new Set([...c.entries()].filter(([, n]) => n > 1).map(([k]) => k));
-  }, [quick]);
-
   /** 延迟三档以当前列表最快值为基准：+15ms 内为优，+60ms 内为一般，更慢为差。 */
   const fastest = useMemo(() => {
     let m = Infinity;
-    for (const r of quick) if (r.ms != null && r.ms < m) m = r.ms;
+    for (const r of quick) if (!r.skipped && r.ms != null && r.ms < m) m = r.ms;
     return Number.isFinite(m) ? m : null;
   }, [quick]);
   const tierOf = (ms: number | null): 'ok' | 'warn' | 'bad' => {
@@ -321,7 +315,7 @@ export default function Home() {
       <div className="grid-2-sym min-h-0 flex-1">
         <Section title={tr('home.quickSwitch')} actions={<LinkButton onClick={() => openNodes('lines')}>{tr('home.manageAllLines')}</LinkButton>}
           className="flex min-h-0 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
-          <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
+          <div data-testid="home-quick" className="@container/quick scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
             <button type="button" onClick={() => setNodeId(AUTO_ID)} data-testid="home-auto"
               className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
               <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
@@ -330,18 +324,21 @@ export default function Home() {
             </button>
             {quick.map(n => {
               const tail = lineTail(n.city, n.name);
-              const showSrc = dupCities.has(n.city) && n.srcName;
+              const detail = [n.name || n.city, n.srcName].filter(Boolean).join(' · ');
               return (
-                <button key={n.id} type="button" disabled={n.skipped} onClick={() => setNodeId(n.id)} data-testid="home-quick-row"
-                  className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
-                  <span className="min-w-0 max-w-[55%] truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
-                  {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
-                  {showSrc && <span className="tag shrink-0">{n.srcName}</span>}
-                  {n.id === node.id && live && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.inUse')}</span>}
-                  <span className="ml-auto shrink-0">
-                    {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
-                      : test === 'running' && !tested.includes(n.id) ? <RowSpinner />
-                      : <MsPill ms={conn === 'down' ? null : n.ms} tier={tierOf(n.ms)} />}
+                <button key={n.id} type="button" disabled={n.skipped} onClick={() => setNodeId(n.id)} data-testid="home-quick-row" title={n.skipReason ? `${detail} · ${n.skipReason}` : detail}
+                  className={`list-row w-full min-w-0 shrink-0 overflow-hidden py-1 text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
+                  <span className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere] text-[length:var(--fs-callout)]">
+                    <span className="font-semibold" data-testid="node-location">{n.city}</span>
+                    {tail && <> <span className="text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span></>}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2 @max-[280px]/quick:flex-col @max-[280px]/quick:items-end @max-[280px]/quick:gap-0.5">
+                    {n.id === node.id && live && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.inUse')}</span>}
+                    <span className="shrink-0">
+                      {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
+                        : test === 'running' && !tested.includes(n.id) ? <RowSpinner />
+                        : <MsPill ms={conn === 'down' ? null : n.ms} tier={tierOf(n.ms)} />}
+                    </span>
                   </span>
                 </button>
               );
@@ -349,7 +346,7 @@ export default function Home() {
           </div>
           {!autoMode && (
             <p className="mt-[var(--sp-1)] flex shrink-0 items-center justify-between gap-2 border-t border-[var(--line)] pt-[var(--sp-1)] text-[length:var(--fs-footnote)] text-[var(--muted)]">
-              <span className="truncate">{tr('home.pinnedHint', { name: manualFullName })}</span>
+              <span className="min-w-0 truncate" title={tr('home.pinnedHint', { name: manualFullName })}>{tr('home.pinnedHint', { name: manualFullName })}</span>
               <LinkButton onClick={() => setNodeId(AUTO_ID)}>{tr('home.restoreAuto')}</LinkButton>
             </p>
           )}

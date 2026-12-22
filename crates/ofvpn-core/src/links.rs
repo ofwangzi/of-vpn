@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Tls, Transport};
-use crate::subscription::{alpn_of, common, decode, insecure_flag, non_empty, split_early_data, validate_uuid};
+use crate::subscription::{alpn_of, common, decode, insecure_flag, non_empty, split_early_data, validate_direct_port, validate_uuid};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::Value;
@@ -40,14 +40,14 @@ pub(crate) fn transport_from(
             Transport::Ws { path, host, max_early_data: ed }
         }
         "grpc" => Transport::Grpc { service_name: service.unwrap_or_default() },
-        other => return Err(Error::Unsupported(format!("transport {other}"))),
+        _ => return Err(Error::Unsupported("link transport".into())),
     })
 }
 
 fn q_transport(q: &HashMap<String, String>) -> Result<Transport> {
     if let Some(h) = non_empty(q, "headerType") {
         if h != "none" {
-            return Err(Error::Unsupported(format!("tcp headerType {h}")));
+            return Err(Error::Unsupported("TCP headerType".into()));
         }
     }
     transport_from(
@@ -67,22 +67,23 @@ fn q_tls(q: &HashMap<String, String>) -> Tls {
     }
 }
 
-fn node(name: String, server: String, port: u16, kind: NodeKind) -> Node {
-    Node { name, server, port, kind, source: String::new() }
+fn node(name: String, server: String, port: u16, kind: NodeKind) -> Result<Node> {
+    validate_direct_port(port)?;
+    Ok(Node { name, server, port, kind, source: String::new() })
 }
 
 pub fn parse_trojan(link: &str) -> Result<Node> {
     let c = common(link)?;
     match non_empty(&c.q, "security").as_deref() {
         None | Some("tls") => {}
-        Some(s) => return Err(Error::Unsupported(format!("trojan security {s}"))),
+        Some(_) => return Err(Error::Unsupported("Trojan security".into())),
     }
     let password = match &c.password {
         Some(p) => format!("{}:{}", c.user, p),
         None => c.user.clone(),
     };
     let kind = NodeKind::Trojan { password, tls: q_tls(&c.q), transport: q_transport(&c.q)? };
-    Ok(node(c.name, c.server, c.port, kind))
+    node(c.name, c.server, c.port, kind)
 }
 
 pub fn parse_tuic(link: &str) -> Result<Node> {
@@ -96,7 +97,7 @@ pub fn parse_tuic(link: &str) -> Result<Node> {
         udp_relay_mode: non_empty(&c.q, "udp_relay_mode"),
         tls: q_tls(&c.q),
     };
-    Ok(node(c.name, c.server, c.port, kind))
+    node(c.name, c.server, c.port, kind)
 }
 
 pub fn parse_ss(link: &str) -> Result<Node> {
@@ -109,7 +110,7 @@ pub fn parse_ss(link: &str) -> Result<Node> {
         Some((r, q)) => (r, q),
         None => (rest, ""),
     };
-    if query.split('&').any(|kv| kv.starts_with("plugin=")) {
+    if url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "plugin") {
         return Err(Error::Unsupported("shadowsocks plugin".into()));
     }
     let rest = rest.trim_end_matches('/');
@@ -136,7 +137,7 @@ pub fn parse_ss(link: &str) -> Result<Node> {
     let (method, password) = userinfo.split_once(':').ok_or_else(|| Error::Parse("ss method:password".into()))?;
     let method = method.to_ascii_lowercase();
     if !SS_METHODS.contains(&method.as_str()) {
-        return Err(Error::Unsupported(format!("shadowsocks method {method}")));
+        return Err(Error::Unsupported("Shadowsocks method".into()));
     }
     let (host, port) = hostport.rsplit_once(':').ok_or_else(|| Error::Parse("ss host:port".into()))?;
     let port: u16 = port.parse().map_err(|_| Error::Parse("ss port".into()))?;
@@ -144,7 +145,7 @@ pub fn parse_ss(link: &str) -> Result<Node> {
     if host.is_empty() {
         return Err(Error::Parse("ss host".into()));
     }
-    Ok(node(name, host, port, NodeKind::Shadowsocks { method, password: password.to_string() }))
+    node(name, host, port, NodeKind::Shadowsocks { method, password: password.to_string() })
 }
 
 fn jstr(v: &Value, k: &str) -> Option<String> {
@@ -182,7 +183,7 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     let alter_id = jstr(&v, "aid").and_then(|a| a.parse().ok()).unwrap_or(0);
     let cipher = jstr(&v, "scy").unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
     if !VMESS_CIPHERS.contains(&cipher.as_str()) {
-        return Err(Error::Unsupported(format!("vmess cipher {cipher}")));
+        return Err(Error::Unsupported("VMess cipher".into()));
     }
     let net = jstr(&v, "net").unwrap_or_else(|| "tcp".into()).to_ascii_lowercase();
     if net == "tcp" && jstr(&v, "type").map(|t| !t.eq_ignore_ascii_case("none")).unwrap_or(false) {
@@ -195,11 +196,12 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     let tls_enabled = match &v["tls"] {
         Value::Bool(b) => *b,
         Value::Null => false,
-        _ => match jstr(&v, "tls").map(|s| s.to_ascii_lowercase()).as_deref() {
+        Value::String(_) | Value::Number(_) => match jstr(&v, "tls").map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("tls" | "true" | "1") => true,
             None | Some("none" | "false" | "0" | "") => false,
-            Some(o) => return Err(Error::Unsupported(format!("vmess tls {o}"))),
+            Some(_) => return Err(Error::Unsupported("VMess TLS".into())),
         },
+        _ => return Err(Error::Parse("VMess TLS must be a scalar".into())),
     };
     let tls = tls_enabled.then(|| Tls {
         sni: jstr(&v, "sni").or(host),
@@ -214,7 +216,7 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
         .filter(|s| !s.trim().is_empty())
         .or_else(|| jstr(&v, "ps"))
         .unwrap_or_default();
-    Ok(node(name, server, port, NodeKind::Vmess { uuid, alter_id, cipher, tls, transport }))
+    node(name, server, port, NodeKind::Vmess { uuid, alter_id, cipher, tls, transport })
 }
 
 #[cfg(test)]
@@ -223,6 +225,18 @@ mod tests {
     use crate::subscription::parse_link;
 
     const U: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[test]
+    fn vmess_rejects_non_scalar_tls_settings() {
+        let payload = serde_json::json!({
+            "add": "192.0.2.1",
+            "port": 443,
+            "id": U,
+            "tls": { "enabled": true }
+        });
+        let link = format!("vmess://{}", STANDARD_NO_PAD.encode(payload.to_string()));
+        assert!(parse_link(&link).unwrap_err().to_string().contains("VMess TLS must be a scalar"));
+    }
 
     #[test]
     fn vmess_bool_tls_host_sni_and_skip_cert_verify() {
@@ -280,7 +294,9 @@ mod tests {
         let n = parse_link("ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.22:443#P").unwrap();
         assert_eq!(n.server, "203.0.113.22");
         assert!(parse_link(&format!("ss://{}@203.0.113.1:1#x", STANDARD.encode("rc4-md5:pw"))).is_err());
-        assert!(parse_link(&format!("ss://{ui}@203.0.113.1:1/?plugin=obfs-local#x")).is_err());
+        for key in ["plugin", "plu%67in"] {
+            assert!(parse_link(&format!("ss://{ui}@203.0.113.1:1/?{key}=obfs-local#x")).is_err());
+        }
     }
 
     #[test]

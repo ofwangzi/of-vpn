@@ -1,0 +1,6 @@
+# Windows 0.6.0: network first, no Cage
+
+- This branch uses the pre-Cage Windows history. Do not add the Cage page, launcher, AppContainer integration, per-app service binding, or startup AI guard to this release. Preserve the old development branch and settings; a preview with Cage is not a supported in-place upgrade until its old protection state and rollback are handled.
+- Existing process/path/domain routing rules apply during normal VPN sessions, automatically and without a new entry or setup step. Special handling is limited to matching connections. Do not silently change default exit, fall back to direct, or present routing as app isolation or offline protection.
+- Release gate: subscription import and refresh; a known-good real HTTPS request with the expected exit in TUN mode, before and during batch probes; network switch, sleep/resume, cold login; clean disconnect and system-proxy restoration. Restore normal route behavior on upgrades from the official 0.5.1 installer. Latency results and synthetic tests do not establish real connectivity.
+- Reconcile later non-Cage security, installer/self-update, subscription parser, diagnostics and core verification changes before building an installer. This branch is not yet a release candidate.

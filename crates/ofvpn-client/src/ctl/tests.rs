@@ -31,7 +31,7 @@ impl CoreBackend for FakeSvc {
     fn call(&self, req: &Request) -> Result<Response, String> {
         Ok(match req {
             Request::Ping => Response::Pong { service_version: "test".into() },
-            Request::Start { config, allow_lan, .. } => {
+            Request::Start { config, allow_lan } => {
                 ofvpn_service::supervisor::validate_config(config, &self.rules, *allow_lan)?;
                 self.started.lock().unwrap().push(config.clone());
                 Response::Error { message: "fake service: validated, not started".into() }
@@ -178,13 +178,15 @@ fn cancelled_start_cannot_stop_the_next_connection() {
             }
         }
         fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn select_primary_if_needed(&self, clash: &ClashClient, target: &str) -> Result<bool, String> {
+            self.service.select_primary_if_needed(clash, target)
+        }
         fn install(&self) -> Result<(), String> { Ok(()) }
     }
     let d = tmp("cancelled-start");
     let (next_start_tx, next_start_rx) = mpsc::channel();
     let service = Arc::new(Gated {
-        service: RunningSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]),
-        bound: Mutex::new(vec![]), status: Mutex::new(CoreStatus::default()), install: Mutex::new(Ok(())), installs: AtomicUsize::new(0) },
+        service: RunningSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]), status: Mutex::new(CoreStatus::default()), install: Mutex::new(Ok(())), installs: AtomicUsize::new(0) },
         first: (Mutex::new(false), Condvar::new()), starts: AtomicUsize::new(0), next_start: next_start_tx, trace: Mutex::new(vec![]),
     });
     let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
@@ -296,6 +298,64 @@ fn explicitly_allowed_manual_only_source_connects_without_auto() {
     assert!(!config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "auto"));
     assert_eq!(ctl.select_node(None).unwrap_err().code, "NO_AUTO_LINES");
     assert_eq!(ctl.state().selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn backup_distinguishes_missing_credentials_from_store_errors() {
+    #[derive(Clone)]
+    struct ReadFailure {
+        key: String,
+        reads: Arc<AtomicUsize>,
+    }
+    impl SecretStore for ReadFailure {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if key == self.key {
+                return Err(ofvpn_core::error::Error::Secret("synthetic-sensitive-detail".into()));
+            }
+            Ok(Some(Secret::new("synthetic-value")))
+        }
+        fn set(&self, _: &str, _: &Secret) -> ofvpn_core::error::Result<()> {
+            panic!("a failed snapshot must not change credentials")
+        }
+        fn delete(&self, _: &str) -> ofvpn_core::error::Result<()> {
+            panic!("a failed snapshot must not delete credentials")
+        }
+    }
+
+    let d = tmp("backup-credential-read");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.lock().settings.sources = vec![
+        SourceMeta { id: OWN.into(), origin: "url".into(), ..Default::default() },
+        SourceMeta { id: "t1".into(), origin: "inline".into(), ..Default::default() },
+    ];
+    let original = ctl.secrets.clone();
+    let incoming = backup::Backup::new(Settings::default(), backup::BackupSecrets::default()).to_json();
+    let reads = Arc::new(AtomicUsize::new(0));
+    for key in [key_url(OWN), key_body("t1"), keys::UPLOAD_KEY.into(), keys::ISP_PASSWORD.into()] {
+        let store = ReadFailure { key, reads: reads.clone() };
+        ctl.secrets = Arc::new(Secrets { small: Box::new(store.clone()), big: Box::new(store) });
+        let err = ctl.export_backup(true).unwrap_err();
+        assert_eq!(err.code, "BACKUP_CREDENTIAL_READ");
+        assert!(!err.detail.contains("synthetic-sensitive-detail"));
+        assert!(!d.join("cfg/backups").exists(), "no partial backup may be written");
+        let err = ctl.import_backup(&incoming).unwrap_err();
+        assert_eq!(err.code, "BACKUP_CREDENTIAL_READ");
+        assert!(!err.detail.contains("synthetic-sensitive-detail"));
+        assert_eq!(ctl.lock().settings.sources.len(), 2);
+    }
+
+    // Opting out skips storage entirely. A healthy but empty store still yields a valid backup.
+    let before = reads.load(Ordering::SeqCst);
+    assert!(!ctl.export_backup(false).unwrap().with_secrets);
+    assert_eq!(reads.load(Ordering::SeqCst), before);
+    ctl.secrets = original;
+    let report = ctl.export_backup(true).unwrap();
+    assert!(!report.with_secrets);
+    let saved = backup::Backup::parse(&std::fs::read_to_string(report.path).unwrap()).unwrap();
+    assert!(saved.secrets.is_empty());
+    assert_eq!(saved.settings.sources.len(), 2);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -1067,6 +1127,9 @@ trojan://dummy@198.51.100.9:8443#C", false, None).unwrap();
     assert_eq!(st.group_status[0].pending_to.as_deref(), Some("B"));
     let reject_switch = NodeTestApi::new(|_| (503, "{}".into()));
     reject_switch.attach(&ctl);
+    assert_eq!(ctl.select_group_member("ai", "B").unwrap_err().code, "SWITCH_FAILED");
+    assert!(ctl.lock().settings.routing.groups[0].manual_member.is_none());
+    assert_eq!(ctl.resume_group_auto("ai").unwrap_err().code, "SWITCH_FAILED");
     assert!(ctl.confirm_group_switch("ai", true).is_err());
     assert_eq!(ctl.state().group_status[0].pending_to.as_deref(), Some("B"));
     assert_eq!(ctl.state().group_status[0].current.as_deref(), Some("A"));
@@ -1083,6 +1146,97 @@ trojan://dummy@198.51.100.9:8443#C", false, None).unwrap();
     };
     assert!(same_server, "same server address counts as the same exit IP");
     assert!(!different, "different servers need confirmation");
+}
+
+#[test]
+fn health_checks_auto_before_first_poll_and_distinguishes_sing_box_delay_errors() {
+    let d = tmp("health-auto");
+    let (ctl, _, _) = mk(&d);
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.7"}"#.into())
+        } else if request.contains("gstatic") {
+            (503, r#"{"message":"An error occurred in the delay test"}"#.into())
+        } else if request.contains("cloudflare") {
+            (504, r#"{"message":"timeout"}"#.into())
+        } else {
+            (200, r#"{"delay":82}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    let health = ctl.probe_health().unwrap();
+    assert_eq!(health.targets.iter().map(|t| t.ms).collect::<Vec<_>>(), [None, None, Some(82)]);
+    assert_eq!(api.requests.lock().unwrap().iter().filter(|r| r.starts_with("GET /proxies/proxy/delay?")).count(), 3);
+
+    let unavailable = NodeTestApi::new(|_| (503, r#"{"message":"unavailable"}"#.into()));
+    unavailable.attach(&ctl);
+    assert_eq!(ctl.probe_health().unwrap_err().code, "PROBE_FAILED");
+}
+
+#[test]
+fn chained_health_and_monitor_probe_the_applied_exit_even_with_fresh_entry_history() {
+    let d = tmp("health-chained");
+    let (mut ctl, sink, _) = mk(&d);
+    let service = Arc::new(RunningSvc::new(&d));
+    *service.status.lock().unwrap() = CoreStatus {
+        wanted: true, running: true, protected: true, pid: Some(1),
+        last_error: Some("ISP_AUTH_FAILED".into()), ..Default::default()
+    };
+    ctl.backend = service;
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("203.0.113.2".into())));
+    let healthy = Arc::new(AtomicBool::new(false));
+    let recovered = healthy.clone();
+    let api = NodeTestApi::new(move |req| {
+        if req.starts_with("GET /proxies ") {
+            (200, r#"{"proxies":{"Entry":{"history":[{"delay":22}]},"isp-exit":{"history":[{"delay":25}]}}}"#.into())
+        } else if req.starts_with("GET /proxies/proxy ") {
+            (200, r#"{"now":"Entry"}"#.into())
+        } else if req.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.7"}"#.into())
+        } else if req.starts_with("GET /proxies/isp%2Dexit/delay?") && !recovered.load(Ordering::SeqCst) {
+            (503, r#"{"message":"An error occurred in the delay test"}"#.into())
+        } else {
+            (200, r#"{"delay":22}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    let (gen, clash) = {
+        let mut g = ctl.lock();
+        g.active = Some("Entry".into());
+        g.applied_isp = true;
+        // The user turned off ISP, but reapply failed and the old core is still running.
+        assert!(!g.settings.isp.enabled);
+        (g.gen, g.clash.clone().unwrap())
+    };
+    let health = ctl.probe_health().unwrap();
+    assert_eq!(health.line, TAG_ISP);
+    assert!(health.targets.iter().all(|t| t.ms.is_none()));
+    ctl.refresh_exit_ip(gen, Some("Entry".into()), None);
+    assert!(ctl.lock().node_exit_ips.is_empty(), "do not attribute a second hop IP to an entry");
+    ctl.spawn_monitor(gen, clash);
+    wait_for("first poll", || ctl.lock().delays.contains_key("Entry"));
+    assert_eq!(ctl.state().conn, "on");
+    wait_for("two failed probes through ISP", || sink.toasts.lock().unwrap().iter()
+        .any(|t| t.title == user_error::msg("ISP_AUTH_FAILED")));
+    assert_eq!(ctl.state().conn, "down");
+    healthy.store(true, Ordering::SeqCst);
+    wait_for("ISP and public IP recovered", || ctl.state().conn == "on");
+    ctl.disconnect();
+}
+
+#[test]
+fn a_health_result_cannot_cross_a_selector_change() {
+    let d = tmp("health-stale");
+    let (ctl, _, _) = mk(&d);
+    let other = ctl.clone();
+    let api = NodeTestApi::new(move |_| {
+        other.lock().active = Some("Two".into());
+        (200, r#"{"delay":17}"#.into())
+    });
+    api.attach(&ctl);
+    ctl.lock().active = Some("One".into());
+    assert_eq!(ctl.probe_health().unwrap_err().code, "PROBE_FAILED");
+    assert_eq!(api.requests.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -1513,6 +1667,26 @@ fn protection_lost_is_reported() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn import_queries_new_hosts_without_requerying_fresh_foreign_pins() {
+    let d = tmp("incremental-pin-import");
+    let (mut ctl, _, _) = mk(&d);
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed = Arc::clone(&calls);
+    ctl.set_pin_resolver(Arc::new(move |h: &str| {
+        observed.lock().unwrap().push(h.into());
+        Some("198.51.100.50".parse().unwrap())
+    }));
+    ctl.import("trojan://dummy@one.example.invalid:443#One", false, Some("one".into())).unwrap();
+    ctl.import("trojan://dummy@two.example.invalid:443#Two", false, Some("two".into())).unwrap();
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &["one.example.invalid", "two.example.invalid"],
+    );
+    let pins = nodepin::usable(&ctl.lock().pins);
+    assert!(pins.contains_key("one.example.invalid") && pins.contains_key("two.example.invalid"));
+}
+
 /// Round 2 item 3: with the fallback set to "never", if no node name can be pinned through
 /// foreign DoH, connecting is refused with a clear message — no silent CN / plain DNS fallback.
 #[test]
@@ -1547,7 +1721,6 @@ fn dns_fallback_consent_flow() {
     let svc = Arc::new(RunningSvc {
         rules: d.join("install").join("rules"),
         started: Mutex::new(vec![]),
-        bound: Mutex::new(vec![]),
         status: Mutex::new(CoreStatus::default()),
         install: Mutex::new(Ok(())),
         installs: AtomicUsize::new(0),
@@ -1600,8 +1773,6 @@ fn dns_fallback_consent_flow() {
 struct RunningSvc {
     rules: PathBuf,
     started: Mutex<Vec<Value>>,
-    /// `bound_cages` of every `Start` the client sent, in order.
-    bound: Mutex<Vec<Vec<String>>>,
     status: Mutex<CoreStatus>,
     install: Mutex<Result<(), String>>,
     installs: AtomicUsize,
@@ -1611,7 +1782,6 @@ impl RunningSvc {
         Self {
             rules: dir.join("install/rules"),
             started: Mutex::default(),
-            bound: Mutex::default(),
             status: Mutex::default(),
             install: Mutex::new(Ok(())),
             installs: AtomicUsize::new(0),
@@ -1628,10 +1798,9 @@ impl CoreBackend for RunningSvc {
     fn call(&self, req: &Request) -> Result<Response, String> {
         Ok(match req {
             Request::Ping => Response::Pong { service_version: "test".into() },
-            Request::Start { config, allow_lan, bound_cages, .. } => {
+            Request::Start { config, allow_lan } => {
                 ofvpn_service::supervisor::validate_config(config, &self.rules, *allow_lan)?;
                 self.started.lock().unwrap().push(config.clone());
-                self.bound.lock().unwrap().push(bound_cages.clone());
                 let st = CoreStatus { running: true, wanted: true, ..Default::default() };
                 *self.status.lock().unwrap() = st.clone();
                 Response::Status(st)
@@ -1813,6 +1982,7 @@ fn preserve_connections_is_opt_in_and_survives_partial_patches() {
 fn reapply_reuses_the_running_tun_until_its_protection_or_config_changes() {
     let d = tmp("reuse-running-tun");
     let (mut ctl, _, _) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     let svc = Arc::new(RunningSvc::new(&d));
     ctl.backend = svc.clone();
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
@@ -1883,6 +2053,7 @@ fn start_retries_fresh_readiness_errors_once_and_leaves_rollback_alone() {
     let fresh_error = format!("{} local controller timed out", ipc::STARTUP_NOT_READY);
     let d = tmp("retry-fresh-not-ready");
     let (mut ctl, sink, _) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     ctl.set_tun_conflict_probe(|| None);
     let svc = Arc::new(Scripted {
         service: RunningSvc::new(&d),
@@ -1943,7 +2114,6 @@ fn takeover_modes_drive_the_system_proxy() {
     let svc = Arc::new(RunningSvc {
         rules: d.join("install").join("rules"),
         started: Mutex::new(vec![]),
-        bound: Mutex::new(vec![]),
         status: Mutex::new(CoreStatus::default()),
         install: Mutex::new(Ok(())),
         installs: AtomicUsize::new(0),
@@ -2052,7 +2222,6 @@ fn repair_service_reports_uac_denied_and_failure() {
     let svc = Arc::new(RunningSvc {
         rules: d.join("install").join("rules"),
         started: Mutex::new(vec![]),
-        bound: Mutex::new(vec![]),
         status: Mutex::new(CoreStatus::default()),
         install: Mutex::new(Err("需要管理员授权才能安装或修复 ofVPN 核心服务（UAC 被拒绝）".into())),
         installs: AtomicUsize::new(0),
@@ -2517,6 +2686,15 @@ fn cf_copy_selection_and_resolve_prefer_selected_and_node_delays() {
         (Some("CFLine"), Some(1), Some("104.16.1.1")));
     assert_eq!(copy.source_id, base.source_id);
     assert_eq!(copy.ms, Some(55));
+    {
+        let mut g = ctl.lock();
+        g.settings.isp = IspSettings {
+            enabled: true, exit_kind: "node".into(), exit_node: Some("CFLine-优选2".into()),
+            scope: "all".into(), ..Default::default()
+        };
+        assert_eq!(Ctl::selection_target(&g, Some("CFLine")).unwrap(), "CFLine");
+        assert_eq!(Ctl::selection_target(&g, Some("CFLine-优选2")).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    }
     ctl.disconnect();
     assert!(ctl.lock().node_delays.is_empty());
     let _ = std::fs::remove_dir_all(&d);
@@ -2733,6 +2911,7 @@ fn scheduled_cf_does_not_publish_results_if_protection_changes_during_the_probe(
 fn on_network_or_power_resume_debounces_and_reapplies_on_ipv6_change() {
     let d = tmp("net-resume-v6");
     let (mut ctl, _, svc) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     ctl.import("trojan://dummy@198.51.100.9:443#A", false, None).unwrap();
     ctl.select_node(Some("A".into())).unwrap();
     let v6 = Arc::new(AtomicBool::new(false));
@@ -3044,12 +3223,13 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     // 1. 活跃第三方 TUN 网卡：TUN 模式连接被拦截，核心未启动，提示 CONFLICT_TUN_ADAPTER
     ctl.set_tun_conflict_probe(|| Some("Mihomo".into()));
     ctl.connect();
-    // The connect worker sets conn to off before it emits the conflict toast.
-    wait_for("tun conflict returns conn to off and reports CONFLICT_TUN_ADAPTER", || {
-        ctl.state().conn == "off"
-            && sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_TUN_ADAPTER"))
-    });
+    wait_for("tun conflict returns conn to off", || ctl.state().conn == "off");
     assert_eq!(svc.started.lock().unwrap().len(), 0);
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_TUN_ADAPTER")),
+        "{:?}",
+        *sink.toasts.lock().unwrap()
+    );
 
     // 2. 清除 TUN 冲突，但存在残留外部死代理：纯 TUN 模式被拦截并提示 CONFLICT_EXTERNAL_PROXY
     ctl.set_tun_conflict_probe(|| None);
@@ -3063,11 +3243,13 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     ctl.set_sysproxy(SysProxy::new(Box::new(backend), d.join("cfg/sysproxy-backup.json")));
     sink.toasts.lock().unwrap().clear();
     ctl.connect();
-    wait_for("external proxy conflict returns conn to off and reports CONFLICT_EXTERNAL_PROXY", || {
-        ctl.state().conn == "off"
-            && sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY"))
-    });
+    wait_for("external proxy conflict returns conn to off", || ctl.state().conn == "off");
     assert_eq!(svc.started.lock().unwrap().len(), 0);
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == user_error::msg("CONFLICT_EXTERNAL_PROXY")),
+        "{:?}",
+        *sink.toasts.lock().unwrap()
+    );
 
     // 3. 切为系统代理模式（Mode::Proxy）时不受纯 TUN 的外部代理预检拦截，可正常推进到服务校验
     ctl.set_settings(&json!({ "traffic": { "mode": "proxy", "proxyPort": 17890 } })).unwrap();
@@ -3141,6 +3323,7 @@ fn check_groups_skips_unavailable_members_and_ignores_failed_select() {
 
     // 允许 clash.select 返回 204 后再次触发：自动跳过 X 切到 B
     select_ok.store(true, Ordering::Relaxed);
+    assert_eq!(ctl.select_group_member("ai", "X").unwrap_err().code, "NODE_UNAVAILABLE");
     ctl.check_groups(epoch, &clash);
     {
         let g = ctl.lock();
@@ -3229,6 +3412,7 @@ fn group_pending_invalidates_on_edit_and_decline_never_writes_invalid_manual_mem
 fn on_network_or_power_resume_runs_trailing_check_after_debounce_window() {
     let d = tmp("net-resume-trailing");
     let (mut ctl, _, svc) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     ctl.import("trojan://dummy@198.51.100.9:443#A", false, None).unwrap();
     ctl.select_node(Some("A".into())).unwrap();
     ctl.set_net_resume_debounce(Duration::from_millis(60));
@@ -3451,6 +3635,37 @@ fn feedback_issue_url_excludes_sensitive_data_and_validates_category() {
 }
 
 #[test]
+fn isp_password_read_failure_never_becomes_anonymous_authentication() {
+    struct BrokenPasswordStore(FileStore);
+    impl SecretStore for BrokenPasswordStore {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            if key == keys::ISP_PASSWORD {
+                return Err(ofvpn_core::error::Error::Secret("private credential details".into()));
+            }
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> { self.0.set(key, value) }
+        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> { self.0.delete(key) }
+    }
+    let d = tmp("isp-password-read");
+    let (mut ctl, _, _) = mk(&d);
+    Arc::get_mut(&mut ctl.secrets).unwrap().small = Box::new(BrokenPasswordStore(FileStore::new(d.join("small.json"))));
+    ctl.import("trojan://pw@198.51.100.1:443#One\ntrojan://pw@198.51.100.2:443#Two", false, None).unwrap();
+    ctl.save_isp(IspSettings {
+        enabled: true, scope: "all".into(), server: "203.0.113.3".into(), username: "example".into(),
+        ..Default::default()
+    }, None).unwrap();
+    let error = ctl.build_config("127.0.0.1:19091").err().unwrap();
+    assert_eq!(error, user_error::msg("ISP_PASSWORD_READ_FAILED"));
+    assert_eq!(user_error::classify_core(&error).code, "ISP_PASSWORD_READ_FAILED");
+    ctl.save_isp(IspSettings {
+        enabled: true, scope: "all".into(), exit_kind: "node".into(), exit_node: Some("Two".into()),
+        ..Default::default()
+    }, None).unwrap();
+    assert!(ctl.build_config("127.0.0.1:19091").unwrap().isp_enabled);
+}
+
+#[test]
 fn isp_custom_scope_and_cross_subscription_chain_validate() {
     let d = tmp("isp-cross-sub");
     let (ctl, _, _) = mk(&d);
@@ -3516,6 +3731,166 @@ fn isp_custom_scope_and_cross_subscription_chain_validate() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The fake clock does not sleep or probe an interface. The backend rejects any accidental
+// install/repair or other unsolicited operation instead of touching the host.
+struct BootSvc {
+    service: Arc<FakeSvc>,
+    online: AtomicBool,
+    polls: AtomicUsize,
+    replies: Mutex<VecDeque<Result<Response, String>>>,
+}
+
+impl CoreBackend for BootSvc {
+    fn call(&self, req: &Request) -> Result<Response, String> {
+        match req {
+            Request::Status => {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                self.replies.lock().unwrap().pop_front().unwrap_or_else(|| Err("starting".into()))
+            }
+            Request::Start { .. } | Request::Stop => self.service.call(req),
+            _ => panic!("unexpected startup request"),
+        }
+    }
+    fn startup_route_ready(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
+    }
+    fn install(&self) -> Result<(), String> {
+        panic!("startup should never prompt for repair")
+    }
+}
+
+fn boot_case(name: &str) -> (Ctl, Arc<Sink>, Arc<BootSvc>, startup::Plan) {
+    let (mut ctl, sink, service) = mk(&tmp(name));
+    ctl.import(
+        "trojan://pw@198.51.100.31:443#Manual\ntrojan://pw@198.51.100.32:443#Last",
+        false,
+        Some("订阅".into()),
+    ).unwrap();
+    let backend = Arc::new(BootSvc {
+        service,
+        online: AtomicBool::new(true),
+        polls: AtomicUsize::new(0),
+        replies: Mutex::new(VecDeque::new()),
+    });
+    ctl.backend = backend.clone();
+    let plan = {
+        let mut g = ctl.lock();
+        g.settings.autostart = true;
+        g.settings.auto_connect_on_start = true;
+        g.settings.selected = Some("Manual".into());
+        g.settings.last_connected_line = Some("Last".into());
+        startup::Plan::capture(&g).unwrap().unwrap()
+    };
+    (ctl, sink, backend, plan)
+}
+
+#[test]
+fn autostart_waits_for_route_and_authenticated_idle_service_before_a_single_attempt() {
+    let (ctl, sink, backend, plan) = boot_case("boot-readiness");
+    backend.online.store(false, Ordering::SeqCst);
+    backend.replies.lock().unwrap().extend([
+        Err("not yet".into()), Ok(Response::Status(CoreStatus::default())), Ok(Response::Status(CoreStatus::default())),
+    ]);
+    let now = std::cell::Cell::new(Instant::now());
+    let start = now.get();
+    assert!(plan.wait(&ctl, || now.get(), |step| {
+        assert!(backend.service.started.lock().unwrap().is_empty());
+        assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+        now.set(now.get() + step);
+        backend.online.store(true, Ordering::SeqCst);
+    }).unwrap());
+    assert_eq!(now.get() - start, Duration::from_secs(1));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 2);
+    ctl.connect_inner(Some(plan));
+    wait_for("startup failure feedback", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "开机自动连接失败"));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 3);
+    let started = backend.service.started.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    let primary = started[0]["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "proxy").unwrap();
+    assert_eq!(primary["default"], "Last");
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn autostart_deadline_unverified_pipe_and_existing_protection_never_start_or_stop() {
+    let (ctl, _, backend, plan) = boot_case("boot-timeout");
+    let now = std::cell::Cell::new(Instant::now());
+    let start = now.get();
+    let advance = |step| now.set(now.get() + step);
+    assert_eq!(plan.wait(&ctl, || now.get(), advance), Err(user_error::msg("SERVICE_NOT_RUNNING")));
+    assert_eq!(now.get() - start, startup::WINDOW);
+    backend.online.store(false, Ordering::SeqCst);
+    assert!(plan.wait(&ctl, || now.get(), advance).is_err());
+    assert_eq!(now.get() - start, startup::WINDOW * 2);
+    backend.online.store(true, Ordering::SeqCst);
+    backend.replies.lock().unwrap().push_back(Err(ipc::ERR_UNVERIFIED.into()));
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| panic!("must not retry")), Err(user_error::msg("SERVICE_IPC")));
+    for st in [
+        CoreStatus { wanted: true, ..Default::default() },
+        CoreStatus { protected: true, ..Default::default() },
+        CoreStatus { running: true, ..Default::default() },
+    ] {
+        backend.replies.lock().unwrap().push_back(Ok(Response::Status(st)));
+        assert_eq!(plan.wait(&ctl, Instant::now, |_| panic!("active session")), Ok(false));
+    }
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn autostart_cancelled_by_settings_disconnect_shutdown_or_a_replaced_line() {
+    let (ctl, _, backend, plan) = boot_case("boot-cancel");
+    backend.online.store(false, Ordering::SeqCst);
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.lock().settings.auto_connect_on_start = false), Ok(false));
+    ctl.lock().settings.auto_connect_on_start = true;
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.lock().settings.selected = None), Ok(false));
+    ctl.lock().settings.selected = Some("Manual".into());
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.disconnect()), Ok(false));
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 1, "only explicit disconnect stops");
+    assert!(startup::Plan::capture(&ctl.lock()).unwrap().is_none(), "an explicit disconnect rules out login connect");
+    ctl.lock().disconnect_requested = false;
+    let plan = startup::Plan::capture(&ctl.lock()).unwrap().unwrap();
+    assert_eq!(plan.wait(&ctl, Instant::now, |_| ctl.shutdown()), Ok(false));
+    let mut g = ctl.lock();
+    let plan = startup::Plan::capture(&g).unwrap().unwrap();
+    g.parsed.values_mut().flatten().find(|n| n.name == "Last").unwrap().server = "198.51.100.99".into();
+    assert!(plan.validate(&g).is_err(), "a same-named replacement is not the original node");
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn autostart_service_change_before_dispatch_cannot_stop_another_session() {
+    let (ctl, sink, backend, plan) = boot_case("boot-race");
+    backend.replies.lock().unwrap().extend([
+        Ok(Response::Status(CoreStatus::default())),
+        Ok(Response::Status(CoreStatus { protected: true, ..Default::default() })),
+    ]);
+    assert!(plan.wait(&ctl, Instant::now, |_| panic!("already ready")).unwrap());
+    ctl.connect_inner(Some(plan));
+    wait_for("startup stopped before dispatch", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "开机自动连接已跳过"));
+    assert_eq!(backend.polls.load(Ordering::SeqCst), 2);
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
+#[test]
+fn autostart_lost_route_before_dispatch_keeps_the_manual_preference() {
+    let (ctl, sink, backend, plan) = boot_case("boot-route-race");
+    backend.replies.lock().unwrap().extend([
+        Ok(Response::Status(CoreStatus::default())), Ok(Response::Status(CoreStatus::default())),
+    ]);
+    assert!(plan.wait(&ctl, Instant::now, |_| panic!("already ready")).unwrap());
+    backend.online.store(false, Ordering::SeqCst);
+    ctl.connect_inner(Some(plan));
+    wait_for("lost route feedback", || sink.toasts.lock().unwrap().iter()
+        .any(|t| t.description.as_deref() == Some(startup::NETWORK_PENDING)));
+    assert!(backend.service.started.lock().unwrap().is_empty());
+    assert_eq!(backend.service.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Manual"));
+}
+
 #[test]
 fn autostart_history_reconnect_obeys_safety_boundaries() {
     let d = tmp("autostart-history");
@@ -3575,6 +3950,35 @@ fn autostart_history_reconnect_obeys_safety_boundaries() {
 }
 
 #[test]
+fn rejected_live_selection_leaves_the_previous_line_and_can_be_retried() {
+    let d = tmp("switch-rejected");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("203.0.113.2".into())));
+    ctl.import("trojan://pw@198.51.100.1:443#One\ntrojan://pw@198.51.100.2:443#Two", false, None).unwrap();
+    ctl.select_node(Some("One".into())).unwrap();
+    let attempts = AtomicUsize::new(0);
+    let api = NodeTestApi::new(move |request| {
+        if request.starts_with("GET /proxies/proxy ") {
+            (200, r#"{"now":"One","all":["auto","One","Two"]}"#.into())
+        } else if request.starts_with("PUT /proxies/proxy ") && attempts.fetch_add(1, Ordering::SeqCst) > 0 {
+            (204, String::new())
+        } else {
+            (400, "{}".into())
+        }
+    });
+    api.attach(&ctl);
+    ctl.lock().active = Some("One".into());
+    assert_eq!(ctl.select_node(Some("Two".into())).unwrap_err().code, "SWITCH_FAILED");
+    assert_eq!(ctl.state().selected.as_deref(), Some("One"));
+    assert_eq!(ctl.state().active.as_deref(), Some("One"));
+    assert_eq!(Settings::load(&d.join("cfg/settings.json")).selected.as_deref(), Some("One"));
+    ctl.select_node(Some("Two".into())).unwrap();
+    assert_eq!(ctl.state().active.as_deref(), Some("Two"));
+    assert_eq!(ctl.state().selected.as_deref(), Some("Two"));
+    ctl.disconnect();
+}
+
+#[test]
 fn save_isp_falls_back_selected_node_excluded_by_entry_scope() {
     let d = tmp("isp-selected-fallback");
     let (ctl, _, _) = mk(&d);
@@ -3600,8 +4004,30 @@ fn save_isp_falls_back_selected_node_excluded_by_entry_scope() {
     )
     .unwrap();
     assert_ne!(ctl.lock().settings.selected.as_deref(), Some("SubB-Exit"), "被入口范围排除或作为出口的选中项应自动回退");
+    assert_eq!(ctl.select_node(Some("SubB-Exit".into())).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    let exit = ctl.state().nodes.into_iter().find(|n| n.id == "SubB-Exit").unwrap();
+    assert!(exit.entry_excluded && !exit.skipped);
+    assert_eq!(Ctl::node_test_targets(&ctl.lock()).iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["SubA-Entry"]);
     let built = ctl.build_config("127.0.0.1:19092").unwrap();
     assert_eq!(built.config["route"]["final"], "isp-exit");
+    ctl.import("trojan://pw@198.51.100.33:443#Outside", false, Some("订阅 C".into())).unwrap();
+    assert_eq!(ctl.select_node(Some("Outside".into())).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    // An enabled own source outside the entry pool must not disable third-party Auto.
+    ctl.secrets.big.set(&key_body(OWN), &Secret::new("trojan://pw@198.51.100.44:443#Own")).unwrap();
+    ctl.lock().settings.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+    ctl.load_cached();
+    assert_eq!(ctl.select_node(Some("Own".into())).unwrap_err().code, "ISP_ENTRY_EXCLUDED");
+    ctl.select_node(Some("SubA-Entry".into())).unwrap();
+    ctl.select_node(None).unwrap();
+    let mut old = ctl.lock().settings.clone();
+    old.selected = Some("Outside".into());
+    old.save(&d.join("cfg/settings.json")).unwrap();
+    let (restored, _, _) = mk(&d);
+    assert_eq!(restored.state().selected, None, "recover a rejected selection saved by an older client");
+    let restored_cfg = restored.build_config("127.0.0.1:19092").unwrap().config;
+    assert_eq!(restored_cfg["route"]["final"], TAG_ISP);
+    let auto = restored_cfg["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == TAG_AUTO).unwrap();
+    assert_eq!(auto["outbounds"], json!(["SubA-Entry"]));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -4038,298 +4464,528 @@ fn scheduled_speedtest_preserves_manual_node_delays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 严格出口笼：笼口是稳定的 loopback 端口（热重载后已启动的浏览器仍指向同一个口），
-/// 生成的配置要通过服务端真实策略校验，并且出生即封死。
+
 #[test]
-fn cage_gets_a_stable_loopback_port_and_starts_blocked() {
-    let d = tmp("cage-ports");
-    let (ctl, _, svc) = mk(&d);
-    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
-    ctl.set_settings(&json!({"cages": [{
-        "id": "claude", "preset": "claude", "enabled": true, "egress": { "node": "One" }
-    }]}))
-    .unwrap();
+fn connection_stability_discards_resume_probe_after_disconnect_and_reconnect() {
+    use std::sync::mpsc;
 
-    let built = ctl.build_config("127.0.0.1:9099").unwrap();
-    let cfg = &built.config;
-    let port = {
-        let g = ctl.lock();
-        *g.settings.cage_ports.get("claude").expect("port written back")
-    };
-    assert!(g_port(cfg, "cage-in-claude") == port, "inbound uses the assigned port");
-    assert_eq!(cfg["outbounds"].as_array().unwrap().iter().filter(|o| o["tag"] == "cage-out-claude").map(|o| o["default"].as_str().unwrap()).collect::<Vec<_>>(), vec!["cage-block"]);
-    let rules = cfg["route"]["rules"].as_array().unwrap();
-    assert_eq!(rules[0]["action"], "sniff");
-    assert!(rules[1..].iter().any(|r| r["inbound"] == json!(["cage-in-claude"])));
-    // a rebuild (settings change / hot reload) must not move the port
-    let again = ctl.build_config("127.0.0.1:9099").unwrap();
-    assert_eq!(g_port(&again.config, "cage-in-claude"), port);
-
-    // the real service-side policy has to accept it
-    ofvpn_service::supervisor::validate_config(&cfg.clone(), &d.join("install/rules"), false).unwrap();
-    let _ = svc;
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// 进程级绑定不在 sing-box 配置里（内核不认未知字段），所以它必须随 `Start` 一起下发；
-/// 只翻转这个开关也必须重新下发，否则服务侧会停在旧的守卫上。
-#[test]
-fn process_binding_travels_with_start_and_a_toggle_forces_a_new_start() {
-    let d = tmp("cage-binding");
-    let (mut ctl, _, _) = mk(&d);
-    let svc = Arc::new(RunningSvc::new(&d));
-    ctl.backend = svc.clone();
-    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
-    let cage = |bound: bool| {
-        json!({"cages": [{
-            "id": "claude", "preset": "claude", "enabled": true,
-            "egress": { "node": "One" }, "processBound": bound
-        }]})
-    };
-    // 新建笼默认就是进程绑定的
-    ctl.set_settings(&json!({"cages": [{
-        "id": "claude", "preset": "claude", "enabled": true, "egress": { "node": "One" }
-    }]}))
-    .unwrap();
-    assert!(ctl.lock().settings.cages[0].process_bound);
-    ctl.save_profile("TUN", None).unwrap();
-    ctl.connect();
-    wait_for("TUN is running", || ctl.lock().conn == "on");
-    svc.status.lock().unwrap().protected = true;
-    assert_eq!(svc.bound.lock().unwrap().last().unwrap(), &vec!["claude".to_string()]);
-
-    let epoch = ctl.lock().gen;
-    ctl.set_settings(&cage(false)).unwrap();
-    wait_for("binding change was applied", || !ctl.lock().reapply_worker);
-    assert_eq!(svc.bound.lock().unwrap().last().unwrap(), &Vec::<String>::new());
-    assert!(ctl.lock().gen > epoch, "the binding toggle alone has to restart the core");
-    ctl.disconnect();
-}
-
-fn g_port(cfg: &Value, tag: &str) -> u16 {
-    cfg["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == tag).map(|i| i["listen_port"].as_u64().unwrap() as u16).unwrap()
-}
-
-/// 笼的命名空间与出口选择是策略边界：一个改坏的手写设置不能悄悄变成"不设防"。
-#[test]
-fn broken_cage_settings_are_refused() {
-    let d = tmp("cage-bad");
-    let (ctl, _, _) = mk(&d);
-    for bad in [
-        json!([{ "id": "Bad", "enabled": true }]),
-        json!([{ "id": "probe", "enabled": true }]),
-        json!([{ "id": "claude", "enabled": true, "egress": { "node": "proxy" } }]),
-        json!([{ "id": "claude", "enabled": true }, { "id": "claude", "enabled": true }]),
-    ] {
-        assert!(ctl.set_settings(&json!({ "cages": bad })).is_err(), "{bad}");
-    }
-    assert!(ctl.lock().settings.cages.is_empty());
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// 笼不是"渲染进程的执行器"：后端只认 Chrome / Edge，且只有连接着（端口真的在监听）才启动。
-#[test]
-fn a_cage_never_becomes_an_arbitrary_process_launcher() {
-    let d = tmp("cage-launch");
-    let (ctl, _, _) = mk(&d);
-    ctl.set_settings(&json!({"cages": [{
-        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit"
-    }]}))
-    .unwrap();
-    {
-        let mut g = ctl.lock();
-        g.settings.cage_ports.insert("claude".into(), 24001);
-    }
-    // 未连接：笼端口没有在监听，点"启动"不能假装成功。
-    assert!(ctl.launch_caged("claude", &json!({ "kind": "browser", "browser": "chrome" })).is_err());
+    let d = tmp("stale-resume-probe");
+    let (mut ctl, _, svc) = mk(&d);
+    let (probed, seen) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    ctl.set_ipv6_probe(move || {
+        probed.send(()).unwrap();
+        resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap()
+    });
     {
         let mut g = ctl.lock();
         g.conn = "on".into();
+        g.gen = 1;
+        g.settings.traffic.ipv6 = true;
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
     }
-    // 任意 program / args 的执行面必须不存在。
-    assert!(ctl.launch_caged("claude", &json!({ "kind": "cli", "program": "powershell.exe", "args": ["-c", "whoami"] })).is_err());
-    assert!(ctl.launch_caged("claude", &json!({ "kind": "browser", "browser": "firefox" })).is_err());
-    assert!(ctl.launch_caged("nope", &json!({ "kind": "browser", "browser": "chrome" })).is_err());
-    let _ = std::fs::remove_dir_all(&d);
+    let event = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.on_network_or_power_resume("sleep"))
+    };
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    ctl.disconnect();
+    {
+        let mut g = ctl.lock();
+        // A later connection has already finished applying its own configuration.
+        g.gen += 1;
+        g.conn = "on".into();
+        g.disconnect_requested = false;
+    }
+    release.send(true).unwrap();
+    event.join().unwrap();
+    assert!(!ctl.lock().reapply_worker);
+    assert!(svc.started.lock().unwrap().is_empty());
 }
 
-/// 钉定出口 IP 的落盘必须排在 `data_ops` 里，并且写的是此刻的实时设置：探活线程手里的旧快照
-/// 一旦抢在用户 patch 前面写盘，用户的设置就会被悄悄回滚。
 #[test]
-fn pinning_persists_live_settings_under_data_ops() {
-    let d = tmp("cage-persist");
+fn connection_stability_old_resume_timer_cannot_consume_new_window() {
+    let d = tmp("stale-resume-timer");
     let (ctl, _, _) = mk(&d);
-    ctl.set_settings(&json!({"cages": [{
-        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit"
-    }]}))
-    .unwrap();
-    let file = d.join("cfg").join("settings.json");
+    let previous_window = Instant::now() - Duration::from_secs(5);
+    ctl.lock().last_net_resume = Some(previous_window);
+    ctl.disconnect();
+    assert!(ctl.lock().last_net_resume.is_none());
+    let new_window = Instant::now();
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.disconnect_requested = false;
+        g.last_net_resume = Some(new_window);
+        g.net_resume_trailing = Some("new network".into());
+    }
 
-    // 探活线程在锁外读到的旧快照里还没有钉定值，用户 patch 已经进了实时设置。
-    let stale = ctl.lock().settings.clone();
-    ctl.lock().settings.cages[0].pinned_ip = Some("203.0.113.42".parse().unwrap());
-    assert!(stale.cages[0].pinned_ip.is_none());
+    ctl.run_trailing_network_resume(previous_window);
 
-    // 落盘要排在 data_ops 后面：用户正在改设置时，探活线程不能插队。
-    let data = ctl.data_ops.clone();
-    let held = data.lock().unwrap();
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (me, flag) = (ctl.clone(), done.clone());
-    let writer = std::thread::spawn(move || {
-        me.persist_settings();
-        flag.store(true, Ordering::SeqCst);
-    });
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(!done.load(Ordering::SeqCst), "persist_settings must wait for data_ops");
-    drop(held);
-    writer.join().unwrap();
-
-    let on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(on_disk["cages"][0]["pinnedIp"], json!("203.0.113.42"), "盘上必须是实时设置，不能是旧快照");
-    let _ = std::fs::remove_dir_all(&d);
+    let g = ctl.lock();
+    assert_eq!(g.last_net_resume, Some(new_window));
+    assert_eq!(g.net_resume_trailing.as_deref(), Some("new network"));
 }
 
-/// 重新钉定 / 换出口不能等到下一轮探活（最多 20 秒）：笼必须立刻封死、切掉它自己的存量连接，
-/// 并叫醒探活线程。
 #[test]
-fn repinning_seals_the_cage_at_once() {
-    let d = tmp("cage-reseal");
-    let (ctl, _, _) = mk(&d);
-    let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /connections ") {
-            (200, r#"{"connections":[{"id":"conn-1","chains":["cage-out-claude"]}]}"#.into())
-        } else {
-            (200, "{}".into())
+fn connection_stability_unconfirmed_stop_suppresses_automatic_restart_until_connect() {
+    struct StopUnconfirmed(RunningSvc);
+    impl CoreBackend for StopUnconfirmed {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            if matches!(req, Request::Stop) {
+                return Err("temporary service IPC failure".into());
+            }
+            self.0.call(req)
         }
-    });
-    ctl.set_settings(&json!({"cages": [{
-        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": "203.0.113.42"
-    }]}))
-    .unwrap();
-    api.attach(&ctl);
-    ctl.set_settings(&json!({"cages": [{
-        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": null
-    }]}))
-    .unwrap();
-
-    // tag 在 URL 里是百分号编码的（`cage-out-claude` → `cage%2Dout%2Dclaude`）。
-    wait_for("cage sealed on repin", || {
-        api.requests.lock().unwrap().iter().any(|r| r.starts_with("PUT /proxies/cage") && r.contains("claude"))
-    });
-    wait_for("cage connections cut", || {
-        api.requests.lock().unwrap().iter().any(|r| r.starts_with("DELETE /connections/conn"))
-    });
-    let cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").expect("cage in state");
-    assert_eq!(cage.state, "blocked", "重新钉定后必须回到等待探活");
-    assert!(ctl.lock().cage_kick, "探活线程必须被叫醒");
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// 流量情报、未知连接发现与诚实诊断端到端验证：
-/// * `connections()` 自动标注 `cageId` 与服务商/用途分类；
-/// * `cage_telemetry()` 汇总用途计数、诚实诊断与不含密钥/路径的脱敏报告；
-/// * `ack_cage_host()` 消除未知提醒；`clear_cage_telemetry()` 清空当次会话内存记录。
-#[test]
-fn cage_telemetry_classifies_hosts_tracks_unknowns_and_redacts_report() {
-    let d = tmp("cage-telemetry");
-    let (ctl, _, _) = mk(&d);
-    ctl.set_settings(&json!({"cages": [{
-        "id": "claude", "preset": "claude", "enabled": true, "egress": "ispExit", "pinnedIp": "203.0.113.42"
-    }]}))
-    .unwrap();
-    let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /connections ") {
-            (
-                200,
-                json!({
-                    "connections": [
-                        {
-                            "id": "k1",
-                            "upload": 1200,
-                            "download": 8400,
-                            "chains": ["isp-exit", "cage-out-claude"],
-                            "metadata": {
-                                "network": "tcp",
-                                "type": "socks",
-                                "host": "api.anthropic.com",
-                                "destinationPort": "443",
-                                "processPath": "C:\\Users\\secret-user\\AppData\\Local\\claude.exe"
-                            }
-                        },
-                        {
-                            "id": "k2",
-                            "upload": 200,
-                            "download": 400,
-                            "chains": ["isp-exit", "cage-out-claude"],
-                            "metadata": {
-                                "network": "tcp",
-                                "type": "socks",
-                                "host": "statsig.anthropic.com",
-                                "destinationPort": "443",
-                                "processPath": "C:\\Users\\secret-user\\AppData\\Local\\claude.exe"
-                            }
-                        },
-                        {
-                            "id": "k3",
-                            "upload": 80,
-                            "download": 120,
-                            "chains": ["isp-exit", "cage-out-claude"],
-                            "metadata": {
-                                "network": "tcp",
-                                "type": "socks",
-                                "host": "mystery-plugin.example.invalid",
-                                "destinationPort": "443",
-                                "processPath": "C:\\Users\\secret-user\\AppData\\Local\\claude.exe"
-                            }
-                        }
-                    ]
-                })
-                .to_string(),
-            )
-        } else {
-            (200, "{}".into())
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.0.is_ready(clash) }
+        fn select_primary_if_needed(&self, clash: &ClashClient, target: &str) -> Result<bool, String> {
+            self.0.select_primary_if_needed(clash, target)
         }
-    });
-    api.attach(&ctl);
+        fn install(&self) -> Result<(), String> { self.0.install() }
+    }
 
-    let conns = ctl.connections().unwrap();
-    assert_eq!(conns.len(), 3);
-    assert!(conns.iter().all(|c| c.cage_id.as_deref() == Some("claude")));
-    assert_eq!(
-        conns.iter().find(|c| c.host == "api.anthropic.com").unwrap().intel.purpose,
-        ofvpn_core::intel::Purpose::Core
-    );
-    assert_eq!(
-        conns.iter().find(|c| c.host == "statsig.anthropic.com").unwrap().intel.purpose,
-        ofvpn_core::intel::Purpose::Telemetry
-    );
+    let d = tmp("stop-unconfirmed-no-restart");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(StopUnconfirmed(RunningSvc::new(&d)));
+    ctl.backend = svc.clone();
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.set_ipv6_probe(|| true);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
+    }
+    ctl.disconnect();
+    assert_eq!(ctl.lock().conn, "down");
+    ctl.on_network_or_power_resume("wake");
+    ctl.queue_reapply(Reload::WhenIdle);
+    assert!(!ctl.lock().reapply_worker);
+    assert!(svc.0.started.lock().unwrap().is_empty());
 
-    let report = ctl.cage_telemetry("claude").unwrap();
-    assert_eq!(report.summary.total, 3);
-    assert_eq!(report.summary.core, 1);
-    assert_eq!(report.summary.telemetry, 1);
-    assert_eq!(report.summary.unknown, 1);
-    assert_eq!(report.summary.unacked_unknown, 1);
-    assert!(!report.privacy_guide.is_empty());
-    // 未知主机排在第一位
-    assert_eq!(report.hosts[0].host, "mystery-plugin.example.invalid");
-    // 脱敏报告中绝不能出现本机用户名或进程完整路径
-    let serialized = report.redacted_report.to_string();
-    assert!(!serialized.contains("secret-user"), "脱敏报告泄漏了本机路径：{serialized}");
-    // UiCage 徽标计数同步反映未知主机数
-    let ui_cage = ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap();
-    assert_eq!(ui_cage.observed_hosts, 3);
-    assert_eq!(ui_cage.unknown_hosts, 1);
-
-    // 标为已知后，未确认未知数清零
-    ctl.ack_cage_host("claude", "mystery-plugin.example.invalid").unwrap();
-    assert_eq!(ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap().unknown_hosts, 0);
-
-    // 清空当次观测记录
-    ctl.clear_cage_telemetry("claude").unwrap();
-    let ui_after = ctl.state().cages.into_iter().find(|c| c.id == "claude").unwrap();
-    assert_eq!(ui_after.observed_hosts, 0);
-    assert_eq!(ui_after.unknown_hosts, 0);
-    assert!(ctl.cage_telemetry("nope").is_err());
-    let _ = std::fs::remove_dir_all(&d);
+    ctl.connect();
+    wait_for("an explicit connect after failed Stop can start again", || ctl.lock().conn == "on");
+    assert_eq!(svc.0.started.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn connection_stability_retries_transient_selector_failure_before_confirming_start() {
+    struct TransientSelector {
+        service: RunningSvc,
+        picks: Mutex<Vec<String>>,
+        fail: AtomicBool,
+        not_ready_once: AtomicBool,
+    }
+    impl CoreBackend for TransientSelector {
+        fn call(&self, req: &Request) -> Result<Response, String> { self.service.call(req) }
+        fn is_ready(&self, clash: &ClashClient) -> bool {
+            !self.not_ready_once.swap(false, Ordering::SeqCst) && self.service.is_ready(clash)
+        }
+        fn select_primary_if_needed(&self, _: &ClashClient, target: &str) -> Result<bool, String> {
+            self.picks.lock().unwrap().push(target.into());
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err("http error: clash api unreachable (ConnectionFailed)".into());
+            }
+            Ok(true)
+        }
+        fn install(&self) -> Result<(), String> { self.service.install() }
+    }
+
+    let d = tmp("transient-selector");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(TransientSelector {
+        service: RunningSvc::new(&d),
+        picks: Mutex::default(),
+        fail: AtomicBool::new(true),
+        not_ready_once: AtomicBool::new(false),
+    });
+    ctl.backend = svc.clone();
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.set_ipv6_probe(|| true);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.select_node(Some("One".into())).unwrap();
+    ctl.save_profile("One", None).unwrap();
+    let profile = ctl.lock().settings.profiles[0].id.clone();
+    ctl.connect();
+    wait_for("the same listener accepted the second selector call", || ctl.lock().conn == "on");
+    assert_eq!(*svc.picks.lock().unwrap(), ["One", "One"]);
+    assert_eq!(svc.service.started.lock().unwrap().len(), 1);
+    assert_eq!(ctl.lock().settings.last_connected_line.as_deref(), Some("One"));
+
+    svc.service.status.lock().unwrap().protected = true;
+    svc.fail.store(true, Ordering::SeqCst);
+    svc.not_ready_once.store(true, Ordering::SeqCst);
+    ctl.apply_profile(&profile).unwrap();
+    assert_eq!(*svc.picks.lock().unwrap(), ["One", "One", "One", "One"]);
+    assert_eq!(svc.service.started.lock().unwrap().len(), 1, "the existing core stays up");
+    ctl.disconnect();
+}
+
+#[test]
+fn connection_stability_rejects_ineligible_chained_entry_without_changing_choice() {
+    let d = tmp("selector-entry-scope");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_ipv6_probe(|| true);
+    ctl.import("trojan://dummy@198.51.100.9:443#Entry", false, Some("Entry subscription".into())).unwrap();
+    ctl.import(
+        "trojan://dummy@198.51.100.10:443#Exit\ntrojan://dummy@198.51.100.11:443#Excluded",
+        false,
+        Some("Exit subscription".into()),
+    ).unwrap();
+    let source = ctl.state().sources.into_iter().find(|m| m.name == "Entry subscription").unwrap();
+    ctl.save_isp(IspSettings {
+        enabled: true,
+        exit_kind: "node".into(),
+        exit_node: Some("Exit".into()),
+        scope: "sources".into(),
+        entry_sources: vec![source.id],
+        ..Default::default()
+    }, None).unwrap();
+    ctl.select_node(Some("Entry".into())).unwrap();
+
+    for line in ["Exit", "Excluded"] {
+        let err = ctl.select_node(Some(line.into())).unwrap_err();
+        assert_eq!(err.msg, SELECTED_LINE_OUTSIDE_ISP);
+        assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Entry"));
+    }
+    ctl.lock().settings.selected = Some("Exit".into());
+    let error = ctl.build_config("127.0.0.1:19092").err().unwrap();
+    assert_eq!(error, SELECTED_LINE_OUTSIDE_ISP);
+}
+
+
+#[test]
+fn connection_stability_proxy_takeover_finishes_before_stop_restores_user_settings() {
+    use crate::sysproxy::{ProxyState, SysProxy, AUTO_DETECT, DIRECT, PROXY};
+    use std::sync::mpsc;
+
+    struct BlockFirstTakeover {
+        state: Mutex<ProxyState>,
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl crate::sysproxy::ProxyBackend for BlockFirstTakeover {
+        fn read(&self) -> Result<ProxyState, String> { Ok(self.state.lock().unwrap().clone()) }
+        fn write(&self, state: &ProxyState) -> Result<(), String> {
+            if state.flags & PROXY != 0 {
+                self.started.send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            *self.state.lock().unwrap() = state.clone();
+            Ok(())
+        }
+    }
+
+    let d = tmp("reassert-proxy-while-stopping");
+    let (mut ctl, _, _) = mk(&d);
+    let settings = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
+    let (started, seen) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    let sys = Arc::new(BlockFirstTakeover {
+        state: Mutex::new(settings.clone()),
+        started,
+        release: Mutex::new(ready),
+    });
+    let path = d.join("proxy-state.json");
+    ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), path.clone()));
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings { mode: Mode::Proxy, proxy_port: 17890, ..TrafficSettings::default() });
+    }
+    let resume_proxy = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.reassert_system_proxy())
+    };
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let reassert_owns_operation = ctl.connection_ops.try_lock().is_err();
+    let disconnect = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.disconnect())
+    };
+    wait_for("disconnect intent published before proxy IO completes", || ctl.lock().conn == "off");
+    release.send(()).unwrap();
+    resume_proxy.join().unwrap().unwrap();
+    disconnect.join().unwrap();
+    assert!(reassert_owns_operation);
+    assert_eq!(sys.read().unwrap(), settings);
+    assert!(!path.exists());
+}
+
+#[test]
+fn connection_stability_rejects_permanent_selector_error_before_proxy_takeover() {
+    struct RejectSelector {
+        service: RunningSvc,
+        selections: AtomicUsize,
+    }
+    impl CoreBackend for RejectSelector {
+        fn call(&self, req: &Request) -> Result<Response, String> { self.service.call(req) }
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> {
+            self.selections.fetch_add(1, Ordering::SeqCst);
+            Err("http error: clash api HTTP 400".into())
+        }
+        fn install(&self) -> Result<(), String> { self.service.install() }
+    }
+
+    let d = tmp("permanent-selector-error");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RejectSelector { service: RunningSvc::new(&d), selections: AtomicUsize::new(0) });
+    ctl.backend = svc.clone();
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
+    ctl.set_ipv6_probe(|| false);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.set_settings(&json!({"traffic": {"mode": "proxy"}})).unwrap();
+    ctl.select_node(Some("One".into())).unwrap();
+    ctl.connect();
+    wait_for("permanent error settles the connection attempt", || ctl.lock().conn != "connecting");
+
+    let g = ctl.lock();
+    assert_eq!(g.conn, "off");
+    assert_eq!(g.settings.selected.as_deref(), Some("One"));
+    assert!(g.settings.last_connected_line.is_none());
+    assert_eq!(svc.selections.load(Ordering::SeqCst), 1);
+    assert_eq!(svc.service.started.lock().unwrap().len(), 1);
+    assert!(!svc.service.status.lock().unwrap().running);
+    assert!(!ctl.sysproxy.pending());
+}
+
+#[test]
+fn connection_stability_old_probe_cannot_mark_new_tunnel_unprotected() {
+    use std::sync::mpsc;
+
+    struct BlockedStatus {
+        checked: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl CoreBackend for BlockedStatus {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            match req {
+                Request::Ping => Ok(Response::Pong { service_version: "test".into() }),
+                Request::Status => {
+                    self.checked.send(()).unwrap();
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err("old connection status unavailable".into())
+                }
+                _ => Ok(Response::Status(CoreStatus::default())),
+            }
+        }
+        fn install(&self) -> Result<(), String> { Err("no test install".into()) }
+    }
+
+    let d = tmp("status-probe-epoch");
+    let (mut ctl, sink, _) = mk(&d);
+    let (checked, seen) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    ctl.backend = Arc::new(BlockedStatus { checked, release: Mutex::new(done) });
+    ctl.lock().conn = "on".into();
+    let probe = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.probe_service())
+    };
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    ctl.disconnect();
+    {
+        let mut g = ctl.lock();
+        g.gen += 1;
+        g.conn = "on".into();
+        g.disconnect_requested = false;
+    }
+    release.send(()).unwrap();
+    probe.join().unwrap();
+    assert!(!ctl.lock().protection_lost);
+    assert!(sink.toasts.lock().unwrap().is_empty());
+}
+
+
+#[test]
+fn update_retry_caps_automatic_failures_and_manual_check_bypasses_cooldown() {
+    let d = tmp("update-backoff");
+    let (ctl, _, _) = mk(&d);
+    let start = Instant::now();
+    let wall = 1_000_000;
+    let old_success = wall - updater::CHECK_INTERVAL_SECS;
+    {
+        let mut g = ctl.lock();
+        g.settings.last_update_check_at = Some(old_success);
+        g.update.last_checked_at = Some(old_success);
+    }
+    let mut hours = 0;
+    for delay in [1, 2, 4, 8, 16, 24, 24] {
+        let elapsed = Duration::from_secs(hours * 3600);
+        let failure = ctl.check_update_with(false, || (wall + elapsed.as_secs(), start + elapsed), || {
+            Err("release manifest: HTTP status 404".into())
+        }).unwrap();
+        assert_eq!(failure.status, "error");
+        assert_eq!(failure.last_checked_at, Some(old_success));
+
+        hours += delay;
+        let early = Duration::from_secs(hours * 3600 - 1);
+        ctl.check_update_with(false, || (wall + early.as_secs(), start + early), || {
+            panic!("background must honor the current cooldown")
+        }).unwrap();
+    }
+    let early = Duration::from_secs(hours * 3600 - 1);
+    let manual = ctl.check_update_with(true, || (wall + early.as_secs(), start + early), || {
+        Err("transport failed".into())
+    }).unwrap_err();
+    assert_eq!(manual.code, "UPDATE_CHECK_FAILED");
+    assert_eq!(ctl.lock().settings.last_update_check_at, Some(old_success));
+}
+
+#[test]
+fn update_retry_preserves_ready_download_and_success_resets_backoff() {
+    let d = tmp("update-backoff-ready");
+    let (ctl, _, _) = mk(&d);
+    let now = Instant::now();
+    let wall = 1_000_000;
+    let manifest = updater::UpdateManifest {
+        version: "99.0.0".into(), pub_date: String::new(), notes: String::new(),
+        url: "https://example.invalid/ofvpn.exe".into(), mirrors: vec![],
+        sha256: "0".repeat(64), size: 2048, signature: String::new(),
+    };
+    {
+        let mut g = ctl.lock();
+        g.update.status = "downloading".into();
+        g.update.latest_version = Some(manifest.version.clone());
+        g.update.downloaded_bytes = 1024;
+        g.update.total_bytes = manifest.size;
+        g.update.has_badge = true;
+        g.update_manifest = Some(manifest.clone());
+    }
+    let state = ctl.check_update_with(false, || (wall, now), || {
+        assert_eq!(ctl.lock().update.status, "downloading");
+        let mut g = ctl.lock();
+        g.update.status = "ready".into();
+        g.update.downloaded_bytes = manifest.size;
+        g.update.downloaded_path = Some("already-verified.exe".into());
+        Err("Ed25519 signature verification failed".into())
+    }).unwrap();
+    assert_eq!(state.status, "ready");
+    assert_eq!(state.error.as_deref(), Some(user_error::msg("UPDATE_SIG_INVALID")));
+    assert_eq!(state.downloaded_path.as_deref(), Some("already-verified.exe"));
+    assert!(state.has_badge);
+    assert_eq!(state.downloaded_bytes, manifest.size);
+    assert_eq!(state.last_checked_at, None);
+    assert_eq!(ctl.lock().update_manifest.as_ref(), Some(&manifest));
+
+    let current = ctl.lock().update.current_version.clone();
+    let state = ctl.check_update_with(true, || (wall, now), || {
+        Ok(updater::UpdateManifest { version: current, ..manifest })
+    }).unwrap();
+    assert_eq!(state.status, "latest");
+    assert_eq!(state.last_checked_at, Some(wall));
+    assert_eq!(ctl.lock().settings.last_update_check_at, Some(wall));
+    assert!(ctl.lock().update_retry.is_none());
+
+    let next = Duration::from_secs(updater::CHECK_INTERVAL_SECS);
+    ctl.check_update_with(false, || (wall + next.as_secs() - 1, now + next), || {
+        panic!("success still sets the normal daily interval")
+    }).unwrap();
+    ctl.check_update_with(false, || (wall + next.as_secs(), now + next), || {
+        Err("temporary network error".into())
+    }).unwrap();
+    assert_eq!(ctl.lock().update_retry.as_ref().unwrap().delay, Duration::from_secs(3600));
+}
+
+#[test]
+fn update_retry_coalesces_concurrent_checks_while_keeping_ready_visible() {
+    let d = tmp("update-backoff-overlap");
+    let (ctl, _, _) = mk(&d);
+    let now = Instant::now();
+    ctl.lock().update.status = "ready".into();
+    ctl.check_update_with(false, || (1_000_000, now), || {
+        let current = ctl.check_update_with(true, || (1_000_000, now), || {
+            panic!("a manifest request is already running")
+        }).unwrap();
+        assert_eq!(current.status, "ready");
+        Err("temporary network error".into())
+    }).unwrap();
+}
+
+
+
+#[test]
+fn connection_stability_isp_uses_real_base_for_an_own_optimized_node() {
+    let d = tmp("chain-own-optimized");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_ipv6_probe(|| false);
+    let body = format!(
+        "vless://{U}@edge.example.invalid:443?security=tls&type=ws#Already-%E4%BC%98%E9%80%891\n\
+         trojan://dummy@192.0.2.12:443#Chain-Exit"
+    );
+    ctl.secrets.big.set(&key_body(OWN), &Secret::new(body)).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+        g.settings.cf_mode = "all".into();
+        g.settings.cf_ips = vec![CfIp { ip: "104.16.1.1".into(), ms: 20.0, mbps: None }];
+    }
+    ctl.load_cached();
+    ctl.save_isp(IspSettings {
+        enabled: true,
+        exit_kind: "node".into(),
+        exit_node: Some("Chain-Exit".into()),
+        scope: "sources".into(),
+        entry_sources: vec![OWN.into()],
+        ..Default::default()
+    }, None).unwrap();
+
+    let optimized = "Already-优选1-优选1";
+    ctl.select_node(Some(optimized.into())).unwrap();
+    let built = ctl.build_config("127.0.0.1:19092").unwrap();
+    assert_eq!(built.config["outbounds"][built.primary_selector]["default"], optimized);
+    assert_eq!(built.config["route"]["final"], "isp-exit");
+}
+
+#[test]
+fn connection_stability_hy2_unsupported_pin_is_reported_before_dns_without_exposing_names() {
+    let d = tmp("hy2-pin-before-dns");
+    let (mut ctl, _, _) = mk(&d);
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    ctl.set_pin_resolver(Arc::new({
+        let queries = queries.clone();
+        move |host| {
+            queries.lock().unwrap().push(host.to_string());
+            Some("192.0.2.11".parse().unwrap())
+        }
+    }));
+    ctl.set_ipv6_probe(|| false);
+    let pin = "ab".repeat(32);
+    ctl.import(
+        &format!("hysteria2://dummy@private-hy2.example.invalid:443?pinSHA256={pin}#Private-Line"),
+        false,
+        None,
+    ).unwrap();
+    let node = ctl.state().nodes.into_iter().next().unwrap();
+    assert!(node.skipped);
+    let err = ctl.select_node(Some("Private-Line".into())).unwrap_err();
+    assert_eq!(err.code, "HY2_CERT_PIN_UNSUPPORTED");
+
+    ctl.lock().conn = "connecting".into();
+    let check = |selected: Option<String>| {
+        ctl.lock().settings.selected = selected;
+        let error = classify_connection_error(&ctl.start_or_defer_core(0, Reload::Now, None).unwrap_err());
+        assert_eq!(error.code, "HY2_CERT_PIN_UNSUPPORTED");
+        assert!(!error.detail.contains("Private-Line"));
+        assert!(!error.detail.contains("private-hy2"));
+    };
+    check(None);
+    check(Some("Private-Line".into()));
+    assert!(queries.lock().unwrap().is_empty());
+
+    {
+        let mut g = ctl.lock();
+        g.settings.selected = None;
+        g.conn = "off".into();
+    }
+    ctl.import("trojan://dummy@ok.example.invalid:443#Usable-Line", false, None).unwrap();
+    assert_eq!(*queries.lock().unwrap(), ["ok.example.invalid"]);
+    let built = ctl.build_config("127.0.0.1:19092").unwrap();
+    assert!(built.config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "Usable-Line"));
+    assert!(built.warnings.iter().all(|warning| !warning.contains("Private-Line") && !warning.contains("private-hy2")));
+}
+

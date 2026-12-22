@@ -26,9 +26,9 @@ if (typeof document !== 'undefined') {
 }
 
 const own = (id: string, city: string, group: string, ms: number, geo: [number, number]): UiNode =>
-  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', sourceId: 'own', insecure: false, skipped: false, skipReason: null });
+  ({ id, name: `${city} ${group}`, city, group, proto: group === 'Hysteria2' ? 'Hysteria2' : 'VLESS', ms, delayTestFailed: false, hy2BandwidthKey: group === 'Hysteria2' ? id : null, geo, src: 'own', sourceId: 'own', insecure: false, skipped: false, skipReason: null, entryExcluded: false });
 const ext = (id: string, src: string, city: string, proto: string, ms: number, geo: [number, number], insecure = false): UiNode =>
-  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, sourceId: src, insecure, skipped: false, skipReason: null });
+  ({ id, name: city, city: city.replace(/\s+\d+$/, ''), group: proto, proto, ms, delayTestFailed: false, geo, src, sourceId: src, insecure, skipped: false, skipReason: null, entryExcluded: false });
 
 const OWN_NODES: UiNode[] = [
   own('lax-r', '洛杉矶', 'REALITY', 42, [-118.2, 34.0]), own('chi-r', '芝加哥', 'REALITY', 58, [-87.6, 41.9]),
@@ -79,6 +79,7 @@ const makeInitialNodes = (): UiNode[] => {
 };
 const state: AppState = {
   conn: pick('conn', ['off', 'connecting', 'on', 'down'] as const, 'on'),
+  connectionEpoch: 0,
   since: Date.now() - (2 * 3600 + 14 * 60 + 36) * 1000,
   selected: 'lax-r', active: 'lax-r', exitIp: '203.0.113.42',
   nodes: makeInitialNodes(),
@@ -100,13 +101,9 @@ const state: AppState = {
     traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0' },
     dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0', realIpDomains: [] },
     nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
-    uploadBase: q.get('upbase') ?? '',
-    cages: q.get('cages') === '0' ? [] : [
-      { id: 'claude', preset: 'claude', enabled: true, egress: { node: '洛杉矶 REALITY' }, pinnedIp: '203.0.113.42', processBound: q.get('cagebound') !== '0' },
-    ],
-    cagePorts: { claude: 24001 }, cageProbePort: 24002 },
+    uploadBase: q.get('upbase') ?? '' },
   isp: { enabled: q.get('isp') === '1', exitKind: 'server', exitNode: null, scope: 'own', entrySources: [], entryGroup: null, protocol: 'socks', server: q.get('ispempty') === '1' ? '' : '203.0.113.10', port: 1080, username: q.get('ispempty') === '1' ? '' : 'demo-user' },
-  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.5.1',
+  ispHasPassword: true, hasUploadKey: false, service: q.get('service') === 'down' ? 'missing' : 'ok', protectionLost: q.get('protlost') === '1', coreVersion: '1.14.7', pinnedCoreVersion: '1.14.7', appVersion: '0.6.0',
   linkOffer: q.get('link') === '1' ? { host: 'sub.example.com', masked: 'https://sub.example.com/api/••••••••', name: '朋友分享的', own: false } : null,
   dnsFallbackOffer: q.get('dnsfall') === '1' ? { hosts: 3 } : null,
   connStage: '',
@@ -115,12 +112,9 @@ const state: AppState = {
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
   pendingReload: q.get('pendingreload') === '1',
   update: q.get('update') === 'ready'
-    ? { status: 'ready', hasBadge: true, currentVersion: '0.5.1', latestVersion: '0.5.2', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.5.2_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
-    : { status: 'latest', hasBadge: false, currentVersion: '0.5.1', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
+    ? { status: 'ready', hasBadge: true, currentVersion: '0.6.0', latestVersion: '0.6.1', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.6.1_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
+    : { status: 'latest', hasBadge: false, currentVersion: '0.6.0', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
   profiles: [], activeProfile: null,
-  cages: q.get('cages') === '0' ? [] : [
-    { id: 'claude', port: 24001, state: q.get('cagetrip') === '1' ? 'tripped' : 'open', reasonCode: q.get('cagetrip') === '1' ? 'drift' : '', exitIp: q.get('cagetrip') === '1' ? '198.51.100.7' : '203.0.113.42', pinnedIp: '203.0.113.42', egress: '洛杉矶 REALITY', checkedAt: now() - 12, observedHosts: 5, unknownHosts: 1 },
-  ],
   groupStatus: q.get('groupfail') === '1'
     ? [{ id: 'ai', current: '洛杉矶 REALITY', state: 'pending', pendingTo: '东京 Hysteria2', fromIp: '149.28.202.220', toIp: '203.0.113.42' }]
     : [{ id: 'ai', current: '洛杉矶 REALITY', state: 'ok', pendingTo: null, fromIp: null, toIp: null }],
@@ -167,10 +161,15 @@ if (state.sources.length) {
 const syncApplied = () => { state.appliedMode = state.conn === 'on' || state.conn === 'down' ? state.settings.traffic.mode : null; if (!state.appliedMode) state.proxyDrift = false; };
 syncApplied();
 const markSkipped = () => {
+  const { isp } = state;
   for (const n of state.nodes) {
     const s = state.sources.find(x => x.id === n.src);
     n.skipped = n.insecure && !(s?.allowInsecure);
     n.skipReason = n.skipped ? '不校验证书，已跳过' : null;
+    const inScope = isp.scope === 'all' || (isp.scope === 'sources'
+      ? isp.entrySources?.includes(n.sourceId ?? n.src)
+      : n.src === 'own');
+    n.entryExcluded = isp.enabled && (!inScope || (isp.exitKind === 'node' && isp.exitNode === n.id));
   }
 };
 markSkipped();
@@ -290,53 +289,16 @@ const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 /** 连接 page demo data (the real list comes from the core's clash_api). */
 const CLOSED = new Set<string>();
 const MOCK_CONNS: UiConn[] = [
-  { id: 'c0', host: 'api.anthropic.com', dest: 'api.anthropic.com:443', network: 'tcp', kind: 'socks', process: 'chrome.exe',
-    processPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', chain: '洛杉矶 REALITY → cage-out-claude', rule: 'inbound:cage-in-claude', up: 420_000, down: 6_840_000, age: 412,
-    cageId: 'claude', intel: { vendor: 'Anthropic', purpose: 'core', confidence: 'confirmed', mixedUse: false, basisCode: 'officialAiService', verifiedAt: '2026-12' } },
-  { id: 'c0b', host: 'statsig.anthropic.com', dest: 'statsig.anthropic.com:443', network: 'tcp', kind: 'socks', process: 'chrome.exe',
-    processPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', chain: '洛杉矶 REALITY → cage-out-claude', rule: 'inbound:cage-in-claude', up: 18_400, down: 24_100, age: 95,
-    cageId: 'claude', intel: { vendor: 'Anthropic / Statsig', purpose: 'telemetry', confidence: 'confirmed', mixedUse: true, basisCode: 'officialTelemetryEndpoint', verifiedAt: '2026-12' } },
-  { id: 'c0c', host: 'edge-sync.example-plugin.invalid', dest: 'edge-sync.example-plugin.invalid:443', network: 'tcp', kind: 'socks', process: 'chrome.exe',
-    processPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', chain: '洛杉矶 REALITY → cage-out-claude', rule: 'inbound:cage-in-claude', up: 6_400, down: 9_200, age: 18,
-    cageId: 'claude', intel: { vendor: '', purpose: 'unknown', confidence: 'unknown', mixedUse: false, basisCode: 'unclassifiedHost', verifiedAt: '' } },
   { id: 'c1', host: 'www.youtube.com', dest: 'www.youtube.com:443', network: 'tcp', kind: 'tun', process: 'chrome.exe',
-    processPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', chain: '美国-优选1 → auto → proxy', rule: 'final', up: 1_240_000, down: 18_400_000, age: 942,
-    cageId: null, intel: { vendor: '', purpose: 'unknown', confidence: 'unknown', mixedUse: false, basisCode: 'unclassifiedHost', verifiedAt: '' } },
+    processPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', chain: '美国-优选1 → auto → proxy', rule: 'final', up: 1_240_000, down: 18_400_000, age: 942 },
   { id: 'c2', host: 'api.github.com', dest: 'api.github.com:443', network: 'tcp', kind: 'tun', process: 'Code.exe',
-    processPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe', chain: '日本-东京 → auto → proxy', rule: 'final', up: 86_000, down: 2_310_000, age: 213,
-    cageId: null, intel: { vendor: 'GitHub', purpose: 'infrastructure', confidence: 'likely', mixedUse: true, basisCode: 'codeAndUpdates', verifiedAt: '2026-12' } },
+    processPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe', chain: '日本-东京 → auto → proxy', rule: 'final', up: 86_000, down: 2_310_000, age: 213 },
   { id: 'c3', host: '223.5.5.5', dest: '223.5.5.5:443', network: 'udp', kind: 'tun', process: 'svchost.exe',
-    processPath: 'C:\\Windows\\System32\\svchost.exe', chain: 'direct', rule: 'geoip-cn', up: 4_200, down: 9_800, age: 38,
-    cageId: null, intel: { vendor: '', purpose: 'unknown', confidence: 'unknown', mixedUse: false, basisCode: 'ipLiteral', verifiedAt: '' } },
+    processPath: 'C:\\Windows\\System32\\svchost.exe', chain: 'direct', rule: 'geoip-cn', up: 4_200, down: 9_800, age: 38 },
   { id: 'c4', host: 'cdn.example.invalid', dest: 'cdn.example.invalid:443', network: 'tcp', kind: 'http', process: 'msedge.exe',
-    processPath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', chain: '新加坡 → auto → proxy', rule: 'final', up: 320_000, down: 5_120_000, age: 77,
-    cageId: null, intel: { vendor: '', purpose: 'unknown', confidence: 'unknown', mixedUse: false, basisCode: 'unclassifiedHost', verifiedAt: '' } },
+    processPath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', chain: '新加坡 → auto → proxy', rule: 'final', up: 320_000, down: 5_120_000, age: 77 },
 ];
 function mockConns(): UiConn[] { return MOCK_CONNS.filter(c => !CLOSED.has(c.id)).map(c => ({ ...c })); }
-
-/** Mock 笼内存流量观测表（支持 ack 与 clear 交互预览）。 */
-const mockCageHosts = new Map<string, import('./types').UiObservedHost[]>([
-  ['claude', [
-    { host: 'edge-sync.example-plugin.invalid', firstSeen: now() - 90, lastSeen: now() - 8, hits: 2, upload: 6_400, download: 9_200, processes: ['chrome.exe'], acknowledged: false,
-      intel: { vendor: '', purpose: 'unknown', confidence: 'unknown', mixedUse: false, basisCode: 'unclassifiedHost', verifiedAt: '' } },
-    { host: 'api.anthropic.com', firstSeen: now() - 600, lastSeen: now() - 2, hits: 14, upload: 420_000, download: 6_840_000, processes: ['chrome.exe'], acknowledged: false,
-      intel: { vendor: 'Anthropic', purpose: 'core', confidence: 'confirmed', mixedUse: false, basisCode: 'officialAiService', verifiedAt: '2026-12' } },
-    { host: 'statsig.anthropic.com', firstSeen: now() - 520, lastSeen: now() - 15, hits: 4, upload: 18_400, download: 24_100, processes: ['chrome.exe'], acknowledged: false,
-      intel: { vendor: 'Anthropic / Statsig', purpose: 'telemetry', confidence: 'confirmed', mixedUse: true, basisCode: 'officialTelemetryEndpoint', verifiedAt: '2026-12' } },
-    { host: 'o123.ingest.sentry.io', firstSeen: now() - 480, lastSeen: now() - 60, hits: 1, upload: 4_100, download: 1_200, processes: ['chrome.exe'], acknowledged: false,
-      intel: { vendor: 'Sentry', purpose: 'errorReporting', confidence: 'confirmed', mixedUse: false, basisCode: 'knownErrorReporting', verifiedAt: '2026-12' } },
-    { host: 'challenges.cloudflare.com', firstSeen: now() - 590, lastSeen: now() - 300, hits: 2, upload: 12_000, download: 94_000, processes: ['chrome.exe'], acknowledged: false,
-      intel: { vendor: 'Cloudflare', purpose: 'infrastructure', confidence: 'confirmed', mixedUse: false, basisCode: 'securityChallenge', verifiedAt: '2026-12' } },
-  ]],
-]);
-const syncMockCageCounts = (id: string) => {
-  const hosts = mockCageHosts.get(id) ?? [];
-  const rt = state.cages.find(c => c.id === id);
-  if (rt) {
-    rt.observedHosts = hosts.length;
-    rt.unknownHosts = hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length;
-  }
-};
 
 /** 日志 page demo data (the real tail comes from the service). */
 const LOG_PATH = 'C:\\Program Files\\ofVPN\\core-data\\service.log';
@@ -403,7 +365,7 @@ export const api: Api = {
       skipped: pv.skipped.length, skippedLabels: pv.skipped, updatedAt: now(), userinfo: null, enabled: true, auto: ownSrc, allowInsecure: false, insecureCount: pv.insecure, lastError: null });
     if (ownSrc && !state.nodes.some(n => n.src === 'own')) state.nodes.unshift(...OWN_NODES);
     state.sources.sort((a, b) => Number(b.own) - Number(a.own));
-    push();
+    markSkipped(); push();
     return pv;
   },
   refreshSources: async id => { await wait(500); state.sources.forEach(s => { if (!id || s.id === id) s.updatedAt = now(); }); push(); },
@@ -454,7 +416,12 @@ export const api: Api = {
   revealSource: async id => { const s = state.sources.find(x => x.id === id); if (!s || !s.own) throw { code: 'NOT_SELF_SOURCE', msg: '不是自建订阅' }; return 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9'; },
   copySourceUrl: async () => {},
   clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
-  selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },
+  selectNode: async id => {
+    const n = state.nodes.find(x => x.id === id);
+    if (n?.skipped) throw new Error(n.skipReason ?? '已跳过');
+    if (n?.entryExcluded) throw { code: 'ISP_ENTRY_EXCLUDED', msg: '这条线路不在当前链式代理的入口范围内' };
+    state.selected = id; state.active = id; push();
+  },
   connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
   disconnect: async () => { state.conn = 'off'; state.since = null; state.pendingReload = false; syncApplied(); push(); },
   applyPendingReload: async () => { state.pendingReload = false; push(); },
@@ -468,7 +435,7 @@ export const api: Api = {
     const set = setNames;
 
     const targets = state.nodes.filter(n => {
-      if (n.skipped) return false;
+      if (n.skipped || n.entryExcluded) return false;
       if (id === undefined || n.id === id || n.name === id) return true;
       if (groupBase !== null && (n.id === groupBase || n.name === groupBase || n.optimizedBase === groupBase)) return true;
       if (set !== null && (set.includes(n.id) || set.includes(n.name) || (n.optimizedBase != null && set.includes(n.optimizedBase)))) return true;
@@ -486,7 +453,7 @@ export const api: Api = {
         toast({ title: '线路测速已停止', description: '已保留完成的延迟结果', tone: 'warn' });
         return;
       }
-      if (state.nodes.includes(n) && !n.skipped) {
+      if (state.nodes.includes(n) && !n.skipped && !n.entryExcluded) {
         const failMode = q.get('nodefail');
         const failedNow = failMode === n.id || failMode === `google:${n.id}`;
         n.ms = failedNow ? null : Math.max(1, (n.ms ?? 40) + 4);
@@ -517,84 +484,6 @@ export const api: Api = {
     state.tested = state.nodes.map(n => n.id);
     state.test = 'done'; state.cfTestedAt = now(); push();
     toast({ title: '优选 IP 已更新', description: '仅测 Cloudflare 官方 IP 段，保留前 5 个', tone: 'ok' });
-  },
-  launchCaged: async (id, spec) => {
-    const cage = state.cages.find(c => c.id === id);
-    const port = cage?.port ?? 24001;
-    return { program: spec.browser === 'edge' ? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' : 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', args: [`--proxy-server=socks5://127.0.0.1:${port}`, '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', ...(spec.url ? [spec.url] : [])], env: [], port };
-  },
-  getCageTelemetry: async id => {
-    const cfg = (state.settings.cages ?? []).find(c => c.id === id);
-    if (!cfg) throw { code: 'NO_SUCH_CAGE', msg: '找不到此隔离环境，请刷新后重试' };
-    const rt = state.cages.find(c => c.id === id);
-    const hosts = (mockCageHosts.get(id) ?? []).map(h => ({ ...h, intel: { ...h.intel }, processes: [...h.processes] }));
-    const summary = {
-      total: hosts.length,
-      core: hosts.filter(h => h.intel.purpose === 'core').length,
-      telemetry: hosts.filter(h => h.intel.purpose === 'telemetry').length,
-      errorReporting: hosts.filter(h => h.intel.purpose === 'errorReporting').length,
-      infrastructure: hosts.filter(h => h.intel.purpose === 'infrastructure').length,
-      unknown: hosts.filter(h => h.intel.purpose === 'unknown').length,
-      unackedUnknown: hosts.filter(h => h.intel.purpose === 'unknown' && !h.acknowledged).length,
-    };
-    const connected = state.conn === 'on' || state.conn === 'down';
-    const wfpProtected = connected && state.service === 'ok' && !state.protectionLost && state.settings.traffic.mode !== 'proxy';
-    const diagnostics = [
-      {
-        check: 'exitPin',
-        status: !cfg.enabled ? 'unverified' : !connected ? 'unverified' : rt?.state === 'open' ? 'ok' : rt?.state === 'tripped' ? 'warn' : 'unverified',
-        detailCode: !cfg.enabled ? 'cages.diag.exitDisabled' : !connected ? 'cages.diag.exitNotConnected' : rt?.state === 'open' ? 'cages.diag.exitPinnedOk' : rt?.reasonCode === 'drift' ? 'cages.diag.exitDrifted' : 'cages.diag.exitWaitingProbe',
-        params: { ...(cfg.pinnedIp ? { pinned: cfg.pinnedIp } : {}), ...(rt?.exitIp ? { ip: rt.exitIp } : {}) },
-      },
-      {
-        check: 'processBinding',
-        status: !cfg.processBound ? 'warn' : connected && wfpProtected ? 'ok' : 'unverified',
-        detailCode: !cfg.processBound ? 'cages.diag.bindOff' : connected && wfpProtected ? 'cages.diag.bindActive' : 'cages.diag.bindWaiting',
-        params: {},
-      },
-      {
-        check: 'leakGuard',
-        status: !connected ? 'unverified' : wfpProtected ? 'ok' : 'warn',
-        detailCode: !connected ? 'cages.diag.leakNotConnected' : wfpProtected ? 'cages.diag.leakActive' : 'cages.diag.leakNoWfp',
-        params: {},
-      },
-      {
-        check: 'unknownTraffic',
-        status: summary.unackedUnknown > 0 ? 'warn' : summary.total > 0 ? 'ok' : 'unverified',
-        detailCode: summary.unackedUnknown > 0 ? 'cages.diag.unknownFound' : summary.total > 0 ? 'cages.diag.unknownClean' : 'cages.diag.unknownNone',
-        params: { n: String(summary.unackedUnknown), total: String(summary.total) },
-      },
-      { check: 'clientFingerprint', status: 'unknown', detailCode: 'cages.diag.fingerprintUnknown', params: {} },
-    ];
-    const privacyGuide = cfg.preset === 'claude' ? [
-      { id: 'claude-disable-telemetry', setting: 'DISABLE_TELEMETRY=1', purpose: 'telemetry' as const, descCode: 'privacy.claude.telemetryDesc', impactCode: 'privacy.claude.telemetryImpact', envSnippet: "$env:DISABLE_TELEMETRY='1'" },
-      { id: 'claude-disable-error-reporting', setting: 'DISABLE_ERROR_REPORTING=1', purpose: 'errorReporting' as const, descCode: 'privacy.claude.errorDesc', impactCode: 'privacy.claude.errorImpact', envSnippet: "$env:DISABLE_ERROR_REPORTING='1'" },
-      { id: 'claude-disable-nonessential', setting: 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1', purpose: 'telemetry' as const, descCode: 'privacy.claude.nonessentialDesc', impactCode: 'privacy.claude.nonessentialImpact', envSnippet: "$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'" },
-      { id: 'claude-web-privacy', setting: 'claude.ai → Settings → Privacy', purpose: 'core' as const, descCode: 'privacy.claude.webDesc', impactCode: 'privacy.claude.webImpact', envSnippet: null },
-    ] : [];
-    return {
-      cageId: id,
-      preset: cfg.preset,
-      generatedAt: now(),
-      summary,
-      hosts,
-      diagnostics,
-      privacyGuide,
-      redactedReport: { schema: 'ofvpn-cage-diagnostics-v1', cageId: id, summary, diagnostics: diagnostics.map(d => ({ check: d.check, status: d.status })) },
-    };
-  },
-  ackCageHost: async (id, host) => {
-    const list = mockCageHosts.get(id);
-    if (list) {
-      for (const h of list) if (h.host === host) h.acknowledged = true;
-      syncMockCageCounts(id);
-      push();
-    }
-  },
-  clearCageTelemetry: async id => {
-    mockCageHosts.set(id, []);
-    syncMockCageCounts(id);
-    push();
   },
   setSettings: async p => {
     // same contract as the real backend: whole table validated, stored normalized, errors in Chinese
@@ -685,7 +574,17 @@ export const api: Api = {
     push();
     return { sources: state.sources.length, profiles: state.profiles.length, restoredSecrets: 0, missingUrls: 0 };
   },
-  saveIsp: async (isp, pw) => { state.isp = isp; if (pw) state.ispHasPassword = true; push(); },
+  saveIsp: async (isp, pw) => {
+    state.isp = isp;
+    if (pw) state.ispHasPassword = true;
+    markSkipped();
+    if (state.conn === 'on' || state.conn === 'down') state.connectionEpoch++;
+    if (state.nodes.some(n => n.id === state.selected && n.entryExcluded)) {
+      state.selected = null;
+      state.active = state.nodes.find(n => !n.entryExcluded && !n.skipped && !n.insecure)?.id ?? null;
+    }
+    push();
+  },
   saveUploadKey: async k => { state.hasUploadKey = !!k; push(); },
   resetConfig: async () => { push(); },
   clearLocalData: async () => { state.sources = []; state.nodes = []; push(); },

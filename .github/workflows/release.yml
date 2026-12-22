@@ -94,9 +94,8 @@ jobs:
         run: npm ci
 
       - name: Build ofvpn-service
-        # NSIS starts this standalone binary before the UI on a fresh Windows
-        # install. Do not assume the VC++ Redistributable is installed.
         env:
+          # The service must load on Windows without the VC++ Redistributable installed.
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
 

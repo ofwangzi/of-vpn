@@ -34,10 +34,6 @@ const COMMANDS: &[&str] = &[
     "run_test",
     "test_nodes",
     "set_settings",
-    "launch_caged",
-    "get_cage_telemetry",
-    "ack_cage_host",
-    "clear_cage_telemetry",
     "save_isp",
     "save_upload_key",
     "reset_config",
@@ -68,8 +64,10 @@ const COMMANDS: &[&str] = &[
 
 fn main() {
     // Every app command must be granted explicitly in capabilities/ (no implicit allow-all).
-    tauri_build::try_build(
-        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
-    )
-    .expect("tauri-build");
+    let attributes = tauri_build::Attributes::new()
+        .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS))
+        .windows_attributes(
+            tauri_build::WindowsAttributes::new().app_manifest(include_str!("windows/app.manifest")),
+        );
+    tauri_build::try_build(attributes).expect("tauri-build");
 }

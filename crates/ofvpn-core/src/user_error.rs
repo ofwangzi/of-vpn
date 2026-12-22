@@ -122,7 +122,11 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "SETTINGS_CORRUPT", msg: "设置文件损坏了，请在设置里『恢复默认设置』" },
     ErrorSpec { code: "SETTINGS_NOT_APPLIED", msg: "刚才的修改没有生效" },
     ErrorSpec { code: "SETTINGS_KEPT_PREVIOUS", msg: "刚才的修改没有生效，之前的配置正在运行" },
-    ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书已更新，请刷新订阅" },
+    ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书指纹不匹配。请刷新订阅或联系提供方。" },
+    ErrorSpec {
+        code: "HY2_CERT_PIN_UNSUPPORTED",
+        msg: "当前内核不支持 Hysteria2 证书固定。请选择提供方支持公钥固定的线路或换用其他线路，并保留证书校验。",
+    },
     ErrorSpec { code: LINES_SKIPPED, msg: "有 N 条线路这次用不了，已略过" },
     ErrorSpec { code: "NO_SUCH_LINE", msg: "没有这条线路" },
     ErrorSpec {
@@ -146,6 +150,10 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "ISP_EXIT_NODE_MISSING", msg: "请先选择一条订阅线路作为链式出口" },
     ErrorSpec { code: "ISP_EXIT_NODE_UNAVAILABLE", msg: "所选出口线路不存在或所属订阅已停用" },
     ErrorSpec { code: "ISP_ENTRY_GROUP_MISSING", msg: "所选入口策略组不存在" },
+    ErrorSpec { code: "ISP_ENTRY_EXCLUDED", msg: "这条线路不在当前链式代理的入口范围内" },
+    ErrorSpec { code: "ISP_PASSWORD_READ_FAILED", msg: "无法读取固定出口密码，请重新保存密码后重试" },
+    ErrorSpec { code: "ISP_AUTH_FAILED", msg: "固定出口拒绝了 SOCKS5 认证，请核对用户名和密码" },
+    ErrorSpec { code: "ISP_ROUTE_FAILED", msg: "固定出口连接异常，请检查入口线路和出口服务" },
     ErrorSpec { code: "ISP_SCOPE_NO_OWN", msg: "当前没有已启用的自建订阅，请将作用范围切换为「指定订阅」或「全部线路」" },
     ErrorSpec { code: "ISP_SCOPE_NO_SOURCES", msg: "请至少选择一个已启用的入口订阅来源" },
     ErrorSpec { code: "ISP_SCOPE_NO_ENABLED", msg: "请先导入并启用至少一个订阅来源" },
@@ -153,10 +161,12 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "NODE_UNAVAILABLE", msg: "这条线路不存在或当前不可用，请刷新线路列表" },
     ErrorSpec { code: "CF_EMPTY", msg: "没有测到能用的地址，请检查网络后再试" },
     ErrorSpec { code: "SWITCH_FAILED", msg: "没能换到这条线路，它这次用不了" },
+    ErrorSpec { code: "PROBE_FAILED", msg: "连接体检失败，请稍后重试" },
     ErrorSpec { code: "NOT_CONNECTED", msg: "还没有连接。连接后才能看这台电脑上的连接" },
     ErrorSpec { code: "PROFILE_NAME", msg: "方案名字不能为空，也不要超过 40 个字" },
     ErrorSpec { code: "NO_SUCH_PROFILE", msg: "没有这个方案" },
     ErrorSpec { code: "BACKUP_INVALID", msg: "这个备份文件读不了" },
+    ErrorSpec { code: "BACKUP_CREDENTIAL_READ", msg: "无法读取本机凭据，已取消操作，请重试" },
     ErrorSpec { code: "NO_LINK", msg: "这个链接已经处理过了" },
     ErrorSpec { code: "IMPORT_TOO_LARGE", msg: "这个订阅太大了（超过 4 MB），请用订阅链接而不是整份内容" },
     ErrorSpec { code: "BACKUP_WRITE", msg: "备份没能写到磁盘，请检查磁盘空间" },
@@ -167,8 +177,6 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "UPDATE_DISCONNECT_FAILED", msg: "安装更新前无法自动断开当前连接，请先手动断开再重试" },
     ErrorSpec { code: "UPDATE_INSTALL_FAILED", msg: "没能启动安装程序，请前往发布页手动下载安装" },
     ErrorSpec { code: "OPEN_URL_FAILED", msg: "无法打开浏览器链接，请稍后再试" },
-    ErrorSpec { code: "CAGE_LAUNCH_FAILED", msg: "未能从隔离环境启动应用，请确认环境可用且浏览器或程序已安装" },
-    ErrorSpec { code: "NO_SUCH_CAGE", msg: "找不到此隔离环境，请刷新后重试" },
     ErrorSpec { code: "UNKNOWN", msg: "出了点问题，请再试一次" },
 ];
 
@@ -228,13 +236,32 @@ pub fn lines_skipped(n: usize) -> UserError {
     UserError { code: spec.code, msg: spec.msg.replace('N', &n.to_string()), detail: format!("skipped {n}") }
 }
 
-/// True when a sing-box log line is a Hysteria2 SPKI pin mismatch.
-/// Callers must not suggest turning certificate checks off.
+/// True when a sing-box log line reports a Hysteria2 certificate or public-key pin mismatch.
 pub fn is_hy2_pin_mismatch(raw: &str) -> bool {
     let l = raw.to_ascii_lowercase();
     l.contains("certificate public key sha256 mismatch")
         || l.contains("certificate_public_key_sha256 mismatch")
+        || l.contains("certificate sha256 mismatch")
+        || l.contains("certificate_sha256 mismatch")
         || (l.contains("public key") && l.contains("sha256") && l.contains("mismatch"))
+}
+
+fn is_hy2_cert_pin_unsupported(l: &str) -> bool {
+    l.contains("certificate pinning needs sing-box")
+}
+
+fn is_node_connection_error(l: &str) -> bool {
+    l.contains("connection refused")
+        || l.contains("i/o timeout")
+        || l.contains("timed out")
+        || l.contains("no route to host")
+        || l.contains("tls handshake")
+}
+
+/// Only the reserved fixed exit. A subscription's own SOCKS node has different credentials.
+pub fn is_isp_auth_failed(raw: &str) -> bool {
+    raw == "ISP_AUTH_FAILED"
+        || raw.contains("outbound/socks[isp-exit]: socks5: incorrect user name or password")
 }
 
 /// Text for a failed `ofvpn-service install` (raw detail; classified by [`classify`]).
@@ -268,6 +295,9 @@ pub fn classify_core(raw: &str) -> UserError {
 fn classify_kind(raw: &str, kind: Kind) -> UserError {
     let s = raw.trim();
     let l = s.to_ascii_lowercase();
+    if kind == Kind::Core && is_isp_auth_failed(s) {
+        return UserError::from_code("ISP_AUTH_FAILED", "ISP_AUTH_FAILED");
+    }
     if let Some(spec) = ERRORS.iter().find(|e| e.msg == s) {
         return UserError { code: spec.code, msg: spec.msg.to_string(), detail: s.to_string() };
     }
@@ -275,12 +305,20 @@ fn classify_kind(raw: &str, kind: Kind) -> UserError {
         return UserError { code: LINES_SKIPPED, msg: s.to_string(), detail: s.to_string() };
     }
     let code = pick_code(&l, kind);
-    UserError::from_code(code, s.to_string())
+    let detail = match code {
+        "HY2_PIN_MISMATCH" => "Hysteria2 certificate pin mismatch",
+        "HY2_CERT_PIN_UNSUPPORTED" => "Hysteria2 certificate pinning is unsupported by this sing-box version",
+        _ => s,
+    };
+    UserError::from_code(code, detail)
 }
 
 fn pick_code(l: &str, kind: Kind) -> &'static str {
     if is_hy2_pin_mismatch(l) {
         return "HY2_PIN_MISMATCH";
+    }
+    if is_hy2_cert_pin_unsupported(l) {
+        return "HY2_CERT_PIN_UNSUPPORTED";
     }
     if l.contains("真实 ip 域名") {
         return "REAL_IP_DOMAINS_INVALID";
@@ -414,12 +452,7 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
         {
             return "NODE_AUTH_FAILED";
         }
-        if l.contains("connection refused")
-            || l.contains("i/o timeout")
-            || l.contains("timed out")
-            || l.contains("no route to host")
-            || l.contains("tls handshake")
-        {
+        if is_node_connection_error(l) {
             return "NODE_UNREACHABLE";
         }
     }
@@ -500,13 +533,19 @@ fn http_status(l: &str) -> Option<(u16, bool)> {
 pub fn warning_bucket(warning: &str) -> &'static str {
     let l = warning.to_ascii_lowercase();
     if is_hy2_pin_mismatch(&l) {
-        "线路证书已更新"
+        "线路证书指纹不匹配"
+    } else if is_hy2_cert_pin_unsupported(&l) {
+        "当前内核不支持 Hysteria2 证书固定"
+    } else if l.contains("excluded by isp/chain entry scope") {
+        "不在链式代理入口范围内"
     } else if l.contains("insecure") || l.contains("certificate verification") {
         "不安全的线路"
     } else if l.contains("pin") || l.contains("certificate") || l.contains("1.15") {
         "无法确认服务器身份"
     } else if l.contains("foreign encrypted dns") {
         "境外加密 DNS 解析失败"
+    } else if is_node_connection_error(&l) {
+        "线路网络连接失败"
     } else if l.contains("reserved") || l.contains("duplicate") {
         "名称不可用"
     } else if l.contains("isp") {
@@ -545,8 +584,29 @@ mod tests {
         }
         assert!(get("UNKNOWN").is_some());
         assert_eq!(msg("SUB_TOKEN_INVALID"), "订阅已失效，请联系订阅提供方");
-        assert_eq!(msg("HY2_PIN_MISMATCH"), "线路证书已更新，请刷新订阅");
+        assert_eq!(msg("HY2_PIN_MISMATCH"), "线路证书指纹不匹配。请刷新订阅或联系提供方。");
         assert!(msg("PROTECTION_PAUSED").contains("点「断开」"));
+    }
+
+    #[test]
+    fn tells_hy2_pin_failures_apart_from_network_and_binary_errors() {
+        let unsupported = "node 'private-line': skipped: Hysteria2 certificate pinning needs sing-box >= 1.15.0, core is 1.14.10";
+        let mismatch = "tls handshake on private-line: certificate_sha256 mismatch";
+        let public_key_mismatch = "tls handshake on private-line: certificate_public_key_sha256 mismatch";
+        assert_eq!(warning_bucket(unsupported), "当前内核不支持 Hysteria2 证书固定");
+        assert_eq!(warning_bucket("dial tcp: i/o timeout"), "线路网络连接失败");
+        for error in [mismatch, public_key_mismatch] {
+            assert_eq!(warning_bucket(error), "线路证书指纹不匹配");
+            assert_eq!(classify_core(error).code, "HY2_PIN_MISMATCH");
+        }
+        assert_eq!(classify_core("dial tcp: i/o timeout").code, "NODE_UNREACHABLE");
+        assert_eq!(classify_core("sing-box binary sha256 mismatch").code, "CORE_HASH_MISMATCH");
+        let result = classify_core(unsupported);
+        assert_eq!(result.code, "HY2_CERT_PIN_UNSUPPORTED");
+        assert!(result.msg.contains("公钥固定") && result.msg.contains("保留证书校验"));
+        for error in [unsupported, mismatch, public_key_mismatch] {
+            assert!(!classify_core(error).detail.contains("private-line"));
+        }
     }
 
     #[test]
@@ -580,7 +640,7 @@ mod tests {
         assert_eq!(classify("invalid input: no node is eligible for automatic selection").code, "NO_AUTO_LINE");
         assert_eq!(
             classify("unsupported: certificate pinning needs sing-box >= 1.15.0, core is 1.14.4").code,
-            "CORE_TOO_OLD"
+            "HY2_CERT_PIN_UNSUPPORTED"
         );
         assert_eq!(classify("断网保护检查未通过：strict_route").code, "KILLSWITCH_AUDIT");
         assert_eq!(classify("kill-switch audit failed: no tun inbound").code, "KILLSWITCH_AUDIT");
@@ -629,12 +689,18 @@ mod tests {
         assert_eq!(skip.code, "LINES_SKIPPED");
         assert_eq!(skip.msg, "有 3 条线路这次用不了，已略过");
         assert_eq!(warning_bucket("node 'a': skipped: certificate verification disabled (insecure)"), "不安全的线路");
+        assert_eq!(warning_bucket("node 'a': skipped: excluded by ISP/chain entry scope"), "不在链式代理入口范围内");
+        assert_eq!(warning_bucket("node 'a': unsupported: certificate pinning needs sing-box >= 1.15.0"), "当前内核不支持 Hysteria2 证书固定");
         assert_eq!(
             warning_bucket("node 'a': skipped: ISP exit only chains through own nodes"),
             "固定出口只能走自己的线路"
         );
         assert_eq!(classify("无法通过境外加密 DNS 解析节点地址").code, "NODE_DNS_FAILED");
         assert_eq!(classify_core("inbound authentication failed").code, "NODE_AUTH_FAILED");
+        let auth = classify_core("private.example using outbound/socks[isp-exit]: socks5: incorrect user name or password");
+        assert_eq!(auth.code, "ISP_AUTH_FAILED");
+        assert!(!auth.detail.contains("private.example"));
+        assert!(!is_isp_auth_failed("outbound/socks[other]: socks5: incorrect user name or password"));
         assert_eq!(classify_core("dial tcp: i/o timeout").code, "NODE_UNREACHABLE");
         assert_eq!(
             msg("SUB_PROXY_UNAVAILABLE"),
