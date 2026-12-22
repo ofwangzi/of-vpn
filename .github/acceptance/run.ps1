@@ -21,6 +21,7 @@ $StartMenu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\ofVPN.lnk"
 $Desktop = "$env:PUBLIC\Desktop\ofVPN.lnk"
 $FakeBody = 'vless://00000000-0000-4000-8000-000000000001@192.0.2.10:443?encryption=none&security=tls&sni=node.example.invalid&type=tcp#AcceptanceNode'
 $FakeUrl = 'https://sub.example.invalid/acceptance?token=fake-token'
+if (-not (Test-Path $RunKey)) { New-Item $RunKey -Force | Out-Null }
 $Results = [System.Collections.Generic.List[object]]::new()
 $script:Shot = 0
 
