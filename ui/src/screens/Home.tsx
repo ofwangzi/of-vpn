@@ -7,6 +7,7 @@ import { Glass } from '../ui/Glass';
 import { computeCapsuleMetrics } from '../ui/capsuleOptics';
 import { useApp, useSpeed } from '../store';
 import { ConnButton, ConnStatus, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
+import { downState } from './downNotice';
 import { lineTail } from '../ui/lineTail';
 import { OrbBubble, OrbLive } from '../ui/OfOrb';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
@@ -18,6 +19,7 @@ const HERO_H = 188;
 const MAP_TOP = 6;
 const CAPSULE_H = 74;
 const CAPSULE_BOTTOM = 12;
+const HERO_DOWN = { protected: 'home.heroDown', proxy: 'home.heroDownProxy', lost: 'home.heroDownLost' } as const;
 
 function useWidth<T extends HTMLElement>() {
   const ref = useRef<T>(null);
@@ -188,6 +190,7 @@ export default function Home() {
   const {
     conn, node, nodes, extNodes, selectedId, autoMode, setNodeId, setPage, openNodes, openSettings,
     t, test, tested, sources, traffic, routing, cfIps, cfLines, cfTestedAt, stats, loadStats, service, locale, tr,
+    appliedMode, protectionLost,
   } = useApp();
   const speed = useSpeed();
   const live = conn === 'on';
@@ -232,7 +235,7 @@ export default function Home() {
     : conn === 'connecting'
       ? tr('home.heroConnecting')
       : conn === 'down'
-        ? tr('home.heroDown')
+        ? tr(HERO_DOWN[downState(appliedMode, protectionLost)])
         : autoMode ? tr('home.heroIdleAuto') : tr('home.heroIdleManual', { name: manualFullName });
 
   useEffect(() => { if (conn === 'on') loadStats(); }, [conn, loadStats]);
@@ -262,7 +265,7 @@ export default function Home() {
   const ruleCount = routing.rules.filter(r => r.enabled).length;
 
   return (
-    <div className="page-grid h-full min-h-0">
+    <div className="page-grid min-h-full">
       <h1 className="sr-only">{tr('nav.home')}</h1>
       <Hero subtitle={heroSubtitle} />
       <ProtectionBanner />
@@ -283,7 +286,7 @@ export default function Home() {
       )}
 
       {/* 四格实时指标：连接前后结构稳定不跳动，数字与单位保持 4px 呼吸间距 */}
-      <div className={`card grid shrink-0 grid-cols-2 divide-x divide-[var(--line)] transition-opacity duration-200 sm:grid-cols-4 ${live ? 'opacity-100' : 'opacity-65'}`}>
+      <div className={`card grid shrink-0 grid-cols-2 divide-x divide-[var(--line)] transition-opacity duration-200 sm:grid-cols-[1fr_1.4fr_1fr_1fr] ${live ? 'opacity-100' : 'opacity-65'}`}>
         <Metric label={tr('home.metricLatency')}>{live && node.ms != null && node.ms > 0
           ? <span className="inline-flex items-baseline gap-[4px]" style={{ color: t.ok }}>
               <Counter value={node.ms} decimals={0} minDigits={2} {...counterProps} />
@@ -312,10 +315,11 @@ export default function Home() {
           : <span className="text-[var(--muted)]">—</span>}</Metric>
       </div>
 
-      <div className="grid-2-sym min-h-0 flex-1">
+      {/* 右列内容决定这一行的最小高度；窗口太矮时整页滚动，不压扁卡片 */}
+      <div className="grid-2-sym flex-[1_0_auto]">
         <Section title={tr('home.quickSwitch')} actions={<LinkButton onClick={() => openNodes('lines')}>{tr('home.manageAllLines')}</LinkButton>}
           className="flex min-h-0 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
-          <div data-testid="home-quick" className="@container/quick scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
+          <div data-testid="home-quick" className="@container/quick scroll-thin flex min-h-[176px] flex-[1_1_0px] flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
             <button type="button" onClick={() => setNodeId(AUTO_ID)} data-testid="home-auto"
               className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
               <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
@@ -352,16 +356,16 @@ export default function Home() {
           )}
         </Section>
 
-        <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
+        <div className="flex flex-col gap-[var(--sp-4)]">
           <Health />
 
-          <Section title={tr('home.overviewTitle')} className="flex min-h-0 flex-1 flex-col">
+          <Section title={tr('home.overviewTitle')} className="flex flex-[1_0_auto] flex-col">
             <div className="row">
               <div className="min-w-0">
                 <div className="row-label">{tr('home.takeoverMode')}</div>
                 <div className="row-hint">{tr('home.takeoverHint', { mode: modeLabel, count: ruleCount })}</div>
               </div>
-              <LinkButton onClick={() => setPage('network')}>{tr('home.change')}</LinkButton>
+              <LinkButton onClick={() => openSettings('network')}>{tr('home.change')}</LinkButton>
             </div>
             <div className="row">
               <div className="min-w-0">

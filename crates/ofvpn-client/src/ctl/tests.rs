@@ -4989,3 +4989,183 @@ fn connection_stability_hy2_unsupported_pin_is_reported_before_dns_without_expos
     assert!(built.warnings.iter().all(|warning| !warning.contains("Private-Line") && !warning.contains("private-hy2")));
 }
 
+
+/// A connected-looking backend whose core reports open connections when told to.
+struct BusySvc { svc: RunningSvc, busy: AtomicBool }
+impl CoreBackend for BusySvc {
+    fn call(&self, req: &Request) -> Result<Response, String> { self.svc.call(req) }
+    fn is_ready(&self, clash: &ClashClient) -> bool { self.svc.is_ready(clash) }
+    fn has_active_connections(&self, _: &ClashClient) -> Result<bool, String> { Ok(self.busy.load(Ordering::SeqCst)) }
+    fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> { Ok(false) }
+    fn install(&self) -> Result<(), String> { self.svc.install() }
+}
+fn pinned_line(name: &str, age: u64, via: nodepin::PinVia) -> (Ctl, Arc<BusySvc>, PathBuf) {
+    let d = tmp(name);
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(BusySvc { svc: RunningSvc::new(&d), busy: AtomicBool::new(true) });
+    ctl.backend = svc.clone();
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.set_pin_resolver(Arc::new(|_: &str| Some("198.51.100.1".parse().unwrap())));
+    ctl.import("trojan://dummy@vps.example.com:443#One", false, None).unwrap();
+    wait_for("import pinned", || !ctl.has_unpinned());
+    drop(ctl.repin_ops.lock().unwrap());
+    ctl.lock().pins.insert("vps.example.com".into(), nodepin::Pin { ip: "198.51.100.1".parse().unwrap(), at: now_s() - age, via });
+    (ctl, svc, d)
+}
+fn started_servers(svc: &BusySvc) -> Vec<String> {
+    svc.svc.started.lock().unwrap().iter().map(|c| {
+        c["outbounds"].as_array().unwrap().iter().find(|o| o["type"] == "trojan").unwrap()["server"].as_str().unwrap().to_owned()
+    }).collect()
+}
+
+#[test]
+fn connecting_looks_up_an_old_address_again() {
+    let (mut ctl, svc, d) = pinned_line("pin-old", 30 * 86_400, nodepin::PinVia::Foreign);
+    ctl.set_pin_resolver(Arc::new(|_: &str| Some("198.51.100.2".parse().unwrap())));
+    ctl.connect();
+    wait_for("on", || ctl.lock().conn == "on");
+    assert_eq!(started_servers(&svc), ["198.51.100.2"]);
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_line_that_went_down_is_looked_up_again_even_if_its_address_is_recent() {
+    let (mut ctl, svc, d) = pinned_line("pin-moved", 60, nodepin::PinVia::Foreign);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let seen = lookups.clone();
+    ctl.set_pin_resolver(Arc::new(move |_: &str| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Some("198.51.100.2".parse().unwrap())
+    }));
+    ctl.connect();
+    wait_for("on", || ctl.lock().conn == "on");
+    assert_eq!((started_servers(&svc), lookups.load(Ordering::SeqCst)), (vec!["198.51.100.1".to_string()], 0));
+    // The core still answers, but every probe of the line fails.
+    let api = NodeTestApi::new(|req| {
+        if req.contains("/delay?") {
+            (504, r#"{"message":"Timeout"}"#.into())
+        } else if req.starts_with("GET /proxies/proxy ") {
+            (200, r#"{"now":"One"}"#.into())
+        } else if req.starts_with("GET /proxies ") {
+            (200, r#"{"proxies":{"One":{"history":[]}}}"#.into())
+        } else {
+            (200, r#"{"version":"sing-box 1.14.10"}"#.into())
+        }
+    });
+    let clash = Arc::new(ClashClient::new(&api.listen, Secret::new("test-secret")).unwrap());
+    let gen = { let mut g = ctl.lock(); g.clash = Some(clash.clone()); g.active = Some("One".into()); g.gen };
+    ctl.spawn_monitor(gen, clash);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ctl.lock().conn != "down" && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
+    assert_eq!(ctl.lock().conn, "down");
+    ctl.disconnect();
+    ctl.connect();
+    wait_for("reconnected", || started_servers(&svc).len() == 2 && ctl.lock().conn == "on");
+    assert_eq!(started_servers(&svc)[1], "198.51.100.2");
+    assert!(ctl.lock().suspect_hosts.is_empty());
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_blocked_lookup_delays_the_connect_only_briefly_and_keeps_the_saved_address() {
+    let (mut ctl, svc, d) = pinned_line("pin-blocked", 2 * 86_400, nodepin::PinVia::Foreign);
+    ctl.set_pin_resolver(Arc::new(|_: &str| {
+        std::thread::sleep(CONNECT_PIN_WAIT + Duration::from_secs(1));
+        Some("198.51.100.2".parse().unwrap())
+    }));
+    let begun = Instant::now();
+    ctl.connect();
+    let limit = CONNECT_PIN_WAIT + Duration::from_secs(1);
+    while ctl.lock().conn != "on" && begun.elapsed() < limit { std::thread::sleep(Duration::from_millis(20)); }
+    assert_eq!(ctl.lock().conn, "on");
+    assert_eq!(started_servers(&svc), ["198.51.100.1"]);
+    // The late answer waits for the open connections instead of cutting them.
+    wait_for("late answer deferred", || ctl.lock().pending_reload);
+    assert_eq!(started_servers(&svc).len(), 1);
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_changed_address_behind_a_working_line_waits_until_the_core_is_idle() {
+    let (mut ctl, svc, d) = pinned_line("pin-rotates", 90_000, nodepin::PinVia::Foreign);
+    let svc2 = svc.clone();
+    ctl.set_pin_resolver(Arc::new(move |_: &str| {
+        // Blocked outside the tunnel; inside it the CDN answers with another address.
+        svc2.svc.status.lock().unwrap().running.then(|| "198.51.100.2".parse().unwrap())
+    }));
+    ctl.connect();
+    wait_for("on", || ctl.lock().conn == "on");
+    wait_for("tunnel lookup deferred", || ctl.lock().pending_reload);
+    assert_eq!(started_servers(&svc), ["198.51.100.1"], "open connections must not be cut");
+    let (gen, clash) = { let g = ctl.lock(); (g.gen, g.clash.clone().unwrap()) };
+    svc.busy.store(false, Ordering::SeqCst);
+    ctl.resume_deferred_reload(gen, &clash);
+    wait_for("applied once idle", || started_servers(&svc).len() == 2);
+    assert_eq!(started_servers(&svc)[1], "198.51.100.2");
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_domestic_fallback_address_is_still_replaced_at_once() {
+    let (mut ctl, svc, d) = pinned_line("pin-domestic", 0, nodepin::PinVia::Domestic);
+    ctl.set_pin_resolver(Arc::new(|_: &str| Some("198.51.100.2".parse().unwrap())));
+    ctl.connect();
+    wait_for("on", || ctl.lock().conn == "on");
+    wait_for("replaced", || started_servers(&svc) == ["198.51.100.1", "198.51.100.2"]);
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_starting_service_is_waited_for_and_only_a_missing_one_is_installed() {
+    struct Late { up: Mutex<Option<Instant>>, wait: Duration, svc: RunningSvc }
+    impl CoreBackend for Late {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            if self.up.lock().unwrap().is_some_and(|at| Instant::now() >= at) { self.svc.call(req) } else { Err("not reachable".into()) }
+        }
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.svc.is_ready(clash) }
+        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> { Ok(false) }
+        fn service_start_wait(&self) -> Duration { self.wait }
+        fn install(&self) -> Result<(), String> {
+            *self.up.lock().unwrap() = Some(Instant::now());
+            self.svc.install()
+        }
+    }
+    for (name, starts, wait, installs) in [
+        ("starting", true, Duration::from_secs(15), 0),
+        ("missing", false, Duration::ZERO, 1),
+        ("stuck", false, Duration::from_millis(600), 1),
+    ] {
+        let d = tmp(&format!("service-{name}"));
+        let (mut ctl, _, _) = mk(&d);
+        let up = Mutex::new(starts.then(|| Instant::now() + Duration::from_millis(1500)));
+        let svc = Arc::new(Late { up, wait, svc: RunningSvc::new(&d) });
+        ctl.backend = svc.clone();
+        ctl.set_tun_conflict_probe(|| None);
+        ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+        ctl.connect();
+        wait_for(name, || ctl.lock().conn == "on");
+        assert_eq!(svc.svc.installs.load(Ordering::SeqCst), installs, "{name}");
+        ctl.disconnect();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // Disconnecting while waiting ends the wait without asking for administrator rights.
+    let d = tmp("service-cancel");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(Late { up: Mutex::new(None), wait: Duration::from_secs(15), svc: RunningSvc::new(&d) });
+    ctl.backend = svc.clone();
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.connect();
+    std::thread::sleep(Duration::from_millis(500));
+    let begun = Instant::now();
+    ctl.disconnect();
+    assert!(begun.elapsed() < Duration::from_secs(3));
+    assert_eq!(svc.svc.installs.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&d);
+}

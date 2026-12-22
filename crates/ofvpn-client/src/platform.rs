@@ -154,6 +154,44 @@ pub fn repair_missing_installed_autostart() -> Result<(), String> {
     }
 }
 
+/// How long to wait for a core service that does not answer before offering the elevated
+/// install / repair. Only asks the service manager for the state; needs no elevation.
+#[cfg(windows)]
+pub fn service_start_wait() -> std::time::Duration {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_DOES_NOT_EXIST};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+    };
+    // Restoring protection after a crash can delay the pipe while the service is already up.
+    const STARTING: std::time::Duration = std::time::Duration::from_secs(15);
+    // Stopped or unknown: the service manager may be about to start it (sign-in, crash restart).
+    const UNCERTAIN: std::time::Duration = std::time::Duration::from_secs(5);
+    let name: Vec<u16> = "ofVPNCore".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the name is NUL-terminated and outlives the calls; every handle opened is closed once.
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return UNCERTAIN;
+        }
+        let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let wait = if service.is_null() {
+            if GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST { std::time::Duration::ZERO } else { UNCERTAIN }
+        } else {
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            let known = QueryServiceStatus(service, &mut status) != 0;
+            CloseServiceHandle(service);
+            if known && matches!(status.dwCurrentState, SERVICE_START_PENDING | SERVICE_RUNNING) {
+                STARTING
+            } else {
+                UNCERTAIN
+            }
+        };
+        CloseServiceHandle(manager);
+        wait
+    }
+}
+
 #[cfg(not(windows))]
 pub fn install_service(_install_dir: &std::path::Path) -> Result<(), String> {
     Err("core service install is Windows-only (use `ofvpn-service dev` on Linux)".into())

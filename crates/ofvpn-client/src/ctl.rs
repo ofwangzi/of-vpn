@@ -192,6 +192,11 @@ pub trait CoreBackend: Send + Sync + 'static {
     fn startup_route_ready(&self) -> bool {
         true
     }
+    /// How long a silent service is worth waiting for before offering the elevated repair.
+    /// Zero when it is not installed at all.
+    fn service_start_wait(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Tests inject readiness here; production probes the authenticated Clash endpoint.
     fn is_ready(&self, clash: &ClashClient) -> bool {
         clash.alive()
@@ -219,6 +224,10 @@ impl CoreBackend for IpcBackend {
     #[cfg(windows)]
     fn startup_route_ready(&self) -> bool {
         startup::route_ready()
+    }
+    #[cfg(windows)]
+    fn service_start_wait(&self) -> Duration {
+        platform::service_start_wait()
     }
     fn call(&self, req: &Request) -> Result<Response, String> {
         ipc::call(req).map_err(|e| e.to_string())
@@ -666,6 +675,9 @@ struct Inner {
     test_total: usize,
     /// 使用 IPv6 was on but the machine has no IPv6 route: already told the user once this run.
     v6_notified: bool,
+    /// Node names whose line went down on the current address: look them up again on the next
+    /// connect, however recent the pin is (the server may have moved).
+    suspect_hosts: HashSet<String>,
     service: String,
     protection_lost: bool,
     gen: u64,
@@ -727,9 +739,27 @@ impl UpdateRetry {
     }
 }
 
+/// Longest a connect waits for old node addresses to be looked up again.
+const CONNECT_PIN_WAIT: Duration = Duration::from_secs(4);
+
 impl Inner {
     fn current_clash(&self, epoch: u64, client: &Arc<ClashClient>) -> bool {
         self.gen == epoch && self.clash.as_ref().is_some_and(|c| Arc::ptr_eq(c, client))
+    }
+
+    /// The line in use stopped working. Its server may have moved, so its name (every name in
+    /// automatic mode, plus a chained exit node's) is looked up again on the next connect.
+    fn suspect_active_hosts(&mut self) {
+        let active = self.active.as_deref().unwrap_or_default();
+        let exit = self.settings.isp.exit_node.as_deref().filter(|_| self.applied_isp);
+        let auto = self.settings.selected.is_none();
+        let hosts: Vec<String> = Ctl::all_nodes(self)
+            .iter()
+            .filter(|n| auto || n.name == active || Some(n.name.as_str()) == exit)
+            .map(|n| n.server.to_ascii_lowercase())
+            .filter(|h| h.parse::<IpAddr>().is_err())
+            .collect();
+        self.suspect_hosts.extend(hosts);
     }
 
     /// A new connection epoch invalidates measured delays and group state from the old tunnel.
@@ -1104,15 +1134,74 @@ impl Ctl {
             }).cloned().collect();
             (hosts, pending, nodepin::usable(&g.pins))
         };
-        let fresh = match &self.pin_resolver {
-            Some(r) => nodepin::resolve_all(&pending, &**r),
-            None => {
-                let doh = self.tunnel_doh();
-                nodepin::resolve_all(&pending, &|h: &str| doh.resolve(h))
-            }
-        };
+        let fresh = self.resolve_foreign(&pending);
         self.store_pins(&hosts, &fresh, nodepin::PinVia::Foreign);
         nodepin::usable(&self.lock().pins) != before
+    }
+
+    fn resolve_foreign(&self, hosts: &[String]) -> BTreeMap<String, IpAddr> {
+        match &self.pin_resolver {
+            Some(r) => nodepin::resolve_all(hosts, &**r),
+            None => {
+                let doh = self.tunnel_doh();
+                nodepin::resolve_all(hosts, &|h: &str| doh.resolve(h))
+            }
+        }
+    }
+
+    /// Names of enabled nodes whose pin is a day old or whose line went down on it, split into
+    /// the selected line's name and the rest.
+    fn due_hosts(&self) -> (Vec<String>, Vec<String>) {
+        let g = self.lock();
+        let core = configured_core_version(&g.settings);
+        let now = now_s();
+        let nodes = Self::all_nodes(&g);
+        let selected = nodes.iter()
+            .find(|n| Some(n.name.as_str()) == g.settings.selected.as_deref())
+            .map(|n| n.server.to_ascii_lowercase());
+        let due: BTreeSet<String> = nodes.iter()
+            .filter(|node| hy2_certificate_pin_version_error(node, &core).is_none())
+            .map(|n| n.server.to_ascii_lowercase())
+            .filter(|h| g.pins.get(h).is_some_and(|p| {
+                g.suspect_hosts.contains(h) || now.saturating_sub(p.at) >= nodepin::REFRESH_AFTER
+            }))
+            .collect();
+        due.into_iter().partition(|h| Some(h) == selected.as_ref())
+    }
+
+    /// Before connecting: look up old or suspect addresses again, so a server that moved is found
+    /// without restarting the app. The wait is bounded because foreign DoH may be blocked here;
+    /// the saved addresses are then used as before, and a late answer is applied once idle.
+    fn refresh_due_pins(&self, epoch: u64) {
+        if self.lock().conn != "connecting" || self.due_hosts() == Default::default() {
+            return;
+        }
+        let late = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (me, gave_up) = (self.clone(), late.clone());
+        std::thread::spawn(move || {
+            // Dropped when the lookup ends, also on a panic: that is what wakes the waiter.
+            let _done = tx;
+            let _run = me.repin_ops.lock().unwrap_or_else(|p| p.into_inner());
+            let before = nodepin::usable(&me.lock().pins);
+            // An earlier run may have refreshed them while we waited for the lock.
+            let (selected, rest) = me.due_hosts();
+            for hosts in [selected, rest].iter().filter(|hosts| !hosts.is_empty()) {
+                let fresh = me.resolve_foreign(hosts);
+                let known = Self::node_hosts(&me.lock());
+                me.store_pins(&known, &fresh, nodepin::PinVia::Foreign);
+            }
+            if gave_up.load(Ordering::SeqCst) && nodepin::usable(&me.lock().pins) != before {
+                me.queue_reapply(Reload::WhenIdle);
+            }
+        });
+        let deadline = Instant::now() + CONNECT_PIN_WAIT;
+        while !self.aborted(epoch) && Instant::now() < deadline {
+            if rx.recv_timeout(Duration::from_millis(100)) == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) {
+                return;
+            }
+        }
+        late.store(true, Ordering::SeqCst);
     }
 
     /// Foreign DoH transport for the current state: through the tunnel while connected (zero
@@ -1138,6 +1227,7 @@ impl Ctl {
         let pins = {
             let mut g = self.lock();
             g.pins = nodepin::merge(&g.pins, hosts, fresh, now_s(), via);
+            g.suspect_hosts.retain(|h| !fresh.contains_key(h));
             g.pins.clone()
         };
         let body = serde_json::to_string(&pins).unwrap_or_default();
@@ -1215,6 +1305,7 @@ impl Ctl {
     /// the connect would otherwise be refused. Never a silent downgrade; node names only.
     fn ensure_pins(&self, epoch: u64) -> Result<(), String> {
         if !self.has_unpinned() {
+            self.refresh_due_pins(epoch);
             return Ok(());
         }
         {
@@ -1341,8 +1432,9 @@ impl Ctl {
         if stale {
             let me = self.clone();
             std::thread::spawn(move || {
+                // A core adopted from an earlier run may be serving connections right now.
                 if me.repin() {
-                    me.reapply();
+                    me.queue_reapply(Reload::WhenIdle);
                 }
             });
         }
@@ -3134,7 +3226,13 @@ impl Ctl {
         for pin in &watchdog_pins {
             digest.update(serde_json::to_vec(pin).map_err(|e| e.to_string())?);
         }
-        let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins).ok();
+        let pinned_hosts: HashMap<&str, String> = all.iter()
+            .map(|n| (n.name.as_str(), n.server.to_ascii_lowercase()))
+            .filter(|(_, host)| o.pinned_ips.contains_key(host))
+            .collect();
+        let reload_safety = reload::ReloadSafety::capture(
+            &gen.config, &optimized, &pinned_hosts, &cf_ranges, o.allow_lan, &watchdog_pins,
+        ).ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
         Ok(BuiltConfig {
@@ -3285,21 +3383,36 @@ impl Ctl {
     }
 
     fn ensure_service(&self, epoch: u64) -> Result<(), String> {
-        match self.backend.call(&Request::Ping) {
-            Ok(Response::Pong { .. }) => {
-                self.lock().service = "ok".into();
-                return Ok(());
+        let mut deadline = None;
+        loop {
+            match self.backend.call(&Request::Ping) {
+                Ok(Response::Pong { .. }) => {
+                    self.lock().service = "ok".into();
+                    return Ok(());
+                }
+                // The pipe exists but belongs to something else (a squatter on the name): reinstalling
+                // the service cannot help, and the UAC prompt it triggers would be pure noise.
+                Err(e) if e.contains(ofvpn_core::ipc::ERR_UNVERIFIED) => {
+                    self.lock().service = "unknown".into();
+                    self.emit();
+                    return Err("有别的程序占用了 ofVPN 的通信管道（\\\\.\\pipe\\\\ofvpn-core），为了不把节点信息交给它，已拒绝连接。请重启电脑后再试".into());
+                }
+                // An unexpected answer means a service that is there but not behaving; treat it as
+                // missing (a repair is the right next step) instead of silently ignoring it.
+                Ok(_) => break,
+                // Right after sign-in or a service restart the pipe is not up yet. Asking for
+                // administrator rights then would reinstall a service that is merely starting.
+                Err(_) => {
+                    let until = *deadline.get_or_insert_with(|| Instant::now() + self.backend.service_start_wait());
+                    if Instant::now() >= until {
+                        break;
+                    }
+                }
             }
-            // The pipe exists but belongs to something else (a squatter on the name): reinstalling
-            // the service cannot help, and the UAC prompt it triggers would be pure noise.
-            Err(e) if e.contains(ofvpn_core::ipc::ERR_UNVERIFIED) => {
-                self.lock().service = "unknown".into();
-                self.emit();
-                return Err("有别的程序占用了 ofVPN 的通信管道（\\\\.\\pipe\\\\ofvpn-core），为了不把节点信息交给它，已拒绝连接。请重启电脑后再试".into());
+            if self.aborted(epoch) {
+                return Err("cancelled".into());
             }
-            // An unexpected answer means a service that is there but not behaving; treat it as
-            // missing (a repair is the right next step) instead of silently ignoring it.
-            Ok(_) | Err(_) => {}
+            std::thread::sleep(Duration::from_millis(250));
         }
         if self.aborted(epoch) {
             return Err("cancelled".into());
@@ -3681,7 +3794,9 @@ impl Ctl {
     }
 
     /// Once the tunnel is up: replace domestic fallback pins (and day-old ones) through the
-    /// tunnel — zero leak, fresh IPs. Reapply only if the usable pins actually changed.
+    /// tunnel — zero leak, fresh IPs. Reapply only if the usable pins actually changed. A line
+    /// that is working keeps its connections: CDN names answer with another address every time,
+    /// so the new one waits until the core is idle (or the line fails).
     fn spawn_tunnel_repin(&self, gen: u64) {
         let need = {
             let g = self.lock();
@@ -3696,17 +3811,23 @@ impl Ctl {
             if me.lock().gen != gen || me.lock().conn != "on" {
                 return;
             }
+            let before = me.lock().pins.clone();
             if me.repin() {
-                me.queue_reapply_if(Reload::Now, |g| g.gen == gen && matches!(g.conn.as_str(), "on" | "down"));
+                // The disclosed domestic fallback promises to be replaced as soon as possible.
+                let domestic = {
+                    let g = me.lock();
+                    before.iter().any(|(h, p)| {
+                        p.via == nodepin::PinVia::Domestic && g.pins.get(h).is_some_and(|new| new.ip != p.ip)
+                    })
+                };
+                let down = me.lock().conn == "down";
+                let reload = if domestic || down { Reload::Now } else { Reload::WhenIdle };
+                me.queue_reapply_if(reload, |g| g.gen == gen && matches!(g.conn.as_str(), "on" | "down"));
             }
         });
     }
 
     /// Fold settings/source changes into one pending pass, including changes made during Start.
-    fn reapply(&self) {
-        self.queue_reapply(Reload::Now);
-    }
-
     fn queue_reapply(&self, reload: Reload) {
         self.queue_reapply_if(reload, |_| true);
     }
@@ -4229,6 +4350,7 @@ impl Ctl {
                 let mut active_changed = false;
                 let mut down_toast = false;
                 let mut up_toast = false;
+                let mut apply_waiting = false;
                 // A positive delay can be an arbitrarily old sample. Recheck every five ticks
                 // and confirm failures on the next poll. A healthy first hop says nothing
                 // about a chained exit.
@@ -4293,6 +4415,10 @@ impl Ctl {
                                     if active_fails >= 2 && g.conn == "on" {
                                         g.conn = "down".into();
                                         down_toast = true;
+                                        g.suspect_active_hosts();
+                                        // Nothing left to protect from a short interruption, and
+                                        // the waiting config may hold the server's new address.
+                                        apply_waiting = g.pending_reload;
                                     }
                                 }
                                 Some(true) => {
@@ -4339,6 +4465,9 @@ impl Ctl {
                     if let Some(s) = save_last_line {
                         me.save_settings(&s);
                     }
+                }
+                if apply_waiting {
+                    me.queue_reapply_if(Reload::Now, |g| g.gen == gen && g.conn == "down");
                 }
                 // ISP exit: periodic re-probe recovers (or pauses) without a reconnect (FR06).
                 if isp && !down_toast && (tick.is_multiple_of(20) || (down && active_alive == Some(true))) {

@@ -9,7 +9,7 @@
 //! * Re-arming (new config) swaps old for new filters inside one transaction, so there is no
 //!   window without filters.
 
-use crate::fwplan::{Cond, Family, Net, Plan, Rule};
+use crate::fwplan::{Cond, Family, Net, Persisted, Plan, Rule};
 use std::ffi::c_void;
 use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
@@ -88,11 +88,12 @@ impl Wfp {
             }
             Ok(())
         })?;
-        w.filters = w.txn(|| w.owned_filters())?;
+        w.filters = w.txn(|| w.owned_filters())?.0;
         Ok(w)
     }
 
-    fn owned_filters(&self) -> Result<Vec<u64>, String> {
+    /// Our filter ids, and whether the catch-all block of the kill switch is among them.
+    fn owned_filters(&self) -> Result<(Vec<u64>, bool), String> {
         struct EnumHandle(HANDLE, HANDLE);
         impl Drop for EnumHandle {
             fn drop(&mut self) {
@@ -106,6 +107,8 @@ impl Wfp {
         check(unsafe { FwpmFilterCreateEnumHandle0(self.engine, null(), &mut handle) }, "FwpmFilterCreateEnumHandle0")?;
         let _enumeration = EnumHandle(self.engine, handle);
         let mut ids = Vec::new();
+        let mut kill_switch = false;
+        let block_all = wide(crate::fwplan::BLOCK_ALL);
         loop {
             let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
             let mut count = 0;
@@ -124,6 +127,7 @@ impl Wfp {
                         && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
                         && same_guid(&f.subLayerKey, &SUBLAYER_KEY) {
                         ids.push(f.filterId);
+                        kill_switch |= wide_eq(f.displayData.name, &block_all);
                     }
                 }
             }
@@ -134,11 +138,17 @@ impl Wfp {
                 break;
             }
         }
-        Ok(ids)
+        Ok((ids, kill_switch))
     }
 
-    pub fn has_persisted_filters() -> Result<bool, String> {
-        Ok(!Self::open()?.filters.is_empty())
+    pub fn persisted() -> Result<Persisted, String> {
+        let w = Self::open()?;
+        let (ids, kill_switch) = w.txn(|| w.owned_filters())?;
+        Ok(match (ids.is_empty(), kill_switch) {
+            (true, _) => Persisted::Nothing,
+            (false, true) => Persisted::KillSwitch,
+            (false, false) => Persisted::ProxyGuard,
+        })
     }
 
     /// Installer recovery path, including when the service is already stopped. Only our
@@ -182,7 +192,7 @@ impl Wfp {
     /// Atomically replaces the installed filters with `plan`.
     pub fn apply(&mut self, plan: &Plan) -> Result<(), String> {
         let new = self.txn(|| {
-            let old = self.owned_filters()?;
+            let (old, _) = self.owned_filters()?;
             self.delete(&old)?;
             let mut ids = Vec::new();
             for r in &plan.rules {
@@ -198,10 +208,17 @@ impl Wfp {
 
     /// Removes our filters explicitly; a failed transaction keeps the previous set intact.
     pub fn clear(&mut self) -> Result<(), String> {
-        self.txn(|| self.delete(&self.owned_filters()?))?;
+        self.txn(|| self.delete(&self.owned_filters()?.0))?;
         self.filters.clear();
         Ok(())
     }
+}
+
+/// Compares a NUL-terminated wide string from the filter engine with `want` (NUL included).
+fn wide_eq(p: *const u16, want: &[u16]) -> bool {
+    // SAFETY: a non-null name is NUL-terminated; `all` stops at the first difference, so nothing
+    // past the terminator is read.
+    !p.is_null() && want.iter().enumerate().all(|(i, c)| unsafe { *p.add(i) } == *c)
 }
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
@@ -254,7 +271,7 @@ mod tests {
         let mut recovered = Wfp::open().unwrap();
         assert!(!recovered.filters.is_empty());
         recovered.clear().unwrap();
-        assert!(recovered.owned_filters().unwrap().is_empty());
+        assert!(recovered.owned_filters().unwrap().0.is_empty());
         Wfp::uninstall().unwrap();
     }
 }

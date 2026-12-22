@@ -429,12 +429,12 @@ html.theme-switching * {
 }
 .apple-scroll-viewport::-webkit-scrollbar { display: none; }
 .apple-scroll-viewport[data-scrolled="true"] {
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.25) 18px, #000 46px, #000 calc(100% - 20px), transparent 100%);
-  mask-image: linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.25) 18px, #000 46px, #000 calc(100% - 20px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0px, #000 14px, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0px, #000 14px, #000 calc(100% - 20px), transparent 100%);
 }
 .apple-overlay-track {
   position: absolute;
-  top: 46px;
+  top: 6px;
   bottom: 16px;
   right: 4px;
   width: 12px;

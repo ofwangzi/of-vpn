@@ -10,6 +10,7 @@ import { WinFrame } from '../ui/Win';
 import { Check } from './Nodes';
 import { BackupPanel } from './Backup';
 import { firstConnectNote } from './trafficModel';
+import { importOnce } from './importOnce';
 
 const skip = () => { try { localStorage.setItem('ofvpn.onboard.skipped', '1'); } catch { /* private mode */ } };
 
@@ -75,14 +76,14 @@ export default function Onboarding() {
   const [showBackup, setShowBackup] = useState(false);
   const recognized = useRef('');
   const previewSeqRef = useRef(0);
-  const inFlightImportKeyRef = useRef<string | null>(null);
+  const importsRef = useRef(new Map<string, Promise<Preview>>());
 
   useEffect(() => {
     if (step !== 1) return;
     const text = input.trim();
     const key = `${text}|${asOwn}`;
     if (!text) { recognized.current = ''; setPv(null); setErr(null); setPreviewBusy(false); return; }
-    if (recognized.current === key) { setPreviewBusy(false); return; }
+    if (recognized.current === key) { setPreviewBusy(false); setErr(pv?.error ?? null); return; }
     const seq = ++previewSeqRef.current;
     let dead = false;
     setPreviewBusy(true);
@@ -95,27 +96,24 @@ export default function Onboarding() {
         .finally(() => { if (!dead && previewSeqRef.current === seq) setPreviewBusy(false); });
     }, 350);
     return () => { dead = true; clearTimeout(h); setPreviewBusy(false); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, input, asOwn, previewImport]);
 
   useEffect(() => {
     if (step !== 3 || res) return;
     const text = input.trim();
-    const importKey = `${text}|${asOwn}|${nonce}`;
-    if (!text || inFlightImportKeyRef.current === importKey) return;
-    inFlightImportKeyRef.current = importKey;
+    if (!text) return;
     let dead = false;
     setErr(null);
     setImportBusy(true);
-    importSource(text, asOwn)
+    // 返回上一步再回来时接上同一次导入，不重新发起
+    importOnce(importsRef.current, `${text}|${asOwn}`, () => importSource(text, asOwn))
       .then(
         r => { if (!dead) setRes(r); },
         e => { if (!dead) setErr(userMsg(e)); },
       )
-      .finally(() => {
-        if (inFlightImportKeyRef.current === importKey) inFlightImportKeyRef.current = null;
-        setImportBusy(false);
-      });
-    return () => { dead = true; };
+      .finally(() => { if (!dead) setImportBusy(false); });
+    return () => { dead = true; setImportBusy(false); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, nonce]);
 
@@ -196,7 +194,7 @@ export default function Onboarding() {
           <Step title={tr('onboard.step3Tab')}>
             <div className="flex flex-col gap-[var(--sp-3)] pb-1">
               <div>
-                <h2 className="page-title">{importBusy ? tr('onboard.step3Importing') : res ? tr('onboard.step3Imported', { count: res.ok }) : tr('onboard.step3Failed')}</h2>
+                <h2 className="page-title">{res ? tr('onboard.step3Imported', { count: res.ok }) : err && !importBusy ? tr('onboard.step3Failed') : tr('onboard.step3Importing')}</h2>
                 {res && <div className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
                   {res.skipped.length > 0 ? tr('subs.skippedUnsupported', { count: res.skipped.length }) : tr('onboard.step3Ready')}
                   {res.insecure > 0 && tr('onboard.step3Insecure', { count: res.insecure })}

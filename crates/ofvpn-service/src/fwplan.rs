@@ -277,7 +277,7 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16
 }
 
 /// Name of the catch-all block rule: present iff the plan is a kill switch (TUN).
-const BLOCK_ALL: &str = "ofVPN block everything else";
+pub(crate) const BLOCK_ALL: &str = "ofVPN block everything else";
 
 impl Plan {
     /// True when the plan contains the kill switch (not just the proxy guard).
@@ -402,6 +402,15 @@ impl Marker {
     }
 }
 
+/// Filters of an earlier service process that are still installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Persisted {
+    Nothing,
+    /// Only the local proxy guard (system-proxy mode): nothing else on the machine is blocked.
+    ProxyGuard,
+    KillSwitch,
+}
+
 /// Armed/disarmed state of the layer-2 kill switch. On Windows this drives [`crate::wfp`]; on
 /// other platforms (development only) it just records the plan.
 #[derive(Default)]
@@ -409,7 +418,7 @@ pub struct Firewall {
     #[cfg(test)]
     simulate: bool,
     #[cfg(test)]
-    pub(crate) persisted_probe: Option<Result<bool, &'static str>>,
+    pub(crate) persisted_probe: Option<Result<Persisted, &'static str>>,
     #[cfg(test)]
     pub(crate) fail_next_arm: bool,
     #[cfg(test)]
@@ -430,15 +439,15 @@ impl Firewall {
         Self { simulate: true, ..Self::default() }
     }
 
-    pub fn has_persisted_filters(&self) -> Result<bool, String> {
+    pub fn persisted(&self) -> Result<Persisted, String> {
         #[cfg(test)]
         if self.simulate {
-            return self.persisted_probe.unwrap_or(Ok(false)).map_err(String::from);
+            return self.persisted_probe.unwrap_or(Ok(Persisted::Nothing)).map_err(String::from);
         }
         #[cfg(windows)]
-        return crate::wfp::Wfp::has_persisted_filters();
+        return crate::wfp::Wfp::persisted();
         #[cfg(not(windows))]
-        Ok(false)
+        Ok(Persisted::Nothing)
     }
 
     /// Installs (or atomically replaces) the block filters. Idempotent for the same plan.
