@@ -439,8 +439,14 @@ mod windows_impl {
 
     pub fn install_snap_overlay(app: &AppHandle, win: &WebviewWindow) {
         subclass_main(app, win);
+        if !is_windows_11() {
+            return;
+        }
         let Some(parent) = hwnd_of(win) else { return };
-        register_class();
+        if let Err(e) = register_class() {
+            log::warn!("ofVPN: could not register Snap Layouts overlay window class: {e}");
+            return;
+        }
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -458,11 +464,15 @@ mod windows_impl {
             )
         };
         if hwnd.is_null() {
-            log::warn!("ofVPN: Snap Layouts overlay HWND was not created");
+            let e = std::io::Error::last_os_error();
+            log::warn!("ofVPN: Snap Layouts overlay HWND was not created: {e}");
             return;
         }
-        unsafe {
-            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        if unsafe { SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) } == 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { DestroyWindow(hwnd) };
+            log::warn!("ofVPN: could not make Snap Layouts overlay transparent: {e}");
+            return;
         }
         if let Ok(mut g) = SNAP.lock() {
             if let Some(prev) = g.take() {
@@ -493,27 +503,33 @@ mod windows_impl {
         }
     }
 
-    fn register_class() {
-        CLASS.get_or_init(|| {
-            unsafe {
-                let inst = GetModuleHandleW(std::ptr::null());
-                let cls = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: CS_HREDRAW | CS_VREDRAW,
-                    lpfnWndProc: Some(snap_proc),
-                    cbClsExtra: 0,
-                    cbWndExtra: 0,
-                    hInstance: inst,
-                    hIcon: std::ptr::null_mut(),
-                    hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                    hbrBackground: std::ptr::null_mut(),
-                    lpszMenuName: std::ptr::null(),
-                    lpszClassName: SNAP_CLASS.as_ptr(),
-                    hIconSm: std::ptr::null_mut(),
-                };
-                RegisterClassExW(&cls)
-            }
-        });
+    fn register_class() -> std::io::Result<()> {
+        if CLASS.get().is_some() {
+            return Ok(());
+        }
+        let atom = unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(snap_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: inst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: SNAP_CLASS.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            RegisterClassExW(&cls)
+        };
+        if atom == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _ = CLASS.set(atom);
+        Ok(())
     }
 
     unsafe extern "system" fn snap_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

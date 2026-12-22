@@ -227,6 +227,17 @@ fn layers(f: Family) -> [GUID; 2] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn filter_weight_rejects_values_outside_the_wfp_range() {
+        for value in [0, 15] {
+            let w = filter_weight(value).unwrap();
+            assert_eq!(w.r#type, FWP_UINT8);
+            assert_eq!(unsafe { w.Anonymous.uint8 }, value);
+        }
+        assert!(filter_weight(16).is_err());
+        assert!(filter_weight(u8::MAX).is_err());
+    }
+
     /// Uses only an unreachable documentation prefix and the test executable, never a global
     /// block. Still requires an elevated, isolated host with no active ofVPN filters.
     #[test]
@@ -325,7 +336,15 @@ fn addr_cond(store: &mut CondStore, field: GUID, n: &Net) -> FWPM_FILTER_CONDITI
     }
 }
 
+fn filter_weight(value: u8) -> Result<FWP_VALUE0, String> {
+    if value > 15 {
+        return Err(format!("WFP filter weight range {value} is outside 0..=15"));
+    }
+    Ok(FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: value } })
+}
+
 fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
+    let weight = filter_weight(r.weight).map_err(|e| format!("{}: {e}", r.name))?;
     let mut store = CondStore::default();
     let mut conds = Vec::with_capacity(r.conds.len());
     for c in &r.conds {
@@ -367,7 +386,7 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
     f.providerKey = &mut provider_key;
     f.layerKey = layer;
     f.subLayerKey = SUBLAYER_KEY;
-    f.weight = FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: r.weight } };
+    f.weight = weight;
     f.numFilterConditions = conds.len() as u32;
     f.filterCondition = if conds.is_empty() { null_mut() } else { conds.as_mut_ptr() };
     f.action.r#type = if r.permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK };

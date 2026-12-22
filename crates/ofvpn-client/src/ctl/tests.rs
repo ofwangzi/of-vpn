@@ -178,6 +178,9 @@ fn cancelled_start_cannot_stop_the_next_connection() {
             }
         }
         fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn select_primary_if_needed(&self, clash: &ClashClient, target: &str) -> Result<bool, String> {
+            self.service.select_primary_if_needed(clash, target)
+        }
         fn install(&self) -> Result<(), String> { Ok(()) }
     }
     let d = tmp("cancelled-start");
@@ -1827,6 +1830,7 @@ fn preserve_connections_is_opt_in_and_survives_partial_patches() {
 fn reapply_reuses_the_running_tun_until_its_protection_or_config_changes() {
     let d = tmp("reuse-running-tun");
     let (mut ctl, _, _) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     let svc = Arc::new(RunningSvc::new(&d));
     ctl.backend = svc.clone();
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
@@ -1897,6 +1901,7 @@ fn start_retries_fresh_readiness_errors_once_and_leaves_rollback_alone() {
     let fresh_error = format!("{} local controller timed out", ipc::STARTUP_NOT_READY);
     let d = tmp("retry-fresh-not-ready");
     let (mut ctl, sink, _) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     ctl.set_tun_conflict_probe(|| None);
     let svc = Arc::new(Scripted {
         service: RunningSvc::new(&d),
@@ -2745,6 +2750,7 @@ fn scheduled_cf_does_not_publish_results_if_protection_changes_during_the_probe(
 fn on_network_or_power_resume_debounces_and_reapplies_on_ipv6_change() {
     let d = tmp("net-resume-v6");
     let (mut ctl, _, svc) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     ctl.import("trojan://dummy@198.51.100.9:443#A", false, None).unwrap();
     ctl.select_node(Some("A".into())).unwrap();
     let v6 = Arc::new(AtomicBool::new(false));
@@ -3244,6 +3250,7 @@ fn group_pending_invalidates_on_edit_and_decline_never_writes_invalid_manual_mem
 fn on_network_or_power_resume_runs_trailing_check_after_debounce_window() {
     let d = tmp("net-resume-trailing");
     let (mut ctl, _, svc) = mk(&d);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
     ctl.import("trojan://dummy@198.51.100.9:443#A", false, None).unwrap();
     ctl.select_node(Some("A".into())).unwrap();
     ctl.set_net_resume_debounce(Duration::from_millis(60));
@@ -4052,3 +4059,529 @@ fn scheduled_speedtest_preserves_manual_node_delays() {
     ctl.disconnect();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn connection_stability_discards_resume_probe_after_disconnect_and_reconnect() {
+    use std::sync::mpsc;
+
+    let d = tmp("stale-resume-probe");
+    let (mut ctl, _, svc) = mk(&d);
+    let (probed, seen) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    ctl.set_ipv6_probe(move || {
+        probed.send(()).unwrap();
+        resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap()
+    });
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.gen = 1;
+        g.settings.traffic.ipv6 = true;
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
+    }
+    let event = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.on_network_or_power_resume("sleep"))
+    };
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    ctl.disconnect();
+    {
+        let mut g = ctl.lock();
+        // A later connection has already finished applying its own configuration.
+        g.gen += 1;
+        g.conn = "on".into();
+        g.disconnect_requested = false;
+    }
+    release.send(true).unwrap();
+    event.join().unwrap();
+    assert!(!ctl.lock().reapply_worker);
+    assert!(svc.started.lock().unwrap().is_empty());
+}
+
+#[test]
+fn connection_stability_old_resume_timer_cannot_consume_new_window() {
+    let d = tmp("stale-resume-timer");
+    let (ctl, _, _) = mk(&d);
+    let previous_window = Instant::now() - Duration::from_secs(5);
+    ctl.lock().last_net_resume = Some(previous_window);
+    ctl.disconnect();
+    assert!(ctl.lock().last_net_resume.is_none());
+    let new_window = Instant::now();
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.disconnect_requested = false;
+        g.last_net_resume = Some(new_window);
+        g.net_resume_trailing = Some("new network".into());
+    }
+
+    ctl.run_trailing_network_resume(previous_window);
+
+    let g = ctl.lock();
+    assert_eq!(g.last_net_resume, Some(new_window));
+    assert_eq!(g.net_resume_trailing.as_deref(), Some("new network"));
+}
+
+#[test]
+fn connection_stability_unconfirmed_stop_suppresses_automatic_restart_until_connect() {
+    struct StopUnconfirmed(RunningSvc);
+    impl CoreBackend for StopUnconfirmed {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            if matches!(req, Request::Stop) {
+                return Err("temporary service IPC failure".into());
+            }
+            self.0.call(req)
+        }
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.0.is_ready(clash) }
+        fn select_primary_if_needed(&self, clash: &ClashClient, target: &str) -> Result<bool, String> {
+            self.0.select_primary_if_needed(clash, target)
+        }
+        fn install(&self) -> Result<(), String> { self.0.install() }
+    }
+
+    let d = tmp("stop-unconfirmed-no-restart");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(StopUnconfirmed(RunningSvc::new(&d)));
+    ctl.backend = svc.clone();
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.set_ipv6_probe(|| true);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings { ipv6: false, ..TrafficSettings::default() });
+    }
+    ctl.disconnect();
+    assert_eq!(ctl.lock().conn, "down");
+    ctl.on_network_or_power_resume("wake");
+    ctl.queue_reapply(Reload::WhenIdle);
+    assert!(!ctl.lock().reapply_worker);
+    assert!(svc.0.started.lock().unwrap().is_empty());
+
+    ctl.connect();
+    wait_for("an explicit connect after failed Stop can start again", || ctl.lock().conn == "on");
+    assert_eq!(svc.0.started.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn connection_stability_retries_transient_selector_failure_before_confirming_start() {
+    struct TransientSelector {
+        service: RunningSvc,
+        picks: Mutex<Vec<String>>,
+        fail: AtomicBool,
+        not_ready_once: AtomicBool,
+    }
+    impl CoreBackend for TransientSelector {
+        fn call(&self, req: &Request) -> Result<Response, String> { self.service.call(req) }
+        fn is_ready(&self, clash: &ClashClient) -> bool {
+            !self.not_ready_once.swap(false, Ordering::SeqCst) && self.service.is_ready(clash)
+        }
+        fn select_primary_if_needed(&self, _: &ClashClient, target: &str) -> Result<bool, String> {
+            self.picks.lock().unwrap().push(target.into());
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err("http error: clash api unreachable (ConnectionFailed)".into());
+            }
+            Ok(true)
+        }
+        fn install(&self) -> Result<(), String> { self.service.install() }
+    }
+
+    let d = tmp("transient-selector");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(TransientSelector {
+        service: RunningSvc::new(&d),
+        picks: Mutex::default(),
+        fail: AtomicBool::new(true),
+        not_ready_once: AtomicBool::new(false),
+    });
+    ctl.backend = svc.clone();
+    ctl.set_tun_conflict_probe(|| None);
+    ctl.set_ipv6_probe(|| true);
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.select_node(Some("One".into())).unwrap();
+    ctl.save_profile("One", None).unwrap();
+    let profile = ctl.lock().settings.profiles[0].id.clone();
+    ctl.connect();
+    wait_for("the same listener accepted the second selector call", || ctl.lock().conn == "on");
+    assert_eq!(*svc.picks.lock().unwrap(), ["One", "One"]);
+    assert_eq!(svc.service.started.lock().unwrap().len(), 1);
+    assert_eq!(ctl.lock().settings.last_connected_line.as_deref(), Some("One"));
+
+    svc.service.status.lock().unwrap().protected = true;
+    svc.fail.store(true, Ordering::SeqCst);
+    svc.not_ready_once.store(true, Ordering::SeqCst);
+    ctl.apply_profile(&profile).unwrap();
+    assert_eq!(*svc.picks.lock().unwrap(), ["One", "One", "One", "One"]);
+    assert_eq!(svc.service.started.lock().unwrap().len(), 1, "the existing core stays up");
+    ctl.disconnect();
+}
+
+#[test]
+fn connection_stability_rejects_ineligible_chained_entry_without_changing_choice() {
+    let d = tmp("selector-entry-scope");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_ipv6_probe(|| true);
+    ctl.import("trojan://dummy@198.51.100.9:443#Entry", false, Some("Entry subscription".into())).unwrap();
+    ctl.import(
+        "trojan://dummy@198.51.100.10:443#Exit\ntrojan://dummy@198.51.100.11:443#Excluded",
+        false,
+        Some("Exit subscription".into()),
+    ).unwrap();
+    let source = ctl.state().sources.into_iter().find(|m| m.name == "Entry subscription").unwrap();
+    ctl.save_isp(IspSettings {
+        enabled: true,
+        exit_kind: "node".into(),
+        exit_node: Some("Exit".into()),
+        scope: "sources".into(),
+        entry_sources: vec![source.id],
+        ..Default::default()
+    }, None).unwrap();
+    ctl.select_node(Some("Entry".into())).unwrap();
+
+    for line in ["Exit", "Excluded"] {
+        let err = ctl.select_node(Some(line.into())).unwrap_err();
+        assert_eq!(err.msg, SELECTED_LINE_OUTSIDE_ISP);
+        assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Entry"));
+    }
+    ctl.lock().settings.selected = Some("Exit".into());
+    let error = ctl.build_config("127.0.0.1:19092").err().unwrap();
+    assert_eq!(error, SELECTED_LINE_OUTSIDE_ISP);
+}
+
+
+#[test]
+fn connection_stability_proxy_takeover_finishes_before_stop_restores_user_settings() {
+    use crate::sysproxy::{ProxyState, SysProxy, AUTO_DETECT, DIRECT, PROXY};
+    use std::sync::mpsc;
+
+    struct BlockFirstTakeover {
+        state: Mutex<ProxyState>,
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl crate::sysproxy::ProxyBackend for BlockFirstTakeover {
+        fn read(&self) -> Result<ProxyState, String> { Ok(self.state.lock().unwrap().clone()) }
+        fn write(&self, state: &ProxyState) -> Result<(), String> {
+            if state.flags & PROXY != 0 {
+                self.started.send(()).unwrap();
+                self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            *self.state.lock().unwrap() = state.clone();
+            Ok(())
+        }
+    }
+
+    let d = tmp("reassert-proxy-while-stopping");
+    let (mut ctl, _, _) = mk(&d);
+    let settings = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
+    let (started, seen) = mpsc::channel();
+    let (release, ready) = mpsc::channel();
+    let sys = Arc::new(BlockFirstTakeover {
+        state: Mutex::new(settings.clone()),
+        started,
+        release: Mutex::new(ready),
+    });
+    let path = d.join("proxy-state.json");
+    ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), path.clone()));
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings { mode: Mode::Proxy, proxy_port: 17890, ..TrafficSettings::default() });
+    }
+    let resume_proxy = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.reassert_system_proxy())
+    };
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let reassert_owns_operation = ctl.connection_ops.try_lock().is_err();
+    let disconnect = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.disconnect())
+    };
+    wait_for("disconnect intent published before proxy IO completes", || ctl.lock().conn == "off");
+    release.send(()).unwrap();
+    resume_proxy.join().unwrap().unwrap();
+    disconnect.join().unwrap();
+    assert!(reassert_owns_operation);
+    assert_eq!(sys.read().unwrap(), settings);
+    assert!(!path.exists());
+}
+
+#[test]
+fn connection_stability_rejects_permanent_selector_error_before_proxy_takeover() {
+    struct RejectSelector {
+        service: RunningSvc,
+        selections: AtomicUsize,
+    }
+    impl CoreBackend for RejectSelector {
+        fn call(&self, req: &Request) -> Result<Response, String> { self.service.call(req) }
+        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> {
+            self.selections.fetch_add(1, Ordering::SeqCst);
+            Err("http error: clash api HTTP 400".into())
+        }
+        fn install(&self) -> Result<(), String> { self.service.install() }
+    }
+
+    let d = tmp("permanent-selector-error");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RejectSelector { service: RunningSvc::new(&d), selections: AtomicUsize::new(0) });
+    ctl.backend = svc.clone();
+    ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.10".into())));
+    ctl.set_ipv6_probe(|| false);
+    ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
+    ctl.set_settings(&json!({"traffic": {"mode": "proxy"}})).unwrap();
+    ctl.select_node(Some("One".into())).unwrap();
+    ctl.connect();
+    wait_for("permanent error settles the connection attempt", || ctl.lock().conn != "connecting");
+
+    let g = ctl.lock();
+    assert_eq!(g.conn, "off");
+    assert_eq!(g.settings.selected.as_deref(), Some("One"));
+    assert!(g.settings.last_connected_line.is_none());
+    assert_eq!(svc.selections.load(Ordering::SeqCst), 1);
+    assert_eq!(svc.service.started.lock().unwrap().len(), 1);
+    assert!(!svc.service.status.lock().unwrap().running);
+    assert!(!ctl.sysproxy.pending());
+}
+
+#[test]
+fn connection_stability_old_probe_cannot_mark_new_tunnel_unprotected() {
+    use std::sync::mpsc;
+
+    struct BlockedStatus {
+        checked: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl CoreBackend for BlockedStatus {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            match req {
+                Request::Ping => Ok(Response::Pong { service_version: "test".into() }),
+                Request::Status => {
+                    self.checked.send(()).unwrap();
+                    self.release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                    Err("old connection status unavailable".into())
+                }
+                _ => Ok(Response::Status(CoreStatus::default())),
+            }
+        }
+        fn install(&self) -> Result<(), String> { Err("no test install".into()) }
+    }
+
+    let d = tmp("status-probe-epoch");
+    let (mut ctl, sink, _) = mk(&d);
+    let (checked, seen) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    ctl.backend = Arc::new(BlockedStatus { checked, release: Mutex::new(done) });
+    ctl.lock().conn = "on".into();
+    let probe = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.probe_service())
+    };
+    seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    ctl.disconnect();
+    {
+        let mut g = ctl.lock();
+        g.gen += 1;
+        g.conn = "on".into();
+        g.disconnect_requested = false;
+    }
+    release.send(()).unwrap();
+    probe.join().unwrap();
+    assert!(!ctl.lock().protection_lost);
+    assert!(sink.toasts.lock().unwrap().is_empty());
+}
+
+
+#[test]
+fn update_retry_caps_automatic_failures_and_manual_check_bypasses_cooldown() {
+    let d = tmp("update-backoff");
+    let (ctl, _, _) = mk(&d);
+    let start = Instant::now();
+    let wall = 1_000_000;
+    let old_success = wall - updater::CHECK_INTERVAL_SECS;
+    {
+        let mut g = ctl.lock();
+        g.settings.last_update_check_at = Some(old_success);
+        g.update.last_checked_at = Some(old_success);
+    }
+    let mut hours = 0;
+    for delay in [1, 2, 4, 8, 16, 24, 24] {
+        let elapsed = Duration::from_secs(hours * 3600);
+        let failure = ctl.check_update_with(false, || (wall + elapsed.as_secs(), start + elapsed), || {
+            Err("release manifest: HTTP status 404".into())
+        }).unwrap();
+        assert_eq!(failure.status, "error");
+        assert_eq!(failure.last_checked_at, Some(old_success));
+
+        hours += delay;
+        let early = Duration::from_secs(hours * 3600 - 1);
+        ctl.check_update_with(false, || (wall + early.as_secs(), start + early), || {
+            panic!("background must honor the current cooldown")
+        }).unwrap();
+    }
+    let early = Duration::from_secs(hours * 3600 - 1);
+    let manual = ctl.check_update_with(true, || (wall + early.as_secs(), start + early), || {
+        Err("transport failed".into())
+    }).unwrap_err();
+    assert_eq!(manual.code, "UPDATE_CHECK_FAILED");
+    assert_eq!(ctl.lock().settings.last_update_check_at, Some(old_success));
+}
+
+#[test]
+fn update_retry_preserves_ready_download_and_success_resets_backoff() {
+    let d = tmp("update-backoff-ready");
+    let (ctl, _, _) = mk(&d);
+    let now = Instant::now();
+    let wall = 1_000_000;
+    let manifest = updater::UpdateManifest {
+        version: "99.0.0".into(), pub_date: String::new(), notes: String::new(),
+        url: "https://example.invalid/ofvpn.exe".into(), mirrors: vec![],
+        sha256: "0".repeat(64), size: 2048, signature: String::new(),
+    };
+    {
+        let mut g = ctl.lock();
+        g.update.status = "downloading".into();
+        g.update.latest_version = Some(manifest.version.clone());
+        g.update.downloaded_bytes = 1024;
+        g.update.total_bytes = manifest.size;
+        g.update.has_badge = true;
+        g.update_manifest = Some(manifest.clone());
+    }
+    let state = ctl.check_update_with(false, || (wall, now), || {
+        assert_eq!(ctl.lock().update.status, "downloading");
+        let mut g = ctl.lock();
+        g.update.status = "ready".into();
+        g.update.downloaded_bytes = manifest.size;
+        g.update.downloaded_path = Some("already-verified.exe".into());
+        Err("Ed25519 signature verification failed".into())
+    }).unwrap();
+    assert_eq!(state.status, "ready");
+    assert_eq!(state.error.as_deref(), Some(user_error::msg("UPDATE_SIG_INVALID")));
+    assert_eq!(state.downloaded_path.as_deref(), Some("already-verified.exe"));
+    assert!(state.has_badge);
+    assert_eq!(state.downloaded_bytes, manifest.size);
+    assert_eq!(state.last_checked_at, None);
+    assert_eq!(ctl.lock().update_manifest.as_ref(), Some(&manifest));
+
+    let current = ctl.lock().update.current_version.clone();
+    let state = ctl.check_update_with(true, || (wall, now), || {
+        Ok(updater::UpdateManifest { version: current, ..manifest })
+    }).unwrap();
+    assert_eq!(state.status, "latest");
+    assert_eq!(state.last_checked_at, Some(wall));
+    assert_eq!(ctl.lock().settings.last_update_check_at, Some(wall));
+    assert!(ctl.lock().update_retry.is_none());
+
+    let next = Duration::from_secs(updater::CHECK_INTERVAL_SECS);
+    ctl.check_update_with(false, || (wall + next.as_secs() - 1, now + next), || {
+        panic!("success still sets the normal daily interval")
+    }).unwrap();
+    ctl.check_update_with(false, || (wall + next.as_secs(), now + next), || {
+        Err("temporary network error".into())
+    }).unwrap();
+    assert_eq!(ctl.lock().update_retry.as_ref().unwrap().delay, Duration::from_secs(3600));
+}
+
+#[test]
+fn update_retry_coalesces_concurrent_checks_while_keeping_ready_visible() {
+    let d = tmp("update-backoff-overlap");
+    let (ctl, _, _) = mk(&d);
+    let now = Instant::now();
+    ctl.lock().update.status = "ready".into();
+    ctl.check_update_with(false, || (1_000_000, now), || {
+        let current = ctl.check_update_with(true, || (1_000_000, now), || {
+            panic!("a manifest request is already running")
+        }).unwrap();
+        assert_eq!(current.status, "ready");
+        Err("temporary network error".into())
+    }).unwrap();
+}
+
+
+
+#[test]
+fn connection_stability_isp_uses_real_base_for_an_own_optimized_node() {
+    let d = tmp("chain-own-optimized");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_ipv6_probe(|| false);
+    let body = format!(
+        "vless://{U}@edge.example.invalid:443?security=tls&type=ws#Already-%E4%BC%98%E9%80%891\n\
+         trojan://dummy@192.0.2.12:443#Chain-Exit"
+    );
+    ctl.secrets.big.set(&key_body(OWN), &Secret::new(body)).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+        g.settings.cf_mode = "all".into();
+        g.settings.cf_ips = vec![CfIp { ip: "104.16.1.1".into(), ms: 20.0, mbps: None }];
+    }
+    ctl.load_cached();
+    ctl.save_isp(IspSettings {
+        enabled: true,
+        exit_kind: "node".into(),
+        exit_node: Some("Chain-Exit".into()),
+        scope: "sources".into(),
+        entry_sources: vec![OWN.into()],
+        ..Default::default()
+    }, None).unwrap();
+
+    let optimized = "Already-优选1-优选1";
+    ctl.select_node(Some(optimized.into())).unwrap();
+    let built = ctl.build_config("127.0.0.1:19092").unwrap();
+    assert_eq!(built.config["outbounds"][built.primary_selector]["default"], optimized);
+    assert_eq!(built.config["route"]["final"], "isp-exit");
+}
+
+#[test]
+fn connection_stability_hy2_unsupported_pin_is_reported_before_dns_without_exposing_names() {
+    let d = tmp("hy2-pin-before-dns");
+    let (mut ctl, _, _) = mk(&d);
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    ctl.set_pin_resolver(Arc::new({
+        let queries = queries.clone();
+        move |host| {
+            queries.lock().unwrap().push(host.to_string());
+            Some("192.0.2.11".parse().unwrap())
+        }
+    }));
+    ctl.set_ipv6_probe(|| false);
+    let pin = "ab".repeat(32);
+    ctl.import(
+        &format!("hysteria2://dummy@private-hy2.example.invalid:443?pinSHA256={pin}#Private-Line"),
+        false,
+        None,
+    ).unwrap();
+    let node = ctl.state().nodes.into_iter().next().unwrap();
+    assert!(node.skipped);
+    let err = ctl.select_node(Some("Private-Line".into())).unwrap_err();
+    assert_eq!(err.code, "HY2_CERT_PIN_UNSUPPORTED");
+
+    ctl.lock().conn = "connecting".into();
+    let check = |selected: Option<String>| {
+        ctl.lock().settings.selected = selected;
+        let error = classify_connection_error(&ctl.start_core(0).unwrap_err());
+        assert_eq!(error.code, "HY2_CERT_PIN_UNSUPPORTED");
+        assert!(!error.detail.contains("Private-Line"));
+        assert!(!error.detail.contains("private-hy2"));
+    };
+    check(None);
+    check(Some("Private-Line".into()));
+    assert!(queries.lock().unwrap().is_empty());
+
+    {
+        let mut g = ctl.lock();
+        g.settings.selected = None;
+        g.conn = "off".into();
+    }
+    ctl.import("trojan://dummy@ok.example.invalid:443#Usable-Line", false, None).unwrap();
+    assert_eq!(*queries.lock().unwrap(), ["ok.example.invalid"]);
+    let built = ctl.build_config("127.0.0.1:19092").unwrap();
+    assert!(built.config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "Usable-Line"));
+    assert!(built.warnings.iter().all(|warning| !warning.contains("Private-Line") && !warning.contains("private-hy2")));
+}
+

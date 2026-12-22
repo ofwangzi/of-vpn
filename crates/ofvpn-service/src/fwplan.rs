@@ -30,12 +30,13 @@ use serde_json::Value;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+// WFP uses these as range identifiers. Higher ranges take precedence, and 15 is the maximum.
 /// Local proxy port: the owner's processes may connect …
-pub const WEIGHT_PROXY_OWNER: u8 = 16;
+pub const WEIGHT_PROXY_OWNER: u8 = 15;
 /// … nobody else may (above the loopback permit).
-pub const WEIGHT_PROXY_BLOCK: u8 = 15;
-/// Loopback, the pinned core and the tunnel: above everything else (incl. the LAN DNS block).
-pub const WEIGHT_PERMIT_CORE: u8 = 14;
+pub const WEIGHT_PROXY_BLOCK: u8 = 14;
+/// Loopback, the pinned core and the tunnel: above the LAN DNS block.
+pub const WEIGHT_PERMIT_CORE: u8 = 13;
 /// DNS / mDNS / LLMNR ports: blocked even towards LAN while protecting (the core's own DNS goes
 /// through the tunnel; a plain query to the router would be forwarded to the ISP).
 pub const WEIGHT_BLOCK_DNS: u8 = 12;
@@ -405,8 +406,14 @@ impl Marker {
 /// other platforms (development only) it just records the plan.
 #[derive(Default)]
 pub struct Firewall {
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     simulate: bool,
+    #[cfg(test)]
+    pub(crate) persisted_probe: Option<Result<bool, &'static str>>,
+    #[cfg(test)]
+    pub(crate) fail_next_arm: bool,
+    #[cfg(test)]
+    pub(crate) fail_next_disarm: bool,
     #[cfg(windows)]
     wfp: Option<crate::wfp::Wfp>,
     armed: Option<Plan>,
@@ -418,9 +425,20 @@ pub struct Firewall {
 impl Firewall {
     /// Exercise the service transaction without touching host filters. The separate, explicitly
     /// elevated Windows firewall tests still use the default WFP backend.
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn simulated() -> Self {
         Self { simulate: true, ..Self::default() }
+    }
+
+    pub fn has_persisted_filters(&self) -> Result<bool, String> {
+        #[cfg(test)]
+        if self.simulate {
+            return self.persisted_probe.unwrap_or(Ok(false)).map_err(String::from);
+        }
+        #[cfg(windows)]
+        return crate::wfp::Wfp::has_persisted_filters();
+        #[cfg(not(windows))]
+        Ok(false)
     }
 
     /// Installs (or atomically replaces) the block filters. Idempotent for the same plan.
@@ -430,8 +448,11 @@ impl Firewall {
         if self.armed.as_ref() == Some(&plan) {
             return Ok(());
         }
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         if self.simulate {
+            if std::mem::take(&mut self.fail_next_arm) {
+                return Err("simulated firewall arm failure".into());
+            }
             self.armed = Some(plan);
             return Ok(());
         }
@@ -452,8 +473,11 @@ impl Firewall {
     pub fn disarm(&mut self) -> Result<(), String> {
         #[cfg(test)]
         self.log.push("disarm");
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         if self.simulate {
+            if std::mem::take(&mut self.fail_next_disarm) {
+                return Err("simulated firewall disarm failure".into());
+            }
             self.armed = None;
             return Ok(());
         }
@@ -493,6 +517,47 @@ mod tests {
             "inbounds": [{ "type": "tun", "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"] }],
             "route": { "rules": rules, "final": "proxy" },
         })
+    }
+
+    #[test]
+    fn filter_weights_fit_wfp_ranges_and_preserve_priority_in_every_mode() {
+        let priority = [
+            WEIGHT_PROXY_OWNER, WEIGHT_PROXY_BLOCK, WEIGHT_PERMIT_CORE, WEIGHT_BLOCK_DNS,
+            WEIGHT_PERMIT, WEIGHT_BLOCK,
+        ];
+        assert!(priority.windows(2).all(|pair| pair[0] > pair[1]));
+        assert!(priority.iter().all(|&weight| weight <= 15));
+
+        let exe = Path::new("sing-box.exe");
+        let guard = proxy_guard(17890, "S-1-5-21-1-2-3-1001");
+        let proxy = Plan { rules: guard.clone() };
+        let tun = plan_for(&cfg(false), exe);
+        let mut lan_config = cfg(true);
+        lan_config["inbounds"].as_array_mut().unwrap().push(
+            json!({"type": "mixed", "listen": "0.0.0.0", "listen_port": 17890}),
+        );
+        let mut both = plan_for(&lan_config, exe);
+        both.rules.extend(guard);
+        let recovered = Marker::from_json(&Marker::of(&both).to_json()).plan(exe);
+        let recovered_tun = Marker::from_json(&Marker::of(&tun).to_json()).plan(exe);
+        let fallback = Marker::from_json(&Value::Null).plan(exe);
+        assert_eq!(recovered, both);
+        assert_eq!(recovered_tun, tun);
+
+        for (kind, plan) in [
+            ("proxy", proxy),
+            ("TUN", tun),
+            ("TUN with LAN", plan_for(&cfg(true), exe)),
+            ("combined", both),
+            ("combined recovery", recovered),
+            ("TUN recovery", recovered_tun),
+            ("recovery fallback", fallback),
+        ] {
+            assert!(!plan.rules.is_empty(), "{kind}");
+            for r in &plan.rules {
+                assert!(r.weight <= 15, "{kind}: {} has out-of-range weight {}", r.name, r.weight);
+            }
+        }
     }
 
     #[test]

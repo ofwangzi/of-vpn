@@ -295,7 +295,7 @@ pub struct Settings {
     /// Per-line gain of the last 优选 IP test (see [`CfLineMeas`]).
     pub cf_lines: Vec<CfLineMeas>,
     /// sing-box version the config is generated for (gates Hysteria2 pinning). Always forced to
-    /// ofvpn_core::PINNED_SING_BOX_VERSION (1.14.4) on load; not user-changeable.
+    /// ofvpn_core::PINNED_SING_BOX_VERSION on load; not user-changeable.
     pub core_version: String,
     /// Selected node tag; None = automatic (urltest).
     pub selected: Option<String>,

@@ -8,9 +8,23 @@ use crate::subscription::{pin_to_certificate_sha256, validate_uuid, ParseReport}
 use serde_yaml::Value;
 
 pub fn looks_like_clash(body: &str) -> bool {
-    body.lines().any(|l| l.starts_with("proxies:"))
-        || body.trim_start().starts_with("{\"proxies\"")
-        || (body.trim_start().starts_with('{') && body.contains("\"proxies\""))
+    clash_document(body).is_some()
+}
+
+fn clash_document(body: &str) -> Option<Result<Value>> {
+    if !body.contains("proxies") {
+        return None;
+    }
+    match serde_yaml::from_str::<Value>(body) {
+        Ok(doc) if doc.get("proxies").is_some() => Some(Ok(doc)),
+        Err(_) => {
+            let has_proxy_key = body.lines().any(|line| {
+                line.split_once(':').is_some_and(|(key, _)| matches!(key.trim_end(), "proxies" | "'proxies'" | "\"proxies\""))
+            });
+            (has_proxy_key || body.trim_start().starts_with('{')).then(|| Err(Error::Parse("invalid Clash YAML".into())))
+        }
+        _ => None,
+    }
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -20,8 +34,30 @@ fn s(v: &Value, k: &str) -> Option<String> {
         _ => None,
     }
 }
-fn b(v: &Value, k: &str) -> bool {
-    matches!(v.get(k), Some(Value::Bool(true)))
+fn credential(v: &Value, key: &str) -> Option<String> {
+    match v.get(key)? {
+        Value::String(value) if !value.is_empty() => Some(value.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn optional_text<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.trim())),
+        _ => Err(Error::Parse(format!("{key} must be a string"))),
+    }
+}
+
+fn b(v: &Value, key: &str) -> Result<bool> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(Value::String(value)) if value.trim().eq_ignore_ascii_case("true") => Ok(true),
+        Some(Value::String(value)) if value.trim().eq_ignore_ascii_case("false") => Ok(false),
+        _ => Err(Error::Parse(format!("{key} must be a boolean"))),
+    }
 }
 fn list(v: &Value, k: &str) -> Vec<String> {
     match v.get(k) {
@@ -32,7 +68,7 @@ fn list(v: &Value, k: &str) -> Vec<String> {
 }
 
 fn transport(p: &Value) -> Result<Transport> {
-    let net = s(p, "network").unwrap_or_else(|| "tcp".into()).to_ascii_lowercase();
+    let net = optional_text(p, "network")?.filter(|v| !v.is_empty()).unwrap_or("tcp").to_ascii_lowercase();
     Ok(match net.as_str() {
         "tcp" => Transport::Tcp,
         "ws" => {
@@ -47,18 +83,18 @@ fn transport(p: &Value) -> Result<Transport> {
             let o = p.get("grpc-opts").cloned().unwrap_or(Value::Null);
             Transport::Grpc { service_name: s(&o, "grpc-service-name").unwrap_or_default() }
         }
-        other => return Err(Error::Unsupported(format!("transport {other}"))),
+        _ => return Err(Error::Unsupported("Clash transport".into())),
     })
 }
 
-fn tls(p: &Value, sni_key: &str) -> Tls {
+fn tls(p: &Value, sni_key: &str) -> Result<Tls> {
     let alt_key = if sni_key == "servername" { "sni" } else { "servername" };
-    Tls {
+    Ok(Tls {
         sni: s(p, sni_key).or_else(|| s(p, alt_key)),
         fingerprint: s(p, "client-fingerprint"),
         alpn: list(p, "alpn"),
-        insecure: b(p, "skip-cert-verify"),
-    }
+        insecure: b(p, "skip-cert-verify")?,
+    })
 }
 
 pub fn parse_proxy(p: &Value) -> Result<Node> {
@@ -68,27 +104,29 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
     let port: u16 =
         s(p, "port").and_then(|x| x.parse().ok()).ok_or_else(|| Error::Parse("proxy without port".into()))?;
     if p.get("plugin").is_some() {
-        return Err(Error::Unsupported(format!("{ty} plugin")));
+        return Err(Error::Unsupported("Clash plugin".into()));
     }
     let kind = match ty.as_str() {
         "vless" => {
-            crate::subscription::validate_vless_encryption(s(p, "encryption").as_deref())?;
+            crate::subscription::validate_vless_encryption(optional_text(p, "encryption")?)?;
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vless uuid".into()))?;
             validate_uuid(&uuid)?;
-            let security = if let Some(r) = p.get("reality-opts") {
+            let security = if let Some(r) = p.get("reality-opts").filter(|opts| !opts.is_null()) {
                 VlessSecurity::Reality {
-                    sni: s(p, "servername").ok_or_else(|| Error::Parse("reality servername".into()))?,
+                    sni: s(p, "servername")
+                        .or_else(|| s(p, "sni"))
+                        .ok_or_else(|| Error::Parse("reality servername".into()))?,
                     public_key: s(r, "public-key").ok_or_else(|| Error::Parse("reality public-key".into()))?,
                     short_id: s(r, "short-id").unwrap_or_default(),
                     fingerprint: s(p, "client-fingerprint").unwrap_or_else(|| "chrome".into()),
                 }
-            } else if b(p, "tls") {
-                let t = tls(p, "servername");
+            } else if b(p, "tls")? {
+                let t = tls(p, "servername")?;
                 VlessSecurity::Tls { sni: t.sni, fingerprint: t.fingerprint, alpn: t.alpn, insecure: t.insecure }
             } else {
                 VlessSecurity::None
             };
-            let flow = crate::subscription::vless_flow(s(p, "flow"))?;
+            let flow = crate::subscription::vless_flow(optional_text(p, "flow")?.map(str::to_owned))?;
             let transport = transport(p)?;
             // Same rules as the share-link path (`subscription::parse_link`): a combination the
             // generator cannot express has to be skipped here too, otherwise it reaches the
@@ -107,44 +145,45 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
         "vmess" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vmess uuid".into()))?;
             validate_uuid(&uuid)?;
-            let cipher = s(p, "cipher").unwrap_or_else(|| "auto".into());
+            let cipher = optional_text(p, "cipher")?.filter(|value| !value.is_empty()).unwrap_or("auto").to_ascii_lowercase();
             if !crate::links::VMESS_CIPHERS.contains(&cipher.as_str()) {
-                return Err(Error::Unsupported(format!("vmess cipher {cipher}")));
+                return Err(Error::Unsupported("VMess cipher".into()));
             }
             NodeKind::Vmess {
                 uuid,
                 alter_id: s(p, "alterId").and_then(|a| a.parse().ok()).unwrap_or(0),
                 cipher,
-                tls: b(p, "tls").then(|| tls(p, "servername")),
+                tls: b(p, "tls")?.then(|| tls(p, "servername")).transpose()?,
                 transport: transport(p)?,
             }
         }
         "trojan" => NodeKind::Trojan {
-            password: s(p, "password").ok_or_else(|| Error::Parse("trojan password".into()))?,
-            tls: tls(p, "sni"),
+            password: credential(p, "password").ok_or_else(|| Error::Parse("trojan password".into()))?,
+            tls: tls(p, "sni")?,
             transport: transport(p)?,
         },
         "ss" => {
             let method = s(p, "cipher").ok_or_else(|| Error::Parse("ss cipher".into()))?.to_ascii_lowercase();
             if !crate::links::SS_METHODS.contains(&method.as_str()) {
-                return Err(Error::Unsupported(format!("shadowsocks method {method}")));
+                return Err(Error::Unsupported("Shadowsocks method".into()));
             }
             NodeKind::Shadowsocks {
                 method,
-                password: s(p, "password").ok_or_else(|| Error::Parse("ss password".into()))?,
+                password: credential(p, "password").ok_or_else(|| Error::Parse("ss password".into()))?,
             }
         }
         "hysteria2" | "hy2" => {
-            let obfs_password = match s(p, "obfs").as_deref() {
-                None => None,
-                Some("salamander") => Some(s(p, "obfs-password").ok_or_else(|| Error::Parse("obfs-password".into()))?),
-                Some(o) => return Err(Error::Unsupported(format!("hysteria2 obfs {o}"))),
+            let obfs_password = match optional_text(p, "obfs")? {
+                None | Some("") => None,
+                Some("salamander") => Some(credential(p, "obfs-password").ok_or_else(|| Error::Parse("obfs-password".into()))?),
+                Some(_) => return Err(Error::Unsupported("Hysteria2 obfs".into())),
             };
             // mihomo `fingerprint` = hex SHA-256 of the server certificate
-            let certificate_sha256 = match s(p, "fingerprint") {
-                Some(f) => Some(pin_to_certificate_sha256(&f)?),
-                None => None,
-            };
+            let certificate_sha256 = optional_text(p, "fingerprint")?
+                .filter(|pin| !pin.is_empty())
+                .map(pin_to_certificate_sha256)
+                .transpose()?;
+            let insecure = b(p, "skip-cert-verify")? && certificate_sha256.is_none();
             let server_ports = match s(p, "ports") {
                 Some(ports) => crate::subscription::parse_hy2_server_ports(&ports)?,
                 None => Vec::new(),
@@ -161,14 +200,14 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
             let default_down_mbps =
                 s(p, "down").or_else(|| s(p, "downmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
             NodeKind::Hysteria2 {
-                password: s(p, "password")
-                    .or_else(|| s(p, "auth"))
+                password: credential(p, "password")
+                    .or_else(|| credential(p, "auth"))
                     .ok_or_else(|| Error::Parse("hysteria2 password".into()))?,
                 sni: s(p, "sni"),
                 certificate_sha256,
                 public_key_sha256: None,
                 obfs_password,
-                insecure: b(p, "skip-cert-verify"),
+                insecure,
                 default_up_mbps,
                 default_down_mbps,
                 server_ports,
@@ -180,34 +219,49 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
             validate_uuid(&uuid)?;
             NodeKind::Tuic {
                 uuid,
-                password: s(p, "password").ok_or_else(|| Error::Parse("tuic password".into()))?,
+                password: credential(p, "password").ok_or_else(|| Error::Parse("tuic password".into()))?,
                 congestion_control: s(p, "congestion-controller"),
                 udp_relay_mode: s(p, "udp-relay-mode"),
-                tls: tls(p, "sni"),
+                tls: tls(p, "sni")?,
             }
         }
-        other => return Err(Error::Unsupported(format!("clash proxy type {other}"))),
+        _ => return Err(Error::Unsupported("Clash proxy type".into())),
     };
+    if !matches!(&kind, NodeKind::Hysteria2 { server_ports, .. } if !server_ports.is_empty()) {
+        crate::subscription::validate_direct_port(port)?;
+    }
     Ok(Node { name, server, port, kind, source: String::new() })
+}
+
+pub(crate) fn parse_if_clash(body: &str) -> Option<Result<ParseReport>> {
+    clash_document(body).map(|doc| doc.and_then(parse_document))
 }
 
 pub fn parse(body: &str) -> Result<ParseReport> {
     let doc: Value = serde_yaml::from_str(body).map_err(|_| Error::Parse("invalid Clash YAML".into()))?;
-    let proxies =
-        doc.get("proxies").and_then(Value::as_sequence).ok_or_else(|| Error::Parse("no proxies list".into()))?;
+    parse_document(doc)
+}
+
+fn parse_document(mut doc: Value) -> Result<ParseReport> {
     let mut r = ParseReport::default();
     for k in ["rules", "dns", "script", "proxy-groups", "rule-providers", "proxy-providers", "hosts", "tun"] {
         if doc.get(k).is_some() {
             r.ignored.push(k.to_string());
         }
     }
-    for (i, p) in proxies.iter().enumerate() {
-        match parse_proxy(p) {
+    let proxies =
+        doc.get_mut("proxies").and_then(Value::as_sequence_mut).ok_or_else(|| Error::Parse("no proxies list".into()))?;
+    for (i, proxy) in proxies.iter_mut().enumerate() {
+        // Expand inherited settings per proxy so an invalid merge does not discard the list.
+        let parsed = proxy
+            .apply_merge()
+            .map_err(|_| Error::Parse("invalid Clash proxy merge".into()))
+            .and_then(|()| parse_proxy(proxy));
+        match parsed {
             Ok(n) => r.nodes.push(n),
             Err(e) => {
-                let name = s(p, "name").map(|n| format!(" ({n})")).unwrap_or_default();
-                r.warnings.push(format!("proxy {}{name}: skipped: {e}", i + 1));
-                r.skipped.push(crate::subscription::skipped_label(&s(p, "type").unwrap_or_default(), &e));
+                r.warnings.push(format!("proxy {}: skipped: {e}", i + 1));
+                r.skipped.push(crate::subscription::skipped_label(&s(proxy, "type").unwrap_or_default(), &e));
             }
         }
     }
@@ -266,6 +320,92 @@ rules:
         let j = r#"{"proxies": [{"name": "A", "type": "trojan", "server": "a.example.com", "port": 443, "password": "p"}], "rules": ["MATCH,PROXY"]}"#;
         assert!(looks_like_clash(j));
         assert_eq!(parse(j).unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn recognizes_flow_and_quoted_block_exports_by_the_root_mapping() {
+        use crate::subscription::{parse_any, Format};
+
+        let proxy = "{name: Demo, type: trojan, server: 192.0.2.1, port: 443, password: demo}";
+        for body in [
+            format!("{{mode: rule, proxies: [{proxy}]}}"),
+            format!("---\n'proxies' :\n  - {proxy}"),
+            format!("---\n  mode: rule\n  \"proxies\": [{proxy}]"),
+        ] {
+            assert!(looks_like_clash(&body));
+            let (format, report) = parse_any(&body).unwrap();
+            assert_eq!(format, Format::Clash);
+            assert_eq!(report.nodes.len(), 1);
+        }
+        assert!(!looks_like_clash("nested: {proxies: []}"));
+    }
+
+    #[test]
+    fn expands_yaml_merges_without_dropping_tls_or_other_nodes() {
+        const BODY: &str = r#"
+tls-defaults: &secure {tls: true, servername: fallback.example.invalid}
+proxies:
+  - {<<: *secure, name: Works, type: vless, server: 192.0.2.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555, servername: explicit.example.invalid}
+  - {<<: invalid, type: vless, server: 192.0.2.2, port: 443, uuid: 11111111-2222-4333-8444-555555555555}
+"#;
+        let report = parse(BODY).unwrap();
+        assert_eq!(report.nodes.len(), 1);
+        assert!(matches!(
+            &report.nodes[0].kind,
+            NodeKind::Vless { security: VlessSecurity::Tls { sni: Some(sni), .. }, .. } if sni == "explicit.example.invalid"
+        ));
+        assert_eq!(report.skipped, ["VLESS"]);
+        assert!(report.warnings[0].contains("invalid Clash proxy merge"));
+    }
+
+    #[test]
+    fn rejects_unrepresentable_security_fields_without_losing_other_nodes() {
+        const BODY: &str = r#"
+proxies:
+  - {name: Works, type: vless, server: 192.0.2.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: "true", flow: none, encryption: none}
+  - {name: synthetic-private-marker, type: vless, server: 192.0.2.2, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: [true]}
+  - {type: vless, server: 192.0.2.3, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, encryption: [synthetic-private-marker]}
+  - {type: hysteria2, server: 192.0.2.4, port: 443, password: demo, fingerprint: [synthetic-private-marker]}
+  - {type: ssr, server: 192.0.2.5, port: 443, password: demo}
+"#;
+        let (_, report) = crate::subscription::parse_any(BODY).unwrap();
+        assert_eq!(report.nodes.len(), 1);
+        assert!(matches!(&report.nodes[0].kind, NodeKind::Vless { security: VlessSecurity::Tls { .. }, .. }));
+        assert_eq!(report.skipped, ["VLESS", "VLESS", "Hysteria2", "SSR"]);
+        assert_eq!(report.warnings.len(), report.skipped.len());
+        assert!(report.warnings.iter().all(|notice| !notice.contains("synthetic-private-marker")));
+    }
+
+    #[test]
+    fn rejects_zero_direct_ports_and_keeps_explicit_hopping_ports() {
+        let body = r#"
+proxies:
+  - {name: Unusable, type: ss, server: 192.0.2.1, port: 0, password: demo, cipher: aes-128-gcm}
+  - {name: Hopping, type: hy2, server: 192.0.2.2, port: 0, ports: '20000-30000', password: demo}
+"#;
+        let report = parse(body).unwrap();
+        assert_eq!(report.nodes.len(), 1);
+        assert_eq!(report.nodes[0].name, "Hopping");
+        assert_eq!(report.skipped, ["SS"]);
+        assert!(report.warnings[0].contains("port must be greater than zero"));
+    }
+
+    #[test]
+    fn preserves_quoted_password_whitespace() {
+        let proxy = "proxies:\n  - {type: trojan, server: 192.0.2.1, port: 443, password: ' demo '}";
+        let report = parse(proxy).unwrap();
+        assert!(matches!(&report.nodes[0].kind, NodeKind::Trojan { password, .. } if password == " demo "));
+    }
+
+    #[test]
+    fn hysteria2_certificate_pin_is_not_an_spki_pin_or_insecure() {
+        let proxy = "proxies:\n  - {type: hy2, server: 192.0.2.1, port: 443, password: demo, skip-cert-verify: true, fingerprint: 'eda0fae9136d58b0f0e6ea1cd87973010a5b42b846b7c30d10ff97c212495d45'}";
+        let report = parse(proxy).unwrap();
+        assert!(matches!(
+            &report.nodes[0].kind,
+            NodeKind::Hysteria2 { certificate_sha256: Some(pin), public_key_sha256: None, insecure: false, .. }
+            if pin == "7aD66RNtWLDw5uoc2HlzAQpbQrhGt8MNEP+XwhJJXUU="
+        ));
     }
 
     #[test]

@@ -3,14 +3,15 @@
 //! Input: Shadowrocket-style base64 of newline-separated share links, or the same links as
 //! plain text. Supported: `vless://` (REALITY / TLS; tcp / ws / grpc) and `hysteria2://` / `hy2://`.
 //! Unsupported or malformed lines are skipped with a warning. Warnings never contain the raw
-//! link (it carries credentials) — only the line number and, when parseable, the node name.
+//! link (it carries credentials) — only the line number and a parser-provided reason.
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Transport, VlessSecurity};
 use crate::secrets::Secret;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use percent_encoding::percent_decode_str;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::Duration;
@@ -44,8 +45,7 @@ pub fn proto_label(t: &str) -> String {
         "snell" => "Snell".into(),
         "socks5" | "socks" => "SOCKS".into(),
         "http" | "https" => "HTTP".into(),
-        "" => "未知".into(),
-        o => o.to_string(),
+        _ => "未知".into(),
     }
 }
 
@@ -142,8 +142,7 @@ pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched
             MAX_SUB_BYTES / 1024
         )));
     }
-    let body = String::from_utf8(raw)
-        .map_err(|_| Error::Invalid("subscription is not valid UTF-8 (expected a base64 or plain link list)".into()))?;
+    let body = decode_text(raw).ok_or_else(|| Error::Invalid("subscription is not UTF-8 or BOM-marked UTF-16".into()))?;
     Ok(Fetched { body, userinfo })
 }
 
@@ -173,20 +172,53 @@ pub(crate) fn http_status_detail(code: u16, cf_ray: bool) -> String {
     }
 }
 
+/// Decode UTF-8, or UTF-16 when its byte order is explicitly marked. Never replace invalid code
+/// units: a subscription can contain credentials that must reach the core unchanged.
+fn decode_text(bytes: Vec<u8>) -> Option<String> {
+    let read_unit: fn([u8; 2]) -> u16 = match bytes.as_slice() {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => {
+            let mut text = String::from_utf8(bytes).ok()?;
+            if text.starts_with('\u{feff}') {
+                text.drain(..'\u{feff}'.len_utf8());
+            }
+            return Some(text);
+        }
+    };
+    let payload = &bytes[2..];
+    if payload.len() % 2 == 1 {
+        return None;
+    }
+    let units: Vec<u16> = (0..payload.len())
+        .step_by(2)
+        .map(|offset| read_unit([payload[offset], payload[offset + 1]]))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn link_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.trim_start_matches('\u{feff}').lines().enumerate().filter_map(|(index, line)| {
+        let line = line.trim();
+        (!line.is_empty() && !line.starts_with('#')).then_some((index + 1, line))
+    })
+}
+
+fn decode_link_text(body: &str) -> Result<Cow<'_, str>> {
+    if link_lines(body).any(|(_, line)| line.contains("://")) {
+        return Ok(Cow::Borrowed(body));
+    }
+
+    let bytes = crate::links::b64_any(&link_lines(body).map(|(_, line)| line).collect::<String>())
+        .ok_or_else(|| Error::Parse("subscription is neither base64 nor plain links".into()))?;
+    decode_text(bytes)
+        .map(Cow::Owned)
+        .ok_or_else(|| Error::Parse("decoded subscription is not UTF-8 or BOM-marked UTF-16".into()))
+}
+
 /// Decodes the subscription body into individual link lines.
 pub fn decode_body(body: &str) -> Result<Vec<String>> {
-    let trimmed = body.trim().trim_start_matches('\u{feff}');
-    let text = if trimmed.contains("://") {
-        trimmed.to_string()
-    } else {
-        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-        let bytes = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
-            .iter()
-            .find_map(|e| e.decode(compact.as_bytes()).ok())
-            .ok_or_else(|| Error::Parse("subscription is neither base64 nor plain links".into()))?;
-        String::from_utf8(bytes).map_err(|_| Error::Parse("decoded subscription is not UTF-8".into()))?
-    };
-    Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    Ok(link_lines(&decode_link_text(body)?).map(|(_, line)| line.to_owned()).collect())
 }
 
 /// Detected subscription format.
@@ -211,30 +243,50 @@ pub fn detect_format(body: &str) -> Format {
 /// output is the same link list) or Clash/mihomo YAML.
 /// sing-box JSON subscriptions are intentionally NOT supported.
 pub fn parse_any(body: &str) -> Result<(Format, ParseReport)> {
-    let f = detect_format(body);
-    let mut r = match f {
-        Format::Links => parse_subscription(body)?,
-        Format::Clash => crate::clash_yaml::parse(body)?,
-    };
-    dedupe_names(&mut r.nodes);
-    Ok((f, r))
+    if let Some(report) = parse_clash_subscription(body) {
+        return report;
+    }
+    let text = decode_link_text(body)?;
+    if let Cow::Owned(decoded) = &text {
+        if let Some(report) = parse_clash_subscription(decoded) {
+            return report;
+        }
+        if link_lines(decoded).next().is_some() && !link_lines(decoded).any(|(_, line)| line.contains("://")) {
+            return Err(Error::Parse("decoded subscription is not a share-link list or Clash YAML".into()));
+        }
+    }
+    Ok((Format::Links, parse_decoded_links(&text)))
+}
+
+fn parse_clash_subscription(body: &str) -> Option<Result<(Format, ParseReport)>> {
+    let t = body.trim_start().trim_start_matches('\u{feff}');
+    crate::clash_yaml::parse_if_clash(t).map(|report| {
+        let mut report = report?;
+        dedupe_names(&mut report.nodes);
+        Ok((Format::Clash, report))
+    })
 }
 
 /// Parses a share-link subscription body. Never fails for individual bad lines.
 pub fn parse_subscription(body: &str) -> Result<ParseReport> {
-    let lines = decode_body(body)?;
+    let text = decode_link_text(body)?;
+    Ok(parse_decoded_links(&text))
+}
+
+fn parse_decoded_links(text: &str) -> ParseReport {
     let mut report = ParseReport::default();
-    for (i, line) in lines.iter().enumerate() {
+    for (index, line) in link_lines(text) {
         match parse_link(line) {
             Ok(node) => report.nodes.push(node),
             Err(e) => {
-                report.warnings.push(format!("line {}: skipped: {e}", i + 1));
-                report.skipped.push(skipped_label(line.split("://").next().unwrap_or(""), &e));
+                report.warnings.push(format!("line {index}: skipped: {e}"));
+                let scheme = line.split_once("://").map(|(scheme, _)| scheme).unwrap_or_default();
+                report.skipped.push(skipped_label(scheme, &e));
             }
         }
     }
     dedupe_names(&mut report.nodes);
-    Ok(report)
+    report
 }
 
 /// Ensures every node name is unique (sing-box tags must be unique).
@@ -319,7 +371,8 @@ fn strip_counter(name: &str) -> &str {
 }
 
 pub fn parse_link(link: &str) -> Result<Node> {
-    let scheme = link.split("://").next().unwrap_or("").to_ascii_lowercase();
+    let (scheme, _) = link.split_once("://").ok_or_else(|| Error::Parse("not a link".into()))?;
+    let scheme = scheme.to_ascii_lowercase();
     match scheme.as_str() {
         "vless" => parse_vless(link),
         "hysteria2" | "hy2" => parse_hysteria2(link),
@@ -328,7 +381,7 @@ pub fn parse_link(link: &str) -> Result<Node> {
         "ss" => crate::links::parse_ss(link),
         "tuic" => crate::links::parse_tuic(link),
         "" => Err(Error::Parse("not a link".into())),
-        other => Err(Error::Unsupported(format!("scheme {other}"))),
+        _ => Err(Error::Unsupported("link scheme".into())),
     }
 }
 
@@ -428,13 +481,13 @@ fn parse_vless(link: &str) -> Result<Node> {
         },
         "tls" => VlessSecurity::Tls { sni, fingerprint: fp, alpn: alpn_of(q), insecure: insecure_flag(q) },
         "none" => VlessSecurity::None,
-        other => return Err(Error::Unsupported(format!("security {other}"))),
+        _ => return Err(Error::Unsupported("VLESS security".into())),
     };
     let transport = match non_empty(q, "type").as_deref().unwrap_or("tcp") {
         "tcp" | "raw" => {
             if let Some(h) = non_empty(q, "headerType") {
                 if h != "none" {
-                    return Err(Error::Unsupported(format!("tcp headerType {h}")));
+                    return Err(Error::Unsupported("TCP headerType".into()));
                 }
             }
             Transport::Tcp
@@ -445,7 +498,7 @@ fn parse_vless(link: &str) -> Result<Node> {
             Transport::Ws { path, host: non_empty(q, "host"), max_early_data: ed }
         }
         "grpc" => Transport::Grpc { service_name: non_empty(q, "serviceName").unwrap_or_default() },
-        other => return Err(Error::Unsupported(format!("transport {other}"))),
+        _ => return Err(Error::Unsupported("VLESS transport".into())),
     };
     if matches!(security, VlessSecurity::Reality { .. })
         && !matches!(transport, Transport::Tcp | Transport::Grpc { .. })
@@ -456,6 +509,7 @@ fn parse_vless(link: &str) -> Result<Node> {
         return Err(Error::Unsupported("xtls-rprx-vision requires tcp".into()));
     }
     validate_uuid(&c.user)?;
+    validate_direct_port(c.port)?;
     Ok(Node {
         name: c.name,
         server: c.server,
@@ -484,6 +538,13 @@ pub(crate) fn split_early_data(path: &str) -> (String, Option<u32>) {
     }
 }
 
+pub(crate) fn validate_direct_port(port: u16) -> Result<()> {
+    if port == 0 {
+        return Err(Error::Parse("server port must be greater than zero".into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_uuid(s: &str) -> Result<()> {
     let ok = s.len() == 36
         && s.chars()
@@ -508,7 +569,7 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
         Some("salamander") => Some(
             non_empty(q, "obfs-password").ok_or_else(|| Error::Parse("salamander requires obfs-password".into()))?,
         ),
-        Some(o) => return Err(Error::Unsupported(format!("hysteria2 obfs {o}"))),
+        Some(_) => return Err(Error::Unsupported("hysteria2 obfs".into())),
     };
     // Prefer pinPubSha256 (SPKI pin → certificate_public_key_sha256, sing-box 1.13+)
     // over pinSHA256 (full-cert pin → certificate_sha256, 1.15+). Never insecure when pinned.
@@ -532,6 +593,7 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
         None => Vec::new(),
     };
     let hop_interval = if server_ports.is_empty() {
+        validate_direct_port(c.port)?;
         None
     } else {
         match non_empty(q, "hop_interval")
@@ -663,6 +725,104 @@ mod userinfo_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_unicode_exports_in_base64_or_plain_text() {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+        let link = "trojan://demo@192.0.2.1:443#演示🛩";
+        let body = format!("# Subscription export https://example.invalid\n{link}\n");
+        let mut utf8_bom = vec![0xef, 0xbb, 0xbf];
+        utf8_bom.extend_from_slice(body.as_bytes());
+        let mut utf16_le = vec![0xff, 0xfe];
+        let mut utf16_be = vec![0xfe, 0xff];
+        for unit in body.encode_utf16() {
+            utf16_le.extend(unit.to_le_bytes());
+            utf16_be.extend(unit.to_be_bytes());
+        }
+
+        for bytes in [body.as_bytes(), &utf8_bom, &utf16_le, &utf16_be] {
+            let fetched = decode_text(bytes.to_vec()).unwrap();
+            assert_eq!(decode_body(&fetched).unwrap(), [link]);
+            for alphabet in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+                let encoded = format!("# Export https://example.invalid\n{}\n", alphabet.encode(bytes));
+                let (_, report) = parse_any(&encoded).unwrap();
+                assert_eq!(report.nodes[0].name, "演示🛩");
+                assert!(report.warnings.is_empty() && report.skipped.is_empty());
+            }
+        }
+
+        for invalid in [vec![0x80], vec![0xff, 0xfe, 0x61], vec![0xfe, 0xff, 0xd8, 0x00]] {
+            assert!(decode_text(invalid.clone()).is_none());
+            let error = decode_body(&STANDARD.encode(invalid)).unwrap_err().to_string();
+            assert!(error.contains("decoded subscription is not UTF-8 or BOM-marked UTF-16"));
+        }
+    }
+
+    #[test]
+    fn identifies_clash_after_one_base64_decode() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let yaml = "\
+\u{feff}---
+'proxies':
+  - {type: trojan, name: Demo, server: 192.0.2.1, port: 443, password: ' demo '}
+dns: {nameserver: [https://example.invalid/dns]}
+script: {code: ignored}
+rules: [MATCH]
+";
+        for encoded in [STANDARD.encode(yaml), URL_SAFE_NO_PAD.encode(yaml)] {
+            let (format, report) = parse_any(&encoded).unwrap();
+            assert_eq!(format, Format::Clash);
+            assert_eq!(report.nodes.len(), 1);
+            assert_eq!(report.ignored, ["rules", "dns", "script"]);
+            assert!(matches!(&report.nodes[0].kind, NodeKind::Trojan { password, .. } if password == " demo "));
+            let double_encoded = STANDARD.encode(encoded);
+            assert!(parse_any(&double_encoded).unwrap_err().to_string().contains("decoded subscription is not"));
+        }
+        let malformed = STANDARD.encode("proxies: [");
+        assert!(parse_any(&malformed).unwrap_err().to_string().contains("invalid Clash YAML"));
+    }
+
+    #[test]
+    fn rejects_zero_ports_in_share_links_without_discarding_valid_nodes() {
+        let vmess = serde_json::json!({
+            "add": "192.0.2.3",
+            "port": 0,
+            "id": "11111111-2222-4333-8444-555555555555"
+        });
+        let ss = STANDARD.encode("aes-128-gcm:demo");
+        let body = format!(
+            "trojan://demo@192.0.2.1:443#Works\n\
+            trojan://demo@192.0.2.2:0#Zero\n\
+            vmess://{}\n\
+            ss://{ss}@192.0.2.4:0\n\
+            hy2://demo@192.0.2.5:0?mport=20000-30000#Hopping",
+            STANDARD.encode(vmess.to_string()),
+        );
+        let (_, report) = parse_any(&body).unwrap();
+        assert_eq!(report.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), ["Works", "Hopping"]);
+        assert_eq!(report.skipped, ["Trojan", "VMess", "SS"]);
+        assert!(report.warnings.iter().all(|notice| notice.contains("port must be greater than zero")));
+    }
+
+    #[test]
+    fn reports_bad_link_rows_without_using_their_contents() {
+        let body = "\
+# A subscription note
+
+trojan://demo@192.0.2.1:443#Working
+ssr://synthetic-private-marker
+synthetic-private-marker
+trojan://demo@192.0.2.2:443?security=synthetic-private-marker
+";
+        let report = parse_subscription(body).unwrap();
+        assert_eq!(report.nodes.len(), 1);
+        assert_eq!(report.skipped, ["SSR", "未知", "Trojan"]);
+        assert_eq!(report.warnings.len(), 3);
+        assert!(report.warnings[0].starts_with("line 4:"));
+        assert!(report.warnings.iter().all(|notice| !notice.contains("synthetic-private-marker")));
+    }
 
     #[test]
     fn early_data_split() {

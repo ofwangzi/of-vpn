@@ -96,7 +96,8 @@ fn generates_safe_config() {
     let g = generate(&nodes, &opts("1.14.4")).unwrap();
     // the fixture's Hy2 carries only pinSHA256 (full-cert pin): not supported by 1.14 → skipped
     assert_eq!(g.warnings.len(), 1, "{:?}", g.warnings);
-    assert!(g.warnings[0].contains("美国-Hy2") && g.warnings[0].contains("1.15"));
+    assert!(g.warnings[0].contains("Hysteria2 certificate pinning") && g.warnings[0].contains("1.15"));
+    assert!(!g.warnings[0].contains("美国-Hy2"));
     assert_eq!(audit(&g.config), Vec::<String>::new());
     let c = &g.config;
     let obs = c["outbounds"].as_array().unwrap();
@@ -119,7 +120,8 @@ fn old_core_skips_pinned_hy2() {
     let r = parse_subscription(PLAIN).unwrap();
     let g = generate(&r.nodes, &opts("1.14.4")).unwrap();
     assert_eq!(g.node_tags.len(), 3);
-    assert!(g.warnings.iter().any(|w| w.contains("美国-Hy2")));
+    assert!(g.warnings.iter().any(|w| ofvpn_core::user_error::classify_core(w).code == "HY2_CERT_PIN_UNSUPPORTED"));
+    assert!(g.warnings.iter().all(|w| !w.contains("美国-Hy2")));
     assert!(!g.config.to_string().contains("hysteria2"));
 }
 
@@ -339,7 +341,8 @@ fn hy2_policy_third_party() {
     let tls = hy2_tls(&g, "ca");
     assert!(tls.get("insecure").is_none() && tls.get("certificate_public_key_sha256").is_none());
     assert_eq!(hy2_tls(&g, "pub")["certificate_public_key_sha256"][0], PK);
-    assert!(g.warnings.iter().any(|w| w.contains("'cert'") && w.contains("1.15")), "{:?}", g.warnings);
+    assert!(g.warnings.iter().any(|w| ofvpn_core::user_error::classify_core(w).code == "HY2_CERT_PIN_UNSUPPORTED"));
+    assert!(g.warnings.iter().all(|w| !w.contains("'cert'")));
 
     // per-source opt-in: insecure nodes generated (manual only), never in auto
     let mut o = opts("1.14.4");
@@ -352,6 +355,43 @@ fn hy2_policy_third_party() {
         g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "auto").unwrap()["outbounds"].clone();
     assert_eq!(auto, serde_json::json!(["own", "ca", "pub"]));
     assert!(audit(&g.config).is_empty());
+}
+
+#[test]
+fn hy2_certificate_pin_reports_unsupported_on_auto_manual_and_chained_exit() {
+    let incompatible = tp(
+        &format!("hysteria2://demo@certificate.example.invalid:443?pinSHA256={HEX}#private-cert-name"),
+        "private-provider",
+    );
+    let compatible = tp("trojan://demo@192.0.2.1:443#available", "");
+    let mut options = opts("1.14.10");
+    let check_unsupported = |error: ofvpn_core::error::Error| {
+        let raw = error.to_string();
+        assert!(raw.contains(">= 1.15.0") && raw.contains("core is 1.14.10"), "{raw}");
+        assert!(!raw.contains("private-cert-name") && !raw.contains("private-provider"));
+        assert_eq!(ofvpn_core::user_error::classify_core(&raw).code, "HY2_CERT_PIN_UNSUPPORTED");
+    };
+
+    check_unsupported(generate(std::slice::from_ref(&incompatible), &options).unwrap_err());
+    let mixed = [compatible, incompatible];
+    let built = generate(&mixed, &options).unwrap();
+    assert_eq!(built.node_tags, ["available"]);
+    assert!(built.config["outbounds"].as_array().unwrap().iter().all(|node| node["type"] != "hysteria2"));
+    assert_eq!(built.warnings.len(), 1);
+    assert!(!built.warnings[0].contains("private-cert-name") && !built.warnings[0].contains("private-provider"));
+    assert!(audit(&built.config).is_empty());
+
+    options.manual_selection = Some("private-cert-name".into());
+    check_unsupported(generate(&mixed, &options).unwrap_err());
+
+    options.manual_selection = None;
+    options.isp_exit = Some(ofvpn_core::singbox::IspExit {
+        enabled: true,
+        exit_kind: "node".into(),
+        exit_node: Some("private-cert-name".into()),
+        ..Default::default()
+    });
+    check_unsupported(generate(&mixed, &options).unwrap_err());
 }
 
 #[test]

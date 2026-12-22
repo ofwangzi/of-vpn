@@ -179,6 +179,14 @@ test('crates/ofvpn-core/src/user_error.rs 全部稳定错误码在 ERROR_CODE_EN
     trBackendText('NodeA → NodeB（未知 → 203.0.113.5）', 'en'),
     'NodeA → NodeB (Unknown → 203.0.113.5)',
   );
+  assert.equal(
+    trBackendText('线路证书指纹不匹配、当前内核不支持 Hysteria2 证书固定、线路网络连接失败', 'en'),
+    'Line certificate pin mismatch, Hysteria2 certificate pinning requires a newer core, Line connection failed',
+  );
+  const unsupported = '当前内核不支持 Hysteria2 证书固定。请选择提供方支持公钥固定的线路或换用其他线路，并保留证书校验。';
+  assert.equal(trBackendText(unsupported, 'en'), trErrorCode('HY2_CERT_PIN_UNSUPPORTED', 'en'));
+  assert.match(trBackendText(unsupported, 'en'), /public-key pinning.*Keep certificate verification enabled/);
+  assert.equal(trBackendText(unsupported, 'zh-CN'), unsupported);
   assert.equal(trBackendText('有 1 条线路这次用不了，已略过', 'en'), 'Skipped 1 unusable line');
   assert.equal(trBackendText('有 3 条线路这次用不了，已略过', 'en'), 'Skipped 3 unusable lines');
   assert.equal(trBackendText('已更新 1 条线路', 'en'), 'Updated 1 line');

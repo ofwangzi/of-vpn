@@ -20,7 +20,7 @@ use ofvpn_core::cfip::{self, CfSelection, SpeedtestOptions};
 use ofvpn_core::clash::ClashClient;
 use ofvpn_core::ipc::{self, CoreStatus, Request, Response};
 use ofvpn_core::secrets::{keys, Secret, SecretStore};
-use ofvpn_core::singbox::{generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
+use ofvpn_core::singbox::{generate, hy2_certificate_pin_version_error, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
 use ofvpn_core::traffic::{Mode, TrafficSettings};
 use crate::sysproxy::SysProxy;
 use crate::updater;
@@ -66,8 +66,26 @@ fn logged(u: UserError) -> UserError {
     u
 }
 fn ue_core(raw: &str) -> UserError {
-    logged(user_error::classify_core(raw))
+    logged(classify_connection_error(raw))
 }
+
+const SELECTED_LINE_OUTSIDE_ISP: &str = "这条线路不能作为当前链式代理的入口，请检查允许的入口订阅和出口线路";
+const SELECTED_LINE_UNAVAILABLE: &str = "所选线路当前不可用，请检查订阅和线路状态，或手动选择其他线路";
+
+fn classify_connection_error(raw: &str) -> UserError {
+    match raw {
+        SELECTED_LINE_OUTSIDE_ISP | SELECTED_LINE_UNAVAILABLE => {
+            UserError { code: "NO_SUCH_LINE", msg: raw.into(), detail: raw.into() }
+        }
+        _ => user_error::classify_core(raw),
+    }
+}
+fn configured_core_version(settings: &Settings) -> CoreVersion {
+    CoreVersion::parse(&settings.core_version).unwrap_or_else(|| {
+        CoreVersion::parse(ofvpn_core::PINNED_SING_BOX_VERSION).expect("valid pinned sing-box version")
+    })
+}
+
 fn ue(raw: &str) -> UserError {
     logged(user_error::classify(raw))
 }
@@ -624,6 +642,9 @@ struct Inner {
     service: String,
     protection_lost: bool,
     gen: u64,
+    /// A failed Stop can still be shown as down, but only a new connect may restart it.
+    disconnect_requested: bool,
+    last_disconnect_epoch: u64,
     /// A settings/source change arrived since the last worker pass. Disconnect cancels it.
     reapply_pending: Option<Reload>,
     /// The running core is allowed to keep serving connections while an update waits.
@@ -660,8 +681,23 @@ struct Inner {
     net_resume_trailing: Option<String>,
     /// 应用内更新状态、已验签的远端清单以及可中止的后台下载取消标志。
     update: updater::UiUpdateState,
+    update_checking: bool,
+    update_retry: Option<UpdateRetry>,
     update_manifest: Option<updater::UpdateManifest>,
     update_cancel: Option<Arc<AtomicBool>>,
+}
+
+struct UpdateRetry {
+    delay: Duration,
+    not_before: Instant,
+}
+
+impl UpdateRetry {
+    fn after_failure(previous: Option<&Self>, now: Instant) -> Self {
+        let maximum = Duration::from_secs(updater::CHECK_INTERVAL_SECS);
+        let delay = previous.map_or(Duration::from_secs(3600), |retry| (retry.delay * 2).min(maximum));
+        Self { delay, not_before: now + delay }
+    }
 }
 
 impl Inner {
@@ -991,10 +1027,12 @@ impl Ctl {
 
     /// Node server names (all sources, also disabled ones), lower case, without IP literals.
     fn node_hosts(g: &Inner) -> Vec<String> {
+        let core = configured_core_version(&g.settings);
         let mut hs: Vec<String> = g
             .parsed
             .values()
             .flatten()
+            .filter(|node| hy2_certificate_pin_version_error(node, &core).is_none())
             .map(|n| n.server.to_ascii_lowercase())
             .filter(|h| h.parse::<std::net::IpAddr>().is_err())
             .collect();
@@ -1078,8 +1116,10 @@ impl Ctl {
 
     fn has_unpinned(&self) -> bool {
         let g = self.lock();
+        let core = configured_core_version(&g.settings);
         Self::all_nodes(&g)
             .iter()
+            .filter(|node| hy2_certificate_pin_version_error(node, &core).is_none())
             .map(|n| n.server.to_ascii_lowercase())
             .any(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(&h))
     }
@@ -1088,14 +1128,52 @@ impl Ctl {
     /// user disabled).
     fn unpinned_hosts(&self) -> Vec<String> {
         let g = self.lock();
+        let core = configured_core_version(&g.settings);
         let mut hs: Vec<String> = Self::all_nodes(&g)
             .iter()
+            .filter(|node| hy2_certificate_pin_version_error(node, &core).is_none())
             .map(|n| n.server.to_ascii_lowercase())
             .filter(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(h))
             .collect();
         hs.sort();
         hs.dedup();
         hs
+    }
+
+    fn check_hy2_pin_compatibility(g: &Inner) -> Result<(), String> {
+        let core = configured_core_version(&g.settings);
+        let (nodes, source_ids) = Self::all_nodes_with_source(g);
+        let isp = &g.settings.isp;
+        let exit = if isp.enabled && isp.exit_kind == "node" {
+            isp.exit_node.as_deref().map(str::trim)
+        } else {
+            None
+        };
+        let selected = g.settings.selected.as_deref();
+        let candidates = nodes.iter().filter(|node| {
+            Self::node_security_skip_reason(g, node).is_none()
+                && (exit == Some(node.name.as_str())
+                    || Self::node_in_isp_entry(isp, node, source_ids.get(&node.name)))
+        });
+        let mut incompatible_entry = None;
+        let mut other_entry = false;
+        for node in candidates {
+            let is_exit = exit == Some(node.name.as_str());
+            if let Some(error) = hy2_certificate_pin_version_error(node, &core) {
+                if is_exit || selected == Some(node.name.as_str()) {
+                    return Err(error.to_string());
+                }
+                incompatible_entry = Some(error);
+            } else if !is_exit {
+                other_entry = true;
+            }
+        }
+        if selected.is_none() && !other_entry {
+            if let Some(error) = incompatible_entry {
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
     }
 
     /// Before connecting: every node name needs a pin. Waits for an in-flight pin run (the
@@ -1121,9 +1199,10 @@ impl Ctl {
         // only a total loss — nothing usable left — needs the fallback / consent decision.
         let refused = {
             let g = self.lock();
-            !Self::all_nodes(&g).iter().any(|n| {
-                n.server.parse::<std::net::IpAddr>().is_ok() || g.pins.contains_key(&n.server.to_ascii_lowercase())
-            })
+            let core = configured_core_version(&g.settings);
+            !Self::all_nodes(&g).iter()
+                .filter(|node| hy2_certificate_pin_version_error(node, &core).is_none())
+                .any(|n| n.server.parse::<IpAddr>().is_ok() || g.pins.contains_key(&n.server.to_ascii_lowercase()))
         };
         let policy = self.lock().settings.node_dns_fallback.clone();
         match policy.as_str() {
@@ -1269,6 +1348,23 @@ impl Ctl {
         cfip::expand(&Self::all_nodes(g), &g.settings.cf_selection(), &cf_ips)
     }
 
+    fn expanded_nodes_with_source(g: &Inner) -> (Vec<Node>, HashMap<String, String>) {
+        let (nodes, mut source_ids) = Self::all_nodes_with_source(g);
+        let ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|ip| ip.ip.parse().ok()).collect();
+        let expanded = cfip::expand_indexed(&nodes, &g.settings.cf_selection(), &ips)
+            .into_iter()
+            .map(|(node, copy)| {
+                if let Some((_, base)) = copy {
+                    if let Some(id) = source_ids.get(&base).cloned() {
+                        source_ids.entry(node.name.clone()).or_insert(id);
+                    }
+                }
+                node
+            })
+            .collect();
+        (expanded, source_ids)
+    }
+
     /// 优选 IP per line. Own subscription only: `cfip::expand` never touches third-party sources,
     /// which is a real limitation and is reported as a count instead of being hidden.
     fn cf_rows(g: &Inner, nodes: &[Node]) -> Vec<UiCfLine> {
@@ -1327,6 +1423,12 @@ impl Ctl {
     }
 
     fn node_skip_reason(g: &Inner, n: &Node, core: &CoreVersion) -> Option<String> {
+        Self::node_security_skip_reason(g, n).or_else(|| {
+            hy2_certificate_pin_version_error(n, core).map(|_| user_error::msg("HY2_CERT_PIN_UNSUPPORTED").into())
+        })
+    }
+
+    fn node_security_skip_reason(g: &Inner, n: &Node) -> Option<String> {
         let m = g.settings.sources.iter().find(|m| (m.is_own() && n.is_own()) || m.id == n.source)?;
         if let Some(why) = n.insecure_reason() {
             if n.is_own() || !m.allow_insecure {
@@ -1336,13 +1438,10 @@ impl Ctl {
                 });
             }
         }
-        if let ofvpn_core::NodeKind::Hysteria2 { certificate_sha256, public_key_sha256, .. } = &n.kind {
-            if public_key_sha256.is_none() && certificate_sha256.is_some() && !core.supports_certificate_sha256() {
-                return Some(user_error::msg("CORE_TOO_OLD").into());
-            }
-            if n.is_own() && public_key_sha256.is_none() && certificate_sha256.is_none() {
-                return Some(user_error::msg("LINE_NO_PIN").into());
-            }
+        if n.is_own()
+            && matches!(n.kind, ofvpn_core::NodeKind::Hysteria2 { certificate_sha256: None, public_key_sha256: None, .. })
+        {
+            return Some(user_error::msg("LINE_NO_PIN").into());
         }
         None
     }
@@ -1352,7 +1451,7 @@ impl Ctl {
         let isp_has_password = g.isp_has_password;
         let has_upload_key = g.has_upload_key;
         let core =
-            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+            configured_core_version(&g.settings);
         let (nodes, source_ids) = Self::all_nodes_with_source(&g);
         let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
         let ui_nodes: Vec<UiNode> = cfip::iter_expanded(&nodes, &g.settings.cf_selection(), &cf_ips)
@@ -2361,7 +2460,7 @@ impl Ctl {
             let _op = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
             let epoch = {
                 let g = self.lock();
-                matches!(g.conn.as_str(), "on" | "down").then_some(g.gen)
+                (!g.disconnect_requested && matches!(g.conn.as_str(), "on" | "down")).then_some(g.gen)
             };
             // A queued initial connect will build from the new profile. An in-flight one
             // already held the lock and may have just finished applying the previous profile.
@@ -2405,7 +2504,7 @@ impl Ctl {
     fn node_in_isp_entry(
         isp: &IspSettings,
         node: &Node,
-        source_ids: &HashMap<String, String>,
+        source_id: Option<&String>,
     ) -> bool {
         if !isp.enabled {
             return true;
@@ -2416,13 +2515,8 @@ impl Ctl {
         match isp.scope.as_str() {
             "all" => true,
             "sources" => {
-                let base = node.name.split_once("-优选").map(|(b, _)| b).unwrap_or(node.name.as_str());
-                let sid = source_ids
-                    .get(&node.name)
-                    .or_else(|| source_ids.get(base))
-                    .map(String::as_str)
-                    .unwrap_or(node.source.as_str());
-                isp.entry_sources.iter().any(|s| s == sid)
+                let id = source_id.map(String::as_str).unwrap_or(&node.source);
+                isp.entry_sources.iter().any(|source| source == id)
             }
             _ => node.is_own(),
         }
@@ -2513,22 +2607,20 @@ impl Ctl {
             // 若当前手动选中的线路被新链式代理的入口范围排除（或与出口节点冲突），自动回退避免重应用报错失败。
             if g.settings.isp.enabled {
                 if let Some(sel) = g.settings.selected.clone() {
-                    let (_, source_ids) = Self::all_nodes_with_source(&g);
-                    let nodes = Self::expanded_nodes(&g);
-                    let core = CoreVersion::parse(&g.settings.core_version)
-                        .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
+                    let (nodes, source_ids) = Self::expanded_nodes_with_source(&g);
+                    let core = configured_core_version(&g.settings);
                     let still_valid = nodes
                         .iter()
                         .find(|n| n.name == sel)
                         .is_some_and(|n| {
                             Self::node_skip_reason(&g, n, &core).is_none()
-                                && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                                && Self::node_in_isp_entry(&g.settings.isp, n, source_ids.get(&n.name))
                         });
                     if !still_valid {
                         let has_auto = nodes.iter().any(|n| {
                             !n.is_insecure()
                                 && Self::node_skip_reason(&g, n, &core).is_none()
-                                && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                                && Self::node_in_isp_entry(&g.settings.isp, n, source_ids.get(&n.name))
                         });
                         g.settings.selected = if has_auto {
                             None
@@ -2537,7 +2629,7 @@ impl Ctl {
                                 .iter()
                                 .find(|n| {
                                     Self::node_skip_reason(&g, n, &core).is_none()
-                                        && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                                        && Self::node_in_isp_entry(&g.settings.isp, n, source_ids.get(&n.name))
                                 })
                                 .map(|n| n.name.clone())
                         };
@@ -2842,6 +2934,7 @@ impl Ctl {
         // lock). Holding it here stalled the whole window during a connect.
         let (settings, nodes, base_source_ids, pins) = {
             let g = self.lock();
+            Self::check_hy2_pin_compatibility(&g)?;
             let (ns, sids) = Self::all_nodes_with_source(&g);
             (g.settings.clone(), ns, sids, g.pins.clone())
         };
@@ -2861,13 +2954,21 @@ impl Ctl {
                 }
                 let base_name = copy.as_ref().map(|(_, orig)| orig.as_str()).unwrap_or(n.name.as_str());
                 if let Some(sid) = base_source_ids.get(base_name) {
-                    node_sources.insert(n.name.clone(), sid.clone());
+                    // The generator uses the first occurrence when a copy tag collides with an original.
+                node_sources.entry(n.name.clone()).or_insert_with(|| sid.clone());
                 }
                 n
             })
             .collect();
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut o = GenOptions::new(core, secret, self.paths.install_dir.join("rules").to_string_lossy().into_owned());
+        if settings.isp.enabled {
+            if let Some(node) = all.iter().find(|node| Some(node.name.as_str()) == settings.selected.as_deref()) {
+                if !Self::node_in_isp_entry(&settings.isp, node, node_sources.get(&node.name)) {
+                    return Err(SELECTED_LINE_OUTSIDE_ISP.into());
+                }
+            }
+        }
         o.manual_selection = settings.selected.clone();
         o.clash_listen = listen.into();
         o.hy2_bandwidth = settings.hy2_bandwidth.clone();
@@ -2945,11 +3046,18 @@ impl Ctl {
         o.real_ip_domains.clone_from(&dns.real_ip_domains);
         o.dns_hijack = dns.hijack;
         // Unpinned names are skipped by the generator; with nothing left, say why (no CN fallback).
-        let unpinned = |n: &Node| n.server.parse::<std::net::IpAddr>().is_err() && !o.pinned_ips.contains_key(&n.server.to_ascii_lowercase());
-        if !all.is_empty() && all.iter().all(unpinned) {
+        let mut dns_candidates = all.iter().filter(|node| hy2_certificate_pin_version_error(node, &core).is_none()).peekable();
+        if dns_candidates.peek().is_some() && dns_candidates.all(|node| {
+            node.server.parse::<IpAddr>().is_err() && !o.pinned_ips.contains_key(&node.server.to_ascii_lowercase())
+        }) {
             return Err(nodepin::ALL_UNRESOLVED.into());
         }
-        let mut gen = generate(&all, &o).map_err(|e| e.to_string())?;
+        let mut gen = generate(&all, &o).map_err(|e| match &e {
+            ofvpn_core::error::Error::Invalid(reason) if reason == "selected node is not available" => {
+                SELECTED_LINE_UNAVAILABLE.to_owned()
+            }
+            _ => e.to_string(),
+        })?;
         let v = ofvpn_core::killswitch::audit_with(&gen.config, o.allow_lan);
         if !v.is_empty() {
             return Err(format!("断网保护检查未通过：{}", v.join("; ")));
@@ -3007,7 +3115,7 @@ impl Ctl {
     // ── connection ──
 
     pub fn connect(&self) {
-        self.connect_inner(false, None);
+        self.connect_inner(None);
     }
 
     /// 开机静默启动（`--tray`）时按历史记录自动连回上次连接成功的线路。
@@ -3017,9 +3125,9 @@ impl Ctl {
     /// - 仅连回上次真实连接成功的线路（`lastConnectedLine`），绝不在历史线路失效或与链式入口冲突时擅自切换；
     /// - 仅尝试一次，失败不重试、不弹出阻塞告警，且失败后恢复原有的选线偏好（不永久篡改 `selected`）。
     pub fn auto_connect_on_startup(&self) -> Result<(), String> {
-        let (target, prev_selected) = {
-            let mut g = self.lock();
-            if !g.settings.autostart || !g.settings.auto_connect_on_start {
+        let (epoch, target) = {
+            let g = self.lock();
+            if g.disconnect_requested || !g.settings.autostart || !g.settings.auto_connect_on_start {
                 return Ok(());
             }
             if matches!(g.conn.as_str(), "connecting" | "on") {
@@ -3029,13 +3137,11 @@ impl Ctl {
                 log::info!("autostart connect skipped: no previously connected line recorded");
                 return Ok(());
             };
-            let core = CoreVersion::parse(&g.settings.core_version)
-                .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
-            let (_, source_ids) = Self::all_nodes_with_source(&g);
-            let nodes = Self::expanded_nodes(&g);
+            let core = configured_core_version(&g.settings);
+            let (nodes, source_ids) = Self::expanded_nodes_with_source(&g);
             let usable = nodes.iter().find(|n| n.name == last).is_some_and(|n| {
                 Self::node_skip_reason(&g, n, &core).is_none()
-                    && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                    && Self::node_in_isp_entry(&g.settings.isp, n, source_ids.get(&n.name))
             });
             if !usable {
                 let msg = format!("上次连接成功的线路「{last}」当前不可用，已跳过开机自动连接");
@@ -3044,25 +3150,32 @@ impl Ctl {
                 self.toast("开机自动连接已跳过", Some(msg.clone()), "warn");
                 return Err(msg);
             }
-            // 本次开机连接锁定上次成功线路，避免回退自动选线擅自切换；同时记录原偏好供失败时无痕恢复。
-            let prev = g.settings.selected.clone();
-            g.settings.selected = Some(last.clone());
-            (last, prev)
+            (g.gen, last)
         };
         log::info!("autostart connect: restoring last connected line '{target}'");
-        self.connect_inner(true, Some((target, prev_selected)));
+        self.connect_inner(Some((epoch, target)));
         Ok(())
     }
 
-    fn connect_inner(&self, silent_error: bool, restore_selected_on_fail: Option<(String, Option<String>)>) {
-        let (retry, epoch) = {
+    fn connect_inner(&self, startup: Option<(u64, String)>) {
+        let (retry, epoch, restore_selected_on_fail) = {
             let mut g = self.lock();
             if matches!(g.conn.as_str(), "connecting" | "on") {
                 return;
             }
+            let restore_selected_on_fail = if let Some((epoch, target)) = startup {
+                if g.gen != epoch || g.disconnect_requested {
+                    return;
+                }
+                let previous = g.settings.selected.replace(target.clone());
+                Some((target, previous))
+            } else {
+                None
+            };
             // `down` means protection is already holding. A failed retry must not Stop the core
             // and must not leave `down` for `off` unless the user confirmed a disconnect.
             let retry = g.conn == "down";
+            g.disconnect_requested = false;
             g.conn = "connecting".into();
             // A retry keeps the current generation so the running core's monitor stays up if
             // start_core fails before replacing it. A first connect invalidates any old monitor.
@@ -3070,19 +3183,20 @@ impl Ctl {
                 g.gen += 1;
                 g.reset_group_runtime();
             }
-            (retry, g.gen)
+            (retry, g.gen, restore_selected_on_fail)
         };
         self.emit();
         let me = self.clone();
         std::thread::spawn(move || {
             let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
             if let Err(e) = me.start_core(epoch) {
-                let u = user_error::classify_core(&e);
+                let u = classify_connection_error(&e);
                 log::warn!("start_core {}: {}", u.code, u.detail);
                 let mut g = me.lock();
                 if g.gen != epoch || g.conn == "off" {
                     return;
                 }
+                let silent_error = restore_selected_on_fail.is_some();
                 if let Some((locked, prev)) = &restore_selected_on_fail {
                     if g.settings.selected.as_deref() == Some(locked.as_str()) {
                         g.settings.selected = prev.clone();
@@ -3122,12 +3236,18 @@ impl Ctl {
         g.gen != epoch || g.conn == "off"
     }
 
-    fn set_stage(&self, s: &str) {
-        self.lock().conn_stage = s.into();
+    fn set_stage(&self, epoch: u64, stage: &str) -> Result<(), String> {
+        let mut g = self.lock();
+        if g.gen != epoch || g.conn == "off" {
+            return Err("cancelled".into());
+        }
+        g.conn_stage = stage.into();
+        drop(g);
         self.emit();
+        Ok(())
     }
 
-    fn ensure_service(&self) -> Result<(), String> {
+    fn ensure_service(&self, epoch: u64) -> Result<(), String> {
         match self.backend.call(&Request::Ping) {
             Ok(Response::Pong { .. }) => {
                 self.lock().service = "ok".into();
@@ -3144,10 +3264,16 @@ impl Ctl {
             // missing (a repair is the right next step) instead of silently ignoring it.
             Ok(_) | Err(_) => {}
         }
+        if self.aborted(epoch) {
+            return Err("cancelled".into());
+        }
         self.lock().service = "missing".into();
         self.emit();
         self.backend.install()?;
         for _ in 0..20 {
+            if self.aborted(epoch) {
+                return Err("cancelled".into());
+            }
             if matches!(self.backend.call(&Request::Ping), Ok(Response::Pong { .. })) {
                 self.lock().service = "ok".into();
                 return Ok(());
@@ -3162,10 +3288,8 @@ impl Ctl {
     }
 
     fn start_or_defer_core(&self, epoch: u64, reload: Reload) -> Result<(), String> {
-        if self.aborted(epoch) {
-            return Err("cancelled".into());
-        }
-        self.set_stage("解析节点地址");
+        Self::check_hy2_pin_compatibility(&self.lock())?;
+        self.set_stage(epoch, "解析节点地址")?;
         self.ensure_pins(epoch)?;
         // The clash_api port is picked per start. Probing by bind-then-release is a TOCTOU: any
         // process can take the port before sing-box binds it. That cannot be closed without
@@ -3230,11 +3354,8 @@ impl Ctl {
             if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
                 return Ok(());
             }
-            if self.aborted(epoch) {
-                return Err("cancelled".into());
-            }
-            self.set_stage("启动内核");
-            self.ensure_service()?;
+            self.set_stage(epoch, "启动内核")?;
+            self.ensure_service(epoch)?;
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
@@ -3290,7 +3411,20 @@ impl Ctl {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if alive {
-                break (clash, listen, built, target);
+                // /version can answer before a restart temporarily interrupts the selector.
+                // Confirm the requested line before applying system proxy or publishing "on".
+                match self.select_primary(&clash, &target, || !self.aborted(epoch)) {
+                    Ok(_) => break (clash, listen, built, target),
+                    Err(e) if self.aborted(epoch) => {
+                        stop_now();
+                        return Err(e);
+                    }
+                    Err(e) if first_attempt && Self::clash_connection_failed(&e) && !self.backend.is_ready(&clash) => {
+                        log::warn!("clash selector lost its listener on {listen}, retrying on another loopback port");
+                        continue;
+                    }
+                    Err(e) => return Err(format!("primary selector: {e}")),
+                }
             }
             if self.aborted(epoch) {
                 stop_now();
@@ -3306,14 +3440,12 @@ impl Ctl {
             let _ = self.backend.call(&Request::Stop);
             return Err("cancelled".into());
         }
-        // The core may have restored a cached selector before reading its configured default.
-        let selection_applied = self.backend.select_primary_if_needed(&clash, &target).is_ok();
-        if !selection_applied {
-            self.toast(user_error::msg("SWITCH_FAILED"), None, "warn");
-        }
         // System proxy only once the listener answers (never point apps at a dead port first).
         // Failing to set it fails the connect: "connected" must mean traffic is taken over.
-        self.set_stage("接管流量");
+        if let Err(error) = self.set_stage(epoch, "接管流量") {
+            let _ = self.backend.call(&Request::Stop);
+            return Err(error);
+        }
         let BuiltConfig { traffic, group_members, fingerprint, reload_safety, profile, selected, .. } = built;
         if traffic.mode.system_proxy() {
             if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
@@ -3352,7 +3484,7 @@ impl Ctl {
             g.applied = Some(traffic.clone());
             g.applied_fingerprint = Some(fingerprint);
             g.applied_reload_safety = reload_safety;
-            g.running_profile = if selection_applied && g.settings.selected == selected { profile } else { None };
+            g.running_profile = if g.settings.selected == selected { profile } else { None };
             g.proxy_drift = false;
             if g.since.is_none() {
                 g.since = Some(now_ms());
@@ -3361,7 +3493,7 @@ impl Ctl {
             // over a live tunnel (see `adopt_running_core`).
             g.settings.last_listen = Some(listen.clone());
             // 记录最近一次真实连接成功的线路，供「开机自动连回上次线路」使用。
-            if selection_applied && target != TAG_AUTO {
+            if target != TAG_AUTO {
                 g.settings.last_connected_line = Some(target);
             }
             g.gen += 1;
@@ -3391,10 +3523,20 @@ impl Ctl {
         let traffic = &built.traffic;
         if !matches!(self.backend.call(&Request::Status),
             Ok(Response::Status(st)) if st.wanted && st.running && st.protected == traffic.mode.tun())
-            || !self.backend.is_ready(&clash)
             || (traffic.mode.system_proxy() && !self.sysproxy.is_applied(traffic.proxy_port))
         {
             return Ok(false);
+        }
+        if !self.backend.is_ready(&clash) {
+            // Resume can interrupt one local request while the matching, protected core is still up.
+            // Recheck it before replacing the existing process and its connections.
+            std::thread::sleep(Duration::from_millis(150));
+            if self.aborted(epoch) {
+                return Err("cancelled".into());
+            }
+            if !self.backend.is_ready(&clash) {
+                return Ok(false);
+            }
         }
         let target = {
             let g = self.lock();
@@ -3403,8 +3545,14 @@ impl Ctl {
             }
             Self::configured_primary(&g, built, true)?
         };
-        let changed = self.backend.select_primary_if_needed(&clash, &target)
-            .map_err(|e| format!("primary selector: {e}"))?;
+        let changed = match self.select_primary(&clash, &target, || {
+            let g = self.lock();
+            g.gen == epoch && g.conn == "on"
+        }) {
+            Ok(changed) => changed,
+            Err(e) if Self::clash_connection_failed(&e) && !self.backend.is_ready(&clash) => return Ok(false),
+            Err(e) => return Err(format!("primary selector: {e}")),
+        };
         let settings = {
             let mut g = self.lock();
             if g.gen != epoch || g.conn != "on" {
@@ -3474,8 +3622,8 @@ impl Ctl {
             if me.lock().gen != gen || me.lock().conn != "on" {
                 return;
             }
-            if me.repin() && me.lock().gen == gen && matches!(me.lock().conn.as_str(), "on" | "down") {
-                me.reapply();
+            if me.repin() {
+                me.queue_reapply_if(Reload::Now, |g| g.gen == gen && matches!(g.conn.as_str(), "on" | "down"));
             }
         });
     }
@@ -3486,9 +3634,13 @@ impl Ctl {
     }
 
     fn queue_reapply(&self, reload: Reload) {
+        self.queue_reapply_if(reload, |_| true);
+    }
+
+    fn queue_reapply_if(&self, reload: Reload, current: impl FnOnce(&Inner) -> bool) {
         {
             let mut g = self.lock();
-            if !matches!(g.conn.as_str(), "connecting" | "on" | "down") {
+            if g.disconnect_requested || !matches!(g.conn.as_str(), "connecting" | "on" | "down") || !current(&g) {
                 return;
             }
             if g.reapply_pending != Some(Reload::Now) {
@@ -3529,7 +3681,7 @@ impl Ctl {
                         if me.aborted(epoch) {
                             continue;
                         }
-                        let inner = user_error::classify_core(&error.detail);
+                        let inner = classify_connection_error(&error.detail);
                         log::warn!("reapply {}: {}", inner.code, inner.detail);
                         let desc = (inner.code != "UNKNOWN" && inner.msg != error.msg)
                             .then_some(inner.msg);
@@ -3617,13 +3769,9 @@ impl Ctl {
                 Reload::Now
             }
         };
-        let eligible = {
-            let g = self.lock();
+        self.queue_reapply_if(next_reload, |g| {
             g.gen == epoch && matches!(g.conn.as_str(), "on" | "down") && g.pending_reload && !g.reapply_worker
-        };
-        if eligible {
-            self.queue_reapply(next_reload);
-        }
+        });
     }
 
     pub fn apply_pending_reload(&self) -> Result<(), UserError> {
@@ -3692,10 +3840,14 @@ impl Ctl {
         let (epoch, applied) = {
             let mut g = self.lock();
             let applied = g.applied.clone();
+            g.disconnect_requested = true;
+            g.last_net_resume = None;
+            g.net_resume_trailing = None;
             g.reapply_pending = None;
             g.pending_reload = false;
             g.deferred_reload_probe_errs = 0;
             g.gen += 1;
+            g.last_disconnect_epoch = g.gen;
             g.reset_group_runtime();
             g.conn = "off".into();
             g.conn_stage = String::new();
@@ -3754,10 +3906,13 @@ impl Ctl {
     /// 恢复系统代理: the system proxy was changed by another program while connected — point it
     /// back at ofVPN (the user's original settings stay saved for disconnect).
     pub fn reassert_system_proxy(&self) -> Result<(), UserError> {
+        let epoch = self.lock().gen;
+        let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
         let port = {
             let g = self.lock();
             match &g.applied {
-                Some(a) if a.mode.system_proxy() && matches!(g.conn.as_str(), "on" | "down") => a.proxy_port,
+                Some(a) if g.gen == epoch && !g.disconnect_requested
+                    && a.mode.system_proxy() && matches!(g.conn.as_str(), "on" | "down") => a.proxy_port,
                 _ => return Err(code("CANNOT_CHANGE", "system proxy not in use")),
             }
         };
@@ -3838,10 +3993,32 @@ impl Ctl {
             .unwrap_or_else(|| id.to_string())
     }
 
-    fn apply_selection(&self, clash: &ClashClient, expected_selected: &Option<String>) {
+    fn clash_connection_failed(error: &str) -> bool {
+        error == "http error: clash api unreachable (ConnectionFailed)"
+    }
+
+    fn select_primary(
+        &self, clash: &ClashClient, target: &str, current: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        if !current() {
+            return Err("cancelled".into());
+        }
+        let result = self.backend.select_primary_if_needed(clash, target);
+        if !result.as_ref().is_err_and(|error| Self::clash_connection_failed(error)) {
+            return result;
+        }
+        // Repeat the idempotent GET/PUT once on the same authenticated local listener.
+        std::thread::sleep(Duration::from_millis(150));
+        if !current() {
+            return Err("cancelled".into());
+        }
+        self.backend.select_primary_if_needed(clash, target)
+    }
+
+    fn apply_selection(&self, epoch: u64, clash: &ClashClient, expected_selected: &Option<String>) {
         let target = {
             let g = self.lock();
-            if &g.settings.selected != expected_selected {
+            if g.gen != epoch || g.disconnect_requested || &g.settings.selected != expected_selected {
                 return;
             }
             match &g.settings.selected {
@@ -3849,14 +4026,22 @@ impl Ctl {
                 None => TAG_AUTO.to_string(),
             }
         };
-        if self.backend.select_primary_if_needed(clash, &target).is_err() {
-            let u = UserError::from_code("SWITCH_FAILED", "selector rejected the line");
+        if let Err(error) = self.select_primary(clash, &target, || {
+            let g = self.lock();
+            g.gen == epoch && !g.disconnect_requested && &g.settings.selected == expected_selected
+        }) {
+            let g = self.lock();
+            if g.gen != epoch || g.disconnect_requested || &g.settings.selected != expected_selected {
+                return;
+            }
+            drop(g);
+            let u = UserError::from_code("SWITCH_FAILED", error);
             log::warn!("{}: {}", u.code, u.detail);
             self.toast(&u.msg, None, "warn");
         } else {
             let updated = {
                 let mut g = self.lock();
-                if &g.settings.selected != expected_selected || g.conn == "off" {
+                if g.gen != epoch || g.disconnect_requested || &g.settings.selected != expected_selected {
                     None
                 } else {
                     // 同步当前生效线路与匹配方案，防止出口 IP 探测写入旧线路或方案徽章不同步。
@@ -3884,7 +4069,7 @@ impl Ctl {
     /// None = automatic. Already-automatic is not a switch.
     pub fn select_node(&self, id: Option<String>) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let (settings, apply_live) = {
+        let (settings, last_disconnect) = {
             let mut g = self.lock();
             if g.settings.selected == id {
                 return Ok(());
@@ -3900,41 +4085,38 @@ impl Ctl {
                 }
             }
             if let Some(i) = &id {
-                let core = CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion {
-                    major: 1,
-                    minor: 14,
-                    patch: 4,
-                });
-                let nodes = Self::expanded_nodes(&g);
-                let n = nodes.iter().find(|n| &n.name == i).ok_or_else(|| code("NO_SUCH_LINE", "no such line"))?;
+                let core = configured_core_version(&g.settings);
+                let (nodes, source_ids) = Self::expanded_nodes_with_source(&g);
+                let n = nodes.iter().find(|n| &n.name == i).ok_or_else(|| ue_core(SELECTED_LINE_UNAVAILABLE))?;
                 if let Some(r) = Self::node_skip_reason(&g, n, &core) {
                     return Err(ue(&r));
                 }
+                if !Self::node_in_isp_entry(&g.settings.isp, n, source_ids.get(&n.name)) {
+                    return Err(ue_core(SELECTED_LINE_OUTSIDE_ISP));
+                }
             }
             g.settings.selected = id;
-            (g.settings.clone(), matches!(g.conn.as_str(), "connecting" | "on" | "down"))
+            let last_disconnect = (!g.disconnect_requested && matches!(g.conn.as_str(), "connecting" | "on" | "down"))
+                .then_some(g.last_disconnect_epoch);
+            (g.settings.clone(), last_disconnect)
         };
         self.save_settings(&settings);
-        if apply_live {
+        if let Some(last_disconnect) = last_disconnect {
             let me = self.clone();
             let selected = settings.selected;
             std::thread::spawn(move || {
                 let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-                let clash = {
+                let (epoch, clash) = {
                     let g = me.lock();
-                    if g.settings.selected != selected {
+                    if g.last_disconnect_epoch != last_disconnect || g.disconnect_requested || g.settings.selected != selected {
                         return;
                     }
-                    g.clash.clone()
+                    (g.gen, g.clash.clone())
                 };
                 let Some(c) = clash else { return };
-                me.apply_selection(&c, &selected);
+                me.apply_selection(epoch, &c, &selected);
                 me.emit();
-                // the exit changed with the line: refresh what websites see (FR07)
-                let gen = me.lock().gen;
-                if matches!(me.lock().conn.as_str(), "on" | "down") {
-                    me.spawn_exit_ip(gen);
-                }
+                me.spawn_exit_ip(epoch);
             });
         }
         self.emit();
@@ -4205,7 +4387,7 @@ impl Ctl {
     fn spawn_exit_ip(&self, gen: u64) {
         {
             let mut g = self.lock();
-            if g.gen != gen || !matches!(g.conn.as_str(), "on" | "down") {
+            if g.gen != gen || g.disconnect_requested || !matches!(g.conn.as_str(), "on" | "down") {
                 return;
             }
             g.exit_ip_pending = Some(gen);
@@ -4295,8 +4477,7 @@ impl Ctl {
     // ── speed test ──
 
     fn node_test_targets(g: &Inner) -> Vec<Node> {
-        let core = CoreVersion::parse(&g.settings.core_version)
-            .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        let core = configured_core_version(&g.settings);
         let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
         let all = cfip::expand(&Self::all_nodes(g), &g.settings.cf_selection(), &cf_ips);
         all.into_iter().filter(|n| Self::node_skip_reason(g, n, &core).is_none()).collect()
@@ -4309,8 +4490,7 @@ impl Ctl {
     }
 
     fn node_still_eligible(g: &Inner, node: &Node) -> bool {
-        let core = CoreVersion::parse(&g.settings.core_version)
-            .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        let core = configured_core_version(&g.settings);
         if Self::node_skip_reason(g, node, &core).is_some() {
             return false;
         }
@@ -5135,7 +5315,11 @@ impl Ctl {
                 }
             }
         }
-        self.queue_reapply(if origin == SpeedtestOrigin::Scheduled { Reload::WhenIdle } else { Reload::Now });
+        if let Some(epoch) = scheduled_epoch {
+            self.queue_reapply_if(Reload::WhenIdle, |g| g.gen == epoch && Self::scheduled_cf_path_open(g));
+        } else {
+            self.queue_reapply(Reload::Now);
+        }
         Ok(Some(msg))
     }
 
@@ -5152,16 +5336,13 @@ impl Ctl {
     /// Background: scheduled CF re-test and subscription refresh. Call once.
     /// Pings the service over the pipe and updates `service` ("ok" | "missing"); emits on change.
     pub fn probe_service(&self) {
+        let (epoch, connected, applied) = {
+            let g = self.lock();
+            (g.gen, matches!(g.conn.as_str(), "on" | "down"), g.applied.clone())
+        };
         let ok = matches!(self.backend.call(&Request::Ping), Ok(Response::Pong { .. }));
         let new = if ok { "ok" } else { "missing" };
-        // While connected: is the layer-2 kill switch really armed? (service crashed and not yet
-        // restarted, or could not re-arm → warn; never silently)
-        let (connected, applied) = {
-            let g = self.lock();
-            (matches!(g.conn.as_str(), "on" | "down"), g.applied.clone())
-        };
-        // System proxy only: no kill switch exists, so it cannot be "lost". Unknown (not yet
-        // applied) counts as TUN: warn rather than stay silent.
+        // A proxy-only core has no kill switch; unknown takeover is treated as TUN.
         let tun_expected = applied.as_ref().is_none_or(|a| a.mode.tun());
         let lost = connected
             && tun_expected
@@ -5169,23 +5350,21 @@ impl Ctl {
                 Ok(Response::Status(st)) => !st.wanted || !st.protected,
                 _ => true,
             };
-        let (changed, became_lost, recovered) = {
-            let mut g = self.lock();
-            let c = g.service != new || g.protection_lost != lost;
-            let became = lost && !g.protection_lost;
-            let rec = !lost && g.protection_lost;
-            g.service = new.into();
-            g.protection_lost = lost;
-            (c, became, rec)
-        };
-        // drift guard: another program took the system proxy over while we are connected
         let drift = connected
             && applied.as_ref().is_some_and(|a| a.mode.system_proxy() && !self.sysproxy.is_applied(a.proxy_port));
-        let (drift_changed, new_drift) = {
+        let (changed, became_lost, recovered, new_drift) = {
             let mut g = self.lock();
-            let r = (g.proxy_drift != drift, drift && !g.proxy_drift);
+            if g.gen != epoch || connected != matches!(g.conn.as_str(), "on" | "down") {
+                return;
+            }
+            let changed = g.service != new || g.protection_lost != lost || g.proxy_drift != drift;
+            let became_lost = lost && !g.protection_lost;
+            let recovered = !lost && g.protection_lost;
+            let new_drift = drift && !g.proxy_drift;
+            g.service = new.into();
+            g.protection_lost = lost;
             g.proxy_drift = drift;
-            r
+            (changed, became_lost, recovered, new_drift)
         };
         if new_drift {
             self.toast(
@@ -5194,7 +5373,6 @@ impl Ctl {
                 "warn",
             );
         }
-        let changed = changed || drift_changed;
         if became_lost {
             self.toast(
                 "断网保护已失效",
@@ -5214,6 +5392,7 @@ impl Ctl {
     /// Showing 未连接 in that state is wrong, and the user's next click would start a second core.
     /// Re-attaches to the clash_api of the core recorded in `settings.last_listen`.
     pub fn adopt_running_core(&self) {
+        let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
         // `running` matters: with `wanted` alone (core crashed, restart pending) `last_listen` may
         // still point at an orphaned core that the service no longer supervises — adopting it would
         // show 已连接 over a process nothing restarts.
@@ -5223,7 +5402,7 @@ impl Ctl {
         };
         if !st.running {
             let mut g = self.lock();
-            if g.conn == "off" {
+            if g.conn == "off" && !g.disconnect_requested {
                 g.conn = "down".into();
                 g.applied = Some(g.settings.traffic.clone());
                 g.protection_lost = !st.protected && g.settings.traffic.mode.tun();
@@ -5242,7 +5421,7 @@ impl Ctl {
         let clash = Arc::new(clash);
         let (gen, traffic) = {
             let mut g = self.lock();
-            if g.conn != "off" || g.clash.is_some() {
+            if g.conn != "off" || g.disconnect_requested || g.clash.is_some() {
                 return;
             }
             // `protected` = the kill switch is really armed; without it the tunnel is up but the
@@ -5282,6 +5461,21 @@ impl Ctl {
         });
     }
 
+    fn restore_stale_system_proxy(&self) {
+        let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let idle = || {
+            let g = self.lock();
+            g.conn == "off" && !g.disconnect_requested
+        };
+        if self.sysproxy.pending() && idle() {
+            let core_wants_connection =
+                matches!(self.backend.call(&Request::Status), Ok(Response::Status(st)) if st.wanted || st.running || st.protected);
+            if !core_wants_connection && idle() {
+                self.restore_system_proxy();
+            }
+        }
+    }
+
     pub fn spawn_scheduler(&self) {
         self.spawn_repin_if_stale();
         // A system proxy left over by a crash / kill: restore it unless the service still runs a
@@ -5292,13 +5486,7 @@ impl Ctl {
                 // re-attach first: after adopting, `conn` is no longer "off" and the core must keep
                 // the system proxy it is serving
                 me.adopt_running_core();
-                if me.sysproxy.pending() && me.lock().conn == "off" {
-                    let core_up =
-                        matches!(me.backend.call(&Request::Status), Ok(Response::Status(st)) if st.wanted && st.running);
-                    if !core_up && me.lock().conn == "off" {
-                        me.restore_system_proxy();
-                    }
-                }
+                me.restore_stale_system_proxy();
             });
         }
         // service status for the UI (版本 · 服务正常 / 服务未运行): at start, then every 30 s
@@ -5314,40 +5502,20 @@ impl Ctl {
             let me = self.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(15));
-                let due = {
-                    let g = me.lock();
-                    g.settings.auto_check_update
-                        && g.settings
-                            .last_update_check_at
-                            .is_none_or(|t| now_s().saturating_sub(t) >= updater::CHECK_INTERVAL_SECS)
-                };
-                if due {
-                    let _ = me.check_update(false);
-                }
+                let _ = me.check_update(false);
             });
         }
         let me = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(600));
-            let (due_refresh, due_update) = {
-                let g = me.lock();
-                let due_refresh =
-                    g.settings.sources.iter().any(|m| {
-                        m.origin == "url" && m.updated_at.is_none_or(|t| now_s().saturating_sub(t) >= 12 * 3600)
-                    });
-                let due_update = g.settings.auto_check_update
-                    && g.settings
-                        .last_update_check_at
-                        .is_none_or(|t| now_s().saturating_sub(t) >= updater::CHECK_INTERVAL_SECS);
-                (due_refresh, due_update)
-            };
+            let due_refresh = me.lock().settings.sources.iter().any(|m| {
+                m.origin == "url" && m.updated_at.is_none_or(|t| now_s().saturating_sub(t) >= 12 * 3600)
+            });
             if due_refresh {
                 me.refresh_background();
             }
             me.run_scheduled_test();
-            if due_update {
-                let _ = me.check_update(false);
-            }
+            let _ = me.check_update(false);
         });
     }
 
@@ -5374,46 +5542,68 @@ impl Ctl {
 
     /// 检查更新：支持多源回退与 Ed25519 验签。发现新版本时亮起红点并自动后台预下载。
     pub fn check_update(&self, manual: bool) -> Result<updater::UiUpdateState, UserError> {
+        self.check_update_with(
+            manual,
+            || (now_s(), Instant::now()),
+            || updater::fetch_manifest(
+                &self.update_agent(),
+                &self.update_endpoints,
+                &self.update_pubkey_hex,
+                self.update_allow_http_loopback,
+            ),
+        )
+    }
+
+    fn check_update_with(
+        &self,
+        manual: bool,
+        clock: impl Fn() -> (u64, Instant),
+        fetch_manifest: impl FnOnce() -> Result<updater::UpdateManifest, String>,
+    ) -> Result<updater::UiUpdateState, UserError> {
         {
             let mut g = self.lock();
-            if g.update.status == "checking" {
+            let (wall_now, now) = clock();
+            let auto_due = g.settings.auto_check_update
+                && g.settings.last_update_check_at.is_none_or(|t| wall_now.saturating_sub(t) >= updater::CHECK_INTERVAL_SECS)
+                && g.update_retry.as_ref().is_none_or(|retry| now >= retry.not_before);
+            if g.update_checking || (!manual && !auto_due) {
                 return Ok(g.update.clone());
             }
-            g.update.status = "checking".into();
+            g.update_checking = true;
+            if !matches!(g.update.status.as_str(), "downloading" | "ready") {
+                g.update.status = "checking".into();
+            }
             g.update.error = None;
         }
         self.emit();
 
-        let agent = self.update_agent();
-        let manifest = match updater::fetch_manifest(
-            &agent,
-            &self.update_endpoints,
-            &self.update_pubkey_hex,
-            self.update_allow_http_loopback,
-        ) {
+        let manifest = match fetch_manifest() {
             Ok(m) => m,
             Err(e) => {
-                log::warn!("update check failed: {e}");
                 let code_str = if e.contains("signature") { "UPDATE_SIG_INVALID" } else { "UPDATE_CHECK_FAILED" };
                 let u = code(code_str, e);
-                let mut g = self.lock();
-                if g.update.latest_version.is_some() && g.update.downloaded_path.is_some() {
-                    g.update.status = "ready".into();
-                } else {
-                    g.update.status = "error".into();
-                }
-                g.update.error = Some(u.msg.clone());
-                drop(g);
+                let state = {
+                    let mut g = self.lock();
+                    g.update_checking = false;
+                    g.update_retry = Some(UpdateRetry::after_failure(g.update_retry.as_ref(), clock().1));
+                    if !matches!(g.update.status.as_str(), "downloading" | "ready") {
+                        g.update.status = "error".into();
+                    }
+                    g.update.error = Some(u.msg.clone());
+                    g.update.clone()
+                };
                 self.emit();
-                return if manual { Err(u) } else { Ok(self.lock().update.clone()) };
+                return if manual { Err(u) } else { Ok(state) };
             }
         };
 
-        let checked_at = now_s();
+        let checked_at = clock().0;
         let current_ver = self.lock().update.current_version.clone();
         if !updater::is_newer(&manifest.version, &current_ver) {
             let settings = {
                 let mut g = self.lock();
+                g.update_checking = false;
+                g.update_retry = None;
                 g.settings.last_update_check_at = Some(checked_at);
                 g.update = updater::UiUpdateState {
                     status: "latest".into(),
@@ -5451,6 +5641,8 @@ impl Ctl {
 
         let (already_downloading, settings, state_now) = {
             let mut g = self.lock();
+            g.update_checking = false;
+            g.update_retry = None;
             g.settings.last_update_check_at = Some(checked_at);
             let show_badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
             let same_downloading =
@@ -5751,10 +5943,9 @@ impl Ctl {
     /// 系统睡眠唤醒或网卡变动时的状态复核（leading + trailing 防抖）：
     /// 窗口内收到的新通知会在防抖到期后补查一次，避免 IPv6 RA 慢收敛被丢失。
     pub fn on_network_or_power_resume(&self, reason: &str) {
-        let snapshot = {
+        let epoch = {
             let mut g = self.lock();
-            if !matches!(g.conn.as_str(), "on" | "down") {
-                g.net_resume_trailing = None;
+            if g.disconnect_requested || !matches!(g.conn.as_str(), "on" | "down") {
                 return;
             }
             if let Some(last) = g.last_net_resume {
@@ -5768,10 +5959,7 @@ impl Ctl {
                         let me = self.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(wait);
-                            let pending = me.lock().net_resume_trailing.take();
-                            if let Some(r) = pending {
-                                me.on_network_or_power_resume(&r);
-                            }
+                            me.run_trailing_network_resume(last);
                         });
                     }
                     return;
@@ -5779,18 +5967,43 @@ impl Ctl {
             }
             g.last_net_resume = Some(Instant::now());
             g.net_resume_trailing = None;
-            let cur_v6 = g.applied.as_ref().map(|a| a.ipv6).unwrap_or(false);
-            (g.gen, g.settings.traffic.ipv6, cur_v6)
+            g.gen
         };
-        let (gen, want_v6, cur_v6) = snapshot;
-        let avail_v6 = self.ipv6_available();
-        let target_v6 = want_v6 && avail_v6;
+        self.check_network_after_resume(epoch, reason);
+    }
+
+    fn run_trailing_network_resume(&self, window: Instant) {
+        let (epoch, reason) = {
+            let mut g = self.lock();
+            // Normal reapply can replace the core within this window. Only the owner of the
+            // window can take the pending notification, and disconnect invalidates the window.
+            if g.last_net_resume != Some(window) || g.disconnect_requested || !matches!(g.conn.as_str(), "on" | "down") {
+                return;
+            }
+            let Some(reason) = g.net_resume_trailing.take() else { return };
+            g.last_net_resume = Some(Instant::now());
+            (g.gen, reason)
+        };
+        self.check_network_after_resume(epoch, &reason);
+    }
+
+    fn check_network_after_resume(&self, epoch: u64, reason: &str) {
+        let (want_v6, cur_v6) = {
+            let g = self.lock();
+            if g.gen != epoch || g.disconnect_requested || !matches!(g.conn.as_str(), "on" | "down") {
+                return;
+            }
+            (g.settings.traffic.ipv6, g.applied.as_ref().is_some_and(|a| a.ipv6))
+        };
+        let target_v6 = want_v6 && self.ipv6_available();
         if target_v6 != cur_v6 {
             log::info!("resume ({reason}): ipv6 availability changed ({cur_v6} -> {target_v6}), reapplying");
-            self.reapply();
-        } else if self.lock().gen == gen {
+            self.queue_reapply_if(Reload::Now, |g| {
+                g.gen == epoch && matches!(g.conn.as_str(), "on" | "down") && g.settings.traffic.ipv6 == want_v6
+            });
+        } else {
             log::info!("resume ({reason}): refreshing exit ip");
-            self.spawn_exit_ip(gen);
+            self.spawn_exit_ip(epoch);
         }
     }
 

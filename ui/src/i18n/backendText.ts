@@ -50,7 +50,8 @@ export const ERROR_CODE_EN: Record<string, string> = {
   SPLIT_TUNNEL_INVALID: 'Check the adapter name, private networks and private DNS. Network ranges must not overlap, and private DNS must be inside one of them.',
   SPLIT_TUNNEL_NEEDS_DNS: 'Enable app DNS interception to use the private DNS server.',
   SPLIT_TUNNEL_ADAPTER_DOWN: 'The coexistence adapter is unavailable. Check its name and connection status.',
-  HY2_PIN_MISMATCH: 'Line certificate has changed. Please refresh your subscription.',
+  HY2_PIN_MISMATCH: 'The line certificate pin did not match. Refresh your subscription or contact your provider.',
+  HY2_CERT_PIN_UNSUPPORTED: 'This core version does not support Hysteria2 certificate pinning. Choose a line from your provider that uses public-key pinning, or switch to another line. Keep certificate verification enabled.',
   LINES_SKIPPED: 'Some lines could not be used and were skipped.',
   NO_SUCH_LINE: 'Line not found.',
   LINE_INSECURE: 'Skipped insecure line (server certificate cannot be verified).',
@@ -134,6 +135,9 @@ const EXACT_EN: Record<string, string> = {
   '检测到其他代理软件的虚拟网卡正在运行，直接连接会导致双网卡套娃和严重高延迟。请先关闭或断开其他代理客户端后再连接。': ERROR_CODE_EN.CONFLICT_TUN_ADAPTER,
   '检测到系统已开启其他代理（或残留失效代理），继续使用虚拟网卡会导致应用走错代理或拒绝连接。请先关闭其他代理软件或清空 Windows 系统代理后再连接。': ERROR_CODE_EN.CONFLICT_EXTERNAL_PROXY,
   '线路证书已更新，请刷新订阅': ERROR_CODE_EN.HY2_PIN_MISMATCH,
+  '线路证书指纹不匹配。请刷新订阅或联系提供方。': ERROR_CODE_EN.HY2_PIN_MISMATCH,
+  '当前内核不支持 Hysteria2 证书固定。请选择提供方支持公钥固定的线路或换用其他线路，并保留证书校验。':
+    ERROR_CODE_EN.HY2_CERT_PIN_UNSUPPORTED,
   '刚才的修改没有生效': ERROR_CODE_EN.SETTINGS_NOT_APPLIED,
   '刚才的修改没有生效，之前的配置正在运行': ERROR_CODE_EN.SETTINGS_KEPT_PREVIOUS,
   '这条线路不安全（无法确认对方服务器身份），已略过': ERROR_CODE_EN.LINE_INSECURE,
@@ -233,6 +237,9 @@ export function trIgnoredPart(part: string, locale: Locale = getLocale()): strin
 /** 后端配置生成警告分桶（user_error::warning_bucket）中文 → 英文映射。 */
 const WARNING_BUCKET_EN: Record<string, string> = {
   '线路证书已更新': 'Line certificate changed',
+  '线路证书指纹不匹配': 'Line certificate pin mismatch',
+  '当前内核不支持 Hysteria2 证书固定': 'Hysteria2 certificate pinning requires a newer core',
+  '线路网络连接失败': 'Line connection failed',
   '不安全的线路': 'Insecure lines',
   '无法确认服务器身份': 'Unable to verify server identity',
   '境外加密 DNS 解析失败': 'Foreign encrypted DNS lookup failed',

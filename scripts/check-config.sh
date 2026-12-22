@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Generates configs from the FAKE fixtures and validates every one with the pinned official
-# sing-box binary (`sing-box check`, 1.14.4). Requires `scripts/fetch-assets.sh` (linux + rules).
+# sing-box binary (`sing-box check`). Requires `scripts/fetch-assets.sh` (linux + rules).
 #   - CLI configs: each fixture subscription (base64, plain, all protocols), CF auto / none
 #   - client configs: the full controller path (own source with every protocol, CF optimized
 #     IPs, opted-in third-party source with an allowed insecure node; the ISP-exit variant; a

@@ -894,56 +894,75 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Service start: if the previous service process died while protecting (marker present,
-    /// no orderly Stop), re-arm the same filters at once, then try to bring the tunnel back from
-    /// the last config (re-validated as usual). If that fails, stay armed + wanted: the user sees
-    /// "down", traffic stays blocked until they reconnect or disconnect.
+    /// Rearms protection left by a crashed service, then attempts to recover the last core.
+    /// Returns true only when the firewall has confirmed the replacement plan.
     pub fn restore_protection(&self) -> bool {
-        let raw = std::fs::read(self.marker_path()).ok();
-        #[cfg(windows)]
-        let persisted = match crate::wfp::Wfp::has_persisted_filters() {
-            Ok(v) => v,
+        let (marker, recover_saved_config) = match std::fs::read(self.marker_path()) {
+            Ok(raw) => {
+                let marker = serde_json::from_slice::<Value>(&raw).ok().filter(|value| value["v"] == 1);
+                let recover_saved_config = marker.is_some();
+                (marker, recover_saved_config)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let persisted = self.fw.lock().unwrap_or_else(|p| p.into_inner()).has_persisted_filters();
+                match persisted {
+                    Ok(false) => return false,
+                    // Proxy-only sessions persist a guard without a TUN marker.
+                    Ok(true) => (None, true),
+                    Err(e) => {
+                        log::error!("cannot inspect persistent firewall protection: {e}");
+                        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        g.status.wanted = true;
+                        g.status.last_error = Some("persistent firewall recovery could not be verified".into());
+                        return false;
+                    }
+                }
+            }
             Err(e) => {
-                log::error!("cannot inspect persistent firewall protection: {e}");
-                let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                g.status.wanted = true;
-                g.status.last_error = Some("persistent firewall recovery could not be verified".into());
-                return true;
+                log::warn!("cannot read protection marker ({}); using restrictive firewall plan", e.kind());
+                (None, false)
             }
         };
-        #[cfg(not(windows))]
-        let persisted = false;
-        if raw.is_none() && !persisted {
-            return false;
-        }
-        let raw = raw.unwrap_or_default();
-        let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-        let marker = fwplan::Marker::from_json(&value);
-        let mut plan = marker.plan(&self.cfg.singbox);
+        let mut plan = fwplan::Marker::from_json(marker.as_ref().unwrap_or(&Value::Null)).plan(&self.cfg.singbox);
         if let Some(sid) = self.owner.lock().unwrap_or_else(|p| p.into_inner()).as_deref() {
             plan = plan.with_guard_owner(sid);
         }
-        if value["v"] != 1 {
-            // A corrupt/missing recovery record must not expose an unknown old local proxy
-            // port through the generic loopback exception. A valid Start replaces this plan.
+        if marker.is_none() {
+            // Without a usable marker, the old proxy port must be assumed unknown.
             plan.rules.retain(|r| r.conds != vec![fwplan::Cond::Loopback]);
         }
-        if let Err(e) = self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(plan) {
-            log::error!("kill switch: re-arm after restart failed: {e}");
-        }
+        let armed = self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(plan);
         {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.status.wanted = true;
-            g.status.last_error = Some("service restarted; kill switch restored".into());
-        }
-        let last = std::fs::read(self.config_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        if let Some(cfg) = last {
-            // The accepted config carries the user's choice: a wildcard mixed listener only ever
-            // gets there when 允许局域网连接 was on, so no extra state has to be persisted.
-            let lan = fwplan::lan_proxy_port(&cfg).is_some();
-            if let Err(e) = self.start(cfg, lan) {
-                log::warn!("restore: core not restarted ({e}); staying blocked");
+            match armed {
+                Ok(()) => g.status.last_error = None,
+                Err(e) => {
+                    log::error!("kill switch: re-arm after restart failed: {e}");
+                    g.status.last_error = Some(format!("kill switch (firewall) could not be restored: {e}"));
+                    return false;
+                }
             }
+        }
+
+        if !recover_saved_config {
+            let message = "protection marker is invalid or unreadable; reconnect to restore the core";
+            log::warn!("{message}");
+            self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.last_error = Some(message.into());
+            return true;
+        }
+
+        let last = std::fs::read(self.config_path())
+            .map_err(|e| format!("cannot read last core configuration ({})", e.kind()))
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).map_err(|_| "last core configuration is invalid".into()))
+            .and_then(|cfg| {
+                // The accepted config records allow-LAN via a wildcard mixed listener.
+                let lan = fwplan::lan_proxy_port(&cfg).is_some();
+                self.start(cfg, lan)
+            });
+        if let Err(e) = last {
+            log::warn!("restore: core not restarted ({e}); staying blocked");
+            self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.last_error = Some(e);
         }
         true
     }
@@ -1045,15 +1064,13 @@ impl Supervisor {
         self.disconnect_epoch.fetch_add(1, Ordering::AcqRel);
         // One Start/Stop at a time (see `Supervisor::ops`).
         let _ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-        let st = self.stop_core(false);
-        if let Err(e) = self.disarm() {
-            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.status.wanted = true;
-            g.status.last_error = Some(format!("persistent firewall could not be cleared; retry disconnect: {e}"));
-            let st = g.status.clone();
-            drop(g);
-            return self.status_of(st);
-        }
+        self.stop_core(false);
+        let cleanup = self.disarm();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.status.wanted = cleanup.is_err();
+        g.status.last_error = cleanup.err().map(|e| format!("firewall cleanup failed; retry disconnect: {e}"));
+        let st = g.status.clone();
+        drop(g);
         self.status_of(st)
     }
 
@@ -1151,6 +1168,106 @@ mod tests {
 
     fn check(c: &Value) -> Result<(), String> {
         validate_config(c, Path::new("/opt/ofvpn/rules"), false)
+    }
+
+    fn simulated_recovery(name: &str) -> Supervisor {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ofvpn-{name}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: dir.join("missing-sing-box.exe"),
+            expected_sha256: "00".repeat(32),
+            work_dir: dir.clone(),
+            max_restarts: 0,
+            rules_dir: dir,
+            rule_sha256: Vec::new(),
+            protected_dir: None,
+            owner_sid: None,
+        });
+        *sup.fw.lock().unwrap() = Firewall::simulated();
+        sup
+    }
+
+    #[test]
+    fn service_recovery_requires_a_confirmed_firewall_rearm() {
+        let sup = simulated_recovery("restore-firewall");
+        let mut cfg = good();
+        cfg["route"]["rule_set"] = json!([]);
+        let config = cfg.to_string();
+        let marker = fwplan::Marker::of(&fwplan::plan_for(&cfg, &sup.cfg.singbox)).to_json().to_string();
+        std::fs::write(sup.config_path(), &config).unwrap();
+        std::fs::write(sup.marker_path(), &marker).unwrap();
+        sup.fw.lock().unwrap().fail_next_arm = true;
+
+        assert!(!sup.restore_protection());
+        let failed = sup.status();
+        assert!(failed.wanted && !failed.running && !failed.protected);
+        assert!(failed.last_error.unwrap().contains("simulated firewall arm failure"));
+        assert_eq!(sup.fw.lock().unwrap().log, ["arm"]);
+        assert_eq!(std::fs::read_to_string(sup.config_path()).unwrap(), config);
+        assert_eq!(std::fs::read_to_string(sup.marker_path()).unwrap(), marker);
+
+        assert!(sup.restore_protection());
+        let retried = sup.status();
+        assert!(retried.wanted && !retried.running && retried.protected);
+        // A confirmed re-arm lets recovery reach normal core validation.
+        assert!(retried.last_error.unwrap().contains("cannot read core binary"));
+        assert_eq!(sup.fw.lock().unwrap().log, ["arm", "arm"]);
+
+        sup.fw.lock().unwrap().fail_next_disarm = true;
+        let failed_stop = sup.stop();
+        assert!(failed_stop.wanted && !failed_stop.running && failed_stop.protected);
+        assert!(failed_stop.last_error.unwrap().contains("retry disconnect"));
+        assert!(sup.marker_path().exists());
+
+        let stopped = sup.stop();
+        assert!(!stopped.wanted && !stopped.running && !stopped.protected);
+        assert!(stopped.last_error.is_none() && !sup.marker_path().exists());
+        assert!(!sup.restore_protection());
+        std::fs::remove_dir(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[test]
+    fn service_recovery_handles_unknown_marker_and_unverifiable_persisted_filters() {
+        let sup = simulated_recovery("restore-marker");
+        sup.fw.lock().unwrap().persisted_probe = Some(Err("simulated firewall inspection failure"));
+
+        assert!(!sup.restore_protection());
+        let failed = sup.status();
+        assert!(failed.wanted && !failed.running && !failed.protected);
+        assert!(failed.last_error.unwrap().contains("could not be verified"));
+        assert!(sup.fw.lock().unwrap().log.is_empty());
+
+        let mut cfg = good();
+        cfg["route"]["rule_set"] = json!([]);
+        let config = cfg.to_string();
+        std::fs::write(sup.config_path(), &config).unwrap();
+        let unknown = json!({
+            "v": 2, "tun": ["172.19.0.1/30"], "allowLan": true, "lanPort": 17890,
+            "guardPort": 17890, "guardOwner": "S-1-5-21-1-2-3-1001"
+        });
+        let mut expected = fwplan::Marker::from_json(&Value::Null).plan(&sup.cfg.singbox);
+        expected.rules.retain(|r| r.conds != vec![fwplan::Cond::Loopback]);
+        for marker in [unknown.to_string(), "{".into()] {
+            std::fs::write(sup.marker_path(), marker).unwrap();
+            assert!(sup.restore_protection());
+            assert_eq!(sup.fw.lock().unwrap().armed(), Some(&expected));
+            let status = sup.status();
+            assert!(status.wanted && !status.running && status.protected);
+            assert!(status.last_error.unwrap().contains("reconnect to restore the core"));
+            assert_eq!(std::fs::read_to_string(sup.config_path()).unwrap(), config);
+        }
+        assert!(!sup.stop().protected);
+
+        // A proxy guard can survive without a marker. Keep recovery for that case.
+        cfg["inbounds"] = json!([{"type": "mixed", "listen": "127.0.0.1", "listen_port": 17890}]);
+        std::fs::write(sup.config_path(), cfg.to_string()).unwrap();
+        sup.fw.lock().unwrap().persisted_probe = Some(Ok(true));
+        assert!(sup.restore_protection());
+        assert_eq!(sup.fw.lock().unwrap().armed(), Some(&expected));
+        assert!(sup.status().last_error.unwrap().contains("cannot read core binary"));
+        sup.stop();
+        std::fs::remove_dir(&sup.cfg.work_dir).unwrap();
     }
 
     #[test]

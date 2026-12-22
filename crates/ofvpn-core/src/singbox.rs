@@ -234,6 +234,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let mut exit_node_ob: Option<Value> = None;
+    let mut certificate_pin_error = None;
+    let mut has_other_entry_candidate = false;
 
     for n in nodes {
         if RESERVED.contains(&n.name.as_str()) {
@@ -261,15 +263,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             ));
             continue;
         }
-        // 链式订阅出口节点：单独构建为 `isp-exit`，严禁同时进入前置入口集合以杜绝 detour 环路。
-        if exit_node_want.is_some_and(|want| want == n.name) {
-            match node_outbound(n, opts) {
-                Ok(ob) => exit_node_ob = Some(ob),
-                Err(e) => return Err(Error::Invalid(format!("exit node '{}' unusable: {e}", n.name))),
-            }
-            continue;
-        }
-        if let Some(i) = isp {
+        let is_exit_node = exit_node_want.is_some_and(|want| want == n.name);
+        if let Some(i) = isp.filter(|_| !is_exit_node) {
             let allowed = match i.scope.as_str() {
                 "all" => true,
                 "sources" => {
@@ -283,6 +278,23 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 continue;
             }
         }
+        if let Some(error) = hy2_certificate_pin_version_error(n, &opts.core_version) {
+            if is_exit_node || opts.manual_selection.as_deref() == Some(n.name.as_str()) {
+                return Err(error);
+            }
+            warnings.push(error.to_string());
+            certificate_pin_error = Some(error);
+            continue;
+        }
+        // 链式订阅出口节点：单独构建为 `isp-exit`，严禁同时进入前置入口集合以杜绝 detour 环路。
+        if is_exit_node {
+            match node_outbound(n, opts) {
+                Ok(ob) => exit_node_ob = Some(ob),
+                Err(e) => return Err(Error::Invalid(format!("exit node '{}' unusable: {e}", n.name))),
+            }
+            continue;
+        }
+        has_other_entry_candidate = true;
         match node_outbound(n, opts) {
             Ok(ob) => {
                 tags.push(n.name.clone());
@@ -300,6 +312,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         return Err(Error::Invalid("selected exit node is not available".into()));
     }
     if tags.is_empty() {
+        if let Some(error) = certificate_pin_error.filter(|_| !has_other_entry_candidate) {
+            return Err(error);
+        }
         return Err(Error::Invalid("no usable nodes".into()));
     }
     // 若用户此前手动选中的节点本次被设为链式第二跳出口，自动回退以免冲突卡死。
@@ -708,6 +723,20 @@ fn is_unpinned_hy2(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Hysteria2 { certificate_sha256: None, public_key_sha256: None, .. })
 }
 
+/// Report a full-certificate pin the selected core cannot verify. Check before resolving the
+/// server name so an unsupported configuration has the same diagnosis on any network.
+pub fn hy2_certificate_pin_version_error(node: &Node, version: &CoreVersion) -> Option<Error> {
+    if matches!(&node.kind, NodeKind::Hysteria2 { certificate_sha256: Some(_), .. })
+        && !version.supports_certificate_sha256()
+    {
+        return Some(Error::Unsupported(format!(
+            "Hysteria2 certificate pinning needs sing-box >= {}, core is {version}",
+            CoreVersion::CERT_SHA256_MIN,
+        )));
+    }
+    None
+}
+
 fn tls_json(t: &Tls, server: &str) -> Value {
     let mut tls = json!({ "enabled": true, "server_name": t.sni.clone().unwrap_or_else(|| server.to_string()) });
     if !t.alpn.is_empty() {
@@ -842,13 +871,6 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
         } => {
             let mut tls = json!({ "enabled": true, "server_name": sni.clone().unwrap_or_else(|| n.server.clone()) });
             if let Some(pin) = certificate_sha256 {
-                if !opts.core_version.supports_certificate_sha256() {
-                    return Err(Error::Unsupported(format!(
-                        "certificate pinning needs sing-box >= {}, core is {}",
-                        CoreVersion::CERT_SHA256_MIN,
-                        opts.core_version
-                    )));
-                }
                 tls["certificate_sha256"] = json!([pin]);
             }
             if let Some(pk) = public_key_sha256 {

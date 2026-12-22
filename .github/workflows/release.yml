@@ -94,7 +94,10 @@ jobs:
         run: npm ci
 
       - name: Build ofvpn-service
-        run: cargo build --release -p ofvpn-service --target x86_64-pc-windows-msvc
+        env:
+          # The service must load on Windows without the VC++ Redistributable installed.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
 
       - name: Stage bundle resources
         shell: bash
@@ -122,6 +125,10 @@ jobs:
             echo "actual   $got" >&2
             exit 1
           fi
+
+      - name: Verify staged service runtime dependencies
+        shell: pwsh
+        run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
 
       - name: Build Tauri app
         shell: bash

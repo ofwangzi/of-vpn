@@ -11,9 +11,9 @@ ofVPN itself is licensed under the [MIT License](LICENSE), except for the third-
 ofVPN invokes the unmodified official `sing-box` executable as a separate OS process (verified by SHA-256 at build time and before every launch) and communicates with it strictly via configuration files and the loopback HTTP API (`127.0.0.1`). These files are distributed alongside ofVPN as an aggregate under their original licenses:
 
 ### `SagerNet/sing-box`
-- **Pinned Version:** `v1.14.7` (SHA-256 locked in [`scripts/assets.lock`](scripts/assets.lock))
+- **Pinned Version:** `v1.14.10` (SHA-256 locked in [`scripts/assets.lock`](scripts/assets.lock))
 - **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`) with additional name/association term (GPLv3 §7)
-- **Upstream Source Code:** https://github.com/SagerNet/sing-box/tree/v1.14.7
+- **Upstream Source Code:** https://github.com/SagerNet/sing-box/tree/v1.14.10
 - **License Texts:** [`licenses/GPL-3.0-sing-box.txt`](licenses/GPL-3.0-sing-box.txt) and [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt)
 
 ### `SagerNet/sing-geosite` & `SagerNet/sing-geoip`

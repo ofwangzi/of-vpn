@@ -43,7 +43,7 @@
   - 桌面界面以普通用户权限运行，启用严格 Tauri v2 CSP 与命令级 ACL 白名单（纯本地静态资源与自托管可变字体，无外链 CDN 请求，不向 WebView 暴露任意 Shell 或文件系统权限）。
   - 仅 `ofvpn-service` 以 `LocalSystem` 运行，用于托管虚拟网卡（TUN）与 Windows 防火墙（WFP）断线保护；前后端通过受 ACL 保护且校验服务端属主的命名管道（`\\.\pipe\ofvpn-core`）通信。
 - **锁定并校验官方内核**
-  - 内置锁定版本的官方 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.7` 及官方 `geosite-cn` / `geoip-cn` 规则集，所有文件哈希固化于 [`scripts/assets.lock`](scripts/assets.lock)。
+  - 内置锁定版本的官方 [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.10` 及官方 `geosite-cn` / `geoip-cn` 规则集，所有文件哈希固化于 [`scripts/assets.lock`](scripts/assets.lock)。
   - 构建阶段与服务启动内核前均执行强校验，拒绝任何哈希不匹配的二进制文件。
 - **多协议与订阅兼容**
   - 支持导入分享链接列表（Base64 / 纯文本）与 Clash / mihomo YAML 订阅。

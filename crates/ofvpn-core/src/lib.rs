@@ -43,11 +43,11 @@ pub use node::{Insecure, Node, NodeKind, Transport, VlessSecurity};
 pub use user_error::UserError;
 
 /// The sing-box release this client is built and tested against (must match
-/// `scripts/assets.lock`). Decided: 1.14.7 stable (Xray >= 26.9.8 X25519MLKEM768 REALITY compat).
+/// `scripts/assets.lock`).
 /// Hysteria2 is pinned via `tls.certificate_public_key_sha256` (1.13+). `tls.certificate_sha256`
 /// (full-cert pin) does not exist in 1.14, so nodes carrying only pinSHA256 are skipped with a notice
 /// (the generator keeps the version gate so a future core upgrade is a one-line change plus re-testing).
-pub const PINNED_SING_BOX_VERSION: &str = "1.14.7";
+pub const PINNED_SING_BOX_VERSION: &str = "1.14.10";
 
 #[cfg(test)]
 mod pin_tests {
@@ -55,6 +55,12 @@ mod pin_tests {
     fn pinned_version_matches_assets_lock() {
         let lock = include_str!("../../../scripts/assets.lock");
         let needle = format!("/download/v{}/", super::PINNED_SING_BOX_VERSION);
-        assert!(lock.contains(&needle), "PINNED_SING_BOX_VERSION does not match scripts/assets.lock");
+        for asset in ["sing-box-linux-amd64", "sing-box-windows-amd64"] {
+            let matches = lock.lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(asset) && fields.next().is_some_and(|url| url.contains(&needle))
+            });
+            assert!(matches, "{asset} does not match PINNED_SING_BOX_VERSION");
+        }
     }
 }

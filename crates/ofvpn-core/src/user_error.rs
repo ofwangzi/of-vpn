@@ -122,7 +122,11 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "SETTINGS_CORRUPT", msg: "设置文件损坏了，请在设置里『恢复默认设置』" },
     ErrorSpec { code: "SETTINGS_NOT_APPLIED", msg: "刚才的修改没有生效" },
     ErrorSpec { code: "SETTINGS_KEPT_PREVIOUS", msg: "刚才的修改没有生效，之前的配置正在运行" },
-    ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书已更新，请刷新订阅" },
+    ErrorSpec { code: "HY2_PIN_MISMATCH", msg: "线路证书指纹不匹配。请刷新订阅或联系提供方。" },
+    ErrorSpec {
+        code: "HY2_CERT_PIN_UNSUPPORTED",
+        msg: "当前内核不支持 Hysteria2 证书固定。请选择提供方支持公钥固定的线路或换用其他线路，并保留证书校验。",
+    },
     ErrorSpec { code: LINES_SKIPPED, msg: "有 N 条线路这次用不了，已略过" },
     ErrorSpec { code: "NO_SUCH_LINE", msg: "没有这条线路" },
     ErrorSpec {
@@ -226,13 +230,26 @@ pub fn lines_skipped(n: usize) -> UserError {
     UserError { code: spec.code, msg: spec.msg.replace('N', &n.to_string()), detail: format!("skipped {n}") }
 }
 
-/// True when a sing-box log line is a Hysteria2 SPKI pin mismatch.
-/// Callers must not suggest turning certificate checks off.
+/// True when a sing-box log line reports a Hysteria2 certificate or public-key pin mismatch.
 pub fn is_hy2_pin_mismatch(raw: &str) -> bool {
     let l = raw.to_ascii_lowercase();
     l.contains("certificate public key sha256 mismatch")
         || l.contains("certificate_public_key_sha256 mismatch")
+        || l.contains("certificate sha256 mismatch")
+        || l.contains("certificate_sha256 mismatch")
         || (l.contains("public key") && l.contains("sha256") && l.contains("mismatch"))
+}
+
+fn is_hy2_cert_pin_unsupported(l: &str) -> bool {
+    l.contains("certificate pinning needs sing-box")
+}
+
+fn is_node_connection_error(l: &str) -> bool {
+    l.contains("connection refused")
+        || l.contains("i/o timeout")
+        || l.contains("timed out")
+        || l.contains("no route to host")
+        || l.contains("tls handshake")
 }
 
 /// Text for a failed `ofvpn-service install` (raw detail; classified by [`classify`]).
@@ -273,12 +290,20 @@ fn classify_kind(raw: &str, kind: Kind) -> UserError {
         return UserError { code: LINES_SKIPPED, msg: s.to_string(), detail: s.to_string() };
     }
     let code = pick_code(&l, kind);
-    UserError::from_code(code, s.to_string())
+    let detail = match code {
+        "HY2_PIN_MISMATCH" => "Hysteria2 certificate pin mismatch",
+        "HY2_CERT_PIN_UNSUPPORTED" => "Hysteria2 certificate pinning is unsupported by this sing-box version",
+        _ => s,
+    };
+    UserError::from_code(code, detail)
 }
 
 fn pick_code(l: &str, kind: Kind) -> &'static str {
     if is_hy2_pin_mismatch(l) {
         return "HY2_PIN_MISMATCH";
+    }
+    if is_hy2_cert_pin_unsupported(l) {
+        return "HY2_CERT_PIN_UNSUPPORTED";
     }
     if l.contains("真实 ip 域名") {
         return "REAL_IP_DOMAINS_INVALID";
@@ -412,12 +437,7 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
         {
             return "NODE_AUTH_FAILED";
         }
-        if l.contains("connection refused")
-            || l.contains("i/o timeout")
-            || l.contains("timed out")
-            || l.contains("no route to host")
-            || l.contains("tls handshake")
-        {
+        if is_node_connection_error(l) {
             return "NODE_UNREACHABLE";
         }
     }
@@ -498,13 +518,17 @@ fn http_status(l: &str) -> Option<(u16, bool)> {
 pub fn warning_bucket(warning: &str) -> &'static str {
     let l = warning.to_ascii_lowercase();
     if is_hy2_pin_mismatch(&l) {
-        "线路证书已更新"
+        "线路证书指纹不匹配"
+    } else if is_hy2_cert_pin_unsupported(&l) {
+        "当前内核不支持 Hysteria2 证书固定"
     } else if l.contains("insecure") || l.contains("certificate verification") {
         "不安全的线路"
     } else if l.contains("pin") || l.contains("certificate") || l.contains("1.15") {
         "无法确认服务器身份"
     } else if l.contains("foreign encrypted dns") {
         "境外加密 DNS 解析失败"
+    } else if is_node_connection_error(&l) {
+        "线路网络连接失败"
     } else if l.contains("reserved") || l.contains("duplicate") {
         "名称不可用"
     } else if l.contains("isp") {
@@ -543,8 +567,29 @@ mod tests {
         }
         assert!(get("UNKNOWN").is_some());
         assert_eq!(msg("SUB_TOKEN_INVALID"), "订阅已失效，请联系订阅提供方");
-        assert_eq!(msg("HY2_PIN_MISMATCH"), "线路证书已更新，请刷新订阅");
+        assert_eq!(msg("HY2_PIN_MISMATCH"), "线路证书指纹不匹配。请刷新订阅或联系提供方。");
         assert!(msg("PROTECTION_PAUSED").contains("点「断开」"));
+    }
+
+    #[test]
+    fn tells_hy2_pin_failures_apart_from_network_and_binary_errors() {
+        let unsupported = "node 'private-line': skipped: Hysteria2 certificate pinning needs sing-box >= 1.15.0, core is 1.14.10";
+        let mismatch = "tls handshake on private-line: certificate_sha256 mismatch";
+        let public_key_mismatch = "tls handshake on private-line: certificate_public_key_sha256 mismatch";
+        assert_eq!(warning_bucket(unsupported), "当前内核不支持 Hysteria2 证书固定");
+        assert_eq!(warning_bucket("dial tcp: i/o timeout"), "线路网络连接失败");
+        for error in [mismatch, public_key_mismatch] {
+            assert_eq!(warning_bucket(error), "线路证书指纹不匹配");
+            assert_eq!(classify_core(error).code, "HY2_PIN_MISMATCH");
+        }
+        assert_eq!(classify_core("dial tcp: i/o timeout").code, "NODE_UNREACHABLE");
+        assert_eq!(classify_core("sing-box binary sha256 mismatch").code, "CORE_HASH_MISMATCH");
+        let result = classify_core(unsupported);
+        assert_eq!(result.code, "HY2_CERT_PIN_UNSUPPORTED");
+        assert!(result.msg.contains("公钥固定") && result.msg.contains("保留证书校验"));
+        for error in [unsupported, mismatch, public_key_mismatch] {
+            assert!(!classify_core(error).detail.contains("private-line"));
+        }
     }
 
     #[test]
@@ -578,7 +623,7 @@ mod tests {
         assert_eq!(classify("invalid input: no node is eligible for automatic selection").code, "NO_AUTO_LINE");
         assert_eq!(
             classify("unsupported: certificate pinning needs sing-box >= 1.15.0, core is 1.14.4").code,
-            "CORE_TOO_OLD"
+            "HY2_CERT_PIN_UNSUPPORTED"
         );
         assert_eq!(classify("断网保护检查未通过：strict_route").code, "KILLSWITCH_AUDIT");
         assert_eq!(classify("kill-switch audit failed: no tun inbound").code, "KILLSWITCH_AUDIT");
