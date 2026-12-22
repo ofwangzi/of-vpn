@@ -45,6 +45,9 @@ public static class W {
   public static string Text(IntPtr h) { var s = new StringBuilder(4096); IntPtr r; SendText(h, 0x000D, (IntPtr)4096, s, 2, 2000, out r); return s.ToString(); }
   public static string ComboItem(IntPtr h, int i) { var s = new StringBuilder(512); IntPtr r; SendText(h, 0x0148, (IntPtr)i, s, 2, 2000, out r); return s.ToString(); }
   public static long Msg(IntPtr h, uint m, long w, long l) { IntPtr r; SendT(h, m, (IntPtr)w, (IntPtr)l, 2, 3000, out r); return (long)r; }
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  // What a dialog receives when its button is pressed. Unlike BM_CLICK it does not depend on focus.
+  public static void Press(IntPtr dlg, int id, IntPtr btn) { SetForegroundWindow(dlg); Post(dlg, 0x0111, (IntPtr)id, btn); }
   static Ctl Info(IntPtr h) { var c = new StringBuilder(256); GetClassNameW(h, c, 256);
     return new Ctl { H = h, Id = GetDlgCtrlID(h), Class = c.ToString(), Text = Text(h), Enabled = IsWindowEnabled(h), Visible = IsWindowVisible(h), Style = (long)GetWindowLongPtr(h, -16) }; }
   public static List<Ctl> Top(int[] pids) { var l = new List<Ctl>(); var set = new HashSet<int>(pids);
@@ -82,19 +85,23 @@ function Snap([string]$Name) {
     $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
     $script:Shot++
     $bmp.Save((Join-Path $Out ('{0:d2}-{1}.png' -f $script:Shot, $Name)))
-    $g.Dispose(); $bmp.Dispose()
+    # A small copy goes to the log, so the pages can be reviewed without the artifact.
+    $tw = 760; $th = [int]($b.Height * $tw / $b.Width); $t = [System.Drawing.Bitmap]::new($bmp, $tw, $th); $ms = [IO.MemoryStream]::new()
+    $t.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+    Write-Host "SHOT $('{0:d2}' -f $script:Shot)-$Name $([Convert]::ToBase64String($ms.ToArray()))"
+    $t.Dispose(); $g.Dispose(); $bmp.Dispose()
   } catch { Say "screenshot failed: $($_.Exception.Message)" }
 }
 
 # Drives a visible NSIS (un)installer. $Decide maps dialog text to a button id (1 OK, 2 Cancel,
 # 3 Abort, 4 Retry, 5 Ignore). Unknown message boxes are cancelled and reported.
-function Drive([string]$File, [string[]]$Arguments, [string]$Label, [System.Collections.IDictionary]$Decide, [string]$Check = '', [int]$TimeoutSec = 600) {
+function Drive([string]$File, [string[]]$Arguments, [string]$Label, [System.Collections.IDictionary]$Decide, [string]$Check = '', [int]$TimeoutSec = 150) {
   $sp = @{ FilePath = $File; PassThru = $true }
   if ($Arguments) { $sp.ArgumentList = $Arguments }
   $p = Start-Process @sp
   $null = $p.Handle
   $log = [System.Collections.Generic.List[string]]::new(); $seen = @{}; $unknown = $false; $aborted = $false
-  $until = (Get-Date).AddSeconds($TimeoutSec); $idle = 0
+  $until = (Get-Date).AddSeconds($TimeoutSec); $idle = 0; $lastPage = ''; $same = 0
   while ((Get-Date) -lt $until) {
     $pids = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -eq $p.Id -or $_.ProcessName -match '^(Un|Au)_' -or $_.ProcessName -eq 'uninstall' } | ForEach-Object Id)
     if (-not $pids) { $idle++; if ($idle -gt 6) { break }; Start-Sleep -Milliseconds 500; continue }
@@ -117,7 +124,7 @@ function Drive([string]$File, [string[]]$Arguments, [string]$Label, [System.Coll
         $i = 0..($n - 1) | Where-Object { $items[$_] -notmatch 'English' } | Select-Object -First 1
         $null = [W]::Msg($combo.H, 0x014E, $i, 0)
         $log.Add("language: [$($items -join ' | ')] -> $($items[$i])"); Snap "$Label-language"
-        $null = [W]::Post(($b.k | Where-Object Id -eq 1).H, 0x00F5, 0, 0)
+        [W]::Press($b.w.H, 1, ($b.k | Where-Object Id -eq 1).H)
       } else {
         $btn = $null
         foreach ($k in $Decide.Keys) { if ($text -match $k) { $btn = $Decide[$k]; break } }
@@ -130,7 +137,7 @@ function Drive([string]$File, [string[]]$Arguments, [string]$Label, [System.Coll
         $log.Add("dialog: $($text -replace '\s+',' ') -> button $btn")
         $h = $b.k | Where-Object { $_.Id -eq $btn -and $_.Class -eq 'Button' } | Select-Object -First 1
         if (-not $h) { $h = $b.k | Where-Object Class -eq 'Button' | Select-Object -First 1 }
-        $null = [W]::Post($h.H, 0x00F5, 0, 0)
+        [W]::Press($b.w.H, $h.Id, $h.H)
         if ($btn -in 2, 3) { $aborted = $true }
       }
       Start-Sleep -Milliseconds 1200; continue
@@ -141,20 +148,26 @@ function Drive([string]$File, [string[]]$Arguments, [string]$Label, [System.Coll
       $close = $wizard.k | Where-Object { $_.Id -eq 2 -and $_.Class -eq 'Button' } | Select-Object -First 1
       foreach ($c in ($wizard.k | Where-Object { $_.Class -eq 'Button' -and $_.Visible -and ($_.Style -band 0xF) -in 2, 3 })) {
         $on = [W]::Msg($c.H, 0x00F0, 0, 0) -eq 1
-        if ($on -and $c.Text -match '运行|Run ') { $null = [W]::Msg($c.H, 0x00F5, 0, 0); $log.Add("unchecked: $($c.Text)") }
-        if ($Check -and -not $on -and $c.Text -match $Check) { $null = [W]::Msg($c.H, 0x00F5, 0, 0); $log.Add("checked: $($c.Text)") }
+        if ($on -and $c.Text -match '运行|Run ') { $null = [W]::Msg($c.H, 0x00F1, 0, 0); $log.Add("unchecked: $($c.Text)") }
+        if ($Check -and -not $on -and $c.Text -match $Check) { $null = [W]::Msg($c.H, 0x00F1, 1, 0); $log.Add("checked: $($c.Text)") }
       }
       if ($next -and $next.Enabled -and $next.Visible) {
         Start-Sleep -Milliseconds 700
         Snap "$Label-page"; $log.Add("page: $($page.Substring(0, [Math]::Min(160, $page.Length))) -> [$($next.Text)]")
-        $null = [W]::Post($next.H, 0x00F5, 0, 0); Start-Sleep -Milliseconds 1200; continue
+        [W]::Press($wizard.w.H, 1, $next.H)
+        if ($page -eq $lastPage) { $same++; if ($same -ge 8) { $log.Add('STUCK: the page did not react to its button'); break } } else { $same = 0; $lastPage = $page }
+        Start-Sleep -Milliseconds 1200; continue
       }
-      if ($aborted -and $close -and $close.Enabled) { Snap "$Label-stopped"; $log.Add("stopped page -> [$($close.Text)]"); $null = [W]::Post($close.H, 0x00F5, 0, 0) }
+      if ($aborted -and $close -and $close.Enabled) { Snap "$Label-stopped"; $log.Add("stopped page -> [$($close.Text)]"); [W]::Press($wizard.w.H, 2, $close.H); Start-Sleep -Milliseconds 1200 }
     }
     Start-Sleep -Milliseconds 500
   }
   $timedOut = -not $p.HasExited
-  if ($timedOut) { Snap "$Label-timeout"; $p.Kill(); $log.Add('TIMEOUT') }
+  if ($timedOut) {
+    Snap "$Label-timeout"; $log.Add('TIMEOUT')
+    foreach ($w in [W]::Top([int[]]@($p.Id))) { $log.Add("open window: $($w.Class) '$($w.Text)'"); [W]::Kids($w.H) | ForEach-Object { $log.Add("   $($_.Class) id=$($_.Id) enabled=$($_.Enabled) visible=$($_.Visible) '$($_.Text)'") } }
+    $p.Kill()
+  }
   $code = if ($timedOut) { -1 } else { $p.ExitCode }
   Say "$Label exit=$code"; $log | ForEach-Object { Say "   $_" }
   [pscustomobject]@{ code = $code; log = $log; text = ($log -join "`n"); unknown = $unknown }
@@ -245,7 +258,7 @@ switch ($Scenario) {
     }
     $script:first = $null
     Case 3 'no WebView2, OK downloads it and continues' {
-      $script:first = Drive $New @() 'wv-ok' ([ordered]@{ '缺少 Microsoft Edge WebView2' = 1 }) -TimeoutSec 1500
+      $script:first = Drive $New @() 'wv-ok' ([ordered]@{ '缺少 Microsoft Edge WebView2' = 1 }) -TimeoutSec 600
       $v = RegValue $WvKey 'pv'
       @{ ok = $first.code -eq 0 -and -not $first.unknown -and [bool]$v; info = "setup: $how; exit=$($first.code); WebView2 after=$v`n$($first.text)" }
     }
