@@ -2,7 +2,7 @@
 # Never opens a VPN connection: "connected" is simulated by holding sing-box.exe open.
 # All account data below is fake (documentation addresses, .invalid host).
 param(
-  [Parameter(Mandatory)][ValidateSet('clean', 'upgrade', 'update')][string]$Scenario,
+  [Parameter(Mandatory)][ValidateSet('clean', 'upgrade', 'update', 'probe')][string]$Scenario,
   [Parameter(Mandatory)][string]$New,
   [string]$Old,
   [Parameter(Mandatory)][string]$Out
@@ -48,6 +48,19 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   // What a dialog receives when its button is pressed. Unlike BM_CLICK it does not depend on focus.
   public static void Press(IntPtr dlg, int id, IntPtr btn) { SetForegroundWindow(dlg); Post(dlg, 0x0111, (IntPtr)id, btn); }
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool WaitNamedPipeW(string n, uint ms);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateFileW(string n, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // The app's own connect sequence (WaitNamedPipe, then one open without a retry) from two threads at
+  // once, as at app start. Sends nothing. Returns how often each Windows error came back.
+  public static string PipeRace(string name, int rounds) {
+    var seen = new SortedDictionary<string, int>(); var gate = new System.Threading.Barrier(2);
+    System.Threading.ThreadStart one = () => { for (int i = 0; i < rounds; i++) { gate.SignalAndWait(); string r;
+      if (!WaitNamedPipeW(name, 3000)) r = "wait error " + Marshal.GetLastWin32Error();
+      else { var h = CreateFileW(name, 0xC0000000, 0, IntPtr.Zero, 3, 0x00110000, IntPtr.Zero); if (h == (IntPtr)(-1)) r = "open error " + Marshal.GetLastWin32Error(); else { r = "opened"; CloseHandle(h); } }
+      lock (seen) { int n; seen.TryGetValue(r, out n); seen[r] = n + 1; } System.Threading.Thread.Sleep(20); } };
+    var a = new System.Threading.Thread(one); var b = new System.Threading.Thread(one); a.Start(); b.Start(); a.Join(); b.Join();
+    var o = new List<string>(); foreach (var k in seen) o.Add(k.Key + " x" + k.Value); return string.Join(", ", o); }
   static Ctl Info(IntPtr h) { var c = new StringBuilder(256); GetClassNameW(h, c, 256);
     return new Ctl { H = h, Id = GetDlgCtrlID(h), Class = c.ToString(), Text = Text(h), Enabled = IsWindowEnabled(h), Visible = IsWindowVisible(h), Style = (long)GetWindowLongPtr(h, -16) }; }
   public static List<Ctl> Top(int[] pids) { var l = new List<Ctl>(); var set = new HashSet<int>(pids);
@@ -337,6 +350,26 @@ switch ($Scenario) {
         info = "exit=$($r.code); roaming=$(Test-Path $Cfg); local=$(Test-Path $LocalCfg); credentials left=[$($c -join '; ')]`n$($r.text)" }
     }
   }
+}
+if ($Scenario -eq 'probe') {
+  # Why did 0.6.0 say the service is not running while Windows says it is? The app asks once at
+  # start and again after 30 s, so a wrong first answer stays visible that long.
+  function Launches([string]$Label, [int]$Count) {
+    foreach ($i in 1..$Count) {
+      $p = Start-Process $Exe -PassThru; Start-Sleep 9; Snap "$Label-$i"; Say "$Label-$i service=$((ServiceInfo).state)"
+      if ($i -eq $Count) { Start-Sleep 32; Snap "$Label-$i-after-41s" }
+      if (-not $p.HasExited) { $p.Kill() }; Start-Sleep 2
+    }
+  }
+  function Logs($Label) { foreach ($f in @("$Dir\core-data\service.log") + @(Get-ChildItem $Cfg, $LocalCfg -Recurse -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object FullName)) { Say "--- $Label $f"; Get-Content $f -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Say "   $_" } } }
+  Setup051
+  Launches 'old' 10
+  Say "pipe race 0.5.1: $([W]::PipeRace('\\.\pipe\ofvpn-core', 200))"
+  $r = Drive $New @() 'upgrade' $Up; Say "upgrade exit=$($r.code) service=$((ServiceInfo).state)"
+  Launches 'new' 12
+  Logs 'before race'
+  Say "pipe race 0.6.0: $([W]::PipeRace('\\.\pipe\ofvpn-core', 200))"
+  Logs 'after race'
 }
 $Results | ConvertTo-Json -Depth 6 | Set-Content "$Out\results-$Scenario.json"
 $bad = @($Results | Where-Object { -not $_.pass }).Count
