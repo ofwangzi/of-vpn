@@ -66,8 +66,10 @@ jobs:
           cp -f assets/rules/geosite-cn.srs assets/rules/geoip-cn.srs "$dest/rules/"
       - shell: pwsh
         run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+      # Temporary: f28c0d4 has tauri 2.12.5 in Cargo.lock but @tauri-apps/api 2.13.0. Only for
+      # debugging the acceptance script; the real run uses a commit where both agree.
       - name: Build installer
-        run: node ui/node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc
+        run: node ui/node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --ignore-version-mismatches
       - name: Collect
         run: |
           set -euo pipefail
