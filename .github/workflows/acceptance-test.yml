@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [probe]
+        scenario: [clean, upgrade, update]
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
