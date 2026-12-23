@@ -2323,7 +2323,7 @@ fn applying_a_profile_drops_a_line_it_no_longer_carries() {
         name: name.into(),
         server: "127.0.0.1".into(),
         port: 1080,
-        kind: ofvpn_core::NodeKind::Shadowsocks { method: "aes-128-gcm".into(), password: "x".into() },
+        kind: ofvpn_core::NodeKind::Shadowsocks { method: "aes-128-gcm".into(), password: "x".into(), plugin: None },
         source: src.into(),
     };
     {

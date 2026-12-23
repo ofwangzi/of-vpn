@@ -93,7 +93,7 @@ impl<'a> OutboundGraph<'a> {
                 o["outbounds"].as_array().is_some_and(|members| !members.is_empty()
                     && members.iter().all(|m| m.as_str().is_some_and(|t| self.walk(t, secure_only, seen, depth + 1))))
             } else {
-                matches!(ty, "vless" | "hysteria2" | "vmess" | "trojan" | "shadowsocks" | "tuic")
+                matches!(ty, "vless" | "hysteria2" | "vmess" | "trojan" | "shadowsocks" | "tuic" | "anytls" | "hysteria")
                     || (matches!(ty, "socks" | "http") && o["detour"].is_string())
             };
             members_ok && match o.get("detour") {

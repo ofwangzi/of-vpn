@@ -1456,3 +1456,111 @@ fn auto_policy_group_excludes_insecure_nodes_and_passes_audit() {
     assert_eq!(members, vec!["Safe-Node"]);
     assert!(g.warnings.iter().any(|w| w.contains("Insecure-Node")));
 }
+
+/// The core refuses a whole configuration over one invalid outbound, so a line it would not
+/// accept has to be dropped on import. Checked against `sing-box check` 1.14.10.
+#[test]
+fn a_line_the_core_would_refuse_never_reaches_the_config() {
+    const U: &str = "11111111-2222-4333-8444-555555555555";
+    const PBK: &str = "KwCWMwCr2rwe2u9xZYhI_0jmfLegjD45pwJ-Zg0PgwA";
+    let bad = [
+        format!("vless://{U}@203.0.113.1:443?security=reality&sni=a.example&pbk=short#x"),
+        format!("vless://{U}@203.0.113.1:443?security=reality&sni=a.example&pbk={PBK}&sid=abc#x"),
+        format!("vless://{U}@203.0.113.1:443?security=tls&type=ws&path=%2F%25zz#x"),
+        "ss://2022-blake3-aes-128-gcm:notakey@203.0.113.1:443#x".into(),
+        "ss://2022-blake3-aes-256-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.1:443#x".into(),
+        "hysteria2://pw@203.0.113.1:443?mport=2000-3000&hop_interval=99999999999h#x".into(),
+        "hysteria://203.0.113.1:443?auth=x#x".into(),
+    ];
+    for line in &bad {
+        let r = parse_subscription(&format!("trojan://pw@203.0.113.9:443#good\n{line}\n")).unwrap();
+        assert_eq!(r.nodes.len(), 1, "{line}");
+        assert_eq!(r.nodes[0].name, "good");
+        assert_eq!(r.skipped.len(), 1);
+    }
+    // Values that only tune this side are corrected instead of losing the line.
+    let config = |line: String| {
+        let r = parse_subscription(&line).unwrap();
+        assert!(r.skipped.is_empty(), "{line}: {:?}", r.warnings);
+        generate(&r.nodes, &opts("1.14.10")).unwrap().config["outbounds"][0].clone()
+    };
+    let fp = |v: &str| config(format!("vless://{U}@203.0.113.1:443?security=tls&fp={v}#x"))["tls"]["utls"]["fingerprint"].clone();
+    assert_eq!(fp("Chrome"), "chrome");
+    assert_eq!(fp("hellofirefox_120"), "firefox");
+    assert_eq!(fp("unheard-of"), "chrome");
+    assert!(fp("none").is_null());
+    let padded = config(format!("vless://{U}@203.0.113.1:443?security=reality&sni=a.example&pbk={PBK}%3D#x"));
+    assert_eq!(padded["tls"]["reality"]["public_key"], PBK);
+    assert!(config(format!("tuic://{U}:pw@203.0.113.1:443?congestion_control=bbr9#x"))["congestion_control"].is_null());
+}
+
+#[test]
+fn lines_with_settings_the_core_cannot_honour_are_named_when_skipped() {
+    const PIN: &str = "eda0fae9136d58b0f0e6ea1cd87973010a5b42b846b7c30d10ff97c212495d45";
+    const U: &str = "11111111-2222-4333-8444-555555555555";
+    let body = format!(
+        "proxies:
+  - {{ name: a, type: trojan, server: 203.0.113.1, port: 443, password: x, fingerprint: {PIN} }}
+  - {{ name: b, type: vless, server: 203.0.113.1, port: 443, uuid: {U}, tls: true, network: xhttp }}
+  - {{ name: c, type: ss, server: 203.0.113.1, port: 443, cipher: aes-128-gcm, password: x, plugin: shadow-tls }}
+  - {{ name: d, type: trojan, server: 203.0.113.1, port: 443, password: x, ss-opts: {{ enabled: true }} }}
+  - {{ name: ok, type: trojan, server: 203.0.113.1, port: 443, password: x, fingerprint: chrome }}
+"
+    );
+    let (_, r) = ofvpn_core::subscription::parse_any(&body).unwrap();
+    assert_eq!(r.skipped, ["Trojan 证书指纹", "VLESS XHTTP", "SS ShadowTLS", "Trojan"]);
+    assert_eq!(r.nodes.len(), 1);
+}
+
+#[test]
+fn hysteria2_accepts_a_missing_port_and_a_port_list() {
+    use ofvpn_core::subscription::parse_link;
+    assert_eq!(parse_link("hysteria2://pw@a.example?sni=a.example#x").unwrap().port, 443);
+    assert_eq!(parse_link("trojan://pw@a.example#x").unwrap().port, 443);
+    for (link, first, want) in [
+        ("hy2://p%2Cw-1:x@a.example:443,20000-30000/?sni=a.example#x", 443, vec!["443:443", "20000:30000"]),
+        ("hy2://pw@[2001:db8::1]:5000-6000#a:1-2", 5000, vec!["5000:6000"]),
+        ("hy2://pw@a.example:443?mport=1-2&hop_interval=15-30#x", 443, vec!["1:2"]),
+    ] {
+        let n = parse_link(link).unwrap();
+        assert_eq!(n.port, first, "{link}");
+        assert!(matches!(&n.kind, NodeKind::Hysteria2 { server_ports, .. } if *server_ports == want), "{link}");
+    }
+}
+
+#[test]
+fn clash_lines_of_the_newer_protocols_are_generated() {
+    use serde_json::json;
+    const U: &str = "11111111-2222-4333-8444-555555555555";
+    const PBK: &str = "KwCWMwCr2rwe2u9xZYhI_0jmfLegjD45pwJ-Zg0PgwA";
+    let body = format!(
+        "proxies:
+  - {{ name: at, type: anytls, server: 203.0.113.1, port: 443, password: x, skip-cert-verify: true }}
+  - {{ name: h1, type: hysteria, server: 203.0.113.1, port: 443, auth-str: x, up: 30 Mbps, down: 100, obfs: y, sni: a.example }}
+  - {{ name: hu, type: vmess, server: 203.0.113.1, port: 443, uuid: {U}, cipher: auto, tls: true, alpn: [h2, http/1.1], network: ws, ws-opts: {{ path: /u, headers: {{ Host: a.example }}, v2ray-http-upgrade: true }} }}
+  - {{ name: h2, type: vmess, server: 203.0.113.1, port: 443, uuid: {U}, cipher: auto, tls: true, network: h2, h2-opts: {{ path: /h, host: [a.example] }} }}
+  - {{ name: tr, type: trojan, server: 203.0.113.1, port: 443, password: x, sni: a.example, reality-opts: {{ public-key: {PBK}, short-id: ab }} }}
+  - {{ name: so, type: ss, server: 203.0.113.1, port: 443, cipher: aes-128-gcm, password: x, plugin: obfs, plugin-opts: {{ mode: tls, host: a.example }} }}
+  - {{ name: sv, type: ss, server: 203.0.113.1, port: 443, cipher: aes-128-gcm, password: x, plugin: v2ray-plugin, plugin-opts: {{ mode: websocket, tls: true, host: 'a;cert=/x', path: /v, mux: false }} }}
+"
+    );
+    let (_, mut r) = ofvpn_core::subscription::parse_any(&body).unwrap();
+    assert!(r.skipped.is_empty(), "{:?}", r.warnings);
+    assert!(r.nodes[0].is_insecure());
+    r.nodes.iter_mut().for_each(|n| n.source = "third".into());
+    let mut o = opts("1.14.10");
+    o.auto_sources.insert("third".into());
+    o.insecure_sources.insert("third".into());
+    let g = generate(&r.nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    let ob = |tag: &str| g.config["outbounds"].as_array().unwrap().iter().find(|x| x["tag"] == tag).unwrap();
+    assert_eq!(ob("at")["type"], "anytls");
+    assert!(ob("auto")["outbounds"].as_array().unwrap().iter().all(|t| t != "at"), "skip-verify stays out of auto");
+    assert_eq!((&ob("h1")["up_mbps"], &ob("h1")["obfs"]), (&json!(30), &json!("y")));
+    assert_eq!(ob("hu")["transport"], json!({ "type": "httpupgrade", "path": "/u", "host": "a.example" }));
+    assert_eq!(ob("hu")["tls"]["alpn"], json!(["http/1.1"]));
+    assert_eq!(ob("h2")["transport"], json!({ "type": "http", "path": "/h", "host": ["a.example"] }));
+    assert_eq!(ob("tr")["tls"]["reality"]["short_id"], "ab");
+    assert_eq!(ob("so")["plugin_opts"], "obfs=tls;obfs-host=a.example");
+    assert_eq!(ob("sv")["plugin_opts"], "mode=websocket;host=a\\;cert\\=/x;path=/v;mux=0;tls");
+}

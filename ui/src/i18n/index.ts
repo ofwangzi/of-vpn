@@ -3,7 +3,7 @@ import { zhCN, type DictKey } from './zh-CN.ts';
 import type { LanguageMode, Locale } from './types.ts';
 
 export type { DictKey, LanguageMode, Locale };
-export { ERROR_CODE_EN, trBackendText, trErrorCode, trIgnoredPart, trToast } from './backendText.ts';
+export { ERROR_CODE_EN, trBackendText, trErrorCode, trIgnoredPart, trSkippedKinds, trToast } from './backendText.ts';
 
 const DICTS: Record<Locale, Record<DictKey, string>> = {
   'zh-CN': zhCN,

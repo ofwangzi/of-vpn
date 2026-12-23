@@ -23,7 +23,7 @@
 use crate::error::{Error, Result};
 use crate::rules::{self, Routing};
 use crate::traffic;
-use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
+use crate::node::{Insecure, Node, NodeKind, SsPlugin, Tls, Transport, VlessSecurity};
 use crate::secrets::Secret;
 use crate::split_tunnel::{self, SplitTunnelSettings};
 use crate::version::CoreVersion;
@@ -745,6 +745,9 @@ fn tls_json(t: &Tls, server: &str) -> Value {
     if let Some(fp) = &t.fingerprint {
         tls["utls"] = json!({ "enabled": true, "fingerprint": fp });
     }
+    if let Some(r) = &t.reality {
+        tls["reality"] = json!({ "enabled": true, "public_key": r.public_key, "short_id": r.short_id });
+    }
     if t.insecure {
         tls["insecure"] = json!(true);
     }
@@ -770,7 +773,47 @@ fn transport_json(ob: &mut Value, t: &Transport, pinned_host: Option<&str>) {
         Transport::Grpc { service_name } => {
             ob["transport"] = json!({ "type": "grpc", "service_name": service_name });
         }
+        Transport::HttpUpgrade { path, host } => {
+            ob["transport"] = json!({ "type": "httpupgrade", "path": path });
+            if let Some(h) = host.as_deref().or(pinned_host) {
+                ob["transport"]["host"] = json!(h);
+            }
+        }
+        Transport::H2 { path, hosts } => {
+            ob["transport"] = json!({ "type": "http", "path": path });
+            if !hosts.is_empty() {
+                ob["transport"]["host"] = json!(hosts);
+            } else if let Some(h) = pinned_host {
+                ob["transport"]["host"] = json!([h]);
+            }
+        }
     }
+}
+
+/// SIP003 option string. Values are escaped, so a subscription cannot add options of its own
+/// (v2ray-plugin has one that names a local certificate file).
+fn plugin_json(ob: &mut Value, plugin: &SsPlugin, server: &str) {
+    let esc = |v: &str| v.replace('\\', "\\\\").replace(';', "\\;").replace('=', "\\=");
+    let (name, options) = match plugin {
+        SsPlugin::Obfs { tls, host } => {
+            let mode = if *tls { "tls" } else { "http" };
+            ("obfs-local", format!("obfs={mode};obfs-host={}", esc(host.as_deref().unwrap_or("bing.com"))))
+        }
+        SsPlugin::V2ray { tls, host, path, mux } => {
+            let mut o = format!(
+                "mode=websocket;host={};path={};mux={}",
+                esc(host.as_deref().unwrap_or(server)),
+                esc(path),
+                u8::from(*mux)
+            );
+            if *tls {
+                o.push_str(";tls");
+            }
+            ("v2ray-plugin", o)
+        }
+    };
+    ob["plugin"] = json!(name);
+    ob["plugin_opts"] = json!(options);
 }
 
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
@@ -800,6 +843,7 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
                         fingerprint: fingerprint.clone(),
                         alpn: alpn.clone(),
                         insecure: *insecure,
+                        reality: None,
                     };
                     ob["tls"] = tls_json(&t, &n.server);
                 }
@@ -833,10 +877,43 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             transport_json(&mut ob, transport, pinned_host);
             Ok(ob)
         }
-        NodeKind::Shadowsocks { method, password } => {
+        NodeKind::Shadowsocks { method, password, plugin } => {
             let mut ob = base("shadowsocks");
             ob["method"] = json!(method);
             ob["password"] = json!(password);
+            if let Some(p) = plugin {
+                plugin_json(&mut ob, p, &n.server);
+            }
+            Ok(ob)
+        }
+        NodeKind::AnyTls { password, tls } => {
+            let mut ob = base("anytls");
+            ob["password"] = json!(password);
+            ob["tls"] = tls_json(tls, &n.server);
+            Ok(ob)
+        }
+        NodeKind::Hysteria { auth, obfs, up_mbps, down_mbps, server_ports, hop_interval, tls } => {
+            let mut ob = base("hysteria");
+            if !server_ports.is_empty() {
+                if let Some(map) = ob.as_object_mut() {
+                    map.remove("server_port");
+                }
+                ob["server_ports"] = json!(server_ports);
+                if let Some(interval) = hop_interval {
+                    ob["hop_interval"] = json!(interval);
+                }
+            }
+            ob["up_mbps"] = json!(up_mbps);
+            ob["down_mbps"] = json!(down_mbps);
+            if let Some(a) = auth {
+                ob["auth_str"] = json!(a);
+            }
+            if let Some(o) = obfs {
+                ob["obfs"] = json!(o);
+            }
+            let mut t = tls.clone();
+            t.fingerprint = None; // QUIC: uTLS not applicable
+            ob["tls"] = tls_json(&t, &n.server);
             Ok(ob)
         }
         NodeKind::Tuic { uuid, password, congestion_control, udp_relay_mode, tls } => {

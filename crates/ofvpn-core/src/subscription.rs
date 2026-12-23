@@ -1,12 +1,13 @@
 //! Subscription fetch + parse.
 //!
 //! Input: Shadowrocket-style base64 of newline-separated share links, or the same links as
-//! plain text. Supported: `vless://` (REALITY / TLS; tcp / ws / grpc) and `hysteria2://` / `hy2://`.
+//! plain text. The schemes are listed in [`parse_link`].
 //! Unsupported or malformed lines are skipped with a warning. Warnings never contain the raw
 //! link (it carries credentials) — only the line number and a parser-provided reason.
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Transport, VlessSecurity};
+use crate::normalize::normalize;
 use crate::secrets::Secret;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -39,6 +40,7 @@ pub fn proto_label(t: &str) -> String {
         "ss" | "shadowsocks" => "SS".into(),
         "hysteria2" | "hy2" => "Hysteria2".into(),
         "tuic" => "TUIC".into(),
+        "anytls" => "AnyTLS".into(),
         "wireguard" | "wg" => "WireGuard".into(),
         "ssr" => "SSR".into(),
         "hysteria" => "Hysteria".into(),
@@ -373,16 +375,20 @@ fn strip_counter(name: &str) -> &str {
 pub fn parse_link(link: &str) -> Result<Node> {
     let (scheme, _) = link.split_once("://").ok_or_else(|| Error::Parse("not a link".into()))?;
     let scheme = scheme.to_ascii_lowercase();
-    match scheme.as_str() {
+    let mut node = match scheme.as_str() {
         "vless" => parse_vless(link),
         "hysteria2" | "hy2" => parse_hysteria2(link),
         "vmess" => crate::links::parse_vmess(link),
         "trojan" => crate::links::parse_trojan(link),
         "ss" => crate::links::parse_ss(link),
         "tuic" => crate::links::parse_tuic(link),
+        "anytls" => crate::links::parse_anytls(link),
+        "hysteria" => crate::links::parse_hysteria(link),
         "" => Err(Error::Parse("not a link".into())),
         _ => Err(Error::Unsupported("link scheme".into())),
-    }
+    }?;
+    normalize(&mut node)?;
+    Ok(node)
 }
 
 pub(crate) fn alpn_of(q: &HashMap<String, String>) -> Vec<String> {
@@ -412,17 +418,61 @@ pub(crate) fn decode(s: &str) -> String {
 }
 
 pub(crate) fn common(link: &str) -> Result<Common> {
+    with_user(link_parts(link, None)?)
+}
+
+/// Like [`common`], for schemes whose port may be left out.
+pub(crate) fn common_or_port(link: &str, default_port: u16) -> Result<Common> {
+    with_user(link_parts(link, Some(default_port))?)
+}
+
+fn with_user(c: Common) -> Result<Common> {
+    if c.user.is_empty() {
+        return Err(Error::Parse("missing user id / password".into()));
+    }
+    Ok(c)
+}
+
+pub(crate) fn link_parts(link: &str, default_port: Option<u16>) -> Result<Common> {
     let u = Url::parse(link).map_err(|e| Error::Parse(format!("bad URL ({e})")))?;
     let host = u.host_str().ok_or_else(|| Error::Parse("missing host".into()))?;
     let server = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    let port = u.port().ok_or_else(|| Error::Parse("missing port".into()))?;
+    let port = u.port().or(default_port).ok_or_else(|| Error::Parse("missing port".into()))?;
     let user = decode(u.username());
-    if user.is_empty() {
-        return Err(Error::Parse("missing user id / password".into()));
-    }
     let q = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
     let name = u.fragment().map(decode).unwrap_or_default().trim().to_string();
     Ok(Common { user, password: u.password().map(decode), server, port, name, q })
+}
+
+/// `host:443,20000-30000` is valid Hysteria syntax but not a valid URL. Returns the link with the
+/// first port only, plus the whole port list.
+pub(crate) fn split_multi_port(link: &str) -> (Cow<'_, str>, Option<String>) {
+    let start = link.find("://").map_or(0, |i| i + 3);
+    let end = link[start..].find(['/', '?', '#']).map_or(link.len(), |i| start + i);
+    let host = link[start..end].rfind('@').map_or(start, |i| start + i + 1);
+    let Some(colon) = link[host..end].rfind(':').map(|i| host + i) else { return (Cow::Borrowed(link), None) };
+    let ports = &link[colon + 1..end];
+    let is_list = ports.contains([',', '-']) && ports.bytes().all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-'));
+    if !is_list {
+        return (Cow::Borrowed(link), None);
+    }
+    let first = ports.split([',', '-']).next().unwrap_or_default();
+    (Cow::Owned(format!("{}:{first}{}", &link[..colon], &link[end..])), Some(ports.to_string()))
+}
+
+/// Port hopping of a Hysteria link: `mport`, else the ports written after the host.
+pub(crate) fn hop_params(q: &HashMap<String, String>, authority: Option<String>) -> Result<(Vec<String>, Option<String>)> {
+    let Some(ports) = non_empty(q, "mport").or(authority) else { return Ok((Vec::new(), None)) };
+    let interval = non_empty(q, "hop_interval").or_else(|| non_empty(q, "hopInterval")).or_else(|| non_empty(q, "hop-interval"));
+    hop_settings(&ports, interval)
+}
+
+pub(crate) fn hop_settings(ports: &str, interval: Option<String>) -> Result<(Vec<String>, Option<String>)> {
+    let interval = match interval {
+        Some(v) => parse_hy2_hop_interval(&v)?,
+        None => "30s".into(),
+    };
+    Ok((parse_hy2_server_ports(ports)?, Some(interval)))
 }
 
 pub(crate) fn non_empty(q: &HashMap<String, String>, k: &str) -> Option<String> {
@@ -440,11 +490,22 @@ pub(crate) fn vless_flow(raw: Option<String>) -> Result<Option<String>> {
 
 const VLESS_ENCRYPTION_UNSUPPORTED: &str = "VLESS Encryption is not supported by this core";
 
+pub(crate) const XHTTP_UNSUPPORTED: &str = "XHTTP transport is not supported by this core";
+pub(crate) const SHADOW_TLS_UNSUPPORTED: &str = "ShadowTLS";
+pub(crate) const CERT_PIN_UNSUPPORTED: &str = "certificate pinning is not supported by this core";
+
+/// Names the feature when the protocol alone would not explain why an entry was skipped.
 pub(crate) fn skipped_label(protocol: &str, error: &Error) -> String {
-    if matches!(error, Error::Unsupported(reason) if reason == VLESS_ENCRYPTION_UNSUPPORTED) {
-        "VLESS Encryption".into()
-    } else {
-        proto_label(protocol)
+    let proto = proto_label(protocol);
+    match error {
+        Error::Unsupported(reason) => match reason.as_str() {
+            VLESS_ENCRYPTION_UNSUPPORTED => "VLESS Encryption".into(),
+            XHTTP_UNSUPPORTED => format!("{proto} XHTTP"),
+            SHADOW_TLS_UNSUPPORTED => format!("{proto} ShadowTLS"),
+            CERT_PIN_UNSUPPORTED => format!("{proto} 证书指纹"),
+            _ => proto,
+        },
+        _ => proto,
     }
 }
 
@@ -479,27 +540,14 @@ fn parse_vless(link: &str) -> Result<Node> {
             },
             fingerprint: fp.unwrap_or_else(|| "chrome".into()),
         },
-        "tls" => VlessSecurity::Tls { sni, fingerprint: fp, alpn: alpn_of(q), insecure: insecure_flag(q) },
+        "tls" => {
+            crate::links::reject_certificate_pin(q)?;
+            VlessSecurity::Tls { sni, fingerprint: fp, alpn: alpn_of(q), insecure: insecure_flag(q) }
+        }
         "none" => VlessSecurity::None,
         _ => return Err(Error::Unsupported("VLESS security".into())),
     };
-    let transport = match non_empty(q, "type").as_deref().unwrap_or("tcp") {
-        "tcp" | "raw" => {
-            if let Some(h) = non_empty(q, "headerType") {
-                if h != "none" {
-                    return Err(Error::Unsupported("TCP headerType".into()));
-                }
-            }
-            Transport::Tcp
-        }
-        "ws" => {
-            let raw_path = non_empty(q, "path").unwrap_or_else(|| "/".into());
-            let (path, ed) = split_early_data(&raw_path);
-            Transport::Ws { path, host: non_empty(q, "host"), max_early_data: ed }
-        }
-        "grpc" => Transport::Grpc { service_name: non_empty(q, "serviceName").unwrap_or_default() },
-        _ => return Err(Error::Unsupported("VLESS transport".into())),
-    };
+    let transport = crate::links::q_transport(q)?;
     if matches!(security, VlessSecurity::Reality { .. })
         && !matches!(transport, Transport::Tcp | Transport::Grpc { .. })
     {
@@ -558,7 +606,8 @@ pub(crate) fn validate_uuid(s: &str) -> Result<()> {
 }
 
 fn parse_hysteria2(link: &str) -> Result<Node> {
-    let c = common(link)?;
+    let (link, authority_ports) = split_multi_port(link);
+    let c = common_or_port(&link, 443)?;
     let q = &c.q;
     let password = match &c.password {
         Some(p) => format!("{}:{}", c.user, p),
@@ -588,22 +637,10 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
     let pinned = public_key_sha256.is_some() || certificate_sha256.is_some();
     let default_up_mbps = non_empty(q, "upmbps").or_else(|| non_empty(q, "up")).and_then(|v| parse_hy2_mbps(&v));
     let default_down_mbps = non_empty(q, "downmbps").or_else(|| non_empty(q, "down")).and_then(|v| parse_hy2_mbps(&v));
-    let server_ports = match non_empty(q, "mport") {
-        Some(m) => parse_hy2_server_ports(&m)?,
-        None => Vec::new(),
-    };
-    let hop_interval = if server_ports.is_empty() {
+    let (server_ports, hop_interval) = hop_params(q, authority_ports)?;
+    if server_ports.is_empty() {
         validate_direct_port(c.port)?;
-        None
-    } else {
-        match non_empty(q, "hop_interval")
-            .or_else(|| non_empty(q, "hopInterval"))
-            .or_else(|| non_empty(q, "hop-interval"))
-        {
-            Some(v) => Some(parse_hy2_hop_interval(&v)?),
-            None => Some("30s".into()),
-        }
-    };
+    }
     Ok(Node {
         name: c.name,
         server: c.server,
@@ -659,29 +696,25 @@ pub(crate) fn parse_hy2_server_ports(raw: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// 解析并规范化 Hysteria2 端口跳跃间隔（纯数字补 `"s"`，或保留有效持续时间单位）。
+/// 解析并规范化端口跳跃间隔（纯数字按秒；`"15-30"` 这样的随机范围取下限）。
 pub(crate) fn parse_hy2_hop_interval(raw: &str) -> Result<String> {
+    let invalid = || Error::Parse("hysteria2 hop_interval invalid".into());
     let t = raw.trim().to_ascii_lowercase();
-    if t.is_empty() {
-        return Err(Error::Parse("hysteria2 hop_interval empty".into()));
+    let t = t.split('-').next().unwrap_or_default().trim();
+    let digits = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = (t[..digits].parse::<u64>().map_err(|_| invalid())?, t[digits..].trim());
+    let (unit, max) = match unit {
+        "" | "s" => ("s", 86_400),
+        "ms" => ("ms", 86_400_000),
+        "m" => ("m", 1_440),
+        "h" => ("h", 24),
+        _ => return Err(invalid()),
+    };
+    // The core refuses the whole configuration for a duration it cannot represent.
+    if num == 0 || num > max {
+        return Err(invalid());
     }
-    if let Ok(sec) = t.parse::<u64>() {
-        if sec == 0 {
-            return Err(Error::Parse("hysteria2 hop_interval must be > 0".into()));
-        }
-        return Ok(format!("{sec}s"));
-    }
-    for unit in ["ms", "s", "m", "h"] {
-        if let Some(num) = t.strip_suffix(unit) {
-            if let Ok(v) = num.trim().parse::<u64>() {
-                if v > 0 {
-                    return Ok(format!("{v}{unit}"));
-                }
-            }
-            return Err(Error::Parse("hysteria2 hop_interval invalid".into()));
-        }
-    }
-    Err(Error::Parse("hysteria2 hop_interval invalid".into()))
+    Ok(format!("{num}{unit}"))
 }
 
 /// Standard base64 SHA-256 of the server SPKI DER (exactly 44 characters, 32 decoded
@@ -889,7 +922,7 @@ trojan://demo@192.0.2.2:443?security=synthetic-private-marker
             name: name.into(),
             server: "203.0.113.7".into(),
             port: 443,
-            kind: NodeKind::Shadowsocks { method: "aes-128-gcm".into(), password: "pw".into() },
+            kind: NodeKind::Shadowsocks { method: "aes-128-gcm".into(), password: "pw".into(), plugin: None },
             source: String::new(),
         };
         let mut nodes = vec![node("A"), node("A"), node("A (2)")];

@@ -27,6 +27,7 @@ pub mod ipc;
 pub mod killswitch;
 pub mod links;
 pub mod node;
+mod normalize;
 pub mod ofvpn_format;
 pub mod rules;
 pub mod secrets;

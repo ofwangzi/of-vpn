@@ -237,6 +237,13 @@ export function trErrorCode(code: string | null | undefined, locale: Locale = ge
   return ERROR_CODE_EN[code] ?? null;
 }
 
+/** 导入时略过的线路种类（后端标签去重），例如「VLESS XHTTP、SSR」。 */
+export function trSkippedKinds(labels: string[], locale: Locale = getLocale()): string {
+  const kinds = [...new Set(labels)];
+  if (locale === 'zh-CN') return kinds.join('、');
+  return kinds.map(k => (k === '未知' ? 'unknown' : k.replace('证书指纹', 'certificate pin'))).join(', ');
+}
+
 /** 映射导入预览中被忽略的订阅字段名（如 Clash YAML 的分流规则等）。 */
 export function trIgnoredPart(part: string, locale: Locale = getLocale()): string {
   if (!part || locale === 'zh-CN') return part;

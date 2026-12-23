@@ -5,3 +5,10 @@ vmess://eyJhZGQiOiAidm0uZXhhbXBsZS5jb20iLCAicG9ydCI6ICI0NDMiLCAiaWQiOiAiMTExMTEx
 trojan://fakepw@tj.example.com:443?sni=tj.example.com&type=grpc&serviceName=g#TJ
 ss://YWVzLTI1Ni1nY206ZmFrZXB3@203.0.113.3:8388#SS
 tuic://11111111-2222-4333-8444-555555555555:fakepw@203.0.113.4:443?sni=t.example.com&congestion_control=bbr&alpn=h3#TU
+anytls://fakepw@at.example.com?sni=at.example.com&fp=chrome#AT
+hysteria://203.0.113.5:443,20000-30000?auth=fakepw&peer=h1.example.com&upmbps=20&downmbps=100&obfs=xplus&obfsParam=fakeobfs#H1
+vless://11111111-2222-4333-8444-555555555555@up.example.com:443?security=tls&type=httpupgrade&path=%2Fu%3Fed%3D2560&sni=up.example.com#HU
+vless://11111111-2222-4333-8444-555555555555@h2.example.com:443?security=tls&type=h2&path=%2Fh&host=h2.example.com#H2
+trojan://fakepw@203.0.113.6:443?security=reality&sni=www.example.com&pbk=KwCWMwCr2rwe2u9xZYhI_0jmfLegjD45pwJ-Zg0PgwA&sid=ab#TR
+ss://YWVzLTI1Ni1nY206ZmFrZXB3@203.0.113.7:8388/?plugin=obfs-local%3Bobfs%3Dtls%3Bobfs-host%3Dexample.com#SO
+ss://YWVzLTI1Ni1nY206ZmFrZXB3@203.0.113.8:8388/?plugin=v2ray-plugin%3Btls%3Bhost%3Dexample.com%3Bpath%3D%2Fv#SV

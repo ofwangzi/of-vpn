@@ -48,7 +48,7 @@
   - 构建阶段与服务启动内核前均执行强校验，拒绝任何哈希不匹配的二进制文件。
 - **多协议与订阅兼容**
   - 支持导入分享链接列表（Base64 / 纯文本）与 Clash / mihomo YAML 订阅。
-  - 支持 **VLESS**（REALITY / TLS，TCP / WS / gRPC）、**Hysteria2**（支持 SPKI 公钥固定、端口跳跃与 Brutal 带宽配置）、**VMess**、**Trojan**、**Shadowsocks**（AEAD / 2022）及 **TUIC**。
+  - 支持 **VLESS**（REALITY / TLS，TCP / WS / gRPC / HTTPUpgrade / H2）、**Hysteria2**（支持 SPKI 公钥固定、端口跳跃与 Brutal 带宽配置）、**VMess**、**Trojan**、**Shadowsocks**（AEAD / 2022，可带 obfs 或 v2ray-plugin）、**TUIC**、**AnyTLS** 及 **Hysteria 1**。
   - 严格只解析节点信息，忽略第三方订阅夹带的远程规则或脚本，绝不静默降级为跳过 TLS 校验。
 - **灵活接管与精细分流**
   - 支持 **虚拟网卡（TUN）**、**仅系统代理** 与 **两者都开** 三种接管模式，连接前自动执行其他 TUN 网卡及外部系统代理冲突预检。

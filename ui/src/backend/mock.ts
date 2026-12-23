@@ -242,8 +242,8 @@ ss://YWVzLTI1Ni1nY206••••@198.51.100.203:8388#圣何塞`,
   url: 'https://sub.xinghe.example.invalid/api/v1/client/subscribe?token=••••••••',
 };
 
-const PNAME: Record<string, string> = { vmess: 'VMess', vless: 'VLESS', trojan: 'Trojan', ss: 'SS', hysteria2: 'Hysteria2', hy2: 'Hysteria2', tuic: 'TUIC', wireguard: 'WireGuard', ssr: 'SSR' };
-const OK = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'hy2', 'tuic'];
+const PNAME: Record<string, string> = { vmess: 'VMess', vless: 'VLESS', trojan: 'Trojan', ss: 'SS', hysteria2: 'Hysteria2', hy2: 'Hysteria2', tuic: 'TUIC', anytls: 'AnyTLS', hysteria: 'Hysteria', wireguard: 'WireGuard', ssr: 'SSR' };
+const OK = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'hy2', 'tuic', 'anytls', 'hysteria'];
 /** Mock-only approximation; the real app parses in Rust (crates/ofvpn-core). */
 function mockPreview(text: string): Preview {
   const s = text.trim();

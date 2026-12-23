@@ -25,6 +25,24 @@ pub struct Tls {
     /// The link asked to skip certificate verification. Such nodes are flagged, excluded from
     /// automatic selection, and only generated when the user allowed insecure for that source.
     pub insecure: bool,
+    /// REALITY replaces certificate verification, so it is never combined with `insecure`.
+    #[serde(default)]
+    pub reality: Option<Reality>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reality {
+    pub public_key: String,
+    pub short_id: String,
+}
+
+/// SIP003 plugins the core implements itself (no external program is ever started).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SsPlugin {
+    Obfs { tls: bool, host: Option<String> },
+    /// v2ray-plugin in websocket mode.
+    V2ray { tls: bool, host: Option<String>, path: String, mux: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +97,22 @@ pub enum NodeKind {
     Shadowsocks {
         method: String,
         password: String,
+        #[serde(default)]
+        plugin: Option<SsPlugin>,
+    },
+    AnyTls {
+        password: String,
+        tls: Tls,
+    },
+    /// Hysteria 1. The protocol requires both speeds.
+    Hysteria {
+        auth: Option<String>,
+        obfs: Option<String>,
+        up_mbps: u32,
+        down_mbps: u32,
+        server_ports: Vec<String>,
+        hop_interval: Option<String>,
+        tls: Tls,
     },
     Tuic {
         uuid: String,
@@ -131,6 +165,15 @@ pub enum Transport {
     Grpc {
         service_name: String,
     },
+    HttpUpgrade {
+        path: String,
+        host: Option<String>,
+    },
+    /// HTTP/2, always over TLS.
+    H2 {
+        path: String,
+        hosts: Vec<String>,
+    },
 }
 
 impl Node {
@@ -176,7 +219,11 @@ impl Node {
             NodeKind::Hysteria2 { insecure, certificate_sha256, public_key_sha256, .. } => {
                 skip(*insecure && certificate_sha256.is_none() && public_key_sha256.is_none())
             }
-            NodeKind::Vmess { tls: Some(t), .. } | NodeKind::Trojan { tls: t, .. } | NodeKind::Tuic { tls: t, .. } => {
+            NodeKind::Vmess { tls: Some(t), .. }
+            | NodeKind::Trojan { tls: t, .. }
+            | NodeKind::Tuic { tls: t, .. }
+            | NodeKind::AnyTls { tls: t, .. }
+            | NodeKind::Hysteria { tls: t, .. } => {
                 skip(t.insecure)
             }
             _ => None,
@@ -196,6 +243,8 @@ impl Node {
             NodeKind::Trojan { .. } => "trojan",
             NodeKind::Shadowsocks { .. } => "shadowsocks",
             NodeKind::Tuic { .. } => "tuic",
+            NodeKind::AnyTls { .. } => "anytls",
+            NodeKind::Hysteria { .. } => "hysteria",
         }
     }
 
@@ -211,6 +260,8 @@ impl Node {
             NodeKind::Trojan { .. } => "Trojan",
             NodeKind::Shadowsocks { .. } => "Shadowsocks",
             NodeKind::Tuic { .. } => "TUIC",
+            NodeKind::AnyTls { .. } => "AnyTLS",
+            NodeKind::Hysteria { .. } => "Hysteria",
         }
     }
 }

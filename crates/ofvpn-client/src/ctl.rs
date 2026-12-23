@@ -886,7 +886,7 @@ fn classify(text: &str) -> Option<ClipOffer> {
     let n = t
         .split_whitespace()
         .filter(|l| {
-            ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://"]
+            ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://", "anytls://", "hysteria://"]
                 .iter()
                 .any(|p| l.starts_with(p))
         })
@@ -6258,7 +6258,7 @@ fn match_sensitive_kv(raw: &str, i: usize) -> Option<(usize, usize)> {
         }
         after
     } else {
-        const KEYS: &[&str] = &["upload_key", "uploadkey", "password", "passwd", "token", "secret"];
+        const KEYS: &[&str] = &["upload_key", "uploadkey", "password", "passwd", "auth_str", "token", "secret"];
         let key = KEYS
             .iter()
             .find(|k| bytes.len() >= k.len() && bytes[..k.len()].eq_ignore_ascii_case(k.as_bytes()))?;
@@ -6331,6 +6331,8 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
         ("hysteria2://", true),
         ("hy2://", true),
         ("tuic://", true),
+        ("anytls://", true),
+        ("hysteria://", true),
         ("https://", false),
         ("http://", false),
     ];

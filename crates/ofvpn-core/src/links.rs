@@ -1,8 +1,12 @@
-//! Third-party share links: `vmess://`, `trojan://`, `ss://` (SIP002 + legacy), `tuic://`.
+//! Third-party share links: `vmess://`, `trojan://`, `ss://` (SIP002 + legacy), `tuic://`,
+//! `anytls://`, `hysteria://`.
 
 use crate::error::{Error, Result};
-use crate::node::{Node, NodeKind, Tls, Transport};
-use crate::subscription::{alpn_of, common, decode, insecure_flag, non_empty, split_early_data, validate_direct_port, validate_uuid};
+use crate::node::{Node, NodeKind, Reality, SsPlugin, Tls, Transport};
+use crate::subscription::{
+    alpn_of, common, common_or_port, decode, hop_params, insecure_flag, link_parts, parse_hy2_mbps, split_multi_port,
+    non_empty, split_early_data, validate_direct_port, validate_uuid, CERT_PIN_UNSUPPORTED, SHADOW_TLS_UNSUPPORTED, XHTTP_UNSUPPORTED,
+};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::Value;
@@ -19,7 +23,7 @@ pub const SS_METHODS: &[&str] = &[
     "chacha20-ietf-poly1305",
     "xchacha20-ietf-poly1305",
 ];
-pub const VMESS_CIPHERS: &[&str] = &["auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305", "aes-128-ctr"];
+pub const VMESS_CIPHERS: &[&str] = &["auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"];
 
 pub(crate) fn b64_any(s: &str) -> Option<Vec<u8>> {
     let c: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -40,11 +44,21 @@ pub(crate) fn transport_from(
             Transport::Ws { path, host, max_early_data: ed }
         }
         "grpc" => Transport::Grpc { service_name: service.unwrap_or_default() },
+        "httpupgrade" => {
+            // `ed` only tunes other clients; it is not part of the path the server matches
+            let (path, _) = split_early_data(&path.unwrap_or_else(|| "/".into()));
+            Transport::HttpUpgrade { path, host }
+        }
+        "h2" | "http" => Transport::H2 {
+            path: path.unwrap_or_else(|| "/".into()),
+            hosts: host.iter().flat_map(|h| h.split(',')).map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect(),
+        },
+        "xhttp" | "splithttp" => return Err(Error::Unsupported(XHTTP_UNSUPPORTED.into())),
         _ => return Err(Error::Unsupported("link transport".into())),
     })
 }
 
-fn q_transport(q: &HashMap<String, String>) -> Result<Transport> {
+pub(crate) fn q_transport(q: &HashMap<String, String>) -> Result<Transport> {
     if let Some(h) = non_empty(q, "headerType") {
         if h != "none" {
             return Err(Error::Unsupported("TCP headerType".into()));
@@ -58,13 +72,24 @@ fn q_transport(q: &HashMap<String, String>) -> Result<Transport> {
     )
 }
 
-fn q_tls(q: &HashMap<String, String>) -> Tls {
-    Tls {
+/// Full-certificate pins need a newer core. Without the pin the line would be checked against
+/// public CAs instead, which fails for the self-signed certificates such pins exist for.
+pub(crate) fn reject_certificate_pin(q: &HashMap<String, String>) -> Result<()> {
+    if ["pcs", "pinSHA256"].iter().any(|k| non_empty(q, k).is_some()) {
+        return Err(Error::Unsupported(CERT_PIN_UNSUPPORTED.into()));
+    }
+    Ok(())
+}
+
+fn q_tls(q: &HashMap<String, String>) -> Result<Tls> {
+    reject_certificate_pin(q)?;
+    Ok(Tls {
         sni: non_empty(q, "sni").or_else(|| non_empty(q, "peer")),
         fingerprint: non_empty(q, "fp"),
         alpn: alpn_of(q),
         insecure: insecure_flag(q),
-    }
+        reality: None,
+    })
 }
 
 fn node(name: String, server: String, port: u16, kind: NodeKind) -> Result<Node> {
@@ -73,16 +98,29 @@ fn node(name: String, server: String, port: u16, kind: NodeKind) -> Result<Node>
 }
 
 pub fn parse_trojan(link: &str) -> Result<Node> {
-    let c = common(link)?;
-    match non_empty(&c.q, "security").as_deref() {
-        None | Some("tls") => {}
+    let c = common_or_port(link, 443)?;
+    let tls = match non_empty(&c.q, "security").as_deref() {
+        None | Some("tls") => q_tls(&c.q)?,
+        Some("reality") => Tls {
+            sni: Some(
+                non_empty(&c.q, "sni")
+                    .or_else(|| non_empty(&c.q, "peer"))
+                    .ok_or_else(|| Error::Parse("reality requires sni".into()))?,
+            ),
+            fingerprint: non_empty(&c.q, "fp"),
+            reality: Some(Reality {
+                public_key: non_empty(&c.q, "pbk").ok_or_else(|| Error::Parse("reality requires pbk".into()))?,
+                short_id: non_empty(&c.q, "sid").unwrap_or_default(),
+            }),
+            ..Tls::default()
+        },
         Some(_) => return Err(Error::Unsupported("Trojan security".into())),
-    }
+    };
     let password = match &c.password {
         Some(p) => format!("{}:{}", c.user, p),
         None => c.user.clone(),
     };
-    let kind = NodeKind::Trojan { password, tls: q_tls(&c.q), transport: q_transport(&c.q)? };
+    let kind = NodeKind::Trojan { password, tls, transport: q_transport(&c.q)? };
     node(c.name, c.server, c.port, kind)
 }
 
@@ -95,9 +133,113 @@ pub fn parse_tuic(link: &str) -> Result<Node> {
         password,
         congestion_control: non_empty(&c.q, "congestion_control"),
         udp_relay_mode: non_empty(&c.q, "udp_relay_mode"),
-        tls: q_tls(&c.q),
+        tls: q_tls(&c.q)?,
     };
     node(c.name, c.server, c.port, kind)
+}
+
+pub fn parse_anytls(link: &str) -> Result<Node> {
+    let c = common_or_port(link, 443)?;
+    let password = match &c.password {
+        Some(p) => format!("{}:{}", c.user, p),
+        None => c.user.clone(),
+    };
+    node(c.name, c.server, c.port, NodeKind::AnyTls { password, tls: q_tls(&c.q)? })
+}
+
+/// Hysteria 1: `hysteria://host:port?auth=&peer=&upmbps=&downmbps=&obfs=xplus&obfsParam=`.
+pub fn parse_hysteria(link: &str) -> Result<Node> {
+    let (link, ports) = split_multi_port(link);
+    let c = link_parts(&link, None)?;
+    let q = &c.q;
+    if non_empty(q, "protocol").is_some_and(|p| p != "udp") {
+        return Err(Error::Unsupported("hysteria protocol".into()));
+    }
+    let obfs = match non_empty(q, "obfs").as_deref() {
+        None | Some("none") => None,
+        Some("xplus") => {
+            Some(non_empty(q, "obfsParam").ok_or_else(|| Error::Parse("xplus requires obfsParam".into()))?)
+        }
+        Some(_) => return Err(Error::Unsupported("hysteria obfs".into())),
+    };
+    let speed = |long: &str, short: &str| {
+        non_empty(q, long)
+            .or_else(|| non_empty(q, short))
+            .and_then(|v| parse_hy2_mbps(&v))
+            .ok_or_else(|| Error::Parse("hysteria needs upload and download speeds".into()))
+    };
+    let (server_ports, hop_interval) = hop_params(q, ports)?;
+    let kind = NodeKind::Hysteria {
+        auth: non_empty(q, "auth"),
+        obfs,
+        up_mbps: speed("upmbps", "up")?,
+        down_mbps: speed("downmbps", "down")?,
+        server_ports,
+        hop_interval,
+        tls: q_tls(q)?,
+    };
+    node(c.name, c.server, c.port, kind)
+}
+
+/// SIP002 `plugin=name;key=value;…`, `\\` escaping the next character.
+fn parse_plugin(raw: &str) -> Result<Option<SsPlugin>> {
+    let mut parts: Vec<(String, Option<String>)> = vec![(String::new(), None)];
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        let last = parts.last_mut().expect("never empty");
+        match c {
+            ';' => parts.push((String::new(), None)),
+            '=' if last.1.is_none() => last.1 = Some(String::new()),
+            _ => {
+                let c = if c == '\\' { chars.next().unwrap_or(c) } else { c };
+                last.1.as_mut().unwrap_or(&mut last.0).push(c);
+            }
+        }
+    }
+    let name = parts.remove(0).0;
+    let opts: HashMap<String, String> =
+        parts.into_iter().map(|(k, v)| (k.trim().to_string(), v.unwrap_or_else(|| "1".into()))).collect();
+    Ok(match name.trim() {
+        "" => None,
+        "obfs-local" | "simple-obfs" | "obfs" => {
+            let tls = obfs_mode(non_empty(&opts, "obfs").as_deref())?;
+            Some(SsPlugin::Obfs { tls, host: non_empty(&opts, "obfs-host") })
+        }
+        "v2ray-plugin" => {
+            if non_empty(&opts, "mode").is_some_and(|m| m != "websocket") {
+                return Err(Error::Unsupported("v2ray-plugin mode".into()));
+            }
+            Some(SsPlugin::V2ray {
+                tls: opts.contains_key("tls"),
+                host: non_empty(&opts, "host"),
+                path: non_empty(&opts, "path").unwrap_or_else(|| "/".into()),
+                mux: non_empty(&opts, "mux").is_none_or(|m| m != "0"),
+            })
+        }
+        "shadow-tls" => return Err(Error::Unsupported(SHADOW_TLS_UNSUPPORTED.into())),
+        _ => return Err(Error::Unsupported("shadowsocks plugin".into())),
+    })
+}
+
+pub(crate) fn obfs_mode(mode: Option<&str>) -> Result<bool> {
+    match mode {
+        None | Some("" | "http") => Ok(false),
+        Some("tls") => Ok(true),
+        Some(_) => Err(Error::Unsupported("simple-obfs mode".into())),
+    }
+}
+
+/// Common spelling differences of the ciphers in [`SS_METHODS`].
+pub(crate) fn ss_method(raw: &str) -> Result<String> {
+    let method = match raw.to_ascii_lowercase().as_str() {
+        "chacha20-poly1305" => "chacha20-ietf-poly1305".to_string(),
+        "xchacha20-poly1305" => "xchacha20-ietf-poly1305".to_string(),
+        m => m.to_string(),
+    };
+    if !SS_METHODS.contains(&method.as_str()) {
+        return Err(Error::Unsupported("Shadowsocks method".into()));
+    }
+    Ok(method)
 }
 
 pub fn parse_ss(link: &str) -> Result<Node> {
@@ -110,8 +252,13 @@ pub fn parse_ss(link: &str) -> Result<Node> {
         Some((r, q)) => (r, q),
         None => (rest, ""),
     };
-    if url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "plugin") {
-        return Err(Error::Unsupported("shadowsocks plugin".into()));
+    let mut plugin = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "plugin" => plugin = parse_plugin(&value)?,
+            "shadow-tls" => return Err(Error::Unsupported(SHADOW_TLS_UNSUPPORTED.into())),
+            _ => {}
+        }
     }
     let rest = rest.trim_end_matches('/');
     // SIP002: base64(method:password)@host:port   or   method:password@host:port (2022 keys)
@@ -135,17 +282,14 @@ pub fn parse_ss(link: &str) -> Result<Node> {
         }
     };
     let (method, password) = userinfo.split_once(':').ok_or_else(|| Error::Parse("ss method:password".into()))?;
-    let method = method.to_ascii_lowercase();
-    if !SS_METHODS.contains(&method.as_str()) {
-        return Err(Error::Unsupported("Shadowsocks method".into()));
-    }
+    let method = ss_method(method)?;
     let (host, port) = hostport.rsplit_once(':').ok_or_else(|| Error::Parse("ss host:port".into()))?;
     let port: u16 = port.parse().map_err(|_| Error::Parse("ss port".into()))?;
     let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
     if host.is_empty() {
         return Err(Error::Parse("ss host".into()));
     }
-    node(name, host, port, NodeKind::Shadowsocks { method, password: password.to_string() })
+    node(name, host, port, NodeKind::Shadowsocks { method, password: password.to_string(), plugin })
 }
 
 fn jstr(v: &Value, k: &str) -> Option<String> {
@@ -208,6 +352,7 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
         fingerprint: jstr(&v, "fp"),
         alpn: jstr(&v, "alpn").map(|a| a.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default(),
         insecure,
+        reality: None,
     });
     // The fragment wins over the JSON `ps` field: it is what the subscription actually labels the
     // node with, and it is the one the user sees in every other client.
@@ -285,7 +430,7 @@ mod tests {
         let ui = STANDARD_NO_PAD.encode("aes-256-gcm:fakepw");
         let n = parse_link(&format!("ss://{ui}@203.0.113.20:8388#SS")).unwrap();
         assert!(
-            matches!(&n.kind, NodeKind::Shadowsocks { method, password } if method == "aes-256-gcm" && password == "fakepw")
+            matches!(&n.kind, NodeKind::Shadowsocks { method, password, .. } if method == "aes-256-gcm" && password == "fakepw")
         );
         // legacy whole-body base64
         let body = STANDARD.encode("chacha20-ietf-poly1305:pw@203.0.113.21:8388");
@@ -295,7 +440,7 @@ mod tests {
         assert_eq!(n.server, "203.0.113.22");
         assert!(parse_link(&format!("ss://{}@203.0.113.1:1#x", STANDARD.encode("rc4-md5:pw"))).is_err());
         for key in ["plugin", "plu%67in"] {
-            assert!(parse_link(&format!("ss://{ui}@203.0.113.1:1/?{key}=obfs-local#x")).is_err());
+            assert!(parse_link(&format!("ss://{ui}@203.0.113.1:1/?{key}=unknown-plugin#x")).is_err());
         }
     }
 

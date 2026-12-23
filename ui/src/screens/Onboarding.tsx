@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import Stepper, { Step } from '../components/rb/Stepper/Stepper';
 import { downCopy, userMsg } from '../copy';
 import { demo, type Preview, type UiStyle } from '../backend';
-import { trBackendText, trPreviewFormat } from '../i18n';
+import { trBackendText, trPreviewFormat, trSkippedKinds } from '../i18n';
 import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
 import { SegmentedControl } from '../ui/kit';
@@ -182,7 +182,7 @@ export default function Onboarding() {
                     {pv.protos.map(([p, n]) => <span key={p} className="tag">{p} {n}</span>)}
                     {pv.insecure > 0 && <span className="tag border-0 bg-[var(--warn-bg)] text-[var(--warn)]">{tr('subs.insecureSkippedTag', { count: pv.insecure })}</span>}
                   </div>
-                  {pv.skipped.length > 0 && <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.skippedUnsupported', { count: pv.skipped.length })}</p>}
+                  {pv.skipped.length > 0 && <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.skippedUnsupported', { count: pv.skipped.length, kinds: trSkippedKinds(pv.skipped, locale) })}</p>}
                 </div>
               )}
               <div data-testid="first-connect-note" className="flex flex-col gap-[var(--sp-1)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-[var(--sp-3)] py-[var(--sp-2)] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
@@ -196,7 +196,7 @@ export default function Onboarding() {
               <div>
                 <h2 className="page-title">{res ? tr('onboard.step3Imported', { count: res.ok }) : err && !importBusy ? tr('onboard.step3Failed') : tr('onboard.step3Importing')}</h2>
                 {res && <div className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-                  {res.skipped.length > 0 ? tr('subs.skippedUnsupported', { count: res.skipped.length }) : tr('onboard.step3Ready')}
+                  {res.skipped.length > 0 ? tr('subs.skippedUnsupported', { count: res.skipped.length, kinds: trSkippedKinds(res.skipped, locale) }) : tr('onboard.step3Ready')}
                   {res.insecure > 0 && tr('onboard.step3Insecure', { count: res.insecure })}
                 </div>}
                 {err && <div role="alert" className="mt-1 text-[length:var(--fs-caption)] text-[var(--bad)]">{err}</div>}

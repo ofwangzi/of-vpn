@@ -318,7 +318,7 @@ export const zhCN = {
   'subs.verifiedFetch': '已验证可读取',
   'subs.willImport': '将导入 {count} 条线路',
   'subs.insecureSkippedTag': '未校验证书 {count} · 默认略过',
-  'subs.skippedUnsupported': '已略过 {count} 条暂不支持的线路',
+  'subs.skippedUnsupported': '已略过 {count} 条不支持或参数有误的线路：{kinds}',
   'subs.ignoredParts': '已忽略原配置中的{items}',
   'subs.kindLabel': '类型',
   'subs.kindSelf': '自建订阅',

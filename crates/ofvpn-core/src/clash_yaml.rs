@@ -3,8 +3,11 @@
 //! kill switch and DNS.
 
 use crate::error::{Error, Result};
-use crate::node::{Node, NodeKind, Tls, Transport, VlessSecurity};
-use crate::subscription::{pin_to_certificate_sha256, validate_uuid, ParseReport};
+use crate::node::{Node, NodeKind, Reality, SsPlugin, Tls, Transport, VlessSecurity};
+use crate::subscription::{
+    hop_settings, parse_hy2_mbps, pin_to_certificate_sha256, validate_uuid, ParseReport, CERT_PIN_UNSUPPORTED,
+    SHADOW_TLS_UNSUPPORTED, XHTTP_UNSUPPORTED,
+};
 use serde_yaml::Value;
 
 pub fn looks_like_clash(body: &str) -> bool {
@@ -76,6 +79,9 @@ fn transport(p: &Value) -> Result<Transport> {
             let host = o.get("headers").and_then(|h| s(h, "Host").or_else(|| s(h, "host")));
             let raw = s(&o, "path").unwrap_or_else(|| "/".into());
             let (path, ed) = crate::subscription::split_early_data(&raw);
+            if b(&o, "v2ray-http-upgrade")? {
+                return Ok(Transport::HttpUpgrade { path, host });
+            }
             let med = o.get("max-early-data").and_then(Value::as_u64).map(|x| x as u32).or(ed);
             Transport::Ws { path, host, max_early_data: med }
         }
@@ -83,27 +89,101 @@ fn transport(p: &Value) -> Result<Transport> {
             let o = p.get("grpc-opts").cloned().unwrap_or(Value::Null);
             Transport::Grpc { service_name: s(&o, "grpc-service-name").unwrap_or_default() }
         }
+        "h2" => {
+            let o = p.get("h2-opts").cloned().unwrap_or(Value::Null);
+            Transport::H2 { path: s(&o, "path").unwrap_or_else(|| "/".into()), hosts: list(&o, "host") }
+        }
+        "xhttp" | "splithttp" => return Err(Error::Unsupported(XHTTP_UNSUPPORTED.into())),
         _ => return Err(Error::Unsupported("Clash transport".into())),
     })
 }
 
 fn tls(p: &Value, sni_key: &str) -> Result<Tls> {
     let alt_key = if sni_key == "servername" { "sni" } else { "servername" };
-    Ok(Tls {
-        sni: s(p, sni_key).or_else(|| s(p, alt_key)),
-        fingerprint: s(p, "client-fingerprint"),
-        alpn: list(p, "alpn"),
-        insecure: b(p, "skip-cert-verify")?,
+    let sni = s(p, sni_key).or_else(|| s(p, alt_key));
+    let fingerprint = s(p, "client-fingerprint");
+    if let Some(r) = p.get("reality-opts").filter(|opts| !opts.is_null()) {
+        return Ok(Tls {
+            sni: Some(sni.ok_or_else(|| Error::Parse("reality servername".into()))?),
+            fingerprint,
+            reality: Some(Reality {
+                public_key: s(r, "public-key").ok_or_else(|| Error::Parse("reality public-key".into()))?,
+                short_id: s(r, "short-id").unwrap_or_default(),
+            }),
+            ..Tls::default()
+        });
+    }
+    reject_unsupported_certificates(p)?;
+    Ok(Tls { sni, fingerprint, alpn: list(p, "alpn"), insecure: b(p, "skip-cert-verify")?, reality: None })
+}
+
+/// Settings that decide whether the server is trusted (or trusts us) and that this core cannot
+/// honour. Dropping them silently would import a line that fails for no visible reason.
+fn reject_unsupported_certificates(p: &Value) -> Result<()> {
+    // Some providers put a browser name in `fingerprint`; only a hash is a pin.
+    if s(p, "fingerprint").is_some_and(|f| pin_to_certificate_sha256(&f).is_ok()) {
+        return Err(Error::Unsupported(CERT_PIN_UNSUPPORTED.into()));
+    }
+    if s(p, "certificate").is_some() && s(p, "private-key").is_some() {
+        return Err(Error::Unsupported("client certificate".into()));
+    }
+    Ok(())
+}
+
+fn enabled(p: &Value, key: &str) -> Result<bool> {
+    p.get(key).map_or(Ok(false), |o| b(o, "enabled"))
+}
+
+fn ss_plugin(p: &Value) -> Result<Option<SsPlugin>> {
+    let o = p.get("plugin-opts").cloned().unwrap_or(Value::Null);
+    Ok(match optional_text(p, "plugin")? {
+        None | Some("") => None,
+        Some("obfs") => {
+            Some(SsPlugin::Obfs { tls: crate::links::obfs_mode(s(&o, "mode").as_deref())?, host: s(&o, "host") })
+        }
+        Some("v2ray-plugin") => {
+            if s(&o, "mode").is_some_and(|m| m != "websocket") || b(&o, "v2ray-http-upgrade")? {
+                return Err(Error::Unsupported("v2ray-plugin mode".into()));
+            }
+            // The core's plugin always verifies the certificate.
+            if b(&o, "skip-cert-verify")? {
+                return Err(Error::Unsupported("v2ray-plugin without certificate verification".into()));
+            }
+            reject_unsupported_certificates(&o)?;
+            Some(SsPlugin::V2ray {
+                tls: b(&o, "tls")?,
+                host: s(&o, "host"),
+                path: s(&o, "path").unwrap_or_else(|| "/".into()),
+                mux: o.get("mux").is_none_or(|m| m.is_null()) || b(&o, "mux")?,
+            })
+        }
+        Some("shadow-tls") => return Err(Error::Unsupported(SHADOW_TLS_UNSUPPORTED.into())),
+        Some(_) => return Err(Error::Unsupported("Clash plugin".into())),
     })
+}
+
+fn hopping(p: &Value) -> Result<(Vec<String>, Option<String>)> {
+    match s(p, "ports") {
+        Some(ports) => hop_settings(&ports, s(p, "hop-interval").or_else(|| s(p, "hop_interval"))),
+        None => Ok((Vec::new(), None)),
+    }
+}
+
+fn mbps(p: &Value, keys: [&str; 2]) -> Option<u32> {
+    s(p, keys[0]).or_else(|| s(p, keys[1])).and_then(|v| parse_hy2_mbps(&v))
 }
 
 pub fn parse_proxy(p: &Value) -> Result<Node> {
     let ty = s(p, "type").ok_or_else(|| Error::Parse("proxy without type".into()))?.to_ascii_lowercase();
     let name = s(p, "name").unwrap_or_default();
     let server = s(p, "server").ok_or_else(|| Error::Parse("proxy without server".into()))?;
-    let port: u16 =
-        s(p, "port").and_then(|x| x.parse().ok()).ok_or_else(|| Error::Parse("proxy without port".into()))?;
-    if p.get("plugin").is_some() {
+    let hops = matches!(ty.as_str(), "hysteria2" | "hy2" | "hysteria");
+    let port: u16 = s(p, "port")
+        // with port hopping the single port is optional
+        .or_else(|| s(p, "ports").filter(|_| hops)?.split([',', '-', ':']).next().map(|x| x.trim().to_string()))
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| Error::Parse("proxy without port".into()))?;
+    if ty != "ss" && optional_text(p, "plugin")?.is_some_and(|v| !v.is_empty()) {
         return Err(Error::Unsupported("Clash plugin".into()));
     }
     let kind = match ty.as_str() {
@@ -157,18 +237,52 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
                 transport: transport(p)?,
             }
         }
-        "trojan" => NodeKind::Trojan {
-            password: credential(p, "password").ok_or_else(|| Error::Parse("trojan password".into()))?,
-            tls: tls(p, "sni")?,
-            transport: transport(p)?,
-        },
-        "ss" => {
-            let method = s(p, "cipher").ok_or_else(|| Error::Parse("ss cipher".into()))?.to_ascii_lowercase();
-            if !crate::links::SS_METHODS.contains(&method.as_str()) {
-                return Err(Error::Unsupported("Shadowsocks method".into()));
+        "trojan" => {
+            if enabled(p, "ss-opts")? {
+                return Err(Error::Unsupported("Trojan with Shadowsocks encryption".into()));
             }
+            NodeKind::Trojan {
+                password: credential(p, "password").ok_or_else(|| Error::Parse("trojan password".into()))?,
+                tls: tls(p, "sni")?,
+                transport: transport(p)?,
+            }
+        }
+        "anytls" => NodeKind::AnyTls {
+            password: credential(p, "password").ok_or_else(|| Error::Parse("anytls password".into()))?,
+            tls: tls(p, "sni")?,
+        },
+        "hysteria" => {
+            if optional_text(p, "protocol")?.is_some_and(|v| !matches!(v, "" | "udp")) {
+                return Err(Error::Unsupported("hysteria protocol".into()));
+            }
+            let auth = match credential(p, "auth-str").or_else(|| credential(p, "auth_str")) {
+                Some(a) => Some(a),
+                // `auth` is the same secret in base64
+                None => credential(p, "auth")
+                    .map(|a| {
+                        crate::links::b64_any(&a)
+                            .and_then(|raw| String::from_utf8(raw).ok())
+                            .ok_or_else(|| Error::Parse("hysteria auth".into()))
+                    })
+                    .transpose()?,
+            };
+            let speed = || Error::Parse("hysteria needs upload and download speeds".into());
+            let (server_ports, hop_interval) = hopping(p)?;
+            NodeKind::Hysteria {
+                auth,
+                obfs: credential(p, "obfs"),
+                up_mbps: mbps(p, ["up", "up-speed"]).ok_or_else(speed)?,
+                down_mbps: mbps(p, ["down", "down-speed"]).ok_or_else(speed)?,
+                server_ports,
+                hop_interval,
+                tls: tls(p, "sni")?,
+            }
+        }
+        "ss" => {
+            let method = crate::links::ss_method(&s(p, "cipher").ok_or_else(|| Error::Parse("ss cipher".into()))?)?;
             NodeKind::Shadowsocks {
                 method,
+                plugin: ss_plugin(p)?,
                 password: credential(p, "password").ok_or_else(|| Error::Parse("ss password".into()))?,
             }
         }
@@ -184,21 +298,9 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
                 .map(pin_to_certificate_sha256)
                 .transpose()?;
             let insecure = b(p, "skip-cert-verify")? && certificate_sha256.is_none();
-            let server_ports = match s(p, "ports") {
-                Some(ports) => crate::subscription::parse_hy2_server_ports(&ports)?,
-                None => Vec::new(),
-            };
-            let hop_interval = if server_ports.is_empty() {
-                None
-            } else {
-                match s(p, "hop-interval").or_else(|| s(p, "hop_interval")) {
-                    Some(v) => Some(crate::subscription::parse_hy2_hop_interval(&v)?),
-                    None => Some("30s".into()),
-                }
-            };
-            let default_up_mbps = s(p, "up").or_else(|| s(p, "upmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
-            let default_down_mbps =
-                s(p, "down").or_else(|| s(p, "downmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
+            let (server_ports, hop_interval) = hopping(p)?;
+            let default_up_mbps = mbps(p, ["up", "upmbps"]);
+            let default_down_mbps = mbps(p, ["down", "downmbps"]);
             NodeKind::Hysteria2 {
                 password: credential(p, "password")
                     .or_else(|| credential(p, "auth"))
@@ -227,10 +329,12 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
         }
         _ => return Err(Error::Unsupported("Clash proxy type".into())),
     };
-    if !matches!(&kind, NodeKind::Hysteria2 { server_ports, .. } if !server_ports.is_empty()) {
+    if !matches!(&kind, NodeKind::Hysteria2 { server_ports, .. } | NodeKind::Hysteria { server_ports, .. } if !server_ports.is_empty()) {
         crate::subscription::validate_direct_port(port)?;
     }
-    Ok(Node { name, server, port, kind, source: String::new() })
+    let mut node = Node { name, server, port, kind, source: String::new() };
+    crate::normalize::normalize(&mut node)?;
+    Ok(node)
 }
 
 pub(crate) fn parse_if_clash(body: &str) -> Option<Result<ParseReport>> {
@@ -291,7 +395,7 @@ proxies:
   - { name: TJ, type: trojan, server: tj.example.com, port: 443, password: fakepw, sni: tj.example.com, skip-cert-verify: true }
   - { name: SS, type: ss, server: 203.0.113.41, port: 8388, cipher: aes-128-gcm, password: fakepw }
   - { name: SSR, type: ssr, server: 203.0.113.42, port: 1, cipher: none, password: x }
-  - { name: OB, type: ss, server: 203.0.113.43, port: 1, cipher: aes-128-gcm, password: x, plugin: obfs }
+  - { name: OB, type: ss, server: 203.0.113.43, port: 1, cipher: aes-128-gcm, password: x, plugin: unknown }
   - { name: H, type: hysteria2, server: 203.0.113.44, port: 443, password: fakepw, sni: h.example.com, fingerprint: "eda0fae9136d58b0f0e6ea1cd87973010a5b42b846b7c30d10ff97c212495d45" }
   - { name: TU, type: tuic, server: 203.0.113.45, port: 443, uuid: 11111111-2222-4333-8444-555555555555, password: fakepw, alpn: [h3], congestion-controller: bbr }
 rules:

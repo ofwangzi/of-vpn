@@ -319,7 +319,7 @@ export const en: Record<DictKey, string> = {
   'subs.verifiedFetch': 'Verified reachable',
   'subs.willImport': '{count} line(s) ready',
   'subs.insecureSkippedTag': '{count} unverified cert · skipped',
-  'subs.skippedUnsupported': 'Skipped {count} unsupported line(s)',
+  'subs.skippedUnsupported': 'Skipped {count} unsupported or invalid line(s): {kinds}',
   'subs.ignoredParts': 'Ignored from config: {items}',
   'subs.kindLabel': 'Type',
   'subs.kindSelf': 'Self-hosted',

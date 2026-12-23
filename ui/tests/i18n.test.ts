@@ -10,6 +10,7 @@ import {
   setCurrentLocale,
   tr,
   trBackendText,
+  trSkippedKinds,
   trCfReason,
   trCityLabel,
   trClipHint,
@@ -213,4 +214,10 @@ test('连接体检、链式入口与出口密码的错误码和中文提示使�
     'Hysteria2 certificate pinning requires a newer core, Outside the proxy chain’s entry scope',
   );
   assert.equal(trBackendText('固定出口只能走自己的线路', 'en'), 'Excluded by Fixed Exit entry scope');
+});
+
+test('略过的线路按种类去重并翻译', () => {
+  const labels = ['VLESS XHTTP', '未知', 'VLESS XHTTP', 'Trojan 证书指纹'];
+  assert.equal(trSkippedKinds(labels, 'zh-CN'), 'VLESS XHTTP、未知、Trojan 证书指纹');
+  assert.equal(trSkippedKinds(labels, 'en'), 'VLESS XHTTP, unknown, Trojan certificate pin');
 });

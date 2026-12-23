@@ -34,6 +34,45 @@ fn resolver(parent: &Value, key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Only the two plugins built into the core, with the options we generate. Others matter here:
+/// v2ray-plugin's `cert` would make the SYSTEM core read a file chosen by the caller.
+fn ss_plugin(outbound: &Value) -> Result<(), String> {
+    if outbound.get("plugin").is_none() && outbound.get("plugin_opts").is_none() {
+        return Ok(());
+    }
+    let allowed: &[&str] = match outbound["plugin"].as_str() {
+        Some("obfs-local") => &["obfs", "obfs-host"],
+        Some("v2ray-plugin") => &["mode", "tls", "host", "path", "mux"],
+        _ => return Err("unsupported shadowsocks plugin".into()),
+    };
+    let options = outbound["plugin_opts"].as_str().ok_or("plugin_opts must be a string")?;
+    // Same splitting as the core: `\\` escapes the next character. An escaped key never matches.
+    let (mut key, mut in_value, mut chars) = (String::new(), false, options.chars());
+    loop {
+        match chars.next() {
+            None | Some(';') => {
+                if !allowed.contains(&key.as_str()) {
+                    return Err("unsupported shadowsocks plugin option".into());
+                }
+                if chars.as_str().is_empty() {
+                    return Ok(());
+                }
+                key.clear();
+                in_value = false;
+            }
+            Some('\\') => {
+                if !in_value {
+                    key.push('\\');
+                }
+                chars.next();
+            }
+            Some('=') if !in_value => in_value = true,
+            Some(c) if !in_value => key.push(c),
+            Some(_) => {}
+        }
+    }
+}
+
 /// Restrict the two generated intersections. Child matchers carry no actions or nesting.
 fn logical_dns_rule(rule: &Value, split_dns: bool) -> Result<(), String> {
     keys(rule, &["type", "mode", "rules", "action", "server", "rcode"], "dns.rule")?;
@@ -87,15 +126,19 @@ pub fn validate(config: &Value) -> Result<(), String> {
     for o in array(config, "outbounds")? {
         keys(o, &["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "tls", "transport",
             "password", "username", "security", "alter_id", "method", "congestion_control", "udp_relay_mode", "obfs",
-            "up_mbps", "down_mbps", "server_ports", "hop_interval",
+            "up_mbps", "down_mbps", "server_ports", "hop_interval", "auth_str", "plugin", "plugin_opts",
             "outbounds", "default", "interrupt_exist_connections", "url", "interval", "tolerance", "detour", "domain_resolver", "bind_interface"], "outbound")?;
         resolver(o, "domain_resolver")?;
         optional(o, "tls", &["enabled", "server_name", "alpn", "insecure", "utls", "reality", "certificate_public_key_sha256", "certificate_sha256"], "outbound")?;
         let tls = &o["tls"];
         optional(tls, "utls", &["enabled", "fingerprint"], "outbound.tls")?;
         optional(tls, "reality", &["enabled", "public_key", "short_id"], "outbound.tls")?;
-        optional(o, "obfs", &["type", "password"], "outbound")?;
-        optional(o, "transport", &["type", "path", "headers", "max_early_data", "early_data_header_name", "service_name"], "outbound")?;
+        // Hysteria 1 takes a plain password here, Hysteria2 an object.
+        if !(o["type"] == "hysteria" && o["obfs"].is_string()) {
+            optional(o, "obfs", &["type", "password"], "outbound")?;
+        }
+        ss_plugin(o)?;
+        optional(o, "transport", &["type", "path", "headers", "max_early_data", "early_data_header_name", "service_name", "host"], "outbound")?;
         optional(&o["transport"], "headers", &["Host"], "outbound.transport")?;
     }
 
@@ -152,6 +195,20 @@ mod tests {
         let mut nested = real;
         nested["rules"][0]["server"] = json!("dns-cn");
         assert!(validate(&json!({"dns":{"rules":[nested]}})).is_err());
+    }
+
+    #[test]
+    fn shadowsocks_plugins_cannot_reach_local_files() {
+        let check = |plugin: &str, options: &str| {
+            validate(&json!({"outbounds":[{"type":"shadowsocks","plugin":plugin,"plugin_opts":options}]}))
+        };
+        assert!(check("obfs-local", "obfs=tls;obfs-host=a.example.com").is_ok());
+        assert!(check("v2ray-plugin", "mode=websocket;host=a;path=/a\\;cert\\=x;mux=1;tls").is_ok());
+        for options in ["tls;cert=C:/secret", "ce\\rt=C:/secret", "host=a\\\\;cert=x", "certRaw=x", ""] {
+            assert!(check("v2ray-plugin", options).is_err(), "{options}");
+        }
+        assert!(check("other", "tls").is_err());
+        assert!(validate(&json!({"outbounds":[{"type":"shadowsocks","plugin_opts":"cert=x"}]})).is_err());
     }
 
     #[test]

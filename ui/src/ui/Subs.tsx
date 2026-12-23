@@ -4,7 +4,7 @@ import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
 import { demo, type Preview } from '../backend';
 import { downCopy, userMsg } from '../copy';
-import { trBackendText, trClipHint, trIgnoredPart, trPreviewFormat } from '../i18n';
+import { trBackendText, trClipHint, trIgnoredPart, trPreviewFormat, trSkippedKinds } from '../i18n';
 import { useApp } from '../store';
 import type { Tok } from '../theme';
 import { Check } from '../screens/Nodes';
@@ -282,7 +282,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
       const r = await importSource(text.trim(), asOwn, n || undefined);
       close();
       toast({ title: tr('subs.importedToast', { name: n || tr('subs.newSubDefault'), count: r.ok }), description: asOwn ? tr('subs.importedSelfDesc') : tr('subs.importedThirdDesc'), tone: 'ok' });
-      if (r.skipped.length) setTimeout(() => toast({ title: tr('subs.skippedUnsupported', { count: r.skipped.length }), tone: 'warn' }), 350);
+      if (r.skipped.length) setTimeout(() => toast({ title: tr('subs.skippedUnsupported', { count: r.skipped.length, kinds: trSkippedKinds(r.skipped, locale) }), tone: 'warn' }), 350);
       if (r.insecure) setTimeout(() => toast({ title: tr('subs.insecureToast', { count: r.insecure }), description: tr('subs.insecureToastDesc'), tone: 'warn' }), 700);
     } catch (e) {
       toast({ title: userMsg(e, tr('subs.importFailed')), tone: 'bad' });
@@ -322,7 +322,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
             </div>
             {(effectivePv.skipped.length > 0 || effectivePv.ignored.length > 0) && (
               <div className="mt-2 flex flex-col gap-0.5 text-[length:var(--fs-caption)] text-[var(--muted)]">
-                {effectivePv.skipped.length > 0 && <span className="text-[var(--warn)]">{tr('subs.skippedUnsupported', { count: effectivePv.skipped.length })}</span>}
+                {effectivePv.skipped.length > 0 && <span className="text-[var(--warn)]">{tr('subs.skippedUnsupported', { count: effectivePv.skipped.length, kinds: trSkippedKinds(effectivePv.skipped, locale) })}</span>}
                 {effectivePv.ignored.length > 0 && <span>{tr('subs.ignoredParts', { items: effectivePv.ignored.map(item => trIgnoredPart(item, locale)).join(', ') })}</span>}
               </div>
             )}

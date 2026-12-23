@@ -218,7 +218,8 @@ fn command(bin: &Path) -> Command {
 }
 
 const ALLOWED_OUTBOUNDS: &[&str] =
-    &["vless", "hysteria2", "vmess", "trojan", "shadowsocks", "tuic", "urltest", "selector", "direct", "socks", "http"];
+    &["vless", "hysteria2", "vmess", "trojan", "shadowsocks", "tuic", "anytls", "hysteria",
+        "urltest", "selector", "direct", "socks", "http"];
 const ALLOWED_DNS: &[&str] = &["https", "fakeip", "udp"];
 /// Keys that make sing-box read or write arbitrary files / fetch remote content. The core runs
 /// as SYSTEM, so a config from the (unprivileged) UI must never contain them.
