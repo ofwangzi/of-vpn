@@ -508,6 +508,7 @@ window.runLight = function (opts) {
 
   function loop(now) {
     if (!run || !visible) return;
+    if (!cv.getClientRects().length) { setTimeout(() => { prev = performance.now(); requestAnimationFrame(loop); }, 400); return; } // hidden view
     const raw = (now - prev) / 1000; prev = now;
     const dt = Math.min(raw, 1 / 30); T += dt;
     if (frames < 200) { frames++; acc += raw; if (frames % 100 === 0) { if (acc / 100 > 1 / 42 && ratio > .75) { ratio = Math.max(.75, ratio * .75); size(); } acc = 0; } }
