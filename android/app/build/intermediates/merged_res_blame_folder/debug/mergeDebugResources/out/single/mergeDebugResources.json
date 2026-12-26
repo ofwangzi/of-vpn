@@ -1,0 +1,6 @@
+[
+    {
+        "merged": "io.ofvpn.android.app-debug-48:/drawable_ic_vpn_notification.xml.flat",
+        "source": "io.ofvpn.android.app-main-50:/drawable/ic_vpn_notification.xml"
+    }
+]

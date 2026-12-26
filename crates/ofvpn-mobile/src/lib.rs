@@ -52,6 +52,18 @@ pub enum MobileRoutingMode {
     Direct,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePerAppRule {
+    pub package_name: String,
+    /// Target outbound tag ("direct", "proxy", or a specific node tag).
+    pub outbound: String,
+    /// When true and `outbound` is unavailable, emit a sing-box `reject` rule
+    /// instead of falling back to the default proxy/direct route.
+    #[serde(default)]
+    pub fail_closed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AndroidConfigRequest {
@@ -68,6 +80,8 @@ pub struct AndroidConfigRequest {
     pub exclude_packages: Vec<String>,
     #[serde(default)]
     pub include_packages: Vec<String>,
+    #[serde(default)]
+    pub per_app_rules: Vec<MobilePerAppRule>,
     #[serde(default = "default_true")]
     pub ipv6: bool,
     #[serde(default = "default_true")]
@@ -158,6 +172,17 @@ pub fn generate_android_config(req: &AndroidConfigRequest) -> Result<AndroidConf
 
     let generated = singbox::generate(&req.nodes, &opts).map_err(|e| e.to_string())?;
     let mut config = generated.config;
+    let mut warnings = generated.warnings;
+
+    let available_tags: BTreeSet<String> = config
+        .get("outbounds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| o.get("tag").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
 
     // Adapt TUN inbound for Android VpnService / libbox.
     if let Some(inbounds) = config.get_mut("inbounds").and_then(Value::as_array_mut) {
@@ -184,11 +209,61 @@ pub fn generate_android_config(req: &AndroidConfigRequest) -> Result<AndroidConf
         }
     }
 
+    if !req.per_app_rules.is_empty() {
+        let mut injected = Vec::new();
+        for rule in &req.per_app_rules {
+            let pkg = rule.package_name.trim();
+            if pkg.is_empty() {
+                continue;
+            }
+            if available_tags.contains(&rule.outbound) {
+                injected.push(json!({
+                    "package_name": [pkg],
+                    "outbound": rule.outbound,
+                }));
+            } else if rule.fail_closed {
+                warnings.push(format!(
+                    "per-app outbound '{}' unavailable for {}; blocking via fail-closed reject",
+                    rule.outbound, pkg
+                ));
+                injected.push(json!({
+                    "package_name": [pkg],
+                    "action": "reject",
+                }));
+            } else {
+                warnings.push(format!(
+                    "per-app outbound '{}' unavailable for {}; falling back to default route",
+                    rule.outbound, pkg
+                ));
+            }
+        }
+        if !injected.is_empty() {
+            if let Some(rules) = config
+                .get_mut("route")
+                .and_then(|r| r.get_mut("rules"))
+                .and_then(Value::as_array_mut)
+            {
+                let insert_at = rules
+                    .iter()
+                    .position(|r| {
+                        !matches!(
+                            r.get("action").and_then(Value::as_str),
+                            Some("sniff") | Some("hijack-dns")
+                        )
+                    })
+                    .unwrap_or(rules.len());
+                for (idx, item) in injected.into_iter().enumerate() {
+                    rules.insert(insert_at + idx, item);
+                }
+            }
+        }
+    }
+
     Ok(AndroidConfigOutput {
         core_version: PINNED_SING_BOX_VERSION.into(),
         config,
         node_tags: generated.node_tags,
-        warnings: generated.warnings,
+        warnings,
     })
 }
 
@@ -288,6 +363,7 @@ mod tests {
             pinned_ips: pinned,
             exclude_packages: vec!["com.tencent.mm".into(), "com.eg.android.AlipayGphone".into()],
             include_packages: vec![],
+            per_app_rules: vec![],
             ipv6: true,
             fakeip: true,
             tun_mtu: 9000,
@@ -311,6 +387,50 @@ mod tests {
     }
 
     #[test]
+    fn per_app_fail_closed_emits_reject_rule_when_outbound_missing() {
+        let parsed = parse_subscription_body(SAMPLE_VLESS).expect("parse");
+        let selected = parsed.nodes[0].name.clone();
+        let req = AndroidConfigRequest {
+            nodes: parsed.nodes,
+            selected_node: Some(selected),
+            routing_mode: MobileRoutingMode::Rule,
+            clash_secret: "0123456789abcdef0123456789abcdef".into(),
+            clash_listen: None,
+            rules_dir: "/tmp/ofvpn-rules".into(),
+            cache_file: None,
+            tun_mtu: 9000,
+            ipv6: false,
+            fakeip: true,
+            exclude_packages: vec!["io.ofvpn.android".into()],
+            include_packages: vec![],
+            per_app_rules: vec![
+                MobilePerAppRule {
+                    package_name: "com.twitter.android".into(),
+                    outbound: "Missing-US-Node".into(),
+                    fail_closed: true,
+                },
+                MobilePerAppRule {
+                    package_name: "com.eg.android.AlipayGphone".into(),
+                    outbound: "direct".into(),
+                    fail_closed: false,
+                },
+            ],
+            pinned_ips: BTreeMap::new(),
+        };
+        let out = generate_android_config(&req).expect("generate fail-closed config");
+        assert!(out.warnings.iter().any(|w| w.contains("fail-closed reject")));
+        let rules = out.config["route"]["rules"].as_array().expect("route rules");
+        assert!(rules.iter().any(|r| {
+            r.get("package_name") == Some(&json!(["com.twitter.android"]))
+                && r.get("action") == Some(&json!("reject"))
+        }));
+        assert!(rules.iter().any(|r| {
+            r.get("package_name") == Some(&json!(["com.eg.android.AlipayGphone"]))
+                && r.get("outbound") == Some(&json!("direct"))
+        }));
+    }
+
+    #[test]
     fn direct_mode_sets_final_to_direct() {
         let parsed = parse_subscription_body(SAMPLE_VLESS).unwrap();
         let req = AndroidConfigRequest {
@@ -324,6 +444,7 @@ mod tests {
             pinned_ips: BTreeMap::new(),
             exclude_packages: vec![],
             include_packages: vec![],
+            per_app_rules: vec![],
             ipv6: false,
             fakeip: true,
             tun_mtu: 1500,

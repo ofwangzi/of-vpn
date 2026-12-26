@@ -71,4 +71,7 @@ dependencies {
 
     // Place official sing-box 1.14.10 libbox.aar in app/libs/ when building the full tunnel APK.
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")
 }
