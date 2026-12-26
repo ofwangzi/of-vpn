@@ -1,5 +1,6 @@
 //! Runs and supervises the official sing-box binary.
 
+mod preflight;
 mod readiness;
 #[cfg(windows)]
 mod split_interface;
@@ -461,13 +462,21 @@ impl Supervisor {
     /// Pins the binary alone (no rule sets) and returns its `sing-box version` line.
     pub fn verify_binary(&self) -> Result<String, String> {
         let pins = self.pin(&Value::Null)?;
-        self.version(&pins)
+        self.version(&pins, self.disconnect_epoch.load(Ordering::Acquire))
     }
 
     /// `sing-box version`, run while `pins` holds the verified binary.
-    fn version(&self, _pins: &Pins) -> Result<String, String> {
-        let out = command(&self.cfg.singbox).arg("version").output().map_err(|e| format!("core version: {e}"))?;
-        Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string())
+    fn version(&self, _pins: &Pins, epoch: u64) -> Result<String, String> {
+        let mut cmd = command(&self.cfg.singbox);
+        cmd.arg("version").stdout(Stdio::piped()).stderr(Stdio::null());
+        let (status, stdout) = preflight::run(cmd, Duration::from_secs(2), || {
+            self.disconnect_epoch.load(Ordering::Acquire) != epoch
+        })?;
+        let version = stdout.lines().next().unwrap_or("").trim();
+        if !status.success() || version.is_empty() {
+            return Err(format!("core version failed ({status})"));
+        }
+        Ok(version.to_string())
     }
 
     /// Re-checks the install-dir ACL (Windows; no-op without `protected_dir`).
@@ -591,6 +600,11 @@ impl Supervisor {
         } else {
             format!("reload failed ({reason}); previous network policy differs, recovery skipped")
         };
+        // Stop can also interrupt the second preflight. Don't persist a recovery failure
+        // when the user explicitly cancelled it.
+        if self.disconnect_epoch.load(Ordering::Acquire) != epoch {
+            return Err("cancelled".into());
+        }
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.last_error = Some(message.clone());
         Err(message)
     }
@@ -665,7 +679,7 @@ impl Supervisor {
             (None, v)
         } else {
             let mut p = self.pin(config)?;
-            let v = self.version(&p)?;
+            let v = self.version(&p, epoch)?;
             p.version = v.clone();
             (Some(p), v)
         };
@@ -678,17 +692,18 @@ impl Supervisor {
             return Err(format!("write config: {e}"));
         }
         drop(bytes);
-        let check = command(&self.cfg.singbox).arg("check").arg("-c").arg(&staged).output().map_err(|e| {
+        let mut cmd = command(&self.cfg.singbox);
+        cmd.args(["check", "-c"]).arg(&staged).stdout(Stdio::null()).stderr(Stdio::piped());
+        let (status, msg) = preflight::run(cmd, Duration::from_secs(4), cancelled).inspect_err(|_| {
             let _ = std::fs::remove_file(&staged);
-            format!("sing-box check: {e}")
         })?;
-        if !check.status.success() {
+        if !status.success() {
             let _ = std::fs::remove_file(&staged);
-            let msg = String::from_utf8_lossy(&check.stderr);
             if ofvpn_core::user_error::is_hy2_pin_mismatch(&msg) {
                 return Err("certificate public key sha256 mismatch".into());
             }
-            return Err(format!("sing-box check failed: {}", msg.lines().last().unwrap_or("").trim()));
+            let diagnostic = msg.trim_end().lines().next_back().unwrap_or("").trim();
+            return Err(format!("sing-box check failed: {diagnostic}"));
         }
         if cancelled() {
             let _ = std::fs::remove_file(&staged);
@@ -1451,6 +1466,152 @@ mod tests {
         assert!(s.verify_binary().unwrap_err().contains("mismatch"));
         assert!(s.start(good(), false, Binding::default()).is_err());
         assert!(!s.status().running);
+    }
+
+    #[cfg(unix)]
+    fn preflight_core(name: &str, script: &str) -> Supervisor {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ofvpn-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("core");
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Supervisor::new(SupervisorConfig {
+            expected_sha256: sha256_file(&bin).unwrap(),
+            singbox: bin,
+            work_dir: dir.clone(),
+            rules_dir: dir,
+            max_restarts: 0,
+            rule_sha256: vec![],
+            protected_dir: None,
+            owner_sid: None,
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_version_is_not_a_verified_binary() {
+        for script in ["echo partial; exit 1", "echo ' '; exit 0"] {
+            let s = preflight_core("bad-version", script);
+            let result = s.verify_binary();
+            let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
+            assert!(result.unwrap_err().starts_with("core version failed"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_version_times_out_without_a_stop_request() {
+        let s = preflight_core("slow-version", "exec sleep 5");
+        let result = s.verify_binary();
+        let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
+        assert!(result.unwrap_err().contains("timed out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_check_times_out_and_removes_staged_config() {
+        let s = preflight_core("check-timeout", r#"
+            case "$1" in
+              version) echo version ;;
+              check) exec sleep 10 ;;
+            esac"#);
+        let mut config = good();
+        config["route"]["rule_set"] = json!([]);
+        let before = std::time::Instant::now();
+        let result = s.start(config, false, Binding::default());
+        assert!(before.elapsed() < Duration::from_secs(8));
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(!s.cfg.work_dir.join("config.check.json").exists());
+        assert!(!s.config_path().exists() && !s.kill_switch_armed());
+        let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_check_keeps_the_final_diagnostic_after_large_output() {
+        let s = preflight_core("verbose-check", r#"
+            case "$1" in
+              version) echo version ;;
+              check) printf '%70000s\n' warning >&2; echo 'certificate public key sha256 mismatch' >&2; exit 1 ;;
+            esac"#);
+        let mut config = good();
+        config["route"]["rule_set"] = json!([]);
+        let error = s.start(config, false, Binding::default()).unwrap_err();
+        assert!(!s.cfg.work_dir.join("config.check.json").exists());
+        let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
+        assert_eq!(error, "certificate public key sha256 mismatch");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trailing_blank_lines_do_not_hide_a_check_error() {
+        let s = preflight_core("blank-check", r#"
+            case "$1" in
+              version) echo version ;;
+              check) printf '%70000s\r\ninvalid route\r\n \r\n' warning >&2; exit 1 ;;
+            esac"#);
+        let mut config = good();
+        config["route"]["rule_set"] = json!([]);
+        let error = s.start(config, false, Binding::default()).unwrap_err();
+        assert!(!s.cfg.work_dir.join("config.check.json").exists());
+        let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
+        assert_eq!(error, "sing-box check failed: invalid route");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_interrupts_a_stalled_check_and_cleans_staged_config() {
+        let s = preflight_core("slow-check", r#"
+            case "$1" in
+              version) echo version ;;
+              check) touch "$3.started"; exec sleep 5 ;;
+            esac"#);
+        let mut config = good();
+        config["route"]["rule_set"] = json!([]);
+        assert_stop_cancels_check(s, config);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_interrupts_the_rollback_check_without_reporting_a_recovery_failure() {
+        let s = preflight_core("rollback-check", r#"
+            case "$1" in
+              version) echo version ;;
+              check) if test -f "$3.first"; then touch "$3.started"; exec sleep 5; fi
+                     touch "$3.first" ;;
+              run) exit 1 ;;
+            esac"#);
+        let mut config = good();
+        config["route"]["rule_set"] = json!([]);
+        let bytes = serde_json::to_vec(&config).unwrap();
+        std::fs::write(s.config_path(), &bytes).unwrap();
+        {
+            let mut g = s.inner.lock().unwrap();
+            g.accepted_hash = Some(Sha256::digest(&bytes).into());
+            g.status.wanted = true;
+        }
+        assert_stop_cancels_check(s, config);
+    }
+
+    #[cfg(unix)]
+    fn assert_stop_cancels_check(s: Supervisor, config: Value) {
+        use std::time::Instant;
+        let starter = s.clone();
+        let start = std::thread::spawn(move || starter.start(config, false, Binding::default()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !s.cfg.work_dir.join("config.check.json.started").exists() {
+            assert!(Instant::now() < deadline && !start.is_finished(), "check never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let before = Instant::now();
+        let stopped = s.stop();
+        let elapsed = before.elapsed();
+        assert_eq!(start.join().unwrap().unwrap_err(), "cancelled");
+        assert!(!stopped.running && !stopped.wanted && !stopped.protected);
+        assert!(!s.cfg.work_dir.join("config.check.json").exists());
+        let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
+        assert!(elapsed < Duration::from_secs(2), "stop waited {elapsed:?} for check");
     }
 
     #[test]
