@@ -152,12 +152,15 @@ fn write_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
     }
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), rand::random::<u64>()));
     let bytes = serde_json::to_vec_pretty(map)?;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Set permissions at creation so a separate chmod cannot fail and strand the temp file.
+        options.mode(0o600);
     }
+    let mut file = options.open(&tmp)?;
     let result = (|| -> std::io::Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -460,11 +463,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_store_replacement_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-store-failure-{}", std::process::id()));
+        let path = dir.join("values.json");
+        std::fs::create_dir_all(&path).unwrap(); // cannot rename a file over a directory
+        let lock = StoreLock::acquire(&path).unwrap();
+        assert!(write_map(&path, &BTreeMap::new()).is_err());
+        assert!(path.is_dir());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let p = entry.unwrap().path();
+            assert!(p == path || p == path.with_extension("lock"), "unexpected leftover {p:?}");
+        }
+        drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn file_store_roundtrip() {
         let dir = std::env::temp_dir().join(format!("ofvpn-test-{}", std::process::id()));
         let store = FileStore::new(dir.join("s.json"));
         assert!(store.get("k").unwrap().is_none());
         store.set("k", &Secret::new("v")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o077, 0);
+        }
         assert_eq!(store.get("k").unwrap().unwrap().expose(), "v");
         let c1 = store.clash_secret().unwrap();
         assert_eq!(store.clash_secret().unwrap(), c1);

@@ -154,22 +154,27 @@ pub fn init(dir: &Path) -> Option<PathBuf> {
 /// 读取客户端日志文件末尾至多 `want` 行（限制读取尾部 512 KiB 以控制内存开销），按由旧到新顺序返回。
 pub fn tail(path: &Path, want: usize) -> std::io::Result<(Vec<String>, bool)> {
     const MAX_TAIL_BYTES: u64 = 512 * 1024;
-    let Ok(mut f) = File::open(path) else {
-        return Ok((Vec::new(), false));
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(e) => return Err(e),
     };
     let want = want.clamp(1, 2000);
     let len = f.metadata()?.len();
-    let offset = len.saturating_sub(MAX_TAIL_BYTES);
+    // 多读前一个字节。若它是换行符，丢弃的只是空行，窗口内完整的首行会保留。
+    let offset = len.saturating_sub(MAX_TAIL_BYTES + 1);
     if offset > 0 {
         f.seek(SeekFrom::Start(offset))?;
     }
     let mut buf = Vec::new();
-    f.take(MAX_TAIL_BYTES).read_to_end(&mut buf)?;
+    f.take(len - offset).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    // 若从文件中间字节切入，丢弃不完整的首行片段
-    let mut truncated = offset > 0;
-    if offset > 0 && !lines.is_empty() {
+    // Only a read that started after byte 0 can begin inside a line; a file of exactly
+    // MAX_TAIL_BYTES + 1 bytes is read from its start, so its first line is complete.
+    let partial = offset > 0;
+    let mut truncated = partial;
+    if partial && !lines.is_empty() {
         lines.remove(0);
     }
     if lines.len() > want {
@@ -244,5 +249,32 @@ mod tests {
         assert!(lines[0].ends_with("line 8"));
         assert!(lines[2].ends_with("line 10"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tail_keeps_a_line_starting_exactly_at_the_byte_limit() {
+        let path = std::env::temp_dir().join(format!("ofvpn-applog-window-{}.log", std::process::id()));
+        let window = format!("{}\n", "x".repeat(511)).repeat(1024);
+        // (prefix, lines, truncated). A file of exactly MAX_TAIL_BYTES + 1 bytes ("\n", "x") is
+        // read from byte 0, so nothing is dropped and it is not reported as truncated.
+        for (prefix, count, truncated_want) in [
+            ("", 1024, false),
+            ("\n", 1025, false),
+            ("x", 1024, false),
+            ("older\n", 1024, true),
+            ("partial", 1023, true),
+        ] {
+            std::fs::write(&path, format!("{prefix}{window}")).unwrap();
+            let (lines, truncated) = tail(&path, 2000).unwrap();
+            assert_eq!(truncated, truncated_want, "prefix {prefix:?}");
+            assert_eq!(lines.len(), count, "prefix {prefix:?}");
+            assert!(lines.last().unwrap().len() == 511, "prefix {prefix:?}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tail_propagates_open_errors_other_than_missing_files() {
+        assert!(tail(Path::new("invalid\0.log"), 1).is_err());
     }
 }

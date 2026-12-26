@@ -351,11 +351,9 @@ const MOCK_LOG: string[] = [
   '2026-11-15 09:12:11Z INFO  ofvpn_service::supervisor: core restarted (1)',
   '2026-11-15 09:13:40Z INFO  ofvpn_service::core: router: loaded geoip-cn.srs in 41ms',
 ];
-let logTick = 0;
 function mockLog(lines: number): UiLog {
   // one new line per refresh, so the page visibly follows a running service
   if (state.conn === 'on' || state.conn === 'down') {
-    logTick += 1;
     const t = new Date(Date.now()).toISOString().replace('T', ' ').slice(0, 19) + 'Z';
     MOCK_LOG.push(`${t} INFO  ofvpn_service::core: connection to cdn.example.invalid:443 via 新加坡`);
     if (MOCK_LOG.length > 400) MOCK_LOG.splice(0, MOCK_LOG.length - 400);
