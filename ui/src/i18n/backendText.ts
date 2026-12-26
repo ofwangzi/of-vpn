@@ -235,6 +235,7 @@ export function trIgnoredPart(part: string, locale: Locale = getLocale()): strin
 
 /** 后端配置生成警告分桶（user_error::warning_bucket）中文 → 英文映射。 */
 const WARNING_BUCKET_EN: Record<string, string> = {
+  '策略组出口不可用，将阻断匹配流量': 'Policy group unavailable. Matching traffic will be blocked.',
   '已钉定出口 IP': 'Pinned exit IP',
   '线路证书已更新': 'Line certificate changed',
   '不安全的线路': 'Insecure lines',

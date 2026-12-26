@@ -499,7 +499,10 @@ fn http_status(l: &str) -> Option<(u16, bool)> {
 /// Short Chinese buckets for generator warnings. The English warning stays in `detail` / logs.
 pub fn warning_bucket(warning: &str) -> &'static str {
     let l = warning.to_ascii_lowercase();
-    if is_hy2_pin_mismatch(&l) {
+    // A policy group's pinned member is unrelated to certificate pinning.
+    if l.starts_with("policy group '") && l.contains("fail-closed:") {
+        "策略组出口不可用，将阻断匹配流量"
+    } else if is_hy2_pin_mismatch(&l) {
         "线路证书已更新"
     } else if l.contains("insecure") || l.contains("certificate verification") {
         "不安全的线路"

@@ -321,6 +321,8 @@ pub fn audit_routes(config: &Value) -> Vec<String> {
 
 /// Policy groups may only contain tunnel outbounds, never `direct`/`block`, and every rule that
 /// targets a group must reference one that exists. This keeps a group from becoming a bypass.
+/// Unavailable fail-closed groups compile to `reject` without an outbound. Any remaining
+/// reference to a missing group is still an error.
 pub fn audit_groups(config: &Value) -> Vec<String> {
     let mut v = Vec::new();
     let outbounds: Vec<&Value> = config["outbounds"].as_array().into_iter().flatten().collect();

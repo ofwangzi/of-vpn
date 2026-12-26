@@ -336,15 +336,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     }
     // Named policy groups. Members are node tags (never `direct`); a fallback group is a plain
     // selector whose order the client watchdog follows, while an auto group is a normal urltest.
-    // Members skipped this round (insecure, ISP mode, renamed) drop out of the group; a group
-    // left empty only fails the build when a route rule still targets it.
-    let mut group_targets: std::collections::HashSet<&str> =
-        opts.routing.rules.iter().filter_map(|r| r.group.as_deref()).collect();
-    if let Some(gid) = isp.and_then(|i| i.entry_group.as_deref()).filter(|s| !s.is_empty()) {
-        group_targets.insert(gid);
-    }
+    // Work on a validated copy. A missing group can become available on the next build.
+    let mut routing = rules::validate(&opts.routing).map_err(Error::Invalid)?;
+    let entry_group = isp.and_then(|i| i.entry_group.as_deref()).map(str::trim).filter(|s| !s.is_empty());
     let mut group_members = BTreeMap::new();
-    for g in &opts.routing.groups {
+    for g in &routing.groups {
         let tag = format!("group-{}", g.id);
         if tags.contains(&tag) {
             return Err(Error::Invalid(format!("policy group tag {tag} collides with a node")));
@@ -353,6 +349,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             .members
             .iter()
             .filter(|m| {
+                // A strict pin is the only admissible selector member. Even a cached
+                // selection from an earlier run must not override it.
+                if g.fail_closed && g.manual_member.as_ref().is_some_and(|pin| pin != *m) {
+                    return false;
+                }
                 if !tags.contains(*m) {
                     return false;
                 }
@@ -366,8 +367,20 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             .cloned()
             .collect();
         if available.is_empty() {
-            if group_targets.contains(g.id.as_str()) {
+            let mut targets = routing.rules.iter_mut().filter(|r| r.group.as_ref() == Some(&g.id)).peekable();
+            if entry_group == Some(&g.id) || (!g.fail_closed && targets.peek().is_some()) {
                 return Err(Error::Invalid(format!("policy group {} has no available member", g.id)));
+            }
+            // Use the normal reject compiler for both IP passes and the DNS mirror.
+            let mut blocked = false;
+            for rule in targets.filter(|r| r.enabled) {
+                rule.action = rules::RuleAction::Reject;
+                rule.group = None;
+                blocked = true;
+            }
+            if blocked {
+                let reason = if g.manual_member.is_some() { "pinned member unavailable" } else { "no available member" };
+                warnings.push(format!("policy group '{}': {reason}, fail-closed: rejecting matching traffic", g.id));
             }
             continue;
         }
@@ -401,7 +414,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
 
     let mut final_out = TAG_PROXY;
     if let Some(isp) = isp {
-        let detour_target = match isp.entry_group.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let detour_target = match entry_group {
             Some(gid) => {
                 if !group_members.contains_key(gid) {
                     return Err(Error::Invalid(format!("entry policy group '{gid}' has no available member")));
@@ -513,9 +526,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     // otherwise send e.g. 223.5.5.5:443 direct.
     route_rules.push(json!({ "ip_cidr": rules::PUBLIC_DNS_NETS, "port": [443, 853], "outbound": TAG_PROXY }));
     route_rules.push(json!({ "domain_suffix": rules::PUBLIC_DOH_HOSTS, "outbound": TAG_PROXY }));
-    // User rules (validated again here: a bad table never reaches the core), then the
-    // switchable system rule 国内直连. Off = global mode; final never changes.
-    let routing = rules::validate(&opts.routing).map_err(Error::Invalid)?;
+    // User rules, then the switchable system rule 国内直连. Off = global mode; final never changes.
     route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_CN));
     if let Some(split) = &split {
         route_rules.push(split.data_rule());

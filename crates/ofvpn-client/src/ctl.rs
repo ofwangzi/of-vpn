@@ -346,7 +346,7 @@ pub struct UiHealth {
 pub struct UiGroupStatus {
     pub id: String,
     pub current: Option<String>,
-    /// ok | manual | pending | dead
+    /// ok | manual | pending | dead | blocked
     pub state: String,
     pub pending_to: Option<String>,
     pub from_ip: Option<String>,
@@ -637,6 +637,7 @@ struct Inner {
     group_fails: HashMap<String, u32>,
     group_current: HashMap<String, String>,
     /// 本次生效内核中各策略组实际包含的成员列表，确保回退只命中真实出站。
+    /// An empty list marks a blocked strict group. A missing entry is unknown after adoption.
     group_available: HashMap<String, Vec<String>>,
     group_pending: HashMap<String, PendingGroupSwitch>,
     group_dead: HashSet<String>,
@@ -1465,6 +1466,7 @@ impl Ctl {
         let group_status = g.settings.routing.groups.iter().map(|gr| {
             let pending = g.group_pending.get(&gr.id);
             let manual = gr.manual_member.clone();
+            let blocked = gr.fail_closed && g.group_available.get(&gr.id).is_some_and(Vec::is_empty);
             // An auto group's real member is only known from the core (urltest); guessing the
             // first member would show a line the tunnel is not using.
             let first_if_fallback = (gr.kind == ofvpn_core::rules::GroupKind::Fallback)
@@ -1479,7 +1481,9 @@ impl Ctl {
             let current = manual.clone()
                 .or_else(|| g.group_current.get(&gr.id).cloned())
                 .or(first_if_fallback);
-            let state = if pending.is_some() {
+            let state = if blocked {
+                "blocked"
+            } else if pending.is_some() {
                 "pending"
             } else if manual.is_some() {
                 "manual"
@@ -1490,7 +1494,7 @@ impl Ctl {
             };
             UiGroupStatus {
                 id: gr.id.clone(),
-                current,
+                current: if blocked { None } else { current },
                 state: state.into(),
                 pending_to: pending.map(|p| p.to.clone()),
                 from_ip: pending.and_then(|p| p.from_ip.clone()),
@@ -3050,6 +3054,11 @@ impl Ctl {
             self.remember_cage_ports(&assigned.instances, assigned.probe_port);
         }
         let mut gen = generate(&all, &o).map_err(|e| e.to_string())?;
+        // Rejected rules have no selector. Remember that distinction so the watchdog
+        // never reconstructs an unavailable group from the configured node names.
+        for group in settings.routing.groups.iter().filter(|g| g.fail_closed) {
+            gen.group_members.entry(group.id.clone()).or_default();
+        }
         let v = ofvpn_core::killswitch::audit_with(&gen.config, o.allow_lan);
         if !v.is_empty() {
             return Err(format!("断网保护检查未通过：{}", v.join("; ")));
@@ -3568,6 +3577,7 @@ impl Ctl {
                 return Err("cancelled".into());
             }
             g.applied = Some(traffic.clone());
+            g.group_available = built.group_members.clone().into_iter().collect();
             g.running_profile = if g.settings.selected == built.selected { built.profile.clone() } else { None };
             if changed {
                 // 热切主线路后立即同步当前生效线路，避免随后的出口 IP 探测写入旧线路缓存。
@@ -4717,64 +4727,55 @@ impl Ctl {
 
     /// User pins one member of a fallback group: the watchdog pauses for that group.
     pub fn select_group_member(&self, id: &str, member: &str) -> Result<(), UserError> {
-        let (settings, tag) = {
-            let mut g = self.lock();
-            let gr = g.settings.routing.groups.iter_mut().find(|x| x.id == id)
-                .ok_or_else(|| code("CANNOT_CHANGE", "策略组不存在"))?;
-            if gr.kind != ofvpn_core::rules::GroupKind::Fallback {
-                return Err(code("CANNOT_CHANGE", "只有顺序回退组可以手动选线"));
-            }
-            if !gr.members.iter().any(|m| m == member) {
-                return Err(code("CANNOT_CHANGE", "这条线路不在策略组里"));
-            }
-            gr.manual_member = Some(member.to_string());
-            g.group_pending.remove(id);
-            g.group_dead.remove(id);
-            g.group_fails.remove(id);
-            g.group_current.insert(id.to_string(), member.to_string());
-            (g.settings.clone(), format!("group-{id}"))
-        };
-        self.save_settings(&settings);
-        let (clash, connected) = {
-            let g = self.lock();
-            (g.clash.clone(), matches!(g.conn.as_str(), "on" | "down"))
-        };
-        if let (Some(clash), true) = (clash, connected) {
-            let _ = clash.select(&tag, member);
-        }
-        self.emit();
-        Ok(())
+        self.set_group_pin(id, Some(member))
     }
 
     /// Clears the pin and goes back to the first member (fallback resumes).
     pub fn resume_group_auto(&self, id: &str) -> Result<(), UserError> {
-        let (settings, tag, first) = {
+        self.set_group_pin(id, None)
+    }
+
+    fn set_group_pin(&self, id: &str, member: Option<&str>) -> Result<(), UserError> {
+        let data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let (settings, fail_closed, selected) = {
             let mut g = self.lock();
             let gr = g.settings.routing.groups.iter_mut().find(|x| x.id == id)
                 .ok_or_else(|| code("CANNOT_CHANGE", "策略组不存在"))?;
-            gr.manual_member = None;
-            let fallback_first = gr.members.first().cloned();
-            let first = g
-                .group_available
-                .get(id)
-                .and_then(|v| v.first())
-                .cloned()
-                .or(fallback_first);
+            if let Some(member) = member {
+                if gr.kind != ofvpn_core::rules::GroupKind::Fallback {
+                    return Err(code("CANNOT_CHANGE", "只有顺序回退组可以手动选线"));
+                }
+                if !gr.members.iter().any(|m| m == member) {
+                    return Err(code("CANNOT_CHANGE", "这条线路不在策略组里"));
+                }
+            }
+            gr.manual_member = member.map(str::to_owned);
+            let fail_closed = gr.fail_closed;
+            let first = gr.members.first().cloned();
+            let selected = gr.manual_member.clone()
+                .or_else(|| g.group_available.get(id).and_then(|v| v.first()).cloned())
+                .or(first);
             g.group_pending.remove(id);
             g.group_dead.remove(id);
             g.group_fails.remove(id);
-            if let Some(f) = &first {
-                g.group_current.insert(id.to_string(), f.clone());
+            if let Some(line) = &selected {
+                g.group_current.insert(id.to_string(), line.clone());
             }
-            (g.settings.clone(), format!("group-{id}"), first)
+            (g.settings.clone(), fail_closed, selected)
         };
         self.save_settings(&settings);
-        let (clash, connected) = {
-            let g = self.lock();
-            (g.clash.clone(), matches!(g.conn.as_str(), "on" | "down"))
-        };
-        if let (Some(clash), Some(f), true) = (clash, first, connected) {
-            let _ = clash.select(&tag, &f);
+        drop(data);
+        if fail_closed {
+            // Strict pins change the selector's membership, or replace it with reject rules.
+            self.reapply();
+        } else {
+            let clash = {
+                let g = self.lock();
+                g.clash.clone().filter(|_| matches!(g.conn.as_str(), "on" | "down"))
+            };
+            if let (Some(clash), Some(line)) = (clash, selected) {
+                let _ = clash.select(&format!("group-{id}"), &line);
+            }
         }
         self.emit();
         Ok(())
@@ -4801,7 +4802,7 @@ impl Ctl {
             };
             if accept {
                 let in_members = gr.members.iter().any(|m| m == &p.to);
-                let in_avail = g.group_available.get(id).is_none_or(|v| v.is_empty() || v.iter().any(|m| m == &p.to));
+                let in_avail = g.group_available.get(id).is_none_or(|v| v.contains(&p.to));
                 if !in_members || !in_avail {
                     g.group_pending.remove(id);
                     drop(g);
@@ -4830,7 +4831,7 @@ impl Ctl {
                         && gr.manual_member.is_none()
                         && gr.members.iter().any(|m| m == &p.to)
                 })
-                && g.group_available.get(id).is_none_or(|v| v.is_empty() || v.iter().any(|m| m == &p.to));
+                && g.group_available.get(id).is_none_or(|v| v.contains(&p.to));
             g.group_pending.remove(id);
             if !still_valid {
                 drop(g);
@@ -4875,6 +4876,9 @@ impl Ctl {
             };
             if pinned {
                 self.save_settings(&settings);
+                if settings.routing.groups.iter().any(|gr| gr.id == id && gr.fail_closed) {
+                    self.reapply();
+                }
                 self.toast("已保持当前出口", Some(format!("策略组回退暂停，固定使用 {}", p.from)), "ok");
             }
         }
@@ -4930,6 +4934,17 @@ impl Ctl {
         };
         for gr in groups {
             let tag = format!("group-{}", gr.id);
+            let cached_avail = {
+                let g = self.lock();
+                if g.gen != gen || g.conn != "on" {
+                    return;
+                }
+                let available = g.group_available.get(&gr.id);
+                if gr.manual_member.is_some() || g.group_pending.contains_key(&gr.id) || available.is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                available.cloned()
+            };
             if gr.kind == ofvpn_core::rules::GroupKind::Auto {
                 // urltest owns the choice; mirror its current pick so the UI shows the real line.
                 if let Ok(Some(cur)) = clash.now(&tag) {
@@ -4941,19 +4956,6 @@ impl Ctl {
                 }
                 continue;
             }
-            if gr.manual_member.is_some() {
-                continue;
-            }
-            let cached_avail = {
-                let g = self.lock();
-                if g.gen != gen || g.conn != "on" {
-                    return;
-                }
-                if g.group_pending.contains_key(&gr.id) {
-                    continue;
-                }
-                g.group_available.get(&gr.id).filter(|v| !v.is_empty()).cloned()
-            };
             // 优先使用内核实际存在的成员列表：若尚未缓存（如接管已有内核），先从 clash_api 同步一次。
             let effective: Vec<String> = match cached_avail {
                 Some(v) => v,
@@ -4972,10 +4974,13 @@ impl Ctl {
                             }
                             g.group_available.insert(gr.id.clone(), filtered.clone());
                             filtered
+                        } else if gr.fail_closed {
+                            continue;
                         } else {
                             gr.members.clone()
                         }
                     }
+                    _ if gr.fail_closed => continue,
                     _ => gr.members.clone(),
                 },
             };
@@ -4983,6 +4988,10 @@ impl Ctl {
                 continue;
             }
             let clash_now = clash.now(&tag).ok().flatten().filter(|m| effective.contains(m));
+            // Never guess a strict group's active member from its configured order.
+            if gr.fail_closed && clash_now.is_none() {
+                continue;
+            }
             let current = {
                 let g = self.lock();
                 if g.gen != gen {
@@ -5004,6 +5013,10 @@ impl Ctl {
                 let mut g = self.lock();
                 if g.gen != gen {
                     return;
+                }
+                // A pin or a group edit may have arrived while the probes were running.
+                if !g.settings.routing.groups.contains(&gr) {
+                    continue;
                 }
                 g.group_current.insert(gr.id.clone(), current.clone());
                 if failed {

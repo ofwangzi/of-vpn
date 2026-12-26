@@ -62,6 +62,9 @@ pub struct PolicyGroup {
     /// User-pinned member: pauses fallback until cleared.
     #[serde(default)]
     pub manual_member: Option<String>,
+    /// Reject matching traffic if this group or its pinned member is unavailable.
+    #[serde(default)]
+    pub fail_closed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,11 +448,14 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
             }
         }
         let manual_member = g.manual_member.as_ref().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
-        if manual_member.is_some() && g.kind == GroupKind::Auto {
-            return Err(format!("策略组 {}：自动组不能固定成员", name));
-        }
-        if manual_member.as_ref().is_some_and(|m| !g.members.iter().any(|x| x.trim() == m)) {
-            return Err(format!("策略组 {}：固定成员不在组内", name));
+        if let Some(pin) = manual_member.as_deref() {
+            if g.kind == GroupKind::Auto {
+                return Err(format!("策略组 {}：自动组不能固定成员", name));
+            }
+            // A removed strict pin must remain unavailable until the user explicitly changes it.
+            if pin.chars().count() > 256 || (!g.fail_closed && !seen.contains(pin)) {
+                return Err(format!("策略组 {}：固定成员不在组内", name));
+            }
         }
         groups.push(PolicyGroup {
             id: g.id.clone(),
@@ -457,6 +463,7 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
             kind: g.kind,
             members: g.members.iter().map(|m| m.trim().to_string()).collect(),
             manual_member,
+            fail_closed: g.fail_closed,
         });
     }
     for (i, r) in routing.rules.iter().enumerate() {
@@ -775,10 +782,27 @@ mod tests {
     }
 
     #[test]
+    fn policy_group_fail_closed_defaults_off_and_round_trips() {
+        let mut group: PolicyGroup = serde_json::from_value(json!({
+            "id": "work", "name": " Work ", "type": "fallback", "members": [" east "]
+        })).unwrap();
+        assert!(!group.fail_closed);
+        group.fail_closed = true;
+        group.manual_member = Some(" east ".into());
+        let routing = validate(&Routing { groups: vec![group], ..Routing::default() }).unwrap();
+        let value = serde_json::to_value(&routing).unwrap();
+        let group = &value["groups"][0];
+        assert_eq!(group["failClosed"], true);
+        assert_eq!(group["manualMember"], "east");
+        assert_eq!(group["members"], json!(["east"]));
+        assert_eq!(serde_json::from_value::<Routing>(value).unwrap(), routing);
+    }
+
+    #[test]
     fn policy_groups_validate_and_route_like_proxy() {
         let group = PolicyGroup {
             id: "ai".into(), name: "AI 出口".into(), kind: GroupKind::Fallback,
-            members: vec!["RAKsmart REALITY".into(), "RAKsmart Hy2".into()], manual_member: None,
+            members: vec!["RAKsmart REALITY".into(), "RAKsmart Hy2".into()], manual_member: None, fail_closed: false,
         };
         let mut r = rule(DomainSuffix, "anthropic.com", Proxy);
         r.group = Some("ai".into());

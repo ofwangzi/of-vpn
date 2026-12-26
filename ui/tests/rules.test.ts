@@ -1,8 +1,8 @@
 // npm test -> node --experimental-strip-types --test (Node 22.6+; no extra deps)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkDirect, connectionRuleTargets, move, normalizeValue, remove, routingForConnection, summary, upsert, validateRouting } from '../src/screens/rulesModel.ts';
-import type { UserRule } from '../src/backend/types.ts';
+import { checkDirect, connectionRuleTargets, move, normalizePolicyGroup, normalizeValue, remove, routingForConnection, summary, upsert, validateRouting } from '../src/screens/rulesModel.ts';
+import type { PolicyGroup, UserRule } from '../src/backend/types.ts';
 
 const ok = (k: Parameters<typeof normalizeValue>[0], v: string, a: Parameters<typeof normalizeValue>[1] = 'proxy') => {
   const r = normalizeValue(k, a, v);
@@ -142,4 +142,34 @@ test('policy groups validate and rules may target them', () => {
   assert.match(validateRouting({ ...routing, rules: [r('a', 'anthropic.com', { action: 'direct', group: 'ai' })] })!, /只有「走代理」/);
   assert.match(validateRouting({ ...routing, groups: [{ ...groups[0], members: [] }] })!, /需选择/);
   assert.match(validateRouting({ ...routing, groups: [{ ...groups[0], manualMember: 'missing' }] })!, /固定成员/);
+});
+
+test('failClosed defaults off and preserves a removed pin until explicitly released', () => {
+  const legacy: PolicyGroup = { id: 'work', name: ' Work ', type: 'fallback', members: [' backup '], manualMember: 'old' };
+  assert.deepEqual(normalizePolicyGroup(legacy), {
+    ...legacy, name: 'Work', members: ['backup'], manualMember: null, failClosed: false,
+  });
+  const strict = normalizePolicyGroup({ ...legacy, failClosed: true });
+  assert.equal(strict.failClosed, true);
+  assert.equal(strict.manualMember, 'old');
+  assert.equal(validateRouting({ cnDirect: true, groups: [strict], rules: [] }), null);
+  assert.equal(normalizePolicyGroup({ ...strict, failClosed: false }).manualMember, null);
+  assert.deepEqual(normalizePolicyGroup({ ...strict, manualMember: null }), { ...strict, manualMember: null });
+  assert.deepEqual(normalizePolicyGroup({ ...strict, type: 'auto' }), { ...strict, type: 'auto', manualMember: null });
+  assert.match(validateRouting({ cnDirect: true, groups: [{ ...strict, type: 'auto' }], rules: [] })!, /固定成员/);
+});
+
+test('quick routing keeps failClosed and the pin for both app and domain rules', () => {
+  const group: PolicyGroup = {
+    id: 'work', name: 'Work', type: 'fallback', members: ['first', 'pinned'], manualMember: 'pinned', failClosed: true,
+  };
+  const app = routingForConnection({ cnDirect: true, groups: [group], rules: [] }, { kind: 'processName', value: 'work.exe' }, 'proxy', group.id);
+  assert.ok('routing' in app);
+  const site = routingForConnection(app.routing, { kind: 'domainSuffix', value: 'corp.example' }, 'proxy', group.id);
+  assert.ok('routing' in site);
+  assert.deepEqual(site.routing.groups, [group]);
+  assert.deepEqual(site.routing.rules.map(rule => [rule.kind, rule.action, rule.group]), [
+    ['domainSuffix', 'proxy', 'work'],
+    ['processName', 'proxy', 'work'],
+  ]);
 });

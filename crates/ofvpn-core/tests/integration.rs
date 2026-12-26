@@ -1301,7 +1301,7 @@ fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
     let mut o = opts("1.14.4");
     o.routing.groups.push(PolicyGroup {
         id: "ai".into(), name: "AI 出口".into(), kind: GroupKind::Fallback,
-        members: vec![member.clone()], manual_member: None,
+        members: vec![member.clone()], manual_member: None, fail_closed: false,
     });
     let g = generate(&nodes, &o).unwrap();
     let outbounds = g.config["outbounds"].as_array().unwrap();
@@ -1325,6 +1325,12 @@ fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
     assert_eq!(group["outbounds"][0], member);
     assert!(audit(&g.config).is_empty());
 
+    // The default policy still falls back to the first available member if the pin is missing.
+    o.routing.groups[0].manual_member = Some("missing-node".into());
+    let g = generate(&nodes, &o).unwrap();
+    assert_eq!(outbound_of(&g.config, "group-ai")["default"], member);
+    assert!(audit(&g.config).is_empty());
+
     // A group left with no available member is dropped; it only fails the build while a rule
     // still targets it (a hand-edited settings file must not panic or ship a dangling route).
     o.routing.groups[0].members = vec!["missing-node".into()];
@@ -1335,6 +1341,94 @@ fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
         action: RuleAction::Proxy, group: Some("ai".into()), enabled: true, note: String::new(),
     });
     assert!(generate(&nodes, &o).is_err(), "a rule targeting a group with no available member is rejected");
+}
+
+#[test]
+fn fail_closed_groups_reject_only_their_rules_and_recover_when_available() {
+    use ofvpn_core::rules::{GroupKind, PolicyGroup, RuleAction::Proxy, RuleKind::*, UserRule};
+    use serde_json::json;
+
+    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let pin = nodes[0].name.clone();
+    let other = nodes[2].name.clone();
+    let mut o = opts("1.14.10");
+    o.routing.groups = vec![PolicyGroup {
+        id: "work".into(), name: "Work".into(), kind: GroupKind::Fallback,
+        members: vec![other.clone(), pin.clone()], manual_member: Some(pin.clone()), fail_closed: true,
+    }];
+    let work = |id, kind, value| UserRule {
+        group: Some("work".into()), ..urule(id, kind, value, Proxy)
+    };
+    o.routing.rules = vec![
+        work("app", ProcessName, "work.exe"),
+        urule("personal", ProcessName, "personal.exe", Proxy),
+        work("path", ProcessPath, r"C:\Apps\work.exe"),
+        work("site", DomainSuffix, "Corp.Example"),
+        work("net", IpCidr, "192.0.2.0/24"),
+        UserRule { enabled: false, ..work("off", Domain, "off.example") },
+    ];
+
+    // Missing pin with another usable member, removed pin, and no eligible members at all.
+    for (kind, members, manual_member) in [
+        (GroupKind::Fallback, vec![other.clone(), pin.clone()], Some(pin.clone())),
+        (GroupKind::Fallback, vec![other.clone()], Some(pin.clone())),
+        (GroupKind::Fallback, vec![pin.clone()], None),
+        (GroupKind::Auto, vec![pin.clone()], None),
+    ] {
+        let mut missing = o.clone();
+        let group = &mut missing.routing.groups[0];
+        group.kind = kind;
+        group.members = members;
+        group.manual_member = manual_member;
+        let g = generate(&nodes[2..], &missing).unwrap();
+        let mut warnings = g.warnings.iter().filter(|w| w.contains("work") && w.contains("fail-closed"));
+        assert_eq!(ofvpn_core::user_error::warning_bucket(warnings.next().unwrap()), "策略组出口不可用，将阻断匹配流量");
+        assert!(warnings.next().is_none(), "one warning per group");
+        assert!(!g.group_members.contains_key("work"));
+        assert!(g.config["outbounds"].as_array().unwrap().iter().all(|ob| ob["tag"] != "group-work"));
+        assert_eq!(g.config["route"]["final"], "proxy");
+        let routes = g.config["route"]["rules"].as_array().unwrap();
+        assert!(routes.windows(4).any(|rules| rules == [
+            json!({ "process_name": ["work.exe"], "action": "reject" }),
+            json!({ "process_name": ["personal.exe"], "outbound": "proxy" }),
+            json!({ "process_path": [r"C:\Apps\work.exe"], "action": "reject" }),
+            json!({ "domain_suffix": ["corp.example"], "action": "reject" }),
+        ]));
+        let ip = json!({ "ip_cidr": ["192.0.2.0/24"], "action": "reject" });
+        assert_eq!(routes.iter().filter(|r| **r == ip).count(), 2);
+        assert!(routes.iter().all(|r| r["outbound"] != "group-work" && r["domain"][0] != "off.example"));
+        assert!(g.config["dns"]["rules"].as_array().unwrap().contains(
+            &json!({ "domain_suffix": ["corp.example"], "action": "predefined", "rcode": "NXDOMAIN" })
+        ));
+        assert_eq!(audit(&g.config), Vec::<String>::new());
+    }
+
+    let g = generate(&nodes, &o).unwrap();
+    let group = outbound_of(&g.config, "group-work");
+    assert_eq!(group["default"], pin);
+    assert_eq!(group["outbounds"], json!([pin]));
+    assert!(g.config["route"]["rules"].as_array().unwrap().contains(
+        &json!({ "process_name": ["work.exe"], "outbound": "group-work" })
+    ));
+    assert_eq!(audit(&g.config), Vec::<String>::new());
+
+    let mut unpinned = o.clone();
+    unpinned.routing.groups[0].manual_member = None;
+    let g = generate(&nodes[2..], &unpinned).unwrap();
+    assert_eq!(outbound_of(&g.config, "group-work")["default"], other);
+    assert!(g.config["route"]["rules"].as_array().unwrap().contains(
+        &json!({ "domain_suffix": ["corp.example"], "outbound": "group-work" })
+    ));
+    assert!(g.warnings.iter().all(|w| !w.contains("fail-closed")));
+    assert_eq!(audit(&g.config), Vec::<String>::new());
+
+    // An ISP entry is a required detour, even if the same group also has ordinary route rules.
+    o.isp_exit = Some(IspExit {
+        enabled: true, server: "203.0.113.9".into(), entry_group: Some("work".into()), ..Default::default()
+    });
+    assert!(generate(&nodes[2..], &o).unwrap_err().to_string().contains("no available member"));
+    o.routing.rules.clear();
+    assert!(generate(&nodes[2..], &o).unwrap_err().to_string().contains("no available member"));
 }
 
 /// Manual smoke test against a **real** installed service (a pipe whose server is verified as the
@@ -1408,6 +1502,7 @@ fn auto_policy_group_excludes_insecure_nodes_and_passes_audit() {
         kind: ofvpn_core::rules::GroupKind::Auto,
         members: vec!["Safe-Node".into(), "Insecure-Node".into()],
         manual_member: None,
+        fail_closed: false,
     });
     let g = generate(&nodes, &o).unwrap();
     assert!(audit(&g.config).is_empty(), "自动策略组剔除不安全节点后必须通过断网保护审计: {:?}", audit(&g.config));
