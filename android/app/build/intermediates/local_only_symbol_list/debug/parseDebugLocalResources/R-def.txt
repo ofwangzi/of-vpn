@@ -1,6 +1,0 @@
-R_DEF: Internal format may change without notice
-local
-drawable ic_vpn_notification
-string app_name
-string tile_label
-style Theme.OfVpn
