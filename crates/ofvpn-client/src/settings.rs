@@ -488,12 +488,12 @@ impl Settings {
             }
         }
         self.sources.sort_by_key(|m| !m.is_own());
-        // A hand-edited / older file can pin a member an auto group cannot honour (urltest picks
-        // by latency) or a member that is no longer in the group.
+        // Keep a removed strict pin so the generator blocks the group until the user
+        // changes it. Auto groups cannot honour pins (urltest picks by latency).
         for g in &mut self.routing.groups {
-            let valid = g.kind == ofvpn_core::rules::GroupKind::Fallback
-                && g.manual_member.as_ref().is_some_and(|m| g.members.iter().any(|x| x == m));
-            if !valid {
+            if g.kind == ofvpn_core::rules::GroupKind::Auto
+                || (!g.fail_closed && g.manual_member.as_ref().is_some_and(|m| !g.members.contains(m)))
+            {
                 g.manual_member = None;
             }
         }
@@ -765,6 +765,30 @@ mod tests {
         assert!(s.patched(&json!({"language": "fr"})).is_err());
         let bad_lang = Settings::from_value(json!({"language": "invalid"}));
         assert_eq!(bad_lang.language, "system");
+    }
+
+    #[test]
+    fn strict_policy_groups_keep_removed_pins_through_patches_and_loads() {
+        let patch = json!({"routing": {
+            "groups": [{
+                "id": "work", "name": " Work ", "type": "fallback", "members": ["backup"],
+                "manualMember": " removed ", "failClosed": true
+            }],
+            "rules": [{"id": "r1", "kind": "processName", "value": "work.exe", "action": "proxy", "group": "work"}]
+        }});
+        let settings = Settings::default().patched(&patch).unwrap();
+        let settings = settings.patched(&json!({"language": "en"})).unwrap();
+        let loaded = Settings::from_value(serde_json::to_value(&settings).unwrap());
+        assert_eq!(settings.routing, loaded.routing);
+        let group = &loaded.routing.groups[0];
+        assert!(group.fail_closed);
+        assert_eq!(group.manual_member.as_deref(), Some("removed"));
+
+        let mut legacy = patch;
+        legacy["routing"]["groups"][0].as_object_mut().unwrap().remove("failClosed");
+        let loaded = Settings::from_value(legacy);
+        assert!(!loaded.routing.groups[0].fail_closed);
+        assert!(loaded.routing.groups[0].manual_member.is_none());
     }
 
     #[test]

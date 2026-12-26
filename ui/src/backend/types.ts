@@ -54,7 +54,7 @@ export interface UiLog {
 /** 优选 IP, per line (mirrors ofvpn_client::ctl::UiCfLine). */
 export interface UiProbe { name: string; ms: number | null }
 export interface UiHealth { line: string; targets: UiProbe[] }
-export interface UiGroupStatus { id: string; current: string | null; state: 'ok' | 'manual' | 'pending' | 'dead' | string; pendingTo: string | null; fromIp: string | null; toIp: string | null }
+export interface UiGroupStatus { id: string; current: string | null; state: 'ok' | 'manual' | 'pending' | 'dead' | 'blocked' | string; pendingTo: string | null; fromIp: string | null; toIp: string | null }
 export interface IpInfo { ip: string; country?: string | null; city?: string | null; asn?: number | null; organization?: string | null }
 export interface UiCfLine {
   node: string; server: string; port: number;
@@ -94,7 +94,7 @@ export type UiStyle = 'win11' | 'classic';
 export type RuleKind = 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr' | 'processName' | 'processPath';
 export type RuleAction = 'direct' | 'proxy' | 'reject';
 export type GroupKind = 'auto' | 'fallback';
-export interface PolicyGroup { id: string; name: string; type: GroupKind; members: string[]; manualMember: string | null }
+export interface PolicyGroup { id: string; name: string; type: GroupKind; members: string[]; manualMember: string | null; failClosed?: boolean }
 export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; group?: string | null; enabled: boolean; note: string }
 /** cnDirect = system rule 国内直连 (off = global mode). */
 export interface Routing { cnDirect: boolean; rules: UserRule[]; groups?: PolicyGroup[] }
