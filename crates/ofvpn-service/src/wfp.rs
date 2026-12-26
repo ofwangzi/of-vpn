@@ -302,79 +302,6 @@ fn layers(f: Family) -> [GUID; 2] {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Uses only an unreachable documentation prefix and the test executable, never a global
-    /// block. Still requires an elevated, isolated host with no active ofVPN filters.
-    #[test]
-    #[ignore = "requires an isolated elevated Windows host and persistent WFP access"]
-    fn persistent_filters_survive_a_closed_session_and_are_recovered() {
-        let mut first = Wfp::open().unwrap();
-        assert!(first.filters.is_empty(), "disconnect the real ofVPN service before this test");
-        first.apply(&Plan { rules: vec![Rule {
-            name: "ofVPN persistent recovery test".into(), family: Family::V4,
-            permit: false, weight: 1, connect_only: true,
-            conds: vec![Cond::App(std::env::current_exe().unwrap()), Cond::RemoteAddr(Net::parse("198.51.100.0/24").unwrap())],
-        }] }).unwrap();
-        drop(first); // models the service losing every handle, without explicit disarm
-        let mut recovered = Wfp::open().unwrap();
-        assert!(!recovered.filters.is_empty());
-        recovered.clear().unwrap();
-        assert!(recovered.owned_filters().unwrap().0.is_empty());
-        Wfp::uninstall().unwrap();
-    }
-
-    #[test]
-    fn loopback_exemption_reconciliation_preserves_third_party_entries() {
-        let third_party = (vec![1, 2, 3, 4], 7u32);
-        let cage_a = vec![10, 20, 30, 40];
-        let cage_b = vec![50, 60, 70, 80];
-
-        // 1. 无托管容器且无目标容器时，保持原样且不触发写入。
-        let (next, changed) = reconcile_loopback_exemptions(std::slice::from_ref(&third_party), &[], &[]);
-        assert!(!changed);
-        assert_eq!(next, vec![third_party.clone()]);
-
-        // 2. 新增两个笼容器：保留第三方条目及其 Attributes，并追加新容器。
-        let (next, changed) = reconcile_loopback_exemptions(
-            std::slice::from_ref(&third_party),
-            &[],
-            &[cage_a.clone(), cage_b.clone()],
-        );
-        assert!(changed);
-        assert_eq!(next, vec![third_party.clone(), (cage_a.clone(), 0), (cage_b.clone(), 0)]);
-
-        // 3. 再次同步同一集合：幂等，不触发写入。
-        let (same, changed) = reconcile_loopback_exemptions(
-            &next,
-            &[cage_a.clone(), cage_b.clone()],
-            &[cage_a.clone(), cage_b.clone()],
-        );
-        assert!(!changed);
-        assert_eq!(same, next);
-
-        // 4. 移除 cage_a，仅保留第三方与 cage_b。
-        let (after_drop, changed) = reconcile_loopback_exemptions(
-            &next,
-            &[cage_a.clone(), cage_b.clone()],
-            std::slice::from_ref(&cage_b),
-        );
-        assert!(changed);
-        assert_eq!(after_drop, vec![third_party.clone(), (cage_b.clone(), 0)]);
-
-        // 5. 彻底清理：所有 ofVPN 托管容器移除，第三方条目完好无损。
-        let (cleared, changed) = reconcile_loopback_exemptions(
-            &after_drop,
-            std::slice::from_ref(&cage_b),
-            &[],
-        );
-        assert!(changed);
-        assert_eq!(cleared, vec![third_party]);
-    }
-}
-
 /// 复制合法 Windows SID 的规范二进制字节。
 fn sid_bytes(sid: windows_sys::Win32::Security::PSID) -> Option<Vec<u8>> {
     use windows_sys::Win32::Security::{GetLengthSid, IsValidSid};
@@ -669,4 +596,77 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
     check(unsafe { FwpmFilterAdd0(engine, &f, null_mut(), &mut id) }, "FwpmFilterAdd0")?;
     drop(store);
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Uses only an unreachable documentation prefix and the test executable, never a global
+    /// block. Still requires an elevated, isolated host with no active ofVPN filters.
+    #[test]
+    #[ignore = "requires an isolated elevated Windows host and persistent WFP access"]
+    fn persistent_filters_survive_a_closed_session_and_are_recovered() {
+        let mut first = Wfp::open().unwrap();
+        assert!(first.filters.is_empty(), "disconnect the real ofVPN service before this test");
+        first.apply(&Plan { rules: vec![Rule {
+            name: "ofVPN persistent recovery test".into(), family: Family::V4,
+            permit: false, weight: 1, connect_only: true,
+            conds: vec![Cond::App(std::env::current_exe().unwrap()), Cond::RemoteAddr(Net::parse("198.51.100.0/24").unwrap())],
+        }] }).unwrap();
+        drop(first); // models the service losing every handle, without explicit disarm
+        let mut recovered = Wfp::open().unwrap();
+        assert!(!recovered.filters.is_empty());
+        recovered.clear().unwrap();
+        assert!(recovered.owned_filters().unwrap().0.is_empty());
+        Wfp::uninstall().unwrap();
+    }
+
+    #[test]
+    fn loopback_exemption_reconciliation_preserves_third_party_entries() {
+        let third_party = (vec![1, 2, 3, 4], 7u32);
+        let cage_a = vec![10, 20, 30, 40];
+        let cage_b = vec![50, 60, 70, 80];
+
+        // 1. 无托管容器且无目标容器时，保持原样且不触发写入。
+        let (next, changed) = reconcile_loopback_exemptions(std::slice::from_ref(&third_party), &[], &[]);
+        assert!(!changed);
+        assert_eq!(next, vec![third_party.clone()]);
+
+        // 2. 新增两个笼容器：保留第三方条目及其 Attributes，并追加新容器。
+        let (next, changed) = reconcile_loopback_exemptions(
+            std::slice::from_ref(&third_party),
+            &[],
+            &[cage_a.clone(), cage_b.clone()],
+        );
+        assert!(changed);
+        assert_eq!(next, vec![third_party.clone(), (cage_a.clone(), 0), (cage_b.clone(), 0)]);
+
+        // 3. 再次同步同一集合：幂等，不触发写入。
+        let (same, changed) = reconcile_loopback_exemptions(
+            &next,
+            &[cage_a.clone(), cage_b.clone()],
+            &[cage_a.clone(), cage_b.clone()],
+        );
+        assert!(!changed);
+        assert_eq!(same, next);
+
+        // 4. 移除 cage_a，仅保留第三方与 cage_b。
+        let (after_drop, changed) = reconcile_loopback_exemptions(
+            &next,
+            &[cage_a.clone(), cage_b.clone()],
+            std::slice::from_ref(&cage_b),
+        );
+        assert!(changed);
+        assert_eq!(after_drop, vec![third_party.clone(), (cage_b.clone(), 0)]);
+
+        // 5. 彻底清理：所有 ofVPN 托管容器移除，第三方条目完好无损。
+        let (cleared, changed) = reconcile_loopback_exemptions(
+            &after_drop,
+            std::slice::from_ref(&cage_b),
+            &[],
+        );
+        assert!(changed);
+        assert_eq!(cleared, vec![third_party]);
+    }
 }
