@@ -94,9 +94,9 @@ export function computeSunTimes(
 export function resolveAutoTheme(
   schedule: ThemeSchedule | null | undefined,
   now: Date = new Date(),
+  tzHours: number = -now.getTimezoneOffset() / 60,
 ): { mode: Mode; sunrise: string; sunset: string } {
   const s = schedule ?? DEFAULT_THEME_SCHEDULE;
-  const tzHours = -now.getTimezoneOffset() / 60;
   const lat = typeof s.lat === 'number' && Number.isFinite(s.lat) ? s.lat : 31.23;
   const lon = typeof s.lon === 'number' && Number.isFinite(s.lon) ? s.lon : tzHours * 15;
   const { sunriseMin, sunsetMin } = computeSunTimes(now, lat, lon, tzHours);
