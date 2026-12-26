@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
 
+const USAGE: &str = "ofvpn parse|gen|fetch|speedtest|upload|set-secret (see src/main.rs header)";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -34,21 +36,28 @@ struct Args {
     flags: HashMap<String, String>,
 }
 
-fn parse_args(a: &[String]) -> Args {
+fn parse_args(a: &[String], allowed: &[&str], max_pos: usize) -> Result<Args, String> {
     let mut pos = Vec::new();
     let mut flags = HashMap::new();
-    let mut i = 0;
-    while i < a.len() {
-        if let Some(k) = a[i].strip_prefix("--").or_else(|| a[i].strip_prefix('-')) {
-            let v = a.get(i + 1).cloned().unwrap_or_default();
-            flags.insert(k.to_string(), v);
-            i += 2;
+    let mut args = a.iter();
+    while let Some(arg) = args.next() {
+        if arg.starts_with('-') {
+            if !allowed.contains(&arg.as_str()) {
+                return Err(format!("unknown option {arg}"));
+            }
+            // Every supported option takes a value. Never consume the next flag as a filename.
+            let value = args
+                .next()
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .ok_or_else(|| format!("{arg} requires a value"))?;
+            flags.insert(arg.trim_start_matches('-').to_string(), value.clone());
+        } else if pos.len() < max_pos {
+            pos.push(arg.clone());
         } else {
-            pos.push(a[i].clone());
-            i += 1;
+            return Err("unexpected argument".into());
         }
     }
-    Args { pos, flags }
+    Ok(Args { pos, flags })
 }
 
 fn ips(s: &str) -> Result<Vec<Ipv4Addr>, String> {
@@ -61,10 +70,11 @@ fn store(a: &Args) -> Result<FileStore, String> {
 
 fn run(raw: &[String]) -> Result<(), String> {
     let cmd = raw.first().map(String::as_str).unwrap_or("help");
-    let a = parse_args(raw.get(1..).unwrap_or_default());
+    let args = raw.get(1..).unwrap_or_default();
     let e = |x: ofvpn_core::Error| x.to_string();
     match cmd {
         "parse" => {
+            let a = parse_args(args, &[], 1)?;
             let body = std::fs::read_to_string(a.pos.first().ok_or("sub file required")?).map_err(|x| x.to_string())?;
             let (fmt, r) = parse_any(&body).map_err(e)?;
             eprintln!("format: {fmt:?}");
@@ -85,6 +95,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             }
         }
         "gen" => {
+            let a = parse_args(args, &["-o", "--core", "--rules", "--cf-ips", "--cf", "--store", "--fake-pin"], 1)?;
             let body = std::fs::read_to_string(a.pos.first().ok_or("sub file required")?).map_err(|x| x.to_string())?;
             let (_, r) = parse_any(&body).map_err(e)?;
             let core = CoreVersion::parse(a.flags.get("core").map(String::as_str).unwrap_or(PINNED_SING_BOX_VERSION))
@@ -128,6 +139,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             eprintln!("{} node outbounds", g.node_tags.len());
         }
         "fetch" => {
+            let a = parse_args(args, &["--store", "-o"], 0)?;
             let url = store(&a)?.get(keys::SUBSCRIPTION_URL).map_err(e)?.ok_or("subscription_url not in store")?;
             let body = fetch(&url).map_err(e)?.body;
             match a.flags.get("o") {
@@ -136,6 +148,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             }
         }
         "speedtest" => {
+            let a = parse_args(args, &["--samples", "--top", "--ranges"], 0)?;
             let ranges = match a.flags.get("ranges") {
                 Some(p) => cfip::parse_ranges(&std::fs::read_to_string(p).map_err(|x| x.to_string())?).map_err(e)?,
                 None => cfip::bundled_ranges(),
@@ -153,6 +166,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             }
         }
         "upload" => {
+            let a = parse_args(args, &["--base", "--ips", "--store"], 0)?;
             let key = store(&a)?.get(keys::UPLOAD_KEY).map_err(e)?.ok_or("upload_key not in store")?;
             let base = a.flags.get("base").ok_or("--base required")?;
             let list = ips(a.flags.get("ips").ok_or("--ips required")?)?;
@@ -160,15 +174,47 @@ fn run(raw: &[String]) -> Result<(), String> {
             println!("uploaded {} ips", list.len());
         }
         "set-secret" => {
+            let a = parse_args(args, &["--store"], 1)?;
             let k = a.pos.first().ok_or("key required")?;
+            let store = store(&a)?;
             let mut v = String::new();
-            std::io::stdin().read_line(&mut v).map_err(|x| x.to_string())?;
-            store(&a)?.set(k, &Secret::new(v.trim())).map_err(e)?;
+            if std::io::stdin().read_line(&mut v).map_err(|x| x.to_string())? == 0 {
+                return Err("no value on stdin".into());
+            }
+            store.set(k, &Secret::new(v.trim())).map_err(e)?;
             println!("stored {k}");
         }
-        _ => {
-            println!("ofvpn parse|gen|fetch|speedtest|upload|set-secret (see src/main.rs header)");
-        }
+        "help" | "-h" | "--help" => println!("{USAGE}"),
+        _ => return Err(format!("unknown command {cmd}\n{USAGE}")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_can_surround_the_positional_argument() {
+        let args = ["--cf", "none", "sub file", "-o", "config.json"].map(String::from);
+        let a = parse_args(&args, &["-o", "--cf"], 1).unwrap();
+        assert_eq!(a.pos, ["sub file"]);
+        assert_eq!(a.flags["cf"], "none");
+        assert_eq!(a.flags["o"], "config.json");
+        assert!(parse_args(&args, &["-o", "--cf"], 0).is_err());
+    }
+
+    #[test]
+    fn bad_flags_are_reported_before_running_the_command() {
+        for (args, flag) in [
+            ("gen --cf", "--cf"),
+            ("gen -o --rules rules", "-o"),
+            ("gen --store -o out.json", "--store"),
+            ("gen --rulse rules", "--rulse"),
+            ("parse --core 1.14.4", "--core"),
+        ] {
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            assert!(run(&args).unwrap_err().contains(flag), "{args:?}");
+        }
+    }
 }

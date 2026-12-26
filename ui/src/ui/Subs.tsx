@@ -150,6 +150,7 @@ function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
 export function SourceCard({ s }: { s: Source }) {
   const { t, rCtrl, win11, patchSource, removeSource, refreshSource, toast, askConfirm, locale, tr } = useApp();
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const detailsId = `source-details-${s.id}`;
@@ -196,7 +197,7 @@ export function SourceCard({ s }: { s: Source }) {
             <div className="ml-auto flex items-center gap-2">
               {s.origin === 'url' && (
                 <button type="button" disabled={busy} className="btn btn-sm"
-                  onClick={async () => { setBusy(true); const ok = await refreshSource(s.id); setBusy(false); if (ok) toast({ title: tr('subs.updatedToast', { name: s.name }), tone: 'ok' }); }}>
+                  onClick={async () => { if (busyRef.current) return; busyRef.current = true; setBusy(true); try { const ok = await refreshSource(s.id); if (ok) toast({ title: tr('subs.updatedToast', { name: s.name }), tone: 'ok' }); } finally { busyRef.current = false; setBusy(false); } }}>
                   {busy ? tr('subs.updating') : tr('subs.updateNow')}
                 </button>
               )}
@@ -253,6 +254,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
   const [pv, setPv] = useState<Preview>(EMPTY_PV);
   const [checking, setChecking] = useState(false);
   const [importing, setImporting] = useState(false);
+  const importingRef = useRef(false);
   const [kind, setKind] = useState<'self' | 'third'>(() => {
     try { return localStorage.getItem('ofvpn.addKind') === 'self' ? 'self' : 'third'; }
     catch { return 'third'; }
@@ -276,6 +278,8 @@ function AddSubDialogInner({ initial }: { initial: string }) {
   const effectiveName = nameTouched ? name : (effectivePv.suggestedName ?? (effectivePv.format === '分享链接' ? tr('subs.sharedLinesDefault') : ''));
   const close = () => setAddOpen(null);
   const doImport = async () => {
+    if (importingRef.current) return;
+    importingRef.current = true;
     setImporting(true);
     try {
       const n = effectiveName.trim();
@@ -286,7 +290,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
       if (r.insecure) setTimeout(() => toast({ title: tr('subs.insecureToast', { count: r.insecure }), description: tr('subs.insecureToastDesc'), tone: 'warn' }), 700);
     } catch (e) {
       toast({ title: userMsg(e, tr('subs.importFailed')), tone: 'bad' });
-    } finally { setImporting(false); }
+    } finally { importingRef.current = false; setImporting(false); }
   };
   const recognised = effectivePv.format !== '无法识别' && !effectivePv.error;
   return (

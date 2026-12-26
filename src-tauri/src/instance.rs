@@ -96,13 +96,21 @@ pub fn write_pending(dir: &Path, p: &Pending) -> bool {
     true
 }
 
-/// Reads and removes the handoff file. The removal comes first so a crash while handling it
-/// cannot replay the same link on every tick.
+/// Reads and removes the handoff file. The file is renamed away before it is read, so a crash
+/// while handling it cannot replay the same link on every tick, and a second launch that replaces
+/// `pending-link.json` between the read and the delete cannot lose the newer handoff.
 pub fn take_pending(dir: &Path) -> Option<Pending> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TAKE_SEQ: AtomicU64 = AtomicU64::new(0);
     let path = dir.join(PENDING);
-    let bytes = std::fs::read(&path).ok()?;
-    let _ = std::fs::remove_file(&path);
-    serde_json::from_slice(&bytes).ok()
+    let seq = TAKE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let taken = dir.join(format!(".{PENDING}.{}.{seq}.taken", std::process::id()));
+    if std::fs::rename(&path, &taken).is_err() {
+        return None;
+    }
+    let parsed = std::fs::read(&taken).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let _ = std::fs::remove_file(&taken);
+    parsed
 }
 
 #[cfg(test)]
@@ -134,6 +142,21 @@ mod tests {
         std::fs::write(d.join(PENDING), b"{ not json").unwrap();
         assert!(take_pending(&d).is_none());
         assert!(!d.join(PENDING).exists(), "a file that cannot be read is not retried forever");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_replaced_handoff_is_not_deleted_by_consuming_the_previous_one() {
+        let d = tmp("replace");
+        assert!(write_pending(&d, &Pending::show()));
+        // Claim the first file the same way take_pending does, then let a newer launch replace it.
+        let claimed = d.join(".pending-link.claimed");
+        std::fs::rename(d.join(PENDING), &claimed).unwrap();
+        assert!(write_pending(&d, &Pending::import("ofvpn://import?url=https%3A%2F%2Fb.example%2F")));
+        let _ = std::fs::remove_file(&claimed);
+        let p = take_pending(&d).unwrap();
+        assert_eq!(p.cmd, "import");
+        assert!(p.link.unwrap().starts_with("ofvpn://"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

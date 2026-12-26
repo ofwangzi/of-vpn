@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const LOG_FILE: &str = "service.log";
 /// Rotated to `service.log.1` (overwritten) when the active file grows past this.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
-/// A tail request reads at most this much from the end (≈ thousands of lines).
+/// Size of the log window, excluding one byte to check the first line boundary.
 const TAIL_BYTES: u64 = 512 * 1024;
 /// Hard cap on lines returned to the UI in one answer.
 pub const MAX_TAIL_LINES: usize = 2000;
@@ -142,26 +142,28 @@ pub fn log_path() -> Option<&'static Path> {
 
 /// The newest `want` lines, oldest first, plus whether older lines were left out.
 ///
-/// Reads backwards from the end ([`TAIL_BYTES`] at most) instead of loading a 4 MiB file, and
-/// drops the first line of a partial read — it is almost certainly cut in half, and (being
-/// decoded from a byte offset) may not even be valid UTF-8.
+/// Include the byte before the window. If it is a newline the discarded first line is empty,
+/// otherwise it contains the cut fragment (which may not even be valid UTF-8).
 pub fn tail(path: &Path, want: usize) -> std::io::Result<(Vec<String>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let want = if want == 0 { DEFAULT_TAIL_LINES } else { want.min(MAX_TAIL_LINES) };
     let mut f = File::open(path)?;
     let len = f.metadata()?.len();
-    let from = len.saturating_sub(TAIL_BYTES);
+    let from = len.saturating_sub(TAIL_BYTES + 1);
     if from > 0 {
         f.seek(SeekFrom::Start(from))?;
     }
     let mut buf = Vec::with_capacity((len - from) as usize);
-    f.read_to_end(&mut buf)?;
+    f.take(len - from).read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if from > 0 && !lines.is_empty() {
+    // Only a read that started after byte 0 can begin inside a line; a file of exactly
+    // TAIL_BYTES + 1 bytes is read from its start, so its first line is complete.
+    let partial = from > 0;
+    if partial && !lines.is_empty() {
         lines.remove(0);
     }
-    let truncated = from > 0 || lines.len() > want;
+    let truncated = partial || lines.len() > want;
     if lines.len() > want {
         lines.drain(..lines.len() - want);
     }
@@ -241,6 +243,38 @@ mod tests {
         assert!(got[0].starts_with("row 19998 "), "a partial first line slipped through: {:?}", got[0]);
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tail_keeps_a_complete_first_line_but_skips_a_cut_utf8_character() {
+        let path = std::env::temp_dir().join(format!("ofvpn-service-window-{}.log", std::process::id()));
+        let suffix = "last\n";
+        let first = "x".repeat(TAIL_BYTES as usize - suffix.len() - 2);
+        std::fs::write(&path, format!("older\r\n{first}\r\n{suffix}")).unwrap();
+        let (lines, truncated) = tail(&path, 3).unwrap();
+        assert!(truncated);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), first.len());
+        assert_eq!(lines[1], "last");
+
+        // A file of exactly TAIL_BYTES + 1 bytes is read from byte 0: keep its first line.
+        let body = "first\n";
+        let mut exact = String::from(body);
+        exact.push_str(&"y".repeat(TAIL_BYTES as usize + 1 - body.len() - 1));
+        exact.push('\n');
+        assert_eq!(exact.len() as u64, TAIL_BYTES + 1);
+        let (lines, truncated) = {
+            std::fs::write(&path, &exact).unwrap();
+            tail(&path, 2000).unwrap()
+        };
+        assert!(!truncated);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "first");
+
+        // The window now starts on the last byte of 中.
+        std::fs::write(&path, format!("中{first}\n{suffix}")).unwrap();
+        assert_eq!(tail(&path, 3).unwrap(), (vec!["last".into()], true));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

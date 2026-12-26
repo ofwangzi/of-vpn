@@ -7,7 +7,7 @@
 // "当前" is not a flag the backend stores: it is derived by comparing the profile with the live
 // settings, so the moment the user edits a rule or enables a subscription the badge disappears
 // instead of lying.
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useApp } from '../store';
 import type { Profile } from '../backend';
 import type { DictKey } from '../i18n';
@@ -37,62 +37,78 @@ export function ProfilesPanel() {
   const [draft, setDraft] = useState('');
   const [applying, setApplying] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // State updates land after the click handler returns, so a second click or Enter in the same
+  // frame would otherwise pass the `locked` check and save a duplicate profile.
+  const busyRef = useRef(false);
+  const applyingRef = useRef(false);
   const locked = busy || applying !== null;
+  const beginBusy = () => {
+    if (busyRef.current || applyingRef.current) return false;
+    busyRef.current = true;
+    setBusy(true);
+    return true;
+  };
+  const endBusy = () => {
+    busyRef.current = false;
+    setBusy(false);
+  };
   const live = conn === 'on' || conn === 'down';
 
   const save = async () => {
     const trimmed = name.trim();
     if (!trimmed || locked) return;
-    setBusy(true);
+    if (!beginBusy()) return;
     try {
       if (await saveProfile(trimmed)) {
         toast({ title: tr('profiles.savedToast'), description: tr('profiles.savedToastDesc', { name: trimmed }), tone: 'ok' });
         setName('');
       }
     } finally {
-      setBusy(false);
+      endBusy();
     }
   };
   const apply = async (p: Profile) => {
-    if (locked) return;
+    if (locked || busyRef.current) return;
     if (live && !(await askConfirm(tr('profiles.applyConfirm'), tr('profiles.switchBtn')))) return;
+    if (busyRef.current || applyingRef.current) return;
+    applyingRef.current = true;
     setApplying(p.id);
     try {
       // 后端同步等内核应用完成才返回：这条"已切换"现在与事实一致
       const ok = await applyProfile(p.id);
       if (ok) toast({ title: tr('profiles.switchedToast', { name: p.name }), tone: 'ok' });
     } finally {
+      applyingRef.current = false;
       setApplying(null);
     }
   };
   const overwrite = async (p: Profile) => {
-    if (locked) return;
+    if (locked || busyRef.current) return;
     if (!(await askConfirm(tr('profiles.overwriteConfirm', { name: p.name }), tr('profiles.overwriteBtn')))) return;
-    setBusy(true);
+    if (!beginBusy()) return;
     try {
       if (await saveProfile(p.name, p.id)) toast({ title: tr('profiles.updatedToast', { name: p.name }), tone: 'ok' });
     } finally {
-      setBusy(false);
+      endBusy();
     }
   };
   const remove = async (p: Profile) => {
-    if (locked) return;
+    if (locked || busyRef.current) return;
     if (await askConfirm(tr('profiles.deleteConfirm', { name: p.name }), tr('common.delete'))) {
-      setBusy(true);
+      if (!beginBusy()) return;
       try {
         if (await deleteProfile(p.id)) toast({ title: tr('profiles.deletedToast'), tone: 'warn' });
       } finally {
-        setBusy(false);
+        endBusy();
       }
     }
   };
   const rename = async (p: Profile) => {
-    if (locked) return;
-    setBusy(true);
+    if (locked || !beginBusy()) return;
     try {
       if (await renameProfile(p.id, draft)) setEditing(null);
     } finally {
-      setBusy(false);
+      endBusy();
     }
   };
 
