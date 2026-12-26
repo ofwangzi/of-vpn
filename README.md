@@ -44,7 +44,7 @@ English | [简体中文](README.zh-CN.md)
   - The desktop UI runs with standard user privileges under strict Tauri v2 CSP & ACL capabilities (purely local bundled assets & self-hosted variable fonts, no remote CDN requests, no arbitrary shell/fs access).
   - Only `ofvpn-service` runs as a Windows service (`LocalSystem`) to manage the TUN interface and Windows Filtering Platform (WFP) kill-switch rules, communicating over an ACL-hardened, owner-verified named pipe (`\\.\pipe\ofvpn-core`).
 - **Pinned & Verified Official Core**
-  - Bundles the official [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.7` release and official `geosite-cn` / `geoip-cn` rule sets locked in [`scripts/assets.lock`](scripts/assets.lock).
+  - Bundles the official [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.10` release and official `geosite-cn` / `geoip-cn` rule sets locked in [`scripts/assets.lock`](scripts/assets.lock).
   - Both the build pipeline and `ofvpn-service` verify the binary's SHA-256 hash before launching.
 - **Broad Protocol & Subscription Support**
   - Imports share-link lists (Base64 or plain text) and Clash / mihomo YAML subscriptions.

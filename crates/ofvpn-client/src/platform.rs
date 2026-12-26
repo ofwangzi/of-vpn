@@ -118,6 +118,42 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     Ok(())
 }
 
+// Repair only a missing per-user entry, and only when launched from the
+// installer-owned Program Files location. Never overwrite the Windows/user
+// startup policy, an existing Run value, or register a dev/portable build.
+#[cfg(windows)]
+pub fn repair_missing_installed_autostart() -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let Some(root) = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")) else {
+        return Ok(());
+    };
+    let installed = std::path::PathBuf::from(root).join("ofVPN").join("ofvpn.exe");
+    let installed = match installed.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let exe = exe.canonicalize().map_err(|e| e.to_string())?;
+    if !exe.to_string_lossy().eq_ignore_ascii_case(&installed.to_string_lossy()) {
+        return Ok(());
+    }
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = w(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = w("ofVPN");
+    let mut bytes = 0;
+    let rc = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ,
+            std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes)
+    };
+    match rc {
+        ERROR_SUCCESS => Ok(()),
+        ERROR_FILE_NOT_FOUND => set_autostart(true),
+        _ => Err(format!("cannot check autostart registration: {rc}")),
+    }
+}
+
 #[cfg(not(windows))]
 pub fn install_service(_install_dir: &std::path::Path) -> Result<(), String> {
     Err("core service install is Windows-only (use `ofvpn-service dev` on Linux)".into())
