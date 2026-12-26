@@ -451,17 +451,21 @@ function useStore() {
   // ── live connections (连接 page) ──
   // 轮询生命周期统一由挂载中的 Connections 页面控制（含暂停态），此处仅提供防乱序拉取方法，杜绝双重轮询
   const [conns, setConns] = useState<UiConn[] | null>(null);
+  // A poll started in the previous session can finish after reconnect. Keep the session stamp
+  // from the moment the request started so that late result is not shown as the new session.
+  const [connsSession, setConnsSession] = useState<number | null | undefined>(undefined);
   const [connsErr, setConnsErr] = useState<string | null>(null);
   const connsSeqRef = useRef(0);
   const loadConns = useCallback(async () => {
     const seq = ++connsSeqRef.current;
+    const session = since;
     try {
       const next = await api.getConnections();
-      if (connsSeqRef.current === seq) { setConns(next); setConnsErr(null); }
+      if (connsSeqRef.current === seq) { setConns(next); setConnsSession(session); setConnsErr(null); }
     } catch (e) {
-      if (connsSeqRef.current === seq) { setConns([]); setConnsErr(userMsg(e, trBase('err.readConns'))); }
+      if (connsSeqRef.current === seq) { setConns([]); setConnsSession(session); setConnsErr(userMsg(e, trBase('err.readConns'))); }
     }
-  }, []);
+  }, [since]);
   const liveConn = conn === 'on' || conn === 'down';
   const closeConn = useCallback(async (id: string) => {
     await call(api.closeConnection(id), trBase('err.closeConn'));
@@ -567,7 +571,7 @@ function useStore() {
     nodeTestFallback: st?.settings.nodeTestFallback ?? DEFAULT_NODE_TEST_FALLBACK, saveNodeTestFallback,
     uploadBase: st?.settings.uploadBase ?? '', saveUploadBase,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, statsErr, loadStats, conns: liveConn ? conns : [], connsErr: liveConn ? connsErr : null, loadConns, closeConn, closeAllConns,
+    stats, statsErr, loadStats, conns: liveConn && connsSession === since ? conns : [], connsErr: liveConn && connsSession === since ? connsErr : null, loadConns, closeConn, closeAllConns,
     logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, exportDiagnostics, logsAuto, setLogsAuto,
     profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
     saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
