@@ -151,15 +151,18 @@ impl SysProxy {
         if self.backend.read()?.is_ours() {
             self.backend.write(&saved)?;
             let _ = std::fs::remove_file(&displaced_path);
+            let _ = std::fs::remove_file(&self.backup_path);
         } else {
-            // 系统代理已被第三方改写：不破坏当前第三方设置，但把原始快照隔离保存，避免第三方退出后丢失原 PAC/代理配置。
-            if let Err(e) = Self::write_state_file(&displaced_path, &saved) {
-                log::warn!("failed to preserve displaced system proxy backup: {e}");
-            } else {
-                log::warn!("system proxy changed by another app; displaced original backup to {}", displaced_path.display());
+            // 第三方已改写系统代理。原子移动快照；失败时原备份仍在，留给下次重试。
+            // 当前代理不是我们的，所以移动失败不算还原失败（否则会误导用户去关闭别人的代理）。
+            match std::fs::rename(&self.backup_path, &displaced_path) {
+                Ok(()) => log::warn!(
+                    "system proxy changed by another app; displaced original backup to {}",
+                    displaced_path.display()
+                ),
+                Err(e) => log::warn!("failed to preserve displaced system proxy backup: {e}"),
             }
         }
-        let _ = std::fs::remove_file(&self.backup_path);
         Ok(true)
     }
 
@@ -466,6 +469,26 @@ mod tests {
             },
         );
         assert_eq!(sp_pac.external_proxy_conflict().as_deref(), Some("external PAC proxy"));
+    }
+
+    #[test]
+    fn failed_displacement_keeps_the_original_backup_for_retry() {
+        let original = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
+        let (sp, b, path) = mk("displace-failure", original.clone());
+        sp.apply(20000).unwrap();
+        let other = ProxyState { flags: DIRECT, ..Default::default() };
+        b.write(&other).unwrap();
+
+        // A directory at the destination makes replacement fail on both Windows and Unix.
+        let blocked = sp.displaced_backup_path();
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(sp.restore().unwrap());
+        assert_eq!(b.read().unwrap(), other);
+        assert_eq!(sp.backup(), Some(original));
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(sp.restore().unwrap());
+        assert!(!sp.pending());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
