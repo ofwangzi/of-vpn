@@ -117,6 +117,9 @@ pub fn read_message<T: for<'de> Deserialize<'de>>(r: &mut impl BufRead) -> Resul
     if buf.len() > MAX_MESSAGE {
         return Err(Error::Invalid("ipc message too large".into()));
     }
+    if !buf.ends_with(b"\n") {
+        return Err(Error::Invalid("incomplete ipc message".into()));
+    }
     Ok(Some(serde_json::from_slice(&buf)?))
 }
 
@@ -130,23 +133,24 @@ pub fn call(req: &Request) -> Result<Response> {
 
 pub fn call_timeout(req: &Request, timeout: Duration) -> Result<Response> {
     let deadline = Instant::now() + timeout;
-    let stream = connect(deadline)?;
-    let mut w = stream.try_clone_stream()?;
-    let mut r = BufReader::new(stream);
+    let mut stream = connect(deadline)?;
     let out = encode(req)?;
     // A byte-mode pipe has no timeouts of its own: WriteFile / ReadFile block until the peer
     // moves. Both directions get a watchdog that cancels the pending IO on this thread.
     {
         let _cancel = Cancel::arm(deadline);
-        w.write_all(&out).map_err(|e| late(e.into(), deadline, "sending the request"))?;
-        w.flush().map_err(|e| late(e.into(), deadline, "sending the request"))?;
+        stream.write_all(&out).map_err(|e| late(e.into(), deadline, "sending the request"))?;
+        stream.flush().map_err(|e| late(e.into(), deadline, "sending the request"))?;
     }
     if Instant::now() >= deadline {
         return Err(timeout_err("waiting for the answer"));
     }
     let _cancel = Cancel::arm(deadline);
-    let msg = read_message(&mut r).map_err(|e| late(e, deadline, "reading the answer"))?;
-    msg.ok_or_else(|| Error::Invalid("service closed connection".into()))
+    let msg = read_message(&mut BufReader::new(stream));
+    if Instant::now() >= deadline {
+        return Err(timeout_err("reading the answer"));
+    }
+    msg?.ok_or_else(|| Error::Invalid("service closed connection".into()))
 }
 
 fn timeout_err(what: &str) -> Error {
@@ -155,7 +159,7 @@ fn timeout_err(what: &str) -> Error {
 
 /// An error that arrives at the deadline is the watchdog's cancellation, not a real IO failure.
 fn late(e: Error, deadline: Instant, what: &str) -> Error {
-    if Instant::now().saturating_duration_since(deadline) < Duration::from_millis(250) {
+    if Instant::now() >= deadline {
         timeout_err(what)
     } else {
         e
@@ -228,18 +232,9 @@ impl Drop for Cancel {
     }
 }
 
-trait CloneStream: Sized {
-    fn try_clone_stream(&self) -> std::io::Result<Self>;
-}
-
 #[cfg(windows)]
 type Stream = std::fs::File;
-#[cfg(windows)]
-impl CloneStream for std::fs::File {
-    fn try_clone_stream(&self) -> std::io::Result<Self> {
-        self.try_clone()
-    }
-}
+
 #[cfg(windows)]
 fn connect(deadline: Instant) -> Result<Stream> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -355,24 +350,52 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// Socket timeouts apply to individual syscalls. A partial read or write must not
+// give the rest of the message another full round-trip timeout.
 #[cfg(unix)]
-type Stream = std::os::unix::net::UnixStream;
+struct Stream {
+    socket: std::os::unix::net::UnixStream,
+    deadline: Instant,
+}
+
 #[cfg(unix)]
-impl CloneStream for std::os::unix::net::UnixStream {
-    fn try_clone_stream(&self) -> std::io::Result<Self> {
-        self.try_clone()
+impl Stream {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
     }
 }
+
+#[cfg(unix)]
+impl std::io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        self.socket.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 #[cfg(unix)]
 fn connect(deadline: Instant) -> Result<Stream> {
     let path =
         std::env::var("OFVPN_IPC_SOCK").map_err(|_| Error::Invalid("OFVPN_IPC_SOCK not set (dev only)".into()))?;
     let s = std::os::unix::net::UnixStream::connect(path)
         .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))?;
-    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-    s.set_read_timeout(Some(left))?;
-    s.set_write_timeout(Some(left))?;
-    Ok(s)
+    Ok(Stream { socket: s, deadline })
 }
 
 /// `ofvpn-service install|migrate` exit code: not run from a directory under Program Files
@@ -455,6 +478,42 @@ mod tests {
     fn rejects_garbage() {
         assert!(read_message::<Request>(&mut &b"{\"op\":\"rm -rf\"}\n"[..]).is_err());
         assert!(read_message::<Request>(&mut &b""[..]).unwrap().is_none());
+    }
+
+    #[test]
+    fn eof_cannot_commit_an_unterminated_request() {
+        let mut input = &b"{\"op\":\"ping\"}\n{\"op\":\"stop\"}"[..];
+        assert_eq!(read_message(&mut input).unwrap(), Some(Request::Ping));
+        assert!(read_message::<Request>(&mut input).is_err());
+    }
+
+    #[test]
+    fn only_expired_deadlines_replace_the_original_error() {
+        let error = || Error::Io(std::io::ErrorKind::BrokenPipe.into());
+        let early = late(error(), Instant::now() + DEFAULT_TIMEOUT, "sending");
+        assert!(matches!(early, Error::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe));
+        let expired = late(error(), Instant::now(), "reading");
+        assert!(expired.to_string().contains("did not answer in time (reading)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_response_does_not_restart_the_timeout() {
+        let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(350);
+        let mut reader = BufReader::new(Stream { socket, deadline });
+        let writer = std::thread::spawn(move || {
+            // Each half is less than 350 ms away, but the full response is too late.
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = peer.write_all(br#"{"result":"pong","#);
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = peer.write_all(b"\"service_version\":\"test\"}\n");
+        });
+        let result = read_message::<Response>(&mut reader);
+        writer.join().unwrap();
+        assert!(matches!(result, Err(Error::Io(e)) if matches!(
+            e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        )));
     }
 
     /// 旧客户端（没有进程绑定字段）发来的 Start 仍然要能读懂：绑定字段缺省 = 不绑定。

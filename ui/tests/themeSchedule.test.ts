@@ -31,6 +31,10 @@ test('resolveAutoTheme 按 custom 与 sun 模式返回正确明暗外观', () =>
   assert.equal(resolveAutoTheme(custom, new Date(2026, 5, 1, 10, 0)).mode, 'light');
 
   const sun = { mode: 'sun' as const, darkStart: '19:00', darkEnd: '07:00', lat: 31.23, lon: 121.47, city: '上海' };
-  assert.equal(resolveAutoTheme(sun, new Date(2026, 5, 21, 12, 0)).mode, 'light');
-  assert.equal(resolveAutoTheme(sun, new Date(2026, 5, 21, 23, 0)).mode, 'dark');
+  assert.equal(resolveAutoTheme(sun, new Date(2026, 5, 21, 12, 0), 8).mode, 'light');
+  assert.equal(resolveAutoTheme(sun, new Date(2026, 5, 21, 23, 0), 8).mode, 'dark');
+
+  const nyc = { mode: 'sun' as const, darkStart: '19:00', darkEnd: '07:00', lat: 40.71, lon: -74.01, city: '纽约' };
+  assert.equal(resolveAutoTheme(nyc, new Date(2026, 5, 21, 12, 0), -4).mode, 'light');
+  assert.equal(resolveAutoTheme(nyc, new Date(2026, 5, 21, 23, 0), -4).mode, 'dark');
 });

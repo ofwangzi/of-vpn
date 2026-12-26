@@ -358,7 +358,7 @@ fn mk(dir: &std::path::Path) -> (Ctl, Arc<Sink>, Arc<FakeSvc>) {
         started: Mutex::new(vec![]),
         stops: AtomicUsize::new(0),
     });
-    let ctl = Ctl::new(
+    let mut ctl = Ctl::new(
         Paths {
             config_dir: dir.join("cfg"),
             install_dir: dir.join("install"),
@@ -371,6 +371,17 @@ fn mk(dir: &std::path::Path) -> (Ctl, Arc<Sink>, Arc<FakeSvc>) {
         svc.clone(),
         sink.clone(),
     );
+    let clean_sys = crate::sysproxy::MemoryBackend(Mutex::new(crate::sysproxy::ProxyState {
+        flags: crate::sysproxy::DIRECT,
+        server: None,
+        bypass: None,
+        autoconfig_url: None,
+    }));
+    ctl.set_sysproxy(crate::sysproxy::SysProxy::new(
+        Box::new(clean_sys),
+        dir.join("cfg").join("sysproxy-backup.json"),
+    ));
+    ctl.set_tun_conflict_probe(|| None);
     (ctl, sink, svc)
 }
 
@@ -435,6 +446,39 @@ impl Drop for NodeTestApi {
         let _ = std::net::TcpStream::connect(&self.listen);
         self.thread.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn traffic_worker_reconnects_after_a_silent_controller() {
+    use std::sync::mpsc;
+
+    let d = tmp("traffic-reconnect");
+    let (ctl, _, _) = mk(&d);
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (retried, retry) = mpsc::channel();
+    let first = AtomicBool::new(true);
+    let api = NodeTestApi::new(move |_| {
+        if first.swap(false, Ordering::SeqCst) {
+            // No headers or samples until the test releases this connection.
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(15));
+            return (200, String::new());
+        }
+        let _ = retried.send(());
+        (200, "{\"up\":42,\"down\":3}\n".into())
+    });
+    api.attach(&ctl);
+    let (gen, clash) = {
+        let g = ctl.lock();
+        (g.gen, g.clash.clone().unwrap())
+    };
+    ctl.spawn_traffic(gen, clash);
+    let reconnected = retry.recv_timeout(Duration::from_secs(12));
+    let _ = release.send(());
+    reconnected.expect("silent controller blocked the traffic worker");
+    wait_for("traffic after reconnect", || ctl.lock().stats.hours.last().is_some_and(|h| h.up == 42));
+    ctl.lock().gen += 1;
+    assert_eq!(api.requests.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -1207,9 +1251,9 @@ fn full_client_configs_validate() {
         ("chain-sub", false, None, None),
         ("rules", false, Some(json!({"cnDirect": true, "rules": rules.clone()})), None),
         ("global", true, Some(json!({"cnDirect": false, "rules": rules.clone()})), None),
-        ("tun", false, None, Some(json!({"traffic": {"mode": "tun", "proxyPort": 17890}}))),
-        ("proxy", false, None, Some(json!({"traffic": {"mode": "proxy", "proxyPort": 17890}}))),
-        ("both", false, Some(json!({"cnDirect": true, "rules": rules})), Some(json!({"traffic": {"mode": "both", "proxyPort": 17890}}))),
+        ("tun", false, None, Some(json!({"traffic": {"mode": "tun", "proxyPort": free_port()}}))),
+        ("proxy", false, None, Some(json!({"traffic": {"mode": "proxy", "proxyPort": free_port()}}))),
+        ("both", false, Some(json!({"cnDirect": true, "rules": rules})), Some(json!({"traffic": {"mode": "both", "proxyPort": free_port()}}))),
         ("dns-alt", false, None, Some(json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}}))),
         ("dns-real-ip", false, Some(json!({"cnDirect": true, "rules": rules.clone()})),
             Some(json!({"dns": {"realIpDomains": ["www.baidu.com", "*.Hosts.Example.", "*.corp.example"]}}))),
@@ -3050,7 +3094,8 @@ fn connect_preflight_blocks_conflicting_tun_and_external_sysproxy() {
     assert_eq!(svc.started.lock().unwrap().len(), 0);
 
     // 3. 切为系统代理模式（Mode::Proxy）时不受纯 TUN 的外部代理预检拦截，可正常推进到服务校验
-    ctl.set_settings(&json!({ "traffic": { "mode": "proxy", "proxyPort": 17890 } })).unwrap();
+    let proxy_port = free_port();
+    ctl.set_settings(&json!({ "traffic": { "mode": "proxy", "proxyPort": proxy_port } })).unwrap();
     sink.toasts.lock().unwrap().clear();
     ctl.connect();
     wait_for("proxy mode reaches fake service validation", || !svc.started.lock().unwrap().is_empty());

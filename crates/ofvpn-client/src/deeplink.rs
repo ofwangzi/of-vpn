@@ -96,13 +96,9 @@ pub fn parse(arg: &str) -> Option<DeepLink> {
     Some(DeepLink { url, name, own })
 }
 
-/// The host of a URL, for the dialog ("要添加 sub.example.com 吗？"). Falls back to the scheme.
+/// The host for the dialog ("要添加 sub.example.com 吗？"), retaining IPv6 brackets but no port or userinfo.
 pub fn host_of(url: &str) -> String {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
-    let host = host.split_once(':').map(|(h, _)| h).unwrap_or(host);
-    if host.is_empty() { "这个链接".into() } else { host.to_ascii_lowercase() }
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "这个链接".into())
 }
 
 /// `%XX` → byte. Everything else is kept as-is (see the module note about `+`).
@@ -223,6 +219,8 @@ mod tests {
     fn hosts_are_extracted_without_userinfo_or_port() {
         assert_eq!(host_of("https://u:p@Sub.Example.com:8443/api"), "sub.example.com");
         assert_eq!(host_of("https://a.example.com"), "a.example.com");
+        assert_eq!(host_of("https://[::1]/"), "[::1]");
+        assert_eq!(host_of("https://u:p@[2001:DB8::1]:8443/api?q=1"), "[2001:db8::1]");
         assert_eq!(host_of("https://"), "这个链接");
     }
 }
