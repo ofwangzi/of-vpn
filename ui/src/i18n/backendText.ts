@@ -205,6 +205,7 @@ const EXACT_EN: Record<string, string> = {
   '已切换策略组出口': 'Policy group exit switched',
   '已保持当前出口': 'Kept current exit',
   '开机自动连接已跳过': 'Startup auto-connect skipped',
+  '开机自动连接失败': 'Startup auto-connect failed',
   '这个链接打不开': 'Cannot open this link',
   '链接里的订阅地址不完整，请让提供方重新复制一次':
     'The subscription URL in the link is incomplete. Ask your provider to copy it again.',
