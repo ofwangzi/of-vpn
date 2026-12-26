@@ -99,8 +99,15 @@ pub fn parse_tuic(link: &str) -> Result<Node> {
     Ok(node(c.name, c.server, c.port, kind))
 }
 
+fn payload<'a>(link: &'a str, scheme: &str) -> Result<&'a str> {
+    link.split_once("://")
+        .filter(|(s, _)| s.eq_ignore_ascii_case(scheme))
+        .map(|(_, body)| body)
+        .ok_or_else(|| Error::Parse(format!("invalid {scheme} link")))
+}
+
 pub fn parse_ss(link: &str) -> Result<Node> {
-    let rest = &link[5..]; // after "ss://"
+    let rest = payload(link, "ss")?;
     let (rest, name) = match rest.split_once('#') {
         Some((r, n)) => (r, decode(n).trim().to_string()),
         None => (rest, String::new()),
@@ -170,7 +177,7 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     // "vmess body is not base64" — and a name is exactly what a subscription provides, so every
     // vmess node from a subscription was skipped. `#` and `?` cannot occur in base64 (any alphabet),
     // so splitting on them first is safe.
-    let rest = &link[8..];
+    let rest = payload(link, "vmess")?;
     let (payload, frag) = match rest.split_once('#') { Some((p, f)) => (p, Some(f)), None => (rest, None) };
     let payload = payload.split('?').next().unwrap_or(payload);
     let raw = b64_any(payload).ok_or_else(|| Error::Parse("vmess body is not base64".into()))?;
@@ -221,6 +228,12 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
 mod tests {
     use super::*;
     use crate::subscription::parse_link;
+
+    #[test]
+    fn incomplete_scheme_is_a_parse_error() {
+        assert!(parse_ss("ss").is_err());
+        assert!(parse_vmess("vmess").is_err());
+    }
 
     const U: &str = "11111111-2222-4333-8444-555555555555";
 

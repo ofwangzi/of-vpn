@@ -449,6 +449,39 @@ impl Drop for NodeTestApi {
 }
 
 #[test]
+fn traffic_worker_reconnects_after_a_silent_controller() {
+    use std::sync::mpsc;
+
+    let d = tmp("traffic-reconnect");
+    let (ctl, _, _) = mk(&d);
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (retried, retry) = mpsc::channel();
+    let first = AtomicBool::new(true);
+    let api = NodeTestApi::new(move |_| {
+        if first.swap(false, Ordering::SeqCst) {
+            // No headers or samples until the test releases this connection.
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(15));
+            return (200, String::new());
+        }
+        let _ = retried.send(());
+        (200, "{\"up\":42,\"down\":3}\n".into())
+    });
+    api.attach(&ctl);
+    let (gen, clash) = {
+        let g = ctl.lock();
+        (g.gen, g.clash.clone().unwrap())
+    };
+    ctl.spawn_traffic(gen, clash);
+    let reconnected = retry.recv_timeout(Duration::from_secs(12));
+    let _ = release.send(());
+    reconnected.expect("silent controller blocked the traffic worker");
+    wait_for("traffic after reconnect", || ctl.lock().stats.hours.last().is_some_and(|h| h.up == 42));
+    ctl.lock().gen += 1;
+    assert_eq!(api.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn test_nodes_only_measures_the_requested_original_tag() {
     let d = tmp("node-test-single");
     let (ctl, sink, svc) = mk(&d);

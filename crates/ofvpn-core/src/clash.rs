@@ -219,7 +219,8 @@ impl ClashClient {
     }
 
     fn get(&self, path: &str) -> Result<ureq::Response> {
-        self.agent.get(&format!("{}{}", self.base, path)).set("Authorization", &self.auth()).call().map_err(map_err)
+        let resp = self.agent.get(&format!("{}{}", self.base, path)).set("Authorization", &self.auth()).call();
+        checked(resp)
     }
 
     /// A real core answers `/version` with `{"version": …}`. Requiring that field (not just any
@@ -232,6 +233,7 @@ impl ClashClient {
             .set("Authorization", &self.auth())
             .call()
             .ok()
+            .filter(|r| r.status() == 200)
             .and_then(|r| r.into_json::<serde_json::Value>().ok())
             .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| !s.is_empty()))
             .unwrap_or(false)
@@ -256,11 +258,12 @@ impl ClashClient {
     }
 
     pub fn select(&self, group: &str, tag: &str) -> Result<()> {
-        self.agent
+        let resp = self
+            .agent
             .put(&format!("{}/proxies/{}", self.base, enc(group)))
             .set("Authorization", &self.auth())
-            .send_json(serde_json::json!({ "name": tag }))
-            .map_err(map_err)?;
+            .send_json(serde_json::json!({ "name": tag }));
+        checked(resp)?;
         Ok(())
     }
 
@@ -291,33 +294,48 @@ impl ClashClient {
         struct Activity {
             connections: Vec<serde::de::IgnoredAny>,
         }
-        let snapshot: Activity = self.agent.get(&format!("{}/connections", self.base))
+        let resp = self
+            .agent
+            .get(&format!("{}/connections", self.base))
             .timeout(Duration::from_secs(1))
             .set("Authorization", &self.auth())
-            .call().map_err(map_err)?.into_json()?;
+            .call();
+        let snapshot: Activity = checked(resp)?.into_json()?;
         Ok(!snapshot.connections.is_empty())
     }
 
     /// Closes one connection by id (`DELETE /connections/{id}`).
     pub fn close_connection(&self, id: &str) -> Result<()> {
-        self.agent
+        let resp = self
+            .agent
             .delete(&format!("{}/connections/{}", self.base, enc(id)))
             .set("Authorization", &self.auth())
-            .call()
-            .map_err(map_err)?;
+            .call();
+        checked(resp)?;
         Ok(())
     }
 
     /// Closes every connection (`DELETE /connections`).
     pub fn close_all(&self) -> Result<()> {
-        self.agent.delete(&format!("{}/connections", self.base)).set("Authorization", &self.auth()).call().map_err(map_err)?;
+        let resp = self.agent.delete(&format!("{}/connections", self.base)).set("Authorization", &self.auth()).call();
+        checked(resp)?;
         Ok(())
     }
 
     /// Streams per-second traffic until `f` returns false or the connection ends.
-    pub fn stream_traffic(&self, mut f: impl FnMut(Traffic) -> bool) -> Result<()> {        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(3)).build();
+    pub fn stream_traffic(&self, mut f: impl FnMut(Traffic) -> bool) -> Result<()> {
+        // The stream itself is long-lived, but a silent controller must release the worker
+        // so it can check its connection generation and reconnect or exit.
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(5))
+            .redirects(0)
+            .build();
         let resp =
             agent.get(&format!("{}/traffic", self.base)).set("Authorization", &self.auth()).call().map_err(map_err)?;
+        if resp.status() != 200 {
+            return Err(Error::Http(format!("clash api HTTP {}", resp.status())));
+        }
         for line in BufReader::new(resp.into_reader()).lines() {
             let line = line?;
             if line.trim().is_empty() {
@@ -337,6 +355,16 @@ fn enc(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
+// With redirects disabled ureq returns 3xx as Ok. A redirect did not carry out the
+// requested action. Successful PUT and DELETE requests may have no body (204).
+fn checked(response: std::result::Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
+    let resp = response.map_err(map_err)?;
+    if !(200..300).contains(&resp.status()) {
+        return Err(Error::Http(format!("clash api HTTP {}", resp.status())));
+    }
+    Ok(resp)
+}
+
 fn map_err(e: ureq::Error) -> Error {
     match e {
         ureq::Error::Status(c, _) => Error::Http(format!("clash api HTTP {c}")),
@@ -347,11 +375,111 @@ fn map_err(e: ureq::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    // Closing with unread request bytes can reset the connection and discard the last chunk.
+    fn accept_request(listener: &TcpListener) -> TcpStream {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(conn);
+        let mut length = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        reader.into_inner()
+    }
+
     #[test]
     fn loopback_only() {
         assert!(ClashClient::new("0.0.0.0:9090", Secret::random_hex32()).is_err());
         assert!(ClashClient::new("127.0.0.1:9090", Secret::random_hex32()).is_ok());
         assert_eq!(enc("美国-优选1"), "%E7%BE%8E%E5%9B%BD%2D%E4%BC%98%E9%80%891");
+    }
+
+    #[test]
+    fn healthy_chunked_traffic_outlives_the_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ClashClient::new(&listener.local_addr().unwrap().to_string(), Secret::random_hex32()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut conn = accept_request(&listener);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            for up in 0..7 {
+                if up > 0 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                let line = format!("{{\"up\":{up},\"down\":2}}\n");
+                write!(conn, "{:x}\r\n{line}\r\n", line.len()).unwrap();
+            }
+            conn.write_all(b"0\r\n\r\n").unwrap();
+        });
+        let mut samples = Vec::new();
+        client
+            .stream_traffic(|t| {
+                samples.push(t.up);
+                true
+            })
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(samples, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn redirects_are_not_successful_controller_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ClashClient::new(&listener.local_addr().unwrap().to_string(), Secret::random_hex32()).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                accept_request(&listener)
+                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+            for _ in 0..3 {
+                accept_request(&listener).write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        for result in [
+            client.stream_traffic(|_| panic!("unexpected sample")),
+            client.select("proxy", "line"),
+            client.close_all(),
+            client.close_connection("test"),
+        ] {
+            assert!(matches!(result, Err(Error::Http(ref e)) if e.contains("302")), "{result:?}");
+        }
+        client.select("proxy", "line").unwrap();
+        client.close_all().unwrap();
+        client.close_connection("test").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_traffic_stream_returns_so_the_worker_can_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ClashClient::new(&listener.local_addr().unwrap().to_string(), Secret::random_hex32()).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut conn = accept_request(&listener);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"up\":1,\"down\":2}\n").unwrap();
+            wait.recv_timeout(Duration::from_secs(8)).is_ok()
+        });
+        let mut samples = Vec::new();
+        let result = client.stream_traffic(|t| {
+            samples.push(t);
+            true
+        });
+        let _ = done.send(());
+        assert!(server.join().unwrap(), "the worker was blocked until the server closed the stream");
+        assert_eq!(samples, [Traffic { up: 1, down: 2 }]);
+        assert!(result.is_err());
     }
 
     #[test]

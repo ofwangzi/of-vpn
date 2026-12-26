@@ -186,6 +186,8 @@ pub fn decode_body(body: &str) -> Result<Vec<String>> {
             .ok_or_else(|| Error::Parse("subscription is neither base64 nor plain links".into()))?;
         String::from_utf8(bytes).map_err(|_| Error::Parse("decoded subscription is not UTF-8".into()))?
     };
+    // A provider can also base64-encode a file that starts with a UTF-8 BOM.
+    let text = text.trim_start().trim_start_matches('\u{feff}');
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
@@ -229,7 +231,7 @@ pub fn parse_subscription(body: &str) -> Result<ParseReport> {
             Ok(node) => report.nodes.push(node),
             Err(e) => {
                 report.warnings.push(format!("line {}: skipped: {e}", i + 1));
-                report.skipped.push(proto_label(line.split("://").next().unwrap_or("")));
+                report.skipped.push(proto_label(link_scheme(line)));
             }
         }
     }
@@ -318,9 +320,21 @@ fn strip_counter(name: &str) -> &str {
     name
 }
 
+// Only a scheme belongs in a warning or the saved list of skipped protocols. A malformed
+// line without a delimiter can otherwise end up there in full.
+fn link_scheme(link: &str) -> &str {
+    let Some((scheme, _)) = link.split_once("://") else { return "" };
+    if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        scheme
+    } else {
+        ""
+    }
+}
+
 pub fn parse_link(link: &str) -> Result<Node> {
-    let scheme = link.split("://").next().unwrap_or("").to_ascii_lowercase();
-    match scheme.as_str() {
+    match link_scheme(link).to_ascii_lowercase().as_str() {
         "vless" => parse_vless(link),
         "hysteria2" | "hy2" => parse_hysteria2(link),
         "vmess" => crate::links::parse_vmess(link),
@@ -644,6 +658,25 @@ mod userinfo_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_lines_do_not_abort_import_or_become_protocol_labels() {
+        let body = "ss\nvmess\nbad line\nbad input://x\nSSr://x\ntrojan://test@example.org:443#ok";
+        let report = parse_subscription(body).unwrap();
+        assert_eq!(report.nodes.len(), 1);
+        assert_eq!(report.nodes[0].name, "ok");
+        assert_eq!(report.skipped, ["未知", "未知", "未知", "未知", "SSR"]);
+        assert!(report.warnings.iter().all(|w| !w.contains("bad line") && !w.contains("bad input")));
+    }
+
+    #[test]
+    fn bom_inside_base64_keeps_the_first_link() {
+        let body = "\u{feff}trojan://test@example.org:443#first\r\ntrojan://test@example.org:443#second";
+        let report = parse_subscription(&STANDARD.encode(body)).unwrap();
+        assert_eq!(report.nodes.len(), 2);
+        assert_eq!(report.nodes[0].name, "first");
+        assert!(report.warnings.is_empty());
+    }
 
     #[test]
     fn early_data_split() {
