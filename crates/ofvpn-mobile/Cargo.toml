@@ -1,0 +1,17 @@
+[package]
+name = "ofvpn-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Mobile (Android/iOS) core bridge over ofvpn-core for sing-box libbox integration"
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+ofvpn-core = { path = "../ofvpn-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,334 @@
+//! Mobile core bridge over `ofvpn-core`.
+//!
+//! Keeps Android (and future mobile targets) 100% aligned with desktop `ofvpn-core` for:
+//! - Subscription parsing (Shadowrocket base64/plain links, `?fmt=ofvpn`, Clash YAML)
+//! - Node geolocation metadata (for the dot-matrix WorldMap)
+//! - Pinned `sing-box 1.14.10` JSON config generation adapted for Android `libbox` + `VpnService`
+//!   (including per-app split tunneling via `exclude_package` / `include_package`).
+
+use ofvpn_core::geo;
+use ofvpn_core::node::Node;
+use ofvpn_core::rules::Routing;
+use ofvpn_core::secrets::Secret;
+use ofvpn_core::singbox::{self, GenOptions};
+use ofvpn_core::subscription::{self, Format};
+use ofvpn_core::version::CoreVersion;
+use ofvpn_core::PINNED_SING_BOX_VERSION;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString};
+use std::net::IpAddr;
+use std::os::raw::c_char;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileNodeSummary {
+    pub name: String,
+    pub protocol: String,
+    pub server: String,
+    pub port: u16,
+    pub city: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub insecure: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSubscriptionResult {
+    pub format: String,
+    pub nodes: Vec<Node>,
+    pub summaries: Vec<MobileNodeSummary>,
+    pub warnings: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MobileRoutingMode {
+    Rule,
+    Global,
+    Direct,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidConfigRequest {
+    pub nodes: Vec<Node>,
+    pub rules_dir: String,
+    pub cache_file: Option<String>,
+    pub clash_listen: Option<String>,
+    pub clash_secret: String,
+    pub routing_mode: MobileRoutingMode,
+    pub selected_node: Option<String>,
+    #[serde(default)]
+    pub pinned_ips: BTreeMap<String, IpAddr>,
+    #[serde(default)]
+    pub exclude_packages: Vec<String>,
+    #[serde(default)]
+    pub include_packages: Vec<String>,
+    #[serde(default = "default_true")]
+    pub ipv6: bool,
+    #[serde(default = "default_true")]
+    pub fakeip: bool,
+    #[serde(default = "default_mtu")]
+    pub tun_mtu: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_mtu() -> u32 {
+    9000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidConfigOutput {
+    pub core_version: String,
+    pub config: Value,
+    pub node_tags: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Parse any supported subscription payload into `ofvpn-core` nodes plus mobile UI summaries.
+pub fn parse_subscription_body(body: &str) -> Result<MobileSubscriptionResult, String> {
+    let (format, report) = subscription::parse_any(body).map_err(|e| e.to_string())?;
+    let summaries = report
+        .nodes
+        .iter()
+        .map(|n| {
+            let loc = geo::lookup(&n.name);
+            MobileNodeSummary {
+                name: n.name.clone(),
+                protocol: n.protocol().to_string(),
+                server: n.server.clone(),
+                port: n.port,
+                city: Some(loc.city),
+                lat: Some(loc.lat),
+                lon: Some(loc.lon),
+                insecure: n.is_insecure(),
+            }
+        })
+        .collect();
+
+    Ok(MobileSubscriptionResult {
+        format: match format {
+            Format::Links => "links".into(),
+            Format::Clash => "clash".into(),
+        },
+        nodes: report.nodes,
+        summaries,
+        warnings: report.warnings,
+        skipped: report.skipped,
+    })
+}
+
+/// Generate a `sing-box 1.14.10` config via `ofvpn-core` and adapt TUN/routing for Android `libbox`.
+pub fn generate_android_config(req: &AndroidConfigRequest) -> Result<AndroidConfigOutput, String> {
+    let core_version = CoreVersion::parse(PINNED_SING_BOX_VERSION)
+        .ok_or_else(|| "invalid pinned sing-box version".to_string())?;
+    let mut opts = GenOptions::new(
+        core_version,
+        Secret::new(req.clash_secret.clone()),
+        req.rules_dir.clone(),
+    );
+    opts.clash_listen = req
+        .clash_listen
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:9090".into());
+    opts.cache_file = req.cache_file.clone();
+    opts.tun = true;
+    opts.tun_mtu = req.tun_mtu.clamp(1280, 9000);
+    opts.mixed_port = None;
+    opts.ipv6 = req.ipv6;
+    opts.fakeip = req.fakeip;
+    opts.dns_hijack = true;
+    opts.manual_selection = req.selected_node.clone();
+    opts.pinned_ips = req.pinned_ips.clone();
+    opts.auto_sources = BTreeSet::new();
+
+    // Align routing mode with desktop semantics.
+    opts.routing = Routing {
+        cn_direct: matches!(req.routing_mode, MobileRoutingMode::Rule),
+        ..Default::default()
+    };
+
+    let generated = singbox::generate(&req.nodes, &opts).map_err(|e| e.to_string())?;
+    let mut config = generated.config;
+
+    // Adapt TUN inbound for Android VpnService / libbox.
+    if let Some(inbounds) = config.get_mut("inbounds").and_then(Value::as_array_mut) {
+        for inbound in inbounds.iter_mut() {
+            if inbound.get("type").and_then(Value::as_str) == Some("tun") {
+                if let Some(obj) = inbound.as_object_mut() {
+                    // Android VpnService manages interface naming itself.
+                    obj.remove("interface_name");
+                    if !req.exclude_packages.is_empty() {
+                        obj.insert("exclude_package".into(), json!(req.exclude_packages));
+                    }
+                    if !req.include_packages.is_empty() {
+                        obj.insert("include_package".into(), json!(req.include_packages));
+                    }
+                }
+            }
+        }
+    }
+
+    // Direct mode routes final traffic to `direct` while keeping nodes/clash_api ready.
+    if matches!(req.routing_mode, MobileRoutingMode::Direct) {
+        if let Some(route) = config.get_mut("route").and_then(Value::as_object_mut) {
+            route.insert("final".into(), json!(singbox::TAG_DIRECT));
+        }
+    }
+
+    Ok(AndroidConfigOutput {
+        core_version: PINNED_SING_BOX_VERSION.into(),
+        config,
+        node_tags: generated.node_tags,
+        warnings: generated.warnings,
+    })
+}
+
+/// JSON-over-C-ABI entrypoint for Android JNI / UniFFI thin bindings.
+///
+/// # Safety
+/// `input` must be either null or a valid, NUL-terminated UTF-8 C string.
+/// The returned pointer must be freed once via `ofvpn_mobile_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn ofvpn_mobile_parse_subscription_json(input: *const c_char) -> *mut c_char {
+    let result = if input.is_null() {
+        Err("null input".to_string())
+    } else {
+        match CStr::from_ptr(input).to_str() {
+            Ok(s) => parse_subscription_body(s).and_then(|r| serde_json::to_string(&r).map_err(|e| e.to_string())),
+            Err(e) => Err(format!("invalid utf-8: {e}")),
+        }
+    };
+    into_c_response(result)
+}
+
+/// JSON-over-C-ABI entrypoint for Android config generation.
+///
+/// # Safety
+/// `input` must be either null or a valid, NUL-terminated UTF-8 C string.
+/// The returned pointer must be freed once via `ofvpn_mobile_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn ofvpn_mobile_generate_config_json(input: *const c_char) -> *mut c_char {
+    let result = if input.is_null() {
+        Err("null input".to_string())
+    } else {
+        match CStr::from_ptr(input).to_str() {
+            Ok(s) => serde_json::from_str::<AndroidConfigRequest>(s)
+                .map_err(|e| format!("invalid request json: {e}"))
+                .and_then(|req| generate_android_config(&req))
+                .and_then(|out| serde_json::to_string(&out).map_err(|e| e.to_string())),
+            Err(e) => Err(format!("invalid utf-8: {e}")),
+        }
+    };
+    into_c_response(result)
+}
+
+/// Frees a C string previously returned by an `ofvpn_mobile_*` function.
+///
+/// # Safety
+/// `ptr` must be null or a pointer returned by this library that has not been freed yet.
+#[no_mangle]
+pub unsafe extern "C" fn ofvpn_mobile_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+fn into_c_response(res: Result<String, String>) -> *mut c_char {
+    let payload = match res {
+        Ok(ok_json) => format!("{{\"ok\":true,\"data\":{ok_json}}}"),
+        Err(err) => json!({ "ok": false, "error": err }).to_string(),
+    };
+    CString::new(payload)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"interior nul\"}").unwrap())
+        .into_raw()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    const SAMPLE_VLESS: &str = "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?encryption=none&security=tls&sni=example.com&type=tcp#%E6%97%A5%E6%9C%AC%20%E4%B8%9C%E4%BA%AC%2001";
+
+    #[test]
+    fn parses_subscription_and_attaches_geo() {
+        let parsed = parse_subscription_body(SAMPLE_VLESS).expect("parse sample vless");
+        assert_eq!(parsed.format, "links");
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.summaries.len(), 1);
+        assert_eq!(parsed.summaries[0].protocol, "vless");
+        assert_eq!(parsed.summaries[0].city.as_deref(), Some("东京"));
+    }
+
+    #[test]
+    fn generates_android_config_with_per_app_split_tunnel() {
+        let parsed = parse_subscription_body(SAMPLE_VLESS).unwrap();
+        let mut pinned = BTreeMap::new();
+        pinned.insert(
+            "198.51.100.10".to_string(),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        );
+        let req = AndroidConfigRequest {
+            nodes: parsed.nodes,
+            rules_dir: "/data/user/0/io.ofvpn.android/files/rules".into(),
+            cache_file: Some("/data/user/0/io.ofvpn.android/cache/cache.db".into()),
+            clash_listen: Some("127.0.0.1:9090".into()),
+            clash_secret: "0123456789abcdef0123456789abcdef".into(),
+            routing_mode: MobileRoutingMode::Rule,
+            selected_node: None,
+            pinned_ips: pinned,
+            exclude_packages: vec!["com.tencent.mm".into(), "com.eg.android.AlipayGphone".into()],
+            include_packages: vec![],
+            ipv6: true,
+            fakeip: true,
+            tun_mtu: 9000,
+        };
+
+        let out = generate_android_config(&req).expect("generate android config");
+        assert_eq!(out.core_version, PINNED_SING_BOX_VERSION);
+        assert_eq!(out.node_tags.len(), 1);
+
+        let tun = out.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .expect("tun inbound");
+        assert!(tun.get("interface_name").is_none());
+        assert_eq!(
+            tun["exclude_package"],
+            json!(["com.tencent.mm", "com.eg.android.AlipayGphone"])
+        );
+    }
+
+    #[test]
+    fn direct_mode_sets_final_to_direct() {
+        let parsed = parse_subscription_body(SAMPLE_VLESS).unwrap();
+        let req = AndroidConfigRequest {
+            nodes: parsed.nodes,
+            rules_dir: "/tmp/rules".into(),
+            cache_file: None,
+            clash_listen: None,
+            clash_secret: "0123456789abcdef0123456789abcdef".into(),
+            routing_mode: MobileRoutingMode::Direct,
+            selected_node: None,
+            pinned_ips: BTreeMap::new(),
+            exclude_packages: vec![],
+            include_packages: vec![],
+            ipv6: false,
+            fakeip: true,
+            tun_mtu: 1500,
+        };
+        let out = generate_android_config(&req).expect("generate direct config");
+        assert_eq!(out.config["route"]["final"], json!("direct"));
+    }
+}

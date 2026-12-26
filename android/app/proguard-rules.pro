@@ -1,0 +1,2 @@
+-keep class io.ofvpn.android.core.** { *; }
+-keep class io.nekohasekai.libbox.** { *; }

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/ofvpn-core", "crates/ofvpn-cli", "crates/ofvpn-service", "crates/ofvpn-client", "src-tauri"]
+members = ["crates/ofvpn-core", "crates/ofvpn-cli", "crates/ofvpn-service", "crates/ofvpn-client", "crates/ofvpn-mobile", "src-tauri"]
 # src-tauri needs webkit2gtk on Linux (not available on the dev box); check it with
 # --target x86_64-pc-windows-gnu. Default members build everywhere.
-default-members = ["crates/ofvpn-core", "crates/ofvpn-cli", "crates/ofvpn-service", "crates/ofvpn-client"]
+default-members = ["crates/ofvpn-core", "crates/ofvpn-cli", "crates/ofvpn-service", "crates/ofvpn-client", "crates/ofvpn-mobile"]
 
 [workspace.package]
 version = "0.5.1"

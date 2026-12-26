@@ -2159,6 +2159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ofvpn-mobile"
+version = "0.5.1"
+dependencies = [
+ "ofvpn-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ofvpn-service"
 version = "0.5.1"
 dependencies = [
