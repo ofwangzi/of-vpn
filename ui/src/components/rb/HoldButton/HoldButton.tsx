@@ -103,6 +103,12 @@ const HoldButton: React.FC<HoldButtonProps> = ({
 
   const complete = () => {
     if (phaseRef.current !== 'holding') return;
+    const button = buttonRef.current;
+    if (!button?.isConnected || button.disabled || document.hidden || !document.hasFocus() ||
+        (inputRef.current === 'key' ? document.activeElement !== button : gesture.current.pointerId === null)) {
+      release();
+      return;
+    }
     if (nowMs() - gesture.current.start < holdTime - 50) return;
     clearTimers();
     go('done', inputRef.current);
@@ -117,7 +123,7 @@ const HoldButton: React.FC<HoldButtonProps> = ({
 
   const begin = (kind: Input) => {
     if (disabled || phaseRef.current !== 'idle' || !buttonRef.current) return false;
-    gesture.current.start = performance.now();
+    gesture.current.start = nowMs();
     gesture.current.rect = buttonRef.current.getBoundingClientRect();
     go('holding', kind);
     drive(1, holdTime, LINEAR);
@@ -129,10 +135,14 @@ const HoldButton: React.FC<HoldButtonProps> = ({
     if (phaseRef.current !== 'holding') return;
     clearTimers();
     go('idle');
+    const id = gesture.current.pointerId;
+    gesture.current.pointerId = null;
+    if (id !== null && buttonRef.current?.hasPointerCapture(id)) buttonRef.current.releasePointerCapture(id);
     drive(0, releaseTime, EASE_OUT);
   };
   const releaseRef = useRef(release);
   useLayoutEffect(() => { releaseRef.current = release; });
+  useLayoutEffect(() => { if (disabled) releaseRef.current(); }, [disabled]);
 
   const endPointer = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.pointerId !== gesture.current.pointerId) return;
@@ -191,8 +201,9 @@ const HoldButton: React.FC<HoldButtonProps> = ({
       onPointerCancel={endPointer}
       onLostPointerCapture={endPointer}
       onPointerLeave={e => { if (e.pointerType !== 'touch') endPointer(e); }}
+      onBlur={release}
       onKeyDown={e => {
-        if (e.key === 'Escape') { if (inputRef.current === 'key') release(); return; }
+        if (e.key === 'Escape' || e.key === 'Tab') { release(); return; }
         if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (!e.repeat) begin('key'); }
       }}
       onKeyUp={e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (inputRef.current === 'key') release(); } }}

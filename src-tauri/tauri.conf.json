@@ -83,6 +83,7 @@
     "resources": {
       "bundle-resources/sing-box.exe": "sing-box.exe",
       "bundle-resources/ofvpn-service.exe": "ofvpn-service.exe",
+      "bundle-resources/ofvpn-run.exe": "ofvpn-run.exe",
       "bundle-resources/rules/geosite-cn.srs": "rules/geosite-cn.srs",
       "bundle-resources/rules/geoip-cn.srs": "rules/geoip-cn.srs",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",

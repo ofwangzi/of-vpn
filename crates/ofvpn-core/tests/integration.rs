@@ -1428,6 +1428,7 @@ fn cage_instance(id: &str, egress: ofvpn_core::cage::CageEgress, port: u16) -> o
             egress,
             pinned_ip: None,
             process_bound: true,
+            ..Default::default()
         },
         port,
     }
@@ -1586,6 +1587,73 @@ fn cage_proxy_only_with_multiple_cages_validates() {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             std::path::Path::new(&dir).join("cage-proxy-multi.json"),
+            serde_json::to_vec_pretty(&g.config).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// 桌面 Agent 透明进程隔离（TUN 模式）：按 process_path 直接接管目标桌面应用，放行回环供本地 MCP，
+/// 拒 IPv6 与 QUIC，其余流量全部强制进出生封死的 cage-out-<id>，并被官方 sing-box 接受。
+#[test]
+fn cage_desktop_app_transparent_routing_validates() {
+    use ofvpn_core::cage::{Cage, CageEgress, CageInstance, CageMode, TAG_BLOCK};
+    use serde_json::json;
+    let r = parse_subscription(PLAIN).unwrap();
+    let egress = r.nodes[0].name.clone();
+    let app = r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe";
+    let mut o = opts("1.14.7");
+    o.cages = vec![CageInstance {
+        cage: Cage {
+            id: "cursor".into(),
+            preset: Some("cursor".into()),
+            enabled: true,
+            egress: CageEgress::Node(egress.clone()),
+            mode: CageMode::DesktopApp,
+            app_path: Some(app.into()),
+            ..Cage::default()
+        },
+        port: 24001,
+    }];
+    o.cage_probe_port = Some(24002);
+    let g = generate(&r.nodes, &o).unwrap();
+    assert!(audit(&g.config).is_empty(), "{:?}", audit(&g.config));
+    assert_eq!(outbound_of(&g.config, "cage-out-cursor")["outbounds"], json!([egress, TAG_BLOCK]));
+    let rules = g.config["route"]["rules"].as_array().unwrap();
+    assert!(rules.contains(&json!({ "process_path": [app], "ip_version": 6, "action": "reject" })));
+    assert!(rules.contains(&json!({ "process_path": [app], "protocol": "quic", "action": "reject" })));
+    assert!(rules.contains(&json!({ "process_path": [app], "protocol": "dns", "outbound": "cage-out-cursor" })));
+    assert!(rules.contains(&json!({ "process_path": [app], "outbound": "cage-out-cursor" })));
+    assert!(g.config["experimental"].get("cache_file").is_none());
+    let mut cached = g.config.clone();
+    cached["experimental"]["cache_file"] = json!({"enabled":true,"path":"cache.db"});
+    assert!(audit(&cached).iter().any(|e| e.contains("previously open")));
+    for n in 0..4 {
+        let mut partial = g.config.clone();
+        let rules = partial["route"]["rules"].as_array_mut().unwrap();
+        let start = rules.iter().position(|r| r.get("process_path").is_some()).unwrap();
+        rules.remove(start+n);
+        assert!(!audit(&partial).is_empty(), "one missing desktop rule: {n}");
+    }
+    let mut proxy_only = o.clone();
+    proxy_only.tun = false;
+    proxy_only.mixed_port = Some(17890);
+    assert!(generate(&r.nodes, &proxy_only).is_err());
+    // 篡改负例：把桌面应用透明笼改成直连必须被审计拒绝。
+    let mut leaked = g.config.clone();
+    leaked["route"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({ "process_path": [app], "ip_cidr": ["192.168.0.0/16"], "outbound": "direct" }));
+    assert!(
+        audit(&leaked).iter().any(|e| e.contains("desktop cage rule may only reject or route to its cage outbound")),
+        "{:?}",
+        audit(&leaked)
+    );
+    if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("cage-desktop-app.json"),
             serde_json::to_vec_pretty(&g.config).unwrap(),
         )
         .unwrap();

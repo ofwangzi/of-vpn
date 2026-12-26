@@ -48,7 +48,7 @@ pub(super) fn wait(child: &mut Child, addr: SocketAddr, cancelled: impl Fn() -> 
 }
 
 #[cfg(windows)]
-fn owns_listener(addr: SocketAddr, pid: u32) -> bool {
+pub(super) fn owns_listener(addr: SocketAddr, pid: u32) -> bool {
     use std::mem::{offset_of, size_of};
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{

@@ -109,7 +109,7 @@ function Row({ c, onClose, onRule }: { c: UiConn; onClose: (id: string) => void;
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="truncate text-[length:var(--fs-body)] font-medium" title={c.dest}>{c.host || '—'}</span>
           <span className="tag uppercase">{c.network}</span>
-          {c.cageId && <span className="tag text-[var(--accent)]">{tr('conns.cageTag', { id: c.cageId })}</span>}
+          {c.cageId && <span className="tag text-[var(--info)]">{tr('conns.cageTag', { id: c.cageId })}</span>}
           {intel && (intel.purpose !== 'unknown' || c.cageId) && (
             <span className="tag" style={{ color: purposeTone(intel.purpose) }} title={intelTip}>
               {tr(PURPOSE_KEYS[intel.purpose])}
@@ -173,6 +173,7 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
       c.host.toLowerCase().includes(needle)
       || c.dest.toLowerCase().includes(needle)
       || c.process.toLowerCase().includes(needle)
+      || c.processPath.toLowerCase().includes(needle)
       || c.chain.toLowerCase().includes(needle)
       || c.rule.toLowerCase().includes(needle)
       || (c.cageId ?? '').toLowerCase().includes(needle)
@@ -232,24 +233,24 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
             </div>
           }>
           {list.length > 0 && (
-            <div className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="conns-scope-filter">
+            <div role="group" aria-label={tr('conns.filterScope')} className="mb-2 flex flex-wrap items-center gap-1.5" data-testid="conns-scope-filter">
               {([
                 ['all', 'conns.filterAll'],
                 ['cage', 'conns.filterCage'],
                 ['telemetry', 'conns.filterTelemetry'],
                 ['unknown', 'conns.filterUnknown'],
               ] as const).map(([key, labelKey]) => (
-                <GlassBtn key={key} variant={scope === key ? 'accent' : 'clear'} size="xs" elevation="inset" onClick={() => setScope(key)}>
+                <button key={key} type="button" aria-pressed={scope === key} className={scope === key ? 'btn-accent btn-sm' : 'btn btn-sm'} onClick={() => setScope(key)}>
                   {tr(labelKey)}
-                </GlassBtn>
+                </button>
               ))}
             </div>
           )}
           {connsErr ? (
-            <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--bad)]" data-testid="conns-error">{connsErr}</div>
+            <div role="alert" className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--bad)]" data-testid="conns-error">{connsErr}</div>
           ) : filtered.length === 0 ? (
-            <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="conns-empty">
-              {q.trim() ? tr('conns.emptyFiltered') : tr('conns.emptyIdle')}
+            <div role="status" className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="conns-empty">
+              {q.trim() || scope !== 'all' ? tr('conns.emptyFiltered') : tr('conns.emptyIdle')}
             </div>
           ) : (
             <div>{filtered.map(c => <Row key={c.id} c={c} onClose={id => void closeOne(id)} onRule={setRuleTargets} />)}</div>

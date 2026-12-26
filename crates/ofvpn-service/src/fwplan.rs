@@ -319,6 +319,8 @@ pub const NAME_CAGE_BLOCK: &str = "ofVPN block cage port (other processes)";
 pub const NAME_CAGE_EGRESS_BLOCK: &str = "ofVPN block cage egress (container)";
 pub const NAME_PROBE_PERMIT: &str = "ofVPN permit cage probe (client)";
 pub const NAME_PROBE_BLOCK: &str = "ofVPN block cage probe (other processes)";
+pub const NAME_APP_CAGE_TUN: &str = "ofVPN permit desktop cage tunnel";
+pub const NAME_APP_CAGE_BLOCK: &str = "ofVPN block desktop cage direct";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardKind {
@@ -328,6 +330,8 @@ pub enum GuardKind {
     Cage,
     /// Cage probe: the client executable itself.
     Probe,
+    /// Desktop Agent transparent cage: network-only lock by executable path (no AppContainer).
+    DesktopApp,
 }
 
 pub fn guard_kind(r: &Rule) -> Option<GuardKind> {
@@ -335,6 +339,7 @@ pub fn guard_kind(r: &Rule) -> Option<GuardKind> {
         NAME_PROXY_PERMIT | NAME_PROXY_BLOCK => Some(GuardKind::Proxy),
         NAME_CAGE_PERMIT | NAME_CAGE_BLOCK | NAME_CAGE_EGRESS_BLOCK => Some(GuardKind::Cage),
         NAME_PROBE_PERMIT | NAME_PROBE_BLOCK => Some(GuardKind::Probe),
+        NAME_APP_CAGE_TUN | NAME_APP_CAGE_BLOCK => Some(GuardKind::DesktopApp),
         _ => None,
     }
 }
@@ -513,6 +518,33 @@ pub fn probe_guard(port: u16, client_exe: &Path) -> Vec<Rule> {
     v
 }
 
+/// No blanket loopback exception: do not grant the main proxy, control API, or another
+/// cage's port to the desktop image. Local stdio tools are unaffected.
+pub fn desktop_app_guard(app_path: &Path, tun: &[Net]) -> Vec<Rule> {
+    let mut v = Vec::new();
+    for family in [Family::V4, Family::V6] {
+        v.push(Rule {
+            name: NAME_APP_CAGE_BLOCK.into(),
+            family,
+            permit: false,
+            weight: WEIGHT_CAGE_BLOCK,
+            conds: vec![Cond::App(app_path.to_path_buf())],
+            connect_only: false,
+        });
+    }
+    for n in tun {
+        v.push(Rule {
+            name: NAME_APP_CAGE_TUN.into(),
+            family: n.family(),
+            permit: true,
+            weight: WEIGHT_CAGE_PACKAGE,
+            conds: vec![Cond::App(app_path.to_path_buf()), Cond::LocalAddr(*n)],
+            connect_only: false,
+        });
+    }
+    v
+}
+
 /// Every port guard this config's listeners need:
 /// * system proxy and cages the user left unbound: the owner SID (first-phase behaviour);
 /// * bound cages: the cage's AppContainer only;
@@ -566,11 +598,13 @@ pub struct Marker {
     pub cages: Vec<(u16, String)>,
     /// The cage probe port and the client executable allowed to use it.
     pub probe: Option<(u16, String)>,
+    /// Desktop Agent transparent cages: executable paths locked to loopback + TUN only.
+    pub app_cages: Vec<String>,
 }
 
-/// Version written by [`Marker::to_json`]. v1 guarded exactly one port, v2 had no process
-/// binding (every cage port was an owner guard).
-pub const MARKER_VERSION: u64 = 3;
+/// Version written by [`Marker::to_json`]. v1 guarded one port, v2 had no process binding,
+/// v3 added AppContainer & probe image binding, v4 adds desktop app network-only locks.
+pub const MARKER_VERSION: u64 = 4;
 /// 系统代理 + 每个笼 + 探活入口：超过这个数量的守卫端口记录一律不认。
 const MAX_GUARD_PORTS: usize = ofvpn_core::cage::MAX_CAGES + 2;
 
@@ -619,7 +653,15 @@ impl Marker {
                 let exe = r.conds.iter().find_map(|c| if let Cond::App(p) = c { Some(p.to_string_lossy().into_owned()) } else { None })?;
                 Some((port_of(r)?, exe))
             });
-        Marker { tun, allow_lan, lan_port, guards, cages, probe }
+        let mut app_cages: Vec<String> = plan
+            .rules
+            .iter()
+            .filter(|r| r.name == NAME_APP_CAGE_BLOCK)
+            .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::App(p) = c { Some(p.to_string_lossy().into_owned()) } else { None }))
+            .collect();
+        app_cages.sort();
+        app_cages.dedup();
+        Marker { tun, allow_lan, lan_port, guards, cages, probe, app_cages }
     }
 
     pub fn plan(&self, singbox: &Path) -> Plan {
@@ -633,6 +675,9 @@ impl Marker {
         if let Some((port, exe)) = &self.probe {
             plan.rules.extend(probe_guard(*port, Path::new(exe)));
         }
+        for app in &self.app_cages {
+            plan.rules.extend(desktop_app_guard(Path::new(app), &self.tun));
+        }
         plan
     }
 
@@ -640,19 +685,20 @@ impl Marker {
         serde_json::json!({ "v": MARKER_VERSION, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan, "lanPort": self.lan_port,
             "guardPorts": self.guards.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "guardOwners": self.guards.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
             "cagePorts": self.cages.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "cageContainers": self.cages.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-            "probePort": self.probe.as_ref().map(|(p, _)| *p), "probeExe": self.probe.as_ref().map(|(_, e)| e.as_str()) })
+            "probePort": self.probe.as_ref().map(|(p, _)| *p), "probeExe": self.probe.as_ref().map(|(_, e)| e.as_str()),
+            "appCages": self.app_cages })
     }
 
     /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN. A v1 record
-    /// (one guarded port) and a v2 record (no process binding) are still understood; anything
-    /// else restores no guard at all, and the caller additionally drops the loopback permit for
-    /// a record it does not recognise.
+    /// (one guarded port), v2 (no process binding) and v3 (without desktop app cages) are still
+    /// understood; anything else restores no guard at all, and the caller additionally drops the
+    /// loopback permit for a record it does not recognise.
     pub fn from_json(v: &Value) -> Marker {
         let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).filter(usable_tun_net).collect();
         let port = |p: &Value| p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
         let version = v["v"].as_u64();
         let guards = match version {
-            Some(MARKER_VERSION) | Some(2) => {
+            Some(MARKER_VERSION) | Some(3) | Some(2) => {
                 let (ports, owners) = (v["guardPorts"].as_array(), v["guardOwners"].as_array());
                 match (ports, owners) {
                     // 系统代理 + 每个笼 + 探活入口；再多出来的记录不可信，按"认不出来"处理。
@@ -673,9 +719,9 @@ impl Marker {
                 .collect(),
             _ => Vec::new(),
         };
-        // 绑定记录只认 v3：容器名必须是我们自己的命名空间，路径必须是绝对路径。
+        // 绑定记录从 v3 起支持：容器名必须是我们自己的命名空间，路径必须是绝对路径。
         let cages = match version {
-            Some(MARKER_VERSION) => {
+            Some(MARKER_VERSION) | Some(3) => {
                 let (ports, names) = (v["cagePorts"].as_array(), v["cageContainers"].as_array());
                 match (ports, names) {
                     (Some(ports), Some(names))
@@ -698,7 +744,7 @@ impl Marker {
             _ => Vec::new(),
         };
         let probe = match version {
-            Some(MARKER_VERSION) => {
+            Some(MARKER_VERSION) | Some(3) => {
                 let exe = v["probeExe"].as_str().filter(|e| {
                     let p = Path::new(e);
                     p.is_absolute() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir))
@@ -710,7 +756,21 @@ impl Marker {
             }
             _ => None,
         };
-        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards, cages, probe }
+        let mut app_cages: Vec<String> = match version {
+            Some(MARKER_VERSION) => v["appCages"]
+                .as_array()
+                .filter(|a| a.len() <= ofvpn_core::cage::MAX_CAGES)
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str())
+                .filter(|p| ofvpn_core::cage::valid_app_path(p))
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        app_cages.sort();
+        app_cages.dedup();
+        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards, cages, probe, app_cages }
     }
 }
 
@@ -1189,6 +1249,15 @@ mod tests {
         let bound: BTreeSet<String> = ["claude".to_string()].into_iter().collect();
         let mut plan = plan_for(&cfg, Path::new("sing-box.exe"));
         plan.rules.extend(guards(&cfg, sid, &bound, Some(exe)));
+        let desktop_exe = if cfg!(windows) {
+            Path::new(r"C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe")
+        } else {
+            Path::new("/opt/cursor/cursor")
+        };
+        plan.rules.extend(desktop_app_guard(desktop_exe, &tun_nets(&cfg)));
+        let marker = Marker::of(&plan);
+        assert_eq!(marker.app_cages, vec![desktop_exe.to_string_lossy().into_owned()]);
+        assert_eq!(Marker::from_json(&marker.to_json()), marker);
         for r in &plan.rules {
             assert!(
                 r.weight <= MAX_WFP_WEIGHT,

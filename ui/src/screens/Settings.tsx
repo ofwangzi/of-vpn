@@ -1,6 +1,5 @@
 import { useState, type ReactNode } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
-import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
 import type { LanguageMode, ThemeMode } from '../backend';
 import { trBackendText, trCityLabel } from '../i18n';
@@ -194,22 +193,14 @@ function UpdateSectionRows() {
 export default function Settings() {
   const {
     t, themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes,
-    uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, langMode, setLanguage, locale, tr, rCtrl, autostart, setAutostart, autoConnectOnStart, setAutoConnectOnStart, lastConnectedLine, toast,
-    resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings,
+    uiStyle, setUiStyle, reducedTransparency, setReducedTransparency, langMode, setLanguage, locale, tr, rCtrl, autostart, setAutostart, autoConnectOnStart, setAutoConnectOnStart, lastConnectedLine, toast,
+    resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings, askConfirm,
   } = useApp();
   const categories: { id: SettingsSection; label: string; hint: string }[] = [
     { id: 'general', label: tr('settings.catGeneral'), hint: tr('settings.catGeneralHint') },
     { id: 'network', label: tr('settings.catNetwork'), hint: tr('settings.catNetworkHint') },
     { id: 'advanced', label: tr('settings.catAdvanced'), hint: tr('settings.catAdvancedHint') },
   ];
-  const hb = {
-    holdTime: 1400, releaseTime: 180, pressScale: 0.98, wave: false, glow: false, size: 'sm' as const,
-    radius: win11 ? rCtrl : 9999,
-    fillDirection: 'right' as const, resetAfter: 1200,
-    backgroundColor: t.bg,
-    className: '',
-    fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
-  };
   const current = categories.find(c => c.id === settingsSection) ?? categories[0];
   const themeHint = themeMode === 'auto'
     ? (themeSchedule.mode === 'sun'
@@ -388,12 +379,17 @@ export default function Settings() {
           </Section>
           <Section title={tr('settings.resetTitle')} hint={tr('settings.resetHint')}>
             <Row label={tr('settings.resetConfigLabel')} hint={tr('settings.resetConfigHint')}>
-              <HoldButton {...hb} doneLabel={tr('settings.resetConfigDone')} ariaLabel={tr('settings.resetConfigLabel')} holdHint={tr('settings.resetConfigHoldHint')}
-                onHold={async () => { if (await resetConfig()) toast({ title: tr('settings.resetConfigToast'), description: tr('settings.resetConfigToastDesc'), tone: 'warn' }); }}>{tr('settings.resetConfigLabel')}</HoldButton>
+              <button type="button" className="btn" data-testid="reset-preferences" onClick={async () => {
+                const title = tr('settings.resetConfigLabel');
+                if (!await askConfirm(tr('settings.resetConfigHint'), title, { title, danger: true })) return;
+                if (await resetConfig()) toast({ title: tr('settings.resetConfigToast'), description: tr('settings.resetConfigToastDesc'), tone: 'warn' });
+              }}>{tr('settings.resetConfigLabel')}</button>
             </Row>
             <Row label={tr('settings.clearDataLabel')} hint={<span className="text-[var(--bad)]">{tr('settings.clearDataHint')}</span>}>
-              <HoldButton {...hb} doneLabel={tr('settings.clearDataDone')} ariaLabel={tr('settings.clearDataLabel')} holdHint={tr('settings.clearDataHoldHint')}
-                onHold={async () => { if (await clearLocalData()) toast({ title: tr('settings.clearDataToast'), description: tr('settings.clearDataToastDesc'), tone: 'warn' }); }}>{tr('settings.clearDataBtn')}</HoldButton>
+              <button type="button" className="btn-danger" data-testid="clear-local-data" onClick={async () => {
+                if (!await askConfirm(tr('settings.clearDataHint'), tr('settings.clearDataBtn'), { title: tr('settings.clearDataLabel'), danger: true })) return;
+                if (await clearLocalData()) toast({ title: tr('settings.clearDataToast'), description: tr('settings.clearDataToastDesc'), tone: 'warn' });
+              }}>{tr('settings.clearDataBtn')}</button>
             </Row>
           </Section>
         </>}

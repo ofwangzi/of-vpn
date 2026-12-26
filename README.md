@@ -92,7 +92,7 @@ crates/
   ofvpn-core/      Subscription parser, sing-box config generator, CF speedtest, kill-switch audit, secrets
   ofvpn-client/    Headless client controller: sources, failover monitor, updater, scheduler, IPC client
   ofvpn-service/   Windows LocalSystem service supervising sing-box.exe and WFP firewall rules
-  ofvpn-cli/       Developer CLI for parsing, config generation, and local testing (not shipped)
+  ofvpn-cli/       ofvpn-dev for local testing, ofvpn-run for verified Cage CLI sessions
 src-tauri/         Tauri v2 desktop shell: IPC commands, tray, native chrome, capabilities, NSIS hooks
 ui/                React 19 + TypeScript + Tailwind CSS v4 frontend (production Tauri + mock backend)
 scripts/           Pinned asset fetcher (SHA-256 verified), config validator, version sync, update signer

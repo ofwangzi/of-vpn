@@ -98,7 +98,9 @@ jobs:
           # Statically link the MSVC C runtime so clean Windows machines without
           # VC++ 2015-2022 Redistributable can start ofvpn-service.exe (avoids 0xC0000135).
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release -p ofvpn-service --target x86_64-pc-windows-msvc
+        run: |
+          cargo build --release -p ofvpn-service --target x86_64-pc-windows-msvc
+          cargo build --release -p ofvpn-cli --bin ofvpn-run --target x86_64-pc-windows-msvc
 
       - name: Stage bundle resources
         shell: bash
@@ -110,6 +112,8 @@ jobs:
           cp -f target/x86_64-pc-windows-msvc/release/ofvpn-service.exe "$dest/ofvpn-service.exe"
           cp -f assets/rules/geosite-cn.srs assets/rules/geoip-cn.srs "$dest/rules/"
           test -s "$dest/sing-box.exe"
+          cp -f target/x86_64-pc-windows-msvc/release/ofvpn-run.exe "$dest/ofvpn-run.exe"
+          test -s "$dest/ofvpn-run.exe"
           test -s "$dest/ofvpn-service.exe"
           test -s "$dest/rules/geosite-cn.srs"
           test -s "$dest/rules/geoip-cn.srs"

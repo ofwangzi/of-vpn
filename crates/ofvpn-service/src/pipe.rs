@@ -5,7 +5,7 @@
 //! Remote clients are rejected (`PIPE_REJECT_REMOTE_CLIENTS`).
 
 use crate::conns::{Conns, CutIo};
-use crate::server::serve;
+use crate::server::serve_scoped;
 use crate::supervisor::Supervisor;
 use ofvpn_core::ipc::PIPE_NAME;
 use std::fs::File;
@@ -250,8 +250,8 @@ fn verify_process_token(proc_handle: HANDLE) -> Result<(), String> {
 /// 在 `ConnectNamedPipe` 后验证对端客户端进程：
 /// 1. 取得对端 PID 并打开只读查询句柄；
 /// 2. 拒绝 AppContainer 与低于 Medium Integrity 的进程；
-/// 3. 要求客户端可执行镜像必须精确等于受保护安装目录下的 `ofvpn.exe`。
-fn verify_pipe_client(pipe: HANDLE, install_dir: &Path) -> Result<(), String> {
+/// 3. 仅允许安装目录下的 ofvpn.exe 或 ofvpn-run.exe。后者只能查询已验证的 CLI 端口。
+fn verify_pipe_client(pipe: HANDLE, install_dir: &Path) -> Result<bool, String> {
     let mut pid: u32 = 0;
     // SAFETY: `pipe` 是已连接的命名管道句柄。
     if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 || pid == 0 {
@@ -265,10 +265,13 @@ fn verify_pipe_client(pipe: HANDLE, install_dir: &Path) -> Result<(), String> {
     let proc_handle = OwnedHandle(raw_proc);
     verify_process_token(proc_handle.0)?;
     let image = query_process_image(proc_handle.0)?;
+    if normalize_win_path(&image) == normalize_win_path(&install_dir.join("ofvpn-run.exe")) {
+        return Ok(true);
+    }
     if !matches_allowed_client(&image, install_dir) {
         return Err(format!("unexpected client image: {}", image.display()));
     }
-    Ok(())
+    Ok(false)
 }
 
 /// A pipe name stays alive while any instance of it is open, and its DACL belongs to the name and
@@ -487,7 +490,9 @@ pub fn serve_pipe(
             unsafe { CloseHandle(h) };
             continue;
         }
-        if let Err(why) = verify_pipe_client(h, &install_dir) {
+        let runner = match verify_pipe_client(h, &install_dir) {
+            Ok(runner) => runner,
+            Err(why) => {
             log::warn!("pipe: rejected unauthorized client connection: {why}");
             // SAFETY: `h` 为已连接命名管道句柄，断开并释放后不再服务该连接。
             unsafe {
@@ -495,7 +500,8 @@ pub fn serve_pipe(
                 CloseHandle(h);
             }
             continue;
-        }
+            }
+        };
         // SAFETY: h is a valid, owned pipe handle; File takes ownership and closes it.
         let file = unsafe { File::from_raw_handle(h as _) };
         let sup = sup.clone();
@@ -505,7 +511,7 @@ pub fn serve_pipe(
             if let Ok(w) = file.try_clone() {
                 let mut r = BufReader::new(CutIo::new(file, cut.clone()));
                 let mut w = CutIo::new(w, cut);
-                serve(&sup, &mut r, &mut w);
+                serve_scoped(&sup, &mut r, &mut w, runner);
             } // both pipe handles are closed here, before the connection is unregistered
             mine.remove(id);
         });

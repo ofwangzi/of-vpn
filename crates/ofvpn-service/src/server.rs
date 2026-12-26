@@ -7,9 +7,21 @@ use std::io::{BufRead, Write};
 pub fn handle(sup: &Supervisor, req: Request) -> Response {
     match req {
         Request::Ping => Response::Pong { service_version: env!("CARGO_PKG_VERSION").into() },
+        Request::CageLease { id, session, phase } => {
+            if sup.cage_lease(id, session, phase) { Response::CageAck }
+            else { Response::Error { message: "stale or invalid cage lease".into() } }
+        }
+        Request::ProbeReady { session, id, port } => {
+            if sup.probe_ready(session, id.as_deref(), port) { Response::CageAck }
+            else { Response::Error { message: "unverified probe listener".into() } }
+        }
+        Request::CagePort { id } => match sup.cage_cli_port(&id) {
+            Some(port) => Response::CagePort { port },
+            None => Response::Error { message: "no verified CLI session".into() },
+        },
         Request::Status => Response::Status(sup.status()),
-        Request::Start { config, allow_lan, bound_cages, client_exe } => {
-            match sup.start(config, allow_lan, crate::supervisor::Binding { bound_cages, client_exe }) {
+        Request::Start { config, allow_lan, bound_cages, client_exe, app_cages } => {
+            match sup.start(config, allow_lan, crate::supervisor::Binding { bound_cages, client_exe, app_cages }) {
                 Ok(st) => Response::Status(st),
                 Err(message) => Response::Error { message },
             }
@@ -31,8 +43,14 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
 
 /// Serves one connection: request/response lines until EOF or a malformed message.
 pub fn serve(sup: &Supervisor, reader: &mut impl BufRead, writer: &mut impl Write) {
+    serve_scoped(sup, reader, writer, false)
+}
+
+pub(crate) fn serve_scoped(sup: &Supervisor, reader: &mut impl BufRead, writer: &mut impl Write, runner: bool) {
     loop {
         let resp = match read_message::<Request>(reader) {
+            Ok(Some(ref req)) if runner && !matches!(req, Request::CagePort { .. }) =>
+                Response::Error { message: "read-only CLI endpoint".into() },
             Ok(Some(req)) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(sup, req))) {
                 Ok(r) => r,
                 Err(_) => {
@@ -75,6 +93,31 @@ pub fn serve_unix(path: &std::path::Path, sup: Supervisor) -> std::io::Result<()
 mod tests {
     use super::*;
     use crate::supervisor::SupervisorConfig;
+
+    #[test]
+    fn cage_runner_is_read_only_for_every_message() {
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: "/nonexistent".into(), expected_sha256: "00".repeat(32),
+            work_dir: std::env::temp_dir(), max_restarts: 0, rules_dir: std::env::temp_dir(),
+            rule_sha256: vec![], protected_dir: None, owner_sid: None,
+        });
+        let mut input = Vec::new();
+        for request in [
+            Request::CagePort { id: "primary".into() }, Request::Status,
+            Request::CageLease {
+                id: "primary".into(),
+                session: ofvpn_core::ipc::CoreSession::new(1),
+                phase: ofvpn_core::ipc::CagePhase::Opening,
+            },
+            Request::ProbeReady { session: ofvpn_core::ipc::CoreSession::new(1), id: None, port: 24000 },
+            Request::Stop,
+        ] { input.extend(encode(&request).unwrap()); }
+        let mut out = Vec::new();
+        serve_scoped(&sup, &mut &input[..], &mut out, true);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("read-only CLI endpoint").count(), 4);
+        assert_eq!(text.matches("no verified CLI session").count(), 1);
+    }
 
     #[test]
     fn ping_status_and_garbage() {

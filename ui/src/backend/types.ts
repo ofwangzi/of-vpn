@@ -13,6 +13,8 @@ export interface UiNode {
   /** Hysteria2 Brutal bandwidth key (own Hysteria2 lines only) */
   hy2BandwidthKey?: string | null;
   geo: [number, number]; src: string; insecure: boolean; skipped: boolean; skipReason: string | null;
+  /** 不属于当前入口池，仍可用作链式出口。 */
+  entryExcluded: boolean;
   /** 真实订阅源 id（多个自建 VPS 来源时用于精确筛选）；旧后端可能缺省 */
   sourceId?: string;
 }
@@ -40,6 +42,7 @@ export interface UiConn {
   process: string; processPath: string; chain: string; rule: string;
   up: number; down: number; age: number;
   cageId?: string | null;
+  cageRouteId?: string | null;
   intel?: TrafficIntel;
 }
 /** Tail of the service log (mirrors ofvpn_client::ctl::UiLog). The client cannot read
@@ -121,22 +124,80 @@ export interface Hy2Bandwidth { upMbps: number; downMbps: number }
 export interface ThemeSchedule { mode: 'custom' | 'sun'; darkStart: string; darkEnd: string; lat: number | null; lon: number | null; city: string | null }
 export type ThemeMode = 'system' | 'light' | 'dark' | 'auto';
 export type LanguageMode = 'system' | 'zh-CN' | 'en';
+export type CageMode = 'browser' | 'desktopApp' | 'cli';
+export interface PinnedRegion {
+  countryCode: string;
+  city: string;
+  timezone: string;
+  org: string;
+}
 /** 严格出口笼（mirrors ofvpn_core::cage::Cage）。`egress`: `{ node: '<线路名>' }` 或 `"ispExit"`。 */
 export interface Cage {
   id: string; preset: string | null; enabled: boolean;
   egress: { node: string } | 'ispExit';
   /** 钉定的唯一出口 IP；null = 还没钉（首次探活通过时自动钉定） */
   pinnedIp: string | null;
-  /** 进程级绑定：只有跑在本笼 AppContainer 里的进程能连笼口；关掉就退回"同用户任意进程可达" */
+  /** 进程级绑定：浏览器模式绑定 AppContainer；桌面应用模式仅锁网络出站；CLI 模式关闭以便本机终端接入 */
   processBound: boolean;
+  mode?: CageMode;
+  appPath?: string | null;
+  alignEnv?: boolean;
+  pinnedRegion?: PinnedRegion | null;
 }
 /** 笼的运行期状态（mirrors ofvpn_client::ctl::UiCage）。 */
 export interface UiCage {
+  runnerPath?: string | null;
   id: string; port: number | null;
-  state: 'blocked' | 'open' | 'tripped' | 'unavailable' | string;
+  state: 'blocked' | 'open' | 'closing' | 'tripped' | 'unavailable' | string;
   reasonCode: string; exitIp: string | null; pinnedIp: string | null; egress: string | null; checkedAt: number | null;
   observedHosts?: number;
   unknownHosts?: number;
+  mode?: CageMode;
+  appPath?: string | null;
+  alignEnv?: boolean;
+  pinnedRegion?: PinnedRegion | null;
+}
+export interface ExitProfile {
+  ip: string;
+  countryCode: string;
+  countryName: string;
+  city: string;
+  timezone: string;
+  asn: string;
+  org: string;
+  ipType: 'residential' | 'hosting' | 'unknown' | string;
+  source: string;
+}
+export interface PlatformProbe {
+  id: string;
+  name: string;
+  url: string;
+  status: 'ok' | 'challenge' | 'blocked' | 'error' | string;
+  httpStatus: number | null;
+  latencyMs: number | null;
+  detailCode: string;
+}
+export interface EnvCheckItem {
+  id: string;
+  status: 'ok' | 'warn' | 'bad' | 'unknown' | string;
+  detailCode: string;
+  params: Record<string, string>;
+}
+export interface EnvCheckReport {
+  target: string;
+  checkedAt: number;
+  overall: 'good' | 'warn' | 'risk' | string;
+  httpCoverage: number;
+  exit: ExitProfile | null;
+  platforms: PlatformProbe[];
+  items: EnvCheckItem[];
+}
+export interface DetectedDesktopApp {
+  id: string;
+  name: string;
+  preset: string;
+  recommendedMode: CageMode;
+  path: string;
 }
 /** 笼内单条主机观测记录（mirrors ofvpn_client::ctl::UiObservedHost）。 */
 export interface UiObservedHost {
@@ -222,6 +283,7 @@ export interface ExportReport { path: string; bytes: number; sources: number; pr
 export interface ImportReport { sources: number; profiles: number; restoredSecrets: number; missingUrls: number }
 export interface AppState {
   conn: Conn; since: number | null; selected: string | null; active: string | null; exitIp: string | null;
+  connectionEpoch: number;
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
   cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
   settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;
@@ -315,6 +377,11 @@ export interface Api {
   ackCageHost(id: string, host: string): Promise<void>;
   /** 清空指定笼本次会话的内存观测记录。 */
   clearCageTelemetry(id: string): Promise<void>;
+  /** 主动运行 AI 环境与出口纯净度体检（target = 'main' 或隔离环境 id）。 */
+  runEnvCheck(target: string): Promise<EnvCheckReport>;
+  /** 扫描本机已安装的常见桌面 Agent / AI IDE。 */
+  pickDesktopApp(): Promise<string | null>;
+  detectDesktopAgents(): Promise<DetectedDesktopApp[]>;
   /** 配置方案: snapshot the current setup; `id` overwrites that profile (更新) */
   saveProfile(name: string, id?: string | null): Promise<void>;
   applyProfile(id: string): Promise<void>;

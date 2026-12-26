@@ -1,5 +1,8 @@
 // UI view models. In the app they are derived from the backend AppState (see store.tsx);
 // there are no built-in nodes, tokens or addresses here. Mock data lives in backend/mock.ts.
+import type { UiNode } from './backend/types.ts';
+import { trBackendText, type Locale } from './i18n/index.ts';
+
 export type Group = string;
 /** display order of our own node groups */
 export const GROUPS: Group[] = ['CF WS', 'CF gRPC', 'Hysteria2', 'REALITY'];
@@ -24,6 +27,27 @@ export interface ExtNode {
   delayTestFailed?: boolean; delayTestReason?: 'google' | 'line' | null; delayFallbackMs?: number | null; optimizedIndex?: number | null; optimizedBase?: string | null; optimizedIp?: string | null; insecure?: boolean; skipped?: boolean; skipReason?: string | null;
   /** 真实订阅源 id */
   sourceId?: string;
+}
+
+/** 入口选线、测速使用同一个可用性判断。出口选择只看线路本身是否可用。 */
+export function lineChoices(lines: readonly UiNode[], locale: Locale) {
+  const nodes: Node[] = [];
+  const extNodes: ExtNode[] = [];
+  const exitNodes: UiNode[] = [];
+  for (const line of lines) {
+    const reason = line.skipped ? line.skipReason : line.entryExcluded ? '这条线路不在当前链式代理的入口范围内' : null;
+    const entry = {
+      ...line, sourceId: line.sourceId ?? line.src, exit: '—',
+      skipped: line.skipped || line.entryExcluded,
+      skipReason: reason ? trBackendText(reason, locale) : null,
+    };
+    if (line.src === 'own') nodes.push(entry);
+    else {
+      extNodes.push(entry);
+      if (!line.skipped) exitNodes.push(line);
+    }
+  }
+  return { nodes, extNodes, exitNodes };
 }
 
 /** own node groups in display order (known groups first, then any others present) */

@@ -1,12 +1,13 @@
-//! ofvpn — manual-testing CLI for ofvpn-core. Not shipped to end users.
+//! ofvpn-dev — manual-testing CLI for ofvpn-core. Not shipped to end users.
 //!
 //! Usage:
-//!   ofvpn parse <sub-file>
-//!   ofvpn gen <sub-file> [-o config.json] [--core 1.14.4] [--rules DIR] [--cf-ips a,b] [--cf auto|none|name1,name2] [--store secrets.json] [--fake-pin IP]
-//!   ofvpn fetch --store secrets.json [-o sub.txt]      (URL read from store key subscription_url)
-//!   ofvpn speedtest [--samples 200] [--top 5] [--ranges file]
-//!   ofvpn upload --base https://host --ips a,b --store secrets.json   (key from store key upload_key)
-//!   ofvpn set-secret --store secrets.json <key>         (value read from stdin, never echoed)
+//!   ofvpn-dev parse <sub-file>
+//!   ofvpn-dev gen <sub-file> [-o config.json] [--core 1.14.4] [--rules DIR] [--cf-ips a,b] [--cf auto|none|name1,name2] [--store secrets.json] [--fake-pin IP]
+//!   ofvpn-dev fetch --store secrets.json [-o sub.txt]      (URL read from store key subscription_url)
+//!   ofvpn-dev speedtest [--samples 200] [--top 5] [--ranges file]
+//!   ofvpn-dev upload --base https://host --ips a,b --store secrets.json   (key from store key upload_key)
+//!   ofvpn-dev set-secret --store secrets.json <key>         (value read from stdin, never echoed)
+//! Cage commands use the separately installed ofvpn-run helper.
 
 use ofvpn_core::cfip::{self, CfSelection, SpeedtestOptions};
 use ofvpn_core::secrets::{keys, FileStore, Secret, SecretStore};
@@ -166,9 +167,16 @@ fn run(raw: &[String]) -> Result<(), String> {
             store(&a)?.set(k, &Secret::new(v.trim())).map_err(e)?;
             println!("stored {k}");
         }
+        "run" => return Err("Use the installed ofvpn-run helper for a verified CLI session".into()),
         _ => {
-            println!("ofvpn parse|gen|fetch|speedtest|upload|set-secret (see src/main.rs header)");
+            println!("ofvpn-dev parse|gen|fetch|speedtest|upload|set-secret (see src/main.rs header)");
         }
     }
     Ok(())
+}
+
+#[test]
+fn developer_binary_has_no_cage_launcher() {
+    let args = ["run", "work", "--", "test-program"].map(String::from);
+    assert!(run(&args).unwrap_err().contains("ofvpn-run"));
 }

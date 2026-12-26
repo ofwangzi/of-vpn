@@ -1,6 +1,5 @@
 ﻿import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { StyleSwitch } from './fluent';
-import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
 import { demo, type Preview } from '../backend';
 import { downCopy, userMsg } from '../copy';
@@ -148,17 +147,11 @@ function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
 }
 
 export function SourceCard({ s }: { s: Source }) {
-  const { t, rCtrl, win11, patchSource, removeSource, refreshSource, toast, askConfirm, locale, tr } = useApp();
+  const { patchSource, removeSource, refreshSource, toast, askConfirm, locale, tr } = useApp();
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const detailsId = `source-details-${s.id}`;
-  const hb = {
-    holdTime: 1400, releaseTime: 180, pressScale: 0.98, wave: false, glow: false,
-    size: 'sm' as const, radius: win11 ? rCtrl : 9999, fillDirection: 'right' as const, resetAfter: 1200,
-    backgroundColor: t.bg, className: '',
-    fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
-  };
   return (
     <div className="card" data-testid="source-card" data-source-id={s.id}>
       <div className="flex items-center gap-3 px-4">
@@ -225,9 +218,10 @@ export function SourceCard({ s }: { s: Source }) {
                 {tr('subs.deleteHint', { name: s.name })}
               </div>
               <span className="shrink-0">
-                <HoldButton {...hb} doneLabel={tr('common.deleted')} ariaLabel={tr('subs.deleteAria', { name: s.name })} holdHint={tr('subs.deleteHoldHint')} onHold={async () => {
+                <button type="button" className="btn-danger" data-testid="delete-subscription" aria-label={tr('subs.deleteAria', { name: s.name })} onClick={async () => {
+                  if (!await askConfirm(tr('subs.deleteHint', { name: s.name }), tr('subs.deleteBtn'), { title: tr('subs.deleteAria', { name: s.name }), danger: true })) return;
                   if (await removeSource(s.id)) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
-                }}>{tr('subs.deleteBtn')}</HoldButton>
+                }}>{tr('subs.deleteBtn')}</button>
               </span>
             </div>
           </div>

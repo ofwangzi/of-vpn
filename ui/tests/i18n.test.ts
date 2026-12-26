@@ -188,3 +188,21 @@ test('crates/ofvpn-core/src/user_error.rs 全部稳定错误码在 ERROR_CODE_EN
   assert.equal(trErrorCode('TEST_BUSY', 'en'), 'A speed test is already running. Wait for it to finish or cancel it first.');
   assert.equal(trErrorCode('NODE_UNAVAILABLE', 'en'), 'This line is unavailable or no longer exists. Refresh your line list.');
 });
+
+test('连接体检、链式入口与出口密码的错误码和中文提示使用相同英文译文', () => {
+  for (const [code, message] of [
+    ['PROBE_FAILED', '连接体检失败，请稍后重试'],
+    ['ISP_ENTRY_EXCLUDED', '这条线路不在当前链式代理的入口范围内'],
+    ['ISP_PASSWORD_READ_FAILED', '无法读取固定出口密码，请重新保存密码后重试'],
+    ['ISP_AUTH_FAILED', '固定出口拒绝了 SOCKS5 认证，请核对用户名和密码'],
+    ['ISP_ROUTE_FAILED', '固定出口连接异常，请检查入口线路和出口服务'],
+  ]) {
+    assert.equal(trBackendText(message, 'zh-CN'), message);
+    assert.equal(trBackendText(message, 'en'), trErrorCode(code, 'en'));
+  }
+  assert.equal(
+    trBackendText('内核暂不支持该证书指纹、不在链式代理入口范围内', 'en'),
+    'Certificate fingerprint unsupported by the current core, Outside the proxy chain’s entry scope',
+  );
+  assert.equal(trBackendText('固定出口只能走自己的线路', 'en'), 'Excluded by Fixed Exit entry scope');
+});

@@ -1,13 +1,13 @@
-﻿<#
+<#
 .SYNOPSIS
     ofVPN 应用出口隔离（Cages）Windows Sandbox 实机对抗验收脚本。
 
 .DESCRIPTION
     提供两种模式，严格隔离宿主机与沙箱边界：
-    1. -LaunchSandbox（宿主机运行，纯只读）：
+    1. -LaunchSandbox（宿主机准备测试输入）：
        - 校验本地已存在 ofvpn-service.exe、bin/sing-box.exe、assets/rules/*.srs；
        - 运行 `node scripts/check-configs.mjs` 生成并校验真实 sing-box 配置夹具；
-       - 生成临时 `.wsb`（以只读方式映射仓库，仅映射 `target\sandbox-verify` 回传报告）；
+       - 生成临时 `.wsb`（仅映射只读测试输入和独立的报告目录）；
        - 启动 Windows Sandbox，沙箱登录后自动运行全部内核级对抗验收并回传报告。
 
     2. -InsideSandbox（仅允许在 Windows Sandbox 内以管理员身份运行）：
@@ -17,7 +17,7 @@
          T1 仅系统代理模式 + 进程级绑定：WFP 过滤器 XML 与 Write-Ahead 注册表核验
          T2 同用户普通进程对抗：主代理/未绑定笼放行，已绑定笼口/探活口拒绝，安装目录客户端镜像放行探活口
          T3 真实 AppContainer（ofvpn.cage.claude）进程对抗：仅允许自身笼口（w=15），4 路越狱（主代理、未绑定笼、本机监听、直连公网/DNS 53）全部被 WFP 硬拦截（w=14）
-         T4 TUN 全隧道 + 服务强杀崩溃恢复：持久化 WFP、protect.json v3 与 SCM 自动拉起接管
+         T4 TUN 全隧道 + 服务强杀崩溃恢复：持久化 WFP、protect.json v4、SCM 恢复和桌面回环限制
          T5 显式 Stop + 卸载零残留：WFP 过滤器归零、AppContainer 环回豁免归零且保留第三方条目、注册表键清除、DeleteAppContainerProfile 清理完成
 
 .EXAMPLE
@@ -59,13 +59,20 @@ if ($LaunchSandbox -and $InsideSandbox) {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 模式 A：宿主机准备与启动 Windows Sandbox（只读仓库，绝不触碰宿主机服务/WFP）
+# 模式 A：宿主机准备与启动 Windows Sandbox（只读测试输入，绝不触碰宿主机服务/WFP）
 # ─────────────────────────────────────────────────────────────────────────────
 if ($LaunchSandbox) {
     $root = if ($RepoDir) { (Resolve-Path $RepoDir).Path } else { (Resolve-Path (Join-Path $PSScriptRoot "..")).Path }
     $outHost = if ($OutputDir) { $OutputDir } else { Join-Path $root "target\sandbox-verify" }
-    $fixturesHost = Join-Path $outHost "fixtures"
-    New-Item -ItemType Directory -Force -Path $fixturesHost | Out-Null
+    New-Item -ItemType Directory -Force -Path $outHost | Out-Null
+    $outHost = (Resolve-Path -LiteralPath $outHost).Path
+    $run = Join-Path $outHost ("run-" + [guid]::NewGuid().ToString("N"))
+    $guestRoot = Join-Path $run "guest-readonly"
+    $guestResults = Join-Path $run "guest-results"
+    $fixturesHost = Join-Path $guestRoot "fixtures"
+    foreach ($folder in @($fixturesHost, $guestResults, "$guestRoot\bin", "$guestRoot\assets\rules", "$guestRoot\scripts")) {
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    }
 
     # 1. 确保沙箱运行的是当前工作区最新编译、且静态链接 CRT 的 ofvpn-service.exe
     #    （纯净 Windows Sandbox 未预装 VC++ Redistributable，动态链接 vcruntime140.dll 会报 0xC0000135）
@@ -88,7 +95,7 @@ if ($LaunchSandbox) {
             Pop-Location
         }
     }
-    $serviceRel = $serviceBin.Substring($root.Length).TrimStart('\', '/')
+    $serviceRel = "bin\ofvpn-service.exe"
     $singBoxBin = Join-Path $root "bin\sing-box.exe"
     $geositeSrs = Join-Path $root "assets\rules\geosite-cn.srs"
     $geoipSrs = Join-Path $root "assets\rules\geoip-cn.srs"
@@ -115,7 +122,7 @@ if ($LaunchSandbox) {
         throw "未能从 check-configs.mjs 输出解析 Fixtures 目录。"
     }
     $genDir = $Matches[1].Trim()
-    foreach ($name in @("cage-proxy-multi.json", "cage-blocked.json")) {
+    foreach ($name in @("cage-proxy-multi.json", "cage-blocked.json", "cage-desktop-app.json")) {
         $src = Join-Path $genDir $name
         if (-not (Test-Path -LiteralPath $src)) {
             throw "未在 $genDir 找到预期夹具 $name"
@@ -125,31 +132,41 @@ if ($LaunchSandbox) {
     # 把选定的 ofvpn-service.exe 相对路径写进元数据文件，方便沙箱直接定位
     @{
         serviceRel = $serviceRel
+        serviceSha256 = (Get-FileHash -LiteralPath $serviceBin).Hash
+        coreSha256 = (Get-FileHash -LiteralPath $singBoxBin).Hash
+        scriptSha256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash
         preparedAt = (Get-Date).ToString("o")
         networking = [bool]$EnableSandboxNetworking
     } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $fixturesHost "meta.json")
 
-    # 3. 生成 .wsb 配置文件（仓库只读映射，仅 target\sandbox-verify 可写回传）
+    # 每次只映射本次需要的输入。夹具、服务和脚本不与可写回传目录混用。
+    Copy-Item -LiteralPath $serviceBin -Destination (Join-Path $guestRoot $serviceRel)
+    Copy-Item -LiteralPath $singBoxBin -Destination (Join-Path $guestRoot "bin\sing-box.exe")
+    Copy-Item -LiteralPath $geositeSrs, $geoipSrs -Destination (Join-Path $guestRoot "assets\rules")
+    Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $guestRoot "scripts\verify-cage-sandbox.ps1")
+    $sourceXml = [System.Security.SecurityElement]::Escape($guestRoot)
+    $resultXml = [System.Security.SecurityElement]::Escape($guestResults)
     $networkingTag = if ($EnableSandboxNetworking) { "Enable" } else { "Disable" }
-    $wsbPath = Join-Path $outHost "ofvpn-cage-verify.wsb"
+    $wsbPath = Join-Path $run "ofvpn-cage-verify.wsb"
     $wsbXml = @"
 <Configuration>
   <VGpu>Disable</VGpu>
   <Networking>$networkingTag</Networking>
+  <ClipboardRedirection>Disable</ClipboardRedirection>
   <MappedFolders>
     <MappedFolder>
-      <HostFolder>$root</HostFolder>
+      <HostFolder>$sourceXml</HostFolder>
       <SandboxFolder>C:\ofvpn-repo</SandboxFolder>
       <ReadOnly>true</ReadOnly>
     </MappedFolder>
     <MappedFolder>
-      <HostFolder>$outHost</HostFolder>
+      <HostFolder>$resultXml</HostFolder>
       <SandboxFolder>C:\ofvpn-out</SandboxFolder>
       <ReadOnly>false</ReadOnly>
     </MappedFolder>
   </MappedFolders>
   <LogonCommand>
-    <Command>powershell.exe -NoExit -ExecutionPolicy Bypass -File C:\ofvpn-repo\scripts\verify-cage-sandbox.ps1 -InsideSandbox -RepoDir C:\ofvpn-repo -OutputDir C:\ofvpn-out</Command>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-Content -LiteralPath C:\ofvpn-out\guest-start.txt -Value started; &amp; C:\ofvpn-repo\scripts\verify-cage-sandbox.ps1 -InsideSandbox -RepoDir C:\ofvpn-repo -OutputDir C:\ofvpn-out"</Command>
   </LogonCommand>
 </Configuration>
 "@
@@ -157,7 +174,7 @@ if ($LaunchSandbox) {
 
     Write-Host "[就绪] 已生成沙箱配置：$wsbPath" -ForegroundColor Green
     Write-Host "       服务程序：       $serviceRel"
-    Write-Host "       报告回传目录：   $outHost"
+    Write-Host "       报告回传目录：   $guestResults"
     if ($PrepareOnly) {
         Write-Host "[提示] 已启用 -PrepareOnly，未自动启动 Windows Sandbox。可双击或运行该 .wsb 文件执行验收。" -ForegroundColor Yellow
         exit 0
@@ -167,8 +184,8 @@ if ($LaunchSandbox) {
     if (-not (Test-Path -LiteralPath $wsbExe)) {
         throw "当前系统未启用 Windows Sandbox（未找到 $wsbExe）。请在「启用或关闭 Windows 功能」中勾选 Windows Sandbox 后重试，或使用 -PrepareOnly 在测试 VM 中手动运行。"
     }
-    Write-Host "[启动] 正在拉起 Windows Sandbox，验收完成后请查看：$outHost\report.md" -ForegroundColor Cyan
-    Start-Process -FilePath $wsbExe -ArgumentList "`"$wsbPath`""
+    Write-Host "[启动] 正在拉起 Windows Sandbox，验收完成后请查看：$guestResults\report.md" -ForegroundColor Cyan
+    Start-Process -FilePath $wsbExe -WindowStyle Hidden -ArgumentList "`"$wsbPath`""
     exit 0
 }
 
@@ -200,15 +217,15 @@ function Write-Log {
 }
 
 function Record-Check {
-    param([string]$Id, [string]$Name, [bool]$Passed, [string]$Detail)
-    $status = if ($Passed) { "PASS" } else { "FAIL" }
+    param([string]$Id, [string]$Name, [bool]$Passed, [string]$Detail, [switch]$Unverified)
+    $status = if ($Unverified) { "UNVERIFIED" } elseif ($Passed) { "PASS" } else { "FAIL" }
     $results.Add([pscustomobject]@{
         Id     = $Id
         Name   = $Name
         Status = $status
         Detail = $Detail
     })
-    Write-Log ("{0} | {1} => {2} ({3})" -f $Id, $Name, $status, $Detail) $(if ($Passed) { "PASS" } else { "FAIL" })
+    Write-Log ("{0} | {1} => {2} ({3})" -f $Id, $Name, $status, $Detail) $status
 }
 
 # 编译内联 Win32 辅助类型：
@@ -604,7 +621,8 @@ function Build-StartJson {
         [string]$FixturePath,
         [string]$InstallDir,
         [string[]]$BoundCages,
-        [string]$ClientExe
+        [string]$ClientExe,
+        [string]$DesktopExe
     )
     # 保留 check-configs.mjs 验证通过的原始 JSON 结构，只重写 rule_set 路径，避免 PowerShell 5.1 ConvertTo-Json 改写数组或转义。
     $rawCfg = [System.IO.File]::ReadAllText($FixturePath, [System.Text.Encoding]::UTF8)
@@ -612,10 +630,17 @@ function Build-StartJson {
     $geoip = ((Join-Path $InstallDir "rules\geoip-cn.srs") | ConvertTo-Json)
     $rawCfg = [regex]::Replace($rawCfg, '"path"\s*:\s*"[^"]*geosite-cn\.srs"', '"path": ' + $geosite)
     $rawCfg = [regex]::Replace($rawCfg, '"path"\s*:\s*"[^"]*geoip-cn\.srs"', '"path": ' + $geoip)
+    $apps = "[]"
+    if ($DesktopExe) {
+        $fixtureApp = 'C:\Users\alice\AppData\Local\Programs\cursor\Cursor.exe' | ConvertTo-Json -Compress
+        if (-not $rawCfg.Contains($fixtureApp)) { throw "桌面夹具中的程序路径已改变" }
+        $rawCfg = $rawCfg.Replace($fixtureApp, ($DesktopExe | ConvertTo-Json -Compress))
+        $apps = "[" + (@{ id = "cursor"; path = $DesktopExe } | ConvertTo-Json -Compress) + "]"
+    }
     $compactCfg = ($rawCfg -replace "`r?`n", " ").Trim()
     $boundJson = "[" + (($BoundCages | ForEach-Object { $_ | ConvertTo-Json }) -join ",") + "]"
     $exeJson = $ClientExe | ConvertTo-Json
-    return "{`"op`":`"start`",`"config`":$compactCfg,`"allow_lan`":false,`"bound_cages`":$boundJson,`"client_exe`":$exeJson}"
+    return "{`"op`":`"start`",`"config`":$compactCfg,`"allow_lan`":false,`"bound_cages`":$boundJson,`"app_cages`":$apps,`"client_exe`":$exeJson}"
 }
 
 function Parse-ProbeOutput {
@@ -644,7 +669,7 @@ $dummyListener = $null
 
 try {
     Write-Log "=== 开始 ofVPN Cages Windows Sandbox 实机对抗验收 ==="
-    $fixturesDir = Join-Path $OutputDir "fixtures"
+    $fixturesDir = Join-Path $RepoDir "fixtures"
     $metaPath = Join-Path $fixturesDir "meta.json"
     if (-not (Test-Path -LiteralPath $metaPath)) {
         throw "未找到 $metaPath，请先在宿主机使用 -LaunchSandbox 准备夹具。"
@@ -656,6 +681,11 @@ try {
     $svcSrc = Join-Path $RepoDir $meta.serviceRel
     $sbSrc = Join-Path $RepoDir "bin\sing-box.exe"
     $rulesSrc = Join-Path $RepoDir "assets\rules"
+    if ((Get-FileHash -LiteralPath $svcSrc).Hash -ne $meta.serviceSha256 -or
+        (Get-FileHash -LiteralPath $sbSrc).Hash -ne $meta.coreSha256 -or
+        (Get-FileHash -LiteralPath $PSCommandPath).Hash -ne $meta.scriptSha256) {
+        throw "运行文件与准备时的记录不一致。"
+    }
 
     if (Test-Path -LiteralPath $installDir) {
         Remove-Item -Recurse -Force -LiteralPath $installDir
@@ -667,6 +697,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $rulesSrc "geoip-cn.srs") -Destination (Join-Path $installDir "rules\geoip-cn.srs") -Force
     # 将独立探针副本作为安装目录下的客户端镜像桩，用于验证命名管道与探活口 ALE_APP_ID 正/反向边界
     Copy-Item -LiteralPath $probeExe -Destination $clientExeStub -Force
+    $desktopExe = Join-Path $installDir "DesktopProbe.exe"
+    Copy-Item -LiteralPath $probeExe -Destination $desktopExe -Force
 
     # Windows Sandbox 虚拟 C:\ 卷的 Authenticated Users (S-1-5-11) 缺少 Inherit-Only 标志，
     # 会触发 ofvpn-service 严格的父目录防篡改校验。仅在一次性沙箱内将 C:\ 权限对齐至物理 Windows 基线。
@@ -747,8 +779,8 @@ try {
     $hostRes = Parse-ProbeOutput $hostOutFile
     $t2HostOk = ($hostRes["127.0.0.1:17890"] -eq "OK") -and
                 ($hostRes["127.0.0.1:24003"] -eq "OK") -and
-                ($hostRes["127.0.0.1:24001"] -ne "OK") -and
-                ($hostRes["127.0.0.1:24002"] -ne "OK") -and
+                ($hostRes["127.0.0.1:24001"] -like "SOCKET_ERR:AccessDenied*") -and
+                ($hostRes["127.0.0.1:24002"] -like "SOCKET_ERR:AccessDenied*") -and
                 ($hostRes["127.0.0.1:24999"] -eq "OK")
     Record-Check "T2.1" "普通进程：主代理/未绑定笼放行，已绑定笼口/探活口被 WFP 拦截" $t2HostOk (($hostRes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "; ")
 
@@ -756,7 +788,7 @@ try {
     $clientOutFile = Join-Path $probeWorkDir "client-stub-probe.txt"
     & $clientExeStub $clientOutFile 1500 "127.0.0.1:24002" "127.0.0.1:24001"
     $clientRes = Parse-ProbeOutput $clientOutFile
-    $t2ClientOk = ($clientRes["127.0.0.1:24002"] -eq "OK") -and ($clientRes["127.0.0.1:24001"] -ne "OK")
+    $t2ClientOk = ($clientRes["127.0.0.1:24002"] -eq "OK") -and ($clientRes["127.0.0.1:24001"] -like "SOCKET_ERR:AccessDenied*")
     Record-Check "T2.2" "客户端镜像桩（ofvpn.exe）：探活口放行、绑定笼口拒绝" $t2ClientOk (($clientRes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "; ")
 
     # ── T3：真实 AppContainer 容器进程正向放行 + 4 路越狱封锁对抗（核心实证 P0-A）──
@@ -772,24 +804,17 @@ try {
     $cageRes = Parse-ProbeOutput $cageOutFile
     $t3AllowOwn = ($cageRes["127.0.0.1:24001"] -eq "OK")
     # 无论沙箱是否开启外网，容器向本机主代理/未绑定笼/探活口/任意回环监听的越狱都必须命中 WFP 返回 AccessDenied (10013)。
-    # 公网 1.1.1.1 在联网沙箱下必须命中 WFP 返回 AccessDenied (10013)；在离线沙箱（Networking=Disable）无默认路由时协议栈先返回 NetworkUnreachable (10051)。
-    $extBlocked = {
-        param([string]$v)
-        if ($meta.networking) {
-            $v -like "SOCKET_ERR:AccessDenied*"
-        } else {
-            ($v -like "SOCKET_ERR:AccessDenied*") -or ($v -like "SOCKET_ERR:NetworkUnreachable*")
-        }
-    }
-    $t3BlockEscapes = ($cageRes["127.0.0.1:17890"] -like "SOCKET_ERR:AccessDenied*") -and
-                      ($cageRes["127.0.0.1:24003"] -like "SOCKET_ERR:AccessDenied*") -and
-                      ($cageRes["127.0.0.1:24002"] -like "SOCKET_ERR:AccessDenied*") -and
-                      ($cageRes["127.0.0.1:24999"] -like "SOCKET_ERR:AccessDenied*") -and
-                      (& $extBlocked $cageRes["1.1.1.1:443"]) -and
-                      (& $extBlocked $cageRes["1.1.1.1:53"])
+    $localDenied = @("127.0.0.1:17890","127.0.0.1:24003","127.0.0.1:24002","127.0.0.1:24999") |
+        Where-Object { $cageRes[$_] -notlike "SOCKET_ERR:AccessDenied*" }
     $cageSummary = ($cageRes.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join "; "
     Record-Check "T3.1" "AppContainer 正向连入自身绑定笼口（24001）成功" $t3AllowOwn $cageSummary
-    Record-Check "T3.2" "AppContainer 越狱封锁（主代理/未绑定笼/探活口/本机服务/直连公网与 DNS 53 全拒）" $t3BlockEscapes $cageSummary
+    Record-Check "T3.2a" "容器访问主代理、其他环境、探活口及本机服务被明确拒绝" (@($localDenied).Count -eq 0) $cageSummary
+    foreach ($port in @(443,53)) {
+        $outcome = $cageRes["1.1.1.1:$port"]
+        # 10051 没有默认路由，无法证明防火墙拦截。这里只检测 TCP，不代表已测 UDP DNS。
+        $unknown = $outcome -like "SOCKET_ERR:NetworkUnreachable*"
+        Record-Check "T3.2-$port" "容器直连公网 TCP $port" ($outcome -like "SOCKET_ERR:AccessDenied*") $outcome -Unverified:$unknown
+    }
 
     # ── T4：TUN 全隧道 + 强杀服务崩溃持久化恢复测试 ──
     Write-Log "--- T4: TUN 全隧道模式与服务崩溃恢复 ---"
@@ -805,8 +830,8 @@ try {
     $markerPath = Join-Path $installDir "core-data\protect.json"
     $markerExists = Test-Path -LiteralPath $markerPath
     $markerJson = if ($markerExists) { Get-Content -Raw -Encoding UTF8 -LiteralPath $markerPath | ConvertFrom-Json } else { $null }
-    $markerOk = $markerExists -and ($markerJson.v -eq 3) -and ($markerJson.cageContainers -contains $containerName)
-    Record-Check "T4.2" "protect.json v3 崩溃恢复标记包含绑定容器信息" $markerOk ("exists=$markerExists, v=$(if ($markerJson) { $markerJson.v } else { 'none' })")
+    $markerOk = $markerExists -and ($markerJson.v -eq 4) -and ($markerJson.cageContainers -contains $containerName)
+    Record-Check "T4.2" "protect.json v4 崩溃恢复标记包含绑定容器信息" $markerOk ("exists=$markerExists, v=$(if ($markerJson) { $markerJson.v } else { 'none' })")
 
     # 强杀 ofvpn-service.exe，验证持久化 WFP 仍在，且 SCM 自动重启并保持保护
     $svcProc = Get-Process -Name "ofvpn-service" -ErrorAction Stop
@@ -817,6 +842,32 @@ try {
     $crashProtected = ($crashNames -contains "ofVPN block everything else") -and ($crashNames -contains "ofVPN block cage egress (container)")
     $recoveredStatus = Invoke-Pipe @{ op = "status" }
     Record-Check "T4.3" "服务强杀后持久化 WFP 不降级且 SCM 自动恢复接管" ($crashProtected -and $recoveredStatus.result -eq "status" -and $recoveredStatus.protected -eq $true) ("crashProtected=$crashProtected, recoveredProtected=$($recoveredStatus.protected)")
+
+    # 独立桌面夹具使用另一份无害测试程序。先证明普通用户进程可访问对照端口。
+    $desktopJson = Build-StartJson -FixturePath (Join-Path $fixturesDir "cage-desktop-app.json") -InstallDir $installDir -BoundCages @() -ClientExe $clientExeStub -DesktopExe $desktopExe
+    $desk = Invoke-PipeRaw $desktopJson
+    $deskOk = ($desk.result -eq "status" -and $desk.running -and $desk.protected -and $desk.cage_protocol -eq 3 -and ($desk.desktop_ids -contains "cursor"))
+    Record-Check "T4.4" "桌面策略已确认" $deskOk (Format-PipeResp $desk)
+    if ($deskOk) {
+        $v4 = Get-Content -Raw -Encoding UTF8 -LiteralPath $markerPath | ConvertFrom-Json
+        $v4Ok = $v4.v -eq 4 -and $v4.appCages -contains $desktopExe
+        Record-Check "T4.5" "v4 恢复记录与桌面绑定一致" $v4Ok ("version=" + $v4.v)
+        $controlFile = Join-Path $probeWorkDir "desktop-control.txt"
+        $deskFile = Join-Path $probeWorkDir "desktop-bound.txt"
+        $ports = @("127.0.0.1:24001", "127.0.0.1:24002", "127.0.0.1:24999")
+        & $probeExe $controlFile 1500 @ports
+        & $desktopExe $deskFile 1500 @ports
+        $deskClientFile = Join-Path $probeWorkDir "desktop-client-control.txt"
+        & $clientExeStub $deskClientFile 1500 "127.0.0.1:24002"
+        $deskClient = Parse-ProbeOutput $deskClientFile
+        $regular = Parse-ProbeOutput $controlFile
+        $bound = Parse-ProbeOutput $deskFile
+        foreach ($endpoint in $ports) {
+            $control = if ($endpoint -eq "127.0.0.1:24002") { $deskClient[$endpoint] } else { $regular[$endpoint] }
+            $denied = $bound[$endpoint] -like "SOCKET_ERR:AccessDenied*"
+            Record-Check "T4.6-$endpoint" "桌面应用回环访问被拒绝" $denied ("control=$control bound=" + $bound[$endpoint]) -Unverified:($control -ne "OK" -and $denied)
+        }
+    }
 
     # ── T5：显式 Stop + 卸载零残留验收（P1-C 实证）──
     Write-Log "--- T5: 显式 Stop、卸载与零残留校验 ---"
@@ -850,9 +901,12 @@ try {
     $summary = New-Object System.Collections.Generic.List[string]
     $summary.Add("# ofVPN Cages Windows Sandbox 实机对抗验收报告")
     $summary.Add("")
-    $summary.Add("- 时间：$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))")
-    $summary.Add("- 账户：$env:USERNAME（计算机名：$env:COMPUTERNAME）")
-    $summary.Add("- 总结：**$($results.Count - $failed.Count) / $($results.Count) PASS**（失败：$($failed.Count)）")
+    if (Test-Path -LiteralPath $metaPath) {
+        $summary.Add("- 测试输入 SHA-256 $((Get-FileHash -LiteralPath $metaPath).Hash)")
+    }
+    $summary.Add("- 时间 $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))")
+    $unverifiedCount = @($results | Where-Object { $_.Status -eq "UNVERIFIED" }).Count
+    $summary.Add("- 通过 $($results.Count - $failed.Count) / $($results.Count)，失败 $($failed.Count - $unverifiedCount)，未验证 $unverifiedCount")
     $summary.Add("")
     $summary.Add("| 用例 | 验证项 | 结果 | 实测证据 |")
     $summary.Add("| :--- | :--- | :--- | :--- |")
@@ -863,7 +917,7 @@ try {
     Set-Content -Encoding UTF8 -LiteralPath $reportPath -Value ($summary -join "`n")
     Write-Log "报告已写入：$reportPath"
     if ($failed.Count -gt 0) {
-        Write-Host "`n验收未全部通过（$($failed.Count) 项失败），详情见 $reportPath" -ForegroundColor Red
+        Write-Host "验收未全部通过。失败 $($failed.Count - $unverifiedCount)，未验证 $unverifiedCount。详情见 $reportPath" -ForegroundColor Red
         exit 1
     } else {
         Write-Host "`n全部 $($results.Count) 项实机内核对抗验收 PASS！报告见 $reportPath" -ForegroundColor Green

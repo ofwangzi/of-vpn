@@ -83,7 +83,8 @@ function GroupEditorFields({
 }
 
 export default function GroupsPanel() {
-  const { t, rCtrl, routing, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, tr } = useApp();
+  const { t, rCtrl, routing, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, nodes, extNodes, tr } = useApp();
+  const entryNames = new Set([...nodes, ...extNodes].filter(n => !n.skipped).map(n => n.name));
   const [editing, setEditing] = useState<PolicyGroup | null | undefined>(undefined);
   const [draft, setDraft] = useState<Draft>({ name: '', kind: 'fallback', members: [] });
   const [error, setError] = useState<string | null>(null);
@@ -162,7 +163,7 @@ export default function GroupsPanel() {
                         <GlideSelect
                           value={g.manualMember ?? '__auto__'}
                           onChange={v => { if (v === '__auto__') void resumeGroupAuto(g.id); else void selectGroupMember(g.id, v); }}
-                          options={[{ value: '__auto__', label: tr('groups.autoFallback') }, ...g.members.map(m => ({ value: m, label: tr('groups.pinMember', { name: m }) }))]}
+                          options={[{ value: '__auto__', label: tr('groups.autoFallback') }, ...g.members.filter(m => entryNames.has(m)).map(m => ({ value: m, label: tr('groups.pinMember', { name: m }) }))]}
                           size="md" radius={rCtrl} glideDuration={180} popDuration={160} align="right" menuWidth={180}
                           accentColor={t.accent} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel={tr('groups.pinAria', { name: g.name })} />
                       </span>

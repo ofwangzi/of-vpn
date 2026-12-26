@@ -121,6 +121,9 @@ html:not([data-style="win11"]).theme-light {
   --warn: #9E601D; --warn-bg: rgba(212, 139, 59, 0.13);
   --bad: #AE3C38; --bad-bg: rgba(207, 86, 82, 0.11);
   --info: #26649E; --info-bg: rgba(59, 130, 196, 0.11);
+  /* Small labels need extra contrast when the tinted pill sits on a selected row. */
+  --pill-ok-ink: #286F4C;
+  --pill-warn-ink: #985B18;
   /* 分析页图表低疲劳色阶（下载柔雾海蓝 / 上传薰衣草靛紫 / 第三雾青 / 中性灰；延迟三态纯净无脏色） */
   --chart-down: #3B82C4;
   --chart-down-soft: #7CB0DE;
@@ -301,6 +304,7 @@ html[data-style="win11"].theme-light {
   --lat-high: #C87E1E;
   --lat-bad: #C42B1C;
   --track: #D1D1D1;
+  --seg-label: #565656;
   --track-on: var(--accent);
   --thumb-off: #FFFFFF;
   --hover: rgba(0, 0, 0, 0.038);
@@ -905,9 +909,9 @@ html.theme-switching * {
     --cap-pad-text: 6px;
     min-width: 18px;
   }
-  .pill-ok { background-color: var(--ok-bg); color: var(--ok); }
+  .pill-ok { background-color: var(--ok-bg); color: var(--pill-ok-ink, var(--ok)); }
   .pill-bad { background-color: var(--bad-bg); color: var(--bad); }
-  .pill-warn { background-color: var(--warn-bg); color: var(--warn); }
+  .pill-warn { background-color: var(--warn-bg); color: var(--pill-warn-ink, var(--warn)); }
   .pill-info { background-color: var(--info-bg); color: var(--info); }
   .pill-mute { background-color: var(--sel); color: var(--muted); }
 
@@ -1197,7 +1201,8 @@ html[data-reduced-transparency="true"] .glass-toast [role=status] {
     --text: CanvasText; --muted: CanvasText; --faint: GrayText;
     --bg: Canvas; --surface: Canvas; --elevated: Canvas; --sidebar: Canvas;
     --line: CanvasText; --line2: CanvasText; --accent: Highlight; --accent-ink: HighlightText;
-    --ok: CanvasText; --bad: CanvasText; --warn: CanvasText;
+    --ok: CanvasText; --bad: CanvasText; --warn: CanvasText; --info: LinkText;
+    --seg-label: CanvasText; --pill-ok-ink: CanvasText; --pill-warn-ink: CanvasText;
     --ok-bg: Canvas; --bad-bg: Canvas; --warn-bg: Canvas; --sel: Highlight; --hover: Canvas; --track: Canvas;
     --thumb-off: CanvasText; --shadow: none;
   }
@@ -1208,4 +1213,5 @@ html[data-reduced-transparency="true"] .glass-toast [role=status] {
     border: 1px solid CanvasText !important; box-shadow: none; filter: none;
   }
   :is(.nav-indicator, [data-testid="node-row"].bg-\[var\(--sel\)\]) { border: 2px solid Highlight !important; }
+  button[aria-pressed="true"] { text-decoration: underline 2px; text-underline-offset: 3px; }
 }
