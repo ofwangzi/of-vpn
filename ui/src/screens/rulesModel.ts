@@ -1,7 +1,7 @@
 // P0-1 routing rules: labels, client-side validation (mirrors crates/ofvpn-core/src/rules.rs;
 // the backend validates again and is authoritative), and list operations. No React here, so
 // `npm test` can run it with plain Node.
-import type { Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
+import type { PolicyGroup, Routing, RuleAction, RuleKind, UiConn, UserRule } from '../backend/types.ts';
 import { getLocale, type Locale } from '../i18n/index.ts';
 
 export const KIND_LABEL: Record<RuleKind, string> = {
@@ -211,6 +211,17 @@ export function normalizeValue(kind: RuleKind, action: RuleAction, raw: string):
   return { value: v };
 }
 
+/** Editing the member list must not silently release a strict pin. */
+export function normalizePolicyGroup(group: PolicyGroup): PolicyGroup {
+  const members = group.members.map(m => m.trim());
+  const pin = group.manualMember?.trim();
+  const failClosed = group.failClosed ?? false;
+  return {
+    ...group, name: group.name.trim(), members, failClosed,
+    manualMember: group.type === 'fallback' && pin && (failClosed || members.includes(pin)) ? pin : null,
+  };
+}
+
 /** Whole-table check, same messages as the backend ("第 N 条规则：…"). */
 export function validateRouting(r: Routing): string | null {
   const en = getLocale() === 'en';
@@ -225,7 +236,9 @@ export function validateRouting(r: Routing): string | null {
     if (!g.name.trim() || [...g.name.trim()].length > 40) return en ? `Policy group #${i + 1}: name must be 1–40 characters` : `第 ${i + 1} 个策略组：名称需为 1–40 个字`;
     if (!g.members.length || g.members.length > 100) return en ? `Policy group "${g.name}": select 1–100 lines` : `策略组 ${g.name}：需选择 1–100 条线路`;
     if (new Set(g.members.map(m => m.trim())).size !== g.members.length || g.members.some(m => !m.trim())) return en ? `Policy group "${g.name}": empty or duplicate members` : `策略组 ${g.name}：成员为空或重复`;
-    if (g.manualMember && !g.members.some(m => m === g.manualMember)) return en ? `Policy group "${g.name}": pinned member is not in this group` : `策略组 ${g.name}：固定成员不在组内`;
+    const pin = g.manualMember?.trim();
+    if (pin && g.type === 'auto') return en ? `Policy group "${g.name}" cannot pin a line in Fastest mode` : `策略组 ${g.name}：自动组不能固定成员`;
+    if (pin && ([...pin].length > 256 || (!g.failClosed && !g.members.some(m => m.trim() === pin)))) return en ? `Policy group "${g.name}": pinned member is not in this group` : `策略组 ${g.name}：固定成员不在组内`;
   }
   const seen: UserRule[] = [];
   for (const [i, x] of r.rules.entries()) {

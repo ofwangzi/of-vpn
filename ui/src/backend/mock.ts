@@ -1,7 +1,7 @@
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
-import { normalizeValue, validateRouting } from '../screens/rulesModel';
+import { normalizePolicyGroup, normalizeValue, validateRouting } from '../screens/rulesModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
 import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
@@ -91,7 +91,7 @@ const state: AppState = {
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
     autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null,
     // ?rules=0 starts with an empty table
-    routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null }], rules: q.get('rules') === '0' ? [] : [
+    routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null, failClosed: false }], rules: q.get('rules') === '0' ? [] : [
       { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
       { id: 'm2', kind: 'processName', value: 'Game.exe', action: 'direct', enabled: true, note: '' },
       { id: 'm3', kind: 'domainKeyword', value: 'adserver', action: 'reject', enabled: false, note: '' },
@@ -221,6 +221,21 @@ const profileMatches = (p: Profile): boolean => {
 };
 const push = () => {
   state.activeProfile = state.profiles.find(profileMatches)?.id ?? null;
+  const enabled = new Set(state.sources.filter(s => s.enabled).map(s => s.id));
+  const lines = new Map(state.nodes.filter(n => !n.skipped && enabled.has(n.src)).map(n => [n.name, n]));
+  state.groupStatus = (state.settings.routing.groups ?? []).map(group => {
+    const previous = state.groupStatus.find(s => s.id === group.id);
+    const available = group.members.filter(m => lines.has(m) && (group.type === 'fallback' || !lines.get(m)?.insecure));
+    const blocked = state.appliedMode && group.failClosed
+      && (group.manualMember ? !available.includes(group.manualMember) : !available.length);
+    if (!blocked && !group.manualMember && previous?.state === 'pending' && previous.pendingTo && available.includes(previous.pendingTo)) return previous;
+    const active = previous?.current && available.includes(previous.current) ? previous.current : available[0];
+    return {
+      id: group.id, state: blocked ? 'blocked' : group.manualMember ? 'manual' : 'ok',
+      current: blocked ? null : group.manualMember ?? active ?? null,
+      pendingTo: null, fromIp: null, toIp: null,
+    };
+  });
   emit('state', structuredClone(state));
 };
 const toast = (t: ToastMsg) => emit('toast', t);
@@ -601,7 +616,7 @@ export const api: Api = {
       if (e) throw e;
       p = { ...p, routing: {
         cnDirect: p.routing.cnDirect,
-        groups: (p.routing.groups ?? []).map(g => ({ ...g, name: g.name.trim(), members: g.members.map(m => m.trim()), manualMember: g.manualMember ?? null })),
+        groups: (p.routing.groups ?? []).map(normalizePolicyGroup),
         rules: p.routing.rules.map(r => {
           const n = normalizeValue(r.kind, r.action, r.value);
           return { ...r, value: 'value' in n ? n.value : r.value, note: r.note.trim().slice(0, 100) };

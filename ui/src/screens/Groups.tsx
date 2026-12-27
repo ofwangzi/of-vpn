@@ -2,13 +2,14 @@ import { Fragment, useRef, useState, type RefObject } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import type { GroupKind, PolicyGroup } from '../backend';
 import { useApp } from '../store';
+import { StyleSwitch } from '../ui/fluent';
 import { Dialog, SegmentedControl } from '../ui/kit';
 import { GlassBtn } from '../ui/gl/NativeGlass';
-import { Panel } from '../ui/Win';
+import { Panel, Row } from '../ui/Win';
 import { Check } from './Nodes';
-import { validateRouting } from './rulesModel';
+import { normalizePolicyGroup, validateRouting } from './rulesModel';
 
-interface Draft { name: string; kind: GroupKind; members: string[] }
+interface Draft { name: string; kind: GroupKind; members: string[]; failClosed: boolean }
 
 function GroupEditorFields({
   draft,
@@ -51,6 +52,12 @@ function GroupEditorFields({
       <p className="mt-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
         {draft.kind === 'fallback' ? tr('groups.kindFallbackHint') : tr('groups.kindAutoHint')}
       </p>
+      <Row label={tr('groups.failClosed')} hint={tr('groups.failClosedHint')}>
+        <span data-testid="group-fail-closed">
+          <StyleSwitch checked={draft.failClosed} label={tr('groups.failClosed')}
+            onChange={failClosed => setDraft({ ...draft, failClosed })} />
+        </span>
+      </Row>
       <div className="mt-3 grid gap-3 md:grid-cols-2">
         <div>
           <div className="mb-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('groups.pickMembers')}</div>
@@ -85,27 +92,30 @@ function GroupEditorFields({
 export default function GroupsPanel() {
   const { t, rCtrl, routing, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, tr } = useApp();
   const [editing, setEditing] = useState<PolicyGroup | null | undefined>(undefined);
-  const [draft, setDraft] = useState<Draft>({ name: '', kind: 'fallback', members: [] });
+  const [draft, setDraft] = useState<Draft>({ name: '', kind: 'fallback', members: [], failClosed: false });
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const groups = routing.groups ?? [];
   const open = (g: PolicyGroup | null) => {
-    setDraft(g ? { name: g.name, kind: g.type, members: g.members } : { name: tr('groups.defaultNewName'), kind: 'fallback', members: [] });
+    setDraft({
+      name: g?.name ?? tr('groups.defaultNewName'), kind: g?.type ?? 'fallback',
+      members: g?.members ?? [], failClosed: g?.failClosed ?? false,
+    });
     setError(null);
     setEditing(g);
   };
   const close = () => { setEditing(undefined); setError(null); };
   const save = async () => {
     if (saving) return;
-    const pinned = editing?.manualMember ?? null;
-    const group: PolicyGroup = {
+    const group = normalizePolicyGroup({
       id: editing?.id ?? `g${Date.now()}`,
-      name: draft.name.trim(),
+      name: draft.name,
       type: draft.kind,
       members: draft.members,
-      manualMember: draft.kind === 'fallback' && pinned && draft.members.includes(pinned) ? pinned : null,
-    };
+      manualMember: editing?.manualMember ?? null,
+      failClosed: draft.failClosed,
+    });
     const next = [...groups.filter(g => g.id !== group.id), group];
     const err = validateRouting({ ...routing, groups: next });
     if (err) { setError(err); return; }
@@ -141,9 +151,10 @@ export default function GroupsPanel() {
                 <Fragment key={g.id}>
                   <div className="flex flex-wrap items-center gap-2.5 border-t border-[var(--line)] py-2.5 first:border-t-0" data-testid={`group-row-${g.id}`}>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
                         <span className="tag">{g.type === 'fallback' ? tr('groups.kindFallback') : tr('groups.kindAuto')}</span>
+                        {g.failClosed && <span className="tag text-[var(--accent)]">{tr('groups.tagStrict')}</span>}
                         {st?.state === 'manual' && <span className="tag border-0 bg-[var(--warn-bg)] text-[var(--warn)]">{tr('groups.tagPinned')}</span>}
                         {st?.state === 'dead' && <span className="tag border-0 bg-[var(--bad-bg)] text-[var(--bad)]">{tr('groups.tagDead')}</span>}
                       </div>
@@ -151,6 +162,7 @@ export default function GroupsPanel() {
                       <div className="mt-0.5 text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid={`group-status-${g.id}`}>
                         {pending
                           ? tr('groups.statusPending', { cur: st?.current ?? '—', to: st?.pendingTo ?? '—', fromIp: st?.fromIp ?? tr('groups.ipUnknown'), toIp: st?.toIp ?? tr('groups.ipUnknown') })
+                          : st?.state === 'blocked' ? <span className="text-[var(--bad)]">{tr('groups.statusBlocked')}</span>
                           : st?.state === 'manual' ? tr('groups.statusManual', { cur: st?.current ?? g.manualMember ?? '—' })
                           : st?.state === 'dead' ? tr('groups.statusDead')
                           : g.type === 'auto' ? (st?.current ? tr('groups.statusAuto', { cur: st.current }) : tr('groups.statusAutoIdle'))
@@ -161,6 +173,7 @@ export default function GroupsPanel() {
                       <span data-testid={`group-pin-${g.id}`}>
                         <GlideSelect
                           value={g.manualMember ?? '__auto__'}
+                          placeholder={g.manualMember ? tr('groups.pinMember', { name: g.manualMember }) : tr('groups.autoFallback')}
                           onChange={v => { if (v === '__auto__') void resumeGroupAuto(g.id); else void selectGroupMember(g.id, v); }}
                           options={[{ value: '__auto__', label: tr('groups.autoFallback') }, ...g.members.map(m => ({ value: m, label: tr('groups.pinMember', { name: m }) }))]}
                           size="md" radius={rCtrl} glideDuration={180} popDuration={160} align="right" menuWidth={180}
