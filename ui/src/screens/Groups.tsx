@@ -2,6 +2,7 @@ import { Fragment, useRef, useState, type RefObject } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import type { GroupKind, PolicyGroup } from '../backend';
 import { useApp } from '../store';
+import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { StyleSwitch } from '../ui/fluent';
 import { Dialog, SegmentedControl } from '../ui/kit';
 import { GlassBtn } from '../ui/gl/NativeGlass';
@@ -91,6 +92,8 @@ function GroupEditorFields({
 
 export default function GroupsPanel() {
   const { t, rCtrl, routing, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, tr } = useApp();
+  const { tier } = useViewport();
+  const masterDetail = isMasterDetailTier(tier);
   const [editing, setEditing] = useState<PolicyGroup | null | undefined>(undefined);
   const [draft, setDraft] = useState<Draft>({ name: '', kind: 'fallback', members: [], failClosed: false });
   const [error, setError] = useState<string | null>(null);
@@ -136,6 +139,8 @@ export default function GroupsPanel() {
   };
   return (
     <>
+      <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.15fr)_minmax(320px,1fr)]' : ''}>
+        <div className="min-w-0">
       <Panel title={tr('groups.panelTitle')} right={
         <GlassBtn variant="accent" size="sm" data-testid="group-add" onClick={() => open(null)}>
           {tr('groups.addBtn')}
@@ -196,7 +201,40 @@ export default function GroupsPanel() {
         ) : <p className="py-3 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('groups.empty')}</p>}
       </Panel>
 
-      {editing !== undefined && (
+        </div>
+        {masterDetail && (
+          <div className="sticky top-0 min-w-0" data-testid="groups-inspector">
+            <Panel title={editing !== undefined ? (editing ? `${tr('common.edit')} · ${editing.name}` : tr('groups.addBtn').replace(/^\s*[+＋]\s*/, '')) : tr('groups.inspectorTitle')}>
+              {editing !== undefined ? (
+                <div className="flex flex-col gap-3">
+                  <GroupEditorFields
+                    draft={draft}
+                    setDraft={setDraft}
+                    error={error}
+                    onSave={() => void save()}
+                    nameRef={nameInputRef}
+                  />
+                  <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
+                    <button type="button" onClick={close} disabled={saving} className="btn">{tr('common.cancel')}</button>
+                    <button type="submit" form="group-dialog-form" data-testid="group-save" disabled={saving} className="btn-accent disabled:opacity-50">
+                      {saving ? tr('common.saving') : tr('common.save')}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3 py-1">
+                  <p className="text-[length:var(--fs-footnote)] leading-relaxed text-[var(--muted)]">{tr('groups.inspectorIdle')}</p>
+                  <div>
+                    <GlassBtn variant="accent" size="sm" onClick={() => open(null)}>{tr('groups.addBtn')}</GlassBtn>
+                  </div>
+                </div>
+              )}
+            </Panel>
+          </div>
+        )}
+      </div>
+
+      {!masterDetail && editing !== undefined && (
         <Dialog
           title={editing ? `${tr('common.edit')} · ${editing.name}` : tr('groups.addBtn').replace(/^\s*[+＋]\s*/, '')}
           description={tr('groups.intro')}

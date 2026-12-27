@@ -4,6 +4,7 @@ import { AUTO_ID } from '../copy';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useApp, type NodesTab } from '../store';
+import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { ConnStatus, DownBanner } from '../ui/shared';
 import { lineTail } from '../ui/lineTail';
 import { PageHeader, Tabs, Empty, SegmentedControl } from '../ui/kit';
@@ -46,6 +47,8 @@ export default function Nodes() {
     nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested,
     nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, win11, reducedTransparency,
   } = useApp();
+  const { tier } = useViewport();
+  const masterDetail = isMasterDetailTier(tier);
   const useGlPopup = !win11 && !reducedTransparency;
   const connected = conn === 'on' || conn === 'down';
   const busy = test === 'running' || nodeTest !== null;
@@ -257,6 +260,7 @@ export default function Nodes() {
             />
           </div>
 
+          <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.35fr)_minmax(270px,0.85fr)]' : ''}>
           <div className="card flex flex-col gap-[2px] p-[var(--sp-2)]">
             {!key && effectiveSrc === 'all' && effectiveProto === 'all' && (
               <button type="button" onClick={() => setNodeId(AUTO_ID)} data-testid="nodes-auto"
@@ -390,6 +394,43 @@ export default function Nodes() {
                 </div>
               );
             })}
+          </div>
+          {masterDetail && (
+            <div className="card sticky top-0 flex min-w-0 flex-col gap-3 p-[var(--sp-4)]" data-testid="node-inspector">
+              <div className="section-title">{tr('nodes.inspectorTitle')}</div>
+              {(() => {
+                const target = lines.find(l => l.id === (selectedId ?? nodeId)) ?? filtered[0] ?? null;
+                if (!target) {
+                  return <p className="text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('nodes.inspectorEmpty')}</p>;
+                }
+                const tail = lineTail(target.city, target.name);
+                const srcObj = sources.find(s => s.id === target.sourceId);
+                const isActive = target.id === nodeId && connected;
+                return (
+                  <div className="flex flex-col gap-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-[length:var(--fs-title)] font-semibold">{target.city}</div>
+                      {tail && <div className="truncate text-[length:var(--fs-caption)] text-[var(--muted)]">{tail}</div>}
+                    </div>
+                    <div className="flex flex-col border-t border-[var(--line)] pt-1">
+                      <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorProto')}</span><span className="font-medium">{target.proto}</span></div>
+                      <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorSource')}</span><span className="truncate font-medium">{srcObj?.name ?? target.src}</span></div>
+                      <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorLatency')}</span><span className="tnum font-semibold" style={{ color: target.ms != null ? 'var(--ok)' : 'var(--muted)' }}>{target.ms != null ? `${target.ms} ms` : '—'}</span></div>
+                      <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorStatus')}</span><span className="font-medium">{target.skipped ? tr('home.unavailable') : isActive ? tr('common.inUse') : tr('common.enabled')}</span></div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <GlassBtn variant="accent" size="sm" disabled={target.skipped || target.id === selectedId} onClick={() => setNodeId(target.id)}>
+                        {tr('nodes.inspectorUseLine')}
+                      </GlassBtn>
+                      <GlassBtn variant="clear" size="sm" elevation="inset" disabled={busy || target.skipped} onClick={() => testNodes(target.id)}>
+                        {tr('nodes.testOne')}
+                      </GlassBtn>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
           </div>
         </>
       )}

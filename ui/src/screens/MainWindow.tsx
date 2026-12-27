@@ -10,11 +10,12 @@ import { MAP_GLOW } from '../ui/worldMapColors';
 import { useLiquidButtonPhysics } from '../ui/gl/LiquidButtonBridge';
 import { GlassCard } from '../components/liquid-glass/glass-card';
 import { LiquidNavIndicator } from '../ui/gl/LiquidNavIndicator';
-import { IGear, IHome, ICf, IGlobe, ILock, INodes, IStats } from '../ui/icons';
+import { IGear, IHome, ICf, IGlobe, ILock, INodes, IStats, IExpand } from '../ui/icons';
 import { AddSubDialog } from '../ui/Subs';
 import { PendingReloadBanner } from '../ui/shared';
 import { VersionStatus, WinFrame } from '../ui/Win';
-import { IS_MOCK } from '../backend';
+import { api, IS_MOCK } from '../backend';
+import { DEFAULT_EXPANDED_SIZE, sidebarWidthForTier, useViewportTier, ViewportProvider } from '../hooks/useViewportTier';
 import Home from './Home';
 
 const Nodes = lazy(() => import('./Nodes'));
@@ -62,6 +63,13 @@ const NAV_BOTTOM: NavItemDef[] = [
   { id: 'settings', key: 'nav.settings', group: 'system', icon: IGear },
 ];
 
+const MINI_NAV: NavItemDef[] = [
+  { id: 'home', key: 'nav.home', group: 'connect', icon: IHome },
+  { id: 'nodes', key: 'nav.nodes', group: 'connect', icon: INodes },
+  { id: 'network', key: 'nav.network', group: 'network', icon: IGlobe },
+  { id: 'settings', key: 'nav.settings', group: 'system', icon: IGear },
+];
+
 function groupOfPage(p: Page): NavGroupId {
   if (p === 'home' || p === 'nodes') return 'connect';
   if (p === 'settings' || p === 'logs') return 'system';
@@ -75,6 +83,12 @@ function rubberband(overshoot: number, dim = 42, c = 0.42): number {
 
 export default function MainWindow() {
   const { page, setPage, openSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, win11, visible, reducedTransparency, update, tr } = useApp();
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const tier = useViewportTier(frameRef);
+  const expandWindow = () => {
+    api.resizeWindow(DEFAULT_EXPANDED_SIZE.width, DEFAULT_EXPANDED_SIZE.height)
+      .catch(() => api.toggleMaximize().catch(() => {}));
+  };
   const scrollRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -332,131 +346,241 @@ export default function MainWindow() {
   };
 
   const activeY = dragY !== null ? dragY : hl.y;
+  const railItems = NAV_GROUPS.flatMap(g => g.items);
+  const miniNavActive: Page = navPage === 'home' || navPage === 'nodes' || navPage === 'settings' ? navPage : 'network';
+
+  const handleNavClick = (id: Page) => {
+    if (id === 'settings') openSettings('general');
+    else setPage(id);
+  };
 
   return (
-    <WinFrame>
-      <div className="relative flex h-full">
-        {/* Apple 风格底层柔和状态环境光：深色下大幅收敛，保持中性石墨沉静不泛脏 */}
-        {apple && !reducedTransparency && (
-          <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
-            <div className="absolute -top-[110px] -left-[70px] h-[380px] w-[440px] rounded-full blur-[72px] transition-[background] duration-[600ms]"
-              style={{ background: `rgba(${glowRgb}, ${mode === 'dark' ? 0.085 : 0.14})` }} />
-            <div className="absolute -top-[80px] right-[60px] h-[320px] w-[380px] rounded-full blur-[76px] transition-[background] duration-[600ms]"
-              style={{ background: `rgba(${glowRgb}, ${mode === 'dark' ? 0.045 : 0.08})` }} />
-          </div>
-        )}
+    <ViewportProvider tier={tier} expandWindow={expandWindow}>
+      <WinFrame dragLeft={sidebarWidthForTier(tier)}>
+        <div ref={frameRef} data-viewport-tier={tier} className="relative flex h-full min-w-0">
+          {/* Apple 风格底层柔和状态环境光：深色下大幅收敛，保持中性石墨沉静不泛脏 */}
+          {apple && !reducedTransparency && (
+            <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
+              <div className="absolute -top-[110px] -left-[70px] h-[380px] w-[440px] rounded-full blur-[72px] transition-[background] duration-[600ms]"
+                style={{ background: `rgba(${glowRgb}, ${mode === 'dark' ? 0.085 : 0.14})` }} />
+              <div className="absolute -top-[80px] right-[60px] h-[320px] w-[380px] rounded-full blur-[76px] transition-[background] duration-[600ms]"
+                style={{ background: `rgba(${glowRgb}, ${mode === 'dark' ? 0.045 : 0.08})` }} />
+            </div>
+          )}
 
-        {/* 左侧栏：双风格统一 212px 宽度、相同分组层级与 0px 对齐的内容坐标（Apple 悬浮玻璃卡 / Win11 贴边 Fluent 栏） */}
-        <div className={apple ? 'relative z-[12] flex w-[212px] shrink-0 py-[8px] pl-[8px]' : 'relative z-[10] flex w-[212px] shrink-0'}>
-          <aside
-            ref={asideRef}
-            className={apple
-              ? 'relative flex w-full flex-1 flex-col overflow-visible rounded-[var(--r-sidebar)]'
-              : 'relative flex w-full flex-1 flex-col overflow-hidden border-r border-[var(--line)] bg-[var(--sidebar)]'}
-          >
-            {apple && !reducedTransparency && (
-              <GlassCard
-                aria-hidden="true"
-                tint={0.78}
-                blur={5}
-                className="apple-sidebar-depth pointer-events-none absolute inset-0 z-0 rounded-[16px]"
-              />
-            )}
-            {apple && reducedTransparency && (
-              <div aria-hidden="true" className="apple-sidebar-glass pointer-events-none absolute inset-0 z-0 rounded-[var(--r-sidebar)]" />
-            )}
-            {!apple && (
-              <div aria-hidden="true" className="pg-anim pointer-events-none absolute inset-0 transition-[background] duration-300"
-                style={{ background: `radial-gradient(ellipse 120% 38% at 0% 0%, rgba(${glowRgb},${mode === 'dark' ? 0.05 : 0.06}), transparent 65%)` }} />
-            )}
+          {/* 宽屏左侧栏（≥1040px）：212px 磨砂侧栏 */}
+          {tier === 'wide' && (
+            <div className={apple ? 'relative z-[12] flex w-[212px] shrink-0 py-[8px] pl-[8px]' : 'relative z-[10] flex w-[212px] shrink-0'}>
+              <aside
+                ref={asideRef}
+                className={apple
+                  ? 'relative flex w-full flex-1 flex-col overflow-visible rounded-[var(--r-sidebar)]'
+                  : 'relative flex w-full flex-1 flex-col overflow-hidden border-r border-[var(--line)] bg-[var(--sidebar)]'}
+              >
+                {apple && !reducedTransparency && (
+                  <GlassCard
+                    aria-hidden="true"
+                    tint={0.78}
+                    blur={5}
+                    className="apple-sidebar-depth pointer-events-none absolute inset-0 z-0 rounded-[16px]"
+                  />
+                )}
+                {apple && reducedTransparency && (
+                  <div aria-hidden="true" className="apple-sidebar-glass pointer-events-none absolute inset-0 z-0 rounded-[var(--r-sidebar)]" />
+                )}
+                {!apple && (
+                  <div aria-hidden="true" className="pg-anim pointer-events-none absolute inset-0 transition-[background] duration-300"
+                    style={{ background: `radial-gradient(ellipse 120% 38% at 0% 0%, rgba(${glowRgb},${mode === 'dark' ? 0.05 : 0.06}), transparent 65%)` }} />
+                )}
 
-            <div className={apple
-              ? 'scroll-thin relative z-[2] flex h-full flex-col overflow-x-hidden overflow-y-auto rounded-[var(--r-sidebar)] px-[12px] pb-[16px]'
-              : 'scroll-thin relative z-[2] flex h-full flex-col overflow-x-hidden overflow-y-auto pt-[8px] pr-[11px] pb-[24px] pl-[20px]'}>
-              <div data-tauri-drag-region className="relative h-[20px] shrink-0" />
-              <div className="relative mb-0 flex h-[24px] shrink-0 items-center px-[var(--sp-1)]">
-                <Wordmark height={22} mode={mode} state={os} />
-              </div>
+                <div className={apple
+                  ? 'scroll-thin relative z-[2] flex h-full flex-col overflow-x-hidden overflow-y-auto rounded-[var(--r-sidebar)] px-[12px] pb-[16px]'
+                  : 'scroll-thin relative z-[2] flex h-full flex-col overflow-x-hidden overflow-y-auto pt-[8px] pr-[11px] pb-[24px] pl-[20px]'}>
+                  <div data-tauri-drag-region className="relative h-[20px] shrink-0" />
+                  <div className="relative mb-0 flex h-[24px] shrink-0 items-center px-[var(--sp-1)]">
+                    <Wordmark height={22} mode={mode} state={os} />
+                  </div>
 
-              {/* 跨组切换旧位置渐隐残影（与新位置并行溶隐，消除闪跳） */}
-              {apple && ghost && (
-                <span
-                  key={`ghost-${ghost.seq}`}
-                  aria-hidden="true"
-                  className="nav-indicator-ghost pointer-events-none absolute top-0 right-[12px] left-[12px]"
-                  style={{ height: itemH, transform: `translate3d(0, ${ghost.y}px, 0)` }}
-                />
-              )}
+                  {/* 跨组切换旧位置渐隐残影（与新位置并行溶隐，消除闪跳） */}
+                  {apple && ghost && (
+                    <span
+                      key={`ghost-${ghost.seq}`}
+                      aria-hidden="true"
+                      className="nav-indicator-ghost pointer-events-none absolute top-0 right-[12px] left-[12px]"
+                      style={{ height: itemH, transform: `translate3d(0, ${ghost.y}px, 0)` }}
+                    />
+                  )}
 
-              {/* 导航活动指示器：Apple 风格采用共享 WebGL2 透镜 + 闭式弹簧，Win11 保留左侧 3px Fluent 指示条 */}
-              {hl.ready && (
-                <LiquidNavIndicator
-                  enabled={apple && !reducedTransparency}
-                  targetY={activeY}
-                  height={itemH}
-                  dragging={dragging}
-                  lensActive={lensActive}
-                  crossGroup={hl.crossGroup}
-                  seq={hl.seq}
-                />
-              )}
+                  {/* 导航活动指示器：Apple 风格采用共享 WebGL2 透镜 + 闭式弹簧，Win11 保留左侧 3px Fluent 指示条 */}
+                  {hl.ready && (
+                    <LiquidNavIndicator
+                      enabled={apple && !reducedTransparency}
+                      targetY={activeY}
+                      height={itemH}
+                      dragging={dragging}
+                      lensActive={lensActive}
+                      crossGroup={hl.crossGroup}
+                      seq={hl.seq}
+                    />
+                  )}
 
-              <nav aria-label="Main navigation" className="relative mt-[38px] flex flex-col">
-                {NAV_GROUPS.map((grp, gi) => (
-                  <div key={grp.id} className={gi > 0 ? 'mt-[14px]' : ''}>
-                    <div className="px-[10px] pb-[4px] text-[length:var(--fs-micro)] font-semibold tracking-[0.03em] text-[var(--faint)] select-none">
-                      {tr(grp.labelKey)}
-                    </div>
-                    <div className="flex flex-col gap-[4px]">
-                      {grp.items.map(renderItem)}
+                  <nav aria-label="Main navigation" className="relative mt-[38px] flex flex-col">
+                    {NAV_GROUPS.map((grp, gi) => (
+                      <div key={grp.id} className={gi > 0 ? 'mt-[14px]' : ''}>
+                        <div className="px-[10px] pb-[4px] text-[length:var(--fs-micro)] font-semibold tracking-[0.03em] text-[var(--faint)] select-none">
+                          {tr(grp.labelKey)}
+                        </div>
+                        <div className="flex flex-col gap-[4px]">
+                          {grp.items.map(renderItem)}
+                        </div>
+                      </div>
+                    ))}
+                  </nav>
+
+                  <div className="relative mt-auto shrink-0 pt-[var(--sp-4)]">
+                    <nav className="flex flex-col gap-[2px] border-t border-[var(--line)] pt-[var(--sp-3)]">
+                      {NAV_BOTTOM.map(renderItem)}
+                    </nav>
+                    <div className="mt-[var(--sp-3)] px-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">
+                      <VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} stacked />
+                      {IS_MOCK && <div className="mt-0.5 text-[var(--muted)]">{tr('common.previewMode')}</div>}
                     </div>
                   </div>
-                ))}
-              </nav>
-
-              <div className="relative mt-auto shrink-0 pt-[var(--sp-4)]">
-                <nav className="flex flex-col gap-[2px] border-t border-[var(--line)] pt-[var(--sp-3)]">
-                  {NAV_BOTTOM.map(renderItem)}
-                </nav>
-                <div className="mt-[var(--sp-3)] px-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">
-                  <VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} stacked />
-                  {IS_MOCK && <div className="mt-0.5 text-[var(--muted)]">{tr('common.previewMode')}</div>}
                 </div>
-              </div>
+              </aside>
             </div>
-          </aside>
-        </div>
+          )}
 
-        {/* 右侧内容区：双风格统一画布起止坐标与零占位悬浮滚动条，切换风格 0px 位移 */}
-        <main className="relative z-[5] min-w-0 flex-1 overflow-hidden px-[var(--safe-x)]">
-          <OverlayScrollArea
-            enabled
-            scrollRef={scrollRef}
-            resetKey={page}
-            className="px-[var(--sp-4)] pt-[46px] pb-[28px] min-[640px]:px-[var(--sp-6)]"
-          >
-            <ErrorBoundary className="h-full">
-              <PendingReloadBanner />
-              <Suspense fallback={<div className="py-12 text-center text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('common.loading')}</div>}>
-                <PageFade key={page}>
-                  {page === 'home' && <Home />}
-                  {page === 'nodes' && <Nodes />}
-                  {page === 'network' && <NetworkPage />}
-                  {page === 'connections' && <Connections />}
-                  {page === 'cf' && <Optimize />}
-                  {page === 'logs' && <Logs />}
-                  {page === 'analysis' && <Analysis />}
-                  {page === 'isp' && <Isp />}
-                  {page === 'settings' && <Settings />}
-                  {page === 'rules' && <Rules />}
-                  {page === 'cages' && <Cages />}
-                </PageFade>
-              </Suspense>
-            </ErrorBoundary>
-          </OverlayScrollArea>
-        </main>
-      </div>
-      <AddSubDialog />
-    </WinFrame>
+          {/* 标准窗口窄图标导航栏（680–1039px）：72px 图标 + 标签 */}
+          {tier === 'standard' && (
+            <aside
+              data-testid="standard-nav-rail"
+              className="relative z-[10] flex w-[72px] shrink-0 flex-col items-center border-r border-[var(--line)] bg-[var(--sidebar)] px-1.5 pt-[42px] pb-3"
+            >
+              <nav aria-label="Main navigation" className="flex w-full flex-col items-center gap-1">
+                {railItems.map(item => {
+                  const Icon = item.icon;
+                  const active = navPage === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`nav-${item.id}`}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => handleNavClick(item.id)}
+                      className={`flex w-[58px] cursor-pointer flex-col items-center gap-0.5 rounded-[12px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
+                    >
+                      <Icon />
+                      <span className="truncate">{tr(item.key)}</span>
+                    </button>
+                  );
+                })}
+              </nav>
+              <div className="mt-auto flex w-full flex-col items-center border-t border-[var(--line)] pt-2">
+                {NAV_BOTTOM.map(item => {
+                  const Icon = item.icon;
+                  const active = navPage === item.id;
+                  const hasUpdate = item.id === 'settings' && Boolean(update?.hasBadge);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`nav-${item.id}`}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => handleNavClick(item.id)}
+                      className={`relative flex w-[58px] cursor-pointer flex-col items-center gap-0.5 rounded-[12px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
+                    >
+                      <Icon />
+                      <span className="truncate">{tr(item.key)}</span>
+                      {hasUpdate && <span aria-label={tr('nav.updateAvailable')} className="absolute top-1.5 right-2 size-[6px] rounded-full bg-[var(--accent)]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </aside>
+          )}
+
+          {/* 右侧内容区：宽屏与标准沿用悬浮滚动条；Mini 模式内置底部悬浮胶囊导航 */}
+          <main className={`relative z-[5] flex min-w-0 flex-1 flex-col overflow-hidden ${tier === 'mini' ? 'px-0' : 'px-[var(--safe-x)]'}`}>
+            {tier === 'mini' && page !== 'home' && (
+              <div data-testid="mini-top-bar" className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] px-3 pt-[38px] pb-2">
+                <Wordmark height={17} mode={mode} state={os} />
+                <button
+                  type="button"
+                  data-testid="mini-expand"
+                  aria-label={tr('tray.expandWindow')}
+                  title={tr('tray.expandWindow')}
+                  onClick={expandWindow}
+                  className="btn-ghost grid size-[28px] shrink-0 place-items-center rounded-[var(--r-ctrl)] border border-[var(--line)] p-0 text-[var(--muted)] hover:text-[var(--text)]"
+                >
+                  <IExpand />
+                </button>
+              </div>
+            )}
+
+            <div className="min-h-0 flex-1 overflow-hidden">
+              <OverlayScrollArea
+                enabled
+                scrollRef={scrollRef}
+                resetKey={page}
+                className={tier === 'mini'
+                  ? (page === 'home' ? 'h-full px-3 pt-[38px] pb-2' : 'px-3 pt-3 pb-3')
+                  : 'px-[var(--sp-4)] pt-[46px] pb-[28px] min-[640px]:px-[var(--sp-6)]'}
+              >
+                <ErrorBoundary className="h-full">
+                  <PendingReloadBanner />
+                  <Suspense fallback={<div className="py-12 text-center text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('common.loading')}</div>}>
+                    <PageFade key={page}>
+                      {page === 'home' && <Home />}
+                      {page === 'nodes' && <Nodes />}
+                      {page === 'network' && <NetworkPage />}
+                      {page === 'connections' && <Connections />}
+                      {page === 'cf' && <Optimize />}
+                      {page === 'logs' && <Logs />}
+                      {page === 'analysis' && <Analysis />}
+                      {page === 'isp' && <Isp />}
+                      {page === 'settings' && <Settings />}
+                      {page === 'rules' && <Rules />}
+                      {page === 'cages' && <Cages />}
+                    </PageFade>
+                  </Suspense>
+                </ErrorBoundary>
+              </OverlayScrollArea>
+            </div>
+
+            {tier === 'mini' && (
+              <div className="shrink-0 px-3 pt-1 pb-2.5">
+                <nav
+                  aria-label={tr('nav.miniNavLabel')}
+                  data-testid="mini-bottom-nav"
+                  className="glass-surface flex items-center gap-1 rounded-[18px] p-1"
+                >
+                  {MINI_NAV.map(item => {
+                    const Icon = item.icon;
+                    const active = miniNavActive === item.id;
+                    const hasUpdate = item.id === 'settings' && Boolean(update?.hasBadge);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={`mini-nav-${item.id}`}
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => handleNavClick(item.id)}
+                        className={`relative flex min-w-0 flex-1 cursor-pointer flex-col items-center gap-0.5 rounded-[14px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
+                      >
+                        <Icon />
+                        <span className="truncate">{tr(item.key)}</span>
+                        {hasUpdate && <span aria-label={tr('nav.updateAvailable')} className="absolute top-1.5 right-3 size-[6px] rounded-full bg-[var(--accent)]" />}
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+            )}
+          </main>
+        </div>
+        <AddSubDialog />
+      </WinFrame>
+    </ViewportProvider>
   );
 }

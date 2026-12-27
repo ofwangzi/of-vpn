@@ -1,5 +1,6 @@
 // Production backend: Tauri IPC only (no HTTP, no remote content).
 import { invoke } from '@tauri-apps/api/core';
+import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { Api, Demo } from './types';
 
@@ -62,6 +63,7 @@ export const api: Api = {
   quitApp: () => invoke('quit_app'),
   minimize: () => win().minimize(),
   toggleMaximize: () => win().toggleMaximize(),
+  resizeWindow: (width, height) => win().setSize(new LogicalSize(width, height)),
   startDrag: () => win().startDragging(),
   getChrome: () => invoke('get_chrome'),
   repairService: () => invoke('repair_service'),
