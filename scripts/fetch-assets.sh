@@ -41,7 +41,7 @@ require_sha256() { # label expected file
 fetch() { # name url sha dest
   local tmp
   tmp="$(mktemp)"
-  if ! curl -fsSL --proto '=https' -o "$tmp" "$2"; then
+  if ! curl -fsSL --proto '=https' --retry 4 --retry-delay 2 --retry-all-errors -o "$tmp" "$2"; then
     echo "download failed for $1" >&2
     rm -f "$tmp"
     exit 1
