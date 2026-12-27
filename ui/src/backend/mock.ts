@@ -717,6 +717,7 @@ export const api: Api = {
   quitApp: async () => {},
   minimize: async () => {},
   toggleMaximize: async () => {},
+  resizeWindow: async () => {},
   startDrag: async () => {},
   repairService: async () => {
     // ?uac=deny | fail: the two error paths of the real UAC flow

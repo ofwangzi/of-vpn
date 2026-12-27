@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
+import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import type { LanguageMode, ThemeMode } from '../backend';
 import { trBackendText, trCityLabel } from '../i18n';
 import { SUN_CITY_PRESETS } from '../themeSchedule';
@@ -210,6 +211,8 @@ export default function Settings() {
     className: '',
     fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
   };
+  const { tier } = useViewport();
+  const masterDetail = isMasterDetailTier(tier);
   const current = categories.find(c => c.id === settingsSection) ?? categories[0];
   const themeHint = themeMode === 'auto'
     ? (themeSchedule.mode === 'sun'
@@ -221,9 +224,31 @@ export default function Settings() {
     <div className="page-grid">
       {/* 页面主标题固定为「设置」，副标题随当前分类更新，避免标题漂移 */}
       <PageHeader title={tr('settings.title')} subtitle={current.hint} />
-      <Tabs label={tr('settings.tabsLabel')} value={current.id} onChange={openSettings}
-        items={categories.map(c => ({ value: c.id, label: c.label }))} />
-      <div className="flex min-w-0 flex-col gap-[var(--grid-gutter)]">
+      {!masterDetail && (
+        <Tabs label={tr('settings.tabsLabel')} value={current.id} onChange={openSettings}
+          items={categories.map(c => ({ value: c.id, label: c.label }))} />
+      )}
+      <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[200px_minmax(0,1fr)]' : 'flex flex-col gap-[var(--grid-gutter)]'}>
+        {masterDetail && (
+          <nav aria-label={tr('settings.tabsLabel')} data-testid="settings-master-nav" className="card sticky top-0 flex flex-col gap-1 p-2">
+            {categories.map(c => {
+              const active = current.id === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => openSettings(c.id)}
+                  className={`flex w-full cursor-pointer flex-col gap-0.5 rounded-[var(--r-ctrl)] px-3 py-2 text-left transition-colors ${active ? 'bg-[var(--sel)] text-[var(--accent)]' : 'text-[var(--text)] hover:bg-[var(--hover)]'}`}
+                >
+                  <span className="text-[length:var(--fs-callout)] font-semibold">{c.label}</span>
+                  <span className="line-clamp-2 text-[length:var(--fs-caption)] leading-snug text-[var(--muted)]">{c.hint}</span>
+                </button>
+              );
+            })}
+          </nav>
+        )}
+        <div className="flex min-w-0 flex-col gap-[var(--grid-gutter)]">
         {settingsSection === 'general' && <>
           <ProfilesPanel />
           <Section title={tr('settings.appearance')}>
@@ -397,9 +422,8 @@ export default function Settings() {
             </Row>
           </Section>
         </>}
+        </div>
       </div>
     </div>
   );
 }
-
-export type { ReactNode };

@@ -83,7 +83,7 @@ function CaptionButtons() {
 }
 
 /** 窗口外壳：Apple 风格采用 24px 连续圆角与 3A 同心窗控玻璃胶囊；Windows 11 保持原生贴边窗控。 */
-export function WinFrame({ children, width = 1100, height = 720 }: { children: ReactNode; width?: number; height?: number }) {
+export function WinFrame({ children, width = 1100, height = 720, dragLeft = 212 }: { children: ReactNode; width?: number; height?: number; dragLeft?: number }) {
   const { uiStyle, win11 } = useApp();
   const apple = !win11;
   const classic = uiStyle === 'classic';
@@ -102,7 +102,7 @@ export function WinFrame({ children, width = 1100, height = 720 }: { children: R
           : '0 8px 24px -8px rgba(0,0,0,0.28), 0 2px 6px rgba(0,0,0,0.12)',
       }}>
       {APP_MODE && <div data-tauri-drag-region className="absolute top-0 z-20"
-        style={{ left: 212, height: apple ? 40 : CAP_H, right: apple ? 120 : 138 }} />}
+        style={{ left: dragLeft, height: apple ? 40 : CAP_H, right: apple ? 120 : 138 }} />}
       <CaptionButtons />
       {children}
     </div>

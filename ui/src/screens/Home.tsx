@@ -9,6 +9,9 @@ import { useApp, useSpeed } from '../store';
 import { ConnButton, ConnStatus, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
 import { lineTail } from '../ui/lineTail';
 import { OrbBubble, OrbLive } from '../ui/OfOrb';
+import { StyleSwitch } from '../ui/fluent';
+import { TrayCardContent } from '../ui/TrayCardContent';
+import { useViewport } from '../hooks/useViewportTier';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
 import { MsPill } from '../ui/Win';
 import { LinkButton, Metric, Section } from '../ui/kit';
@@ -32,7 +35,7 @@ function useWidth<T extends HTMLElement>() {
 }
 
 /** 首页顶部：点阵世界地图 + 底部柔和遮罩 + 清晰浮层状态胶囊。 */
-function Hero({ subtitle }: { subtitle: string }) {
+function Hero({ subtitle, height = HERO_H }: { subtitle: string; height?: number }) {
   const { conn, node, test, t, mode, uiStyle, tr } = useApp();
   const speech = useOrbSpeech();
   const [ref, w] = useWidth<HTMLDivElement>();
@@ -50,7 +53,7 @@ function Hero({ subtitle }: { subtitle: string }) {
     trailingIconKind: 'circle',
   });
   return (
-    <div ref={ref} className="relative shrink-0 overflow-hidden border border-[var(--line)] bg-[var(--surface)] shadow-[var(--card-shadow)]" style={{ height: HERO_H, borderRadius: 'var(--r-map)' }}>
+    <div ref={ref} className="relative shrink-0 overflow-hidden border border-[var(--line)] bg-[var(--surface)] shadow-[var(--card-shadow)]" style={{ height, borderRadius: 'var(--r-map)' }}>
       {w > 0 && (
         <div className="absolute left-0" style={{ top: MAP_TOP }}>
           <WorldMap width={w} state={os} mode={mode} exitGeo={node.geo} exitLabel={tr('home.exitLabel', { city: node.city })} nodeKey={node.id} labels={false}
@@ -184,12 +187,77 @@ function Health() {
   );
 }
 
+function PolicyGroupsSummaryCard() {
+  const { routing, saveRouting, groupStatus, setPage, tr } = useApp();
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const groups = routing.groups ?? [];
+  const runtimeById = new Map(groupStatus.map(s => [s.id, s]));
+  const primary = groups[0] ?? null;
+
+  const toggleFailClosed = async (groupId: string, failClosed: boolean) => {
+    if (savingId) return;
+    setSavingId(groupId);
+    try {
+      const nextGroups = groups.map(g => (g.id === groupId ? { ...g, failClosed } : g));
+      await saveRouting({ ...routing, groups: nextGroups });
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  return (
+    <Section
+      title={tr('home.groupsTitle')}
+      actions={<LinkButton onClick={() => setPage('network')}>{tr('home.groupsManage')}</LinkButton>}
+      className="shrink-0"
+    >
+      {groups.length === 0 ? (
+        <p className="py-2 text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('home.groupsEmpty')}</p>
+      ) : (
+        <div className="flex flex-col">
+          {groups.slice(0, 3).map(g => {
+            const st = runtimeById.get(g.id);
+            const blocked = st?.state === 'blocked';
+            const cur = st?.current ?? g.members[0] ?? '—';
+            return (
+              <div key={g.id} className="row">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
+                  {g.failClosed && <span className="tag shrink-0">{tr('groups.tagStrict')}</span>}
+                </div>
+                <span className={`min-w-0 truncate text-[length:var(--fs-caption)] ${blocked ? 'font-medium text-[var(--bad)]' : 'text-[var(--muted)]'}`}>
+                  {blocked ? tr('groups.statusBlocked') : tr('groups.statusCurrent', { cur })}
+                </span>
+              </div>
+            );
+          })}
+          {primary && (
+            <div className="mt-2 flex items-center justify-between gap-3 rounded-[var(--r-ctrl)] bg-[var(--sel)] px-3 py-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-[length:var(--fs-callout)] font-semibold">{tr('groups.failClosed')}</div>
+                <div className="mt-0.5 text-[length:var(--fs-caption)] leading-snug text-[var(--muted)]">{tr('groups.failClosedHint')}</div>
+              </div>
+              <StyleSwitch
+                checked={!!primary.failClosed}
+                disabled={savingId === primary.id}
+                label={tr('groups.failClosed')}
+                onChange={v => void toggleFailClosed(primary.id, v)}
+              />
+            </div>
+          )}
+        </div>
+      )}
+    </Section>
+  );
+}
+
 export default function Home() {
   const {
     conn, node, nodes, extNodes, selectedId, autoMode, setNodeId, setPage, openNodes, openSettings,
     t, test, tested, sources, traffic, routing, cfIps, cfLines, cfTestedAt, stats, loadStats, service, locale, tr,
   } = useApp();
   const speed = useSpeed();
+  const { tier, expandWindow } = useViewport();
   const live = conn === 'on';
   const sourceNameOf = useMemo(() => {
     const m = new Map(sources.map(s => [s.id, s.name]));
@@ -267,10 +335,17 @@ export default function Home() {
   const modeLabel = traffic.mode === 'tun' ? tr('traffic.modeTun') : traffic.mode === 'proxy' ? tr('traffic.modeProxy') : tr('traffic.modeBoth');
   const ruleCount = routing.rules.filter(r => r.enabled).length;
 
-  return (
-    <div className="page-grid h-full min-h-0">
-      <h1 className="sr-only">{tr('nav.home')}</h1>
-      <Hero subtitle={heroSubtitle} />
+  if (tier === 'mini') {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        <h1 className="sr-only">{tr('nav.home')}</h1>
+        <TrayCardContent variant="mini" onExpand={expandWindow} />
+      </div>
+    );
+  }
+
+  const banners = (
+    <>
       <ProtectionBanner />
       <ProxyDriftBanner />
       <ProxyOnlyBanner />
@@ -287,106 +362,143 @@ export default function Home() {
           <LinkButton onClick={() => openSettings('advanced')}>{tr('home.goDiag')}</LinkButton>
         </div>
       )}
+    </>
+  );
 
-      {/* 四格实时指标：连接前后结构稳定不跳动，数字与单位保持 4px 呼吸间距 */}
-      <div className={`card grid shrink-0 grid-cols-2 divide-x divide-[var(--line)] transition-opacity duration-200 sm:grid-cols-4 ${live ? 'opacity-100' : 'opacity-65'}`}>
-        <Metric label={tr('home.metricLatency')}>{live && node.ms != null && node.ms > 0
-          ? <span className="inline-flex items-baseline gap-[4px]" style={{ color: t.ok }}>
-              <Counter value={node.ms} decimals={0} minDigits={2} {...counterProps} />
-              <span className="text-[length:var(--fs-footnote)] font-normal text-[var(--muted)]">ms</span>
-            </span>
-          : <span className="text-[var(--muted)]">—</span>}</Metric>
-        <Metric label={tr('home.metricExitIp')}>{live
-          ? <span
-              className={`min-w-0 truncate ${node.exit.length > 13 ? 'text-[20px] leading-[1.44]' : ''}`}
-              title={node.exit}
-            >
-              {node.exit}
-            </span>
-          : <span className="text-[var(--muted)]">—</span>}</Metric>
-        <Metric label={tr('home.metricUpload')}>{live
-          ? <span className="inline-flex items-baseline gap-[4px]">
-              <Counter value={speed.up} decimals={1} {...counterProps} />
-              <span className="text-[length:var(--fs-footnote)] font-normal text-[var(--muted)]">MB/s</span>
-            </span>
-          : <span className="text-[var(--muted)]">—</span>}</Metric>
-        <Metric label={tr('home.metricDownload')}>{live
-          ? <span className="inline-flex items-baseline gap-[4px]">
-              <Counter value={speed.down} decimals={1} {...counterProps} />
-              <span className="text-[length:var(--fs-footnote)] font-normal text-[var(--muted)]">MB/s</span>
-            </span>
-          : <span className="text-[var(--muted)]">—</span>}</Metric>
-      </div>
+  const metricsCard = (
+    <div className={`card grid shrink-0 grid-cols-2 divide-x divide-[var(--line)] transition-opacity duration-200 sm:grid-cols-4 ${live ? 'opacity-100' : 'opacity-65'}`}>
+      <Metric label={tr('home.metricLatency')}>{live && node.ms != null && node.ms > 0
+        ? <span className="inline-flex items-baseline gap-[4px]" style={{ color: t.ok }}>
+            <Counter value={node.ms} minDigits={2} {...counterProps} />
+            <span className="text-[length:var(--fs-footnote)] font-normal text-[var(--muted)]">ms</span>
+          </span>
+        : <span className="text-[var(--muted)]">—</span>}</Metric>
+      <Metric label={tr('home.metricExitIp')}>{live
+        ? <span
+            className={`min-w-0 truncate ${node.exit.length > 13 ? 'text-[18px] leading-[1.44]' : ''}`}
+            title={node.exit}
+          >
+            {node.exit}
+          </span>
+        : <span className="text-[var(--muted)]">—</span>}</Metric>
+      <Metric label={tr('home.metricUpload')}>{live
+        ? <span className="inline-flex items-baseline gap-[4px]">
+            <Counter value={speed.up} decimals={1} {...counterProps} />
+            <span className="text-[length:var(--fs-footnote)] font-normal text-[var(--muted)]">MB/s</span>
+          </span>
+        : <span className="text-[var(--muted)]">—</span>}</Metric>
+      <Metric label={tr('home.metricDownload')}>{live
+        ? <span className="inline-flex items-baseline gap-[4px]">
+            <Counter value={speed.down} decimals={1} {...counterProps} />
+            <span className="text-[length:var(--fs-footnote)] font-normal text-[var(--muted)]">MB/s</span>
+          </span>
+        : <span className="text-[var(--muted)]">—</span>}</Metric>
+    </div>
+  );
 
-      <div className="grid-2-sym min-h-0 flex-1">
-        <Section title={tr('home.quickSwitch')} actions={<LinkButton onClick={() => openNodes('lines')}>{tr('home.manageAllLines')}</LinkButton>}
-          className="flex min-h-0 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
-          <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
-            <button type="button" onClick={() => setNodeId(AUTO_ID)} data-testid="home-auto"
-              className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
-              <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
-              <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('home.autoDesc')}</span>
-              {autoMode && <span className="ml-auto shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.current')}</span>}
+  const quickSwitchCard = (
+    <Section title={tr('home.quickSwitch')} actions={<LinkButton onClick={() => setPage('nodes')}>{tr('home.manageAllLines')}</LinkButton>}
+      className="flex min-h-0 flex-1 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
+      <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
+        <button type="button" data-testid="quick-auto" onClick={() => setNodeId(AUTO_ID)}
+          className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
+          <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
+          <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('home.autoDesc')}</span>
+          {autoMode && <span className="ml-auto shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.current')}</span>}
+        </button>
+        {quick.map(n => {
+          const tail = lineTail(n.city, n.name);
+          const showSrc = dupCities.has(n.city) && n.srcName;
+          return (
+            <button key={n.id} type="button" disabled={n.skipped} title={n.skipped ? n.skipReason ?? tr('home.unavailable') : n.name}
+              onClick={() => setNodeId(n.id)}
+              className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
+              <span className="min-w-0 max-w-[55%] truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
+              {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
+              {showSrc && <span className="tag shrink-0">{n.srcName}</span>}
+              {n.id === node.id && live && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.inUse')}</span>}
+              <span className="ml-auto shrink-0">
+                {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
+                  : <MsPill ms={conn === 'down' ? null : n.ms} dim={conn === 'down'} tier={tierOf(n.ms)} />}
+              </span>
             </button>
-            {quick.map(n => {
-              const tail = lineTail(n.city, n.name);
-              const showSrc = dupCities.has(n.city) && n.srcName;
-              return (
-                <button key={n.id} type="button" disabled={n.skipped} onClick={() => setNodeId(n.id)} data-testid="home-quick-row"
-                  className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
-                  <span className="min-w-0 max-w-[55%] truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
-                  {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
-                  {showSrc && <span className="tag shrink-0">{n.srcName}</span>}
-                  {n.id === node.id && live && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.inUse')}</span>}
-                  <span className="ml-auto shrink-0">
-                    {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
-                      : test === 'running' && !tested.includes(n.id) ? <RowSpinner />
-                      : <MsPill ms={conn === 'down' ? null : n.ms} tier={tierOf(n.ms)} />}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          {!autoMode && (
-            <p className="mt-[var(--sp-1)] flex shrink-0 items-center justify-between gap-2 border-t border-[var(--line)] pt-[var(--sp-1)] text-[length:var(--fs-footnote)] text-[var(--muted)]">
-              <span className="truncate">{tr('home.pinnedHint', { name: manualFullName })}</span>
-              <LinkButton onClick={() => setNodeId(AUTO_ID)}>{tr('home.restoreAuto')}</LinkButton>
-            </p>
-          )}
-        </Section>
+          );
+        })}
+      </div>
+      {!autoMode && (
+        <p className="mt-[var(--sp-1)] flex shrink-0 items-center justify-between gap-2 border-t border-[var(--line)] pt-[var(--sp-1)] text-[length:var(--fs-footnote)] text-[var(--muted)]">
+          <span className="truncate">{tr('home.pinnedHint', { name: manualFullName })}</span>
+          <LinkButton onClick={() => setNodeId(AUTO_ID)}>{tr('home.restoreAuto')}</LinkButton>
+        </p>
+      )}
+    </Section>
+  );
 
+  const overviewCard = (
+    <Section title={tr('home.overviewTitle')} className="flex min-h-0 flex-1 flex-col">
+      <div className="row">
+        <div className="min-w-0">
+          <div className="row-label">{tr('home.takeoverMode')}</div>
+          <div className="row-hint">{tr('home.takeoverHint', { mode: modeLabel, count: ruleCount })}</div>
+        </div>
+        <LinkButton onClick={() => setPage('network')}>{tr('home.change')}</LinkButton>
+      </div>
+      <div className="row">
+        <div className="min-w-0">
+          <div className="row-label">{tr('home.optimizeIp')}</div>
+          <div className="row-hint">
+            {cfTestedAt ? tr('home.testedDate', { date: new Date(cfTestedAt * 1000).toLocaleDateString(locale) }) : tr('home.notTested')}
+            {bestGain !== null ? tr('home.fasterThanBase', { ms: bestGain }) : ''}
+            {cfIps.length ? tr('home.addrCount', { count: cfIps.length }) : ''}
+          </div>
+        </div>
+        <LinkButton onClick={() => setPage('cf')}>{tr('home.goTest')}</LinkButton>
+      </div>
+      <div className="row">
+        <div className="min-w-0">
+          <div className="row-label">{tr('home.weekUsage')}</div>
+          <div className="row-hint tnum">
+            {weekDown !== null && weekUp !== null ? tr('home.weekUsageVal', { down: weekDown.toFixed(1), up: weekUp.toFixed(2) }) : tr('home.weekUsageEmpty')}
+          </div>
+        </div>
+        <LinkButton onClick={() => setPage('analysis')}>{tr('home.viewAnalysis')}</LinkButton>
+      </div>
+    </Section>
+  );
+
+  if (tier === 'wide') {
+    return (
+      <div className="page-grid h-full min-h-0" data-testid="home-wide">
+        <h1 className="sr-only">{tr('nav.home')}</h1>
+        {banners}
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-[var(--sp-4)]">
+          <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
+            <Hero subtitle={heroSubtitle} height={HERO_H} />
+            {metricsCard}
+            <Health />
+            {overviewCard}
+          </div>
+          <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
+            {quickSwitchCard}
+            <PolicyGroupsSummaryCard />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Standard tier (680–1039px)
+  return (
+    <div className="page-grid h-full min-h-0" data-testid="home-standard">
+      <h1 className="sr-only">{tr('nav.home')}</h1>
+      <Hero subtitle={heroSubtitle} height={176} />
+      {banners}
+      {metricsCard}
+      <div className="grid-2-sym min-h-0 flex-1">
+        {quickSwitchCard}
         <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
           <Health />
-
-          <Section title={tr('home.overviewTitle')} className="flex min-h-0 flex-1 flex-col">
-            <div className="row">
-              <div className="min-w-0">
-                <div className="row-label">{tr('home.takeoverMode')}</div>
-                <div className="row-hint">{tr('home.takeoverHint', { mode: modeLabel, count: ruleCount })}</div>
-              </div>
-              <LinkButton onClick={() => setPage('network')}>{tr('home.change')}</LinkButton>
-            </div>
-            <div className="row">
-              <div className="min-w-0">
-                <div className="row-label">{tr('home.optimizeIp')}</div>
-                <div className="row-hint">
-                  {cfTestedAt ? tr('home.testedDate', { date: new Date(cfTestedAt * 1000).toLocaleDateString(locale) }) : tr('home.notTested')}
-                  {bestGain !== null ? tr('home.fasterThanBase', { ms: bestGain }) : ''}
-                  {cfIps.length ? tr('home.addrCount', { count: cfIps.length }) : ''}
-                </div>
-              </div>
-              <LinkButton onClick={() => setPage('cf')}>{tr('home.goTest')}</LinkButton>
-            </div>
-            <div className="row">
-              <div className="min-w-0">
-                <div className="row-label">{tr('home.weekUsage')}</div>
-                <div className="row-hint tnum">
-                  {weekDown !== null && weekUp !== null ? tr('home.weekUsageVal', { down: weekDown.toFixed(1), up: weekUp.toFixed(2) }) : tr('home.weekUsageEmpty')}
-                </div>
-              </div>
-              <LinkButton onClick={() => setPage('analysis')}>{tr('home.viewAnalysis')}</LinkButton>
-            </div>
-          </Section>
+          {overviewCard}
         </div>
       </div>
     </div>
