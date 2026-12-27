@@ -401,7 +401,7 @@ struct NodeTestApi {
 }
 impl NodeTestApi {
     fn new(reply: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> Self {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = listener.local_addr().unwrap().to_string();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -418,15 +418,28 @@ impl NodeTestApi {
                     let mut reader = BufReader::new(&stream);
                     let mut request = String::new();
                     reader.read_line(&mut request).unwrap();
+                    let mut content_length = 0usize;
                     loop {
                         let mut header = String::new();
                         reader.read_line(&mut header).unwrap();
                         if header == "\r\n" || header.is_empty() { break; }
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                if let Ok(n) = value.trim().parse::<usize>() {
+                                    content_length = n;
+                                }
+                            }
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut buf = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut buf);
                     }
                     let request = request.trim().to_string();
                     seen.lock().unwrap().push(request.clone());
                     let (status, body) = reply(&request);
                     let _ = write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.flush();
                 }));
             }
             for worker in workers { worker.join().unwrap(); }
