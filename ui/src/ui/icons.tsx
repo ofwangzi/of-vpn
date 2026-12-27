@@ -9,3 +9,4 @@ export const IWarn = () => <svg viewBox="0 0 24 24" width="16" height="16" {...P
 export const ILock = () => <svg viewBox="0 0 24 24" width="14" height="14" {...P}><rect x="5" y="10.5" width="14" height="9.5" rx="2" /><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" /></svg>;
 export const IUp = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 19V5M6 11l6-6 6 6" /></svg>;
 export const IDown = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 5v14M6 13l6 6 6-6" /></svg>;
+export const IExpand = () => <svg viewBox="0 0 24 24" width="15" height="15" {...P}><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7" /></svg>;

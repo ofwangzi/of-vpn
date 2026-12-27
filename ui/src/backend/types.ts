@@ -340,6 +340,7 @@ export interface Api {
   quitApp(): Promise<void>;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
+  resizeWindow(width: number, height: number): Promise<void>;
   startDrag(): Promise<void>;
   getChrome(): Promise<Chrome>;
   /** 安装/修复核心服务 (UAC). Rejects with { code, msg } (SERVICE_INSTALL_DENIED / _FAILED). */

@@ -2,6 +2,7 @@ import { useRef, useState, type ReactNode, type RefObject } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import type { RuleAction, RuleKind, Routing, UserRule } from '../backend';
 import { useApp } from '../store';
+import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { StyleSwitch } from '../ui/fluent';
 import { IDown, ILock, IUp } from '../ui/icons';
 import { Dialog } from '../ui/kit';
@@ -90,6 +91,8 @@ function IconBtn({ label, onClick, disabled, children, testid }: { label: string
 
 export default function Rules({ embedded = false }: { embedded?: boolean } = {}) {
   const { routing, saveRouting, setPage, isp, askConfirm, toast, locale, tr } = useApp();
+  const { tier } = useViewport();
+  const masterDetail = isMasterDetailTier(tier);
   const kindLabel = localizedKindLabel(locale);
   const actionLabel = localizedActionLabel(locale);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -130,44 +133,101 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
     <div className="flex flex-col gap-[var(--sp-3)] pb-4" data-testid="rules-page">
       {!embedded && <SubPageHeader title={tr('rules.title')} backLabel={tr('nav.network')} onBack={() => setPage('network')} />}
 
-      {/* 用户规则前置到首屏，系统只读规则收进底部折叠卡 */}
-      <Panel title={tr('rules.panelTitle', { enabled: enabledCount, total: rules.length })} right={
-        <GlassBtn variant="accent" size="sm" data-testid="rule-add" disabled={rules.length >= MAX_RULES} onClick={() => { setDraft({ ...EMPTY }); setError(null); }}>
-          {tr('rules.addBtn')}
-        </GlassBtn>
-      }>
-        <div className="flex flex-col gap-2">
-          <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-            {tr('rules.intro')}
-          </p>
-          {rules.length === 0 && <div className="py-4 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('rules.empty')}</div>}
-          <ol className="flex flex-col" data-testid="rule-list">
-            {rules.map((r, i) => (
-              <li key={r.id} data-testid="rule-row" data-rule-value={r.value} className="border-t border-[var(--line)] py-2 first:border-t-0">
-                <div className="flex items-center gap-2.5">
-                  <span className="tnum w-5 shrink-0 text-right text-[length:var(--fs-caption)] text-[var(--muted)]">{i + 1}</span>
-                  <span title={r.enabled ? tr('common.enabled') : tr('common.disabled')}><Check label="" ariaLabel={tr('rules.enableAria', { value: r.value })} checked={r.enabled} onChange={v => commit({ ...routing, rules: upsert(rules, { ...r, enabled: v }) })} /></span>
-                  <span className="tag shrink-0">{kindLabel[r.kind]}</span>
-                  <span className={`tnum min-w-0 flex-1 truncate text-[length:var(--fs-body)] ${r.enabled ? '' : 'text-[var(--muted)] line-through'}`} title={r.value}>{r.value}</span>
-                  {!r.enabled && <span className="tag shrink-0">{tr('common.disabled')}</span>}
-                  {r.note && <span className="max-w-[140px] shrink truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={r.note}>{r.note}</span>}
-                  <span className="shrink-0 text-[length:var(--fs-caption)] font-semibold" style={{ color: r.enabled ? ACTION_TONE[r.action] : 'var(--muted)' }}>{r.group ? (routing.groups ?? []).find(g => g.id === r.group)?.name ?? tr('rules.groupFallback') : r.action === 'proxy' ? tr('rules.viaOut', { out }) : actionLabel[r.action]}</span>
-                  <span className="flex shrink-0 items-center">
-                    <IconBtn label={tr('common.moveUp')} testid="rule-up" disabled={i === 0} onClick={() => commit({ ...routing, rules: move(rules, i, -1) })}><IUp /></IconBtn>
-                    <IconBtn label={tr('common.moveDown')} testid="rule-down" disabled={i === rules.length - 1} onClick={() => commit({ ...routing, rules: move(rules, i, 1) })}><IDown /></IconBtn>
-                    <IconBtn label={tr('common.edit')} testid="rule-edit" onClick={() => edit(r)}>{tr('common.edit')}</IconBtn>
-                    <IconBtn label={tr('common.delete')} testid="rule-delete" onClick={() => void (async () => {
-                      if (await askConfirm(tr('rules.deleteConfirm'), tr('common.delete'), { danger: true })) commit({ ...routing, rules: remove(rules, r.id) });
-                    })()}>{tr('common.delete')}</IconBtn>
-                  </span>
-                </div>
-              </li>
-            ))}
-          </ol>
-        </div>
-      </Panel>
+      {/* 用户规则前置到首屏，宽屏右侧内联编辑/检视，窄屏使用 Dialog */}
+      <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.25fr)_minmax(300px,0.9fr)]' : 'flex flex-col gap-[var(--sp-3)]'}>
+        <div className="flex min-w-0 flex-col gap-[var(--sp-3)]">
+          <Panel title={tr('rules.panelTitle', { enabled: enabledCount, total: rules.length })} right={
+            <GlassBtn variant="accent" size="sm" data-testid="rule-add" disabled={rules.length >= MAX_RULES} onClick={() => { setDraft({ ...EMPTY }); setError(null); }}>
+              {tr('rules.addBtn')}
+            </GlassBtn>
+          }>
+            <div className="flex flex-col gap-2">
+              <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+                {tr('rules.intro')}
+              </p>
+              {rules.length === 0 && <div className="py-4 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('rules.empty')}</div>}
+              <ol className="flex flex-col" data-testid="rule-list">
+                {rules.map((r, i) => (
+                  <li key={r.id} data-testid="rule-row" data-rule-value={r.value} className={`border-t border-[var(--line)] py-2 first:border-t-0 ${masterDetail && draft?.id === r.id ? 'rounded-[var(--r-ctrl)] bg-[var(--sel)] px-2' : ''}`}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="tnum w-5 shrink-0 text-right text-[length:var(--fs-caption)] text-[var(--muted)]">{i + 1}</span>
+                      <span title={r.enabled ? tr('common.enabled') : tr('common.disabled')}><Check label="" ariaLabel={tr('rules.enableAria', { value: r.value })} checked={r.enabled} onChange={v => commit({ ...routing, rules: upsert(rules, { ...r, enabled: v }) })} /></span>
+                      <span className="tag shrink-0">{kindLabel[r.kind]}</span>
+                      <span className={`tnum min-w-0 flex-1 truncate text-[length:var(--fs-body)] ${r.enabled ? '' : 'text-[var(--muted)] line-through'}`} title={r.value}>{r.value}</span>
+                      {!r.enabled && <span className="tag shrink-0">{tr('common.disabled')}</span>}
+                      {r.note && <span className="max-w-[140px] shrink truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={r.note}>{r.note}</span>}
+                      <span className="shrink-0 text-[length:var(--fs-caption)] font-semibold" style={{ color: r.enabled ? ACTION_TONE[r.action] : 'var(--muted)' }}>{r.group ? (routing.groups ?? []).find(g => g.id === r.group)?.name ?? tr('rules.groupFallback') : r.action === 'proxy' ? tr('rules.viaOut', { out }) : actionLabel[r.action]}</span>
+                      <span className="ml-auto flex shrink-0 items-center">
+                        <IconBtn label={tr('common.moveUp')} testid="rule-up" disabled={i === 0} onClick={() => commit({ ...routing, rules: move(rules, i, -1) })}><IUp /></IconBtn>
+                        <IconBtn label={tr('common.moveDown')} testid="rule-down" disabled={i === rules.length - 1} onClick={() => commit({ ...routing, rules: move(rules, i, 1) })}><IDown /></IconBtn>
+                        <IconBtn label={tr('common.edit')} testid="rule-edit" onClick={() => edit(r)}>{tr('common.edit')}</IconBtn>
+                        <IconBtn label={tr('common.delete')} testid="rule-delete" onClick={() => void (async () => {
+                          if (await askConfirm(tr('rules.deleteConfirm'), tr('common.delete'), { danger: true })) commit({ ...routing, rules: remove(rules, r.id) });
+                        })()}>{tr('common.delete')}</IconBtn>
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </Panel>
 
-      {draft && (
+          <Panel title={tr('rules.defaultTitle')}>
+            <Row label={tr('rules.cnDirect')} hint={routing.cnDirect ? tr('rules.cnDirectOn') : tr('rules.cnDirectOff', { out })}>
+              <span data-testid="cn-direct"><StyleSwitch checked={routing.cnDirect} onChange={v => commit({ ...routing, cnDirect: v })} label={tr('rules.cnDirect')} /></span>
+            </Row>
+            <Locked label={tr('rules.restTraffic')} hint={tr('rules.restTrafficHint')} value={tr('rules.viaOut', { out })} />
+          </Panel>
+
+          <div className="card">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-[var(--sp-4)] py-[var(--sp-3)]">
+              <span className="flex items-center gap-2 text-[length:var(--fs-body)] font-medium">
+                {tr('rules.sysTitle')}
+              </span>
+              <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('rules.sysSub')}</span>
+            </div>
+            <div className="border-t border-[var(--line)] px-[var(--sp-4)] pb-[var(--sp-2)]">
+              <Locked label={tr('rules.sysDns')} hint={tr('rules.sysDnsHint')} value={tr('rules.sysDnsVal')} />
+              <Locked label={tr('rules.sysLan')} hint={tr('rules.sysLanHint')} value={tr('rules.sysLanVal')} />
+              <Locked label={tr('rules.sysSpeed')} hint={tr('rules.sysSpeedHint')} value={tr('rules.sysLanVal')} />
+              <Locked label={tr('rules.sysDoh')} hint={tr('rules.sysDohHint')} value={tr('rules.sysDohVal')} />
+            </div>
+          </div>
+        </div>
+
+        {masterDetail && (
+          <div className="sticky top-0 flex min-w-0 flex-col gap-[var(--sp-3)]" data-testid="rules-inspector">
+            <Panel title={draft ? (draft.id ? tr('rules.editFormTitle') : tr('rules.addFormTitle')) : tr('rules.inspectorTitle')}>
+              {draft ? (
+                <div className="flex flex-col gap-3">
+                  <RuleFormFields
+                    draft={draft}
+                    setDraft={d => { setDraft(d); setError(null); }}
+                    error={error}
+                    onSave={() => void save()}
+                    valueRef={valueInputRef}
+                  />
+                  <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
+                    <button type="button" disabled={saving} onClick={() => { setDraft(null); setError(null); }} className="btn">{tr('common.cancel')}</button>
+                    <button type="submit" form="rule-dialog-form" data-testid="rule-save" disabled={saving} className="btn-accent disabled:opacity-50">{saving ? tr('common.saving') : tr('common.save')}</button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3 py-1">
+                  <p className="text-[length:var(--fs-footnote)] leading-relaxed text-[var(--muted)]">{tr('rules.inspectorIdle')}</p>
+                  <div>
+                    <GlassBtn variant="accent" size="sm" disabled={rules.length >= MAX_RULES} onClick={() => { setDraft({ ...EMPTY }); setError(null); }}>
+                      {tr('rules.addBtn')}
+                    </GlassBtn>
+                  </div>
+                </div>
+              )}
+            </Panel>
+          </div>
+        )}
+      </div>
+
+      {!masterDetail && draft && (
         <Dialog
           title={draft.id ? tr('rules.editFormTitle') : tr('rules.addFormTitle')}
           description={tr('rules.intro')}
@@ -192,28 +252,6 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
           />
         </Dialog>
       )}
-
-      <Panel title={tr('rules.defaultTitle')}>
-        <Row label={tr('rules.cnDirect')} hint={routing.cnDirect ? tr('rules.cnDirectOn') : tr('rules.cnDirectOff', { out })}>
-          <span data-testid="cn-direct"><StyleSwitch checked={routing.cnDirect} onChange={v => commit({ ...routing, cnDirect: v })} label={tr('rules.cnDirect')} /></span>
-        </Row>
-        <Locked label={tr('rules.restTraffic')} hint={tr('rules.restTrafficHint')} value={tr('rules.viaOut', { out })} />
-      </Panel>
-
-      <div className="card">
-        <div className="flex items-center justify-between gap-3 px-[var(--sp-4)] py-[var(--sp-3)]">
-          <span className="flex items-center gap-2 text-[length:var(--fs-body)] font-medium">
-            {tr('rules.sysTitle')}
-          </span>
-          <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('rules.sysSub')}</span>
-        </div>
-        <div className="border-t border-[var(--line)] px-[var(--sp-4)] pb-[var(--sp-2)]">
-          <Locked label={tr('rules.sysDns')} hint={tr('rules.sysDnsHint')} value={tr('rules.sysDnsVal')} />
-          <Locked label={tr('rules.sysLan')} hint={tr('rules.sysLanHint')} value={tr('rules.sysLanVal')} />
-          <Locked label={tr('rules.sysSpeed')} hint={tr('rules.sysSpeedHint')} value={tr('rules.sysLanVal')} />
-          <Locked label={tr('rules.sysDoh')} hint={tr('rules.sysDohHint')} value={tr('rules.sysDohVal')} />
-        </div>
-      </div>
     </div>
   );
 }
