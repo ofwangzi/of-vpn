@@ -23,6 +23,8 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
       - name: Build Debug APK & Run Unit Tests
         working-directory: android
         run: ./gradlew testDebugUnitTest assembleDebug --stacktrace

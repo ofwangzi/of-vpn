@@ -103,13 +103,13 @@ fun WorldMapCard(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(152.dp)
+            .height(84.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(Brush.verticalGradient(gradient))
             .border(1.dp, tokens.accent.copy(alpha = 0.18f), RoundedCornerShape(18.dp)),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val step = 12.dp.toPx()
+            val step = 10.dp.toPx()
             val dotColor = tokens.accent.copy(alpha = if (tokens.isDark) 0.24f else 0.26f)
             var y = step
             while (y < size.height - step) {
