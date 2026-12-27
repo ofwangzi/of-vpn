@@ -12,6 +12,7 @@ import { OrbBubble, OrbLive } from '../ui/OfOrb';
 import { StyleSwitch } from '../ui/fluent';
 import { TrayCardContent } from '../ui/TrayCardContent';
 import { useViewport } from '../hooks/useViewportTier';
+import { normalizePolicyGroup } from './rulesModel';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
 import { MsPill } from '../ui/Win';
 import { LinkButton, Metric, Section } from '../ui/kit';
@@ -198,7 +199,7 @@ function PolicyGroupsSummaryCard() {
     if (savingId) return;
     setSavingId(groupId);
     try {
-      const nextGroups = groups.map(g => (g.id === groupId ? { ...g, failClosed } : g));
+      const nextGroups = groups.map(g => (g.id === groupId ? normalizePolicyGroup({ ...g, failClosed }) : g));
       await saveRouting({ ...routing, groups: nextGroups });
     } finally {
       setSavingId(null);
@@ -218,15 +219,24 @@ function PolicyGroupsSummaryCard() {
           {groups.slice(0, 3).map(g => {
             const st = runtimeById.get(g.id);
             const blocked = st?.state === 'blocked';
-            const cur = st?.current ?? g.members[0] ?? '—';
+            const dead = st?.state === 'dead';
+            const statusText = blocked
+              ? tr('groups.statusBlocked')
+              : dead
+                ? tr('groups.statusDead')
+                : st?.state === 'manual'
+                  ? tr('groups.statusManual', { cur: st.current ?? g.manualMember ?? '—' })
+                  : g.type === 'auto'
+                    ? (st?.current ? tr('groups.statusAuto', { cur: st.current }) : tr('groups.statusAutoIdle'))
+                    : tr('groups.statusCurrent', { cur: st?.current ?? g.members[0] ?? '—' });
             return (
               <div key={g.id} className="row">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
                   {g.failClosed && <span className="tag shrink-0">{tr('groups.tagStrict')}</span>}
                 </div>
-                <span className={`min-w-0 truncate text-[length:var(--fs-caption)] ${blocked ? 'font-medium text-[var(--bad)]' : 'text-[var(--muted)]'}`}>
-                  {blocked ? tr('groups.statusBlocked') : tr('groups.statusCurrent', { cur })}
+                <span className={`min-w-0 truncate text-[length:var(--fs-caption)] ${blocked || dead ? 'font-medium text-[var(--bad)]' : 'text-[var(--muted)]'}`}>
+                  {statusText}
                 </span>
               </div>
             );

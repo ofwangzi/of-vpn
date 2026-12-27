@@ -415,18 +415,30 @@ impl NodeTestApi {
                 let (seen, reply) = (seen.clone(), reply.clone());
                 workers.push(std::thread::spawn(move || {
                     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    use std::io::Read;
                     let mut reader = BufReader::new(&stream);
                     let mut request = String::new();
                     reader.read_line(&mut request).unwrap();
+                    let mut content_len: usize = 0;
                     loop {
                         let mut header = String::new();
                         reader.read_line(&mut header).unwrap();
                         if header == "\r\n" || header.is_empty() { break; }
+                        if let Some((k, v)) = header.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut req_body = vec![0u8; content_len.min(64 * 1024)];
+                        let _ = reader.read_exact(&mut req_body);
                     }
                     let request = request.trim().to_string();
                     seen.lock().unwrap().push(request.clone());
                     let (status, body) = reply(&request);
                     let _ = write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.flush();
                 }));
             }
             for worker in workers { worker.join().unwrap(); }
@@ -4362,4 +4374,111 @@ fn cage_telemetry_classifies_hosts_tracks_unknowns_and_redacts_report() {
     assert_eq!(ui_after.unknown_hosts, 0);
     assert!(ctl.cage_telemetry("nope").is_err());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn adopted_core_check_groups_marks_missing_fail_closed_groups_blocked() {
+    let dir = tmp("adopted-fail-closed-blocked");
+    let (ctl, _, _) = mk(&dir);
+    ctl.set_settings(&json!({
+        "routing": {
+            "cnDirect": true,
+            "groups": [
+                {
+                    "id": "pinned",
+                    "name": "Pinned Strict",
+                    "type": "fallback",
+                    "members": ["Backup"],
+                    "manualMember": "Removed",
+                    "failClosed": true
+                },
+                {
+                    "id": "auto_strict",
+                    "name": "Auto Strict",
+                    "type": "auto",
+                    "members": ["MissingA"],
+                    "failClosed": true
+                }
+            ],
+            "rules": []
+        }
+    })).unwrap();
+
+    // Simulate an adopted running core where both strict groups were compiled to reject
+    // (so neither has a /proxies/group-<id> outbound), while /version proves Clash is alive.
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") {
+            return (200, json!({ "version": "1.14.10" }).to_string());
+        }
+        (404, json!({ "message": "not found" }).to_string())
+    });
+    api.attach(&ctl);
+    let (gen, clash) = {
+        let mut g = ctl.lock();
+        g.group_available.clear();
+        g.group_current.insert("pinned".into(), "Removed".into());
+        (g.gen, g.clash.clone().unwrap())
+    };
+
+    ctl.check_groups(gen, &clash);
+
+    let st = ctl.state();
+    let pinned = st.group_status.iter().find(|x| x.id == "pinned").unwrap();
+    assert_eq!(pinned.state, "blocked");
+    assert_eq!(pinned.current, None);
+    let auto_strict = st.group_status.iter().find(|x| x.id == "auto_strict").unwrap();
+    assert_eq!(auto_strict.state, "blocked");
+    assert_eq!(auto_strict.current, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_settings_invalidates_group_runtime_snapshot_when_fail_closed_changes() {
+    let dir = tmp("set-settings-fail-closed-snapshot");
+    let (ctl, _, _) = mk(&dir);
+    ctl.set_settings(&json!({
+        "routing": {
+            "cnDirect": true,
+            "groups": [
+                {
+                    "id": "work",
+                    "name": "Work",
+                    "type": "fallback",
+                    "members": ["NodeA", "NodeB"],
+                    "manualMember": "Removed",
+                    "failClosed": true
+                }
+            ],
+            "rules": []
+        }
+    })).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.group_available.insert("work".into(), Vec::new());
+    }
+    assert_eq!(ctl.state().group_status[0].state, "blocked");
+
+    // Turning failClosed off (and releasing the removed pin) with the exact same members list
+    // must clear the stale empty group_available entry immediately.
+    ctl.set_settings(&json!({
+        "routing": {
+            "cnDirect": true,
+            "groups": [
+                {
+                    "id": "work",
+                    "name": "Work",
+                    "type": "fallback",
+                    "members": ["NodeA", "NodeB"],
+                    "manualMember": null,
+                    "failClosed": false
+                }
+            ],
+            "rules": []
+        }
+    })).unwrap();
+    assert!(!ctl.lock().group_available.contains_key("work"));
+    assert_eq!(ctl.state().group_status[0].state, "ok");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

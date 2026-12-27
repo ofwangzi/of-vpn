@@ -135,7 +135,9 @@ export default function GroupsPanel() {
       return;
     }
     if (!(await askConfirm(tr('groups.deleteConfirm', { name: g.name }), tr('common.delete'), { danger: true }))) return;
-    await saveRouting({ ...routing, groups: groups.filter(x => x.id !== g.id) });
+    if (await saveRouting({ ...routing, groups: groups.filter(x => x.id !== g.id) }) && editing?.id === g.id) {
+      close();
+    }
   };
   return (
     <>

@@ -2309,13 +2309,20 @@ impl Ctl {
                 g.group_pending.clear();
                 g.group_fails.clear();
                 g.group_dead.clear();
-                let old_members: HashMap<&str, &Vec<String>> =
-                    old.routing.groups.iter().map(|gr| (gr.id.as_str(), &gr.members)).collect();
+                let old_groups: HashMap<&str, &ofvpn_core::rules::PolicyGroup> =
+                    old.routing.groups.iter().map(|gr| (gr.id.as_str(), gr)).collect();
                 let keep_ids: HashSet<&str> = new
                     .routing
                     .groups
                     .iter()
-                    .filter(|gr| old_members.get(gr.id.as_str()) == Some(&&gr.members))
+                    .filter(|gr| {
+                        old_groups.get(gr.id.as_str()).is_some_and(|prev| {
+                            prev.kind == gr.kind
+                                && prev.fail_closed == gr.fail_closed
+                                && prev.manual_member == gr.manual_member
+                                && prev.members == gr.members
+                        })
+                    })
                     .map(|gr| gr.id.as_str())
                     .collect();
                 g.group_current.retain(|id, _| keep_ids.contains(id.as_str()));
@@ -4940,11 +4947,75 @@ impl Ctl {
                     return;
                 }
                 let available = g.group_available.get(&gr.id);
-                if gr.manual_member.is_some() || g.group_pending.contains_key(&gr.id) || available.is_some_and(Vec::is_empty) {
+                if g.group_pending.contains_key(&gr.id) || available.is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                // Pinned groups skip watchdog failover, except strict groups after adoption
+                // where we still need to discover whether the running core compiled them to reject.
+                if gr.manual_member.is_some() && !(gr.fail_closed && available.is_none()) {
                     continue;
                 }
                 available.cloned()
             };
+            // 优先使用内核实际存在的成员列表：若尚未缓存（如接管已有内核），先从 clash_api 同步一次。
+            let effective: Vec<String> = match cached_avail {
+                Some(v) => v,
+                None => match clash.group_members(&tag) {
+                    Ok(all) => {
+                        let in_core: HashSet<String> = all.into_iter().collect();
+                        let filtered: Vec<String> = gr
+                            .members
+                            .iter()
+                            .filter(|m| {
+                                if gr.fail_closed && gr.manual_member.as_ref().is_some_and(|pin| pin != *m) {
+                                    return false;
+                                }
+                                in_core.contains(*m)
+                            })
+                            .cloned()
+                            .collect();
+                        if !filtered.is_empty() {
+                            let mut g = self.lock();
+                            if g.gen != gen {
+                                return;
+                            }
+                            g.group_available.insert(gr.id.clone(), filtered.clone());
+                            filtered
+                        } else if gr.fail_closed {
+                            let mut g = self.lock();
+                            if g.gen != gen {
+                                return;
+                            }
+                            g.group_available.insert(gr.id.clone(), Vec::new());
+                            g.group_current.remove(&gr.id);
+                            drop(g);
+                            self.emit();
+                            continue;
+                        } else {
+                            gr.members.clone()
+                        }
+                    }
+                    Err(ofvpn_core::error::Error::Http(ref m))
+                        if gr.fail_closed && m == "clash api HTTP 404" && clash.alive() =>
+                    {
+                        // Strict groups with no available member are compiled to reject (no selector outbound).
+                        let mut g = self.lock();
+                        if g.gen != gen {
+                            return;
+                        }
+                        g.group_available.insert(gr.id.clone(), Vec::new());
+                        g.group_current.remove(&gr.id);
+                        drop(g);
+                        self.emit();
+                        continue;
+                    }
+                    Err(_) if gr.fail_closed => continue,
+                    Err(_) => gr.members.clone(),
+                },
+            };
+            if gr.manual_member.is_some() {
+                continue;
+            }
             if gr.kind == ofvpn_core::rules::GroupKind::Auto {
                 // urltest owns the choice; mirror its current pick so the UI shows the real line.
                 if let Ok(Some(cur)) = clash.now(&tag) {
@@ -4956,34 +5027,6 @@ impl Ctl {
                 }
                 continue;
             }
-            // 优先使用内核实际存在的成员列表：若尚未缓存（如接管已有内核），先从 clash_api 同步一次。
-            let effective: Vec<String> = match cached_avail {
-                Some(v) => v,
-                None => match clash.group_members(&tag) {
-                    Ok(all) if !all.is_empty() => {
-                        let filtered: Vec<String> = if gr.members.is_empty() {
-                            all
-                        } else {
-                            let in_core: HashSet<String> = all.into_iter().collect();
-                            gr.members.iter().filter(|m| in_core.contains(*m)).cloned().collect()
-                        };
-                        if !filtered.is_empty() {
-                            let mut g = self.lock();
-                            if g.gen != gen {
-                                return;
-                            }
-                            g.group_available.insert(gr.id.clone(), filtered.clone());
-                            filtered
-                        } else if gr.fail_closed {
-                            continue;
-                        } else {
-                            gr.members.clone()
-                        }
-                    }
-                    _ if gr.fail_closed => continue,
-                    _ => gr.members.clone(),
-                },
-            };
             if effective.is_empty() {
                 continue;
             }
