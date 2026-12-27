@@ -139,7 +139,7 @@ export function LiquidGlassSurface({
   return (
     <span ref={hostRef} aria-hidden="true" data-liquid-surface="popup"
       className={`pointer-events-none absolute inset-0 z-0 overflow-visible ${className}`.trim()} style={{ borderRadius: radius }}>
-      <canvas ref={canvasRef} className="pointer-events-none absolute"
+      <canvas ref={canvasRef} aria-hidden="true" className="pointer-events-none absolute"
         style={{ left: -MARGIN, top: -MARGIN, width: (dims.w || 24) + MARGIN * 2, height: (dims.h || 20) + MARGIN * 2 }} />
     </span>
   );

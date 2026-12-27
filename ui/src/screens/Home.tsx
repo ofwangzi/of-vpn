@@ -16,7 +16,6 @@ import { normalizePolicyGroup } from './rulesModel';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
 import { MsPill } from '../ui/Win';
 import { LinkButton, Metric, Section } from '../ui/kit';
-import { RowSpinner } from './Nodes';
 
 const HERO_H = 188;
 const MAP_TOP = 6;
@@ -264,7 +263,7 @@ function PolicyGroupsSummaryCard() {
 export default function Home() {
   const {
     conn, node, nodes, extNodes, selectedId, autoMode, setNodeId, setPage, openNodes, openSettings,
-    t, test, tested, sources, traffic, routing, cfIps, cfLines, cfTestedAt, stats, loadStats, service, locale, tr,
+    t, sources, traffic, routing, cfIps, cfLines, cfTestedAt, stats, loadStats, service, locale, tr,
   } = useApp();
   const speed = useSpeed();
   const { tier, expandWindow } = useViewport();
