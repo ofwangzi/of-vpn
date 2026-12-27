@@ -39,6 +39,7 @@ import io.ofvpn.android.core.MobileNodeSummary
 import io.ofvpn.android.core.OfVpnMobileBridge
 import io.ofvpn.android.core.OfVpnUiState
 import io.ofvpn.android.core.RoutingMode
+import io.ofvpn.android.core.SubscriptionSource
 import io.ofvpn.android.core.ThemePreference
 import io.ofvpn.android.ui.components.MsPill
 import io.ofvpn.android.ui.components.OfOrb
@@ -199,6 +200,7 @@ fun NodesScreen(
     onSelectNode: (String) -> Unit,
     onRunSpeedTest: () -> Unit,
     onAddSubscription: (String, String) -> Unit,
+    onRefreshSubscription: (SubscriptionSource) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalOfVpnColors.current
@@ -242,6 +244,22 @@ fun NodesScreen(
             }
         }
 
+        if (state.importingSubscription) {
+            Text(
+                text = strings.subImporting,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = tokens.accent,
+            )
+        }
+        state.subscriptionError?.let { err ->
+            Text(
+                text = err,
+                fontSize = 12.sp,
+                color = tokens.bad,
+            )
+        }
+
         SectionCard(title = strings.tabSources) {
             state.subscriptions.forEach { sub ->
                 Row(
@@ -253,7 +271,7 @@ fun NodesScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(sub.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = tokens.text)
                         Text(
                             "${strings.lineCount(sub.nodeCount)} · ${sub.updatedAtLabel}",
@@ -261,7 +279,12 @@ fun NodesScreen(
                             color = tokens.muted,
                         )
                     }
-                    Text("ofVPN", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = tokens.accent)
+                    TextButton(
+                        enabled = !state.importingSubscription,
+                        onClick = { onRefreshSubscription(sub) },
+                    ) {
+                        Text(strings.subRefresh, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = tokens.accent)
+                    }
                 }
             }
         }
@@ -293,7 +316,8 @@ fun NodesScreen(
                         value = subUrl,
                         onValueChange = { subUrl = it },
                         label = { Text(strings.subUrlLabel) },
-                        singleLine = true,
+                        placeholder = { Text(strings.subUrlPlaceholder, fontSize = 12.sp) },
+                        maxLines = 4,
                     )
                 }
             },
@@ -320,10 +344,14 @@ fun RulesScreen(
     onSelectMode: (RoutingMode) -> Unit,
     onToggleAppBypass: (String) -> Unit,
     onToggleAppFailClosed: (String) -> Unit,
+    onAddPerAppRule: (String, String) -> Unit = { _, _ -> },
+    onRemovePerAppRule: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalOfVpnColors.current
     val strings = LocalOfVpnStrings.current
+    var showAppPicker by remember { mutableStateOf(false) }
+    var appQuery by remember { mutableStateOf("") }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -352,11 +380,21 @@ fun RulesScreen(
         }
 
         SectionCard(title = strings.perAppTitle) {
-            Text(
-                text = strings.failClosedHint,
-                fontSize = 12.sp,
-                color = tokens.muted,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = strings.failClosedHint,
+                    fontSize = 12.sp,
+                    color = tokens.muted,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { showAppPicker = true }) {
+                    Text(strings.addApp, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = tokens.accent)
+                }
+            }
             state.perAppRules.forEach { rule ->
                 val isDirect = rule.outbound == "direct"
                 val outLabel = when (rule.outbound) {
@@ -417,6 +455,79 @@ fun RulesScreen(
                 }
             }
         }
+    }
+
+    if (showAppPicker) {
+        val existingPkgs = remember(state.perAppRules) {
+            state.perAppRules.map { it.packageName }.toSet()
+        }
+        val filteredApps = remember(state.installedApps, appQuery, existingPkgs) {
+            val q = appQuery.trim().lowercase()
+            state.installedApps.filter { app ->
+                app.packageName !in existingPkgs && (
+                    q.isEmpty() ||
+                        app.appLabel.lowercase().contains(q) ||
+                        app.packageName.lowercase().contains(q)
+                    )
+            }.take(40)
+        }
+        AlertDialog(
+            onDismissRequest = {
+                showAppPicker = false
+                appQuery = ""
+            },
+            title = { Text(strings.addApp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = appQuery,
+                        onValueChange = { appQuery = it },
+                        label = { Text(strings.searchAppsPlaceholder) },
+                        singleLine = true,
+                    )
+                    if (filteredApps.isEmpty()) {
+                        Text(strings.noAppsFound, fontSize = 12.sp, color = tokens.muted)
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(260.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            filteredApps.forEach { app ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(tokens.bg)
+                                        .clickable {
+                                            onAddPerAppRule(app.packageName, app.appLabel)
+                                            showAppPicker = false
+                                            appQuery = ""
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(app.appLabel, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = tokens.text)
+                                        Text(app.packageName, fontSize = 11.sp, color = tokens.muted)
+                                    }
+                                    Text("+", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = tokens.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showAppPicker = false
+                    appQuery = ""
+                }) { Text(strings.cancel) }
+            },
+        )
     }
 }
 

@@ -1,9 +1,14 @@
 package io.ofvpn.android.ui
 
+import io.ofvpn.android.core.ConfigCompileResult
+import io.ofvpn.android.core.InstalledAppInfo
 import io.ofvpn.android.core.MobileNodeSummary
 import io.ofvpn.android.core.OfVpnMobileBridge
+import io.ofvpn.android.core.OfVpnStore
 import io.ofvpn.android.core.OfVpnUiState
+import io.ofvpn.android.core.PerAppSplitRule
 import io.ofvpn.android.core.RoutingMode
+import io.ofvpn.android.core.SubscriptionImportResult
 import io.ofvpn.android.core.SubscriptionSource
 import io.ofvpn.android.core.ThemePreference
 import io.ofvpn.android.core.VpnLogEntry
@@ -12,10 +17,59 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-class OfVpnViewModel {
-    private val _state = MutableStateFlow(OfVpnUiState())
+class OfVpnViewModel(
+    private val store: OfVpnStore? = null,
+) {
+    private val _state = MutableStateFlow(hydrateInitialState(store))
     val state: StateFlow<OfVpnUiState> = _state.asStateFlow()
+
+    private fun hydrateInitialState(store: OfVpnStore?): OfVpnUiState {
+        val saved = store?.load() ?: return OfVpnUiState()
+        return OfVpnUiState(
+            routingMode = saved.routingMode,
+            cnDirectEnabled = saved.cnDirectEnabled,
+            selectedNodeName = saved.selectedNodeName,
+            nodes = saved.nodes.ifEmpty { OfVpnUiState().nodes },
+            rawNodesJson = saved.rawNodesJson,
+            subscriptions = saved.subscriptions.ifEmpty { OfVpnUiState().subscriptions },
+            perAppRules = saved.perAppRules,
+            themePreference = saved.themePreference,
+            languagePreference = saved.languagePreference,
+            tunMtu = saved.tunMtu.coerceIn(1280, 9000),
+            ipv6Enabled = saved.ipv6Enabled,
+        )
+    }
+
+    private fun updateAndPersist(transform: (OfVpnUiState) -> OfVpnUiState) {
+        _state.update { current ->
+            val next = transform(current)
+            store?.save(next)
+            next
+        }
+    }
+
+    private fun nowTime(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+
+    fun syncRunningState(running: Boolean) {
+        _state.update { current ->
+            if (current.connected == running) current
+            else current.copy(connected = running)
+        }
+    }
+
+    fun appendLog(entry: VpnLogEntry) {
+        _state.update { current ->
+            current.copy(logs = (current.logs + entry).takeLast(160))
+        }
+    }
+
+    fun appendLog(level: String, message: String) {
+        appendLog(VpnLogEntry(nowTime(), level, message))
+    }
 
     fun setConnected(connected: Boolean) {
         _state.update { current ->
@@ -26,45 +80,88 @@ class OfVpnViewModel {
             }
             current.copy(
                 connected = connected,
-                logs = (current.logs + VpnLogEntry("now", "INFO", msg)).takeLast(120),
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", msg)).takeLast(160),
             )
         }
     }
 
     fun selectRoutingMode(mode: RoutingMode) {
-        _state.update { current ->
+        updateAndPersist { current ->
             current.copy(
                 routingMode = mode,
                 cnDirectEnabled = mode == RoutingMode.Rule,
-                logs = (current.logs + VpnLogEntry("now", "INFO", "Routing mode -> ${mode.name}")).takeLast(120),
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Routing mode -> ${mode.name}")).takeLast(160),
             )
         }
     }
 
     fun selectNode(name: String) {
-        _state.update { current ->
-            if (current.nodes.none { it.name == name }) return@update current
+        updateAndPersist { current ->
+            if (current.nodes.none { it.name == name }) return@updateAndPersist current
             current.copy(
                 selectedNodeName = name,
-                logs = (current.logs + VpnLogEntry("now", "INFO", "Active line -> $name")).takeLast(120),
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Active line -> $name")).takeLast(160),
             )
         }
     }
 
+    fun setTestingLatency(testing: Boolean) {
+        _state.update { it.copy(testingLatency = testing) }
+    }
+
     fun applyLatencyResults(latencies: Map<String, Int?>) {
-        _state.update { current ->
+        updateAndPersist { current ->
             current.copy(
                 testingLatency = false,
                 nodes = current.nodes.map { node ->
                     if (latencies.containsKey(node.name)) node.copy(latencyMs = latencies[node.name]) else node
                 },
-                logs = (current.logs + VpnLogEntry("now", "INFO", "Latency test completed (${latencies.size} lines)")).takeLast(120),
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Latency test completed (${latencies.size} lines)")).takeLast(160),
+            )
+        }
+    }
+
+    fun setInstalledApps(apps: List<InstalledAppInfo>) {
+        _state.update { it.copy(installedApps = apps) }
+    }
+
+    fun upsertPerAppRule(
+        packageName: String,
+        appLabel: String,
+        outbound: String = "direct",
+        failClosed: Boolean = false,
+    ) {
+        val cleanPkg = packageName.trim()
+        if (cleanPkg.isEmpty()) return
+        val cleanLabel = appLabel.trim().ifEmpty { cleanPkg }
+        updateAndPersist { current ->
+            val exists = current.perAppRules.any { it.packageName == cleanPkg }
+            val nextRules = if (exists) {
+                current.perAppRules.map { r ->
+                    if (r.packageName == cleanPkg) r.copy(appLabel = cleanLabel, outbound = outbound, failClosed = failClosed)
+                    else r
+                }
+            } else {
+                current.perAppRules + PerAppSplitRule(cleanPkg, cleanLabel, outbound, failClosed)
+            }
+            current.copy(
+                perAppRules = nextRules,
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Per-app rule: $cleanLabel -> $outbound")).takeLast(160),
+            )
+        }
+    }
+
+    fun removePerAppRule(packageName: String) {
+        updateAndPersist { current ->
+            current.copy(
+                perAppRules = current.perAppRules.filterNot { it.packageName == packageName },
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Removed per-app rule: $packageName")).takeLast(160),
             )
         }
     }
 
     fun toggleAppBypass(packageName: String) {
-        _state.update { current ->
+        updateAndPersist { current ->
             current.copy(
                 perAppRules = current.perAppRules.map { rule ->
                     if (rule.packageName != packageName) {
@@ -82,12 +179,71 @@ class OfVpnViewModel {
     }
 
     fun toggleAppFailClosed(packageName: String) {
-        _state.update { current ->
+        updateAndPersist { current ->
             current.copy(
                 perAppRules = current.perAppRules.map { rule ->
                     if (rule.packageName != packageName) rule
                     else rule.copy(failClosed = !rule.failClosed)
                 },
+            )
+        }
+    }
+
+    fun setImportingSubscription(importing: Boolean, error: String? = null) {
+        _state.update { it.copy(importingSubscription = importing, subscriptionError = error) }
+    }
+
+    fun applyImportedSubscription(
+        name: String,
+        url: String,
+        result: SubscriptionImportResult,
+        existingId: String? = null,
+        defaultName: String = "Subscription",
+        updatedLabel: String = "Just synced",
+    ) {
+        val trimmedUrl = url.trim()
+        val label = name.trim().ifEmpty { defaultName }
+        updateAndPersist { current ->
+            val nextSubs = if (existingId != null && current.subscriptions.any { it.id == existingId }) {
+                current.subscriptions.map { sub ->
+                    if (sub.id == existingId) {
+                        sub.copy(
+                            name = label,
+                            url = trimmedUrl,
+                            nodeCount = result.nodes.size,
+                            updatedAtLabel = updatedLabel,
+                        )
+                    } else {
+                        sub
+                    }
+                }
+            } else {
+                val filtered = current.subscriptions.filterNot { it.id == "default" && !current.hasRealSubscription }
+                filtered + SubscriptionSource(
+                    id = "sub-${System.currentTimeMillis()}",
+                    name = label,
+                    url = trimmedUrl,
+                    nodeCount = result.nodes.size,
+                    updatedAtLabel = updatedLabel,
+                )
+            }
+            val nextSelected = if (result.nodes.any { it.name == current.selectedNodeName }) {
+                current.selectedNodeName
+            } else {
+                result.nodes.first().name
+            }
+            current.copy(
+                importingSubscription = false,
+                subscriptionError = null,
+                subscriptions = nextSubs,
+                nodes = result.nodes,
+                rawNodesJson = result.rawNodesJson,
+                selectedNodeName = nextSelected,
+                logs = (current.logs + VpnLogEntry(
+                    nowTime(),
+                    "INFO",
+                    "Synced subscription '$label': ${result.nodes.size} lines (${result.format})",
+                )).takeLast(160),
             )
         }
     }
@@ -102,7 +258,7 @@ class OfVpnViewModel {
         val trimmedUrl = url.trim()
         if (trimmedUrl.isEmpty()) return
         val label = name.trim().ifEmpty { defaultName }
-        _state.update { current ->
+        updateAndPersist { current ->
             val sub = SubscriptionSource(
                 id = "sub-${current.subscriptions.size + 1}",
                 name = label,
@@ -111,41 +267,54 @@ class OfVpnViewModel {
                 updatedAtLabel = updatedLabel,
             )
             current.copy(
+                importingSubscription = false,
+                subscriptionError = null,
                 subscriptions = current.subscriptions + sub,
                 nodes = if (parsedNodes.isNotEmpty()) parsedNodes else current.nodes,
-                logs = (current.logs + VpnLogEntry("now", "INFO", "Added subscription: $label")).takeLast(120),
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Added subscription: $label")).takeLast(160),
             )
         }
     }
 
     fun setThemePreference(pref: ThemePreference) {
-        _state.update { it.copy(themePreference = pref) }
+        updateAndPersist { it.copy(themePreference = pref) }
     }
 
     fun setLanguagePreference(pref: LanguagePreference) {
-        _state.update { it.copy(languagePreference = pref) }
+        updateAndPersist { it.copy(languagePreference = pref) }
     }
 
     fun setIpv6Enabled(enabled: Boolean) {
-        _state.update { it.copy(ipv6Enabled = enabled) }
+        updateAndPersist { it.copy(ipv6Enabled = enabled) }
     }
 
     fun setTunMtu(mtu: Int) {
-        _state.update { it.copy(tunMtu = mtu.coerceIn(1280, 9000)) }
+        updateAndPersist { it.copy(tunMtu = mtu.coerceIn(1280, 9000)) }
     }
 
     fun clearLogs() {
         _state.update { it.copy(logs = emptyList()) }
     }
 
-    fun buildCurrentTunConfigJson(): String {
+    fun compileCurrentTunConfig(
+        rulesDir: String = "/tmp",
+        cacheFile: String? = null,
+        nativeCompiler: (String) -> String = { req -> OfVpnMobileBridge.buildAndroidConfig(req) },
+    ): ConfigCompileResult {
         val s = _state.value
-        return OfVpnMobileBridge.buildFallbackTunConfigJson(
+        return OfVpnMobileBridge.compileTunConfigJson(
+            rawNodesJson = s.rawNodesJson,
+            rulesDir = rulesDir,
+            cacheFile = cacheFile,
+            routingMode = s.routingMode,
+            selectedNode = s.activeNode?.name,
             excludePackages = s.excludePackages,
             perAppRules = s.perAppRules,
-            routingMode = s.routingMode,
             mtu = s.tunMtu,
             ipv6 = s.ipv6Enabled,
+            nativeCompiler = nativeCompiler,
         )
     }
+
+    fun buildCurrentTunConfigJson(): String = compileCurrentTunConfig().configJson
 }

@@ -65,8 +65,12 @@ data class OfVpnUiState(
     val cnDirectEnabled: Boolean = true,
     val selectedNodeName: String = "日本 · 东京 01",
     val nodes: List<MobileNodeSummary> = DefaultDemoData.nodes,
+    val rawNodesJson: String? = null,
     val subscriptions: List<SubscriptionSource> = DefaultDemoData.subscriptions,
+    val importingSubscription: Boolean = false,
+    val subscriptionError: String? = null,
     val perAppRules: List<PerAppSplitRule> = DefaultDemoData.perAppRules,
+    val installedApps: List<InstalledAppInfo> = emptyList(),
     val testingLatency: Boolean = false,
     val themePreference: ThemePreference = ThemePreference.System,
     val languagePreference: LanguagePreference = LanguagePreference.System,
@@ -79,6 +83,9 @@ data class OfVpnUiState(
 
     val excludePackages: List<String>
         get() = perAppRules.filter { it.outbound == "direct" }.map { it.packageName }
+
+    val hasRealSubscription: Boolean
+        get() = !rawNodesJson.isNullOrBlank()
 }
 
 object DefaultDemoData {

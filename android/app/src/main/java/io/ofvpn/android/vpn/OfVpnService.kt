@@ -34,6 +34,16 @@ import io.nekohasekai.libbox.WIFIState
 import io.ofvpn.android.R
 import io.ofvpn.android.core.OfVpnMobileBridge
 import io.ofvpn.android.core.RoutingMode
+import io.ofvpn.android.core.VpnLogEntry
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.io.File
 import java.net.InetSocketAddress
 import java.util.concurrent.Executors
@@ -134,21 +144,37 @@ class OfVpnService : VpnService(), PlatformInterface, CommandServerHandler {
             }
             server.startOrReloadService(configJson, OverrideOptions())
             isRunning.set(true)
+            _runningState.value = true
+            emitLog("INFO", "sing-box ${Libbox.version()} TUN core active")
             Log.i(TAG, "sing-box ${Libbox.version()} CommandServer started")
         }.onFailure { err ->
+            emitLog("ERROR", "sing-box start failed: ${err.message ?: err.javaClass.simpleName}")
             Log.e(TAG, "Failed to start sing-box libbox service", err)
             stopTunnelLocked()
         }
     }
 
     private fun stopTunnelLocked() {
-        isRunning.set(false)
+        val wasRunning = isRunning.getAndSet(false)
+        _runningState.value = false
         runCatching { commandServer?.closeService() }
         runCatching { commandServer?.close() }
         commandServer = null
         runCatching { tunInterface?.close() }
         tunInterface = null
         stopForeground(STOP_FOREGROUND_REMOVE)
+        if (wasRunning) {
+            emitLog("INFO", "sing-box TUN core stopped")
+        }
+    }
+
+    override fun onRevoke() {
+        emitLog("WARN", "Android system revoked VPN permission")
+        worker.execute {
+            stopTunnelLocked()
+            stopSelf()
+        }
+        super.onRevoke()
     }
 
     override fun onDestroy() {
@@ -437,6 +463,18 @@ class OfVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
         private val libboxInitialized = AtomicBoolean(false)
         val isRunning = AtomicBoolean(false)
+
+        private val _runningState = MutableStateFlow(false)
+        val runningState: StateFlow<Boolean> = _runningState.asStateFlow()
+
+        private val _logEvents = MutableSharedFlow<VpnLogEntry>(extraBufferCapacity = 64)
+        val logEvents: SharedFlow<VpnLogEntry> = _logEvents.asSharedFlow()
+
+        private fun emitLog(level: String, message: String) {
+            if (message.isBlank()) return
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+            _logEvents.tryEmit(VpnLogEntry(ts, level, message))
+        }
 
         fun start(
             context: Context,

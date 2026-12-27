@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.ofvpn.android.core.OfVpnUiState
 import io.ofvpn.android.core.RoutingMode
+import io.ofvpn.android.core.SubscriptionSource
 import io.ofvpn.android.core.ThemePreference
 import io.ofvpn.android.ui.i18n.LanguagePreference
 import io.ofvpn.android.ui.i18n.LocalOfVpnStrings
@@ -84,8 +85,11 @@ fun AdaptiveAppShell(
     onSelectNode: (String) -> Unit,
     onRunSpeedTest: () -> Unit,
     onAddSubscription: (String, String) -> Unit,
+    onRefreshSubscription: (SubscriptionSource) -> Unit = {},
     onToggleAppBypass: (String) -> Unit,
     onToggleAppFailClosed: (String) -> Unit,
+    onAddPerAppRule: (String, String) -> Unit = { _, _ -> },
+    onRemovePerAppRule: (String) -> Unit = {},
     onSelectTheme: (ThemePreference) -> Unit,
     onSelectLanguage: (LanguagePreference) -> Unit,
     onToggleIpv6: (Boolean) -> Unit,
@@ -111,6 +115,7 @@ fun AdaptiveAppShell(
                 onSelectNode = onSelectNode,
                 onRunSpeedTest = onRunSpeedTest,
                 onAddSubscription = onAddSubscription,
+                onRefreshSubscription = onRefreshSubscription,
                 modifier = modifier,
             )
             OfVpnTab.Rules -> RulesScreen(
@@ -118,6 +123,8 @@ fun AdaptiveAppShell(
                 onSelectMode = onSelectMode,
                 onToggleAppBypass = onToggleAppBypass,
                 onToggleAppFailClosed = onToggleAppFailClosed,
+                onAddPerAppRule = onAddPerAppRule,
+                onRemovePerAppRule = onRemovePerAppRule,
                 modifier = modifier,
             )
             OfVpnTab.Settings -> SettingsScreen(
@@ -189,6 +196,7 @@ fun AdaptiveAppShell(
                             onSelectNode = onSelectNode,
                             onRunSpeedTest = onRunSpeedTest,
                             onAddSubscription = onAddSubscription,
+                onRefreshSubscription = onRefreshSubscription,
                             modifier = Modifier.weight(1f),
                         )
                     }

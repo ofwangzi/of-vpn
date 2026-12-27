@@ -15,7 +15,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.lifecycle.lifecycleScope
 import io.ofvpn.android.core.ClashApiClient
+import io.ofvpn.android.core.InstalledAppScanner
 import io.ofvpn.android.core.OfVpnMobileBridge
+import io.ofvpn.android.core.OfVpnStore
+import io.ofvpn.android.core.SubscriptionClient
+import io.ofvpn.android.core.SubscriptionSource
 import io.ofvpn.android.core.ThemePreference
 import io.ofvpn.android.ui.AdaptiveAppShell
 import io.ofvpn.android.ui.OfVpnViewModel
@@ -24,10 +28,12 @@ import io.ofvpn.android.ui.i18n.resolveStrings
 import io.ofvpn.android.ui.theme.OfVpnTheme
 import io.ofvpn.android.vpn.OfVpnService
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : ComponentActivity() {
-    private val viewModel = OfVpnViewModel()
+    private lateinit var viewModel: OfVpnViewModel
     private val clashApi = ClashApiClient()
+    private val subscriptionClient = SubscriptionClient()
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -41,6 +47,23 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         OfVpnMobileBridge.ensureLoaded()
+        viewModel = OfVpnViewModel(OfVpnStore(File(filesDir, "ofvpn-state.json")))
+
+        lifecycleScope.launch {
+            OfVpnService.runningState.collect { running ->
+                viewModel.syncRunningState(running)
+            }
+        }
+        lifecycleScope.launch {
+            OfVpnService.logEvents.collect { entry ->
+                viewModel.appendLog(entry)
+            }
+        }
+        lifecycleScope.launch {
+            val apps = InstalledAppScanner.scanApps(applicationContext)
+            viewModel.setInstalledApps(apps)
+        }
+
         enableEdgeToEdge()
         setContent {
             val windowSizeClass = calculateWindowSizeClass(this)
@@ -59,7 +82,10 @@ class MainActivity : ComponentActivity() {
                         windowSizeClass = windowSizeClass,
                         state = uiState,
                         onToggleConnection = { toggleVpn() },
-                        onSelectMode = { viewModel.selectRoutingMode(it) },
+                        onSelectMode = { mode ->
+                            viewModel.selectRoutingMode(mode)
+                            if (viewModel.state.value.connected) startTunnelService()
+                        },
                         onSelectNode = { name ->
                             viewModel.selectNode(name)
                             if (uiState.connected) {
@@ -67,26 +93,48 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onRunSpeedTest = {
+                            viewModel.setTestingLatency(true)
                             lifecycleScope.launch {
-                                val delays = uiState.nodes.associate { node ->
+                                val delays = viewModel.state.value.nodes.associate { node ->
                                     node.name to (clashApi.probeDelay(node.name) ?: node.latencyMs)
                                 }
                                 viewModel.applyLatencyResults(delays)
                             }
                         },
-                        onAddSubscription = { name, url ->
-                            viewModel.addSubscription(
+                        onAddSubscription = { name, urlOrPayload ->
+                            importSubscription(
                                 name = name,
-                                url = url,
+                                urlOrPayload = urlOrPayload,
+                                existingId = null,
                                 defaultName = strings.subDefaultName,
-                                updatedLabel = strings.subJustAdded,
+                                updatedLabel = strings.subJustSynced,
                             )
                         },
-                        onToggleAppBypass = { pkg -> viewModel.toggleAppBypass(pkg) },
-                        onToggleAppFailClosed = { pkg -> viewModel.toggleAppFailClosed(pkg) },
+                        onRefreshSubscription = { sub ->
+                            refreshSubscription(sub, strings.subDefaultName, strings.subJustSynced)
+                        },
+                        onToggleAppBypass = { pkg ->
+                            viewModel.toggleAppBypass(pkg)
+                            if (viewModel.state.value.connected) startTunnelService()
+                        },
+                        onToggleAppFailClosed = { pkg ->
+                            viewModel.toggleAppFailClosed(pkg)
+                            if (viewModel.state.value.connected) startTunnelService()
+                        },
+                        onAddPerAppRule = { pkg, label ->
+                            viewModel.upsertPerAppRule(pkg, label, outbound = "direct", failClosed = false)
+                            if (viewModel.state.value.connected) startTunnelService()
+                        },
+                        onRemovePerAppRule = { pkg ->
+                            viewModel.removePerAppRule(pkg)
+                            if (viewModel.state.value.connected) startTunnelService()
+                        },
                         onSelectTheme = { viewModel.setThemePreference(it) },
                         onSelectLanguage = { viewModel.setLanguagePreference(it) },
-                        onToggleIpv6 = { viewModel.setIpv6Enabled(it) },
+                        onToggleIpv6 = { enabled ->
+                            viewModel.setIpv6Enabled(enabled)
+                            if (viewModel.state.value.connected) startTunnelService()
+                        },
                         onClearLogs = { viewModel.clearLogs() },
                     )
                 }
@@ -94,17 +142,67 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshSubscription(sub: SubscriptionSource, defaultName: String, updatedLabel: String) {
+        importSubscription(
+            name = sub.name,
+            urlOrPayload = sub.url,
+            existingId = sub.id,
+            defaultName = defaultName,
+            updatedLabel = updatedLabel,
+        )
+    }
+
+    private fun importSubscription(
+        name: String,
+        urlOrPayload: String,
+        existingId: String?,
+        defaultName: String,
+        updatedLabel: String,
+    ) {
+        val trimmed = urlOrPayload.trim()
+        if (trimmed.isEmpty()) return
+        viewModel.setImportingSubscription(true, error = null)
+        lifecycleScope.launch {
+            subscriptionClient.fetchAndParse(trimmed)
+                .onSuccess { result ->
+                    viewModel.applyImportedSubscription(
+                        name = name,
+                        url = trimmed,
+                        result = result,
+                        existingId = existingId,
+                        defaultName = defaultName,
+                        updatedLabel = updatedLabel,
+                    )
+                    if (viewModel.state.value.connected) {
+                        startTunnelService()
+                    }
+                }
+                .onFailure { err ->
+                    val message = err.message ?: "Subscription sync failed"
+                    viewModel.setImportingSubscription(false, error = message)
+                    viewModel.appendLog("ERROR", "Subscription sync failed: $message")
+                }
+        }
+    }
+
     private fun startTunnelService() {
         val s = viewModel.state.value
         val strings = resolveStrings(s.languagePreference)
         val statusText = "${strings.connected} · ${strings.routingModeLabel(s.routingMode)}"
-        val configJson = viewModel.buildCurrentTunConfigJson()
+        val rulesDir = File(filesDir, "rules").apply { mkdirs() }.absolutePath
+        val cacheFile = File(cacheDir, "sing-box-cache.db").absolutePath
+        val compiled = viewModel.compileCurrentTunConfig(rulesDir = rulesDir, cacheFile = cacheFile)
+        if (compiled.usedNativeCore) {
+            viewModel.appendLog("INFO", "Compiled sing-box 1.14.10 config via ofvpn-mobile JNI")
+        } else if (compiled.error != null) {
+            viewModel.appendLog("WARN", "Native config fallback: ${compiled.error}")
+        }
         OfVpnService.start(
             context = this,
             excludePackages = s.excludePackages,
             mtu = s.tunMtu,
             ipv6 = s.ipv6Enabled,
-            configJson = configJson,
+            configJson = compiled.configJson,
             statusText = statusText,
         )
         viewModel.setConnected(true)
