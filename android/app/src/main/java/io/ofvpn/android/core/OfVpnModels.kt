@@ -1,25 +1,26 @@
 package io.ofvpn.android.core
 
+import io.ofvpn.android.ui.i18n.LanguagePreference
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-enum class RoutingMode(val label: String) {
+enum class RoutingMode {
     @SerialName("rule")
-    Rule("规则分流"),
+    Rule,
 
     @SerialName("global")
-    Global("全局代理"),
+    Global,
 
     @SerialName("direct")
-    Direct("直连模式"),
+    Direct,
 }
 
 @Serializable
-enum class ThemePreference(val label: String) {
-    System("跟随系统"),
-    Light("浅色"),
-    Dark("深色"),
+enum class ThemePreference {
+    System,
+    Light,
+    Dark,
 }
 
 @Serializable
@@ -39,7 +40,7 @@ data class MobileNodeSummary(
 data class PerAppSplitRule(
     val packageName: String,
     val appLabel: String,
-    val outbound: String, // "direct", "proxy", or pinned node name
+    val outbound: String, // "direct", "proxy", or pinned line name
     val failClosed: Boolean = false,
 )
 
@@ -68,6 +69,7 @@ data class OfVpnUiState(
     val perAppRules: List<PerAppSplitRule> = DefaultDemoData.perAppRules,
     val testingLatency: Boolean = false,
     val themePreference: ThemePreference = ThemePreference.System,
+    val languagePreference: LanguagePreference = LanguagePreference.System,
     val tunMtu: Int = 9000,
     val ipv6Enabled: Boolean = false,
     val logs: List<VpnLogEntry> = DefaultDemoData.initialLogs,
@@ -88,7 +90,7 @@ object DefaultDemoData {
     )
 
     val subscriptions = listOf(
-        SubscriptionSource("default", "主订阅 · ofVPN", "https://sub.ofvpn.example/v1?fmt=ofvpn", 4, "刚刚同步"),
+        SubscriptionSource("default", "主订阅 · ofVPN", "https://sub.ofvpn.example/v1?fmt=ofvpn", 4, "2026-12-26"),
     )
 
     val perAppRules = listOf(
@@ -101,6 +103,6 @@ object DefaultDemoData {
 
     val initialLogs = listOf(
         VpnLogEntry("05:45:01", "INFO", "ofvpn-core mobile bridge ready (sing-box 1.14.10)"),
-        VpnLogEntry("05:45:02", "INFO", "Loaded 4 nodes · geosite-cn / geoip-cn rulesets armed"),
+        VpnLogEntry("05:45:02", "INFO", "Loaded 4 lines · geosite-cn / geoip-cn rulesets armed"),
     )
 }

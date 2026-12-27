@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.ofvpn.android.core.MobileNodeSummary
 import io.ofvpn.android.core.RoutingMode
+import io.ofvpn.android.ui.i18n.LocalOfVpnStrings
 import io.ofvpn.android.ui.theme.LocalOfVpnColors
 
 @Composable
@@ -54,6 +55,7 @@ fun SegmentedModeBar(
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalOfVpnColors.current
+    val strings = LocalOfVpnStrings.current
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -74,7 +76,7 @@ fun SegmentedModeBar(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = mode.label,
+                    text = strings.routingModeLabel(mode),
                     fontSize = 12.sp,
                     fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
                     color = if (on) tokens.text else tokens.muted,
@@ -85,7 +87,7 @@ fun SegmentedModeBar(
 }
 
 /**
- * Dot-matrix WorldMap highlighting the active exit node coordinates from `ofvpn-core::geo::lookup`.
+ * Compact 84dp dot-matrix WorldMap highlighting the active exit coordinates from `ofvpn-core::geo`.
  */
 @Composable
 fun WorldMapCard(
@@ -94,6 +96,7 @@ fun WorldMapCard(
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalOfVpnColors.current
+    val strings = LocalOfVpnStrings.current
     val gradient = if (tokens.isDark) {
         listOf(Color(0xFF1B2330), Color(0xFF191B20))
     } else {
@@ -110,43 +113,44 @@ fun WorldMapCard(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val step = 10.dp.toPx()
-            val dotColor = tokens.accent.copy(alpha = if (tokens.isDark) 0.24f else 0.26f)
+            val dotColor = tokens.accent.copy(alpha = if (tokens.isDark) 0.22f else 0.25f)
             var y = step
             while (y < size.height - step) {
                 var x = step
                 while (x < size.width - step) {
-                    drawCircle(color = dotColor, radius = 1.6.dp.toPx(), center = Offset(x, y))
+                    drawCircle(color = dotColor, radius = 1.5.dp.toPx(), center = Offset(x, y))
                     x += step
                 }
                 y += step
             }
 
-            // Equirectangular projection of active node lat/lon
             val lon = activeNode?.lon ?: 139.7
             val lat = activeNode?.lat ?: 35.7
             val px = ((lon + 180.0) / 360.0).toFloat().coerceIn(0.08f, 0.92f) * size.width
-            val py = ((90.0 - lat) / 180.0).toFloat().coerceIn(0.16f, 0.78f) * size.height
+            val py = ((90.0 - lat) / 180.0).toFloat().coerceIn(0.18f, 0.72f) * size.height
             val pinColor = if (connected) tokens.ok else tokens.accent
-            drawCircle(color = pinColor.copy(alpha = 0.24f), radius = 12.dp.toPx(), center = Offset(px, py))
-            drawCircle(color = pinColor, radius = 5.dp.toPx(), center = Offset(px, py))
+            drawCircle(color = pinColor.copy(alpha = 0.24f), radius = 11.dp.toPx(), center = Offset(px, py))
+            drawCircle(color = pinColor, radius = 4.5.dp.toPx(), center = Offset(px, py))
         }
 
+        val city = activeNode?.city ?: strings.autoSelect
+        val proto = activeNode?.protocol?.uppercase() ?: "TUN"
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 9.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "出口：${activeNode?.city ?: "自动"} · ${activeNode?.protocol?.uppercase() ?: "TUN"}",
+                text = "${strings.exitLabel(city)} · $proto",
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = tokens.text,
             )
             Text(
-                text = if (connected) "TUN 运行中" else "待连接",
+                text = if (connected) strings.tunRunning else strings.tunStandby,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.Bold,
                 color = if (connected) tokens.ok else tokens.accent,

@@ -1,12 +1,13 @@
 package io.ofvpn.android.ui
 
 import io.ofvpn.android.core.MobileNodeSummary
+import io.ofvpn.android.core.OfVpnMobileBridge
 import io.ofvpn.android.core.OfVpnUiState
-import io.ofvpn.android.core.PerAppSplitRule
 import io.ofvpn.android.core.RoutingMode
 import io.ofvpn.android.core.SubscriptionSource
 import io.ofvpn.android.core.ThemePreference
 import io.ofvpn.android.core.VpnLogEntry
+import io.ofvpn.android.ui.i18n.LanguagePreference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,9 +20,9 @@ class OfVpnViewModel {
     fun setConnected(connected: Boolean) {
         _state.update { current ->
             val msg = if (connected) {
-                "TUN connected · node=${current.selectedNodeName} · mode=${current.routingMode.name}"
+                "Connected to ${current.activeNode?.name ?: "Auto"} (${current.routingMode.name})"
             } else {
-                "TUN disconnected"
+                "Disconnected"
             }
             current.copy(
                 connected = connected,
@@ -35,29 +36,29 @@ class OfVpnViewModel {
             current.copy(
                 routingMode = mode,
                 cnDirectEnabled = mode == RoutingMode.Rule,
-                logs = (current.logs + VpnLogEntry("now", "INFO", "Routing mode -> ${mode.label}")).takeLast(120),
+                logs = (current.logs + VpnLogEntry("now", "INFO", "Routing mode -> ${mode.name}")).takeLast(120),
             )
         }
     }
 
-    fun selectNode(nodeName: String) {
+    fun selectNode(name: String) {
         _state.update { current ->
-            if (current.nodes.none { it.name == nodeName }) return@update current
+            if (current.nodes.none { it.name == name }) return@update current
             current.copy(
-                selectedNodeName = nodeName,
-                logs = (current.logs + VpnLogEntry("now", "INFO", "Selected node -> $nodeName")).takeLast(120),
+                selectedNodeName = name,
+                logs = (current.logs + VpnLogEntry("now", "INFO", "Active line -> $name")).takeLast(120),
             )
         }
     }
 
-    fun applyLatencyResults(delays: Map<String, Int?>) {
+    fun applyLatencyResults(latencies: Map<String, Int?>) {
         _state.update { current ->
             current.copy(
                 testingLatency = false,
                 nodes = current.nodes.map { node ->
-                    if (delays.containsKey(node.name)) node.copy(latencyMs = delays[node.name]) else node
+                    if (latencies.containsKey(node.name)) node.copy(latencyMs = latencies[node.name]) else node
                 },
-                logs = (current.logs + VpnLogEntry("now", "INFO", "Latency test completed (${delays.size} nodes)")).takeLast(120),
+                logs = (current.logs + VpnLogEntry("now", "INFO", "Latency test completed (${latencies.size} lines)")).takeLast(120),
             )
         }
     }
@@ -66,10 +67,14 @@ class OfVpnViewModel {
         _state.update { current ->
             current.copy(
                 perAppRules = current.perAppRules.map { rule ->
-                    if (rule.packageName != packageName) rule
-                    else {
+                    if (rule.packageName != packageName) {
+                        rule
+                    } else {
                         val nextOutbound = if (rule.outbound == "direct") "proxy" else "direct"
-                        rule.copy(outbound = nextOutbound, failClosed = if (nextOutbound == "direct") false else rule.failClosed)
+                        rule.copy(
+                            outbound = nextOutbound,
+                            failClosed = if (nextOutbound == "direct") false else rule.failClosed,
+                        )
                     }
                 },
             )
@@ -87,17 +92,23 @@ class OfVpnViewModel {
         }
     }
 
-    fun addSubscription(name: String, url: String, parsedNodes: List<MobileNodeSummary> = emptyList()) {
+    fun addSubscription(
+        name: String,
+        url: String,
+        parsedNodes: List<MobileNodeSummary> = emptyList(),
+        defaultName: String = "Subscription",
+        updatedLabel: String = "Just added",
+    ) {
         val trimmedUrl = url.trim()
         if (trimmedUrl.isEmpty()) return
-        val label = name.trim().ifEmpty { "订阅源" }
+        val label = name.trim().ifEmpty { defaultName }
         _state.update { current ->
             val sub = SubscriptionSource(
                 id = "sub-${current.subscriptions.size + 1}",
                 name = label,
                 url = trimmedUrl,
                 nodeCount = if (parsedNodes.isNotEmpty()) parsedNodes.size else current.nodes.size,
-                updatedAtLabel = "刚刚添加",
+                updatedAtLabel = updatedLabel,
             )
             current.copy(
                 subscriptions = current.subscriptions + sub,
@@ -111,6 +122,10 @@ class OfVpnViewModel {
         _state.update { it.copy(themePreference = pref) }
     }
 
+    fun setLanguagePreference(pref: LanguagePreference) {
+        _state.update { it.copy(languagePreference = pref) }
+    }
+
     fun setIpv6Enabled(enabled: Boolean) {
         _state.update { it.copy(ipv6Enabled = enabled) }
     }
@@ -121,5 +136,16 @@ class OfVpnViewModel {
 
     fun clearLogs() {
         _state.update { it.copy(logs = emptyList()) }
+    }
+
+    fun buildCurrentTunConfigJson(): String {
+        val s = _state.value
+        return OfVpnMobileBridge.buildFallbackTunConfigJson(
+            excludePackages = s.excludePackages,
+            perAppRules = s.perAppRules,
+            routingMode = s.routingMode,
+            mtu = s.tunMtu,
+            ipv6 = s.ipv6Enabled,
+        )
     }
 }

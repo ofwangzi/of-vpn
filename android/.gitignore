@@ -1,9 +1,13 @@
 .gradle/
 build/
 app/build/
+app/src/main/jniLibs/
+app/libs/*.aar
+app/libs/*.jar
 local.properties
 *.apk
 *.aab
 *.ap_
 *.dex
+*.so
 .idea/

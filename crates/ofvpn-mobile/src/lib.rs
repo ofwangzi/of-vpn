@@ -327,6 +327,104 @@ fn into_c_response(res: Result<String, String>) -> *mut c_char {
         .into_raw()
 }
 
+fn format_json_response(res: Result<String, String>) -> String {
+    match res {
+        Ok(ok_json) => format!("{{\"ok\":true,\"data\":{ok_json}}}"),
+        Err(err) => json!({ "ok": false, "error": err }).to_string(),
+    }
+}
+
+/// Pure-Rust JSON envelope helper for subscription parsing (shared by JNI and tests).
+pub fn parse_subscription_json(body: &str) -> String {
+    let res = parse_subscription_body(body)
+        .and_then(|r| serde_json::to_string(&r).map_err(|e| e.to_string()));
+    format_json_response(res)
+}
+
+/// Pure-Rust JSON envelope helper for Android sing-box config generation (shared by JNI and tests).
+pub fn build_android_config_json(request_json: &str) -> String {
+    let res = serde_json::from_str::<AndroidConfigRequest>(request_json)
+        .map_err(|e| format!("invalid request json: {e}"))
+        .and_then(|req| generate_android_config(&req))
+        .and_then(|out| serde_json::to_string(&out).map_err(|e| e.to_string()));
+    format_json_response(res)
+}
+
+/// Returns core and crate version metadata as a JSON envelope.
+pub fn mobile_version_json() -> String {
+    let data = json!({
+        "crateVersion": env!("CARGO_PKG_VERSION"),
+        "coreVersion": PINNED_SING_BOX_VERSION,
+        "singBoxVersion": PINNED_SING_BOX_VERSION,
+    })
+    .to_string();
+    format_json_response(Ok(data))
+}
+
+#[cfg(target_os = "android")]
+mod android_jni {
+    use super::*;
+    use jni::objects::{JClass, JString};
+    use jni::sys::jstring;
+    use jni::JNIEnv;
+
+    fn into_jstring(env: &JNIEnv, value: &str) -> jstring {
+        match env.new_string(value) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+
+    fn catch_json<F>(f: F) -> String
+    where
+        F: FnOnce() -> String + std::panic::UnwindSafe,
+    {
+        match std::panic::catch_unwind(f) {
+            Ok(s) => s,
+            Err(_) => {
+                json!({ "ok": false, "error": "panic inside ofvpn-mobile JNI bridge" }).to_string()
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_ofvpn_android_core_OfVpnMobileBridge_parseSubscriptionNative(
+        mut env: JNIEnv,
+        _class: JClass,
+        body: JString,
+    ) -> jstring {
+        let input = env
+            .get_string(&body)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let out = catch_json(|| parse_subscription_json(&input));
+        into_jstring(&env, &out)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_ofvpn_android_core_OfVpnMobileBridge_buildAndroidConfigNative(
+        mut env: JNIEnv,
+        _class: JClass,
+        request_json: JString,
+    ) -> jstring {
+        let input = env
+            .get_string(&request_json)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let out = catch_json(|| build_android_config_json(&input));
+        into_jstring(&env, &out)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_ofvpn_android_core_OfVpnMobileBridge_mobileVersionNative(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let out = catch_json(mobile_version_json);
+        into_jstring(&env, &out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +549,20 @@ mod tests {
         };
         let out = generate_android_config(&req).expect("generate direct config");
         assert_eq!(out.config["route"]["final"], json!("direct"));
+    }
+
+    #[test]
+    fn json_envelope_helpers_return_valid_json() {
+        let ver: Value = serde_json::from_str(&mobile_version_json()).unwrap();
+        assert_eq!(ver["ok"], json!(true));
+        assert_eq!(ver["data"]["singBoxVersion"], json!(PINNED_SING_BOX_VERSION));
+
+        let sub: Value = serde_json::from_str(&parse_subscription_json(SAMPLE_VLESS)).unwrap();
+        assert_eq!(sub["ok"], json!(true));
+        assert_eq!(sub["data"]["nodes"].as_array().unwrap().len(), 1);
+
+        let bad: Value = serde_json::from_str(&build_android_config_json("{invalid")).unwrap();
+        assert_eq!(bad["ok"], json!(false));
+        assert!(bad["error"].as_str().unwrap().contains("invalid request json"));
     }
 }
