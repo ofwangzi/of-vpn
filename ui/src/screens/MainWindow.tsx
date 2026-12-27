@@ -151,7 +151,14 @@ export default function MainWindow() {
   // 测量当前选中导航项位置：同组非线性滑动，跨组渐隐渐显（绝不跨越分组标题飞跃）
   useLayoutEffect(() => {
     const aside = asideRef.current;
-    if (!aside) return;
+    if (!aside) {
+      prevGroupRef.current = null;
+      prevPageRef.current = null;
+      prevYRef.current = null;
+      setGhost(null);
+      setHl(h => (h.ready ? { ...h, ready: false } : h));
+      return;
+    }
     const measure = (animate: boolean) => {
       const item = navItemRefs.current[navPage];
       if (!item) return;
@@ -200,7 +207,7 @@ export default function MainWindow() {
     ro.observe(aside);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navPage, uiStyle]);
+  }, [navPage, uiStyle, tier]);
 
   // 组内液态玻璃指针拖动全局监听（严格限组内拖动，边界非线性橡皮筋阻尼）
   useEffect(() => {

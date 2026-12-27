@@ -55,3 +55,13 @@ test('tauri.conf.json 主窗口最小尺寸与托盘卡片尺寸 360×560 对齐
   assert.equal(main.width, DEFAULT_EXPANDED_SIZE.width);
   assert.equal(main.height, DEFAULT_EXPANDED_SIZE.height);
 });
+
+test('MainWindow 侧栏高亮测量随 tier 变化重新挂载，避免 Mini/Standard 拉伸到 Wide 后高亮丢失', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'ui/src/screens/MainWindow.tsx'), 'utf8');
+  assert.ok(src.includes('}, [navPage, uiStyle, tier]);'));
+});
+
+test('Home 宽屏策略组卡片切换 failClosed 使用 normalizePolicyGroup，防止失效固定节点阻塞关闭严格模式', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'ui/src/screens/Home.tsx'), 'utf8');
+  assert.ok(src.includes('normalizePolicyGroup({ ...g, failClosed })'));
+});
