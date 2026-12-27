@@ -11,6 +11,7 @@
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-set-size",
+    "core:window:allow-center",
     "core:window:allow-start-dragging",
     "allow-get-state",
     "allow-get-stats",
