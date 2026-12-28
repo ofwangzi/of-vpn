@@ -6,6 +6,9 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -79,6 +82,12 @@ class OfVpnService : VpnService(), PlatformInterface, CommandServerHandler {
 
     @Volatile
     private var lastIpv6: Boolean = false
+
+    @Volatile
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var activeInterfaceName: String = ""
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -160,6 +169,7 @@ class OfVpnService : VpnService(), PlatformInterface, CommandServerHandler {
         runCatching { commandServer?.closeService() }
         runCatching { commandServer?.close() }
         commandServer = null
+        unregisterDefaultNetworkCallback()
         runCatching { tunInterface?.close() }
         tunInterface = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -287,10 +297,73 @@ class OfVpnService : VpnService(), PlatformInterface, CommandServerHandler {
     }
 
     override fun startDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
-        // Basic Android ConnectivityManager default network callback can be attached here.
+        if (listener == null) return
+        unregisterDefaultNetworkCallback()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                notifyInterfaceChange(cm, network, listener)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                notifyInterfaceChange(cm, network, listener, linkProperties)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                notifyInterfaceChange(cm, network, listener, capabilities = networkCapabilities)
+            }
+
+            override fun onLost(network: Network) {
+                activeInterfaceName = ""
+                runCatching { listener.updateDefaultInterface("", -1, false, false) }
+                emitLog("WARN", "Underlying network lost; waiting for reconnect")
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            defaultNetworkCallback = callback
+            cm.activeNetwork?.let { active -> notifyInterfaceChange(cm, active, listener) }
+        }.onFailure { err ->
+            emitLog("WARN", "Default interface monitor unavailable: ${err.message}")
+        }
     }
 
-    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) = Unit
+    override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener?) {
+        unregisterDefaultNetworkCallback()
+    }
+
+    private fun unregisterDefaultNetworkCallback() {
+        val cb = defaultNetworkCallback ?: return
+        defaultNetworkCallback = null
+        activeInterfaceName = ""
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
+    }
+
+    private fun notifyInterfaceChange(
+        cm: ConnectivityManager,
+        network: Network,
+        listener: InterfaceUpdateListener,
+        linkProperties: LinkProperties? = null,
+        capabilities: NetworkCapabilities? = null,
+    ) {
+        val lp = linkProperties ?: runCatching { cm.getLinkProperties(network) }.getOrNull() ?: return
+        val ifName = lp.interfaceName?.takeIf { it.isNotBlank() } ?: return
+        val ifIndex = runCatching { java.net.NetworkInterface.getByName(ifName)?.index ?: -1 }.getOrDefault(-1)
+        val caps = capabilities ?: runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+        val isExpensive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)?.not() ?: false
+        runCatching { listener.updateDefaultInterface(ifName, ifIndex, isExpensive, false) }
+        val previous = activeInterfaceName
+        activeInterfaceName = ifName
+        if (previous.isNotEmpty() && previous != ifName && isRunning.get()) {
+            emitLog("INFO", "Network switched ($previous -> $ifName); resetting TUN sockets")
+            worker.execute {
+                runCatching { commandServer?.resetNetwork() }
+                    .onFailure { emitLog("WARN", "resetNetwork failed: ${it.message}") }
+            }
+        }
+    }
 
     override fun getInterfaces(): NetworkInterfaceIterator = EmptyNetworkInterfaceIterator
 

@@ -201,6 +201,18 @@ class OfVpnViewModel(
         defaultName: String = "Subscription",
         updatedLabel: String = "Just synced",
     ) {
+        val sanitizedNodes = sanitizeImportedNodes(result.nodes)
+        if (sanitizedNodes.isEmpty()) {
+            val errMsg = "Subscription returned 0 valid lines; kept existing lines"
+            _state.update { current ->
+                current.copy(
+                    importingSubscription = false,
+                    subscriptionError = errMsg,
+                    logs = (current.logs + VpnLogEntry(nowTime(), "WARN", errMsg)).takeLast(160),
+                )
+            }
+            return
+        }
         val trimmedUrl = url.trim()
         val label = name.trim().ifEmpty { defaultName }
         updateAndPersist { current ->
@@ -210,7 +222,7 @@ class OfVpnViewModel(
                         sub.copy(
                             name = label,
                             url = trimmedUrl,
-                            nodeCount = result.nodes.size,
+                            nodeCount = sanitizedNodes.size,
                             updatedAtLabel = updatedLabel,
                         )
                     } else {
@@ -223,28 +235,51 @@ class OfVpnViewModel(
                     id = "sub-${System.currentTimeMillis()}",
                     name = label,
                     url = trimmedUrl,
-                    nodeCount = result.nodes.size,
+                    nodeCount = sanitizedNodes.size,
                     updatedAtLabel = updatedLabel,
                 )
             }
-            val nextSelected = if (result.nodes.any { it.name == current.selectedNodeName }) {
+            val nextSelected = if (sanitizedNodes.any { it.name == current.selectedNodeName }) {
                 current.selectedNodeName
             } else {
-                result.nodes.first().name
+                sanitizedNodes.first().name
             }
             current.copy(
                 importingSubscription = false,
                 subscriptionError = null,
                 subscriptions = nextSubs,
-                nodes = result.nodes,
+                nodes = sanitizedNodes,
                 rawNodesJson = result.rawNodesJson,
                 selectedNodeName = nextSelected,
                 logs = (current.logs + VpnLogEntry(
                     nowTime(),
                     "INFO",
-                    "Synced subscription '$label': ${result.nodes.size} lines (${result.format})",
+                    "Synced subscription '$label': ${sanitizedNodes.size} lines (${result.format})",
                 )).takeLast(160),
             )
+        }
+    }
+
+    fun removeSubscription(id: String) {
+        updateAndPersist { current ->
+            val remaining = current.subscriptions.filterNot { it.id == id }
+            current.copy(
+                subscriptions = remaining,
+                logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Removed subscription: $id")).takeLast(160),
+            )
+        }
+    }
+
+    private fun sanitizeImportedNodes(nodes: List<MobileNodeSummary>): List<MobileNodeSummary> {
+        val counts = HashMap<String, Int>()
+        return nodes.mapIndexedNotNull { idx, node ->
+            val cleanServer = node.server.trim()
+            if (cleanServer.isEmpty() || node.port !in 1..65535) return@mapIndexedNotNull null
+            val baseName = node.name.trim().ifEmpty { "${node.protocol.uppercase()}-${idx + 1}" }
+            val seen = counts.getOrDefault(baseName, 0) + 1
+            counts[baseName] = seen
+            val uniqueName = if (seen == 1) baseName else "$baseName ($seen)"
+            node.copy(name = uniqueName, server = cleanServer)
         }
     }
 

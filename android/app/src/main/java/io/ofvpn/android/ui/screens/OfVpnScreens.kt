@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -205,9 +206,9 @@ fun NodesScreen(
 ) {
     val tokens = LocalOfVpnColors.current
     val strings = LocalOfVpnStrings.current
-    var showAddDialog by remember { mutableStateOf(false) }
-    var subName by remember { mutableStateOf("") }
-    var subUrl by remember { mutableStateOf("") }
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var subName by rememberSaveable { mutableStateOf("") }
+    var subUrl by rememberSaveable { mutableStateOf("") }
 
     Column(
         modifier = modifier
@@ -350,8 +351,8 @@ fun RulesScreen(
 ) {
     val tokens = LocalOfVpnColors.current
     val strings = LocalOfVpnStrings.current
-    var showAppPicker by remember { mutableStateOf(false) }
-    var appQuery by remember { mutableStateOf("") }
+    var showAppPicker by rememberSaveable { mutableStateOf(false) }
+    var appQuery by rememberSaveable { mutableStateOf("") }
     Column(
         modifier = modifier
             .fillMaxSize()

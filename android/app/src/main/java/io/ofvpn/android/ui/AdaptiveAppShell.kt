@@ -33,7 +33,7 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,7 +97,7 @@ fun AdaptiveAppShell(
 ) {
     val tokens = LocalOfVpnColors.current
     val strings = LocalOfVpnStrings.current
-    var currentTab by remember { mutableStateOf(OfVpnTab.Home) }
+    var currentTab by rememberSaveable { mutableStateOf(OfVpnTab.Home) }
 
     @Composable
     fun renderTab(tab: OfVpnTab, modifier: Modifier) {

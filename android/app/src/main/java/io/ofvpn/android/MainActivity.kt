@@ -32,7 +32,7 @@ import java.io.File
 
 class MainActivity : ComponentActivity() {
     private lateinit var viewModel: OfVpnViewModel
-    private val clashApi = ClashApiClient()
+    private val clashApi = ClashApiClient(secret = OfVpnMobileBridge.sessionClashSecret)
     private val subscriptionClient = SubscriptionClient()
 
     private val vpnPermissionLauncher = registerForActivityResult(
@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         OfVpnMobileBridge.ensureLoaded()
-        viewModel = OfVpnViewModel(OfVpnStore(File(filesDir, "ofvpn-state.json")))
+        viewModel = OfVpnViewModelHolder.getOrCreate(applicationContext)
 
         lifecycleScope.launch {
             OfVpnService.runningState.collect { running ->
@@ -220,6 +220,19 @@ class MainActivity : ComponentActivity() {
             vpnPermissionLauncher.launch(prepare)
         } else {
             startTunnelService()
+        }
+    }
+}
+
+private object OfVpnViewModelHolder {
+    @Volatile
+    private var instance: OfVpnViewModel? = null
+
+    fun getOrCreate(appContext: android.content.Context): OfVpnViewModel {
+        return instance ?: synchronized(this) {
+            instance ?: OfVpnViewModel(
+                OfVpnStore(File(appContext.filesDir, "ofvpn-state.json"))
+            ).also { instance = it }
         }
     }
 }

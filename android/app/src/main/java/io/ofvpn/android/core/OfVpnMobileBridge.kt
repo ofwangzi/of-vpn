@@ -25,6 +25,7 @@ data class ConfigCompileResult(
  */
 object OfVpnMobileBridge {
     const val PINNED_SING_BOX_VERSION = "1.14.10"
+    val sessionClashSecret: String = java.util.UUID.randomUUID().toString().replace("-", "")
     private val json = Json { ignoreUnknownKeys = true }
 
     @Volatile
@@ -162,7 +163,7 @@ object OfVpnMobileBridge {
             put("rulesDir", rulesDir)
             if (!cacheFile.isNullOrBlank()) put("cacheFile", cacheFile)
             put("clashListen", "127.0.0.1:9090")
-            put("clashSecret", "")
+            put("clashSecret", sessionClashSecret)
             put("routingMode", modeWire)
             if (!selectedNode.isNullOrBlank()) put("selectedNode", selectedNode)
             put("excludePackages", buildJsonArray {

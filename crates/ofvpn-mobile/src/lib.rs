@@ -109,7 +109,13 @@ pub struct AndroidConfigOutput {
 
 /// Parse any supported subscription payload into `ofvpn-core` nodes plus mobile UI summaries.
 pub fn parse_subscription_body(body: &str) -> Result<MobileSubscriptionResult, String> {
+    if body.trim().is_empty() {
+        return Err("subscription body is empty".to_string());
+    }
     let (format, report) = subscription::parse_any(body).map_err(|e| e.to_string())?;
+    if report.nodes.is_empty() {
+        return Err("no valid proxy nodes found".to_string());
+    }
     let summaries = report
         .nodes
         .iter()
@@ -191,11 +197,27 @@ pub fn generate_android_config(req: &AndroidConfigRequest) -> Result<AndroidConf
                 if let Some(obj) = inbound.as_object_mut() {
                     // Android VpnService manages interface naming itself.
                     obj.remove("interface_name");
-                    if !req.exclude_packages.is_empty() {
-                        obj.insert("exclude_package".into(), json!(req.exclude_packages));
+                    let mut seen_ex = BTreeSet::new();
+                    let excludes: Vec<String> = req
+                        .exclude_packages
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty() && seen_ex.insert(*s))
+                        .map(str::to_string)
+                        .collect();
+                    if !excludes.is_empty() {
+                        obj.insert("exclude_package".into(), json!(excludes));
                     }
-                    if !req.include_packages.is_empty() {
-                        obj.insert("include_package".into(), json!(req.include_packages));
+                    let mut seen_in = BTreeSet::new();
+                    let includes: Vec<String> = req
+                        .include_packages
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty() && seen_in.insert(*s))
+                        .map(str::to_string)
+                        .collect();
+                    if !includes.is_empty() {
+                        obj.insert("include_package".into(), json!(includes));
                     }
                 }
             }
@@ -564,5 +586,88 @@ mod tests {
         let bad: Value = serde_json::from_str(&build_android_config_json("{invalid")).unwrap();
         assert_eq!(bad["ok"], json!(false));
         assert!(bad["error"].as_str().unwrap().contains("invalid request json"));
+    }
+
+    #[test]
+    fn rejects_empty_and_malformed_subscription() {
+        let empty: Value = serde_json::from_str(&parse_subscription_json("   \n\t  ")).unwrap();
+        assert_eq!(empty["ok"], json!(false));
+
+        let garbage: Value = serde_json::from_str(&parse_subscription_json("not-a-valid-proxy-uri")).unwrap();
+        assert_eq!(garbage["ok"], json!(false));
+    }
+
+    #[test]
+    fn clamps_extreme_tun_mtu_and_deduplicates_packages() {
+        let parsed = parse_subscription_body(SAMPLE_VLESS).expect("parse vless");
+        let req = AndroidConfigRequest {
+            nodes: parsed.nodes,
+            rules_dir: "/data/user/0/io.ofvpn.android/files/rules".into(),
+            cache_file: None,
+            clash_listen: None,
+            clash_secret: "ofvpn-mobile-test-clash-secret01".into(),
+            routing_mode: MobileRoutingMode::Rule,
+            selected_node: None,
+            pinned_ips: BTreeMap::new(),
+            exclude_packages: vec![
+                "com.tencent.mm".into(),
+                "com.tencent.mm".into(),
+                "  ".into(),
+                "com.eg.android.AlipayGphone".into(),
+            ],
+            include_packages: vec![],
+            per_app_rules: vec![],
+            ipv6: false,
+            fakeip: true,
+            tun_mtu: 99999,
+        };
+        let out = generate_android_config(&req).expect("generate config");
+        let tun = out.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun["mtu"], json!(9000));
+        let excludes = tun["exclude_package"].as_array().unwrap();
+        assert_eq!(excludes.len(), 2);
+    }
+
+    #[test]
+    fn fail_closed_false_does_not_emit_reject_when_outbound_missing() {
+        let parsed = parse_subscription_body(SAMPLE_VLESS).expect("parse vless");
+        let req = AndroidConfigRequest {
+            nodes: parsed.nodes,
+            rules_dir: "/data/user/0/io.ofvpn.android/files/rules".into(),
+            cache_file: None,
+            clash_listen: None,
+            clash_secret: "ofvpn-mobile-test-clash-secret01".into(),
+            routing_mode: MobileRoutingMode::Rule,
+            selected_node: None,
+            pinned_ips: BTreeMap::new(),
+            exclude_packages: vec![],
+            include_packages: vec![],
+            per_app_rules: vec![MobilePerAppRule {
+                package_name: "com.example.soft".into(),
+                outbound: "deleted-line".into(),
+                fail_closed: false,
+            }],
+            ipv6: false,
+            fakeip: true,
+            tun_mtu: 1200,
+        };
+        let out = generate_android_config(&req).expect("generate config");
+        let tun = out.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun["mtu"], json!(1280));
+        let rules = out.config["route"]["rules"].as_array().unwrap();
+        assert!(!rules.iter().any(|r| {
+            r.get("action") == Some(&json!("reject"))
+                && r.get("package_name") == Some(&json!(["com.example.soft"]))
+        }));
     }
 }

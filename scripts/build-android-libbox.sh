@@ -2,7 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SING_BOX_VERSION="${SING_BOX_VERSION:-1.14.10}"
+if [ -z "${SING_BOX_VERSION:-}" ] && [ -f "$ROOT_DIR/scripts/assets.lock" ]; then
+  LOCK_VER="$(grep -Eo 'v[0-9]+\.[0-9]+\.[0-9]+' "$ROOT_DIR/scripts/assets.lock" | head -n 1 | sed 's/^v//')"
+  SING_BOX_VERSION="${LOCK_VER:-1.14.10}"
+else
+  SING_BOX_VERSION="${SING_BOX_VERSION:-1.14.10}"
+fi
 SING_BOX_TAG="v${SING_BOX_VERSION}"
 TARGET="${LIBBOX_TARGET:-android/arm64}"
 OUT_AAR="$ROOT_DIR/android/app/libs/libbox.aar"

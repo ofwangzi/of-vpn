@@ -135,4 +135,101 @@ class OfVpnRealDeviceReadyTest {
         vm.syncRunningState(false)
         assertFalse(vm.state.value.connected)
     }
+
+    @Test
+    fun corruptedStoreFileRecoversGracefully() {
+        val dir = createTempDirectory("ofvpn-corrupt-store").toFile()
+        try {
+            val file = File(dir, "state.json")
+            file.writeText("{not valid json!!!")
+            val vm = OfVpnViewModel(OfVpnStore(file))
+            assertTrue(vm.state.value.nodes.isNotEmpty())
+            assertEquals(RoutingMode.Rule, vm.state.value.routingMode)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun emptyOrInvalidSubscriptionPreservesExistingNodesAndLogsWarning() {
+        val vm = OfVpnViewModel()
+        val beforeNodes = vm.state.value.nodes
+        vm.applyImportedSubscription(
+            name = "Broken Sub",
+            url = "https://broken.example.com",
+            result = SubscriptionImportResult(
+                format = "links",
+                nodes = listOf(
+                    MobileNodeSummary("Bad Port", "vless", "1.2.3.4", 0),
+                    MobileNodeSummary("Blank Host", "vless", "   ", 443),
+                ),
+                rawNodesJson = "[]",
+                warnings = emptyList(),
+            ),
+        )
+        assertEquals(beforeNodes, vm.state.value.nodes)
+        assertNotNull(vm.state.value.subscriptionError)
+        assertFalse(vm.state.value.importingSubscription)
+    }
+
+    @Test
+    fun duplicateNodeNamesInSubscriptionAreDisambiguatedCleanly() {
+        val vm = OfVpnViewModel()
+        vm.applyImportedSubscription(
+            name = "Dup Sub",
+            url = "https://dup.example.com",
+            result = SubscriptionImportResult(
+                format = "links",
+                nodes = listOf(
+                    MobileNodeSummary("Tokyo", "vless", "1.1.1.1", 443),
+                    MobileNodeSummary("Tokyo", "vless", "2.2.2.2", 443),
+                    MobileNodeSummary("   ", "trojan", "3.3.3.3", 443),
+                ),
+                rawNodesJson = """[{"name":"Tokyo"}]""",
+                warnings = emptyList(),
+            ),
+        )
+        val names = vm.state.value.nodes.map { it.name }
+        assertEquals(listOf("Tokyo", "Tokyo (2)", "TROJAN-3"), names)
+    }
+
+    @Test
+    fun subscriptionRefreshRemovingPinnedNodeKeepsFailClosedRejectRule() {
+        val vm = OfVpnViewModel()
+        vm.upsertPerAppRule("com.twitter.android", "X", outbound = "US-Old", failClosed = true)
+        vm.applyImportedSubscription(
+            name = "New Sub",
+            url = "https://new.example.com",
+            result = SubscriptionImportResult(
+                format = "links",
+                nodes = listOf(MobileNodeSummary("JP-New", "vless", "4.4.4.4", 443)),
+                rawNodesJson = """[{"name":"JP-New"}]""",
+                warnings = emptyList(),
+            ),
+        )
+        val xRule = vm.state.value.perAppRules.first { it.packageName == "com.twitter.android" }
+        assertEquals("US-Old", xRule.outbound)
+        assertTrue(xRule.failClosed)
+        val fallbackJson = OfVpnMobileBridge.buildFallbackTunConfigJson(
+            excludePackages = vm.state.value.excludePackages,
+            perAppRules = vm.state.value.perAppRules,
+            routingMode = RoutingMode.Rule,
+            mtu = 9000,
+            ipv6 = false,
+        )
+        assertTrue(fallbackJson.contains("\"action\":\"reject\""))
+    }
+
+    @Test
+    fun mtuClampingAndSubscriptionRemovalStaySafe() {
+        val vm = OfVpnViewModel()
+        vm.setTunMtu(500)
+        assertEquals(1280, vm.state.value.tunMtu)
+        vm.setTunMtu(99999)
+        assertEquals(9000, vm.state.value.tunMtu)
+
+        val firstId = vm.state.value.subscriptions.first().id
+        vm.removeSubscription(firstId)
+        assertTrue(vm.state.value.subscriptions.isEmpty())
+    }
 }
