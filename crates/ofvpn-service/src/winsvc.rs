@@ -34,7 +34,7 @@ use windows_sys::Win32::Security::Authorization::{
     SDDL_REVISION_1, SE_FILE_OBJECT, TREE_SEC_INFO_RESET,
 };
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR,
 };
 use windows_sys::Win32::System::Registry::{
@@ -117,12 +117,12 @@ pub fn secure_dir(dir: &Path) -> std::io::Result<()> {
     {
         return Err(std::io::Error::last_os_error());
     }
-    let mut present = 0;
-    let mut defaulted = 0;
-    let mut dacl: *mut ACL = std::ptr::null_mut();
-    let ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+    // SAFETY: sd was just allocated above and remains live through the tree update.
+    let dacl = unsafe { acl::descriptor_dacl(sd) }.inspect_err(|_| unsafe {
+        LocalFree(sd);
+    })?;
     let path = wide(&dir.to_string_lossy());
-    let rc = if ok != 0 {
+    let rc = {
         // TREE_SEC_INFO_RESET: also replaces explicit ACEs on existing children (cache, staged
         // config), so the whole work dir ends up SYSTEM + Administrators only.
         unsafe {
@@ -140,8 +140,6 @@ pub fn secure_dir(dir: &Path) -> std::io::Result<()> {
                 std::ptr::null(),
             )
         }
-    } else {
-        1
     };
     unsafe { LocalFree(sd as _) };
     if rc != ERROR_SUCCESS {
@@ -247,6 +245,34 @@ const SVC_ACCESS: ServiceAccess = ServiceAccess::CHANGE_CONFIG
     .union(ServiceAccess::USER_DEFINED_CONTROL)
     .union(ServiceAccess::QUERY_CONFIG);
 
+fn wait_for_stop(
+    mut state: impl FnMut() -> windows_service::Result<ServiceState>,
+    timeout: Duration,
+) -> windows_service::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    while state()? != ServiceState::Stopped {
+        if std::time::Instant::now() >= deadline {
+            return Err(windows_service::Error::Winapi(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "service did not stop during repair",
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn stop_for_repair(svc: &Service) -> windows_service::Result<()> {
+    match svc.query_status()?.current_state {
+        ServiceState::Stopped => return Ok(()),
+        ServiceState::StopPending => {}
+        _ => {
+            svc.stop()?;
+        }
+    }
+    wait_for_stop(|| svc.query_status().map(|s| s.current_state), Duration::from_secs(10))
+}
+
 /// (Re)points an existing service at `exe` (and resets start type, account, …). A service that
 /// is running from ANOTHER path is stopped (the caller starts it again from `exe`); one already
 /// running from `exe` is left running, so a repair never interrupts an active connection.
@@ -261,14 +287,26 @@ fn repoint(svc: &Service, exe: PathBuf) -> windows_service::Result<()> {
         })
         .unwrap_or(false);
     svc.change_config(&service_info(exe))?;
-    if !same && svc.query_status()?.current_state != ServiceState::Stopped {
-        let _ = svc.stop();
-        for _ in 0..100 {
-            if svc.query_status()?.current_state == ServiceState::Stopped {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+    if !same {
+        stop_for_repair(svc)?;
+    }
+    Ok(())
+}
+
+// A rejected handoff must not make a retry look like a same-owner repair.
+fn change_owner(
+    previous: Option<&str>,
+    requested: &str,
+    mut write: impl FnMut(Option<&str>) -> std::io::Result<()>,
+    apply: impl FnOnce() -> Result<(), InstallError>,
+) -> Result<(), InstallError> {
+    if previous == Some(requested) {
+        return Ok(());
+    }
+    write(Some(requested)).map_err(windows_service::Error::Winapi)?;
+    if let Err(e) = apply() {
+        write(previous).map_err(windows_service::Error::Winapi)?;
+        return Err(e);
     }
     Ok(())
 }
@@ -300,13 +338,40 @@ pub fn install(user_sid: &str) -> Result<(), InstallError> {
     };
     svc.set_description("Runs the official sing-box core for ofVPN (TUN). Controlled only by the installing user.")?;
     configure_recovery(&svc)?;
-    let old_owner = read_owner_sid().ok();
-    write_owner_sid(user_sid).map_err(windows_service::Error::Winapi)?;
-    let running = svc.query_status().map(|s| s.current_state == ServiceState::Running).unwrap_or(false);
-    if running && old_owner.as_deref() != Some(user_sid) {
-        apply_new_owner(&svc, &dir)?;
-    }
-    let state = svc.query_status().map(|s| s.current_state).unwrap_or(ServiceState::Stopped);
+    let old_owner = match read_owner_sid() {
+        Ok(sid) => Some(sid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(windows_service::Error::Winapi(e).into()),
+    };
+    change_owner(
+        old_owner.as_deref(),
+        user_sid,
+        |owner| {
+            if let Some(sid) = owner {
+                return write_owner_sid(sid);
+            }
+            // Roll back a previously absent value.
+            let rc = unsafe {
+                windows_sys::Win32::System::Registry::RegDeleteKeyValueW(
+                    HKEY_LOCAL_MACHINE,
+                    wide(PARAMS_KEY).as_ptr(),
+                    wide("OwnerSid").as_ptr(),
+                )
+            };
+            if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(std::io::Error::from_raw_os_error(rc as i32))
+            }
+        },
+        || {
+            if svc.query_status()?.current_state == ServiceState::Running {
+                apply_new_owner(&svc, &dir)?;
+            }
+            Ok(())
+        },
+    )?;
+    let state = svc.query_status()?.current_state;
     if state != ServiceState::Running && state != ServiceState::StartPending {
         svc.start::<&str>(&[])?;
     }
@@ -354,13 +419,7 @@ fn apply_new_owner(svc: &Service, dir: &Path) -> Result<(), InstallError> {
         Ok(_) => Ok(()),
         Err(e) if !core_busy(dir) => {
             log::warn!("owner reload not understood ({e}); restarting the idle service");
-            let _ = svc.stop();
-            for _ in 0..100 {
-                if svc.query_status().map(|s| s.current_state == ServiceState::Stopped).unwrap_or(true) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            stop_for_repair(svc)?;
             Ok(())
         }
         Err(_) => Err(InstallError::OwnerBusy),
@@ -789,19 +848,23 @@ fn service_main(_args: Vec<OsString>) {
         ensure_recovery();
         // Previous service process died while protecting → filters back before anything else.
         if sup.restore_protection() {
-            log::warn!("kill switch restored after an unexpected service exit");
+            log::warn!("service recovery after an unexpected exit, protected={}", sup.kill_switch_armed());
         }
         let owner = std::sync::Mutex::new(sid);
         let current_owner = || {
             if reload.swap(false, Ordering::SeqCst) {
                 match read_owner_sid() {
                     Ok(s) if valid_sid(&s) => {
-                        log::warn!("owner changed by a repair; serving the new owner");
-                        // pipe DACL (next instance) + the armed proxy guard, moved atomically
-                        if let Err(e) = sup.set_owner(&s) {
-                            log::error!("owner reload: proxy guard could not be moved: {e}");
+                        match sup.set_owner(&s) {
+                            Ok(()) => {
+                                *owner.lock().unwrap_or_else(|p| p.into_inner()) = s;
+                                log::warn!("owner changed by a repair; serving the new owner");
+                            }
+                            Err(e) => {
+                                log::error!("owner reload: proxy guard could not be moved: {e}");
+                                reload.store(true, Ordering::SeqCst);
+                            }
                         }
-                        *owner.lock().unwrap_or_else(|p| p.into_inner()) = s;
                     }
                     Ok(_) | Err(_) => {
                         log::error!("owner reload: unusable owner SID in the registry, keeping the old one")
@@ -811,10 +874,7 @@ fn service_main(_args: Vec<OsString>) {
             owner.lock().unwrap_or_else(|p| p.into_inner()).clone()
         };
         let r = serve_pipe(current_owner, dir.clone(), sup.clone(), stop.clone());
-        // Orderly Stop / Shutdown only: filters and the "should protect" marker go away.
-        // A crash never gets here, so the marker survives and the SCM restart re-arms.
-        sup.stop();
-        r
+        sup.finish_service(r)
     };
     let code = match run() {
         Ok(()) => 0,
@@ -832,4 +892,45 @@ fn service_main(_args: Vec<OsString>) {
         wait_hint: Duration::default(),
         process_id: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_owner_change_rolls_back_and_allows_another_notification() {
+        for previous in [None, Some("owner-a")] {
+            let mut saved = previous.map(str::to_owned);
+            let mut write = |sid: Option<&str>| {
+                saved = sid.map(str::to_owned);
+                Ok(())
+            };
+            let result = change_owner(previous, "owner-b", &mut write, || Err(InstallError::OwnerBusy));
+            assert!(matches!(result, Err(InstallError::OwnerBusy)));
+            assert_eq!(saved.as_deref(), previous);
+            let mut notified = false;
+            change_owner(
+                saved.as_deref(),
+                "owner-b",
+                |_| Ok(()),
+                || {
+                    notified = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(notified);
+        }
+    }
+
+    #[test]
+    fn pending_or_unreadable_service_state_never_confirms_a_stop() {
+        assert!(wait_for_stop(|| Ok(ServiceState::Stopped), Duration::ZERO).is_ok());
+        let timeout = wait_for_stop(|| Ok(ServiceState::StopPending), Duration::ZERO);
+        assert!(matches!(timeout, Err(windows_service::Error::Winapi(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+        let failed =
+            wait_for_stop(|| Err(windows_service::Error::Winapi(std::io::Error::other("busy"))), Duration::ZERO);
+        assert!(matches!(failed, Err(windows_service::Error::Winapi(e)) if e.to_string() == "busy"));
+    }
 }

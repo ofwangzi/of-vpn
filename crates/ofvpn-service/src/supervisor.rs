@@ -15,7 +15,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -79,7 +79,7 @@ fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
 /// image that is mapped is the one whose hash was checked through the held handle.
 #[cfg(windows)]
 fn attach_and_resume(child: &Child) -> Result<(), String> {
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -90,31 +90,35 @@ fn attach_and_resume(child: &Child) -> Result<(), String> {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-    // The handle is intentionally never closed: it closes when the service process exits.
-    static JOB: OnceLock<usize> = OnceLock::new();
-    let job = *JOB.get_or_init(|| unsafe {
-        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+    static JOB: OnceLock<OwnedHandle> = OnceLock::new();
+    let job = if let Some(job) = JOB.get() {
+        job
+    } else {
+        // Cache only a configured job. A failed setup closes the handle and a later
+        // Start can retry. The successful handle lives until the service exits.
+        let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if h.is_null() {
-            return 0;
+            return Err(format!("cannot create the core job object ({})", std::io::Error::last_os_error()));
         }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        // SAFETY: CreateJobObjectW returned an owned, non-null handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(h) };
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            h,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as _,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
+        let ok = unsafe {
+            SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
         if ok == 0 {
-            return 0;
+            return Err(format!("cannot configure the core job object ({})", std::io::Error::last_os_error()));
         }
-        h as usize
-    });
-    if job == 0 {
-        return Err("cannot create the core job object".into());
-    }
+        JOB.get_or_init(|| handle)
+    };
     // SAFETY: both handles are valid; the process handle is owned by `child`.
-    if unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) } == 0 {
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
         return Err(format!("cannot attach the core to its job object ({})", std::io::Error::last_os_error()));
     }
     // A process created suspended has exactly one (suspended) thread: resume it.
@@ -197,6 +201,7 @@ pub struct Supervisor {
     ops: Arc<Mutex<()>>,
     /// Stop signals in-flight startup/recovery before waiting for the operation lock.
     disconnect_epoch: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 /// Persisted while the kill switch is armed; removed by an orderly Stop. See [`Supervisor::restore_protection`].
@@ -216,15 +221,31 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     sha256_reader(&mut std::fs::File::open(path)?)
 }
 
-fn command(bin: &Path) -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new(bin);
+/// Preflight commands must share the run process's lifetime guarantee on service exit.
+fn spawn_managed(cmd: &mut Command) -> Result<Child, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
     }
-    c
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if let Err(e) = attach_and_resume(&child) {
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    Ok(child)
+}
+
+/// Dropping a Child on a worker creation error would leave the process running.
+fn require_worker(child: &mut Child, worker: std::io::Result<std::thread::JoinHandle<()>>) -> Result<(), String> {
+    worker.map(|_| ()).map_err(|e| {
+        let _ = child.kill();
+        let _ = child.wait();
+        format!("spawn core worker: {e}")
+    })
 }
 
 const ALLOWED_OUTBOUNDS: &[&str] =
@@ -415,6 +436,7 @@ impl Supervisor {
             fw: Arc::new(Mutex::new(Firewall::default())),
             ops: Arc::new(Mutex::new(())),
             disconnect_epoch: Arc::new(AtomicU64::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -436,19 +458,37 @@ impl Supervisor {
         let mut rule_paths = BTreeSet::new();
         for rs in config["route"]["rule_set"].as_array().into_iter().flatten() {
             let p = Path::new(rs["path"].as_str().unwrap_or(""));
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let Some((_, want)) = self.cfg.rule_sha256.iter().find(|(n, _)| n == name) else {
-                return Err(format!("rule set {name:?} is not a pinned rule set — refusing to run"));
-            };
-            let mut f = open_pinned(p).map_err(|e| format!("cannot read rule set {name} ({})", e.kind()))?;
-            let got = sha256_reader(&mut f).map_err(|e| format!("cannot read rule set {name} ({})", e.kind()))?;
-            if !got.eq_ignore_ascii_case(want) {
-                return Err(format!("rule set {name} sha256 mismatch — refusing to run"));
-            }
+            rules.push(self.pin_rule(p)?);
             rule_paths.insert(p.to_path_buf());
-            rules.push(f);
         }
         Ok(Pins { core, _rules: rules, rule_paths, version: String::new() })
+    }
+
+    fn pin_rule(&self, p: &Path) -> Result<std::fs::File, String> {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some((_, want)) = self.cfg.rule_sha256.iter().find(|(n, _)| n == name) else {
+            return Err(format!("rule set {name:?} is not a pinned rule set — refusing to run"));
+        };
+        let mut f = open_pinned(p).map_err(|e| format!("cannot read rule set {name} ({})", e.kind()))?;
+        let got = sha256_reader(&mut f).map_err(|e| format!("cannot read rule set {name} ({})", e.kind()))?;
+        if !got.eq_ignore_ascii_case(want) {
+            return Err(format!("rule set {name} sha256 mismatch — refusing to run"));
+        }
+        Ok(f)
+    }
+
+    // On Unix an open handle can refer to the previous file after a rename. Check the
+    // paths the next command will actually use, including rules changed in place.
+    fn recheck_unlocked_paths(&self, paths: &BTreeSet<PathBuf>) -> Result<(), String> {
+        if !cfg!(windows) {
+            let mut file =
+                open_pinned(&self.cfg.singbox).map_err(|e| format!("cannot read core binary ({})", e.kind()))?;
+            Self::check_core(&mut file, &self.cfg.expected_sha256)?;
+            for path in paths {
+                self.pin_rule(path)?;
+            }
+        }
+        Ok(())
     }
 
     fn check_core(core: &mut std::fs::File, want: &str) -> Result<(), String> {
@@ -467,7 +507,7 @@ impl Supervisor {
 
     /// `sing-box version`, run while `pins` holds the verified binary.
     fn version(&self, _pins: &Pins, epoch: u64) -> Result<String, String> {
-        let mut cmd = command(&self.cfg.singbox);
+        let mut cmd = Command::new(&self.cfg.singbox);
         cmd.arg("version").stdout(Stdio::piped()).stderr(Stdio::null());
         let (status, stdout) = preflight::run(cmd, Duration::from_secs(2), || {
             self.disconnect_epoch.load(Ordering::Acquire) != epoch
@@ -493,32 +533,19 @@ impl Supervisor {
     }
 
     fn spawn(&self, gen: u64) -> Result<Child, String> {
-        let mut cmd = command(&self.cfg.singbox);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
-        }
-        let mut child = cmd
-            .args(["run", "--disable-color", "-c"])
+        let mut cmd = Command::new(&self.cfg.singbox);
+        cmd.args(["run", "--disable-color", "-c"])
             .arg(self.config_path())
             .arg("-D")
             .arg(&self.cfg.work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn core: {e}"))?;
-        #[cfg(windows)]
-        if let Err(e) = attach_and_resume(&child) {
-            // still suspended (or at least never allowed to outlive us): make sure it never runs
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("spawn core: {e}"));
-        }
+            .stderr(Stdio::piped());
+        let mut child = spawn_managed(&mut cmd).map_err(|e| format!("spawn core: {e}"))?;
         if let Some(err) = child.stderr.take() {
             let me = self.clone();
-            std::thread::spawn(move || me.consume_stderr(err, gen));
+            let reader = std::thread::Builder::new().spawn(move || me.consume_stderr(err, gen));
+            require_worker(&mut child, reader)?;
         }
         Ok(child)
     }
@@ -582,6 +609,9 @@ impl Supervisor {
     pub fn start(&self, config: Value, allow_lan: bool, binding: Binding) -> Result<CoreStatus, String> {
         let epoch = self.disconnect_epoch.load(Ordering::Acquire);
         let _ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
         let mut previous = None;
         let result = self.apply_locked(&config, allow_lan, &binding, epoch, &mut previous);
         let (Err(reason), Some(bytes)) = (&result, previous) else { return result };
@@ -675,7 +705,7 @@ impl Supervisor {
             let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.pins.as_ref().filter(|p| p.rule_paths == want_paths).map(|p| p.version.clone())
         };
-        let (fresh_pins, version) = if let Some(v) = reused_version {
+        let (fresh_pins, version) = if let Some(v) = reused_version.filter(|_| cfg!(windows)) {
             (None, v)
         } else {
             let mut p = self.pin(config)?;
@@ -683,6 +713,7 @@ impl Supervisor {
             p.version = v.clone();
             (Some(p), v)
         };
+        self.recheck_unlocked_paths(&want_paths)?;
         std::fs::create_dir_all(&self.cfg.work_dir).map_err(|e| format!("work dir: {e}"))?;
         let staged = self.cfg.work_dir.join("config.check.json");
         let bytes = serde_json::to_vec(config).map_err(|e| e.to_string())?;
@@ -692,7 +723,7 @@ impl Supervisor {
             return Err(format!("write config: {e}"));
         }
         drop(bytes);
-        let mut cmd = command(&self.cfg.singbox);
+        let mut cmd = Command::new(&self.cfg.singbox);
         cmd.args(["check", "-c"]).arg(&staged).stdout(Stdio::null()).stderr(Stdio::piped());
         let (status, msg) = preflight::run(cmd, Duration::from_secs(4), cancelled).inspect_err(|_| {
             let _ = std::fs::remove_file(&staged);
@@ -709,6 +740,9 @@ impl Supervisor {
             let _ = std::fs::remove_file(&staged);
             return Err("cancelled".into());
         }
+        self.recheck_unlocked_paths(&want_paths).inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })?;
         // Arm before the core (re)starts: from here on, only sing-box itself, the tunnel,
         // loopback, DHCP/NDP (and LAN minus DNS ports if the config routes it direct) may pass.
         // Fail closed: no kill switch, no connection.
@@ -817,16 +851,10 @@ impl Supervisor {
         if res.is_ok() && (!tun || trim_guard) {
             // The candidate now owns its controller. Remove obsolete proxy guards, and in
             // proxy-only mode release the previous TUN kill switch.
-            let replaced = if tun {
-                self.arm(target)
-            } else {
-                self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(fwplan::Plan { rules: guard })
-            };
+            let replaced = self.arm(if tun { target } else { fwplan::Plan { rules: guard } });
             if let Err(e) = replaced {
                 self.stop_core(was_wanted);
                 res = Err(format!("firewall: finalizing protection failed: {e}"));
-            } else if !tun {
-                let _ = std::fs::remove_file(self.marker_path());
             }
         }
         if let Err(e) = &res {
@@ -864,7 +892,7 @@ impl Supervisor {
             g.generation += 1;
             g.generation
         };
-        let child = match self.spawn_ready(next_gen, controller, epoch) {
+        let mut child = match self.spawn_ready(next_gen, controller, epoch) {
             Ok(c) => c,
             Err(e) => {
                 // 启动失败时立即清除含明文节点凭据的 config.json，杜绝凭据在停机态残留磁盘。
@@ -872,8 +900,14 @@ impl Supervisor {
                 return Err(e);
             }
         };
-        let gen = {
+        {
+            // Publish the child only once a monitor exists. It waits on this same lock.
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let me = self.clone();
+            let worker = std::thread::Builder::new().spawn(move || me.monitor(next_gen, controller, epoch));
+            require_worker(&mut child, worker).inspect_err(|_| {
+                let _ = std::fs::remove_file(&path);
+            })?;
             g.status = CoreStatus {
                 running: true,
                 pid: Some(child.id()),
@@ -893,10 +927,7 @@ impl Supervisor {
             }
             g.child = Some(child);
             g.pins = Some(pins);
-            next_gen
-        };
-        let me = self.clone();
-        std::thread::spawn(move || me.monitor(gen, controller, epoch));
+        }
         Ok(self.status())
     }
 
@@ -954,34 +985,56 @@ impl Supervisor {
     /// Arms the firewall and persists "should protect" (the plan) so a restarted service can
     /// recover after a crash. Persistent WFP filters remain active while the service restarts.
     fn arm(&self, plan: fwplan::Plan) -> Result<(), String> {
-        let marker = fwplan::Marker::of(&plan).to_json();
-        let previous = std::fs::read(self.marker_path()).ok();
-        // Persist the recovery intent before committing durable filters. A failed write is a
-        // failed Start, not a connected session whose recovery record silently went missing.
-        let staged = self.cfg.work_dir.join("protect.next.json");
-        std::fs::write(&staged, marker.to_string()).map_err(|e| format!("write protection marker: {e}"))?;
-        std::fs::OpenOptions::new().write(true).open(&staged).and_then(|f| f.sync_all()).map_err(|e| format!("flush protection marker: {e}"))?;
-        std::fs::rename(&staged, self.marker_path()).map_err(|e| format!("replace protection marker: {e}"))?;
+        let previous = match std::fs::read(self.marker_path()) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("read protection marker: {e}")),
+        };
+        // Only TUN plans have a recovery marker. Include a switch to proxy-only
+        // in the same rollback path as a replacement TUN plan.
+        if plan.is_kill_switch() {
+            self.write_marker(fwplan::Marker::of(&plan).to_json().to_string().as_bytes())?;
+        } else if previous.is_some() {
+            self.remove_marker()?;
+        }
         if let Err(e) = self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(plan) {
-            if let Some(old) = previous {
-                let _ = std::fs::write(self.marker_path(), old);
-            } else {
-                let _ = std::fs::remove_file(self.marker_path());
-            }
+            let rollback = match previous {
+                Some(old) => self.write_marker(&old),
+                None => self.remove_marker(),
+            };
+            rollback.map_err(|why| format!("{e}; marker rollback failed: {why}"))?;
             return Err(e);
         }
         Ok(())
     }
 
-    fn disarm(&self) -> Result<(), String> {
-        let mut fw = self.fw.lock().unwrap_or_else(|p| p.into_inner());
-        fw.disarm()?;
-        if let Err(e) = std::fs::remove_file(self.marker_path()) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(format!("remove protection marker: {e}"));
-            }
+    fn write_marker(&self, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        let staged = self.cfg.work_dir.join("protect.next.json");
+        let write = || -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&staged)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&staged, self.marker_path())
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&staged);
+            format!("write protection marker: {e}")
+        })
+    }
+
+    fn remove_marker(&self) -> Result<(), String> {
+        match std::fs::remove_file(self.marker_path()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("remove protection marker: {e}")),
         }
-        Ok(())
+    }
+
+    fn disarm(&self) -> Result<(), String> {
+        self.fw.lock().unwrap_or_else(|p| p.into_inner()).disarm()?;
+        self.remove_marker()
     }
 
     /// Service start: if the previous service process died while protecting (marker present,
@@ -989,7 +1042,15 @@ impl Supervisor {
     /// the last config (re-validated as usual). If that fails, stay armed + wanted: the user sees
     /// "down", traffic stays blocked until they reconnect or disconnect.
     pub fn restore_protection(&self) -> bool {
-        let raw = std::fs::read(self.marker_path()).ok();
+        let raw = match std::fs::read(self.marker_path()) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                // Apply the same conservative plan as for an unreadable JSON record.
+                log::error!("cannot read protection marker: {e}");
+                Some(Vec::new())
+            }
+        };
         #[cfg(windows)]
         let persisted = match crate::wfp::Wfp::has_persisted_filters() {
             Ok(v) => v,
@@ -1018,13 +1079,17 @@ impl Supervisor {
             // port through the generic loopback exception. A valid Start replaces this plan.
             plan.rules.retain(|r| r.conds != vec![fwplan::Cond::Loopback]);
         }
-        if let Err(e) = self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(plan) {
-            log::error!("kill switch: re-arm after restart failed: {e}");
-        }
+        let restored = self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(plan);
         {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.status.wanted = true;
-            g.status.last_error = Some("service restarted; kill switch restored".into());
+            g.status.last_error = Some(match restored {
+                Ok(()) => "service restarted; kill switch restored".into(),
+                Err(e) => {
+                    log::error!("kill switch: re-arm after restart failed: {e}");
+                    format!("kill switch recovery failed: {e}")
+                }
+            });
         }
         let last = std::fs::read(self.config_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         if let Some(cfg) = last {
@@ -1048,8 +1113,8 @@ impl Supervisor {
         true
     }
 
-    fn monitor(&self, gen: u64, controller: SocketAddr, epoch: u64) {
-        let current = |g: &Inner| {
+    fn monitor(&self, mut gen: u64, controller: SocketAddr, epoch: u64) {
+        let current = |g: &Inner, gen: u64| {
             g.generation == gen && g.status.wanted && self.disconnect_epoch.load(Ordering::Acquire) == epoch
         };
         let mut delay = CORE_STATUS_POLL;
@@ -1057,9 +1122,9 @@ impl Supervisor {
         loop {
             let (mut g, _) = self
                 .monitor_changed
-                .wait_timeout_while(self.inner.lock().unwrap_or_else(|p| p.into_inner()), delay, |g| current(g))
+                .wait_timeout_while(self.inner.lock().unwrap_or_else(|p| p.into_inner()), delay, |g| current(g, gen))
                 .unwrap_or_else(|p| p.into_inner());
-            if !current(&g) {
+            if !current(&g, gen) {
                 return;
             }
             if let Some(child) = g.child.as_mut() {
@@ -1085,6 +1150,7 @@ impl Supervisor {
                 g.child = None;
                 g.status.running = false;
                 g.status.pid = None;
+                g.status.since = None;
                 g.status.last_error = Some(why);
                 if g.status.restarts >= self.cfg.max_restarts {
                     return;
@@ -1096,24 +1162,38 @@ impl Supervisor {
             drop(g);
             let _ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if !current(&g) || g.status.restarts >= self.cfg.max_restarts {
+            if !current(&g, gen) || g.status.restarts >= self.cfg.max_restarts {
                 return;
             }
-            let core = match g.pins.as_ref() {
-                Some(p) => p.core.try_clone().map_err(|e| format!("cannot duplicate core pin ({})", e.kind())),
+            let pins = match g.pins.as_ref() {
+                Some(p) if cfg!(windows) => p
+                    .core
+                    .try_clone()
+                    .map(|core| (Some(core), BTreeSet::new()))
+                    .map_err(|e| format!("cannot duplicate core pin ({})", e.kind())),
+                Some(p) => Ok((None, p.rule_paths.clone())),
                 None => Err("core pins missing".into()),
             };
+            // A late stderr reader belongs to the process that exited, not its successor.
+            g.generation += 1;
+            gen = g.generation;
             g.status.restarts += 1;
             drop(g);
             // Hold the operation lock and the original pin throughout. Status remains readable
             // while hashing and waiting for the new process to own its controller.
             backoff = (backoff * 2).min(Duration::from_secs(30));
-            let restarted = core.and_then(|mut core| Self::check_core(&mut core, &self.cfg.expected_sha256))
+            let restarted = self
+                .check_install_dir()
+                .and(pins)
+                .and_then(|(core, paths)| match core {
+                    Some(mut core) => Self::check_core(&mut core, &self.cfg.expected_sha256),
+                    None => self.recheck_unlocked_paths(&paths).map_err(|e| format!("spawn core: {e}")),
+                })
                 .and_then(|_| self.spawn_ready(gen, controller, epoch));
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             match restarted {
                 Ok(mut child) => {
-                    if !current(&g) {
+                    if !current(&g, gen) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return;
@@ -1121,11 +1201,12 @@ impl Supervisor {
                     g.status.running = true;
                     g.status.pid = Some(child.id());
                     g.status.since = Some(now());
+                    g.status.last_error = None;
                     g.child = Some(child);
                     delay = CORE_STATUS_POLL;
                 }
                 Err(e) => {
-                    if !current(&g) {
+                    if !current(&g, gen) {
                         return;
                     }
                     g.status.last_error = Some(e);
@@ -1136,6 +1217,26 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// Prevent a queued request from starting a new core while the pipe workers drain.
+    #[cfg(any(windows, test))]
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+        self.monitor_changed.notify_all();
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn finish_service(&self, pipe_result: std::io::Result<()>) -> std::io::Result<()> {
+        // On an unexpected exit Windows closes the job. Keep the persistent filters,
+        // marker and config intact for the service recovery action.
+        pipe_result?;
+        let status = self.stop();
+        if status.wanted || status.protected {
+            return Err(std::io::Error::other(status.last_error.unwrap_or_else(|| "firewall cleanup failed".into())));
+        }
+        Ok(())
     }
 
     /// User disconnect / orderly service stop: stops the core AND removes the kill-switch
@@ -1168,14 +1269,14 @@ impl Supervisor {
     /// without filters and the old owner loses access to the port immediately.
     pub fn set_owner(&self, sid: &str) -> Result<(), String> {
         let _ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(sid.to_string());
         let mut fw = self.fw.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(plan) = fw.armed().cloned() else { return Ok(()) };
-        let moved = plan.with_guard_owner(sid);
-        if moved == plan {
-            return Ok(());
+        if let Some(plan) = fw.armed() {
+            let moved = plan.with_guard_owner(sid);
+            fw.arm(moved)?;
         }
-        fw.arm(moved)
+        drop(fw);
+        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(sid.to_string());
+        Ok(())
     }
 
     /// Whether the local proxy guard is armed.
@@ -1486,6 +1587,124 @@ mod tests {
             protected_dir: None,
             owner_sid: None,
         })
+    }
+
+    #[test]
+    fn missing_worker_reaps_the_child() {
+        if std::env::var_os("OFVPN_TEST_WAIT_FOR_WORKER").is_some() {
+            let _ = std::io::stdin().read(&mut [0]);
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "supervisor::tests::missing_worker_reaps_the_child"])
+            .env("OFVPN_TEST_WAIT_FOR_WORKER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        let mut child = spawn_managed(&mut cmd).unwrap();
+        let worker = Err(std::io::Error::other("thread unavailable"));
+        assert!(require_worker(&mut child, worker).is_err());
+        assert!(!child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preflight_child_is_in_a_job() {
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        if std::env::var_os("OFVPN_TEST_PREFLIGHT_JOB").is_some() {
+            let mut assigned = 0;
+            // SAFETY: query the current process for membership in any job.
+            assert_ne!(unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut assigned) }, 0);
+            assert_ne!(assigned, 0);
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "supervisor::tests::preflight_child_is_in_a_job"])
+            .env("OFVPN_TEST_PREFLIGHT_JOB", "1")
+            .stdout(Stdio::piped());
+        let (status, output) = preflight::run(cmd, Duration::from_secs(5), || false).unwrap();
+        assert!(status.success(), "{output}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_missing_output_returns_an_error() {
+        let err = preflight::run(Command::new("true"), Duration::from_secs(2), || false).unwrap_err();
+        assert!(err.contains("missing preflight output pipe"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reapply_rechecks_changed_rule_files_even_when_paths_match() {
+        let mut sup = preflight_core("recheck-rule", "echo version");
+        let rule = sup.cfg.rules_dir.join("sample.srs");
+        std::fs::write(&rule, "sample-a").unwrap();
+        sup.cfg.rule_sha256.push(("sample.srs".into(), sha256_file(&rule).unwrap()));
+        let mut config = good();
+        config["route"]["rule_set"][0]["path"] = json!(rule);
+        sup.inner.lock().unwrap().pins = Some(sup.pin(&config).unwrap());
+        std::fs::write(&rule, "sample-b").unwrap();
+        let err = sup.start(config, false, Binding::default()).unwrap_err();
+        assert!(err.contains("rule set sample.srs sha256 mismatch"), "{err}");
+        assert!(!sup.cfg.work_dir.join("config.check.json").exists());
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_restart_checks_the_current_executable_path() {
+        let mut sup = preflight_core("restart-path", "echo version");
+        sup.cfg.max_restarts = 1;
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.pins = Some(sup.pin(&Value::Null).unwrap());
+            g.status.wanted = true;
+        }
+        let replacement = sup.cfg.work_dir.join("replacement");
+        std::fs::write(&replacement, "sample-b").unwrap();
+        std::fs::rename(replacement, &sup.cfg.singbox).unwrap();
+        sup.monitor(0, "127.0.0.1:0".parse().unwrap(), 0);
+        let status = sup.status();
+        assert!(status.wanted && !status.running);
+        assert!(status.last_error.unwrap().contains("sha256 mismatch"));
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_restart_replaces_the_process_status_and_stderr_generation() {
+        let mut sup = preflight_core(
+            "restart-ready",
+            r#"
+            export OFVPN_TEST_CORE_CONFIG="$4"
+            exec "$(dirname "$0")/test-runner" --exact supervisor::tests::fake_controller
+        "#,
+        );
+        sup.cfg.max_restarts = 1;
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), sup.cfg.work_dir.join("test-runner")).unwrap();
+        let controller = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut cfg = good();
+        cfg["experimental"]["clash_api"]["external_controller"] = json!(controller);
+        std::fs::write(sup.config_path(), cfg.to_string()).unwrap();
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.pins = Some(sup.pin(&Value::Null).unwrap());
+            g.status.wanted = true;
+            g.status.last_error = Some("core exited".into());
+        }
+        let worker = sup.clone();
+        let monitor = std::thread::spawn(move || worker.monitor(0, controller, 0));
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !sup.status().running && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sup.consume_stderr(&b"certificate public key sha256 mismatch"[..], 0);
+        let status = sup.status();
+        sup.stop();
+        monitor.join().unwrap();
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
+        assert!(status.running && status.pid.is_some() && status.since.is_some(), "{status:?}");
+        assert_eq!(status.last_error, None);
     }
 
     #[cfg(unix)]
@@ -1834,6 +2053,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(!s.status().running && s.status().wanted);
+        assert_eq!(s.status().since, None);
         assert!(s.kill_switch_armed());
         // user disconnect
         s.stop();
@@ -1935,6 +2155,107 @@ mod tests {
         s.stop();
         assert!(s.inner.lock().unwrap_or_else(|p| p.into_inner()).pins.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn simulated(name: &str) -> Supervisor {
+        let dir = std::env::temp_dir().join(format!("ofvpn-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sup = Supervisor::new(SupervisorConfig {
+            singbox: dir.join("core"),
+            expected_sha256: "bad-hash".into(),
+            work_dir: dir.clone(),
+            max_restarts: 0,
+            rules_dir: dir,
+            rule_sha256: vec![],
+            protected_dir: None,
+            owner_sid: Some("owner-a".into()),
+        });
+        #[cfg(windows)]
+        {
+            *sup.fw.lock().unwrap() = Firewall::simulated();
+        }
+        sup
+    }
+
+    #[test]
+    fn unexpected_pipe_exit_retains_recovery_state_and_rejects_queued_starts() {
+        let sup = simulated("pipe-exit");
+        sup.arm(fwplan::plan_for(&good(), &sup.cfg.singbox)).unwrap();
+        std::fs::write(sup.config_path(), "sample-a").unwrap();
+        sup.begin_shutdown();
+        assert!(sup.finish_service(Err(std::io::Error::other("pipe closed"))).is_err());
+        assert!(sup.kill_switch_armed() && sup.marker_path().exists() && sup.config_path().exists());
+        assert_eq!(sup.start(good(), false, Binding::default()).unwrap_err(), "cancelled");
+        sup.finish_service(Ok(())).unwrap();
+        assert!(!sup.kill_switch_armed() && !sup.marker_path().exists() && !sup.config_path().exists());
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[test]
+    fn failed_plan_replacement_restores_the_exact_recovery_marker() {
+        let sup = simulated("marker-rollback");
+        let plan = fwplan::plan_for(&good(), &sup.cfg.singbox);
+        sup.arm(plan.clone()).unwrap();
+        let before = std::fs::read(sup.marker_path()).unwrap();
+        let proxy = fwplan::Plan { rules: fwplan::proxy_guard(17890, "owner-a") };
+        for replacement in [fwplan::build(&sup.cfg.singbox, &[], true, None), proxy.clone()] {
+            sup.fw.lock().unwrap().fail_next_arm = true;
+            assert!(sup.arm(replacement).is_err());
+            assert_eq!(sup.fw.lock().unwrap().armed(), Some(&plan));
+            assert_eq!(std::fs::read(sup.marker_path()).unwrap(), before);
+            assert!(!sup.cfg.work_dir.join("protect.next.json").exists());
+        }
+        std::fs::remove_file(sup.marker_path()).unwrap();
+        std::fs::create_dir(sup.marker_path()).unwrap();
+        assert!(sup.arm(proxy).unwrap_err().contains("read protection marker"));
+        assert!(sup.kill_switch_armed());
+        sup.begin_shutdown();
+        assert!(sup.finish_service(Ok(())).unwrap_err().to_string().contains("remove protection marker"));
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_marker_is_distinct_from_an_orderly_disconnect() {
+        let sup = simulated("unreadable-recovery");
+        assert!(!sup.restore_protection());
+        std::fs::create_dir(sup.marker_path()).unwrap();
+        assert!(sup.restore_protection());
+        let st = sup.status();
+        assert!(st.wanted && st.protected && !st.running);
+        std::fs::remove_dir(sup.marker_path()).unwrap();
+        assert!(!sup.stop().protected);
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_recovery_does_not_report_a_successful_restore() {
+        let sup = simulated("restore-failure");
+        std::fs::write(sup.marker_path(), "{}").unwrap();
+        sup.fw.lock().unwrap().fail_next_arm = true;
+        assert!(sup.restore_protection());
+        let st = sup.status();
+        assert!(st.wanted && !st.protected);
+        assert!(st.last_error.unwrap().contains("recovery failed"));
+        sup.stop();
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
+    }
+
+    #[test]
+    fn failed_guard_replacement_keeps_the_previous_owner_until_retry() {
+        let sup = simulated("guard-change");
+        let old = fwplan::Plan { rules: fwplan::proxy_guard(17890, "owner-a") };
+        sup.arm(old.clone()).unwrap();
+        sup.fw.lock().unwrap().fail_next_arm = true;
+        assert!(sup.set_owner("owner-b").is_err());
+        assert_eq!(sup.owner.lock().unwrap().as_deref(), Some("owner-a"));
+        assert_eq!(sup.fw.lock().unwrap().armed(), Some(&old));
+        sup.set_owner("owner-b").unwrap();
+        assert_eq!(sup.owner.lock().unwrap().as_deref(), Some("owner-b"));
+        assert_eq!(sup.fw.lock().unwrap().armed(), Some(&old.with_guard_owner("owner-b")));
+        sup.stop();
+        std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
     }
 
     #[test]

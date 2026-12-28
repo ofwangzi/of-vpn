@@ -9,7 +9,7 @@
 //! it first — and keeps kicking the remaining threads until none is left, so when it returns
 //! `true` no handle of the old pipe instances is open any more.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ impl<T> Default for Conns<T> {
 impl<T> Conns<T> {
     /// Registers a new connection: (id, its cut flag).
     pub fn add(&self) -> (u64, Arc<AtomicBool>) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.0 += 1;
         let id = g.0;
         let cut = Arc::new(AtomicBool::new(false));
@@ -43,7 +43,7 @@ impl<T> Conns<T> {
 
     /// Attaches e.g. the serving thread's handle. Dropped at once if the connection is already gone.
     pub fn attach(&self, id: u64, t: T) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = g.1.iter_mut().find(|e| e.id == id) {
             e.attached = Some(t);
         }
@@ -52,14 +52,14 @@ impl<T> Conns<T> {
     /// Called by the serving thread after it has closed its pipe handles.
     pub fn remove(&self, id: u64) {
         let removed = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.1.iter().position(|e| e.id == id).map(|i| g.1.remove(i))
         };
         drop(removed); // outside the lock
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().1.len()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).1.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -73,7 +73,7 @@ impl<T> Conns<T> {
         let deadline = Instant::now() + timeout;
         loop {
             {
-                let g = self.inner.lock().unwrap();
+                let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 if g.1.is_empty() {
                     return true;
                 }
@@ -89,6 +89,26 @@ impl<T> Conns<T> {
             }
             std::thread::sleep(step);
         }
+    }
+}
+
+impl Conns<std::thread::JoinHandle<()>> {
+    /// The registration must also disappear on spawn failure or worker unwind.
+    pub fn spawn(self: &Arc<Self>, worker: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> io::Result<()> {
+        struct Registration(Arc<Conns<std::thread::JoinHandle<()>>>, u64);
+        impl Drop for Registration {
+            fn drop(&mut self) {
+                self.0.remove(self.1);
+            }
+        }
+        let (id, cut) = self.add();
+        let registration = Registration(self.clone(), id);
+        let thread = std::thread::Builder::new().spawn(move || {
+            let _registration = registration;
+            worker(cut);
+        })?;
+        self.attach(id, thread);
+        Ok(())
     }
 }
 
@@ -115,7 +135,25 @@ impl<S> CutIo<S> {
 impl<S: Read> Read for CutIo<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.check()?;
-        self.inner.read(buf)
+        let n = self.inner.read(buf)?;
+        self.check()?;
+        Ok(n)
+    }
+}
+
+// Wrap the BufReader itself, so a cut also invalidates bytes it already prefetched.
+impl<S: BufRead> BufRead for CutIo<S> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.check()?;
+        let bytes = self.inner.fill_buf()?;
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(bytes)
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
     }
 }
 
@@ -177,6 +215,48 @@ mod tests {
         assert!(conns.is_empty());
         assert_eq!(closed.load(Ordering::SeqCst), 3, "each closed its handles before leaving");
         assert!(kicked.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[test]
+    fn cut_discards_prefetched_and_in_flight_data() {
+        let cut = Arc::new(AtomicBool::new(false));
+        let mut reader = CutIo::new(io::BufReader::new(&b"one\ntwo\n"[..]), cut.clone());
+        assert_eq!(reader.fill_buf().unwrap(), b"one\ntwo\n");
+        reader.consume(4);
+        cut.store(true, Ordering::SeqCst);
+        assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+
+        struct CutWhileReading(Arc<AtomicBool>);
+        impl Read for CutWhileReading {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf[0] = b'x';
+                self.0.store(true, Ordering::SeqCst);
+                Ok(1)
+            }
+        }
+        let cut = Arc::new(AtomicBool::new(false));
+        let mut reader = CutIo::new(io::BufReader::new(CutWhileReading(cut.clone())), cut);
+        assert_eq!(reader.fill_buf().unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn a_panicking_kick_cannot_prevent_unregistering_workers() {
+        let conns = Conns::default();
+        let (id, _) = conns.add();
+        conns.attach(id, ());
+        let result = std::panic::catch_unwind(|| {
+            conns.cut_all(|_| panic!("worker handle failed"), Duration::ZERO, Duration::ZERO);
+        });
+        assert!(result.is_err());
+        conns.remove(id);
+        assert!(conns.is_empty());
+    }
+
+    #[test]
+    fn worker_unwind_does_not_leave_a_permanent_registration() {
+        let conns = Arc::new(Conns::default());
+        conns.spawn(|_| panic!("worker stopped")).unwrap();
+        assert!(conns.cut_all(|_| {}, Duration::from_millis(5), Duration::from_secs(2)));
     }
 
     #[test]

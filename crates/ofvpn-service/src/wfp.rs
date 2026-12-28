@@ -203,83 +203,38 @@ impl Wfp {
     /// Atomically replaces the installed filters with `plan`.
     pub fn apply(&mut self, plan: &Plan) -> Result<(), String> {
         let desired_sids = plan_package_sids(plan)?;
-        // Windows 内核的 AppContainer 网络隔离默认在独立子层阻止容器访问 127.0.0.1；
-        // 必须先为目标笼容器增量开启环回豁免，否则即便本子层放行，容器仍无法连上笼口。
-        let added_sids: Vec<Vec<u8>> =
-            desired_sids.iter().filter(|s| !self.managed_loopback_sids.contains(s)).cloned().collect();
-        if !added_sids.is_empty() {
-            sync_loopback_exemptions(&[], &added_sids)?;
-        }
-        let result = self.txn(|| {
-            let (old, persisted_sids) = self.owned_filters()?;
-            self.delete(&old)?;
-            let mut ids = Vec::new();
-            for r in &plan.rules {
-                for layer in layers(r.family).into_iter().take(if r.connect_only { 1 } else { 2 }) {
-                    ids.push(add_filter(self.engine, layer, r)?);
+        // NetworkIsolation is outside the WFP transaction. Keep the old filters (and
+        // their persisted package IDs) if updating exemptions fails, even on Stop.
+        let mut managed = self.managed_loopback_sids.clone();
+        let mut discovered = Vec::new();
+        let result = replace_with_exemptions(&mut managed, &desired_sids, sync_loopback_exemptions, || {
+            self.txn(|| {
+                let (old, persisted) = self.owned_filters()?;
+                // An instance opened before a different process committed its filters must
+                // not discard the only remaining record of its loopback exemptions.
+                discovered = persisted.into_iter().filter(|sid| !self.managed_loopback_sids.contains(sid)).collect();
+                if !discovered.is_empty() {
+                    return Err("persistent firewall changed during replacement".into());
                 }
-            }
-            Ok((ids, persisted_sids))
-        });
-        let (new, persisted_sids) = match result {
-            Ok(v) => v,
-            Err(e) => {
-                if !added_sids.is_empty() {
-                    let _ = sync_loopback_exemptions(&added_sids, &[]);
-                }
-                return Err(e);
-            }
-        };
-        let mut previously_managed = self.managed_loopback_sids.clone();
-        for sid in persisted_sids {
-            if !previously_managed.contains(&sid) {
-                previously_managed.push(sid);
-            }
-        }
-        let stale: Vec<Vec<u8>> =
-            previously_managed.iter().filter(|s| !desired_sids.contains(s)).cloned().collect();
-        if !stale.is_empty() {
-            if let Err(e) = sync_loopback_exemptions(&stale, &desired_sids) {
-                log::warn!("failed to remove stale AppContainer loopback exemptions: {e}");
-                for sid in desired_sids {
-                    if !previously_managed.contains(&sid) {
-                        previously_managed.push(sid);
+                self.delete(&old)?;
+                let mut ids = Vec::new();
+                for r in &plan.rules {
+                    for layer in layers(r.family).into_iter().take(if r.connect_only { 1 } else { 2 }) {
+                        ids.push(add_filter(self.engine, layer, r)?);
                     }
                 }
-                self.managed_loopback_sids = previously_managed;
-            } else {
-                self.managed_loopback_sids = desired_sids;
-            }
-        } else {
-            self.managed_loopback_sids = desired_sids;
-        }
-        self.filters = new;
+                Ok(ids)
+            })
+        });
+        managed.extend(discovered);
+        self.managed_loopback_sids = managed;
+        self.filters = result?;
         Ok(())
     }
 
-    /// Removes our filters explicitly; a failed transaction keeps the previous set intact.
+    /// Explicit disconnect and uninstall use the same rollback path as replacement.
     pub fn clear(&mut self) -> Result<(), String> {
-        let persisted_sids = self.txn(|| {
-            let (ids, pkg_sids) = self.owned_filters()?;
-            self.delete(&ids)?;
-            Ok(pkg_sids)
-        })?;
-        self.filters.clear();
-        let mut to_remove = self.managed_loopback_sids.clone();
-        for sid in persisted_sids {
-            if !to_remove.contains(&sid) {
-                to_remove.push(sid);
-            }
-        }
-        if !to_remove.is_empty() {
-            if let Err(e) = sync_loopback_exemptions(&to_remove, &[]) {
-                log::warn!("failed to clear AppContainer loopback exemptions: {e}");
-                self.managed_loopback_sids = to_remove;
-            } else {
-                self.managed_loopback_sids.clear();
-            }
-        }
-        Ok(())
+        self.apply(&Plan { rules: Vec::new() })
     }
 }
 
@@ -322,19 +277,19 @@ fn sid_bytes(sid: windows_sys::Win32::Security::PSID) -> Option<Vec<u8>> {
 
 /// 按容器名推导对应的 AppContainer SID 字节（不要求容器配置已预先创建）。
 fn derive_package_sid(name: &str) -> Result<Vec<u8>, String> {
-    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::FreeSid;
     use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
     use windows_sys::Win32::Security::PSID;
     let w = wide(name);
     let mut sid: PSID = null_mut();
-    // SAFETY: w 以 NUL 结尾；返回的 SID 由 LocalFree 释放。
+    // SAFETY: w 以 NUL 结尾；返回的 SID 由 FreeSid 释放。
     let hr = unsafe { DeriveAppContainerSidFromAppContainerName(w.as_ptr(), &mut sid) };
     if hr != 0 || sid.is_null() {
         return Err(format!("cage guard: cannot derive the AppContainer SID of '{name}' (0x{hr:08x})"));
     }
     let bytes = sid_bytes(sid);
     // SAFETY: sid 来自 DeriveAppContainerSidFromAppContainerName。
-    unsafe { LocalFree(sid) };
+    unsafe { FreeSid(sid) };
     bytes.ok_or_else(|| format!("cage guard: invalid AppContainer SID derived for '{name}'"))
 }
 
@@ -386,8 +341,51 @@ fn reconcile_loopback_exemptions(
     (next, changed)
 }
 
+#[derive(Default)]
+struct ExemptionChanges {
+    added: Vec<Vec<u8>>,
+    removed: Vec<Vec<u8>>,
+}
+
+impl ExemptionChanges {
+    fn between(before: &[(Vec<u8>, u32)], after: &[(Vec<u8>, u32)]) -> Self {
+        fn difference(a: &[(Vec<u8>, u32)], b: &[(Vec<u8>, u32)]) -> Vec<Vec<u8>> {
+            a.iter().filter(|(id, _)| !b.iter().any(|(other, _)| id == other)).map(|(id, _)| id.clone()).collect()
+        }
+        Self { added: difference(after, before), removed: difference(before, after) }
+    }
+}
+
+fn replace_with_exemptions<T>(
+    managed: &mut Vec<Vec<u8>>,
+    desired: &[Vec<u8>],
+    mut sync: impl FnMut(&[Vec<u8>], &[Vec<u8>]) -> Result<ExemptionChanges, String>,
+    replace: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let changes = sync(managed, desired)?;
+    match replace() {
+        Ok(value) => {
+            *managed = desired.to_vec();
+            Ok(value)
+        }
+        Err(e) => {
+            // Only undo changes we actually made. A requested SID may already have
+            // been exempt before this attempt, even when absent from our last plan.
+            if let Err(rollback) = sync(&changes.added, &changes.removed) {
+                for sid in changes.added {
+                    if !managed.contains(&sid) {
+                        managed.push(sid);
+                    }
+                }
+                return Err(format!("{e}; loopback rollback failed: {rollback}"));
+            }
+            Err(e)
+        }
+    }
+}
+
 /// 增量同步系统 AppContainer 环回豁免列表，仅操作本服务托管的容器 SID。
-fn sync_loopback_exemptions(previously_managed: &[Vec<u8>], desired: &[Vec<u8>]) -> Result<(), String> {
+fn sync_loopback_exemptions(previously_managed: &[Vec<u8>], desired: &[Vec<u8>]) -> Result<ExemptionChanges, String> {
     use windows_sys::Win32::NetworkManagement::WindowsFirewall::{
         NetworkIsolationGetAppContainerConfig, NetworkIsolationSetAppContainerConfig,
     };
@@ -395,7 +393,7 @@ fn sync_loopback_exemptions(previously_managed: &[Vec<u8>], desired: &[Vec<u8>])
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
 
     if previously_managed.is_empty() && desired.is_empty() {
-        return Ok(());
+        return Ok(ExemptionChanges::default());
     }
     let mut count: u32 = 0;
     let mut raw: *mut SID_AND_ATTRIBUTES = null_mut();
@@ -429,8 +427,9 @@ fn sync_loopback_exemptions(previously_managed: &[Vec<u8>], desired: &[Vec<u8>])
 
     let (mut next, changed) = reconcile_loopback_exemptions(&existing, previously_managed, desired);
     if !changed {
-        return Ok(());
+        return Ok(ExemptionChanges::default());
     }
+    let changes = ExemptionChanges::between(&existing, &next);
     let mut entries: Vec<SID_AND_ATTRIBUTES> = next
         .iter_mut()
         .map(|(sid, attrs)| SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr() as PSID, Attributes: *attrs })
@@ -440,7 +439,8 @@ fn sync_loopback_exemptions(previously_managed: &[Vec<u8>], desired: &[Vec<u8>])
     let rc = unsafe { NetworkIsolationSetAppContainerConfig(entries.len() as u32, ptr) };
     drop(entries);
     drop(next);
-    check(rc, "NetworkIsolationSetAppContainerConfig")
+    check(rc, "NetworkIsolationSetAppContainerConfig")?;
+    Ok(changes)
 }
 
 /// Owns everything the condition array points to until FwpmFilterAdd0 returns.
@@ -453,7 +453,7 @@ struct CondStore {
     app_ids: Vec<*mut FWP_BYTE_BLOB>,
     /// Self-relative security descriptors (LocalAlloc'ed) + the blobs pointing at them.
     sds: Vec<(Box<FWP_BYTE_BLOB>, *mut c_void)>,
-    /// AppContainer SIDs (LocalAlloc'ed by DeriveAppContainerSidFromAppContainerName).
+    /// AppContainer SIDs returned by DeriveAppContainerSidFromAppContainerName.
     sids: Vec<windows_sys::Win32::Security::PSID>,
 }
 
@@ -470,7 +470,7 @@ impl Drop for CondStore {
         }
         for sid in self.sids.drain(..) {
             // SAFETY: allocated by DeriveAppContainerSidFromAppContainerName.
-            unsafe { windows_sys::Win32::Foundation::LocalFree(sid) };
+            unsafe { windows_sys::Win32::Security::FreeSid(sid) };
         }
     }
 }
@@ -620,6 +620,59 @@ mod tests {
         recovered.clear().unwrap();
         assert!(recovered.owned_filters().unwrap().0.is_empty());
         Wfp::uninstall().unwrap();
+    }
+
+    #[test]
+    fn package_condition_sid_lives_until_its_store_is_released() {
+        let name = "ofvpn.cage.sample";
+        let expected = derive_package_sid(name).unwrap();
+        let mut store = CondStore::default();
+        let condition = package_cond(&mut store, name).unwrap();
+        // SAFETY: the condition was constructed with FWP_SID and its store is still alive.
+        let sid = unsafe { condition.conditionValue.Anonymous.sid };
+        assert_eq!(sid_bytes(sid.cast()).unwrap(), expected);
+        drop(store);
+    }
+
+    #[test]
+    fn failed_clear_retains_the_filters_for_another_attempt() {
+        let mut managed = vec![vec![1]];
+        let result = replace_with_exemptions(
+            &mut managed,
+            &[],
+            |_, _| Err("busy".into()),
+            || panic!("must not commit a deletion before exemption cleanup"),
+        );
+        assert_eq!(result, Err::<(), _>("busy".to_owned()));
+        assert_eq!(managed, vec![vec![1]]);
+    }
+
+    #[test]
+    fn filter_rollback_only_reverses_actual_exemption_changes() {
+        let mut managed = vec![vec![1]];
+        let desired = vec![vec![2], vec![3]];
+        let mut calls = 0;
+        let result = replace_with_exemptions(
+            &mut managed,
+            &desired,
+            |remove, add| {
+                calls += 1;
+                if calls == 1 {
+                    // 2 was already exempt. Only 3 was added.
+                    let existing = vec![(vec![1], 0), (vec![2], 7)];
+                    let (next, _) = reconcile_loopback_exemptions(&existing, remove, add);
+                    Ok(ExemptionChanges::between(&existing, &next))
+                } else {
+                    assert_eq!(remove, &[vec![3]]);
+                    assert_eq!(add, &[vec![1]]);
+                    Err("busy".into())
+                }
+            },
+            || Err::<(), _>("commit".into()),
+        );
+        assert!(result.unwrap_err().contains("rollback failed"));
+        assert_eq!(calls, 2);
+        assert_eq!(managed, vec![vec![1], vec![3]], "retry cleanup must include the remaining addition");
     }
 
     #[test]

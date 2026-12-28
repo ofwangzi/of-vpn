@@ -103,6 +103,10 @@ pub enum Response {
 
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>> {
     let mut v = serde_json::to_vec(msg)?;
+    // MAX_MESSAGE includes the newline, just as it does in read_message.
+    if v.len() >= MAX_MESSAGE {
+        return Err(Error::Invalid("ipc message too large".into()));
+    }
     v.push(b'\n');
     Ok(v)
 }
@@ -132,20 +136,22 @@ pub fn call(req: &Request) -> Result<Response> {
 }
 
 pub fn call_timeout(req: &Request, timeout: Duration) -> Result<Response> {
-    let deadline = Instant::now() + timeout;
-    let mut stream = connect(deadline)?;
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| Error::Invalid("invalid IPC timeout".into()))?;
     let out = encode(req)?;
-    // A byte-mode pipe has no timeouts of its own: WriteFile / ReadFile block until the peer
-    // moves. Both directions get a watchdog that cancels the pending IO on this thread.
-    {
-        let _cancel = Cancel::arm(deadline);
-        stream.write_all(&out).map_err(|e| late(e.into(), deadline, "sending the request"))?;
-        stream.flush().map_err(|e| late(e.into(), deadline, "sending the request"))?;
+    if Instant::now() >= deadline {
+        return Err(timeout_err("connecting"));
     }
+    let mut stream = connect(deadline)?;
+    if Instant::now() >= deadline {
+        return Err(timeout_err("sending the request"));
+    }
+    #[cfg(windows)]
+    let _cancel = PipeDeadline::arm(deadline)?;
+    stream.write_all(&out).map_err(|e| late(e.into(), deadline, "sending the request"))?;
+    stream.flush().map_err(|e| late(e.into(), deadline, "sending the request"))?;
     if Instant::now() >= deadline {
         return Err(timeout_err("waiting for the answer"));
     }
-    let _cancel = Cancel::arm(deadline);
     let msg = read_message(&mut BufReader::new(stream));
     if Instant::now() >= deadline {
         return Err(timeout_err("reading the answer"));
@@ -166,70 +172,72 @@ fn late(e: Error, deadline: Instant, what: &str) -> Error {
     }
 }
 
-/// Cancels the synchronous IO pending on the arming thread once `deadline` passes (no-op on Unix,
-/// where the socket carries read/write timeouts). Dropping it disarms: the watchdog notices within
-/// 25 ms and exits without cancelling.
-struct Cancel {
-    #[cfg(windows)]
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(windows)]
+/// Cancels synchronous pipe I/O until the operation finishes. A single cancellation
+/// can miss the gap between two partial transfers. Join before returning so a late
+/// cancellation can never land on the caller's next, unrelated I/O operation.
+#[cfg(any(windows, test))]
+pub struct PipeDeadline {
+    done: std::sync::mpsc::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Cancel {
+#[cfg(any(windows, test))]
+impl PipeDeadline {
     #[cfg(windows)]
-    fn arm(deadline: Instant) -> Self {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use windows_sys::Win32::Foundation::CloseHandle;
+    pub fn arm(deadline: Instant) -> std::io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::IO::CancelSynchronousIo;
         use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
-        // SAFETY: returns the id of the calling thread (no allocation, cannot fail).
-        let tid = unsafe { GetCurrentThreadId() };
-        let done = Arc::new(AtomicBool::new(false));
-        let flag = done.clone();
-        let thread = std::thread::spawn(move || {
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                std::thread::sleep(left.min(Duration::from_millis(25)));
-                if flag.load(Ordering::Relaxed) {
-                    return;
-                }
-            }
-            if flag.load(Ordering::Relaxed) {
-                return;
-            }
-            // SAFETY: `tid` belongs to this process and the arming thread is still inside the IO
-            // call (it drops this guard right after); the handle is closed immediately.
-            unsafe {
-                let h = OpenThread(THREAD_TERMINATE, 0, tid);
-                if !h.is_null() {
-                    CancelSynchronousIo(h);
-                    CloseHandle(h);
-                }
-            }
-        });
-        Cancel { done, thread: Some(thread) }
+        // Open before starting any blocking I/O. Failure must abort the operation.
+        let raw = unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: OpenThread returned an owned handle, held until the watchdog exits.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Self::watch(deadline, move || unsafe {
+            CancelSynchronousIo(handle.as_raw_handle());
+        })
     }
 
-    #[cfg(not(windows))]
-    fn arm(_deadline: Instant) -> Self {
-        Cancel {}
+    fn watch(deadline: Instant, cancel: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (done, receiver) = channel();
+        let thread = std::thread::Builder::new().spawn(move || {
+            let mut delay = deadline.saturating_duration_since(Instant::now());
+            while let Err(RecvTimeoutError::Timeout) = receiver.recv_timeout(delay) {
+                cancel();
+                delay = Duration::from_millis(10);
+            }
+        })?;
+        Ok(Self { done, thread: Some(thread) })
     }
 }
 
-impl Drop for Cancel {
+#[cfg(any(windows, test))]
+impl Drop for PipeDeadline {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            self.done.store(true, std::sync::atomic::Ordering::Relaxed);
-            // detached on purpose: joining would add up to 25 ms to every call
-            let _ = self.thread.take();
+        let _ = self.done.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
+}
+
+#[cfg(any(windows, test))]
+fn wait_millis(left: Duration) -> Option<u32> {
+    // WaitNamedPipe reserves 0 for the server default and u32::MAX for infinity.
+    (!left.is_zero()).then(|| left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32)
+}
+
+#[cfg(any(windows, test))]
+fn open_available<T>(deadline: Instant, mut open: impl FnMut(u32) -> Result<Option<T>>) -> Result<T> {
+    while let Some(ms) = wait_millis(deadline.saturating_duration_since(Instant::now())) {
+        if let Some(stream) = open(ms)? {
+            return Ok(stream);
+        }
+    }
+    Err(timeout_err("connecting"))
 }
 
 #[cfg(windows)]
@@ -240,27 +248,29 @@ fn connect(deadline: Instant) -> Result<Stream> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-    let left = deadline.saturating_duration_since(Instant::now());
-    let ms = left.as_millis().min(u32::MAX as u128) as u32;
     let name = wide(PIPE_NAME);
-    // SAFETY: `name` is NUL-terminated and lives for the duration of the call.
-    let ok = unsafe { WaitNamedPipeW(name.as_ptr(), ms) };
-    if ok == 0 {
-        // SAFETY: reads the calling thread's last error, set by the call above.
-        let e = unsafe { GetLastError() };
-        return Err(Error::Invalid(match e {
-            ERROR_FILE_NOT_FOUND => "ofVPN service not reachable (not installed or stopped)".into(),
-            ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT => "ofVPN service is busy".to_string(),
-            _ => format!("ofVPN service not reachable (error {e})"),
-        }));
-    }
-    let f = std::fs::OpenOptions::new()
-        .access_mode(PIPE_CLIENT_ACCESS)
-        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: never lend the client token to a
-        // squatting server for impersonation, even before its owner is checked.
-        .custom_flags(0x0010_0000 | 0x0001_0000)
-        .open(PIPE_NAME)
-        .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))?;
+    let f = open_available(deadline, |ms| {
+        // SAFETY: `name` is NUL-terminated and lives for the duration of the call.
+        if unsafe { WaitNamedPipeW(name.as_ptr(), ms) } == 0 {
+            let e = unsafe { GetLastError() };
+            return Err(Error::Invalid(match e {
+                ERROR_FILE_NOT_FOUND => "ofVPN service not reachable (not installed or stopped)".into(),
+                ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT => "ofVPN service is busy".to_string(),
+                _ => format!("ofVPN service not reachable (error {e})"),
+            }));
+        }
+        match std::fs::OpenOptions::new()
+            .access_mode(PIPE_CLIENT_ACCESS)
+            // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+            .custom_flags(0x0010_0000 | 0x0001_0000)
+            .open(PIPE_NAME)
+        {
+            Ok(f) => Ok(Some(f)),
+            // WaitNamedPipe does not reserve the instance. Retry only before any bytes are sent.
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => Ok(None),
+            Err(e) => Err(Error::Invalid(format!("ofVPN service not reachable ({})", e.kind()))),
+        }
+    })?;
     // The pipe name is machine-wide: any local user can create `\\.\pipe\ofvpn-core` first and
     // then receive everything this process sends — including `Start`, whose config carries every
     // node's password/UUID. The DACL only protects the *real* service's instance, so the client has
@@ -353,13 +363,21 @@ fn wide(s: &str) -> Vec<u16> {
 // Socket timeouts apply to individual syscalls. A partial read or write must not
 // give the rest of the message another full round-trip timeout.
 #[cfg(unix)]
-struct Stream {
+pub struct TimedUnixStream {
     socket: std::os::unix::net::UnixStream,
     deadline: Instant,
 }
 
 #[cfg(unix)]
-impl Stream {
+impl TimedUnixStream {
+    pub fn new(socket: std::os::unix::net::UnixStream, deadline: Instant) -> Self {
+        Self { socket, deadline }
+    }
+
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
     fn remaining(&self) -> std::io::Result<Duration> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -370,7 +388,7 @@ impl Stream {
 }
 
 #[cfg(unix)]
-impl std::io::Read for Stream {
+impl std::io::Read for TimedUnixStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.socket.set_read_timeout(Some(self.remaining()?))?;
         self.socket.read(buf)
@@ -378,7 +396,7 @@ impl std::io::Read for Stream {
 }
 
 #[cfg(unix)]
-impl Write for Stream {
+impl Write for TimedUnixStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.socket.set_write_timeout(Some(self.remaining()?))?;
         self.socket.write(buf)
@@ -389,13 +407,57 @@ impl Write for Stream {
     }
 }
 
+/// A Linux Unix-domain connect can block on a full accept queue. Set SO_SNDTIMEO
+/// before connect, then use the same deadline for the remaining transfers.
+#[cfg(target_os = "linux")]
+pub fn connect_unix(path: &std::path::Path, deadline: Instant) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un contains only integer fields.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.is_empty() || path.len() >= addr.sun_path.len() || path.contains(&0) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path) {
+        *dst = src as _;
+    }
+    // SAFETY: the returned descriptor is owned by the stream on success.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    socket.set_write_timeout(Some(left))?;
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1;
+    // SAFETY: addr contains a terminated pathname and stays live throughout connect.
+    if unsafe { libc::connect(socket.as_raw_fd(), (&raw const addr).cast(), len as _) } != 0 {
+        let e = Error::last_os_error();
+        return Err(if e.kind() == ErrorKind::WouldBlock { ErrorKind::TimedOut.into() } else { e });
+    }
+    Ok(socket)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn connect_unix(path: &std::path::Path, _deadline: Instant) -> std::io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(path)
+}
+
 #[cfg(unix)]
-fn connect(deadline: Instant) -> Result<Stream> {
+fn connect(deadline: Instant) -> Result<TimedUnixStream> {
     let path =
         std::env::var("OFVPN_IPC_SOCK").map_err(|_| Error::Invalid("OFVPN_IPC_SOCK not set (dev only)".into()))?;
-    let s = std::os::unix::net::UnixStream::connect(path)
-        .map_err(|e| Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())))?;
-    Ok(Stream { socket: s, deadline })
+    let s = connect_unix(std::path::Path::new(&path), deadline).map_err(|e| {
+        late(Error::Invalid(format!("ofVPN service not reachable ({})", e.kind())), deadline, "connecting")
+    })?;
+    Ok(TimedUnixStream::new(s, deadline))
 }
 
 /// `ofvpn-service install|migrate` exit code: not run from a directory under Program Files
@@ -454,6 +516,94 @@ mod tests {
     }
 
     #[test]
+    fn outbound_limit_includes_the_delimiter_and_precedes_connect() {
+        let value = " ".repeat(MAX_MESSAGE - 3); // quotes and newline consume three bytes
+        let frame = encode(&value).unwrap();
+        assert_eq!(frame.len(), MAX_MESSAGE);
+        assert_eq!(read_message::<String>(&mut &frame[..]).unwrap().unwrap(), value);
+        let oversized = Request::Start {
+            config: serde_json::Value::String(value),
+            allow_lan: false,
+            bound_cages: Vec::new(),
+            client_exe: None,
+        };
+        assert!(call(&oversized).unwrap_err().to_string().contains("too large"));
+        let mut over = vec![b' '; MAX_MESSAGE];
+        over.push(b'\n');
+        assert!(read_message::<Request>(&mut &over[..]).unwrap_err().to_string().contains("too large"));
+    }
+
+    #[test]
+    fn a_busy_open_retries_with_the_original_deadline_and_finite_waits() {
+        assert_eq!(wait_millis(Duration::ZERO), None);
+        assert_eq!(wait_millis(Duration::from_nanos(1)), Some(1));
+        assert_eq!(wait_millis(Duration::MAX), Some(u32::MAX - 1));
+        let mut waits = Vec::new();
+        let result = open_available(Instant::now() + PING_TIMEOUT, |ms| {
+            waits.push(ms);
+            Ok((waits.len() == 2).then_some("open"))
+        });
+        assert_eq!(result.unwrap(), "open");
+        assert!(waits[1] <= waits[0]);
+        assert!(open_available::<()>(Instant::now(), |_| panic!("expired")).is_err());
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            assert!(call_timeout(&Request::Ping, timeout).is_err());
+        }
+    }
+
+    #[test]
+    fn pipe_watchdog_retries_between_transfers_and_is_joined_on_drop() {
+        use std::sync::mpsc::channel;
+        let (tx, rx) = channel();
+        let guard = PipeDeadline::watch(Instant::now(), move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        rx.recv_timeout(PING_TIMEOUT).unwrap();
+        rx.recv_timeout(PING_TIMEOUT).unwrap();
+        drop(guard);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+        let (tx, rx) = channel();
+        let guard = PipeDeadline::watch(Instant::now() + DEFAULT_TIMEOUT, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        drop(guard);
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_accept_queue_cannot_stall_connect_forever() {
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("ofvpn-queue-{}", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: reduce the backlog on this test listener so one connection fills it.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _first = connect_unix(&path, Instant::now() + PING_TIMEOUT).unwrap();
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let guard = std::thread::spawn(move || {
+            let _ = rx.recv_timeout(PING_TIMEOUT);
+            drop(listener);
+        });
+        let result = connect_unix(&path, Instant::now() + Duration::from_millis(100));
+        drop(done);
+        guard.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_writes_are_bounded_by_the_deadline() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut writer = TimedUnixStream::new(socket, Instant::now() + Duration::from_millis(100));
+        let err = writer.write_all(&vec![0; MAX_MESSAGE]).unwrap_err();
+        assert!(matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
     fn roundtrip() {
         let req = Request::Start { config: serde_json::json!({"a": 1}), allow_lan: false, bound_cages: vec!["claude".into()], client_exe: Some(r"C:\Program Files\ofVPN\ofvpn.exe".into()) };
         let bytes = encode(&req).unwrap();
@@ -501,7 +651,7 @@ mod tests {
     fn partial_response_does_not_restart_the_timeout() {
         let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let deadline = Instant::now() + Duration::from_millis(350);
-        let mut reader = BufReader::new(Stream { socket, deadline });
+        let mut reader = BufReader::new(TimedUnixStream::new(socket, deadline));
         let writer = std::thread::spawn(move || {
             // Each half is less than 350 ms away, but the full response is too late.
             std::thread::sleep(Duration::from_millis(250));
