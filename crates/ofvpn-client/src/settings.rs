@@ -94,6 +94,10 @@ pub struct SourceMeta {
     pub origin: String,
     /// "links" | "clash" | "ofvpn"
     pub format: String,
+    /// Source-local tags renamed to avoid collisions with another subscription. Remember the
+    /// suffix even when that other source is disabled or removed, including across restarts.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_aliases: BTreeMap<String, String>,
     /// Disabled sources contribute no nodes.
     pub enabled: bool,
     /// Third-party only: nodes may join automatic selection. Own source: always true.
@@ -117,6 +121,7 @@ impl Default for SourceMeta {
             kind: String::new(),
             origin: "url".into(),
             format: "links".into(),
+            tag_aliases: BTreeMap::new(),
             enabled: true,
             in_auto: false,
             allow_insecure: false,
@@ -314,8 +319,8 @@ pub struct Settings {
     pub sources: Vec<SourceMeta>,
     /// Set after the user dismissed / acted on a clipboard prompt for this content hash.
     pub clipboard_seen: Option<String>,
-    /// User routing rules + the 国内直连 switch (P0-1). Only ever set by the user; rules shipped
-    /// with subscriptions are never merged in.
+    /// User routing rules, the 国内直连 switch and policy groups. Subscriptions can supply
+    /// groups, but never rules or changes to the switch.
     pub routing: Routing,
     /// Takeover mode (TUN / system proxy / both) and the loopback proxy port (P0-2).
     pub traffic: TrafficSettings,

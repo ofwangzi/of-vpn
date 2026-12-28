@@ -7,6 +7,7 @@
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Transport, VlessSecurity};
+use crate::rules::PolicyGroup;
 use crate::secrets::Secret;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -21,11 +22,13 @@ const MAX_SUB_BYTES: u64 = 2 * 1024 * 1024;
 #[derive(Debug, Default, Clone)]
 pub struct ParseReport {
     pub nodes: Vec<Node>,
+    /// Clash groups using the unique tags in `nodes`. The client assigns subscription ownership.
+    pub groups: Vec<PolicyGroup>,
     pub warnings: Vec<String>,
     /// Short label per skipped entry (protocol display name, e.g. "WireGuard", "SSR") for the UI.
     pub skipped: Vec<String>,
     /// Sections of a Clash document that were present and deliberately ignored
-    /// ("rules", "dns", "script", "proxy-groups", "rule-providers", "proxy-providers").
+    /// ("rules", "dns", "script", "rule-providers", "proxy-providers", "hosts", "tun").
     pub ignored: Vec<String>,
 }
 
@@ -196,7 +199,7 @@ pub fn decode_body(body: &str) -> Result<Vec<String>> {
 pub enum Format {
     /// base64 or plain share links
     Links,
-    /// Clash / mihomo YAML (`proxies:` only)
+    /// Clash / mihomo YAML (`proxies:` and `proxy-groups:`)
     Clash,
 }
 
@@ -214,11 +217,10 @@ pub fn detect_format(body: &str) -> Format {
 /// sing-box JSON subscriptions are intentionally NOT supported.
 pub fn parse_any(body: &str) -> Result<(Format, ParseReport)> {
     let f = detect_format(body);
-    let mut r = match f {
+    let r = match f {
         Format::Links => parse_subscription(body)?,
         Format::Clash => crate::clash_yaml::parse(body)?,
     };
-    dedupe_names(&mut r.nodes);
     Ok((f, r))
 }
 
@@ -241,12 +243,16 @@ pub fn parse_subscription(body: &str) -> Result<ParseReport> {
 
 /// Ensures every node name is unique (sing-box tags must be unique).
 pub fn dedupe_names(nodes: &mut [Node]) {
-    let mut used: HashSet<String> = HashSet::new();
+    dedupe_names_against(nodes, &mut HashSet::new());
+}
+
+/// Allocate unique tags and record them in the shared set of already assigned names.
+pub fn dedupe_names_against<'a>(nodes: impl IntoIterator<Item = &'a mut Node>, used: &mut HashSet<String>) {
     // Where the next free suffix for a base name is. A subscription with N identical names used to
     // restart the probe at 2 for every one of them (O(N²): 40 000 same-named nodes — which a 2 MB
     // list can carry — meant ~800 M format/compare steps and a frozen UI).
     let mut next: HashMap<String, u32> = HashMap::new();
-    for n in nodes.iter_mut() {
+    for n in nodes {
         if n.name.trim().is_empty() {
             n.name = n.endpoint();
         }

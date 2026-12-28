@@ -23,6 +23,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const MAX_RULES: usize = 500;
 pub const MAX_VALUE: usize = 253;
+pub const MAX_GROUPS: usize = 32;
+pub const MAX_GROUP_MEMBERS: usize = 100;
+pub const MAX_GROUP_NAME: usize = 40;
+pub const MAX_MEMBER_TAG: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +58,9 @@ pub enum GroupKind {
 #[serde(rename_all = "camelCase")]
 pub struct PolicyGroup {
     pub id: String,
+    /// Subscription that may refresh this group. Absent on user-created groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_subscription: Option<String>,
     pub name: String,
     #[serde(rename = "type")]
     pub kind: GroupKind,
@@ -423,7 +430,7 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
     }
     let mut out = Vec::with_capacity(routing.rules.len());
     let mut groups = Vec::with_capacity(routing.groups.len());
-    if routing.groups.len() > 32 {
+    if routing.groups.len() > MAX_GROUPS {
         return Err("策略组最多 32 个".into());
     }
     for (i, g) in routing.groups.iter().enumerate() {
@@ -434,16 +441,16 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
             return Err(format!("第 {} 个策略组：id 重复", i + 1));
         }
         let name = g.name.trim();
-        if name.is_empty() || name.chars().count() > 40 {
+        if name.is_empty() || name.chars().count() > MAX_GROUP_NAME {
             return Err(format!("第 {} 个策略组：名称需为 1–40 个字", i + 1));
         }
-        if g.members.is_empty() || g.members.len() > 100 {
+        if g.members.is_empty() || g.members.len() > MAX_GROUP_MEMBERS {
             return Err(format!("策略组 {}：需选择 1–100 条线路", name));
         }
         let mut seen = std::collections::HashSet::new();
         for m in &g.members {
             let m = m.trim();
-            if m.is_empty() || m.chars().count() > 256 || !seen.insert(m) {
+            if m.is_empty() || m.chars().count() > MAX_MEMBER_TAG || !seen.insert(m) {
                 return Err(format!("策略组 {}：成员为空或重复", name));
             }
         }
@@ -453,12 +460,13 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
                 return Err(format!("策略组 {}：自动组不能固定成员", name));
             }
             // A removed strict pin must remain unavailable until the user explicitly changes it.
-            if pin.chars().count() > 256 || (!g.fail_closed && !seen.contains(pin)) {
+            if pin.chars().count() > MAX_MEMBER_TAG || (!g.fail_closed && !seen.contains(pin)) {
                 return Err(format!("策略组 {}：固定成员不在组内", name));
             }
         }
         groups.push(PolicyGroup {
             id: g.id.clone(),
+            source_subscription: g.source_subscription.clone(),
             name: name.to_string(),
             kind: g.kind,
             members: g.members.iter().map(|m| m.trim().to_string()).collect(),
@@ -787,12 +795,16 @@ mod tests {
             "id": "work", "name": " Work ", "type": "fallback", "members": [" east "]
         })).unwrap();
         assert!(!group.fail_closed);
+        assert!(group.source_subscription.is_none());
+        assert!(serde_json::to_value(&group).unwrap().get("sourceSubscription").is_none());
+        group.source_subscription = Some("sub-alpha".into());
         group.fail_closed = true;
         group.manual_member = Some(" east ".into());
         let routing = validate(&Routing { groups: vec![group], ..Routing::default() }).unwrap();
         let value = serde_json::to_value(&routing).unwrap();
         let group = &value["groups"][0];
         assert_eq!(group["failClosed"], true);
+        assert_eq!(group["sourceSubscription"], "sub-alpha");
         assert_eq!(group["manualMember"], "east");
         assert_eq!(group["members"], json!(["east"]));
         assert_eq!(serde_json::from_value::<Routing>(value).unwrap(), routing);
@@ -802,6 +814,7 @@ mod tests {
     fn policy_groups_validate_and_route_like_proxy() {
         let group = PolicyGroup {
             id: "ai".into(), name: "AI 出口".into(), kind: GroupKind::Fallback,
+            source_subscription: None,
             members: vec!["RAKsmart REALITY".into(), "RAKsmart Hy2".into()], manual_member: None, fail_closed: false,
         };
         let mut r = rule(DomainSuffix, "anthropic.com", Proxy);

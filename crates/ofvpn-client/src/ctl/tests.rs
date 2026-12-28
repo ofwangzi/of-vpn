@@ -3,6 +3,8 @@ use ofvpn_core::secrets::FileStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::sysproxy::ProxyBackend as _;
 
+mod clash_groups;
+
 #[derive(Default)]
 struct Sink {
     states: AtomicUsize,

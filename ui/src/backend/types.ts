@@ -94,7 +94,15 @@ export type UiStyle = 'win11' | 'classic';
 export type RuleKind = 'domain' | 'domainSuffix' | 'domainKeyword' | 'ipCidr' | 'processName' | 'processPath';
 export type RuleAction = 'direct' | 'proxy' | 'reject';
 export type GroupKind = 'auto' | 'fallback';
-export interface PolicyGroup { id: string; name: string; type: GroupKind; members: string[]; manualMember: string | null; failClosed?: boolean }
+export interface PolicyGroup {
+  id: string;
+  name: string;
+  type: GroupKind;
+  members: string[];
+  manualMember: string | null;
+  failClosed?: boolean;
+  sourceSubscription?: string;
+}
 export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; group?: string | null; enabled: boolean; note: string }
 /** cnDirect = system rule 国内直连 (off = global mode). */
 export interface Routing { cnDirect: boolean; rules: UserRule[]; groups?: PolicyGroup[] }

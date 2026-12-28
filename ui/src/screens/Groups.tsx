@@ -112,6 +112,7 @@ export default function GroupsPanel() {
   const save = async () => {
     if (saving) return;
     const group = normalizePolicyGroup({
+      ...editing,
       id: editing?.id ?? `g${Date.now()}`,
       name: draft.name,
       type: draft.kind,

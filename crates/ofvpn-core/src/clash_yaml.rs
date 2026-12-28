@@ -1,14 +1,17 @@
-//! Clash / mihomo YAML subscriptions: only the `proxies:` list is read. Rules, DNS, scripts,
-//! proxy-groups and providers are ignored on purpose — ofVPN always uses its own routing,
-//! kill switch and DNS.
+//! Clash / mihomo subscriptions supply nodes and named groups of those nodes.
+//! Rules, DNS, scripts and providers never configure ofVPN's routing or network stack.
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Tls, Transport, VlessSecurity};
-use crate::subscription::{pin_to_certificate_sha256, validate_uuid, ParseReport};
+use crate::rules::{GroupKind, PolicyGroup, MAX_GROUPS, MAX_GROUP_MEMBERS, MAX_GROUP_NAME, MAX_MEMBER_TAG};
+use crate::subscription::{dedupe_names, pin_to_certificate_sha256, validate_uuid, ParseReport};
+use regex::Regex;
 use serde_yaml::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 pub fn looks_like_clash(body: &str) -> bool {
-    body.lines().any(|l| l.starts_with("proxies:"))
+    body.lines().any(|l| l.trim_start().starts_with("proxies:"))
         || body.trim_start().starts_with("{\"proxies\"")
         || (body.trim_start().starts_with('{') && body.contains("\"proxies\""))
 }
@@ -29,9 +32,15 @@ fn b(v: &Value, k: &str) -> bool {
 }
 fn list(v: &Value, k: &str) -> Vec<String> {
     match v.get(k) {
-        Some(Value::Sequence(a)) => {
-            a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
-        }
+        Some(Value::Sequence(a)) => a
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(x) if !x.trim().is_empty() => Some(x.trim().to_string()),
+                // The proxy name reader accepts unquoted numeric names too.
+                Value::Number(n) if k == "proxies" => Some(n.to_string()),
+                _ => None,
+            })
+            .collect(),
         Some(Value::String(x)) => x.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         _ => vec![],
     }
@@ -199,12 +208,160 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
     Ok(Node { name, server, port, kind, source: String::new() })
 }
 
+struct ClashGroup {
+    name: String,
+    kind: GroupKind,
+    proxies: Vec<String>,
+    include_all: bool,
+    filter: Option<Regex>,
+    exclude: Option<Regex>,
+}
+
+impl ClashGroup {
+    fn parse(value: &Value) -> std::result::Result<Self, &'static str> {
+        let name = s(value, "name").ok_or("missing name")?;
+        let kind = match s(value, "type").unwrap_or_default().to_ascii_lowercase().as_str() {
+            "url-test" | "load-balance" => GroupKind::Auto,
+            "select" | "fallback" => GroupKind::Fallback,
+            _ => return Err("unsupported group type"),
+        };
+        // Never include a provider's pattern (or a regex diagnostic containing it) in a warning.
+        // An invalid filter must not accidentally admit the whole subscription.
+        let pattern = |key: &str| match value.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(p)) if p.is_empty() => Ok(None),
+            Some(Value::String(p)) => Regex::new(p).map(Some).map_err(|_| ()),
+            _ => Err(()),
+        };
+        Ok(Self {
+            name,
+            kind,
+            proxies: list(value, "proxies"),
+            include_all: b(value, "include-all") || b(value, "include-all-proxies"),
+            filter: pattern("filter").map_err(|_| "invalid filter regex")?,
+            exclude: pattern("exclude-filter").map_err(|_| "invalid exclude-filter regex")?,
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.filter.as_ref().is_none_or(|r| r.is_match(name))
+            && !self.exclude.as_ref().is_some_and(|r| r.is_match(name))
+    }
+}
+
+fn special(name: &str) -> bool {
+    ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"].iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
+/// Resolve in postorder, using a heap stack even for deeply nested subscriptions. A reference
+/// to a group still on the stack contributes nothing. Start afresh for each root so either end
+/// of a cycle can still reach the other end's concrete nodes.
+fn flatten(
+    root: &ClashGroup,
+    groups: &HashMap<&str, &ClashGroup>,
+    proxies: &HashMap<&str, Vec<usize>>,
+    names: &[String],
+    eligible: &[usize],
+    budget: &mut usize,
+) -> Option<Vec<usize>> {
+    let mut stack = vec![(root, false)];
+    let mut visited = HashSet::new();
+    let mut resolved: HashMap<&str, Vec<usize>> = HashMap::new();
+    while let Some((group, expanded)) = stack.pop() {
+        if !expanded {
+            if visited.insert(group.name.as_str()) {
+                *budget = budget.checked_sub(1 + group.proxies.len())?;
+                stack.push((group, true));
+                for name in group.proxies.iter().rev() {
+                    if let Some(child) = groups.get(name.as_str()) {
+                        stack.push((child, false));
+                    }
+                }
+            }
+            continue;
+        }
+        let explicit =
+            group.proxies.iter().filter_map(|name| proxies.get(name.as_str()).or_else(|| resolved.get(name.as_str())));
+        let all = if group.include_all { eligible } else { &[] };
+        let mut seen = HashSet::new();
+        let mut members = Vec::new();
+        for &i in explicit.flatten().chain(all) {
+            *budget = budget.checked_sub(1)?;
+            if seen.insert(i) && group.matches(&names[i]) {
+                members.push(i);
+                // A parent may filter for a node beyond the child's display limit.
+                if group.name == root.name && members.len() > MAX_GROUP_MEMBERS {
+                    break;
+                }
+            }
+        }
+        resolved.insert(&group.name, members);
+    }
+    resolved.remove(root.name.as_str())
+}
+
+fn parse_groups(value: &Value, names: &[String], report: &mut ParseReport) {
+    let Some(entries) = value.as_sequence() else {
+        report.warnings.push("proxy-groups: expected a list".into());
+        return;
+    };
+    let mut proxies: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut eligible = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        if !special(name) && report.nodes[i].name.chars().count() <= MAX_MEMBER_TAG {
+            proxies.entry(name).or_default().push(i);
+            eligible.push(i);
+        }
+    }
+    let mut groups = Vec::new();
+    let mut seen = HashSet::new();
+    for (i, entry) in entries.iter().enumerate() {
+        match ClashGroup::parse(entry) {
+            Ok(group) if !special(&group.name) && seen.insert(group.name.clone()) => groups.push(group),
+            Ok(_) => report.warnings.push(format!("proxy-group {}: skipped duplicate or reserved name", i + 1)),
+            Err(reason) => report.warnings.push(format!("proxy-group {}: skipped: {reason}", i + 1)),
+        }
+    }
+    let by_name = groups.iter().map(|g| (g.name.as_str(), g)).collect();
+    // A small document can reference a large pool thousands of times. Bound the total
+    // expansion work and memory for intermediate node indices independently of YAML size.
+    let mut budget = 4 * 1024 * 1024;
+    for group in &groups {
+        if report.groups.len() == MAX_GROUPS {
+            report.warnings.push("proxy-groups: group limit reached".into());
+            break;
+        }
+        let Some(mut indices) = flatten(group, &by_name, &proxies, names, &eligible, &mut budget) else {
+            report.warnings.push("proxy-groups: expansion limit reached".into());
+            break;
+        };
+        if indices.is_empty() {
+            continue;
+        }
+        if indices.len() > MAX_GROUP_MEMBERS {
+            report.warnings.push("proxy-group: member limit reached".into());
+            indices.truncate(MAX_GROUP_MEMBERS);
+        }
+        // Identity uses the full original name, independent of order, membership and display limits.
+        let digest = Sha256::digest(group.name.as_bytes());
+        report.groups.push(PolicyGroup {
+            id: format!("clash-{}", hex::encode(&digest[..8])),
+            source_subscription: None,
+            name: group.name.chars().take(MAX_GROUP_NAME).collect::<String>().trim_end().into(),
+            kind: group.kind,
+            members: indices.into_iter().map(|i| report.nodes[i].name.clone()).collect(),
+            manual_member: None,
+            fail_closed: false,
+        });
+    }
+}
+
 pub fn parse(body: &str) -> Result<ParseReport> {
     let doc: Value = serde_yaml::from_str(body).map_err(|_| Error::Parse("invalid Clash YAML".into()))?;
     let proxies =
         doc.get("proxies").and_then(Value::as_sequence).ok_or_else(|| Error::Parse("no proxies list".into()))?;
     let mut r = ParseReport::default();
-    for k in ["rules", "dns", "script", "proxy-groups", "rule-providers", "proxy-providers", "hosts", "tun"] {
+    for k in ["rules", "dns", "script", "rule-providers", "proxy-providers", "hosts", "tun"] {
         if doc.get(k).is_some() {
             r.ignored.push(k.to_string());
         }
@@ -219,12 +376,178 @@ pub fn parse(body: &str) -> Result<ParseReport> {
             }
         }
     }
+    // YAML references and filters use the original proxy names. Keep their positions through
+    // deduplication, including literal names that already have a numeric suffix.
+    let groups = doc.get("proxy-groups").map(|value| {
+        let names: Vec<_> = r.nodes.iter().map(|n| n.name.clone()).collect();
+        (value, names)
+    });
+    dedupe_names(&mut r.nodes);
+    if let Some((value, names)) = groups {
+        parse_groups(value, &names, &mut r);
+    }
     Ok(r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grouped(groups: &str) -> ParseReport {
+        let body = format!(
+            r#"proxies:
+  - {{ name: hk-node-1, type: trojan, server: hk.test, port: 443, password: demo-pw }}
+  - {{ name: hk-node-2, type: trojan, server: hk.test, port: 8443, password: demo-pw }}
+  - {{ name: sg-node, type: trojan, server: sg.test, port: 443, password: demo-pw }}
+proxy-groups:
+{groups}
+"#
+        );
+        crate::subscription::parse_any(&body).unwrap().1
+    }
+
+    #[test]
+    fn maps_supported_groups_and_ignores_external_configuration() {
+        let r = grouped(
+            r#"  - { name: pick, type: select, proxies: [hk-node-1] }
+  - { name: backup, type: fallback, proxies: [hk-node-2] }
+  - { name: test, type: url-test, proxies: [sg-node] }
+  - { name: spread, type: load-balance, proxies: [sg-node] }
+  - { name: unsupported, type: relay, proxies: [sg-node] }
+rules: [MATCH,DIRECT]
+dns: {}
+script: {}
+rule-providers: {}
+proxy-providers: {}
+hosts: {}
+tun: {}"#,
+        );
+        assert_eq!(r.nodes.len(), 3);
+        assert!(r.skipped.is_empty());
+        assert_eq!(r.ignored, ["rules", "dns", "script", "rule-providers", "proxy-providers", "hosts", "tun"]);
+        assert_eq!(r.warnings.len(), 1);
+        assert!(r.warnings[0].contains("unsupported group type"));
+        assert_eq!(
+            r.groups.iter().map(|g| (g.name.as_str(), g.kind)).collect::<Vec<_>>(),
+            [
+                ("pick", GroupKind::Fallback),
+                ("backup", GroupKind::Fallback),
+                ("test", GroupKind::Auto),
+                ("spread", GroupKind::Auto)
+            ]
+        );
+        assert!(r
+            .groups
+            .iter()
+            .all(|g| g.source_subscription.is_none() && !g.fail_closed && g.manual_member.is_none()));
+    }
+
+    #[test]
+    fn flattens_forward_references_cycles_and_special_targets_in_order() {
+        let r = grouped(
+            r#"  - {name: root, type: select, proxies: [sg-node, HK Group, hk-node-1, absent, empty]}
+  - {name: HK Group, type: fallback, proxies: [loop, hk-node-1, hk-node-2]}
+  - {name: loop, type: select, proxies: [HK Group, hk-node-2, loop]}
+  - {name: empty, type: select, proxies: [direct, Reject, REJECT-drop, pass, Compatible, missing, empty]}
+  - {name: special, type: select, include-all: true, filter: '^nothing$'}"#,
+        );
+        assert_eq!(r.groups.len(), 3);
+        assert_eq!(r.groups[0].members, ["sg-node", "hk-node-2", "hk-node-1"]);
+        assert_eq!(r.groups[1].members, ["hk-node-2", "hk-node-1"]);
+        assert_eq!(r.groups[2].members, ["hk-node-1", "hk-node-2"]);
+    }
+
+    #[test]
+    fn reserved_targets_are_excluded_even_when_used_as_proxy_names() {
+        let mut body = String::from("proxies:\n");
+        for name in ["direct", "REJECT", "Reject-drop", "Pass", "COMPATIBLE", "42"] {
+            body.push_str(&format!(
+                "  - {{name: {name}, type: trojan, server: hk.test, port: 443, password: demo-pw}}\n"
+            ));
+        }
+        body.push_str(
+            "proxy-groups:\n  - {name: pool, type: select, include-all: true}\n  - {name: pick, type: select, proxies: [42, direct, Pass]}",
+        );
+        let report = parse(&body).unwrap();
+        assert_eq!(report.groups.len(), 2);
+        assert!(report.groups.iter().all(|g| g.members == ["42"]));
+    }
+
+    #[test]
+    fn includes_filtered_nodes_and_skips_invalid_patterns_without_disclosing_them() {
+        let r = grouped(
+            r#"  - {name: pool, type: url-test, include-all: true, filter: '(?i)^HK', exclude-filter: '2$'}
+  - {name: ordered, type: select, proxies: [sg-node], include-all-proxies: true, exclude-filter: '1$'}
+  - {name: subset, type: select, proxies: [ordered, pool], filter: '^hk'}
+  - {name: bad, type: select, include-all: true, filter: '[demo'}
+  - {name: bad-exclude, type: select, include-all: true, exclude-filter: '(demo'}"#,
+        );
+        assert_eq!(r.groups.len(), 3);
+        assert_eq!(r.groups[0].members, ["hk-node-1"]);
+        assert_eq!(r.groups[1].members, ["sg-node", "hk-node-2"]);
+        assert_eq!(r.groups[2].members, ["hk-node-2", "hk-node-1"]);
+        assert_eq!(r.warnings.len(), 2);
+        assert!(r.warnings.iter().all(|w| w.contains("regex") && !w.contains("demo")));
+    }
+
+    #[test]
+    fn group_members_follow_imported_tags_even_when_names_already_have_suffixes() {
+        let r = parse(
+            r#"proxies:
+  - {name: ' HK ', type: trojan, server: hk.test, port: 443, password: demo-pw}
+  - {name: HK, type: trojan, server: hk.test, port: 444, password: demo-pw}
+  - {name: 'HK (2)', type: trojan, server: hk.test, port: 445, password: demo-pw}
+  - {name: not-imported, type: trojan, server: hk.test, port: 0, password: demo-pw}
+  - {name: DIRECT, type: trojan, server: hk.test, port: 446, password: demo-pw}
+  - {type: trojan, server: other.test, port: 443, password: demo-pw}
+proxy-groups:
+  - {name: explicit, type: select, proxies: ['HK (2)', ' HK ', HK, not-imported, DIRECT]}
+  - {name: filtered, type: url-test, include-all: true, filter: '^HK$'}
+  - {name: all, type: fallback, include-all-proxies: true}"#,
+        )
+        .unwrap();
+        assert_eq!(r.groups[0].members, ["HK (3)", "HK", "HK (2)"]);
+        assert_eq!(r.groups[1].members, ["HK", "HK (2)"]);
+        assert_eq!(r.groups[2].members, ["HK", "HK (2)", "HK (3)", "other.test:443"]);
+        assert!(r.groups.iter().flat_map(|g| &g.members).all(|tag| r.nodes.iter().any(|n| n.name == *tag)));
+    }
+
+    #[test]
+    fn deeply_nested_groups_do_not_use_the_call_stack_or_exceed_routing_limits() {
+        let mut groups = String::new();
+        for i in 0..1000 {
+            groups.push_str(&format!("  - {{name: g{i}, type: select, proxies: [g{}]}}\n", i + 1));
+        }
+        groups.push_str("  - {name: g1000, type: select, proxies: [g0, hk-node-1]}");
+        let r = grouped(&groups);
+        assert_eq!(r.groups.len(), MAX_GROUPS);
+        assert!(r.groups.iter().all(|g| g.members == ["hk-node-1"]));
+        crate::rules::validate(&crate::rules::Routing { groups: r.groups, ..Default::default() }).unwrap();
+    }
+
+    #[test]
+    fn filters_nested_pools_before_applying_member_and_display_limits() {
+        let mut body = String::from("proxies:\n");
+        for i in 1..=110 {
+            body.push_str(&format!(
+                "  - {{name: hk-{i}, type: trojan, server: hk.test, port: 443, password: demo-pw}}\n"
+            ));
+        }
+        let prefix = "分组".repeat(MAX_GROUP_NAME / 2);
+        body.push_str(&format!(
+            r#"proxy-groups:
+  - {{name: {prefix}A, type: select, proxies: [all], filter: '^hk-110$'}}
+  - {{name: {prefix}B, type: fallback, proxies: [hk-1]}}
+  - {{name: all, type: url-test, include-all: true}}"#
+        ));
+        let r = parse(&body).unwrap();
+        assert_eq!(r.groups[0].members, ["hk-110"]);
+        assert_eq!(r.groups[0].name, prefix);
+        assert_ne!(r.groups[0].id, r.groups[1].id);
+        assert_eq!(r.groups[2].members.len(), MAX_GROUP_MEMBERS);
+        assert!(r.warnings.iter().any(|w| w.contains("member limit")));
+        crate::rules::validate(&crate::rules::Routing { groups: r.groups, ..Default::default() }).unwrap();
+    }
 
     const Y: &str = r#"
 mixed-port: 7890
