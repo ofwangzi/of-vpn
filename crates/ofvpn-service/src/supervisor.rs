@@ -373,8 +373,16 @@ pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Res
     {
         return Err("only a tun inbound and/or one loopback mixed inbound are allowed".into());
     }
+    if plain.iter().filter(|i| i["type"] == "tun").count() > 1 {
+        return Err("at most one tun inbound is allowed".into());
+    }
     if plain.iter().filter(|i| i["type"] == "mixed").count() > 1 {
         return Err("at most one mixed inbound is allowed".into());
+    }
+    if inbounds.iter().filter(|i| i["type"] == "mixed").any(|i| {
+        !i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).is_some_and(|p| p > 0)
+    }) {
+        return Err("mixed inbound listen_port must be 1..=65535".into());
     }
     for ob in config["outbounds"].as_array().ok_or("no outbounds")? {
         let ty = ob["type"].as_str().unwrap_or("");
@@ -413,6 +421,9 @@ pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Res
         clash["external_controller"].as_str().unwrap_or("").parse().map_err(|_| "clash_api address missing")?;
     if !listen.ip().is_loopback() {
         return Err("clash_api must be loopback".into());
+    }
+    if listen.port() == 0 {
+        return Err("clash_api port must be non-zero".into());
     }
     if clash["secret"].as_str().map(str::len).unwrap_or(0) < 32 {
         return Err("clash_api secret missing/short".into());
@@ -846,6 +857,9 @@ impl Supervisor {
         let mut res = self.launch(&staged, pins, controller, epoch);
         if res.is_ok() && cancelled() {
             self.stop_core(was_wanted);
+            if !was_wanted {
+                let _ = self.disarm();
+            }
             return Err("cancelled".into());
         }
         if res.is_ok() && (!tun || trim_guard) {
@@ -1224,6 +1238,7 @@ impl Supervisor {
     pub(crate) fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+        let _g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.monitor_changed.notify_all();
     }
 
@@ -2380,5 +2395,25 @@ mod tests {
         let loose = Supervisor::new(SupervisorConfig { protected_dir: None, ..sup.cfg.clone() });
         assert_eq!(loose.client_exe(None).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_duplicate_tun_and_zero_ports_in_config_validation() {
+        let mut two_tun = good();
+        two_tun["inbounds"] = json!([
+            {"type":"tun","auto_route":true,"strict_route":true},
+            {"type":"tun","auto_route":true,"strict_route":true}
+        ]);
+        assert!(check(&two_tun).is_err());
+
+        let mut zero_mixed = good();
+        zero_mixed["inbounds"].as_array_mut().unwrap().push(json!({
+            "type":"mixed","tag":"mixed-in","listen":"127.0.0.1","listen_port":0
+        }));
+        assert!(check(&zero_mixed).unwrap_err().contains("listen_port"));
+
+        let mut zero_api = good();
+        zero_api["experimental"]["clash_api"]["external_controller"] = json!("127.0.0.1:0");
+        assert!(check(&zero_api).unwrap_err().contains("clash_api port"));
     }
 }

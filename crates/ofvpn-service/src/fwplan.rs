@@ -222,7 +222,7 @@ pub fn lan_proxy_port(config: &Value) -> Option<u16> {
         if i["type"] != "mixed" || !wildcard {
             return None;
         }
-        i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok())
+        i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)
     })
 }
 
@@ -378,6 +378,7 @@ pub fn proxy_ports(config: &Value) -> Vec<u16> {
         .filter(|i| i["type"] == "mixed")
         .filter_map(|i| i["listen_port"].as_u64())
         .filter_map(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -392,7 +393,7 @@ pub fn cage_ports(config: &Value) -> Vec<(String, u16)> {
         .filter(|i| i["type"] == "mixed")
         .filter_map(|i| {
             let id = i["tag"].as_str()?.strip_prefix(ofvpn_core::cage::IN_PREFIX).filter(|id| ofvpn_core::cage::valid_id(id))?;
-            Some((id.to_string(), i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok())?))
+            Some((id.to_string(), i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)?))
         })
         .collect()
 }
@@ -404,7 +405,7 @@ pub fn probe_port(config: &Value) -> Option<u16> {
         .into_iter()
         .flatten()
         .filter(|i| i["type"] == "mixed" && i["tag"] == ofvpn_core::cage::TAG_PROBE_IN)
-        .find_map(|i| i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()))
+        .find_map(|i| i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0))
 }
 
 /// The local proxy guard (see the module docs): per family, permit the owner's connections to
@@ -1160,5 +1161,20 @@ mod tests {
         let m = Marker::from_json(&v2);
         assert!(m.cages.is_empty() && m.probe.is_none());
         assert_eq!(m.guards.len(), 3);
+    }
+
+    #[test]
+    fn zero_listen_ports_are_ignored_consistently_across_port_extractors() {
+        let cfg = json!({
+            "inbounds": [
+                { "type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 0 },
+                { "type": "mixed", "tag": "cage-in-demo", "listen": "127.0.0.1", "listen_port": 0 },
+                { "type": "mixed", "tag": "cage-probe-in", "listen": "127.0.0.1", "listen_port": 0 }
+            ]
+        });
+        assert_eq!(lan_proxy_port(&cfg), None);
+        assert!(proxy_ports(&cfg).is_empty());
+        assert!(cage_ports(&cfg).is_empty());
+        assert_eq!(probe_port(&cfg), None);
     }
 }
