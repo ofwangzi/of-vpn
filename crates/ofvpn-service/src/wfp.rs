@@ -11,11 +11,13 @@
 
 use crate::fwplan::{Cond, Family, Net, Plan, Rule};
 use std::ffi::c_void;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE};
+use windows_sys::Win32::Foundation::{
+    FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
+};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -23,6 +25,8 @@ use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 const PROVIDER_KEY: GUID = GUID::from_u128(0x6f8c1d2a_4b3e_4c71_9a0e_0f5e1d7c2b10);
 /// {6f8c1d2a-4b3e-4c71-9a0e-0f5e1d7c2b11}
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x6f8c1d2a_4b3e_4c71_9a0e_0f5e1d7c2b11);
+/// WFP treats `FWP_UINT8` filter weights as range indices `0..=15`.
+const MAX_WFP_WEIGHT: u8 = 15;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -48,7 +52,9 @@ pub struct Wfp {
 unsafe impl Send for Wfp {}
 
 impl Wfp {
-    pub fn open() -> Result<Wfp, String> {
+    /// Opens a non-dynamic WFP engine session without creating persistent provider/sublayer
+    /// objects. Used by read-only probes (`has_persisted_filters`) and `uninstall`.
+    fn open_engine() -> Result<Wfp, String> {
         let mut name = wide("ofVPN kill switch");
         let mut desc = wide("Blocks traffic outside the ofVPN tunnel while connected");
         // SAFETY: plain-old-data structs; zero is a valid "unset" for every field.
@@ -60,7 +66,16 @@ impl Wfp {
         let mut engine: HANDLE = null_mut();
         // SAFETY: valid pointers for the duration of the call.
         check(unsafe { FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut engine) }, "FwpmEngineOpen0")?;
-        let mut w = Wfp { engine, filters: Vec::new(), managed_loopback_sids: Vec::new() };
+        if engine.is_null() {
+            return Err("FwpmEngineOpen0 returned null handle".into());
+        }
+        Ok(Wfp { engine, filters: Vec::new(), managed_loopback_sids: Vec::new() })
+    }
+
+    pub fn open() -> Result<Wfp, String> {
+        let mut w = Self::open_engine()?;
+        let mut name = wide("ofVPN kill switch");
+        let mut desc = wide("Blocks traffic outside the ofVPN tunnel while connected");
         w.txn(|| {
             let mut service_name = wide(crate::SERVICE_NAME);
             let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
@@ -124,6 +139,9 @@ impl Wfp {
             if count > 0 && !entries.is_null() {
                 // SAFETY: successful enumeration returns `count` filter pointers owned by this page.
                 for &entry in unsafe { std::slice::from_raw_parts(entries, count as usize) } {
+                    if entry.is_null() {
+                        continue;
+                    }
                     let f = unsafe { &*entry };
                     if !f.providerKey.is_null()
                         && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
@@ -158,17 +176,33 @@ impl Wfp {
         Ok((ids, pkg_sids))
     }
 
+    /// Read-only probe: checks whether persistent ofVPN filters exist without creating a provider
+    /// or sublayer in BFE.
     pub fn has_persisted_filters() -> Result<bool, String> {
-        Ok(!Self::open()?.filters.is_empty())
+        let w = Self::open_engine()?;
+        let (filters, _) = w.txn(|| w.owned_filters())?;
+        Ok(!filters.is_empty())
     }
 
     /// Installer recovery path, including when the service is already stopped. Only our
     /// provider/sublayer is touched. Persistent objects cannot be left behind on uninstall.
     pub fn uninstall() -> Result<(), String> {
-        let mut w = Self::open()?;
+        let mut w = Self::open_engine()?;
+        let (filters, pkg_sids) = w.txn(|| w.owned_filters())?;
+        w.filters = filters;
+        w.managed_loopback_sids = pkg_sids;
         w.clear()?;
-        check(unsafe { FwpmSubLayerDeleteByKey0(w.engine, &SUBLAYER_KEY) }, "FwpmSubLayerDeleteByKey0")?;
-        check(unsafe { FwpmProviderDeleteByKey0(w.engine, &PROVIDER_KEY) }, "FwpmProviderDeleteByKey0")
+        w.txn(|| {
+            let rc = unsafe { FwpmSubLayerDeleteByKey0(w.engine, &SUBLAYER_KEY) };
+            if rc != FWP_E_SUBLAYER_NOT_FOUND as u32 {
+                check(rc, "FwpmSubLayerDeleteByKey0")?;
+            }
+            let rc = unsafe { FwpmProviderDeleteByKey0(w.engine, &PROVIDER_KEY) };
+            if rc != FWP_E_PROVIDER_NOT_FOUND as u32 {
+                check(rc, "FwpmProviderDeleteByKey0")?;
+            }
+            Ok(())
+        })
     }
 
     fn txn<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -202,6 +236,9 @@ impl Wfp {
 
     /// Atomically replaces the installed filters with `plan`.
     pub fn apply(&mut self, plan: &Plan) -> Result<(), String> {
+        for r in &plan.rules {
+            validate_rule(r)?;
+        }
         let desired_sids = plan_package_sids(plan)?;
         // NetworkIsolation is outside the WFP transaction. Keep the old filters (and
         // their persisted package IDs) if updating exemptions fails, even on Stop.
@@ -219,14 +256,18 @@ impl Wfp {
                 self.delete(&old)?;
                 let mut ids = Vec::new();
                 for r in &plan.rules {
-                    for layer in layers(r.family).into_iter().take(if r.connect_only { 1 } else { 2 }) {
+                    for &layer in rule_layers(r) {
                         ids.push(add_filter(self.engine, layer, r)?);
                     }
                 }
                 Ok(ids)
             })
         });
-        managed.extend(discovered);
+        for sid in discovered {
+            if !managed.contains(&sid) {
+                managed.push(sid);
+            }
+        }
         self.managed_loopback_sids = managed;
         self.filters = result?;
         Ok(())
@@ -245,16 +286,79 @@ fn same_guid(a: &GUID, b: &GUID) -> bool {
 impl Drop for Wfp {
     fn drop(&mut self) {
         // Persistent objects deliberately outlive this handle, including on a service crash.
-        // SAFETY: engine came from FwpmEngineOpen0 and is closed exactly once.
+        // SAFETY: engine came from FwpmEngineOpen0 (verified non-null) and is closed exactly once.
         unsafe { FwpmEngineClose0(self.engine) };
     }
 }
 
-fn layers(f: Family) -> [GUID; 2] {
-    match f {
-        Family::V4 => [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4],
-        Family::V6 => [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6],
+const LAYERS_V4: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4];
+const LAYERS_V6: [GUID; 2] = [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6];
+
+fn rule_layers(r: &Rule) -> &'static [GUID] {
+    let all = match r.family {
+        Family::V4 => &LAYERS_V4[..],
+        Family::V6 => &LAYERS_V6[..],
+    };
+    if r.connect_only { &all[..1] } else { all }
+}
+
+fn filter_flags(permit: bool) -> u32 {
+    FWPM_FILTER_FLAG_PERSISTENT | if permit { FWPM_FILTER_FLAG_NONE } else { FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT }
+}
+
+fn encode_v4_addr_mask(addr: Ipv4Addr, prefix: u8) -> Result<FWP_V4_ADDR_AND_MASK, String> {
+    if prefix > 32 {
+        return Err(format!("invalid IPv4 prefix length: /{prefix}"));
     }
+    let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
+    Ok(FWP_V4_ADDR_AND_MASK { addr: u32::from(addr) & mask, mask })
+}
+
+fn encode_v6_addr_mask(addr: Ipv6Addr, prefix: u8) -> Result<FWP_V6_ADDR_AND_MASK, String> {
+    if prefix > 128 {
+        return Err(format!("invalid IPv6 prefix length: /{prefix}"));
+    }
+    let mask = if prefix == 0 { 0u128 } else { u128::MAX << (128 - prefix) };
+    let masked = Ipv6Addr::from(u128::from(addr) & mask);
+    Ok(FWP_V6_ADDR_AND_MASK { addr: masked.octets(), prefixLength: prefix })
+}
+
+fn validate_rule(r: &Rule) -> Result<(), String> {
+    if r.weight > MAX_WFP_WEIGHT {
+        return Err(format!("WFP filter '{}' weight {} exceeds max {}", r.name, r.weight, MAX_WFP_WEIGHT));
+    }
+    if r.name.contains('\0') {
+        return Err("WFP filter name contains interior NUL".into());
+    }
+    for c in &r.conds {
+        match c {
+            Cond::LocalAddr(n) | Cond::RemoteAddr(n) => {
+                if n.family() != r.family {
+                    return Err(format!(
+                        "WFP filter '{}' address family {:?} does not match rule family {:?}",
+                        r.name,
+                        n.family(),
+                        r.family
+                    ));
+                }
+                let max = match n.addr {
+                    IpAddr::V4(_) => 32,
+                    IpAddr::V6(_) => 128,
+                };
+                if n.prefix > max {
+                    return Err(format!("WFP filter '{}' has invalid prefix /{}", r.name, n.prefix));
+                }
+            }
+            Cond::App(path) if path.as_os_str().is_empty() || path.as_os_str().encode_wide().any(|u| u == 0) => {
+                return Err(format!("WFP filter '{}' has empty or NUL-containing app path", r.name));
+            }
+            Cond::Package(name) if name.is_empty() || name.contains('\0') => {
+                return Err(format!("WFP filter '{}' has empty or NUL-containing package name", r.name));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// 复制合法 Windows SID 的规范二进制字节。
@@ -354,6 +458,10 @@ impl ExemptionChanges {
         }
         Self { added: difference(after, before), removed: difference(before, after) }
     }
+
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
 }
 
 fn replace_with_exemptions<T>(
@@ -369,6 +477,9 @@ fn replace_with_exemptions<T>(
             Ok(value)
         }
         Err(e) => {
+            if changes.is_empty() {
+                return Err(e);
+            }
             // Only undo changes we actually made. A requested SID may already have
             // been exempt before this attempt, even when absent from our last plan.
             if let Err(rollback) = sync(&changes.added, &changes.removed) {
@@ -434,39 +545,50 @@ fn sync_loopback_exemptions(previously_managed: &[Vec<u8>], desired: &[Vec<u8>])
         .iter_mut()
         .map(|(sid, attrs)| SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr() as PSID, Attributes: *attrs })
         .collect();
+    let len = u32::try_from(entries.len()).map_err(|_| "too many AppContainer loopback exemptions".to_string())?;
     let ptr = if entries.is_empty() { null_mut() } else { entries.as_mut_ptr() };
     // SAFETY: `next` 与 `entries` 在调用期间保持有效且不被重分配。
-    let rc = unsafe { NetworkIsolationSetAppContainerConfig(entries.len() as u32, ptr) };
+    let rc = unsafe { NetworkIsolationSetAppContainerConfig(len, ptr) };
     drop(entries);
     drop(next);
     check(rc, "NetworkIsolationSetAppContainerConfig")?;
     Ok(changes)
 }
 
-/// Owns everything the condition array points to until FwpmFilterAdd0 returns.
-/// Boxed so the pointers stay valid while the Vecs grow.
-#[allow(clippy::vec_box)]
+/// Owns everything the condition array points to until `FwpmFilterAdd0` returns.
+/// Raw pointers from `Box::into_raw` keep stable provenance across `Vec` reallocations.
 #[derive(Default)]
 struct CondStore {
-    v4: Vec<Box<FWP_V4_ADDR_AND_MASK>>,
-    v6: Vec<Box<FWP_V6_ADDR_AND_MASK>>,
+    v4: Vec<*mut FWP_V4_ADDR_AND_MASK>,
+    v6: Vec<*mut FWP_V6_ADDR_AND_MASK>,
     app_ids: Vec<*mut FWP_BYTE_BLOB>,
     /// Self-relative security descriptors (LocalAlloc'ed) + the blobs pointing at them.
-    sds: Vec<(Box<FWP_BYTE_BLOB>, *mut c_void)>,
+    sds: Vec<(*mut FWP_BYTE_BLOB, *mut c_void)>,
     /// AppContainer SIDs returned by DeriveAppContainerSidFromAppContainerName.
     sids: Vec<windows_sys::Win32::Security::PSID>,
 }
 
 impl Drop for CondStore {
     fn drop(&mut self) {
+        for p in self.v4.drain(..) {
+            // SAFETY: allocated by Box::into_raw in addr_cond.
+            unsafe { drop(Box::from_raw(p)) };
+        }
+        for p in self.v6.drain(..) {
+            // SAFETY: allocated by Box::into_raw in addr_cond.
+            unsafe { drop(Box::from_raw(p)) };
+        }
         for p in self.app_ids.drain(..) {
             let mut p = p as *mut c_void;
             // SAFETY: allocated by FwpmGetAppIdFromFileName0.
             unsafe { FwpmFreeMemory0(&mut p) };
         }
-        for (_, sd) in self.sds.drain(..) {
-            // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-            unsafe { windows_sys::Win32::Foundation::LocalFree(sd) };
+        for (blob, sd) in self.sds.drain(..) {
+            // SAFETY: blob allocated by Box::into_raw; sd allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe {
+                drop(Box::from_raw(blob));
+                windows_sys::Win32::Foundation::LocalFree(sd);
+            }
         }
         for sid in self.sids.drain(..) {
             // SAFETY: allocated by DeriveAppContainerSidFromAppContainerName.
@@ -513,13 +635,14 @@ fn user_cond(store: &mut CondStore, sid: &str) -> Result<FWPM_FILTER_CONDITION0,
     });
     let mut sd: *mut c_void = null_mut();
     // SAFETY: sddl is NUL-terminated; sd is freed by CondStore.
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0
+        || sd.is_null()
+    {
         return Err(format!("proxy guard: bad security descriptor ({})", std::io::Error::last_os_error()));
     }
     let size = unsafe { GetSecurityDescriptorLength(sd) };
-    let mut blob = Box::new(FWP_BYTE_BLOB { size, data: sd as *mut u8 });
-    let p: *mut FWP_BYTE_BLOB = &mut *blob;
-    store.sds.push((blob, sd));
+    let p = Box::into_raw(Box::new(FWP_BYTE_BLOB { size, data: sd as *mut u8 }));
+    store.sds.push((p, sd));
     Ok(cond(FWPM_CONDITION_ALE_USER_ID, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_CONDITION_VALUE0_0 { sd: p }))
 }
 
@@ -527,24 +650,23 @@ fn cond(field: GUID, match_type: FWP_MATCH_TYPE, ty: FWP_DATA_TYPE, value: FWP_C
     FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: match_type, conditionValue: FWP_CONDITION_VALUE0 { r#type: ty, Anonymous: value } }
 }
 
-fn addr_cond(store: &mut CondStore, field: GUID, n: &Net) -> FWPM_FILTER_CONDITION0 {
+fn addr_cond(store: &mut CondStore, field: GUID, n: &Net) -> Result<FWPM_FILTER_CONDITION0, String> {
     match n.addr {
         IpAddr::V4(a) => {
-            let mut b = Box::new(FWP_V4_ADDR_AND_MASK { addr: u32::from(a), mask: n.v4_mask() });
-            let p: *mut FWP_V4_ADDR_AND_MASK = &mut *b;
-            store.v4.push(b);
-            cond(field, FWP_MATCH_EQUAL, FWP_V4_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v4AddrMask: p })
+            let p = Box::into_raw(Box::new(encode_v4_addr_mask(a, n.prefix)?));
+            store.v4.push(p);
+            Ok(cond(field, FWP_MATCH_EQUAL, FWP_V4_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v4AddrMask: p }))
         }
         IpAddr::V6(a) => {
-            let mut b = Box::new(FWP_V6_ADDR_AND_MASK { addr: a.octets(), prefixLength: n.prefix });
-            let p: *mut FWP_V6_ADDR_AND_MASK = &mut *b;
-            store.v6.push(b);
-            cond(field, FWP_MATCH_EQUAL, FWP_V6_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v6AddrMask: p })
+            let p = Box::into_raw(Box::new(encode_v6_addr_mask(a, n.prefix)?));
+            store.v6.push(p);
+            Ok(cond(field, FWP_MATCH_EQUAL, FWP_V6_ADDR_MASK, FWP_CONDITION_VALUE0_0 { v6AddrMask: p }))
         }
     }
 }
 
 fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
+    validate_rule(r)?;
     let mut store = CondStore::default();
     let mut conds = Vec::with_capacity(r.conds.len());
     for c in &r.conds {
@@ -560,11 +682,14 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
                 let mut blob: *mut FWP_BYTE_BLOB = null_mut();
                 // SAFETY: w is NUL-terminated; blob is freed by CondStore.
                 check(unsafe { FwpmGetAppIdFromFileName0(w.as_ptr(), &mut blob) }, "FwpmGetAppIdFromFileName0")?;
+                if blob.is_null() {
+                    return Err("FwpmGetAppIdFromFileName0 returned null blob".into());
+                }
                 store.app_ids.push(blob);
                 cond(FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: blob })
             }
-            Cond::LocalAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_LOCAL_ADDRESS, n),
-            Cond::RemoteAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_REMOTE_ADDRESS, n),
+            Cond::LocalAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_LOCAL_ADDRESS, n)?,
+            Cond::RemoteAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_REMOTE_ADDRESS, n)?,
             Cond::Protocol(p) => {
                 cond(FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, FWP_UINT8, FWP_CONDITION_VALUE0_0 { uint8: *p })
             }
@@ -583,7 +708,7 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
     // SAFETY: plain-old-data; zero = unset.
     let mut f: FWPM_FILTER0 = unsafe { std::mem::zeroed() };
     f.displayData.name = name.as_mut_ptr();
-    f.flags = FWPM_FILTER_FLAG_PERSISTENT | if r.permit { FWPM_FILTER_FLAG_NONE } else { FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT };
+    f.flags = filter_flags(r.permit);
     f.providerKey = &mut provider_key;
     f.layerKey = layer;
     f.subLayerKey = SUBLAYER_KEY;
@@ -635,6 +760,122 @@ mod tests {
     }
 
     #[test]
+    fn encode_v4_addr_mask_normalizes_and_bounds_prefix() {
+        let host = encode_v4_addr_mask(Ipv4Addr::new(172, 19, 0, 1), 30).unwrap();
+        assert_eq!(host.addr, u32::from(Ipv4Addr::new(172, 19, 0, 0)));
+        assert_eq!(host.mask, 0xffff_fffc);
+
+        let all = encode_v4_addr_mask(Ipv4Addr::new(10, 1, 2, 3), 0).unwrap();
+        assert_eq!(all.addr, 0);
+        assert_eq!(all.mask, 0);
+
+        let exact = encode_v4_addr_mask(Ipv4Addr::new(127, 0, 0, 1), 32).unwrap();
+        assert_eq!(exact.addr, u32::from(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(exact.mask, u32::MAX);
+
+        assert!(encode_v4_addr_mask(Ipv4Addr::new(10, 0, 0, 1), 33).is_err());
+    }
+
+    #[test]
+    fn encode_v6_addr_mask_normalizes_and_bounds_prefix() {
+        let ip: Ipv6Addr = "fdfe:dcba:9876::1".parse().unwrap();
+        let tun = encode_v6_addr_mask(ip, 126).unwrap();
+        assert_eq!(tun.addr, "fdfe:dcba:9876::".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(tun.prefixLength, 126);
+
+        let all = encode_v6_addr_mask(ip, 0).unwrap();
+        assert_eq!(all.addr, [0u8; 16]);
+        assert_eq!(all.prefixLength, 0);
+
+        let exact = encode_v6_addr_mask(Ipv6Addr::LOCALHOST, 128).unwrap();
+        assert_eq!(exact.addr, Ipv6Addr::LOCALHOST.octets());
+        assert_eq!(exact.prefixLength, 128);
+
+        assert!(encode_v6_addr_mask(ip, 129).is_err());
+    }
+
+    #[test]
+    fn validate_rule_accepts_full_fwplan_and_rejects_invalid_rules() {
+        let plan = crate::fwplan::build(
+            std::path::Path::new(r"C:\Program Files\ofVPN\sing-box.exe"),
+            &[Net::parse("172.19.0.1/30").unwrap(), Net::parse("fdfe:dcba:9876::1/126").unwrap()],
+            true,
+            Some(17890),
+        );
+        for r in &plan.rules {
+            validate_rule(r).unwrap_or_else(|e| panic!("rule '{}' should be valid: {e}", r.name));
+        }
+
+        // Weight > 15 must be rejected before FwpmFilterAdd0.
+        let mut bad_weight = plan.rules[0].clone();
+        bad_weight.weight = 16;
+        assert!(validate_rule(&bad_weight).is_err());
+
+        // Address family mismatch (V6 condition on V4 rule) must be rejected.
+        let bad_family = Rule {
+            name: "mismatch".into(),
+            family: Family::V4,
+            permit: true,
+            weight: 9,
+            conds: vec![Cond::RemoteAddr(Net::parse("fe80::/10").unwrap())],
+            connect_only: false,
+        };
+        assert!(validate_rule(&bad_family).is_err());
+
+        // Out-of-bounds prefix constructed via struct literal must be rejected.
+        let bad_prefix = Rule {
+            name: "bad-prefix".into(),
+            family: Family::V4,
+            permit: true,
+            weight: 9,
+            conds: vec![Cond::LocalAddr(Net { addr: IpAddr::V4(Ipv4Addr::LOCALHOST), prefix: 33 })],
+            connect_only: false,
+        };
+        assert!(validate_rule(&bad_prefix).is_err());
+
+        // Empty package name or app path must be rejected.
+        let bad_pkg = Rule {
+            name: "bad-pkg".into(),
+            family: Family::V4,
+            permit: true,
+            weight: 15,
+            conds: vec![Cond::Package(String::new())],
+            connect_only: true,
+        };
+        assert!(validate_rule(&bad_pkg).is_err());
+    }
+
+    #[test]
+    fn rule_layers_and_filter_flags_match_wfp_contract() {
+        let mut r = Rule {
+            name: "guard".into(),
+            family: Family::V4,
+            permit: false,
+            weight: 14,
+            conds: vec![],
+            connect_only: true,
+        };
+        let connect_v4 = rule_layers(&r);
+        assert_eq!(connect_v4.len(), 1);
+        assert!(same_guid(&connect_v4[0], &FWPM_LAYER_ALE_AUTH_CONNECT_V4));
+
+        r.connect_only = false;
+        r.family = Family::V6;
+        let both_v6 = rule_layers(&r);
+        assert_eq!(both_v6.len(), 2);
+        assert!(same_guid(&both_v6[0], &FWPM_LAYER_ALE_AUTH_CONNECT_V6));
+        assert!(same_guid(&both_v6[1], &FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6));
+
+        let block = filter_flags(false);
+        assert_ne!(block & FWPM_FILTER_FLAG_PERSISTENT, 0);
+        assert_ne!(block & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, 0);
+
+        let permit = filter_flags(true);
+        assert_ne!(permit & FWPM_FILTER_FLAG_PERSISTENT, 0);
+        assert_eq!(permit & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT, 0);
+    }
+
+    #[test]
     fn failed_clear_retains_the_filters_for_another_attempt() {
         let mut managed = vec![vec![1]];
         let result = replace_with_exemptions(
@@ -644,6 +885,25 @@ mod tests {
             || panic!("must not commit a deletion before exemption cleanup"),
         );
         assert_eq!(result, Err::<(), _>("busy".to_owned()));
+        assert_eq!(managed, vec![vec![1]]);
+    }
+
+    #[test]
+    fn replace_with_exemptions_skips_noop_rollback_when_nothing_changed() {
+        let mut managed = vec![vec![1]];
+        let desired = vec![vec![1]];
+        let mut calls = 0;
+        let result = replace_with_exemptions(
+            &mut managed,
+            &desired,
+            |_, _| {
+                calls += 1;
+                Ok(ExemptionChanges::default())
+            },
+            || Err::<(), _>("commit failed".into()),
+        );
+        assert_eq!(result, Err("commit failed".to_owned()));
+        assert_eq!(calls, 1, "no-op rollback sync must not be invoked when exemptions did not change");
         assert_eq!(managed, vec![vec![1]]);
     }
 
