@@ -66,17 +66,36 @@ impl UserInfo {
         let mut u = UserInfo::default();
         for part in h.split(';') {
             let Some((k, v)) = part.split_once('=') else { continue };
-            // some providers send floats ("1.2e9"); accept them, truncating
-            let n = v
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .or_else(|| v.trim().parse::<f64>().ok().filter(|f| *f >= 0.0).map(|f| f as u64));
+            // some providers send floats ("1.2e9"); accept finite in-range values, truncating
+            const U64_UPPER_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
+            let n = v.trim().parse::<u64>().ok().or_else(|| {
+                v.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f < U64_UPPER_F64)
+                    .map(|f| f as u64)
+            });
             match k.trim().to_ascii_lowercase().as_str() {
-                "upload" => u.upload = n,
-                "download" => u.download = n,
-                "total" => u.total = n,
-                "expire" => u.expire = n.filter(|e| *e > 0),
+                "upload" => {
+                    if let Some(val) = n {
+                        u.upload = Some(val);
+                    }
+                }
+                "download" => {
+                    if let Some(val) = n {
+                        u.download = Some(val);
+                    }
+                }
+                "total" => {
+                    if let Some(val) = n {
+                        u.total = Some(val);
+                    }
+                }
+                "expire" => {
+                    if let Some(val) = n {
+                        u.expire = (val > 0).then_some(val);
+                    }
+                }
                 _ => {}
             }
         }
@@ -176,9 +195,13 @@ pub(crate) fn http_status_detail(code: u16, cf_ray: bool) -> String {
     }
 }
 
+pub(crate) fn strip_bom_and_ws(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 /// Decodes the subscription body into individual link lines.
 pub fn decode_body(body: &str) -> Result<Vec<String>> {
-    let trimmed = body.trim().trim_start_matches('\u{feff}');
+    let trimmed = strip_bom_and_ws(body).trim_end();
     let text = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
@@ -190,7 +213,7 @@ pub fn decode_body(body: &str) -> Result<Vec<String>> {
         String::from_utf8(bytes).map_err(|_| Error::Parse("decoded subscription is not UTF-8".into()))?
     };
     // A provider can also base64-encode a file that starts with a UTF-8 BOM.
-    let text = text.trim_start().trim_start_matches('\u{feff}');
+    let text = strip_bom_and_ws(&text);
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
@@ -204,7 +227,7 @@ pub enum Format {
 }
 
 pub fn detect_format(body: &str) -> Format {
-    let t = body.trim_start().trim_start_matches('\u{feff}');
+    let t = strip_bom_and_ws(body);
     if crate::clash_yaml::looks_like_clash(t) {
         Format::Clash
     } else {
@@ -411,7 +434,7 @@ fn parse_vless(link: &str) -> Result<Node> {
     let c = common(link)?;
     let q = &c.q;
     if let Some(enc) = non_empty(q, "encryption") {
-        if enc != "none" {
+        if !enc.eq_ignore_ascii_case("none") {
             return Err(Error::Unsupported(format!("vless encryption={enc}")));
         }
     }
@@ -425,7 +448,8 @@ fn parse_vless(link: &str) -> Result<Node> {
     let sni = non_empty(q, "sni").or_else(|| non_empty(q, "peer"));
     // A missing `security` means none (VLESS default). Such a node is plaintext and therefore
     // insecure (`Node::insecure_reason`): skipped by default, never in `auto`.
-    let security = match non_empty(q, "security").as_deref().unwrap_or("none") {
+    let security_raw = non_empty(q, "security").map(|s| s.to_ascii_lowercase());
+    let security = match security_raw.as_deref().unwrap_or("none") {
         "reality" => VlessSecurity::Reality {
             sni: sni.ok_or_else(|| Error::Parse("reality requires sni".into()))?,
             public_key: non_empty(q, "pbk").ok_or_else(|| Error::Parse("reality requires pbk".into()))?,
@@ -442,10 +466,11 @@ fn parse_vless(link: &str) -> Result<Node> {
         "none" => VlessSecurity::None,
         other => return Err(Error::Unsupported(format!("security {other}"))),
     };
-    let transport = match non_empty(q, "type").as_deref().unwrap_or("tcp") {
+    let transport_raw = non_empty(q, "type").map(|s| s.to_ascii_lowercase());
+    let transport = match transport_raw.as_deref().unwrap_or("tcp") {
         "tcp" | "raw" => {
             if let Some(h) = non_empty(q, "headerType") {
-                if h != "none" {
+                if !h.eq_ignore_ascii_case("none") {
                     return Err(Error::Unsupported(format!("tcp headerType {h}")));
                 }
             }
@@ -484,7 +509,9 @@ pub(crate) fn split_early_data(path: &str) -> (String, Option<u32>) {
         let mut rest = Vec::new();
         for kv in qs.split('&') {
             match kv.split_once('=') {
-                Some(("ed", v)) => ed = v.parse().ok(),
+                Some(("ed", v)) => {
+                    ed = (!v.starts_with('+')).then(|| v.parse::<u32>().ok()).flatten().filter(|n| *n > 0);
+                }
                 _ if kv.is_empty() => {}
                 _ => rest.push(kv),
             }
@@ -515,8 +542,9 @@ fn parse_hysteria2(link: &str) -> Result<Node> {
         Some(p) => format!("{}:{}", c.user, p),
         None => c.user.clone(),
     };
-    let obfs_password = match non_empty(q, "obfs").as_deref() {
-        None => None,
+    let obfs_raw = non_empty(q, "obfs").map(|s| s.to_ascii_lowercase());
+    let obfs_password = match obfs_raw.as_deref() {
+        None | Some("none") => None,
         Some("salamander") => Some(
             non_empty(q, "obfs-password").ok_or_else(|| Error::Parse("salamander requires obfs-password".into()))?,
         ),
@@ -583,6 +611,9 @@ pub(crate) fn parse_hy2_mbps(raw: &str) -> Option<u32> {
             break;
         }
     }
+    if s.starts_with('+') {
+        return None;
+    }
     let n: u32 = s.parse().ok()?;
     (1..=100_000).contains(&n).then_some(n)
 }
@@ -596,9 +627,9 @@ pub(crate) fn parse_hy2_server_ports(raw: &str) -> Result<Vec<String>> {
         } else {
             (seg, seg)
         };
-        let a: u16 = a_str.parse().map_err(|_| Error::Parse("hysteria2 server_ports invalid".into()))?;
-        let b: u16 = b_str.parse().map_err(|_| Error::Parse("hysteria2 server_ports invalid".into()))?;
-        if a == 0 || b == 0 || a > b {
+        let a = crate::node::parse_port(a_str).map_err(|_| Error::Parse("hysteria2 server_ports invalid".into()))?;
+        let b = crate::node::parse_port(b_str).map_err(|_| Error::Parse("hysteria2 server_ports invalid".into()))?;
+        if a > b {
             return Err(Error::Parse("hysteria2 server_ports range out of bounds".into()));
         }
         out.push(format!("{a}:{b}"));
@@ -615,17 +646,22 @@ pub(crate) fn parse_hy2_hop_interval(raw: &str) -> Result<String> {
     if t.is_empty() {
         return Err(Error::Parse("hysteria2 hop_interval empty".into()));
     }
-    if let Ok(sec) = t.parse::<u64>() {
-        if sec == 0 {
-            return Err(Error::Parse("hysteria2 hop_interval must be > 0".into()));
+    if !t.starts_with('+') {
+        if let Ok(sec) = t.parse::<u64>() {
+            if sec == 0 {
+                return Err(Error::Parse("hysteria2 hop_interval must be > 0".into()));
+            }
+            return Ok(format!("{sec}s"));
         }
-        return Ok(format!("{sec}s"));
     }
     for unit in ["ms", "s", "m", "h"] {
         if let Some(num) = t.strip_suffix(unit) {
-            if let Ok(v) = num.trim().parse::<u64>() {
-                if v > 0 {
-                    return Ok(format!("{v}{unit}"));
+            let num = num.trim();
+            if !num.starts_with('+') {
+                if let Ok(v) = num.parse::<u64>() {
+                    if v > 0 {
+                        return Ok(format!("{v}{unit}"));
+                    }
                 }
             }
             return Err(Error::Parse("hysteria2 hop_interval invalid".into()));
@@ -651,7 +687,12 @@ pub fn parse_pin_pub_sha256(pin: &str) -> Result<String> {
 /// colon/space separated) into sing-box `tls.certificate_sha256` format (standard base64 of the
 /// 32 raw bytes — see sing-box docs: `openssl dgst -sha256 -binary | openssl enc -base64`).
 pub fn pin_to_certificate_sha256(pin: &str) -> Result<String> {
-    let hexstr: String = pin.chars().filter(|c| !matches!(c, ':' | ' ' | '-')).collect();
+    let pin = pin.trim();
+    let pin = pin
+        .strip_prefix("sha256:")
+        .or_else(|| pin.strip_prefix("SHA256:"))
+        .unwrap_or(pin);
+    let hexstr: String = pin.chars().filter(|c| !matches!(c, ':' | ' ' | '-' | '\t' | '\r' | '\n')).collect();
     let bytes = hex::decode(&hexstr).map_err(|_| Error::Parse("pinSHA256 is not hex".into()))?;
     if bytes.len() != 32 {
         return Err(Error::Parse(format!("pinSHA256 must be 32 bytes, got {}", bytes.len())));
@@ -669,6 +710,12 @@ mod userinfo_tests {
         assert_eq!(u.expire, Some(1893456000));
         assert_eq!(UserInfo::parse("upload=1;expire=0").unwrap().expire, None);
         assert!(UserInfo::parse("garbage").is_none());
+        // Non-finite or overflowing floats must never saturate into u64::MAX
+        assert!(UserInfo::parse("upload=inf; download=Infinity; total=NaN; expire=1e300").is_none());
+        // Trailing malformed duplicate key must not erase an earlier valid value
+        let dup = UserInfo::parse("upload=123; upload=bad; download=456; download=inf").unwrap();
+        assert_eq!(dup.upload, Some(123));
+        assert_eq!(dup.download, Some(456));
     }
 }
 
@@ -812,5 +859,45 @@ mod tests {
         }
         assert!(parse_link("hysteria2://pw@hop.example.com:443?mport=50000-20000#Bad").is_err());
         assert_eq!(parse_hy2_mbps(" 150 Mbps "), Some(150));
+        assert_eq!(parse_hy2_mbps("+50"), None);
+        assert!(parse_hy2_server_ports("+20000:+30000").is_err());
+        assert!(parse_hy2_hop_interval("+30").is_err());
+        assert!(parse_hy2_hop_interval("+30s").is_err());
+    }
+
+    #[test]
+    fn case_insensitive_vless_and_hy2_obfs_and_bom_whitespace() {
+        let n = parse_link(
+            "vless://11111111-2222-4333-8444-555555555555@test-host:443?encryption=NONE&security=TLS&type=WS&headerType=NONE&path=%2Fws%3Fed%3D0#Upper",
+        )
+        .unwrap();
+        assert!(matches!(
+            &n.kind,
+            NodeKind::Vless {
+                security: VlessSecurity::Tls { .. },
+                transport: Transport::Ws { path, max_early_data: None, .. },
+                ..
+            } if path == "/ws"
+        ));
+        assert_eq!(split_early_data("/ws?ed=0"), ("/ws".into(), None));
+        assert_eq!(split_early_data("/ws?ed=+2048"), ("/ws".into(), None));
+
+        // obfs=none is accepted as no obfs; Salamander is case-insensitive
+        let hy_none = parse_link("hysteria2://demo-pw@test-host:443?obfs=none#N").unwrap();
+        assert!(matches!(&hy_none.kind, NodeKind::Hysteria2 { obfs_password: None, .. }));
+        let hy_sal = parse_link("hysteria2://demo-pw@test-host:443?obfs=Salamander&obfs-password=demo-obfs#S").unwrap();
+        assert!(matches!(&hy_sal.kind, NodeKind::Hysteria2 { obfs_password: Some(p), .. } if p == "demo-obfs"));
+
+        // BOM followed by whitespace/newlines before Clash YAML or plain links
+        let clash_bom = "\u{feff}  \nproxies:\n  - { name: demo, type: trojan, server: test-host, port: 443, password: demo-pw }\n";
+        assert_eq!(detect_format(clash_bom), Format::Clash);
+        let (fmt, rep) = parse_any(clash_bom).unwrap();
+        assert_eq!(fmt, Format::Clash);
+        assert_eq!(rep.nodes.len(), 1);
+
+        // pinSHA256 with sha256: prefix
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        assert_eq!(pin_to_certificate_sha256(&format!("  sha256:{hex} \n")).unwrap(), b64);
     }
 }

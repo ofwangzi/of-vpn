@@ -134,10 +134,21 @@ pub fn validate<'a>(cages: impl IntoIterator<Item = &'a Cage>) -> Result<(), Str
             return Err(format!("duplicate cage id '{}'", c.id));
         }
         if let CageEgress::Node(tag) = &c.egress {
-            if tag.trim().is_empty() {
+            let trimmed = tag.trim();
+            if trimmed.is_empty() {
                 return Err(format!("cage '{}' has no egress node", c.id));
             }
-            if is_reserved_name(tag) || tag == crate::singbox::TAG_AUTO || tag == crate::singbox::TAG_PROXY {
+            if is_reserved_name(trimmed)
+                || matches!(
+                    trimmed,
+                    crate::singbox::TAG_AUTO
+                        | crate::singbox::TAG_PROXY
+                        | crate::singbox::TAG_DIRECT
+                        | crate::singbox::TAG_ISP
+                        | "block"
+                        | "dns-out"
+                )
+            {
                 return Err(format!("cage '{}' egress '{}' is not a concrete node", c.id, tag));
             }
         }
@@ -183,7 +194,7 @@ mod tests {
         assert!(validate([&cage("Bad")]).is_err());
         let many: Vec<Cage> = (0..=MAX_CAGES).map(|i| cage(&format!("c{i}"))).collect();
         assert!(validate(many.iter()).is_err());
-        for fake in ["auto", "proxy", "cage-block", "  "] {
+        for fake in ["auto", " auto ", "proxy", "direct", "isp-exit", "block", "dns-out", "cage-block", "  "] {
             let c = Cage { egress: CageEgress::Node(fake.into()), ..cage("a") };
             assert!(validate([&c]).is_err(), "{fake}");
         }
