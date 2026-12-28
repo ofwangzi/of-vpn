@@ -15,17 +15,21 @@ use ofvpn_core::subscription::{fetch, parse_any};
 use ofvpn_core::version::CoreVersion;
 use ofvpn_core::PINNED_SING_BOX_VERSION;
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
 
 const USAGE: &str = "ofvpn parse|gen|fetch|speedtest|upload|set-secret (see src/main.rs header)";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let args: Result<Vec<_>, _> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| "argument is not valid UTF-8".to_string()))
+        .collect();
+    match args.and_then(|a| run(&a)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            let _ = writeln!(std::io::stderr(), "error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -48,9 +52,11 @@ fn parse_args(a: &[String], allowed: &[&str], max_pos: usize) -> Result<Args, St
             // Every supported option takes a value. Never consume the next flag as a filename.
             let value = args
                 .next()
-                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
                 .ok_or_else(|| format!("{arg} requires a value"))?;
             flags.insert(arg.trim_start_matches('-').to_string(), value.clone());
+        } else if arg.trim().is_empty() {
+            return Err("empty argument".into());
         } else if pos.len() < max_pos {
             pos.push(arg.clone());
         } else {
@@ -61,7 +67,15 @@ fn parse_args(a: &[String], allowed: &[&str], max_pos: usize) -> Result<Args, St
 }
 
 fn ips(s: &str) -> Result<Vec<Ipv4Addr>, String> {
-    s.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse().map_err(|_| format!("bad ip {x}"))).collect()
+    s.split(',')
+        .map(str::trim)
+        .map(|x| {
+            if x.is_empty() {
+                return Err("empty ip in list".into());
+            }
+            x.parse().map_err(|_| format!("bad ip {x}"))
+        })
+        .collect()
 }
 
 fn store(a: &Args) -> Result<FileStore, String> {
@@ -72,51 +86,63 @@ fn run(raw: &[String]) -> Result<(), String> {
     let cmd = raw.first().map(String::as_str).unwrap_or("help");
     let args = raw.get(1..).unwrap_or_default();
     let e = |x: ofvpn_core::Error| x.to_string();
+    let mut out = std::io::stdout().lock();
+    let output_error = |x: std::io::Error| format!("writing stdout: {x}");
     match cmd {
         "parse" => {
             let a = parse_args(args, &[], 1)?;
             let body = std::fs::read_to_string(a.pos.first().ok_or("sub file required")?).map_err(|x| x.to_string())?;
             let (fmt, r) = parse_any(&body).map_err(e)?;
-            eprintln!("format: {fmt:?}");
+            let _ = writeln!(std::io::stderr(), "format: {fmt:?}");
             for n in &r.nodes {
-                println!(
-                    "{:<24} {:<11} {:<10} {}:{} cf_capable={} insecure={}",
+                writeln!(
+                    out,
+                    "{:<24} {:<11} {:<10} {} cf_capable={} insecure={}",
                     n.name,
                     n.protocol(),
                     n.group(),
-                    n.server,
-                    n.port,
+                    n.endpoint(),
                     n.is_cf_capable(),
                     n.is_insecure()
-                );
+                )
+                .map_err(output_error)?;
             }
             for w in &r.warnings {
-                eprintln!("warn: {w}");
+                let _ = writeln!(std::io::stderr(), "warn: {w}");
+            }
+            if r.nodes.is_empty() {
+                return Err("no supported nodes in subscription".into());
             }
         }
         "gen" => {
             let a = parse_args(args, &["-o", "--core", "--rules", "--cf-ips", "--cf", "--store", "--fake-pin"], 1)?;
             let body = std::fs::read_to_string(a.pos.first().ok_or("sub file required")?).map_err(|x| x.to_string())?;
             let (_, r) = parse_any(&body).map_err(e)?;
+            for w in &r.warnings {
+                let _ = writeln!(std::io::stderr(), "warn: {w}");
+            }
+            if r.nodes.is_empty() {
+                return Err("no supported nodes in subscription".into());
+            }
             let core = CoreVersion::parse(a.flags.get("core").map(String::as_str).unwrap_or(PINNED_SING_BOX_VERSION))
                 .ok_or("bad --core version")?;
-            let secret = match a.flags.get("store") {
-                Some(p) => FileStore::new(p).clash_secret().map_err(e)?,
-                None => Secret::random_hex32(),
-            };
             let rules = a.flags.get("rules").cloned().unwrap_or_else(|| "rules".into());
             let sel = match a.flags.get("cf").map(String::as_str) {
                 None | Some("auto") => CfSelection::Auto,
                 Some("none") => CfSelection::None,
                 Some(list) => CfSelection::Only(list.split(',').map(String::from).collect()),
             };
-            let cf_ips = ips(a.flags.get("cf-ips").map(String::as_str).unwrap_or(""))?;
+            let cf_ips = a.flags.get("cf-ips").map(|list| ips(list)).transpose()?.unwrap_or_default();
+            let fake_pin = a.flags.get("fake-pin").map(|ip| ip.parse().map_err(|_| "bad --fake-pin ip")).transpose()?;
+            let secret = match a.flags.get("store") {
+                Some(p) => FileStore::new(p).clash_secret().map_err(e)?,
+                None => Secret::random_hex32(),
+            };
             let nodes = cfip::expand(&r.nodes, &sel, &cf_ips);
             let mut o = GenOptions::new(core, secret, rules);
             // The app pins node names through foreign DoH before generating (unpinned nodes are
             // skipped). Offline / test use: `--fake-pin <ip>` pins every name to that IP.
-            if let Some(ip) = a.flags.get("fake-pin") {
-                let ip: std::net::IpAddr = ip.parse().map_err(|_| "bad --fake-pin ip")?;
+            if let Some(ip) = fake_pin {
                 for n in &nodes {
                     if n.server.parse::<std::net::IpAddr>().is_err() {
                         o.pinned_ips.insert(n.server.to_ascii_lowercase(), ip);
@@ -124,19 +150,19 @@ fn run(raw: &[String]) -> Result<(), String> {
                 }
             }
             let g = generate(&nodes, &o).map_err(e)?;
-            for w in r.warnings.iter().chain(&g.warnings) {
-                eprintln!("warn: {w}");
+            for w in &g.warnings {
+                let _ = writeln!(std::io::stderr(), "warn: {w}");
             }
             let violations = ofvpn_core::killswitch::audit(&g.config);
             if !violations.is_empty() {
                 return Err(format!("kill-switch audit failed: {violations:?}"));
             }
-            let out = serde_json::to_string_pretty(&g.config).map_err(|x| x.to_string())?;
+            let json = serde_json::to_string_pretty(&g.config).map_err(|x| x.to_string())?;
             match a.flags.get("o") {
-                Some(p) => std::fs::write(p, out).map_err(|x| x.to_string())?,
-                None => println!("{out}"),
+                Some(p) => std::fs::write(p, json).map_err(|x| x.to_string())?,
+                None => writeln!(out, "{json}").map_err(output_error)?,
             }
-            eprintln!("{} node outbounds", g.node_tags.len());
+            let _ = writeln!(std::io::stderr(), "{} node outbounds", g.node_tags.len());
         }
         "fetch" => {
             let a = parse_args(args, &["--store", "-o"], 0)?;
@@ -144,7 +170,7 @@ fn run(raw: &[String]) -> Result<(), String> {
             let body = fetch(&url).map_err(e)?.body;
             match a.flags.get("o") {
                 Some(p) => std::fs::write(p, body).map_err(|x| x.to_string())?,
-                None => println!("{body}"),
+                None => writeln!(out, "{body}").map_err(output_error)?,
             }
         }
         "speedtest" => {
@@ -155,14 +181,16 @@ fn run(raw: &[String]) -> Result<(), String> {
             };
             let mut o = SpeedtestOptions::default();
             if let Some(s) = a.flags.get("samples") {
-                o.samples = s.parse().map_err(|_| "bad --samples")?;
+                // Sampling distinct IPv4 addresses cannot use a count beyond the IPv4 space.
+                o.samples = s.parse::<u32>().ok().filter(|n| *n > 0).ok_or("bad --samples")? as usize;
             }
             if let Some(s) = a.flags.get("top") {
-                o.top = s.parse().map_err(|_| "bad --top")?;
+                o.top = s.parse().ok().filter(|n| *n > 0).ok_or("bad --top")?;
             }
             for r in cfip::speedtest(&ranges, &o) {
                 let mbps = r.download_bps.map(|b| format!("{:.1} Mbit/s", b as f64 * 8.0 / 1e6)).unwrap_or("-".into());
-                println!("{:<16} {:>8.2} ms  {}", r.ip, r.latency_us as f64 / 1000.0, mbps);
+                writeln!(out, "{:<16} {:>8.2} ms  {}", r.ip, r.latency_us as f64 / 1000.0, mbps)
+                    .map_err(output_error)?;
             }
         }
         "upload" => {
@@ -171,20 +199,21 @@ fn run(raw: &[String]) -> Result<(), String> {
             let base = a.flags.get("base").ok_or("--base required")?;
             let list = ips(a.flags.get("ips").ok_or("--ips required")?)?;
             ofvpn_core::upload::upload(base, &key, &list, &cfip::bundled_ranges()).map_err(e)?;
-            println!("uploaded {} ips", list.len());
+            writeln!(out, "uploaded {} ips", list.len()).map_err(output_error)?;
         }
         "set-secret" => {
             let a = parse_args(args, &["--store"], 1)?;
             let k = a.pos.first().ok_or("key required")?;
             let store = store(&a)?;
             let mut v = String::new();
-            if std::io::stdin().read_line(&mut v).map_err(|x| x.to_string())? == 0 {
+            std::io::stdin().read_line(&mut v).map_err(|x| x.to_string())?;
+            if v.trim().is_empty() {
                 return Err("no value on stdin".into());
             }
             store.set(k, &Secret::new(v.trim())).map_err(e)?;
-            println!("stored {k}");
+            writeln!(out, "stored {k}").map_err(output_error)?;
         }
-        "help" | "-h" | "--help" => println!("{USAGE}"),
+        "help" | "-h" | "--help" => writeln!(out, "{USAGE}").map_err(output_error)?,
         _ => return Err(format!("unknown command {cmd}\n{USAGE}")),
     }
     Ok(())

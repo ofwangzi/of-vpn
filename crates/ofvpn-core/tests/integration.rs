@@ -1763,3 +1763,83 @@ fn cage_shape_gaps_are_rejected_by_the_audit() {
     orphan_probe["outbounds"].as_array_mut().unwrap().retain(|o| o["tag"] != TAG_PROBE);
     assert!(audit(&orphan_probe).iter().any(|e| e.contains("cage-probe-in has no cage-probe outbound")), "{:?}", audit(&orphan_probe));
 }
+
+#[test]
+fn disabled_rule_does_not_require_an_available_group() {
+    use ofvpn_core::rules::{GroupKind, PolicyGroup, RuleAction, RuleKind};
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.routing.groups.push(PolicyGroup {
+        id: "work".into(),
+        name: "Work".into(),
+        kind: GroupKind::Fallback,
+        members: vec!["missing".into()],
+        manual_member: None,
+        fail_closed: false,
+    });
+    let mut rule = urule("demo", RuleKind::Domain, "test.example", RuleAction::Proxy);
+    rule.enabled = false;
+    rule.group = Some("work".into());
+    o.routing.rules.push(rule);
+    let g = generate(&nodes, &o).unwrap();
+    assert!(!g.config.to_string().contains("group-work"));
+    o.routing.rules[0].enabled = true;
+    assert!(generate(&nodes, &o).is_err());
+}
+
+#[test]
+fn doh_uses_validated_url_boundaries() {
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.remote_dns = "HTTPS://[::1]:8443?key=a%2Bb".into();
+    o.cn_dns = "https://test-host?flag".into();
+    let g = generate(&nodes, &o).unwrap();
+    let remote = dns_server(&g.config, "dns-remote");
+    assert_eq!(remote["server"], "::1");
+    assert_eq!(remote["server_port"], 8443);
+    assert_eq!(remote["path"], "/?key=a%2Bb");
+    assert!(remote["domain_resolver"].is_null());
+    let cn = dns_server(&g.config, "dns-cn");
+    assert_eq!(cn["server"], "test-host");
+    assert_eq!(cn["path"], "/?flag");
+}
+
+#[test]
+fn invalid_listener_ports_are_rejected_without_cages() {
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.mixed_port = Some(9090);
+    assert!(generate(&nodes, &o).is_err());
+    o.clash_listen = "127.0.0.1:0".into();
+    assert!(generate(&nodes, &o).is_err());
+    o.clash_listen = "127.0.0.1:9091".into();
+    assert!(generate(&nodes, &o).is_ok());
+}
+
+#[test]
+fn isp_exit_uses_a_bare_host_and_a_real_port() {
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.isp_exit = Some(IspExit { enabled: true, server: "[::1]".into(), ..Default::default() });
+    let g = generate(&nodes, &o).unwrap();
+    assert_eq!(outbound_of(&g.config, "isp-exit")["server"], "::1");
+    o.isp_exit.as_mut().unwrap().port = 0;
+    assert!(generate(&nodes, &o).is_err());
+    o.isp_exit = Some(IspExit { enabled: true, ..Default::default() });
+    assert!(generate(&nodes, &o).is_err());
+}
+
+#[test]
+fn public_key_pin_wins_when_node_has_both_pins() {
+    let mut node = tp("hy2://sample-pw@test-host:443#demo", "");
+    if let NodeKind::Hysteria2 { certificate_sha256, public_key_sha256, .. } = &mut node.kind {
+        *certificate_sha256 = Some("cert".into());
+        *public_key_sha256 = Some("pub".into());
+    }
+    for version in ["1.14.4", "1.15.0"] {
+        let g = generate(std::slice::from_ref(&node), &opts(version)).unwrap();
+        let tls = hy2_tls(&g, "demo");
+        assert_eq!(tls["certificate_public_key_sha256"][0], "pub");
+        assert!(tls.get("certificate_sha256").is_none());
+    }
+}

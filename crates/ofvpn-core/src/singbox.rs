@@ -367,13 +367,14 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             .cloned()
             .collect();
         if available.is_empty() {
-            let mut targets = routing.rules.iter_mut().filter(|r| r.group.as_ref() == Some(&g.id)).peekable();
+            let mut targets =
+                routing.rules.iter_mut().filter(|r| r.enabled && r.group.as_ref() == Some(&g.id)).peekable();
             if entry_group == Some(&g.id) || (!g.fail_closed && targets.peek().is_some()) {
                 return Err(Error::Invalid(format!("policy group {} has no available member", g.id)));
             }
             // Use the normal reject compiler for both IP passes and the DNS mirror.
             let mut blocked = false;
-            for rule in targets.filter(|r| r.enabled) {
+            for rule in targets {
                 rule.action = rules::RuleAction::Reject;
                 rule.group = None;
                 blocked = true;
@@ -695,36 +696,19 @@ fn real_ip_matcher(domains: &[String]) -> Option<Value> {
 /// 将 DoH 预设 IP 或自定义 `https://...` URL 填充为 sing-box 1.14.4 支持的
 /// `server` / `server_port` / `path` 字段；仅当 host 为域名时附加 `domain_resolver`。
 fn fill_doh_server(obj: &mut Value, spec: &str, domain_resolver: Option<&str>) -> bool {
-    let Some(rest) = spec.strip_prefix("https://") else {
+    // Use the same URL semantics as normalize_doh_url, including scheme case,
+    // bracketed IPv6 and a query immediately following the authority.
+    let Ok(url) = url::Url::parse(spec.trim()) else {
         obj["server"] = json!(spec);
         return false;
     };
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
-        None => (rest, None),
-    };
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
-        if let Some((ip6, tail)) = inner.split_once(']') {
-            let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            (ip6, port)
-        } else {
-            (authority, None)
-        }
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        match p.parse::<u16>() {
-            Ok(port) => (h, Some(port)),
-            Err(_) => (authority, None),
-        }
-    } else {
-        (authority, None)
-    };
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
     obj["server"] = json!(host);
-    if let Some(p) = port {
+    if let Some(p) = url.port() {
         obj["server_port"] = json!(p);
     }
-    if let Some(p) = path.filter(|s| !s.is_empty()) {
-        obj["path"] = json!(p);
+    if url.path() != "/" || url.query().is_some() || spec.trim_end().ends_with('/') {
+        obj["path"] = json!(&url[url::Position::BeforePath..]);
     }
     let is_ip = host.parse::<std::net::IpAddr>().is_ok();
     if !is_ip {
@@ -741,6 +725,15 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
         o.clash_listen.parse().map_err(|_| Error::Invalid("clash_listen must be ip:port".into()))?;
     if !addr.ip().is_loopback() {
         return Err(Error::Invalid("clash_api must listen on loopback only".into()));
+    }
+    if addr.port() == 0 {
+        return Err(Error::Invalid("clash_api requires a nonzero port".into()));
+    }
+    if o.mixed_port == Some(addr.port())
+        && addr.is_ipv4()
+        && (o.allow_lan || addr.ip() == std::net::Ipv4Addr::LOCALHOST)
+    {
+        return Err(Error::Invalid("system proxy and clash_api cannot share a listen address".into()));
     }
     if o.clash_secret.expose().len() < 32 {
         return Err(Error::Invalid("clash secret too short".into()));
@@ -791,7 +784,11 @@ fn isp_outbound(i: &IspExit, detour: &str) -> Result<Value> {
         "http" => "http",
         p => return Err(Error::Unsupported(format!("isp exit protocol {p}"))),
     };
-    let mut ob = json!({ "type": ty, "tag": TAG_ISP, "server": i.server, "server_port": i.port, "detour": detour });
+    let server = crate::node::parse_server(i.server.trim())?;
+    if i.port == 0 {
+        return Err(Error::Invalid("ISP exit requires a nonzero port".into()));
+    }
+    let mut ob = json!({ "type": ty, "tag": TAG_ISP, "server": server, "server_port": i.port, "detour": detour });
     if let Some(u) = &i.username {
         ob["username"] = json!(u);
     }
@@ -940,7 +937,7 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             hop_interval,
         } => {
             let mut tls = json!({ "enabled": true, "server_name": sni.clone().unwrap_or_else(|| n.server.clone()) });
-            if let Some(pin) = certificate_sha256 {
+            if let Some(pin) = certificate_sha256.as_ref().filter(|_| public_key_sha256.is_none()) {
                 if !opts.core_version.supports_certificate_sha256() {
                     return Err(Error::Unsupported(format!(
                         "certificate pinning needs sing-box >= {}, core is {}",

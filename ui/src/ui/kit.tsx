@@ -86,12 +86,12 @@ export function Section({ title, hint, actions, children, className = '', bodyCl
   return (
     <section className={`card ${className}`}>
       {hasHead && (
-        <div className={`flex min-h-[44px] shrink-0 items-center justify-between gap-[var(--sp-3)] ${pad ? 'px-[var(--card-pad-x)] pt-[var(--sp-3)] pb-[var(--sp-2)]' : ''}`}>
+        <div className={`flex min-h-[44px] shrink-0 flex-wrap items-center justify-between gap-[var(--sp-3)] ${pad ? 'px-[var(--card-pad-x)] pt-[var(--sp-3)] pb-[var(--sp-2)]' : ''}`}>
           <div className="min-w-0">
             {title && <h2 className="section-title">{title}</h2>}
             {hint && <p className="mt-[2px] text-[length:var(--fs-footnote)] leading-relaxed text-[var(--muted)]">{hint}</p>}
           </div>
-          {actions && <div className="flex shrink-0 items-center gap-[var(--sp-2)]">{actions}</div>}
+          {actions && <div className="flex max-w-full shrink-0 items-center gap-[var(--sp-2)]">{actions}</div>}
         </div>
       )}
       <div className={`${pad ? `px-[var(--card-pad-x)] pb-[var(--sp-4)] ${hasHead ? '' : 'pt-[var(--sp-3)]'}` : ''} ${bodyClassName}`}>{children}</div>

@@ -147,22 +147,42 @@ pub fn rfc3339_secs(s: &str) -> Option<i64> {
     if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let field = s.get(r)?;
+        if !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse().ok()
+    };
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+    let last_day = match mo {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&d) || h > 23 || mi > 59 || se > 60 {
         return None;
     }
     // tail: optional fraction, then "Z" / "+hh:mm" / "-hh:mm" (missing = UTC)
     let mut rest = &s[19..];
     if let Some(f) = rest.strip_prefix('.') {
         let n = f.find(|c: char| !c.is_ascii_digit()).unwrap_or(f.len());
+        if n == 0 {
+            return None;
+        }
         rest = &f[n..];
     }
     let off = match rest.as_bytes().first() {
-        None | Some(b'Z') | Some(b'z') => 0,
+        None => 0,
+        Some(b'Z' | b'z') if rest.len() == 1 => 0,
         Some(sign @ (b'+' | b'-')) => {
             let t = rest.get(1..)?;
+            if !t.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+                return None;
+            }
             // Byte indexing here used to panic on multi-byte characters (`+€a`): a `&str` slice
             // must fall on char boundaries, and only ASCII digits may be parsed anyway.
             let (oh, om) = match t.len() {
@@ -174,6 +194,9 @@ pub fn rfc3339_secs(s: &str) -> Option<i64> {
                 2 => (t.get(0..2)?.parse::<i64>().ok()?, 0),
                 _ => return None,
             };
+            if oh > 23 || om > 59 {
+                return None;
+            }
             let secs = oh * 3600 + om * 60;
             if *sign == b'-' {
                 -secs
@@ -480,6 +503,23 @@ mod tests {
         assert!(server.join().unwrap(), "the worker was blocked until the server closed the stream");
         assert_eq!(samples, [Traffic { up: 1, down: 2 }]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn malformed_start_times_do_not_create_connection_ages() {
+        assert!(rfc3339_secs("2024-02-29T00:00:00Z").is_some());
+        for bad in [
+            "2023-02-29T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-01-01T-1:00:00Z",
+            "2024-01-01T00:00:00.Z",
+            "2024-01-01T00:00:00Zextra",
+            "2024-01-01T00:00:00+24:00",
+            "2024-01-01T00:00:00-12:60",
+            "2024-01-01T00:00:00+-1",
+        ] {
+            assert_eq!(rfc3339_secs(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -15,6 +15,10 @@ pub fn looks_like_clash(body: &str) -> bool {
 
 fn s(v: &Value, k: &str) -> Option<String> {
     match v.get(k)? {
+        // Whitespace inside a quoted password is part of the credential.
+        Value::String(x) if matches!(k, "password" | "auth" | "obfs-password") && !x.trim().is_empty() => {
+            Some(x.clone())
+        }
         Value::String(x) if !x.trim().is_empty() => Some(x.trim().to_string()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
@@ -25,7 +29,9 @@ fn b(v: &Value, k: &str) -> bool {
 }
 fn list(v: &Value, k: &str) -> Vec<String> {
     match v.get(k) {
-        Some(Value::Sequence(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        Some(Value::Sequence(a)) => {
+            a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+        }
         Some(Value::String(x)) => x.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
         _ => vec![],
     }
@@ -64,16 +70,16 @@ fn tls(p: &Value, sni_key: &str) -> Tls {
 pub fn parse_proxy(p: &Value) -> Result<Node> {
     let ty = s(p, "type").ok_or_else(|| Error::Parse("proxy without type".into()))?.to_ascii_lowercase();
     let name = s(p, "name").unwrap_or_default();
-    let server = s(p, "server").ok_or_else(|| Error::Parse("proxy without server".into()))?;
-    let port: u16 =
-        s(p, "port").and_then(|x| x.parse().ok()).ok_or_else(|| Error::Parse("proxy without port".into()))?;
+    let server =
+        crate::node::parse_server(&s(p, "server").ok_or_else(|| Error::Parse("proxy without server".into()))?)?;
+    let port = crate::node::parse_port(&s(p, "port").ok_or_else(|| Error::Parse("proxy without port".into()))?)?;
     if p.get("plugin").is_some() {
         return Err(Error::Unsupported(format!("{ty} plugin")));
     }
     let kind = match ty.as_str() {
         "vless" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vless uuid".into()))?;
-            validate_uuid(&uuid)?;
+            validate_uuid(&uuid, &ty)?;
             let security = if let Some(r) = p.get("reality-opts") {
                 VlessSecurity::Reality {
                     sni: s(p, "servername").ok_or_else(|| Error::Parse("reality servername".into()))?,
@@ -108,7 +114,7 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
         }
         "vmess" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vmess uuid".into()))?;
-            validate_uuid(&uuid)?;
+            validate_uuid(&uuid, &ty)?;
             let cipher = s(p, "cipher").unwrap_or_else(|| "auto".into());
             if !crate::links::VMESS_CIPHERS.contains(&cipher.as_str()) {
                 return Err(Error::Unsupported(format!("vmess cipher {cipher}")));
@@ -179,7 +185,7 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
         }
         "tuic" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("tuic uuid (v5 only)".into()))?;
-            validate_uuid(&uuid)?;
+            validate_uuid(&uuid, &ty)?;
             NodeKind::Tuic {
                 uuid,
                 password: s(p, "password").ok_or_else(|| Error::Parse("tuic password".into()))?,
@@ -245,6 +251,32 @@ proxies:
 rules:
   - MATCH,DIRECT
 "#;
+
+    #[test]
+    fn quoted_passwords_keep_spaces_but_blank_passwords_are_skipped() {
+        let r = parse(
+            "proxies:
+  - {type: trojan, server: test-host, port: 443, password: ' sample-pw '}
+  - {type: trojan, server: test-host, port: 443, password: '  '}",
+        )
+        .unwrap();
+        assert_eq!(r.skipped.len(), 1);
+        assert!(matches!(&r.nodes[0].kind, NodeKind::Trojan { password, .. } if password == " sample-pw "));
+    }
+
+    #[test]
+    fn yaml_validates_endpoints_and_omits_empty_alpn() {
+        let r = parse(
+            "proxies:
+  - {type: trojan, server: '[::1]', port: 443, password: sample-pw, alpn: [' h2 ', '']}
+  - {type: trojan, server: test-host, port: 0, password: sample-pw}
+  - {type: trojan, server: '[::1', port: 443, password: sample-pw}",
+        )
+        .unwrap();
+        assert_eq!(r.skipped.len(), 2);
+        assert_eq!(r.nodes[0].server, "::1");
+        assert!(matches!(&r.nodes[0].kind, NodeKind::Trojan { tls, .. } if tls.alpn == ["h2"]));
+    }
 
     #[test]
     fn parses_and_ignores_rest() {

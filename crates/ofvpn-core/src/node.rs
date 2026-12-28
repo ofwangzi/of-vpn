@@ -1,5 +1,6 @@
 //! Parsed proxy node model (protocol-level, independent of sing-box JSON).
 
+use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -133,7 +134,42 @@ pub enum Transport {
     },
 }
 
+/// Node fields store bare IPs. A colon is only valid as part of an IPv6 literal,
+/// never as a second port embedded in the host.
+pub(crate) fn parse_server(host: &str) -> Result<String> {
+    if host.contains(['[', ']', ':']) {
+        let ip = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+        return ip
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.to_string())
+            .map_err(|_| Error::Parse("invalid IPv6 server".into()));
+    }
+    if host.is_empty()
+        || host.contains(['/', '\\', '@', '?', '#', '%'])
+        || host.contains(char::is_whitespace)
+        || host.contains(char::is_control)
+    {
+        return Err(Error::Parse("invalid server".into()));
+    }
+    Ok(host.to_string())
+}
+
+pub(crate) fn parse_port(raw: &str) -> Result<u16> {
+    raw.parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0 && !raw.starts_with('+'))
+        .ok_or_else(|| Error::Parse("invalid server port".into()))
+}
+
 impl Node {
+    pub fn endpoint(&self) -> String {
+        if self.server.contains(':') {
+            format!("[{}]:{}", self.server, self.port)
+        } else {
+            format!("{}:{}", self.server, self.port)
+        }
+    }
+
     /// Local bandwidth overrides follow the same endpoint within the same subscription.
     pub fn hy2_bandwidth_key(&self) -> Option<String> {
         if !matches!(&self.kind, NodeKind::Hysteria2 { .. }) {

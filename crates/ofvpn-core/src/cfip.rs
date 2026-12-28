@@ -98,9 +98,12 @@ pub fn in_ranges(ip: Ipv4Addr, ranges: &[Cidr4]) -> bool {
 /// Samples `n` distinct host addresses, weighted by range size, avoiding .0 and .255.
 pub fn sample_ips(ranges: &[Cidr4], n: usize, rng: &mut impl Rng) -> Vec<Ipv4Addr> {
     let total: u64 = ranges.iter().map(Cidr4::size).sum();
-    let mut out = Vec::with_capacity(n);
+    // Empty input has no random range. Even nonempty ranges cannot supply
+    // more distinct addresses than their combined size.
+    let n = n.min(usize::try_from(total).unwrap_or(usize::MAX));
+    let mut out = Vec::new();
     let mut guard = 0;
-    while out.len() < n && guard < n * 50 {
+    while out.len() < n && guard < n.saturating_mul(50) {
         guard += 1;
         let mut pick = rng.gen_range(0..total);
         let r = ranges
@@ -433,10 +436,28 @@ pub fn iter_expanded<'a>(
     ips: &'a [Ipv4Addr],
 ) -> impl Iterator<Item = (Cow<'a, Node>, Option<(u8, &'a str)>)> + 'a {
     let originals = nodes.iter().map(|n| (Cow::Borrowed(n), None));
-    let copies = nodes.iter().filter(|n| !ips.is_empty() && sel.is_cf(n)).flat_map(move |n| {
-        ips.iter().enumerate().map(move |(i, ip)| {
+    let original_names: std::collections::HashSet<_> =
+        nodes.iter().filter(|_| !ips.is_empty()).map(|n| n.name.as_str()).collect();
+    let copies = nodes
+        .iter()
+        .filter(|n| !ips.is_empty() && sel.is_cf(n))
+        .flat_map(move |n| ips.iter().enumerate().map(move |(i, ip)| (n, i, ip)))
+        .map(move |(n, i, ip)| {
             let mut c = n.clone();
             c.name = format!("{}-优选{}", n.name, i + 1);
+            // Distinct bases/indices produce distinct copy tags, but a subscription
+            // can already contain the generated name (including numbered variants).
+            if original_names.contains(c.name.as_str()) {
+                let base = c.name;
+                let mut suffix = 2;
+                loop {
+                    c.name = format!("{base} ({suffix})");
+                    if !original_names.contains(c.name.as_str()) {
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
             c.server = ip.to_string();
             if let NodeKind::Vless { security, transport, .. } = &mut c.kind {
                 if let VlessSecurity::Tls { sni, .. } = security {
@@ -447,8 +468,7 @@ pub fn iter_expanded<'a>(
                 }
             }
             (Cow::Owned(c), Some(((i + 1) as u8, n.name.as_str())))
-        })
-    });
+        });
     originals.chain(copies)
 }
 
@@ -491,6 +511,33 @@ mod tests {
         assert!(Cidr4::parse("104.16.0.1/13").is_none());
         assert!(Cidr4::parse("104.16.0.0/33").is_none());
         assert_eq!(Cidr4::parse("104.16.0.0/13").unwrap().size(), 1 << 19);
+    }
+
+    #[test]
+    fn sampling_empty_or_smaller_ranges_is_bounded() {
+        let mut rng = rand::thread_rng();
+        assert!(sample_ips(&[], 1, &mut rng).is_empty());
+        let ranges = parse_ranges("127.0.0.1/32").unwrap();
+        assert_eq!(sample_ips(&ranges, usize::MAX, &mut rng), [Ipv4Addr::LOCALHOST]);
+    }
+
+    #[test]
+    fn copy_names_avoid_existing_tags() {
+        let mut base = crate::subscription::parse_link("trojan://sample-pw@test-host:443#demo").unwrap();
+        base.kind = NodeKind::Vless {
+            uuid: "demo-id".into(),
+            flow: None,
+            security: VlessSecurity::Tls { sni: None, fingerprint: None, alpn: vec![], insecure: false },
+            transport: Transport::Grpc { service_name: "demo".into() },
+        };
+        let mut nodes = vec![base.clone()];
+        for name in ["demo-优选1", "demo-优选1 (2)"] {
+            nodes.push(Node { name: name.into(), ..base.clone() });
+        }
+        let copies = expand_indexed(&nodes, &CfSelection::Only(vec!["demo".into()]), &[Ipv4Addr::LOCALHOST]);
+        assert_eq!(copies[1].0.name, "demo-优选1");
+        assert_eq!(copies[3].0.name, "demo-优选1 (3)");
+        assert_eq!(copies[3].1, Some((1, "demo".into())));
     }
 
     #[test]

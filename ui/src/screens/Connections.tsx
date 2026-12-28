@@ -103,7 +103,7 @@ function Row({ c, onClose, onRule }: { c: UiConn; onClose: (id: string) => void;
     ? [intel.vendor, tr(`intel.basis.${intel.basisCode}` as DictKey), intel.mixedUse ? tr('intel.mixedUse') : ''].filter(Boolean).join(' · ')
     : undefined;
   return (
-    <div className="cv-row group grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto] items-center gap-3 border-t border-[var(--line)] py-2.5 first:border-t-0"
+    <div className="cv-row group grid grid-cols-1 items-center gap-3 border-t border-[var(--line)] py-2.5 first:border-t-0 min-[680px]:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto]"
       data-testid="conn-row" data-host={c.host}>
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -211,7 +211,7 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
           title={filtered.length ? tr('conns.activeCount', { shown: filtered.length, ofTotal: filtered.length !== list.length ? `/${list.length}` : '', bytes: fmtBytes(up + down) }) : tr('conns.activeTitle')}
           hint={filtered.length ? `${paused ? tr('conns.pausedPrefix') : tr('conns.autoRefreshPrefix')}↑ ${fmtBytes(up)} · ↓ ${fmtBytes(down)}` : tr('conns.emptyHint')}
           actions={
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <GlassSearchPill
                 value={q}
                 onChange={setQ}
