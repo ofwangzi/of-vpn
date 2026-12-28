@@ -18,6 +18,7 @@ data class SubscriptionImportResult(
     val nodes: List<MobileNodeSummary>,
     val rawNodesJson: String,
     val warnings: List<String>,
+    val policyGroups: List<PolicyGroup> = emptyList(),
 )
 
 /**
@@ -79,11 +80,29 @@ class SubscriptionClient(
             )
         }
         require(nodes.isNotEmpty()) { "No valid proxy lines found in subscription" }
+        val policyGroups = data["policyGroups"]?.jsonArray
+            ?.mapNotNull { elem ->
+                val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                PolicyGroup(
+                    id = id,
+                    name = obj["name"]?.jsonPrimitive?.contentOrNull ?: id,
+                    type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "fallback",
+                    members = obj["members"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        ?: emptyList(),
+                    sourceSubscription = obj["sourceSubscription"]?.jsonPrimitive?.contentOrNull,
+                    manualMember = obj["manualMember"]?.jsonPrimitive?.contentOrNull,
+                    failClosed = obj["failClosed"]?.jsonPrimitive?.booleanOrNull ?: false,
+                )
+            }
+            ?: emptyList()
         SubscriptionImportResult(
             format = format,
             nodes = nodes,
             rawNodesJson = rawNodesArray.toString(),
             warnings = warnings,
+            policyGroups = policyGroups,
         )
     }
 

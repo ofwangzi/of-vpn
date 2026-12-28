@@ -85,6 +85,7 @@ object OfVpnMobileBridge {
         selectedNode: String?,
         excludePackages: List<String>,
         perAppRules: List<PerAppSplitRule>,
+        policyGroups: List<PolicyGroup> = emptyList(),
         mtu: Int,
         ipv6: Boolean,
         nativeCompiler: (String) -> String = { req -> buildAndroidConfig(req) },
@@ -99,6 +100,7 @@ object OfVpnMobileBridge {
                 selectedNode = selectedNode,
                 excludePackages = excludePackages,
                 perAppRules = perAppRules,
+                policyGroups = policyGroups,
                 mtu = safeMtu,
                 ipv6 = ipv6,
             )
@@ -149,6 +151,7 @@ object OfVpnMobileBridge {
         selectedNode: String?,
         excludePackages: List<String>,
         perAppRules: List<PerAppSplitRule>,
+        policyGroups: List<PolicyGroup> = emptyList(),
         mtu: Int,
         ipv6: Boolean,
     ): String {
@@ -176,6 +179,19 @@ object OfVpnMobileBridge {
                         put("packageName", rule.packageName)
                         put("outbound", rule.outbound)
                         put("failClosed", rule.failClosed)
+                    })
+                }
+            })
+            put("policyGroups", buildJsonArray {
+                policyGroups.forEach { group ->
+                    add(buildJsonObject {
+                        put("id", group.id)
+                        put("name", group.name)
+                        put("type", group.type)
+                        put("members", buildJsonArray { group.members.forEach { add(JsonPrimitive(it)) } })
+                        group.sourceSubscription?.let { put("sourceSubscription", it) }
+                        group.manualMember?.let { put("manualMember", it) }
+                        put("failClosed", group.failClosed)
                     })
                 }
             })

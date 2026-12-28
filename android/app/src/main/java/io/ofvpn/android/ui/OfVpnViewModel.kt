@@ -7,6 +7,7 @@ import io.ofvpn.android.core.OfVpnMobileBridge
 import io.ofvpn.android.core.OfVpnStore
 import io.ofvpn.android.core.OfVpnUiState
 import io.ofvpn.android.core.PerAppSplitRule
+import io.ofvpn.android.core.PolicyGroup
 import io.ofvpn.android.core.RoutingMode
 import io.ofvpn.android.core.SubscriptionImportResult
 import io.ofvpn.android.core.SubscriptionSource
@@ -35,6 +36,7 @@ class OfVpnViewModel(
             selectedNodeName = saved.selectedNodeName,
             nodes = saved.nodes.ifEmpty { OfVpnUiState().nodes },
             rawNodesJson = saved.rawNodesJson,
+            policyGroups = saved.policyGroups,
             subscriptions = saved.subscriptions.ifEmpty { OfVpnUiState().subscriptions },
             perAppRules = saved.perAppRules,
             themePreference = saved.themePreference,
@@ -216,9 +218,11 @@ class OfVpnViewModel(
         val trimmedUrl = url.trim()
         val label = name.trim().ifEmpty { defaultName }
         updateAndPersist { current ->
-            val nextSubs = if (existingId != null && current.subscriptions.any { it.id == existingId }) {
+            val refreshing = existingId != null && current.subscriptions.any { it.id == existingId }
+            val sourceId = if (refreshing) existingId!! else "sub-${System.currentTimeMillis()}"
+            val nextSubs = if (refreshing) {
                 current.subscriptions.map { sub ->
-                    if (sub.id == existingId) {
+                    if (sub.id == sourceId) {
                         sub.copy(
                             name = label,
                             url = trimmedUrl,
@@ -232,7 +236,7 @@ class OfVpnViewModel(
             } else {
                 val filtered = current.subscriptions.filterNot { it.id == "default" && !current.hasRealSubscription }
                 filtered + SubscriptionSource(
-                    id = "sub-${System.currentTimeMillis()}",
+                    id = sourceId,
                     name = label,
                     url = trimmedUrl,
                     nodeCount = sanitizedNodes.size,
@@ -244,20 +248,49 @@ class OfVpnViewModel(
             } else {
                 sanitizedNodes.first().name
             }
+            // Android keeps a single active node list, so the latest import owns the policy groups.
+            val nextGroups = if (refreshing) {
+                mergeRefreshedPolicyGroups(current.policyGroups, result.policyGroups, sourceId)
+            } else {
+                result.policyGroups.map { it.copy(sourceSubscription = sourceId) }
+            }
             current.copy(
                 importingSubscription = false,
                 subscriptionError = null,
                 subscriptions = nextSubs,
                 nodes = sanitizedNodes,
                 rawNodesJson = result.rawNodesJson,
+                policyGroups = nextGroups,
                 selectedNodeName = nextSelected,
                 logs = (current.logs + VpnLogEntry(
                     nowTime(),
                     "INFO",
-                    "Synced subscription '$label': ${sanitizedNodes.size} lines (${result.format})",
+                    "Synced subscription '$label': ${sanitizedNodes.size} lines, ${nextGroups.size} policy groups (${result.format})",
                 )).takeLast(160),
             )
         }
+    }
+
+    /**
+     * Mirrors desktop merge_groups (ofvpn-client subscription_groups): refresh groups in place,
+     * keep the user's failClosed flag, and keep a strict fallback pin even when the upstream
+     * refresh temporarily omits that node, so fail-closed keeps rejecting instead of falling back.
+     */
+    private fun mergeRefreshedPolicyGroups(
+        previous: List<PolicyGroup>,
+        incoming: List<PolicyGroup>,
+        sourceId: String,
+    ): List<PolicyGroup> {
+        val owned = incoming.map { it.copy(sourceSubscription = sourceId) }
+        val merged = previous.mapNotNull { old ->
+            val new = owned.firstOrNull { it.id == old.id } ?: return@mapNotNull null
+            val pin = old.manualMember?.takeIf { m ->
+                new.type == "fallback" && (old.failClosed || new.members.contains(m))
+            }
+            new.copy(manualMember = pin, failClosed = old.failClosed)
+        }
+        val added = owned.filter { g -> merged.none { it.id == g.id } }
+        return merged + added
     }
 
     fun removeSubscription(id: String) {
@@ -265,6 +298,7 @@ class OfVpnViewModel(
             val remaining = current.subscriptions.filterNot { it.id == id }
             current.copy(
                 subscriptions = remaining,
+                policyGroups = current.policyGroups.filterNot { it.sourceSubscription == id },
                 logs = (current.logs + VpnLogEntry(nowTime(), "INFO", "Removed subscription: $id")).takeLast(160),
             )
         }
@@ -345,6 +379,7 @@ class OfVpnViewModel(
             selectedNode = s.activeNode?.name,
             excludePackages = s.excludePackages,
             perAppRules = s.perAppRules,
+            policyGroups = s.policyGroups,
             mtu = s.tunMtu,
             ipv6 = s.ipv6Enabled,
             nativeCompiler = nativeCompiler,

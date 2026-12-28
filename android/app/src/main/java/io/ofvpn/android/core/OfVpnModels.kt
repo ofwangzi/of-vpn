@@ -36,6 +36,21 @@ data class MobileNodeSummary(
     val latencyMs: Int? = null,
 )
 
+/**
+ * Clash proxy-groups imported by ofvpn-core (PolicyGroup, camelCase JSON).
+ * type is "fallback" (ordered selector) or "auto" (urltest).
+ */
+@Serializable
+data class PolicyGroup(
+    val id: String,
+    val name: String,
+    val type: String = "fallback",
+    val members: List<String> = emptyList(),
+    val sourceSubscription: String? = null,
+    val manualMember: String? = null,
+    val failClosed: Boolean = false,
+)
+
 @Serializable
 data class PerAppSplitRule(
     val packageName: String,
@@ -66,6 +81,7 @@ data class OfVpnUiState(
     val selectedNodeName: String = "日本 · 东京 01",
     val nodes: List<MobileNodeSummary> = DefaultDemoData.nodes,
     val rawNodesJson: String? = null,
+    val policyGroups: List<PolicyGroup> = emptyList(),
     val subscriptions: List<SubscriptionSource> = DefaultDemoData.subscriptions,
     val importingSubscription: Boolean = false,
     val subscriptionError: String? = null,

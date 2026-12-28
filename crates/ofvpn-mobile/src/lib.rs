@@ -8,7 +8,7 @@
 
 use ofvpn_core::geo;
 use ofvpn_core::node::Node;
-use ofvpn_core::rules::Routing;
+use ofvpn_core::rules::{PolicyGroup, Routing};
 use ofvpn_core::secrets::Secret;
 use ofvpn_core::singbox::{self, GenOptions};
 use ofvpn_core::subscription::{self, Format};
@@ -42,6 +42,9 @@ pub struct MobileSubscriptionResult {
     pub summaries: Vec<MobileNodeSummary>,
     pub warnings: Vec<String>,
     pub skipped: Vec<String>,
+    /// Clash `proxy-groups` parsed by `ofvpn-core` into policy groups (empty for link subscriptions).
+    #[serde(default)]
+    pub policy_groups: Vec<PolicyGroup>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +91,9 @@ pub struct AndroidConfigRequest {
     pub fakeip: bool,
     #[serde(default = "default_mtu")]
     pub tun_mtu: u32,
+    /// Imported Clash policy groups, compiled into sing-box outbounds by `ofvpn-core`.
+    #[serde(default)]
+    pub policy_groups: Vec<PolicyGroup>,
 }
 
 fn default_true() -> bool {
@@ -143,6 +149,7 @@ pub fn parse_subscription_body(body: &str) -> Result<MobileSubscriptionResult, S
         summaries,
         warnings: report.warnings,
         skipped: report.skipped,
+        policy_groups: report.groups,
     })
 }
 
@@ -173,6 +180,7 @@ pub fn generate_android_config(req: &AndroidConfigRequest) -> Result<AndroidConf
     // Align routing mode with desktop semantics.
     opts.routing = Routing {
         cn_direct: matches!(req.routing_mode, MobileRoutingMode::Rule),
+        groups: req.policy_groups.clone(),
         ..Default::default()
     };
 
@@ -452,7 +460,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    const SAMPLE_VLESS: &str = "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?encryption=none&security=tls&sni=example.com&type=tcp#%E6%97%A5%E6%9C%AC%20%E4%B8%9C%E4%BA%AC%2001";
+    pub(super) const SAMPLE_VLESS: &str = "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?encryption=none&security=tls&sni=example.com&type=tcp#%E6%97%A5%E6%9C%AC%20%E4%B8%9C%E4%BA%AC%2001";
 
     #[test]
     fn parses_subscription_and_attaches_geo() {
@@ -486,6 +494,7 @@ mod tests {
             per_app_rules: vec![],
             ipv6: true,
             fakeip: true,
+            policy_groups: Vec::new(),
             tun_mtu: 9000,
         };
 
@@ -518,6 +527,7 @@ mod tests {
             clash_listen: None,
             rules_dir: "/tmp/ofvpn-rules".into(),
             cache_file: None,
+            policy_groups: Vec::new(),
             tun_mtu: 9000,
             ipv6: false,
             fakeip: true,
@@ -567,6 +577,7 @@ mod tests {
             per_app_rules: vec![],
             ipv6: false,
             fakeip: true,
+            policy_groups: Vec::new(),
             tun_mtu: 1500,
         };
         let out = generate_android_config(&req).expect("generate direct config");
@@ -619,6 +630,7 @@ mod tests {
             per_app_rules: vec![],
             ipv6: false,
             fakeip: true,
+            policy_groups: Vec::new(),
             tun_mtu: 99999,
         };
         let out = generate_android_config(&req).expect("generate config");
@@ -654,6 +666,7 @@ mod tests {
             }],
             ipv6: false,
             fakeip: true,
+            policy_groups: Vec::new(),
             tun_mtu: 1200,
         };
         let out = generate_android_config(&req).expect("generate config");
@@ -669,5 +682,108 @@ mod tests {
             r.get("action") == Some(&json!("reject"))
                 && r.get("package_name") == Some(&json!(["com.example.soft"]))
         }));
+    }
+}
+
+#[cfg(test)]
+mod clash_group_tests {
+    use super::*;
+
+    const SAMPLE_CLASH_GROUPS: &str = r#"proxies:
+  - { name: hk-node-1, type: trojan, server: 198.51.100.21, port: 443, password: demo-pw }
+  - { name: hk-node-2, type: trojan, server: 198.51.100.22, port: 443, password: demo-pw }
+  - { name: sg-node, type: trojan, server: 198.51.100.23, port: 443, password: demo-pw }
+proxy-groups:
+  - { name: HK Fallback, type: fallback, proxies: [hk-node-1, hk-node-2] }
+  - { name: Auto Pick, type: url-test, proxies: [sg-node, hk-node-1] }
+"#;
+
+    fn request(nodes: Vec<Node>, groups: Vec<PolicyGroup>) -> AndroidConfigRequest {
+        AndroidConfigRequest {
+            nodes,
+            rules_dir: "/data/user/0/io.ofvpn.android/files/rules".into(),
+            cache_file: None,
+            clash_listen: None,
+            clash_secret: "ofvpn-mobile-test-clash-secret01".into(),
+            routing_mode: MobileRoutingMode::Rule,
+            selected_node: None,
+            pinned_ips: BTreeMap::new(),
+            exclude_packages: vec![],
+            include_packages: vec![],
+            per_app_rules: vec![],
+            ipv6: false,
+            fakeip: true,
+            policy_groups: groups,
+            tun_mtu: 9000,
+        }
+    }
+
+    #[test]
+    fn clash_proxy_groups_are_exposed_in_subscription_result() {
+        let parsed = parse_subscription_body(SAMPLE_CLASH_GROUPS).expect("parse clash");
+        assert_eq!(parsed.format, "clash");
+        assert_eq!(parsed.nodes.len(), 3);
+        let names: Vec<_> = parsed.policy_groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["HK Fallback", "Auto Pick"]);
+        assert_eq!(parsed.policy_groups[0].members, ["hk-node-1", "hk-node-2"]);
+        assert_eq!(parsed.policy_groups[0].kind, ofvpn_core::rules::GroupKind::Fallback);
+        assert_eq!(parsed.policy_groups[1].kind, ofvpn_core::rules::GroupKind::Auto);
+
+        let envelope: Value = serde_json::from_str(&parse_subscription_json(SAMPLE_CLASH_GROUPS)).unwrap();
+        let groups = envelope["data"]["policyGroups"].as_array().expect("policyGroups array");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["type"], json!("fallback"));
+        assert_eq!(groups[0]["failClosed"], json!(false));
+        assert!(groups[0]["id"].as_str().unwrap().starts_with("clash-"));
+    }
+
+    #[test]
+    fn link_subscription_has_no_policy_groups() {
+        let parsed = parse_subscription_body(super::tests::SAMPLE_VLESS).expect("parse vless");
+        assert!(parsed.policy_groups.is_empty());
+    }
+
+    #[test]
+    fn imported_policy_groups_compile_into_android_outbounds() {
+        let parsed = parse_subscription_body(SAMPLE_CLASH_GROUPS).expect("parse clash");
+        let groups = parsed.policy_groups.clone();
+        let out = generate_android_config(&request(parsed.nodes, groups.clone())).expect("generate");
+        let outbounds = out.config["outbounds"].as_array().unwrap();
+        let fallback_tag = format!("group-{}", groups[0].id);
+        let auto_tag = format!("group-{}", groups[1].id);
+        let fb = outbounds.iter().find(|o| o["tag"] == json!(fallback_tag)).expect("fallback group outbound");
+        assert_eq!(fb["type"], json!("selector"));
+        assert_eq!(fb["outbounds"], json!(["hk-node-1", "hk-node-2"]));
+        let auto = outbounds.iter().find(|o| o["tag"] == json!(auto_tag)).expect("auto group outbound");
+        assert_eq!(auto["type"], json!("urltest"));
+    }
+
+    #[test]
+    fn fail_closed_group_with_missing_pinned_member_keeps_only_pin_semantics() {
+        let parsed = parse_subscription_body(SAMPLE_CLASH_GROUPS).expect("parse clash");
+        let mut groups = parsed.policy_groups.clone();
+        // Simulate a refresh that dropped the pinned node while the user kept a strict pin.
+        groups[0].fail_closed = true;
+        groups[0].manual_member = Some("hk-node-2".into());
+        groups[0].members = vec!["hk-node-1".into()];
+        let nodes: Vec<Node> = parsed.nodes.into_iter().filter(|n| n.name != "hk-node-2").collect();
+        let out = generate_android_config(&request(nodes, groups.clone())).expect("generate");
+        let tag = format!("group-{}", groups[0].id);
+        let outbounds = out.config["outbounds"].as_array().unwrap();
+        let fb = outbounds.iter().find(|o| o["tag"] == json!(tag));
+        // A strict pin must never silently fall back to another member.
+        if let Some(fb) = fb {
+            let members = fb["outbounds"].as_array().cloned().unwrap_or_default();
+            assert!(!members.contains(&json!("hk-node-1")), "strict pin fell back: {fb}");
+        }
+    }
+
+    #[test]
+    fn request_json_without_policy_groups_still_deserializes() {
+        let parsed = parse_subscription_body(super::tests::SAMPLE_VLESS).unwrap();
+        let mut v = serde_json::to_value(request(parsed.nodes, vec![])).unwrap();
+        v.as_object_mut().unwrap().remove("policyGroups");
+        let env: Value = serde_json::from_str(&build_android_config_json(&v.to_string())).unwrap();
+        assert_eq!(env["ok"], json!(true), "{env}");
     }
 }
