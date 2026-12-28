@@ -80,9 +80,15 @@ impl Default for UiUpdateState {
 pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
     let clean = s.trim().strip_prefix('v').unwrap_or(s.trim());
     let mut parts = clean.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
+    let parse_part = |part: &str| -> Option<u64> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let major = parse_part(parts.next()?)?;
+    let minor = parse_part(parts.next()?)?;
+    let patch = parse_part(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -104,7 +110,11 @@ pub fn canonical_payload(version: &str, sha256: &str, size: u64) -> String {
 
 /// 校验更新清单与安装包下载地址是否安全合法：生产环境仅允许 `https://`，测试允许回环 `http://`。
 pub fn validate_download_url(raw: &str, allow_http_loopback: bool) -> Result<(), String> {
-    let parsed = url::Url::parse(raw.trim()).map_err(|_| "invalid update URL".to_string())?;
+    if raw.chars().any(char::is_control) {
+        return Err("invalid update URL".into());
+    }
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| "invalid update URL".to_string())?;
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if allow_http_loopback => {
@@ -125,7 +135,7 @@ pub fn verify_manifest_signature(
     pubkey_hex: &str,
     allow_http_loopback: bool,
 ) -> Result<(), String> {
-    if parse_semver(&manifest.version).is_none() {
+    if manifest.version != manifest.version.trim() || parse_semver(&manifest.version).is_none() {
         return Err("invalid manifest version".into());
     }
     if manifest.size == 0 || manifest.size > MAX_INSTALLER_BYTES {
@@ -179,6 +189,9 @@ fn get_checked(
             }
             current = next;
             continue;
+        }
+        if resp.status() != 200 {
+            return Err(format!("unexpected HTTP status {}", resp.status()));
         }
         return Ok(resp);
     }
@@ -285,7 +298,9 @@ pub fn installer_arch() -> &'static str {
 }
 
 pub fn installer_filename(version: &str) -> String {
-    format!("ofVPN_{version}_{}-setup.exe", installer_arch())
+    let clean = version.trim();
+    let clean = clean.strip_prefix('v').unwrap_or(clean);
+    format!("ofVPN_{clean}_{}-setup.exe", installer_arch())
 }
 
 /// 下载并校验安装包；若本地已存在同版本且摘要完全匹配的包则直接复用。
@@ -432,7 +447,7 @@ fn cleanup_old_files(dir: &Path, keep_name: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for ent in entries.flatten() {
         let name = ent.file_name();
-        if name.to_string_lossy() != keep_name && ent.path().is_file() {
+        if name.to_string_lossy() != keep_name && ent.file_type().is_ok_and(|t| t.is_file()) {
             let _ = std::fs::remove_file(ent.path());
         }
     }
@@ -471,7 +486,35 @@ mod tests {
         assert!(!is_newer("0.4.3", "0.4.3"));
         assert!(!is_newer("0.4.2", "0.4.3"));
         assert!(!is_newer("0.4.4-rc1", "0.4.3"));
+        assert!(!is_newer("+0.4.4", "0.4.3"));
+        assert!(!is_newer("0.+4.4", "0.4.3"));
         assert!(!is_newer("invalid", "0.4.3"));
+    }
+
+    #[test]
+    fn url_control_chars_padded_version_and_non_200_responses_are_rejected() {
+        use std::io::{Read as _, Write as _};
+        assert!(validate_download_url("https://example.com/a\r\nb", false).is_err());
+        assert_eq!(installer_filename(" v1.2.3 "), format!("ofVPN_1.2.3_{}-setup.exe", installer_arch()));
+
+        let body = b"installer";
+        let (mut manifest, pub_hex) = test_sign([3u8; 32], "0.6.1", body, "https://example.com/setup.exe");
+        manifest.version = " 0.6.1 ".into();
+        assert!(verify_manifest_signature(&manifest, &pub_hex, false).is_err());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = write!(s, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).redirects(0).build();
+        let err = get_checked(&agent, &format!("http://{addr}/latest.json"), true).unwrap_err();
+        assert!(err.contains("204"), "unexpected error: {err}");
+        let _ = srv.join();
     }
 
     #[test]

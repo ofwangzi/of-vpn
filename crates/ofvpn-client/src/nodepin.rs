@@ -78,11 +78,17 @@ fn unusable(ip: &IpAddr) -> bool {
                 || a.is_multicast()
                 || (o[0] == 198 && (o[1] & 0xfe) == 18)
                 || o[0] == 0
+                || o[0] >= 240
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
         }
         IpAddr::V6(a) => {
             let s = a.segments();
-            a.is_unspecified() || a.is_loopback() || a.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+            a.is_unspecified()
+                || a.is_loopback()
+                || a.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || a.to_ipv4_mapped().is_some_and(|v4| unusable(&IpAddr::V4(v4)))
         }
     }
 }
@@ -120,6 +126,9 @@ fn skip_name(m: &[u8], mut i: usize) -> Option<usize> {
             m.get(i + 1)?;
             return Some(i + 2);
         }
+        if l & 0xc0 != 0 {
+            return None;
+        }
         i += 1 + l;
     }
     None
@@ -140,9 +149,13 @@ pub fn parse_answer(m: &[u8], qtype: u16) -> Option<IpAddr> {
         i = skip_name(m, i)?;
         let h = m.get(i..i + 10)?;
         let ty = u16::from_be_bytes([h[0], h[1]]);
+        let cls = u16::from_be_bytes([h[2], h[3]]);
         let len = u16::from_be_bytes([h[8], h[9]]) as usize;
         let data = m.get(i + 10..i + 10 + len)?;
         i += 10 + len;
+        if cls != 1 {
+            continue;
+        }
         let ip = match (ty, len) {
             (1, 4) if qtype == 1 => IpAddr::from(<[u8; 4]>::try_from(data).ok()?),
             (28, 16) if qtype == 28 => IpAddr::from(<[u8; 16]>::try_from(data).ok()?),
@@ -298,9 +311,9 @@ pub fn merge(pins: &Pins, hosts: &[String], fresh: &BTreeMap<String, IpAddr>, no
         .collect()
 }
 
-/// Pins usable for generation (every pin; unpinned names are left out of the config).
+/// Pins usable for generation (every valid pin; unpinned or sinkhole names are left out of the config).
 pub fn usable(pins: &Pins) -> BTreeMap<String, IpAddr> {
-    pins.iter().map(|(h, p)| (h.clone(), p.ip)).collect()
+    pins.iter().filter(|(_, p)| !unusable(&p.ip)).map(|(h, p)| (h.clone(), p.ip)).collect()
 }
 
 #[cfg(test)]
@@ -338,9 +351,29 @@ mod tests {
         assert_eq!(parse_answer(b"garbage", 1), None);
         assert_eq!(parse_answer(&m[..m.len() - 2], 1), None, "truncated message");
         // sinkhole / poisoned / fake-IP answers are never pinned
-        for bad in [[0, 0, 0, 0], [127, 0, 0, 1], [10, 1, 2, 3], [192, 168, 1, 1], [198, 18, 0, 5], [100, 64, 1, 1]] {
+        for bad in [[0, 0, 0, 0], [127, 0, 0, 1], [10, 1, 2, 3], [192, 168, 1, 1], [198, 18, 0, 5], [100, 64, 1, 1], [240, 0, 0, 1]] {
             assert_eq!(parse_answer(&response(1, &[(1, bad.to_vec())], 0), 1), None, "{bad:?}");
         }
+        // IPv4-mapped IPv6 sinkholes / fake-IPs must also be rejected
+        for bad_v6 in ["::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:198.18.0.5", "::ffff:192.168.1.1", "::ffff:0.0.0.0"] {
+            let octets = bad_v6.parse::<std::net::Ipv6Addr>().unwrap().octets().to_vec();
+            assert_eq!(parse_answer(&response(28, &[(28, octets)], 0), 28), None, "{bad_v6}");
+        }
+        // Reserved DNS label bits (0x40 / 0x80) and non-IN class must be rejected
+        let mut bad_label = response(1, &[(1, vec![203, 0, 113, 9])], 0);
+        bad_label[12] = 0x41;
+        assert_eq!(parse_answer(&bad_label, 1), None);
+        let mut bad_class = response(1, &[(1, vec![203, 0, 113, 9])], 0);
+        let ans_class_off = bad_class.len() - 12;
+        bad_class[ans_class_off] = 0;
+        bad_class[ans_class_off + 1] = 3; // CHAOS
+        assert_eq!(parse_answer(&bad_class, 1), None);
+        // usable() also filters out any unusable IP from persisted pins
+        let mut pins = Pins::new();
+        pins.insert("bad.example".into(), Pin { ip: "::ffff:127.0.0.1".parse().unwrap(), at: 1, via: PinVia::Foreign });
+        pins.insert("ok.example".into(), Pin { ip: "198.51.100.7".parse().unwrap(), at: 1, via: PinVia::Foreign });
+        assert_eq!(usable(&pins).len(), 1);
+        assert!(usable(&pins).contains_key("ok.example"));
     }
 
     #[test]

@@ -638,7 +638,7 @@ fn check_one(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, probe_port: u
     match cage.pinned_ip.map(|p| p.to_string()) {
         None => {
             // 首次通过：把实测出口钉成唯一允许的出口，然后再开门。
-            if !pin(me, gen, &cage.id, &ip) {
+            if !pin(me, gen, &cage.id, &cage.egress, &ip) {
                 return;
             }
             open(me, gen, clash, &cage, &egress, &ip);
@@ -699,8 +699,8 @@ pub(super) fn reseal(me: &Ctl, clash: &ClashClient, id: &str) {
     record(me, gen, id, runtime(STATE_BLOCKED, REASON_NONE, None, None));
 }
 
-/// 记录首次实测到的出口 IP。返回 false = 纪元已变或这个 IP 读不出来，调用方应停止开门。
-fn pin(me: &Ctl, gen: u64, id: &str, ip: &str) -> bool {
+/// 记录首次实测到的出口 IP。返回 false = 纪元已变、笼配置已并发变更或这个 IP 读不出来，调用方应停止开门。
+pub(super) fn pin(me: &Ctl, gen: u64, id: &str, expected_egress: &cage::CageEgress, ip: &str) -> bool {
     let Ok(addr) = ip.parse::<IpAddr>() else { return false };
     let saved = {
         let mut g = me.lock();
@@ -708,7 +708,7 @@ fn pin(me: &Ctl, gen: u64, id: &str, ip: &str) -> bool {
             return false;
         }
         match g.settings.cages.iter_mut().find(|c| c.id == id) {
-            Some(c) if c.pinned_ip.is_none() => {
+            Some(c) if c.enabled && c.egress == *expected_egress && c.pinned_ip.is_none() => {
                 c.pinned_ip = Some(addr);
                 true
             }
@@ -720,7 +720,7 @@ fn pin(me: &Ctl, gen: u64, id: &str, ip: &str) -> bool {
         me.persist_settings();
         me.toast("已钉定出口 IP", Some(format!("{id} → {ip}")), "ok");
     }
-    true
+    saved
 }
 
 fn runtime(state: &str, reason_code: &str, exit_ip: Option<String>, egress: Option<String>) -> CageRuntime {
@@ -785,6 +785,9 @@ pub struct Launched {
 /// 与本应用"零 shell 权限"的边界相悖。命令行应用由 UI 生成代理环境变量命令、用户自己粘贴到
 /// 终端执行（见 `Cages.tsx`）——但那只能用在没开进程绑定的笼上。
 pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Launched, String> {
+    if !cage::valid_id(id) {
+        return Err("隔离环境编号无效".into());
+    }
     let (port, connected, bound) = {
         let g = me.lock();
         let cage = g.settings.cages.iter().find(|c| c.id == id && c.enabled).ok_or("此隔离环境不存在或未启用")?;
@@ -865,7 +868,7 @@ fn https_url(raw: &str) -> Option<String> {
         return None;
     }
     let parsed = url::Url::parse(raw).ok()?;
-    (parsed.scheme() == "https" && parsed.host_str().is_some()).then(|| raw.to_owned())
+    (parsed.scheme() == "https" && parsed.host_str().is_some()).then(|| parsed.as_str().to_owned())
 }
 
 fn browser_exe(which: &str) -> Result<std::path::PathBuf, String> {
@@ -905,6 +908,14 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn https_url_normalizes_whitespace_and_rejects_control_or_non_https() {
+        assert_eq!(https_url("  https://example.com/path "), Some("https://example.com/path".into()));
+        assert_eq!(https_url("http://example.com"), None);
+        assert_eq!(https_url("https://example.com/\n--flag"), None);
+        assert_eq!(https_url("--evil-flag"), None);
     }
 
     #[test]

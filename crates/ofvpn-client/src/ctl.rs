@@ -2759,6 +2759,8 @@ impl Ctl {
             s.clipboard_seen = None;
             s.last_connected_line = None;
             s.last_update_check_at = None;
+            s.cage_ports.clear();
+            s.cage_probe_port = None;
             s
         };
         let mut secrets = backup::BackupSecrets::default();
@@ -2766,17 +2768,17 @@ impl Ctl {
             for m in &settings.sources {
                 // an inline source *is* its body: without it there is nothing to restore
                 if m.origin == "inline" {
-                    if let Ok(Some(b)) = self.secrets.big.get(&key_body(&m.id)) {
+                    if let Some(b) = self.secrets.big.get(&key_body(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
                         secrets.bodies.insert(m.id.clone(), b.expose().to_string());
                     }
-                } else if let Ok(Some(u)) = self.secrets.small.get(&key_url(&m.id)) {
+                } else if let Some(u) = self.secrets.small.get(&key_url(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
                     secrets.urls.insert(m.id.clone(), u.expose().to_string());
                 }
             }
-            if let Ok(Some(k)) = self.secrets.small.get(keys::UPLOAD_KEY) {
+            if let Some(k) = self.secrets.small.get(keys::UPLOAD_KEY).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
                 secrets.upload_key = Some(k.expose().to_string());
             }
-            if let Ok(Some(p)) = self.secrets.small.get(keys::ISP_PASSWORD) {
+            if let Some(p) = self.secrets.small.get(keys::ISP_PASSWORD).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
                 secrets.isp_password = Some(p.expose().to_string());
             }
         }
@@ -2867,6 +2869,14 @@ impl Ctl {
             g.settings = s;
             g.isp_has_password = has_isp_password;
             g.has_upload_key = has_upload_key;
+            g.delays.clear();
+            g.node_delays.clear();
+            g.reset_group_runtime();
+            g.link_offer = None;
+            g.dns_fallback_offer = None;
+            g.preview_cache = None;
+            g.cage_runtime.clear();
+            g.cage_telemetry.clear();
         }
         // no network: re-parse whatever bodies the backup did carry, so the line list is there
         // immediately instead of after a manual refresh
@@ -6114,7 +6124,20 @@ fn match_sensitive_kv(raw: &str, i: usize) -> Option<(usize, usize)> {
         }
         after
     } else {
-        const KEYS: &[&str] = &["upload_key", "uploadkey", "password", "passwd", "token", "secret"];
+        const KEYS: &[&str] = &[
+            "authorization",
+            "x-api-key",
+            "private_key",
+            "privatekey",
+            "upload_key",
+            "uploadkey",
+            "api_key",
+            "apikey",
+            "password",
+            "passwd",
+            "token",
+            "secret",
+        ];
         let key = KEYS
             .iter()
             .find(|k| bytes.len() >= k.len() && bytes[..k.len()].eq_ignore_ascii_case(k.as_bytes()))?;
@@ -6137,7 +6160,19 @@ fn match_sensitive_kv(raw: &str, i: usize) -> Option<(usize, usize)> {
         } else {
             return None;
         }
-        skip_hspace(cur)
+        cur = skip_hspace(cur);
+        if *key == "authorization" {
+            for scheme in [b"bearer".as_slice(), b"basic".as_slice()] {
+                if bytes.len() > cur + scheme.len()
+                    && bytes[cur..cur + scheme.len()].eq_ignore_ascii_case(scheme)
+                    && matches!(bytes[cur + scheme.len()], b' ' | b'\t')
+                {
+                    cur = skip_hspace(cur + scheme.len());
+                    break;
+                }
+            }
+        }
+        cur
     };
 
     if pos >= bytes.len() {
@@ -6188,7 +6223,14 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
         ("hy2://", true),
         ("tuic://", true),
         ("anytls://", true),
+        ("shadowsocks://", true),
+        ("wireguard://", true),
+        ("wg://", true),
+        ("ssr://", true),
+        ("socks5h://", true),
         ("socks5://", true),
+        ("socks4a://", true),
+        ("socks4://", true),
         ("socks://", true),
         ("clash://", true),
         ("ofvpn://", true),
@@ -6197,7 +6239,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
     ];
     while i < b.len() {
         let rest = &raw[i..];
-        let lower_prefix: String = rest.chars().take(12).collect::<String>().to_ascii_lowercase();
+        let lower_prefix: String = rest.chars().take(16).collect::<String>().to_ascii_lowercase();
         if let Some(&(sch, proxy_uri)) = schemes.iter().find(|(s, _)| lower_prefix.starts_with(s)) {
             let end = rest
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ','))
