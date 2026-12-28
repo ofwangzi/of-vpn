@@ -169,7 +169,8 @@ const GENERIC_TLDS: &[&str] = &[
 /// ofVPN's own executables (lower case): never subject to user rules.
 pub const RESERVED_PROCESSES: &[&str] = &["sing-box.exe", "ofvpn.exe", "ofvpn-app.exe", "ofvpn-service.exe"];
 
-/// An address prefix, normalized to its network address.
+/// An address prefix, normalized to its network address. Prefixes within the
+/// IPv4-mapped IPv6 block use the equivalent IPv4 address and prefix length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cidr {
     pub addr: IpAddr,
@@ -189,38 +190,47 @@ impl Cidr {
             Some(_) => return None,
             None => max,
         };
-        if prefix > max {
-            return None;
-        }
-        let addr = match addr {
-            IpAddr::V4(a) => {
+        Cidr { addr, prefix }.normalized()
+    }
+
+    // The fields are public, so callers can also supply an unmasked or invalid prefix.
+    fn normalized(self) -> Option<Self> {
+        let prefix = self.prefix;
+        let addr = match self.addr {
+            IpAddr::V4(a) if prefix <= 32 => {
                 let m = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
                 IpAddr::V4(Ipv4Addr::from(u32::from(a) & m))
             }
-            IpAddr::V6(a) => {
+            IpAddr::V6(a) if prefix <= 128 => {
+                // Only prefixes wholly inside ::ffff:0:0/96 are aliases of IPv4 networks.
+                if let (Some(v4), Some(prefix)) = (a.to_ipv4_mapped(), prefix.checked_sub(96)) {
+                    return Cidr { addr: v4.into(), prefix }.normalized();
+                }
                 let m = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
                 IpAddr::V6(Ipv6Addr::from(u128::from(a) & m))
             }
+            _ => return None,
         };
         Some(Cidr { addr, prefix })
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip) {
-            (IpAddr::V4(n), IpAddr::V4(a)) => {
-                let m = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
-                u32::from(a) & m == u32::from(n)
-            }
-            (IpAddr::V6(n), IpAddr::V6(a)) => {
-                let m = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix) };
-                u128::from(a) & m == u128::from(n)
-            }
-            _ => false,
-        }
+        self.normalized().is_some_and(|net| net.covers(ip))
+    }
+
+    // Compare against an already normalized network.
+    fn covers(self, ip: IpAddr) -> bool {
+        let addr = if self.addr.is_ipv4() { ip.to_canonical() } else { ip };
+        (Cidr { addr, ..self }).normalized() == Some(self)
     }
 
     pub fn overlaps(&self, o: &Cidr) -> bool {
-        self.contains(o.addr) || o.contains(self.addr)
+        let (Some(a), Some(b)) = (self.normalized(), o.normalized()) else { return false };
+        if a.prefix <= b.prefix {
+            a.covers(b.addr)
+        } else {
+            b.covers(a.addr)
+        }
     }
 }
 
@@ -243,19 +253,26 @@ impl Cidr {
 /// speed-test bypass off public DNS ranges.
 pub fn subtract(nets: &[Cidr], minus: &[Cidr]) -> Vec<Cidr> {
     fn go(n: Cidr, minus: &[Cidr], out: &mut Vec<Cidr>) {
-        let hits: Vec<Cidr> = minus.iter().copied().filter(|m| m.overlaps(&n)).collect();
+        let Some(norm) = n.normalized() else { return };
+        // Splitting an IPv6 prefix down to ::ffff:0:0/96 crosses into the IPv4-mapped block,
+        // which normalizes to IPv4 0.0.0.0/0; never leak an IPv4 CIDR out of an IPv6 subtraction.
+        if norm.addr.is_ipv4() != n.addr.is_ipv4() {
+            return;
+        }
+        let hits: Vec<Cidr> = minus.iter().copied().filter(|m| m.overlaps(&norm)).collect();
         if hits.is_empty() {
-            out.push(n);
-        } else if hits.iter().any(|m| m.prefix <= n.prefix) {
+            out.push(norm);
+        } else if hits.iter().any(|m| m.prefix <= norm.prefix) {
             // fully covered: drop
-        } else if let Some((a, b)) = n.halves() {
+        } else if let Some((a, b)) = norm.halves() {
             go(a, &hits, out);
             go(b, &hits, out);
         }
     }
     let mut out = Vec::new();
-    for n in nets {
-        go(*n, minus, &mut out);
+    let minus: Vec<_> = minus.iter().copied().filter_map(Cidr::normalized).collect();
+    for n in nets.iter().copied().filter_map(Cidr::normalized) {
+        go(n, &minus, &mut out);
     }
     out
 }
@@ -276,15 +293,31 @@ fn domain_matches(kind: RuleKind, v: &str, host: &str) -> bool {
     }
 }
 
+fn normalize_domain(kind: RuleKind, raw: &str) -> Result<String, String> {
+    let mut v = raw.trim();
+    if kind != RuleKind::DomainKeyword {
+        v = v.strip_suffix('.').unwrap_or(v);
+    }
+    if kind == RuleKind::DomainSuffix {
+        v = v.strip_prefix("*.").or_else(|| v.strip_prefix('.')).unwrap_or(v);
+    }
+    check_domain(v, kind == RuleKind::DomainKeyword)?;
+    Ok(v.to_ascii_lowercase())
+}
+
 /// Leak guard for anything routed `direct`. `None` = fine. Used for user rules and, through
 /// [`check_direct_matcher`], by `killswitch::audit` on generated configs.
 pub fn check_direct(kind: RuleKind, v: &str) -> Option<String> {
     match kind {
         RuleKind::IpCidr => {
-            let c = Cidr::parse(v)?;
+            let Some(c) = Cidr::parse(v) else { return Some("IP/CIDR 格式不对".into()) };
             let min = if c.addr.is_ipv4() { 8 } else { 16 };
             if c.prefix < min {
                 return Some(format!("{v} 范围太大（短于 /{min}），相当于全部直连"));
+            }
+            // A broader IPv6 network can cover the entire mapped block even after masking.
+            if c.addr.is_ipv6() && c.contains(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().into()) {
+                return Some(format!("{v} 范围太大，包含全部 IPv4 映射地址"));
             }
             if TUNNEL_INTERNAL_NETS.iter().filter_map(|n| Cidr::parse(n)).any(|n| n.overlaps(&c)) {
                 return Some(format!("{v} 与隧道内部地址（虚拟 IP / TUN）重叠"));
@@ -295,6 +328,11 @@ pub fn check_direct(kind: RuleKind, v: &str) -> Option<String> {
             None
         }
         RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword => {
+            let value = match normalize_domain(kind, v) {
+                Ok(value) => value,
+                Err(e) => return Some(e),
+            };
+            let v = value.as_str();
             if kind == RuleKind::DomainKeyword && v.chars().count() < 3 {
                 return Some("直连的关键词至少 3 个字符，太短会匹配几乎所有网站".into());
             }
@@ -307,10 +345,11 @@ pub fn check_direct(kind: RuleKind, v: &str) -> Option<String> {
             None
         }
         RuleKind::ProcessName | RuleKind::ProcessPath => {
-            let name = file_name_of(v).to_ascii_lowercase();
+            let file = file_name_of(v.trim());
+            let name = file.to_ascii_lowercase();
             DNS_PROCESSES
                 .contains(&name.as_str())
-                .then(|| format!("{} 负责系统或其他程序的 DNS，直连会让所有应用的 DNS 绕过隧道", file_name_of(v)))
+                .then(|| format!("{file} 负责系统或其他程序的 DNS，直连会让所有应用的 DNS 绕过隧道"))
         }
     }
 }
@@ -339,11 +378,10 @@ pub(crate) fn check_domain(v: &str, allow_partial: bool) -> Result<(), String> {
     if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
         return Err("域名里有不支持的字符（不要带 http://、路径、端口或 *）".into());
     }
-    if allow_partial {
-        return Ok(());
-    }
     if v.len() > MAX_VALUE
-        || v.split('.').any(|l| l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-'))
+        || v.contains("..")
+        || v.split('.')
+            .any(|l| l.len() > 63 || (!allow_partial && (l.is_empty() || l.starts_with('-') || l.ends_with('-'))))
     {
         return Err("域名格式不对".into());
     }
@@ -360,27 +398,14 @@ pub fn normalize(r: &UserRule) -> Result<UserRule, String> {
     if r.id.is_empty() || r.id.len() > 64 || !r.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err("规则 id 无效".into());
     }
-    r.note = r.note.trim().chars().take(100).collect();
+    r.note = r.note.trim_start().chars().take(100).collect();
+    r.note.truncate(r.note.trim_end().len());
     let raw = r.value.trim();
     if raw.chars().count() > MAX_VALUE + 7 {
         return Err("内容太长".into());
     }
     r.value = match r.kind {
-        RuleKind::Domain => {
-            let v = raw.trim_end_matches('.').to_ascii_lowercase();
-            check_domain(&v, false)?;
-            v
-        }
-        RuleKind::DomainSuffix => {
-            let v = raw.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-            check_domain(&v, false)?;
-            v
-        }
-        RuleKind::DomainKeyword => {
-            let v = raw.to_ascii_lowercase();
-            check_domain(&v, true)?;
-            v
-        }
+        RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword => normalize_domain(r.kind, raw)?,
         RuleKind::IpCidr => Cidr::parse(raw).ok_or("IP/CIDR 格式不对（例如 10.0.0.0/8 或 192.168.1.20）")?.to_string(),
         RuleKind::ProcessName => {
             if raw.is_empty() || raw.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
@@ -428,11 +453,11 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
     if routing.rules.len() > MAX_RULES {
         return Err(format!("规则最多 {MAX_RULES} 条"));
     }
-    let mut out = Vec::with_capacity(routing.rules.len());
-    let mut groups = Vec::with_capacity(routing.groups.len());
     if routing.groups.len() > MAX_GROUPS {
         return Err("策略组最多 32 个".into());
     }
+    let mut out = Vec::with_capacity(routing.rules.len());
+    let mut groups = Vec::with_capacity(routing.groups.len());
     for (i, g) in routing.groups.iter().enumerate() {
         if g.id.is_empty() || g.id.len() > 48 || !g.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return Err(format!("第 {} 个策略组：id 无效", i + 1));
@@ -616,6 +641,134 @@ mod tests {
     }
     use RuleAction::*;
     use RuleKind::*;
+
+    #[test]
+    fn cidr_family_and_prefix_boundaries() {
+        let net = |s| Cidr::parse(s).unwrap();
+        let v4 = net(" 192.0.2.7/0 ");
+        let v6 = net("2001:db8::7/0");
+        assert_eq!(v4.to_string(), "0.0.0.0/0");
+        assert_eq!(v6.to_string(), "::/0");
+        assert!(!v4.overlaps(&v6));
+        for (all, pair, host, other) in [
+            (v4, "192.0.2.7/31", "192.0.2.7/32", "192.0.2.6"),
+            (v6, "2001:db8::7/127", "2001:db8::7/128", "2001:db8::6"),
+        ] {
+            let (pair, host, other) = (net(pair), net(host), net(other));
+            assert!(all.contains(host.addr) && pair.contains(other.addr));
+            assert!(pair.overlaps(&host) && host.overlaps(&pair));
+            assert!(!host.overlaps(&other));
+            assert_eq!(subtract(&[pair], &[host]), [other]);
+            assert!(subtract(&[host], &[all]).is_empty());
+            assert_eq!(Cidr::parse(&host.addr.to_string()), Some(host));
+            let invalid = Cidr { prefix: host.prefix + 1, ..host };
+            assert!(!invalid.contains(host.addr));
+            assert!(!all.overlaps(&invalid));
+        }
+        for s in ["::/129", "::/-1", "::/+1", "::/256", "::/1/2", "192.0.2.1/", "192.0.2.1/ 8"] {
+            assert!(Cidr::parse(s).is_none(), "{s}");
+            assert!(check_direct_matcher("ip_cidr", s).is_some(), "{s}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_splits_into_disjoint_halves_and_subtracts_exactly() {
+        for literal in ["192.0.2.7", "2001:db8::7"] {
+            let host = Cidr::parse(literal).unwrap();
+            assert_eq!(host.halves(), None);
+            let all = Cidr::parse(&format!("{literal}/0")).unwrap();
+            let remainder = subtract(&[all], &[host]);
+            assert_eq!(remainder.len(), host.prefix as usize);
+            for prefix in 0..host.prefix {
+                let net = Cidr::parse(&format!("{literal}/{prefix}")).unwrap();
+                let (a, b) = net.halves().unwrap();
+                assert!(net.contains(a.addr) && net.contains(b.addr));
+                assert!(!a.overlaps(&b));
+                assert_ne!(a.contains(host.addr), b.contains(host.addr));
+                let sibling = if a.contains(host.addr) { b } else { a };
+                assert!(remainder.contains(&sibling));
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_ipv4_uses_the_same_network_and_direct_checks() {
+        let net = |s| Cidr::parse(s).unwrap();
+        for (mapped, plain) in [
+            ("::ffff:127.0.0.1", "127.0.0.1/32"),
+            ("::ffff:10.1.2.3/104", "10.0.0.0/8"),
+            ("::ffff:192.0.2.7/120", "192.0.2.0/24"),
+        ] {
+            assert_eq!(ok(IpCidr, mapped, Direct), plain);
+            assert!(net(plain).contains(mapped.split('/').next().unwrap().parse().unwrap()));
+            assert!(net(mapped).overlaps(&net(plain)));
+        }
+        assert_eq!(net("::ffff:0:0/96"), net("0.0.0.0/0"));
+        assert_ne!(net("::1"), net("0.0.0.1"));
+        assert_eq!(subtract(&[net("192.0.2.0/31")], &[net("::ffff:192.0.2.1/128")]), [net("192.0.2.0/32")]);
+        // Splitting ::fffe:0:0/95 around ::fffe:0:0/96 must never leak an IPv4 0.0.0.0/0 remainder.
+        let v6_split = subtract(&[net("::fffe:0:0/95")], &[net("::fffe:0:0/96")]);
+        assert!(v6_split.iter().all(|c| c.normalized() == Some(*c) && c.addr.is_ipv6()));
+        assert!(v6_split.iter().all(|c| !c.contains(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))));
+        for s in [
+            "::ffff:8.8.8.8",
+            "::ffff:101:101/128",
+            "::ffff:198.18.0.1/120",
+            "::ffff:172.19.0.2",
+            "::ffff:0:0/96",
+            "::fffe:0:0/95",
+        ] {
+            assert!(check_direct_matcher("ip_cidr", s).is_some(), "{s}");
+            assert!(normalize(&rule(IpCidr, s, Direct)).is_err(), "{s}");
+        }
+        let mut second = rule(IpCidr, "::ffff:192.0.2.8/120", Proxy);
+        second.id = "second".into();
+        let rules = vec![rule(IpCidr, "192.0.2.1/24", Proxy), second];
+        assert!(validate(&Routing { rules, ..Routing::default() }).unwrap_err().contains("重复"));
+    }
+
+    #[test]
+    fn domain_markers_and_direct_matchers_preserve_label_boundaries() {
+        for (kind, value) in [
+            (Domain, "demo.test.."),
+            (DomainSuffix, "..demo.test"),
+            (DomainSuffix, "*.*.demo.test"),
+            (DomainSuffix, "*..demo.test"),
+            (DomainKeyword, "demo..test"),
+        ] {
+            assert!(normalize(&rule(kind, value, Proxy)).is_err(), "{value}");
+        }
+        assert_eq!(ok(DomainKeyword, " .DeMo- ", Proxy), ".demo-");
+        assert!(normalize(&rule(DomainKeyword, &"x".repeat(MAX_VALUE + 1), Proxy)).is_err());
+        assert_eq!(ok(DomainSuffix, "NotDns.Google.", Direct), "notdns.google");
+        assert_eq!(ok(Domain, "Google.", Direct), "google");
+        for (key, value) in [
+            ("domain", " DNS.Google. "),
+            ("domain_suffix", "*.GOOGLE."),
+            ("domain_suffix", ".CoM"),
+            ("domain_keyword", "DNS.Goo"),
+        ] {
+            assert!(check_direct_matcher(key, value).is_some(), "{value}");
+        }
+    }
+
+    #[test]
+    fn normalization_is_stable_at_note_and_domain_length_limits() {
+        let label = "a".repeat(63);
+        let domain = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(domain.len(), MAX_VALUE);
+        let mut user = rule(DomainSuffix, &format!(" *.{domain}. "), Proxy);
+        user.note = format!("  {} tail ", "字".repeat(99));
+        let normalized = normalize(&user).unwrap();
+        assert_eq!(normalized.note, "字".repeat(99));
+        assert_eq!(normalized.value, domain);
+        assert_eq!(normalize(&normalized).unwrap(), normalized);
+        for kind in [Domain, DomainSuffix, DomainKeyword] {
+            assert!(normalize(&rule(kind, &format!("{domain}a"), Proxy)).is_err());
+            assert!(normalize(&rule(kind, &format!("{label}a.test"), Proxy)).is_err());
+        }
+        assert!(check_direct_matcher("process_name", "  SvcHost.Exe ").is_some());
+    }
 
     #[test]
     fn normalizes_values() {
@@ -808,6 +961,39 @@ mod tests {
         assert_eq!(group["manualMember"], "east");
         assert_eq!(group["members"], json!(["east"]));
         assert_eq!(serde_json::from_value::<Routing>(value).unwrap(), routing);
+    }
+
+    #[test]
+    fn strict_group_keeps_a_removed_pin_but_still_validates_members_and_targets() {
+        let mut routing: Routing = serde_json::from_value(json!({
+            "groups": [{
+                "id": "sample", "name": " sample-group ", "type": "fallback",
+                "sourceSubscription": "sample-source", "members": [" demo-node "],
+                "manualMember": " old-node ", "failClosed": true
+            }],
+            "rules": [{"id": "demo", "kind": "domain", "value": "demo.test", "action": "proxy", "group": "sample"}]
+        }))
+        .unwrap();
+        let normalized = validate(&routing).unwrap();
+        let group = &normalized.groups[0];
+        assert_eq!(group.name, "sample-group");
+        assert_eq!(group.source_subscription.as_deref(), Some("sample-source"));
+        assert_eq!(group.manual_member.as_deref(), Some("old-node"));
+        assert_eq!(group.members, ["demo-node"]);
+        assert_eq!(validate(&normalized).unwrap(), normalized);
+        for members in [vec![], vec![" "], vec!["demo-node", " demo-node "]] {
+            let mut invalid = routing.clone();
+            invalid.groups[0].members = members.into_iter().map(String::from).collect();
+            assert!(validate(&invalid).is_err());
+        }
+        routing.groups[0].fail_closed = false;
+        assert!(validate(&routing).is_err());
+        routing.groups[0].fail_closed = true;
+        routing.groups[0].kind = GroupKind::Auto;
+        assert!(validate(&routing).is_err());
+        routing.groups[0].manual_member = None;
+        routing.rules[0].group = Some("unknown".into());
+        assert!(validate(&routing).is_err());
     }
 
     #[test]
