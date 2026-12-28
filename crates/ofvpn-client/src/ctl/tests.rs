@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::sysproxy::ProxyBackend as _;
 
 mod clash_groups;
+mod e2e_060;
 
 #[derive(Default)]
 struct Sink {

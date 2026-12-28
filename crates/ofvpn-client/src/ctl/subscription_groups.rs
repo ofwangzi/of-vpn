@@ -132,7 +132,8 @@ fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> Ha
             removed.insert(old.id.clone(), old.fail_closed);
             return false;
         };
-        let pin = old.manual_member.take().filter(|m| new.kind == GroupKind::Fallback && new.members.contains(m));
+        // Preserve a strict pin even if the upstream refresh drops that node, so fail_closed rejects until restored or unpinned.
+        let pin = old.manual_member.take().filter(|m| new.kind == GroupKind::Fallback && (old.fail_closed || new.members.contains(m)));
         *old = PolicyGroup { manual_member: pin, fail_closed: old.fail_closed, ..new.clone() };
         true
     });
