@@ -88,10 +88,17 @@ pub fn install_service(install_dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats the HKCU Run command line, stripping any `\\?\` extended-length prefix.
+pub fn format_autostart_cmd(exe: &std::path::Path) -> String {
+    let raw = exe.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{clean}\" --tray")
+}
+
 /// HKCU Run key (per-user, no elevation).
 #[cfg(windows)]
 pub fn set_autostart(enable: bool) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let key = w(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -99,7 +106,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     unsafe {
         if enable {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = w(&format!("\"{}\" --tray", exe.display()));
+            let cmd = w(&format_autostart_cmd(&exe));
             let rc = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 key.as_ptr(),
@@ -112,7 +119,10 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
                 return Err(format!("autostart: {rc}"));
             }
         } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+            let rc = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                return Err(format!("autostart: {rc}"));
+            }
         }
     }
     Ok(())
@@ -688,5 +698,17 @@ mod tests {
         assert!(super::is_allowed_split_interface("公司 VPN", Some("公司 vpn")));
         assert!(!super::is_allowed_split_interface("Ethernet 2", Some("Ethernet")));
         assert!(!super::is_allowed_split_interface("Ethernet", None));
+    }
+
+    #[test]
+    fn autostart_cmd_quotes_path_and_strips_extended_prefix() {
+        assert_eq!(
+            super::format_autostart_cmd(std::path::Path::new(r"C:\Program Files\ofVPN\ofvpn.exe")),
+            r#""C:\Program Files\ofVPN\ofvpn.exe" --tray"#
+        );
+        assert_eq!(
+            super::format_autostart_cmd(std::path::Path::new(r"\\?\C:\Program Files\ofVPN\ofvpn.exe")),
+            r#""C:\Program Files\ofVPN\ofvpn.exe" --tray"#
+        );
     }
 }

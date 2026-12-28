@@ -154,6 +154,9 @@ fn local_now_ymdh_min_tz() -> Option<(u16, u16, u16, u32, f64)> {
         GetLocalTime(&mut st);
         let mut tzi = std::mem::zeroed::<TimeZoneInfo>();
         let id = GetTimeZoneInformation(&mut tzi);
+        if id == u32::MAX {
+            return None;
+        }
         let total_bias = tzi.bias + if id == 2 { tzi.daylight_bias } else { tzi.standard_bias };
         // Windows bias: UTC = local + bias (minutes), so offset_hours = -bias / 60
         let tz_hours = -(total_bias as f64) / 60.0;
@@ -184,7 +187,7 @@ fn sun_minutes(year: u16, month: u16, day: u16, lat: f64, lon: f64, tz_hours: f6
         + 0.000907 * (2.0 * gamma).sin()
         - 0.002697 * (3.0 * gamma).cos()
         + 0.00148 * (3.0 * gamma).sin();
-    let lat_rad = lat.to_radians();
+    let lat_rad = lat.clamp(-85.0, 85.0).to_radians();
     let zenith = 90.833_f64.to_radians();
     let cos_ha = (zenith.cos() / (lat_rad.cos() * decl.cos())) - lat_rad.tan() * decl.tan();
     let ha_deg = cos_ha.clamp(-1.0, 1.0).acos().to_degrees();
