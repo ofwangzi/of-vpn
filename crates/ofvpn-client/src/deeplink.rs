@@ -67,6 +67,7 @@ pub fn parse(arg: &str) -> Option<DeepLink> {
     }
     // `install-config?url=…` — the action is not interpreted, but a link without a query has no url
     let (_, query) = rest.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
     let mut url = None;
     let mut name = None;
     let mut own = false;
@@ -82,11 +83,11 @@ pub fn parse(arg: &str) -> Option<DeepLink> {
         }
     }
     let url = url?;
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    if url.len() > MAX_LINK || url.contains(|c: char| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    if url.len() > MAX_LINK || url.contains(|c: char| c.is_control()) {
+    let parsed = url::Url::parse(&url).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none_or(str::is_empty) {
         return None;
     }
     let name = name
@@ -222,5 +223,19 @@ mod tests {
         assert_eq!(host_of("https://[::1]/"), "[::1]");
         assert_eq!(host_of("https://u:p@[2001:DB8::1]:8443/api?q=1"), "[2001:db8::1]");
         assert_eq!(host_of("https://"), "这个链接");
+    }
+
+    #[test]
+    fn fragments_are_stripped_and_hostless_or_whitespace_urls_are_rejected() {
+        let l = parse("ofvpn://import?url=https%3A%2F%2Fa.example%2Fapi&own=1#section").unwrap();
+        assert_eq!(l.url, "https://a.example/api");
+        assert!(l.own, "trailing #fragment must not corrupt the last query parameter");
+
+        let l2 = parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fapi#top").unwrap();
+        assert_eq!(l2.url, "https://a.example/api");
+
+        assert!(parse("clash://install-config?url=https%3A%2F%2F").is_none(), "empty host must be rejected");
+        assert!(parse("clash://install-config?url=http%3A%2F%2F%3A80%2Fapi").is_none(), "missing host must be rejected");
+        assert!(parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fbad%20path").is_none(), "whitespace in url must be rejected");
     }
 }

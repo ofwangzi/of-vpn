@@ -15,6 +15,7 @@ use ofvpn_client::settings::IspSettings;
 use ofvpn_client::stats::Stats;
 use ofvpn_core::user_error::{self, UserError};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -576,6 +577,10 @@ fn clamp_tray_axis(pos: f64, origin: f64, monitor_size: f64, window_size: f64) -
     pos.clamp(near_edge, far_edge.max(near_edge))
 }
 
+fn should_prevent_close(label: &str) -> bool {
+    matches!(label, "main" | "tray")
+}
+
 fn paths(app: &AppHandle) -> Paths {
     let exe = std::env::current_exe().unwrap_or_default();
     let install_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -765,8 +770,15 @@ fn main() {
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "open" => show_main(app),
                     "quit" => {
-                        app.state::<Ctl>().shutdown();
-                        app.exit(0);
+                        static QUITTING: AtomicBool = AtomicBool::new(false);
+                        if !QUITTING.swap(true, Ordering::AcqRel) {
+                            let app = app.clone();
+                            let ctl = app.state::<Ctl>().inner().clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                ctl.shutdown();
+                                app.exit(0);
+                            });
+                        }
                     }
                     _ => {}
                 })
@@ -805,8 +817,8 @@ fn main() {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } if w.label() == "main" => {
                 chrome::on_main_resized(w);
             }
-            // closing the main window keeps the app (and the connection) in the tray
-            WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
+            // closing the main or tray window hides it instead of destroying the webview
+            WindowEvent::CloseRequested { api, .. } if should_prevent_close(w.label()) => {
                 api.prevent_close();
                 let _ = w.hide();
                 let _ = w.emit_to(w.label(), "visibility", false);
@@ -826,7 +838,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_tray_axis, select_tray_monitor_rect};
+    use super::{clamp_tray_axis, select_tray_monitor_rect, should_prevent_close};
 
     #[test]
     fn tray_monitor_selection_matches_secondary_and_negative_origin_displays() {
@@ -850,5 +862,12 @@ mod tests {
         assert_eq!(clamp_tray_axis(500.0, 0.0, 1080.0, 840.0), 232.0);
         assert_eq!(clamp_tray_axis(-100.0, 0.0, 1080.0, 840.0), 8.0);
         assert_eq!(clamp_tray_axis(100.0, 0.0, 1080.0, 840.0), 100.0);
+    }
+
+    #[test]
+    fn close_is_prevented_for_both_main_and_tray_windows() {
+        assert!(should_prevent_close("main"));
+        assert!(should_prevent_close("tray"));
+        assert!(!should_prevent_close("other"));
     }
 }

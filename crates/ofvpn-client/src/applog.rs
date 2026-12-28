@@ -36,7 +36,7 @@ struct FileLogger {
 
 impl FileLogger {
     fn open(path: &Path) -> std::io::Result<(File, u64)> {
-        if let Some(d) = path.parent() {
+        if let Some(d) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(d)?;
         }
         let f = OpenOptions::new().create(true).append(true).open(path)?;
@@ -73,13 +73,14 @@ impl log::Log for FileLogger {
             }
         }
         // Rotation is best effort: a full disk must not panic the app.
-        if self.written.load(Ordering::Relaxed) + line.len() as u64 > self.max {
+        if self.written.load(Ordering::Relaxed).saturating_add(line.len() as u64) > self.max {
             self.rotate(&mut g);
         }
         if let Some(f) = g.as_mut() {
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.flush();
-            self.written.fetch_add(line.len() as u64, Ordering::Relaxed);
+            if f.write_all(line.as_bytes()).is_ok() {
+                let _ = f.flush();
+                self.written.fetch_add(line.len() as u64, Ordering::Relaxed);
+            }
         }
     }
 
