@@ -199,3 +199,8 @@ footer.foot .legal{grid-column:1/-1;padding-top:22px;border-top:1px solid var(--
   summary{font-size:17px}
 }
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.js .reveal{transition:none;opacity:1;transform:none}.arch .pipe::before{animation:none}}
+@media (prefers-reduced-transparency: reduce){
+  .top.solid,.home .top{background:#0838d6;-webkit-backdrop-filter:none;backdrop-filter:none}
+  .sheet{background:#0624aa;-webkit-backdrop-filter:none;backdrop-filter:none}
+}
+@media (prefers-reduced-motion: reduce){.sheet,.top,.btn,.sheet a{transition:none}}
