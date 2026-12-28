@@ -431,3 +431,364 @@ fn e2e_060_large_subscription_unicode_and_high_rule_count_stress() {
     let plan = fwplan::plan_for(&first.config, std::path::Path::new("C:\\Program Files\\ofVPN\\sing-box.exe"));
     assert!(!plan.rules.is_empty());
 }
+
+/// Full 0.6.0 cross-crate E2E matrix:
+/// Clash imported proxy-groups + manual PolicyGroup + per-site fixed exit (failClosed true/false)
+/// + per-app cages (process-bound + unbound + probe) + DoH DNS + IPv4/IPv6 TUN routes
+///   -> sing-box config -> ofvpn-service validate_config (killswitch + policy) + fwplan + Marker round-trip.
+#[test]
+fn e2e_060_full_matrix_clash_groups_cages_doh_ipv6_service_and_fwplan() {
+    let dir = tmp("e2e-060-full-matrix");
+    let rules_dir = dir.join("install").join("rules");
+    let (mut ctl, _, _) = mk(&dir);
+
+    ctl.import("trojan://demo-pw@192.0.2.88:443#manual-sg", false, None).unwrap();
+    let clash_yaml = r#"proxies:
+  - {name: hk-strict-1, type: trojan, server: 192.0.2.41, port: 443, password: demo-pw}
+  - {name: jp-fast-1, type: trojan, server: 192.0.2.42, port: 443, password: demo-pw}
+  - {name: us-work-1, type: trojan, server: 192.0.2.43, port: 443, password: demo-pw}
+proxy-groups:
+  - name: hk-fixed
+    type: select
+    include-all: true
+    filter: "^hk-"
+  - name: jp-auto
+    type: url-test
+    include-all: true
+    filter: "^jp-"
+"#;
+    serve_sub(&mut ctl, clash_yaml);
+    ctl.import("https://sub.e2e.test/matrix.yaml", false, Some("Matrix Sub".into())).unwrap();
+
+    let mut r = validated_routing(&ctl);
+    let hk_id = r.groups.iter().find(|g| g.name == "hk-fixed").unwrap().id.clone();
+    r.groups.iter_mut().find(|g| g.id == hk_id).unwrap().fail_closed = true;
+    r.groups.push(rules::PolicyGroup {
+        id: "manual-flex".into(),
+        name: "Manual Flex".into(),
+        kind: GroupKind::Fallback,
+        members: vec!["manual-sg".into()],
+        manual_member: None,
+        source_subscription: None,
+        fail_closed: false,
+    });
+    r.rules = vec![
+        UserRule {
+            id: "site-strict".into(),
+            kind: RuleKind::Domain,
+            action: RuleAction::Proxy,
+            value: "bank.e2e.test".into(),
+            enabled: true,
+            group: Some(hk_id.clone()),
+            note: String::new(),
+        },
+        UserRule {
+            id: "site-flex".into(),
+            kind: RuleKind::DomainSuffix,
+            action: RuleAction::Proxy,
+            value: "flex.e2e.test".into(),
+            enabled: true,
+            group: Some("manual-flex".into()),
+            note: String::new(),
+        },
+        UserRule {
+            id: "direct-v4".into(),
+            kind: RuleKind::IpCidr,
+            action: RuleAction::Direct,
+            value: "198.51.100.0/24".into(),
+            enabled: true,
+            group: None,
+            note: String::new(),
+        },
+        UserRule {
+            id: "direct-v6".into(),
+            kind: RuleKind::IpCidr,
+            action: RuleAction::Direct,
+            value: "2001:db8:cafe::/48".into(),
+            enabled: true,
+            group: None,
+            note: String::new(),
+        },
+    ];
+
+    ctl.set_settings(&json!({
+        "routing": r,
+        "dns": {
+            "remote": "https://1.1.1.1/dns-query",
+            "cn": "https://223.5.5.5/dns-query"
+        },
+        "traffic": {
+            "ipv6": true,
+            "allowLan": false
+        },
+        "cages": [
+            {
+                "id": "claude",
+                "preset": "claude",
+                "enabled": true,
+                "egress": { "node": "us-work-1" },
+                "processBound": true
+            },
+            {
+                "id": "cursor",
+                "preset": "custom",
+                "enabled": true,
+                "egress": { "node": "jp-fast-1" },
+                "processBound": false
+            }
+        ]
+    }))
+    .unwrap();
+    ctl.select_group_member(&hk_id, "hk-strict-1").unwrap();
+
+    let built = ctl.build_config("127.0.0.1:19094").unwrap();
+    assert!(ofvpn_core::killswitch::audit_with(&built.config, false).is_empty());
+    validate_config(&built.config, &rules_dir, false).unwrap();
+
+    // Verify TUN has both IPv4 and IPv6 subnets and fwplan + guards cover every listener cleanly.
+    assert!(fwplan::has_tun(&built.config));
+    let tun_nets = fwplan::tun_nets(&built.config);
+    assert!(tun_nets.iter().any(|n| n.family() == fwplan::Family::V4), "expected IPv4 TUN net");
+    assert!(tun_nets.iter().any(|n| n.family() == fwplan::Family::V6), "expected IPv6 TUN net");
+
+    let singbox = dir.join("sing-box.exe");
+    let client_exe = dir.join("ofvpn.exe");
+    let owner_sid = "S-1-5-21-1000-2000-3000-1001";
+    let bound: std::collections::BTreeSet<String> = ["claude".to_string()].into_iter().collect();
+
+    let mut plan = fwplan::plan_for(&built.config, &singbox);
+    let guards = fwplan::guards(&built.config, owner_sid, &bound, Some(&client_exe));
+    plan.rules.extend(guards);
+    assert!(plan.is_kill_switch());
+
+    let cage_ports = fwplan::cage_ports(&built.config);
+    let claude_port = cage_ports.iter().find(|(id, _)| id == "claude").expect("claude cage port").1;
+    let cursor_port = cage_ports.iter().find(|(id, _)| id == "cursor").expect("cursor cage port").1;
+    let probe_port = fwplan::probe_port(&built.config).expect("probe port");
+
+    assert!(plan.guard_ports_of(fwplan::GuardKind::Cage).contains(&claude_port));
+    assert!(plan.guard_ports_of(fwplan::GuardKind::Proxy).contains(&cursor_port));
+    assert!(plan.guard_ports_of(fwplan::GuardKind::Probe).contains(&probe_port));
+    assert!(
+        plan.rules.iter().any(|rule| {
+            rule.permit
+                && rule.weight == fwplan::WEIGHT_CAGE_PACKAGE
+                && rule.conds.contains(&fwplan::Cond::Package("ofvpn.cage.claude".into()))
+                && rule.conds.contains(&fwplan::Cond::RemotePort(claude_port))
+        }),
+        "bound cage must emit AppContainer package permit rule"
+    );
+
+    // Every rule in the combined plan must satisfy WFP weight and address-family invariants.
+    for rule in &plan.rules {
+        assert!(rule.weight <= 15, "rule '{}' weight {} exceeds WFP max 15", rule.name, rule.weight);
+        for c in &rule.conds {
+            if let fwplan::Cond::LocalAddr(n) | fwplan::Cond::RemoteAddr(n) = c {
+                assert_eq!(n.family(), rule.family, "rule '{}' has mismatched addr family", rule.name);
+            }
+        }
+    }
+
+    // Recovery marker JSON round-trip preserves guarded ports and kill-switch state.
+    let marker_json = fwplan::Marker::of(&plan).to_json();
+    let recovered = fwplan::Marker::from_json(&marker_json).plan(&singbox);
+    assert!(recovered.is_kill_switch());
+    assert_eq!(recovered.guard_ports(), plan.guard_ports());
+}
+
+/// Contrasts failClosed: true vs failClosed: false when a fixed-exit group loses its members on refresh:
+/// both generated sing-box configs must pass service policy + kill-switch validation.
+#[test]
+fn e2e_060_fail_closed_vs_fallback_groups_both_pass_service_validation() {
+    let dir = tmp("e2e-060-fail-closed-vs-fallback");
+    let rules_dir = dir.join("install").join("rules");
+    let (mut ctl, _, _) = mk(&dir);
+
+    let clash_v1 = r#"proxies:
+  - {name: hk-only, type: trojan, server: 192.0.2.51, port: 443, password: demo-pw}
+  - {name: sg-only, type: trojan, server: 192.0.2.52, port: 443, password: demo-pw}
+  - {name: us-main, type: trojan, server: 192.0.2.53, port: 443, password: demo-pw}
+proxy-groups:
+  - name: strict-hk
+    type: select
+    include-all: true
+    filter: "^hk-"
+  - name: soft-sg
+    type: select
+    include-all: true
+    filter: "^sg-"
+"#;
+    serve_sub(&mut ctl, clash_v1);
+    ctl.import("https://sub.e2e.test/contrast.yaml", false, Some("Contrast Sub".into())).unwrap();
+    let sub_id = ctl.state().sources.iter().find(|s| s.name == "Contrast Sub").unwrap().id.clone();
+
+    let mut r = validated_routing(&ctl);
+    let strict_id = r.groups.iter().find(|g| g.name == "strict-hk").unwrap().id.clone();
+    let soft_id = r.groups.iter().find(|g| g.name == "soft-sg").unwrap().id.clone();
+    r.groups.iter_mut().find(|g| g.id == strict_id).unwrap().fail_closed = true;
+    r.groups.iter_mut().find(|g| g.id == soft_id).unwrap().fail_closed = false;
+    r.rules = vec![
+        UserRule {
+            id: "r-strict-hk".into(),
+            kind: RuleKind::Domain,
+            action: RuleAction::Proxy,
+            value: "strict-hk.e2e.test".into(),
+            enabled: true,
+            group: Some(strict_id.clone()),
+            note: String::new(),
+        },
+        UserRule {
+            id: "r-soft-sg".into(),
+            kind: RuleKind::Domain,
+            action: RuleAction::Proxy,
+            value: "soft-sg.e2e.test".into(),
+            enabled: true,
+            group: Some(soft_id.clone()),
+            note: String::new(),
+        },
+    ];
+    ctl.set_settings(&json!({ "routing": r })).unwrap();
+    ctl.select_group_member(&strict_id, "hk-only").unwrap();
+    ctl.select_group_member(&soft_id, "sg-only").unwrap();
+
+    // Refresh drops both hk-only and sg-only, leaving only us-main.
+    let clash_v2 = r#"proxies:
+  - {name: us-main, type: trojan, server: 192.0.2.53, port: 443, password: demo-pw}
+proxy-groups:
+  - name: strict-hk
+    type: select
+    include-all: true
+    filter: "^hk-"
+  - name: soft-sg
+    type: select
+    include-all: true
+    filter: "^sg-"
+"#;
+    serve_sub(&mut ctl, clash_v2);
+    ctl.refresh(Some(sub_id)).unwrap();
+
+    let built = ctl.build_config("127.0.0.1:19095").unwrap();
+    validate_config(&built.config, &rules_dir, false).unwrap();
+
+    let route_rules = built.config["route"]["rules"].as_array().unwrap();
+    let strict_rule = route_rules
+        .iter()
+        .find(|rule| rule["domain"].as_array().is_some_and(|d| d.iter().any(|v| v == "strict-hk.e2e.test")))
+        .expect("strict route rule");
+    assert_eq!(strict_rule["action"], "reject", "failClosed=true must reject when pinned member vanishes");
+
+    let soft_rule = route_rules
+        .iter()
+        .find(|rule| rule["domain"].as_array().is_some_and(|d| d.iter().any(|v| v == "soft-sg.e2e.test")))
+        .expect("soft route rule");
+    assert_ne!(soft_rule["action"], "reject", "failClosed=false must fall back instead of rejecting");
+    assert_eq!(soft_rule["outbound"], "proxy");
+}
+
+/// allowLan: true with TUN + cages: service validate_config enforces allow_lan flag and fwplan
+/// exposes only the main mixed listener as LAN proxy port (never a cage loopback listener).
+#[test]
+fn e2e_060_allow_lan_with_cages_service_validation_and_fwplan() {
+    let dir = tmp("e2e-060-allow-lan-cages");
+    let rules_dir = dir.join("install").join("rules");
+    let (ctl, _, _) = mk(&dir);
+
+    ctl.import("trojan://demo-pw@192.0.2.61:443#lan-node", false, None).unwrap();
+    ctl.set_settings(&json!({
+        "traffic": {
+            "mode": "both",
+            "allowLan": true,
+            "proxyPort": 17891
+        },
+        "cages": [{
+            "id": "work",
+            "preset": "custom",
+            "enabled": true,
+            "egress": { "node": "lan-node" },
+            "processBound": true
+        }]
+    }))
+    .unwrap();
+
+    let built = ctl.build_config("127.0.0.1:19096").unwrap();
+    validate_config(&built.config, &rules_dir, true).unwrap();
+    assert!(
+        validate_config(&built.config, &rules_dir, false).is_err(),
+        "wildcard mixed inbound must be rejected when allow_lan is false"
+    );
+
+    let lan_port = fwplan::lan_proxy_port(&built.config).expect("main mixed listener must be LAN proxy port");
+    assert_eq!(lan_port, 17891);
+    let work_port = fwplan::cage_ports(&built.config).into_iter().find(|(id, _)| id == "work").unwrap().1;
+    assert_ne!(lan_port, work_port, "cage loopback port must never be exposed as LAN proxy port");
+
+    let plan = fwplan::plan_for(&built.config, std::path::Path::new("C:\\Program Files\\ofVPN\\sing-box.exe"));
+    assert!(plan.rules.iter().any(|r| r.permit && r.conds.contains(&fwplan::Cond::LocalPort(17891))));
+}
+
+/// Negative security invariants: mutating a valid 0.6.0 config to smuggle cage or local-split
+/// routing, port-0 listeners, or non-loopback clash_api must be rejected by service validate_config.
+#[test]
+fn e2e_060_service_policy_rejects_smuggled_cage_local_split_and_port_mutations() {
+    let dir = tmp("e2e-060-policy-negative");
+    let rules_dir = dir.join("install").join("rules");
+    let (ctl, _, _) = mk(&dir);
+
+    ctl.import("trojan://demo-pw@192.0.2.71:443#sec-node", false, None).unwrap();
+    ctl.set_settings(&json!({
+        "cages": [{
+            "id": "vault",
+            "preset": "custom",
+            "enabled": true,
+            "egress": { "node": "sec-node" },
+            "processBound": true
+        }]
+    }))
+    .unwrap();
+
+    let base = ctl.build_config("127.0.0.1:19097").unwrap().config;
+    validate_config(&base, &rules_dir, false).unwrap();
+
+    // 1. Smuggling a cage inbound rule to route to "direct" instead of its paired "cage-out-vault".
+    let mut smuggled_cage = base.clone();
+    let rules = smuggled_cage["route"]["rules"].as_array_mut().unwrap();
+    let cage_rule = rules
+        .iter_mut()
+        .find(|r| r["inbound"] == json!(["cage-in-vault"]))
+        .expect("cage-in-vault route rule");
+    cage_rule["outbound"] = json!("direct");
+    assert!(
+        validate_config(&smuggled_cage, &rules_dir, false).is_err(),
+        "cage inbound routed to direct must be rejected by service policy"
+    );
+
+    // 2. Smuggling an inbound-scoped local-split rule with an action instead of outbound.
+    let mut smuggled_split = base.clone();
+    smuggled_split["route"]["rules"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "inbound": ["local-split"], "action": "hijack-dns" }));
+    assert!(
+        validate_config(&smuggled_split, &rules_dir, false).is_err(),
+        "inbound-scoped local-split action smuggling must be rejected"
+    );
+
+    // 3. Port 0 on a mixed inbound must be rejected.
+    let mut zero_port = base.clone();
+    let mixed = zero_port["inbounds"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|i| i["type"] == "mixed")
+        .unwrap();
+    mixed["listen_port"] = json!(0);
+    assert!(validate_config(&zero_port, &rules_dir, false).is_err(), "port 0 mixed inbound must be rejected");
+
+    // 4. Non-loopback clash_api controller must be rejected.
+    let mut bad_clash = base.clone();
+    bad_clash["experimental"]["clash_api"]["external_controller"] = json!("0.0.0.0:19097");
+    assert!(
+        validate_config(&bad_clash, &rules_dir, false).is_err(),
+        "non-loopback clash_api controller must be rejected"
+    );
+}
