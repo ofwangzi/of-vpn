@@ -56,15 +56,22 @@ pub fn prepare(base: &str, key: &Secret, ips: &[Ipv4Addr], ranges: &[Cidr4]) -> 
     if let Some(bad) = ips.iter().find(|ip| !in_ranges(**ip, ranges)) {
         return Err(Error::Invalid(format!("{bad} is not a Cloudflare IP")));
     }
-    let base_url = url::Url::parse(base).map_err(|_| Error::Invalid("bad base URL".into()))?;
+    let base_url = url::Url::parse(base.trim()).map_err(|_| Error::Invalid("bad base URL".into()))?;
     if base_url.scheme() != "https" {
         return Err(Error::Invalid("upload base must be https".into()));
+    }
+    if base_url.host_str().is_none_or(str::is_empty)
+        || base_url.port() == Some(0)
+        || base_url.query().is_some()
+        || base_url.fragment().is_some()
+    {
+        return Err(Error::Invalid("bad base URL".into()));
     }
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let nonce = new_nonce();
     let body = body(ips);
     let sig = sign(key, ts, &nonce, &body)?;
-    Ok(SignedRequest { url: format!("{}/upload", base.trim_end_matches('/')), ts, nonce, sig, body })
+    Ok(SignedRequest { url: format!("{}/upload", base_url.as_str().trim_end_matches('/')), ts, nonce, sig, body })
 }
 
 /// Sends the upload. Errors never include the key or signature.
@@ -125,7 +132,10 @@ mod tests {
         assert!(prepare("https://sub.example.com", &k, &[], &r).is_err());
         assert!(prepare("https://sub.example.com", &k, &["203.0.113.1".parse().unwrap()], &r).is_err());
         assert!(prepare("http://sub.example.com", &k, &["104.16.1.1".parse().unwrap()], &r).is_err());
-        let ok = prepare("https://sub.example.com/", &k, &["104.16.1.1".parse().unwrap()], &r).unwrap();
+        assert!(prepare("https://sub.example.com?a=1", &k, &["104.16.1.1".parse().unwrap()], &r).is_err());
+        assert!(prepare("https://sub.example.com#frag", &k, &["104.16.1.1".parse().unwrap()], &r).is_err());
+        assert!(prepare("https://sub.example.com:0", &k, &["104.16.1.1".parse().unwrap()], &r).is_err());
+        let ok = prepare("  https://sub.example.com/  ", &k, &["104.16.1.1".parse().unwrap()], &r).unwrap();
         assert_eq!(ok.url, "https://sub.example.com/upload");
     }
 }

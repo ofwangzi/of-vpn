@@ -188,21 +188,26 @@ pub fn normalize_doh_url(raw: &str) -> Result<String, String> {
     if url.host_str().is_none_or(str::is_empty) {
         return Err("地址缺少主机名".into());
     }
+    if url.port() == Some(0) {
+        return Err("地址端口不能为 0".into());
+    }
     Ok(url.as_str().to_string())
 }
 
 /// The sing-box server spec for a saved choice: preset IP, or a normalized custom DoH URL.
 pub fn remote_spec(choice: &str) -> Result<String, String> {
-    if let Some(p) = remote_preset(choice) {
+    let trimmed = choice.trim();
+    if let Some(p) = remote_preset(trimmed) {
         return Ok(p.server.into());
     }
-    normalize_doh_url(choice).map_err(|e| format!("远端 DNS：{e}"))
+    normalize_doh_url(trimmed).map_err(|e| format!("远端 DNS：{e}"))
 }
 pub fn cn_spec(choice: &str) -> Result<String, String> {
-    if let Some(p) = cn_preset(choice) {
+    let trimmed = choice.trim();
+    if let Some(p) = cn_preset(trimmed) {
         return Ok(p.server.into());
     }
-    normalize_doh_url(choice).map_err(|e| format!("国内 DNS：{e}"))
+    normalize_doh_url(trimmed).map_err(|e| format!("国内 DNS：{e}"))
 }
 
 pub fn validate_dns(d: &DnsSettings) -> Result<(), String> {
@@ -263,10 +268,12 @@ mod tests {
         assert!(validate_dns(&DnsSettings { remote: "8.8.4.4".into(), ..d.clone() }).is_err(), "bare IPs are not DoH endpoints");
         assert!(validate_dns(&DnsSettings { cn: "cloudflare".into(), ..d.clone() }).is_err(), "a remote preset is not a CN preset");
         assert!(validate_dns(&DnsSettings { remote: "https://dns.example/dns-query".into(), cn: "https://223.5.5.5/dns-query".into(), ..d.clone() }).is_ok(), "custom DoH URLs");
-        for bad in ["http://dns.example/q", "https://u:p@dns.example/q", "https://dns.example/q#f", "https://", "tls://dns.example"] {
+        for bad in ["http://dns.example/q", "https://u:p@dns.example/q", "https://dns.example/q#f", "https://dns.example:0/q", "https://", "tls://dns.example"] {
             assert!(validate_dns(&DnsSettings { remote: bad.into(), ..d.clone() }).is_err(), "{bad}");
         }
         assert_eq!(normalize_doh_url("  https://dns.example/q  ").unwrap(), "https://dns.example/q");
+        assert_eq!(remote_spec("  cloudflare  ").unwrap(), "1.1.1.1");
+        assert_eq!(cn_spec("  alidns  ").unwrap(), "223.5.5.5");
         for p in REMOTE_DNS.iter().chain(CN_DNS) {
             assert!(p.server.parse::<std::net::IpAddr>().is_ok(), "{}: DoH by IP", p.id);
         }

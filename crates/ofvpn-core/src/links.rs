@@ -33,7 +33,7 @@ pub(crate) fn transport_from(
     host: Option<String>,
     service: Option<String>,
 ) -> Result<Transport> {
-    Ok(match net {
+    Ok(match net.to_ascii_lowercase().as_str() {
         "" | "tcp" | "raw" => Transport::Tcp,
         "ws" => {
             let (path, ed) = split_early_data(&path.unwrap_or_else(|| "/".into()));
@@ -46,7 +46,7 @@ pub(crate) fn transport_from(
 
 fn q_transport(q: &HashMap<String, String>) -> Result<Transport> {
     if let Some(h) = non_empty(q, "headerType") {
-        if h != "none" {
+        if !h.eq_ignore_ascii_case("none") {
             return Err(Error::Unsupported(format!("tcp headerType {h}")));
         }
     }
@@ -73,7 +73,8 @@ fn node(name: String, server: String, port: u16, kind: NodeKind) -> Node {
 
 pub fn parse_trojan(link: &str) -> Result<Node> {
     let c = common(link)?;
-    match non_empty(&c.q, "security").as_deref() {
+    let sec = non_empty(&c.q, "security").map(|s| s.to_ascii_lowercase());
+    match sec.as_deref() {
         None | Some("tls") => {}
         Some(s) => return Err(Error::Unsupported(format!("trojan security {s}"))),
     }
@@ -87,7 +88,11 @@ pub fn parse_trojan(link: &str) -> Result<Node> {
 
 pub fn parse_tuic(link: &str) -> Result<Node> {
     let c = common(link)?;
-    let password = c.password.clone().ok_or_else(|| Error::Parse("tuic requires uuid:password".into()))?;
+    let password = c
+        .password
+        .clone()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| Error::Parse("tuic requires uuid:password".into()))?;
     validate_uuid(&c.user, "tuic")?;
     let kind = NodeKind::Tuic {
         uuid: c.user,
@@ -116,7 +121,7 @@ pub fn parse_ss(link: &str) -> Result<Node> {
         Some((r, q)) => (r, q),
         None => (rest, ""),
     };
-    if url::form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k == "plugin") {
+    if url::form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k.eq_ignore_ascii_case("plugin")) {
         return Err(Error::Unsupported("shadowsocks plugin".into()));
     }
     let rest = rest.trim_end_matches('/');
@@ -198,7 +203,8 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     let (path, host) = (jstr(&v, "path"), jstr(&v, "host"));
     let transport =
         if net == "grpc" { transport_from("grpc", None, None, path)? } else { transport_from(&net, path, host.clone(), None)? };
-    let insecure = jbool_or_flag(&v, "allowInsecure") || jbool_or_flag(&v, "skip-cert-verify");
+    let insecure =
+        jbool_or_flag(&v, "allowInsecure") || jbool_or_flag(&v, "skip-cert-verify") || jbool_or_flag(&v, "insecure");
     let tls_enabled = match &v["tls"] {
         Value::Bool(b) => *b,
         Value::Null => false,
@@ -381,5 +387,21 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(&n.kind, NodeKind::Tuic { tls, .. } if tls.alpn == vec!["h3"]));
+        // Empty or whitespace password in tuic://uuid:@host:port must be rejected
+        assert!(parse_tuic(&format!("tuic://{U}:@test-host:443#Empty")).is_err());
+        assert!(parse_tuic(&format!("tuic://{U}:%20@test-host:443#Blank")).is_err());
+    }
+
+    #[test]
+    fn case_insensitive_trojan_ss_plugin_and_vmess_insecure_flag() {
+        let tr = parse_trojan("trojan://demo-pw@test-host:443?security=TLS&type=WS&headerType=NONE&path=/ws#T").unwrap();
+        assert!(matches!(&tr.kind, NodeKind::Trojan { transport: Transport::Ws { path, .. }, .. } if path == "/ws"));
+        assert!(matches!(
+            parse_ss("ss://aes-128-gcm:demo-pw@test-host:443/?PLUGIN=obfs"),
+            Err(Error::Unsupported(_))
+        ));
+        let j = serde_json::json!({"add":"test-host","port":443,"id":U,"tls":"tls","insecure":true});
+        let vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(j.to_string()))).unwrap();
+        assert!(vm.is_insecure());
     }
 }

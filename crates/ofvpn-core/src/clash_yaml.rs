@@ -55,7 +55,12 @@ fn transport(p: &Value) -> Result<Transport> {
             let host = o.get("headers").and_then(|h| s(h, "Host").or_else(|| s(h, "host")));
             let raw = s(&o, "path").unwrap_or_else(|| "/".into());
             let (path, ed) = crate::subscription::split_early_data(&raw);
-            let med = o.get("max-early-data").and_then(Value::as_u64).map(|x| x as u32).or(ed);
+            let med = o
+                .get("max-early-data")
+                .and_then(Value::as_u64)
+                .and_then(|x| u32::try_from(x).ok())
+                .filter(|n| *n > 0)
+                .or(ed);
             Transport::Ws { path, host, max_early_data: med }
         }
         "grpc" => {
@@ -82,18 +87,22 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
     let server =
         crate::node::parse_server(&s(p, "server").ok_or_else(|| Error::Parse("proxy without server".into()))?)?;
     let port = crate::node::parse_port(&s(p, "port").ok_or_else(|| Error::Parse("proxy without port".into()))?)?;
-    if p.get("plugin").is_some() {
+    if s(p, "plugin").is_some() {
         return Err(Error::Unsupported(format!("{ty} plugin")));
     }
     let kind = match ty.as_str() {
         "vless" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vless uuid".into()))?;
             validate_uuid(&uuid, &ty)?;
-            let security = if let Some(r) = p.get("reality-opts") {
+            let security = if let Some(r) = p.get("reality-opts").filter(|v| !v.is_null()) {
+                let sid = s(r, "short-id").unwrap_or_default();
+                if sid.len() > 16 || !sid.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(Error::Parse("reality short-id must be 0-16 hex chars".into()));
+                }
                 VlessSecurity::Reality {
                     sni: s(p, "servername").ok_or_else(|| Error::Parse("reality servername".into()))?,
                     public_key: s(r, "public-key").ok_or_else(|| Error::Parse("reality public-key".into()))?,
-                    short_id: s(r, "short-id").unwrap_or_default(),
+                    short_id: sid,
                     fingerprint: s(p, "client-fingerprint").unwrap_or_else(|| "chrome".into()),
                 }
             } else if b(p, "tls") {
@@ -124,7 +133,7 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
         "vmess" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("vmess uuid".into()))?;
             validate_uuid(&uuid, &ty)?;
-            let cipher = s(p, "cipher").unwrap_or_else(|| "auto".into());
+            let cipher = s(p, "cipher").unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
             if !crate::links::VMESS_CIPHERS.contains(&cipher.as_str()) {
                 return Err(Error::Unsupported(format!("vmess cipher {cipher}")));
             }
@@ -152,8 +161,9 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
             }
         }
         "hysteria2" | "hy2" => {
-            let obfs_password = match s(p, "obfs").as_deref() {
-                None => None,
+            let obfs_raw = s(p, "obfs").map(|v| v.to_ascii_lowercase());
+            let obfs_password = match obfs_raw.as_deref() {
+                None | Some("none") => None,
                 Some("salamander") => Some(s(p, "obfs-password").ok_or_else(|| Error::Parse("obfs-password".into()))?),
                 Some(o) => return Err(Error::Unsupported(format!("hysteria2 obfs {o}"))),
             };
@@ -181,11 +191,11 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
                 password: s(p, "password")
                     .or_else(|| s(p, "auth"))
                     .ok_or_else(|| Error::Parse("hysteria2 password".into()))?,
-                sni: s(p, "sni"),
-                certificate_sha256,
+                sni: s(p, "sni").or_else(|| s(p, "servername")),
+                certificate_sha256: certificate_sha256.clone(),
                 public_key_sha256: None,
                 obfs_password,
-                insecure: b(p, "skip-cert-verify"),
+                insecure: if certificate_sha256.is_some() { false } else { b(p, "skip-cert-verify") },
                 default_up_mbps,
                 default_down_mbps,
                 server_ports,
@@ -357,6 +367,7 @@ fn parse_groups(value: &Value, names: &[String], report: &mut ParseReport) {
 }
 
 pub fn parse(body: &str) -> Result<ParseReport> {
+    let body = crate::subscription::strip_bom_and_ws(body);
     let doc: Value = serde_yaml::from_str(body).map_err(|_| Error::Parse("invalid Clash YAML".into()))?;
     let proxies =
         doc.get("proxies").and_then(Value::as_sequence).ok_or_else(|| Error::Parse("no proxies list".into()))?;
@@ -659,5 +670,23 @@ rules:
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn handles_null_fields_case_folding_short_id_overflow_and_pinned_hy2() {
+        let body = "\u{feff}proxies:\n  - { name: vm-upper, type: vmess, server: test-host, port: 443, uuid: 11111111-2222-4333-8444-555555555555, cipher: AUTO, plugin: null, network: ws, ws-opts: { path: /ws, max-early-data: 4294967296 } }\n  - { name: vl-null-reality, type: vless, server: test-host, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, reality-opts: null, plugin: '' }\n  - { name: vl-bad-sid, type: vless, server: test-host, port: 443, uuid: 11111111-2222-4333-8444-555555555555, servername: sni.test, reality-opts: { public-key: demo-pbk, short-id: not-hex-zz } }\n  - { name: hy-pinned, type: hysteria2, server: test-host, port: 443, password: demo-pw, servername: hy.test, obfs: none, skip-cert-verify: true, fingerprint: 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' }\n";
+        let r = parse(body).unwrap();
+        assert_eq!(r.nodes.len(), 3, "warnings: {:?}", r.warnings);
+        assert_eq!(r.warnings.len(), 1);
+        assert!(r.warnings[0].contains("short-id"));
+        assert!(matches!(
+            &r.nodes[0].kind,
+            NodeKind::Vmess { cipher, transport: Transport::Ws { max_early_data: None, .. }, .. } if cipher == "auto"
+        ));
+        assert!(matches!(&r.nodes[1].kind, NodeKind::Vless { security: VlessSecurity::Tls { .. }, .. }));
+        assert!(matches!(
+            &r.nodes[2].kind,
+            NodeKind::Hysteria2 { sni: Some(s), certificate_sha256: Some(_), obfs_password: None, insecure: false, .. } if s == "hy.test"
+        ));
     }
 }
