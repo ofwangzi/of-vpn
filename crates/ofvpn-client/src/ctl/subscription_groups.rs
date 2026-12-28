@@ -24,12 +24,13 @@ impl SourceMeta {
             pending.push(node);
         }
         dedupe_names_against(pending, used);
-        self.tag_aliases = local_names
-            .into_iter()
-            .zip(nodes)
-            .filter(|(name, node)| *name != node.name)
-            .map(|(name, node)| (name, node.name.clone()))
-            .collect();
+        let mut aliases = std::collections::BTreeMap::new();
+        for (name, node) in local_names.into_iter().zip(nodes) {
+            if name != node.name {
+                aliases.entry(name).or_insert_with(|| node.name.clone());
+            }
+        }
+        self.tag_aliases = aliases;
     }
 }
 
@@ -44,7 +45,13 @@ impl Inner {
             .filter(|(other, _)| other.as_str() != id)
             .flat_map(|(_, nodes)| nodes.iter().map(|n| n.name.clone()))
             .collect();
-        for group in &self.settings.routing.groups {
+        for group in self
+            .settings
+            .routing
+            .groups
+            .iter()
+            .chain(self.settings.profiles.iter().flat_map(|p| p.routing.groups.iter()))
+        {
             used.insert(format!("group-{}", group.id));
             // URL sources restored from a backup may not have cached nodes until the next refresh.
             if group.source_subscription.as_deref().is_some_and(|owner| owner != id && !self.parsed.contains_key(owner))
@@ -55,12 +62,16 @@ impl Inner {
         let Some(source) = self.settings.source_mut(id) else { return };
         source.assign_tags(&mut report.nodes, &mut used);
         for group in &mut report.groups {
+            let mut seen = HashSet::with_capacity(group.members.len());
             for tag in &mut group.members {
                 if let Some(alias) = source.tag_aliases.get(tag) {
                     tag.clone_from(alias);
                 }
             }
-            group.members.retain(|tag| tag.chars().count() <= MAX_MEMBER_TAG);
+            group.members.retain(|tag| {
+                let t = tag.trim();
+                !t.is_empty() && t.chars().count() <= MAX_MEMBER_TAG && seen.insert(t.to_owned())
+            });
         }
         report.groups.retain(|g| !g.members.is_empty());
         self.parsed.insert(id.to_owned(), report.nodes);
@@ -82,6 +93,7 @@ impl Inner {
         let mut taken: HashSet<_> = routing
             .groups
             .iter()
+            .chain(self.settings.profiles.iter().flat_map(|p| p.routing.groups.iter()))
             .filter(|g| g.source_subscription.as_deref() != Some(id))
             .map(|g| g.id.clone())
             .collect();
@@ -94,7 +106,8 @@ impl Inner {
             // Keep a collision suffix even if the conflicting manual group was since deleted.
             let previous = routing.groups.iter().find(|g| {
                 g.source_subscription.as_deref() == Some(id)
-                    && (g.id == base || g.id.strip_prefix(&base).is_some_and(|s| s.starts_with('-')))
+                    && !taken.contains(&g.id)
+                    && matches_base_or_collision_suffix(&g.id, &base)
             });
             group.id = previous.map_or_else(|| base.clone(), |g| g.id.clone());
             let mut suffix = 2;
@@ -155,4 +168,34 @@ fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> Ha
         }
     }
     removed
+}
+
+/// Only match `base` itself or `base-<n>` where `n >= 2` is a pure decimal collision suffix,
+/// so an unrelated group ID that happens to start with `{base}-` can never be stolen.
+fn matches_base_or_collision_suffix(candidate: &str, base: &str) -> bool {
+    if candidate == base {
+        return true;
+    }
+    candidate
+        .strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok_and(|k| k >= 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_base_or_collision_suffix;
+
+    #[test]
+    fn collision_suffix_matcher_only_accepts_base_or_numeric_suffix_ge_2() {
+        let base = "sub-0123456789abcdef-fedcba9876543210";
+        assert!(matches_base_or_collision_suffix(base, base));
+        assert!(matches_base_or_collision_suffix(&format!("{base}-2"), base));
+        assert!(matches_base_or_collision_suffix(&format!("{base}-12"), base));
+        assert!(!matches_base_or_collision_suffix(&format!("{base}-0"), base));
+        assert!(!matches_base_or_collision_suffix(&format!("{base}-1"), base));
+        assert!(!matches_base_or_collision_suffix(&format!("{base}-extra-fedcba9876543210"), base));
+        assert!(!matches_base_or_collision_suffix(&format!("{base}-2a"), base));
+        assert!(!matches_base_or_collision_suffix(&format!("{base}-"), base));
+    }
 }

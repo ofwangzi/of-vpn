@@ -260,3 +260,31 @@ fn existing_groups_keep_their_slots_when_a_subscription_fills_the_table() {
     assert_eq!(refreshed.groups.last().unwrap().kind, GroupKind::Auto);
     assert_eq!(&refreshed.groups[..manual.len()], before.groups);
 }
+
+#[test]
+fn saved_profile_manual_group_collision_is_avoided_for_subscription_groups() {
+    let (ctl, _, _) = mk(&tmp("group-profile-collision"));
+    ctl.import(CLASH, false, None).unwrap();
+    let generated_id = routing(&ctl).groups[0].id.clone();
+    let sub_id = routing(&ctl).groups[0].source_subscription.clone().unwrap();
+    ctl.remove_source(&sub_id).unwrap();
+
+    // Put a manual group with the exact generated_id inside a saved profile, then clear active routing.
+    ctl.set_settings(&json!({
+        "routing": { "groups": [{ "id": generated_id, "name": "saved-manual", "type": "fallback", "members": ["hk-node-1"] }] }
+    }))
+    .unwrap();
+    ctl.save_profile("work", None).unwrap();
+    ctl.set_settings(&json!({ "routing": { "groups": [] } })).unwrap();
+
+    // Re-importing the same source ID must avoid the saved profile's manual group ID.
+    let mut ctl2 = ctl;
+    serve(&mut ctl2, CLASH);
+    ctl2.import("https://sub.test/collide", false, None).unwrap();
+    let imported = routing(&ctl2).groups;
+    assert_eq!(imported.len(), 2);
+    assert!(
+        imported.iter().all(|g| g.id != generated_id),
+        "subscription group ID must not collide with a manual group stored in a saved profile"
+    );
+}

@@ -160,6 +160,7 @@ pub(super) fn ingest_connections(
     conns: &[Connection],
     now: u64,
 ) -> bool {
+    let active_ids: HashSet<&str> = conns.iter().filter(|c| !c.id.is_empty()).map(|c| c.id.as_str()).collect();
     let mut visible_change = false;
     for c in conns {
         let Some(cage_id) = intel::cage_from_chains(&c.chains) else {
@@ -180,8 +181,11 @@ pub(super) fn ingest_connections(
             (false, du, dd)
         } else {
             if store.seen_conns.len() >= MAX_SEEN_CONNS {
-                // 防止长会话连接 ID 集合无限膨胀；清理后仅影响极旧已断连接的去重键。
-                store.seen_conns.clear();
+                // 优先只清理已断开的历史连接 ID，避免正在活跃的连接在下次轮询被重复累计流量和命中次数。
+                store.seen_conns.retain(|id, _| active_ids.contains(id.as_str()));
+                if store.seen_conns.len() >= MAX_SEEN_CONNS {
+                    store.seen_conns.clear();
+                }
             }
             store.seen_conns.insert(c.id.clone(), (c.upload, c.download));
             (true, c.upload, c.download)
@@ -753,6 +757,9 @@ fn probe_ip(port: u16) -> Option<String> {
     let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).ok()?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).proxy(proxy).build();
     let response = agent.get(PROBE_URL).call().ok()?;
+    if response.status() != 200 {
+        return None;
+    }
     let mut body = String::new();
     response.into_reader().take((MAX_IP_RESPONSE + 1) as u64).read_to_string(&mut body).ok()?;
     if body.len() > MAX_IP_RESPONSE {
@@ -791,7 +798,13 @@ pub(super) fn launch(me: &Ctl, id: &str, spec: &serde_json::Value) -> Result<Lau
     let (port, connected, bound) = {
         let g = me.lock();
         let cage = g.settings.cages.iter().find(|c| c.id == id && c.enabled).ok_or("此隔离环境不存在或未启用")?;
-        let port = g.settings.cage_ports.get(id).copied().ok_or("尚未给此环境分配代理端口，请先连接")?;
+        let port = g
+            .settings
+            .cage_ports
+            .get(id)
+            .copied()
+            .filter(|p| *p >= ofvpn_core::traffic::MIN_PROXY_PORT)
+            .ok_or("尚未给此环境分配代理端口，请先连接")?;
         (port, matches!(g.conn.as_str(), "on" | "down"), cage.process_bound)
     };
     if !connected {
@@ -856,9 +869,9 @@ const GENERIC_EXECUTE: u32 = 0x2000_0000;
 fn needs_browser_dir_grant(program: &std::path::Path, system_roots: &[&str]) -> bool {
     let norm = |s: &str| s.trim_end_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
     let prog = norm(&program.to_string_lossy());
-    !system_roots.iter().filter(|r| !r.is_empty()).any(|root| {
+    !system_roots.iter().any(|root| {
         let prefix = norm(root);
-        prog == prefix || prog.starts_with(&format!("{prefix}\\"))
+        !prefix.is_empty() && (prog == prefix || prog.starts_with(&format!("{prefix}\\")))
     })
 }
 
@@ -1009,5 +1022,38 @@ mod tests {
         assert_eq!(status_off("leakGuard"), "unverified");
         assert_eq!(status_off("unknownTraffic"), "unverified");
         assert_eq!(status_off("clientFingerprint"), "unknown");
+    }
+
+    #[test]
+    fn ingest_connections_prunes_closed_ids_without_double_counting_active_conns() {
+        let mut stores = HashMap::new();
+        let active = mk_conn("active-1", "api.anthropic.com", "cage-out-claude", 500, 1500);
+        assert!(ingest_connections(&mut stores, &[active], 1000));
+
+        // 塞满已断开的历史连接 ID，再把 active-1 与一个新连接一起送入，active-1 绝不能被清掉重算
+        let st = stores.get_mut("claude").unwrap();
+        for i in 0..MAX_SEEN_CONNS {
+            st.seen_conns.insert(format!("closed-{i}"), (10, 20));
+        }
+        let batch = vec![
+            mk_conn("active-1", "api.anthropic.com", "cage-out-claude", 600, 1700),
+            mk_conn("new-1", "api.anthropic.com", "cage-out-claude", 50, 100),
+        ];
+        assert!(!ingest_connections(&mut stores, &batch, 1010));
+        let host = &stores["claude"].hosts["api.anthropic.com"];
+        assert_eq!(host.hits, 2, "active-1 must not be counted twice when closed IDs are pruned");
+        assert_eq!(host.upload, 650);
+        assert_eq!(host.download, 1800);
+        assert!(stores["claude"].seen_conns.contains_key("active-1"));
+        assert!(stores["claude"].seen_conns.contains_key("new-1"));
+        assert!(stores["claude"].seen_conns.len() <= 2);
+    }
+
+    #[test]
+    fn needs_browser_dir_grant_ignores_degenerate_root_only_entries() {
+        let local = Path::new(r"C:\Users\alice\AppData\Local\Google\Chrome\Application\chrome.exe");
+        assert!(needs_browser_dir_grant(local, &["/", "\\", ""]));
+        let sys = Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        assert!(!needs_browser_dir_grant(sys, &[r"C:\Program Files"]));
     }
 }

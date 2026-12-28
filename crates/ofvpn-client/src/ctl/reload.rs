@@ -23,6 +23,7 @@ impl ReloadSafety {
         cf_ranges: &[ofvpn_core::cfip::Cidr4],
         allow_lan: bool,
         watchdog_pins: &[(&str, &str)],
+        bound_cages: &[String],
     ) -> Result<Self, String> {
         let mut policy = Sha256::new();
         policy.update([u8::from(allow_lan)]);
@@ -31,11 +32,12 @@ impl ReloadSafety {
             policy.update(serde_json::to_vec(&(key, value)).map_err(|e| e.to_string())?);
         }
         policy.update(serde_json::to_vec(watchdog_pins).map_err(|e| e.to_string())?);
+        policy.update(serde_json::to_vec(bound_cages).map_err(|e| e.to_string())?);
 
         let list = config["outbounds"].as_array().ok_or("missing outbounds")?;
         let mut outbounds = HashMap::with_capacity(list.len());
         for outbound in list {
-            let tag = outbound["tag"].as_str().ok_or("missing outbound tag")?;
+            let tag = outbound["tag"].as_str().filter(|t| !t.is_empty()).ok_or("missing outbound tag")?;
             let group = matches!(outbound["type"].as_str(), Some("selector" | "urltest"));
             let retunable = optimized.contains(tag)
                 && outbound["server"].as_str().and_then(|ip| ip.parse().ok())
@@ -70,5 +72,103 @@ impl ReloadSafety {
                 old.fixed == new.fixed && old.members.is_subset(&new.members)
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ofvpn_core::cfip::Cidr4;
+    use serde_json::json;
+
+    fn sample_config(members: &[&str], cf_ip: &str) -> Value {
+        json!({
+            "route": { "final": "proxy" },
+            "outbounds": [
+                { "type": "selector", "tag": "proxy", "outbounds": members },
+                { "type": "vless", "tag": "cf-node", "server": cf_ip, "server_port": 443 },
+                { "type": "vless", "tag": "plain-node", "server": "198.51.100.10", "server_port": 443 }
+            ]
+        })
+    }
+
+    fn cf_ranges() -> Vec<Cidr4> {
+        vec![Cidr4::parse("104.16.0.0/12").unwrap()]
+    }
+
+    #[test]
+    fn bound_cages_change_forces_immediate_reload() {
+        let cfg = sample_config(&["cf-node", "plain-node"], "104.16.1.1");
+        let opt = HashSet::from(["cf-node".to_owned()]);
+        let ranges = cf_ranges();
+        let before = ReloadSafety::capture(&cfg, &opt, &ranges, false, &[], &[]).unwrap();
+        let after_enable = ReloadSafety::capture(&cfg, &opt, &ranges, false, &[], &["claude".to_owned()]).unwrap();
+        let after_same = ReloadSafety::capture(&cfg, &opt, &ranges, false, &[], &["claude".to_owned()]).unwrap();
+        assert!(!before.may_wait_for_idle(&after_enable), "enabling WFP process binding must not defer reload");
+        assert!(!after_enable.may_wait_for_idle(&before), "disabling WFP process binding must not defer reload");
+        assert!(after_enable.may_wait_for_idle(&after_same));
+    }
+
+    #[test]
+    fn group_growth_and_verified_cf_retune_may_defer_while_removal_or_non_cf_change_cannot() {
+        let opt = HashSet::from(["cf-node".to_owned()]);
+        let ranges = cf_ranges();
+        let base = ReloadSafety::capture(
+            &sample_config(&["cf-node"], "104.16.1.1"),
+            &opt,
+            &ranges,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let added_and_retuned = ReloadSafety::capture(
+            &sample_config(&["cf-node", "plain-node"], "104.17.2.2"),
+            &opt,
+            &ranges,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(base.may_wait_for_idle(&added_and_retuned));
+        assert!(!added_and_retuned.may_wait_for_idle(&base), "removing a group member must force immediate reload");
+
+        let bad_cf_ip = ReloadSafety::capture(
+            &sample_config(&["cf-node"], "203.0.113.5"),
+            &opt,
+            &ranges,
+            false,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(!base.may_wait_for_idle(&bad_cf_ip), "switching to non-CF IP must force immediate reload");
+
+        let pin_changed = ReloadSafety::capture(
+            &sample_config(&["cf-node"], "104.16.1.1"),
+            &opt,
+            &ranges,
+            false,
+            &[("g1", "cf-node")],
+            &[],
+        )
+        .unwrap();
+        assert!(!base.may_wait_for_idle(&pin_changed));
+    }
+
+    #[test]
+    fn capture_rejects_empty_and_duplicate_outbound_tags() {
+        let ranges = cf_ranges();
+        let empty = json!({ "outbounds": [{ "type": "direct", "tag": "" }] });
+        assert!(ReloadSafety::capture(&empty, &HashSet::new(), &ranges, false, &[], &[]).is_err());
+
+        let dup = json!({
+            "outbounds": [
+                { "type": "direct", "tag": "same" },
+                { "type": "direct", "tag": "same" }
+            ]
+        });
+        assert!(ReloadSafety::capture(&dup, &HashSet::new(), &ranges, false, &[], &[]).is_err());
     }
 }
