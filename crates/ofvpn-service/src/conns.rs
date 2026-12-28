@@ -41,12 +41,18 @@ impl<T> Conns<T> {
         (id, cut)
     }
 
-    /// Attaches e.g. the serving thread's handle. Dropped at once if the connection is already gone.
+    /// Attaches e.g. the serving thread's handle. Dropped at once (outside the lock) if the
+    /// connection is already gone.
     pub fn attach(&self, id: u64, t: T) {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(e) = g.1.iter_mut().find(|e| e.id == id) {
-            e.attached = Some(t);
-        }
+        let displaced = {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(e) = g.1.iter_mut().find(|e| e.id == id) {
+                e.attached.replace(t)
+            } else {
+                Some(t)
+            }
+        };
+        drop(displaced);
     }
 
     /// Called by the serving thread after it has closed its pipe handles.
@@ -70,6 +76,18 @@ impl<T> Conns<T> {
     /// attachment (under the lock, so it is still valid) every `step` until all connections are
     /// gone (`true`) or `timeout` passes (`false`).
     pub fn cut_all(&self, kick: impl Fn(&T), step: Duration, timeout: Duration) -> bool {
+        self.cut_all_or_stop(kick, step, timeout, || false)
+    }
+
+    /// Like [`Self::cut_all`], but also returns `false` promptly if `stop()` becomes true so
+    /// service shutdown never stalls behind a long owner-change cut window.
+    pub fn cut_all_or_stop(
+        &self,
+        kick: impl Fn(&T),
+        step: Duration,
+        timeout: Duration,
+        stop: impl Fn() -> bool,
+    ) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             {
@@ -84,10 +102,14 @@ impl<T> Conns<T> {
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            if stop() {
                 return false;
             }
-            std::thread::sleep(step);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(step.min(remaining));
         }
     }
 }
@@ -280,5 +302,20 @@ mod tests {
         conns.attach(id, 1); // thread already gone: nothing is kept
         assert!(conns.is_empty());
         assert!(conns.cut_all(|_| {}, Duration::from_millis(5), Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn cut_all_or_stop_exits_promptly_on_shutdown_and_clamps_sleep_to_deadline() {
+        let conns: Conns<u8> = Conns::default();
+        let (id, cut) = conns.add();
+        let start = Instant::now();
+        assert!(!conns.cut_all_or_stop(|_| {}, Duration::from_secs(5), Duration::from_secs(30), || true));
+        assert!(cut.load(Ordering::SeqCst));
+        assert!(start.elapsed() < Duration::from_secs(1), "stop predicate must short-circuit immediately");
+
+        let start = Instant::now();
+        assert!(!conns.cut_all(|_| {}, Duration::from_secs(5), Duration::from_millis(25)));
+        assert!(start.elapsed() < Duration::from_secs(1), "sleep must clamp to remaining deadline");
+        conns.remove(id);
     }
 }

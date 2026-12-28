@@ -210,10 +210,11 @@ fn verify_process_token(proc_handle: HANDLE) -> Result<(), String> {
     if il_need == 0 || il_need > 4096 {
         return Err("TokenIntegrityLevel size invalid".into());
     }
-    let mut il_buf = vec![0u8; il_need as usize];
-    // SAFETY: `il_buf` 长度精确等于 `il_need`。
+    let mut il_buf = vec![0usize; (il_need as usize).div_ceil(std::mem::size_of::<usize>())];
+    let il_bytes = (il_buf.len() * std::mem::size_of::<usize>()) as u32;
+    // SAFETY: `il_buf` 按指针大小对齐且字节容量不少于 `il_need`。
     let ok = unsafe {
-        GetTokenInformation(tok.0, TokenIntegrityLevel, il_buf.as_mut_ptr().cast(), il_need, &mut il_need)
+        GetTokenInformation(tok.0, TokenIntegrityLevel, il_buf.as_mut_ptr().cast(), il_bytes, &mut il_need)
     };
     if ok == 0 {
         return Err(format!("TokenIntegrityLevel query failed: {}", io::Error::last_os_error()));
@@ -221,7 +222,7 @@ fn verify_process_token(proc_handle: HANDLE) -> Result<(), String> {
     if (il_need as usize) < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
         return Err("TokenIntegrityLevel buffer truncated".into());
     }
-    // SAFETY: `il_buf` 承载由内核填充的 TOKEN_MANDATORY_LABEL 结构。
+    // SAFETY: `il_buf` 按 `usize` 对齐，满足 TOKEN_MANDATORY_LABEL 对齐要求且由内核填充。
     let label = unsafe { &*(il_buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
     if label.Label.Sid.is_null() {
         return Err("missing integrity SID".into());
@@ -432,7 +433,12 @@ fn accept_loop(
         if now != sid {
             match PipeSd::new(&now) {
                 Ok(n) => {
-                    if !conns.cut_all(kick, Duration::from_millis(50), Duration::from_secs(30)) {
+                    if !conns.cut_all_or_stop(kick, Duration::from_millis(50), Duration::from_secs(30), || {
+                        stop.load(Ordering::SeqCst)
+                    }) {
+                        if stop.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
                         log::error!("pipe: {} connection(s) of the old owner still open, waiting", conns.len());
                     }
                     sd = n;
