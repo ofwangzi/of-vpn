@@ -565,6 +565,7 @@ export const zhCN = {
   'groups.tagPinned': '已固定',
   'groups.tagStrict': '严格',
   'groups.tagDead': '全部不可用',
+  'groups.importedFrom': '来自 {name} 的导入组',
   'groups.noSelectedLines': '未选择线路',
   'groups.statusPending': '待确认切换：{cur} → {to}（出口 IP：{fromIp} → {toIp}）',
   'groups.ipUnknown': '未知',

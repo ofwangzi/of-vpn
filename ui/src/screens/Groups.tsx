@@ -91,7 +91,7 @@ function GroupEditorFields({
 }
 
 export default function GroupsPanel() {
-  const { t, rCtrl, routing, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, tr } = useApp();
+  const { t, rCtrl, routing, sources, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, tr } = useApp();
   const { tier } = useViewport();
   const masterDetail = isMasterDetailTier(tier);
   const [editing, setEditing] = useState<PolicyGroup | null | undefined>(undefined);
@@ -100,6 +100,7 @@ export default function GroupsPanel() {
   const [saving, setSaving] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const groups = routing.groups ?? [];
+  const sourceNames = new Map(sources.map(s => [s.id, s.name]));
   const open = (g: PolicyGroup | null) => {
     setDraft({
       name: g?.name ?? tr('groups.defaultNewName'), kind: g?.type ?? 'fallback',
@@ -163,6 +164,7 @@ export default function GroupsPanel() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
                         <span className="tag">{g.type === 'fallback' ? tr('groups.kindFallback') : tr('groups.kindAuto')}</span>
+                        {g.sourceSubscription && <span className="tag" data-testid={`group-source-${g.id}`}>{tr('groups.importedFrom', { name: sourceNames.get(g.sourceSubscription) ?? g.sourceSubscription })}</span>}
                         {g.failClosed && <span className="tag text-[var(--accent)]">{tr('groups.tagStrict')}</span>}
                         {st?.state === 'manual' && <span className="tag border-0 bg-[var(--warn-bg)] text-[var(--warn)]">{tr('groups.tagPinned')}</span>}
                         {st?.state === 'dead' && <span className="tag border-0 bg-[var(--bad-bg)] text-[var(--bad)]">{tr('groups.tagDead')}</span>}

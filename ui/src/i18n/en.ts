@@ -566,6 +566,7 @@ export const en: Record<DictKey, string> = {
   'groups.tagPinned': 'Pinned',
   'groups.tagStrict': 'Strict',
   'groups.tagDead': 'All Unavailable',
+  'groups.importedFrom': 'Imported from {name}',
   'groups.noSelectedLines': 'No lines selected',
   'groups.statusPending': 'Switch pending: {cur} → {to} (Exit IP: {fromIp} → {toIp})',
   'groups.ipUnknown': 'Unknown',

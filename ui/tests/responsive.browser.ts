@@ -127,6 +127,13 @@ async function run() {
   const scroll = el('main [data-scrolled]')!;
   check(scroll.scrollWidth <= scroll.clientWidth, 'network settings fit without horizontal scrolling');
 
+  app().openSettings('advanced');
+  await until(() => byId('logs-body'), 'embedded logs in advanced settings');
+  const advScroll = el('main [data-scrolled]')!;
+  check(advScroll.scrollWidth <= advScroll.clientWidth, 'advanced settings and logs fit at 360px without horizontal scrolling');
+  const logsBody = byId('logs-body');
+  check(logsBody?.getAttribute('role') === 'region' && logsBody?.getAttribute('aria-live') === 'polite', 'logs region exposes polite live updates');
+
   // Exercise the longest supported optimized list and an unavailable base.
   const nodes = app().nodes;
   const sample = nodes.find(n => n.optimizedIndex)!;
