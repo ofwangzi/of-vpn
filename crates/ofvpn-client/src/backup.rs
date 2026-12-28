@@ -177,13 +177,16 @@ impl Backup {
         // 笼端口是本机 loopback 分配结果：换机器后重新分配，避免把别的机器上的端口带过来。
         settings.cage_ports.clear();
         settings.cage_probe_port = None;
-        let secrets: BackupSecrets = match obj.get("secrets") {
+        let mut secrets: BackupSecrets = match obj.get("secrets") {
             None => BackupSecrets::default(),
             Some(v) => serde_json::from_value(v.clone()).map_err(|_| "备份密钥段损坏，未恢复任何内容".to_string())?,
         };
         for (id, url) in &secrets.urls {
             if !settings.sources.iter().any(|s| &s.id == id && s.origin == "url")
-                || url.len() > 2560 || url::Url::parse(url).ok().is_none_or(|u| u.scheme() != "https" || u.host_str().is_none()) {
+                || url.len() > 2560
+                || url.trim() != url
+                || url.chars().any(char::is_control)
+                || url::Url::parse(url).ok().is_none_or(|u| u.scheme() != "https" || u.host_str().is_none()) {
                 return Err("备份中的订阅链接无效或没有对应的订阅".into());
             }
         }
@@ -194,6 +197,12 @@ impl Backup {
             if ofvpn_core::subscription::parse_any(body).map_or(true, |(_, r)| r.nodes.is_empty()) {
                 return Err("备份中的线路正文无法读取".into());
             }
+        }
+        if secrets.upload_key.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            secrets.upload_key = None;
+        }
+        if secrets.isp_password.as_ref().is_some_and(String::is_empty) {
+            secrets.isp_password = None;
         }
         if secrets.upload_key.as_ref().is_some_and(|s| s.len() > 2560) || secrets.isp_password.as_ref().is_some_and(|s| s.len() > 2560) {
             return Err("备份里的密钥超过凭据存储上限".into());
@@ -336,6 +345,29 @@ mod tests {
         assert!(b.settings.profiles.is_empty());
         assert!(b.secrets.is_empty());
         assert_eq!(b.settings.core_version, ofvpn_core::PINNED_SING_BOX_VERSION);
+    }
+
+    #[test]
+    fn backup_rejects_control_chars_in_urls_and_normalizes_empty_secrets() {
+        let mut v = serde_json::to_value(Backup::new(sample(), BackupSecrets::default())).unwrap();
+        v["secrets"] = serde_json::json!({
+            "urls": { "own": "https://example.com/sub\r\nInjected: 1" }
+        });
+        assert!(Backup::parse(&v.to_string()).is_err(), "CRLF in subscription URL must be rejected");
+
+        v["secrets"] = serde_json::json!({
+            "urls": { "own": " https://example.com/sub " }
+        });
+        assert!(Backup::parse(&v.to_string()).is_err(), "untrimmed subscription URL must be rejected");
+
+        v["secrets"] = serde_json::json!({
+            "uploadKey": "   ",
+            "ispPassword": ""
+        });
+        let parsed = Backup::parse(&v.to_string()).unwrap();
+        assert_eq!(parsed.secrets.upload_key, None);
+        assert_eq!(parsed.secrets.isp_password, None);
+        assert!(parsed.secrets.is_empty());
     }
 
     #[test]

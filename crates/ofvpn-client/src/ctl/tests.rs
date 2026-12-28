@@ -4550,3 +4550,74 @@ fn clear_local_data_clears_transient_link_offer_and_group_runtime() {
     drop(g);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn export_backup_strips_machine_local_cage_ports_and_import_clears_transient_state() {
+    let dir = tmp("backup-cage-ports-and-transient");
+    let (ctl, _, _) = mk(&dir);
+    {
+        let mut g = ctl.lock();
+        g.settings.cage_ports.insert("work".into(), 23456);
+        g.settings.cage_probe_port = Some(23457);
+        g.group_current.insert("grp".into(), "NodeA".into());
+        g.delays.insert("NodeA".into(), 42);
+    }
+    assert!(ctl.offer_link("clash://install-config?url=https%3A%2F%2Fa.example%2Fsub"));
+
+    let exported = ctl.export_backup(false).unwrap();
+    let text = std::fs::read_to_string(&exported.path).unwrap();
+    assert!(!text.contains("23456"), "machine-local cage_ports must not be exported: {text}");
+    assert!(!text.contains("23457"), "machine-local cage_probe_port must not be exported: {text}");
+
+    ctl.import_backup(&text).unwrap();
+    let g = ctl.lock();
+    assert!(g.group_current.is_empty());
+    assert!(g.delays.is_empty());
+    assert!(g.link_offer.is_none());
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cage_pin_refuses_to_open_when_cage_was_concurrently_modified() {
+    let dir = tmp("cage-pin-toctou");
+    let (ctl, _, _) = mk(&dir);
+    let old_egress = ofvpn_core::cage::CageEgress::Node("OldNode".into());
+    let cur_egress = ofvpn_core::cage::CageEgress::Node("NodeA".into());
+    let gen = {
+        let mut g = ctl.lock();
+        g.settings.cages.push(ofvpn_core::cage::Cage {
+            id: "work".into(),
+            preset: Some("claude".into()),
+            egress: cur_egress.clone(),
+            pinned_ip: None,
+            enabled: true,
+            process_bound: false,
+        });
+        g.gen
+    };
+
+    // Concurrent egress change before pin() must return false so check_one() does not open the cage.
+    assert!(!cages::pin(&ctl, gen, "work", &old_egress, "198.51.100.10"));
+    assert_eq!(ctl.lock().settings.cages[0].pinned_ip, None);
+
+    // Matching egress pins once and returns true; a second pin attempt sees already-pinned and returns false.
+    assert!(cages::pin(&ctl, gen, "work", &cur_egress, "198.51.100.10"));
+    assert_eq!(ctl.lock().settings.cages[0].pinned_ip, Some("198.51.100.10".parse().unwrap()));
+    assert!(!cages::pin(&ctl, gen, "work", &cur_egress, "203.0.113.99"));
+    assert_eq!(ctl.lock().settings.cages[0].pinned_ip, Some("198.51.100.10".parse().unwrap()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redact_diagnostic_text_hides_basic_auth_api_keys_and_extra_tunnel_uris() {
+    let sample = "Authorization: Basic dXNlcjpwYXNz; x-api-key: demo_key_123; private_key=abc123; socks5h://u:p@1.2.3.4:1080 wireguard://priv@5.6.7.8:51820";
+    let r = redact_diagnostic_text(sample);
+    assert!(!r.contains("dXNlcjpwYXNz"), "Basic auth credential leaked: {r}");
+    assert!(r.contains("Authorization: Basic [REDACTED]"), "Basic auth redaction format wrong: {r}");
+    assert!(!r.contains("demo_key_123"), "x-api-key leaked: {r}");
+    assert!(!r.contains("abc123"), "private_key leaked: {r}");
+    assert!(r.contains("socks5h://[REDACTED]"), "socks5h URI not redacted: {r}");
+    assert!(r.contains("wireguard://[REDACTED]"), "wireguard URI not redacted: {r}");
+}
