@@ -62,7 +62,10 @@ export default function Nodes() {
   const popRef = useRef<HTMLDivElement | null>(null);
   const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
-  const bandwidthKeys = new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey]));
+  const bandwidthKeys = useMemo(() => new Map(raw?.nodes.map(n => [n.id, n.hy2BandwidthKey])), [raw?.nodes]);
+  // Per-row `pending.includes` / `tested.includes` made rendering the list O(rows × nodes) during a latency test.
+  const pendingIds = useMemo(() => new Set(nodeTest?.pending ?? []), [nodeTest]);
+  const testedIds = useMemo(() => new Set(tested), [tested]);
   const lines = useMemo(() => [
     ...nodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.group, src: 'own', sourceId: n.sourceId ?? 'own', ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
     ...extNodes.map(n => ({ id: n.id, name: n.name, city: n.city, proto: n.proto, detail: n.proto, src: n.src, sourceId: n.sourceId ?? n.src, ms: n.ms, delayTestFailed: n.delayTestFailed, delayTestReason: n.delayTestReason ?? null, delayFallbackMs: n.delayFallbackMs ?? null, optimizedIndex: n.optimizedIndex ?? null, optimizedBase: n.optimizedBase ?? null, optimizedIp: n.optimizedIp ?? null, skipped: !!n.skipped, skipReason: n.skipReason })),
@@ -88,7 +91,12 @@ export default function Nodes() {
   }, [lines]);
   // 若搜索仅命中优选副本，自动保留对应基础行以便用户展开选择；无任何可展示行时触发空态
   const matchedBases = useMemo(() => new Set(shown.filter(l => l.optimizedBase).map(l => l.optimizedBase!)), [shown]);
-  const baseRows = filtered.filter(l => !l.optimizedBase && (!key || shown.includes(l) || matchedBases.has(l.name)));
+  // Membership by identity via a Set: `shown.includes(l)` scanned the whole match list per row (O(N²) while searching).
+  const shownSet = useMemo(() => new Set(shown), [shown]);
+  const baseRows = useMemo(
+    () => filtered.filter(l => !l.optimizedBase && (!key || shownSet.has(l) || matchedBases.has(l.name))),
+    [filtered, key, shownSet, matchedBases],
+  );
   const srcOptions = [{ id: 'all', name: tr('nodes.allSources') }, ...sources.map(s => ({ id: s.id, name: s.name }))];
 
   // 点击外部、按 Esc/方向键或滚动窗口时管理优选玻璃浮层的完整键盘焦点流
@@ -289,7 +297,7 @@ export default function Nodes() {
               // 方案 B：将协议自然融入左侧线路副标题（如 CF WS · VLESS 或 Hysteria2），右侧仅保留单列定宽延迟玻璃胶囊
               const subMeta = tail ? `${tail} · ${n.proto}` : n.proto;
               const displayRow = activeCopy ?? inUseCopy ?? n;
-              const isTesting = nodeTest?.pending.includes(displayRow.id) || (test === 'running' && !tested.includes(displayRow.id));
+              const isTesting = pendingIds.has(displayRow.id) || (test === 'running' && !testedIds.has(displayRow.id));
               const canTest = !displayRow.skipped && connected && !busy;
               const runRowTest = () => testNodes(copies.length > 0 ? `group:${n.name}` : n.id);
               const testAria = copies.length > 0
@@ -493,7 +501,7 @@ export default function Nodes() {
               {popCopies.map((c, ci) => {
                 const delta = c.ms !== null && popBase.ms !== null ? popBase.ms - c.ms : null;
                 const picked = selectedId === c.id;
-                const copyTesting = nodeTest?.pending.includes(c.id) || (test === 'running' && !tested.includes(c.id));
+                const copyTesting = pendingIds.has(c.id) || (test === 'running' && !testedIds.has(c.id));
                 const canCopyTest = !c.skipped && connected && !busy;
                 return (
                   <div

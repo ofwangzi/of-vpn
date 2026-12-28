@@ -29,6 +29,9 @@ export function LiquidSegmented<T extends string>({
   });
   const dragRef = useRef<{ pointerId: number; startX: number; moved: boolean; previewVal: T } | null>(null);
   const skipClickRef = useRef(false);
+  const skipClickTimerRef = useRef<number | null>(null);
+  // Window listeners of an in-progress drag; removed on unmount if the drag never ends.
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const sig = items.map(i => `${i.value}:${typeof i.label === 'string' ? i.label : ''}`).join('|');
 
   const measure = () => {
@@ -53,6 +56,11 @@ export function LiquidSegmented<T extends string>({
       handleRef.current?.invalidate();
     }
   };
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+    if (skipClickTimerRef.current !== null) window.clearTimeout(skipClickTimerRef.current);
+  }, []);
 
   useEffect(() => {
     measure();
@@ -170,6 +178,7 @@ export function LiquidSegmented<T extends string>({
       handleRef.current?.invalidate();
     };
     const cleanup = () => {
+      dragCleanupRef.current = null;
       window.removeEventListener('pointermove', onWinMove);
       window.removeEventListener('pointerup', onWinUp);
       window.removeEventListener('pointercancel', onWinCancel);
@@ -179,12 +188,18 @@ export function LiquidSegmented<T extends string>({
       const d = dragRef.current;
       if (!d) return;
       dragRef.current = null; s.pressed = false; s.dragX = null; setPreviewVal(null);
-      if (d.moved) { skipClickRef.current = true; window.setTimeout(() => { skipClickRef.current = false; }, 60); }
+      if (d.moved) {
+        skipClickRef.current = true;
+        if (skipClickTimerRef.current !== null) window.clearTimeout(skipClickTimerRef.current);
+        skipClickTimerRef.current = window.setTimeout(() => { skipClickRef.current = false; skipClickTimerRef.current = null; }, 60);
+      }
       if (commit && d.previewVal !== valueRef.current) onChange(d.previewVal);
       handleRef.current?.invalidate();
     };
     const onWinUp = () => { cleanup(); finish(true); };
     const onWinCancel = () => { cleanup(); finish(false); };
+    dragCleanupRef.current?.();
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onWinMove);
     window.addEventListener('pointerup', onWinUp, { once: true });
     window.addEventListener('pointercancel', onWinCancel, { once: true });

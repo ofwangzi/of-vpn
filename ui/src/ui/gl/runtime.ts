@@ -2,6 +2,7 @@
  * 单共享 WebGL2 液态玻璃渲染调度器（移植自 bilalgursen/liquid-glass，MIT License）。
  * 全局仅维护 1 个离屏 WebGL2 Context，静止时停止 rAF，离屏自动暂停，不支持或高对比度时安全降级回 CSS。
  */
+import { isWindowHidden, onWindowVisibilityChange } from '../../windowVisible';
 import { useEffect, useState } from 'react';
 import type { LensState } from './physics';
 
@@ -260,7 +261,17 @@ export function getGlassRuntime(): GlassRuntime | null {
   const views = new Set<View>();
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   let raf = 0, last = 0;
-  const wake = () => { if (!raf && views.size > 0) raf = requestAnimationFrame(tick); };
+  const wake = () => { if (!raf && views.size > 0 && !isWindowHidden()) raf = requestAnimationFrame(tick); };
+  onWindowVisibilityChange(() => {
+    if (isWindowHidden()) {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      last = 0;
+      return;
+    }
+    for (const v of views) v.dirty = true;
+    wake();
+  });
   const invalidateAll = () => { cachedFont = ''; for (const v of views) v.dirty = true; wake(); };
 
   glCanvas.addEventListener('webglcontextlost', e => { e.preventDefault(); alive = false; });
@@ -372,6 +383,8 @@ export function getGlassRuntime(): GlassRuntime | null {
 
   function tick(now: number) {
     raf = 0;
+    // Hidden window (incl. closed to tray): stop the loop; visibility change wakes it again.
+    if (isWindowHidden()) { last = 0; return; }
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60;
     last = now;
     const mixTarget = pointer.active ? 1 : 0, mixBefore = pointer.mix;
