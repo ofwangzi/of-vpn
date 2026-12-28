@@ -7,6 +7,7 @@ import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trToast, type
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
 import { rollbackFailedOverride } from './storeModel';
+import { setShellWindowHidden } from './windowVisible';
 
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
@@ -151,6 +152,8 @@ function useStore() {
   }, []);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [visible, setVisible] = useState(!document.hidden);
+  // Mirror the shell visibility (tray close / hide) for animation loops outside React.
+  useEffect(() => { setShellWindowHidden(!visible); }, [visible]);
   const tid = useRef(1);
 
   const toast = useCallback((x: Omit<Toast, 'id'>) => {

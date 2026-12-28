@@ -1,3 +1,4 @@
+import { isWindowHidden, onWindowVisibilityChange } from '../../windowVisible'
 // 精简自 bilalgursen/liquid-glass (MIT)：单共享 WebGL2 上下文液态玻璃引擎。
 // 保留 GlassCard / GlassButton / GlassSearchPill 所需的全部光学折射、色散、磨砂双 Pass、环境镜面反光、
 // 按压内发光(GLOW/LIGHT)与拖拽弹性拉扯(PULL)。
@@ -1190,6 +1191,8 @@ function createEngine(): GlassEngine | null {
   const frame = (now: number) => {
     raf = 0
     if (dead) return
+    // Hidden window (incl. closed to tray): stop the loop; visibility change wakes it again.
+    if (isWindowHidden()) { last = 0; return }
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
     const still = reduced.matches
@@ -1239,8 +1242,17 @@ function createEngine(): GlassEngine | null {
     }
   }
   const wake = () => {
-    if (!raf && !dead) raf = requestAnimationFrame(frame)
+    if (!raf && !dead && !isWindowHidden()) raf = requestAnimationFrame(frame)
   }
+  onWindowVisibilityChange(() => {
+    if (isWindowHidden()) {
+      if (raf) cancelAnimationFrame(raf)
+      raf = 0
+      last = 0
+      return
+    }
+    invalidateAll()
+  })
   const invalidateAll = () => {
     for (const v of views) v.dirty = true
     wake()

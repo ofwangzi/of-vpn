@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState, type RefObject } from 'react';
+import { Fragment, useMemo, useRef, useState, type RefObject } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import type { GroupKind, PolicyGroup } from '../backend';
 import { useApp } from '../store';
@@ -27,6 +27,7 @@ function GroupEditorFields({
 }) {
   const { raw, tr } = useApp();
   const nodes = (raw?.nodes ?? []).filter(n => !n.optimizedIndex && !n.skipped);
+  const memberSet = useMemo(() => new Set(draft.members), [draft.members]);
   const toggle = (nodeName: string) => setDraft({
     ...draft,
     members: draft.members.includes(nodeName) ? draft.members.filter(x => x !== nodeName) : [...draft.members, nodeName],
@@ -65,7 +66,7 @@ function GroupEditorFields({
           <div className="scroll-thin max-h-[210px] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--surface)]/75 p-1.5">
             {nodes.length ? nodes.map(n => (
               <div key={n.id} className="rounded-[var(--r-ctrl-inner)] px-2 py-1 hover:bg-[var(--hover)]">
-                <Check label={`${n.city} · ${n.name}`} checked={draft.members.includes(n.name)} onChange={() => toggle(n.name)} />
+                <Check label={`${n.city} · ${n.name}`} checked={memberSet.has(n.name)} onChange={() => toggle(n.name)} />
               </div>
             )) : <p className="p-2 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('groups.noMembers')}</p>}
           </div>

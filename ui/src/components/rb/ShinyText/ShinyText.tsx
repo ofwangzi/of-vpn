@@ -3,6 +3,7 @@
 // Copyright (c) 2026 David Haz — MIT + Commons Clause License Condition v1.0 (see licenses/REACT-BITS-LICENSE.md)
 
 import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
+import { isWindowHidden, onWindowVisibilityChange } from '../../../windowVisible';
 
 export interface ShinyTextProps {
   text?: string;
@@ -84,7 +85,7 @@ const ShinyText = ({
 
     const tick = (now: number) => {
       raf = 0;
-      if (!visible) return;
+      if (!visible || isWindowHidden()) return;
       const s = cfgRef.current;
       const key = `${s.color}|${s.shineColor}`;
       if (key !== colorKey) {
@@ -115,16 +116,25 @@ const ShinyText = ({
 
     const io = new IntersectionObserver(entries => {
       visible = entries.some(e => e.isIntersecting);
-      if (visible && !raf) {
+      if (visible && !raf && !isWindowHidden()) {
         start = performance.now();
         raf = requestAnimationFrame(tick);
       }
     });
     io.observe(root);
     raf = requestAnimationFrame(tick);
+    // Resume after the window was hidden (tray) — the loop stops itself while hidden.
+    const onWinVis = () => {
+      if (!raf && visible && !isWindowHidden()) {
+        start = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    const offWinVis = onWindowVisibilityChange(onWinVis);
     return () => {
       cancelAnimationFrame(raf);
       io.disconnect();
+      offWinVis();
     };
   }, [color, shineColor]);
 
