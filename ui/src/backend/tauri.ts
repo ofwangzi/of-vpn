@@ -63,7 +63,7 @@ export const api: Api = {
   quitApp: () => invoke('quit_app'),
   minimize: () => win().minimize(),
   toggleMaximize: () => win().toggleMaximize(),
-  resizeWindow: (width, height) => win().setSize(new LogicalSize(width, height)),
+  resizeWindow: async (width, height) => { const w = win(); await w.setSize(new LogicalSize(width, height)); await w.center().catch(() => {}); },
   startDrag: () => win().startDragging(),
   getChrome: () => invoke('get_chrome'),
   repairService: () => invoke('repair_service'),

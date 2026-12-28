@@ -526,11 +526,27 @@ fn toggle_tray(app: &AppHandle, icon: tauri::Rect) {
         tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
         tauri::Size::Logical(s) => (s.width * scale, s.height * scale),
     };
-    let mut x = ix + iw / 2.0 - size.width as f64 / 2.0;
+    let cx = ix + iw / 2.0;
+    let cy = iy + ih / 2.0;
+    let mut x = cx - size.width as f64 / 2.0;
     let mut y = iy - size.height as f64 - 8.0;
-    if let Ok(Some(m)) = w.current_monitor() {
-        let (mx, my) = (m.position().x as f64, m.position().y as f64);
-        let (mw, mh) = (m.size().width as f64, m.size().height as f64);
+    let monitor_rect = w
+        .available_monitors()
+        .ok()
+        .and_then(|ms| {
+            let rects: Vec<(f64, f64, f64, f64)> = ms
+                .into_iter()
+                .map(|m| (m.position().x as f64, m.position().y as f64, m.size().width as f64, m.size().height as f64))
+                .collect();
+            select_tray_monitor_rect(&rects, cx, cy)
+        })
+        .or_else(|| {
+            w.current_monitor()
+                .ok()
+                .flatten()
+                .map(|m| (m.position().x as f64, m.position().y as f64, m.size().width as f64, m.size().height as f64))
+        });
+    if let Some((mx, my, mw, mh)) = monitor_rect {
         if y < my {
             y = iy + ih + 8.0; // taskbar at the top
         }
@@ -541,6 +557,17 @@ fn toggle_tray(app: &AppHandle, icon: tauri::Rect) {
     let _ = w.show();
     let _ = w.set_focus();
     let _ = w.emit_to(w.label(), "visibility", true);
+}
+
+fn select_tray_monitor_rect(
+    monitors: &[(f64, f64, f64, f64)],
+    cx: f64,
+    cy: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    monitors
+        .iter()
+        .copied()
+        .find(|&(mx, my, mw, mh)| cx >= mx && cx < mx + mw && cy >= my && cy < my + mh)
 }
 
 fn clamp_tray_axis(pos: f64, origin: f64, monitor_size: f64, window_size: f64) -> f64 {
@@ -799,7 +826,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_tray_axis;
+    use super::{clamp_tray_axis, select_tray_monitor_rect};
+
+    #[test]
+    fn tray_monitor_selection_matches_secondary_and_negative_origin_displays() {
+        let displays = [
+            (-1920.0, 0.0, 1920.0, 1080.0),
+            (0.0, 0.0, 2560.0, 1440.0),
+        ];
+        assert_eq!(select_tray_monitor_rect(&displays, -100.0, 1060.0), Some(displays[0]));
+        assert_eq!(select_tray_monitor_rect(&displays, 2400.0, 1420.0), Some(displays[1]));
+        assert_eq!(select_tray_monitor_rect(&displays, 3000.0, 500.0), None);
+    }
 
     #[test]
     fn tray_larger_than_its_monitor_anchors_to_the_near_edge() {
