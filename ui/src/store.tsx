@@ -34,15 +34,25 @@ function useSystemDark() {
 }
 
 // Either system preference requests the same fallback. An explicit app setting still wins.
-const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce), (prefers-contrast: more)';
+const REDUCED_TRANSPARENCY_QUERIES = [
+  '(prefers-reduced-transparency: reduce)',
+  '(prefers-contrast: more)',
+] as const;
+
+function readSystemReducedTransparency() {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return REDUCED_TRANSPARENCY_QUERIES.some(query => window.matchMedia(query).matches);
+}
 
 function useSystemReducedTransparency() {
-  const [reduced, setReduced] = useState(() => matchMedia(REDUCED_TRANSPARENCY_QUERY).matches);
+  const [reduced, setReduced] = useState(readSystemReducedTransparency);
   useEffect(() => {
-    const m = matchMedia(REDUCED_TRANSPARENCY_QUERY);
-    const f = () => setReduced(m.matches);
-    m.addEventListener('change', f);
-    return () => m.removeEventListener('change', f);
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const lists = REDUCED_TRANSPARENCY_QUERIES.map(query => window.matchMedia(query));
+    const sync = () => setReduced(lists.some(m => m.matches));
+    sync();
+    for (const m of lists) m.addEventListener('change', sync);
+    return () => { for (const m of lists) m.removeEventListener('change', sync); };
   }, []);
   return reduced;
 }

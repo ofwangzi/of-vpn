@@ -1,4 +1,4 @@
-﻿import { StyleSwitch } from './fluent';
+import { StyleSwitch } from './fluent';
 import StatusMark from '../components/rb/StatusMark/StatusMark';
 import { useEffect, useState } from 'react';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
@@ -224,7 +224,7 @@ export function Toasts({ width = 356, prompts = true }: { width?: number; prompt
     <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex max-w-[calc(100vw-32px)] flex-col justify-end" style={{ width }}>
       {toasts.map(x => (
         <div key={x.id} className="glass-toast pointer-events-auto">
-          <SwipeToast inline open title={x.title} description={x.description}
+          <SwipeToast inline open title={x.title} description={x.description} role={x.tone === 'bad' ? 'alert' : 'status'} ariaLive={x.tone === 'bad' ? 'assertive' : 'polite'}
             icon={x.tone === 'bad' ? <span style={{ color: t.bad }}><IWarn /></span> : x.tone === 'warn' ? <span style={{ color: t.warn }}><IWarn /></span> : undefined}
             /* 成功提示自动消失；警告与错误需要用户知道，留在原地直到手动关闭（HIG：避免自动消失的定时元素） */
             duration={x.tone === 'ok' ? 4000 : 0} fuse="bottom" slideMs={320} settleBounce={0.16} swipeDistance={40} pauseOnHover width={width} radius={win11 ? 8 : 16}

@@ -321,7 +321,7 @@ export default function Orb({
 
   return (
     <div ref={containerRef} className={`relative z-0 h-full w-full overflow-hidden ${className}`.trim()} style={style}>
-      <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" aria-hidden="true" />
+      <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" aria-hidden="true" tabIndex={-1} />
     </div>
   );
 }
