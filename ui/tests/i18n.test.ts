@@ -22,7 +22,7 @@ import {
   trSourceName,
   trToast,
 } from '../src/i18n/index.ts';
-import { localizedCnDns, localizedRemoteDns, validateCustomDns, validatePort, validateProbeUrl } from '../src/screens/trafficModel.ts';
+import { dnsSummary, localizedCnDns, localizedRemoteDns, validateCustomDns, validateDns, validatePort, validateProbeUrl } from '../src/screens/trafficModel.ts';
 import { decideIspToggle } from '../src/screens/ispForm.ts';
 import { localizedActionLabel, localizedKindLabel, normalizeValue, summary } from '../src/screens/rulesModel.ts';
 
@@ -187,4 +187,47 @@ test('crates/ofvpn-core/src/user_error.rs 全部稳定错误码在 ERROR_CODE_EN
   assert.equal(trErrorCode('ISP_EXIT_NODE_MISSING', 'en'), 'Select a subscription line as the chained exit first.');
   assert.equal(trErrorCode('TEST_BUSY', 'en'), 'A speed test is already running. Wait for it to finish or cancel it first.');
   assert.equal(trErrorCode('NODE_UNAVAILABLE', 'en'), 'This line is unavailable or no longer exists. Refresh your line list.');
+});
+
+test('validateDns 与 dnsSummary 随 locale 输出对应中英文文案', () => {
+  const prev = getLocale();
+  try {
+    setCurrentLocale('en');
+    const remoteErr = validateDns({ remote: 'http://bad.example', cn: 'alidns', fakeip: true, hijack: true });
+    assert.ok(remoteErr && !/[\u4e00-\u9fff]/.test(remoteErr));
+    const cnErr = validateDns({ remote: 'cloudflare', cn: 'http://bad.example', fakeip: true, hijack: true });
+    assert.ok(cnErr && !/[\u4e00-\u9fff]/.test(cnErr));
+    assert.equal(
+      dnsSummary({ remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: false }),
+      'Cloudflare (1.1.1.1) · Fast DNS On · Unified DNS Off',
+    );
+    assert.equal(
+      dnsSummary({ remote: 'https://dns.example/dns-query', cn: 'alidns', fakeip: false, hijack: true }),
+      'Custom DNS · Fast DNS Off · Unified DNS On',
+    );
+  } finally {
+    setCurrentLocale(prev);
+  }
+  assert.match(dnsSummary({ remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: true }, 'zh-CN'), /加速查询开/);
+});
+
+test('所有 TSX 视图不包含硬编码字面量 aria-label / title / placeholder 文案', () => {
+  const srcRoot = new URL('../src/', import.meta.url);
+  const violations: string[] = [];
+  const walk = (dir: URL) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const child = new URL(entry.name + (entry.isDirectory() ? '/' : ''), dir);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name.endsWith('.tsx')) {
+        const text = fs.readFileSync(child, 'utf8');
+        for (const m of text.matchAll(/\b(aria-label|title|placeholder)="([^"]+)"/g)) {
+          const val = m[2].trim();
+          if (/^(https?:\/\/|10\.|192\.|127\.|\d+$|ofVPN$)/.test(val)) continue;
+          violations.push(`${entry.name}: ${m[1]}="${val}"`);
+        }
+      }
+    }
+  };
+  walk(srcRoot);
+  assert.deepEqual(violations, [], `发现未国际化的字面量属性: ${violations.join(', ')}`);
 });

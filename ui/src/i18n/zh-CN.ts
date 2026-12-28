@@ -999,6 +999,7 @@ export const zhCN = {
   'tray.quit': '退出',
   'tray.expandWindow': '展开主窗口',
   'nav.miniNavLabel': '快捷导航',
+  'nav.mainNavLabel': '主导航',
   'home.groupsTitle': '已配置的策略组',
   'home.groupsManage': '分流',
   'home.groupsEmpty': '暂无策略组，可在「分流 → 策略组」按优先级编排常用出口。',

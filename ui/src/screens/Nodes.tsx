@@ -429,7 +429,7 @@ export default function Nodes() {
                       <GlassBtn variant="accent" size="sm" disabled={target.skipped || target.id === selectedId} onClick={() => setNodeId(target.id)}>
                         {tr('nodes.inspectorUseLine')}
                       </GlassBtn>
-                      <GlassBtn variant="clear" size="sm" elevation="inset" disabled={busy || target.skipped} onClick={() => testNodes(target.id)}>
+                      <GlassBtn variant="clear" size="sm" elevation="inset" disabled={!connected || busy || target.skipped} onClick={() => testNodes(target.id)}>
                         {tr('nodes.testOne')}
                       </GlassBtn>
                     </div>

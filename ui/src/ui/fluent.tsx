@@ -5,6 +5,7 @@ import { useApp } from '../store';
 import { LiquidSwitch } from './gl/LiquidSwitch';
 import { LiquidGlassSurface } from './gl/LiquidGlassSurface';
 import { isForcedColorsActive } from './gl/runtime';
+import { clampContextMenuPos } from './menuPos';
 
 const DEFAULT_CHROME: Chrome = {
   backdrop: IS_MOCK ? 'mica' : 'solid',
@@ -59,12 +60,11 @@ export function ChromeHost() {
     };
   }, []);
   if (!menu) return null;
-  const flipX = menu.x > window.innerWidth - 180;
-  const flipY = menu.y > window.innerHeight - 48;
+  const pos = clampContextMenuPos(menu.x, menu.y, window.innerWidth, window.innerHeight);
   const style = {
-    left: Math.min(menu.x, window.innerWidth - 180),
-    top: Math.min(menu.y, window.innerHeight - 48),
-    transformOrigin: `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`,
+    left: pos.left,
+    top: pos.top,
+    transformOrigin: `${pos.flipY ? 'bottom' : 'top'} ${pos.flipX ? 'right' : 'left'}`,
   };
   const useGlMenu = typeof document !== 'undefined'
     && document.documentElement.dataset.style !== 'win11'

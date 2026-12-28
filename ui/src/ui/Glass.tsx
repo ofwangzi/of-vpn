@@ -36,6 +36,7 @@ export function Glass({ w, h, r, children, tint = 'clear', className = '', style
       className={`${cls} relative flex items-center overflow-hidden ${className}`}
       style={{
         width: typeof w === 'number' ? `${w}px` : w,
+        maxWidth: '100%',
         height: typeof h === 'number' ? `${h}px` : h,
         borderRadius: `${r}px`,
         padding: tint === 'clear' ? '0 10px' : '6px 10px',

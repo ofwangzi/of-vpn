@@ -126,20 +126,29 @@ export default function GroupsPanel() {
     const err = validateRouting({ ...routing, groups: next });
     if (err) { setError(err); return; }
     setSaving(true);
-    if (await saveRouting({ ...routing, groups: next })) {
-      toast({ title: tr('groups.savedToast', { name: group.name }), tone: 'ok' });
-      close();
+    try {
+      if (await saveRouting({ ...routing, groups: next })) {
+        toast({ title: tr('groups.savedToast', { name: group.name }), tone: 'ok' });
+        close();
+      }
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
   };
   const remove = async (g: PolicyGroup) => {
+    if (saving) return;
     if (routing.rules.some(r => r.group === g.id)) {
       toast({ title: tr('groups.inUseTitle'), description: tr('groups.inUseDesc'), tone: 'warn' });
       return;
     }
     if (!(await askConfirm(tr('groups.deleteConfirm', { name: g.name }), tr('common.delete'), { danger: true }))) return;
-    if (await saveRouting({ ...routing, groups: groups.filter(x => x.id !== g.id) }) && editing?.id === g.id) {
-      close();
+    setSaving(true);
+    try {
+      if (await saveRouting({ ...routing, groups: groups.filter(x => x.id !== g.id) }) && editing?.id === g.id) {
+        close();
+      }
+    } finally {
+      setSaving(false);
     }
   };
   return (
