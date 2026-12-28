@@ -228,6 +228,7 @@ export function trIgnoredPart(part: string, locale: Locale = getLocale()): strin
   if (!part || locale === 'zh-CN') return part;
   const s = part.trim();
   if (s === '分流规则') return 'routing rules';
+  if (s === '代理提供者') return 'proxy providers';
   if (s === 'DNS 配置') return 'DNS settings';
   if (s === '脚本') return 'scripts';
   return part;

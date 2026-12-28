@@ -16,10 +16,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+// A backup and its corresponding WinINet change are a single operation.
+static PROXY_CHANGE: Mutex<()> = Mutex::new(());
 
 /// WinINet per-connection flags (PROXY_TYPE_*).
 pub const DIRECT: u32 = 1;
@@ -50,10 +50,25 @@ impl ProxyState {
     }
     /// Set by ofVPN (any port): loopback manual proxy with our bypass list, no PAC / WPAD.
     fn is_ours(&self) -> bool {
-        self.flags & (AUTO_PROXY_URL | AUTO_DETECT) == 0
-            && self.flags & PROXY != 0
-            && self.server.as_deref().is_some_and(|s| s.starts_with("127.0.0.1:"))
-            && self.bypass.as_deref() == Some(bypass().as_str())
+        self.our_port().is_some()
+    }
+
+    fn our_port(&self) -> Option<u16> {
+        if self.flags & (AUTO_PROXY_URL | AUTO_DETECT) != 0 || self.flags & PROXY == 0
+            || self.autoconfig_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+            return None;
+        }
+        let addr = self.server.as_deref()?.trim().parse::<std::net::SocketAddrV4>().ok()?;
+        if *addr.ip() != std::net::Ipv4Addr::LOCALHOST || addr.port() == 0 {
+            return None;
+        }
+        // WinINet may reformat separators or case. An added or missing exception
+        // still means another program has changed the settings.
+        let actual = self.bypass.as_deref()?.to_ascii_lowercase();
+        let actual: std::collections::HashSet<_> = actual.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let expected = bypass();
+        (actual == expected.split(';').collect()).then_some(addr.port())
     }
 }
 
@@ -86,72 +101,100 @@ impl SysProxy {
         self.backup_path.with_extension("displaced.json")
     }
 
-    fn read_state_file(path: &std::path::Path) -> Option<ProxyState> {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    fn read_state_file(path: &std::path::Path) -> Result<Option<ProxyState>, String> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("system proxy backup read failed: {e}")),
+        };
+        let s: ProxyState = serde_json::from_slice(&bytes).map_err(|_| "invalid system proxy backup")?;
+        if [&s.server, &s.bypass, &s.autoconfig_url].into_iter().flatten().any(|v| v.contains('\0')) {
+            return Err("invalid system proxy backup string".into());
+        }
+        Ok(Some(s))
     }
 
     fn write_state_file(path: &std::path::Path, state: &ProxyState) -> Result<(), String> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("system proxy backup: {e}"))?;
-        }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        let write_res = std::fs::write(&tmp, serde_json::to_vec(state).map_err(|e| e.to_string())?)
-            .and_then(|_| std::fs::rename(&tmp, path));
-        if write_res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        write_res.map_err(|e| format!("system proxy backup: {e}"))
+        let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        crate::settings::write_atomic(path, &bytes).map_err(|e| format!("system proxy backup: {e}"))
     }
 
-    fn backup(&self) -> Option<ProxyState> {
+    fn backup(&self) -> Result<Option<ProxyState>, String> {
         Self::read_state_file(&self.backup_path)
     }
 
     /// A backup exists: ofVPN changed the system proxy and has not restored it yet.
     pub fn pending(&self) -> bool {
-        self.backup_path.exists()
+        self.backup_path.try_exists().unwrap_or(true)
     }
 
     /// Points the system proxy at `127.0.0.1:port` and checks it took effect.
     pub fn apply(&self, port: u16) -> Result<(), String> {
-        if self.backup().is_none() {
-            let cur = self.backend.read()?;
-            let displaced_path = self.displaced_backup_path();
-            // 若当前仍是 ofVPN 残留且之前保留过被第三方覆盖前的快照，优先继承该原始用户配置。
-            let keep = if cur.is_ours() {
-                Self::read_state_file(&displaced_path)
+        if port == 0 {
+            return Err("invalid system proxy port".into());
+        }
+        let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        let displaced_path = self.displaced_backup_path();
+        let fresh = self.backup()?.is_none();
+        let before = self.backend.read()?;
+        if fresh {
+            let keep = if before.is_ours() {
+                Self::read_state_file(&displaced_path)?
                     .unwrap_or(ProxyState { flags: DIRECT, ..Default::default() })
             } else {
-                cur
+                before.clone()
             };
             Self::write_state_file(&self.backup_path, &keep)?;
+        }
+        let write = self.backend.write(&ProxyState::ours(port));
+        let after = self.backend.read();
+        if write.is_err() || !after.as_ref().is_ok_and(|s| s.our_port() == Some(port)) {
+            // A failed write may have changed the OS, and verification can itself
+            // fail. Only discard a new snapshot if nothing actually changed.
+            if fresh && after.as_ref() == Ok(&before) {
+                self.remove_backup()?;
+            }
+            write?;
+            after?;
+            return Err("system proxy did not take effect".into());
+        }
+        if fresh {
             let _ = std::fs::remove_file(&displaced_path);
         }
-        self.backend.write(&ProxyState::ours(port))?;
-        if !self.is_applied(port) {
-            return Err("system proxy did not take effect".into());
+        Ok(())
+    }
+
+    fn remove_backup(&self) -> Result<(), String> {
+        std::fs::remove_file(&self.backup_path).map_err(|e| format!("system proxy backup cleanup failed: {e}"))
+    }
+
+    fn restore_state(&self, saved: &ProxyState) -> Result<(), String> {
+        self.backend.write(saved)?;
+        if self.backend.read()? != *saved {
+            return Err("system proxy restore did not take effect".into());
         }
         Ok(())
     }
 
     /// Whether the system proxy currently points at our listener on `port`.
     pub fn is_applied(&self, port: u16) -> bool {
-        self.backend.read().is_ok_and(|s| s == ProxyState::ours(port))
+        self.backend.read().is_ok_and(|s| s.our_port() == Some(port))
     }
 
     /// Restores the saved settings (only if the current ones are still ours). Ok(false): nothing
     /// was applied.
     pub fn restore(&self) -> Result<bool, String> {
-        let Some(saved) = self.backup() else {
-            let _ = std::fs::remove_file(&self.backup_path); // unreadable backup
-            return Ok(false);
-        };
+        let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(saved) = self.backup()? else { return Ok(false) };
+        self.restore_saved(&saved)
+    }
+
+    fn restore_saved(&self, saved: &ProxyState) -> Result<bool, String> {
         let displaced_path = self.displaced_backup_path();
         if self.backend.read()?.is_ours() {
-            self.backend.write(&saved)?;
+            self.restore_state(saved)?;
+            self.remove_backup()?;
             let _ = std::fs::remove_file(&displaced_path);
-            let _ = std::fs::remove_file(&self.backup_path);
         } else {
             // 第三方已改写系统代理。原子移动快照；失败时原备份仍在，留给下次重试。
             // 当前代理不是我们的，所以移动失败不算还原失败（否则会误导用户去关闭别人的代理）。
@@ -169,23 +212,23 @@ impl SysProxy {
     /// 卸载兜底清理：优先依据备份恢复原有系统代理；即使活跃备份已移交隔离或丢失，若当前系统代理仍明确指向
     /// ofVPN 特征配置（回环代理 + 完整 bypass 列表且无 PAC/WPAD），则优先还原隔离的原配置快照或复原为直连模式。
     pub fn restore_any_leftover(&self) -> bool {
-        if self.backup().is_some() {
-            return self.restore().unwrap_or(false);
+        let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        match self.backup() {
+            Ok(Some(saved)) => return self.restore_saved(&saved).unwrap_or(false),
+            Err(_) => return false,
+            Ok(None) => {}
         }
-        let _ = std::fs::remove_file(&self.backup_path);
-        let displaced_path = self.displaced_backup_path();
-        if let Ok(cur) = self.backend.read() {
-            if cur.is_ours() {
-                let target = Self::read_state_file(&displaced_path)
-                    .unwrap_or(ProxyState { flags: DIRECT, ..Default::default() });
-                let ok = self.backend.write(&target).is_ok();
-                if ok {
-                    let _ = std::fs::remove_file(&displaced_path);
-                }
-                return ok;
-            }
+        if !self.backend.read().is_ok_and(|cur| cur.is_ours()) {
+            return false;
         }
-        false
+        let displaced = self.displaced_backup_path();
+        let Ok(saved) = Self::read_state_file(&displaced) else { return false };
+        let target = saved.unwrap_or(ProxyState { flags: DIRECT, ..Default::default() });
+        if self.restore_state(&target).is_err() {
+            return false;
+        }
+        let _ = std::fs::remove_file(displaced);
+        true
     }
 
     /// 只读检查当前系统代理是否被其他软件占用或残留了失效代理（`ofVPN` 自身代理返回 `None`）。
@@ -203,10 +246,13 @@ impl SysProxy {
                     )
                     .is_ok();
                     return Some(if alive {
-                        format!("active loopback proxy ({server})")
+                        format!("active loopback proxy ({addr})")
                     } else {
-                        format!("dead loopback proxy ({server})")
+                        format!("dead loopback proxy ({addr})")
                     });
+                }
+                if server.contains(['@', '?', '#']) || server.contains(char::is_control) {
+                    return Some("external proxy".into());
                 }
                 return Some(format!("external proxy ({server})"));
             }
@@ -220,29 +266,36 @@ impl SysProxy {
     }
 }
 
-/// 从 WinINet 代理字符串（如 `127.0.0.1:7890` 或 `http=127.0.0.1:7890;https=...`）解析回环端点。
+/// 从 WinINet 代理字符串（如 `127.0.0.1:7890` 或 `ftp=corp:21;http=127.0.0.1:7890`）解析回环端点。
 fn parse_loopback_proxy_addr(raw: &str) -> Option<std::net::SocketAddr> {
-    let first = raw
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.split_once('=').map(|(_, v)| v.trim()).unwrap_or(s))
-        .next()?;
-    let host_port = first
-        .strip_prefix("http://")
-        .or_else(|| first.strip_prefix("https://"))
-        .or_else(|| first.strip_prefix("socks5://"))
-        .or_else(|| first.strip_prefix("socks://"))
-        .unwrap_or(first);
-    if let Ok(sa) = host_port.parse::<std::net::SocketAddr>() {
-        return sa.ip().is_loopback().then_some(sa);
-    }
-    if let Some(port_s) = host_port.strip_prefix("localhost:") {
-        if let Ok(port) = port_s.parse::<u16>() {
+    raw.split(';').map(str::trim).find_map(|entry| {
+        let entry = if let Some((protocol, value)) = entry.split_once('=') {
+            if protocol.trim().is_empty() || !protocol.trim().bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            value.trim()
+        } else {
+            entry
+        };
+        let host_port = if let Some((scheme, rest)) = entry.split_once("://") {
+            if !["http", "https", "socks5", "socks"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+                return None;
+            }
+            rest.strip_suffix('/').unwrap_or(rest)
+        } else {
+            entry
+        };
+        let (host, port) = host_port.rsplit_once(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port.parse::<u16>().ok().filter(|p| *p != 0)?;
+        if host.eq_ignore_ascii_case("localhost") {
             return Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
         }
-    }
-    None
+        let addr = host_port.parse::<std::net::SocketAddr>().ok()?;
+        addr.ip().is_loopback().then_some(addr)
+    })
 }
 
 /// Non-Windows development / test backend.
@@ -283,7 +336,7 @@ mod win {
     pub struct WinInet;
 
     fn opt(id: u32) -> INTERNET_PER_CONN_OPTIONW {
-        INTERNET_PER_CONN_OPTIONW { dwOption: id, Value: INTERNET_PER_CONN_OPTIONW_0 { dwValue: 0 } }
+        INTERNET_PER_CONN_OPTIONW { dwOption: id, Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: std::ptr::null_mut() } }
     }
 
     fn list(opts: &mut [INTERNET_PER_CONN_OPTIONW]) -> INTERNET_PER_CONN_OPTION_LISTW {
@@ -346,8 +399,11 @@ mod win {
                     return Err(format!("system proxy write failed ({})", std::io::Error::last_os_error()));
                 }
                 // tell running WinINet apps (browsers, ...) to re-read the settings
-                InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null(), 0);
-                InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_REFRESH, std::ptr::null(), 0);
+                for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
+                    if InternetSetOptionW(std::ptr::null(), option, std::ptr::null(), 0) == 0 {
+                        log::warn!("system proxy notification {option} failed: {}", std::io::Error::last_os_error());
+                    }
+                }
             }
             Ok(())
         }
@@ -484,7 +540,7 @@ mod tests {
         std::fs::create_dir(&blocked).unwrap();
         assert!(sp.restore().unwrap());
         assert_eq!(b.read().unwrap(), other);
-        assert_eq!(sp.backup(), Some(original));
+        assert_eq!(sp.backup().unwrap(), Some(original));
         std::fs::remove_dir(blocked).unwrap();
         assert!(sp.restore().unwrap());
         assert!(!sp.pending());
@@ -520,5 +576,144 @@ mod tests {
         assert!(sp.restore_any_leftover());
         assert_eq!(b.read().unwrap(), corp);
         assert!(!path.with_extension("displaced.json").exists());
+    }
+
+    #[test]
+    fn failed_apply_rolls_back_fresh_backup_and_preserves_displaced_snapshot() {
+        struct FailingWriteBackend(ProxyState);
+        impl ProxyBackend for FailingWriteBackend {
+            fn read(&self) -> Result<ProxyState, String> { Ok(self.0.clone()) }
+            fn write(&self, _: &ProxyState) -> Result<(), String> { Err("wininet denied".into()) }
+        }
+        let dir = std::env::temp_dir().join(format!("ofvpn-sysproxy-fail-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backup = dir.join("sysproxy-backup.json");
+        let displaced = backup.with_extension("displaced.json");
+        let orig = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
+        SysProxy::write_state_file(&displaced, &orig).unwrap();
+
+        let sp = SysProxy::new(Box::new(FailingWriteBackend(ProxyState::ours(17890))), backup.clone());
+        assert!(sp.apply(17890).is_err());
+        assert!(!sp.pending(), "failed fresh apply must not leave a phantom backup");
+        assert!(displaced.exists(), "displaced original snapshot must stay intact on failed apply");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_ownership_requires_a_single_valid_endpoint_and_complete_bypass_set() {
+        let mut state = ProxyState::ours(1234);
+        state.bypass = Some(format!(" ; {} ; ", bypass().to_ascii_uppercase().replace(';', " ; ")));
+        assert!(state.is_ours());
+        for server in ["127.0.0.1:", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:+1",
+                       "127.0.0.1:1234;https=test-host:80", "127.0.0.2:1234", "localhost:1234"] {
+            state.server = Some(server.into());
+            assert!(!state.is_ours(), "{server}");
+        }
+        state.server = ProxyState::ours(1234).server;
+        state.bypass = Some(format!("{};test-host", bypass()));
+        assert!(!state.is_ours());
+        state.bypass = Some(bypass().replace("172.16.*;", ""));
+        assert!(!state.is_ours());
+        state.bypass = Some(bypass());
+        state.autoconfig_url = Some("sample-url".into());
+        assert!(!state.is_ours());
+        let (sp, backend, _) = mk("zero", ProxyState::default());
+        assert!(sp.apply(0).is_err());
+        assert!(!sp.pending() && !sp.is_applied(0));
+        assert_eq!(backend.read().unwrap(), ProxyState::default());
+    }
+
+    #[test]
+    fn corrupt_backups_are_never_overwritten_or_deleted() {
+        let original = ProxyState::ours(1234);
+        let (sp, backend, path) = mk("corrupt", original.clone());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for bytes in [r#"{"flags":"#, r#"{"flags":3,"server":"test\u0000host"}"#] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(sp.apply(4321).is_err());
+            assert!(sp.restore().is_err());
+            assert!(!sp.restore_any_leftover());
+            assert_eq!(backend.read().unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uncertain_apply_and_unverified_restore_preserve_the_snapshot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Faulty {
+            state: MemoryBackend,
+            fail_read: AtomicBool,
+            fail_write: AtomicBool,
+            ignore_write: AtomicBool,
+        }
+
+        impl ProxyBackend for Faulty {
+            fn read(&self) -> Result<ProxyState, String> {
+                if self.fail_read.swap(false, Ordering::SeqCst) {
+                    return Err("read failed".into());
+                }
+                self.state.read()
+            }
+
+            fn write(&self, s: &ProxyState) -> Result<(), String> {
+                if !self.ignore_write.load(Ordering::SeqCst) {
+                    self.state.write(s)?;
+                }
+                if self.fail_write.swap(false, Ordering::SeqCst) {
+                    self.fail_read.store(true, Ordering::SeqCst);
+                    return Err("failed after changing proxy".into());
+                }
+                Ok(())
+            }
+        }
+
+        let start = ProxyState { flags: AUTO_DETECT | DIRECT, ..Default::default() };
+        let (_, _, path) = mk("uncertain", start.clone());
+        let backend = Arc::new(Faulty {
+            state: MemoryBackend(Mutex::new(start.clone())),
+            fail_read: AtomicBool::new(false),
+            fail_write: AtomicBool::new(true),
+            ignore_write: AtomicBool::new(false),
+        });
+        let sp = SysProxy::new(Box::new(backend.clone()), path.clone());
+        assert!(sp.apply(1234).is_err());
+        assert_eq!(sp.backup().unwrap(), Some(start.clone()));
+        assert!(sp.is_applied(1234));
+        backend.ignore_write.store(true, Ordering::SeqCst);
+        assert!(sp.restore().is_err());
+        assert!(sp.pending());
+        backend.ignore_write.store(false, Ordering::SeqCst);
+        assert!(sp.restore().unwrap());
+        assert_eq!(backend.read().unwrap(), start);
+        assert!(!sp.pending());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn parse_loopback_proxy_addr_scans_all_entries_and_case_insensitive_localhost() {
+        for invalid in ["localhost:0", "localhost:+1", "[::1]:0", "127.0.0.1:65536", "foo://localhost:80",
+                        "http://localhost:80/path", "=127.0.0.1:80", "http://test-host/?a=localhost:80"] {
+            assert_eq!(parse_loopback_proxy_addr(invalid), None, "{invalid}");
+        }
+        assert_eq!(
+            parse_loopback_proxy_addr(" ; HTTP = localhost:0 ; HTTPS = SOCKS5://[::1]:80/ ; "),
+            Some("[::1]:80".parse().unwrap())
+        );
+        assert_eq!(
+            parse_loopback_proxy_addr("ftp=proxy.corp:21;http=127.0.0.1:7890"),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 7890)))
+        );
+        assert_eq!(
+            parse_loopback_proxy_addr("LOCALHOST:10808"),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 10808)))
+        );
+        assert_eq!(
+            parse_loopback_proxy_addr("[::1]:7890"),
+            Some("[::1]:7890".parse().unwrap())
+        );
+        assert_eq!(parse_loopback_proxy_addr("http=10.0.0.2:8080"), None);
     }
 }

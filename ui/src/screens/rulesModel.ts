@@ -222,6 +222,42 @@ export function normalizePolicyGroup(group: PolicyGroup): PolicyGroup {
   };
 }
 
+/** Remove groups imported from a deleted subscription and rules that target them. */
+export function removePolicyGroupsForSource(routing: Routing, sourceId: string): Routing {
+  const groups = routing.groups ?? [];
+  const removed = new Set(groups.filter(g => g.sourceSubscription === sourceId).map(g => g.id));
+  if (!removed.size) return routing;
+  return {
+    ...routing,
+    groups: groups.filter(g => !removed.has(g.id)),
+    rules: routing.rules.filter(rule => !rule.group || !removed.has(rule.group)),
+  };
+}
+
+/** Parse the small subset of Clash proxy-groups that the UI can represent. */
+export function parseImportedPolicyGroups(input: string, sourceId: string): PolicyGroup[] {
+  const section = input.split(/^proxy-groups:\s*$/m)[1]?.split(/^(?:rules|dns|script|proxies):\s*$/m)[0] ?? '';
+  const blocks = section.split(/(?=^\s*-\s*name:\s*)/m).filter(block => block.trim());
+  return blocks.map((block, index) => {
+    const name = /^\s*-\s*name:\s*([^\n]+?)\s*$/m.exec(block)?.[1]?.trim() ?? '';
+    const type = /^\s*type:\s*([^\n]+?)\s*$/m.exec(block)?.[1]?.trim().toLowerCase() ?? 'select';
+    const members = [...block.matchAll(/^\s*-\s*([^\n]+?)\s*$/gm)]
+      .map(match => match[1].trim())
+      .filter(member => !member.startsWith('name:') && !['DIRECT', 'REJECT', 'PASS', 'COMPATIBLE'].includes(member));
+    const uniqueMembers = [...new Set(members)];
+    if (!name || !uniqueMembers.length) return null;
+    return {
+      id: `g-${sourceId}-${index}`,
+      name,
+      type: ['url-test', 'load-balance', 'smart'].includes(type) ? 'auto' : 'fallback',
+      members: uniqueMembers,
+      manualMember: null,
+      failClosed: false,
+      sourceSubscription: sourceId,
+    } as PolicyGroup;
+  }).filter((group): group is PolicyGroup => group !== null);
+}
+
 /** Whole-table check, same messages as the backend ("第 N 条规则：…"). */
 export function validateRouting(r: Routing): string | null {
   const en = getLocale() === 'en';

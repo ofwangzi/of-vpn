@@ -188,14 +188,26 @@ export function validateCustomDns(raw: string): { address: string } | { error: s
   }
 }
 
-export function validateDns(d: DnsSettings): string | null {
-  if (!REMOTE_DNS.some(p => p.id === d.remote) && 'error' in validateCustomDns(d.remote)) return '远端 DNS 需为预设或有效的 HTTPS 查询地址';
-  if (!CN_DNS.some(p => p.id === d.cn) && 'error' in validateCustomDns(d.cn)) return '国内 DNS 需为预设或有效的 HTTPS 查询地址';
+export function validateDns(d: DnsSettings, locale: Locale = getLocale()): string | null {
+  const en = locale === 'en';
+  if (!REMOTE_DNS.some(p => p.id === d.remote) && 'error' in validateCustomDns(d.remote)) {
+    return en ? 'Remote DNS must be a preset or a valid HTTPS DNS URL' : '远端 DNS 需为预设或有效的 HTTPS 查询地址';
+  }
+  if (!CN_DNS.some(p => p.id === d.cn) && 'error' in validateCustomDns(d.cn)) {
+    return en ? 'China DNS must be a preset or a valid HTTPS DNS URL' : '国内 DNS 需为预设或有效的 HTTPS 查询地址';
+  }
   return null;
 }
 
 /** One-line summary for the settings row. */
-export function dnsSummary(d: DnsSettings): string {
-  const r = d.remote.startsWith('https://') ? '自定义 DNS' : REMOTE_DNS.find(p => p.id === d.remote)?.label ?? d.remote;
+export function dnsSummary(d: DnsSettings, locale: Locale = getLocale()): string {
+  const en = locale === 'en';
+  const presets = localizedRemoteDns(locale);
+  const r = d.remote.startsWith('https://')
+    ? (en ? 'Custom DNS' : '自定义 DNS')
+    : presets.find(p => p.id === d.remote)?.label ?? d.remote;
+  if (en) {
+    return `${r} · ${d.fakeip ? 'Fast DNS On' : 'Fast DNS Off'} · ${d.hijack ? 'Unified DNS On' : 'Unified DNS Off'}`;
+  }
   return `${r} · ${d.fakeip ? '加速查询开' : '加速查询关'} · ${d.hijack ? '统一查询开' : '统一查询关'}`;
 }

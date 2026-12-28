@@ -190,6 +190,8 @@ pub fn objects(dir: &Path) -> Result<Vec<(PathBuf, Kind, bool)>, String> {
 }
 
 #[cfg(windows)]
+pub(crate) use win::descriptor_dacl;
+#[cfg(windows)]
 pub use win::{harden, program_files, read, require_program_files, verify};
 
 #[cfg(windows)]
@@ -263,6 +265,69 @@ mod win {
         Ok(dir)
     }
 
+    // SAFETY: sd must be a live security descriptor. The returned ACL borrows its storage.
+    pub(crate) unsafe fn descriptor_dacl(sd: PSECURITY_DESCRIPTOR) -> std::io::Result<*mut ACL> {
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl = std::ptr::null_mut();
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if present == 0 || dacl.is_null() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "missing DACL"));
+        }
+        Ok(dacl)
+    }
+
+    unsafe fn acl_count(dacl: *mut ACL) -> std::io::Result<u32> {
+        let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
+        if GetAclInformation(
+            dacl,
+            &mut info as *mut _ as _,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.AceCount)
+    }
+
+    unsafe fn acl_entry(dacl: *mut ACL, index: u32) -> std::io::Result<*const ACCESS_ALLOWED_ACE> {
+        let mut p = std::ptr::null_mut();
+        if GetAce(dacl, index, &mut p) == 0 || p.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(p.cast())
+    }
+
+    #[test]
+    fn descriptor_requires_an_explicit_dacl() {
+        for (sddl, expected) in [("O:SY", false), (HARDENED_SDDL, true)] {
+            let mut sd = std::ptr::null_mut();
+            unsafe {
+                assert_ne!(
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        wide(sddl).as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut sd,
+                        std::ptr::null_mut(),
+                    ),
+                    0
+                );
+                let result = descriptor_dacl(sd);
+                assert_eq!(result.is_ok(), expected);
+                if let Ok(dacl) = result {
+                    let count = acl_count(dacl).unwrap();
+                    assert_eq!(count, 3);
+                    assert!(acl_entry(dacl, count - 1).is_ok());
+                    assert!(acl_entry(dacl, count).is_err(), "must report an unreadable ACE");
+                }
+                LocalFree(sd);
+            }
+        }
+    }
+
     /// Owner + DACL of a file or directory.
     pub fn read(path: &Path) -> Result<SecInfo, String> {
         let w = wide_path(path);
@@ -289,20 +354,17 @@ mod win {
             let aces = if dacl.is_null() {
                 None
             } else {
-                let mut info: ACL_SIZE_INFORMATION = std::mem::zeroed();
-                GetAclInformation(
-                    dacl,
-                    &mut info as *mut _ as _,
-                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                    AclSizeInformation,
-                );
+                let count = acl_count(dacl).map_err(|e| {
+                    LocalFree(sd);
+                    format!("{}: cannot read DACL ({e})", path.display())
+                })?;
                 let mut v = Vec::new();
-                for i in 0..info.AceCount {
-                    let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
-                    if GetAce(dacl, i, &mut p) == 0 {
-                        continue;
-                    }
-                    let a = &*(p as *const ACCESS_ALLOWED_ACE);
+                for i in 0..count {
+                    let p = acl_entry(dacl, i).map_err(|e| {
+                        LocalFree(sd);
+                        format!("{}: cannot read DACL entry {i} ({e})", path.display())
+                    })?;
+                    let a = &*p;
                     let ty = a.Header.AceType as u32;
                     // 0 = ACCESS_ALLOWED, 9 = ACCESS_ALLOWED_CALLBACK, 1 = DENIED, 10 = DENIED_CALLBACK;
                     // object ACE types (5/6/11/12) do not occur on files — treated as allow (strict)
@@ -357,10 +419,10 @@ mod win {
             {
                 return Err(format!("bad SDDL ({})", std::io::Error::last_os_error()));
             }
-            let mut present = 0;
-            let mut defaulted = 0;
-            let mut dacl: *mut ACL = std::ptr::null_mut();
-            GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+            let dacl = descriptor_dacl(sd).map_err(|e| {
+                LocalFree(sd);
+                format!("cannot read install DACL ({e})")
+            })?;
             let mut admins: PSID = std::ptr::null_mut();
             if ConvertStringSidToSidW(wide(SID_ADMINS).as_ptr(), &mut admins) == 0 {
                 LocalFree(sd as _);

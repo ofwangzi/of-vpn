@@ -8,6 +8,10 @@
 
 mod chrome;
 mod instance;
+mod placement;
+mod schedule;
+
+use placement::{Display, Rect};
 
 use ofvpn_client::backup::{ExportReport, ImportReport};
 use ofvpn_client::ctl::{AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg, UiConn, UiLog};
@@ -15,6 +19,7 @@ use ofvpn_client::settings::IspSettings;
 use ofvpn_client::stats::Stats;
 use ofvpn_core::user_error::{self, UserError};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -42,6 +47,29 @@ fn task_err(e: impl std::fmt::Display) -> UserError {
     u
 }
 
+fn require_id(id: &str) -> R<()> {
+    if id.trim().is_empty() || id.chars().any(char::is_control) {
+        return Err(user_error::classify("invalid identifier"));
+    }
+    Ok(())
+}
+
+fn require_patch(patch: &Value) -> R<()> {
+    if !patch.is_object() {
+        return Err(user_error::classify("expected an object patch"));
+    }
+    Ok(())
+}
+
+fn log_lines(lines: Option<usize>) -> R<usize> {
+    // Zero retains the controller default. Bound untrusted counts before any allocations.
+    let n = lines.unwrap_or(0);
+    if n > 100_000 {
+        return Err(user_error::classify("too many log lines"));
+    }
+    Ok(n)
+}
+
 #[tauri::command]
 async fn get_state(c: State<'_, Ctl>) -> R<AppState> {
     let c = c.inner().clone();
@@ -60,6 +88,7 @@ async fn get_connections(c: State<'_, Ctl>) -> R<Vec<UiConn>> {
 }
 #[tauri::command]
 async fn close_connection(c: State<'_, Ctl>, id: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.close_connection(&id)).await.map_err(task_err)?
 }
@@ -73,13 +102,13 @@ async fn close_all_connections(c: State<'_, Ctl>) -> R<()> {
 #[tauri::command]
 async fn get_logs(c: State<'_, Ctl>, lines: Option<usize>) -> R<UiLog> {
     let c = c.inner().clone();
-    let n = lines.unwrap_or(0);
+    let n = log_lines(lines)?;
     tauri::async_runtime::spawn_blocking(move || c.logs(n)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn get_app_logs(c: State<'_, Ctl>, lines: Option<usize>) -> R<UiLog> {
     let c = c.inner().clone();
-    let n = lines.unwrap_or(0);
+    let n = log_lines(lines)?;
     tauri::async_runtime::spawn_blocking(move || c.app_logs(n)).await.map_err(task_err)?
 }
 #[tauri::command]
@@ -90,12 +119,14 @@ async fn export_diagnostics(c: State<'_, Ctl>) -> R<String> {
 /// 配置方案: snapshot the current setup (`id` = overwrite that profile, 更新).
 #[tauri::command]
 async fn save_profile(c: State<'_, Ctl>, name: String, id: Option<String>) -> R<()> {
+    if let Some(id) = &id { require_id(id)?; }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.save_profile(&name, id)).await.map_err(task_err)?
 }
 /// Switching restarts the core when connected, so it runs off the UI thread.
 #[tauri::command]
 async fn apply_profile(c: State<'_, Ctl>, id: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.apply_profile(&id)).await.map_err(task_err)?
 }
@@ -106,11 +137,13 @@ async fn apply_pending_reload(c: State<'_, Ctl>) -> R<()> {
 }
 #[tauri::command]
 async fn rename_profile(c: State<'_, Ctl>, id: String, name: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.rename_profile(&id, &name)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn delete_profile(c: State<'_, Ctl>, id: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.delete_profile(&id)).await.map_err(task_err)?
 }
@@ -126,16 +159,20 @@ async fn import_source(c: State<'_, Ctl>, input: String, own: bool, name: Option
 }
 #[tauri::command]
 async fn refresh_sources(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
+    if let Some(id) = &id { require_id(id)?; }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.refresh(id)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn remove_source(c: State<'_, Ctl>, id: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.remove_source(&id)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn set_source(c: State<'_, Ctl>, id: String, patch: Value) -> R<()> {
+    require_id(&id)?;
+    require_patch(&patch)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.set_source(&id, &patch)).await.map_err(task_err)?
 }
@@ -147,6 +184,7 @@ async fn reveal_own(c: State<'_, Ctl>) -> R<String> {
 
 #[tauri::command]
 async fn reveal_source(c: State<'_, Ctl>, id: String) -> R<String> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.reveal_source(&id)).await.map_err(task_err)?
 }
@@ -165,23 +203,27 @@ async fn lookup_ip_info(c: State<'_, Ctl>, ip: String) -> R<ofvpn_core::ipinfo::
 
 #[tauri::command]
 async fn select_group_member(c: State<'_, Ctl>, id: String, member: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.select_group_member(&id, &member)).await.map_err(task_err)?
 }
 
 #[tauri::command]
 async fn resume_group_auto(c: State<'_, Ctl>, id: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.resume_group_auto(&id)).await.map_err(task_err)?
 }
 
 #[tauri::command]
 async fn confirm_group_switch(c: State<'_, Ctl>, id: String, accept: bool) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.confirm_group_switch(&id, accept)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn copy_source_url(c: State<'_, Ctl>, id: String) -> R<()> {
+    require_id(&id)?;
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.copy_source_url(&id)).await.map_err(task_err)?
 }
@@ -192,6 +234,7 @@ async fn clear_subscription(c: State<'_, Ctl>) -> R<()> {
 }
 #[tauri::command]
 async fn select_node(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
+    if let Some(id) = &id { require_id(id)?; }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.select_node(id)).await.map_err(task_err)?
 }
@@ -212,6 +255,7 @@ async fn run_test(c: State<'_, Ctl>) -> R<()> {
 }
 #[tauri::command]
 async fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
+    if let Some(id) = &id { require_id(id)?; }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.test_nodes(id)).await.map_err(task_err)?
 }
@@ -274,14 +318,14 @@ fn apply_tray_language(app: &AppHandle, lang: &str) {
 
 #[tauri::command]
 async fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
+    require_patch(&patch)?;
     let ctl = c.inner().clone();
     let patch_theme = patch.get("theme").is_some()
         || patch.get("themeSchedule").is_some()
         || patch.get("uiStyle").is_some();
     let patch_lang = patch.get("language").is_some();
-    let patch_clone = patch.clone();
     let s = tauri::async_runtime::spawn_blocking(move || -> R<Option<Value>> {
-        ctl.set_settings(&patch_clone)?;
+        ctl.set_settings(&patch)?;
         Ok((patch_theme || patch_lang).then(|| ctl.state().settings))
     })
     .await
@@ -304,21 +348,25 @@ async fn save_isp(c: State<'_, Ctl>, isp: IspSettings, password: Option<String>)
 }
 #[tauri::command]
 async fn launch_caged(c: State<'_, Ctl>, id: String, spec: Value) -> R<ofvpn_client::ctl::Launched> {
+    require_id(&id)?;
     let ctl = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || ctl.launch_caged(&id, &spec)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn get_cage_telemetry(c: State<'_, Ctl>, id: String) -> R<ofvpn_client::ctl::CageTelemetryReport> {
+    require_id(&id)?;
     let ctl = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || ctl.cage_telemetry(&id)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn ack_cage_host(c: State<'_, Ctl>, id: String, host: String) -> R<()> {
+    require_id(&id)?;
     let ctl = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || ctl.ack_cage_host(&id, &host)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn clear_cage_telemetry(c: State<'_, Ctl>, id: String) -> R<()> {
+    require_id(&id)?;
     let ctl = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || ctl.clear_cage_telemetry(&id)).await.map_err(task_err)?
 }
@@ -415,20 +463,41 @@ async fn cancel_test(c: State<'_, Ctl>) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.cancel_test()).await.map_err(task_err)
 }
 #[tauri::command]
-fn open_main(app: AppHandle) {
-    show_main(&app);
+fn open_main(app: AppHandle) -> R<()> {
+    show_main(&app).map_err(task_err)
 }
+
 #[tauri::command]
-fn hide_window(w: WebviewWindow) {
-    let _ = w.hide();
-    let _ = w.emit_to(w.label(), "visibility", false);
+fn hide_window(w: WebviewWindow) -> R<()> {
+    hide(&w).map_err(task_err)
 }
+
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
 #[tauri::command]
 async fn quit_app(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
-    let ctl = c.inner().clone();
-    let _ = tauri::async_runtime::spawn_blocking(move || ctl.shutdown()).await;
+    quit(app, c.inner().clone()).await
+}
+
+async fn quit(app: AppHandle, ctl: Ctl) -> R<()> {
+    if QUITTING.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    if let Err(e) = tauri::async_runtime::spawn_blocking(move || ctl.shutdown()).await {
+        QUITTING.store(false, Ordering::Release);
+        return Err(task_err(e));
+    }
     app.exit(0);
     Ok(())
+}
+
+fn request_quit(app: &AppHandle) {
+    let Some(c) = app.try_state::<Ctl>() else { return };
+    let ctl = c.inner().clone();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = quit(handle, ctl).await;
+    });
 }
 
 /// 安装/修复核心服务: UAC prompt + wait, off the UI thread.
@@ -468,6 +537,7 @@ async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     let ctl = c.inner().clone();
     let ok = tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await.map_err(task_err)??;
     if ok {
+        QUITTING.store(true, Ordering::Release);
         app.exit(0);
     }
     Ok(())
@@ -485,102 +555,128 @@ async fn open_release_page(c: State<'_, Ctl>) -> R<String> {
     tauri::async_runtime::spawn_blocking(move || c.open_release_page()).await.map_err(task_err)?
 }
 #[tauri::command]
-fn sync_window_theme(app: AppHandle, c: State<'_, Ctl>, mode: String) {
+fn sync_window_theme(app: AppHandle, c: State<'_, Ctl>, mode: String) -> R<()> {
     let theme = match mode.as_str() {
         "light" => "light",
         "dark" => "dark",
-        _ => return,
+        _ => return Err(user_error::classify("invalid window theme")),
     };
     let s = c.state().settings;
     chrome::apply_for_theme(&app, theme, &chrome::style_of(&s));
+    Ok(())
 }
 
-fn show_main(app: &AppHandle) {
+fn hide(w: &WebviewWindow) -> tauri::Result<()> {
+    w.hide()?;
+    w.emit_to(w.label(), "visibility", false)
+}
+
+fn show(w: &WebviewWindow) -> tauri::Result<()> {
+    // An unconditional restore also unmaximizes normal maximized windows on Windows.
+    if w.is_minimized()? {
+        w.unminimize()?;
+    }
+    w.show()?;
+    if w.label() == "main" {
+        keep_main_visible(w);
+    }
+    // The window is visible even if the OS denies foreground focus.
+    let focus = w.set_focus();
+    w.emit_to(w.label(), "visibility", true)?;
+    focus
+}
+
+fn show_main(app: &AppHandle) -> tauri::Result<()> {
+    let w = app.get_webview_window("main").ok_or(tauri::Error::WindowNotFound)?;
     if let Some(t) = app.get_webview_window("tray") {
-        let _ = t.hide();
-        let _ = t.emit_to(t.label(), "visibility", false);
+        if let Err(e) = hide(&t) {
+            log::warn!("could not hide tray: {e}");
+        }
     }
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-        let _ = w.emit_to(w.label(), "visibility", true);
-    }
+    show(&w)
 }
 
-/// Places the tray card above (or below) the tray icon, clamped to the monitor work area.
-fn toggle_tray(app: &AppHandle, icon: tauri::Rect) {
-    let Some(w) = app.get_webview_window("tray") else { return };
-    if w.is_visible().unwrap_or(false) {
-        let _ = w.hide();
-        let _ = w.emit_to(w.label(), "visibility", false);
+fn display(m: &tauri::Monitor) -> Option<Display> {
+    let work = m.work_area();
+    Display::new(
+        Rect {
+            x: m.position().x.into(), y: m.position().y.into(),
+            w: m.size().width.into(), h: m.size().height.into(),
+        },
+        Rect {
+            x: work.position.x.into(), y: work.position.y.into(),
+            w: work.size.width.into(), h: work.size.height.into(),
+        },
+        m.scale_factor(),
+    )
+}
+
+fn current_display(w: &WebviewWindow) -> Option<Display> {
+    w.current_monitor().ok().flatten().as_ref().and_then(display)
+        .or_else(|| w.primary_monitor().ok().flatten().as_ref().and_then(display))
+}
+
+fn keep_main_visible(w: &WebviewWindow) {
+    if w.is_minimized().unwrap_or(true) || w.is_maximized().unwrap_or(true) || w.is_fullscreen().unwrap_or(true) {
         return;
     }
-    let scale = w.scale_factor().unwrap_or(1.0);
-    let size = w.outer_size().unwrap_or(tauri::PhysicalSize::new(360, 560));
-    let (ix, iy) = match icon.position {
-        tauri::Position::Physical(p) => (p.x as f64, p.y as f64),
-        tauri::Position::Logical(p) => (p.x * scale, p.y * scale),
-    };
-    let (iw, ih) = match icon.size {
-        tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
-        tauri::Size::Logical(s) => (s.width * scale, s.height * scale),
-    };
-    let cx = ix + iw / 2.0;
-    let cy = iy + ih / 2.0;
-    let mut x = cx - size.width as f64 / 2.0;
-    let mut y = iy - size.height as f64 - 8.0;
-    let monitor_rect = w
-        .available_monitors()
-        .ok()
-        .and_then(|ms| {
-            let rects: Vec<(f64, f64, f64, f64)> = ms
-                .into_iter()
-                .map(|m| (m.position().x as f64, m.position().y as f64, m.size().width as f64, m.size().height as f64))
-                .collect();
-            select_tray_monitor_rect(&rects, cx, cy)
-        })
-        .or_else(|| {
-            w.current_monitor()
-                .ok()
-                .flatten()
-                .map(|m| (m.position().x as f64, m.position().y as f64, m.size().width as f64, m.size().height as f64))
-        });
-    if let Some((mx, my, mw, mh)) = monitor_rect {
-        if y < my {
-            y = iy + ih + 8.0; // taskbar at the top
+    let (Ok(pos), Ok(size), Some(screen)) = (w.outer_position(), w.outer_size(), current_display(w)) else { return };
+    let rect = Rect { x: pos.x.into(), y: pos.y.into(), w: size.width.into(), h: size.height.into() };
+    if rect.valid() {
+        let (x, y) = rect.clamped(screen.work, 0.0);
+        if (pos.x, pos.y) != (x, y) {
+            if let Err(e) = w.set_position(PhysicalPosition::new(x, y)) {
+                log::warn!("could not keep main window in work area: {e}");
+            }
         }
-        x = clamp_tray_axis(x, mx, mw, size.width as f64);
-        y = clamp_tray_axis(y, my, mh, size.height as f64);
     }
-    let _ = w.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
-    let _ = w.show();
-    let _ = w.set_focus();
-    let _ = w.emit_to(w.label(), "visibility", true);
 }
 
-fn select_tray_monitor_rect(
-    monitors: &[(f64, f64, f64, f64)],
-    cx: f64,
-    cy: f64,
-) -> Option<(f64, f64, f64, f64)> {
-    monitors
-        .iter()
-        .copied()
-        .find(|&(mx, my, mw, mh)| cx >= mx && cx < mx + mw && cy >= my && cy < my + mh)
+fn toggle_tray(app: &AppHandle, icon: tauri::Rect, click: PhysicalPosition<f64>) -> tauri::Result<()> {
+    let w = app.get_webview_window("tray").ok_or(tauri::Error::WindowNotFound)?;
+    if w.is_visible()? && !w.is_minimized()? {
+        return hide(&w);
+    }
+    // The click is always physical, even if the tray rectangle is logical. The hidden
+    // webview can still be on a different monitor at the previous monitor's DPI.
+    let displays: Vec<_> = w.available_monitors().unwrap_or_default().iter().filter_map(display).collect();
+    let icon_at = |scale| {
+        let pos = icon.position.to_physical::<f64>(scale);
+        let size = icon.size.to_physical::<f64>(scale);
+        Rect { x: pos.x, y: pos.y, w: size.width, h: size.height }
+    };
+    let point = (click.x, click.y);
+    let screen = placement::display_at(&displays, point)
+        .or_else(|| displays.iter().copied().find(|d| {
+            let rect = icon_at(d.scale);
+            rect.valid() && d.bounds.contains(rect.center())
+        }))
+        .or_else(|| current_display(&w));
+    if let Some(screen) = screen {
+        let mut rect = icon_at(screen.scale);
+        if !rect.valid() || !screen.bounds.contains(rect.center()) {
+            let (x, y) = if screen.bounds.contains(point) { point } else { screen.work.center() };
+            rect = Rect { x, y, w: 0.0, h: 0.0 };
+        }
+        let old_scale = placement::scale(w.scale_factor().unwrap_or(screen.scale));
+        let size = match w.outer_size() {
+            Ok(s) if s.width > 0 && s.height > 0 => (s.width as f64 / old_scale, s.height as f64 / old_scale),
+            _ => (360.0, 560.0),
+        };
+        let (x, y) = screen.tray_position(rect, size);
+        w.set_position(PhysicalPosition::new(x, y))?;
+    }
+    show(&w)
 }
 
-fn clamp_tray_axis(pos: f64, origin: f64, monitor_size: f64, window_size: f64) -> f64 {
-    let near_edge = origin + 8.0;
-    let far_edge = origin + monitor_size - window_size - 8.0;
-    pos.clamp(near_edge, far_edge.max(near_edge))
+fn should_prevent_close(label: &str) -> bool {
+    matches!(label, "main" | "tray")
 }
 
-fn paths(app: &AppHandle) -> Paths {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let install_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let config_dir = app.path().app_config_dir().unwrap_or_else(|_| install_dir.join("data"));
-    Paths { config_dir, install_dir, app_exe: exe }
+fn paths(app: &AppHandle) -> Result<Paths, Box<dyn std::error::Error>> {
+    let exe = std::env::current_exe()?;
+    let install_dir = exe.parent().ok_or("missing executable directory")?.to_path_buf();
+    Ok(Paths { config_dir: app.path().app_config_dir()?, install_dir, app_exe: exe })
 }
 
 #[cfg(windows)]
@@ -604,63 +700,64 @@ fn secrets(p: &Paths) -> Secrets {
 
 /// Polls the handoff file a second instance left behind (see `instance`): a deep link to offer, or
 /// just "bring the window up" after a double click while we were sitting in the tray.
-fn spawn_handoff(app: AppHandle) {
-    std::thread::spawn(move || loop {
+fn spawn_handoff(app: AppHandle, dir: std::path::PathBuf) -> std::io::Result<()> {
+    std::thread::Builder::new().name("handoff".into()).spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        let Some(p) = instance::take_pending(&instance::config_dir()) else { continue };
-        show_main(&app);
-        if p.cmd == "import" {
-            if let Some(link) = p.link {
-                app.state::<Ctl>().offer_link(&link);
-            }
+        if QUITTING.load(Ordering::Acquire) {
+            break;
         }
-    });
+        let Some(p) = instance::take_pending(&dir) else { continue };
+        if let Err(e) = show_main(&app) {
+            log::warn!("could not show main window: {e}");
+        }
+        if let (Some(link), Some(ctl)) = (p.link, app.try_state::<Ctl>()) {
+            ctl.offer_link(&link);
+        }
+    })?;
+    Ok(())
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn main() -> std::process::ExitCode {
+    if let Err(e) = run() {
+        log::error!("ofVPN: {e}");
+        eprintln!("ofVPN: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     // The clipboard reader must exit before taking the UI's single-instance lock.
     #[cfg(windows)]
     if args.len() == 1 && args[0] == ofvpn_client::platform::CLIPBOARD_READER_ARG {
         if ofvpn_client::platform::write_clipboard_reader_reply().is_err() {
-            std::process::exit(1);
+            return Err("clipboard reader failed".into());
         }
-        return;
+        return Ok(());
     }
-    let start_in_tray = args.iter().any(|a| a == "--tray");
-    // `clash://install-config?url=…` from a provider's page, or `ofvpn://…`.
-    let link = args.iter().find(|a| ofvpn_client::deeplink::looks_like(a)).cloned();
 
-    // App-side log: `warn!` calls in this process were silently dropped — only ofvpn-service
-    // installed a logger, and `log::set_logger` is process-global, so the service's logger never
-    // covered the app. Must run before the single-instance handoff below: the handoff failure
-    // warning was among the lost ones. Best effort; a failed install changes nothing.
-    ofvpn_client::applog::init(&instance::config_dir());
-
-    if args.iter().any(|a| a == "--cleanup-user-state") {
-        let cfg = instance::config_dir();
+    // Install the app logger before a possible handoff failure.
+    let cfg = instance::config_dir()?;
+    ofvpn_client::applog::init(&cfg);
+    if args.len() == 1 && args[0] == "--cleanup-user-state" {
         let restored = ofvpn_client::sysproxy::SysProxy::platform(cfg.join("sysproxy-backup.json"))
             .restore_any_leftover();
         let _ = ofvpn_client::platform::set_autostart(false);
         log::info!("cleanup user state finished (proxy_restored={restored})");
-        return;
+        return Ok(());
     }
 
-    // One instance per session: the service pipe has a single owner and the app keeps running in
-    // the tray, so a second launch (a link, or another double click) hands its intent over and
-    // exits instead of starting a second controller that would lose the pipe.
-    if !instance::claim() {
-        if link.is_some() || !start_in_tray {
-            let p = match &link {
-                Some(l) => instance::Pending::import(l.clone()),
-                None => instance::Pending::show(),
-            };
-            if !instance::write_pending(&instance::config_dir(), &p) {
-                log::warn!("could not hand this launch over to the running instance");
-            }
+    let launch = instance::Launch::parse(&args);
+    // Hold the claim until the event loop exits. Failing to create a lock is not evidence
+    // that we can safely start a second controller.
+    let Some(_claim) = instance::claim(&cfg)? else {
+        if let Some(pending) = launch.handoff() {
+            instance::write_pending(&cfg, &pending)?;
         }
-        return;
-    }
+        return Ok(());
+    };
+    let instance::Launch { tray: start_in_tray, link } = launch;
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -729,15 +826,19 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            let p = paths(&handle);
-            instance::check_dir(&p.config_dir);
+            let p = paths(&handle)?;
+            if p.config_dir != cfg {
+                log::warn!("handoff directory differs from Tauri app config directory");
+            }
             let s = secrets(&p);
             let backend = Arc::new(IpcBackend { install_dir: p.install_dir.clone() });
             let ctl = Ctl::new(p, s, backend, Arc::new(Sink(handle.clone())));
             ctl.spawn_scheduler();
             let ctl_watch = ctl.clone();
             ofvpn_client::platform::spawn_network_watcher(Arc::new(move |reason| {
-                ctl_watch.on_network_or_power_resume(reason);
+                if !QUITTING.load(Ordering::Acquire) {
+                    ctl_watch.on_network_or_power_resume(reason);
+                }
             }));
             let st = ctl.state().settings;
             #[cfg(windows)]
@@ -763,11 +864,12 @@ fn main() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
-                    "open" => show_main(app),
-                    "quit" => {
-                        app.state::<Ctl>().shutdown();
-                        app.exit(0);
+                    "open" => {
+                        if let Err(e) = show_main(app) {
+                            log::warn!("could not show main window: {e}");
+                        }
                     }
+                    "quit" => request_quit(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
@@ -775,80 +877,101 @@ fn main() {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         rect,
+                        position,
                         ..
                     } = e
                     {
-                        toggle_tray(tray.app_handle(), rect);
+                        if let Err(e) = toggle_tray(tray.app_handle(), rect, position) {
+                            log::warn!("could not toggle tray: {e}");
+                        }
                     }
                 })
                 .build(app)?;
 
-            spawn_handoff(handle.clone());
+            spawn_handoff(handle.clone(), cfg)?;
             // a link that started this process needs no file round trip
-            if let Some(l) = link.clone() {
+            if let Some(l) = link {
                 app.state::<Ctl>().offer_link(&l);
-            }
-            if start_in_tray && link.is_none() {
+                if let Err(e) = show_main(&handle) {
+                    log::warn!("could not show main window: {e}");
+                }
+            } else if start_in_tray {
                 if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
+                    if let Err(e) = hide(&w) {
+                        log::warn!("could not hide startup window: {e}");
+                    }
                 }
                 // 开机静默启动后延迟 2 秒按历史记录单次尝试恢复连接（需用户显式开启）
                 let ctl_boot = app.state::<Ctl>().inner().clone();
-                std::thread::spawn(move || {
+                std::thread::Builder::new().name("auto-connect".into()).spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    let _ = ctl_boot.auto_connect_on_startup();
-                });
+                    if !QUITTING.load(Ordering::Acquire) {
+                        let _ = ctl_boot.auto_connect_on_startup();
+                    }
+                })?;
             }
             Ok(())
         })
         .on_window_event(|w, e| match e {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } if w.label() == "main" => {
+                if let Some(main) = w.app_handle().get_webview_window("main") {
+                    keep_main_visible(&main);
+                }
                 chrome::on_main_resized(w);
             }
-            // closing the main window keeps the app (and the connection) in the tray
-            WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
+            // closing the main or tray window hides it instead of destroying the webview
+            WindowEvent::CloseRequested { api, .. } if should_prevent_close(w.label()) => {
                 api.prevent_close();
-                let _ = w.hide();
-                let _ = w.emit_to(w.label(), "visibility", false);
+                if let Err(e) = w.hide().and_then(|()| w.emit_to(w.label(), "visibility", false)) {
+                    log::warn!("could not hide {}: {e}", w.label());
+                }
             }
             WindowEvent::Focused(false) if w.label() == "tray" => {
-                let _ = w.hide();
-                let _ = w.emit_to(w.label(), "visibility", false);
+                if let Err(e) = w.hide().and_then(|()| w.emit_to(w.label(), "visibility", false)) {
+                    log::warn!("could not hide {}: {e}", w.label());
+                }
             }
-            WindowEvent::Focused(true) => {
+            WindowEvent::Focused(true) if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true) => {
                 let _ = w.emit_to(w.label(), "visibility", true);
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running ofVPN");
+        .build(tauri::generate_context!())?
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { code: None, api, .. } if app.try_state::<Ctl>().is_some() => {
+                api.prevent_exit();
+                request_quit(app);
+            }
+            tauri::RunEvent::Exit => QUITTING.store(true, Ordering::Release),
+            _ => {}
+        });
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_tray_axis, select_tray_monitor_rect};
+    use super::*;
 
     #[test]
-    fn tray_monitor_selection_matches_secondary_and_negative_origin_displays() {
-        let displays = [
-            (-1920.0, 0.0, 1920.0, 1080.0),
-            (0.0, 0.0, 2560.0, 1440.0),
-        ];
-        assert_eq!(select_tray_monitor_rect(&displays, -100.0, 1060.0), Some(displays[0]));
-        assert_eq!(select_tray_monitor_rect(&displays, 2400.0, 1420.0), Some(displays[1]));
-        assert_eq!(select_tray_monitor_rect(&displays, 3000.0, 500.0), None);
+    fn validates_ipc_identifiers_patches_and_log_bounds() {
+        for id in ["", "  ", "line\nend", "test\0arg"] {
+            assert!(require_id(id).is_err());
+        }
+        assert!(require_id("test-arg").is_ok());
+        assert!(require_patch(&json!({"theme":"system"})).is_ok());
+        for patch in [json!(null), json!([]), json!("test-arg")] {
+            assert!(require_patch(&patch).is_err());
+        }
+        assert!(matches!(log_lines(None), Ok(0)));
+        assert!(matches!(log_lines(Some(100_000)), Ok(100_000)));
+        assert!(log_lines(Some(100_001)).is_err());
+        assert!(log_lines(Some(usize::MAX)).is_err());
     }
 
     #[test]
-    fn tray_larger_than_its_monitor_anchors_to_the_near_edge() {
-        assert_eq!(clamp_tray_axis(500.0, 0.0, 768.0, 840.0), 8.0);
-        assert_eq!(clamp_tray_axis(500.0, -1200.0, 540.0, 540.0), -1192.0);
-    }
-
-    #[test]
-    fn tray_that_fits_is_clamped_within_monitor_margins() {
-        assert_eq!(clamp_tray_axis(500.0, 0.0, 1080.0, 840.0), 232.0);
-        assert_eq!(clamp_tray_axis(-100.0, 0.0, 1080.0, 840.0), 8.0);
-        assert_eq!(clamp_tray_axis(100.0, 0.0, 1080.0, 840.0), 100.0);
+    fn close_is_prevented_for_both_main_and_tray_windows() {
+        assert!(should_prevent_close("main"));
+        assert!(should_prevent_close("tray"));
+        assert!(!should_prevent_close("other"));
     }
 }

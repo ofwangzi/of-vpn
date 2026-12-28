@@ -47,12 +47,12 @@ English | [简体中文](README.zh-CN.md)
   - Bundles the official [`SagerNet/sing-box`](https://github.com/SagerNet/sing-box) `1.14.10` release and official `geosite-cn` / `geoip-cn` rule sets locked in [`scripts/assets.lock`](scripts/assets.lock).
   - Both the build pipeline and `ofvpn-service` verify the binary's SHA-256 hash before launching.
 - **Broad Protocol & Subscription Support**
-  - Imports share-link lists (Base64 or plain text) and Clash / mihomo YAML subscriptions.
+  - Imports share-link lists (Base64 or plain text) and Clash / mihomo YAML subscriptions. Clash <code>proxy-groups</code> are imported automatically as policy groups, refresh with their subscription, and retain strict mode and valid member selections.
   - Supports **VLESS** (REALITY / TLS, TCP / WS / gRPC), **Hysteria2** (with SPKI certificate pinning, port hopping & Brutal bandwidth), **VMess**, **Trojan**, **Shadowsocks** (AEAD & 2022), and **TUIC**.
   - Never imports remote routing rules or scripts from subscriptions; never silently enables insecure TLS.
 - **Flexible Routing & Traffic Takeover**
   - Supports **TUN**, **System Proxy**, or **Both**, with pre-flight conflict checks for other active TUN adapters or external system proxies.
-  - Built-in mainland China split routing, custom domain / IP CIDR / process rules, **Named Policy Groups** (sequential failover with cross-IP confirmation, or latency-based auto-select), **Fixed Exit Chaining** (supports custom SOCKS5/HTTP or selecting an existing imported node as the second hop with entry-source filtering), and opt-in **History-Locked Auto-Connect on Startup** (reconnects strictly to the last successfully connected line and aborts instead of switching lines if unavailable).
+  - Built-in mainland China split routing, custom domain / IP CIDR / process rules, **Named Policy Groups** (sequential failover with cross-IP confirmation, or latency-based auto-select; a per-app or per-site rule can pin a fixed exit, and optional **fail-closed** strict mode blocks matching traffic instead of falling back to the main line when the pinned line or the whole group is unavailable), **Fixed Exit Chaining** (supports custom SOCKS5/HTTP or selecting an existing imported node as the second hop with entry-source filtering), and opt-in **History-Locked Auto-Connect on Startup** (reconnects strictly to the last successfully connected line and aborts instead of switching lines if unavailable).
 - **Cloudflare Optimized IPs**
   - Built-in TLS-handshake latency testing for Cloudflare edge IPs, generating local optimized copies without mutating your original subscriptions.
 - **Local-First Privacy & Signed Auto-Updates**
@@ -88,10 +88,11 @@ English | [简体中文](README.zh-CN.md)
 
 ### System Requirements & Compatibility Notes
 
-- **OS / arch:** Windows 10/11, x64 only for now (Windows on ARM is tracked in issue #25). The minimum Windows 10 build has not been formally tested; Windows 10 21H2 or newer is recommended, and older builds may see degraded window materials (Mica/Fluent) or AppContainer/WFP behavior differences.
-- **Administrator rights required:** the installer is per-machine and installs into `Program Files\ofVPN` (custom install directories via `/D=` are not supported). This is deliberate — the LocalSystem service must run from a directory only administrators can write to. Machines without admin rights (some corporate/school PCs) cannot install ofVPN.
-- **WebView2:** the installer uses the download bootstrapper, so first install needs network access if the WebView2 runtime is not already present (Windows 11 ships it; most Windows 10 installs have it via Edge). Fully offline first installs are not supported yet.
-- **Window size:** the UI minimum window is 980×640; on small laptop screens with 150% display scaling it may fill most of the screen.
+- **OS / arch:** Windows 10/11, **x64 only** (32-bit is rejected by the installer; Windows on ARM is tracked in issue #25). The installer does not hard-block older Windows 10 builds, but builds earlier than **Windows 10 21H2** have not been formally tested for AppContainer/WFP edge cases and 21H2 or newer is recommended.
+- **Windows 10 visual degradation:** native Mica backdrop and DWM rounded corners are applied only on Windows 11 (build ≥ 22000). On Windows 10 (build < 22000), the Windows 11 Fluent 2 style automatically falls back to a solid opaque window backdrop (`backdrop: "solid"`) so the UI never turns translucent over the desktop, while the default Apple Liquid Glass appearance renders normally.
+- **Administrator rights & `perMachine` constraints:** the NSIS installer runs per-machine (`RequestExecutionLevel admin`) and installs exclusively into `Program Files\ofVPN`. Custom install directories via `/D=` are explicitly rejected (exit code 2) because the `LocalSystem` service must run from a directory writable only by administrators. Machines without admin rights (such as locked-down corporate or school PCs) cannot install or upgrade ofVPN; once installed, day-to-day usage runs as a standard user with no UAC prompt.
+- **WebView2 & offline installs:** the installer uses `downloadBootstrapper`. If WebView2 Runtime is already installed (pre-installed on Windows 11 and present on most Windows 10 installs via Edge) or during in-app upgrades (`/UPDATE`), the download is skipped and installation completes offline. On a fresh machine without WebView2, the installer fetches `MicrosoftEdgeWebview2Setup.exe` from Microsoft, which requires network access and may stall in offline or restricted networks — for fully offline machines, pre-install Microsoft's WebView2 Evergreen Standalone Installer (x64) before running the ofVPN installer.
+- **Window size:** default window is `1100×720` with a responsive minimum size of `360×560`, so small laptop screens and 150% display scaling fit cleanly without overflow. The desktop UI uses a 3-tier responsive layout by window width: mini (under 680 px, no sidebar), standard (680–1039 px, compact sidebar) and wide (1040 px and up, full sidebar with master-detail views).
 
 ## Repository Layout
 

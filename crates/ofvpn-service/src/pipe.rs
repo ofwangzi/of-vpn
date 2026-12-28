@@ -210,10 +210,11 @@ fn verify_process_token(proc_handle: HANDLE) -> Result<(), String> {
     if il_need == 0 || il_need > 4096 {
         return Err("TokenIntegrityLevel size invalid".into());
     }
-    let mut il_buf = vec![0u8; il_need as usize];
-    // SAFETY: `il_buf` 长度精确等于 `il_need`。
+    let mut il_buf = vec![0usize; (il_need as usize).div_ceil(std::mem::size_of::<usize>())];
+    let il_bytes = (il_buf.len() * std::mem::size_of::<usize>()) as u32;
+    // SAFETY: `il_buf` 按指针大小对齐且字节容量不少于 `il_need`。
     let ok = unsafe {
-        GetTokenInformation(tok.0, TokenIntegrityLevel, il_buf.as_mut_ptr().cast(), il_need, &mut il_need)
+        GetTokenInformation(tok.0, TokenIntegrityLevel, il_buf.as_mut_ptr().cast(), il_bytes, &mut il_need)
     };
     if ok == 0 {
         return Err(format!("TokenIntegrityLevel query failed: {}", io::Error::last_os_error()));
@@ -221,7 +222,7 @@ fn verify_process_token(proc_handle: HANDLE) -> Result<(), String> {
     if (il_need as usize) < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
         return Err("TokenIntegrityLevel buffer truncated".into());
     }
-    // SAFETY: `il_buf` 承载由内核填充的 TOKEN_MANDATORY_LABEL 结构。
+    // SAFETY: `il_buf` 按 `usize` 对齐，满足 TOKEN_MANDATORY_LABEL 对齐要求且由内核填充。
     let label = unsafe { &*(il_buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
     if label.Label.Sid.is_null() {
         return Err("missing integrity SID".into());
@@ -310,7 +311,9 @@ impl Retry {
     /// Next delay and whether the window is over (the caller decides what that means).
     fn step(&mut self) -> (Duration, bool) {
         let delay = self.delay;
-        self.delay = (self.delay * 2).min(self.max);
+        if self.delay < self.max {
+            self.delay = (self.delay * 2).min(self.max);
+        }
         (delay, Instant::now() >= self.deadline)
     }
 
@@ -324,7 +327,6 @@ impl Retry {
     /// The window is over but the service must keep protecting: try again slowly, for ever.
     fn keep_protecting(&mut self) {
         self.deadline = Instant::now() + self.window;
-        self.max = RETRY_PROTECTED;
         self.delay = RETRY_PROTECTED;
     }
 }
@@ -396,10 +398,30 @@ pub fn serve_pipe(
     sup: Supervisor,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    let conns = Arc::default();
+    let result = accept_loop(owner, &install_dir, &sup, &stop, &conns);
+    sup.begin_shutdown();
+    if !conns.cut_all(kick, Duration::from_millis(50), Duration::from_secs(2)) {
+        log::warn!("pipe: {} workers still shutting down", conns.len());
+    }
+    result
+}
+
+fn kick(thread: &JoinHandle<()>) {
+    // SAFETY: the thread handle is alive while attached to the connection.
+    unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+}
+
+fn accept_loop(
+    owner: impl Fn() -> String,
+    install_dir: &Path,
+    sup: &Supervisor,
+    stop: &AtomicBool,
+    conns: &Arc<Conns<JoinHandle<()>>>,
+) -> io::Result<()> {
     let mut sid = owner();
     let mut sd = PipeSd::new(&sid)?;
     let name = wide(PIPE_NAME);
-    let conns: Arc<Conns<JoinHandle<()>>> = Arc::default();
     let mut first = true;
     let mut recreating = false;
     let mut retry = Retry::new();
@@ -411,11 +433,12 @@ pub fn serve_pipe(
         if now != sid {
             match PipeSd::new(&now) {
                 Ok(n) => {
-                    let kick = |t: &JoinHandle<()>| unsafe {
-                        // SAFETY: the JoinHandle (and its thread handle) is alive while attached.
-                        CancelSynchronousIo(t.as_raw_handle() as _);
-                    };
-                    if !conns.cut_all(kick, Duration::from_millis(50), Duration::from_secs(30)) {
+                    if !conns.cut_all_or_stop(kick, Duration::from_millis(50), Duration::from_secs(30), || {
+                        stop.load(Ordering::SeqCst)
+                    }) {
+                        if stop.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
                         log::error!("pipe: {} connection(s) of the old owner still open, waiting", conns.len());
                     }
                     sd = n;
@@ -427,16 +450,13 @@ pub fn serve_pipe(
             }
         }
         if recreating && !conns.is_empty() {
-            let kick = |t: &JoinHandle<()>| unsafe {
-                CancelSynchronousIo(t.as_raw_handle() as _);
-            };
             // One short cut round, then back off: a connection whose thread will not leave must
             // not turn this loop into a busy one.
             if conns.cut_all(kick, Duration::from_millis(50), Duration::from_millis(500)) {
                 retry.reset();
             } else {
                 let what = format!("{} connection(s) of the old owner still open", conns.len());
-                if !wait_before_retry(&mut retry, &sup, &stop, &what)? {
+                if !wait_before_retry(&mut retry, sup, stop, &what)? {
                     return Ok(());
                 }
             }
@@ -472,7 +492,7 @@ pub fn serve_pipe(
                 return Err(e);
             }
             let what = format!("a stale pipe instance still holds the name ({e})");
-            if !wait_before_retry(&mut retry, &sup, &stop, &what)? {
+            if !wait_before_retry(&mut retry, sup, stop, &what)? {
                 return Ok(());
             }
             continue;
@@ -481,13 +501,16 @@ pub fn serve_pipe(
         first = false;
         recreating = false;
 
-        let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0
-            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        // Stop/reload may have called wake() before this instance existed. Recheck
+        // only after publishing the handle, when any subsequent wake can reach it.
+        let connected = connect_if_current(stop, &sid, &owner, || unsafe {
+            ConnectNamedPipe(h, std::ptr::null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+        });
         if !connected || stop.load(Ordering::SeqCst) {
             unsafe { CloseHandle(h) };
             continue;
         }
-        if let Err(why) = verify_pipe_client(h, &install_dir) {
+        if let Err(why) = verify_pipe_client(h, install_dir) {
             log::warn!("pipe: rejected unauthorized client connection: {why}");
             // SAFETY: `h` 为已连接命名管道句柄，断开并释放后不再服务该连接。
             unsafe {
@@ -499,18 +522,25 @@ pub fn serve_pipe(
         // SAFETY: h is a valid, owned pipe handle; File takes ownership and closes it.
         let file = unsafe { File::from_raw_handle(h as _) };
         let sup = sup.clone();
-        let (id, cut) = conns.add();
-        let mine = conns.clone();
-        let t = std::thread::spawn(move || {
+        if let Err(e) = conns.spawn(move |cut| {
             if let Ok(w) = file.try_clone() {
-                let mut r = BufReader::new(CutIo::new(file, cut.clone()));
+                let mut r = CutIo::new(BufReader::new(file), cut.clone());
                 let mut w = CutIo::new(w, cut);
                 serve(&sup, &mut r, &mut w);
-            } // both pipe handles are closed here, before the connection is unregistered
-            mine.remove(id);
-        });
-        conns.attach(id, t);
+            }
+        }) {
+            log::error!("pipe: cannot start worker: {e}");
+        }
     }
+}
+
+fn connect_if_current(
+    stop: &AtomicBool,
+    sid: &str,
+    owner: impl Fn() -> String,
+    connect: impl FnOnce() -> bool,
+) -> bool {
+    !stop.load(Ordering::SeqCst) && owner() == sid && connect()
 }
 
 /// Unblocks a pending ConnectNamedPipe so the accept loop can observe the stop flag.
@@ -614,6 +644,27 @@ mod tests {
         let (d, expired) = r.step();
         assert_eq!(d, RETRY_PROTECTED, "with the kill switch armed it keeps trying slowly");
         assert!(!expired);
+    }
+
+    #[test]
+    fn a_new_retry_window_uses_the_original_cap_after_protection() {
+        let mut retry = Retry::new();
+        retry.keep_protecting();
+        assert_eq!(retry.step().0, RETRY_PROTECTED);
+        assert_eq!(retry.step().0, RETRY_PROTECTED);
+        retry.reset();
+        for _ in 0..12 {
+            assert!(retry.step().0 <= RETRY_MAX);
+        }
+    }
+
+    #[test]
+    fn stop_or_reload_before_pipe_creation_skips_blocking_connect() {
+        let stop = AtomicBool::new(true);
+        assert!(!connect_if_current(&stop, "a", || "a".into(), || panic!("stop missed")));
+        stop.store(false, Ordering::SeqCst);
+        assert!(!connect_if_current(&stop, "a", || "b".into(), || panic!("reload missed")));
+        assert!(connect_if_current(&stop, "a", || "a".into(), || true));
     }
 
     #[test]

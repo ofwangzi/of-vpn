@@ -6,9 +6,10 @@ use ofvpn_core::cfip::CfSelection;
 use ofvpn_core::rules::Routing;
 use ofvpn_core::singbox::Hy2Bandwidth;
 use ofvpn_core::traffic::{DnsSettings, TrafficSettings};
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -94,6 +95,10 @@ pub struct SourceMeta {
     pub origin: String,
     /// "links" | "clash" | "ofvpn"
     pub format: String,
+    /// Source-local tags renamed to avoid collisions with another subscription. Remember the
+    /// suffix even when that other source is disabled or removed, including across restarts.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_aliases: BTreeMap<String, String>,
     /// Disabled sources contribute no nodes.
     pub enabled: bool,
     /// Third-party only: nodes may join automatic selection. Own source: always true.
@@ -117,6 +122,7 @@ impl Default for SourceMeta {
             kind: String::new(),
             origin: "url".into(),
             format: "links".into(),
+            tag_aliases: BTreeMap::new(),
             enabled: true,
             in_auto: false,
             allow_insecure: false,
@@ -152,14 +158,14 @@ pub const DEFAULT_NODE_TEST_FALLBACK: &str = "https://cp.cloudflare.com/generate
 
 /// Empty = write-back disabled. Otherwise an HTTPS base URL (the client POSTs to `{base}/upload`).
 pub fn normalize_upload_base(raw: &str) -> Result<String, String> {
-    let s = raw.trim().trim_end_matches('/');
+    let s = raw.trim();
     if s.is_empty() {
         return Ok(String::new());
     }
     if s.len() > 512 {
         return Err("写回地址过长".into());
     }
-    let u = url::Url::parse(s).map_err(|_| "写回地址格式不正确，请填写 https 根地址".to_string())?;
+    let u = crate::deeplink::parse_http_url(s).ok_or("写回地址格式不正确，请填写 https 根地址")?;
     if u.scheme() != "https" {
         return Err("写回地址必须以 https:// 开头".into());
     }
@@ -169,10 +175,7 @@ pub fn normalize_upload_base(raw: &str) -> Result<String, String> {
     if u.fragment().is_some() || u.query().is_some() {
         return Err("写回地址不能包含 ? 或 # 部分".into());
     }
-    if u.host_str().is_none_or(str::is_empty) {
-        return Err("写回地址缺少主机名".into());
-    }
-    Ok(s.to_string())
+    Ok(s.trim_end_matches('/').to_owned())
 }
 
 /// Empty = no second probe. Otherwise a plain HTTPS URL (credentials and fragments refused).
@@ -184,7 +187,7 @@ pub fn normalize_probe_url(raw: &str) -> Result<String, String> {
     if s.len() > 2048 {
         return Err("复核目标过长".into());
     }
-    let u = url::Url::parse(s).map_err(|_| "复核目标格式不正确，请填写完整的 https 地址".to_string())?;
+    let u = crate::deeplink::parse_http_url(s).ok_or("复核目标格式不正确，请填写完整的 https 地址")?;
     if u.scheme() != "https" {
         return Err("复核目标必须以 https:// 开头".into());
     }
@@ -194,8 +197,8 @@ pub fn normalize_probe_url(raw: &str) -> Result<String, String> {
     if u.fragment().is_some() {
         return Err("复核目标不能包含 # 片段".into());
     }
-    if u.host_str().is_none_or(str::is_empty) {
-        return Err("复核目标缺少主机名".into());
+    if u.as_str().len() > 2048 {
+        return Err("复核目标过长".into());
     }
     Ok(u.as_str().to_string())
 }
@@ -255,7 +258,7 @@ impl Default for ThemeSchedule {
 
 fn valid_hhmm(s: &str) -> bool {
     let Some((h, m)) = s.split_once(':') else { return false };
-    if h.len() != 2 || m.len() != 2 {
+    if h.len() != 2 || m.len() != 2 || !h.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit()) {
         return false;
     }
     matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(hh), Ok(mm)) if hh < 24 && mm < 60)
@@ -314,8 +317,8 @@ pub struct Settings {
     pub sources: Vec<SourceMeta>,
     /// Set after the user dismissed / acted on a clipboard prompt for this content hash.
     pub clipboard_seen: Option<String>,
-    /// User routing rules + the 国内直连 switch (P0-1). Only ever set by the user; rules shipped
-    /// with subscriptions are never merged in.
+    /// User routing rules, the 国内直连 switch and policy groups. Subscriptions can supply
+    /// groups, but never rules or changes to the switch.
     pub routing: Routing,
     /// Takeover mode (TUN / system proxy / both) and the loopback proxy port (P0-2).
     pub traffic: TrafficSettings,
@@ -405,61 +408,170 @@ impl Default for Settings {
 const PATCHABLE: &[&str] =
     &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion", "cages"];
 
+/// A truncated file can still contain complete fields. Let serde identify their
+/// boundaries so incomplete strings, numbers and nested sections are never guessed.
+pub(crate) fn read_json_object(path: &Path) -> Value {
+    struct Fields<'a>(&'a mut serde_json::Map<String, Value>);
+
+    impl<'de> Visitor<'de> for Fields<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some((key, value)) = map.next_entry()? {
+                self.0.insert(key, value);
+            }
+            Ok(())
+        }
+    }
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("could not read {}: {e}", path.display());
+            }
+            return Value::Null;
+        }
+    };
+    let mut fields = serde_json::Map::new();
+    let mut de = serde_json::Deserializer::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+    if let Err(e) = de.deserialize_map(Fields(&mut fields)).and_then(|()| de.end()) {
+        log::warn!("invalid JSON in {} at line {}, column {}", path.display(), e.line(), e.column());
+        if !e.is_eof() {
+            return Value::Null;
+        }
+    }
+    Value::Object(fields)
+}
+
+/// Only persisted objects get this fallback. UI patches must still fail on bad types.
+fn recover_fields<T: DeserializeOwned + Default>(raw: &mut Value) {
+    if !raw.is_object() {
+        *raw = Value::Object(Default::default());
+    } else if T::deserialize(&*raw).is_err() {
+        // All these structs have serde defaults. Isolate bad fields only on the error path.
+        if let Some(obj) = raw.as_object_mut() {
+            obj.retain(|key, value| {
+                let field = std::iter::once((key.as_str(), &*value));
+                T::deserialize(serde::de::value::MapDeserializer::new(field)).is_ok()
+            });
+        }
+    }
+}
+
+fn normalize_policy(routing: &mut Routing, traffic: &mut TrafficSettings, dns: &mut DnsSettings) {
+    // Keep a removed strict pin so the generator blocks the group until the user
+    // changes it. Auto groups cannot honour pins (urltest picks by latency).
+    for g in &mut routing.groups {
+        if g.kind == ofvpn_core::rules::GroupKind::Auto
+            || (!g.fail_closed && g.manual_member.as_ref().is_some_and(|m| !g.members.contains(m)))
+        {
+            g.manual_member = None;
+        }
+    }
+    // A semantic error must not erase a typed policy (including fail-closed
+    // groups). Keep it available for correction and let patch validation report it.
+    if let Ok(normalized) = ofvpn_core::rules::validate(routing) {
+        *routing = normalized;
+    }
+    if ofvpn_core::traffic::validate_traffic(traffic).is_err() {
+        *traffic = TrafficSettings::default();
+    }
+    if ofvpn_core::traffic::validate_dns(dns).is_err() {
+        *dns = DnsSettings::default();
+    }
+    if ofvpn_core::traffic::validate_split_dns(traffic, dns).is_err() {
+        dns.hijack = true;
+    }
+    traffic.split_tunnel = traffic.split_tunnel.take().and_then(|split| split.normalized().ok());
+    dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&dns.real_ip_domains).unwrap_or_default();
+}
+
 impl Settings {
     pub fn load(path: &Path) -> Settings {
-        let raw: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Settings::from_value(raw)
+        Self::from_value(read_json_object(path))
     }
 
     /// Normalises an arbitrary JSON object into settings: an invalid takeover / DNS section
     /// (hand-edited, newer version, restored backup) falls back to the safe defaults (TUN,
     /// hijack on) instead of resetting every other setting, and the core version is always the
     /// pinned one.
-    pub fn from_value(raw: Value) -> Settings {
-        let mut raw = raw;
-        // An invalid takeover / DNS section (hand-edited, newer version) falls back to the safe
-        // defaults (TUN, hijack on) instead of resetting every other setting.
+    pub fn from_value(mut raw: Value) -> Settings {
         if let Some(o) = raw.as_object_mut() {
-            if o.get("hy2Bandwidth").is_some_and(|v| !v.is_object()) {
-                o.remove("hy2Bandwidth");
-            }
             if let Some(overrides) = o.get_mut("hy2Bandwidth").and_then(Value::as_object_mut) {
-                overrides.retain(|_, v| serde_json::from_value::<Hy2Bandwidth>(v.clone()).is_ok());
+                overrides.retain(|_, v| Hy2Bandwidth::deserialize(&*v).is_ok());
             }
-            let bad_traffic = o.get("traffic").is_some_and(|t| {
-                serde_json::from_value::<TrafficSettings>(t.clone()).map_or(true, |t| ofvpn_core::traffic::validate_traffic(&t).is_err())
-            });
-            if bad_traffic {
-                o.remove("traffic");
+            if let Some(ports) = o.get_mut("cagePorts").and_then(Value::as_object_mut) {
+                ports.retain(|_, v| u16::deserialize(&*v).is_ok());
             }
-            let bad_dns = o.get("dns").is_some_and(|d| {
-                serde_json::from_value::<DnsSettings>(d.clone()).map_or(true, |d| ofvpn_core::traffic::validate_dns(&d).is_err())
-            });
-            if bad_dns {
-                o.remove("dns");
+            if let Some(schedule) = o.get_mut("themeSchedule") {
+                recover_fields::<ThemeSchedule>(schedule);
             }
-            // A cage list in a shape this build cannot read would fail the whole struct and reset
-            // every other setting; drop just that section instead (no cage = nothing is caged).
-            if o.get("cages").is_some_and(|c| serde_json::from_value::<Vec<Cage>>(c.clone()).is_err()) {
-                o.remove("cages");
+            if let Some(routing) = o.get_mut("routing") {
+                recover_fields::<Routing>(routing);
+            }
+            if let Some(isp) = o.get_mut("isp") {
+                // An invalid explicit port is different from a missing legacy field.
+                if isp.get("port").is_some_and(|v| u16::deserialize(v).is_err()) {
+                    isp["port"] = Value::from(0);
+                }
+                recover_fields::<IspSettings>(isp);
+            }
+            if let Some(sources) = o.get_mut("sources").and_then(Value::as_array_mut) {
+                for source in sources {
+                    // Do not accidentally re-enable a source with a damaged opt-out.
+                    if source.get("enabled").is_some_and(|v| !v.is_boolean()) {
+                        source["enabled"] = Value::Bool(false);
+                    }
+                    recover_fields::<SourceMeta>(source);
+                }
+            }
+            if let Some(profiles) = o.get_mut("profiles").and_then(Value::as_array_mut) {
+                for profile in profiles {
+                    if let Some(routing) = profile.get_mut("routing") {
+                        recover_fields::<Routing>(routing);
+                    }
+                    recover_fields::<Profile>(profile);
+                }
+            }
+            for key in ["cfIps", "prevCfIps"] {
+                if let Some(ips) = o.get_mut(key).and_then(Value::as_array_mut) {
+                    ips.retain(|v| v.is_object() && CfIp::deserialize(v).is_ok());
+                }
+            }
+            if let Some(lines) = o.get_mut("cfLines").and_then(Value::as_array_mut) {
+                lines.retain(|v| v.is_object() && CfLineMeas::deserialize(v).is_ok());
             }
         }
+        recover_fields::<Settings>(&mut raw);
         let mut s: Settings = serde_json::from_value(raw).unwrap_or_default();
+        if ofvpn_core::cage::validate(s.cages.iter()).is_err() {
+            s.cages.clear();
+        }
+        s.sanitize_loaded();
         s.normalize();
-        if ofvpn_core::traffic::validate_split_dns(&s.traffic, &s.dns).is_err() {
-            s.dns.hijack = true;
-        }
-        s.traffic.split_tunnel = s.traffic.split_tunnel.and_then(|split| split.normalized().ok());
-        s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains).unwrap_or_default();
-        for profile in &mut s.profiles {
-            if ofvpn_core::traffic::validate_split_dns(&profile.traffic, &profile.dns).is_err() {
-                profile.dns.hijack = true;
-            }
-            profile.traffic.split_tunnel = profile.traffic.split_tunnel.take().and_then(|split| split.normalized().ok());
-            profile.dns.real_ip_domains =
-                ofvpn_core::traffic::normalize_real_ip_domains(&profile.dns.real_ip_domains).unwrap_or_default();
-        }
         s
+    }
+
+    /// Lossy recovery for on-disk settings files: drops malformed/duplicate rows,
+    /// enforces profile limits, and resets invalid policies to safe defaults.
+    /// Kept separate from `normalize()` so `Backup::parse` can reject corrupt backups
+    /// instead of silently repairing them.
+    fn sanitize_loaded(&mut self) {
+        let mut ids = HashSet::new();
+        self.sources.retain(|m| !m.id.trim().is_empty() && ids.insert(m.id.clone()));
+        normalize_policy(&mut self.routing, &mut self.traffic, &mut self.dns);
+        ids.clear();
+        self.profiles.retain(|p| !p.id.trim().is_empty() && ids.insert(p.id.clone()));
+        self.profiles.truncate(MAX_PROFILES);
+        for p in &mut self.profiles {
+            p.name = p.name.trim().chars().take(MAX_PROFILE_NAME).collect::<String>().trim_end().to_owned();
+            normalize_policy(&mut p.routing, &mut p.traffic, &mut p.dns);
+        }
     }
 
     /// The fields a hand-edited / older file may carry in a shape the app no longer accepts.
@@ -467,6 +579,12 @@ impl Settings {
         // The core is pinned at build time (scripts/assets.lock, verified by the service); the
         // config is always generated for exactly that version, whatever an old settings file says.
         self.core_version = ofvpn_core::PINNED_SING_BOX_VERSION.into();
+        if !["off", "daily", "weekly"].contains(&self.schedule.as_str()) {
+            self.schedule = "weekly".into();
+        }
+        if !["auto", "none", "only"].contains(&self.cf_mode.as_str()) {
+            self.cf_mode = "auto".into();
+        }
         if self.ui_style != "classic" && self.ui_style != "win11" {
             self.ui_style = "classic".into();
         }
@@ -486,6 +604,9 @@ impl Settings {
             if m.kind != "self" && m.kind != "third" {
                 m.kind = if m.id == OWN { "self".into() } else { "third".into() };
             }
+            if m.id == OWN && m.is_own() {
+                m.in_auto = true;
+            }
         }
         self.sources.sort_by_key(|m| !m.is_own());
         // Keep a removed strict pin so the generator blocks the group until the user
@@ -496,6 +617,12 @@ impl Settings {
             {
                 g.manual_member = None;
             }
+        }
+        if self.last_listen.as_deref().is_some_and(|s| {
+            s.parse::<std::net::SocketAddrV4>()
+                .map_or(true, |a| *a.ip() != std::net::Ipv4Addr::LOCALHOST || a.port() == 0)
+        }) {
+            self.last_listen = None;
         }
         if self.skipped_update_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
             self.skipped_update_version = None;
@@ -524,6 +651,23 @@ impl Settings {
         if self.last_connected_line.as_deref().is_some_and(|s| s.trim().is_empty()) {
             self.last_connected_line = None;
         }
+        let valid_protocol = ["socks", "http"].contains(&self.isp.protocol.as_str());
+        self.isp.server = self.isp.server.trim().to_owned();
+        if self.isp.exit_kind != "node" {
+            let host = &self.isp.server;
+            if !valid_protocol || self.isp.port == 0 || host.is_empty()
+                || host.contains(|c: char| c.is_control() || c.is_whitespace())
+                || (host.parse::<std::net::Ipv6Addr>().is_err() && url::Host::parse(host).is_err())
+            {
+                self.isp.enabled = false;
+            }
+        }
+        if !valid_protocol {
+            self.isp.protocol = "socks".into();
+        }
+        if self.isp.port == 0 {
+            self.isp.port = IspSettings::default().port;
+        }
         if !["server", "node"].contains(&self.isp.exit_kind.as_str()) {
             self.isp.exit_kind = "server".into();
         }
@@ -539,9 +683,14 @@ impl Settings {
         self.isp.entry_sources.retain(|s| !s.trim().is_empty());
         // Ports belong to cages that still exist; a renamed / deleted cage must not keep a port
         // reserved in the persisted table.
-        let ids: std::collections::HashSet<&str> = self.cages.iter().map(|c| c.id.as_str()).collect();
-        self.cage_ports.retain(|id, _| ids.contains(id.as_str()));
-        if self.cages.is_empty() {
+        self.normalize_cage_ports();
+    }
+
+    fn normalize_cage_ports(&mut self) {
+        let ids: HashSet<&str> = self.cages.iter().map(|c| c.id.as_str()).collect();
+        let mut ports = HashSet::new();
+        self.cage_ports.retain(|id, port| ids.contains(id.as_str()) && *port != 0 && ports.insert(*port));
+        if self.cages.is_empty() || self.cage_probe_port.is_some_and(|p| p == 0 || ports.contains(&p)) {
             self.cage_probe_port = None;
         }
     }
@@ -578,6 +727,9 @@ impl Settings {
                         overrides.insert(key.clone(), bandwidth.clone());
                     }
                 }
+            } else if k == "themeSchedule" {
+                let updates = v.as_object().ok_or("bad themeSchedule")?;
+                cur[k].as_object_mut().ok_or("bad themeSchedule")?.extend(updates.clone());
             } else if k == "dns" {
                 let updates = v.as_object().ok_or("DNS 设置格式有误")?;
                 let current = cur[k].as_object_mut().ok_or("DNS 设置格式有误")?;
@@ -624,6 +776,12 @@ impl Settings {
             return Err("bad coreVersion".into());
         }
         let mut s = s;
+        if s.skipped_update_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            s.skipped_update_version = None;
+        }
+        if s.theme_schedule.city.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            s.theme_schedule.city = None;
+        }
         s.node_test_fallback = normalize_probe_url(&s.node_test_fallback)?;
         s.upload_base = normalize_upload_base(&s.upload_base)?;
         // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
@@ -634,6 +792,7 @@ impl Settings {
         s.traffic.split_tunnel = s.traffic.split_tunnel.map(|split| split.normalized()).transpose()?;
         s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains)?;
         ofvpn_core::cage::validate(s.cages.iter()).map_err(|e| format!("严格出口笼设置无效：{e}"))?;
+        s.normalize_cage_ports();
         Ok(s)
     }
 
@@ -694,30 +853,49 @@ impl Settings {
 /// [`Settings::load`] falls back to the defaults and every source is gone (the next save makes
 /// that permanent).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::io::{Error, ErrorKind, Write};
+    if path.file_name().is_none() {
+        return Err(Error::new(ErrorKind::InvalidInput, "missing file name"));
+    }
     // Windows can reject overlapping MoveFileEx replacements even with unique source files.
     // Keep the replace operations ordered across the controller and background writers.
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|p| p.into_inner());
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "ofvpn".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
+    // WRITER serializes this process. Skip stale names after a PID is reused and
+    // never remove a file unless this call created it. Keep names short even for
+    // non-Unicode or near-limit destination names.
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        let tmp = dir.join(format!(".ofvpn.{}.{attempt}.tmp", std::process::id()));
+        attempt += 1;
+        if tmp.file_name() == path.file_name() {
+            continue;
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 64 => continue,
+            Err(e) => return Err(e),
+        }
     };
-    if let Err(e) = write() {
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = result.and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+    #[cfg(unix)]
+    {
+        // Persist the directory entry where supported. Replacement already succeeded.
+        let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
     }
     Ok(())
 }
@@ -728,7 +906,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn defaults_and_patch() {        let s = Settings::default();
+    fn defaults_and_patch() {
+        let s = Settings::default();
         assert!(!s.sync_sub, "sync to subscription must default to OFF");
         assert!(!s.isp.enabled);
         let p = s.patched(&json!({"syncSub": true, "theme": "dark"})).unwrap();
@@ -789,6 +968,30 @@ mod tests {
         let loaded = Settings::from_value(legacy);
         assert!(!loaded.routing.groups[0].fail_closed);
         assert!(loaded.routing.groups[0].manual_member.is_none());
+    }
+
+    #[test]
+    fn corrupt_routing_siblings_do_not_delete_strict_pins() {
+        for rules in [json!("invalid"), json!([
+            {"id": "bad", "kind": "ipCidr", "value": "0.0.0.0/0", "action": "direct"}
+        ])] {
+            let routing = json!({
+                "cnDirect": false,
+                "groups": [{
+                    "id": "work", "name": "demo-name", "type": "fallback", "members": ["spare"],
+                    "manualMember": "removed", "failClosed": true
+                }],
+                "rules": rules
+            });
+            let loaded = Settings::from_value(json!({
+                "routing": routing, "profiles": [{"id": "home", "routing": routing}]
+            }));
+            for policy in [&loaded.routing, &loaded.profiles[0].routing] {
+                assert!(!policy.cn_direct);
+                assert!(policy.groups[0].fail_closed);
+                assert_eq!(policy.groups[0].manual_member.as_deref(), Some("removed"));
+            }
+        }
     }
 
     #[test]
@@ -1045,5 +1248,180 @@ mod tests {
         let loaded = Settings::from_value(raw);
         assert_eq!(loaded.theme, "auto");
         assert_eq!(loaded.theme_schedule, ThemeSchedule::default());
+    }
+
+    #[test]
+    fn from_value_recovers_from_corrupt_routing_theme_schedule_and_invalid_cages() {
+        let raw = serde_json::json!({
+            "theme": "dark",
+            "routing": "corrupt-routing",
+            "themeSchedule": 12345,
+            "cages": [
+                { "id": "dup", "name": "A", "exit": "node1" },
+                { "id": "dup", "name": "B", "exit": "node2" }
+            ]
+        });
+        let s = Settings::from_value(raw);
+        assert_eq!(s.theme, "dark", "valid fields survive corrupt sibling sections");
+        assert_eq!(s.routing, Routing::default());
+        assert_eq!(s.theme_schedule, ThemeSchedule::default());
+        assert!(s.cages.is_empty(), "invalid cages are dropped so patched() remains usable");
+        assert!(s.patched(&serde_json::json!({ "theme": "light" })).is_ok());
+    }
+
+    #[test]
+    fn damaged_fields_and_rows_do_not_reset_siblings() {
+        let raw = json!({
+            "theme": "dark", "language": null, "schedule": "bad", "cfMode": "bad",
+            "syncSub": 1, "autoCheckUpdate": false, "lastUpdateCheckAt": -1,
+            "isp": {"port": 70000, "username": "demo-name", "protocol": "bad"},
+            "themeSchedule": {"darkStart": "21:15", "lat": "bad"},
+            "sources": [
+                null, {"id": "first", "nodeCount": -1, "enabled": false},
+                {"id": "own"}, {"id": "first"}, {"id": "  "}, {"id": "last", "enabled": "bad"}
+            ],
+            "profiles": [
+                false, {"id": "home", "name": "家", "traffic": {"proxyPort": 80},
+                        "dns": {"remote": "invalid"}, "createdAt": -1},
+                {"id": "work", "traffic": {"mode": "invalid"}}
+            ],
+            "cfIps": [null, {"ip": "test-host", "ms": 1.0}, {"ip": "bad"}]
+        });
+        let s = Settings::from_value(raw);
+        assert_eq!((&*s.theme, &*s.language, &*s.schedule, &*s.cf_mode), ("dark", "system", "weekly", "auto"));
+        assert!(!s.sync_sub && !s.auto_check_update);
+        assert_eq!(s.last_update_check_at, None);
+        assert_eq!(s.isp.username, "demo-name");
+        assert_eq!((s.isp.port, s.isp.protocol.as_str()), (1080, "socks"));
+        assert_eq!(s.theme_schedule.dark_start, "21:15");
+        assert_eq!(s.sources.len(), 3);
+        assert!(s.sources[0].is_own() && s.sources[0].in_auto);
+        assert_eq!(s.enabled_source_ids(), [OWN]);
+        assert_eq!(s.cf_ips.len(), 1);
+        assert_eq!(s.profiles.len(), 2);
+        assert_eq!(s.profiles[0].name, "家");
+        for p in &s.profiles {
+            assert_eq!(p.traffic, TrafficSettings::default());
+            assert_eq!(p.dns, DnsSettings::default());
+        }
+        assert!(s.patched(&json!({"theme": "light"})).is_ok());
+        assert_eq!(Settings::from_value(serde_json::to_value(&s).unwrap()), s);
+    }
+
+    #[test]
+    fn truncated_json_keeps_only_complete_top_level_fields() {
+        let path = std::env::temp_dir().join(format!("ofvpn-partial-{}.json", std::process::id()));
+        std::fs::write(&path, "\u{feff}{\"theme\":\"dark\",\"sources\":[{\"id\":\"demo\"}],\"isp\":{\"port\":").unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.theme, "dark");
+        assert!(s.source("demo").is_some());
+        assert_eq!(s.isp, IspSettings::default());
+        for bytes in [b"".as_slice(), b"{broken", b"[]", b"{}\0", &[0xff]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(Settings::load(&path), Settings::default());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn damaged_manual_isp_endpoints_do_not_activate_a_default_destination() {
+        for (server, port) in [("", 1080), ("test-host:1234", 1080), ("test host", 1080),
+                               ("test-host", 0), ("test-host", 65536), ("https://test-host", 1080)] {
+            let s = Settings::from_value(json!({"isp": {"enabled": true, "server": server, "port": port}}));
+            assert!(!s.isp.enabled, "{server}:{port}");
+        }
+        for server in ["test-host", "127.0.0.1", "::1", "[::1]"] {
+            let s = Settings::from_value(json!({"isp": {"enabled": true, "server": server}}));
+            assert!(s.isp.enabled, "{server}");
+            assert_eq!(s.isp.port, 1080);
+        }
+        let node = Settings::from_value(json!({"isp": {"enabled":true, "exitKind":"node", "exitNode":"demo-name"}}));
+        assert!(node.isp.enabled);
+    }
+
+    #[test]
+    fn profile_limits_and_runtime_endpoint_are_enforced_on_load() {
+        let profiles: Vec<_> = (0..=MAX_PROFILES)
+            .map(|i| json!({"id": format!("item-{i}"), "name": "字".repeat(MAX_PROFILE_NAME + 1)}))
+            .collect();
+        let s = Settings::from_value(json!({"profiles": profiles, "lastListen": "127.0.0.1:1234"}));
+        assert_eq!(s.profiles.len(), MAX_PROFILES);
+        assert_eq!(s.profiles[0].name.chars().count(), MAX_PROFILE_NAME);
+        assert_eq!(s.last_listen.as_deref(), Some("127.0.0.1:1234"));
+        for endpoint in ["127.0.0.1:0", "127.0.0.1:65536", "test-host:1234", "0.0.0.0:1234"] {
+            assert!(Settings::from_value(json!({"lastListen": endpoint})).last_listen.is_none());
+        }
+    }
+
+    #[test]
+    fn schedule_patch_preserves_other_fields_and_rejects_signed_times() {
+        let s = Settings::default().patched(&json!({"themeSchedule": {
+            "darkStart": "21:15", "city": "demo-name", "lat": 42.0
+        }})).unwrap();
+        let updated = s.patched(&json!({"themeSchedule": {"darkEnd": "08:45", "city": null}})).unwrap();
+        assert_eq!(updated.theme_schedule.dark_start, "21:15");
+        assert_eq!(updated.theme_schedule.lat, Some(42.0));
+        assert_eq!(updated.theme_schedule.city, None);
+        for time in ["+1:00", "00:+1"] {
+            assert!(s.patched(&json!({"themeSchedule": {"darkStart": time}})).is_err());
+        }
+    }
+
+    #[test]
+    fn https_settings_require_a_real_authority() {
+        for url in ["/", "https:test-host", "https:///path", "https://test-host:0",
+                    "https://test-host/a b", "https://test-\nhost", r"https://test-host\path"] {
+            assert!(normalize_upload_base(url).is_err(), "{url:?}");
+            assert!(normalize_probe_url(url).is_err(), "{url:?}");
+        }
+        assert!(normalize_probe_url(&format!("https://test-host/{}", "字".repeat(300))).is_err());
+    }
+
+    #[test]
+    fn atomic_save_skips_collisions_and_only_cleans_its_own_temp_file() {
+        let dir = std::env::temp_dir().join(format!("ofvpn-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join(format!(".ofvpn.{}.0.tmp", std::process::id()));
+        std::fs::write(&other, "keep").unwrap();
+        let path = dir.join("demo name.json");
+        write_atomic(&path, b"old").unwrap();
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let blocked = dir.join("directory");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic(&blocked, b"bad").is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        assert!(write_atomic(Path::new(""), b"bad").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_supports_long_non_utf8_filenames_and_private_permissions() {
+        use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("ofvpn-long-{}", std::process::id()));
+        let path = dir.join(std::ffi::OsStr::from_bytes(&[0xff; 250]));
+        write_atomic(&path, b"data").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn patched_clears_whitespace_only_optional_strings() {
+        let s = Settings::default()
+            .patched(&serde_json::json!({
+                "skippedUpdateVersion": "   ",
+                "themeSchedule": {
+                    "mode": "custom",
+                    "darkStart": "19:00",
+                    "darkEnd": "07:00",
+                    "city": "  "
+                }
+            }))
+            .unwrap();
+        assert_eq!(s.skipped_update_version, None);
+        assert_eq!(s.theme_schedule.city, None);
     }
 }

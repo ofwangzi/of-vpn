@@ -33,7 +33,7 @@ pub(crate) fn transport_from(
     host: Option<String>,
     service: Option<String>,
 ) -> Result<Transport> {
-    Ok(match net {
+    Ok(match net.to_ascii_lowercase().as_str() {
         "" | "tcp" | "raw" => Transport::Tcp,
         "ws" => {
             let (path, ed) = split_early_data(&path.unwrap_or_else(|| "/".into()));
@@ -46,7 +46,7 @@ pub(crate) fn transport_from(
 
 fn q_transport(q: &HashMap<String, String>) -> Result<Transport> {
     if let Some(h) = non_empty(q, "headerType") {
-        if h != "none" {
+        if !h.eq_ignore_ascii_case("none") {
             return Err(Error::Unsupported(format!("tcp headerType {h}")));
         }
     }
@@ -73,7 +73,8 @@ fn node(name: String, server: String, port: u16, kind: NodeKind) -> Node {
 
 pub fn parse_trojan(link: &str) -> Result<Node> {
     let c = common(link)?;
-    match non_empty(&c.q, "security").as_deref() {
+    let sec = non_empty(&c.q, "security").map(|s| s.to_ascii_lowercase());
+    match sec.as_deref() {
         None | Some("tls") => {}
         Some(s) => return Err(Error::Unsupported(format!("trojan security {s}"))),
     }
@@ -87,8 +88,12 @@ pub fn parse_trojan(link: &str) -> Result<Node> {
 
 pub fn parse_tuic(link: &str) -> Result<Node> {
     let c = common(link)?;
-    let password = c.password.clone().ok_or_else(|| Error::Parse("tuic requires uuid:password".into()))?;
-    validate_uuid(&c.user)?;
+    let password = c
+        .password
+        .clone()
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| Error::Parse("tuic requires uuid:password".into()))?;
+    validate_uuid(&c.user, "tuic")?;
     let kind = NodeKind::Tuic {
         uuid: c.user,
         password,
@@ -116,7 +121,7 @@ pub fn parse_ss(link: &str) -> Result<Node> {
         Some((r, q)) => (r, q),
         None => (rest, ""),
     };
-    if query.split('&').any(|kv| kv.starts_with("plugin=")) {
+    if url::form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k.eq_ignore_ascii_case("plugin")) {
         return Err(Error::Unsupported("shadowsocks plugin".into()));
     }
     let rest = rest.trim_end_matches('/');
@@ -141,16 +146,16 @@ pub fn parse_ss(link: &str) -> Result<Node> {
         }
     };
     let (method, password) = userinfo.split_once(':').ok_or_else(|| Error::Parse("ss method:password".into()))?;
+    if password.trim().is_empty() {
+        return Err(Error::Parse("missing ss password".into()));
+    }
     let method = method.to_ascii_lowercase();
     if !SS_METHODS.contains(&method.as_str()) {
         return Err(Error::Unsupported(format!("shadowsocks method {method}")));
     }
     let (host, port) = hostport.rsplit_once(':').ok_or_else(|| Error::Parse("ss host:port".into()))?;
-    let port: u16 = port.parse().map_err(|_| Error::Parse("ss port".into()))?;
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    if host.is_empty() {
-        return Err(Error::Parse("ss host".into()));
-    }
+    let port = crate::node::parse_port(port)?;
+    let host = crate::node::parse_server(&decode(host))?;
     Ok(node(name, host, port, NodeKind::Shadowsocks { method, password: password.to_string() }))
 }
 
@@ -182,10 +187,10 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     let payload = payload.split('?').next().unwrap_or(payload);
     let raw = b64_any(payload).ok_or_else(|| Error::Parse("vmess body is not base64".into()))?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| Error::Parse("vmess body is not JSON".into()))?;
-    let server = jstr(&v, "add").ok_or_else(|| Error::Parse("vmess add".into()))?;
-    let port: u16 = jstr(&v, "port").and_then(|p| p.parse().ok()).ok_or_else(|| Error::Parse("vmess port".into()))?;
+    let server = crate::node::parse_server(&jstr(&v, "add").ok_or_else(|| Error::Parse("vmess add".into()))?)?;
+    let port = crate::node::parse_port(&jstr(&v, "port").ok_or_else(|| Error::Parse("vmess port".into()))?)?;
     let uuid = jstr(&v, "id").ok_or_else(|| Error::Parse("vmess id".into()))?;
-    validate_uuid(&uuid)?;
+    validate_uuid(&uuid, "vmess")?;
     let alter_id = jstr(&v, "aid").and_then(|a| a.parse().ok()).unwrap_or(0);
     let cipher = jstr(&v, "scy").unwrap_or_else(|| "auto".into()).to_ascii_lowercase();
     if !VMESS_CIPHERS.contains(&cipher.as_str()) {
@@ -198,7 +203,8 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     let (path, host) = (jstr(&v, "path"), jstr(&v, "host"));
     let transport =
         if net == "grpc" { transport_from("grpc", None, None, path)? } else { transport_from(&net, path, host.clone(), None)? };
-    let insecure = jbool_or_flag(&v, "allowInsecure") || jbool_or_flag(&v, "skip-cert-verify");
+    let insecure =
+        jbool_or_flag(&v, "allowInsecure") || jbool_or_flag(&v, "skip-cert-verify") || jbool_or_flag(&v, "insecure");
     let tls_enabled = match &v["tls"] {
         Value::Bool(b) => *b,
         Value::Null => false,
@@ -211,14 +217,17 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     let tls = tls_enabled.then(|| Tls {
         sni: jstr(&v, "sni").or(host),
         fingerprint: jstr(&v, "fp"),
-        alpn: jstr(&v, "alpn").map(|a| a.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default(),
+        alpn: jstr(&v, "alpn")
+            .map(|a| a.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+            .unwrap_or_default(),
         insecure,
     });
     // The fragment wins over the JSON `ps` field: it is what the subscription actually labels the
     // node with, and it is the one the user sees in every other client.
     let name = frag
         .map(decode)
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| jstr(&v, "ps"))
         .unwrap_or_default();
     Ok(node(name, server, port, NodeKind::Vmess { uuid, alter_id, cipher, tls, transport }))
@@ -235,12 +244,48 @@ mod tests {
         assert!(parse_vmess("vmess").is_err());
     }
 
+    #[test]
+    fn vmess_rejects_zero_port() {
+        let body = STANDARD.encode(r#"{"add":"test-host","port":0,"id":"demo-id"}"#);
+        let err = parse_vmess(&format!("vmess://{body}")).unwrap_err();
+        assert!(err.to_string().contains("port"));
+    }
+
+    #[test]
+    fn invalid_ids_report_the_right_protocol() {
+        let err = parse_tuic("tuic://demo-id:sample-pw@test-host:443").unwrap_err();
+        assert!(err.to_string().contains("tuic id"));
+        let body = r#"proxies:
+  - {type: vmess, server: test-host, port: 443, uuid: demo-id}"#;
+        let r = crate::clash_yaml::parse(body).unwrap();
+        assert!(r.warnings[0].contains("vmess id"));
+    }
+
+    #[test]
+    fn ss_checks_host_port_and_password() {
+        for endpoint in ["[::1:443", "::1]:443", "[test-host]:443", "test-host:80:443", "test-host:0", ":443"] {
+            assert!(parse_ss(&format!("ss://aes-128-gcm:sample-pw@{endpoint}")).is_err(), "{endpoint}");
+        }
+        assert!(parse_ss("ss://aes-128-gcm:@test-host:443").is_err());
+        let n = parse_ss("ss://aes-128-gcm:sample-pw@[::1]:443").unwrap();
+        assert_eq!(n.server, "::1");
+        assert_eq!(n.port, 443);
+    }
+
+    #[test]
+    fn ss_decodes_host_and_plugin_key() {
+        let link = "ss://aes-128-gcm:sample-pw@test%2Dhost:443";
+        assert_eq!(parse_ss(link).unwrap().server, "test-host");
+        assert!(matches!(parse_ss(&format!("{link}/?pl%75gin=demo")), Err(Error::Unsupported(_))));
+    }
+
     const U: &str = "11111111-2222-4333-8444-555555555555";
 
     #[test]
     fn vmess_bool_tls_host_sni_and_skip_cert_verify() {
         let payload = serde_json::json!({
-            "add": "203.0.113.50",
+            "add": "[::1]",
+            "alpn": "h2, ,",
             "port": 443,
             "id": U,
             "aid": 0,
@@ -252,13 +297,15 @@ mod tests {
             "skip-cert-verify": true
         })
         .to_string();
-        let link = format!("vmess://{}#VM%20Bool", STANDARD_NO_PAD.encode(payload));
+        let link = format!("vmess://{}#%20VM%20Bool%20", STANDARD_NO_PAD.encode(payload));
         let n = parse_link(&link).unwrap();
         assert_eq!(n.name, "VM Bool");
+        assert_eq!(n.server, "::1");
         assert!(n.is_insecure());
         match &n.kind {
             NodeKind::Vmess { cipher, tls: Some(t), transport: Transport::Ws { host, .. }, .. } => {
                 assert_eq!(cipher, "auto");
+                assert_eq!(t.alpn, ["h2"]);
                 assert_eq!(t.sni.as_deref(), Some("cdn.example.com"));
                 assert_eq!(host.as_deref(), Some("cdn.example.com"));
                 assert!(t.insecure);
@@ -340,5 +387,21 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(&n.kind, NodeKind::Tuic { tls, .. } if tls.alpn == vec!["h3"]));
+        // Empty or whitespace password in tuic://uuid:@host:port must be rejected
+        assert!(parse_tuic(&format!("tuic://{U}:@test-host:443#Empty")).is_err());
+        assert!(parse_tuic(&format!("tuic://{U}:%20@test-host:443#Blank")).is_err());
+    }
+
+    #[test]
+    fn case_insensitive_trojan_ss_plugin_and_vmess_insecure_flag() {
+        let tr = parse_trojan("trojan://demo-pw@test-host:443?security=TLS&type=WS&headerType=NONE&path=/ws#T").unwrap();
+        assert!(matches!(&tr.kind, NodeKind::Trojan { transport: Transport::Ws { path, .. }, .. } if path == "/ws"));
+        assert!(matches!(
+            parse_ss("ss://aes-128-gcm:demo-pw@test-host:443/?PLUGIN=obfs"),
+            Err(Error::Unsupported(_))
+        ));
+        let j = serde_json::json!({"add":"test-host","port":443,"id":U,"tls":"tls","insecure":true});
+        let vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(j.to_string()))).unwrap();
+        assert!(vm.is_insecure());
     }
 }

@@ -431,7 +431,7 @@ export default function MainWindow() {
                     />
                   )}
 
-                  <nav aria-label="Main navigation" className="relative mt-[38px] flex flex-col">
+                  <nav aria-label={tr('nav.mainNavLabel')} className="relative mt-[38px] flex flex-col">
                     {NAV_GROUPS.map((grp, gi) => (
                       <div key={grp.id} className={gi > 0 ? 'mt-[14px]' : ''}>
                         <div className="px-[10px] pb-[4px] text-[length:var(--fs-micro)] font-semibold tracking-[0.03em] text-[var(--faint)] select-none">
@@ -464,7 +464,7 @@ export default function MainWindow() {
               data-testid="standard-nav-rail"
               className="relative z-[10] flex w-[72px] shrink-0 flex-col items-center border-r border-[var(--line)] bg-[var(--sidebar)] px-1.5 pt-[42px] pb-3"
             >
-              <nav aria-label="Main navigation" className="flex w-full flex-col items-center gap-1">
+              <nav aria-label={tr('nav.mainNavLabel')} className="flex w-full flex-col items-center gap-1">
                 {railItems.map(item => {
                   const Icon = item.icon;
                   const active = navPage === item.id;

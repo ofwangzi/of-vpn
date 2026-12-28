@@ -1,7 +1,7 @@
 // npm test -> node --experimental-strip-types --test (Node 22.6+; no extra deps)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkDirect, connectionRuleTargets, move, normalizePolicyGroup, normalizeValue, remove, routingForConnection, summary, upsert, validateRouting } from '../src/screens/rulesModel.ts';
+import { checkDirect, connectionRuleTargets, move, normalizePolicyGroup, normalizeValue, parseImportedPolicyGroups, remove, removePolicyGroupsForSource, routingForConnection, summary, upsert, validateRouting } from '../src/screens/rulesModel.ts';
 import type { PolicyGroup, UserRule } from '../src/backend/types.ts';
 
 const ok = (k: Parameters<typeof normalizeValue>[0], v: string, a: Parameters<typeof normalizeValue>[1] = 'proxy') => {
@@ -150,6 +150,8 @@ test('failClosed defaults off and preserves a removed pin until explicitly relea
     ...legacy, name: 'Work', members: ['backup'], manualMember: null, failClosed: false,
   });
   const strict = normalizePolicyGroup({ ...legacy, failClosed: true });
+  const imported = normalizePolicyGroup({ ...strict, sourceSubscription: 'sub-alpha' });
+  assert.equal(normalizePolicyGroup({ ...imported, failClosed: false }).sourceSubscription, 'sub-alpha');
   assert.equal(strict.failClosed, true);
   assert.equal(strict.manualMember, 'old');
   assert.equal(validateRouting({ cnDirect: true, groups: [strict], rules: [] }), null);
@@ -172,4 +174,37 @@ test('quick routing keeps failClosed and the pin for both app and domain rules',
     ['domainSuffix', 'proxy', 'work'],
     ['processName', 'proxy', 'work'],
   ]);
+});
+
+test('Clash groups keep their source and map selectable members', () => {
+  const groups = parseImportedPolicyGroups(`proxies:
+  - name: sample-node
+proxy-groups:
+  - name: Demo Group
+    type: fallback
+    proxies:
+      - sample-node
+      - DIRECT
+rules:
+  - MATCH,DIRECT`, 'sub-alpha');
+  assert.deepEqual(groups, [{
+    id: 'g-sub-alpha-0', name: 'Demo Group', type: 'fallback', members: ['sample-node'],
+    manualMember: null, failClosed: false, sourceSubscription: 'sub-alpha',
+  }]);
+});
+
+test('deleting a subscription removes imported groups and their routing references only', () => {
+  const imported = { id: 'g-sub-alpha-0', name: 'Demo Group', type: 'fallback' as const, members: ['sample-node'], manualMember: null, sourceSubscription: 'sub-alpha' };
+  const own = { id: 'own-group', name: 'Own Group', type: 'fallback' as const, members: ['sample-node'], manualMember: null };
+  const routing = {
+    cnDirect: true,
+    groups: [imported, own],
+    rules: [r('a', 'demo.example', { action: 'proxy', group: imported.id }), r('b', 'own.example', { action: 'proxy', group: own.id })],
+  };
+  assert.deepEqual(removePolicyGroupsForSource(routing, 'sub-alpha'), {
+    cnDirect: true,
+    groups: [own],
+    rules: [routing.rules[1]],
+  });
+  assert.deepEqual(removePolicyGroupsForSource(routing, 'missing'), routing);
 });

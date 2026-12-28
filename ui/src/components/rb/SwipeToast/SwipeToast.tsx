@@ -27,6 +27,8 @@ export interface SwipeToastProps {
   pauseOnHover?: boolean;
   closeButton?: boolean;
   inline?: boolean;
+  role?: 'status' | 'alert';
+  ariaLive?: 'polite' | 'assertive';
   className?: string;
 }
 
@@ -60,6 +62,8 @@ const SwipeToast: React.FC<SwipeToastProps> = ({
   fuse = 'bottom',
   pauseOnHover = true,
   closeButton = true,
+  role = 'status',
+  ariaLive = 'polite',
   className = ''
 }) => {
   const reduce = useReducedMotion();
@@ -186,8 +190,8 @@ const SwipeToast: React.FC<SwipeToastProps> = ({
           <motion.div
             ref={cardRef}
             className="relative flex cursor-grab touch-none items-center gap-2 overflow-hidden p-4 outline-none select-none shadow-[0_1px_2px_rgba(0,0,0,0.05),0_4px_12px_rgba(0,0,0,0.1)] [-webkit-tap-highlight-color:transparent] [background:var(--st-bg)] [border-radius:var(--st-radius)] focus-visible:[outline:2px_solid_var(--accent)] focus-visible:outline-offset-2 data-[swiping]:cursor-grabbing"
-            role="status"
-            aria-live="polite"
+            role={role}
+            aria-live={ariaLive}
             aria-atomic="true"
             tabIndex={0}
             style={{ transform, opacity: fade }}

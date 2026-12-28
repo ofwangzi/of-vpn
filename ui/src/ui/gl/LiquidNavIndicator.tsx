@@ -230,6 +230,7 @@ export function LiquidNavIndicator({
       <canvas
         ref={canvasRef}
         aria-hidden="true"
+        tabIndex={-1}
         className="pointer-events-none absolute"
         style={{
           left: -MARGIN_X,

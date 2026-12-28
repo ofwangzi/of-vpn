@@ -201,6 +201,7 @@ function CageIntelDrawer({
                 key={key}
                 size="xs"
                 variant={filter === key ? 'accent' : 'clear'}
+                aria-pressed={filter === key}
                 onClick={() => setFilter(key)}
               >
                 {label}
@@ -406,7 +407,7 @@ export default function Cages() {
       }>
         <div className="flex flex-wrap items-center gap-2">
           {PRESETS.map(p => (
-            <GlassBtn key={p} size="xs" variant={preset === p ? 'accent' : 'clear'} onClick={() => setPreset(p)}>{p}</GlassBtn>
+            <GlassBtn key={p} size="xs" variant={preset === p ? 'accent' : 'clear'} aria-pressed={preset === p} onClick={() => setPreset(p)}>{p}</GlassBtn>
           ))}
         </div>
         <p className="mt-2 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('cages.idHint', { id: nextId || '—' })}</p>

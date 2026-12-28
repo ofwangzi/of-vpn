@@ -71,7 +71,7 @@ function Hero({ subtitle, height = HERO_H }: { subtitle: string; height?: number
             >
               <OrbLive state={os} size={50} bg={t.surface} />
               <div className="flex min-w-0 flex-1 flex-col gap-[2px]">
-                <ConnStatus mark={false} size="lg" />
+                <ConnStatus mark={false} size={w < 470 ? 'sm' : 'lg'} />
                 <span className="truncate text-[length:var(--fs-caption)] text-[var(--muted)]">{subtitle}</span>
               </div>
               <ConnButton />
@@ -276,9 +276,9 @@ export default function Home() {
   }, [sources]);
 
   const rows = useMemo(() => [
-    ...nodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? 'own', srcName: sourceNameOf(n.sourceId ?? 'own'), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.filter(n => !n.optimizedIndex).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? n.src, srcName: sourceNameOf(n.sourceId ?? n.src), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-  ], [nodes, extNodes, sourceNameOf]);
+    ...nodes.filter(n => !n.optimizedIndex || n.id === selectedId).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? 'own', srcName: sourceNameOf(n.sourceId ?? 'own'), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+    ...extNodes.filter(n => !n.optimizedIndex || n.id === selectedId).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? n.src, srcName: sourceNameOf(n.sourceId ?? n.src), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
+  ], [nodes, extNodes, sourceNameOf, selectedId]);
 
   const quick = useMemo(() => {
     const byMs = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
@@ -444,7 +444,7 @@ export default function Home() {
   );
 
   const overviewCard = (
-    <Section title={tr('home.overviewTitle')} className="flex min-h-0 flex-1 flex-col">
+    <Section title={tr('home.overviewTitle')} className="flex flex-auto flex-col">
       <div className="row">
         <div className="min-w-0">
           <div className="row-label">{tr('home.takeoverMode')}</div>
@@ -477,10 +477,10 @@ export default function Home() {
 
   if (tier === 'wide') {
     return (
-      <div className="page-grid h-full min-h-0" data-testid="home-wide">
+      <div className="page-grid min-h-full" data-testid="home-wide">
         <h1 className="sr-only">{tr('nav.home')}</h1>
         {banners}
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-[var(--sp-4)]">
+        <div className="grid flex-auto grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-[var(--sp-4)]">
           <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
             <Hero subtitle={heroSubtitle} height={HERO_H} />
             {metricsCard}
@@ -498,12 +498,12 @@ export default function Home() {
 
   // Standard tier (680–1039px)
   return (
-    <div className="page-grid h-full min-h-0" data-testid="home-standard">
+    <div className="page-grid min-h-full" data-testid="home-standard">
       <h1 className="sr-only">{tr('nav.home')}</h1>
       <Hero subtitle={heroSubtitle} height={176} />
       {banners}
       {metricsCard}
-      <div className="grid-2-sym min-h-0 flex-1">
+      <div className="grid-2-sym flex-auto">
         {quickSwitchCard}
         <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
           <Health />

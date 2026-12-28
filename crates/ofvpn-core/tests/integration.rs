@@ -791,8 +791,7 @@ fn audit_reports_leaking_direct_routes() {
     assert!(!audit(&c).is_empty(), "proxied names must not be resolved outside the tunnel");
 }
 
-/// Rules that come with a subscription are never merged: only nodes are imported, the routing
-/// table is solely the user's own.
+/// Subscription rules never enter the user's routing table.
 #[test]
 fn subscription_rules_are_not_merged() {
     let body = format!("{PLAIN}\nDOMAIN-SUFFIX,leak.example,DIRECT\nIP-CIDR,0.0.0.0/0,DIRECT\nMATCH,DIRECT\nrules:\n  - MATCH,DIRECT\n");
@@ -803,6 +802,32 @@ fn subscription_rules_are_not_merged() {
     assert!(!s.contains("leak.example") && !s.contains("0.0.0.0/0"));
     assert_eq!(c["route"]["final"], "proxy");
     assert!(audit(&c).is_empty());
+}
+
+#[test]
+fn clash_groups_generate_safe_selectors_without_importing_network_policy() {
+    let (_, r) = ofvpn_core::subscription::parse_any(
+        r#"proxies:
+  - {name: ' HK ', type: trojan, server: hk.test, port: 443, password: demo-pw}
+  - {name: HK, type: trojan, server: hk.test, port: 8443, password: demo-pw}
+proxy-groups:
+  - {name: choose, type: select, proxies: [DIRECT, pool, HK]}
+  - {name: pool, type: url-test, include-all: true, url: 'https://external.test/'}
+rules: ['MATCH,DIRECT']
+dns: {nameserver: [external.test]}
+tun: {enable: false}"#,
+    ).unwrap();
+    let mut options = opts("1.14.10");
+    let base = generate(&r.nodes, &options).unwrap().config;
+    options.routing.groups = r.groups;
+    let generated = generate(&r.nodes, &options).unwrap();
+    for key in ["route", "dns", "inbounds"] {
+        assert_eq!(generated.config[key], base[key]);
+    }
+    assert_eq!(generated.group_members.len(), 2);
+    assert!(generated.group_members.values().all(|tags| tags == &["HK", "HK (2)"]));
+    assert!(!generated.config.to_string().contains("external.test"));
+    assert!(audit(&generated.config).is_empty());
 }
 
 // ── P0-2: takeover modes, loopback-only system proxy listener, DNS policy ──
@@ -1301,6 +1326,7 @@ fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
     let mut o = opts("1.14.4");
     o.routing.groups.push(PolicyGroup {
         id: "ai".into(), name: "AI 出口".into(), kind: GroupKind::Fallback,
+        source_subscription: None,
         members: vec![member.clone()], manual_member: None, fail_closed: false,
     });
     let g = generate(&nodes, &o).unwrap();
@@ -1354,6 +1380,7 @@ fn fail_closed_groups_reject_only_their_rules_and_recover_when_available() {
     let mut o = opts("1.14.10");
     o.routing.groups = vec![PolicyGroup {
         id: "work".into(), name: "Work".into(), kind: GroupKind::Fallback,
+        source_subscription: None,
         members: vec![other.clone(), pin.clone()], manual_member: Some(pin.clone()), fail_closed: true,
     }];
     let work = |id, kind, value| UserRule {
@@ -1498,6 +1525,7 @@ fn auto_policy_group_excludes_insecure_nodes_and_passes_audit() {
     o.insecure_sources.insert("third1".into());
     o.routing.groups.push(ofvpn_core::rules::PolicyGroup {
         id: "ai".into(),
+        source_subscription: None,
         name: "AI Auto".into(),
         kind: ofvpn_core::rules::GroupKind::Auto,
         members: vec!["Safe-Node".into(), "Insecure-Node".into()],
@@ -1762,4 +1790,85 @@ fn cage_shape_gaps_are_rejected_by_the_audit() {
     let mut orphan_probe = base.clone();
     orphan_probe["outbounds"].as_array_mut().unwrap().retain(|o| o["tag"] != TAG_PROBE);
     assert!(audit(&orphan_probe).iter().any(|e| e.contains("cage-probe-in has no cage-probe outbound")), "{:?}", audit(&orphan_probe));
+}
+
+#[test]
+fn disabled_rule_does_not_require_an_available_group() {
+    use ofvpn_core::rules::{GroupKind, PolicyGroup, RuleAction, RuleKind};
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.routing.groups.push(PolicyGroup {
+        id: "work".into(),
+        source_subscription: None,
+        name: "Work".into(),
+        kind: GroupKind::Fallback,
+        members: vec!["missing".into()],
+        manual_member: None,
+        fail_closed: false,
+    });
+    let mut rule = urule("demo", RuleKind::Domain, "test.example", RuleAction::Proxy);
+    rule.enabled = false;
+    rule.group = Some("work".into());
+    o.routing.rules.push(rule);
+    let g = generate(&nodes, &o).unwrap();
+    assert!(!g.config.to_string().contains("group-work"));
+    o.routing.rules[0].enabled = true;
+    assert!(generate(&nodes, &o).is_err());
+}
+
+#[test]
+fn doh_uses_validated_url_boundaries() {
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.remote_dns = "HTTPS://[::1]:8443?key=a%2Bb".into();
+    o.cn_dns = "https://test-host?flag".into();
+    let g = generate(&nodes, &o).unwrap();
+    let remote = dns_server(&g.config, "dns-remote");
+    assert_eq!(remote["server"], "::1");
+    assert_eq!(remote["server_port"], 8443);
+    assert_eq!(remote["path"], "/?key=a%2Bb");
+    assert!(remote["domain_resolver"].is_null());
+    let cn = dns_server(&g.config, "dns-cn");
+    assert_eq!(cn["server"], "test-host");
+    assert_eq!(cn["path"], "/?flag");
+}
+
+#[test]
+fn invalid_listener_ports_are_rejected_without_cages() {
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.mixed_port = Some(9090);
+    assert!(generate(&nodes, &o).is_err());
+    o.clash_listen = "127.0.0.1:0".into();
+    assert!(generate(&nodes, &o).is_err());
+    o.clash_listen = "127.0.0.1:9091".into();
+    assert!(generate(&nodes, &o).is_ok());
+}
+
+#[test]
+fn isp_exit_uses_a_bare_host_and_a_real_port() {
+    let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
+    let mut o = opts("1.14.4");
+    o.isp_exit = Some(IspExit { enabled: true, server: "[::1]".into(), ..Default::default() });
+    let g = generate(&nodes, &o).unwrap();
+    assert_eq!(outbound_of(&g.config, "isp-exit")["server"], "::1");
+    o.isp_exit.as_mut().unwrap().port = 0;
+    assert!(generate(&nodes, &o).is_err());
+    o.isp_exit = Some(IspExit { enabled: true, ..Default::default() });
+    assert!(generate(&nodes, &o).is_err());
+}
+
+#[test]
+fn public_key_pin_wins_when_node_has_both_pins() {
+    let mut node = tp("hy2://sample-pw@test-host:443#demo", "");
+    if let NodeKind::Hysteria2 { certificate_sha256, public_key_sha256, .. } = &mut node.kind {
+        *certificate_sha256 = Some("cert".into());
+        *public_key_sha256 = Some("pub".into());
+    }
+    for version in ["1.14.4", "1.15.0"] {
+        let g = generate(std::slice::from_ref(&node), &opts(version)).unwrap();
+        let tls = hy2_tls(&g, "demo");
+        assert_eq!(tls["certificate_public_key_sha256"][0], "pub");
+        assert!(tls.get("certificate_sha256").is_none());
+    }
 }

@@ -6,6 +6,7 @@ import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trToast, type DictKey, type Locale } from './i18n';
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
+import { rollbackFailedOverride } from './storeModel';
 
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
@@ -33,15 +34,25 @@ function useSystemDark() {
 }
 
 // Either system preference requests the same fallback. An explicit app setting still wins.
-const REDUCED_TRANSPARENCY_QUERY = '(prefers-reduced-transparency: reduce), (prefers-contrast: more)';
+const REDUCED_TRANSPARENCY_QUERIES = [
+  '(prefers-reduced-transparency: reduce)',
+  '(prefers-contrast: more)',
+] as const;
+
+function readSystemReducedTransparency() {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return REDUCED_TRANSPARENCY_QUERIES.some(query => window.matchMedia(query).matches);
+}
 
 function useSystemReducedTransparency() {
-  const [reduced, setReduced] = useState(() => matchMedia(REDUCED_TRANSPARENCY_QUERY).matches);
+  const [reduced, setReduced] = useState(readSystemReducedTransparency);
   useEffect(() => {
-    const m = matchMedia(REDUCED_TRANSPARENCY_QUERY);
-    const f = () => setReduced(m.matches);
-    m.addEventListener('change', f);
-    return () => m.removeEventListener('change', f);
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const lists = REDUCED_TRANSPARENCY_QUERIES.map(query => window.matchMedia(query));
+    const sync = () => setReduced(lists.some(m => m.matches));
+    sync();
+    for (const m of lists) m.addEventListener('change', sync);
+    return () => { for (const m of lists) m.removeEventListener('change', sync); };
   }, []);
   return reduced;
 }
@@ -306,7 +317,10 @@ function useStore() {
   const selectedId = st?.selected ?? null;
   const autoMode = selectedId == null;
   const activeKey = st?.active ?? st?.selected ?? '';
-  const cur = allNodes.find(n => n.id === activeKey || activeKey.startsWith(`${n.id}-优选`))
+  // Originals precede their optimized copies. Prefer the exact active tag
+  // before falling back to the base when a copy is no longer listed.
+  const cur = allNodes.find(n => n.id === activeKey)
+    ?? allNodes.find(n => activeKey.startsWith(`${n.id}-优选`))
     ?? allNodes.find(n => n.src === 'own')
     ?? null;
   const nodeId = cur?.id ?? '';
@@ -355,22 +369,48 @@ function useStore() {
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
   const testNodes = useCallback((id?: string) => { call(api.testNodes(id), trBase('err.testNodes')); }, [call]);
   const cancelTest = useCallback(() => { call(api.cancelTest(), trBase('err.cancelTest')); }, [call]);
-  const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
-  const setThemeMode = useCallback((m: ThemeMode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
-  const setThemeSchedule = useCallback((s: ThemeSchedule) => { setScheduleOverride(s); setSettings({ themeSchedule: s }); }, [setSettings]);
-  const setUiStyle = useCallback((s: UiStyle) => {
+  const setSettings = useCallback((p: Partial<Settings>) => callVoid(api.setSettings(p), trBase('err.saveSettings')), [callVoid]);
+  const setThemeMode = useCallback(async (m: ThemeMode) => {
+    setThemeOverride(m);
+    const ok = await setSettings({ theme: m });
+    if (!ok) setThemeOverride(cur => rollbackFailedOverride(cur, m, false));
+    return ok;
+  }, [setSettings]);
+  const setThemeSchedule = useCallback(async (s: ThemeSchedule) => {
+    setScheduleOverride(s);
+    const ok = await setSettings({ themeSchedule: s });
+    if (!ok) setScheduleOverride(cur => rollbackFailedOverride(cur, s, false));
+    return ok;
+  }, [setSettings]);
+  const setUiStyle = useCallback(async (s: UiStyle) => {
     if (typeof document !== 'undefined' && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       const el = document.documentElement;
       el.dataset.styleSwitching = 'true';
       window.setTimeout(() => { delete el.dataset.styleSwitching; }, 240);
     }
     setStyleOverride(s);
-    setSettings({ uiStyle: s });
+    const ok = await setSettings({ uiStyle: s });
+    if (!ok) setStyleOverride(cur => rollbackFailedOverride(cur, s, false));
+    return ok;
   }, [setSettings]);
-  const setLanguage = useCallback((m: LanguageMode) => {
+  const setLanguage = useCallback(async (m: LanguageMode) => {
+    let prevLang: string | null = null;
     setLangOverride(m);
-    try { localStorage.setItem('ofvpn.language', m); } catch { /* private mode */ }
-    setSettings({ language: m });
+    try {
+      prevLang = localStorage.getItem('ofvpn.language');
+      localStorage.setItem('ofvpn.language', m);
+    } catch { /* private mode */ }
+    const ok = await setSettings({ language: m });
+    if (!ok) {
+      setLangOverride(cur => rollbackFailedOverride(cur, m, false));
+      try {
+        if (localStorage.getItem('ofvpn.language') === m) {
+          if (prevLang !== null) localStorage.setItem('ofvpn.language', prevLang);
+          else localStorage.removeItem('ofvpn.language');
+        }
+      } catch { /* private mode */ }
+    }
+    return ok;
   }, [setSettings]);
   const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);
@@ -467,14 +507,18 @@ function useStore() {
     }
   }, [since]);
   const liveConn = conn === 'on' || conn === 'down';
+  // Resolve whether the backend accepted the close, so a paused snapshot only drops rows
+  // that were really closed (a failed close used to make the row vanish until refresh resumed).
   const closeConn = useCallback(async (id: string) => {
-    await call(api.closeConnection(id), trBase('err.closeConn'));
+    const ok = await callVoid(api.closeConnection(id), trBase('err.closeConn'));
     await loadConns();
-  }, [call, loadConns]);
+    return ok;
+  }, [callVoid, loadConns]);
   const closeAllConns = useCallback(async () => {
-    await call(api.closeAllConnections(), trBase('err.closeAllConns'));
+    const ok = await callVoid(api.closeAllConnections(), trBase('err.closeAllConns'));
     await loadConns();
-  }, [call, loadConns]);
+    return ok;
+  }, [callVoid, loadConns]);
 
   // ── service log (日志 page) ──
   // 轮询生命周期统一由挂载中的 Logs 页面控制，此处仅提供防乱序拉取方法，杜绝双重轮询
@@ -571,7 +615,7 @@ function useStore() {
     nodeTestFallback: st?.settings.nodeTestFallback ?? DEFAULT_NODE_TEST_FALLBACK, saveNodeTestFallback,
     uploadBase: st?.settings.uploadBase ?? '', saveUploadBase,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, statsErr, loadStats, conns: liveConn && connsSession === since ? conns : [], connsErr: liveConn && connsSession === since ? connsErr : null, loadConns, closeConn, closeAllConns,
+    stats, statsErr, loadStats, conns: !liveConn ? [] : connsSession === since ? conns : null, connsErr: liveConn && connsSession === since ? connsErr : null, loadConns, closeConn, closeAllConns,
     logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, exportDiagnostics, logsAuto, setLogsAuto,
     profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
     saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',

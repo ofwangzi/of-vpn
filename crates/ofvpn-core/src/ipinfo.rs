@@ -28,13 +28,14 @@ pub fn parse(ip: &str, body: &[u8]) -> Result<IpInfo> {
         organization: Option<String>,
         isp: Option<String>,
     }
+    let clean = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let r: Raw = serde_json::from_slice(body).map_err(|_| Error::Invalid("ip info: bad json".into()))?;
     Ok(IpInfo {
-        ip: r.ip.unwrap_or_else(|| ip.to_string()),
-        country: r.country,
-        city: r.city,
+        ip: clean(r.ip).unwrap_or_else(|| ip.trim().to_string()),
+        country: clean(r.country),
+        city: clean(r.city),
         asn: r.asn,
-        organization: r.organization.or(r.isp),
+        organization: clean(r.organization).or_else(|| clean(r.isp)),
     })
 }
 
@@ -80,5 +81,10 @@ mod tests {
         assert_eq!(isp_only.organization.as_deref(), Some("Example ISP"));
         assert_eq!(isp_only.ip, "1.2.3.4");
         assert!(parse("1.2.3.4", b"not json").is_err());
+        // Blank organization/ip strings must fall back to isp / passed ip
+        let blank_fallback = parse("1.2.3.4", br#"{"ip":"  ","organization":"  ","isp":"Fallback ISP","city":""}"#).unwrap();
+        assert_eq!(blank_fallback.ip, "1.2.3.4");
+        assert_eq!(blank_fallback.organization.as_deref(), Some("Fallback ISP"));
+        assert_eq!(blank_fallback.city, None);
     }
 }

@@ -1,8 +1,9 @@
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
-import { normalizePolicyGroup, normalizeValue, validateRouting } from '../screens/rulesModel';
+import { normalizePolicyGroup, normalizeValue, parseImportedPolicyGroups, removePolicyGroupsForSource, validateRouting } from '../screens/rulesModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
+import { isCurrentAsyncOperation } from './mockModel';
 import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
@@ -250,12 +251,18 @@ export const SAMPLE_INPUT = {
   - { name: 洛杉矶 06, type: hysteria2, server: 203.0.113.106, port: 443, skip-cert-verify: true }
   - { name: 法兰克福 07, type: wireguard, server: 203.0.113.107, port: 51820 }
   - { name: 伦敦 08, type: ssr, server: 203.0.113.108, port: 443 }
+proxy-groups:
+  - name: Demo Group
+    type: fallback
+    proxies:
+      - 香港 01
+      - 台北 02
 rules:
   - MATCH,DIRECT`,
-  links: `trojan://••••@198.51.100.201:443#香港
-vmess://eyJhZGQiOiIxOTguNTEuMTAwLjIwMiIs••••#大阪
-ss://YWVzLTI1Ni1nY206••••@198.51.100.203:8388#圣何塞`,
-  url: 'https://sub.xinghe.example.invalid/api/v1/client/subscribe?token=••••••••',
+  links: `trojan://demo-node#香港
+vmess://demo-node#大阪
+ss://demo-node#圣何塞`,
+  url: 'https://sub.xinghe.example.invalid/api/subscribe?token=demo-sub',
 };
 
 const PNAME: Record<string, string> = { vmess: 'VMess', vless: 'VLESS', trojan: 'Trojan', ss: 'SS', hysteria2: 'Hysteria2', hy2: 'Hysteria2', tuic: 'TUIC', wireguard: 'WireGuard', ssr: 'SSR' };
@@ -272,7 +279,9 @@ function mockPreview(text: string): Preview {
     }
     out.protos = [...m.entries()];
   };
-  const yamlTypes = (y: string) => y.split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
+  // Count proxy types only. A proxy group's type is not a skipped protocol.
+  const yamlTypes = (y: string) => (y.split(/^proxies:/m)[1] ?? '').split(/^[^\s-]/m, 1)[0]
+    .split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
   if (/^https:\/\/\S+$/.test(s)) {
     out.format = '订阅地址'; tally(yamlTypes(SAMPLE_INPUT.yaml)); out.ignored = ['分流规则']; out.suggestedName = '星河机场'; return out;
   }
@@ -291,6 +300,7 @@ function mockPreview(text: string): Preview {
 let clipShown = false;
 /** 取消测速: the mock's fake loop checks this between nodes. */
 let testCancelled = false;
+let operationSequence = 0;
 // fake traffic (bytes/s) while connected; fixed with ?freeze=1 for screenshots
 const MB = 1048576;
 let tr = { up: 1.2 * MB, down: 8.6 * MB };
@@ -304,6 +314,7 @@ const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** 连接 page demo data (the real list comes from the core's clash_api). */
 const CLOSED = new Set<string>();
+let sourceSequence = 0;
 const MOCK_CONNS: UiConn[] = [
   { id: 'c0', host: 'api.anthropic.com', dest: 'api.anthropic.com:443', network: 'tcp', kind: 'socks', process: 'chrome.exe',
     processPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', chain: '洛杉矶 REALITY → cage-out-claude', rule: 'inbound:cage-in-claude', up: 420_000, down: 6_840_000, age: 412,
@@ -405,7 +416,7 @@ export const api: Api = {
   importSource: async (input, ownSrc, name) => {
     const pv = mockPreview(input);
     if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
-    const id = `s${Date.now()}`;
+    const id = `s${Date.now()}-${++sourceSequence}`;
     const trimmed = input.trim();
     const parsedHost = (() => {
       if (!/^https:\/\/\S+$/.test(trimmed)) return null;
@@ -414,13 +425,22 @@ export const api: Api = {
     state.sources.push({ id, name: name || (ownSrc ? (parsedHost || '我的 VPS') : '新订阅'), own: ownSrc, kind: ownSrc ? 'self' : 'third', format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
       masked: parsedHost ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: parsedHost ? 'url' : 'inline', count: pv.ok,
       skipped: pv.skipped.length, skippedLabels: pv.skipped, updatedAt: now(), userinfo: null, enabled: true, auto: ownSrc, allowInsecure: false, insecureCount: pv.insecure, lastError: null });
+    const importedGroups = parseImportedPolicyGroups(pv.format === 'Clash YAML' ? trimmed : parsedHost ? SAMPLE_INPUT.yaml : '', id);
+    if (importedGroups.length) {
+      state.settings.routing = { ...state.settings.routing, groups: [...(state.settings.routing.groups ?? []), ...importedGroups] };
+    }
     if (ownSrc && !state.nodes.some(n => n.src === 'own')) state.nodes.unshift(...OWN_NODES);
     state.sources.sort((a, b) => Number(b.own) - Number(a.own));
     push();
     return pv;
   },
   refreshSources: async id => { await wait(500); state.sources.forEach(s => { if (!id || s.id === id) s.updatedAt = now(); }); push(); },
-  removeSource: async id => { state.sources = state.sources.filter(s => s.id !== id); state.nodes = state.nodes.filter(n => n.src !== id); push(); },
+  removeSource: async id => {
+    state.sources = state.sources.filter(s => s.id !== id);
+    state.nodes = state.nodes.filter(n => n.src !== id);
+    state.settings.routing = removePolicyGroupsForSource(state.settings.routing, id);
+    push();
+  },
   setSource: async (id, p) => {
     const s = state.sources.find(x => x.id === id);
     if (!s) throw { code: 'NO_SUCH_SUB', msg: '没有这个订阅' };
@@ -436,7 +456,7 @@ export const api: Api = {
     if (typeof body === 'string' && body.trim()) s.updatedAt = now();
     markSkipped(); push();
   },
-  revealOwn: async () => 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9',
+  revealOwn: async () => 'https://sub.example.invalid/s/demo-sub',
   probeHealth: async () => ({ line: state.selected ?? '自动选择',
     targets: [{ name: 'Google', ms: 186 }, { name: 'Cloudflare', ms: 187 }, { name: 'GitHub', ms: 204 }] }),
   lookupIpInfo: async ip => ({ ip, country: 'United States', city: 'Santa Clara', asn: 20473, organization: 'The Constant Company, LLC' }),
@@ -464,12 +484,27 @@ export const api: Api = {
     }
     push();
   },
-  revealSource: async id => { const s = state.sources.find(x => x.id === id); if (!s || !s.own) throw { code: 'NOT_SELF_SOURCE', msg: '不是自建订阅' }; return 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9'; },
+  revealSource: async id => { const s = state.sources.find(x => x.id === id); if (!s || !s.own) throw { code: 'NOT_SELF_SOURCE', msg: '不是自建订阅' }; return 'https://sub.example.invalid/s/demo-sub'; },
   copySourceUrl: async () => {},
-  clearSubscription: async () => { state.sources = state.sources.filter(s => !s.own); state.nodes = state.nodes.filter(n => n.src !== 'own'); push(); },
+  clearSubscription: async () => {
+    const ownIds = state.sources.filter(s => s.own).map(s => s.id);
+    state.sources = state.sources.filter(s => !s.own);
+    state.nodes = state.nodes.filter(n => n.src !== 'own');
+    for (const id of ownIds) state.settings.routing = removePolicyGroupsForSource(state.settings.routing, id);
+    push();
+  },
   selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },
-  connect: async () => { state.conn = 'connecting'; push(); await wait(1600); state.conn = 'on'; state.since = Date.now(); syncApplied(); push(); },
-  disconnect: async () => { state.conn = 'off'; state.since = null; state.pendingReload = false; syncApplied(); push(); },
+  connect: async () => {
+    const operation = ++operationSequence;
+    state.conn = 'connecting'; push();
+    await wait(1600);
+    if (!isCurrentAsyncOperation(operation, operationSequence) || state.conn !== 'connecting') return;
+    state.conn = 'on'; state.since = Date.now(); syncApplied(); push();
+  },
+  disconnect: async () => {
+    operationSequence++;
+    state.conn = 'off'; state.since = null; state.pendingReload = false; syncApplied(); push();
+  },
   applyPendingReload: async () => { state.pendingReload = false; push(); },
   cancelTest: async () => { testCancelled = true; },
   testNodes: async id => {

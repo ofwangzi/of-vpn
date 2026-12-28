@@ -14,11 +14,18 @@ pub fn current_user_sid() -> Result<String, String> {
         }
         let mut len = 0u32;
         GetTokenInformation(tok, TokenUser, std::ptr::null_mut(), 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            let error = std::io::Error::last_os_error();
+            CloseHandle(tok);
+            return Err(format!("GetTokenInformation size failed: {error}"));
+        }
+        // TOKEN_USER contains a pointer, so a byte buffer need not be aligned enough.
+        let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
         let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as _, len, &mut len);
+        let error = std::io::Error::last_os_error();
         CloseHandle(tok);
         if ok == 0 {
-            return Err("GetTokenInformation failed".into());
+            return Err(format!("GetTokenInformation failed: {error}"));
         }
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
         let mut s: *mut u16 = std::ptr::null_mut();
@@ -43,19 +50,18 @@ pub fn current_user_sid() -> Result<String, String> {
 /// changed), installer not found / could not start, installer failed (exit code), timeout.
 #[cfg(windows)]
 pub fn install_service(install_dir: &std::path::Path) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let sid = current_user_sid()?;
-    let exe_path = install_dir.join("ofvpn-service.exe");
+    let exe_path = std::path::absolute(install_dir.join("ofvpn-service.exe")).map_err(|e| e.to_string())?;
     if !exe_path.is_file() {
         return Err("核心服务安装失败（找不到 ofvpn-service.exe）".into());
     }
-    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let exe = w(&exe_path.to_string_lossy());
-    let params = w(&format!("install --user-sid {sid}"));
-    let verb = w("runas");
+    let exe = wide_path(&exe_path);
+    let params = wide(&format!("install --user-sid {sid}"));
+    let verb = wide("runas");
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -76,10 +82,16 @@ pub fn install_service(install_dir: &std::path::Path) -> Result<(), String> {
         }
         let waited = WaitForSingleObject(info.hProcess, 120_000);
         let mut code = 1u32;
-        GetExitCodeProcess(info.hProcess, &mut code);
+        let error = if waited == WAIT_TIMEOUT {
+            Some("核心服务安装失败（超时）".to_owned())
+        } else if waited != WAIT_OBJECT_0 || GetExitCodeProcess(info.hProcess, &mut code) == 0 {
+            Some(format!("核心服务安装失败（无法取得安装结果，错误 {}）", GetLastError()))
+        } else {
+            None
+        };
         CloseHandle(info.hProcess);
-        if waited != WAIT_OBJECT_0 {
-            return Err("核心服务安装失败（超时）".into());
+        if let Some(error) = error {
+            return Err(error);
         }
         if code != 0 {
             return Err(ofvpn_core::user_error::install_exit_message(code));
@@ -88,10 +100,37 @@ pub fn install_service(install_dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Quotes the executable for the Windows Run key. Invalid paths produce no command.
+pub fn format_autostart_cmd(exe: &std::path::Path) -> String {
+    let Some(raw) = exe.to_str() else { return String::new() };
+    if raw.is_empty() || raw.contains('"') || raw.contains(char::is_control) || raw.ends_with(['/', '\\']) {
+        return String::new();
+    }
+    // Extended UNC paths need their two leading backslashes restored.
+    let clean = match raw.strip_prefix(r"\\?\") {
+        Some(s) if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) => format!(r"\\{}", &s[4..]),
+        Some(s) if s.as_bytes().get(1..3) == Some(br":\") => s.to_owned(),
+        _ => raw.to_owned(),
+    };
+    format!("\"{clean}\" --tray")
+}
+
+#[cfg(any(windows, test))]
+fn checked_autostart_cmd(exe: &std::path::Path) -> Result<String, String> {
+    let cmd = format_autostart_cmd(exe);
+    if cmd.is_empty() {
+        return Err("invalid autostart executable path".into());
+    }
+    if cmd.encode_utf16().count() > 260 {
+        return Err("autostart command exceeds the Windows Run key limit".into());
+    }
+    Ok(cmd)
+}
+
 /// HKCU Run key (per-user, no elevation).
 #[cfg(windows)]
 pub fn set_autostart(enable: bool) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let key = w(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -99,7 +138,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     unsafe {
         if enable {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = w(&format!("\"{}\" --tray", exe.display()));
+            let cmd = w(&checked_autostart_cmd(&exe)?);
             let rc = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 key.as_ptr(),
@@ -112,7 +151,10 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
                 return Err(format!("autostart: {rc}"));
             }
         } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+            let rc = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
+            if !matches!(rc, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+                return Err(format!("autostart: {rc}"));
+            }
         }
     }
     Ok(())
@@ -123,10 +165,12 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 // startup policy, an existing Run value, or register a dev/portable build.
 #[cfg(windows)]
 pub fn repair_missing_installed_autostart() -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_ANY};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let Some(root) = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")) else {
+    let Some(root) = ["ProgramW6432", "ProgramFiles"].into_iter()
+        .filter_map(std::env::var_os).find(|p| std::path::Path::new(p).is_absolute())
+    else {
         return Ok(());
     };
     let installed = std::path::PathBuf::from(root).join("ofVPN").join("ofvpn.exe");
@@ -136,7 +180,7 @@ pub fn repair_missing_installed_autostart() -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     };
     let exe = exe.canonicalize().map_err(|e| e.to_string())?;
-    if !exe.to_string_lossy().eq_ignore_ascii_case(&installed.to_string_lossy()) {
+    if !exe.as_os_str().eq_ignore_ascii_case(installed.as_os_str()) {
         return Ok(());
     }
     let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
@@ -144,12 +188,12 @@ pub fn repair_missing_installed_autostart() -> Result<(), String> {
     let name = w("ofVPN");
     let mut bytes = 0;
     let rc = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ,
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_ANY | RRF_NOEXPAND,
             std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes)
     };
     match rc {
         ERROR_SUCCESS => Ok(()),
-        ERROR_FILE_NOT_FOUND => set_autostart(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => set_autostart(true),
         _ => Err(format!("cannot check autostart registration: {rc}")),
     }
 }
@@ -166,7 +210,7 @@ pub fn set_autostart(_enable: bool) -> Result<(), String> {
 
 #[cfg(windows)]
 pub const CLIPBOARD_READER_ARG: &str = "--read-clipboard";
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const MAX_CLIPBOARD_UTF16: usize = 2 * 1024 * 1024;
 
 #[cfg(windows)]
@@ -189,7 +233,8 @@ pub fn read_clipboard_text(app_exe: &std::path::Path) -> Option<String> {
 
 #[cfg(windows)]
 fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32) -> std::io::Result<String> {
-    use std::io::{self, Read};
+    use std::io;
+    use std::time::{Duration, Instant};
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use std::process::Stdio;
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -203,14 +248,10 @@ fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32
         .spawn()?;
     let stdout = child.stdout.take().expect("piped stdout");
     // Drain concurrently so long clipboard text cannot block the child on a full pipe.
-    let reader = std::thread::spawn(move || {
-        const MAX_BYTES: u64 = (3 * MAX_CLIPBOARD_UTF16) as u64;
-        let mut text = String::new();
-        let size = stdout.take(MAX_BYTES + 1).read_to_string(&mut text)?;
-        if size as u64 > MAX_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard text is too large"));
-        }
-        Ok(text)
+    let started = Instant::now();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = sender.send(read_clipboard_reply(stdout));
     });
     let waited = unsafe { WaitForSingleObject(child.as_raw_handle() as _, timeout_ms) };
     if waited != WAIT_OBJECT_0 {
@@ -222,14 +263,31 @@ fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32
         if child.kill().is_ok() {
             let _ = child.wait();
         }
-        let _ = reader.join();
         return Err(error);
     }
     let status = child.wait()?;
     if !status.success() {
         return Err(io::Error::other(format!("clipboard reader exited with {status}")));
     }
-    reader.join().map_err(|_| io::Error::other("clipboard output reader failed"))?
+    // A descendant can inherit the pipe and keep it open even after the
+    // reader process exits. Waiting for EOF must respect the same deadline.
+    let remaining = Duration::from_millis(u64::from(timeout_ms)).saturating_sub(started.elapsed());
+    receiver.recv_timeout(remaining).map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "clipboard output timed out"),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => io::Error::other("clipboard output reader failed"),
+    })?
+}
+
+#[cfg(any(windows, test))]
+fn read_clipboard_reply(stdout: impl std::io::Read) -> std::io::Result<String> {
+    use std::io::{self, Read};
+    const MAX_BYTES: u64 = (3 * MAX_CLIPBOARD_UTF16) as u64;
+    let mut text = String::new();
+    let size = stdout.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    if size as u64 > MAX_BYTES || text.encode_utf16().count() > MAX_CLIPBOARD_UTF16 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard text is too large"));
+    }
+    Ok(text)
 }
 
 #[cfg(windows)]
@@ -267,19 +325,26 @@ fn read_windows_clipboard_text() -> Option<String> {
             if p.is_null() {
                 None
             } else {
-                let max = (GlobalSize(h as _) / 2).min(MAX_CLIPBOARD_UTF16);
-                let mut n = 0;
-                while n < max && *p.add(n) != 0 {
-                    n += 1;
-                }
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                let max = (GlobalSize(h as _) / 2).min(MAX_CLIPBOARD_UTF16 + 1);
+                // Only expose the initialized text prefix as a slice. GlobalSize
+                // may include unused allocation bytes after the terminator.
+                let end = (0..max).find(|&n| *p.add(n) == 0);
+                let text = end.and_then(|n| clipboard_string(std::slice::from_raw_parts(p, n + 1)));
                 GlobalUnlock(h as _);
-                Some(s)
+                text
             }
         };
         CloseClipboard();
         out
     }
+}
+
+#[cfg(any(windows, test))]
+fn clipboard_string(units: &[u16]) -> Option<String> {
+    // CF_UNICODETEXT is NUL-terminated. Missing terminators and split surrogate
+    // pairs must not be turned into valid-looking partial clipboard text.
+    let n = units.iter().take(MAX_CLIPBOARD_UTF16 + 1).position(|&u| u == 0)?;
+    String::from_utf16(&units[..n]).ok()
 }
 
 /// Non-Windows: development hook only (`OFVPN_DEV_CLIPBOARD_FILE`).
@@ -292,37 +357,85 @@ pub fn read_clipboard_text(_app_exe: &std::path::Path) -> Option<String> {
 /// (`ExcludeClipboardContentFromMonitorProcessing`). NEEDS REAL-WINDOWS TESTING.
 #[cfg(windows)]
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    const CF_UNICODETEXT: u32 = 13;
-    let w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("clipboard busy".into());
-        }
-        EmptyClipboard();
-        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
-        if h.is_null() {
-            CloseClipboard();
-            return Err("GlobalAlloc failed".into());
-        }
-        let p = GlobalLock(h) as *mut u16;
-        std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-        GlobalUnlock(h);
-        SetClipboardData(CF_UNICODETEXT, h as _);
-        let name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing".encode_utf16().chain(Some(0)).collect();
-        let fmt = RegisterClipboardFormatW(name.as_ptr());
-        if fmt != 0 {
-            let z = GlobalAlloc(GMEM_MOVEABLE, 1);
-            if !z.is_null() {
-                SetClipboardData(fmt, z as _);
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+    // Windows takes ownership of a movable allocation only on successful publication.
+    struct Block(HGLOBAL);
+    impl Block {
+        fn allocate(bytes: usize) -> Result<Self, String> {
+            let h = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes) };
+            if h.is_null() {
+                return Err("clipboard allocation failed".into());
             }
+            Ok(Self(h))
         }
-        CloseClipboard();
+
+        fn publish(self, format: u32) -> Result<(), String> {
+            if unsafe { SetClipboardData(format, self.0 as _) }.is_null() {
+                return Err(format!("SetClipboardData failed: {}", std::io::Error::last_os_error()));
+            }
+            std::mem::forget(self);
+            Ok(())
+        }
     }
-    Ok(())
+    impl Drop for Block {
+        fn drop(&mut self) {
+            unsafe { GlobalFree(self.0); }
+        }
+    }
+
+    const CF_UNICODETEXT: u32 = 13;
+    if text.contains('\0') || text.encode_utf16().count() > MAX_CLIPBOARD_UTF16 {
+        return Err("invalid or oversized clipboard text".into());
+    }
+    let w = wide(text);
+    let data = Block::allocate(w.len() * 2)?;
+    let marker = Block::allocate(4)?;
+    unsafe {
+        let p = GlobalLock(data.0) as *mut u16;
+        if p.is_null() {
+            return Err("clipboard memory lock failed".into());
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+        GlobalUnlock(data.0);
+        let fmt = RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
+        if fmt == 0 {
+            return Err("clipboard history exclusion unavailable".into());
+        }
+
+        // EmptyClipboard assigns ownership to the window passed to OpenClipboard.
+        // A null owner cannot reliably publish data.
+        let owner = CreateWindowExW(
+            0, wide("STATIC").as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+        );
+        if owner.is_null() {
+            return Err("clipboard owner creation failed".into());
+        }
+        let result = if OpenClipboard(owner) == 0 {
+            Err("clipboard busy".into())
+        } else {
+            let result = if EmptyClipboard() == 0 {
+                Err("EmptyClipboard failed".into())
+            } else {
+                // Never publish text if the exclusion marker was rejected.
+                marker.publish(fmt).and_then(|()| data.publish(CF_UNICODETEXT))
+            };
+            let closed = CloseClipboard();
+            if closed == 0 && result.is_ok() {
+                Err("CloseClipboard failed".into())
+            } else {
+                result
+            }
+        };
+        DestroyWindow(owner);
+        result
+    }
 }
 
 #[cfg(not(windows))]
@@ -361,7 +474,7 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
-        RegisterClassW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, MSG,
+        DestroyWindow, RegisterClassW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG,
         PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_POWERBROADCAST, WNDCLASSW,
     };
 
@@ -417,7 +530,12 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
             lpszClassName: cls.as_ptr(),
             ..std::mem::zeroed()
         };
-        RegisterClassW(&wc);
+        if RegisterClassW(&wc) == 0
+            && windows_sys::Win32::Foundation::GetLastError() != windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+        {
+            log::warn!("RegisterClassW for power watcher failed");
+            return;
+        }
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
@@ -427,7 +545,8 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
             0,
             0,
             0,
-            HWND_MESSAGE,
+            // WM_POWERBROADCAST reaches hidden top-level windows, not message-only windows.
+            std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
             std::ptr::null(),
@@ -436,13 +555,15 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
             log::warn!("CreateWindowExW for power watcher failed");
             return;
         }
-        let ctx = Box::into_raw(Box::new(on_change)) as isize;
+        let ctx = &on_change as *const Cb as isize;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(hwnd);
     });
 }
 
@@ -524,17 +645,22 @@ pub fn is_allowed_external_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 4096
-        || trimmed.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\'))
     {
         return false;
     }
     const PREFIX: &str = "https://github.com/ofwangzi/of-vpn";
-    if trimmed == PREFIX {
-        return true;
-    }
-    trimmed
-        .strip_prefix(PREFIX)
-        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+    let in_repo = |url: &str| {
+        url.strip_prefix(PREFIX).is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'))
+    };
+    // Check the normalized path too. Browsers resolve plain and encoded dot segments.
+    in_repo(trimmed) && url::Url::parse(trimmed).is_ok_and(|url| in_repo(url.as_str()))
+}
+
+#[cfg(windows)]
+fn wide_path(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 #[cfg(windows)]
@@ -592,9 +718,10 @@ pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
         return Err("installer file missing or not an .exe".into());
     }
     let verb = wide("runas");
-    let file = wide(&path.to_string_lossy());
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let file = wide_path(&path);
     let params = wide("/UPDATE");
-    let dir = path.parent().map(|d| wide(&d.to_string_lossy())).unwrap_or_default();
+    let dir = path.parent().map(wide_path).unwrap_or_default();
     let dir_ptr = if dir.is_empty() { std::ptr::null() } else { dir.as_ptr() };
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
@@ -659,6 +786,27 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_reply_rejects_invalid_utf8_and_oversized_ascii() {
+        assert_eq!(super::read_clipboard_reply("demo 字".as_bytes()).unwrap(), "demo 字");
+        for data in [vec![0xff], vec![b'x'; super::MAX_CLIPBOARD_UTF16 + 1]] {
+            let error = super::read_clipboard_reply(data.as_slice()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn clipboard_text_requires_complete_utf16_and_a_terminator_within_the_limit() {
+        assert_eq!(super::clipboard_string(&[65, 0, 66]).as_deref(), Some("A"));
+        assert_eq!(super::clipboard_string(&[65]), None);
+        assert_eq!(super::clipboard_string(&[0xd800, 0]), None);
+        let mut units = vec![65; super::MAX_CLIPBOARD_UTF16 + 1];
+        units.push(0);
+        assert_eq!(super::clipboard_string(&units), None);
+        units[super::MAX_CLIPBOARD_UTF16] = 0;
+        assert_eq!(super::clipboard_string(&units).unwrap().len(), super::MAX_CLIPBOARD_UTF16);
+    }
+
+    #[test]
     fn tun_conflict_classifier_spares_ofvpn_and_physical_nics() {
         assert!(!is_conflicting_tun_adapter("ofVPN", "Wintun Userspace Tunnel"));
         assert!(!is_conflicting_tun_adapter("WLAN", "ofVPN Virtual Adapter"));
@@ -679,6 +827,9 @@ mod tests {
         assert!(!is_allowed_external_url("https://evil.example/https://github.com/ofwangzi/of-vpn"));
         assert!(!is_allowed_external_url("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_allowed_external_url("javascript:alert(1)"));
+        for path in ["../other", "%2E%2E/other", r"..\other", "issues/bad name", "issues/\nnew"] {
+            assert!(!is_allowed_external_url(&format!("https://github.com/ofwangzi/of-vpn/{path}")));
+        }
     }
 
     #[test]
@@ -688,5 +839,40 @@ mod tests {
         assert!(super::is_allowed_split_interface("公司 VPN", Some("公司 vpn")));
         assert!(!super::is_allowed_split_interface("Ethernet 2", Some("Ethernet")));
         assert!(!super::is_allowed_split_interface("Ethernet", None));
+    }
+
+    #[test]
+    fn run_key_handles_unc_and_rejects_ambiguous_or_overlong_commands() {
+        use std::path::Path;
+        for raw in [r"\\?\UNC\test-host\demo name\app.exe", r"\\?\unc\test-host\demo name\app.exe",
+                    r"\\test-host\demo name\app.exe"] {
+            assert_eq!(super::checked_autostart_cmd(Path::new(raw)).unwrap(), r#""\\test-host\demo name\app.exe" --tray"#);
+        }
+        for raw in ["", "app\0.exe", "app\n.exe", "app\".exe", r"C:\directory\"] {
+            assert!(super::checked_autostart_cmd(Path::new(raw)).is_err());
+        }
+        let path = format!(r"C:\{}.exe", "字".repeat(244));
+        assert_eq!(super::checked_autostart_cmd(Path::new(&path)).unwrap().encode_utf16().count(), 260);
+        assert!(super::checked_autostart_cmd(Path::new(&format!("x{path}"))).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_paths_cannot_register_a_different_executable() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/app/\xff.exe"));
+        assert!(super::checked_autostart_cmd(path).is_err());
+    }
+
+    #[test]
+    fn autostart_cmd_quotes_path_and_strips_extended_prefix() {
+        assert_eq!(
+            super::format_autostart_cmd(std::path::Path::new(r"C:\Program Files\ofVPN\ofvpn.exe")),
+            r#""C:\Program Files\ofVPN\ofvpn.exe" --tray"#
+        );
+        assert_eq!(
+            super::format_autostart_cmd(std::path::Path::new(r"\\?\C:\Program Files\ofVPN\ofvpn.exe")),
+            r#""C:\Program Files\ofVPN\ofvpn.exe" --tray"#
+        );
     }
 }

@@ -31,23 +31,24 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+// WFP treats FWP_UINT8 weights as range indices, valid only from 0 through 15.
 /// Cage / probe port: only a process running inside the cage's AppContainer may connect …
-pub const WEIGHT_CAGE_PACKAGE: u8 = 18;
+pub const WEIGHT_CAGE_PACKAGE: u8 = 15;
 /// … and every other process — including an ordinary process of the same user — is refused.
 /// Above [`WEIGHT_PROXY_OWNER`] and the loopback permit on purpose: a bound cage must not be
 /// reachable through the generic loopback exception.
-pub const WEIGHT_CAGE_BLOCK: u8 = 17;
+pub const WEIGHT_CAGE_BLOCK: u8 = 14;
 /// Local proxy port: the owner's processes may connect …
-pub const WEIGHT_PROXY_OWNER: u8 = 16;
+pub const WEIGHT_PROXY_OWNER: u8 = 13;
 /// … nobody else may (above the loopback permit).
-pub const WEIGHT_PROXY_BLOCK: u8 = 15;
+pub const WEIGHT_PROXY_BLOCK: u8 = 12;
 /// Loopback, the pinned core and the tunnel: above everything else (incl. the LAN DNS block).
-pub const WEIGHT_PERMIT_CORE: u8 = 14;
+pub const WEIGHT_PERMIT_CORE: u8 = 11;
 /// DNS / mDNS / LLMNR ports: blocked even towards LAN while protecting (the core's own DNS goes
 /// through the tunnel; a plain query to the router would be forwarded to the ISP).
-pub const WEIGHT_BLOCK_DNS: u8 = 12;
+pub const WEIGHT_BLOCK_DNS: u8 = 10;
 /// DHCP, NDP, LAN.
-pub const WEIGHT_PERMIT: u8 = 10;
+pub const WEIGHT_PERMIT: u8 = 9;
 pub const WEIGHT_BLOCK: u8 = 0;
 /// Remote ports never permitted by the LAN / DHCP / NDP permits: DNS, mDNS, LLMNR.
 pub const DNS_PORTS: &[u16] = &[53, 5353, 5355];
@@ -221,7 +222,7 @@ pub fn lan_proxy_port(config: &Value) -> Option<u16> {
         if i["type"] != "mixed" || !wildcard {
             return None;
         }
-        i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok())
+        i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)
     })
 }
 
@@ -377,6 +378,7 @@ pub fn proxy_ports(config: &Value) -> Vec<u16> {
         .filter(|i| i["type"] == "mixed")
         .filter_map(|i| i["listen_port"].as_u64())
         .filter_map(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -391,7 +393,7 @@ pub fn cage_ports(config: &Value) -> Vec<(String, u16)> {
         .filter(|i| i["type"] == "mixed")
         .filter_map(|i| {
             let id = i["tag"].as_str()?.strip_prefix(ofvpn_core::cage::IN_PREFIX).filter(|id| ofvpn_core::cage::valid_id(id))?;
-            Some((id.to_string(), i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok())?))
+            Some((id.to_string(), i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)?))
         })
         .collect()
 }
@@ -403,7 +405,7 @@ pub fn probe_port(config: &Value) -> Option<u16> {
         .into_iter()
         .flatten()
         .filter(|i| i["type"] == "mixed" && i["tag"] == ofvpn_core::cage::TAG_PROBE_IN)
-        .find_map(|i| i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()))
+        .find_map(|i| i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0))
 }
 
 /// The local proxy guard (see the module docs): per family, permit the owner's connections to
@@ -618,9 +620,19 @@ impl Marker {
     /// else restores no guard at all, and the caller additionally drops the loopback permit for
     /// a record it does not recognise.
     pub fn from_json(v: &Value) -> Marker {
+        let version = v["v"].as_u64();
+        if !matches!(version, Some(1 | 2 | MARKER_VERSION)) {
+            return Marker {
+                tun: Vec::new(),
+                allow_lan: false,
+                lan_port: None,
+                guards: Vec::new(),
+                cages: Vec::new(),
+                probe: None,
+            };
+        }
         let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).filter(usable_tun_net).collect();
         let port = |p: &Value| p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
-        let version = v["v"].as_u64();
         let guards = match version {
             Some(MARKER_VERSION) | Some(2) => {
                 let (ports, owners) = (v["guardPorts"].as_array(), v["guardOwners"].as_array());
@@ -677,7 +689,7 @@ impl Marker {
             }
             _ => None,
         };
-        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: v["lanPort"].as_u64().and_then(|p| u16::try_from(p).ok()), guards, cages, probe }
+        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: port(&v["lanPort"]), guards, cages, probe }
     }
 }
 
@@ -693,6 +705,8 @@ pub struct Firewall {
     /// Every arm/disarm, for tests that must prove the filters never went away.
     #[cfg(test)]
     pub log: Vec<&'static str>,
+    #[cfg(test)]
+    pub(crate) fail_next_arm: bool,
 }
 
 impl Firewall {
@@ -709,6 +723,10 @@ impl Firewall {
         self.log.push("arm");
         if self.armed.as_ref() == Some(&plan) {
             return Ok(());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_arm) {
+            return Err("filter replacement failed".into());
         }
         #[cfg(all(test, windows))]
         if self.simulate {
@@ -917,6 +935,35 @@ mod tests {
     }
 
     #[test]
+    fn wfp_weight_ranges_fit_and_keep_the_planned_priority() {
+        let priority = [
+            WEIGHT_CAGE_PACKAGE,
+            WEIGHT_CAGE_BLOCK,
+            WEIGHT_PROXY_OWNER,
+            WEIGHT_PROXY_BLOCK,
+            WEIGHT_PERMIT_CORE,
+            WEIGHT_BLOCK_DNS,
+            WEIGHT_PERMIT,
+            WEIGHT_BLOCK,
+        ];
+        assert!(priority.iter().all(|&weight| weight <= 15));
+        assert!(priority.windows(2).all(|pair| pair[0] > pair[1]));
+    }
+
+    #[test]
+    fn unknown_marker_versions_do_not_restore_partial_plans() {
+        let mut record = Marker::of(&plan_for(&cfg(true), Path::new("core"))).to_json();
+        record["lanPort"] = json!(17890);
+        for version in [Value::Null, json!(MARKER_VERSION + 1)] {
+            record["v"] = version;
+            assert_eq!(Marker::from_json(&record), Marker::from_json(&Value::Null));
+        }
+        record["v"] = json!(MARKER_VERSION);
+        record["lanPort"] = json!(0);
+        assert_eq!(Marker::from_json(&record).lan_port, None);
+    }
+
+    #[test]
     fn marker_roundtrip_restores_the_same_plan() {
         let exe = Path::new("sing-box.exe");
         for lan in [true, false] {
@@ -1114,5 +1161,20 @@ mod tests {
         let m = Marker::from_json(&v2);
         assert!(m.cages.is_empty() && m.probe.is_none());
         assert_eq!(m.guards.len(), 3);
+    }
+
+    #[test]
+    fn zero_listen_ports_are_ignored_consistently_across_port_extractors() {
+        let cfg = json!({
+            "inbounds": [
+                { "type": "mixed", "tag": "mixed-in", "listen": "0.0.0.0", "listen_port": 0 },
+                { "type": "mixed", "tag": "cage-in-demo", "listen": "127.0.0.1", "listen_port": 0 },
+                { "type": "mixed", "tag": "cage-probe-in", "listen": "127.0.0.1", "listen_port": 0 }
+            ]
+        });
+        assert_eq!(lan_proxy_port(&cfg), None);
+        assert!(proxy_ports(&cfg).is_empty());
+        assert!(cage_ports(&cfg).is_empty());
+        assert_eq!(probe_port(&cfg), None);
     }
 }

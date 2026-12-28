@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useId, useEffect, useRef, useState, type ReactNode } from 'react';
 import { StyleSwitch } from './fluent';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
@@ -11,6 +11,7 @@ import { Check } from '../screens/Nodes';
 import { Glass } from './Glass';
 import { Dialog } from './kit';
 import { ILock } from './icons';
+import { importPreviewKey, resolveImportPreview, type CachedPreview } from './subsModel';
 
 /** 小标签：自建 VPS / 第三方 / 格式 / 风险提示 */
 export function Tag({ tone = 'muted', children }: { tone?: 'ok' | 'bad' | 'muted' | 'text'; children: ReactNode }) {
@@ -91,16 +92,39 @@ function Traffic({ s }: { s: Source }) {
 export function UploadKeyField() {
   const { hasUploadKey, saveUploadKey, toast, askConfirm, tr } = useApp();
   const [v, setV] = useState('');
+  const [saving, setSaving] = useState(false);
+  const submit = async () => {
+    const trimmed = v.trim();
+    if (saving || !trimmed) return;
+    setSaving(true);
+    try {
+      if (await saveUploadKey(trimmed)) {
+        setV('');
+        toast({ title: tr('subs.syncKeySaved'), tone: 'ok' });
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+  const del = async () => {
+    if (saving) return;
+    if (!(await askConfirm(tr('subs.syncKeyDelConfirm'), tr('common.delete'), { danger: true }))) return;
+    setSaving(true);
+    try {
+      if (await saveUploadKey(null)) toast({ title: tr('subs.syncKeyDeleted'), tone: 'warn' });
+    } finally {
+      setSaving(false);
+    }
+  };
   return (
     <div className="flex w-full items-center gap-2">
-      <input type="password" aria-label={tr('subs.syncKeyAria')} value={v} onChange={e => setV(e.target.value)} placeholder={hasUploadKey ? tr('subs.syncKeySavedPlaceholder') : tr('subs.syncKeyPlaceholder')} autoComplete="off" spellCheck={false}
+      <input type="password" aria-label={tr('subs.syncKeyAria')} value={v} onChange={e => setV(e.target.value)}
+        onKeyDown={e => { if (e.key === 'Enter') void submit(); }}
+        placeholder={hasUploadKey ? tr('subs.syncKeySavedPlaceholder') : tr('subs.syncKeyPlaceholder')} autoComplete="off" spellCheck={false}
         className="fld mono h-[32px] min-w-0 flex-1 px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
-      <Btn disabled={!v.trim()} onClick={async () => { if (await saveUploadKey(v.trim())) { setV(''); toast({ title: tr('subs.syncKeySaved'), tone: 'ok' }); } }}>{tr('common.save')}</Btn>
+      <Btn disabled={saving || !v.trim()} onClick={() => void submit()}>{saving ? tr('common.saving') : tr('common.save')}</Btn>
       {hasUploadKey && (
-        <Btn onClick={async () => {
-          if (!(await askConfirm(tr('subs.syncKeyDelConfirm'), tr('common.delete'), { danger: true }))) return;
-          if (await saveUploadKey(null)) toast({ title: tr('subs.syncKeyDeleted'), tone: 'warn' });
-        }}>{tr('common.delete')}</Btn>
+        <Btn disabled={saving} onClick={() => void del()}>{tr('common.delete')}</Btn>
       )}
     </div>
   );
@@ -251,8 +275,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
   const [text, setText] = useState(initial);
   const [name, setName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
-  const [pv, setPv] = useState<Preview>(EMPTY_PV);
-  const [checking, setChecking] = useState(false);
+  const [pvState, setPvState] = useState<CachedPreview | null>(null);
   const [importing, setImporting] = useState(false);
   const importingRef = useRef(false);
   const [kind, setKind] = useState<'self' | 'third'>(() => {
@@ -265,18 +288,19 @@ function AddSubDialogInner({ initial }: { initial: string }) {
   useEffect(() => {
     const my = ++seq.current;
     const v = text.trim();
-    if (!v) return;
-    const f = requestAnimationFrame(() => { if (seq.current === my) setChecking(true); });
+    if (!v) return () => { seq.current += 1; };
+    const key = importPreviewKey(v, asOwn);
     const h = window.setTimeout(() => {
-      previewImport(v, asOwn).then(p => { if (seq.current === my) { setPv(p); setChecking(false); } },
-        e => { if (seq.current === my) { setPv({ ...EMPTY_PV, error: userMsg(e) }); setChecking(false); } });
+      previewImport(v, asOwn).then(
+        p => { if (seq.current === my) setPvState({ key, pv: p }); },
+        e => { if (seq.current === my) setPvState({ key, pv: { ...EMPTY_PV, error: userMsg(e) } }); },
+      );
     }, /^https?:\/\//.test(v) ? 700 : 250);
-    return () => { cancelAnimationFrame(f); clearTimeout(h); };
+    return () => { seq.current += 1; clearTimeout(h); };
   }, [text, previewImport, asOwn]);
-  const effectivePv = text.trim() ? pv : EMPTY_PV;
-  const effectiveChecking = text.trim() ? checking : false;
+  const { pv: effectivePv, checking: effectiveChecking } = resolveImportPreview(text, asOwn, pvState, EMPTY_PV);
   const effectiveName = nameTouched ? name : (effectivePv.suggestedName ?? (effectivePv.format === '分享链接' ? tr('subs.sharedLinesDefault') : ''));
-  const close = () => setAddOpen(null);
+  const close = () => { if (!importingRef.current) setAddOpen(null); };
   const doImport = async () => {
     if (importingRef.current) return;
     importingRef.current = true;
@@ -284,7 +308,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     try {
       const n = effectiveName.trim();
       const r = await importSource(text.trim(), asOwn, n || undefined);
-      close();
+      setAddOpen(null);
       toast({ title: tr('subs.importedToast', { name: n || tr('subs.newSubDefault'), count: r.ok }), description: asOwn ? tr('subs.importedSelfDesc') : tr('subs.importedThirdDesc'), tone: 'ok' });
       if (r.skipped.length) setTimeout(() => toast({ title: tr('subs.skippedUnsupported', { count: r.skipped.length }), tone: 'warn' }), 350);
       if (r.insecure) setTimeout(() => toast({ title: tr('subs.insecureToast', { count: r.insecure }), description: tr('subs.insecureToastDesc'), tone: 'warn' }), 700);
@@ -297,7 +321,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     <Dialog title={tr('subs.addTitle')} onClose={close} width={560} initialFocus={textRef}
       description={tr('subs.addDesc')}
       footer={<>
-        <Btn onClick={close}>{tr('common.cancel')}</Btn>
+        <Btn disabled={importing} onClick={close}>{tr('common.cancel')}</Btn>
         <Btn primary disabled={!recognised || effectivePv.ok === 0 || effectiveChecking || importing} onClick={doImport}>{importing ? tr('common.importing') : tr('common.import')}</Btn>
       </>}>
       {demo && (
@@ -396,6 +420,17 @@ export function ClipPrompt() {
 export function LinkPrompt() {
   const { linkOffer, acceptLink, dismissLink, toast, t, rCard, tr } = useApp();
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!linkOffer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || busy) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      void dismissLink();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [linkOffer, busy, dismissLink]);
   if (!linkOffer) return null;
   const go = async () => {
     if (busy) return;
@@ -414,7 +449,7 @@ export function LinkPrompt() {
     }
   };
   return (
-    <div className="pointer-events-auto mt-2" role="status" aria-live="polite" data-testid="link-prompt">
+    <div className="pointer-events-auto mt-2" role="status" aria-live="polite" aria-label={linkOffer.own ? tr('subs.linkOwn') : tr('subs.linkNormal')} data-testid="link-prompt">
       <Glass w={380} h="auto" r={rCard} tint="card">
         <div className="flex w-full items-center gap-3 px-1 py-0.5">
           <div className="min-w-0 flex-1">
@@ -436,13 +471,26 @@ export function LinkPrompt() {
 
 export function DnsFallbackPrompt() {
   const { dnsFallbackOffer, answerDnsFallback, t, rCard, tr } = useApp();
+  const titleId = useId();
+  const descId = useId();
+  useEffect(() => {
+    if (!dnsFallbackOffer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      void answerDnsFallback(false, false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [dnsFallbackOffer, answerDnsFallback]);
   if (!dnsFallbackOffer) return null;
   return (
-    <div className="pointer-events-auto mt-2" role="alertdialog" aria-live="assertive" data-testid="dns-fallback-prompt">
+    <div className="pointer-events-auto mt-2" role="alertdialog" aria-labelledby={titleId} aria-describedby={descId} aria-live="assertive" data-testid="dns-fallback-prompt">
       <Glass w={356} h="auto" r={rCard} tint="card">
         <div className="w-full px-1 py-1">
-          <div className="text-[length:var(--fs-caption)] font-semibold">{tr('subs.dnsFallbackTitle')}</div>
-          <div className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+          <div id={titleId} className="text-[length:var(--fs-caption)] font-semibold">{tr('subs.dnsFallbackTitle')}</div>
+          <div id={descId} className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
             {tr('subs.dnsFallbackDesc', { hosts: dnsFallbackOffer.hosts })}
           </div>
           <div className="mt-2 flex items-center justify-end gap-2">

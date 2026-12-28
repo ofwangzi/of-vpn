@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useApp } from '../store';
 
 export interface GlideOpt { value: string; label: string; originalName?: string; tag?: string; dimTag?: boolean }
@@ -14,9 +14,10 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
   const { tr, win11, mode } = useApp();
   const apple = !win11;
   const dark = mode === 'dark';
-  const sel = Math.max(0, options.findIndex(o => o.value === value));
+  const id = useId();
+  const sel = options.findIndex(o => o.value === value);
   const [hover, setHover] = useState<{ sel: number; idx: number } | null>(null);
-  const active = hover && hover.sel === sel ? hover.idx : sel;
+  const active = hover && hover.sel === sel && options[hover.idx] ? hover.idx : Math.max(0, sel);
   const hovered = hover !== null && hover.sel === sel;
   const pill = useRef<HTMLSpanElement>(null);
   const first = useRef(true);
@@ -44,7 +45,9 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
   const onKey = (e: KeyboardEvent) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      setHover({ sel, idx: Math.min(options.length - 1, Math.max(0, active + (e.key === 'ArrowDown' ? 1 : -1))) });
+      const idx = Math.min(options.length - 1, Math.max(0, active + (e.key === 'ArrowDown' ? 1 : -1)));
+      setHover({ sel, idx });
+      document.getElementById(`${id}-${idx}`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       if (options[active]) onChange(options[active].value);
@@ -52,8 +55,9 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
   };
 
   return (
-    <div role="listbox" aria-label={tr('home.quickSwitch')} tabIndex={0} onKeyDown={onKey}
-      onPointerLeave={() => setHover(null)}
+    <div role="listbox" aria-label={tr('tray.quickSwitch')} tabIndex={0} onKeyDown={onKey}
+      aria-activedescendant={options[active] ? `${id}-${active}` : undefined}
+      onBlur={() => setHover(null)} onPointerLeave={() => setHover(null)}
       className="relative grid grid-cols-1 gap-[2px] outline-none focus-visible:[outline:2px_solid_var(--accent)] focus-visible:outline-offset-2"
       style={{ borderRadius: radius }}>
       <span ref={pill} aria-hidden="true"
@@ -67,7 +71,7 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
         }}
       />
       {options.map((o, i) => (
-        <div key={o.value} role="option" aria-selected={i === sel} data-index={i}
+        <div key={o.value} id={`${id}-${i}`} role="option" aria-selected={i === sel} data-index={i}
           onPointerEnter={() => setHover({ sel, idx: i })} onClick={() => onChange(o.value)}
           className="relative z-[1] flex cursor-pointer items-center gap-2 px-2.5 select-none" style={{ height: row, color: textColor }}>
           <span className={`truncate text-[length:var(--fs-caption)] font-semibold ${o.originalName ? 'max-w-[96px] shrink-0' : 'min-w-0 flex-1'}`} data-testid="node-location">{o.label}</span>

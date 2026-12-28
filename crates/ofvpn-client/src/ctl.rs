@@ -4,7 +4,7 @@
 //!
 //! Policy recap (docs/DESIGN.md "Third-party subscriptions"):
 //! * own source (`id == "own"`) first; fetched with `?fmt=ofvpn` (Hy2 SPKI pins);
-//! * third-party sources: share links or Clash/mihomo YAML only; nodes only (rules/DNS/scripts
+//! * third-party sources: share links or Clash/mihomo YAML only; nodes and groups (rules/DNS/scripts
 //!   ignored); not in auto unless opted in; insecure nodes skipped unless allowed per source and
 //!   then manual-only; no ISP exit / CF optimized IPs / upload;
 //! * secrets (source URLs / inline bodies, upload key, ISP password, clash secret) live in the
@@ -180,6 +180,18 @@ pub trait CoreBackend: Send + Sync + 'static {
     }
     /// Install / repair the service (Windows: UAC prompt). Blocking.
     fn install(&self) -> Result<(), String>;
+}
+
+fn confirmed_stopped(reply: Result<Response, String>) -> bool {
+    matches!(reply, Ok(Response::Status(st)) if !st.running && !st.wanted && !st.protected)
+}
+
+fn start_protection_lost(status: &CoreStatus, tun: bool) -> Result<bool, String> {
+    if !status.running || !status.wanted {
+        return Err(status.last_error.clone().unwrap_or_else(|| "核心服务返回了意外结果".into()));
+    }
+    // Older services omit protected. Preserve Start compatibility and show the warning.
+    Ok(tun && !status.protected)
 }
 
 pub struct IpcBackend {
@@ -702,6 +714,11 @@ struct Inner {
 }
 
 impl Inner {
+    /// Results from blocking service calls belong to the connection that issued them.
+    fn same_connection(&self, epoch: u64, state: &str) -> bool {
+        self.gen == epoch && self.conn == state
+    }
+
     /// A new connection epoch invalidates measured delays and group state from the old tunnel.
     fn reset_group_runtime(&mut self) {
         self.node_delays.clear();
@@ -850,7 +867,7 @@ fn build_preview(fmt: Option<Format>, r: &ParseReport, is_url: bool) -> Preview 
             "rules" | "rule-providers" => "分流规则".to_string(),
             "dns" | "hosts" => "DNS".to_string(),
             "script" => "脚本".to_string(),
-            "proxy-groups" | "proxy-providers" => "策略组".to_string(),
+            "proxy-providers" => "代理提供者".to_string(),
             o => o.to_string(),
         })
         .collect::<BTreeSet<_>>()
@@ -954,13 +971,17 @@ impl Ctl {
 
     /// Re-parses cached bodies (no network) — startup and after settings changes.
     fn load_cached(&self) {
-        let metas = self.lock().settings.sources.clone();
+        let mut metas = self.lock().settings.sources.clone();
+        // Upgrade older caches whose names were previously deduplicated only for enabled sources.
+        metas.sort_by_key(|m| !m.enabled);
+        let mut used = HashSet::new();
         let mut parsed = BTreeMap::new();
         let mut masked = HashMap::new();
-        for m in &metas {
+        for m in &mut metas {
             if let Ok(Some(body)) = self.secrets.big.get(&key_body(&m.id)) {
                 if let Ok((_, mut r)) = subscription::parse_any(body.expose()) {
-                    r.nodes.iter_mut().for_each(|n| n.source = if m.is_own() { String::new() } else { m.id.clone() });
+                    // Cached settings already contain the user's group edits and pins.
+                    m.assign_tags(&mut r.nodes, &mut used);
                     parsed.insert(m.id.clone(), r.nodes);
                 }
             }
@@ -979,6 +1000,11 @@ impl Ctl {
             .and_then(|s| serde_json::from_str(s.expose()).ok())
             .unwrap_or_default();
         let mut g = self.lock();
+        for meta in metas {
+            if let Some(source) = g.settings.source_mut(&meta.id) {
+                source.tag_aliases = meta.tag_aliases;
+            }
+        }
         g.parsed = parsed;
         g.masked = masked;
         g.pins = pins;
@@ -1858,7 +1884,12 @@ impl Ctl {
         }
         // Self sources are no longer a singleton: every import gets its own id, and the type
         // ("self"/"third") is stored on the source. Legacy `own` keeps its id for its URL/format.
-        let id = format!("s{}", hex::encode(rand::random::<[u8; 4]>()));
+        let id = loop {
+            let candidate = format!("s{}", hex::encode(rand::random::<[u8; 4]>()));
+            if self.lock().settings.source(&candidate).is_none() {
+                break candidate;
+            }
+        };
         let kind = if own { "self" } else { "third" };
         let (body, userinfo) = if is_url {
             let cached = {
@@ -1875,16 +1906,20 @@ impl Ctl {
         } else {
             (t.clone(), None)
         };
-        let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
+        let (fmt, r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("import skipped {}", r.skipped.len())));
         }
-        r.nodes.iter_mut().for_each(|n| n.source = if own { String::new() } else { id.clone() });
         let preview = build_preview(Some(fmt), &r, is_url);
         if is_url {
             self.secrets.small.set(&key_url(&id), &Secret::new(t.clone())).map_err(|e| ue(&e.to_string()))?;
         }
-        self.secrets.big.set(&key_body(&id), &Secret::new(body)).map_err(|e| ue(&e.to_string()))?;
+        if let Err(e) = self.secrets.big.set(&key_body(&id), &Secret::new(body)) {
+            if is_url {
+                let _ = self.secrets.small.delete(&key_url(&id));
+            }
+            return Err(ue(&e.to_string()));
+        }
         let default_name = if own {
             url::Url::parse(&t).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "我的 VPS".into())
         } else if is_url {
@@ -1901,6 +1936,7 @@ impl Ctl {
                 .unwrap_or(default_name),
             origin: if is_url { "url".into() } else { "inline".into() },
             format: fmt_key(fmt).into(),
+            tag_aliases: BTreeMap::new(),
             enabled: true,
             // Self VPS sources join automatic selection by default; third-party stay manual.
             in_auto: own,
@@ -1914,15 +1950,8 @@ impl Ctl {
         };
         let settings = {
             let mut g = self.lock();
-            let keep = g.settings.source(&id).cloned();
-            let mut meta = meta;
-            if let Some(k) = keep {
-                meta.in_auto = k.in_auto;
-                meta.allow_insecure = k.allow_insecure;
-                meta.enabled = k.enabled;
-            }
             g.settings.upsert_source(meta);
-            g.parsed.insert(id.clone(), r.nodes);
+            g.install_subscription(&id, r);
             if is_url {
                 g.masked.insert(id.clone(), mask_url(&t));
             }
@@ -1965,11 +1994,10 @@ impl Ctl {
                 if sid == OWN {
                     self.reject_own_body(&f.body)?;
                 }
-                let (fmt, mut r) = subscription::parse_any(&f.body).map_err(|e| ue_sub(&e.to_string()))?;
+                let (fmt, r) = subscription::parse_any(&f.body).map_err(|e| ue_sub(&e.to_string()))?;
                 if r.nodes.is_empty() {
                     return Err(code("REFRESH_KEPT_OLD", "refresh produced no lines"));
                 }
-                r.nodes.iter_mut().for_each(|n| n.source = if self_hosted { String::new() } else { sid.clone() });
                 self.secrets.big.set(&key_body(&sid), &Secret::new(f.body)).map_err(|e| ue(&e.to_string()))?;
                 Ok((fmt, r, f.userinfo))
             });
@@ -1987,7 +2015,7 @@ impl Ctl {
                             m.userinfo = ui.or(m.userinfo.take());
                             m.last_error = None;
                         }
-                        g.parsed.insert(sid.clone(), r.nodes);
+                        g.install_subscription(&sid, r);
                         g.settings.clone()
                     };
                     self.save_settings(&settings);
@@ -2027,9 +2055,7 @@ impl Ctl {
         let _ = self.secrets.big.delete(&key_body(id));
         let settings = {
             let mut g = self.lock();
-            g.settings.sources.retain(|m| m.id != id);
-            g.parsed.remove(id);
-            g.masked.remove(id);
+            g.forget_subscription(id);
             g.settings.clone()
         };
         self.save_settings(&settings);
@@ -2100,11 +2126,10 @@ impl Ctl {
         if id == OWN {
             self.reject_own_body(&body)?;
         }
-        let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
+        let (fmt, r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("edit skipped {}", r.skipped.len())));
         }
-        r.nodes.iter_mut().for_each(|n| n.source = if own { String::new() } else { id.to_string() });
         let preview = build_preview(Some(fmt), &r, is_url);
         // commit only now
         if is_url {
@@ -2125,7 +2150,7 @@ impl Ctl {
                 m.userinfo = userinfo;
                 m.last_error = None;
             }
-            g.parsed.insert(id.to_string(), r.nodes);
+            g.install_subscription(id, r);
             if is_url {
                 g.masked.insert(id.to_string(), mask_url(&t));
             }
@@ -2688,10 +2713,8 @@ impl Ctl {
         }
         let settings = {
             let mut g = self.lock();
-            g.settings.sources.retain(|m| !m.is_own());
             for id in &ids {
-                g.parsed.remove(id);
-                g.masked.remove(id);
+                g.forget_subscription(id);
             }
             g.settings.clone()
         };
@@ -2708,7 +2731,9 @@ impl Ctl {
             let sources = std::mem::take(&mut g.settings.sources);
             // a profile is user data, not a setting: resetting the config must not delete them
             let profiles = std::mem::take(&mut g.settings.profiles);
-            g.settings = Settings { sources, profiles, ..Settings::default() };
+            let last_listen = g.settings.last_listen.clone();
+            g.settings = Settings { sources, profiles, last_listen, ..Settings::default() };
+            g.reset_group_runtime();
             g.settings.clone()
         };
         let _ = platform::set_autostart(false);
@@ -2897,6 +2922,10 @@ impl Ctl {
             g.node_delays.clear();
             g.isp_has_password = false;
             g.has_upload_key = false;
+            g.reset_group_runtime();
+            g.link_offer = None;
+            g.dns_fallback_offer = None;
+            g.preview_cache = None;
             g.sources_rev += 1;
         }
         for f in ["settings.json", "stats.json"] {
@@ -3259,8 +3288,7 @@ impl Ctl {
                     drop(g);
                 } else {
                     drop(g);
-                    let stopped = matches!(me.backend.call(&Request::Stop),
-                        Ok(Response::Status(st)) if !st.running && !st.wanted && !st.protected);
+                    let stopped = confirmed_stopped(me.backend.call(&Request::Stop));
                     let mut g = me.lock();
                     if g.gen != epoch || g.conn == "off" {
                         return;
@@ -3340,7 +3368,7 @@ impl Ctl {
         // instead of failing the connect.
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut previous_port = None;
-        let (clash, listen, built, target) = loop {
+        let (clash, listen, built, target, protection_lost) = loop {
             let first_attempt = previous_port.is_none();
             let port = Self::free_port(previous_port)?;
             previous_port = Some(port);
@@ -3412,16 +3440,18 @@ impl Ctl {
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
-            match self.backend.call(&Request::Start {
+            let protection_lost = match self.backend.call(&Request::Start {
                 config: built.config.take(),
                 allow_lan: traffic.allow_lan,
                 bound_cages: built.bound_cages.clone(),
                 client_exe: std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()),
             })? {
-                Response::Status(CoreStatus { running: true, .. }) => {
+                Response::Status(st) => {
+                    let lost = start_protection_lost(&st, traffic.mode.tun())?;
                     let mut g = self.lock();
                     g.applied_fingerprint = None;
                     g.applied_reload_safety = None;
+                    lost
                 }
                 Response::Error { message } if first_attempt && message.starts_with(ipc::STARTUP_NOT_READY) => {
                     if self.aborted(epoch) {
@@ -3431,7 +3461,7 @@ impl Ctl {
                 }
                 Response::Error { message } => return Err(message),
                 _ => return Err("核心服务返回了意外结果".into()),
-            }
+            };
             // The service has accepted Start, so it may already have armed the kill switch. From
             // here an early exit must stop it again: the caller's failure path returns without a
             // Stop when the user pressed 断开 during this start (`conn == "off"`), and that used to
@@ -3462,7 +3492,7 @@ impl Ctl {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if alive {
-                break (clash, listen, built, target);
+                break (clash, listen, built, target, protection_lost);
             }
             if self.aborted(epoch) {
                 stop_now();
@@ -3522,6 +3552,7 @@ impl Ctl {
             g.pending_reload = false;
             g.deferred_reload_probe_errs = 0;
             g.applied = Some(traffic.clone());
+            g.protection_lost = protection_lost;
             g.applied_fingerprint = Some(fingerprint);
             g.applied_reload_safety = reload_safety;
             g.running_profile = if selection_applied && g.settings.selected == selected { profile } else { None };
@@ -3892,9 +3923,9 @@ impl Ctl {
         if self.lock().gen != epoch {
             return;
         }
-        let stopped = matches!(self.backend.call(&Request::Stop),
-            Ok(Response::Status(st)) if !st.running && !st.wanted && !st.protected);
+        let stopped = confirmed_stopped(self.backend.call(&Request::Stop));
         if stopped {
+            self.lock().protection_lost = false;
             self.restore_system_proxy();
         } else {
             let mut g = self.lock();
@@ -5365,14 +5396,13 @@ impl Ctl {
     /// Background: scheduled CF re-test and subscription refresh. Call once.
     /// Pings the service over the pipe and updates `service` ("ok" | "missing"); emits on change.
     pub fn probe_service(&self) {
+        let (epoch, state, applied) = {
+            let g = self.lock();
+            (g.gen, g.conn.clone(), g.applied.clone())
+        };
+        let connected = matches!(state.as_str(), "on" | "down");
         let ok = matches!(self.backend.call(&Request::Ping), Ok(Response::Pong { .. }));
         let new = if ok { "ok" } else { "missing" };
-        // While connected: is the layer-2 kill switch really armed? (service crashed and not yet
-        // restarted, or could not re-arm → warn; never silently)
-        let (connected, applied) = {
-            let g = self.lock();
-            (matches!(g.conn.as_str(), "on" | "down"), g.applied.clone())
-        };
         // System proxy only: no kill switch exists, so it cannot be "lost". Unknown (not yet
         // applied) counts as TUN: warn rather than stay silent.
         let tun_expected = applied.as_ref().is_none_or(|a| a.mode.tun());
@@ -5382,23 +5412,21 @@ impl Ctl {
                 Ok(Response::Status(st)) => !st.wanted || !st.protected,
                 _ => true,
             };
-        let (changed, became_lost, recovered) = {
-            let mut g = self.lock();
-            let c = g.service != new || g.protection_lost != lost;
-            let became = lost && !g.protection_lost;
-            let rec = !lost && g.protection_lost;
-            g.service = new.into();
-            g.protection_lost = lost;
-            (c, became, rec)
-        };
-        // drift guard: another program took the system proxy over while we are connected
         let drift = connected
             && applied.as_ref().is_some_and(|a| a.mode.system_proxy() && !self.sysproxy.is_applied(a.proxy_port));
-        let (drift_changed, new_drift) = {
+        let (changed, became_lost, recovered, new_drift) = {
             let mut g = self.lock();
-            let r = (g.proxy_drift != drift, drift && !g.proxy_drift);
+            if !g.same_connection(epoch, &state) {
+                return;
+            }
+            let changed = g.service != new || g.protection_lost != lost || g.proxy_drift != drift;
+            let became = lost && !g.protection_lost;
+            let recovered = connected && tun_expected && !lost && g.protection_lost;
+            let new_drift = drift && !g.proxy_drift;
+            g.service = new.into();
+            g.protection_lost = lost;
             g.proxy_drift = drift;
-            r
+            (changed, became, recovered, new_drift)
         };
         if new_drift {
             self.toast(
@@ -5407,7 +5435,6 @@ impl Ctl {
                 "warn",
             );
         }
-        let changed = changed || drift_changed;
         if became_lost {
             self.toast(
                 "断网保护已失效",
@@ -5427,6 +5454,13 @@ impl Ctl {
     /// Showing 未连接 in that state is wrong, and the user's next click would start a second core.
     /// Re-attaches to the clash_api of the core recorded in `settings.last_listen`.
     pub fn adopt_running_core(&self) {
+        let epoch = {
+            let g = self.lock();
+            if g.conn != "off" || g.clash.is_some() {
+                return;
+            }
+            g.gen
+        };
         // `running` matters: with `wanted` alone (core crashed, restart pending) `last_listen` may
         // still point at an orphaned core that the service no longer supervises — adopting it would
         // show 已连接 over a process nothing restarts.
@@ -5436,7 +5470,7 @@ impl Ctl {
         };
         if !st.running {
             let mut g = self.lock();
-            if g.conn == "off" {
+            if g.same_connection(epoch, "off") {
                 g.conn = "down".into();
                 g.applied = Some(g.settings.traffic.clone());
                 g.protection_lost = !st.protected && g.settings.traffic.mode.tun();
@@ -5455,12 +5489,13 @@ impl Ctl {
         let clash = Arc::new(clash);
         let (gen, traffic) = {
             let mut g = self.lock();
-            if g.conn != "off" || g.clash.is_some() {
+            if !g.same_connection(epoch, "off") || g.clash.is_some() {
                 return;
             }
             // `protected` = the kill switch is really armed; without it the tunnel is up but the
             // "protection paused" state is the honest one (probe_service keeps checking).
-            g.conn = if st.protected || !g.settings.traffic.mode.tun() { "on" } else { "down" }.into();
+            g.protection_lost = !st.protected && g.settings.traffic.mode.tun();
+            g.conn = if g.protection_lost { "down" } else { "on" }.into();
             g.since = st.since.map(|s| s.saturating_mul(1000));
             g.clash = Some(clash.clone());
             let traffic = g.settings.traffic.clone();
@@ -5506,11 +5541,19 @@ impl Ctl {
                 // re-attach first: after adopting, `conn` is no longer "off" and the core must keep
                 // the system proxy it is serving
                 me.adopt_running_core();
-                if me.sysproxy.pending() && me.lock().conn == "off" {
-                    let core_up =
-                        matches!(me.backend.call(&Request::Status), Ok(Response::Status(st)) if st.wanted && st.running);
-                    if !core_up && me.lock().conn == "off" {
-                        me.restore_system_proxy();
+                if me.sysproxy.pending() {
+                    let epoch = {
+                        let g = me.lock();
+                        if g.conn != "off" {
+                            return;
+                        }
+                        g.gen
+                    };
+                    if confirmed_stopped(me.backend.call(&Request::Status)) {
+                        let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+                        if me.lock().same_connection(epoch, "off") {
+                            me.restore_system_proxy();
+                        }
                     }
                 }
             });
@@ -5590,7 +5633,7 @@ impl Ctl {
     pub fn check_update(&self, manual: bool) -> Result<updater::UiUpdateState, UserError> {
         {
             let mut g = self.lock();
-            if g.update.status == "checking" {
+            if matches!(g.update.status.as_str(), "checking" | "downloading") {
                 return Ok(g.update.clone());
             }
             g.update.status = "checking".into();
@@ -5736,12 +5779,19 @@ impl Ctl {
                     let prev = last_emitted.load(Ordering::Relaxed);
                     if done == total || done.saturating_sub(prev) >= 128 * 1024 {
                         last_emitted.store(done, Ordering::Relaxed);
-                        {
+                        let active = {
                             let mut g = me.lock();
-                            g.update.downloaded_bytes = done;
-                            g.update.total_bytes = total;
+                            if g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                                g.update.downloaded_bytes = done;
+                                g.update.total_bytes = total;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if active {
+                            me.emit();
                         }
-                        me.emit();
                     }
                 },
             );
@@ -5752,9 +5802,12 @@ impl Ctl {
                     }
                     let notify = {
                         let mut g = me.lock();
-                        if g.update_manifest.as_ref().is_some_and(|m| m.version != manifest.version) {
+                        if !g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                            || g.update_manifest.as_ref().is_some_and(|m| m.version != manifest.version)
+                        {
                             return;
                         }
+                        g.update_cancel = None;
                         let badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
                         g.update.status = "ready".into();
                         g.update.downloaded_bytes = manifest.size;
@@ -5774,13 +5827,22 @@ impl Ctl {
                     }
                 }
                 Err(e) if e == "cancelled" => {
-                    let mut g = me.lock();
-                    if g.update.status == "downloading" {
-                        g.update.status = if g.update.latest_version.is_some() { "available" } else { "idle" }.into();
-                        g.update.downloaded_bytes = 0;
+                    let updated = {
+                        let mut g = me.lock();
+                        if g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                            g.update_cancel = None;
+                            if g.update.status == "downloading" {
+                                g.update.status = if g.update.latest_version.is_some() { "available" } else { "idle" }.into();
+                                g.update.downloaded_bytes = 0;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        me.emit();
                     }
-                    drop(g);
-                    me.emit();
                 }
                 Err(e) => {
                     log::warn!("update download failed: {e}");
@@ -5790,16 +5852,24 @@ impl Ctl {
                         "UPDATE_DOWNLOAD_FAILED"
                     };
                     let u = code(code_str, e);
-                    {
+                    let updated = {
                         let mut g = me.lock();
-                        g.update.status = "error".into();
-                        g.update.downloaded_bytes = 0;
-                        g.update.downloaded_path = None;
-                        g.update.error = Some(u.msg.clone());
-                    }
-                    me.emit();
-                    if manual_feedback {
-                        me.toast(&u.msg, None, "bad");
+                        if g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                            g.update_cancel = None;
+                            g.update.status = "error".into();
+                            g.update.downloaded_bytes = 0;
+                            g.update.downloaded_path = None;
+                            g.update.error = Some(u.msg.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        me.emit();
+                        if manual_feedback {
+                            me.toast(&u.msg, None, "bad");
+                        }
                     }
                 }
             }
@@ -6117,6 +6187,11 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
         ("hysteria2://", true),
         ("hy2://", true),
         ("tuic://", true),
+        ("anytls://", true),
+        ("socks5://", true),
+        ("socks://", true),
+        ("clash://", true),
+        ("ofvpn://", true),
         ("https://", false),
         ("http://", false),
     ];
@@ -6160,7 +6235,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
             continue;
         }
         // UUID (8-4-4-4-12 hex)
-        if rest.len() >= 36 && rest.is_ascii() {
+        if rest.len() >= 36 && rest.as_bytes()[..36].is_ascii() {
             let cand = &rest[..36];
             let bytes = cand.as_bytes();
             let is_uuid = bytes[8] == b'-'
@@ -6202,5 +6277,48 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
 mod cages;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
+mod subscription_groups;
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn start_reports_protection_separately_from_readiness() {
+        let mut st = CoreStatus { running: true, wanted: true, ..CoreStatus::default() };
+        assert!(!start_protection_lost(&st, false).unwrap());
+        assert!(start_protection_lost(&st, true).unwrap());
+        st.protected = true;
+        assert!(!start_protection_lost(&st, true).unwrap());
+        st.wanted = false;
+        assert!(start_protection_lost(&st, true).is_err());
+    }
+
+    #[test]
+    fn unknown_or_restarting_service_cannot_confirm_proxy_cleanup() {
+        assert!(!confirmed_stopped(Err("timeout".into())));
+        assert!(!confirmed_stopped(Ok(Response::Error { message: "busy".into() })));
+        for st in [
+            CoreStatus { wanted: true, ..Default::default() },
+            CoreStatus { protected: true, ..Default::default() },
+            CoreStatus { running: true, ..Default::default() },
+        ] {
+            assert!(!confirmed_stopped(Ok(Response::Status(st))));
+        }
+        assert!(confirmed_stopped(Ok(Response::Status(CoreStatus::default()))));
+    }
+
+    #[test]
+    fn delayed_probes_and_adoption_cannot_cross_a_disconnect() {
+        let mut g = Inner { conn: "on".into(), gen: 4, ..Default::default() };
+        assert!(g.same_connection(4, "on"));
+        g.conn = "connecting".into();
+        assert!(!g.same_connection(4, "on"));
+        g.gen += 1;
+        g.conn = "off".into();
+        assert!(!g.same_connection(4, "off"));
+        assert!(g.same_connection(5, "off"));
+    }
+}
+
 #[cfg(test)]
 mod tests;

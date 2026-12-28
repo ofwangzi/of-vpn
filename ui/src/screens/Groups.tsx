@@ -59,7 +59,7 @@ function GroupEditorFields({
             onChange={failClosed => setDraft({ ...draft, failClosed })} />
         </span>
       </Row>
-      <div className="mt-3 grid gap-3 md:grid-cols-2">
+      <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,250px),1fr))] gap-3">
         <div>
           <div className="mb-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('groups.pickMembers')}</div>
           <div className="scroll-thin max-h-[210px] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--surface)]/75 p-1.5">
@@ -91,7 +91,7 @@ function GroupEditorFields({
 }
 
 export default function GroupsPanel() {
-  const { t, rCtrl, routing, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, tr } = useApp();
+  const { t, rCtrl, routing, sources, saveRouting, askConfirm, toast, groupStatus, selectGroupMember, resumeGroupAuto, confirmGroupSwitch, tr } = useApp();
   const { tier } = useViewport();
   const masterDetail = isMasterDetailTier(tier);
   const [editing, setEditing] = useState<PolicyGroup | null | undefined>(undefined);
@@ -100,6 +100,7 @@ export default function GroupsPanel() {
   const [saving, setSaving] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const groups = routing.groups ?? [];
+  const sourceNames = new Map(sources.map(s => [s.id, s.name]));
   const open = (g: PolicyGroup | null) => {
     setDraft({
       name: g?.name ?? tr('groups.defaultNewName'), kind: g?.type ?? 'fallback',
@@ -112,6 +113,7 @@ export default function GroupsPanel() {
   const save = async () => {
     if (saving) return;
     const group = normalizePolicyGroup({
+      ...editing,
       id: editing?.id ?? `g${Date.now()}`,
       name: draft.name,
       type: draft.kind,
@@ -119,29 +121,39 @@ export default function GroupsPanel() {
       manualMember: editing?.manualMember ?? null,
       failClosed: draft.failClosed,
     });
-    const next = [...groups.filter(g => g.id !== group.id), group];
+    // Home controls the first group. Editing a group must preserve its position.
+    const next = editing ? groups.map(g => g.id === group.id ? group : g) : [...groups, group];
     const err = validateRouting({ ...routing, groups: next });
     if (err) { setError(err); return; }
     setSaving(true);
-    if (await saveRouting({ ...routing, groups: next })) {
-      toast({ title: tr('groups.savedToast', { name: group.name }), tone: 'ok' });
-      close();
+    try {
+      if (await saveRouting({ ...routing, groups: next })) {
+        toast({ title: tr('groups.savedToast', { name: group.name }), tone: 'ok' });
+        close();
+      }
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
   };
   const remove = async (g: PolicyGroup) => {
+    if (saving) return;
     if (routing.rules.some(r => r.group === g.id)) {
       toast({ title: tr('groups.inUseTitle'), description: tr('groups.inUseDesc'), tone: 'warn' });
       return;
     }
     if (!(await askConfirm(tr('groups.deleteConfirm', { name: g.name }), tr('common.delete'), { danger: true }))) return;
-    if (await saveRouting({ ...routing, groups: groups.filter(x => x.id !== g.id) }) && editing?.id === g.id) {
-      close();
+    setSaving(true);
+    try {
+      if (await saveRouting({ ...routing, groups: groups.filter(x => x.id !== g.id) }) && editing?.id === g.id) {
+        close();
+      }
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <>
-      <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.15fr)_minmax(320px,1fr)]' : ''}>
+      <div inert={saving} className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.15fr)_minmax(320px,1fr)]' : ''}>
         <div className="min-w-0">
       <Panel title={tr('groups.panelTitle')} right={
         <GlassBtn variant="accent" size="sm" data-testid="group-add" onClick={() => open(null)}>
@@ -157,10 +169,11 @@ export default function GroupsPanel() {
               return (
                 <Fragment key={g.id}>
                   <div className="flex flex-wrap items-center gap-2.5 border-t border-[var(--line)] py-2.5 first:border-t-0" data-testid={`group-row-${g.id}`}>
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-0 flex-[1_1_12rem]">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
                         <span className="tag">{g.type === 'fallback' ? tr('groups.kindFallback') : tr('groups.kindAuto')}</span>
+                        {g.sourceSubscription && <span className="tag" data-testid={`group-source-${g.id}`}>{tr('groups.importedFrom', { name: sourceNames.get(g.sourceSubscription) ?? g.sourceSubscription })}</span>}
                         {g.failClosed && <span className="tag text-[var(--accent)]">{tr('groups.tagStrict')}</span>}
                         {st?.state === 'manual' && <span className="tag border-0 bg-[var(--warn-bg)] text-[var(--warn)]">{tr('groups.tagPinned')}</span>}
                         {st?.state === 'dead' && <span className="tag border-0 bg-[var(--bad-bg)] text-[var(--bad)]">{tr('groups.tagDead')}</span>}

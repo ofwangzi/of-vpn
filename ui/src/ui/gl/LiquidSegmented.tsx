@@ -212,7 +212,7 @@ export function LiquidSegmented<T extends string>({
       style={{ zIndex: lensEngaged ? 35 : undefined }}
     >
       <canvas
-        ref={canvasRef} aria-hidden="true" className="pointer-events-none absolute"
+        ref={canvasRef} aria-hidden="true" tabIndex={-1} className="pointer-events-none absolute"
         style={{ left: -MARGIN, top: -MARGIN, width: (dims.w || 120) + MARGIN * 2, height: dims.h + MARGIN * 2, zIndex: lensEngaged ? 20 : 0 }}
       />
       {items.map((it, i) => (

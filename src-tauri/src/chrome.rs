@@ -74,7 +74,6 @@ pub fn apply_backdrop(win: &WebviewWindow, theme: &str, style: &str) {
     }
     #[cfg(windows)]
     windows_impl::apply_backdrop(win, theme, classic);
-    let _ = dark;
 }
 
 pub fn emit_chrome(app: &AppHandle) {
@@ -110,125 +109,9 @@ pub fn on_main_resized(win: &tauri::Window) {
 pub fn theme_of(settings: &serde_json::Value) -> String {
     let raw = settings.get("theme").and_then(|v| v.as_str()).unwrap_or("system");
     if raw == "auto" {
-        return resolve_auto_theme(settings.get("themeSchedule")).to_string();
+        return crate::schedule::resolve(settings.get("themeSchedule")).to_string();
     }
     raw.to_string()
-}
-
-fn parse_hhmm_minutes(s: &str) -> Option<u32> {
-    let (h, m) = s.split_once(':')?;
-    let hh: u32 = h.parse().ok()?;
-    let mm: u32 = m.parse().ok()?;
-    (hh < 24 && mm < 60).then_some(hh * 60 + mm)
-}
-
-#[cfg(windows)]
-fn local_now_ymdh_min_tz() -> Option<(u16, u16, u16, u32, f64)> {
-    #[repr(C)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        milliseconds: u16,
-    }
-    #[repr(C)]
-    struct TimeZoneInfo {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: SystemTime,
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: SystemTime,
-        daylight_bias: i32,
-    }
-    extern "system" {
-        fn GetLocalTime(lp: *mut SystemTime);
-        fn GetTimeZoneInformation(lp: *mut TimeZoneInfo) -> u32;
-    }
-    unsafe {
-        let mut st = std::mem::zeroed::<SystemTime>();
-        GetLocalTime(&mut st);
-        let mut tzi = std::mem::zeroed::<TimeZoneInfo>();
-        let id = GetTimeZoneInformation(&mut tzi);
-        let total_bias = tzi.bias + if id == 2 { tzi.daylight_bias } else { tzi.standard_bias };
-        // Windows bias: UTC = local + bias (minutes), so offset_hours = -bias / 60
-        let tz_hours = -(total_bias as f64) / 60.0;
-        Some((st.year, st.month, st.day, st.hour as u32 * 60 + st.minute as u32, tz_hours))
-    }
-}
-
-#[cfg(not(windows))]
-fn local_now_ymdh_min_tz() -> Option<(u16, u16, u16, u32, f64)> {
-    None
-}
-
-/// 离线计算本地日出与日落分钟数（NOAA 近似太阳高度角算法，无任何网络请求）。
-fn sun_minutes(year: u16, month: u16, day: u16, lat: f64, lon: f64, tz_hours: f64) -> (u32, u32) {
-    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    let mdays = [31u32, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let mut doy = day as u32;
-    for &days in mdays.iter().take((month.saturating_sub(1) as usize).min(11)) {
-        doy += days;
-    }
-    let gamma = 2.0 * std::f64::consts::PI / 365.0 * (doy as f64 - 1.0);
-    let eqtime = 229.18
-        * (0.000075 + 0.001868 * gamma.cos() - 0.032077 * gamma.sin()
-            - 0.014615 * (2.0 * gamma).cos()
-            - 0.040849 * (2.0 * gamma).sin());
-    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
-        - 0.006758 * (2.0 * gamma).cos()
-        + 0.000907 * (2.0 * gamma).sin()
-        - 0.002697 * (3.0 * gamma).cos()
-        + 0.00148 * (3.0 * gamma).sin();
-    let lat_rad = lat.to_radians();
-    let zenith = 90.833_f64.to_radians();
-    let cos_ha = (zenith.cos() / (lat_rad.cos() * decl.cos())) - lat_rad.tan() * decl.tan();
-    let ha_deg = cos_ha.clamp(-1.0, 1.0).acos().to_degrees();
-    let sunrise = (720.0 - 4.0 * (lon + ha_deg) - eqtime + tz_hours * 60.0).rem_euclid(1440.0);
-    let sunset = (720.0 - 4.0 * (lon - ha_deg) - eqtime + tz_hours * 60.0).rem_euclid(1440.0);
-    (sunrise.round() as u32 % 1440, sunset.round() as u32 % 1440)
-}
-
-fn is_in_dark_range(now_min: u32, dark_start: u32, dark_end: u32) -> bool {
-    if dark_start == dark_end {
-        false
-    } else if dark_start < dark_end {
-        now_min >= dark_start && now_min < dark_end
-    } else {
-        now_min >= dark_start || now_min < dark_end
-    }
-}
-
-fn resolve_auto_theme(sched: Option<&serde_json::Value>) -> &'static str {
-    let Some((y, mo, d, now_min, tz_hours)) = local_now_ymdh_min_tz() else {
-        return "system";
-    };
-    let mode = sched.and_then(|s| s.get("mode")).and_then(|v| v.as_str()).unwrap_or("custom");
-    if mode == "sun" {
-        let lat = sched.and_then(|s| s.get("lat")).and_then(|v| v.as_f64()).unwrap_or(31.23);
-        let lon = sched
-            .and_then(|s| s.get("lon"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(tz_hours * 15.0);
-        let (sunrise, sunset) = sun_minutes(y, mo, d, lat, lon, tz_hours);
-        if is_in_dark_range(now_min, sunset, sunrise) { "dark" } else { "light" }
-    } else {
-        let start = sched
-            .and_then(|s| s.get("darkStart"))
-            .and_then(|v| v.as_str())
-            .and_then(parse_hhmm_minutes)
-            .unwrap_or(19 * 60);
-        let end = sched
-            .and_then(|s| s.get("darkEnd"))
-            .and_then(|v| v.as_str())
-            .and_then(parse_hhmm_minutes)
-            .unwrap_or(7 * 60);
-        if is_in_dark_range(now_min, start, end) { "dark" } else { "light" }
-    }
 }
 
 pub fn style_of(settings: &serde_json::Value) -> String {
@@ -299,7 +182,7 @@ pub fn bgr0_to_hex(bytes: &[u8], index: usize) -> Option<String> {
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows accent reader + tests
 pub fn lighten_hex(hex: &str, t: f32) -> String {
     let hex = hex.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || !t.is_finite() {
         return DEFAULT_ACCENT_DARK.to_string();
     }
     let ok = u8::from_str_radix(&hex[0..2], 16).ok().zip(u8::from_str_radix(&hex[2..4], 16).ok()).zip(u8::from_str_radix(&hex[4..6], 16).ok());
@@ -342,12 +225,19 @@ mod windows_impl {
         b'p' as u16, b'M' as u16, b'a' as u16, b'x' as u16, 0,
     ];
 
+    #[derive(Clone)]
     struct Snap {
         hwnd: isize,
         app: AppHandle,
     }
     static SNAP: Mutex<Option<Snap>> = Mutex::new(None);
     static CLASS: OnceLock<u16> = OnceLock::new();
+
+    // Window operations can synchronously re-enter snap_proc or a resize callback.
+    // Snapshot the handles and release the mutex before calling Windows or Tauri.
+    fn snap() -> Option<Snap> {
+        SNAP.lock().ok()?.clone()
+    }
 
     pub fn is_windows_11() -> bool {
         nt_build() >= BUILD_WIN11
@@ -410,8 +300,7 @@ mod windows_impl {
     }
 
     pub fn set_snap_visible(on: bool) {
-        let Ok(g) = SNAP.lock() else { return };
-        let Some(s) = g.as_ref() else { return };
+        let Some(s) = snap() else { return };
         unsafe {
             let _ = ShowWindow(s.hwnd as HWND, if on { SW_SHOW } else { SW_HIDE });
         }
@@ -464,29 +353,24 @@ mod windows_impl {
         unsafe {
             SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
         }
-        if let Ok(mut g) = SNAP.lock() {
-            if let Some(prev) = g.take() {
-                unsafe {
-                    let _ = DestroyWindow(prev.hwnd as HWND);
-                }
-            }
-            *g = Some(Snap { hwnd: hwnd as isize, app: app.clone() });
+        let prev = SNAP.lock().ok().and_then(|mut g| g.replace(Snap { hwnd: hwnd as isize, app: app.clone() }));
+        if let Some(prev) = prev {
+            unsafe { DestroyWindow(prev.hwnd as HWND) };
         }
         position_snap_overlay(win);
     }
 
     pub fn position_snap_overlay(win: &WebviewWindow) {
-        let Ok(g) = SNAP.lock() else { return };
-        let Some(s) = g.as_ref() else { return };
-        let scale = win.scale_factor().unwrap_or(1.0);
+        let Some(s) = snap() else { return };
+        let scale = crate::placement::scale(win.scale_factor().unwrap_or(1.0));
         let Some(native) = hwnd_of(win) else { return };
         let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        unsafe {
-            let _ = GetClientRect(native, &mut rc);
+        if unsafe { GetClientRect(native, &mut rc) } == 0 {
+            return;
         }
         let w = ((CAP_W as f64) * scale).round() as i32;
         let h = ((CAP_H as f64) * scale).round() as i32;
-        let x = (rc.right - rc.left) - 2 * w;
+        let x = rc.right.saturating_sub(rc.left).saturating_sub(w.saturating_mul(2));
         let y = 0;
         unsafe {
             let _ = SetWindowPos(s.hwnd as HWND, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -529,16 +413,17 @@ mod windows_impl {
                 0
             }
             WM_NCLBUTTONUP | WM_LBUTTONUP => {
-                if let Ok(g) = SNAP.lock() {
-                    if let Some(s) = g.as_ref() {
-                        if let Some(w) = s.app.get_webview_window("main") {
-                            toggle_max(&w);
-                        }
-                    }
+                if let Some(w) = snap().and_then(|s| s.app.get_webview_window("main")) {
+                    toggle_max(&w);
                 }
                 0
             }
-            WM_DESTROY => 0,
+            WM_DESTROY => {
+                if let Ok(mut g) = SNAP.lock() {
+                    g.take_if(|s| s.hwnd == hwnd as isize);
+                }
+                0
+            }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
     }
@@ -556,10 +441,8 @@ mod windows_impl {
     }
 
     fn emit_snap_hover(on: bool) {
-        if let Ok(g) = SNAP.lock() {
-            if let Some(s) = g.as_ref() {
-                let _ = s.app.emit("snap-hover", on);
-            }
+        if let Some(s) = snap() {
+            let _ = s.app.emit("snap-hover", on);
         }
     }
 
@@ -581,11 +464,11 @@ mod windows_impl {
     unsafe extern "system" fn main_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
         match msg {
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED if data != 0 => {
-                let app = &*(data as *const AppHandle);
+                let app = unsafe { &*(data as *const AppHandle) };
                 emit_chrome(app);
             }
             WM_NCDESTROY if data != 0 => {
-                drop(Box::from_raw(data as *mut AppHandle));
+                unsafe { drop(Box::from_raw(data as *mut AppHandle)) };
             }
             _ => {}
         }
@@ -621,23 +504,27 @@ mod windows_impl {
         let key = open(root, &path)?;
         let mut kind = 0u32;
         let mut len = 0u32;
-        let _ = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len) };
-        if kind != REG_BINARY || len == 0 {
+        let status = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len) };
+        if status != 0 || kind != REG_BINARY || !(1..=4096).contains(&len) {
             unsafe { RegCloseKey(key) };
             return None;
         }
         let mut buf = vec![0u8; len as usize];
         let r = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr(), &mut len) };
         unsafe { RegCloseKey(key) };
-        if r == 0 { Some(buf) } else { None }
+        if r != 0 || kind != REG_BINARY {
+            return None;
+        }
+        buf.truncate(len as usize);
+        Some(buf)
     }
 
     fn read_sz(root: HKEY, path: Vec<u16>, name: Vec<u16>) -> Option<String> {
         let key = open(root, &path)?;
         let mut kind = 0u32;
         let mut len = 0u32;
-        let _ = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len) };
-        if kind != REG_SZ || len == 0 {
+        let status = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len) };
+        if status != 0 || kind != REG_SZ || !(2..=4096).contains(&len) || !len.is_multiple_of(2) {
             unsafe { RegCloseKey(key) };
             return None;
         }
@@ -645,7 +532,7 @@ mod windows_impl {
         let mut bytes = (buf.len() * 2) as u32;
         let r = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr() as *mut u8, &mut bytes) };
         unsafe { RegCloseKey(key) };
-        if r != 0 {
+        if r != 0 || kind != REG_SZ || !bytes.is_multiple_of(2) {
             return None;
         }
         let n = (bytes as usize) / 2;
@@ -686,27 +573,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_theme_range_and_sun_calc() {
-        assert_eq!(parse_hhmm_minutes("19:00"), Some(19 * 60));
-        assert_eq!(parse_hhmm_minutes("07:30"), Some(7 * 60 + 30));
-        assert_eq!(parse_hhmm_minutes("24:00"), None);
-        assert_eq!(parse_hhmm_minutes("12:60"), None);
-
-        // 跨午夜时段 19:00 -> 07:00
-        assert!(is_in_dark_range(20 * 60, 19 * 60, 7 * 60));
-        assert!(is_in_dark_range(3 * 60, 19 * 60, 7 * 60));
-        assert!(!is_in_dark_range(12 * 60, 19 * 60, 7 * 60));
-        assert!(!is_in_dark_range(7 * 60, 19 * 60, 7 * 60));
-        // 同日时段 13:00 -> 15:00
-        assert!(is_in_dark_range(14 * 60, 13 * 60, 15 * 60));
-        assert!(!is_in_dark_range(16 * 60, 13 * 60, 15 * 60));
-
-        // 上海（31.23°N, 121.47°E, UTC+8）夏至与冬至日出日落应落在合理区间
-        let (sr_sum, ss_sum) = sun_minutes(2026, 6, 21, 31.23, 121.47, 8.0);
-        assert!((4 * 60 + 30..=5 * 60 + 30).contains(&sr_sum), "summer sunrise={sr_sum}");
-        assert!((18 * 60 + 30..=19 * 60 + 30).contains(&ss_sum), "summer sunset={ss_sum}");
-        let (sr_win, ss_win) = sun_minutes(2026, 12, 21, 31.23, 121.47, 8.0);
-        assert!((6 * 60 + 30..=7 * 60 + 20).contains(&sr_win), "winter sunrise={sr_win}");
-        assert!((16 * 60 + 30..=17 * 60 + 30).contains(&ss_win), "winter sunset={ss_win}");
+    fn malformed_accent_input_does_not_slice_through_utf8() {
+        assert_eq!(lighten_hex("a界bc", 0.5), DEFAULT_ACCENT_DARK);
+        assert_eq!(lighten_hex("++1234", 0.5), DEFAULT_ACCENT_DARK);
+        assert_eq!(lighten_hex(DEFAULT_ACCENT_LIGHT, f32::NAN), DEFAULT_ACCENT_DARK);
+        assert_eq!(bgr0_to_hex(&[], usize::MAX), None);
     }
 }

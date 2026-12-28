@@ -103,7 +103,7 @@ function Row({ c, onClose, onRule }: { c: UiConn; onClose: (id: string) => void;
     ? [intel.vendor, tr(`intel.basis.${intel.basisCode}` as DictKey), intel.mixedUse ? tr('intel.mixedUse') : ''].filter(Boolean).join(' · ')
     : undefined;
   return (
-    <div className="cv-row group grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto] items-center gap-3 border-t border-[var(--line)] py-2.5 first:border-t-0"
+    <div className="cv-row group grid grid-cols-1 items-center gap-3 border-t border-[var(--line)] py-2.5 first:border-t-0 min-[680px]:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto]"
       data-testid="conn-row" data-host={c.host}>
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -160,6 +160,9 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
   }, [visible, live, paused, loadConns]);
 
   const list = useMemo(() => (paused && frozen ? frozen : (conns ?? [])), [paused, frozen, conns]);
+  // Before the first poll of this session answers, `conns` is null: show "reading" instead of
+  // claiming there are no active connections.
+  const loading = !paused && conns === null && !connsErr;
   const filtered = useMemo(() => {
     const scoped = list.filter(c => {
       if (scope === 'cage') return !!c.cageId;
@@ -189,13 +192,13 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
     }
   };
   const closeOne = async (id: string) => {
-    await closeConn(id);
-    if (paused) setFrozenSnap(prev => (prev ? { ...prev, list: prev.list.filter(c => c.id !== id) } : prev));
+    const ok = await closeConn(id);
+    if (ok && paused) setFrozenSnap(prev => (prev ? { ...prev, list: prev.list.filter(c => c.id !== id) } : prev));
   };
   const all = async () => {
     if (await askConfirm(tr('conns.closeAllConfirm'), tr('conns.closeAll'), { danger: true })) {
-      await closeAllConns();
-      if (paused) setFrozenSnap(prev => (prev ? { ...prev, list: [] } : prev));
+      const ok = await closeAllConns();
+      if (ok && paused) setFrozenSnap(prev => (prev ? { ...prev, list: [] } : prev));
     }
   };
 
@@ -211,7 +214,7 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
           title={filtered.length ? tr('conns.activeCount', { shown: filtered.length, ofTotal: filtered.length !== list.length ? `/${list.length}` : '', bytes: fmtBytes(up + down) }) : tr('conns.activeTitle')}
           hint={filtered.length ? `${paused ? tr('conns.pausedPrefix') : tr('conns.autoRefreshPrefix')}↑ ${fmtBytes(up)} · ↓ ${fmtBytes(down)}` : tr('conns.emptyHint')}
           actions={
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               <GlassSearchPill
                 value={q}
                 onChange={setQ}
@@ -239,7 +242,7 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
                 ['telemetry', 'conns.filterTelemetry'],
                 ['unknown', 'conns.filterUnknown'],
               ] as const).map(([key, labelKey]) => (
-                <GlassBtn key={key} variant={scope === key ? 'accent' : 'clear'} size="xs" elevation="inset" onClick={() => setScope(key)}>
+                <GlassBtn key={key} variant={scope === key ? 'accent' : 'clear'} size="xs" elevation="inset" aria-pressed={scope === key} onClick={() => setScope(key)}>
                   {tr(labelKey)}
                 </GlassBtn>
               ))}
@@ -247,6 +250,10 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
           )}
           {connsErr ? (
             <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--bad)]" data-testid="conns-error">{connsErr}</div>
+          ) : loading ? (
+            <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" role="status" data-testid="conns-loading">
+              {tr('common.reading')}
+            </div>
           ) : filtered.length === 0 ? (
             <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="conns-empty">
               {q.trim() ? tr('conns.emptyFiltered') : tr('conns.emptyIdle')}

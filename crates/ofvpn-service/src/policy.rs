@@ -102,7 +102,7 @@ fn inbound_scoped_rule(rule: &Value) -> Result<(), String> {
             if !ok {
                 return Err("cage-probe-in may only reject or route to cage-probe".into());
             }
-        } else if out != Some(ofvpn_core::split_tunnel::DATA_TAG) {
+        } else if action.is_some() || out != Some(ofvpn_core::split_tunnel::DATA_TAG) {
             return Err("inbound-specific routing is reserved for the private split".into());
         }
     }
@@ -219,9 +219,17 @@ mod tests {
         ] {
             assert!(validate(&bad).is_err(), "{bad}");
         }
-        // the private split keeps its own reservation
+        // the private split keeps its own reservation (and may not smuggle actions)
         assert!(validate(&json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"local-split"}]}})).is_ok());
         assert!(validate(&json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"direct"}]}})).is_err());
+        for bad_split in [
+            json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"local-split","action":"hijack-dns"}]}}),
+            json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"local-split","action":"sniff"}]}}),
+            json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"local-split","action":"resolve"}]}}),
+            json!({"route":{"rules":[{"inbound":["tun-in"],"outbound":"local-split","action":"reject"}]}}),
+        ] {
+            assert!(validate(&bad_split).is_err(), "{bad_split}");
+        }
     }
 
     #[test]

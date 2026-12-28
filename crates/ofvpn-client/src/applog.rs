@@ -17,41 +17,92 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LOG_FILE: &str = "ofvpn.log";
 /// Rotated to `ofvpn.log.1` (overwritten) when the active file grows past this.
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TAIL_BYTES: u64 = 512 * 1024;
+// Serialize the size check, rotation and append with reads of the same log.
+static LOG_IO: Mutex<()> = Mutex::new(());
 /// App log records failures (`warn!`/`error!`); `info!` stays out to keep the file small.
 const LEVEL: log::LevelFilter = log::LevelFilter::Warn;
 
 struct FileLogger {
-    file: Mutex<Option<File>>,
     path: PathBuf,
-    written: AtomicU64,
     max: u64,
 }
 
 impl FileLogger {
-    fn open(path: &Path) -> std::io::Result<(File, u64)> {
-        if let Some(d) = path.parent() {
+    fn open(path: &Path) -> std::io::Result<File> {
+        if let Some(d) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(d)?;
         }
-        let f = OpenOptions::new().create(true).append(true).open(path)?;
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        Ok((f, len))
+        let mut options = OpenOptions::new();
+        options.create(true).append(true).read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
     }
 
-    /// Rotates when the file is full. Called with the file lock held.
-    fn rotate(&self, g: &mut Option<File>) {
-        *g = None;
-        let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
-        if let Ok((f, _)) = FileLogger::open(&self.path) {
-            *g = Some(f);
-            self.written.store(0, Ordering::Relaxed);
+    fn append(&self, mut line: String) -> std::io::Result<()> {
+        // A single warning must fit both an empty log and the tail reader's window.
+        let limit = self.max.min(MAX_TAIL_BYTES) as usize;
+        if limit == 0 {
+            return Ok(());
         }
+        if line.len() > limit {
+            let suffix = if limit >= 4 { "...\n" } else { "\n" };
+            line.truncate(line.floor_char_boundary(limit - suffix.len()));
+            line.push_str(suffix);
+        }
+        let _guard = LOG_IO.lock().unwrap_or_else(|e| e.into_inner());
+        // Warnings are infrequent. Reopening avoids writing to an unlinked file
+        // after the user clears the log or removes the config directory.
+        let mut file = Self::open(&self.path)?;
+        let mut len = file.metadata()?.len();
+        if len > 0 {
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            let needs_newline = last[0] != b'\n';
+            let size = line.len() as u64 + u64::from(needs_newline);
+            if len.saturating_add(size) > self.max {
+                drop(file);
+                std::fs::rename(&self.path, self.path.with_extension("log.1"))?;
+                file = Self::open(&self.path)?;
+                len = file.metadata()?.len();
+            } else if needs_newline {
+                // Separate a torn final line left by a previous process.
+                line.insert(0, '\n');
+            }
+        }
+        if let Err(e) = file.write_all(line.as_bytes()) {
+            let _ = Self::rollback_partial(&mut file, len, line.as_bytes());
+            return Err(e);
+        }
+        file.flush()
+    }
+
+    fn rollback_partial(file: &mut File, start: u64, record: &[u8]) -> std::io::Result<()> {
+        // Another process can append between our length check and a short write.
+        // Only undo a recognizable, incomplete prefix of this record.
+        let end = file.metadata()?.len();
+        let added = end.saturating_sub(start);
+        if added == 0 || added >= record.len() as u64 {
+            return Ok(());
+        }
+        let mut suffix = vec![0; added as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut suffix)?;
+        if record.starts_with(&suffix) && file.metadata()?.len() == end {
+            file.set_len(start)?;
+        }
+        Ok(())
     }
 }
 
@@ -65,31 +116,11 @@ impl log::Log for FileLogger {
             return;
         }
         let line = format_line(record.level(), record.target(), &record.args().to_string());
-        let Ok(mut g) = self.file.lock() else { return };
-        if g.is_none() {
-            if let Ok((f, len)) = FileLogger::open(&self.path) {
-                *g = Some(f);
-                self.written.store(len, Ordering::Relaxed);
-            }
-        }
-        // Rotation is best effort: a full disk must not panic the app.
-        if self.written.load(Ordering::Relaxed) + line.len() as u64 > self.max {
-            self.rotate(&mut g);
-        }
-        if let Some(f) = g.as_mut() {
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.flush();
-            self.written.fetch_add(line.len() as u64, Ordering::Relaxed);
-        }
+        // Best effort. A full disk or a locked rotation target must not panic the app.
+        let _ = self.append(line);
     }
 
-    fn flush(&self) {
-        if let Ok(mut g) = self.file.lock() {
-            if let Some(f) = g.as_mut() {
-                let _ = f.flush();
-            }
-        }
-    }
+    fn flush(&self) {} // append flushes and closes the file before returning
 }
 
 /// One log line: `2026-11-21 09:30:05Z WARN  ofvpn_client::ctl: …` (same shape as service.log).
@@ -126,20 +157,12 @@ static LOGGER: OnceLock<FileLogger> = OnceLock::new();
 /// (`%APPDATA%\app.ofvpn.client` in the packaged app). Returns the log path when a logger was
 /// installed, `None` otherwise (tests, CLI runs, empty dir, unwritable dir).
 pub fn init(dir: &Path) -> Option<PathBuf> {
-    if dir.as_os_str().is_empty() {
+    if dir.as_os_str().is_empty() || LOGGER.get().is_some() {
         return None;
     }
     let path = dir.join(LOG_FILE);
-    let (file, written) = match FileLogger::open(&path) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let logger = FileLogger {
-        file: Mutex::new(Some(file)),
-        path: path.clone(),
-        written: AtomicU64::new(written),
-        max: MAX_BYTES,
-    };
+    FileLogger::open(&path).ok()?;
+    let logger = FileLogger { path: path.clone(), max: MAX_BYTES };
     if LOGGER.set(logger).is_ok() {
         if let Some(l) = LOGGER.get() {
             if log::set_logger(l).is_ok() {
@@ -153,14 +176,17 @@ pub fn init(dir: &Path) -> Option<PathBuf> {
 
 /// 读取客户端日志文件末尾至多 `want` 行（限制读取尾部 512 KiB 以控制内存开销），按由旧到新顺序返回。
 pub fn tail(path: &Path, want: usize) -> std::io::Result<(Vec<String>, bool)> {
-    const MAX_TAIL_BYTES: u64 = 512 * 1024;
+    let guard = LOG_IO.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
         Err(e) => return Err(e),
     };
-    let want = want.clamp(1, 2000);
+    let want = want.min(2000);
     let len = f.metadata()?.len();
+    if want == 0 {
+        return Ok((Vec::new(), len > 0));
+    }
     // 多读前一个字节。若它是换行符，丢弃的只是空行，窗口内完整的首行会保留。
     let offset = len.saturating_sub(MAX_TAIL_BYTES + 1);
     if offset > 0 {
@@ -168,20 +194,18 @@ pub fn tail(path: &Path, want: usize) -> std::io::Result<(Vec<String>, bool)> {
     }
     let mut buf = Vec::new();
     f.take(len - offset).read_to_end(&mut buf)?;
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    // Only a read that started after byte 0 can begin inside a line; a file of exactly
-    // MAX_TAIL_BYTES + 1 bytes is read from its start, so its first line is complete.
-    let partial = offset > 0;
-    let mut truncated = partial;
-    if partial && !lines.is_empty() {
-        lines.remove(0);
-    }
-    if lines.len() > want {
-        truncated = true;
-        let skip = lines.len() - want;
-        lines.drain(..skip);
-    }
+    drop(guard);
+    // Skip a partial line before decoding, including any split UTF-8 character.
+    let start = if offset == 0 {
+        0
+    } else {
+        buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1)
+    };
+    let text = String::from_utf8_lossy(&buf[start..]);
+    let mut newest = text.lines().rev();
+    let mut lines: Vec<String> = newest.by_ref().take(want).map(String::from).collect();
+    let truncated = offset > 0 || newest.next().is_some();
+    lines.reverse();
     Ok((lines, truncated))
 }
 
@@ -212,9 +236,8 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ofvpn-applog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let path = d.join(LOG_FILE);
-        let (file, written) = FileLogger::open(&path).unwrap();
-        let logger =
-            FileLogger { file: Mutex::new(Some(file)), path: path.clone(), written: AtomicU64::new(written), max: 64 };
+        FileLogger::open(&path).unwrap();
+        let logger = FileLogger { path: path.clone(), max: 64 };
         // info stays out of the file; warn/error go in (the ctor's open() already created the
         // empty file, so assert on content, not existence)
         log::Log::log(&logger, &record(log::Level::Info));
@@ -225,6 +248,101 @@ mod tests {
         assert!(path.exists(), "the log file must exist");
         assert!(path.with_extension("log.1").exists(), "a full file must rotate");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rotation_keeps_the_last_complete_file_and_limits_multibyte_records() {
+        let d = std::env::temp_dir().join(format!("ofvpn-rotate-{}", std::process::id()));
+        let path = d.join(LOG_FILE);
+        let old = path.with_extension("log.1");
+        let logger = FileLogger { path: path.clone(), max: 9 };
+        logger.append("字字字字\n".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "字...\n");
+        assert!(!old.exists(), "a first oversized record must not rotate an empty file");
+        logger.append("x\n".into()).unwrap();
+        assert!(!old.exists(), "the exact limit fits");
+        logger.append("new\n".into()).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "字...\nx\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn short_write_rollback_does_not_discard_unrelated_bytes() {
+        let path = std::env::temp_dir().join(format!("ofvpn-short-{}.log", std::process::id()));
+        let record = "next 字\n".as_bytes();
+        std::fs::write(&path, b"old\n").unwrap();
+        let mut file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&record[..6]).unwrap();
+        FileLogger::rollback_partial(&mut file, 4, record).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old\n");
+        std::fs::write(&path, b"old\nother\n").unwrap();
+        FileLogger::rollback_partial(&mut file, 4, record).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old\nother\n");
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_rotation_retries_and_missing_directories_are_recreated() {
+        let d = std::env::temp_dir().join(format!("ofvpn-rotate-retry-{}", std::process::id()));
+        let path = d.join(LOG_FILE);
+        let old = path.with_extension("log.1");
+        let logger = FileLogger { path: path.clone(), max: 6 };
+        logger.append("first\n".into()).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        assert!(logger.append("next\n".into()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\n");
+        std::fs::remove_dir(&old).unwrap();
+        logger.append("next\n".into()).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"first\n");
+        std::fs::remove_dir_all(&d).unwrap();
+        logger.append("back\n".into()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"back\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn tail_handles_empty_corrupt_and_torn_lines_and_zero_count() {
+        let d = std::env::temp_dir().join(format!("ofvpn-torn-{}", std::process::id()));
+        let path = d.join(LOG_FILE);
+        FileLogger::open(&path).unwrap();
+        assert_eq!(tail(&path, 1).unwrap(), (Vec::new(), false));
+        std::fs::write(&path, b"ok\r\nbad\xff").unwrap();
+        assert_eq!(tail(&path, 0).unwrap(), (Vec::new(), true));
+        let logger = FileLogger { path: path.clone(), max: MAX_BYTES };
+        logger.append("next\n".into()).unwrap();
+        assert_eq!(tail(&path, 3).unwrap(), (vec!["ok".into(), "bad�".into(), "next".into()], false));
+        let line = format!("{}\nlast\n", "字".repeat(MAX_TAIL_BYTES as usize / 3 + 5));
+        std::fs::write(&path, line).unwrap();
+        assert_eq!(tail(&path, 3).unwrap(), (vec!["last".into()], true));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn concurrent_warnings_do_not_interleave() {
+        let d = std::env::temp_dir().join(format!("ofvpn-log-race-{}", std::process::id()));
+        let logger = FileLogger { path: d.join(LOG_FILE), max: MAX_BYTES };
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let logger = &logger;
+                scope.spawn(move || {
+                    for line in 0..25 {
+                        logger.append(format!("{writer}-{line} 字\n")).unwrap();
+                    }
+                });
+            }
+        });
+        let (lines, truncated) = tail(&logger.path, 100).unwrap();
+        assert!(!truncated);
+        assert_eq!(lines.len(), 100);
+        for writer in 0..4 {
+            for line in 0..25 {
+                assert!(lines.contains(&format!("{writer}-{line} 字")));
+            }
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

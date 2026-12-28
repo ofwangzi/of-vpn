@@ -50,50 +50,67 @@ impl fmt::Display for DeepLink {
     }
 }
 
+fn link_body(arg: &str) -> Option<&str> {
+    let a = arg.trim();
+    let a = a.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(a);
+    let (scheme, body) = a.split_once("://")?;
+    SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s)).then_some(body)
+}
+
 /// Does this argument look like one of our links? Cheap check for argv scanning.
 pub fn looks_like(arg: &str) -> bool {
-    let a = arg.trim().trim_matches('"').to_ascii_lowercase();
-    SCHEMES.iter().any(|s| a.starts_with(s) && a[s.len()..].starts_with("://"))
+    link_body(arg).is_some()
+}
+
+/// The URL parser repairs inputs such as "https:host" and "https:///path".
+/// Require an explicit authority and reject characters it would silently discard.
+pub(crate) fn parse_http_url(s: &str) -> Option<url::Url> {
+    let (scheme, rest) = s.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || s.contains(|c: char| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"'))
+    {
+        return None;
+    }
+    let url = url::Url::parse(s).ok()?;
+    (url.has_host() && url.port() != Some(0)).then_some(url)
 }
 
 pub fn parse(arg: &str) -> Option<DeepLink> {
-    let a = arg.trim().trim_matches('"');
-    if a.is_empty() || a.len() > MAX_LINK {
+    if arg.trim().len() > MAX_LINK {
         return None;
     }
-    let (scheme, rest) = a.split_once("://")?;
-    if !SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) {
+    let rest = link_body(arg)?;
+    // A fragment may itself contain '?' or '&'. It is never part of the outer query.
+    let (action, query) = rest.split('#').next()?.split_once('?')?;
+    if action.contains(|c: char| c.is_control() || c.is_whitespace()) {
         return None;
     }
-    // `install-config?url=…` — the action is not interpreted, but a link without a query has no url
-    let (_, query) = rest.split_once('?')?;
     let mut url = None;
     let mut name = None;
-    let mut own = false;
+    let mut own = None;
     for pair in query.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let k = percent_decode(k).to_ascii_lowercase();
-        let v = percent_decode(v);
+        let k = decode(k, true)?.to_ascii_lowercase();
         match k.as_str() {
-            "url" if url.is_none() => url = Some(v),
-            "name" if name.is_none() => name = Some(v),
-            "own" => own = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+            "url" if url.is_none() => url = Some(decode(v, true)?),
+            "name" if name.is_none() => name = Some(decode(v, true)?),
+            "own" if own.is_none() => {
+                let value = decode(v, true)?.to_ascii_lowercase();
+                own = Some(matches!(value.as_str(), "1" | "true" | "yes" | "on"));
+            }
             _ => {}
         }
     }
     let url = url?;
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return None;
-    }
-    if url.len() > MAX_LINK || url.contains(|c: char| c.is_control()) {
-        return None;
-    }
+    parse_http_url(&url)?;
     let name = name
-        .map(|n| n.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect::<String>())
-        .map(|n| n.trim().to_string())
+        .map(|n| n.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|n| n.trim().chars().take(MAX_NAME).collect::<String>().trim_end().to_string())
         .filter(|n| !n.is_empty());
-    Some(DeepLink { url, name, own })
+    Some(DeepLink { url, name, own: own.unwrap_or(false) })
 }
 
 /// The host for the dialog ("要添加 sub.example.com 吗？"), retaining IPv6 brackets but no port or userinfo.
@@ -103,6 +120,12 @@ pub fn host_of(url: &str) -> String {
 
 /// `%XX` → byte. Everything else is kept as-is (see the module note about `+`).
 pub fn percent_decode(s: &str) -> String {
+    decode(s, false).unwrap_or_else(|| s.to_owned())
+}
+
+// Keep the standalone decoder tolerant of literal '%' while refusing to repair a
+// malformed link into a different subscription URL.
+fn decode(s: &str, strict: bool) -> Option<String> {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -114,10 +137,13 @@ pub fn percent_decode(s: &str) -> String {
                 continue;
             }
         }
+        if strict && b[i] == b'%' {
+            return None;
+        }
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn hex(c: u8) -> Option<u8> {
@@ -196,6 +222,33 @@ mod tests {
     }
 
     #[test]
+    fn query_stops_at_the_first_fragment_and_decodes_exactly_once() {
+        assert!(parse("ofvpn://import#note?url=https://test-host").is_none());
+        let link = parse(
+            r#""ClAsH-VeRgE://import?&%55rL=HTTPS://test-host/a%2520b%23part&&own=0&OWN=yes#&own=1""#,
+        ).unwrap();
+        assert_eq!(link.url, "HTTPS://test-host/a%20b#part");
+        assert!(!link.own, "a duplicate must not silently opt in");
+        let padded = format!("{}{}", " ".repeat(MAX_NAME), "字".repeat(MAX_NAME + 1));
+        let link = parse(&format!("OFVPN://import?url=http://[::1]:80&name={padded}")).unwrap();
+        assert_eq!(link.name, Some("字".repeat(MAX_NAME)));
+    }
+
+    #[test]
+    fn invalid_escapes_utf8_and_implicit_authorities_are_not_repaired() {
+        for suffix in ["%", "%a", "%gg", "%ff", "%c3%28", "%00", "%09", "%E3%80%80"] {
+            assert!(parse(&format!("ofvpn://import?url=https://test-host/{suffix}")).is_none(), "{suffix}");
+        }
+        for url in ["https:test-host", "https:/test-host", "https:///test-host", "http://test-host:",
+                    "https://test-host:0", r"https://test-host\path"] {
+            assert!(parse(&format!("ofvpn://import?url={url}")).is_none(), "{url}");
+        }
+        assert!(parse("ofvpn://import?url=https://test-host&name=%ff").is_none());
+        assert!(parse("ofvpn://im\nport?url=https://test-host").is_none());
+        assert_eq!(percent_decode("%ff"), "%ff");
+    }
+
+    #[test]
     fn plus_is_not_a_space() {
         // tokens contain '+'; decoding it to ' ' would corrupt the subscription URL
         let l = parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fapi%3Ft%3Da+b").unwrap();
@@ -222,5 +275,19 @@ mod tests {
         assert_eq!(host_of("https://[::1]/"), "[::1]");
         assert_eq!(host_of("https://u:p@[2001:DB8::1]:8443/api?q=1"), "[2001:db8::1]");
         assert_eq!(host_of("https://"), "这个链接");
+    }
+
+    #[test]
+    fn fragments_are_stripped_and_hostless_or_whitespace_urls_are_rejected() {
+        let l = parse("ofvpn://import?url=https%3A%2F%2Fa.example%2Fapi&own=1#section").unwrap();
+        assert_eq!(l.url, "https://a.example/api");
+        assert!(l.own, "trailing #fragment must not corrupt the last query parameter");
+
+        let l2 = parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fapi#top").unwrap();
+        assert_eq!(l2.url, "https://a.example/api");
+
+        assert!(parse("clash://install-config?url=https%3A%2F%2F").is_none(), "empty host must be rejected");
+        assert!(parse("clash://install-config?url=http%3A%2F%2F%3A80%2Fapi").is_none(), "missing host must be rejected");
+        assert!(parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fbad%20path").is_none(), "whitespace in url must be rejected");
     }
 }

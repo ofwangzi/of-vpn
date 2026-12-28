@@ -49,9 +49,9 @@ impl FileLogger {
     fn rotate(&self, g: &mut Option<File>) {
         *g = None;
         let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
-        if let Ok((f, _)) = FileLogger::open(&self.path) {
+        if let Ok((f, len)) = FileLogger::open(&self.path) {
             *g = Some(f);
-            self.written.store(0, Ordering::Relaxed);
+            self.written.store(len, Ordering::Relaxed);
         }
     }
 }
@@ -78,9 +78,10 @@ impl log::Log for FileLogger {
             self.rotate(&mut g);
         }
         if let Some(f) = g.as_mut() {
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.flush();
-            self.written.fetch_add(line.len() as u64, Ordering::Relaxed);
+            if f.write_all(line.as_bytes()).is_ok() {
+                let _ = f.flush();
+                self.written.fetch_add(line.len() as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -122,7 +123,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// Level from `OFVPN_LOG` (`off|error|warn|info|debug|trace`), default `info`.
 fn level_from_env() -> log::LevelFilter {
-    match std::env::var("OFVPN_LOG").unwrap_or_default().to_ascii_lowercase().as_str() {
+    match std::env::var("OFVPN_LOG").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "off" => log::LevelFilter::Off,
         "error" => log::LevelFilter::Error,
         "warn" => log::LevelFilter::Warn,

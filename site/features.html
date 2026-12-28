@@ -46,8 +46,8 @@
 </div></section><section class="sec reveal" id="protocols"><h2><span class="k">02</span><span class="zh">协议与订阅</span><span class="en">Protocols and subscriptions</span></h2><div>
 <div class="grid"><div><h3>VLESS</h3><p><span class="zh">REALITY / TLS，TCP / WS / gRPC</span><span class="en">REALITY / TLS over TCP / WS / gRPC</span></p></div><div><h3>Hysteria2</h3><p><span class="zh">SPKI 公钥固定、端口跳跃、Brutal 带宽</span><span class="en">SPKI pinning, port hopping, Brutal bandwidth</span></p></div><div><h3>VMess</h3><p>&nbsp;</p></div><div><h3>Trojan</h3><p>&nbsp;</p></div><div><h3>Shadowsocks</h3><p><span class="zh">AEAD 与 2022</span><span class="en">AEAD and 2022</span></p></div><div><h3>TUIC</h3><p>&nbsp;</p></div></div>
 <ul class="list">
-<li><span class="zh">导入分享链接列表（Base64 或纯文本）和 Clash / mihomo YAML 订阅。</span><span class="en">Import share-link lists (Base64 or plain text) and Clash / mihomo YAML subscriptions.</span></li>
-<li><span class="zh">只读取节点信息，<b>不会</b>导入订阅里夹带的远程路由规则或脚本，也不会悄悄关闭 TLS 校验。</span><span class="en">Only node details are read. Remote routing rules or scripts inside a subscription are <b>never</b> imported, and TLS verification is never silently switched off.</span></li>
+<li><span class="zh">导入分享链接列表（Base64 或纯文本）和 Clash / mihomo YAML 订阅。Clash 订阅里的策略组会自动导入，刷新订阅时同步更新，并保留严格模式和仍然有效的固定成员。</span><span class="en">Import share-link lists (Base64 or plain text) and Clash / mihomo YAML subscriptions. Policy groups in a Clash subscription are imported automatically, refreshed with the subscription, and keep strict mode and any pinned member that is still valid.</span></li>
+<li><span class="zh">除节点和 Clash 策略组外，<b>不会</b>导入订阅里夹带的远程路由规则或脚本，也不会悄悄关闭 TLS 校验。</span><span class="en">Apart from nodes and Clash policy groups, remote routing rules or scripts inside a subscription are <b>never</b> imported, and TLS verification is never silently switched off.</span></li>
 </ul>
 </div></section><section class="sec reveal" id="takeover"><h2><span class="k">03</span><span class="zh">接管方式</span><span class="en">Traffic takeover</span></h2><div>
 <p><span class="zh">三种方式：<b>虚拟网卡（TUN）</b>、<b>仅系统代理</b>、<b>两者都开</b>。连接前会检查有没有其他 TUN 网卡或外部系统代理，避免互相冲突。</span><span class="en">Three modes: <b>TUN</b>, <b>system proxy only</b>, or <b>both</b>. Before connecting, ofVPN checks for other TUN adapters or outside system proxies that would conflict.</span></p>
@@ -55,7 +55,7 @@
 <ul class="list">
 <li><span class="zh">内置中国大陆直连分流，规则集来自官方 geosite-cn / geoip-cn。</span><span class="en">Built-in mainland China split routing, using the official geosite-cn / geoip-cn rule sets.</span></li>
 <li><span class="zh">自定义规则：域名、IP CIDR、进程。</span><span class="en">Custom rules by domain, IP CIDR and process.</span></li>
-<li><span class="zh"><b>命名策略组</b>：按顺序回退并跨 IP 确认切换，或按延迟自动选最快。</span><span class="en"><b>Named policy groups</b>: sequential failover with cross-IP confirmation, or latency-based auto-select.</span></li>
+<li><span class="zh"><b>命名策略组</b>：按顺序回退并跨 IP 确认切换，或按延迟自动选最快。可以为按应用或站点匹配的规则固定出口；开启「出口失效时阻断」后，固定线路或整组不可用时会阻断匹配的流量，而不是回退到主线路。</span><span class="en"><b>Named policy groups</b>: sequential failover with cross-IP confirmation, or latency-based auto-select. A rule that matches apps or sites can pin a fixed exit; with “Block when unavailable” turned on, matching traffic is blocked instead of falling back to the main line when the pinned line or the whole group is unavailable.</span></li>
 <li><span class="zh"><b>固定出口链式代理</b>：第二跳可以手填 SOCKS5 / HTTP，也可以直接选用已导入的节点，并按订阅来源筛选入口。</span><span class="en"><b>Fixed exit chaining</b>: use a custom SOCKS5 / HTTP second hop, or pick an imported node, and filter entries by subscription source.</span></li>
 </ul>
 </div></section><section class="sec reveal" id="startup"><h2><span class="k">05</span><span class="zh">开机自动连接</span><span class="en">Connect on startup</span></h2><div>

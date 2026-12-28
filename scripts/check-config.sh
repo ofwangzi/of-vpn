@@ -8,27 +8,54 @@
 #     per takeover mode (P0-2: tun, proxy = loopback mixed only, both) and the other DNS policy
 #     corner (dns-alt: Quad9 / DNSPod, fake IP off, hijack off))
 set -euo pipefail
-cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:$PATH"
-OUT="$PWD/out/check"; RULES="$PWD/assets/rules"
-rm -rf "$OUT"; mkdir -p "$OUT"
+if (( $# )); then echo "usage: scripts/check-config.sh" >&2; exit 2; fi
+cd -- "$(dirname -- "$0")/.."
+if [[ -n ${HOME:-} ]]; then export PATH="$HOME/.cargo/bin:$PATH"; fi
+cargo="${CARGO:-cargo}"
+RULES="$PWD/assets/rules"
+mkdir -p out
+OUT="$(mktemp -d "$PWD/out/.check.XXXXXXXX")"
+trap 'rm -rf -- "$OUT"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 FX=crates/ofvpn-core/tests/fixtures
 for f in sub_base64 sub_plain all_protocols; do
-  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf-ips 104.16.1.1,172.64.2.2 --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f.json"
-  cargo run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf none --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f-nocf.json"
+  "$cargo" run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf-ips 104.16.1.1,172.64.2.2 --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f.json"
+  "$cargo" run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf none --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f-nocf.json"
 done
-OFVPN_DUMP_DIR="$OUT" cargo test -q -p ofvpn-client full_client_configs_validate >/dev/null
-# client configs point at the test's temp install dir; use the bundled rule sets instead
+OFVPN_DUMP_DIR="$OUT" "$cargo" test -q -p ofvpn-client full_client_configs_validate >/dev/null
+# Rewrite only rule_set paths. Fixtures may contain either Windows or Unix paths.
 python3 - "$OUT" "$RULES" <<'PY'
 import json, pathlib, re, sys
-out, rules = sys.argv[1:]
-for p in pathlib.Path(out).glob("client-*.json"):
-    s = re.sub(r'"[^"]*/rules/(geo(site|ip)-cn\.srs)"', lambda m: json.dumps(f"{rules}/{m.group(1)}"), p.read_text())
-    p.write_text(s)
+out, rules = map(pathlib.Path, sys.argv[1:])
+clients = list(out.glob("client-*.json"))
+if len(list(out.glob("cli-*.json"))) != 6 or not clients:
+    sys.exit("missing CLI or client configuration fixtures")
+for p in clients:
+    config = json.loads(p.read_text(encoding="utf-8"))
+    for rule in config.get("route", {}).get("rule_set", []):
+        filename = re.split(r"[\\/]", rule["path"])[-1]
+        if filename not in ("geosite-cn.srs", "geoip-cn.srs"):
+            sys.exit(f"unexpected rule-set fixture in {p.name}")
+        rule["path"] = str(rules / filename)
+    p.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 PY
-./bin/sing-box version | head -1
+# Consume all output so pipefail cannot turn a successful version command into SIGPIPE.
+./bin/sing-box version | sed -n '1p'
 fail=0
 for c in "$OUT"/*.json; do
-  if ./bin/sing-box check -c "$c"; then echo "OK   $(basename "$c")"; else echo "FAIL $(basename "$c")"; fail=1; fi
+  if ./bin/sing-box check -c "$c"; then echo "OK   ${c##*/}"; else echo "FAIL ${c##*/}"; fail=1; fi
 done
-exit $fail
+(( fail == 0 )) || exit 1
+# Retain the previous successful fixtures on a generation or validation failure.
+if [[ -e out/check || -L out/check ]]; then
+  old="$OUT.previous"
+  mv -- out/check "$old"
+  if ! mv -- "$OUT" out/check; then
+    mv -- "$old" out/check
+    exit 1
+  fi
+  rm -rf -- "$old"
+else
+  mv -- "$OUT" out/check
+fi

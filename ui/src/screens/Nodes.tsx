@@ -134,17 +134,23 @@ export default function Nodes() {
         items[nextIdx]?.focus();
       }
     };
-    const onScrollOrResize = () => setPopAnchor(null);
+    const onResize = () => setPopAnchor(null);
+    const onScroll = () => {
+      // A scroll that revealed the trigger can be delivered after the click.
+      // Dismiss only if the anchor actually moved, never for scrolling inside the menu.
+      const r = triggerRefs.current[baseName]?.getBoundingClientRect();
+      if (!r || (popAnchor.openUp ? r.top - 8 : r.bottom + 8) !== popAnchor.top) setPopAnchor(null);
+    };
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('resize', onScrollOrResize);
-    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('resize', onScrollOrResize);
-      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [popAnchor]);
 
@@ -330,6 +336,7 @@ export default function Nodes() {
                         }}
                         aria-expanded={open}
                         aria-haspopup="menu"
+                        aria-label={`${n.name} · ${tr('nodes.optCount', { count: copies.length })}`}
                         data-testid="node-copies-toggle"
                         data-cap="icon-end"
                         className="pill pill-info ms-pill-btn !min-w-0 shrink-0"
@@ -422,7 +429,7 @@ export default function Nodes() {
                       <GlassBtn variant="accent" size="sm" disabled={target.skipped || target.id === selectedId} onClick={() => setNodeId(target.id)}>
                         {tr('nodes.inspectorUseLine')}
                       </GlassBtn>
-                      <GlassBtn variant="clear" size="sm" elevation="inset" disabled={busy || target.skipped} onClick={() => testNodes(target.id)}>
+                      <GlassBtn variant="clear" size="sm" elevation="inset" disabled={!connected || busy || target.skipped} onClick={() => testNodes(target.id)}>
                         {tr('nodes.testOne')}
                       </GlassBtn>
                     </div>
@@ -440,6 +447,7 @@ export default function Nodes() {
         <div
           ref={popRef}
           role="menu"
+          aria-label={`${popBase.name} · ${tr('nodes.optPopoverTitle')}`}
           data-testid="node-copies-popover"
           data-liquid-popup={useGlPopup ? 'webgl2' : undefined}
           className={`${useGlPopup ? 'gl-popup-panel opt-popover-anim' : 'opt-popover-glass'} fixed z-50 w-[296px] rounded-[var(--r-menu)] p-2`}
@@ -447,6 +455,8 @@ export default function Nodes() {
             left: popAnchor.left,
             top: popAnchor.openUp ? undefined : popAnchor.top,
             bottom: popAnchor.openUp ? window.innerHeight - popAnchor.top : undefined,
+            maxHeight: (popAnchor.openUp ? popAnchor.top : window.innerHeight - popAnchor.top) - 8,
+            overflowY: 'auto',
             transformOrigin: popAnchor.openUp ? 'bottom right' : 'top right',
           }}
         >
@@ -462,6 +472,7 @@ export default function Nodes() {
               <button
                 type="button"
                 role="menuitem"
+                disabled={popBase.skipped}
                 data-picked={selectedId === popBase.id ? 'true' : undefined}
                 onClick={() => { if (!popBase.skipped) setNodeId(popBase.id); setPopAnchor(null); triggerRefs.current[popAnchor.baseName]?.focus(); }}
                 style={useGlPopup ? { ['--gl-i' as string]: 0 } : undefined}
@@ -525,6 +536,7 @@ export default function Nodes() {
                   ) : c.delayTestFailed ? (
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={e => { e.stopPropagation(); testNodes(c.id); }}
                       disabled={!canCopyTest}
                       aria-label={`${tr('nodes.lineDown')} · ${tr('nodes.testOneAria', { name: c.name })}`}
@@ -539,6 +551,7 @@ export default function Nodes() {
                     return (
                       <button
                         type="button"
+                        role="menuitem"
                         onClick={e => { e.stopPropagation(); testNodes(c.id); }}
                         disabled={!canCopyTest}
                         aria-label={`${copyMsLabel} · ${tr('nodes.testOneAria', { name: c.name })}`}
