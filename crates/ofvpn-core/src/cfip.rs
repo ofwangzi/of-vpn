@@ -37,23 +37,26 @@ impl Cidr4 {
     pub fn parse(s: &str) -> Option<Self> {
         let (ip, p) = s.trim().split_once('/')?;
         let ip: Ipv4Addr = ip.parse().ok()?;
-        let prefix: u8 = p.parse().ok()?;
-        if prefix > 32 {
+        if !p.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
-        let base = u32::from(ip);
-        if base & !mask != 0 {
-            return None; // host bits set
-        }
-        Some(Cidr4 { base, prefix })
+        let range = Cidr4 { base: ip.into(), prefix: p.parse().ok()? };
+        (range.size() != 0).then_some(range)
     }
+
+    /// Invalid prefixes and non-network bases are empty, including for struct literals.
     pub fn size(&self) -> u64 {
-        1u64 << (32 - self.prefix)
+        let Some(bits) = 32u8.checked_sub(self.prefix) else { return 0 };
+        let size = 1u64 << bits;
+        if u64::from(self.base) & (size - 1) == 0 {
+            size
+        } else {
+            0
+        }
     }
+
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
-        u32::from(ip) & mask == self.base
+        u32::from(ip).checked_sub(self.base).is_some_and(|offset| u64::from(offset) < self.size())
     }
 }
 
@@ -97,34 +100,41 @@ pub fn in_ranges(ip: Ipv4Addr, ranges: &[Cidr4]) -> bool {
 
 /// Samples `n` distinct host addresses, weighted by range size, avoiding .0 and .255.
 pub fn sample_ips(ranges: &[Cidr4], n: usize, rng: &mut impl Rng) -> Vec<Ipv4Addr> {
-    let total: u64 = ranges.iter().map(Cidr4::size).sum();
-    // Empty input has no random range. Even nonempty ranges cannot supply
-    // more distinct addresses than their combined size.
-    let n = n.min(usize::try_from(total).unwrap_or(usize::MAX));
-    let mut out = Vec::new();
-    let mut guard = 0;
-    while out.len() < n && guard < n.saturating_mul(50) {
-        guard += 1;
-        let mut pick = rng.gen_range(0..total);
-        let r = ranges
-            .iter()
-            .find(|r| {
-                if pick < r.size() {
-                    true
-                } else {
-                    pick -= r.size();
-                    false
-                }
-            })
-            .expect("pick < total");
-        let ip = Ipv4Addr::from(r.base + pick as u32);
-        let last = ip.octets()[3];
-        if last == 0 || last == 255 || out.contains(&ip) {
+    if n == 0 {
+        return Vec::new();
+    }
+    // Count usable addresses strictly below an exclusive endpoint. The endpoint of
+    // 0.0.0.0/0 needs u64, but even its host count fits in 32 bits.
+    fn hosts_before(end: u64) -> usize {
+        (end / 256 * 254 + (end % 256).saturating_sub(1)) as usize
+    }
+
+    // Merge overlaps in host-index space. Each span records its cumulative count
+    // and how many usable addresses outside our ranges precede it.
+    let mut ranges = ranges.to_vec();
+    ranges.sort_unstable_by_key(|r| r.base);
+    let mut spans = Vec::new();
+    let (mut total, mut covered) = (0, 0);
+    for r in ranges {
+        let base = u64::from(r.base);
+        let start = hosts_before(base).max(covered);
+        let end = hosts_before(base + r.size());
+        if start >= end {
             continue;
         }
-        out.push(ip);
+        let skipped = start - total;
+        total += end - start;
+        spans.push((total, skipped));
+        covered = end;
     }
-    out
+    rand::seq::index::sample(rng, total, n.min(total))
+        .iter()
+        .map(|i| {
+            let span = spans.partition_point(|&(end, _)| end <= i);
+            let host = i + spans[span].1;
+            Ipv4Addr::from((host / 254 * 256 + host % 254 + 1) as u32)
+        })
+        .collect()
 }
 
 /// Speed-test progress callback: (stage, done, total), stage = "latency" | "download".
@@ -320,10 +330,11 @@ fn parallel<T: Send + 'static, R: Send + 'static>(
     workers: usize,
     f: impl Fn(T) -> Option<R> + Send + Sync + 'static,
 ) -> Vec<R> {
+    let workers = workers.max(1).min(items.len());
     let queue = Arc::new(Mutex::new(items));
     let out = Arc::new(Mutex::new(Vec::new()));
     let f = Arc::new(f);
-    let handles: Vec<_> = (0..workers.max(1))
+    let handles: Vec<_> = (0..workers)
         .map(|_| {
             let (q, o, f) = (queue.clone(), out.clone(), f.clone());
             std::thread::spawn(move || loop {
@@ -343,10 +354,13 @@ fn parallel<T: Send + 'static, R: Send + 'static>(
 
 /// Full speedtest. Ranking: download speed (desc) among download-tested IPs, then latency.
 pub fn speedtest(ranges: &[Cidr4], opts: &SpeedtestOptions) -> Vec<IpResult> {
+    let cancelled = |c: &Option<Arc<AtomicBool>>| c.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+    if cancelled(&opts.cancel) {
+        return Vec::new();
+    }
     let ips = sample_ips(ranges, opts.samples, &mut rand::thread_rng());
     let (port, to, att) = (opts.port, Duration::from_millis(opts.connect_timeout_ms), opts.tcp_attempts);
     let stop = opts.cancel.clone();
-    let cancelled = |c: &Option<Arc<AtomicBool>>| c.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
     let lat_total = ips.len();
     let lat_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let lat_prog = opts.progress.clone();
@@ -429,22 +443,23 @@ impl CfSelection {
 }
 
 /// Visit borrowed originals first, followed by the optimized copies in base-node/IP order.
-/// A copy carries its one-based index and the original tag.
-pub fn iter_expanded<'a>(
+/// A copy carries its one-based index and the original tag. Only the first 255
+/// addresses have a representable one-based index.
+fn iter_expanded_all<'a>(
     nodes: &'a [Node],
     sel: &'a CfSelection,
     ips: &'a [Ipv4Addr],
-) -> impl Iterator<Item = (Cow<'a, Node>, Option<(u8, &'a str)>)> + 'a {
+) -> impl Iterator<Item = (Cow<'a, Node>, Option<(usize, &'a str)>)> + 'a {
     let originals = nodes.iter().map(|n| (Cow::Borrowed(n), None));
     let original_names: std::collections::HashSet<_> =
         nodes.iter().filter(|_| !ips.is_empty()).map(|n| n.name.as_str()).collect();
     let copies = nodes
         .iter()
         .filter(|n| !ips.is_empty() && sel.is_cf(n))
-        .flat_map(move |n| ips.iter().enumerate().map(move |(i, ip)| (n, i, ip)))
+        .flat_map(move |n| (1usize..).zip(ips).map(move |(i, ip)| (n, i, ip)))
         .map(move |(n, i, ip)| {
             let mut c = n.clone();
-            c.name = format!("{}-优选{}", n.name, i + 1);
+            c.name = format!("{}-优选{}", n.name, i);
             // Distinct bases/indices produce distinct copy tags, but a subscription
             // can already contain the generated name (including numbered variants).
             if original_names.contains(c.name.as_str()) {
@@ -467,12 +482,22 @@ pub fn iter_expanded<'a>(
                     host.get_or_insert_with(|| n.server.clone());
                 }
             }
-            (Cow::Owned(c), Some(((i + 1) as u8, n.name.as_str())))
+            (Cow::Owned(c), Some((i, n.name.as_str())))
         });
     originals.chain(copies)
 }
 
-/// Collects the original and optimized nodes with their copy metadata.
+/// Yields the original and optimized nodes with their 1-based `u8` copy metadata (capped at 255 copies per node).
+pub fn iter_expanded<'a>(
+    nodes: &'a [Node],
+    sel: &'a CfSelection,
+    ips: &'a [Ipv4Addr],
+) -> impl Iterator<Item = (Cow<'a, Node>, Option<(u8, &'a str)>)> + 'a {
+    let capped = &ips[..ips.len().min(usize::from(u8::MAX))];
+    iter_expanded_all(nodes, sel, capped).map(|(node, copy)| (node, copy.map(|(index, base)| (index as u8, base))))
+}
+
+/// Collects the original and optimized nodes with their copy metadata (capped at 255 copies per node).
 pub fn expand_indexed(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<(Node, Option<(u8, String)>)> {
     iter_expanded(nodes, sel, ips)
         .map(|(node, copy)| (node.into_owned(), copy.map(|(index, base)| (index, base.to_owned()))))
@@ -480,12 +505,13 @@ pub fn expand_indexed(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Ve
 }
 
 pub fn expand(nodes: &[Node], sel: &CfSelection, ips: &[Ipv4Addr]) -> Vec<Node> {
-    iter_expanded(nodes, sel, ips).map(|(n, _)| n.into_owned()).collect()
+    iter_expanded_all(nodes, sel, ips).map(|(n, _)| n.into_owned()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{rngs::StdRng, SeedableRng};
 
     /// 取消测速: a flag that is already set makes the whole test a no-op — every worker drops its
     /// IP before connecting, so this neither touches the network nor waits for a timeout.
@@ -514,6 +540,68 @@ mod tests {
     }
 
     #[test]
+    fn v4_network_boundaries_and_invalid_public_fields() {
+        let all = Cidr4::parse(" 0.0.0.0/0 ").unwrap();
+        assert_eq!(all.size(), 1u64 << 32);
+        assert!(all.contains(Ipv4Addr::BROADCAST));
+        let host = Cidr4::parse("255.255.255.254/32").unwrap();
+        assert_eq!(host.size(), 1);
+        assert!(host.contains(Ipv4Addr::new(255, 255, 255, 254)));
+        assert!(!host.contains(Ipv4Addr::BROADCAST));
+        for bad in ["192.0.2.0/+24", "192.0.2.0/-1", "192.0.2.0/", "192.0.2.0", "::/0", "2001:db8::1/128"] {
+            assert!(Cidr4::parse(bad).is_none(), "{bad}");
+        }
+        let invalid = [Cidr4 { base: 0, prefix: 33 }, Cidr4 { base: u32::MAX, prefix: 1 }];
+        for range in invalid {
+            assert_eq!(range.size(), 0);
+            assert!(!range.contains(Ipv4Addr::BROADCAST));
+        }
+        assert!(sample_ips(&invalid, 1, &mut StdRng::seed_from_u64(1)).is_empty());
+    }
+
+    #[test]
+    fn sampling_counts_only_distinct_usable_hosts() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut ranges = vec![Cidr4::parse("192.0.2.0/32").unwrap(); 1000];
+        ranges.extend(parse_ranges("192.0.2.255/32\n192.0.2.2/31\n192.0.2.0/30\n192.0.2.0/30").unwrap());
+        assert!(sample_ips(&ranges, 0, &mut rng).is_empty());
+        assert!(sample_ips(&ranges[..1001], usize::MAX, &mut rng).is_empty());
+        let mut ips = sample_ips(&ranges, 3, &mut rng);
+        ips.sort_unstable();
+        assert_eq!(ips, [1, 2, 3].map(|n| Ipv4Addr::new(192, 0, 2, n)));
+        let ranges = parse_ranges("255.255.255.254/31\n192.0.2.0/23\n192.0.2.1/32").unwrap();
+        let ips = sample_ips(&ranges, usize::MAX, &mut rng);
+        assert_eq!(ips.len(), 2 * 254 + 1);
+        assert_eq!(ips.iter().collect::<std::collections::HashSet<_>>().len(), ips.len());
+        assert!(ips.contains(&Ipv4Addr::new(255, 255, 255, 254)));
+        assert!(ips.iter().all(|ip| in_ranges(*ip, &ranges) && !matches!(ip.octets()[3], 0 | 255)));
+        let full = parse_ranges("0.0.0.0/0\n0.0.0.0/0").unwrap();
+        assert_eq!(sample_ips(&full, 10, &mut rng).len(), 10);
+    }
+
+    #[test]
+    fn sampling_matches_enumeration_for_every_subnet_of_a_slash_24() {
+        let mut rng = StdRng::seed_from_u64(7);
+        let start = u32::from(Ipv4Addr::new(192, 0, 2, 0));
+        for prefix in 24..=32 {
+            let size = 1u32 << (32 - prefix);
+            for base in (start..start + 256).step_by(size as usize) {
+                let expected: Vec<_> =
+                    (base..base + size).map(Ipv4Addr::from).filter(|ip| !matches!(ip.octets()[3], 0 | 255)).collect();
+                let mut ips = sample_ips(&[Cidr4 { base, prefix }], usize::MAX, &mut rng);
+                ips.sort_unstable();
+                assert_eq!(ips, expected, "{base}/{prefix}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_work_does_not_spawn_workers() {
+        let options = SpeedtestOptions { samples: 0, concurrency: usize::MAX, ..Default::default() };
+        assert!(speedtest(&[], &options).is_empty());
+    }
+
+    #[test]
     fn sampling_empty_or_smaller_ranges_is_bounded() {
         let mut rng = rand::thread_rng();
         assert!(sample_ips(&[], 1, &mut rng).is_empty());
@@ -521,15 +609,31 @@ mod tests {
         assert_eq!(sample_ips(&ranges, usize::MAX, &mut rng), [Ipv4Addr::LOCALHOST]);
     }
 
-    #[test]
-    fn copy_names_avoid_existing_tags() {
-        let mut base = crate::subscription::parse_link("trojan://sample-pw@test-host:443#demo").unwrap();
-        base.kind = NodeKind::Vless {
+    fn cf_node() -> Node {
+        let kind = NodeKind::Vless {
             uuid: "demo-id".into(),
             flow: None,
             security: VlessSecurity::Tls { sni: None, fingerprint: None, alpn: vec![], insecure: false },
             transport: Transport::Grpc { service_name: "demo".into() },
         };
+        Node { name: "demo".into(), server: "test-host".into(), port: 443, kind, source: String::new() }
+    }
+
+    #[test]
+    fn copy_metadata_never_wraps_to_zero() {
+        let ips: Vec<_> = (1..=256u32).map(Ipv4Addr::from).collect();
+        let nodes = [cf_node()];
+        let indexed = expand_indexed(&nodes, &CfSelection::Auto, &ips);
+        let indices: Vec<_> = indexed.iter().skip(1).map(|(_, meta)| meta.as_ref().unwrap().0).collect();
+        assert_eq!(indices, (1..=u8::MAX).collect::<Vec<_>>());
+        let expanded = expand(&nodes, &CfSelection::Auto, &ips);
+        assert_eq!(expanded.len(), 1 + 256);
+        assert_eq!(expanded.last().unwrap().name, "demo-优选256");
+    }
+
+    #[test]
+    fn copy_names_avoid_existing_tags() {
+        let base = cf_node();
         let mut nodes = vec![base.clone()];
         for name in ["demo-优选1", "demo-优选1 (2)"] {
             nodes.push(Node { name: name.into(), ..base.clone() });

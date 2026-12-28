@@ -38,7 +38,18 @@ pub const TAG_PROXY: &str = "proxy";
 pub const TAG_AUTO: &str = "auto";
 pub const TAG_DIRECT: &str = "direct";
 pub const TAG_ISP: &str = "isp-exit";
-const RESERVED: &[&str] = &[TAG_PROXY, TAG_AUTO, TAG_DIRECT, TAG_ISP, split_tunnel::DATA_TAG, cage::TAG_BLOCK, cage::TAG_PROBE, cage::TAG_PROBE_IN];
+const RESERVED: &[&str] = &[
+    TAG_PROXY,
+    TAG_AUTO,
+    TAG_DIRECT,
+    TAG_ISP,
+    "block",
+    "dns-out",
+    split_tunnel::DATA_TAG,
+    cage::TAG_BLOCK,
+    cage::TAG_PROBE,
+    cage::TAG_PROBE_IN,
+];
 
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
@@ -243,6 +254,12 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     let mut exit_node_ob: Option<Value> = None;
 
     for n in nodes {
+        // Group members are trimmed and Clash addresses a tag as one URL path segment.
+        // Never rename a node implicitly, as that could change which pin it satisfies.
+        if matches!(n.name.as_str(), "" | "." | "..") || n.name.trim() != n.name || n.name.contains(char::is_control) {
+            warnings.push("node with invalid name skipped".into());
+            continue;
+        }
         if RESERVED.contains(&n.name.as_str()) || cage::is_reserved_name(&n.name) {
             warnings.push(format!("node '{}': name is reserved, skipped", n.name));
             continue;
@@ -841,6 +858,9 @@ fn transport_json(ob: &mut Value, t: &Transport, pinned_host: Option<&str>) {
 }
 
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
+    if n.port == 0 && !matches!(&n.kind, NodeKind::Hysteria2 { server_ports, .. } if !server_ports.is_empty()) {
+        return Err(Error::Invalid("node requires a nonzero port".into()));
+    }
     let pin = if n.server.parse::<IpAddr>().is_ok() { None } else { opts.pinned_ips.get(&n.server.to_ascii_lowercase()) };
     if pin.is_none() && n.server.parse::<IpAddr>().is_err() {
         // Never let sing-box resolve a node name: its only option would be a resolver outside
@@ -988,5 +1008,247 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             }
             Ok(ob)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> GenOptions {
+        GenOptions::new(
+            CoreVersion::parse(crate::PINNED_SING_BOX_VERSION).unwrap(),
+            Secret::new("demo-pass ".repeat(4)),
+            "rules",
+        )
+    }
+
+    fn node(name: &str) -> Node {
+        Node {
+            name: name.into(),
+            server: "192.0.2.1".into(),
+            port: 443,
+            kind: NodeKind::Trojan { password: "alpha-pass".into(), tls: Tls::default(), transport: Transport::Tcp },
+            source: String::new(),
+        }
+    }
+
+    fn grouped(members: &[&str]) -> GenOptions {
+        let mut opts = options();
+        opts.routing = serde_json::from_value(json!({
+            "groups": [{
+                "id": "sample", "name": "sample-group", "type": "fallback",
+                "members": members, "failClosed": true
+            }],
+            "rules": [
+                {"id": "host", "kind": "domainSuffix", "value": "*.Demo.Test.", "action": "proxy", "group": "sample"},
+                {"id": "v4", "kind": "ipCidr", "value": "::ffff:192.0.2.7/120", "action": "proxy", "group": "sample"},
+                {"id": "v6", "kind": "ipCidr", "value": "2001:db8::7/64", "action": "proxy", "group": "sample"}
+            ]
+        }))
+        .unwrap();
+        opts
+    }
+
+    fn assert_references(config: &Value) {
+        let outbounds = config["outbounds"].as_array().unwrap();
+        let tags: HashSet<_> = outbounds.iter().map(|ob| ob["tag"].as_str().unwrap()).collect();
+        assert_eq!(tags.len(), outbounds.len());
+        assert!(tags.contains(config["route"]["final"].as_str().unwrap()));
+        for ob in outbounds {
+            if let Some(members) = ob["outbounds"].as_array() {
+                assert!(!members.is_empty());
+                assert!(members.iter().all(|m| m != TAG_DIRECT && tags.contains(m.as_str().unwrap())));
+                if let Some(default) = ob.get("default") {
+                    assert!(members.contains(default));
+                }
+            }
+            if let Some(detour) = ob["detour"].as_str() {
+                assert!(tags.contains(detour));
+            }
+        }
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        let dns: HashSet<_> = servers.iter().map(|s| s["tag"].as_str().unwrap()).collect();
+        assert_eq!(servers.len(), dns.len());
+        assert!(dns.contains(config["dns"]["final"].as_str().unwrap()));
+        for server in servers {
+            if let Some(detour) = server["detour"].as_str() {
+                assert!(tags.contains(detour));
+            }
+        }
+        for entry in servers.iter().chain(outbounds) {
+            if let Some(resolver) = entry["domain_resolver"]["server"].as_str() {
+                assert!(dns.contains(resolver));
+                assert_ne!(entry["tag"], resolver);
+            }
+        }
+        for rule in
+            config["route"]["rules"].as_array().unwrap().iter().chain(config["dns"]["rules"].as_array().unwrap())
+        {
+            if let Some(out) = rule["outbound"].as_str() {
+                assert!(tags.contains(out), "{rule}");
+            }
+            if let Some(server) = rule["server"].as_str() {
+                assert!(dns.contains(server), "{rule}");
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_strict_group_rejects_both_ip_passes_and_dns() {
+        for pin in [None, Some("old-node")] {
+            let mut opts = grouped(&["demo-node"]);
+            opts.routing.groups[0].manual_member = pin.map(String::from);
+            let original = opts.routing.clone();
+            let available = if pin.is_some() { "demo-node" } else { "other-node" };
+            let generated = generate(&[node(available)], &opts).unwrap();
+            assert_eq!(opts.routing, original);
+            assert!(generated.group_members.is_empty());
+            assert!(generated.warnings.iter().any(|w| w.contains("fail-closed")));
+            let config = generated.config;
+            assert_references(&config);
+            let routes = config["route"]["rules"].as_array().unwrap();
+            for cidr in ["192.0.2.0/24", "2001:db8::/64"] {
+                let hits: Vec<_> = routes.iter().filter(|r| r["ip_cidr"] == json!([cidr])).collect();
+                assert_eq!(hits.len(), 2);
+                assert!(hits.iter().all(|r| r["action"] == "reject" && r.get("outbound").is_none()));
+            }
+            assert!(routes.contains(&json!({"domain_suffix": ["demo.test"], "action": "reject"})));
+            let dns = config["dns"]["rules"].as_array().unwrap();
+            assert!(dns.contains(&json!({"domain_suffix": ["demo.test"], "action": "predefined", "rcode": "NXDOMAIN"})));
+            assert_eq!(config["route"]["final"], TAG_PROXY);
+        }
+    }
+
+    #[test]
+    fn invalid_or_unavailable_targets_do_not_fall_back_to_proxy() {
+        let nodes = [node("demo-node")];
+        let mut opts = grouped(&["other-node"]);
+        opts.routing.groups[0].fail_closed = false;
+        assert!(generate(&nodes, &opts).is_err());
+        for rule in &mut opts.routing.rules {
+            rule.enabled = false;
+        }
+        assert!(generate(&nodes, &opts).unwrap().group_members.is_empty());
+        opts.routing.groups[0].fail_closed = true;
+        opts.isp_exit = Some(IspExit {
+            enabled: true,
+            server: "test-host".into(),
+            entry_group: Some("sample".into()),
+            ..IspExit::default()
+        });
+        assert!(generate(&nodes, &opts).is_err());
+        opts.isp_exit.as_mut().unwrap().entry_group = Some("unknown".into());
+        assert!(generate(&nodes, &opts).is_err());
+        opts = grouped(&["demo-node"]);
+        assert!(generate(&[], &opts).is_err());
+        assert!(generate(&[node("group-sample")], &opts).is_err());
+        opts.routing.groups.clear();
+        assert!(generate(&nodes, &opts).is_err());
+    }
+
+    #[test]
+    fn no_auto_candidates_requires_a_manual_choice_and_keeps_strict_auto_blocked() {
+        let mut opts = grouped(&["demo-node"]);
+        opts.routing.groups[0].kind = rules::GroupKind::Auto;
+        let mut demo = node("demo-node");
+        demo.source = "sample-source".into();
+        if let NodeKind::Trojan { tls, .. } = &mut demo.kind {
+            tls.insecure = true;
+        }
+        opts.insecure_sources.insert(demo.source.clone());
+        opts.auto_sources.insert(demo.source.clone());
+        assert!(generate(std::slice::from_ref(&demo), &opts).is_err());
+        opts.manual_selection = Some(demo.name.clone());
+        let generated = generate(&[demo], &opts).unwrap();
+        assert_references(&generated.config);
+        assert!(generated.group_members.is_empty());
+        let outbounds = generated.config["outbounds"].as_array().unwrap();
+        assert!(outbounds.iter().all(|o| o["type"] != "urltest"));
+        let proxy = outbounds.iter().find(|o| o["tag"] == TAG_PROXY).unwrap();
+        assert_eq!(proxy["outbounds"], json!(["demo-node"]));
+        assert_eq!(proxy["default"], "demo-node");
+        assert!(generated.config["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"domain_suffix": ["demo.test"], "action": "reject"})));
+    }
+
+    #[test]
+    fn custom_dns_and_group_detours_reference_existing_servers_and_outbounds() {
+        let mut opts = grouped(&["demo-node", "old-node"]);
+        opts.remote_dns = "https://demo.test/query".into();
+        opts.cn_dns = "https://[2001:db8::1]:8443/query".into();
+        opts.routing.cn_direct = false;
+        opts.isp_exit = Some(IspExit {
+            enabled: true,
+            server: "test-host".into(),
+            entry_group: Some("sample".into()),
+            ..IspExit::default()
+        });
+        let generated = generate(&[node("demo-node")], &opts).unwrap();
+        assert_eq!(generated.group_members["sample"], ["demo-node"]);
+        let config = generated.config;
+        assert_references(&config);
+        assert_eq!(config["route"]["final"], TAG_ISP);
+        assert_eq!(config["route"]["rule_set"], json!([]));
+        let outbounds = config["outbounds"].as_array().unwrap();
+        assert!(outbounds.iter().any(|o| o["tag"] == TAG_ISP && o["detour"] == "group-sample"));
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        let server = |tag: &str| servers.iter().find(|s| s["tag"] == tag).unwrap();
+        assert_eq!(server(DNS_REMOTE)["domain_resolver"]["server"], DNS_REMOTE_BOOT);
+        assert_eq!(server(DNS_REMOTE_BOOT)["detour"], TAG_PROXY);
+        assert_eq!(server(DNS_REMOTE)["detour"], TAG_PROXY);
+        assert_eq!(server(DNS_CN)["server"], "2001:db8::1");
+        assert_eq!(server(DNS_CN)["server_port"], 8443);
+        assert!(server(DNS_CN).get("domain_resolver").is_none());
+    }
+
+    #[test]
+    fn strict_pin_is_the_only_member_and_special_tags_round_trip() {
+        let name = "demo / 节点?#";
+        let mut opts = grouped(&["other-node", name]);
+        opts.routing.groups[0].manual_member = Some(name.into());
+        opts.fakeip = false;
+        opts.ipv6 = false;
+        let generated = generate(&[node(name), node("other-node"), node(name)], &opts).unwrap();
+        assert_eq!(generated.node_tags, [name, "other-node"]);
+        assert_eq!(generated.group_members["sample"], [name]);
+        let config = generated.config;
+        assert_references(&config);
+        let group = config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "group-sample").unwrap();
+        assert_eq!(group["default"], name);
+        assert_eq!(group["outbounds"], json!([name]));
+        let routes = config["route"]["rules"].as_array().unwrap();
+        let reject_v6 = routes.iter().position(|r| r["ip_version"] == 6 && r["action"] == "reject").unwrap();
+        let first_user = routes.iter().position(|r| r["outbound"] == "group-sample").unwrap();
+        assert!(reject_v6 < first_user);
+        assert_eq!(routes.iter().filter(|r| r["outbound"] == "group-sample").count(), 5);
+        let dns = config["dns"]["rules"].as_array().unwrap();
+        assert!(dns.contains(&json!({"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"})));
+        assert!(dns.contains(&json!({"domain_suffix": ["demo.test"], "server": DNS_REMOTE})));
+    }
+
+    #[test]
+    fn reserved_and_unusable_tags_cannot_join_selectors() {
+        let mut nodes = ["proxy", "auto", "direct", "isp-exit", "block", "dns-out"].map(node).to_vec();
+        nodes.extend(["", " ", ".", "..", " demo-node ", "bad\nnode", "demo-node"].map(node));
+        nodes.push(Node { port: 0, ..node("bad-port") });
+        // Port hopping uses server_ports instead of the scalar port.
+        nodes.push(Node {
+            port: 0,
+            source: "sample-source".into(),
+            kind: serde_json::from_value(json!({
+                "protocol": "hysteria2", "password": "alpha-pass", "server_ports": ["1200:1202"]
+            }))
+            .unwrap(),
+            ..node("hop")
+        });
+        let generated = generate(&nodes, &options()).unwrap();
+        assert_eq!(generated.node_tags, ["demo-node", "hop"]);
+        let hop = &generated.config["outbounds"][1];
+        assert_eq!(hop["server_ports"], json!(["1200:1202"]));
+        assert!(hop.get("server_port").is_none());
+        assert_references(&generated.config);
     }
 }

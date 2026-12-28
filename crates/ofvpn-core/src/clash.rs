@@ -110,7 +110,11 @@ impl Connection {
     }
     /// Seconds since the connection started, 0 if `start` cannot be parsed.
     pub fn age_secs(&self, now: u64) -> u64 {
-        rfc3339_secs(&self.start).map_or(0, |t| now.saturating_sub(t.max(0) as u64))
+        match rfc3339_secs(&self.start) {
+            Some(t) if t < 0 => now.saturating_add(t.unsigned_abs()),
+            Some(t) => now.saturating_sub(t as u64),
+            None => 0,
+        }
     }
 }
 
@@ -132,8 +136,12 @@ impl<'de> Deserialize<'de> for Port {
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Port, E> {
                 Ok(Port(u16::try_from(v).unwrap_or(0)))
             }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Port, E> {
+                // serde_json also uses f64 for integers outside the u64/i64 range.
+                Ok(Port(0))
+            }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Port, E> {
-                Ok(Port(v.trim().parse().unwrap_or(0)))
+                Ok(Port(crate::node::parse_port(v.trim()).unwrap_or(0)))
             }
         }
         d.deserialize_any(V)
@@ -233,6 +241,9 @@ impl ClashClient {
         if !addr.ip().is_loopback() {
             return Err(Error::Invalid("clash api must be loopback".into()));
         }
+        if addr.port() == 0 {
+            return Err(Error::Invalid("clash api requires a nonzero port".into()));
+        }
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).redirects(0).build();
         Ok(ClashClient { base: format!("http://{addr}"), secret, agent })
     }
@@ -258,19 +269,19 @@ impl ClashClient {
             .ok()
             .filter(|r| r.status() == 200)
             .and_then(|r| r.into_json::<serde_json::Value>().ok())
-            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| !s.is_empty()))
+            .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()))
             .unwrap_or(false)
     }
 
     /// Currently selected member of a group (selector `proxy` or urltest `auto`).
     pub fn now(&self, group: &str) -> Result<Option<String>> {
-        let info: ProxyInfo = self.get(&format!("/proxies/{}", enc(group)))?.into_json()?;
+        let info: ProxyInfo = self.get(&format!("/proxies/{}", segment(group)?))?.into_json()?;
         Ok(info.now)
     }
 
     /// 查询策略组在内核中当前实际包含的成员列表（顺序与内核 selector 一致）。
     pub fn group_members(&self, group: &str) -> Result<Vec<String>> {
-        let info: ProxyInfo = self.get(&format!("/proxies/{}", enc(group)))?.into_json()?;
+        let info: ProxyInfo = self.get(&format!("/proxies/{}", segment(group)?))?.into_json()?;
         Ok(info.all)
     }
 
@@ -283,7 +294,7 @@ impl ClashClient {
     pub fn select(&self, group: &str, tag: &str) -> Result<()> {
         let resp = self
             .agent
-            .put(&format!("{}/proxies/{}", self.base, enc(group)))
+            .put(&format!("{}/proxies/{}", self.base, segment(group)?))
             .set("Authorization", &self.auth())
             .send_json(serde_json::json!({ "name": tag }));
         checked(resp)?;
@@ -292,7 +303,7 @@ impl ClashClient {
 
     /// Tests every member of a group; returns tag → delay ms (failed members are absent / 0).
     pub fn group_delay(&self, group: &str, url: &str, timeout_ms: u32) -> Result<HashMap<String, u32>> {
-        let path = format!("/group/{}/delay?url={}&timeout={timeout_ms}", enc(group), enc(url));
+        let path = format!("/group/{}/delay?url={}&timeout={timeout_ms}", segment(group)?, enc(url));
         Ok(self.get(&path)?.into_json()?)
     }
 
@@ -301,7 +312,7 @@ impl ClashClient {
     pub fn proxy_delay(&self, tag: &str, url: &str, timeout_ms: u32) -> Result<u32> {
         #[derive(serde::Deserialize)]
         struct D { delay: u32 }
-        let path = format!("/proxies/{}/delay?url={}&timeout={timeout_ms}", enc(tag), enc(url));
+        let path = format!("/proxies/{}/delay?url={}&timeout={timeout_ms}", segment(tag)?, enc(url));
         Ok(self.get(&path)?.into_json::<D>()?.delay)
     }
 
@@ -331,7 +342,7 @@ impl ClashClient {
     pub fn close_connection(&self, id: &str) -> Result<()> {
         let resp = self
             .agent
-            .delete(&format!("{}/connections/{}", self.base, enc(id)))
+            .delete(&format!("{}/connections/{}", self.base, segment(id)?))
             .set("Authorization", &self.auth())
             .call();
         checked(resp)?;
@@ -378,6 +389,14 @@ fn enc(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
+fn segment(s: &str) -> Result<String> {
+    // URL parsing folds even percent-encoded dot segments into the parent path.
+    if s.trim().is_empty() || matches!(s, "." | "..") {
+        return Err(Error::Invalid("invalid clash path segment".into()));
+    }
+    Ok(enc(s))
+}
+
 // With redirects disabled ureq returns 3xx as Ok. A redirect did not carry out the
 // requested action. Successful PUT and DELETE requests may have no body (204).
 fn checked(response: std::result::Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
@@ -403,9 +422,27 @@ mod tests {
 
     // Closing with unread request bytes can reset the connection and discard the last chunk.
     fn accept_request(listener: &TcpListener) -> TcpStream {
-        let (conn, _) = listener.accept().unwrap();
+        read_request(listener).0
+    }
+
+    fn read_request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let conn = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "mock clash server timed out waiting for client");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("mock clash server accept failed: {e}"),
+            }
+        };
+        conn.set_nonblocking(false).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut reader = BufReader::new(conn);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
         let mut length = 0;
         for line in reader.by_ref().lines() {
             let line = line.unwrap();
@@ -418,8 +455,149 @@ mod tests {
                 }
             }
         }
-        reader.read_exact(&mut vec![0; length]).unwrap();
-        reader.into_inner()
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (reader.into_inner(), request.trim_end().to_owned(), body)
+    }
+
+    fn controller() -> (ClashClient, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            ClashClient::new(&listener.local_addr().unwrap().to_string(), Secret::new("alpha-pass".to_owned()))
+                .unwrap();
+        (client, listener)
+    }
+
+    #[test]
+    fn invalid_controller_addresses_and_path_segments_are_refused_locally() {
+        for addr in ["127.0.0.1:0", "[::1]:0", "192.0.2.1:9090", "[2001:db8::1]:9090"] {
+            assert!(ClashClient::new(addr, Secret::new("alpha-pass".to_owned())).is_err());
+        }
+        let client = ClashClient::new("[::1]:9090", Secret::new("alpha-pass".to_owned())).unwrap();
+        assert_eq!(client.base, "http://[::1]:9090");
+        let (client, listener) = controller();
+        for bad in ["", " ", ".", ".."] {
+            assert!(matches!(client.now(bad), Err(Error::Invalid(_))));
+            assert!(matches!(client.group_members(bad), Err(Error::Invalid(_))));
+            assert!(matches!(client.select(bad, "demo"), Err(Error::Invalid(_))));
+            assert!(matches!(client.group_delay(bad, "test", 1), Err(Error::Invalid(_))));
+            assert!(matches!(client.proxy_delay(bad, "test", 1), Err(Error::Invalid(_))));
+            assert!(matches!(client.close_connection(bad), Err(Error::Invalid(_))));
+        }
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    fn reply(listener: &TcpListener, status: &str, response: &str) -> (String, Vec<u8>) {
+        let (mut conn, request, body) = read_request(listener);
+        write!(conn, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())
+            .unwrap();
+        (request, body)
+    }
+
+    #[test]
+    fn names_are_single_path_segments_and_selection_uses_json() {
+        let (client, listener) = controller();
+        let server = std::thread::spawn(move || {
+            let name = "demo%20%2F%20%E8%8A%82%E7%82%B9%3F%23%25";
+            let query = "url=https%3A%2F%2Ftest%2Fok%3Fa%3D1%26b%3D2&timeout=42";
+            let (request, _) = reply(&listener, "200 OK", r#"{"now":"demo-node"}"#);
+            assert_eq!(request, format!("GET /proxies/{name} HTTP/1.1"));
+            let (request, _) = reply(&listener, "200 OK", r#"{"all":["demo-node"]}"#);
+            assert_eq!(request, format!("GET /proxies/{name} HTTP/1.1"));
+            let (request, body) = reply(&listener, "204 No Content", "");
+            assert_eq!(request, format!("PUT /proxies/{name} HTTP/1.1"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"name":"demo / 节点?#%"})
+            );
+            let (request, _) = reply(&listener, "200 OK", r#"{"demo-node":12}"#);
+            assert_eq!(request, format!("GET /group/{name}/delay?{query} HTTP/1.1"));
+            let (request, _) = reply(&listener, "200 OK", r#"{"delay":13}"#);
+            assert_eq!(request, format!("GET /proxies/{name}/delay?{query} HTTP/1.1"));
+            let (request, _) = reply(&listener, "204 No Content", "");
+            assert_eq!(request, "DELETE /connections/demo%2Fid HTTP/1.1");
+        });
+        let name = "demo / 节点?#%";
+        let url = "https://test/ok?a=1&b=2";
+        assert_eq!(client.now(name).unwrap().as_deref(), Some("demo-node"));
+        assert_eq!(client.group_members(name).unwrap(), ["demo-node"]);
+        client.select(name, name).unwrap();
+        assert_eq!(client.group_delay(name, url, 42).unwrap()["demo-node"], 12);
+        assert_eq!(client.proxy_delay(name, url, 42).unwrap(), 13);
+        client.close_connection("demo/id").unwrap();
+        server.join().unwrap();
+    }
+
+    fn with_response<T>(status: &str, body: &str, request: impl FnOnce(&ClashClient) -> T) -> T {
+        let (client, listener) = controller();
+        std::thread::scope(|scope| {
+            scope.spawn(|| reply(&listener, status, body));
+            request(&client)
+        })
+    }
+
+    #[test]
+    fn response_fields_and_http_failures_remain_distinct() {
+        assert!(!with_response("200 OK", r#"{"version":" "}"#, ClashClient::alive));
+        assert!(!with_response("200 OK", "{}", ClashClient::alive));
+        assert!(with_response("200 OK", r#"{"version":"demo"}"#, ClashClient::alive));
+        let history = r#"{"proxies":{"a":{},"b":{"history":[{"delay":10},{}]},"c":{"history":[{"delay":11}]}}}"#;
+        let delays = with_response("200 OK", history, ClashClient::last_delays).unwrap();
+        assert_eq!((delays["a"], delays["b"], delays["c"]), (0, 0, 11));
+        let delay = |client: &ClashClient| client.proxy_delay("demo", "test", 5);
+        for body in ["{}", r#"{"delay":-1}"#, r#"{"delay":4294967296}"#] {
+            assert!(with_response("200 OK", body, delay).is_err(), "{body}");
+        }
+        assert_eq!(with_response("200 OK", r#"{"delay":4294967295}"#, delay).unwrap(), u32::MAX);
+        assert!(with_response("200 OK", r#"{"demo":-1}"#, |c| c.group_delay("demo", "test", 5)).is_err());
+        assert!(with_response("200 OK", "{}", ClashClient::has_active_connections).is_err());
+        assert!(with_response("200 OK", "bad-json", ClashClient::connections).is_err());
+        for code in [404, 504, 500] {
+            let result = with_response(&format!("{code} Error"), r#"{"delay":1}"#, delay);
+            assert!(matches!(result, Err(Error::Http(e)) if e.contains(&code.to_string())));
+        }
+    }
+
+    #[test]
+    fn numeric_boundaries_do_not_wrap_or_discard_other_connections() {
+        for raw in ["-1", "65536", r#""-1""#, r#""+1""#, r#""65536""#, "18446744073709551616"] {
+            let json = format!(r#"{{"metadata":{{"destinationPort":{raw}}}}}"#);
+            let c: Connection = serde_json::from_str(&json).unwrap();
+            assert_eq!(c.metadata.destination_port, Port(0), "{raw}");
+        }
+        for raw in ["65535", r#"" 65535 ""#] {
+            assert_eq!(serde_json::from_str::<Port>(raw).unwrap(), Port(u16::MAX));
+        }
+        let c: Connection = serde_json::from_str("{}").unwrap();
+        assert_eq!((c.upload, c.download, c.metadata.destination_port), (0, 0, Port(0)));
+        for raw in [r#"{"upload":-1}"#, r#"{"download":18446744073709551616}"#] {
+            assert!(serde_json::from_str::<Connection>(raw).is_err());
+        }
+        let c = Connection { start: "1969-12-31T23:59:59Z".into(), ..Connection::default() };
+        assert_eq!(c.age_secs(0), 1);
+        assert_eq!(c.age_secs(u64::MAX), u64::MAX);
+        let future = Connection { start: "1970-01-01T00:00:01Z".into(), ..Connection::default() };
+        assert_eq!(future.age_secs(0), 0);
+    }
+
+    #[test]
+    fn traffic_skips_invalid_samples_without_wrapping() {
+        let body = concat!(
+            "{\"up\":-1,\"down\":0}\n",
+            "{\"up\":1}\n",
+            "{\"up\":18446744073709551616,\"down\":1}\n",
+            "{\"up\":18446744073709551615,\"down\":2}\n"
+        );
+        let mut samples = Vec::new();
+        with_response("200 OK", body, |client| {
+            client.stream_traffic(|t| {
+                samples.push(t);
+                true
+            })
+        })
+        .unwrap();
+        assert_eq!(samples, [Traffic { up: u64::MAX, down: 2 }]);
     }
 
     #[test]
