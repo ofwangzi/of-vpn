@@ -6,7 +6,18 @@
 //!   unless run as root; useful for protocol/validation testing).
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+        .cloned()
+}
+
+fn required(args: &[String], name: &str) -> String {
+    arg(args, name).unwrap_or_else(|| {
+        eprintln!("error: {name} required");
+        std::process::exit(2);
+    })
 }
 
 #[cfg(windows)]
@@ -14,7 +25,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let r = match args.get(1).map(String::as_str) {
         Some("install") => {
-            let sid = arg(&args, "--user-sid").expect("--user-sid required");
+            let sid = required(&args, "--user-sid");
             ofvpn_service::winsvc::install(&sid)
         }
         Some("migrate") => ofvpn_service::winsvc::migrate(),
@@ -39,7 +50,7 @@ fn main() {
         eprintln!("ofvpn-service is a Windows service; on this OS only `dev` mode exists:\n  ofvpn-service dev --socket <path> --sing-box <bin> --work <dir> --rules <dir> [--sha256 <hex>]");
         std::process::exit(2);
     }
-    let req = |n: &str| arg(&args, n).unwrap_or_else(|| panic!("{n} required"));
+    let req = |n: &str| required(&args, n);
     let sup = Supervisor::new(SupervisorConfig {
         singbox: req("--sing-box").into(),
         expected_sha256: arg(&args, "--sha256").unwrap_or_else(|| ofvpn_service::PINNED_EXE_SHA256.into()),
@@ -56,5 +67,31 @@ fn main() {
     if let Err(e) = ofvpn_service::server::serve_unix(std::path::Path::new(&sock), sup) {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_argument_values_are_usage_errors() {
+        let args = ["service", "dev", "--sing-box", "--work", "sample-a", "--socket"].map(String::from);
+        assert!(arg(&args, "--sing-box").is_none());
+        assert!(arg(&args, "--socket").is_none());
+        assert_eq!(required(&args, "--work"), "sample-a");
+
+        // Exercise the actual exit path in an isolated copy of this test process.
+        if std::env::var_os("OFVPN_TEST_MISSING_ARG").is_some() {
+            required(&args, "--user-sid");
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::missing_argument_values_are_usage_errors"])
+            .env("OFVPN_TEST_MISSING_ARG", "1")
+            .output()
+            .unwrap()
+            .status;
+        assert_eq!(status.code(), Some(2));
     }
 }

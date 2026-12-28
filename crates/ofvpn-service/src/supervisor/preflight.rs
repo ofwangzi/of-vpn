@@ -13,7 +13,7 @@ pub(super) fn run(
         return Err("cancelled".into());
     }
     let deadline = Instant::now() + timeout;
-    let mut child = cmd.stdin(Stdio::null()).spawn().map_err(|e| format!("sing-box preflight: {e}"))?;
+    let mut child = super::spawn_managed(cmd.stdin(Stdio::null())).map_err(|e| format!("sing-box preflight: {e}"))?;
     // Only the useful stream is piped. Drain it concurrently so a full pipe cannot stall
     // the child. Version needs the first line, check needs the final diagnostic.
     let stdout = child.stdout.take();
@@ -25,7 +25,7 @@ pub(super) fn run(
             out.by_ref().take(LIMIT as u64).read_to_end(&mut bytes)?;
             io::copy(&mut out, &mut io::sink())?;
         } else {
-            let mut err = stderr.expect("check pipes stderr");
+            let mut err = stderr.ok_or_else(|| io::Error::other("missing preflight output pipe"))?;
             while err.by_ref().take(LIMIT as u64).read_to_end(&mut bytes)? != 0 {
                 bytes.drain(..bytes.len().saturating_sub(LIMIT));
             }

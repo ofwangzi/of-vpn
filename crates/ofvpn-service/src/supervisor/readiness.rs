@@ -7,24 +7,35 @@ use std::time::{Duration, Instant};
 /// The pinned core opens its Clash listener in StartStateStarted. Its authenticated /version
 /// route answers an anonymous request with 401. No token leaves the service, even if a different
 /// process races the address. The UI independently authenticates when adopting the controller.
-fn answers(addr: SocketAddr, pid: u32) -> bool {
+fn answers(addr: SocketAddr, pid: u32, deadline: Instant) -> bool {
     if !addr.ip().is_loopback() {
         return false;
     }
-    let timeout = Duration::from_millis(200);
-    let Ok(mut conn) = TcpStream::connect_timeout(&addr, timeout) else { return false };
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(200));
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let Ok(mut conn) = TcpStream::connect_timeout(&addr, remaining()) else { return false };
     #[cfg(windows)]
     if !owns_listener(addr, pid) {
         return false;
     }
     #[cfg(not(windows))]
     let _ = pid;
+    if conn.set_write_timeout(Some(remaining())).is_err() || conn.write_all(b"GET /version HTTP/1.0\r\n\r\n").is_err() {
+        return false;
+    }
+    // A socket timeout is per read. Keep a single budget for a fragmented status line.
     let mut status = [0u8; 13];
-    conn.set_write_timeout(Some(timeout)).is_ok()
-        && conn.set_read_timeout(Some(timeout)).is_ok()
-        && conn.write_all(b"GET /version HTTP/1.0\r\n\r\n").is_ok()
-        && conn.read_exact(&mut status).is_ok()
-        && (&status == b"HTTP/1.0 401 " || &status == b"HTTP/1.1 401 ")
+    let mut read = 0;
+    while read < status.len() {
+        if conn.set_read_timeout(Some(remaining())).is_err() {
+            return false;
+        }
+        match conn.read(&mut status[read..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => read += n,
+        }
+    }
+    Instant::now() < deadline && (&status == b"HTTP/1.0 401 " || &status == b"HTTP/1.1 401 ")
 }
 
 pub(super) fn wait(child: &mut Child, addr: SocketAddr, cancelled: impl Fn() -> bool) -> Result<(), String> {
@@ -37,13 +48,19 @@ pub(super) fn wait(child: &mut Child, addr: SocketAddr, cancelled: impl Fn() -> 
         if let Some(status) = child.try_wait().map_err(|e| format!("{STARTUP_NOT_READY} {e}"))? {
             return Err(format!("{STARTUP_NOT_READY} process exited ({status})"));
         }
-        if answers(addr, child.id()) {
-            return Ok(());
-        }
         if Instant::now() >= deadline {
             return Err(format!("{STARTUP_NOT_READY} local controller timed out"));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if answers(addr, child.id(), deadline) {
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            if let Some(status) = child.try_wait().map_err(|e| format!("{STARTUP_NOT_READY} {e}"))? {
+                return Err(format!("{STARTUP_NOT_READY} process exited ({status})"));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -108,6 +125,24 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn partial_status_cannot_extend_a_readiness_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0; 25];
+            if conn.read_exact(&mut request).is_ok() {
+                std::thread::sleep(Duration::from_millis(130));
+                let _ = conn.write_all(b"HTTP/1.1 ");
+                std::thread::sleep(Duration::from_millis(130));
+                let _ = conn.write_all(b"401 ");
+            }
+        });
+        assert!(!answers(addr, std::process::id(), Instant::now() + Duration::from_secs(1)));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn protected_controller_answers_without_credentials() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -120,7 +155,7 @@ mod tests {
             assert_eq!(&request, b"GET /version HTTP/1.0\r\n\r\n");
             conn.write_all(b"HTTP/1.0 401 Unauthorized\r\n\r\n").unwrap();
         });
-        assert!(answers(addr, std::process::id()));
+        assert!(answers(addr, std::process::id(), Instant::now() + Duration::from_secs(1)));
         server.join().unwrap();
     }
 }

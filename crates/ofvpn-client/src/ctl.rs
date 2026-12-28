@@ -182,6 +182,18 @@ pub trait CoreBackend: Send + Sync + 'static {
     fn install(&self) -> Result<(), String>;
 }
 
+fn confirmed_stopped(reply: Result<Response, String>) -> bool {
+    matches!(reply, Ok(Response::Status(st)) if !st.running && !st.wanted && !st.protected)
+}
+
+fn start_protection_lost(status: &CoreStatus, tun: bool) -> Result<bool, String> {
+    if !status.running || !status.wanted {
+        return Err(status.last_error.clone().unwrap_or_else(|| "核心服务返回了意外结果".into()));
+    }
+    // Older services omit protected. Preserve Start compatibility and show the warning.
+    Ok(tun && !status.protected)
+}
+
 pub struct IpcBackend {
     pub install_dir: PathBuf,
 }
@@ -702,6 +714,11 @@ struct Inner {
 }
 
 impl Inner {
+    /// Results from blocking service calls belong to the connection that issued them.
+    fn same_connection(&self, epoch: u64, state: &str) -> bool {
+        self.gen == epoch && self.conn == state
+    }
+
     /// A new connection epoch invalidates measured delays and group state from the old tunnel.
     fn reset_group_runtime(&mut self) {
         self.node_delays.clear();
@@ -3259,8 +3276,7 @@ impl Ctl {
                     drop(g);
                 } else {
                     drop(g);
-                    let stopped = matches!(me.backend.call(&Request::Stop),
-                        Ok(Response::Status(st)) if !st.running && !st.wanted && !st.protected);
+                    let stopped = confirmed_stopped(me.backend.call(&Request::Stop));
                     let mut g = me.lock();
                     if g.gen != epoch || g.conn == "off" {
                         return;
@@ -3340,7 +3356,7 @@ impl Ctl {
         // instead of failing the connect.
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut previous_port = None;
-        let (clash, listen, built, target) = loop {
+        let (clash, listen, built, target, protection_lost) = loop {
             let first_attempt = previous_port.is_none();
             let port = Self::free_port(previous_port)?;
             previous_port = Some(port);
@@ -3412,16 +3428,18 @@ impl Ctl {
             if self.aborted(epoch) {
                 return Err("cancelled".into());
             }
-            match self.backend.call(&Request::Start {
+            let protection_lost = match self.backend.call(&Request::Start {
                 config: built.config.take(),
                 allow_lan: traffic.allow_lan,
                 bound_cages: built.bound_cages.clone(),
                 client_exe: std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()),
             })? {
-                Response::Status(CoreStatus { running: true, .. }) => {
+                Response::Status(st) => {
+                    let lost = start_protection_lost(&st, traffic.mode.tun())?;
                     let mut g = self.lock();
                     g.applied_fingerprint = None;
                     g.applied_reload_safety = None;
+                    lost
                 }
                 Response::Error { message } if first_attempt && message.starts_with(ipc::STARTUP_NOT_READY) => {
                     if self.aborted(epoch) {
@@ -3431,7 +3449,7 @@ impl Ctl {
                 }
                 Response::Error { message } => return Err(message),
                 _ => return Err("核心服务返回了意外结果".into()),
-            }
+            };
             // The service has accepted Start, so it may already have armed the kill switch. From
             // here an early exit must stop it again: the caller's failure path returns without a
             // Stop when the user pressed 断开 during this start (`conn == "off"`), and that used to
@@ -3462,7 +3480,7 @@ impl Ctl {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if alive {
-                break (clash, listen, built, target);
+                break (clash, listen, built, target, protection_lost);
             }
             if self.aborted(epoch) {
                 stop_now();
@@ -3522,6 +3540,7 @@ impl Ctl {
             g.pending_reload = false;
             g.deferred_reload_probe_errs = 0;
             g.applied = Some(traffic.clone());
+            g.protection_lost = protection_lost;
             g.applied_fingerprint = Some(fingerprint);
             g.applied_reload_safety = reload_safety;
             g.running_profile = if selection_applied && g.settings.selected == selected { profile } else { None };
@@ -3892,9 +3911,9 @@ impl Ctl {
         if self.lock().gen != epoch {
             return;
         }
-        let stopped = matches!(self.backend.call(&Request::Stop),
-            Ok(Response::Status(st)) if !st.running && !st.wanted && !st.protected);
+        let stopped = confirmed_stopped(self.backend.call(&Request::Stop));
         if stopped {
+            self.lock().protection_lost = false;
             self.restore_system_proxy();
         } else {
             let mut g = self.lock();
@@ -5365,14 +5384,13 @@ impl Ctl {
     /// Background: scheduled CF re-test and subscription refresh. Call once.
     /// Pings the service over the pipe and updates `service` ("ok" | "missing"); emits on change.
     pub fn probe_service(&self) {
+        let (epoch, state, applied) = {
+            let g = self.lock();
+            (g.gen, g.conn.clone(), g.applied.clone())
+        };
+        let connected = matches!(state.as_str(), "on" | "down");
         let ok = matches!(self.backend.call(&Request::Ping), Ok(Response::Pong { .. }));
         let new = if ok { "ok" } else { "missing" };
-        // While connected: is the layer-2 kill switch really armed? (service crashed and not yet
-        // restarted, or could not re-arm → warn; never silently)
-        let (connected, applied) = {
-            let g = self.lock();
-            (matches!(g.conn.as_str(), "on" | "down"), g.applied.clone())
-        };
         // System proxy only: no kill switch exists, so it cannot be "lost". Unknown (not yet
         // applied) counts as TUN: warn rather than stay silent.
         let tun_expected = applied.as_ref().is_none_or(|a| a.mode.tun());
@@ -5382,23 +5400,21 @@ impl Ctl {
                 Ok(Response::Status(st)) => !st.wanted || !st.protected,
                 _ => true,
             };
-        let (changed, became_lost, recovered) = {
-            let mut g = self.lock();
-            let c = g.service != new || g.protection_lost != lost;
-            let became = lost && !g.protection_lost;
-            let rec = !lost && g.protection_lost;
-            g.service = new.into();
-            g.protection_lost = lost;
-            (c, became, rec)
-        };
-        // drift guard: another program took the system proxy over while we are connected
         let drift = connected
             && applied.as_ref().is_some_and(|a| a.mode.system_proxy() && !self.sysproxy.is_applied(a.proxy_port));
-        let (drift_changed, new_drift) = {
+        let (changed, became_lost, recovered, new_drift) = {
             let mut g = self.lock();
-            let r = (g.proxy_drift != drift, drift && !g.proxy_drift);
+            if !g.same_connection(epoch, &state) {
+                return;
+            }
+            let changed = g.service != new || g.protection_lost != lost || g.proxy_drift != drift;
+            let became = lost && !g.protection_lost;
+            let recovered = connected && tun_expected && !lost && g.protection_lost;
+            let new_drift = drift && !g.proxy_drift;
+            g.service = new.into();
+            g.protection_lost = lost;
             g.proxy_drift = drift;
-            r
+            (changed, became, recovered, new_drift)
         };
         if new_drift {
             self.toast(
@@ -5407,7 +5423,6 @@ impl Ctl {
                 "warn",
             );
         }
-        let changed = changed || drift_changed;
         if became_lost {
             self.toast(
                 "断网保护已失效",
@@ -5427,6 +5442,13 @@ impl Ctl {
     /// Showing 未连接 in that state is wrong, and the user's next click would start a second core.
     /// Re-attaches to the clash_api of the core recorded in `settings.last_listen`.
     pub fn adopt_running_core(&self) {
+        let epoch = {
+            let g = self.lock();
+            if g.conn != "off" || g.clash.is_some() {
+                return;
+            }
+            g.gen
+        };
         // `running` matters: with `wanted` alone (core crashed, restart pending) `last_listen` may
         // still point at an orphaned core that the service no longer supervises — adopting it would
         // show 已连接 over a process nothing restarts.
@@ -5436,7 +5458,7 @@ impl Ctl {
         };
         if !st.running {
             let mut g = self.lock();
-            if g.conn == "off" {
+            if g.same_connection(epoch, "off") {
                 g.conn = "down".into();
                 g.applied = Some(g.settings.traffic.clone());
                 g.protection_lost = !st.protected && g.settings.traffic.mode.tun();
@@ -5455,12 +5477,13 @@ impl Ctl {
         let clash = Arc::new(clash);
         let (gen, traffic) = {
             let mut g = self.lock();
-            if g.conn != "off" || g.clash.is_some() {
+            if !g.same_connection(epoch, "off") || g.clash.is_some() {
                 return;
             }
             // `protected` = the kill switch is really armed; without it the tunnel is up but the
             // "protection paused" state is the honest one (probe_service keeps checking).
-            g.conn = if st.protected || !g.settings.traffic.mode.tun() { "on" } else { "down" }.into();
+            g.protection_lost = !st.protected && g.settings.traffic.mode.tun();
+            g.conn = if g.protection_lost { "down" } else { "on" }.into();
             g.since = st.since.map(|s| s.saturating_mul(1000));
             g.clash = Some(clash.clone());
             let traffic = g.settings.traffic.clone();
@@ -5506,11 +5529,19 @@ impl Ctl {
                 // re-attach first: after adopting, `conn` is no longer "off" and the core must keep
                 // the system proxy it is serving
                 me.adopt_running_core();
-                if me.sysproxy.pending() && me.lock().conn == "off" {
-                    let core_up =
-                        matches!(me.backend.call(&Request::Status), Ok(Response::Status(st)) if st.wanted && st.running);
-                    if !core_up && me.lock().conn == "off" {
-                        me.restore_system_proxy();
+                if me.sysproxy.pending() {
+                    let epoch = {
+                        let g = me.lock();
+                        if g.conn != "off" {
+                            return;
+                        }
+                        g.gen
+                    };
+                    if confirmed_stopped(me.backend.call(&Request::Status)) {
+                        let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+                        if me.lock().same_connection(epoch, "off") {
+                            me.restore_system_proxy();
+                        }
                     }
                 }
             });
@@ -6202,5 +6233,47 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
 mod cages;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn start_reports_protection_separately_from_readiness() {
+        let mut st = CoreStatus { running: true, wanted: true, ..CoreStatus::default() };
+        assert!(!start_protection_lost(&st, false).unwrap());
+        assert!(start_protection_lost(&st, true).unwrap());
+        st.protected = true;
+        assert!(!start_protection_lost(&st, true).unwrap());
+        st.wanted = false;
+        assert!(start_protection_lost(&st, true).is_err());
+    }
+
+    #[test]
+    fn unknown_or_restarting_service_cannot_confirm_proxy_cleanup() {
+        assert!(!confirmed_stopped(Err("timeout".into())));
+        assert!(!confirmed_stopped(Ok(Response::Error { message: "busy".into() })));
+        for st in [
+            CoreStatus { wanted: true, ..Default::default() },
+            CoreStatus { protected: true, ..Default::default() },
+            CoreStatus { running: true, ..Default::default() },
+        ] {
+            assert!(!confirmed_stopped(Ok(Response::Status(st))));
+        }
+        assert!(confirmed_stopped(Ok(Response::Status(CoreStatus::default()))));
+    }
+
+    #[test]
+    fn delayed_probes_and_adoption_cannot_cross_a_disconnect() {
+        let mut g = Inner { conn: "on".into(), gen: 4, ..Default::default() };
+        assert!(g.same_connection(4, "on"));
+        g.conn = "connecting".into();
+        assert!(!g.same_connection(4, "on"));
+        g.gen += 1;
+        g.conn = "off".into();
+        assert!(!g.same_connection(4, "off"));
+        assert!(g.same_connection(5, "off"));
+    }
+}
+
 #[cfg(test)]
 mod tests;
