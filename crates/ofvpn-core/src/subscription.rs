@@ -248,7 +248,7 @@ pub fn dedupe_names(nodes: &mut [Node]) {
     let mut next: HashMap<String, u32> = HashMap::new();
     for n in nodes.iter_mut() {
         if n.name.trim().is_empty() {
-            n.name = format!("{}:{}", n.server, n.port);
+            n.name = n.endpoint();
         }
         if used.contains(&n.name) {
             // A subscription may already contain the "A (2)" form, so counting occurrences of the
@@ -287,6 +287,17 @@ mod dedupe_tests {
             },
             source: String::new(),
         }
+    }
+
+    #[test]
+    fn url_endpoints_decode_once_and_bracket_ipv6_names() {
+        let r = parse_subscription("trojan://sample-pw@[::1]:443\nhy2://sample-pw@test%2Dhost:80").unwrap();
+        assert_eq!(r.nodes[0].server, "::1");
+        assert_eq!(r.nodes[0].name, "[::1]:443");
+        assert_eq!(r.nodes[1].server, "test-host");
+        assert!(parse_link("trojan://sample-pw@test-host:0").is_err());
+        assert!(parse_link("trojan://%20@test-host:443").is_err());
+        assert!(parse_link("trojan://sample-pw@test%20host:443").is_err());
     }
 
     #[test]
@@ -375,10 +386,10 @@ pub(crate) fn decode(s: &str) -> String {
 pub(crate) fn common(link: &str) -> Result<Common> {
     let u = Url::parse(link).map_err(|e| Error::Parse(format!("bad URL ({e})")))?;
     let host = u.host_str().ok_or_else(|| Error::Parse("missing host".into()))?;
-    let server = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    let port = u.port().ok_or_else(|| Error::Parse("missing port".into()))?;
+    let server = crate::node::parse_server(&decode(host))?;
+    let port = u.port().filter(|p| *p != 0).ok_or_else(|| Error::Parse("missing or zero port".into()))?;
     let user = decode(u.username());
-    if user.is_empty() {
+    if user.trim().is_empty() {
         return Err(Error::Parse("missing user id / password".into()));
     }
     let q = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
@@ -450,7 +461,7 @@ fn parse_vless(link: &str) -> Result<Node> {
     if flow.is_some() && !matches!(transport, Transport::Tcp) {
         return Err(Error::Unsupported("xtls-rprx-vision requires tcp".into()));
     }
-    validate_uuid(&c.user)?;
+    validate_uuid(&c.user, "vless")?;
     Ok(Node {
         name: c.name,
         server: c.server,
@@ -479,7 +490,7 @@ pub(crate) fn split_early_data(path: &str) -> (String, Option<u32>) {
     }
 }
 
-pub(crate) fn validate_uuid(s: &str) -> Result<()> {
+pub(crate) fn validate_uuid(s: &str, protocol: &str) -> Result<()> {
     let ok = s.len() == 36
         && s.chars()
             .enumerate()
@@ -487,7 +498,7 @@ pub(crate) fn validate_uuid(s: &str) -> Result<()> {
     if ok {
         Ok(())
     } else {
-        Err(Error::Parse("vless id is not a UUID".into()))
+        Err(Error::Parse(format!("{protocol} id is not a UUID")))
     }
 }
 

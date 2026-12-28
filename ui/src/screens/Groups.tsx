@@ -59,7 +59,7 @@ function GroupEditorFields({
             onChange={failClosed => setDraft({ ...draft, failClosed })} />
         </span>
       </Row>
-      <div className="mt-3 grid gap-3 md:grid-cols-2">
+      <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,250px),1fr))] gap-3">
         <div>
           <div className="mb-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('groups.pickMembers')}</div>
           <div className="scroll-thin max-h-[210px] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--surface)]/75 p-1.5">
@@ -119,7 +119,8 @@ export default function GroupsPanel() {
       manualMember: editing?.manualMember ?? null,
       failClosed: draft.failClosed,
     });
-    const next = [...groups.filter(g => g.id !== group.id), group];
+    // Home controls the first group. Editing a group must preserve its position.
+    const next = editing ? groups.map(g => g.id === group.id ? group : g) : [...groups, group];
     const err = validateRouting({ ...routing, groups: next });
     if (err) { setError(err); return; }
     setSaving(true);
@@ -141,7 +142,7 @@ export default function GroupsPanel() {
   };
   return (
     <>
-      <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.15fr)_minmax(320px,1fr)]' : ''}>
+      <div inert={saving} className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.15fr)_minmax(320px,1fr)]' : ''}>
         <div className="min-w-0">
       <Panel title={tr('groups.panelTitle')} right={
         <GlassBtn variant="accent" size="sm" data-testid="group-add" onClick={() => open(null)}>
@@ -157,7 +158,7 @@ export default function GroupsPanel() {
               return (
                 <Fragment key={g.id}>
                   <div className="flex flex-wrap items-center gap-2.5 border-t border-[var(--line)] py-2.5 first:border-t-0" data-testid={`group-row-${g.id}`}>
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-0 flex-[1_1_12rem]">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
                         <span className="tag">{g.type === 'fallback' ? tr('groups.kindFallback') : tr('groups.kindAuto')}</span>

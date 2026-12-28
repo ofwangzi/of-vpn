@@ -104,13 +104,19 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
   const out = isp ? tr('isp.title') : tr('rules.proxyOut');
 
   const commit = async (next: Routing, inDialog = false) => {
+    if (saving) return false;
     const e = validateRouting(next);
     if (e) {
       if (inDialog) setError(e);
       else toast({ title: e, tone: 'bad' });
       return false;
     }
-    return saveRouting(next);
+    setSaving(true);
+    try {
+      return await saveRouting(next);
+    } finally {
+      setSaving(false);
+    }
   };
   const save = async () => {
     if (!draft || saving) return;
@@ -120,12 +126,7 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
     const rule: UserRule = { id: draft.id ?? newId(), kind: draft.kind, value: n.value, action: draft.action, group: draft.group, enabled: old?.enabled ?? true, note: draft.note.trim() };
     const dup = rules.find(r => r.id !== rule.id && r.kind === rule.kind && r.value.toLowerCase() === rule.value.toLowerCase());
     if (dup) { setError(tr('rules.dupError')); return; }
-    setSaving(true);
-    try {
-      if (await commit({ ...routing, rules: upsert(rules, rule) }, true)) { setDraft(null); setError(null); }
-    } finally {
-      setSaving(false);
-    }
+    if (await commit({ ...routing, rules: upsert(rules, rule) }, true)) { setDraft(null); setError(null); }
   };
   const edit = (r: UserRule) => { setDraft({ id: r.id, kind: r.kind, value: r.value, action: r.action, group: r.group ?? null, note: r.note }); setError(null); };
 
@@ -134,7 +135,7 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
       {!embedded && <SubPageHeader title={tr('rules.title')} backLabel={tr('nav.network')} onBack={() => setPage('network')} />}
 
       {/* 用户规则前置到首屏，宽屏右侧内联编辑/检视，窄屏使用 Dialog */}
-      <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.25fr)_minmax(300px,0.9fr)]' : 'flex flex-col gap-[var(--sp-3)]'}>
+      <div inert={saving} className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.25fr)_minmax(300px,0.9fr)]' : 'flex flex-col gap-[var(--sp-3)]'}>
         <div className="flex min-w-0 flex-col gap-[var(--sp-3)]">
           <Panel title={tr('rules.panelTitle', { enabled: enabledCount, total: rules.length })} right={
             <GlassBtn variant="accent" size="sm" data-testid="rule-add" disabled={rules.length >= MAX_RULES} onClick={() => { setDraft({ ...EMPTY }); setError(null); }}>
@@ -153,7 +154,7 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
                       <span className="tnum w-5 shrink-0 text-right text-[length:var(--fs-caption)] text-[var(--muted)]">{i + 1}</span>
                       <span title={r.enabled ? tr('common.enabled') : tr('common.disabled')}><Check label="" ariaLabel={tr('rules.enableAria', { value: r.value })} checked={r.enabled} onChange={v => commit({ ...routing, rules: upsert(rules, { ...r, enabled: v }) })} /></span>
                       <span className="tag shrink-0">{kindLabel[r.kind]}</span>
-                      <span className={`tnum min-w-0 flex-1 truncate text-[length:var(--fs-body)] ${r.enabled ? '' : 'text-[var(--muted)] line-through'}`} title={r.value}>{r.value}</span>
+                      <span className={`tnum min-w-0 flex-[1_1_8rem] truncate text-[length:var(--fs-body)] ${r.enabled ? '' : 'text-[var(--muted)] line-through'}`} title={r.value}>{r.value}</span>
                       {!r.enabled && <span className="tag shrink-0">{tr('common.disabled')}</span>}
                       {r.note && <span className="max-w-[140px] shrink truncate text-[length:var(--fs-caption)] text-[var(--muted)]" title={r.note}>{r.note}</span>}
                       <span className="shrink-0 text-[length:var(--fs-caption)] font-semibold" style={{ color: r.enabled ? ACTION_TONE[r.action] : 'var(--muted)' }}>{r.group ? (routing.groups ?? []).find(g => g.id === r.group)?.name ?? tr('rules.groupFallback') : r.action === 'proxy' ? tr('rules.viaOut', { out }) : actionLabel[r.action]}</span>

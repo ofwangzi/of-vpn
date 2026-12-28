@@ -17,7 +17,7 @@ function Field({
   label: string; value: string; onChange: (v: string) => void; placeholder?: string; type?: string; tnum?: boolean; w?: string; inputMode?: HTMLAttributes<HTMLInputElement>['inputMode'];
 }) {
   return (
-    <label className={`flex flex-col gap-1.5 ${w}`}>
+    <label className={`flex min-w-0 flex-col gap-1.5 ${w}`}>
       <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{label}</span>
       <input
         type={type}

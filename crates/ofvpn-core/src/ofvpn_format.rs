@@ -29,22 +29,33 @@ pub fn is_ofvpn_subscription_body(body: &str) -> bool {
 /// kept in order. Used only for the own subscription.
 pub fn own_fetch_url(raw: &str) -> Option<String> {
     let mut u = Url::parse(raw).ok()?;
-    let kept: Vec<(String, String)> =
-        u.query_pairs().filter(|(k, _)| k != "fmt").map(|(k, v)| (k.into(), v.into())).collect();
-    {
-        let mut q = u.query_pairs_mut();
-        q.clear();
-        for (k, v) in &kept {
-            q.append_pair(k, v);
-        }
-        q.append_pair("fmt", "ofvpn");
-    }
+    // Only inspect keys. Re-encoding the entire query changes signed bytes
+    // (e.g. %20 to +) and adds '=' to bare flags.
+    let mut parts: Vec<_> = u
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|part| {
+            let key = part.split('=').next().unwrap_or_default();
+            !part.is_empty() && subscription::decode(key) != "fmt"
+        })
+        .collect();
+    parts.push("fmt=ofvpn");
+    u.set_query(Some(&parts.join("&")));
     Some(u.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_fmt_preserves_other_query_bytes() {
+        assert_eq!(
+            own_fetch_url("https://test-host/?flag&f%6dt=old&name=user%201&fmt=old&key=a%2bb#demo").unwrap(),
+            "https://test-host/?flag&name=user%201&key=a%2bb&fmt=ofvpn#demo"
+        );
+    }
 
     #[test]
     fn sets_fmt() {

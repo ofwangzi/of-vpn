@@ -306,7 +306,10 @@ function useStore() {
   const selectedId = st?.selected ?? null;
   const autoMode = selectedId == null;
   const activeKey = st?.active ?? st?.selected ?? '';
-  const cur = allNodes.find(n => n.id === activeKey || activeKey.startsWith(`${n.id}-优选`))
+  // Originals precede their optimized copies. Prefer the exact active tag
+  // before falling back to the base when a copy is no longer listed.
+  const cur = allNodes.find(n => n.id === activeKey)
+    ?? allNodes.find(n => activeKey.startsWith(`${n.id}-优选`))
     ?? allNodes.find(n => n.src === 'own')
     ?? null;
   const nodeId = cur?.id ?? '';
