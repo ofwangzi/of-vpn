@@ -1,0 +1,262 @@
+use super::*;
+use ofvpn_core::rules::{self, GroupKind, Routing, RuleAction};
+
+const CLASH: &str = r#"proxies:
+  - {name: hk-node-1, type: trojan, server: 192.0.2.1, port: 443, password: demo-pw}
+  - {name: hk-node-2, type: trojan, server: 192.0.2.2, port: 443, password: demo-pw}
+  - {name: sg-node, type: trojan, server: 192.0.2.3, port: 443, password: demo-pw}
+proxy-groups:
+  - {name: choice, type: select, proxies: [hk-node-1, hk-node-2, DIRECT]}
+  - {name: fastest, type: url-test, proxies: [choice, sg-node]}
+rules: [MATCH,DIRECT]
+dns: {enable: false}
+tun: {enable: false}
+"#;
+
+fn serve(ctl: &mut Ctl, body: &str) {
+    let body = body.to_string();
+    ctl.set_sub_fetcher(Arc::new(move |_, _| Ok(subscription::Fetched { body: body.clone(), userinfo: None })));
+}
+
+fn routing(ctl: &Ctl) -> Routing {
+    let routing = ctl.lock().settings.routing.clone();
+    assert_eq!(rules::validate(&routing).unwrap(), routing);
+    routing
+}
+
+fn add_manual_group(ctl: &Ctl) {
+    ctl.set_settings(&json!({"routing": {
+        "cnDirect": false, "rules": [],
+        "groups": [{"id":"manual", "name":"choice", "type":"fallback", "members":["hk-node-1"]}]
+    }}))
+    .unwrap();
+}
+
+#[test]
+fn refresh_keeps_only_this_sources_valid_pins_and_strict_settings() {
+    let dir = tmp("group-refresh");
+    let (mut ctl, _, _) = mk(&dir);
+    add_manual_group(&ctl);
+    let preview = ctl.preview(CLASH, false);
+    assert_eq!(preview.ignored, ["DNS", "tun", "分流规则"]);
+    assert_eq!(routing(&ctl).groups.len(), 1);
+    ctl.import(CLASH, false, None).unwrap();
+    let untouched = routing(&ctl);
+    assert_eq!(untouched.groups.len(), 3);
+    assert!(!untouched.cn_direct && untouched.rules.is_empty());
+    serve(&mut ctl, CLASH);
+    ctl.import("https://sub.test/feed", false, None).unwrap();
+    let id = ctl.state().sources[1].id.clone();
+    let mut before = routing(&ctl);
+    assert_eq!(before.groups.len(), 5);
+    assert_ne!(before.groups[1].id, before.groups[3].id);
+    let choice = before.groups[3].id.clone();
+    assert_eq!(before.groups[3].source_subscription.as_ref(), Some(&id));
+    assert_eq!(before.groups[3].members, ["hk-node-1 (2)", "hk-node-2 (2)"]);
+    assert_eq!(ctl.state().settings["routing"]["groups"][3]["sourceSubscription"], id);
+    let built = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(built.group_members[&choice], before.groups[3].members);
+    assert!(ofvpn_core::killswitch::audit(&built.config).is_empty());
+    before.groups[3].fail_closed = true;
+    ctl.set_settings(&json!({"routing": before})).unwrap();
+    ctl.select_group_member(&choice, "hk-node-2 (2)").unwrap();
+
+    let updated = CLASH
+        .replace("fastest", "new pool")
+        .replace("hk-node-1, hk-node-2, DIRECT", "sg-node, hk-node-2")
+        .replace("type: select", "type: fallback");
+    serve(&mut ctl, &updated);
+    ctl.refresh(Some(id.clone())).unwrap();
+    let after = routing(&ctl);
+    assert_eq!(&after.groups[..3], untouched.groups);
+    assert_eq!(after.groups.len(), 5);
+    assert_eq!(after.groups[3].id, choice);
+    assert_eq!(after.groups[3].members, ["sg-node (2)", "hk-node-2 (2)"]);
+    assert_eq!(after.groups[3].manual_member.as_deref(), Some("hk-node-2 (2)"));
+    assert!(after.groups[3].fail_closed);
+    assert_eq!(after.groups[4].name, "new pool");
+    assert_ne!(after.groups[4].id, before.groups[4].id);
+    assert_eq!(routing(&mk(&dir).0), after);
+    let persisted = std::fs::read_to_string(dir.join("cfg/settings.json")).unwrap();
+    assert!(!persisted.contains("demo-pw") && !persisted.contains("https://sub.test"));
+
+    serve(&mut ctl, "proxies: []");
+    assert!(ctl.refresh(Some(id.clone())).is_err());
+    assert_eq!(routing(&ctl), after);
+    let mut edited = after;
+    edited.groups[3].fail_closed = false;
+    ctl.set_settings(&json!({"routing": edited})).unwrap();
+    serve(&mut ctl, &updated.replace("sg-node, hk-node-2", "sg-node"));
+    ctl.refresh_background();
+    let refreshed = routing(&ctl);
+    assert_eq!(refreshed.groups[3].members, ["sg-node (2)"]);
+    assert_eq!(refreshed.groups[3].manual_member, None);
+    assert_eq!(&refreshed.groups[..3], untouched.groups);
+    ctl.remove_source(&id).unwrap();
+    assert_eq!(routing(&ctl), untouched);
+}
+
+#[test]
+fn duplicate_tags_survive_disable_delete_restart_and_inline_edits() {
+    let dir = tmp("group-duplicate-tags");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(CLASH, false, None).unwrap();
+    let sources = ctl.state().sources;
+    let (first, second) = (&sources[0].id, &sources[1].id);
+    let kept = routing(&ctl).groups[2..].to_vec();
+    ctl.set_source(first, &json!({"enabled": false})).unwrap();
+    let cfg = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(cfg.group_members.len(), 2);
+    assert_eq!(cfg.group_members[&kept[0].id], kept[0].members);
+    ctl.remove_source(first).unwrap();
+    let (ctl, _, _) = mk(&dir);
+    assert_eq!(routing(&ctl).groups, kept);
+    assert!(ctl.state().nodes.iter().all(|node| node.source_id == *second && node.id.ends_with(" (2)")));
+    ctl.select_group_member(&kept[0].id, "hk-node-1 (2)").unwrap();
+    let replacement = CLASH.replace("type: select", "type: load-balance");
+    ctl.set_source(second, &json!({"body": replacement})).unwrap();
+    let updated = routing(&ctl);
+    assert_eq!(updated.groups[0].kind, GroupKind::Auto);
+    assert_eq!(updated.groups[0].manual_member, None);
+    assert_eq!(updated.groups[0].members, kept[0].members);
+    assert!(ctl.set_source(second, &json!({"body":"proxies: []"})).is_err());
+    assert_eq!(routing(&ctl), updated);
+    ctl.set_source(second, &json!({"body":"trojan://demo-pw@demo.test:443#new"})).unwrap();
+    assert!(routing(&ctl).groups.is_empty());
+}
+
+#[test]
+fn clearing_self_sources_removes_only_owned_groups_and_repairs_references() {
+    let dir = tmp("group-clear");
+    let (mut ctl, _, _) = mk(&dir);
+    add_manual_group(&ctl);
+    ctl.import(CLASH, false, None).unwrap();
+    let remaining = routing(&ctl).groups;
+    serve(&mut ctl, CLASH);
+    ctl.import("https://alpha.test/feed", true, None).unwrap();
+    ctl.import("https://beta.test/feed", true, None).unwrap();
+    let mut table = routing(&ctl);
+    assert_eq!(table.groups.len(), 7);
+    let normal = table.groups[3].id.clone();
+    let strict = table.groups[5].id.clone();
+    table.groups[5].fail_closed = true;
+    table.rules = serde_json::from_value(json!([
+        {"id":"normal", "kind":"domain", "action":"proxy", "value":"app.test", "group":normal},
+        {"id":"strict", "kind":"domain", "action":"proxy", "value":"strict.test", "group":strict},
+        {"id":"other", "kind":"domain", "action":"proxy", "value":"other.test", "group":"manual"}
+    ]))
+    .unwrap();
+    ctl.set_settings(&json!({"routing":table})).unwrap();
+    ctl.lock().settings.isp.entry_group = Some(normal);
+    ctl.save_profile("demo", None).unwrap();
+    ctl.clear_subscription().unwrap();
+    let after = routing(&ctl);
+    assert_eq!(after.groups, remaining);
+    assert_eq!(after.rules[0].group, None);
+    assert_eq!(after.rules[0].action, RuleAction::Proxy);
+    assert_eq!(after.rules[1].group, None);
+    assert_eq!(after.rules[1].action, RuleAction::Reject);
+    assert_eq!(after.rules[2], table.rules[2]);
+    assert!(ctl.state().isp.entry_group.is_none());
+    assert_eq!(ctl.state().profiles[0].routing, after);
+    assert_eq!(routing(&mk(&dir).0), after);
+}
+
+#[test]
+fn manual_group_with_the_generated_id_is_never_overwritten() {
+    let dir = tmp("group-collision");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(CLASH, false, None).unwrap();
+    let id = ctl.state().sources[0].id.clone();
+    let mut table = routing(&ctl);
+    table.groups[0].source_subscription = None;
+    table.groups[0].name = "manual".into();
+    ctl.set_settings(&json!({"routing": table})).unwrap();
+    ctl.set_source(&id, &json!({"body":CLASH})).unwrap();
+    let merged = routing(&ctl);
+    assert_eq!(merged.groups[0], table.groups[0]);
+    assert_eq!(merged.groups.len(), 3);
+    assert_ne!(merged.groups[0].id, merged.groups[2].id);
+    ctl.set_source(&id, &json!({"body":CLASH})).unwrap();
+    assert_eq!(routing(&ctl), merged);
+    ctl.remove_source(&id).unwrap();
+    assert_eq!(routing(&ctl).groups, [table.groups[0].clone()]);
+}
+
+#[test]
+fn legacy_cache_aliases_and_new_literal_suffixes_cannot_steal_a_pinned_tag() {
+    let dir = tmp("group-legacy-cache");
+    let (ctl, _, _) = mk(&dir);
+    for id in ["sub-alpha", "sub-beta"] {
+        ctl.secrets.big.set(&key_body(id), &Secret::new("trojan://demo-pw@hk.test:443#hk-node-1")).unwrap();
+        ctl.lock().settings.upsert_source(SourceMeta { id: id.into(), origin: "inline".into(), ..Default::default() });
+    }
+    ctl.load_cached();
+    ctl.import(CLASH, false, None).unwrap();
+    let group = routing(&ctl).groups.remove(0);
+    let owner = group.source_subscription.as_deref().unwrap();
+    assert_eq!(group.members[0], "hk-node-1 (3)");
+    ctl.select_group_member(&group.id, &group.members[0]).unwrap();
+    let new_body = CLASH.replacen(
+        "proxies:\n",
+        "proxies:\n  - {name: 'hk-node-1 (3)', type: trojan, server: hk.test, port: 8443, password: demo-pw}\n",
+        1,
+    );
+    ctl.set_source(owner, &json!({"body": new_body})).unwrap();
+    let (ctl, _, _) = mk(&dir);
+    let refreshed = routing(&ctl).groups.remove(0);
+    assert_eq!(refreshed.members, group.members);
+    let pin = refreshed.manual_member.unwrap();
+    let g = ctl.lock();
+    let pinned = g.parsed[owner].iter().find(|n| n.name == pin).unwrap();
+    assert_eq!(pinned.server, "192.0.2.1");
+}
+
+#[test]
+fn backup_restore_reserves_missing_url_group_tags_until_url_replacement() {
+    let dir = tmp("group-backup");
+    let (mut ctl, _, _) = mk(&dir);
+    serve(&mut ctl, CLASH);
+    ctl.import("https://sub.test/feed", false, None).unwrap();
+    let id = ctl.state().sources[0].id.clone();
+    let before = routing(&ctl);
+    let path = ctl.export_backup(true).unwrap().path;
+    let (mut restored, _, _) = mk(&tmp("group-restored"));
+    restored.import_backup(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(routing(&restored), before);
+    assert!(restored.state().nodes.is_empty());
+    restored.import(CLASH, false, None).unwrap();
+    assert_eq!(routing(&restored).groups[2].members[0], "hk-node-1 (2)");
+    serve(&mut restored, &CLASH.replace("hk-node-1, hk-node-2, DIRECT", "sg-node"));
+    restored.set_source(&id, &json!({"url":"https://sub.test/new"})).unwrap();
+    let after = routing(&restored);
+    assert_eq!(after.groups[0].id, before.groups[0].id);
+    assert_eq!(after.groups[0].members, ["sg-node"]);
+    assert_eq!(after.groups[2].members[0], "hk-node-1 (2)");
+}
+
+#[test]
+fn existing_groups_keep_their_slots_when_a_subscription_fills_the_table() {
+    let (ctl, _, _) = mk(&tmp("group-capacity"));
+    let manual: Vec<_> = (1..rules::MAX_GROUPS)
+        .map(|i| {
+            json!({
+                "id": format!("manual-{i}"), "name":"manual", "type":"fallback", "members":["hk-node-1"]
+            })
+        })
+        .collect();
+    ctl.set_settings(&json!({"routing":{"groups":manual}})).unwrap();
+    let before = routing(&ctl);
+    ctl.import(CLASH, false, None).unwrap();
+    let table = routing(&ctl);
+    assert_eq!(table.groups.len(), rules::MAX_GROUPS);
+    assert_eq!(&table.groups[..manual.len()], before.groups);
+    let saved = table.groups.last().unwrap();
+    let reordered = CLASH.replace("choice", "temp").replace("fastest", "choice").replace("temp", "fastest");
+    ctl.set_source(saved.source_subscription.as_deref().unwrap(), &json!({"body":reordered})).unwrap();
+    let refreshed = routing(&ctl);
+    assert_eq!(refreshed.groups.last().unwrap().id, saved.id);
+    assert_eq!(refreshed.groups.last().unwrap().kind, GroupKind::Auto);
+    assert_eq!(&refreshed.groups[..manual.len()], before.groups);
+}

@@ -150,6 +150,8 @@ test('failClosed defaults off and preserves a removed pin until explicitly relea
     ...legacy, name: 'Work', members: ['backup'], manualMember: null, failClosed: false,
   });
   const strict = normalizePolicyGroup({ ...legacy, failClosed: true });
+  const imported = normalizePolicyGroup({ ...strict, sourceSubscription: 'sub-alpha' });
+  assert.equal(normalizePolicyGroup({ ...imported, failClosed: false }).sourceSubscription, 'sub-alpha');
   assert.equal(strict.failClosed, true);
   assert.equal(strict.manualMember, 'old');
   assert.equal(validateRouting({ cnDirect: true, groups: [strict], rules: [] }), null);

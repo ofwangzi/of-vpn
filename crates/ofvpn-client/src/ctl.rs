@@ -4,7 +4,7 @@
 //!
 //! Policy recap (docs/DESIGN.md "Third-party subscriptions"):
 //! * own source (`id == "own"`) first; fetched with `?fmt=ofvpn` (Hy2 SPKI pins);
-//! * third-party sources: share links or Clash/mihomo YAML only; nodes only (rules/DNS/scripts
+//! * third-party sources: share links or Clash/mihomo YAML only; nodes and groups (rules/DNS/scripts
 //!   ignored); not in auto unless opted in; insecure nodes skipped unless allowed per source and
 //!   then manual-only; no ISP exit / CF optimized IPs / upload;
 //! * secrets (source URLs / inline bodies, upload key, ISP password, clash secret) live in the
@@ -850,7 +850,7 @@ fn build_preview(fmt: Option<Format>, r: &ParseReport, is_url: bool) -> Preview 
             "rules" | "rule-providers" => "分流规则".to_string(),
             "dns" | "hosts" => "DNS".to_string(),
             "script" => "脚本".to_string(),
-            "proxy-groups" | "proxy-providers" => "策略组".to_string(),
+            "proxy-providers" => "代理提供者".to_string(),
             o => o.to_string(),
         })
         .collect::<BTreeSet<_>>()
@@ -954,13 +954,17 @@ impl Ctl {
 
     /// Re-parses cached bodies (no network) — startup and after settings changes.
     fn load_cached(&self) {
-        let metas = self.lock().settings.sources.clone();
+        let mut metas = self.lock().settings.sources.clone();
+        // Upgrade older caches whose names were previously deduplicated only for enabled sources.
+        metas.sort_by_key(|m| !m.enabled);
+        let mut used = HashSet::new();
         let mut parsed = BTreeMap::new();
         let mut masked = HashMap::new();
-        for m in &metas {
+        for m in &mut metas {
             if let Ok(Some(body)) = self.secrets.big.get(&key_body(&m.id)) {
                 if let Ok((_, mut r)) = subscription::parse_any(body.expose()) {
-                    r.nodes.iter_mut().for_each(|n| n.source = if m.is_own() { String::new() } else { m.id.clone() });
+                    // Cached settings already contain the user's group edits and pins.
+                    m.assign_tags(&mut r.nodes, &mut used);
                     parsed.insert(m.id.clone(), r.nodes);
                 }
             }
@@ -979,6 +983,11 @@ impl Ctl {
             .and_then(|s| serde_json::from_str(s.expose()).ok())
             .unwrap_or_default();
         let mut g = self.lock();
+        for meta in metas {
+            if let Some(source) = g.settings.source_mut(&meta.id) {
+                source.tag_aliases = meta.tag_aliases;
+            }
+        }
         g.parsed = parsed;
         g.masked = masked;
         g.pins = pins;
@@ -1858,7 +1867,12 @@ impl Ctl {
         }
         // Self sources are no longer a singleton: every import gets its own id, and the type
         // ("self"/"third") is stored on the source. Legacy `own` keeps its id for its URL/format.
-        let id = format!("s{}", hex::encode(rand::random::<[u8; 4]>()));
+        let id = loop {
+            let candidate = format!("s{}", hex::encode(rand::random::<[u8; 4]>()));
+            if self.lock().settings.source(&candidate).is_none() {
+                break candidate;
+            }
+        };
         let kind = if own { "self" } else { "third" };
         let (body, userinfo) = if is_url {
             let cached = {
@@ -1875,11 +1889,10 @@ impl Ctl {
         } else {
             (t.clone(), None)
         };
-        let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
+        let (fmt, r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("import skipped {}", r.skipped.len())));
         }
-        r.nodes.iter_mut().for_each(|n| n.source = if own { String::new() } else { id.clone() });
         let preview = build_preview(Some(fmt), &r, is_url);
         if is_url {
             self.secrets.small.set(&key_url(&id), &Secret::new(t.clone())).map_err(|e| ue(&e.to_string()))?;
@@ -1901,6 +1914,7 @@ impl Ctl {
                 .unwrap_or(default_name),
             origin: if is_url { "url".into() } else { "inline".into() },
             format: fmt_key(fmt).into(),
+            tag_aliases: BTreeMap::new(),
             enabled: true,
             // Self VPS sources join automatic selection by default; third-party stay manual.
             in_auto: own,
@@ -1914,15 +1928,8 @@ impl Ctl {
         };
         let settings = {
             let mut g = self.lock();
-            let keep = g.settings.source(&id).cloned();
-            let mut meta = meta;
-            if let Some(k) = keep {
-                meta.in_auto = k.in_auto;
-                meta.allow_insecure = k.allow_insecure;
-                meta.enabled = k.enabled;
-            }
             g.settings.upsert_source(meta);
-            g.parsed.insert(id.clone(), r.nodes);
+            g.install_subscription(&id, r);
             if is_url {
                 g.masked.insert(id.clone(), mask_url(&t));
             }
@@ -1965,11 +1972,10 @@ impl Ctl {
                 if sid == OWN {
                     self.reject_own_body(&f.body)?;
                 }
-                let (fmt, mut r) = subscription::parse_any(&f.body).map_err(|e| ue_sub(&e.to_string()))?;
+                let (fmt, r) = subscription::parse_any(&f.body).map_err(|e| ue_sub(&e.to_string()))?;
                 if r.nodes.is_empty() {
                     return Err(code("REFRESH_KEPT_OLD", "refresh produced no lines"));
                 }
-                r.nodes.iter_mut().for_each(|n| n.source = if self_hosted { String::new() } else { sid.clone() });
                 self.secrets.big.set(&key_body(&sid), &Secret::new(f.body)).map_err(|e| ue(&e.to_string()))?;
                 Ok((fmt, r, f.userinfo))
             });
@@ -1987,7 +1993,7 @@ impl Ctl {
                             m.userinfo = ui.or(m.userinfo.take());
                             m.last_error = None;
                         }
-                        g.parsed.insert(sid.clone(), r.nodes);
+                        g.install_subscription(&sid, r);
                         g.settings.clone()
                     };
                     self.save_settings(&settings);
@@ -2027,9 +2033,7 @@ impl Ctl {
         let _ = self.secrets.big.delete(&key_body(id));
         let settings = {
             let mut g = self.lock();
-            g.settings.sources.retain(|m| m.id != id);
-            g.parsed.remove(id);
-            g.masked.remove(id);
+            g.forget_subscription(id);
             g.settings.clone()
         };
         self.save_settings(&settings);
@@ -2100,11 +2104,10 @@ impl Ctl {
         if id == OWN {
             self.reject_own_body(&body)?;
         }
-        let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
+        let (fmt, r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("edit skipped {}", r.skipped.len())));
         }
-        r.nodes.iter_mut().for_each(|n| n.source = if own { String::new() } else { id.to_string() });
         let preview = build_preview(Some(fmt), &r, is_url);
         // commit only now
         if is_url {
@@ -2125,7 +2128,7 @@ impl Ctl {
                 m.userinfo = userinfo;
                 m.last_error = None;
             }
-            g.parsed.insert(id.to_string(), r.nodes);
+            g.install_subscription(id, r);
             if is_url {
                 g.masked.insert(id.to_string(), mask_url(&t));
             }
@@ -2688,10 +2691,8 @@ impl Ctl {
         }
         let settings = {
             let mut g = self.lock();
-            g.settings.sources.retain(|m| !m.is_own());
             for id in &ids {
-                g.parsed.remove(id);
-                g.masked.remove(id);
+                g.forget_subscription(id);
             }
             g.settings.clone()
         };
@@ -6202,5 +6203,6 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
 mod cages;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
+mod subscription_groups;
 #[cfg(test)]
 mod tests;

@@ -272,7 +272,9 @@ function mockPreview(text: string): Preview {
     }
     out.protos = [...m.entries()];
   };
-  const yamlTypes = (y: string) => y.split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
+  // Count proxy types only. A proxy group's type is not a skipped protocol.
+  const yamlTypes = (y: string) => (y.split(/^proxies:/m)[1] ?? '').split(/^[^\s-]/m, 1)[0]
+    .split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
   if (/^https:\/\/\S+$/.test(s)) {
     out.format = '订阅地址'; tally(yamlTypes(SAMPLE_INPUT.yaml)); out.ignored = ['分流规则']; out.suggestedName = '星河机场'; return out;
   }
