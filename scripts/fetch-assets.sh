@@ -4,6 +4,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 want="${1:-all}"
+# An unknown target used to match nothing and exit 0, so a typo silently skipped every download.
+case "$want" in
+  linux|windows|rules|all) ;;
+  *) echo "usage: scripts/fetch-assets.sh [linux|windows|rules|all] (got '$want')" >&2; exit 2 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  echo "usage: scripts/fetch-assets.sh [linux|windows|rules|all] (too many arguments)" >&2
+  exit 2
+fi
 mkdir -p bin assets/rules
 
 # windows-latest Git Bash checks text files out with CRLF (core.autocrlf) unless

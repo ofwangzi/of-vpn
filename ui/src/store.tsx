@@ -470,14 +470,18 @@ function useStore() {
     }
   }, [since]);
   const liveConn = conn === 'on' || conn === 'down';
+  // Resolve whether the backend accepted the close, so a paused snapshot only drops rows
+  // that were really closed (a failed close used to make the row vanish until refresh resumed).
   const closeConn = useCallback(async (id: string) => {
-    await call(api.closeConnection(id), trBase('err.closeConn'));
+    const ok = await callVoid(api.closeConnection(id), trBase('err.closeConn'));
     await loadConns();
-  }, [call, loadConns]);
+    return ok;
+  }, [callVoid, loadConns]);
   const closeAllConns = useCallback(async () => {
-    await call(api.closeAllConnections(), trBase('err.closeAllConns'));
+    const ok = await callVoid(api.closeAllConnections(), trBase('err.closeAllConns'));
     await loadConns();
-  }, [call, loadConns]);
+    return ok;
+  }, [callVoid, loadConns]);
 
   // ── service log (日志 page) ──
   // 轮询生命周期统一由挂载中的 Logs 页面控制，此处仅提供防乱序拉取方法，杜绝双重轮询
@@ -574,7 +578,7 @@ function useStore() {
     nodeTestFallback: st?.settings.nodeTestFallback ?? DEFAULT_NODE_TEST_FALLBACK, saveNodeTestFallback,
     uploadBase: st?.settings.uploadBase ?? '', saveUploadBase,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
-    stats, statsErr, loadStats, conns: liveConn && connsSession === since ? conns : [], connsErr: liveConn && connsSession === since ? connsErr : null, loadConns, closeConn, closeAllConns,
+    stats, statsErr, loadStats, conns: !liveConn ? [] : connsSession === since ? conns : null, connsErr: liveConn && connsSession === since ? connsErr : null, loadConns, closeConn, closeAllConns,
     logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, exportDiagnostics, logsAuto, setLogsAuto,
     profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
     saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
