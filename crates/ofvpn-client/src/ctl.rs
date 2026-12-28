@@ -3131,7 +3131,7 @@ impl Ctl {
         let bound_cages: Vec<String> =
             settings.cages.iter().filter(|c| c.enabled && c.process_bound).map(|c| c.id.clone()).collect();
         digest.update(serde_json::to_vec(&bound_cages).map_err(|e| e.to_string())?);
-        let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins).ok();
+        let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins, &bound_cages).ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
         Ok(BuiltConfig {

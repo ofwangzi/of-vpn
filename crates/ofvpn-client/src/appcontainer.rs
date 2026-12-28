@@ -13,6 +13,23 @@ use std::path::Path;
 #[cfg(windows)]
 const CAPABILITY_INTERNET_CLIENT: &str = "S-1-15-3-1";
 
+/// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`（0x800700B7）。
+#[cfg(any(windows, test))]
+const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+
+#[cfg(any(windows, test))]
+fn should_derive_existing_sid(hr: i32) -> bool {
+    hr == HRESULT_ERROR_ALREADY_EXISTS
+}
+
+#[cfg(any(windows, test))]
+fn validate_no_nul(s: &str, label: &str) -> Result<(), String> {
+    if s.contains('\0') {
+        return Err(format!("{label}包含非法空字符"));
+    }
+    Ok(())
+}
+
 /// 一个已经存在（或刚创建）的 AppContainer 身份。
 #[cfg(windows)]
 pub struct Container {
@@ -37,6 +54,7 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn ensure(name: &str) -> Result<Container, String> {
     use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
     use windows_sys::Win32::Security::PSID;
+    validate_no_nul(name, "AppContainer 名称")?;
     let profile = wide(name);
     let display = wide(name);
     let description = wide("ofVPN strict exit cage");
@@ -48,7 +66,11 @@ pub fn ensure(name: &str) -> Result<Container, String> {
     if hr == 0 && !sid.is_null() {
         return Ok(Container { sid });
     }
-    // 已存在（ERROR_ALREADY_EXISTS = 0x800700B7）：直接按名字推导同一个 SID。
+    if !should_derive_existing_sid(hr) {
+        return Err(format!("无法创建笼的 AppContainer 配置（0x{hr:08x}）"));
+    }
+    // 仅在配置已存在（ERROR_ALREADY_EXISTS = 0x800700B7）时按名字推导同一个 SID，
+    // 避免其它失败（如权限不足）误返回未创建配置的孤立 SID。
     let derived = unsafe { DeriveAppContainerSidFromAppContainerName(profile.as_ptr(), &mut sid) };
     if derived != 0 || sid.is_null() {
         return Err(format!("无法准备笼的 AppContainer 身份（0x{hr:08x} / 0x{derived:08x}）"));
@@ -75,7 +97,9 @@ pub fn grant_dir(dir: &Path, container: &Container, mask: u32) -> Result<(), Str
         TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
-    let path = wide(&dir.to_string_lossy());
+    let dir_str = dir.to_string_lossy();
+    validate_no_nul(&dir_str, "目录路径")?;
+    let path = wide(&dir_str);
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: path 以 NUL 结尾；sd / dacl 由 GetNamedSecurityInfoW 分配，下面释放。
@@ -202,7 +226,12 @@ pub fn spawn(container: &Container, program: &Path, args: &[String]) -> Result<u
         }
         return Err(format!("无法把进程放进 AppContainer（{e}）"));
     }
-    let application = wide(&program.to_string_lossy());
+    let program_str = program.to_string_lossy();
+    validate_no_nul(&program_str, "程序路径")?;
+    for arg in args {
+        validate_no_nul(arg, "启动参数")?;
+    }
+    let application = wide(&program_str);
     let mut command_line = wide(&command_line(program, args));
     // SAFETY: 纯数据结构，零值即"未设置"。
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -225,12 +254,13 @@ pub fn spawn(container: &Container, program: &Path, args: &[String]) -> Result<u
             &mut process,
         )
     };
+    let create_err = (created == 0).then(std::io::Error::last_os_error);
     unsafe {
         DeleteProcThreadAttributeList(list);
         LocalFree(cap_sid);
     }
-    if created == 0 {
-        return Err(format!("在笼里启动失败：{}", std::io::Error::last_os_error()));
+    if let Some(e) = create_err {
+        return Err(format!("在笼里启动失败：{e}"));
     }
     // SAFETY: 两个句柄由 CreateProcessW 返回，只关闭一次。
     unsafe {
@@ -246,7 +276,7 @@ pub fn spawn(_container: &Container, _program: &Path, _args: &[String]) -> Resul
 }
 
 /// `CreateProcessW` 的命令行：程序名在前，每个参数按 MS 规则加引号。
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn command_line(program: &Path, args: &[String]) -> String {
     let mut line = quote_arg(&program.to_string_lossy());
     for arg in args {
@@ -256,7 +286,7 @@ fn command_line(program: &Path, args: &[String]) -> String {
     line
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
@@ -292,16 +322,34 @@ fn quote_arg(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    use super::quote_arg;
+    use super::{command_line, quote_arg, should_derive_existing_sid, validate_no_nul, HRESULT_ERROR_ALREADY_EXISTS};
+    use std::path::Path;
 
-    #[cfg(windows)]
     #[test]
     fn arguments_with_spaces_and_quotes_survive_the_command_line() {
         assert_eq!(quote_arg("--no-first-run"), "--no-first-run");
+        assert_eq!(quote_arg(""), r#""""#);
         assert_eq!(quote_arg(r"C:\a b\c"), r#""C:\a b\c""#);
         // 结尾的反斜杠必须翻倍，否则会把收尾引号吃掉
         assert_eq!(quote_arg(r"C:\a b\"), r#""C:\a b\\""#);
         assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(
+            command_line(Path::new(r"C:\Program Files\chrome.exe"), &["--lang=en-US".into(), "a b".into()]),
+            r#""C:\Program Files\chrome.exe" --lang=en-US "a b""#
+        );
+    }
+
+    #[test]
+    fn derive_fallback_only_triggers_for_error_already_exists() {
+        assert!(should_derive_existing_sid(HRESULT_ERROR_ALREADY_EXISTS));
+        assert!(!should_derive_existing_sid(0));
+        assert!(!should_derive_existing_sid(0x8007_0005u32 as i32)); // E_ACCESSDENIED
+        assert!(!should_derive_existing_sid(0x8007_0057u32 as i32)); // E_INVALIDARG
+    }
+
+    #[test]
+    fn interior_nul_is_rejected() {
+        assert!(validate_no_nul("ofvpn.cage.claude", "name").is_ok());
+        assert!(validate_no_nul("bad\0arg", "arg").is_err());
     }
 }
