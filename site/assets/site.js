@@ -13,7 +13,7 @@
   }
   let lang;
   try { lang = localStorage.getItem('ofvpn-lang'); } catch (e) {}
-  if (!lang) lang = /^zh/i.test(navigator.language || '') ? 'zh' : 'en';
+  if (lang !== 'zh' && lang !== 'en') lang = /^zh/i.test(navigator.language || '') ? 'zh' : 'en';
   setLang(lang);
   document.querySelectorAll('[data-lang-toggle]').forEach(b => b.addEventListener('click', () => {
     lang = root.classList.contains('en') ? 'zh' : 'en'; setLang(lang, true);
@@ -28,21 +28,38 @@
   const sheet = document.querySelector('.sheet'), mb = document.querySelector('.menu-btn');
   if (sheet && mb) {
     const close = sheet.querySelector('.close');
-    const set = o => { sheet.classList.toggle('open', o); mb.setAttribute('aria-expanded', o); document.body.style.overflow = o ? 'hidden' : ''; if (o) (close || sheet).focus(); };
+    const bg = [...document.body.children].filter(el => el !== sheet && el.tagName !== 'SCRIPT');
+    const set = o => {
+      sheet.classList.toggle('open', o); mb.setAttribute('aria-expanded', o); document.body.style.overflow = o ? 'hidden' : '';
+      bg.forEach(el => { if (o) el.setAttribute('inert', ''); else el.removeAttribute('inert'); });
+      if (o) (close || sheet).focus();
+    };
     mb.addEventListener('click', () => set(true));
     close && close.addEventListener('click', () => { set(false); mb.focus(); });
     sheet.addEventListener('click', e => { if (e.target.closest('a')) set(false); });
-    addEventListener('keydown', e => { if (e.key === 'Escape' && sheet.classList.contains('open')) { set(false); mb.focus(); } });
+    addEventListener('keydown', e => {
+      if (!sheet.classList.contains('open')) return;
+      if (e.key === 'Escape') { set(false); mb.focus(); return; }
+      if (e.key !== 'Tab') return;
+      const f = [...sheet.querySelectorAll('a[href],button')].filter(el => el.offsetParent !== null);
+      if (!f.length) return;
+      const i = f.indexOf(document.activeElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); f[f.length - 1].focus(); }
+      else if (!e.shiftKey && (i === f.length - 1 || i < 0)) { e.preventDefault(); f[0].focus(); }
+    });
+    const wide = matchMedia('(min-width: 981px)');
+    const onWide = () => { if (wide.matches && sheet.classList.contains('open')) set(false); };
+    wide.addEventListener ? wide.addEventListener('change', onWide) : wide.addListener(onWide);
   }
 
   /* the browser demo of the app lives under demo/ on the project site */
   const onPages = /(^|\.)github\.io$/.test(location.hostname);
-  document.querySelectorAll('a[data-demo]').forEach(a => { a.href = onPages ? 'demo/' : 'https://ofwangzi.github.io/of-vpn/'; });
+  document.querySelectorAll('a[data-demo]').forEach(a => { a.href = onPages ? 'demo/' : 'https://ofwangzi.github.io/of-vpn/demo/'; });
 
   /* latest release, read from GitHub; links already point at releases/latest if this fails */
   const relEls = document.querySelectorAll('[data-release]');
   if (relEls.length) {
-    fetch('https://api.github.com/repos/' + REPO + '/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
+    fetch('https://api.github.com/repos/' + REPO + '/releases/latest', { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined })
       .then(r => r.ok ? r.json() : Promise.reject(r.status))
       .then(rel => {
         const exe = (rel.assets || []).find(a => /_x64-setup\.exe$/i.test(a.name));
@@ -100,7 +117,7 @@
     const srcs = ['CHANGELOG.md', 'https://raw.githubusercontent.com/' + REPO + '/main/CHANGELOG.md'];
     (function next(i) {
       if (i >= srcs.length) return;
-      fetch(srcs[i]).then(r => r.ok ? r.text() : Promise.reject()).then(t => {
+      fetch(srcs[i], { signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined }).then(r => r.ok ? r.text() : Promise.reject()).then(t => {
         const h = render(t); if (!h) return Promise.reject();
         log.innerHTML = h; document.querySelectorAll('[data-changelog-wait]').forEach(e => e.hidden = true);
       }).catch(() => next(i + 1));
