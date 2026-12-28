@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useId, useEffect, useRef, useState, type ReactNode } from 'react';
 import { StyleSwitch } from './fluent';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
@@ -420,6 +420,17 @@ export function ClipPrompt() {
 export function LinkPrompt() {
   const { linkOffer, acceptLink, dismissLink, toast, t, rCard, tr } = useApp();
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!linkOffer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || busy) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      void dismissLink();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [linkOffer, busy, dismissLink]);
   if (!linkOffer) return null;
   const go = async () => {
     if (busy) return;
@@ -438,7 +449,7 @@ export function LinkPrompt() {
     }
   };
   return (
-    <div className="pointer-events-auto mt-2" role="status" aria-live="polite" data-testid="link-prompt">
+    <div className="pointer-events-auto mt-2" role="status" aria-live="polite" aria-label={linkOffer.own ? tr('subs.linkOwn') : tr('subs.linkNormal')} data-testid="link-prompt">
       <Glass w={380} h="auto" r={rCard} tint="card">
         <div className="flex w-full items-center gap-3 px-1 py-0.5">
           <div className="min-w-0 flex-1">
@@ -460,13 +471,26 @@ export function LinkPrompt() {
 
 export function DnsFallbackPrompt() {
   const { dnsFallbackOffer, answerDnsFallback, t, rCard, tr } = useApp();
+  const titleId = useId();
+  const descId = useId();
+  useEffect(() => {
+    if (!dnsFallbackOffer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      void answerDnsFallback(false, false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [dnsFallbackOffer, answerDnsFallback]);
   if (!dnsFallbackOffer) return null;
   return (
-    <div className="pointer-events-auto mt-2" role="alertdialog" aria-live="assertive" data-testid="dns-fallback-prompt">
+    <div className="pointer-events-auto mt-2" role="alertdialog" aria-labelledby={titleId} aria-describedby={descId} aria-live="assertive" data-testid="dns-fallback-prompt">
       <Glass w={356} h="auto" r={rCard} tint="card">
         <div className="w-full px-1 py-1">
-          <div className="text-[length:var(--fs-caption)] font-semibold">{tr('subs.dnsFallbackTitle')}</div>
-          <div className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+          <div id={titleId} className="text-[length:var(--fs-caption)] font-semibold">{tr('subs.dnsFallbackTitle')}</div>
+          <div id={descId} className="mt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
             {tr('subs.dnsFallbackDesc', { hosts: dnsFallbackOffer.hosts })}
           </div>
           <div className="mt-2 flex items-center justify-end gap-2">

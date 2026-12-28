@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { useId, createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { tr } from '../i18n';
 import { useApp } from '../store';
@@ -355,16 +355,18 @@ export function Dialog({ title, description, onClose, children, footer, width = 
   scroll?: boolean;
 }) {
   const { win11, mode } = useApp();
+  const titleId = useId();
+  const descId = useId();
   const box = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const focusables = () => [...(box.current?.querySelectorAll<HTMLElement>(
-    'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])];
+    'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])];
   useEffect(() => {
     const token = Symbol('dialog');
     dialogStack.push(token);
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    (initialFocus?.current ?? focusables()[0])?.focus();
+    (initialFocus?.current ?? focusables()[0] ?? box.current)?.focus();
     const onKey = (e: KeyboardEvent | globalThis.KeyboardEvent) => {
       if (dialogStack[dialogStack.length - 1] !== token) return;
       if (e.key === 'Escape') {
@@ -403,14 +405,14 @@ export function Dialog({ title, description, onClose, children, footer, width = 
   const content = (
     <div className="absolute inset-0 z-50 flex items-center justify-center p-6">
       <div aria-hidden="true" className={`dialog-scrim absolute inset-0 ${scrimBg}`} onClick={scrimClose ? onClose : undefined} />
-      <div ref={box} role={role} aria-modal="true" aria-label={typeof title === 'string' ? title : tr('common.dialog')} data-testid={testid}
+      <div ref={box} tabIndex={-1} role={role} aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descId : undefined} data-testid={testid}
         onClick={e => e.stopPropagation()}
-        className="dialog-panel relative z-[1] flex max-h-full w-full min-w-0 flex-col rounded-[var(--r-modal)] border border-[var(--line2)] bg-[var(--elevated)]"
+        className="dialog-panel relative z-[1] flex max-h-full w-full min-w-0 flex-col rounded-[var(--r-modal)] border border-[var(--line2)] bg-[var(--elevated)] outline-none"
         style={{ maxWidth: width, boxShadow: 'var(--shadow)' }}>
         <div className="relative z-[1] flex shrink-0 items-start justify-between gap-[var(--sp-3)] px-[var(--sp-5)] pt-[var(--sp-4)]">
           <div className="min-w-0">
-            <h2 className="text-[length:var(--fs-callout)] font-semibold">{title}</h2>
-            {description && <p className="mt-[2px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{description}</p>}
+            <h2 id={titleId} className="text-[length:var(--fs-callout)] font-semibold">{title}</h2>
+            {description && <p id={descId} className="mt-[2px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{description}</p>}
           </div>
           <button type="button" onClick={onClose} aria-label={tr('common.close')}
             className={`grid h-7 w-7 shrink-0 cursor-pointer place-items-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${win11 ? 'rounded-[var(--r-ctrl-inner)]' : 'rounded-full'}`}>✕</button>

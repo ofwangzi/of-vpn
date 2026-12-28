@@ -45,6 +45,18 @@ async function checkSaveRace(prefix: string, edit: HTMLElement) {
 }
 
 async function run() {
+  const pageErrors: string[] = [];
+  frame.addEventListener('load', () => {
+    const win = frame.contentWindow;
+    if (!win) return;
+    const origErr = win.console.error.bind(win.console);
+    win.console.error = (...args: unknown[]) => {
+      pageErrors.push('console.error: ' + args.map(String).join(' '));
+      origErr(...args);
+    };
+    win.addEventListener('error', e => pageErrors.push('error: ' + (e.message || String(e.error))));
+    win.addEventListener('unhandledrejection', e => pageErrors.push('unhandledrejection: ' + String(e.reason)));
+  }, { once: true });
   frame.src = '/?view=main&freeze=1&lang=en&rt=1&mode=proxy&protlost=1&drift=1&dnsfall=1';
   await until(() => app()?.nodes.length, 'mock nodes');
   const doc = frame.contentDocument!;
@@ -70,8 +82,10 @@ async function run() {
   check(list.getAttribute('aria-label') === 'Quick Switch', 'tray quick switch list is named like its visible heading');
   check(active!.getBoundingClientRect().bottom <= byId('mini-bottom-nav').getBoundingClientRect().top, 'focused line stays above navigation');
 
+  check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, 'mini layout has zero horizontal overflow');
   for (const [width, tier] of [[680, 'standard'], [1040, 'wide']] as const) {
     await resize(width, tier);
+    check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, tier + ' layout has zero horizontal overflow');
     const quick = byId('quick-auto');
     check(quick.parentElement!.clientHeight >= quick.clientHeight, 'quick switch has room for its controls');
     check(quick.parentElement!.textContent!.includes(copy.name.slice(copy.city.length).trim()), 'Home includes the pinned optimized line');
@@ -121,6 +135,46 @@ async function run() {
   await checkSaveRace('group', row.querySelectorAll('button')[1]);
   check(app().routing.groups![0].id === first.id, 'group edits preserve the primary group');
 
+  // Clash imported policy-group origin badge & failClosed strict-pin toggle rendering
+  const srcSub = app().sources[0];
+  await app().saveRouting({
+    ...app().routing,
+    groups: [
+      ...app().routing.groups!,
+      { ...first, id: 'clash-media', name: 'Streaming', sourceSubscription: srcSub.id, failClosed: false },
+    ],
+  });
+  await until(() => byId('group-source-clash-media'), 'Clash group origin badge');
+  check(byId('group-source-clash-media').textContent!.includes(srcSub.name), 'Clash imported policy group displays subscription origin badge');
+  const clashRow = byId('group-row-clash-media');
+  clashRow.querySelectorAll('button')[1].click();
+  await until(() => byId('group-fail-closed'), 'failClosed strict-pin switch');
+  const failSwitch = byId('group-fail-closed').querySelector<HTMLButtonElement>('[role=switch]')!;
+  check(failSwitch && failSwitch.getAttribute('aria-checked') === 'false', 'failClosed strict-pin switch starts unchecked');
+  failSwitch.click();
+  await pause();
+  check(failSwitch.getAttribute('aria-checked') === 'true', 'failClosed strict-pin switch toggles aria-checked');
+  byId('group-save').click();
+  await until(() => !byId('group-form'), 'Clash group save');
+  check(app().routing.groups!.find(g => g.id === 'clash-media')?.failClosed === true, 'failClosed strict-pin persists after save');
+
+  // Dialog keyboard accessibility in 360px Mini mode (aria-labelledby, aria-describedby, focus move & Escape restoration)
+  await resize(360, 'mini');
+  const addGroupBtn = byId('group-add');
+  addGroupBtn.focus();
+  addGroupBtn.click();
+  await until(() => byId('group-dialog'), 'group modal dialog');
+  const dlg = byId('group-dialog');
+  const titleId = dlg.getAttribute('aria-labelledby');
+  const descId = dlg.getAttribute('aria-describedby');
+  check(dlg.getAttribute('role') === 'dialog' && dlg.getAttribute('aria-modal') === 'true', 'modal exposes dialog role and aria-modal');
+  check(Boolean(titleId && doc.getElementById(titleId)?.textContent?.trim()), 'modal aria-labelledby resolves to visible title');
+  check(Boolean(descId && doc.getElementById(descId)?.textContent?.trim()), 'modal aria-describedby resolves to description');
+  check(dlg.contains(doc.activeElement), 'modal moves initial focus inside dialog');
+  key(doc.activeElement as HTMLElement, 'Escape');
+  await until(() => !byId('group-dialog'), 'group modal closed on Escape');
+  check(doc.activeElement === addGroupBtn, 'modal Escape restores focus to trigger');
+
   await resize(360, 'mini');
   app().openSettings('network');
   await until(() => byId('traffic-mode'), 'settings');
@@ -160,6 +214,11 @@ async function run() {
   key(menu, 'Escape');
   await pause();
   check(doc.activeElement === trigger && !byId('node-copies-popover'), 'Escape returns focus to the trigger');
+
+  // Every rendered decorative canvas must remain hidden from assistive tech and keyboard focus
+  const canvases = [...doc.querySelectorAll('canvas')];
+  check(canvases.every(c => c.getAttribute('aria-hidden') === 'true' && c.tabIndex === -1), 'all rendered canvases are aria-hidden and non-focusable');
+  check(pageErrors.length === 0, 'zero console/page errors during E2E run' + (pageErrors.length ? ': ' + pageErrors.join(' | ') : ''));
 }
 
 run().catch(e => { checks.push([String(e.stack ?? e), false]); })
