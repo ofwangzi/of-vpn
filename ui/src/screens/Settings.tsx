@@ -90,6 +90,7 @@ function UpdateSectionRows() {
   const [checking, setChecking] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [skipping, setSkipping] = useState(false);
   const status = update?.status ?? 'idle';
   const busyCheck = checking || retrying || status === 'checking';
   const pct = update && update.totalBytes > 0
@@ -140,11 +141,18 @@ function UpdateSectionRows() {
         ) : status === 'ready' ? (
           <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
             {update?.latestVersion && (
-              <button type="button" data-testid="skip-update" onClick={() => {
+              <button type="button" data-testid="skip-update" disabled={skipping} onClick={() => void (async () => {
+                if (skipping) return;
                 const ver = update.latestVersion!;
-                skipUpdateVersion(ver);
-                toast({ title: tr('settings.skippedToast', { ver }), description: tr('settings.skippedToastDesc'), tone: 'ok' });
-              }} className="btn">{tr('settings.skipVersion')}</button>
+                setSkipping(true);
+                try {
+                  if (await skipUpdateVersion(ver)) {
+                    toast({ title: tr('settings.skippedToast', { ver }), description: tr('settings.skippedToastDesc'), tone: 'ok' });
+                  }
+                } finally {
+                  setSkipping(false);
+                }
+              })()} className="btn disabled:opacity-50">{tr('settings.skipVersion')}</button>
             )}
             <button type="button" data-testid="install-update" disabled={installing} onClick={() => void onInstall()} className="btn-accent disabled:opacity-50">
               {installing ? tr('settings.installing') : tr('settings.installAndRestart')}

@@ -162,10 +162,13 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
                         <IconBtn label={tr('common.moveUp')} testid="rule-up" disabled={i === 0} onClick={() => commit({ ...routing, rules: move(rules, i, -1) })}><IUp /></IconBtn>
                         <IconBtn label={tr('common.moveDown')} testid="rule-down" disabled={i === rules.length - 1} onClick={() => commit({ ...routing, rules: move(rules, i, 1) })}><IDown /></IconBtn>
                         <IconBtn label={tr('common.edit')} testid="rule-edit" onClick={() => edit(r)}>{tr('common.edit')}</IconBtn>
-                        <IconBtn label={tr('common.delete')} testid="rule-delete" onClick={() => void (async () => {
+                        <IconBtn label={tr('common.delete')} testid="rule-delete" disabled={saving} onClick={() => void (async () => {
+                          if (saving) return;
                           if (await askConfirm(tr('rules.deleteConfirm'), tr('common.delete'), { danger: true })) {
-                            if (draft?.id === r.id) { setDraft(null); setError(null); }
-                            commit({ ...routing, rules: remove(rules, r.id) });
+                            if (await commit({ ...routing, rules: remove(rules, r.id) }) && draft?.id === r.id) {
+                              setDraft(null);
+                              setError(null);
+                            }
                           }
                         })()}>{tr('common.delete')}</IconBtn>
                       </span>

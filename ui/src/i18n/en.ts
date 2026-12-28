@@ -1000,6 +1000,7 @@ export const en: Record<DictKey, string> = {
   'tray.quit': 'Quit',
   'tray.expandWindow': 'Expand window',
   'nav.miniNavLabel': 'Quick navigation',
+  'nav.mainNavLabel': 'Main navigation',
   'home.groupsTitle': 'Policy Groups',
   'home.groupsManage': 'Routing',
   'home.groupsEmpty': 'No policy groups yet. Create one in Routing → Policy Groups to organize exits by priority.',
