@@ -3,6 +3,7 @@ import { useApp } from '../store';
 import { StyleSwitch } from '../ui/fluent';
 import { SegmentedControl } from '../ui/kit';
 import { SubPageHeader } from '../ui/shared';
+import { isAtLogTail } from './logsModel';
 
 function levelOf(line: string): 'err' | 'warn' | 'info' {
   if (/\sERROR\s/.test(line)) return 'err';
@@ -20,7 +21,7 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   const [tab, setTab] = useState<'service' | 'app'>('service');
   const [q, setQ] = useState('');
   const box = useRef<HTMLDivElement | null>(null);
-  const follow = useRef(true);
+  const follow = useRef<Record<'service' | 'app', boolean>>({ service: true, app: true });
 
   // 组件挂载即拉取日志，解决嵌进「设置 → 高级」后一直卡在「读取中…」的问题
   useEffect(() => {
@@ -44,27 +45,28 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
 
   useEffect(() => {
     const el = box.current;
-    if (el && follow.current) el.scrollTop = el.scrollHeight;
+    if (el && follow.current[tab]) el.scrollTop = el.scrollHeight;
   }, [lines, tab]);
 
   const onScroll = () => {
     const el = box.current;
-    if (el) follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    if (el) follow.current[tab] = isAtLogTail(el.scrollHeight, el.scrollTop, el.clientHeight);
   };
 
   const body = curErr ? (
-    <div className="flex flex-col items-center gap-2 py-6 text-center" data-testid="logs-error">
+    <div role="alert" className="flex flex-col items-center gap-2 py-6 text-center" data-testid="logs-error">
       <span className="text-[length:var(--fs-caption)] text-[var(--bad)]">{curErr}</span>
       <button type="button" onClick={refresh} className="btn btn-sm">{tr('common.retry')}</button>
     </div>
   ) : !cur ? (
-    <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('common.reading')}</div>
+    <div role="status" className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('common.reading')}</div>
   ) : lines.length === 0 ? (
     <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="logs-empty">
       {q.trim() ? tr('logs.emptyMatch') : tab === 'service' ? tr('logs.emptyService') : tr('logs.emptyApp')}
     </div>
   ) : (
     <div ref={box} onScroll={onScroll} data-testid="logs-body" id="logs-panel" role="region" aria-label={tab === 'service' ? tr('logs.serviceRegionAria') : tr('logs.appRegionAria')}
+      aria-live="polite" aria-relevant="additions text"
       className="scroll-thin mono max-h-[min(46vh,360px)] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-[length:var(--fs-caption)] leading-[1.6] select-text">
       {cur.truncated && (
         <div className="mb-1 text-[var(--muted)]">{tr('logs.truncated', { path: cur.path })}</div>

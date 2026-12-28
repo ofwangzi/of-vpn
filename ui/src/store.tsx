@@ -6,6 +6,7 @@ import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trToast, type DictKey, type Locale } from './i18n';
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
+import { rollbackFailedOverride } from './storeModel';
 
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
@@ -358,22 +359,48 @@ function useStore() {
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
   const testNodes = useCallback((id?: string) => { call(api.testNodes(id), trBase('err.testNodes')); }, [call]);
   const cancelTest = useCallback(() => { call(api.cancelTest(), trBase('err.cancelTest')); }, [call]);
-  const setSettings = useCallback((p: Partial<Settings>) => { call(api.setSettings(p)); }, [call]);
-  const setThemeMode = useCallback((m: ThemeMode) => { setThemeOverride(m); setSettings({ theme: m }); }, [setSettings]);
-  const setThemeSchedule = useCallback((s: ThemeSchedule) => { setScheduleOverride(s); setSettings({ themeSchedule: s }); }, [setSettings]);
-  const setUiStyle = useCallback((s: UiStyle) => {
+  const setSettings = useCallback((p: Partial<Settings>) => callVoid(api.setSettings(p), trBase('err.saveSettings')), [callVoid]);
+  const setThemeMode = useCallback(async (m: ThemeMode) => {
+    setThemeOverride(m);
+    const ok = await setSettings({ theme: m });
+    if (!ok) setThemeOverride(cur => rollbackFailedOverride(cur, m, false));
+    return ok;
+  }, [setSettings]);
+  const setThemeSchedule = useCallback(async (s: ThemeSchedule) => {
+    setScheduleOverride(s);
+    const ok = await setSettings({ themeSchedule: s });
+    if (!ok) setScheduleOverride(cur => rollbackFailedOverride(cur, s, false));
+    return ok;
+  }, [setSettings]);
+  const setUiStyle = useCallback(async (s: UiStyle) => {
     if (typeof document !== 'undefined' && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       const el = document.documentElement;
       el.dataset.styleSwitching = 'true';
       window.setTimeout(() => { delete el.dataset.styleSwitching; }, 240);
     }
     setStyleOverride(s);
-    setSettings({ uiStyle: s });
+    const ok = await setSettings({ uiStyle: s });
+    if (!ok) setStyleOverride(cur => rollbackFailedOverride(cur, s, false));
+    return ok;
   }, [setSettings]);
-  const setLanguage = useCallback((m: LanguageMode) => {
+  const setLanguage = useCallback(async (m: LanguageMode) => {
+    let prevLang: string | null = null;
     setLangOverride(m);
-    try { localStorage.setItem('ofvpn.language', m); } catch { /* private mode */ }
-    setSettings({ language: m });
+    try {
+      prevLang = localStorage.getItem('ofvpn.language');
+      localStorage.setItem('ofvpn.language', m);
+    } catch { /* private mode */ }
+    const ok = await setSettings({ language: m });
+    if (!ok) {
+      setLangOverride(cur => rollbackFailedOverride(cur, m, false));
+      try {
+        if (localStorage.getItem('ofvpn.language') === m) {
+          if (prevLang !== null) localStorage.setItem('ofvpn.language', prevLang);
+          else localStorage.removeItem('ofvpn.language');
+        }
+      } catch { /* private mode */ }
+    }
+    return ok;
   }, [setSettings]);
   const setSyncSub = useCallback((v: boolean) => setSettings({ syncSub: v }), [setSettings]);
   const setWeekly = useCallback((v: boolean) => setSettings({ schedule: v ? 'weekly' : 'off' }), [setSettings]);

@@ -62,7 +62,7 @@ export default function Onboarding() {
   const rawStep = Number(q.get('step'));
   const initStep = Number.isInteger(rawStep) ? Math.min(3, Math.max(1, rawStep)) : 1;
   const [step, setStep] = useState(initStep);
-  const [input, setInput] = useState(demo ? 'https://sub.example.invalid/s/ofv_DEMO7K2mxQ4pTokenNotReal_9' : '');
+  const [input, setInput] = useState(demo ? 'https://sub.example.invalid/s/demo-sub' : '');
   const isUrl = /^https:\/\/\S+$/.test(input.trim());
   const [own, setOwn] = useState(false);
   const asOwn = own && isUrl;
