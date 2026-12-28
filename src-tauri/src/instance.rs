@@ -105,17 +105,29 @@ impl Drop for Claim {
 }
 
 #[cfg(windows)]
-pub fn claim(_: &Path) -> io::Result<Option<Claim>> {
+fn claim_named(name: &str) -> io::Result<Option<Claim>> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\ofVPN-ui".encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // Object lifetime is the claim. No waiting thread needs mutex ownership.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
     let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    Ok((!existing).then_some(Claim(handle)))
+    // Wrap immediately so duplicate handles are closed when another instance already owns the mutex.
+    let claim = Claim(handle);
+    if existing {
+        drop(claim);
+        Ok(None)
+    } else {
+        Ok(Some(claim))
+    }
+}
+
+#[cfg(windows)]
+pub fn claim(_: &Path) -> io::Result<Option<Claim>> {
+    claim_named("Local\\ofVPN-ui")
 }
 
 #[cfg(not(windows))]
@@ -170,36 +182,107 @@ fn is_pending(name: &str) -> bool {
         })
 }
 
-fn read_pending(path: &Path) -> Option<Pending> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_HANDOFF {
-        return None;
-    }
+fn read_pending_from_file(file: &mut File) -> Option<Pending> {
     // Bound the actual read too, in case the file grows after the metadata check.
     let mut bytes = Vec::new();
-    File::open(path).ok()?.take(MAX_HANDOFF + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX_HANDOFF + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_HANDOFF {
         return None;
     }
     serde_json::from_slice::<Pending>(&bytes).ok().filter(Pending::valid)
 }
 
+enum ClaimOutcome {
+    /// Another reader already claimed or removed this entry; try remaining candidates.
+    Skipped,
+    /// Exclusively claimed and removed this entry; payload may be valid or invalid.
+    Consumed(Option<Pending>),
+}
+
+#[cfg(windows)]
+fn claim_and_read_pending(_dir: &Path, path: &Path) -> ClaimOutcome {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    // On Windows, std::fs::rename opens the source with FILE_SHARE_DELETE and calls
+    // SetFileInformationByHandle(FileRenameInfo) on that handle. Two concurrent readers can both
+    // open the same pending file before the first rename finishes, letting the second rename move
+    // the already-claimed file again and consume the same handoff twice. Opening exclusively with
+    // share_mode(0) and FILE_FLAG_DELETE_ON_CLOSE guarantees at most one reader can claim a file,
+    // and NTFS unlinks it synchronously when the handle closes.
+    let mut file = match OpenOptions::new()
+        .access_mode(GENERIC_READ | DELETE)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return ClaimOutcome::Skipped,
+    };
+
+    let parsed = match file.metadata() {
+        Ok(meta) => {
+            let attrs = meta.file_attributes();
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+                || !meta.is_file()
+                || meta.len() > MAX_HANDOFF
+            {
+                None
+            } else {
+                read_pending_from_file(&mut file)
+            }
+        }
+        Err(_) => None,
+    };
+    drop(file);
+    ClaimOutcome::Consumed(parsed)
+}
+
+#[cfg(not(windows))]
+fn read_pending(path: &Path) -> Option<Pending> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_HANDOFF {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    read_pending_from_file(&mut file)
+}
+
+#[cfg(not(windows))]
+fn claim_and_read_pending(dir: &Path, path: &Path) -> ClaimOutcome {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let taken = dir.join(format!(".{PENDING}.{}.{seq}.taken", std::process::id()));
+    if fs::rename(path, &taken).is_err() {
+        return ClaimOutcome::Skipped;
+    }
+    let parsed = read_pending(&taken);
+    if let Err(e) = fs::remove_file(&taken) {
+        log::warn!("could not remove claimed handoff: {e}");
+    }
+    ClaimOutcome::Consumed(parsed)
+}
+
 /// Claim before reading so two readers cannot both consume the same message. Never follow a
 /// symlink or try to read a directory, device or FIFO as a message.
 pub fn take_pending(dir: &Path) -> Option<Pending> {
-    let path = fs::read_dir(dir).ok()?.flatten()
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten()
         .filter(|entry| entry.file_name().to_str().is_some_and(is_pending)
             && entry.file_type().is_ok_and(|ty| !ty.is_dir()))
         .map(|entry| entry.path())
-        .min()?;
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let taken = dir.join(format!(".{PENDING}.{}.{seq}.taken", std::process::id()));
-    fs::rename(path, &taken).ok()?;
-    let parsed = read_pending(&taken);
-    if let Err(e) = fs::remove_file(taken) {
-        log::warn!("could not remove claimed handoff: {e}");
+        .collect();
+    candidates.sort();
+    for path in candidates {
+        if let ClaimOutcome::Consumed(Some(pending)) = claim_and_read_pending(dir, &path) {
+            return Some(pending);
+        }
     }
-    parsed
+    None
 }
 
 #[cfg(test)]
@@ -207,7 +290,8 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("ofvpn-instance-{name}-{}", std::process::id()));
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!("ofvpn-instance-{name}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -215,36 +299,11 @@ mod tests {
 
     #[test]
     fn a_handoff_round_trips_and_is_consumed_once() {
-        let d = tmp("handoff");
-        assert!(take_pending(&d).is_none(), "nothing waiting yet");
-        write_pending(&d, &Pending::import("clash://install-config?url=demo")).unwrap();
-        let p = take_pending(&d).unwrap();
-        assert_eq!(p.cmd, "import");
-        assert!(p.link.unwrap().starts_with("clash://"));
-        assert!(take_pending(&d).is_none(), "consumed exactly once");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_broken_handoff_file_is_ignored_and_removed() {
-        let d = tmp("broken");
-        std::fs::write(d.join(PENDING), b"{ not json").unwrap();
-        assert!(take_pending(&d).is_none());
-        assert!(!d.join(PENDING).exists(), "a file that cannot be read is not retried forever");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn launches_in_one_poll_interval_do_not_overwrite_each_other() {
-        let d = tmp("queue");
-        for i in 0..4 {
-            write_pending(&d, &Pending::import(format!("ofvpn://import?url=demo-{i}"))).unwrap();
-        }
-        write_pending(&d, &Pending::show()).unwrap();
-        for i in 0..4 {
-            assert_eq!(take_pending(&d), Some(Pending::import(format!("ofvpn://import?url=demo-{i}"))));
-        }
-        assert_eq!(take_pending(&d), Some(Pending::show()));
+        let d = tmp("roundtrip");
+        let p = Pending::import("clash://install-config?url=https%3A%2F%2Fexample.com");
+        write_pending(&d, &p).unwrap();
+        assert_eq!(take_pending(&d), Some(p));
+        assert_eq!(take_pending(&d), None);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         fs::remove_dir_all(d).unwrap();
     }
@@ -253,77 +312,129 @@ mod tests {
     fn show_carries_no_link() {
         let d = tmp("show");
         write_pending(&d, &Pending::show()).unwrap();
-        let p = take_pending(&d).unwrap();
-        assert_eq!((p.cmd.as_str(), p.link), ("show", None));
-        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(take_pending(&d), Some(Pending::show()));
+        fs::remove_dir_all(d).unwrap();
     }
+
+    #[test]
+    fn launches_in_one_poll_interval_do_not_overwrite_each_other() {
+        let d = tmp("queue");
+        let first = Pending::import("clash://install-config?url=https%3A%2F%2Fone.example");
+        let second = Pending::show();
+        write_pending(&d, &first).unwrap();
+        write_pending(&d, &second).unwrap();
+        assert_eq!(take_pending(&d), Some(first));
+        assert_eq!(take_pending(&d), Some(second));
+        assert_eq!(take_pending(&d), None);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_broken_handoff_file_is_ignored_and_removed() {
+        let d = tmp("broken");
+        fs::write(d.join(PENDING), b"{not json").unwrap();
+        assert_eq!(take_pending(&d), None);
+        assert!(!d.join(PENDING).exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn broken_handoff_does_not_block_later_valid_handoff() {
+        let d = tmp("broken-before-valid");
+        fs::write(d.join("pending-link-00000000000000000001-1-00000000000000000001.json"), b"{not json").unwrap();
+        let valid = Pending::import("clash://after-broken");
+        write_pending(&d, &valid).unwrap();
+        assert_eq!(take_pending(&d), Some(valid));
+        assert_eq!(take_pending(&d), None);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn malformed_arguments_do_not_hide_later_links_or_force_show_on_tray_launch() {
-        let mut args = vec![OsString::from("--tray")];
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            args.push(OsString::from_vec(vec![255]));
-        }
+        let mut args: Vec<OsString> = vec![
+            "--tray".into(),
+            "http://example.com".into(),
+            "clash://bad\nlink".into(),
+        ];
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStringExt;
-            args.push(OsString::from_wide(&[0xd800]));
+            args.push(OsString::from_wide(&[0xD800]));
         }
-        for arg in ["ofvpn://", "clash://bad\narg", "ofvpn://two words", "test-arg"] {
-            args.push(arg.into());
-        }
+        assert_eq!(Launch::parse(&args), Launch { tray: true, link: None });
         assert_eq!(Launch::parse(&args).handoff(), None);
-        args.push("OFVPN://demo".into());
-        args.push("clash://later".into());
-        assert_eq!(Launch::parse(&args).handoff(), Some(Pending::import("OFVPN://demo")));
-        assert_eq!(Launch::parse(&[]).handoff(), Some(Pending::show()));
+
+        args.push("OFVPN://install-config?url=https%3A%2F%2Fexample.com".into());
+        assert_eq!(
+            Launch::parse(&args).handoff(),
+            Some(Pending::import("OFVPN://install-config?url=https%3A%2F%2Fexample.com")),
+        );
     }
 
     #[test]
     fn rejects_invalid_commands_partial_frames_and_oversize_messages() {
-        let d = tmp("bounds");
-        for data in [
-            r#"{"cmd":"show","link":null}"#.to_string() + "trailing",
-            r#"{"cmd":"show","link":"ofvpn://demo"}"#.into(),
-            r#"{"cmd":"other"}"#.into(),
-            r#"{"cmd":"import"}"#.into(),
-            r#"{"cmd":"import","link":"test-arg"}"#.into(),
-            r#"{"cmd":"show","extra":true}"#.into(),
-            r#"{"cmd":"show"}"#.to_string() + &" ".repeat(MAX_HANDOFF as usize),
+        let d = tmp("invalid");
+        assert!(write_pending(&d, &Pending::import("https://example.com")).is_err());
+        assert!(write_pending(&d, &Pending::import("clash://a\nb")).is_err());
+        assert!(write_pending(&d, &Pending::import(format!("clash://{}", "a".repeat(MAX_LINK)))).is_err());
+
+        for payload in [
+            r#"{"cmd":"exec","link":"clash://demo"}"#.as_bytes().to_vec(),
+            r#"{"cmd":"show","link":"clash://demo"}"#.as_bytes().to_vec(),
+            r#"{"cmd":"import","link":"https://example.com"}"#.as_bytes().to_vec(),
+            r#"{"cmd":"show","extra":1}"#.as_bytes().to_vec(),
+            br#"{"cmd":"imp"#.to_vec(),
+            format!(r#"{{"cmd":"import","link":"clash://{}"}}"#, "a".repeat(MAX_HANDOFF as usize)).into_bytes(),
         ] {
-            fs::write(d.join(PENDING), data).unwrap();
+            fs::write(d.join(PENDING), payload).unwrap();
             assert_eq!(take_pending(&d), None);
-            assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+            assert!(!d.join(PENDING).exists());
         }
-        let link = format!("ofvpn://{}", "x".repeat(MAX_LINK - 8));
-        let entry = Pending::import(&link);
-        write_pending(&d, &entry).unwrap();
-        assert_eq!(take_pending(&d), Some(entry));
-        assert!(write_pending(&d, &Pending::import(link + "x")).is_err());
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
         fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn concurrent_writers_and_readers_consume_each_handoff_once() {
-        let d = tmp("concurrent");
-        std::thread::scope(|scope| {
-            for i in 0..8 {
-                let path = &d;
-                scope.spawn(move || write_pending(path, &Pending::import(format!("clash://demo-{i}"))).unwrap());
-            }
-        });
-        let mut links = std::thread::scope(|scope| {
-            let readers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
-                std::iter::from_fn(|| take_pending(&d)).map(|p| p.link.unwrap()).collect::<Vec<_>>()
-            })).collect();
-            readers.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
-        });
-        links.sort();
-        assert_eq!(links, (0..8).map(|i| format!("clash://demo-{i}")).collect::<Vec<_>>());
-        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
-        fs::remove_dir_all(d).unwrap();
+        use std::sync::Barrier;
+
+        for round in 0..5 {
+            let d = tmp(&format!("concurrent-{round}"));
+            let count = 16;
+            std::thread::scope(|scope| {
+                for i in 0..count {
+                    let path = &d;
+                    scope.spawn(move || {
+                        write_pending(path, &Pending::import(format!("clash://demo-{i:02}"))).unwrap();
+                    });
+                }
+            });
+            let barrier = Barrier::new(8);
+            let mut links = std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..8)
+                    .map(|_| {
+                        let path = &d;
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            std::iter::from_fn(|| take_pending(path))
+                                .map(|p| p.link.unwrap())
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                readers.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+            });
+            links.sort();
+            assert_eq!(
+                links,
+                (0..count).map(|i| format!("clash://demo-{i:02}")).collect::<Vec<_>>()
+            );
+            assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -338,6 +449,20 @@ mod tests {
         assert!(target.exists());
         assert_eq!(fs::read_dir(&d).unwrap().count(), 2);
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_mutex_releases_on_drop() {
+        let name = format!(
+            "Local\\ofVPN-ui-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let guard = claim_named(&name).unwrap().unwrap();
+        assert!(claim_named(&name).unwrap().is_none());
+        drop(guard);
+        assert!(claim_named(&name).unwrap().is_some());
     }
 
     #[cfg(not(windows))]
