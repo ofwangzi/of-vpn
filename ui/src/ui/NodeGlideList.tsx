@@ -55,7 +55,7 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
   };
 
   return (
-    <div role="listbox" aria-label={tr('home.quickSwitch')} tabIndex={0} onKeyDown={onKey}
+    <div role="listbox" aria-label={tr('tray.quickSwitch')} tabIndex={0} onKeyDown={onKey}
       aria-activedescendant={options[active] ? `${id}-${active}` : undefined}
       onBlur={() => setHover(null)} onPointerLeave={() => setHover(null)}
       className="relative grid grid-cols-1 gap-[2px] outline-none focus-visible:[outline:2px_solid_var(--accent)] focus-visible:outline-offset-2"

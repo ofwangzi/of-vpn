@@ -67,7 +67,9 @@ function extractChangelogNotes(changelogPath, version) {
   const heading = `## [${version}]`;
   let start = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].startsWith(heading)) {
+    // Match the whole version token: `## [0.5.1]` must not pick up `## [0.5.10]`.
+    const line = lines[i].trimEnd();
+    if (line === heading || (line.startsWith(heading) && /\s/.test(line.charAt(heading.length)))) {
       start = i + 1;
       break;
     }

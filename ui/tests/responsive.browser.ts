@@ -67,6 +67,7 @@ async function run() {
   await pause();
   const active = doc.getElementById(list.getAttribute('aria-activedescendant')!);
   check(active && active !== selected && list.contains(active), 'listbox exposes the active option after ArrowUp');
+  check(list.getAttribute('aria-label') === 'Quick Switch', 'tray quick switch list is named like its visible heading');
   check(active!.getBoundingClientRect().bottom <= byId('mini-bottom-nav').getBoundingClientRect().top, 'focused line stays above navigation');
 
   for (const [width, tier] of [[680, 'standard'], [1040, 'wide']] as const) {
@@ -99,6 +100,14 @@ async function run() {
   await resize(360, 'mini');
   await until(() => byId('close-all-conns'), 'connections');
   check(byId('close-all-conns').getBoundingClientRect().right <= 360, 'Close All fits inside the window');
+  check(!byId('conns-loading'), 'connections finish loading instead of staying on the reading state');
+  const scopeButtons = [...byId('conns-scope-filter').querySelectorAll('button')];
+  check(scopeButtons.length === 4 && scopeButtons.filter(b => b.getAttribute('aria-pressed') === 'true').length === 1, 'connection scope filters expose the pressed state');
+  scopeButtons[1].click();
+  await pause();
+  check(scopeButtons[1].getAttribute('aria-pressed') === 'true' && scopeButtons[0].getAttribute('aria-pressed') === 'false', 'pressed state follows the selected connection scope');
+  scopeButtons[0].click();
+  await pause();
   check(byId('network-page').scrollWidth <= byId('network-page').clientWidth, 'connections fit the panel');
   el('[role=tab]:last-of-type')!.click();
   await until(() => byId('group-add'), 'groups');
