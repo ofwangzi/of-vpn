@@ -407,7 +407,16 @@ const PATCHABLE: &[&str] =
 
 impl Settings {
     pub fn load(path: &Path) -> Settings {
-        let raw: Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let raw: Value = match std::fs::read(path) {
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::warn!("settings.json could not be parsed ({e}); falling back to defaults");
+                    Value::Null
+                }
+            },
+            Err(_) => Value::Null,
+        };
         Settings::from_value(raw)
     }
 
@@ -438,9 +447,19 @@ impl Settings {
             if bad_dns {
                 o.remove("dns");
             }
-            // A cage list in a shape this build cannot read would fail the whole struct and reset
-            // every other setting; drop just that section instead (no cage = nothing is caged).
-            if o.get("cages").is_some_and(|c| serde_json::from_value::<Vec<Cage>>(c.clone()).is_err()) {
+            // A routing / themeSchedule / cage section in a corrupt or newer shape would fail the
+            // whole struct and wipe every other setting (sources, profiles); drop just that section.
+            if o.get("routing").is_some_and(|r| serde_json::from_value::<Routing>(r.clone()).is_err()) {
+                o.remove("routing");
+            }
+            if o.get("themeSchedule").is_some_and(|t| serde_json::from_value::<ThemeSchedule>(t.clone()).is_err()) {
+                o.remove("themeSchedule");
+            }
+            let bad_cages = o.get("cages").is_some_and(|c| {
+                serde_json::from_value::<Vec<Cage>>(c.clone())
+                    .map_or(true, |cages| ofvpn_core::cage::validate(cages.iter()).is_err())
+            });
+            if bad_cages {
                 o.remove("cages");
             }
         }
@@ -624,6 +643,12 @@ impl Settings {
             return Err("bad coreVersion".into());
         }
         let mut s = s;
+        if s.skipped_update_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            s.skipped_update_version = None;
+        }
+        if s.theme_schedule.city.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            s.theme_schedule.city = None;
+        }
         s.node_test_fallback = normalize_probe_url(&s.node_test_fallback)?;
         s.upload_base = normalize_upload_base(&s.upload_base)?;
         // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
@@ -701,7 +726,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|p| p.into_inner());
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(d) = path.parent() {
+    if let Some(d) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(d)?;
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "ofvpn".into());
@@ -1045,5 +1070,41 @@ mod tests {
         let loaded = Settings::from_value(raw);
         assert_eq!(loaded.theme, "auto");
         assert_eq!(loaded.theme_schedule, ThemeSchedule::default());
+    }
+
+    #[test]
+    fn from_value_recovers_from_corrupt_routing_theme_schedule_and_invalid_cages() {
+        let raw = serde_json::json!({
+            "theme": "dark",
+            "routing": "corrupt-routing",
+            "themeSchedule": 12345,
+            "cages": [
+                { "id": "dup", "name": "A", "exit": "node1" },
+                { "id": "dup", "name": "B", "exit": "node2" }
+            ]
+        });
+        let s = Settings::from_value(raw);
+        assert_eq!(s.theme, "dark", "valid fields survive corrupt sibling sections");
+        assert_eq!(s.routing, Routing::default());
+        assert_eq!(s.theme_schedule, ThemeSchedule::default());
+        assert!(s.cages.is_empty(), "invalid cages are dropped so patched() remains usable");
+        assert!(s.patched(&serde_json::json!({ "theme": "light" })).is_ok());
+    }
+
+    #[test]
+    fn patched_clears_whitespace_only_optional_strings() {
+        let s = Settings::default()
+            .patched(&serde_json::json!({
+                "skippedUpdateVersion": "   ",
+                "themeSchedule": {
+                    "mode": "custom",
+                    "darkStart": "19:00",
+                    "darkEnd": "07:00",
+                    "city": "  "
+                }
+            }))
+            .unwrap();
+        assert_eq!(s.skipped_update_version, None);
+        assert_eq!(s.theme_schedule.city, None);
     }
 }

@@ -55,27 +55,29 @@ impl Stats {
 
     fn hour(&mut self, now_s: u64) -> &mut Hour {
         let h = now_s / 3600;
-        if self.hours.last().map(|x| x.h) != Some(h) {
-            self.hours.push(Hour { h, ..Default::default() });
-            self.hours.retain(|x| x.h + KEEP_HOURS > h);
+        if let Some(idx) = self.hours.iter().rposition(|x| x.h == h) {
+            return &mut self.hours[idx];
         }
+        self.hours.push(Hour { h, ..Default::default() });
+        self.hours.retain(|x| x.h.saturating_add(KEEP_HOURS) > h);
         self.hours.last_mut().expect("just pushed")
     }
 
     pub fn add_traffic(&mut self, now_s: u64, up: u64, down: u64) {
         let b = self.hour(now_s);
-        b.up += up;
-        b.down += down;
+        b.up = b.up.saturating_add(up);
+        b.down = b.down.saturating_add(down);
     }
 
     pub fn add_latency(&mut self, now_s: u64, ms: u32) {
         let b = self.hour(now_s);
-        b.lat_sum += ms as u64;
-        b.lat_n += 1;
+        b.lat_sum = b.lat_sum.saturating_add(ms as u64);
+        b.lat_n = b.lat_n.saturating_add(1);
     }
 
     pub fn add_group_secs(&mut self, group: &str, secs: u64) {
-        *self.group_secs.entry(group.to_string()).or_default() += secs;
+        let entry = self.group_secs.entry(group.to_string()).or_default();
+        *entry = entry.saturating_add(secs);
     }
 
     pub fn add_failover(&mut self, f: Failover) {
@@ -121,5 +123,18 @@ mod tests {
             s.add_failover(Failover { at: now + i, from: "a".into(), to: "b".into(), why: "t".into() });
         }
         assert_eq!(s.failover.len(), FAILOVER_MAX);
+    }
+
+    #[test]
+    fn backward_clock_jump_reuses_existing_hour_bucket_and_avoids_overflow() {
+        let mut s = Stats::default();
+        s.hours.push(Hour { h: u64::MAX, ..Default::default() });
+        s.add_traffic(100 * 3600, 10, 20);
+        s.add_traffic(101 * 3600, 30, 40);
+        // Simulate NTP stepping the clock back into hour 100
+        s.add_traffic(100 * 3600 + 120, 5, 6);
+        let h100: Vec<&Hour> = s.hours.iter().filter(|x| x.h == 100).collect();
+        assert_eq!(h100.len(), 1, "must not create duplicate bucket for the same hour");
+        assert_eq!((h100[0].up, h100[0].down), (15, 26));
     }
 }

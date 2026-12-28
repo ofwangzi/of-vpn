@@ -4482,3 +4482,68 @@ fn set_settings_invalidates_group_runtime_snapshot_when_fail_closed_changes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn redact_diagnostic_text_still_redacts_uuid_before_chinese_text_and_extra_schemes() {
+    let sample = "id=00000000-0000-0000-0000-000000000000 连接失败; proxy socks5://demo-user:demo-pass@1.2.3.4:1080 link clash://install-config?url=demo";
+    let r = redact_diagnostic_text(sample);
+    assert!(!r.contains("00000000-0000-0000-0000-000000000000"), "UUID before non-ASCII text must be redacted: {r}");
+    assert!(r.contains("[UUID_REDACTED]"), "UUID placeholder missing: {r}");
+    assert!(r.contains("socks5://[REDACTED]"), "socks5 URI must be redacted: {r}");
+    assert!(r.contains("clash://[REDACTED]"), "clash deeplink must be redacted: {r}");
+    assert!(!r.contains("demo-pass"), "credentials must not leak: {r}");
+}
+
+#[test]
+fn check_update_does_not_clobber_active_download_state() {
+    let dir = tmp("check-update-active-download");
+    let (ctl, _, _) = mk(&dir);
+    {
+        let mut g = ctl.lock();
+        g.update.status = "downloading".into();
+        g.update.latest_version = Some("9.9.9".into());
+        g.update.downloaded_bytes = 512;
+        g.update.total_bytes = 2048;
+    }
+    let st = ctl.check_update(true).unwrap();
+    assert_eq!(st.status, "downloading");
+    assert_eq!(st.downloaded_bytes, 512);
+    assert_eq!(ctl.state().update.status, "downloading");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reset_config_preserves_last_listen_and_clears_group_runtime() {
+    let dir = tmp("reset-config-runtime-state");
+    let (ctl, _, _) = mk(&dir);
+    {
+        let mut g = ctl.lock();
+        g.settings.last_listen = Some("127.0.0.1:19090".into());
+        g.group_current.insert("work".into(), "NodeA".into());
+        g.group_available.insert("work".into(), vec!["NodeA".into()]);
+    }
+    ctl.reset_config().unwrap();
+    let g = ctl.lock();
+    assert_eq!(g.settings.last_listen.as_deref(), Some("127.0.0.1:19090"));
+    assert!(g.group_current.is_empty());
+    assert!(g.group_available.is_empty());
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clear_local_data_clears_transient_link_offer_and_group_runtime() {
+    let dir = tmp("clear-local-data-transient");
+    let (ctl, _, _) = mk(&dir);
+    assert!(ctl.offer_link("clash://install-config?url=https%3A%2F%2Fa.example%2Fsub"));
+    {
+        let mut g = ctl.lock();
+        g.group_current.insert("work".into(), "NodeA".into());
+    }
+    ctl.clear_local_data().unwrap();
+    let g = ctl.lock();
+    assert!(g.link_offer.is_none());
+    assert!(g.group_current.is_empty());
+    drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}

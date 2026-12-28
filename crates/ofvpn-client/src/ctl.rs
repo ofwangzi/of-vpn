@@ -1901,7 +1901,12 @@ impl Ctl {
         if is_url {
             self.secrets.small.set(&key_url(&id), &Secret::new(t.clone())).map_err(|e| ue(&e.to_string()))?;
         }
-        self.secrets.big.set(&key_body(&id), &Secret::new(body)).map_err(|e| ue(&e.to_string()))?;
+        if let Err(e) = self.secrets.big.set(&key_body(&id), &Secret::new(body)) {
+            if is_url {
+                let _ = self.secrets.small.delete(&key_url(&id));
+            }
+            return Err(ue(&e.to_string()));
+        }
         let default_name = if own {
             url::Url::parse(&t).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "我的 VPS".into())
         } else if is_url {
@@ -2725,7 +2730,9 @@ impl Ctl {
             let sources = std::mem::take(&mut g.settings.sources);
             // a profile is user data, not a setting: resetting the config must not delete them
             let profiles = std::mem::take(&mut g.settings.profiles);
-            g.settings = Settings { sources, profiles, ..Settings::default() };
+            let last_listen = g.settings.last_listen.clone();
+            g.settings = Settings { sources, profiles, last_listen, ..Settings::default() };
+            g.reset_group_runtime();
             g.settings.clone()
         };
         let _ = platform::set_autostart(false);
@@ -2914,6 +2921,10 @@ impl Ctl {
             g.node_delays.clear();
             g.isp_has_password = false;
             g.has_upload_key = false;
+            g.reset_group_runtime();
+            g.link_offer = None;
+            g.dns_fallback_offer = None;
+            g.preview_cache = None;
             g.sources_rev += 1;
         }
         for f in ["settings.json", "stats.json"] {
@@ -5621,7 +5632,7 @@ impl Ctl {
     pub fn check_update(&self, manual: bool) -> Result<updater::UiUpdateState, UserError> {
         {
             let mut g = self.lock();
-            if g.update.status == "checking" {
+            if matches!(g.update.status.as_str(), "checking" | "downloading") {
                 return Ok(g.update.clone());
             }
             g.update.status = "checking".into();
@@ -5767,12 +5778,19 @@ impl Ctl {
                     let prev = last_emitted.load(Ordering::Relaxed);
                     if done == total || done.saturating_sub(prev) >= 128 * 1024 {
                         last_emitted.store(done, Ordering::Relaxed);
-                        {
+                        let active = {
                             let mut g = me.lock();
-                            g.update.downloaded_bytes = done;
-                            g.update.total_bytes = total;
+                            if g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                                g.update.downloaded_bytes = done;
+                                g.update.total_bytes = total;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if active {
+                            me.emit();
                         }
-                        me.emit();
                     }
                 },
             );
@@ -5783,9 +5801,12 @@ impl Ctl {
                     }
                     let notify = {
                         let mut g = me.lock();
-                        if g.update_manifest.as_ref().is_some_and(|m| m.version != manifest.version) {
+                        if !g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                            || g.update_manifest.as_ref().is_some_and(|m| m.version != manifest.version)
+                        {
                             return;
                         }
+                        g.update_cancel = None;
                         let badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
                         g.update.status = "ready".into();
                         g.update.downloaded_bytes = manifest.size;
@@ -5805,13 +5826,22 @@ impl Ctl {
                     }
                 }
                 Err(e) if e == "cancelled" => {
-                    let mut g = me.lock();
-                    if g.update.status == "downloading" {
-                        g.update.status = if g.update.latest_version.is_some() { "available" } else { "idle" }.into();
-                        g.update.downloaded_bytes = 0;
+                    let updated = {
+                        let mut g = me.lock();
+                        if g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                            g.update_cancel = None;
+                            if g.update.status == "downloading" {
+                                g.update.status = if g.update.latest_version.is_some() { "available" } else { "idle" }.into();
+                                g.update.downloaded_bytes = 0;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        me.emit();
                     }
-                    drop(g);
-                    me.emit();
                 }
                 Err(e) => {
                     log::warn!("update download failed: {e}");
@@ -5821,16 +5851,24 @@ impl Ctl {
                         "UPDATE_DOWNLOAD_FAILED"
                     };
                     let u = code(code_str, e);
-                    {
+                    let updated = {
                         let mut g = me.lock();
-                        g.update.status = "error".into();
-                        g.update.downloaded_bytes = 0;
-                        g.update.downloaded_path = None;
-                        g.update.error = Some(u.msg.clone());
-                    }
-                    me.emit();
-                    if manual_feedback {
-                        me.toast(&u.msg, None, "bad");
+                        if g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                            g.update_cancel = None;
+                            g.update.status = "error".into();
+                            g.update.downloaded_bytes = 0;
+                            g.update.downloaded_path = None;
+                            g.update.error = Some(u.msg.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if updated {
+                        me.emit();
+                        if manual_feedback {
+                            me.toast(&u.msg, None, "bad");
+                        }
                     }
                 }
             }
@@ -6148,6 +6186,11 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
         ("hysteria2://", true),
         ("hy2://", true),
         ("tuic://", true),
+        ("anytls://", true),
+        ("socks5://", true),
+        ("socks://", true),
+        ("clash://", true),
+        ("ofvpn://", true),
         ("https://", false),
         ("http://", false),
     ];
@@ -6191,7 +6234,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
             continue;
         }
         // UUID (8-4-4-4-12 hex)
-        if rest.len() >= 36 && rest.is_ascii() {
+        if rest.len() >= 36 && rest.as_bytes()[..36].is_ascii() {
             let cand = &rest[..36];
             let bytes = cand.as_bytes();
             let is_uuid = bytes[8] == b'-'
