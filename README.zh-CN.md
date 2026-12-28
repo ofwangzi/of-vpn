@@ -88,10 +88,11 @@
 
 ### 系统要求与兼容性说明
 
-- **系统 / 架构：** 目前仅支持 Windows 10/11 x64（Windows on ARM 见 issue #25）。Windows 10 最低 build 尚未正式实测，建议 21H2 或更新版本；更旧版本可能出现窗口材质（Mica/Fluent）降级或 AppContainer/WFP 行为差异。
-- **需要管理员权限：** 安装包为 per-machine 模式，固定安装到 `Program Files\ofVPN`（不支持 `/D=` 指定目录）。这是有意为之——LocalSystem 服务必须运行在仅管理员可写的目录中。无管理员权限的机器（部分公司/学校电脑）无法安装。
-- **WebView2：** 安装包使用在线引导程序（download bootstrapper），若系统尚无 WebView2 运行时，首次安装需要联网下载（Windows 11 内置，多数 Windows 10 已随 Edge 装好）。完全离线的首次安装暂不支持。
-- **窗口尺寸：** 界面最小窗口 980×640，小屏笔记本在 150% 显示缩放下可能占满大部分屏幕。
+- **系统 / 架构：** 目前仅支持 **Windows 10/11 x64**（安装包会拒绝 32 位系统；Windows on ARM 进展见 issue #25）。安装包未对旧版 Windows 10 做硬拦截，但 **Windows 10 21H2** 之前的版本尚未做完整 AppContainer/WFP 真机实测，建议使用 21H2 或更新版本。
+- **Windows 10 降级行为：** 原生 Mica 材质与 DWM 圆角仅在 Windows 11（build ≥ 22000）启用；在 Windows 10（build < 22000）下，Fluent 2 风格会自动回退为纯色不透明背景（`backdrop: "solid"`），避免窗口透出桌面，默认的 Apple Liquid Glass 外观正常渲染。
+- **管理员权限与 `perMachine` 限制：** NSIS 安装包固定为每台机器安装（`perMachine` / `RequestExecutionLevel admin`），仅允许安装到 `Program Files\ofVPN`，显式拒绝 `/D=` 自定义目录（返回退出码 2），以确保 `LocalSystem` 系统服务运行在仅管理员可写的目录中。无管理员权限的机器（部分公司/学校电脑）无法安装或升级；安装完成后日常启动与使用均以普通用户权限运行，不弹 UAC。
+- **WebView2 与离线安装：** 安装包采用 `downloadBootstrapper` 模式。若系统已存在 WebView2 运行时（Windows 11 默认内置，多数 Windows 10 已随 Edge 安装）或执行应用内更新（`/UPDATE`），会跳过下载并可离线完成；若全新机器缺少 WebView2，安装程序会联网从微软下载 `MicrosoftEdgeWebview2Setup.exe`，在离线或受限网络下可能卡住。完全离线环境请先手动预装微软官方 WebView2 Evergreen Standalone Installer (x64) 再运行 ofVPN 安装包。
+- **窗口尺寸：** 默认窗口 `1100×720`，最小窗口已适配为响应式 `360×560`，小屏笔记本与 150% 显示缩放下可完整显示不溢出。
 
 ## 目录结构
 
