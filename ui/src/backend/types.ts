@@ -335,7 +335,23 @@ export type ManualNodeKind =
       idle_session_check_interval: string | null;
       idle_session_timeout: string | null;
       min_idle_session: number | null;
+    }
+  | {
+      protocol: 'wireguard';
+      private_key: string;
+      local_address: string[];
+      mtu?: number | null;
+      peers: ManualWireguardPeer[];
     };
+export interface ManualWireguardPeer {
+  server: string;
+  port: number;
+  public_key: string;
+  pre_shared_key?: string | null;
+  allowed_ips: string[];
+  reserved?: [number, number, number] | null;
+  persistent_keepalive?: number | null;
+}
 export interface ManualNode {
   name: string;
   server: string;

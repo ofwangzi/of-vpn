@@ -640,6 +640,112 @@ export function ManualNodeDialog({
               </div>
             )}
 
+            {form.protocol === 'wireguard' && (
+              <>
+                <SecretInput
+                  label={tr('manual.wgPrivateKey')}
+                  value={form.wgPrivateKey}
+                  onChange={v => setField('wgPrivateKey', v)}
+                  placeholder={tr('manual.wgKeyPlaceholder')}
+                  fieldKey="wgPrivateKey"
+                  revealed={!!revealed.wgPrivateKey}
+                  onToggle={() => toggleReveal('wgPrivateKey')}
+                />
+                <label className="flex flex-col gap-1">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.wgPublicKey')}</span>
+                  <input
+                    type="text"
+                    value={form.wgPublicKey}
+                    onChange={e => setField('wgPublicKey', e.target.value)}
+                    placeholder={tr('manual.wgKeyPlaceholder')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-testid="manual-field-wgPublicKey"
+                    className="fld mono h-[34px] px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                  />
+                </label>
+                <SecretInput
+                  label={tr('manual.wgPreSharedKey')}
+                  value={form.wgPreSharedKey}
+                  onChange={v => setField('wgPreSharedKey', v)}
+                  placeholder={tr('manual.optionalPlaceholder')}
+                  fieldKey="wgPreSharedKey"
+                  revealed={!!revealed.wgPreSharedKey}
+                  onToggle={() => toggleReveal('wgPreSharedKey')}
+                />
+                <label className="flex flex-col gap-1">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.wgLocalAddress')}</span>
+                  <input
+                    type="text"
+                    value={form.wgLocalAddress}
+                    onChange={e => setField('wgLocalAddress', e.target.value)}
+                    placeholder={tr('manual.wgLocalAddressPlaceholder')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-testid="manual-field-wgLocalAddress"
+                    className="fld mono h-[34px] px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                  />
+                </label>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.wgMtu')}</span>
+                  <input
+                    type="number"
+                    value={form.wgMtu}
+                    onChange={e => setField('wgMtu', e.target.value)}
+                    placeholder={tr('manual.optionalPlaceholder')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-testid="manual-field-wgMtu"
+                    className="fld mono h-[34px] px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.wgReserved')}</span>
+                  <input
+                    type="text"
+                    value={form.wgReserved}
+                    onChange={e => setField('wgReserved', e.target.value)}
+                    placeholder={tr('manual.wgReservedPlaceholder')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-testid="manual-field-wgReserved"
+                    className="fld mono h-[34px] px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.wgKeepalive')}</span>
+                  <input
+                    type="number"
+                    value={form.wgKeepalive}
+                    onChange={e => setField('wgKeepalive', e.target.value)}
+                    placeholder={tr('manual.optionalPlaceholder')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-testid="manual-field-wgKeepalive"
+                    className="fld mono h-[34px] px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                  />
+                </label>
+                </div>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.wgAllowedIps')}</span>
+                  <input
+                    type="text"
+                    value={form.wgAllowedIps}
+                    onChange={e => setField('wgAllowedIps', e.target.value)}
+                    placeholder={tr('manual.wgAllowedIpsPlaceholder')}
+                    autoComplete="off"
+                    spellCheck={false}
+                    data-testid="manual-field-wgAllowedIps"
+                    className="fld mono h-[34px] px-2.5 text-[length:var(--fs-caption)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]"
+                  />
+                </label>
+                {form.wgExtraPeers.length > 0 && (
+                  <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('manual.wgExtraPeers', { count: form.wgExtraPeers.length })}</p>
+                )}
+              </>
+            )}
+
             <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('manual.secretPrivacyHint')}</p>
           </div>
         )}

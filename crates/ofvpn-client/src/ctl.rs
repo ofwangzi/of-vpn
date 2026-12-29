@@ -1098,7 +1098,14 @@ impl Ctl {
             .parsed
             .values()
             .flatten()
-            .map(|n| n.server.to_ascii_lowercase())
+            .flat_map(|n| {
+                let mut hosts = vec![n.server.to_ascii_lowercase()];
+                // Extra WireGuard peers (Clash multi-peer) are pinned like the node server.
+                if let ofvpn_core::node::NodeKind::Wireguard { peers, .. } = &n.kind {
+                    hosts.extend(peers.iter().skip(1).map(|p| p.server.to_ascii_lowercase()));
+                }
+                hosts
+            })
             .filter(|h| h.parse::<std::net::IpAddr>().is_err())
             .collect();
         hs.sort();

@@ -1,4 +1,4 @@
-import type { ManualNode, ManualNodeKind, ManualTls, ManualTransport, ManualVlessSecurity } from '../backend/types';
+import type { ManualNode, ManualNodeKind, ManualWireguardPeer, ManualTls, ManualTransport, ManualVlessSecurity } from '../backend/types';
 import type { DictKey } from '../i18n';
 
 export type ManualProtocol = ManualNodeKind['protocol'];
@@ -13,6 +13,7 @@ export const MANUAL_PROTOCOLS: { value: ManualProtocol; label: string }[] = [
   { value: 'hysteria2', label: 'Hysteria2' },
   { value: 'tuic', label: 'TUIC' },
   { value: 'anytls', label: 'AnyTLS' },
+  { value: 'wireguard', label: 'WireGuard' },
 ];
 
 export const SS_METHODS = [
@@ -67,6 +68,17 @@ export interface ManualNodeForm {
   anytlsIdleCheck: string | null;
   anytlsIdleTimeout: string | null;
   anytlsMinIdle: number | null;
+  // WireGuard
+  wgPrivateKey: string;
+  wgPublicKey: string;
+  wgPreSharedKey: string;
+  wgLocalAddress: string;
+  wgMtu: string;
+  wgReserved: string;
+  wgAllowedIps: string;
+  wgKeepalive: string;
+  /** Peers beyond the first (Clash multi-peer), preserved while editing. */
+  wgExtraPeers: ManualWireguardPeer[];
 }
 
 export function emptyManualForm(protocol: ManualProtocol = 'vless'): ManualNodeForm {
@@ -106,6 +118,15 @@ export function emptyManualForm(protocol: ManualProtocol = 'vless'): ManualNodeF
     anytlsIdleCheck: null,
     anytlsIdleTimeout: null,
     anytlsMinIdle: null,
+    wgPrivateKey: '',
+    wgPublicKey: '',
+    wgPreSharedKey: '',
+    wgLocalAddress: '',
+    wgMtu: '',
+    wgReserved: '',
+    wgAllowedIps: '',
+    wgKeepalive: '',
+    wgExtraPeers: [],
   };
 }
 
@@ -221,6 +242,19 @@ export function nodeToForm(node: ManualNode): ManualNodeForm {
       f.anytlsIdleTimeout = k.idle_session_timeout ?? null;
       f.anytlsMinIdle = k.min_idle_session ?? null;
       break;
+    case 'wireguard': {
+      const [first, ...rest] = k.peers ?? [];
+      f.wgPrivateKey = k.private_key;
+      f.wgLocalAddress = (k.local_address ?? []).join(', ');
+      f.wgMtu = k.mtu ? String(k.mtu) : '';
+      f.wgPublicKey = first?.public_key ?? '';
+      f.wgPreSharedKey = first?.pre_shared_key ?? '';
+      f.wgReserved = first?.reserved ? first.reserved.join(', ') : '';
+      f.wgAllowedIps = (first?.allowed_ips ?? []).join(', ');
+      f.wgKeepalive = first?.persistent_keepalive ? String(first.persistent_keepalive) : '';
+      f.wgExtraPeers = rest;
+      break;
+    }
   }
   return f;
 }
@@ -240,6 +274,23 @@ export function validateManualForm(f: ManualNodeForm): DictKey | null {
   }
   if (f.protocol === 'trojan' || f.protocol === 'shadowsocks' || f.protocol === 'hysteria2' || f.protocol === 'tuic' || f.protocol === 'anytls') {
     if (!f.password) return 'manual.errPassword';
+  }
+  if (f.protocol === 'wireguard') {
+    if (!isWgKey(f.wgPrivateKey)) return 'manual.errWgPrivateKey';
+    if (!isWgKey(f.wgPublicKey)) return 'manual.errWgPublicKey';
+    if (f.wgPreSharedKey.trim() && !isWgKey(f.wgPreSharedKey)) return 'manual.errWgPreSharedKey';
+    const addrs = splitCsv(f.wgLocalAddress);
+    if (!addrs.length || !addrs.every(isWgAddress)) return 'manual.errWgAddress';
+    if (!splitCsv(f.wgAllowedIps).every(isWgAddress)) return 'manual.errWgAllowedIps';
+    if (f.wgMtu.trim()) {
+      const m = Number(f.wgMtu.trim());
+      if (!Number.isInteger(m) || m < 576 || m > 65535) return 'manual.errWgMtu';
+    }
+    if (f.wgReserved.trim() && !parseWgReserved(f.wgReserved)) return 'manual.errWgReserved';
+    if (f.wgKeepalive.trim()) {
+      const k = Number(f.wgKeepalive.trim());
+      if (!Number.isInteger(k) || k < 1 || k > 65535) return 'manual.errWgKeepalive';
+    }
   }
   if (f.protocol === 'vless' && f.vlessSecurity === 'reality') {
     if (!f.sni.trim()) return 'manual.errRealitySni';
@@ -322,6 +373,26 @@ export function formToNode(f: ManualNodeForm): ManualNode {
         tls: buildTls(f),
       };
       break;
+    case 'wireguard': {
+      const reserved = f.wgReserved.trim() ? parseWgReserved(f.wgReserved) : null;
+      const first: ManualWireguardPeer = {
+        server,
+        port,
+        public_key: normalizeWgKey(f.wgPublicKey),
+        pre_shared_key: f.wgPreSharedKey.trim() ? normalizeWgKey(f.wgPreSharedKey) : null,
+        allowed_ips: splitCsv(f.wgAllowedIps).map(normalizeWgAddress),
+        reserved,
+        persistent_keepalive: f.wgKeepalive.trim() ? Number(f.wgKeepalive.trim()) : null,
+      };
+      kind = {
+        protocol: 'wireguard',
+        private_key: normalizeWgKey(f.wgPrivateKey),
+        local_address: splitCsv(f.wgLocalAddress).map(normalizeWgAddress),
+        mtu: f.wgMtu.trim() ? Number(f.wgMtu.trim()) : null,
+        peers: [first, ...f.wgExtraPeers],
+      };
+      break;
+    }
     case 'anytls':
       kind = {
         protocol: 'anytls',
@@ -334,4 +405,57 @@ export function formToNode(f: ManualNodeForm): ManualNode {
       break;
   }
   return { name, server, port, kind, source: 'manual' };
+}
+
+function b64Bytes(raw: string): number | null {
+  const t = raw.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  if (!/^[A-Za-z0-9+/]*$/.test(t) || t.length % 4 === 1) return null;
+  return Math.floor((t.length * 6) / 8);
+}
+
+export function isWgKey(raw: string): boolean {
+  return b64Bytes(raw) === 32;
+}
+
+export function normalizeWgKey(raw: string): string {
+  const t = raw.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  return t + '='.repeat((4 - (t.length % 4)) % 4);
+}
+
+function isIp(s: string): 4 | 6 | null {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return s.split('.').every(x => Number(x) <= 255 && !/^0\d/.test(x)) ? 4 : null;
+  if (s.includes(':') && /^[0-9a-fA-F:.]+$/.test(s)) {
+    try {
+      // URL parsing validates IPv6 literals.
+      return new URL(`http://[${s}]/`).hostname.startsWith('[') ? 6 : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function isWgAddress(raw: string): boolean {
+  const t = raw.trim();
+  const [ip, prefix, extra] = t.split('/');
+  if (extra !== undefined) return false;
+  const fam = isIp(ip ?? '');
+  if (!fam) return false;
+  if (prefix === undefined) return true;
+  if (!/^\d{1,3}$/.test(prefix)) return false;
+  return Number(prefix) <= (fam === 4 ? 32 : 128);
+}
+
+export function normalizeWgAddress(raw: string): string {
+  const t = raw.trim();
+  if (t.includes('/')) return t;
+  return `${t}/${isIp(t) === 6 ? 128 : 32}`;
+}
+
+export function parseWgReserved(raw: string): [number, number, number] | null {
+  const parts = raw.trim().replace(/^\[|\]$/g, '').split(',').map(x => x.trim());
+  if (parts.length !== 3) return null;
+  const nums = parts.map(x => (/^\d{1,3}$/.test(x) ? Number(x) : NaN));
+  if (nums.some(n => !Number.isInteger(n) || n > 255)) return null;
+  return [nums[0]!, nums[1]!, nums[2]!];
 }

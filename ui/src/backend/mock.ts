@@ -446,6 +446,7 @@ function mockProtoLabel(p: ManualNode['kind']['protocol']): string {
     case 'hysteria2': return 'Hysteria2';
     case 'tuic': return 'TUIC';
     case 'anytls': return 'AnyTLS';
+    case 'wireguard': return 'WireGuard';
   }
 }
 
@@ -468,6 +469,54 @@ function parseMockShareLink(raw: string): ManualNode {
     const port = Number(hp.slice(colon + 1));
     if (!server || !port) throw { code: 'MANUAL_NODE_INVALID', msg: '无法识别这条分享链接' };
     return { name: frag || `${server}:${port}`, server, port, kind: { protocol: 'shadowsocks', method: 'aes-256-gcm', password: 'demo-password' }, source: 'manual' };
+  }
+  if (scheme === 'wireguard' || scheme === 'wg') {
+    const pct = (x: string) => { try { return decodeURIComponent(x); } catch { return x; } };
+    const rest = body.slice(scheme.length + 3);
+    const qi = rest.indexOf('?');
+    const authority = (qi >= 0 ? rest.slice(0, qi) : rest).replace(/\/$/, '');
+    const query = qi >= 0 ? rest.slice(qi + 1) : '';
+    const at = authority.lastIndexOf('@');
+    const bad = () => ({ code: 'MANUAL_NODE_INVALID', msg: '无法识别这条分享链接' });
+    if (at < 0) throw bad();
+    const hp = authority.slice(at + 1);
+    const m = hp.startsWith('[') ? /^\[([^\]]+)\]:(\d+)$/.exec(hp) : /^(.+):(\d+)$/.exec(hp);
+    if (!m) throw bad();
+    const params = new Map<string, string>();
+    for (const pair of query.split('&')) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      const k = pct(eq >= 0 ? pair.slice(0, eq) : pair).toLowerCase().replace(/[-_]/g, '');
+      params.set(k, pct(eq >= 0 ? pair.slice(eq + 1) : ''));
+    }
+    const pick = (...ks: string[]) => ks.map(k => params.get(k)).find(v => v && v.trim()) ?? '';
+    const norm = (k: string) => { const t = k.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, ''); return t + '='.repeat((4 - (t.length % 4)) % 4); };
+    const priv = pct(authority.slice(0, at));
+    const pub = pick('publickey', 'peerpublickey', 'pk');
+    if (!priv || !pub) throw bad();
+    const addr = [pick('address', 'addresses', 'localaddress', 'ip'), pick('ipv6')].filter(Boolean).join(',');
+    if (!addr) throw bad();
+    const server = m[1]!;
+    const port = Number(m[2]);
+    const reservedRaw = pick('reserved').replace(/^\[|\]$/g, '');
+    const reserved = reservedRaw.includes(',') ? reservedRaw.split(',').map(x => Number(x.trim())) : null;
+    const psk = pick('presharedkey', 'psk');
+    const keepalive = Number(pick('keepalive', 'persistentkeepalive') || '0');
+    const mtu = Number(pick('mtu') || '0');
+    return {
+      name: frag || `${server}:${port}`, server, port, source: 'manual',
+      kind: {
+        protocol: 'wireguard', private_key: norm(priv),
+        local_address: addr.split(',').map(a => a.trim()).filter(Boolean).map(a => (a.includes('/') ? a : `${a}/${a.includes(':') ? 128 : 32}`)),
+        mtu: mtu || null,
+        peers: [{
+          server, port, public_key: norm(pub), pre_shared_key: psk ? norm(psk) : null,
+          allowed_ips: pick('allowedips').split(',').map(a => a.trim()).filter(Boolean),
+          reserved: reserved && reserved.length === 3 ? [reserved[0]!, reserved[1]!, reserved[2]!] : null,
+          persistent_keepalive: keepalive || null,
+        }],
+      },
+    };
   }
   if (['vless', 'trojan', 'hysteria2', 'hy2', 'tuic', 'anytls'].includes(scheme)) {
     const u = new URL(body.replace(/^hy2:\/\//i, 'hysteria2://'));

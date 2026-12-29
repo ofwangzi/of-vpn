@@ -98,6 +98,16 @@ pub enum NodeKind {
         #[serde(default)]
         min_idle_session: Option<u32>,
     },
+    /// WireGuard tunnel (sing-box 1.14 "endpoints" entry, not an outbound).
+    Wireguard {
+        private_key: String,
+        /// Local interface addresses with prefix, e.g. "10.0.0.2/32".
+        local_address: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtu: Option<u32>,
+        /// At least one peer; `server`/`port` of the node mirror the first peer.
+        peers: Vec<crate::wireguard::WireguardPeer>,
+    },
 }
 
 /// Why a node counts as insecure (see [`Node::insecure_reason`]).
@@ -230,6 +240,7 @@ impl Node {
             | NodeKind::Trojan { tls: t, .. }
             | NodeKind::Tuic { tls: t, .. }
             | NodeKind::Anytls { tls: t, .. } => skip(t.insecure),
+            NodeKind::Wireguard { .. } => None,
             _ => None,
         }
     }
@@ -248,6 +259,7 @@ impl Node {
             NodeKind::Shadowsocks { .. } => "shadowsocks",
             NodeKind::Tuic { .. } => "tuic",
             NodeKind::Anytls { .. } => "anytls",
+            NodeKind::Wireguard { .. } => "wireguard",
         }
     }
 
@@ -265,6 +277,7 @@ impl Node {
             NodeKind::Shadowsocks { .. } => "Shadowsocks",
             NodeKind::Tuic { .. } => "TUIC",
             NodeKind::Anytls { .. } => "AnyTLS",
+            NodeKind::Wireguard { .. } => "WireGuard",
         }
     }
 }

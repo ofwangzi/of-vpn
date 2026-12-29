@@ -418,6 +418,7 @@ pub fn parse_link(link: &str) -> Result<Node> {
         "ss" => crate::links::parse_ss(link),
         "tuic" => crate::links::parse_tuic(link),
         "anytls" => crate::links::parse_anytls(link),
+        "wireguard" | "wg" => crate::wireguard::parse_link(link),
         "" => Err(Error::Parse("not a link".into())),
         other => Err(Error::Unsupported(format!("scheme {other}"))),
     }
