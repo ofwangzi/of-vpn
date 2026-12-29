@@ -178,8 +178,8 @@ syncApplied();
 const markSkipped = () => {
   for (const n of state.nodes) {
     const s = state.sources.find(x => x.id === n.src);
-    n.skipped = n.insecure && !(s?.allowInsecure);
-    n.skipReason = n.skipped ? '不校验证书，已跳过' : null;
+    n.skipped = (n.sourceId === 'manual' && s?.enabled === false) || (n.insecure && !s?.allowInsecure);
+    n.skipReason = n.skipped ? (s?.enabled === false ? '订阅已停用' : '不校验证书，已跳过') : null;
   }
 };
 markSkipped();
@@ -545,6 +545,91 @@ function parseMockShareLink(raw: string): ManualNode {
   throw { code: 'MANUAL_NODE_INVALID', msg: '无法识别这条分享链接' };
 }
 
+function manualTag(local: string, previous?: string): string {
+  if (!local || [...local].length > 64 || local === '.' || local === '..' || local.startsWith('cage-')
+      || ['direct', 'auto', 'proxy', 'isp-exit', 'block', 'dns-out', 'local-split'].includes(local)) {
+    throw { code: 'MANUAL_NODE_INVALID', msg: '节点名称无效' };
+  }
+  if (!previous && manualStore.size >= 200) throw { code: 'MANUAL_NODE_INVALID', msg: '手动节点最多 200 个' };
+  for (const [tag, node] of manualStore) {
+    if (node.name === local) {
+      if (tag === previous) return previous;
+      throw { code: 'MANUAL_NODE_INVALID', msg: '已有同名手动节点' };
+    }
+  }
+  const taken = new Set<string>();
+  for (const n of state.nodes) {
+    if (n.sourceId === 'manual' && n.id === previous) continue;
+    taken.add(n.id);
+    taken.add(n.name);
+  }
+  for (const { routing } of [state.settings, ...state.profiles]) {
+    for (const group of routing.groups ?? []) taken.add(`group-${group.id}`);
+  }
+  let tag = local;
+  for (let i = 2; taken.has(tag); i++) tag = `${local} (${i})`;
+  return tag;
+}
+
+function updateManualRefs(from: string, to: string | null) {
+  if (from === to) return;
+  const { settings, isp, profiles } = state;
+  const routings = [settings.routing, ...profiles.map(p => p.routing)];
+  if (!to) {
+    const last = manualStore.size === 1;
+    if (isp.enabled && ((isp.exitKind === 'node' && isp.exitNode === from)
+        || (last && isp.scope === 'sources' && isp.entrySources?.length === 1 && isp.entrySources[0] === 'manual')
+        || settings.routing.groups?.some(g => g.id === isp.entryGroup && g.members.length === 1 && g.members[0] === from))) {
+      throw { code: 'MANUAL_NODE_INVALID', msg: '请先修改固定出口' };
+    }
+    if (settings.cages?.some(c => typeof c.egress === 'object' && c.egress.node === from)) {
+      throw { code: 'MANUAL_NODE_INVALID', msg: '请先更换绑定这条线路的严格出口笼' };
+    }
+    if (routings.some(r => r.groups?.some(g => g.failClosed &&
+        (g.manualMember === from || (g.members.length === 1 && g.members[0] === from))))) {
+      throw { code: 'MANUAL_NODE_INVALID', msg: '请先修改使用这条线路的严格策略组' };
+    }
+    if (last) {
+      for (const p of profiles) p.sources = p.sources.filter(s => s !== 'manual');
+      if (isp.entrySources) isp.entrySources = isp.entrySources.filter(s => s !== 'manual');
+    }
+  }
+  const update = (list: string[]) => [...new Set(list.flatMap(t => t !== from ? [t] : to ? [to] : []))];
+  if (state.selected === from) state.selected = to;
+  if (state.active === from) state.active = to;
+  if (settings.selected === from) settings.selected = to;
+  if (settings.lastConnectedLine === from) settings.lastConnectedLine = to;
+  if (settings.favoriteNodes) settings.favoriteNodes = update(settings.favoriteNodes);
+  settings.cfNames = update(settings.cfNames);
+  if (isp.exitNode === from) isp.exitNode = to;
+  if (to) {
+    for (const c of settings.cages ?? []) {
+      if (typeof c.egress === 'object' && c.egress.node === from) c.egress.node = to;
+    }
+    for (const c of state.cages) if (c.egress === from) c.egress = to;
+  }
+  for (const p of profiles) if (p.selected === from) p.selected = to;
+  for (const routing of routings) {
+    const empty = new Set<string>();
+    for (const g of routing.groups ?? []) {
+      g.members = update(g.members);
+      if (g.manualMember === from) g.manualMember = to;
+      if (!g.members.length) empty.add(g.id);
+    }
+    routing.groups = routing.groups?.filter(g => !empty.has(g.id));
+    for (const r of [...routing.rules, ...(routing.ruleSets ?? [])]) {
+      if (r.group && empty.has(r.group)) r.group = null;
+    }
+    if (routing === settings.routing && isp.entryGroup && empty.has(isp.entryGroup)) isp.entryGroup = null;
+  }
+}
+
+function manualInsecure(k: ManualNode['kind']): boolean {
+  if (k.protocol === 'vless') return k.security.type === 'none' || (k.security.type === 'tls' && k.security.insecure);
+  if (k.protocol === 'hysteria2') return k.insecure && !k.certificate_sha256 && !k.public_key_sha256;
+  return 'tls' in k && !!k.tls?.insecure;
+}
+
 function syncMockManualSource() {
   state.nodes = state.nodes.filter(n => n.sourceId !== 'manual');
   const list = [...manualStore.values()];
@@ -559,11 +644,12 @@ function syncMockManualSource() {
       src.count = list.length;
       src.updatedAt = now();
     }
-    for (const mn of list) {
+    src.insecureCount = list.filter(n => manualInsecure(n.kind)).length;
+    for (const [tag, mn] of manualStore) {
       state.nodes.push({
-        id: mn.name,
-        name: mn.name,
-        city: mn.name,
+        id: tag,
+        name: tag,
+        city: tag,
         group: '手动节点',
         proto: mockProtoLabel(mn.kind.protocol),
         ms: 38,
@@ -571,7 +657,7 @@ function syncMockManualSource() {
         geo: [114.17, 22.32],
         src: 'manual',
         sourceId: 'manual',
-        insecure: false,
+        insecure: manualInsecure(mn.kind),
         skipped: !src.enabled,
         skipReason: null,
       });
@@ -680,10 +766,10 @@ export const api: Api = {
     const parsed = link && link.trim() ? parseMockShareLink(link) : node;
     if (!parsed) throw { code: 'MANUAL_NODE_INVALID', msg: '请粘贴分享链接或填写节点' };
     const name = parsed.name.trim() || `${parsed.server}:${parsed.port}`;
-    if (manualStore.has(name)) throw { code: 'MANUAL_NODE_INVALID', msg: '已有同名手动节点' };
-    manualStore.set(name, { ...parsed, name, source: 'manual' });
+    const tag = manualTag(name);
+    manualStore.set(tag, { ...structuredClone(parsed), name, source: 'manual' });
     syncMockManualSource();
-    return name;
+    return tag;
   },
   getManualNode: async name => {
     const found = manualStore.get(name);
@@ -693,37 +779,27 @@ export const api: Api = {
   updateManualNode: async (name, node) => {
     if (!manualStore.has(name)) throw { code: 'MANUAL_NODE_INVALID', msg: '手动节点不存在' };
     const nextName = node.name.trim();
-    if (!nextName) throw { code: 'MANUAL_NODE_INVALID', msg: '名称需为 1–64 个字' };
-    if (nextName !== name && manualStore.has(nextName)) throw { code: 'MANUAL_NODE_INVALID', msg: '已有同名手动节点' };
-    manualStore.delete(name);
-    manualStore.set(nextName, { ...node, name: nextName, source: 'manual' });
-    if (nextName !== name) {
-      if (state.selected === name) state.selected = nextName;
-      if (state.settings.favoriteNodes) {
-        state.settings.favoriteNodes = state.settings.favoriteNodes.map(f => (f === name ? nextName : f));
-      }
-      for (const g of state.settings.routing.groups ?? []) {
-        g.members = g.members.map(m => (m === name ? nextName : m));
-        if (g.manualMember === name) g.manualMember = nextName;
-      }
-    }
+    const tag = manualTag(nextName, name);
+    updateManualRefs(name, tag);
+    if (tag !== name) manualStore.delete(name);
+    manualStore.set(tag, { ...structuredClone(node), name: nextName, source: 'manual' });
     syncMockManualSource();
-    return nextName;
+    return tag;
   },
   deleteManualNode: async name => {
     if (!manualStore.has(name)) throw { code: 'MANUAL_NODE_INVALID', msg: '手动节点不存在' };
+    updateManualRefs(name, null);
     manualStore.delete(name);
-    if (state.selected === name) state.selected = null;
     syncMockManualSource();
   },
   duplicateManualNode: async name => {
     const existing = manualStore.get(name);
     const ui = state.nodes.find(n => n.id === name || n.name === name);
     if (!existing && !ui) throw { code: 'MANUAL_NODE_INVALID', msg: '线路不存在' };
-    const base = (existing?.name ?? ui!.name).slice(0, 54);
+    const base = [...(ui?.name ?? name)].slice(0, 55).join('').trimEnd();
     let candidate = `${base} 副本`;
     let i = 2;
-    while (manualStore.has(candidate)) { candidate = `${base} 副本 ${i++}`; }
+    while ([...manualStore.values()].some(n => n.name === candidate)) { candidate = `${base} 副本 ${i++}`; }
     const cloned: ManualNode = existing
       ? { ...structuredClone(existing), name: candidate, source: 'manual' }
       : {
@@ -733,11 +809,13 @@ export const api: Api = {
           kind: { protocol: 'vless', uuid: FAKE_UUID_1, flow: null, security: { type: 'tls', sni: 'node.example.invalid', fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } },
           source: 'manual',
         };
-    manualStore.set(candidate, cloned);
+    const tag = manualTag(candidate);
+    manualStore.set(tag, cloned);
     syncMockManualSource();
-    return candidate;
+    return tag;
   },
   setSource: async (id, p) => {
+    if (id === 'manual' && ('body' in p || 'url' in p)) throw { code: 'CANNOT_CHANGE', msg: '手动节点请在线路列表中编辑' };
     const s = state.sources.find(x => x.id === id);
     if (!s) throw { code: 'NO_SUCH_SUB', msg: '没有这个订阅' };
     const { url, body, ...switches } = p;
@@ -789,7 +867,7 @@ export const api: Api = {
     for (const id of ownIds) state.settings.routing = removePolicyGroupsForSource(state.settings.routing, id);
     push();
   },
-  selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.active = id; push(); },
+  selectNode: async id => { const n = state.nodes.find(x => x.id === id); if (n?.skipped) throw new Error(n.skipReason ?? '已跳过'); state.selected = id; state.settings.selected = id; state.active = id; push(); },
   connect: async () => {
     const operation = ++operationSequence;
     state.conn = 'connecting'; push();
@@ -1009,6 +1087,7 @@ export const api: Api = {
     const p = state.profiles.find(x => x.id === id);
     if (!p) throw { code: 'NO_SUCH_PROFILE', msg: '找不到这个方案' };
     for (const src of state.sources) src.enabled = p.sources.includes(src.id);
+    state.selected = p.selected;
     state.settings.selected = p.selected;
     state.settings.routing = structuredClone(p.routing);
     state.settings.traffic = { ...p.traffic };

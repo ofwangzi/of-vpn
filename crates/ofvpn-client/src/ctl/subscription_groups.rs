@@ -35,8 +35,7 @@ impl SourceMeta {
 }
 
 impl Inner {
-    /// Commit nodes and groups together, only after a successful parse and cache write.
-    pub(super) fn install_subscription(&mut self, id: &str, mut report: ParseReport) {
+    pub(super) fn reserved_node_tags(&self, id: &str) -> HashSet<String> {
         // Reserve disabled sources' names too. Otherwise a group left behind by a disabled
         // subscription could silently select a different source's identically named node.
         let mut used: HashSet<_> = self
@@ -59,7 +58,14 @@ impl Inner {
                 used.extend(group.members.iter().cloned());
             }
         }
-        let Some(source) = self.settings.source_mut(id) else { return };
+        used
+    }
+
+    /// Commit nodes and groups together, only after a successful parse and cache write.
+    /// Return unabridged Clash target names under their final, subscription-scoped IDs.
+    pub(super) fn install_subscription(&mut self, id: &str, mut report: ParseReport) -> HashMap<String, String> {
+        let mut used = self.reserved_node_tags(id);
+        let Some(source) = self.settings.source_mut(id) else { return HashMap::new() };
         source.assign_tags(&mut report.nodes, &mut used);
         for group in &mut report.groups {
             let mut seen = HashSet::with_capacity(group.members.len());
@@ -75,8 +81,11 @@ impl Inner {
         }
         report.groups.retain(|g| !g.members.is_empty());
         self.parsed.insert(id.to_owned(), report.nodes);
-        self.replace_subscription_groups(id, report.groups);
+        // ID assignment mutates groups in place. Keep names paired across collision suffixes.
+        let names: Vec<_> = report.groups.iter().map(|g| report.full_group_names.remove(&g.id)).collect();
+        self.replace_subscription_groups(id, &mut report.groups);
         self.prune_favorites();
+        report.groups.into_iter().zip(names).filter_map(|(g, name)| Some((g.id, name?))).collect()
     }
 
     /// Favorites follow the node tag, which stays stable across subscription refreshes (tag aliases).
@@ -100,10 +109,10 @@ impl Inner {
         for profile in &mut self.settings.profiles {
             profile.sources.retain(|s| s != id);
         }
-        self.replace_subscription_groups(id, Vec::new());
+        self.replace_subscription_groups(id, &mut []);
     }
 
-    fn replace_subscription_groups(&mut self, id: &str, mut groups: Vec<PolicyGroup>) {
+    fn replace_subscription_groups(&mut self, id: &str, groups: &mut [PolicyGroup]) {
         let routing = &mut self.settings.routing;
         let mut taken: HashSet<_> = routing
             .groups
@@ -115,7 +124,7 @@ impl Inner {
         taken.extend(self.parsed.values().flatten().filter_map(|n| n.name.strip_prefix("group-").map(str::to_owned)));
         // Both components are bounded and independent of display names, order and membership.
         let scope = hash_hex(id);
-        for group in &mut groups {
+        for group in groups.iter_mut() {
             let base = format!("{}-{}", group.id, &scope[..16]);
             group.source_subscription = Some(id.to_owned());
             // Keep a collision suffix even if the conflicting manual group was since deleted.
@@ -135,14 +144,14 @@ impl Inner {
             self.group_current.remove(&old.id);
             self.group_available.remove(&old.id);
         }
-        let removed = merge_groups(routing, id, &groups);
+        let removed = merge_groups(routing, id, groups);
         if self.settings.isp.entry_group.as_ref().is_some_and(|gid| removed.contains_key(gid)) {
             self.settings.isp.entry_group = None;
         }
         // A saved profile must not resurrect a deleted group or its stale member list.
         for profile in &mut self.settings.profiles {
             if profile.routing.groups.iter().any(|g| g.source_subscription.as_deref() == Some(id)) {
-                merge_groups(&mut profile.routing, id, &groups);
+                merge_groups(&mut profile.routing, id, groups);
             }
         }
     }
@@ -160,12 +169,13 @@ fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> Ha
             removed.insert(old.id.clone(), old.fail_closed);
             return false;
         };
-        // Preserve a strict pin even if the upstream refresh drops that node, so fail_closed rejects until restored or unpinned.
-        let pin = old
-            .manual_member
-            .take()
-            .filter(|m| new.kind == GroupKind::Fallback && (old.fail_closed || new.members.contains(m)));
-        *old = PolicyGroup { manual_member: pin, fail_closed: old.fail_closed, ..new.clone() };
+        // A provider switching to url-test must not release a user's strict pin.
+        // Only fallback selectors support pins. Keep that mode until explicitly unpinned.
+        let strict_pin = old.fail_closed && old.manual_member.is_some();
+        let kind = if strict_pin { GroupKind::Fallback } else { new.kind };
+        let pin =
+            old.manual_member.take().filter(|m| strict_pin || (kind == GroupKind::Fallback && new.members.contains(m)));
+        *old = PolicyGroup { kind, manual_member: pin, fail_closed: old.fail_closed, ..new.clone() };
         true
     });
     for group in incoming {
@@ -210,6 +220,75 @@ fn matches_base_or_collision_suffix(candidate: &str, base: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::matches_base_or_collision_suffix;
+
+    #[test]
+    fn curated_group_removal_detaches_both_kinds_of_rules_consistently() {
+        for strict in [false, true] {
+            let mut routing: super::Routing = serde_json::from_value(serde_json::json!({
+                "groups": [{"id":"g","name":"g","sourceSubscription":"s","type":"fallback",
+                    "members":["old"],"failClosed":strict}],
+                "rules":[{"id":"r","kind":"domain","value":"app.example","action":"proxy","group":"g"}],
+                "ruleSets":[{"id":"ai","action":"proxy","group":"g","enabled":false}]
+            }))
+            .unwrap();
+            super::merge_groups(&mut routing, "s", &[]);
+            let expected = if strict { super::RuleAction::Reject } else { super::RuleAction::Proxy };
+            assert_eq!(routing.rules[0].action, expected);
+            assert_eq!(routing.rule_sets[0].action, expected);
+            assert!(routing.rules[0].group.is_none() && routing.rule_sets[0].group.is_none());
+            assert!(!routing.rule_sets[0].enabled);
+            assert!(ofvpn_core::rules::validate(&routing).is_ok());
+        }
+    }
+
+    #[test]
+    fn curated_import_targets_survive_identical_shortened_labels() {
+        let prefix = "组".repeat(ofvpn_core::rules::MAX_GROUP_NAME);
+        let yaml = format!(
+            r#"proxies:
+  - {{ name: first, type: trojan, server: 192.0.2.1, port: 443, password: "{pw}" }}
+  - {{ name: second, type: trojan, server: 192.0.2.2, port: 443, password: "{pw}" }}
+proxy-groups:
+  - {{ name: {prefix}A, type: select, proxies: [first] }}
+  - {{ name: {prefix}B, type: select, proxies: [second] }}
+rules:
+  - GEOSITE,openai,{prefix}B
+"#,
+            pw = "x".repeat(8)
+        );
+        let mut report = ofvpn_core::subscription::parse_any(&yaml).unwrap().1;
+        let target = report.geosite_categories.remove(0).target.unwrap();
+        let mut inner = super::Inner::default();
+        inner.settings.upsert_source(super::SourceMeta { id: "source".into(), ..Default::default() });
+        let names = inner.install_subscription("source", report);
+        let groups = &inner.settings.routing.groups;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, groups[1].name);
+        let selected = groups.iter().find(|g| names.get(&g.id) == Some(&target)).unwrap();
+        assert_eq!(selected.members, ["second"]);
+    }
+
+    #[test]
+    fn curated_strict_pin_survives_provider_mode_change_then_group_removal() {
+        let mut routing: super::Routing = serde_json::from_value(serde_json::json!({
+            "groups": [{"id":"g","name":"g","sourceSubscription":"s","type":"fallback",
+                "members":["old"],"manualMember":"old","failClosed":true}],
+            "ruleSets":[{"id":"ai","action":"proxy","group":"g","enabled":true}]
+        }))
+        .unwrap();
+        let mut new = routing.groups[0].clone();
+        new.kind = super::GroupKind::Auto;
+        new.manual_member = None;
+        new.members = vec!["other".into()];
+        super::merge_groups(&mut routing, "s", &[new]);
+        let validated = ofvpn_core::rules::validate(&routing).unwrap();
+        assert_eq!(validated.groups[0].manual_member.as_deref(), Some("old"));
+        assert_eq!(validated.groups[0].members, ["other"]);
+        assert_eq!(validated.rule_sets[0].group.as_deref(), Some("g"));
+        super::merge_groups(&mut routing, "s", &[]);
+        let blocked = &routing.rule_sets[0];
+        assert!(blocked.enabled && blocked.group.is_none() && blocked.action == super::RuleAction::Reject);
+    }
 
     #[test]
     fn collision_suffix_matcher_only_accepts_base_or_numeric_suffix_ge_2() {

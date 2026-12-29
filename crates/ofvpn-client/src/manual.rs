@@ -25,11 +25,16 @@ fn manual_entries<T: serde::de::DeserializeOwned>(body: &str) -> Result<Vec<T>, 
 
 pub fn decode_manual(body: &str) -> Result<Vec<Node>, String> {
     // Keep the editable list all-or-nothing so saving cannot silently erase a bad entry.
-    manual_entries(body)?.into_iter().map(normalize_node).collect()
+    let nodes = manual_entries(body)?.into_iter().map(normalize_node).collect::<Result<Vec<_>, _>>()?;
+    let mut names = std::collections::HashSet::new();
+    if nodes.iter().any(|node| !names.insert(&node.name)) {
+        return Err(bad("手动节点数据包含重名节点"));
+    }
+    Ok(nodes)
 }
 
 pub fn encode_manual(nodes: &[Node]) -> String {
-    format!("{MANUAL_PREFIX}{}", serde_json::to_string(nodes).unwrap_or_else(|_| "[]".into()))
+    format!("{MANUAL_PREFIX}{}", serde_json::to_string(nodes).expect("serializable node fields"))
 }
 
 pub fn manual_report(body: &str) -> Result<ParseReport, String> {
@@ -339,12 +344,11 @@ pub fn validate_node(n: &Node) -> Result<(), String> {
 
 pub fn normalize_node(mut n: Node) -> Result<Node, String> {
     n.name = n.name.trim().to_string();
-    let wireguard = matches!(n.kind, NodeKind::Wireguard { .. });
     let clean_server = |raw: &str| {
         let s = raw.trim();
         s.strip_prefix('[')
             .and_then(|ip| ip.strip_suffix(']'))
-            .filter(|ip| !wireguard || ip.parse::<std::net::Ipv6Addr>().is_ok())
+            .filter(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
             .unwrap_or(s)
             .to_string()
     };
@@ -405,7 +409,7 @@ pub fn normalize_node(mut n: Node) -> Result<Node, String> {
             sni: clean_opt(sni),
             certificate_sha256: clean_opt(certificate_sha256),
             public_key_sha256: clean_opt(public_key_sha256),
-            obfs_password: clean_opt(obfs_password),
+            obfs_password: obfs_password.filter(|p| !p.is_empty()),
             insecure,
             default_up_mbps,
             default_down_mbps,

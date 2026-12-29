@@ -43,9 +43,19 @@ fn logical_dns_rule(rule: &Value, split_dns: bool) -> Result<(), String> {
     if rule["type"] != "logical" || rule["mode"] != "and" {
         return Err("unsupported logical DNS rule".into());
     }
-    let domain = &["domain", "domain_suffix", "domain_keyword"];
+    let domain_or_category = |matcher: &Value| {
+        if let Some(tags) = matcher.get("rule_set") {
+            keys(matcher, &["rule_set"], "dns.rule.category")?;
+            if !ofvpn_core::rules::is_curated_matcher(tags) {
+                return Err("unsupported DNS category".into());
+            }
+            Ok(())
+        } else {
+            keys(matcher, &["domain", "domain_suffix", "domain_keyword"], "dns.rule.domain")
+        }
+    };
     if rule["server"] == ofvpn_core::singbox::DNS_REMOTE {
-        keys(first, domain, "dns.rule.proxy")?;
+        domain_or_category(first)?;
         keys(second, &["domain", "domain_suffix", "query_type"], "dns.rule.real_ip")?;
         if rule["action"] == "route"
             && rule.get("rcode").is_none()
@@ -57,7 +67,7 @@ fn logical_dns_rule(rule: &Value, split_dns: bool) -> Result<(), String> {
         }
     } else if split_dns {
         keys(first, &["domain_suffix"], "dns.rule.split_scope")?;
-        keys(second, domain, "dns.rule.split_match")?;
+        domain_or_category(second)?;
         let route = rule["action"] == "route"
             && rule["server"] == ofvpn_core::split_tunnel::DNS_TAG
             && rule.get("rcode").is_none();

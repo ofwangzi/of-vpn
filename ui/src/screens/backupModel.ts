@@ -7,7 +7,7 @@ export type ExportPassphraseError = 'empty' | 'too_short' | 'mismatch';
 /** Returns true if the JSON text is a passphrase-encrypted ofVPN backup envelope. */
 export function isEncryptedBackupText(text: string): boolean {
   try {
-    const parsed = JSON.parse(text) as { format?: unknown } | null;
+    const parsed = JSON.parse(text.replace(/^\uFEFF/, '')) as { format?: unknown } | null;
     return !!parsed && typeof parsed === 'object' && parsed.format === ENCRYPTED_BACKUP_FORMAT;
   } catch {
     return false;

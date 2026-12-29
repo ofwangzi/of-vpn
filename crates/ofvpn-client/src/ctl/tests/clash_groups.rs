@@ -91,6 +91,7 @@ fn refresh_keeps_only_this_sources_valid_pins_and_strict_settings() {
     edited.groups[3].fail_closed = false;
     ctl.set_settings(&json!({"routing": edited})).unwrap();
     serve(&mut ctl, &updated.replace("sg-node, hk-node-2", "sg-node"));
+    ctl.lock().settings.source_mut(&id).unwrap().updated_at = None; // Make the scheduled refresh due.
     ctl.refresh_background();
     let refreshed = routing(&ctl);
     assert_eq!(refreshed.groups[3].members, ["sg-node (2)"]);

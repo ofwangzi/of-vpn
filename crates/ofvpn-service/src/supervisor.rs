@@ -355,6 +355,14 @@ fn plain_relative_file(p: &str) -> bool {
         && matches!(path.components().next(), Some(std::path::Component::Normal(_)))
 }
 
+fn rule_file_name<'a>(path: &'a Path, rules_dir: &Path) -> Result<&'a str, String> {
+    let name = path.file_name().and_then(|n| n.to_str()).filter(|s| plain_relative_file(s));
+    if path.parent() != Some(rules_dir) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("rule set path outside the rules directory".into());
+    }
+    name.ok_or_else(|| "invalid rule set file name".into())
+}
+
 /// Structural checks beyond the kill-switch audit. The service only runs configs whose inbounds
 /// are TUN and/or one mixed listener (loopback, or the wildcard address when the user asked for
 /// 允许局域网连接), whose clash_api is loopback with a secret, and which cannot make the
@@ -416,14 +424,7 @@ pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Res
         }
     }
     for rs in config["route"]["rule_set"].as_array().into_iter().flatten() {
-        if rs["type"] != "local" {
-            return Err("only local rule sets are allowed".into());
-        }
-        let p = Path::new(rs["path"].as_str().unwrap_or(""));
-        let escapes = p.components().any(|c| matches!(c, std::path::Component::ParentDir));
-        if escapes || !p.starts_with(rules_dir) {
-            return Err("rule set path outside the rules directory".into());
-        }
+        rule_file_name(Path::new(rs["path"].as_str().ok_or("missing rule set path")?), rules_dir)?;
     }
     if let Some(cf) = config["experimental"].get("cache_file") {
         if let Some(p) = cf.get("path") {
@@ -492,7 +493,7 @@ impl Supervisor {
     }
 
     fn pin_rule(&self, p: &Path) -> Result<std::fs::File, String> {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name = rule_file_name(p, &self.cfg.rules_dir)?;
         let Some((_, want)) = self.cfg.rule_sha256.iter().find(|(n, _)| n == name) else {
             return Err(format!("rule set {name:?} is not a pinned rule set — refusing to run"));
         };
@@ -1389,7 +1390,7 @@ mod tests {
             },
             "route": {"final": "proxy",
                       "rules": [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}],
-                      "rule_set": [{"type": "local", "tag": "g", "format": "binary", "path": "/opt/ofvpn/rules/geoip-cn.srs"}]},
+                      "rule_set": [{"type": "local", "tag": "geoip-cn", "format": "binary", "path": "/opt/ofvpn/rules/geoip-cn.srs"}]},
             "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090", "secret": "a".repeat(64)},
                              "cache_file": {"enabled": true, "path": "cache.db"}}
         })
@@ -1397,6 +1398,150 @@ mod tests {
 
     fn check(c: &Value) -> Result<(), String> {
         validate_config(c, Path::new("/opt/ofvpn/rules"), false)
+    }
+
+    fn generated_categories(rules_dir: &Path, dns_exceptions: bool) -> Value {
+        use ofvpn_core::{
+            node::{Node, NodeKind, Tls, Transport},
+            rules,
+            secrets::Secret,
+            singbox,
+            version::CoreVersion,
+        };
+        let mut opts = singbox::GenOptions::new(
+            CoreVersion::parse(ofvpn_core::PINNED_SING_BOX_VERSION).unwrap(),
+            Secret::new("test ".repeat(8)),
+            rules_dir.to_str().unwrap(),
+        );
+        if dns_exceptions {
+            opts.real_ip_domains = vec!["app.example".into(), "*.example.org".into()];
+            opts.split_tunnel = Some(ofvpn_core::split_tunnel::SplitTunnelSettings {
+                interface: "Corp VPN".into(),
+                cidrs: vec!["10.72.1.0/24".into()],
+                dns_server: Some("10.72.1.53".into()),
+                dns_suffixes: vec!["corp.example".into()],
+            });
+        }
+        opts.routing.rule_sets = rules::CURATED
+            .iter()
+            .rev()
+            .map(|def| rules::CuratedRuleSet {
+                id: def.id.into(),
+                enabled: true,
+                action: match def.id {
+                    "ads" => rules::RuleAction::Reject,
+                    "apple" => rules::RuleAction::Direct,
+                    _ => rules::RuleAction::Proxy,
+                },
+                group: None,
+            })
+            .collect();
+        let node = Node {
+            name: "test".into(),
+            server: "192.0.2.1".into(),
+            port: 443,
+            kind: NodeKind::Trojan { password: "x".repeat(8), tls: Tls::default(), transport: Transport::Tcp },
+            source: String::new(),
+        };
+        singbox::generate(&[node], &opts).unwrap().config
+    }
+
+    #[test]
+    fn curated_files_match_service_pins_and_installer() {
+        let dir = Path::new("/opt/ofvpn/rules");
+        let config = generated_categories(dir, false);
+        validate_config(&config, dir, false).unwrap();
+        let pins = crate::pinned_rule_sha256();
+        let resources: Value = serde_json::from_str(include_str!("../../../src-tauri/tauri.conf.json")).unwrap();
+        let hooks = include_str!("../../../src-tauri/windows/hooks.nsh");
+        let paths = Supervisor::rule_paths(&config);
+        assert_eq!(paths.len(), 13);
+        for path in &paths {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(pins.iter().any(|(file, _)| file == name), "missing service pin for {name}");
+            assert_eq!(
+                resources["bundle"]["resources"][format!("bundle-resources/rules/{name}")],
+                format!("rules/{name}")
+            );
+            assert!(hooks.contains(&format!(r#"Push "$INSTDIR\rules\{name}""#)));
+        }
+    }
+
+    #[test]
+    fn curated_real_ip_and_split_intersections_pass_service_validation() {
+        let config = generated_categories(Path::new("/opt/ofvpn/rules"), true);
+        check(&config).unwrap();
+        let dns = config["dns"]["rules"].as_array().unwrap();
+        let index =
+            dns.iter().position(|r| r["type"] == "logical" && r["server"] == ofvpn_core::singbox::DNS_REMOTE).unwrap();
+        let split = dns
+            .iter()
+            .position(|r| r["type"] == "logical" && r["server"] == ofvpn_core::split_tunnel::DNS_TAG)
+            .unwrap();
+        assert!(split < index);
+        let mut wrong_scope = config.clone();
+        wrong_scope["dns"]["rules"][split]["rules"][0]["domain_suffix"] = json!(["other.example"]);
+        assert!(check(&wrong_scope).is_err());
+        for matcher in [
+            json!({"rule_set": []}),
+            json!({"rule_set": ["geosite-cn"]}),
+            json!({"rule_set": ["geosite-openai"]}),
+            json!({"rule_set": ["geosite-netflix", "geosite-apple"]}),
+            json!({"rule_set": ["geosite-netflix"], "server": "dns-cn"}),
+        ] {
+            for (position, child) in [(index, 0), (split, 1)] {
+                let mut bad = config.clone();
+                bad["dns"]["rules"][position]["rules"][child] = matcher.clone();
+                assert!(crate::policy::validate(&bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn curated_only_accepts_declared_local_binary_files_with_matching_tags() {
+        let dir = Path::new("/opt/ofvpn/rules");
+        let config = generated_categories(dir, false);
+        check(&config).unwrap();
+        let mut outside = config.clone();
+        let direct = outside["dns"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["rule_set"] == json!(["geosite-apple"]) && r["server"] == ofvpn_core::singbox::DNS_REMOTE)
+            .unwrap();
+        direct["server"] = json!(ofvpn_core::singbox::DNS_CN);
+        assert!(!killswitch::audit_dns(&outside).is_empty());
+        assert!(check(&outside).is_err());
+        let mut bad = config.clone();
+        bad["route"]["rule_set"][0]["path"] = json!(dir.join("geosite-netflix.srs"));
+        assert!(!killswitch::audit(&bad).is_empty());
+        assert!(check(&bad).is_err());
+        for field in ["type", "format", "tag"] {
+            let mut bad = config.clone();
+            bad["route"]["rule_set"][2][field] = json!("other");
+            assert!(check(&bad).is_err());
+        }
+        for relative in ["extra/geosite-cn.srs", "../geosite-cn.srs"] {
+            let mut bad = config.clone();
+            bad["route"]["rule_set"][0]["path"] = json!(dir.join(relative));
+            assert!(check(&bad).is_err());
+        }
+        let mut duplicate = config.clone();
+        duplicate["route"]["rule_set"].as_array_mut().unwrap().push(config["route"]["rule_set"][2].clone());
+        assert!(check(&duplicate).is_err());
+        for section in ["route", "dns"] {
+            for tags in [json!([]), json!("geosite-cn"), json!(["geosite-cn", null]), json!(["missing"])] {
+                let mut bad = config.clone();
+                let rule = bad[section]["rules"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r.get("rule_set").is_some())
+                    .unwrap();
+                rule["rule_set"] = tags;
+                assert!(!killswitch::audit(&bad).is_empty());
+            }
+        }
     }
 
     fn generated_wireguard(exit: bool) -> Value {
@@ -1899,15 +2044,15 @@ mod tests {
     #[test]
     fn reapply_rechecks_changed_rule_files_even_when_paths_match() {
         let mut sup = preflight_core("recheck-rule", "echo version");
-        let rule = sup.cfg.rules_dir.join("sample.srs");
+        let rule = sup.cfg.rules_dir.join("geoip-cn.srs");
         std::fs::write(&rule, "sample-a").unwrap();
-        sup.cfg.rule_sha256.push(("sample.srs".into(), sha256_file(&rule).unwrap()));
+        sup.cfg.rule_sha256.push(("geoip-cn.srs".into(), sha256_file(&rule).unwrap()));
         let mut config = good();
         config["route"]["rule_set"][0]["path"] = json!(rule);
         sup.inner.lock().unwrap().pins = Some(sup.pin(&config).unwrap());
         std::fs::write(&rule, "sample-b").unwrap();
         let err = sup.start(config, false, Binding::default()).unwrap_err();
-        assert!(err.contains("rule set sample.srs sha256 mismatch"), "{err}");
+        assert!(err.contains("rule set geoip-cn.srs sha256 mismatch"), "{err}");
         assert!(!sup.cfg.work_dir.join("config.check.json").exists());
         std::fs::remove_dir_all(&sup.cfg.work_dir).unwrap();
     }

@@ -13,6 +13,9 @@ import {
 import { ERROR_CODE_EN, setCurrentLocale, trBackendText, trErrorCode } from '../src/i18n/index.ts';
 
 test('isEncryptedBackupText distinguishes encrypted envelopes from plaintext and invalid JSON', () => {
+  const bom = '\uFEFF';
+  assert.equal(isEncryptedBackupText(bom + JSON.stringify({ format: ENCRYPTED_BACKUP_FORMAT, version: 1 })), true);
+  assert.equal(isEncryptedBackupText(bom + JSON.stringify({ format: 'ofvpn-backup', version: 1 })), false);
   assert.equal(isEncryptedBackupText(JSON.stringify({ format: ENCRYPTED_BACKUP_FORMAT, version: 1 })), true);
   assert.equal(isEncryptedBackupText(JSON.stringify({ format: 'ofvpn-backup', version: 1 })), false);
   assert.equal(isEncryptedBackupText('not json'), false);

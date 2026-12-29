@@ -67,12 +67,57 @@ pub fn audit_with(config: &Value, allow_lan: bool) -> Vec<String> {
     if !OutboundGraph::new(config).tunnel(fin, false) {
         v.push("route.final does not resolve exclusively to tunnel outbounds".into());
     }
+    if let Err(e) = audit_rule_sets(config) {
+        v.push(e);
+    }
     v.extend(audit_routes(config));
     v.extend(audit_groups(config));
     v.extend(audit_cages(config));
     v.extend(audit_dns_routing(config));
     v.extend(audit_dns(config));
     v
+}
+
+/// The direct-DNS exception depends on the identity of geosite-cn. Pinning file contents
+/// alone doesn't bind them to the tag used in a matcher. Check that binding here, before
+/// the service checks the install directory and opens the files.
+fn audit_rule_sets(config: &Value) -> Result<(), String> {
+    let mut declared = HashSet::new();
+    if let Some(sets) = config["route"].get("rule_set") {
+        for set in sets.as_array().ok_or("invalid rule set list")? {
+            let tag = set["tag"].as_str().ok_or("missing rule set tag")?;
+            let path = set["path"].as_str().ok_or("missing rule set path")?;
+            let name =
+                std::path::Path::new(path).file_name().and_then(|s| s.to_str()).ok_or("invalid rule set path")?;
+            let bundled = matches!(name, "geosite-cn.srs" | "geoip-cn.srs")
+                || rules::CURATED.iter().any(|def| def.files.contains(&name));
+            if !bundled {
+                return Err("not a pinned rule set".into());
+            }
+            if set["type"] != "local"
+                || set["format"] != "binary"
+                || name.strip_suffix(".srs") != Some(tag)
+                || !declared.insert(tag)
+            {
+                return Err("invalid or duplicate bundled rule set binding".into());
+            }
+        }
+    }
+    let route = config["route"]["rules"].as_array().into_iter().flatten();
+    let dns = config["dns"]["rules"].as_array().into_iter().flatten();
+    for rule in route.chain(dns) {
+        // The only nested matchers in our dialect are the children of logical DNS rules.
+        for matcher in std::iter::once(rule).chain(rule["rules"].as_array().into_iter().flatten()) {
+            if let Some(tags) = matcher.get("rule_set") {
+                if !tags.as_array().is_some_and(|a| {
+                    !a.is_empty() && a.iter().all(|t| t.as_str().is_some_and(|s| declared.contains(s)))
+                }) {
+                    return Err("empty or undeclared rule set matcher".into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve identities, rather than trusting names such as `direct` or `auto`. The depth bound

@@ -9,7 +9,7 @@ export interface CachedPreview {
 export const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
 export const ALLOWED_IMPORT_EXTENSIONS = ['.yaml', '.yml', '.txt'] as const;
 
-export type ImportFileErrorCode = 'unsupported_ext' | 'too_large' | 'empty' | 'not_text';
+export type ImportFileErrorCode = 'unsupported_ext' | 'too_large' | 'empty' | 'not_text' | 'url';
 
 export function importPreviewKey(input: string, asOwn: boolean): string {
   return `${asOwn ? '1' : '0'}:${input.trim()}`;
@@ -63,14 +63,58 @@ export function decodeImportFileBytes(bytes: Uint8Array): { ok: true; text: stri
   } catch {
     return { ok: false, code: 'not_text' };
   }
-  if (!text.trim()) return { ok: false, code: 'empty' };
+  const trimmed = text.trim();
+  if (!trimmed) return { ok: false, code: 'empty' };
+  // Preview treats a single URL as a request to fetch a remote subscription.
+  // A local file must stay local, even when it has a BOM or trailing newline.
+  if (/^https?:\/\/[^\n]*$/i.test(trimmed)) return { ok: false, code: 'url' };
   return { ok: true, text };
+}
+
+/** Entering a child fires another enter before leaving the previous target.
+ * The last leave can bubble from any descendant of the drop zone. */
+export function fileDragDepth(depth: number, event: 'enter' | 'leave' | 'drop'): number {
+  if (event === 'drop') return 0;
+  return event === 'enter' ? depth + 1 : Math.max(0, depth - 1);
+}
+
+/** File.arrayBuffer() isn't cancellable. Only the latest selection may publish
+ * text or an error, and editing the input invalidates any unfinished read. */
+export function createImportFileReader() {
+  let current: symbol | null = null;
+  return {
+    get pending() { return current !== null; },
+    cancel() { current = null; },
+    async read(
+      file: Pick<File, 'name' | 'size' | 'arrayBuffer'>,
+      publish: (result: ReturnType<typeof decodeImportFileBytes>) => void,
+    ) {
+      const request = Symbol();
+      current = request;
+      const error = validateImportFileMeta(file.name, file.size);
+      let result: ReturnType<typeof decodeImportFileBytes>;
+      if (error) {
+        result = { ok: false, code: error };
+      } else {
+        try {
+          const buffer = await file.arrayBuffer();
+          if (request !== current) return;
+          result = decodeImportFileBytes(new Uint8Array(buffer));
+        } catch {
+          result = { ok: false, code: 'not_text' };
+        }
+      }
+      if (request !== current) return;
+      current = null;
+      publish(result);
+    },
+  };
 }
 
 /** Derive a clean default subscription name from a local filename. */
 export function suggestedNameFromFile(fileName: string): string {
   const base = fileName.trim().replace(/^.*[\\/]/, '').replace(/\.(yaml|yml|txt)$/i, '').trim();
-  return base.slice(0, 40);
+  return [...base].slice(0, 40).join('');
 }
 
 export interface ParsedClashRule {
@@ -103,7 +147,8 @@ const GEOSITE_CATEGORY: Record<string, string> = {
   telegram: 'telegram', apple: 'apple', microsoft: 'microsoft', 'category-games': 'games', 'category-games-!cn': 'games', cn: 'cn',
 };
 export function clashGeositeCategory(name: string): string | null {
-  return GEOSITE_CATEGORY[name.trim().toLowerCase().split('@')[0]] ?? null;
+  const key = name.trim().toLowerCase().split('@')[0];
+  return Object.prototype.hasOwnProperty.call(GEOSITE_CATEGORY, key) ? GEOSITE_CATEGORY[key] : null;
 }
 
 /** Parse Clash YAML `rules:` lines for mock preview & UI-side unit tests. */
@@ -137,7 +182,7 @@ export function parseClashRulesPreview(yaml: string): ClashRulesPreview {
     if (ty === 'GEOSITE') {
       const cat = parts.length >= 3 && parts[1] && parts[2] ? clashGeositeCategory(parts[1]) : null;
       const t = (parts[2] ?? '').toUpperCase();
-      if (!cat || t === 'PASS' || t === 'COMPATIBLE') {
+      if (!cat || t === 'PASS' || t === 'COMPATIBLE' || (cat === 'cn' && (t === 'REJECT' || t === 'REJECT-DROP'))) {
         skipped.set('GEOSITE', (skipped.get('GEOSITE') ?? 0) + 1);
         continue;
       }

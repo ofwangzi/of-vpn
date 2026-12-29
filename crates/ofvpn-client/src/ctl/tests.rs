@@ -343,6 +343,162 @@ fn explicitly_allowed_manual_only_source_connects_without_auto() {
 }
 
 #[test]
+fn backup_export_refuses_unrestorable_files_and_preserves_settings_only_placeholders() {
+    let dir = tmp("backup-export-limits");
+    let (ctl, _, _) = mk(&dir);
+    let pass = "p".repeat(backup::MIN_PASSPHRASE_LEN);
+    ctl.add_manual_node(None, Some(manual_fixture("one"))).unwrap();
+    let key = key_body("manual");
+    ctl.secrets.big.set(&key, &Secret::new("broken")).unwrap();
+    assert_eq!(ctl.export_backup(true, Some(&pass)).unwrap_err().code, "BACKUP_WRITE");
+    // A malformed body must not be included in a settings-only export.
+    let clean = ctl.export_backup(false, None).unwrap();
+    let text = std::fs::read_to_string(&clean.path).unwrap();
+    assert!(backup::Backup::parse(&text).unwrap().secrets.is_empty());
+    let report = ctl.import_backup(&text, None).unwrap();
+    assert_eq!(report.missing_urls, 1);
+    assert!(ctl.secrets.big.get(&key).unwrap().is_none());
+    assert!(ctl.lock().parsed.is_empty());
+    let placeholder = ctl.lock().settings.source("manual").unwrap().clone();
+    assert!(!placeholder.enabled && placeholder.node_count == 0 && placeholder.tag_aliases.is_empty());
+    let empty = ctl.export_backup(true, Some(&pass)).unwrap();
+    assert!(empty.encrypted && !empty.with_secrets);
+    ctl.add_manual_node(None, Some(manual_fixture("new"))).unwrap();
+    assert!(ctl.lock().settings.source("manual").unwrap().enabled);
+
+    ctl.lock().settings.upsert_source(SourceMeta {
+        id: "second".into(),
+        origin: "inline".into(),
+        ..Default::default()
+    });
+    assert_eq!(ctl.export_backup(true, Some(&pass)).unwrap_err().code, "BACKUP_WRITE");
+    ctl.secrets.big.set(&key_body("second"), &Secret::new("unreadable")).unwrap();
+    assert_eq!(ctl.export_backup(true, Some(&pass)).unwrap_err().code, "BACKUP_WRITE");
+    ctl.lock().settings.source_mut("second").unwrap().name = "界".repeat(backup::MAX_PLAINTEXT_BYTES / 3);
+    assert_eq!(ctl.export_backup(false, None).unwrap_err().code, "BACKUP_WRITE");
+    assert_eq!(std::fs::read_dir(dir.join("cfg/backups")).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_store_failures_and_wrong_passphrase_are_atomic_on_a_populated_client() {
+    // Fail a numbered operation. Mutations deliberately return an error *after*
+    // changing the value, as can happen on a storage flush failure.
+    #[derive(Default)]
+    struct StoreData {
+        values: BTreeMap<String, Secret>,
+        reads: usize,
+        writes: usize,
+        fail_read: usize,
+        fail_write: usize,
+    }
+    #[derive(Clone, Default)]
+    struct Store(Arc<Mutex<StoreData>>);
+    impl Store {
+        fn write(&self, key: &str, value: Option<Secret>) -> ofvpn_core::error::Result<()> {
+            let mut data = self.0.lock().unwrap();
+            if let Some(value) = value {
+                data.values.insert(key.into(), value);
+            } else {
+                data.values.remove(key);
+            }
+            data.writes += 1;
+            if data.writes == data.fail_write {
+                return Err(ofvpn_core::error::Error::Secret("private diagnostic".into()));
+            }
+            Ok(())
+        }
+    }
+    impl SecretStore for Store {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            let mut data = self.0.lock().unwrap();
+            data.reads += 1;
+            if data.reads == data.fail_read {
+                return Err(ofvpn_core::error::Error::Secret("private diagnostic".into()));
+            }
+            Ok(data.values.get(key).cloned())
+        }
+        fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> {
+            self.write(key, Some(value.clone()))
+        }
+        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> {
+            self.write(key, None)
+        }
+    }
+    let dir = tmp("backup-faults");
+    let (mut ctl, _, _) = mk(&dir);
+    let (small, big) = (Store::default(), Store::default());
+    ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(big.clone()) });
+    ctl.lock().settings.routing.cn_direct = false;
+    ctl.add_manual_node(None, Some(manual_fixture("old"))).unwrap();
+    small.set(keys::ISP_PASSWORD, &Secret::new("x".repeat(8))).unwrap();
+    ctl.lock().isp_has_password = true;
+    let settings = ctl.lock().settings.clone();
+    let file = dir.join("cfg/settings.json");
+    let disk = std::fs::read(&file).unwrap();
+    let old_small = small.0.lock().unwrap().values.clone();
+    let old_big = big.0.lock().unwrap().values.clone();
+    let unchanged = || {
+        assert!(small.0.lock().unwrap().values == old_small);
+        assert!(big.0.lock().unwrap().values == old_big);
+        assert!(std::fs::read(&file).unwrap() == disk);
+        let g = ctl.lock();
+        assert!(g.settings == settings && g.isp_has_password);
+        assert_eq!(g.parsed["manual"][0].name, "old");
+    };
+    let check_error = |e: UserError| {
+        assert_eq!(e.code, "BACKUP_WRITE");
+        assert!(!e.detail.contains("private diagnostic") && !e.msg.contains("private diagnostic"));
+        unchanged();
+    };
+    let new_body = crate::manual::encode_manual(&[serde_json::from_value(manual_fixture("new")).unwrap()]);
+    let doc = backup::Backup::new(
+        settings.clone(),
+        backup::BackupSecrets { bodies: BTreeMap::from([("manual".into(), new_body)]), ..Default::default() },
+    );
+    let pass = "p".repeat(backup::MIN_PASSPHRASE_LEN);
+    let encrypted = doc.to_encrypted_json_with_params(&pass, 1024, 1, 1).unwrap();
+    let before = || {
+        [small.clone(), big.clone()].map(|store| {
+            let data = store.0.lock().unwrap();
+            (data.reads, data.writes)
+        })
+    };
+    let counts = before();
+    assert_eq!(ctl.import_backup(&encrypted, None).unwrap_err().code, "BACKUP_PASSPHRASE_REQUIRED");
+    assert_eq!(ctl.import_backup(&encrypted, Some("wrong")).unwrap_err().code, "BACKUP_WRONG_PASSPHRASE");
+    assert_eq!(before(), counts);
+    unchanged();
+
+    let legacy = format!("\u{feff}{}", doc.to_json());
+    big.0.lock().unwrap().fail_read = counts[1].0 + 1;
+    check_error(ctl.export_backup(true, Some(&pass)).unwrap_err());
+    // The last snapshot cannot be read. Neither store may have been touched.
+    small.0.lock().unwrap().fail_read = counts[0].0 + 3;
+    check_error(ctl.import_backup(&legacy, None).unwrap_err());
+    assert_eq!(before().map(|(_, writes)| writes), counts.map(|(_, writes)| writes));
+
+    big.0.lock().unwrap().fail_write = counts[1].1 + 1;
+    check_error(ctl.import_backup(&legacy, None).unwrap_err());
+    // Fail deleting the old ISP value after the manual body was replaced.
+    let current = before();
+    small.0.lock().unwrap().fail_write = current[0].1 + 3;
+    check_error(ctl.import_backup(&legacy, None).unwrap_err());
+
+    // Reads after the preflight snapshot are unavailable. Publication must use
+    // the already validated nodes, without a second best-effort cache read.
+    let current = before();
+    big.0.lock().unwrap().fail_read = current[1].0 + 2;
+    let report = ctl.import_backup(&legacy, None).unwrap();
+    assert_eq!(report.restored_secrets, 1);
+    assert_eq!(ctl.lock().parsed["manual"][0].name, "new");
+    assert_eq!(before()[1].0, current[1].0 + 1);
+    assert!(!ctl.lock().isp_has_password);
+    check_offline_config(&ctl, &dir);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn failed_backup_write_restores_previous_secrets_and_settings() {
     #[derive(Clone, Default)]
     struct Fallible {
@@ -1094,6 +1250,38 @@ rules:
 dns: { enable: true }
 "#,
     )
+}
+
+#[test]
+fn local_yaml_import_stays_inline_after_restart_and_both_refresh_modes() {
+    let dir = tmp("subscription-local-file");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.set_sub_fetcher(Arc::new(|_, _| panic!("local files must not fetch")));
+    ctl.lock().settings.routing.cn_direct = false;
+    let yaml = format!(
+        "\u{feff}proxies:\r\n  - {{ name: Local, type: trojan, server: 192.0.2.1, port: 443, password: {} }}\r\n",
+        "x".repeat(8)
+    );
+    assert_eq!(ctl.preview(&yaml, false).ok, 1);
+    assert_eq!(ctl.import(&yaml, false, Some("My file".into())).unwrap().ok, 1);
+    let id = ctl.state().sources[0].id.clone();
+    ctl.set_source(&id, &json!({"auto":true})).unwrap();
+    drop(ctl);
+
+    let (mut reopened, _, _) = mk(&dir);
+    reopened.set_sub_fetcher(Arc::new(|_, _| panic!("inline subscriptions are never fetched")));
+    assert!(reopened.secrets.small.get(&key_url(&id)).unwrap().is_none());
+    assert!(reopened.secrets.big.get(&key_body(&id)).unwrap().unwrap().expose() == yaml.trim());
+    reopened.lock().settings.source_mut(&id).unwrap().updated_at = None;
+    reopened.refresh_background();
+    reopened.refresh(None).unwrap();
+    let meta = reopened.lock().settings.source(&id).unwrap().clone();
+    assert_eq!(meta.origin, "inline");
+    assert_eq!(meta.name, "My file");
+    assert!(meta.updated_at.is_none());
+    assert_eq!(reopened.lock().parsed[&id][0].name, "Local");
+    check_offline_config(&reopened, &dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -3227,6 +3415,7 @@ fn proxy_sub_fetch_never_falls_back_to_direct_on_real_tcp_socket() {
         let mut g = ctl.lock();
         if let Some(m) = g.settings.source_mut(&sid) {
             m.origin = "url".into();
+            m.updated_at = None; // Exercise the scheduled fetch even just after import.
         }
         g.settings.selected = Some("OldProxyNode".into());
     }
@@ -3304,6 +3493,112 @@ fn proxy_sub_fetch_never_falls_back_to_direct_on_real_tcp_socket() {
 }
 
 #[test]
+fn subscription_refresh_selects_due_sources_individually_and_keeps_manual_refresh_explicit() {
+    let dir = tmp("subscription-schedule");
+    let (mut ctl, sink, _) = mk(&dir);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    ctl.set_sub_fetcher(Arc::new(move |url, _| {
+        let id = url.expose().rsplit('/').next().unwrap();
+        observed.lock().unwrap().push(id.to_string());
+        if id == "failed" {
+            return Err(ofvpn_core::error::Error::Http("test failure".into()));
+        }
+        Ok(subscription::Fetched {
+            body: format!(
+                "proxies:\n  - {{name: {id}, type: trojan, server: 192.0.2.1, port: 443, password: {}}}",
+                "x".repeat(8)
+            ),
+            userinfo: None,
+        })
+    }));
+    let now = now_s();
+    let old = Some(now - 4 * 3600);
+    ctl.lock().settings.sub_refresh_interval = "3h".into();
+    for (id, updated_at) in [
+        ("failed", old),
+        ("stale", old),
+        ("fresh", Some(now)),
+        ("disabled", old),
+        ("inline", None),
+        ("never", None),
+        ("future", Some(u64::MAX)),
+        ("missing", None),
+    ] {
+        ctl.lock().settings.upsert_source(SourceMeta {
+            id: id.into(),
+            enabled: id != "disabled",
+            origin: if id == "inline" { "inline" } else { "url" }.into(),
+            updated_at,
+            ..SourceMeta::default()
+        });
+        // Even a leftover URL must not make a static source refreshable.
+        if id != "missing" {
+            ctl.secrets.small.set(&key_url(id), &Secret::new(format!("https://example.invalid/{id}"))).unwrap();
+        }
+    }
+    let take_calls = || std::mem::take(&mut *calls.lock().unwrap());
+    ctl.refresh_background();
+    assert_eq!(take_calls(), ["failed", "stale", "never", "future"]);
+    {
+        let g = ctl.lock();
+        let failed = g.settings.source("failed").unwrap();
+        assert!(failed.last_error.is_none());
+        assert_eq!(failed.updated_at, old);
+        assert_eq!(g.settings.source("disabled").unwrap().updated_at, old);
+        assert_eq!(g.settings.source("fresh").unwrap().updated_at, Some(now));
+        for id in ["stale", "never", "future"] {
+            assert!(g.settings.source(id).unwrap().updated_at.is_some_and(|t| t >= now && t <= now_s()));
+            assert_eq!(g.parsed[id].len(), 1);
+        }
+    }
+    ctl.refresh_background();
+    assert_eq!(take_calls(), ["failed"], "retry only the failing source");
+    assert!(sink.toasts.lock().unwrap().is_empty());
+    ctl.lock().settings.sub_refresh_interval = "off".into();
+    ctl.refresh_background();
+    assert!(take_calls().is_empty());
+
+    ctl.refresh(Some("disabled".into())).unwrap();
+    assert_eq!(take_calls(), ["disabled"]);
+    assert!(!ctl.lock().settings.source("disabled").unwrap().enabled);
+    assert!(ctl.refresh(None).is_err());
+    assert_eq!(take_calls(), ["failed", "stale", "fresh", "disabled", "never", "future"]);
+    assert!(ctl.lock().settings.source("failed").unwrap().last_error.is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn subscription_refresh_and_export_handle_placeholders_reenabled_by_profile_or_switch() {
+    let dir = tmp("subscription-no-content");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.set_sub_fetcher(Arc::new(|_, _| panic!("no URL was supplied")));
+    assert!(ctl.lock().settings.sources.is_empty());
+    let mut settings = Settings::default();
+    settings.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
+    settings.upsert_source(SourceMeta { id: "file".into(), origin: "inline".into(), ..Default::default() });
+    settings.profiles.push(Profile {
+        id: "home".into(),
+        name: "Home".into(),
+        sources: vec![OWN.into()],
+        ..Default::default()
+    });
+    let legacy = backup::Backup::new(settings, Default::default()).to_json();
+    assert_eq!(ctl.import_backup(&legacy, None).unwrap().missing_urls, 2);
+    ctl.apply_profile("home").unwrap();
+    ctl.set_source("file", &json!({"enabled":true})).unwrap();
+    assert!(ctl.lock().settings.sources.iter().all(|m| m.enabled));
+    ctl.refresh_background();
+    let pass = "p".repeat(backup::MIN_PASSPHRASE_LEN);
+    let report = ctl.export_backup(true, Some(&pass)).unwrap();
+    assert!(report.encrypted && !report.with_secrets);
+    let text = std::fs::read_to_string(report.path).unwrap();
+    assert_eq!(ctl.import_backup(&text, Some(&pass)).unwrap().missing_urls, 2);
+    assert!(ctl.lock().settings.sources.iter().all(|m| !m.enabled));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn proxy_sub_fetch_strategy_and_disconnected_direct_refresh() {
     let d = tmp("sub-proxy-strategy");
     let (mut ctl, sink, svc) = mk(&d);
@@ -3332,6 +3627,7 @@ fn proxy_sub_fetch_strategy_and_disconnected_direct_refresh() {
         let mut g = ctl.lock();
         if let Some(m) = g.settings.source_mut(&sid) {
             m.origin = "url".into();
+            m.updated_at = None; // Exercise the scheduled fetch even just after import.
         }
         g.conn = "on".into();
         g.applied = Some(TrafficSettings { mode: Mode::Proxy, proxy_port: 17890, ..TrafficSettings::default() });
@@ -3364,6 +3660,7 @@ fn proxy_sub_fetch_strategy_and_disconnected_direct_refresh() {
     calls.lock().unwrap().clear();
     *mode_flag.lock().unwrap() = "proxy_fail".into();
     ctl.refresh_background();
+    assert_eq!(calls.lock().unwrap().len(), 1);
     assert_eq!(*calls.lock().unwrap(), vec![Some("http://127.0.0.1:17890".to_string())]);
     assert_eq!(ctl.state().sources[0].last_error, None);
     assert!(sink.toasts.lock().unwrap().is_empty());
@@ -4949,6 +5246,293 @@ fn redact_diagnostic_text_hides_basic_auth_api_keys_and_extra_tunnel_uris() {
     assert!(r.contains("wireguard://[REDACTED]"), "wireguard URI not redacted: {r}");
 }
 
+fn manual_fixture(name: &str) -> Value {
+    json!({"name": name, "server": "192.0.2.4", "port":443,
+           "kind":{"protocol":"shadowsocks","method":"aes-256-gcm","password":"x".repeat(8)}})
+}
+
+#[test]
+fn manual_node_legacy_body_loads_edits_and_reopens_without_losing_fields() {
+    let dir = tmp("manual-legacy");
+    let (ctl, _, _) = mk(&dir);
+    let mut legacy = manual_fixture("legacy");
+    // Early v1 records have no source, pin, bandwidth or port hopping fields.
+    legacy["kind"] = json!({"protocol":"hysteria2", "password":"x".repeat(8), "obfs_password":" padded "});
+    let body = format!("{}[{}]", crate::manual::MANUAL_PREFIX, legacy);
+    ctl.secrets.big.set(&key_body("manual"), &Secret::new(body)).unwrap();
+    ctl.lock().settings.upsert_source(SourceMeta {
+        id: "manual".into(),
+        origin: "inline".into(),
+        node_count: 1,
+        ..Default::default()
+    });
+    ctl.save_settings();
+    let (ctl, _, _) = mk(&dir);
+    assert_eq!(ctl.lock().parsed["manual"][0].name, "legacy");
+    let mut node = ctl.get_manual_node("legacy").unwrap();
+    assert_eq!(node["source"], "manual");
+    node["name"] = json!("edited");
+    ctl.update_manual_node("legacy", node).unwrap();
+    let (ctl, _, _) = mk(&dir);
+    let edited = ctl.get_manual_node("edited").unwrap();
+    assert!(edited["kind"]["obfs_password"] == legacy["kind"]["obfs_password"]);
+    assert!(edited["kind"]["password"] == legacy["kind"]["password"]);
+    assert_eq!(ctl.lock().parsed["manual"].len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn manual_node_commit_preserves_background_settings_in_memory_and_on_disk() {
+    struct PausedStore {
+        file: FileStore,
+        pause: Arc<std::sync::Barrier>,
+    }
+    impl SecretStore for PausedStore {
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            self.file.get(key)
+        }
+        fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> {
+            if key == key_body("manual") {
+                self.pause.wait();
+                self.pause.wait();
+            }
+            self.file.set(key, value)
+        }
+        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> {
+            self.file.delete(key)
+        }
+    }
+    let dir = tmp("manual-concurrent");
+    let (mut ctl, _, _) = mk(&dir);
+    let pause = Arc::new(std::sync::Barrier::new(2));
+    ctl.secrets = Arc::new(Secrets {
+        small: Box::new(FileStore::new(dir.join("small.json"))),
+        big: Box::new(PausedStore { file: FileStore::new(dir.join("big.json")), pause: pause.clone() }),
+    });
+    std::thread::scope(|scope| {
+        let edit = scope.spawn(|| ctl.add_manual_node(None, Some(manual_fixture("one"))));
+        pause.wait();
+        // DNS consent can run without data_ops. Force it into the snapshot window
+        // if the edit has released inner, otherwise queue it behind the commit.
+        let can_update = ctl.inner.try_lock().is_ok();
+        let update = scope.spawn(|| ctl.answer_dns_fallback(false, true));
+        if can_update {
+            update.join().unwrap();
+        }
+        pause.wait();
+        edit.join().unwrap().unwrap();
+    });
+    for settings in [ctl.lock().settings.clone(), Settings::load(&dir.join("cfg/settings.json"))] {
+        assert_eq!(settings.source("manual").unwrap().node_count, 1);
+        assert_eq!(settings.node_dns_fallback, "never");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn manual_node_store_errors_never_overwrite_or_publish_partial_edits() {
+    #[derive(Clone, Default)]
+    struct Store {
+        value: Arc<Mutex<Option<Secret>>>,
+        fail: Arc<Mutex<Option<&'static str>>>,
+    }
+    impl Store {
+        fn check(&self, operation: &str) -> ofvpn_core::error::Result<()> {
+            let mut fail = self.fail.lock().unwrap();
+            if *fail == Some(operation) {
+                *fail = None;
+                return Err(ofvpn_core::error::Error::Secret("private diagnostic".into()));
+            }
+            Ok(())
+        }
+    }
+    impl SecretStore for Store {
+        fn get(&self, _: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            self.check("read")?;
+            Ok(self.value.lock().unwrap().clone())
+        }
+        fn set(&self, _: &str, value: &Secret) -> ofvpn_core::error::Result<()> {
+            *self.value.lock().unwrap() = Some(value.clone());
+            self.check("write")
+        }
+        fn delete(&self, _: &str) -> ofvpn_core::error::Result<()> {
+            *self.value.lock().unwrap() = None;
+            self.check("delete")
+        }
+    }
+
+    let dir = tmp("manual-fault");
+    let (mut ctl, _, _) = mk(&dir);
+    let store = Store::default();
+    ctl.secrets =
+        Arc::new(Secrets { small: Box::new(FileStore::new(dir.join("small.json"))), big: Box::new(store.clone()) });
+    ctl.add_manual_node(None, Some(manual_fixture("old"))).unwrap();
+    ctl.lock().settings.selected = Some("old".into());
+    let original = store.value.lock().unwrap().clone().unwrap();
+    let unchanged = || {
+        assert!(store.value.lock().unwrap().as_ref().unwrap().expose() == original.expose());
+        let g = ctl.lock();
+        assert_eq!(g.settings.selected.as_deref(), Some("old"));
+        assert_eq!(g.parsed["manual"].len(), 1);
+        assert_eq!(g.parsed["manual"][0].name, "old");
+    };
+    *store.fail.lock().unwrap() = Some("read");
+    let err = ctl.add_manual_node(None, Some(manual_fixture("new"))).unwrap_err();
+    assert!(!err.msg.contains("private diagnostic") && !err.detail.contains("private diagnostic"));
+    unchanged();
+    *store.fail.lock().unwrap() = Some("write");
+    assert!(ctl.update_manual_node("old", manual_fixture("new")).is_err());
+    unchanged();
+    *store.fail.lock().unwrap() = Some("delete");
+    assert!(ctl.delete_manual_node("old").is_err());
+    unchanged();
+
+    for bad in [
+        "broken".to_owned(),
+        format!("{}[", crate::manual::MANUAL_PREFIX),
+        format!("{}[{},{}]", crate::manual::MANUAL_PREFIX, manual_fixture("old"), manual_fixture("old")),
+    ] {
+        *store.value.lock().unwrap() = Some(Secret::new(bad.clone()));
+        assert!(ctl.duplicate_manual_node("old").is_err());
+        assert!(ctl.add_manual_node(None, Some(manual_fixture("new"))).is_err());
+        assert!(store.value.lock().unwrap().as_ref().unwrap().expose() == bad);
+    }
+    *store.value.lock().unwrap() = None;
+    assert!(ctl.add_manual_node(None, Some(manual_fixture("new"))).is_err());
+    assert!(ctl.export_backup(true, Some("test passphrase")).is_err());
+    *store.value.lock().unwrap() = Some(original.clone());
+    // Force the atomic settings replacement to fail after the body has been written.
+    let file = dir.join("cfg/settings.json");
+    std::fs::rename(&file, dir.join("previous.json")).unwrap();
+    std::fs::create_dir(file).unwrap();
+    assert!(ctl.delete_manual_node("old").is_err());
+    unchanged();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn manual_node_rename_reserves_sibling_tags_and_follows_all_saved_references() {
+    use ofvpn_core::cage::{Cage, CageEgress};
+    let dir = tmp("manual-tags");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(&format!("trojan://{}@192.0.2.1:443#Shared", "x".repeat(8)), false, None).unwrap();
+    ctl.add_manual_node(None, Some(manual_fixture("first"))).unwrap();
+    let mut sibling = manual_fixture("Shared (2)");
+    sibling["port"] = json!(8443);
+    ctl.add_manual_node(None, Some(sibling)).unwrap();
+    {
+        let mut g = ctl.lock();
+        let s = &mut g.settings;
+        s.selected = Some("first".into());
+        s.last_connected_line = s.selected.clone();
+        s.favorite_nodes = vec!["first".into(), "Shared (2)".into()];
+        s.cf_names = s.favorite_nodes.clone();
+        s.isp = IspSettings {
+            enabled: true,
+            exit_kind: "node".into(),
+            exit_node: s.selected.clone(),
+            scope: "all".into(),
+            ..Default::default()
+        };
+        s.cages.push(Cage {
+            id: "app".into(),
+            enabled: true,
+            egress: CageEgress::Node("first".into()),
+            pinned_ip: Some("192.0.2.9".parse().unwrap()),
+            ..Default::default()
+        });
+        s.routing = serde_json::from_value(json!({"groups":[{"id":"g","name":"group","type":"fallback",
+            "members":["first","Shared (2)"],"manualMember":"first","failClosed":true}]}))
+        .unwrap();
+        s.profiles.push(Profile {
+            id: "p".into(),
+            name: "profile".into(),
+            selected: s.selected.clone(),
+            routing: s.routing.clone(),
+            sources: vec!["manual".into()],
+            ..Default::default()
+        });
+    }
+    let new = ctl.update_manual_node("first", manual_fixture("Shared")).unwrap();
+    assert_eq!(new, "Shared (3)");
+    assert_eq!(ctl.get_manual_node("Shared (2)").unwrap()["port"], 8443);
+    assert_eq!(ctl.get_manual_node(&new).unwrap()["port"], 443);
+    assert!(ctl.get_manual_node("Shared").is_err());
+    assert!(ctl.delete_manual_node("Shared").is_err());
+    let (restored, _, _) = mk(&dir);
+    let mut g = restored.lock();
+    let s = &mut g.settings;
+    assert_eq!(s.favorite_nodes, [new.as_str(), "Shared (2)"]);
+    assert_eq!(s.cf_names, s.favorite_nodes);
+    for selected in [&s.selected, &s.last_connected_line, &s.isp.exit_node, &s.profiles[0].selected] {
+        assert_eq!(selected.as_deref(), Some(new.as_str()));
+    }
+    for routing in [&s.routing, &s.profiles[0].routing] {
+        assert_eq!(routing.groups[0].members, s.favorite_nodes);
+        assert_eq!(routing.groups[0].manual_member.as_deref(), Some(new.as_str()));
+    }
+    assert_eq!(s.cages[0].egress, CageEgress::Node(new.clone()));
+    assert!(s.cages[0].pinned_ip.is_some());
+    drop(g);
+    assert!(restored.delete_manual_node(&new).is_err());
+    restored.lock().settings.isp.enabled = false;
+    assert!(restored.delete_manual_node(&new).is_err());
+    restored.lock().settings.cages.clear();
+    restored.lock().settings.routing.groups[0].fail_closed = false;
+    assert!(restored.delete_manual_node(&new).is_err(), "saved strict pin must also be protected");
+    restored.lock().settings.profiles[0].routing.groups[0].fail_closed = false;
+    restored.delete_manual_node(&new).unwrap();
+    let g = restored.lock();
+    let s = &g.settings;
+    assert!(s.selected.is_none() && s.last_connected_line.is_none() && s.isp.exit_node.is_none());
+    assert!(s.profiles[0].selected.is_none());
+    assert_eq!(s.favorite_nodes, ["Shared (2)"]);
+    for routing in [&s.routing, &s.profiles[0].routing] {
+        assert_eq!(routing.groups[0].members, ["Shared (2)"]);
+        assert!(routing.groups[0].manual_member.is_none());
+    }
+    drop(g);
+    restored.delete_manual_node("Shared (2)").unwrap();
+    assert!(restored.lock().settings.profiles[0].routing.groups.is_empty());
+    assert!(restored.lock().settings.profiles[0].sources.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_offline_config(ctl: &Ctl, dir: &std::path::Path) {
+    let config = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    ofvpn_service::supervisor::validate_config(&config, &dir.join("install/rules"), false).unwrap();
+    if let Some(binary) = std::env::var_os("OFVPN_TEST_SING_BOX") {
+        let path = dir.join("offline-check.json");
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let result = std::process::Command::new(PathBuf::from(binary).canonicalize().unwrap())
+            .args(["check", "-c"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(result.status.success(), "configuration failed the local checker");
+    }
+}
+
+#[test]
+fn manual_node_new_host_is_pinned_before_reapply_and_validated_offline() {
+    let dir = tmp("manual-host");
+    let (ctl, _, _) = mk(&dir);
+    ctl.lock().settings.routing.cn_direct = false;
+    let mut n = manual_fixture("entry");
+    for host in ["first.example", "second.example"] {
+        n["server"] = json!(host);
+        if host == "first.example" {
+            ctl.add_manual_node(None, Some(n.clone())).unwrap();
+        } else {
+            ctl.update_manual_node("entry", n.clone()).unwrap();
+        }
+        assert!(ctl.lock().pins.contains_key(host));
+        check_offline_config(&ctl, &dir);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_backup() {
     let dir = tmp("manual-nodes-e2e");
@@ -5056,10 +5640,9 @@ fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_ba
             in_auto: false,
             ..SourceMeta::default()
         });
-        let sub_node = ofvpn_core::subscription::parse_link(ofvpn_core::test_fixtures::fx(
-            "ss://[[fake:ss-demo]]@198.51.100.20:8388#Shared%20Name",
-        ))
-        .unwrap();
+        let sub_body = ofvpn_core::test_fixtures::fx("ss://[[fake:ss-demo]]@198.51.100.20:8388#Shared%20Name");
+        ctl.secrets.big.set(&key_body(&sub_id), &Secret::new(sub_body)).unwrap();
+        let sub_node = ofvpn_core::subscription::parse_link(sub_body).unwrap();
         g.parsed.insert(sub_id.clone(), vec![sub_node]);
     }
     let collided_tag = ctl

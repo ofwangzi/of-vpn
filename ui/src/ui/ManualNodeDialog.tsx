@@ -11,6 +11,7 @@ import {
   MANUAL_PROTOCOLS,
   nodeToForm,
   SS_METHODS,
+  switchManualProtocol,
   TUIC_CONGESTION,
   TUIC_UDP_MODES,
   validateManualForm,
@@ -81,96 +82,93 @@ export function ManualNodeDialog({
   const [link, setLink] = useState('');
   const [form, setForm] = useState<ManualNodeForm>(() => emptyManualForm('vless'));
   const [loading, setLoading] = useState(isEdit);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const linkRef = useRef<HTMLTextAreaElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
 
+  const drafts = useRef<Partial<Record<ManualProtocol, ManualNodeForm>>>({});
+  const busy = useRef(false);
+  const callbacks = useRef({ getManualNode, tr });
+  useEffect(() => { callbacks.current = { getManualNode, tr }; }, [getManualNode, tr]);
+
+  // A store rerender can replace its callbacks while the user is typing.
+  // Nodes keys the dialog by edit target, so every target starts with fresh state.
   useEffect(() => {
-    if (!editName) return;
+    if (editName === null) return;
     let dead = false;
-    setLoading(true);
+    void callbacks.current.getManualNode(editName).then(node => {
+      if (!dead) setForm(nodeToForm(node));
+    }).catch(e => {
+      if (!dead) {
+        setLoadFailed(true);
+        setErr(userMsg(e, callbacks.current.tr('err.actionFailed')));
+      }
+    }).finally(() => { if (!dead) setLoading(false); });
+    return () => { dead = true; };
+  }, [editName]);
+
+  const changeProtocol = (protocol: ManualProtocol) => {
+    if (busy.current || protocol === form.protocol) return;
     setErr(null);
     setRevealed({});
-    getManualNode(editName).then(
-      node => {
-        if (!dead) {
-          setForm(nodeToForm(node));
-          setLoading(false);
-        }
-      },
-      e => {
-        if (!dead) {
-          setErr(userMsg(e, tr('err.actionFailed')));
-          setLoading(false);
-        }
-      },
-    );
-    return () => { dead = true; };
-  }, [editName, getManualNode, tr]);
+    setForm(switchManualProtocol(form, protocol, drafts.current));
+  };
 
   const setField = <K extends keyof ManualNodeForm>(k: K, v: ManualNodeForm[K]) => {
     setErr(null);
+    if (k === 'vlessSecurity') setRevealed({});
     setForm(prev => ({ ...prev, [k]: v }));
   };
   const toggleReveal = (key: string) => setRevealed(prev => ({ ...prev, [key]: !prev[key] }));
 
+  const unavailable = saving || loading || loadFailed;
+  const close = () => { if (!busy.current) onClose(); };
   const save = async () => {
-    if (saving || loading) return;
-    setErr(null);
-    if (!isEdit && mode === 'link') {
-      if (!link.trim()) {
-        setErr(tr('manual.errLinkEmpty'));
-        return;
-      }
-      setSaving(true);
-      try {
-        const added = await addManualNode(link.trim(), null);
-        toast({ title: tr('manual.addedToast', { name: added }), tone: 'ok' });
-        onClose();
-      } catch (e) {
-        setErr(userMsg(e, tr('err.actionFailed')));
-      } finally {
-        setSaving(false);
-      }
-      return;
-    }
-
-    const vErr = validateManualForm(form);
+    if (busy.current || unavailable) return;
+    const byLink = editName === null && mode === 'link';
+    const vErr = byLink ? (link.trim() ? null : 'manual.errLinkEmpty') : validateManualForm(form);
     if (vErr) {
-      setErr(tr(vErr));
+      setErr(vErr === 'manual.alterId' ? `${tr(vErr)} (0–4294967295)` : tr(vErr));
       return;
     }
+    busy.current = true;
     setSaving(true);
+    setErr(null);
     try {
-      const payload = formToNode(form);
-      if (isEdit && editName) {
-        const updated = await updateManualNode(editName, payload);
+      if (editName !== null) {
+        const updated = await updateManualNode(editName, formToNode(form));
         toast({ title: tr('manual.updatedToast', { name: updated }), tone: 'ok' });
       } else {
-        const added = await addManualNode(null, payload);
+        const added = byLink ? await addManualNode(link.trim(), null) : await addManualNode(null, formToNode(form));
         toast({ title: tr('manual.addedToast', { name: added }), tone: 'ok' });
       }
       onClose();
     } catch (e) {
       setErr(userMsg(e, tr('err.actionFailed')));
     } finally {
+      busy.current = false;
       setSaving(false);
     }
   };
 
   const remove = async () => {
-    if (!isEdit || !editName || saving) return;
-    const ok = await askConfirm(tr('nodes.deleteManualConfirm', { name: editName }), tr('common.delete'), { danger: true });
-    if (!ok) return;
-    setSaving(true);
+    if (editName === null || busy.current || unavailable) return;
+    busy.current = true;
     try {
+      const ok = await askConfirm(tr('nodes.deleteManualConfirm', { name: editName }), tr('common.delete'), { danger: true });
+      if (!ok) return;
+      setSaving(true);
       if (await deleteManualNode(editName)) {
         toast({ title: tr('nodes.deletedManualToast', { name: editName }), tone: 'warn' });
         onClose();
       }
+    } catch (e) {
+      setErr(userMsg(e, tr('err.actionFailed')));
     } finally {
+      busy.current = false;
       setSaving(false);
     }
   };
@@ -198,7 +196,7 @@ export function ManualNodeDialog({
     <Dialog
       title={isEdit ? tr('manual.editTitle') : tr('manual.addTitle')}
       description={isEdit ? tr('manual.editDesc') : tr('manual.addDesc')}
-      onClose={onClose}
+      onClose={close}
       width={500}
       initialFocus={mode === 'link' ? linkRef : nameRef}
       testid="manual-node-dialog"
@@ -208,7 +206,7 @@ export function ManualNodeDialog({
             {isEdit && (
               <button
                 type="button"
-                disabled={saving || loading}
+                disabled={unavailable}
                 onClick={() => void remove()}
                 data-testid="manual-node-delete"
                 className="btn btn-sm text-[var(--bad)] disabled:opacity-50"
@@ -218,11 +216,11 @@ export function ManualNodeDialog({
             )}
           </div>
           <div className="ml-auto flex items-center gap-2">
-            <GlassBtn variant="clear" size="sm" elevation="inset" onClick={onClose}>{tr('common.cancel')}</GlassBtn>
+            <GlassBtn variant="clear" size="sm" elevation="inset" onClick={close}>{tr('common.cancel')}</GlassBtn>
             <GlassBtn
               variant="accent"
               size="sm"
-              disabled={saving || loading}
+              disabled={unavailable}
               onClick={() => void save()}
               data-testid="manual-node-save"
             >
@@ -237,7 +235,7 @@ export function ManualNodeDialog({
           <SegmentedControl<'link' | 'form'>
             label={tr('manual.modeLabel')}
             value={mode}
-            onChange={v => { setErr(null); setMode(v); }}
+            onChange={v => { setErr(null); setRevealed({}); setMode(v); }}
             items={[
               { value: 'link', label: tr('manual.modeLink') },
               { value: 'form', label: tr('manual.modeForm') },
@@ -247,7 +245,7 @@ export function ManualNodeDialog({
 
         {loading ? (
           <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('manual.loading')}</div>
-        ) : !isEdit && mode === 'link' ? (
+        ) : loadFailed ? null : !isEdit && mode === 'link' ? (
           <div className="flex flex-col gap-2">
             <label className="flex flex-col gap-1">
               <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.linkLabel')}</span>
@@ -272,7 +270,7 @@ export function ManualNodeDialog({
                 <span className="text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('manual.protocol')}</span>
                 <GlideSelect
                   value={form.protocol}
-                  onChange={v => setField('protocol', v as ManualProtocol)}
+                  onChange={v => changeProtocol(v as ManualProtocol)}
                   options={MANUAL_PROTOCOLS}
                   ariaLabel={tr('manual.protocol')}
                   menuWidth={180}
