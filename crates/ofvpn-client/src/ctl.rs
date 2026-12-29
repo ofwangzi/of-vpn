@@ -3990,7 +3990,7 @@ impl Ctl {
                 &snap,
                 "ofVPN",
                 pre_traffic.mode.system_proxy().then_some(pre_traffic.proxy_port),
-                pre_traffic.mode.tun(),
+                true,
             );
             if let Some(c) = report.conflict {
                 {
@@ -6185,13 +6185,13 @@ impl Ctl {
     /// 主动刷新一次网络环境检测，更新 `conflict` 与 `corp_vpns` 状态并按需推送给界面。
     /// 即使处于未连接状态，也能提前展示检测到的分流模式企业 VPN 或外部接管冲突。
     pub fn refresh_netguard(&self) {
-        let (our_proxy_port, check_sysproxy) = {
+        let our_proxy_port = {
             let g = self.lock();
             let traffic = g.applied.as_ref().unwrap_or(&g.settings.traffic);
-            (traffic.mode.system_proxy().then_some(traffic.proxy_port), traffic.mode.tun())
+            traffic.mode.system_proxy().then_some(traffic.proxy_port)
         };
         let snap = self.network_snapshot();
-        let report = netguard::analyze_network(&snap, "ofVPN", our_proxy_port, check_sysproxy);
+        let report = netguard::analyze_network(&snap, "ofVPN", our_proxy_port, true);
         let changed = {
             let mut g = self.lock();
             let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
@@ -6209,18 +6209,16 @@ impl Ctl {
     /// 连接态实时网络巡检：
     /// - 检测到第三方接管冲突时立即记录冲突、通知用户并执行 fail-closed 断开；
     /// - 检测到分流模式企业 VPN 变化时更新状态、对新增企业 VPN 弹窗提示，并触发配置重载绕开内网网段与企业 DNS。
-    pub fn check_live_netguard(&self) {
+    /// - 若本次巡检执行了动作（因冲突断开或因企业 VPN 变化触发重载）返回 `true`，否则返回 `false`。
+    pub fn check_live_netguard(&self) -> bool {
         let (epoch, applied) = {
             let g = self.lock();
             if g.conn != "on" {
-                return;
+                return false;
             }
             let Some(applied) = g.applied.clone() else {
-                return;
+                return false;
             };
-            if !applied.mode.tun() {
-                return;
-            }
             (g.gen, applied)
         };
         let snap = self.network_snapshot();
@@ -6228,25 +6226,25 @@ impl Ctl {
             &snap,
             "ofVPN",
             applied.mode.system_proxy().then_some(applied.proxy_port),
-            applied.mode.tun(),
+            true,
         );
         if let Some(c) = report.conflict {
             {
                 let mut g = self.lock();
                 if !g.same_connection(epoch, "on") {
-                    return;
+                    return false;
                 }
                 g.conflict = Some(c.clone());
             }
             self.emit();
             self.toast("检测到外部接管，已自动断开保护", Some(c.message.clone()), "bad");
             self.disconnect();
-            return;
+            return true;
         }
         let (changed, newly_detected) = {
             let mut g = self.lock();
             if !g.same_connection(epoch, "on") {
-                return;
+                return false;
             }
             let cleared_conflict = g.conflict.take().is_some();
             if report.corp_vpns != g.corp_vpns {
@@ -6272,7 +6270,9 @@ impl Ctl {
                 self.toast(&vpn.summary_zh(), None, "ok");
             }
             self.reapply();
+            return true;
         }
+        false
     }
 
     /// A UI restart (crash, update, quit-without-disconnect) must not hide a tunnel the service
@@ -6852,6 +6852,12 @@ impl Ctl {
     pub fn on_network_or_power_resume(&self, reason: &str) {
         let snapshot = {
             let mut g = self.lock();
+            if g.conn == "off" {
+                g.net_resume_trailing = None;
+                drop(g);
+                self.refresh_netguard();
+                return;
+            }
             if !matches!(g.conn.as_str(), "on" | "down") {
                 g.net_resume_trailing = None;
                 return;
@@ -6879,9 +6885,13 @@ impl Ctl {
             g.last_net_resume = Some(Instant::now());
             g.net_resume_trailing = None;
             let cur_v6 = g.applied.as_ref().map(|a| a.ipv6).unwrap_or(false);
-            (g.gen, g.settings.traffic.ipv6, cur_v6)
+            let is_on = g.conn == "on";
+            (g.gen, g.settings.traffic.ipv6, cur_v6, is_on)
         };
-        let (gen, want_v6, cur_v6) = snapshot;
+        let (gen, want_v6, cur_v6, is_on) = snapshot;
+        if is_on && self.check_live_netguard() {
+            return;
+        }
         let avail_v6 = self.ipv6_available();
         let target_v6 = want_v6 && avail_v6;
         if target_v6 != cur_v6 {

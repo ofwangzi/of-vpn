@@ -15,6 +15,12 @@
 //!   remote ports 53 / 5353 / 5355 (DNS, mDNS, LLMNR): a higher-weight block rule stops plain
 //!   DNS to the router (forwarded to the ISP) and multicast name resolution while the core is
 //!   down. Loopback, sing-box.exe and the tunnel sit above that block.
+//! * STUN UDP ports ([`STUN_UDP_PORTS`]) are blocked at the same weight as DNS, so neither a
+//!   LAN permit nor a corp VPN exclude permit can leak the real address through WebRTC / STUN;
+//! * corp VPN excluded subnets (the tun inbound's `route_exclude_address`, filtered by
+//!   `ofvpn_core::netguard::is_safe_exclude_cidr`) are permitted at the LAN weight;
+//! * when the config rejects IPv6 (`ip_version: 6 → reject`) the plan is strict: no DHCPv6,
+//!   NDP, LAN v6 or v6 exclude permit — only loopback, sing-box and the tunnel pass on IPv6.
 //!
 //! The rules stay armed through core crashes and restarts and after the restart budget is used
 //! up; they are removed only by an explicit Stop (user disconnect) or when the service stops.
@@ -52,6 +58,13 @@ pub const WEIGHT_PERMIT: u8 = 9;
 pub const WEIGHT_BLOCK: u8 = 0;
 /// Remote ports never permitted by the LAN / DHCP / NDP permits: DNS, mDNS, LLMNR.
 pub const DNS_PORTS: &[u16] = &[53, 5353, 5355];
+/// STUN / TURN UDP ports (incl. Google's 19302–19309): blocked outside the tunnel at
+/// [`WEIGHT_BLOCK_DNS`] so WebRTC cannot reveal the real address via LAN / corp VPN permits.
+pub const STUN_UDP_PORTS: &[u16] = &[3478, 3479, 5349, 19302, 19303, 19304, 19305, 19306, 19307, 19308, 19309];
+/// 企业 VPN 排除网段放行规则的名称（按名称精确识别，供 marker 恢复）。
+pub const NAME_CORP_EXCLUDE: &str = "ofVPN permit corp VPN exclude";
+/// marker 中最多接受的企业排除网段数量；超出视为不可信记录，一条都不恢复。
+const MAX_CORP_EXCLUDES: usize = 256;
 
 pub const PROTO_UDP: u8 = 17;
 pub const PROTO_ICMPV6: u8 = 58;
@@ -228,11 +241,62 @@ pub fn lan_proxy_port(config: &Value) -> Option<u16> {
     })
 }
 
-pub fn plan_for(config: &Value, singbox: &Path) -> Plan {
-    build(singbox, &tun_nets(config), config_allows_lan(config), lan_proxy_port(config))
+/// 企业 VPN 排除网段：tun 入站的 `route_exclude_address`，逐条经
+/// `is_safe_exclude_cidr` 校验（拒绝 `/0`、`/1`、环回与 ofVPN 自身 TUN 网段），按出现顺序去重。
+pub fn tun_exclude_nets(config: &Value) -> Vec<Net> {
+    let mut out: Vec<Net> = Vec::new();
+    let candidates = config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["type"] == "tun")
+        .flat_map(|i| i["route_exclude_address"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a.as_str().map(str::to_string))
+        .filter(|s| ofvpn_core::netguard::is_safe_exclude_cidr(s))
+        .filter_map(|s| Net::parse(&s));
+    for n in candidates {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
 }
 
+/// 配置是否放行 IPv6：只要路由规则里有 `ip_version: 6 → reject`，就视为 IPv6 关闭。
+pub fn config_allows_ipv6(config: &Value) -> bool {
+    !config["route"]["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["ip_version"] == 6 && r["action"] == "reject")
+}
+
+pub fn plan_for(config: &Value, singbox: &Path) -> Plan {
+    build_with(
+        singbox,
+        &tun_nets(config),
+        config_allows_lan(config),
+        lan_proxy_port(config),
+        config_allows_ipv6(config),
+        &tun_exclude_nets(config),
+    )
+}
+
+/// 兼容入口：IPv6 开启、无企业排除网段。
 pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16>) -> Plan {
+    build_with(singbox, tun, allow_lan, lan_proxy, true, &[])
+}
+
+/// 完整的规则集。`ipv6_enabled == false` 时省略 DHCPv6、NDP、LAN v6、v6 局域网代理端口与
+/// v6 企业排除放行；v6 的 loopback、sing-box、隧道、DNS/STUN 封锁与兜底封锁保持不变。
+pub fn build_with(
+    singbox: &Path,
+    tun: &[Net],
+    allow_lan: bool,
+    lan_proxy: Option<u16>,
+    ipv6_enabled: bool,
+    corp_excludes: &[Net],
+) -> Plan {
     let mut rules = Vec::new();
     let rule = |name: &str, family: Family, permit: bool, weight: u8, conds: Vec<Cond>| Rule {
         name: format!("ofVPN {} {name}", if permit { "permit" } else { "block" }),
@@ -260,18 +324,31 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16
         for p in DNS_PORTS {
             rules.push(rule(&format!("DNS port {p}"), f, false, WEIGHT_BLOCK_DNS, vec![Cond::RemotePort(*p)]));
         }
+        // STUN：低于核心放行（sing-box 与隧道照常），高于 LAN / 企业排除放行（不能借道泄露）。
+        for p in STUN_UDP_PORTS {
+            rules.push(rule(
+                &format!("STUN UDP port {p}"),
+                f,
+                false,
+                WEIGHT_BLOCK_DNS,
+                vec![Cond::Protocol(PROTO_UDP), Cond::RemotePort(*p)],
+            ));
+        }
     }
     rules.push(permit("DHCP", Family::V4, vec![Cond::Protocol(PROTO_UDP), Cond::LocalPort(68), Cond::RemotePort(67)]));
-    rules.push(permit(
-        "DHCPv6",
-        Family::V6,
-        vec![Cond::Protocol(PROTO_UDP), Cond::LocalPort(546), Cond::RemotePort(547)],
-    ));
-    for s in LINK_LOCAL_V6 {
-        rules.push(permit("NDP", Family::V6, vec![Cond::Protocol(PROTO_ICMPV6), Cond::RemoteAddr(net(s))]));
+    if ipv6_enabled {
+        rules.push(permit(
+            "DHCPv6",
+            Family::V6,
+            vec![Cond::Protocol(PROTO_UDP), Cond::LocalPort(546), Cond::RemotePort(547)],
+        ));
+        for s in LINK_LOCAL_V6 {
+            rules.push(permit("NDP", Family::V6, vec![Cond::Protocol(PROTO_ICMPV6), Cond::RemoteAddr(net(s))]));
+        }
     }
+    let lan_v6: &[&str] = if ipv6_enabled { LAN_V6 } else { &[] };
     if allow_lan {
-        for s in LAN_V4.iter().chain(LAN_V6) {
+        for s in LAN_V4.iter().chain(lan_v6) {
             let n = net(s);
             rules.push(permit("LAN", n.family(), vec![Cond::RemoteAddr(n)]));
         }
@@ -279,10 +356,29 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16
     if let Some(port) = lan_proxy {
         // 允许局域网连接: accept the LAN peers' connections to the local proxy port (recv-accept
         // layer), which the Windows Firewall inbound policy would otherwise drop.
-        for s in LAN_V4.iter().chain(LAN_V6) {
+        for s in LAN_V4.iter().chain(lan_v6) {
             let n = net(s);
             rules.push(permit("LAN proxy port", n.family(), vec![Cond::RemoteAddr(n), Cond::LocalPort(port)]));
         }
+    }
+    // 企业 VPN 排除网段：再校验一次（纵深防御），按出现顺序去重；IPv6 关闭时跳过 v6 网段。
+    let mut seen: Vec<Net> = Vec::new();
+    for n in corp_excludes {
+        if seen.contains(n)
+            || (!ipv6_enabled && n.family() == Family::V6)
+            || !ofvpn_core::netguard::is_safe_exclude_cidr(&format!("{}/{}", n.addr, n.prefix))
+        {
+            continue;
+        }
+        seen.push(*n);
+        rules.push(Rule {
+            name: NAME_CORP_EXCLUDE.into(),
+            family: n.family(),
+            permit: true,
+            weight: WEIGHT_PERMIT,
+            conds: vec![Cond::RemoteAddr(*n)],
+            connect_only: false,
+        });
     }
     for f in [Family::V4, Family::V6] {
         rules.push(Rule {
@@ -547,6 +643,10 @@ pub struct Marker {
     pub cages: Vec<(u16, String)>,
     /// The cage probe port and the client executable allowed to use it.
     pub probe: Option<(u16, String)>,
+    /// IPv6 放行（DHCPv6 / NDP / LAN v6）；false 为严格 IPv6 关闭。
+    pub ipv6: bool,
+    /// 企业 VPN 排除网段（已经过 `is_safe_exclude_cidr` 校验）。
+    pub corp_excludes: Vec<Net>,
 }
 
 /// Version written by [`Marker::to_json`]. v1 guarded exactly one port, v2 had no process
@@ -603,11 +703,24 @@ impl Marker {
             })?;
             Some((port_of(r)?, exe))
         });
-        Marker { tun, allow_lan, lan_port, guards, cages, probe }
+        let ipv6 = plan.rules.iter().any(|r| r.permit && r.name.ends_with("permit DHCPv6"));
+        let mut corp_excludes: Vec<Net> = Vec::new();
+        for n in plan
+            .rules
+            .iter()
+            .filter(|r| r.name == NAME_CORP_EXCLUDE)
+            .filter_map(|r| r.conds.iter().find_map(|c| if let Cond::RemoteAddr(n) = c { Some(*n) } else { None }))
+        {
+            if !corp_excludes.contains(&n) {
+                corp_excludes.push(n);
+            }
+        }
+        Marker { tun, allow_lan, lan_port, guards, cages, probe, ipv6, corp_excludes }
     }
 
     pub fn plan(&self, singbox: &Path) -> Plan {
-        let mut plan = build(singbox, &self.tun, self.allow_lan, self.lan_port);
+        let mut plan =
+            build_with(singbox, &self.tun, self.allow_lan, self.lan_port, self.ipv6, &self.corp_excludes);
         for (port, sid) in &self.guards {
             plan.rules.extend(proxy_guard(*port, sid));
         }
@@ -624,7 +737,8 @@ impl Marker {
         serde_json::json!({ "v": MARKER_VERSION, "tun": self.tun.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>(), "allowLan": self.allow_lan, "lanPort": self.lan_port,
             "guardPorts": self.guards.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "guardOwners": self.guards.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
             "cagePorts": self.cages.iter().map(|(p, _)| *p).collect::<Vec<_>>(), "cageContainers": self.cages.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-            "probePort": self.probe.as_ref().map(|(p, _)| *p), "probeExe": self.probe.as_ref().map(|(_, e)| e.as_str()) })
+            "probePort": self.probe.as_ref().map(|(p, _)| *p), "probeExe": self.probe.as_ref().map(|(_, e)| e.as_str()),
+            "ipv6": self.ipv6, "corpExcludes": self.corp_excludes.iter().map(|n| format!("{}/{}", n.addr, n.prefix)).collect::<Vec<_>>() })
     }
 
     /// Unreadable / unknown markers still mean "protect": no tunnel permit, no LAN. A v1 record
@@ -641,6 +755,8 @@ impl Marker {
                 guards: Vec::new(),
                 cages: Vec::new(),
                 probe: None,
+                ipv6: false,
+                corp_excludes: Vec::new(),
             };
         }
         let tun = v["tun"]
@@ -709,7 +825,34 @@ impl Marker {
             }
             _ => None,
         };
-        Marker { tun, allow_lan: v["allowLan"] == true, lan_port: port(&v["lanPort"]), guards, cages, probe }
+        // 旧记录（v1/v2 或没有该字段的 v3）默认 IPv6 开启，与当时的规则集一致。
+        let ipv6 = v["ipv6"].as_bool().unwrap_or(true);
+        let mut corp_excludes: Vec<Net> = Vec::new();
+        match v["corpExcludes"].as_array() {
+            Some(list) if list.len() <= MAX_CORP_EXCLUDES => {
+                for n in list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| ofvpn_core::netguard::is_safe_exclude_cidr(s))
+                    .filter_map(Net::parse)
+                {
+                    if !corp_excludes.contains(&n) {
+                        corp_excludes.push(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Marker {
+            tun,
+            allow_lan: v["allowLan"] == true,
+            lan_port: port(&v["lanPort"]),
+            guards,
+            cages,
+            probe,
+            ipv6,
+            corp_excludes,
+        }
     }
 }
 
@@ -878,7 +1021,7 @@ mod tests {
     fn blocks_everything_else_at_lowest_weight() {
         let p = plan_for(&cfg(true), Path::new(r"C:\Program Files\ofVPN\sing-box.exe"));
         let blocks: Vec<&Rule> = p.rules.iter().filter(|r| !r.permit).collect();
-        assert_eq!(blocks.len(), 2 + 2 * DNS_PORTS.len());
+        assert_eq!(blocks.len(), 2 + 2 * DNS_PORTS.len() + 2 * STUN_UDP_PORTS.len());
         let catch_all: Vec<&&Rule> = blocks.iter().filter(|r| r.conds.is_empty()).collect();
         assert!(catch_all.iter().all(|r| r.weight == WEIGHT_BLOCK));
         assert_eq!(catch_all.iter().map(|r| r.family).collect::<Vec<_>>(), vec![Family::V4, Family::V6]);
@@ -959,7 +1102,10 @@ mod tests {
             }
         }
         // also without LAN: the DNS block is always there
-        assert_eq!(plan_for(&cfg(false), exe).rules.iter().filter(|r| r.weight == WEIGHT_BLOCK_DNS).count(), 6);
+        assert_eq!(
+            plan_for(&cfg(false), exe).rules.iter().filter(|r| r.weight == WEIGHT_BLOCK_DNS).count(),
+            2 * (DNS_PORTS.len() + STUN_UDP_PORTS.len())
+        );
     }
 
     #[test]
@@ -1208,5 +1354,132 @@ mod tests {
         assert!(proxy_ports(&cfg).is_empty());
         assert!(cage_ports(&cfg).is_empty());
         assert_eq!(probe_port(&cfg), None);
+    }
+
+    /// 带企业排除网段、局域网代理端口与 LAN 直连的配置。
+    fn leak_cfg(ipv6_off: bool) -> Value {
+        let mut c = cfg(true);
+        c["inbounds"][0]["route_exclude_address"] = json!(["10.20.0.0/16", "fd00:1234::/32"]);
+        c["inbounds"].as_array_mut().unwrap().push(json!({ "type": "mixed", "listen": "0.0.0.0", "listen_port": 17890 }));
+        if ipv6_off {
+            c["route"]["rules"].as_array_mut().unwrap().push(json!({ "ip_version": 6, "action": "reject" }));
+        }
+        c
+    }
+
+    #[test]
+    fn ipv6_off_blocks_all_non_core_v6_including_lan_and_ndp() {
+        let exe = Path::new("sing-box.exe");
+        assert!(config_allows_ipv6(&leak_cfg(false)));
+        let c = leak_cfg(true);
+        assert!(!config_allows_ipv6(&c));
+        let p = plan_for(&c, exe);
+        // v6 上只剩核心放行：loopback、sing-box、隧道。
+        let v6_permits: Vec<&Rule> = p.rules.iter().filter(|r| r.permit && r.family == Family::V6).collect();
+        assert!(!v6_permits.is_empty());
+        for r in &v6_permits {
+            assert_eq!(r.weight, WEIGHT_PERMIT_CORE, "non-core v6 permit with IPv6 off: {r:?}");
+        }
+        assert!(v6_permits.iter().any(|r| r.conds == vec![Cond::Loopback]));
+        assert!(!p.rules.iter().any(|r| r.name.ends_with("DHCPv6") || r.name.ends_with("NDP")));
+        assert!(!p.rules.iter().any(|r| r.family == Family::V6 && r.name.contains("LAN")));
+        assert!(!p.rules.iter().any(|r| r.family == Family::V6 && r.name == NAME_CORP_EXCLUDE));
+        // v6 的 DNS / STUN 封锁与兜底封锁保留。
+        let v6_blocks = |w: u8| p.rules.iter().filter(|r| !r.permit && r.family == Family::V6 && r.weight == w).count();
+        assert_eq!(v6_blocks(WEIGHT_BLOCK_DNS), DNS_PORTS.len() + STUN_UDP_PORTS.len());
+        assert!(p.rules.iter().any(|r| r.name == BLOCK_ALL && r.family == Family::V6));
+        // v4 照常：LAN、局域网代理端口、企业排除。
+        assert!(p.rules.iter().any(|r| r.family == Family::V4 && r.name.ends_with("permit LAN")));
+        assert!(p.rules.iter().any(|r| r.family == Family::V4 && r.name.ends_with("permit LAN proxy port")));
+        assert!(p.rules.iter().any(|r| r.family == Family::V4 && r.name == NAME_CORP_EXCLUDE));
+        // marker 记住严格模式。
+        let m = Marker::of(&p);
+        assert!(!m.ipv6);
+        assert_eq!(Marker::from_json(&m.to_json()).plan(exe), p);
+        // IPv6 开启时 DHCPv6 / NDP / LAN v6 都在。
+        let on = plan_for(&leak_cfg(false), exe);
+        assert!(on.rules.iter().any(|r| r.name.ends_with("permit DHCPv6")));
+        assert!(on.rules.iter().any(|r| r.name.ends_with("permit NDP")));
+        assert!(on.rules.iter().any(|r| r.family == Family::V6 && r.name.ends_with("permit LAN")));
+        assert!(Marker::of(&on).ipv6);
+        // 旧记录没有 ipv6 字段：默认开启。
+        assert!(Marker::from_json(&json!({ "v": 2, "tun": [] })).ipv6);
+    }
+
+    #[test]
+    fn stun_udp_ports_are_blocked_outside_tunnel_above_lan_and_corp_permits() {
+        let exe = Path::new("sing-box.exe");
+        for ipv6_off in [false, true] {
+            let p = plan_for(&leak_cfg(ipv6_off), exe);
+            for f in [Family::V4, Family::V6] {
+                for port in STUN_UDP_PORTS {
+                    let b = p
+                        .rules
+                        .iter()
+                        .find(|r| {
+                            !r.permit
+                                && r.family == f
+                                && r.conds == vec![Cond::Protocol(PROTO_UDP), Cond::RemotePort(*port)]
+                        })
+                        .unwrap_or_else(|| panic!("no STUN block for {port} {f:?}"));
+                    assert_eq!(b.name, format!("ofVPN block STUN UDP port {port}"));
+                    assert_eq!(b.weight, WEIGHT_BLOCK_DNS);
+                    assert!(b.weight > WEIGHT_PERMIT && b.weight < WEIGHT_PERMIT_CORE);
+                }
+            }
+            let stun = p.rules.iter().filter(|r| r.name.contains("STUN UDP port")).count();
+            assert_eq!(stun, 2 * STUN_UDP_PORTS.len());
+            // LAN 与企业排除放行都低于 STUN 封锁。
+            let lan_or_corp: Vec<&Rule> =
+                p.rules.iter().filter(|r| r.permit && (r.name.contains("LAN") || r.name == NAME_CORP_EXCLUDE)).collect();
+            assert!(!lan_or_corp.is_empty());
+            assert!(lan_or_corp.iter().all(|r| r.weight < WEIGHT_BLOCK_DNS));
+        }
+    }
+
+    #[test]
+    fn corp_vpn_excludes_are_permitted_safely_and_roundtrip_through_marker() {
+        let exe = Path::new("sing-box.exe");
+        let mut c = cfg(false);
+        c["inbounds"][0]["route_exclude_address"] = json!([
+            "10.20.0.0/16",
+            "0.0.0.0/0",
+            "127.0.0.0/8",
+            "10.20.0.0/16",
+            "fd00:1234::/32",
+            "bogus",
+            42
+        ]);
+        let want = vec![Net::parse("10.20.0.0/16").unwrap(), Net::parse("fd00:1234::/32").unwrap()];
+        assert_eq!(tun_exclude_nets(&c), want);
+        let p = plan_for(&c, exe);
+        let corp: Vec<&Rule> = p.rules.iter().filter(|r| r.name == NAME_CORP_EXCLUDE).collect();
+        assert_eq!(corp.len(), 2);
+        for (r, n) in corp.iter().zip(&want) {
+            assert!(r.permit);
+            assert_eq!(r.weight, WEIGHT_PERMIT);
+            assert_eq!(r.family, n.family());
+            assert_eq!(r.conds, vec![Cond::RemoteAddr(*n)]);
+        }
+        // 宽泛路由与环回网段绝不放行。
+        assert!(!p.rules.iter().any(|r| r.permit
+            && r.conds.iter().any(|c| matches!(c, Cond::RemoteAddr(n) if n.prefix == 0 || n.addr.is_loopback()))));
+        // marker 往返。
+        let m = Marker::of(&p);
+        assert_eq!(m.corp_excludes, want);
+        let back = Marker::from_json(&m.to_json());
+        assert_eq!(back, m);
+        assert_eq!(back.plan(exe), p);
+        // 伪造的 marker：不安全网段一律丢弃。
+        let forged = json!({ "v": MARKER_VERSION, "tun": [], "corpExcludes": ["0.0.0.0/0", "127.0.0.0/8", "10.1.0.0/16"] });
+        assert_eq!(Marker::from_json(&forged).corp_excludes, vec![Net::parse("10.1.0.0/16").unwrap()]);
+        // build_with 本身也拒绝不安全网段。
+        let unsafe_nets = [Net::parse("0.0.0.0/0").unwrap(), Net::parse("127.0.0.0/8").unwrap()];
+        let p = build_with(exe, &[], false, None, true, &unsafe_nets);
+        assert!(!p.rules.iter().any(|r| r.name == NAME_CORP_EXCLUDE));
+        // 未知版本：不恢复任何排除网段，IPv6 严格关闭。
+        let unknown = json!({ "v": MARKER_VERSION + 1, "corpExcludes": ["10.1.0.0/16"], "ipv6": true });
+        let m = Marker::from_json(&unknown);
+        assert!(m.corp_excludes.is_empty() && !m.ipv6);
     }
 }
