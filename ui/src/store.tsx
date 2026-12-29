@@ -601,7 +601,7 @@ function useStore() {
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
     autostart: st?.settings.autostart ?? false, setAutostart,
-    autoConnectOnStart: st?.settings.autoConnectOnStart ?? false, setAutoConnectOnStart,
+    autoConnectOnStart: st?.settings.autoConnectOnStart ?? false, setAutoConnectOnStart, setSettings,
     lastConnectedLine: st?.settings.lastConnectedLine ?? null,
     routing: st?.settings.routing ?? DEFAULT_ROUTING, saveRouting,
     traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, saveTraffic, dns: st?.settings.dns ?? DEFAULT_DNS, saveDns,

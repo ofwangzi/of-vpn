@@ -12,12 +12,35 @@ import { SourceCard } from '../ui/Subs';
 import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
 import { LiquidGlassSurface } from '../ui/gl/LiquidGlassSurface';
 import { GlassBtn, GlassSearchPill } from '../ui/gl/NativeGlass';
+import { favoriteKey, normNodeSort, sortNodeRows, toggleFavorite, type NodeSort } from './nodesSort';
 
 export function Check({ label, checked, onChange, ariaLabel }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string }) {
   const { t, rCtrl } = useApp();
   return (
     <SpringCheck label={label} ariaLabel={ariaLabel ?? (label || undefined)} checked={checked} onChange={onChange} strike="none" doneOpacity={1}
       boxSize={18} boxRadius={Math.min(5, Math.max(4, rCtrl - 2))} fontSize={14} bounce={0.12} color={t.text} fillColor="var(--accent)" checkColor={t.accentInk} />
+  );
+}
+
+/** 收藏星标：aria-pressed 切换按钮，收藏后以品牌强调色实心显示。 */
+export function FavoriteStar({ name, favorite, onToggle, size = 28 }: { name: string; favorite: boolean; onToggle: () => void; size?: number }) {
+  const { tr } = useApp();
+  const label = tr(favorite ? 'nodes.unfavoriteAria' : 'nodes.favoriteAria', { name });
+  return (
+    <button
+      type="button"
+      aria-pressed={favorite}
+      aria-label={label}
+      title={tr(favorite ? 'nodes.unfavorite' : 'nodes.favorite')}
+      onClick={e => { e.stopPropagation(); onToggle(); }}
+      data-testid="node-favorite"
+      className="flex shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors duration-100 hover:bg-[var(--hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+      style={{ width: size, height: size, color: favorite ? 'var(--accent)' : 'var(--muted)' }}
+    >
+      <svg width="15" height="15" viewBox="0 0 24 24" fill={favorite ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.3 1.1 6.1L12 17.1 6.6 20l1.1-6.1L3.2 9.6l6.1-.8z" />
+      </svg>
+    </button>
   );
 }
 
@@ -45,7 +68,7 @@ interface PopAnchor {
 export default function Nodes() {
   const {
     nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested,
-    nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, win11, reducedTransparency,
+    nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, win11, reducedTransparency, setSettings,
   } = useApp();
   const { tier } = useViewport();
   const masterDetail = isMasterDetailTier(tier);
@@ -93,10 +116,27 @@ export default function Nodes() {
   const matchedBases = useMemo(() => new Set(shown.filter(l => l.optimizedBase).map(l => l.optimizedBase!)), [shown]);
   // Membership by identity via a Set: `shown.includes(l)` scanned the whole match list per row (O(N²) while searching).
   const shownSet = useMemo(() => new Set(shown), [shown]);
-  const baseRows = useMemo(
+  const unorderedBaseRows = useMemo(
     () => filtered.filter(l => !l.optimizedBase && (!key || shownSet.has(l) || matchedBases.has(l.name))),
     [filtered, key, shownSet, matchedBases],
   );
+  // 排序与收藏：排序方式与收藏列表都存在设置里（备份随之携带）；已不存在的收藏在这里静默忽略
+  const sortMode = normNodeSort(raw?.settings.nodeSort);
+  const favorites = useMemo(() => raw?.settings.favoriteNodes ?? [], [raw?.settings.favoriteNodes]);
+  const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
+  const baseRows = useMemo(() => {
+    const withShownLatency = unorderedBaseRows.map(n => {
+      const copies = copiesByBase.get(n.name) ?? [];
+      // 与行内延迟胶囊同一口径：选中 / 使用中的优选副本优先
+      const display = copies.find(c => c.id === selectedId) ?? copies.find(c => c.id === nodeId) ?? n;
+      return { ...n, ms: display.ms, delayTestFailed: display.delayTestFailed };
+    });
+    return sortNodeRows(withShownLatency, sortMode, favoriteSet);
+  }, [unorderedBaseRows, copiesByBase, selectedId, nodeId, sortMode, favoriteSet]);
+  const setSortMode = (v: NodeSort) => { if (v !== sortMode) void setSettings({ nodeSort: v }); };
+  const toggleFav = (line: { id: string; optimizedBase?: string | null }) => {
+    void setSettings({ favoriteNodes: toggleFavorite(favorites, favoriteKey(line)) });
+  };
   const srcOptions = [{ id: 'all', name: tr('nodes.allSources') }, ...sources.map(s => ({ id: s.id, name: s.name }))];
 
   // 点击外部、按 Esc/方向键或滚动窗口时管理优选玻璃浮层的完整键盘焦点流
@@ -263,6 +303,13 @@ export default function Nodes() {
               textColor={t.text}
               ariaLabel={tr('nodes.allProtos')}
             />
+            <SegmentedControl<NodeSort>
+              label={tr('nodes.sortLabel')}
+              value={sortMode}
+              onChange={setSortMode}
+              size="md"
+              items={[{ value: 'default', label: tr('nodes.sortDefault') }, { value: 'latency', label: tr('nodes.sortLatency') }]}
+            />
             <GlassSearchPill
               value={q}
               onChange={setQ}
@@ -320,7 +367,7 @@ export default function Nodes() {
                     className={`flex h-[42px] min-w-0 flex-1 cursor-pointer items-center gap-[var(--sp-2)] overflow-hidden rounded-[var(--r-ctrl)] px-[var(--sp-2)] text-left ${n.skipped ? 'cursor-not-allowed opacity-60' : ''}`}
                     data-testid="node-select"
                   >
-                    <span className="min-w-0 max-w-[65%] truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
+                    <span className="min-w-0 max-w-[80%] shrink-0 truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
                     <span className="min-w-0 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="node-original-name">{subMeta}</span>
                     {bandwidthKey && raw?.settings.hy2Bandwidth?.[bandwidthKey] && (
                       <span title={tr('nodes.brutalTooltip')} data-testid="hy2-brutal-tag" className="tag shrink-0">Brutal</span>
@@ -332,7 +379,8 @@ export default function Nodes() {
                     )}
                   </button>
 
-                  <div className="flex shrink-0 items-center gap-[var(--sp-2)]">
+                  <div className="flex shrink-0 items-center gap-[var(--sp-1)]">
+                    <FavoriteStar name={n.city || n.name} favorite={favoriteSet.has(n.id)} onToggle={() => toggleFav(n)} size={22} />
                     {/* 方案 1：优选锚定玻璃浮层触发器（宽度恒定不跳变，绝不撑散列表） */}
                     {copies.length > 0 && (
                       <button
@@ -437,6 +485,7 @@ export default function Nodes() {
                       <GlassBtn variant="accent" size="sm" disabled={target.skipped || target.id === selectedId} onClick={() => setNodeId(target.id)}>
                         {tr('nodes.inspectorUseLine')}
                       </GlassBtn>
+                      <FavoriteStar name={target.city || target.name} favorite={favoriteSet.has(favoriteKey(target))} onToggle={() => toggleFav(target)} size={30} />
                       <GlassBtn variant="clear" size="sm" elevation="inset" disabled={!connected || busy || target.skipped} onClick={() => testNodes(target.id)}>
                         {tr('nodes.testOne')}
                       </GlassBtn>

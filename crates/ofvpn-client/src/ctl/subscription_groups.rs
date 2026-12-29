@@ -76,6 +76,19 @@ impl Inner {
         report.groups.retain(|g| !g.members.is_empty());
         self.parsed.insert(id.to_owned(), report.nodes);
         self.replace_subscription_groups(id, report.groups);
+        self.prune_favorites();
+    }
+
+    /// Favorites follow the node tag, which stays stable across subscription refreshes (tag aliases).
+    /// Once every source has been parsed, favorites whose tag no longer exists are dropped quietly.
+    /// A source whose cache is missing (e.g. restored from a backup before its first refresh) keeps
+    /// its favorites until it is parsed.
+    pub(super) fn prune_favorites(&mut self) -> bool {
+        if self.settings.favorite_nodes.is_empty() || !self.settings.sources.iter().all(|m| self.parsed.contains_key(&m.id)) {
+            return false;
+        }
+        let live: HashSet<String> = self.parsed.values().flatten().map(|n| n.name.clone()).collect();
+        self.settings.prune_favorite_nodes(&live)
     }
 
     pub(super) fn forget_subscription(&mut self, id: &str) {
