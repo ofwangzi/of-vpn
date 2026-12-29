@@ -152,7 +152,13 @@ impl<'de> Deserialize<'de> for Port {
 /// Returns None for anything unparseable (the UI then shows the connection without a duration).
 pub fn rfc3339_secs(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
@@ -311,7 +317,9 @@ impl ClashClient {
     /// probes the active tag directly). Err = untested / unreachable API, never "failed line".
     pub fn proxy_delay(&self, tag: &str, url: &str, timeout_ms: u32) -> Result<u32> {
         #[derive(serde::Deserialize)]
-        struct D { delay: u32 }
+        struct D {
+            delay: u32,
+        }
         let path = format!("/proxies/{}/delay?url={}&timeout={timeout_ms}", segment(tag)?, enc(url));
         Ok(self.get(&path)?.into_json::<D>()?.delay)
     }
@@ -641,7 +649,9 @@ mod tests {
         let server = std::thread::spawn(move || {
             for _ in 0..4 {
                 accept_request(&listener)
-                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
                     .unwrap();
             }
             for _ in 0..3 {
@@ -736,10 +746,8 @@ mod tests {
         let n: Connection = serde_json::from_str(r#"{"metadata":{"destinationPort":8080}}"#).unwrap();
         assert_eq!(n.metadata.destination_port.0, 8080);
         assert_eq!(n.dest(), ""); // no host and no IP: nothing to show
-        let v6: Connection = serde_json::from_str(
-            r#"{"metadata":{"destinationIP":"2001:db8::1","destinationPort":"8443"}}"#,
-        )
-        .unwrap();
+        let v6: Connection =
+            serde_json::from_str(r#"{"metadata":{"destinationIP":"2001:db8::1","destinationPort":"8443"}}"#).unwrap();
         assert_eq!(v6.dest(), "[2001:db8::1]:8443");
     }
 }

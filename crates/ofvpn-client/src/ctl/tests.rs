@@ -1,7 +1,7 @@
 use super::*;
+use crate::sysproxy::ProxyBackend as _;
 use ofvpn_core::secrets::FileStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use crate::sysproxy::ProxyBackend as _;
 
 mod clash_groups;
 mod e2e_060;
@@ -139,7 +139,10 @@ fn disconnect_cancels_pending_reapply() {
     let operation = ctl.connection_ops.lock().unwrap();
     ctl.set_settings(&json!({"dns": {"fakeip": false}})).unwrap();
     assert!(ctl.lock().reapply_pending.is_some());
-    let disconnect = { let ctl = ctl.clone(); std::thread::spawn(move || ctl.disconnect()) };
+    let disconnect = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.disconnect())
+    };
     wait_for("disconnect cancelled queued changes", || ctl.lock().conn == "off");
     assert!(ctl.lock().reapply_pending.is_none());
     drop(operation);
@@ -150,7 +153,7 @@ fn disconnect_cancels_pending_reapply() {
 
 #[test]
 fn cancelled_start_cannot_stop_the_next_connection() {
-    use std::sync::{Condvar, mpsc};
+    use std::sync::{mpsc, Condvar};
     struct Gated {
         service: RunningSvc,
         first: (Mutex<bool>, Condvar),
@@ -167,7 +170,9 @@ fn cancelled_start_cannot_stop_the_next_connection() {
                     if self.starts.fetch_add(1, Ordering::SeqCst) == 0 {
                         let (lock, cv) = &self.first;
                         let mut released = lock.lock().unwrap();
-                        while !*released { released = cv.wait(released).unwrap(); }
+                        while !*released {
+                            released = cv.wait(released).unwrap();
+                        }
                     } else {
                         let _ = self.next_start.send(());
                     }
@@ -180,23 +185,46 @@ fn cancelled_start_cannot_stop_the_next_connection() {
                 _ => self.service.call(req),
             }
         }
-        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
-        fn install(&self) -> Result<(), String> { Ok(()) }
+        fn is_ready(&self, clash: &ClashClient) -> bool {
+            self.service.is_ready(clash)
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
     }
     let d = tmp("cancelled-start");
     let (next_start_tx, next_start_rx) = mpsc::channel();
     let service = Arc::new(Gated {
-        service: RunningSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]),
-        bound: Mutex::new(vec![]), status: Mutex::new(CoreStatus::default()), install: Mutex::new(Ok(())), installs: AtomicUsize::new(0) },
-        first: (Mutex::new(false), Condvar::new()), starts: AtomicUsize::new(0), next_start: next_start_tx, trace: Mutex::new(vec![]),
+        service: RunningSvc {
+            rules: d.join("install/rules"),
+            started: Mutex::new(vec![]),
+            bound: Mutex::new(vec![]),
+            status: Mutex::new(CoreStatus::default()),
+            install: Mutex::new(Ok(())),
+            installs: AtomicUsize::new(0),
+        },
+        first: (Mutex::new(false), Condvar::new()),
+        starts: AtomicUsize::new(0),
+        next_start: next_start_tx,
+        trace: Mutex::new(vec![]),
     });
-    let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
-        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) }, service.clone(), Arc::new(Sink::default()));
+    let ctl = Ctl::new(
+        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
+        Secrets {
+            small: Box::new(FileStore::new(d.join("small.json"))),
+            big: Box::new(FileStore::new(d.join("big.json"))),
+        },
+        service.clone(),
+        Arc::new(Sink::default()),
+    );
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
     ctl.connect();
     wait_for("first start is waiting for its response", || service.starts.load(Ordering::SeqCst) == 1);
     assert!(ctl.connection_ops.try_lock().is_err(), "cleanup must share the operation lock");
-    let old_disconnect = { let ctl = ctl.clone(); std::thread::spawn(move || ctl.disconnect()) };
+    let old_disconnect = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || ctl.disconnect())
+    };
     wait_for("disconnect intent is visible", || ctl.state().conn == "off");
     ctl.connect();
     let started_early = next_start_rx.recv_timeout(Duration::from_secs(3)).is_ok();
@@ -262,18 +290,27 @@ fn failed_start_does_not_claim_off_when_firewall_cleanup_failed() {
             Ok(match req {
                 Request::Ping => Response::Pong { service_version: "test".into() },
                 Request::Start { .. } => Response::Error { message: "injected launch failure".into() },
-                Request::Stop if self.blocked.load(Ordering::SeqCst) => Response::Status(CoreStatus {
-                    wanted: true, protected: true, ..Default::default()
-                }),
+                Request::Stop if self.blocked.load(Ordering::SeqCst) => {
+                    Response::Status(CoreStatus { wanted: true, protected: true, ..Default::default() })
+                }
                 _ => Response::Status(CoreStatus::default()),
             })
         }
-        fn install(&self) -> Result<(), String> { Ok(()) }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
     }
     let d = tmp("failed-start-cleanup");
     let service = Arc::new(Cleanup { blocked: std::sync::atomic::AtomicBool::new(true) });
-    let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
-        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) }, service.clone(), Arc::new(Sink::default()));
+    let ctl = Ctl::new(
+        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
+        Secrets {
+            small: Box::new(FileStore::new(d.join("small.json"))),
+            big: Box::new(FileStore::new(d.join("big.json"))),
+        },
+        service.clone(),
+        Arc::new(Sink::default()),
+    );
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
     ctl.connect();
     wait_for("failed cleanup remains recoverable", || ctl.state().conn == "down");
@@ -294,7 +331,11 @@ fn explicitly_allowed_manual_only_source_connects_without_auto() {
     ofvpn_service::supervisor::validate_config(&config, &d.join("install/rules"), false).unwrap();
     if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(std::path::Path::new(&dir).join("client-manual-only.json"), serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("client-manual-only.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .unwrap();
     }
     assert!(!config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "auto"));
     assert_eq!(ctl.select_node(None).unwrap_err().code, "NO_AUTO_LINES");
@@ -309,35 +350,57 @@ fn failed_backup_write_restores_previous_secrets_and_settings() {
         fail: Arc<Mutex<Option<String>>>,
     }
     impl SecretStore for Fallible {
-        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> { Ok(self.values.lock().unwrap().get(key).cloned()) }
+        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+            Ok(self.values.lock().unwrap().get(key).cloned())
+        }
         fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> {
             let mut fail = self.fail.lock().unwrap();
             if fail.as_deref() == Some(key) {
                 *fail = None;
                 return Err(ofvpn_core::error::Error::Secret("injected write failure".into()));
             }
-            self.values.lock().unwrap().insert(key.into(), value.clone()); Ok(())
+            self.values.lock().unwrap().insert(key.into(), value.clone());
+            Ok(())
         }
-        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> { self.values.lock().unwrap().remove(key); Ok(()) }
+        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> {
+            self.values.lock().unwrap().remove(key);
+            Ok(())
+        }
     }
     let d = tmp("backup-rollback");
     let small = Fallible::default();
     small.set(&key_url(OWN), &Secret::new("https://old.example/sub")).unwrap();
     small.set(keys::UPLOAD_KEY, &Secret::new("old-key")).unwrap();
-    let svc = Arc::new(FakeSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]), stops: AtomicUsize::new(0) });
-    let ctl = Ctl::new(Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
-        Secrets { small: Box::new(small.clone()), big: Box::new(FileStore::new(d.join("big.json"))) }, svc, Arc::new(Sink::default()));
+    let svc =
+        Arc::new(FakeSvc { rules: d.join("install/rules"), started: Mutex::new(vec![]), stops: AtomicUsize::new(0) });
+    let ctl = Ctl::new(
+        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install/ofvpn.exe") },
+        Secrets { small: Box::new(small.clone()), big: Box::new(FileStore::new(d.join("big.json"))) },
+        svc,
+        Arc::new(Sink::default()),
+    );
     let original_body = "trojan://old-dummy@198.51.100.9:443#Old";
     ctl.secrets.big.set(&key_body("inline"), &Secret::new(original_body)).unwrap();
-    let mut settings = Settings { sources: vec![SourceMeta { id: OWN.into(), ..Default::default() }, SourceMeta { id: "inline".into(), origin: "inline".into(), ..Default::default() }], ..Default::default() };
+    let mut settings = Settings {
+        sources: vec![
+            SourceMeta { id: OWN.into(), ..Default::default() },
+            SourceMeta { id: "inline".into(), origin: "inline".into(), ..Default::default() },
+        ],
+        ..Default::default()
+    };
     settings.normalize();
     ctl.lock().settings = settings.clone();
     settings.save(&d.join("cfg/settings.json")).unwrap();
-    let text = backup::Backup::new(settings.clone(), backup::BackupSecrets {
-        urls: BTreeMap::from([(OWN.into(), "https://new.example/sub".into())]),
-        bodies: BTreeMap::from([("inline".into(), "trojan://new-dummy@198.51.100.10:443#New".into())]),
-        upload_key: Some("new-key".into()), ..Default::default()
-    }).to_json();
+    let text = backup::Backup::new(
+        settings.clone(),
+        backup::BackupSecrets {
+            urls: BTreeMap::from([(OWN.into(), "https://new.example/sub".into())]),
+            bodies: BTreeMap::from([("inline".into(), "trojan://new-dummy@198.51.100.10:443#New".into())]),
+            upload_key: Some("new-key".into()),
+            ..Default::default()
+        },
+    )
+    .to_json();
     *small.fail.lock().unwrap() = Some(keys::UPLOAD_KEY.into());
     assert_eq!(ctl.import_backup(&text, None).unwrap_err().code, "BACKUP_WRITE");
     assert_eq!(small.get(&key_url(OWN)).unwrap().unwrap().expose(), "https://old.example/sub");
@@ -380,10 +443,7 @@ fn mk(dir: &std::path::Path) -> (Ctl, Arc<Sink>, Arc<FakeSvc>) {
         bypass: None,
         autoconfig_url: None,
     }));
-    ctl.set_sysproxy(crate::sysproxy::SysProxy::new(
-        Box::new(clean_sys),
-        dir.join("cfg").join("sysproxy-backup.json"),
-    ));
+    ctl.set_sysproxy(crate::sysproxy::SysProxy::new(Box::new(clean_sys), dir.join("cfg").join("sysproxy-backup.json")));
     ctl.set_tun_conflict_probe(|| None);
     (ctl, sink, svc)
 }
@@ -414,7 +474,9 @@ impl NodeTestApi {
             let mut workers = Vec::new();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                if stopping.load(Ordering::SeqCst) { break; }
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
                 let (seen, reply) = (seen.clone(), reply.clone());
                 workers.push(std::thread::spawn(move || {
                     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -444,7 +506,9 @@ impl NodeTestApi {
                     let _ = stream.flush();
                 }));
             }
-            for worker in workers { worker.join().unwrap(); }
+            for worker in workers {
+                worker.join().unwrap();
+            }
         });
         Self { listen, requests, stop, thread: Some(thread) }
     }
@@ -502,8 +566,11 @@ fn test_nodes_only_measures_the_requested_original_tag() {
     let (ctl, sink, svc) = mk(&d);
     ctl.import("trojan://dummy@198.51.100.9:443#One / A\ntrojan://dummy@198.51.100.10:443#Two", false, None).unwrap();
     let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) }
-        else { (200, r#"{"delay":42}"#.into()) }
+        if request.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.4"}"#.into())
+        } else {
+            (200, r#"{"delay":42}"#.into())
+        }
     });
     api.attach(&ctl);
     {
@@ -559,7 +626,9 @@ fn test_nodes_all_uses_eight_workers_and_excludes_skipped_lines() {
     let api = NodeTestApi::new({
         let (gate, active, peak) = (gate.clone(), active.clone(), peak.clone());
         move |request| {
-            if request.starts_with("GET /version ") { return (200, r#"{"version":"1.14.4"}"#.into()); }
+            if request.starts_with("GET /version ") {
+                return (200, r#"{"version":"1.14.4"}"#.into());
+            }
             let n = active.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(n, Ordering::SeqCst);
             started.send(()).unwrap();
@@ -573,8 +642,11 @@ fn test_nodes_all_uses_eight_workers_and_excludes_skipped_lines() {
     let initial = serde_json::to_value(ctl.state()).unwrap();
     let mut concurrent = 0;
     for _ in 0..8 {
-        if received.recv_timeout(Duration::from_millis(500)).is_ok() { concurrent += 1; }
-        else { break; }
+        if received.recv_timeout(Duration::from_millis(500)).is_ok() {
+            concurrent += 1;
+        } else {
+            break;
+        }
     }
     let before_release = api.requests.lock().unwrap().len();
     release_node_test_gate(&gate);
@@ -605,15 +677,23 @@ fn test_nodes_cancel_keeps_completed_results_and_leaves_pending_nodes_unchanged(
     let api = NodeTestApi::new({
         let gate = gate.clone();
         move |request| {
-            if request.starts_with("GET /version ") { return (200, r#"{"version":"1.14.4"}"#.into()); }
-            if !request.starts_with("GET /proxies/Line0/delay?") { await_node_test_gate(&gate); }
+            if request.starts_with("GET /version ") {
+                return (200, r#"{"version":"1.14.4"}"#.into());
+            }
+            if !request.starts_with("GET /proxies/Line0/delay?") {
+                await_node_test_gate(&gate);
+            }
             (200, r#"{"delay":28}"#.into())
         }
     });
     api.attach(&ctl);
-    for i in 0..10 { ctl.lock().delays.insert(format!("Line{i}"), 99); }
+    for i in 0..10 {
+        ctl.lock().delays.insert(format!("Line{i}"), 99);
+    }
     ctl.test_nodes(None).unwrap();
-    wait_for("first result while seven peers are blocked", || ctl.state().node_test.as_ref().is_some_and(|p| p.done == 1));
+    wait_for("first result while seven peers are blocked", || {
+        ctl.state().node_test.as_ref().is_some_and(|p| p.done == 1)
+    });
     let progress = ctl.state().node_test.unwrap();
     assert_eq!(progress.total, 10);
     assert_eq!(progress.pending.len(), 9);
@@ -640,8 +720,11 @@ fn test_nodes_failed_line_clears_old_success_including_optimized_copies() {
         let (ctl, sink, _) = mk(&d);
         ctl.import("trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Other", false, None).unwrap();
         let api = NodeTestApi::new(move |request| {
-            if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) }
-            else { (status, body.into()) }
+            if request.starts_with("GET /version ") {
+                (200, r#"{"version":"1.14.4"}"#.into())
+            } else {
+                (status, body.into())
+            }
         });
         api.attach(&ctl);
         {
@@ -704,7 +787,11 @@ fn disabled_fallback_reports_line_failure_without_a_second_probe() {
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
     ctl.lock().settings.node_test_fallback = String::new();
     let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) } else { (504, r#"{"message":"timeout"}"#.into()) }
+        if request.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.4"}"#.into())
+        } else {
+            (504, r#"{"message":"timeout"}"#.into())
+        }
     });
     api.attach(&ctl);
     ctl.test_nodes(Some("One".into())).unwrap();
@@ -751,14 +838,22 @@ fn test_nodes_api_errors_stop_without_marking_all_lines_dead() {
         let links = (0..10).map(|i| format!("trojan://dummy@198.51.100.{}:443#Line{i}", i + 1)).collect::<Vec<_>>();
         ctl.import(&links.join("\n"), false, None).unwrap();
         let api = NodeTestApi::new(move |request| {
-            if request.starts_with("GET /version ") { (version_status, if version_status == 200 { r#"{"version":"1.14.4"}"#.into() } else { "{}".into() }) }
-            else { (status, body.into()) }
+            if request.starts_with("GET /version ") {
+                (version_status, if version_status == 200 { r#"{"version":"1.14.4"}"#.into() } else { "{}".into() })
+            } else {
+                (status, body.into())
+            }
         });
         api.attach(&ctl);
-        for i in 0..10 { ctl.lock().delays.insert(format!("Line{i}"), 99); }
+        for i in 0..10 {
+            ctl.lock().delays.insert(format!("Line{i}"), 99);
+        }
         ctl.test_nodes(None).unwrap();
         wait_for("API failure releases busy", || ctl.state().node_test.is_none());
-        assert!(ctl.state().nodes.iter().all(|n| n.ms == Some(99) && !n.delay_test_failed), "{label}: API failure must keep previous results");
+        assert!(
+            ctl.state().nodes.iter().all(|n| n.ms == Some(99) && !n.delay_test_failed),
+            "{label}: API failure must keep previous results"
+        );
         wait_for("API failure toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
         let toasts = sink.toasts.lock().unwrap();
         let toast = toasts.iter().find(|t| t.title == "线路测速已停止").unwrap();
@@ -776,7 +871,10 @@ fn test_nodes_discards_results_from_an_old_connection_epoch() {
     let gate = node_test_gate();
     let api = NodeTestApi::new({
         let gate = gate.clone();
-        move |_| { await_node_test_gate(&gate); (200, r#"{"delay":28}"#.into()) }
+        move |_| {
+            await_node_test_gate(&gate);
+            (200, r#"{"delay":28}"#.into())
+        }
     });
     api.attach(&ctl);
     ctl.lock().delays.insert("One".into(), 99);
@@ -798,8 +896,11 @@ fn test_nodes_discards_results_when_the_subscription_node_is_no_longer_valid() {
     for change in ["removed", "changed", "disabled", "skipped"] {
         let d = tmp(&format!("node-test-source-{change}"));
         let (ctl, sink, _) = mk(&d);
-        let link = if change == "skipped" { "trojan://dummy@198.51.100.9:443?allowInsecure=1#One" }
-            else { "trojan://dummy@198.51.100.9:443#One" };
+        let link = if change == "skipped" {
+            "trojan://dummy@198.51.100.9:443?allowInsecure=1#One"
+        } else {
+            "trojan://dummy@198.51.100.9:443#One"
+        };
         ctl.import(link, false, None).unwrap();
         if change == "skipped" {
             let source = ctl.state().sources[0].id.clone();
@@ -808,7 +909,10 @@ fn test_nodes_discards_results_when_the_subscription_node_is_no_longer_valid() {
         let gate = node_test_gate();
         let api = NodeTestApi::new({
             let gate = gate.clone();
-            move |_| { await_node_test_gate(&gate); (200, r#"{"delay":28}"#.into()) }
+            move |_| {
+                await_node_test_gate(&gate);
+                (200, r#"{"delay":28}"#.into())
+            }
         });
         api.attach(&ctl);
         ctl.lock().delays.insert("One".into(), 99);
@@ -836,7 +940,9 @@ fn test_nodes_discards_results_when_the_subscription_node_is_no_longer_valid() {
             g.settings.sources = sources;
         }
         assert_eq!(ctl.state().nodes[0].ms, Some(99), "{change}");
-        wait_for("changed subscription toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
+        wait_for("changed subscription toast", || {
+            sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止")
+        });
     }
 }
 
@@ -848,7 +954,10 @@ fn test_nodes_and_legacy_speedtest_are_mutually_exclusive_with_feedback() {
     let gate = node_test_gate();
     let api = NodeTestApi::new({
         let gate = gate.clone();
-        move |_| { await_node_test_gate(&gate); (200, r#"{"delay":28}"#.into()) }
+        move |_| {
+            await_node_test_gate(&gate);
+            (200, r#"{"delay":28}"#.into())
+        }
     });
     api.attach(&ctl);
     ctl.lock().test = "running".into();
@@ -882,7 +991,11 @@ fn test_nodes_original_result_survives_stale_history_without_touching_similar_ta
     ctl.test_nodes(Some("One".into())).unwrap();
     wait_for("explicit failure completes", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
     let state = ctl.state();
-    assert_eq!(state.nodes.iter().find(|n| n.id == "One-优选1").unwrap().ms, Some(3), "similar real outbound must stay untouched");
+    assert_eq!(
+        state.nodes.iter().find(|n| n.id == "One-优选1").unwrap().ms,
+        Some(3),
+        "similar real outbound must stay untouched"
+    );
     assert_eq!(state.nodes.iter().find(|n| n.id == "One").unwrap().ms, None);
     // The monitor can later receive pre-test history (or omit a manual outbound entirely).
     ctl.lock().delays = HashMap::from([("One".into(), 74), ("One-优选1".into(), 3)]);
@@ -944,7 +1057,9 @@ fn test_nodes_down_connection_can_measure_an_allowed_manual_only_line() {
     api.attach(&ctl);
     ctl.lock().conn = "down".into();
     ctl.test_nodes(None).unwrap();
-    wait_for("manual line completed while down", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    wait_for("manual line completed while down", || {
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成")
+    });
     let state = ctl.state();
     assert_eq!(state.nodes[0].ms, Some(47));
     assert_eq!(state.conn, "down");
@@ -1064,9 +1179,26 @@ fn multiple_self_sources_are_distinct_and_reveal_is_self_only() {
     ctl.secrets.small.set(&key_url("sB"), &Secret::new("https://b.example/sub")).unwrap();
     {
         let mut g = ctl.lock();
-        g.settings.upsert_source(SourceMeta { id: "t1".into(), name: "third".into(), kind: "third".into(), ..Default::default() });
-        g.settings.upsert_source(SourceMeta { id: "sB".into(), name: "B".into(), kind: "self".into(), in_auto: true, ..Default::default() });
-        g.settings.upsert_source(SourceMeta { id: "sA".into(), name: "A".into(), kind: "self".into(), in_auto: true, ..Default::default() });
+        g.settings.upsert_source(SourceMeta {
+            id: "t1".into(),
+            name: "third".into(),
+            kind: "third".into(),
+            ..Default::default()
+        });
+        g.settings.upsert_source(SourceMeta {
+            id: "sB".into(),
+            name: "B".into(),
+            kind: "self".into(),
+            in_auto: true,
+            ..Default::default()
+        });
+        g.settings.upsert_source(SourceMeta {
+            id: "sA".into(),
+            name: "A".into(),
+            kind: "self".into(),
+            in_auto: true,
+            ..Default::default()
+        });
         g.parsed.insert("sA".into(), own_nodes.nodes.clone());
         g.parsed.insert("sB".into(), own_nodes.nodes.clone());
         g.parsed.insert("t1".into(), third_nodes.nodes);
@@ -1100,12 +1232,18 @@ fn multiple_self_sources_are_distinct_and_reveal_is_self_only() {
 fn group_pin_resume_and_cross_ip_confirmation_are_explicit() {
     let d = tmp("group-watchdog");
     let (ctl, _sink, _svc) = mk(&d);
-    ctl.import("trojan://dummy@198.51.100.9:443#A
+    ctl.import(
+        "trojan://dummy@198.51.100.9:443#A
 trojan://dummy@198.51.100.10:443#B
-trojan://dummy@198.51.100.9:8443#C", false, None).unwrap();
+trojan://dummy@198.51.100.9:8443#C",
+        false,
+        None,
+    )
+    .unwrap();
     ctl.set_settings(&json!({"routing": {"cnDirect": true, "rules": [], "groups": [
         {"id": "ai", "name": "AI 出口", "type": "fallback", "members": ["A", "B"], "manualMember": null}
-    ]}})).unwrap();
+    ]}}))
+    .unwrap();
     ctl.select_group_member("ai", "B").unwrap();
     let st = ctl.state();
     assert_eq!(st.group_status[0].state, "manual");
@@ -1117,9 +1255,15 @@ trojan://dummy@198.51.100.9:8443#C", false, None).unwrap();
     assert_eq!(st.group_status[0].current.as_deref(), Some("A"));
     {
         let mut g = ctl.lock();
-        g.group_pending.insert("ai".into(), PendingGroupSwitch {
-            from: "A".into(), to: "B".into(), from_ip: Some("203.0.113.1".into()), to_ip: Some("203.0.113.2".into()),
-        });
+        g.group_pending.insert(
+            "ai".into(),
+            PendingGroupSwitch {
+                from: "A".into(),
+                to: "B".into(),
+                from_ip: Some("203.0.113.1".into()),
+                to_ip: Some("203.0.113.2".into()),
+            },
+        );
     }
     let st = ctl.state();
     assert_eq!(st.group_status[0].state, "pending");
@@ -1150,7 +1294,11 @@ fn probe_health_measures_three_targets_through_the_active_line() {
     let (ctl, _sink, _svc) = mk(&d);
     ctl.import("trojan://dummy@198.51.100.9:443#One", false, None).unwrap();
     let api = NodeTestApi::new(|request| {
-        if request.starts_with("GET /version ") { (200, r#"{"version":"1.14.4"}"#.into()) } else { (200, r#"{"delay":123}"#.into()) }
+        if request.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.4"}"#.into())
+        } else {
+            (200, r#"{"delay":123}"#.into())
+        }
     });
     api.attach(&ctl);
     ctl.lock().active = Some("One".into());
@@ -1268,24 +1416,53 @@ fn full_client_configs_validate() {
         ("global", true, Some(json!({"cnDirect": false, "rules": rules.clone()})), None),
         ("tun", false, None, Some(json!({"traffic": {"mode": "tun", "proxyPort": free_port()}}))),
         ("proxy", false, None, Some(json!({"traffic": {"mode": "proxy", "proxyPort": free_port()}}))),
-        ("both", false, Some(json!({"cnDirect": true, "rules": rules})), Some(json!({"traffic": {"mode": "both", "proxyPort": free_port()}}))),
-        ("dns-alt", false, None, Some(json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}}))),
-        ("dns-real-ip", false, Some(json!({"cnDirect": true, "rules": rules.clone()})),
-            Some(json!({"dns": {"realIpDomains": ["www.baidu.com", "*.Hosts.Example.", "*.corp.example"]}}))),
-        ("split-dns-real-ip", false, Some(json!({"cnDirect": true, "rules": rules.clone()})), Some(json!({
-            "traffic": {"splitTunnel": {
-                "interface": "Enterprise Tunnel", "cidrs": ["10.20.0.0/24"],
-                "dnsServer": "10.20.0.53", "dnsSuffixes": ["corp.example", "branch.example"]
-            }},
-            "dns": {"realIpDomains": ["www.baidu.com", "*.Hosts.Example.", "*.corp.example", "*.branch.example"]}
-        }))),
-        ("split-tun", false, None, Some(json!({"traffic": {"splitTunnel": {
-            "interface": "Corp Tunnel",
-            "cidrs": ["10.72.1.10/24"],
-            "dnsServer": "10.72.1.53",
-            "dnsSuffixes": [".corp.local."]
-        }}}))),
-        ("doh-hy2", false, None, Some(json!({"dns": {"remote": "https://dns.example/dns-query", "cn": "https://cn.example/dns-query"}}))),
+        (
+            "both",
+            false,
+            Some(json!({"cnDirect": true, "rules": rules})),
+            Some(json!({"traffic": {"mode": "both", "proxyPort": free_port()}})),
+        ),
+        (
+            "dns-alt",
+            false,
+            None,
+            Some(json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}})),
+        ),
+        (
+            "dns-real-ip",
+            false,
+            Some(json!({"cnDirect": true, "rules": rules.clone()})),
+            Some(json!({"dns": {"realIpDomains": ["www.baidu.com", "*.Hosts.Example.", "*.corp.example"]}})),
+        ),
+        (
+            "split-dns-real-ip",
+            false,
+            Some(json!({"cnDirect": true, "rules": rules.clone()})),
+            Some(json!({
+                "traffic": {"splitTunnel": {
+                    "interface": "Enterprise Tunnel", "cidrs": ["10.20.0.0/24"],
+                    "dnsServer": "10.20.0.53", "dnsSuffixes": ["corp.example", "branch.example"]
+                }},
+                "dns": {"realIpDomains": ["www.baidu.com", "*.Hosts.Example.", "*.corp.example", "*.branch.example"]}
+            })),
+        ),
+        (
+            "split-tun",
+            false,
+            None,
+            Some(json!({"traffic": {"splitTunnel": {
+                "interface": "Corp Tunnel",
+                "cidrs": ["10.72.1.10/24"],
+                "dnsServer": "10.72.1.53",
+                "dnsSuffixes": [".corp.local."]
+            }}})),
+        ),
+        (
+            "doh-hy2",
+            false,
+            None,
+            Some(json!({"dns": {"remote": "https://dns.example/dns-query", "cn": "https://cn.example/dns-query"}})),
+        ),
     ];
     for (variant, isp, routing, extra) in variants {
         let d = tmp(&format!("full-{variant}"));
@@ -1418,7 +1595,10 @@ fn full_client_configs_validate() {
             for o in &pinned {
                 assert!(o.get("domain_resolver").is_none());
                 if o["tls"]["enabled"] == true {
-                    assert!(o["tls"]["server_name"].as_str().unwrap().parse::<std::net::IpAddr>().is_err(), "SNI stays a name");
+                    assert!(
+                        o["tls"]["server_name"].as_str().unwrap().parse::<std::net::IpAddr>().is_err(),
+                        "SNI stays a name"
+                    );
                 }
             }
             // a name that could not be pinned is left out — never resolved by sing-box itself
@@ -1428,7 +1608,10 @@ fn full_client_configs_validate() {
             assert!(pinned.is_empty(), "default test resolver pins to another IP");
         }
         for o in &nodes {
-            assert!(o["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok(), "{variant}: every node server is an IP");
+            assert!(
+                o["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok(),
+                "{variant}: every node server is an IP"
+            );
             assert!(o.get("domain_resolver").is_none());
         }
         let final_out = if isp || variant == "chain-sub" { "isp-exit" } else { "proxy" };
@@ -1441,15 +1624,20 @@ fn full_client_configs_validate() {
             assert!(rr.contains(&json!({ "rule_set": ["geosite-cn"], "outbound": "direct" })));
             // With opaque encrypted applications, keep the tunnel as the fallback rather
             // than treating a returned Chinese IP as equivalent to a Chinese domain.
-            assert!(rr.iter().all(|r| r["rule_set"].as_array().is_none_or(|sets| sets.iter().all(|s| s != "geoip-cn"))));
+            assert!(rr
+                .iter()
+                .all(|r| r["rule_set"].as_array().is_none_or(|sets| sets.iter().all(|s| s != "geoip-cn"))));
         }
         if routing.is_some() {
             assert!(rr.contains(&json!({ "process_name": ["Game.exe"], "outbound": "direct" })));
             assert!(rr.contains(&json!({ "domain": ["www.baidu.com"], "outbound": final_out })));
-            assert!(rr.contains(&json!({ "process_path": ["C:\\Program Files\\Tool\\tool.exe"], "outbound": final_out })));
+            assert!(
+                rr.contains(&json!({ "process_path": ["C:\\Program Files\\Tool\\tool.exe"], "outbound": final_out }))
+            );
             assert!(!s.contains("disabled.example"));
         }
-        let types: Vec<&str> = cfg["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap()).collect();
+        let types: Vec<&str> =
+            cfg["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap()).collect();
         let want: &[&str] = match variant {
             "proxy" => &["mixed"],
             "both" => &["tun", "mixed"],
@@ -1472,36 +1660,51 @@ fn full_client_configs_validate() {
             assert_eq!(dns_rules[0]["rcode"], "NXDOMAIN");
             assert_eq!(dns_rules[1]["query_type"], json!(["PTR"]));
             assert_eq!(dns_rules[2], json!({"domain_suffix":["corp.example"], "server":"dns-cn"}));
-            assert_eq!(dns_rules[3], json!({
-                "type":"logical", "mode":"and", "action":"route", "server":"dns-remote",
-                "rules":[{"domain":["www.baidu.com"]},{
-                    "domain":["www.baidu.com"], "domain_suffix":[".corp.example", ".hosts.example"], "query_type":["A","AAAA"]
-                }]
-            }));
+            assert_eq!(
+                dns_rules[3],
+                json!({
+                    "type":"logical", "mode":"and", "action":"route", "server":"dns-remote",
+                    "rules":[{"domain":["www.baidu.com"]},{
+                        "domain":["www.baidu.com"], "domain_suffix":[".corp.example", ".hosts.example"], "query_type":["A","AAAA"]
+                    }]
+                })
+            );
             assert_eq!(dns_rules[4]["server"], "dns-fakeip");
             assert!(dns_rules.iter().any(|r| r["domain_keyword"] == json!(["adserver"]) && r["rcode"] == "NXDOMAIN"));
             let fallback = &dns_rules[dns_rules.len() - 2];
             assert_eq!(fallback["server"], "dns-remote");
             assert_eq!(fallback["domain_suffix"], json!([".corp.example", ".hosts.example"]));
             assert_eq!(dns_rules.last().unwrap()["server"], "dns-fakeip");
-            assert_eq!(cfg["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == "dns-remote").unwrap()["detour"], "proxy");
+            assert_eq!(
+                cfg["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == "dns-remote").unwrap()["detour"],
+                "proxy"
+            );
         }
         if variant == "split-dns-real-ip" {
             let dns = &cfg["dns"];
             let dns_rules = dns["rules"].as_array().unwrap();
             let namespace = json!({"domain_suffix": ["corp.example", "branch.example"]});
             assert_eq!(dns_rules[0]["query_type"], json!(["PTR"]));
-            assert_eq!(dns_rules[1], json!({
-                "type":"logical","mode":"and",
-                "rules":[namespace, {"domain_suffix":["corp.example"]}],
-                "action":"route","server":"dns-local-split",
-            }));
-            assert_eq!(dns_rules[3], json!({
-                "type":"logical","mode":"and",
-                "rules":[namespace, {"domain_keyword":["adserver"]}],
-                "action":"predefined","rcode":"NXDOMAIN",
-            }));
-            assert_eq!(dns_rules[4], json!({"domain_suffix":["corp.example","branch.example"],"action":"route","server":"dns-local-split"}));
+            assert_eq!(
+                dns_rules[1],
+                json!({
+                    "type":"logical","mode":"and",
+                    "rules":[namespace, {"domain_suffix":["corp.example"]}],
+                    "action":"route","server":"dns-local-split",
+                })
+            );
+            assert_eq!(
+                dns_rules[3],
+                json!({
+                    "type":"logical","mode":"and",
+                    "rules":[namespace, {"domain_keyword":["adserver"]}],
+                    "action":"predefined","rcode":"NXDOMAIN",
+                })
+            );
+            assert_eq!(
+                dns_rules[4],
+                json!({"domain_suffix":["corp.example","branch.example"],"action":"route","server":"dns-local-split"})
+            );
             assert_eq!(dns_rules[dns_rules.len() - 2]["server"], "dns-remote");
             assert_eq!(dns_rules.last().unwrap()["server"], "dns-fakeip");
         }
@@ -1540,10 +1743,22 @@ fn protection_lost_is_reported() {
     }
     let d = tmp("protlost");
     let sink = Arc::new(Sink::default());
-    let svc = Arc::new(StatusSvc(Mutex::new(Some(CoreStatus { wanted: true, protected: true, running: true, ..Default::default() }))));
+    let svc = Arc::new(StatusSvc(Mutex::new(Some(CoreStatus {
+        wanted: true,
+        protected: true,
+        running: true,
+        ..Default::default()
+    }))));
     let ctl = Ctl::new(
-        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
-        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        Paths {
+            config_dir: d.join("cfg"),
+            install_dir: d.join("install"),
+            app_exe: d.join("install").join("ofvpn.exe"),
+        },
+        Secrets {
+            small: Box::new(FileStore::new(d.join("small.json"))),
+            big: Box::new(FileStore::new(d.join("big.json"))),
+        },
         svc.clone(),
         sink.clone(),
     );
@@ -1612,8 +1827,15 @@ fn dns_fallback_consent_flow() {
         installs: AtomicUsize::new(0),
     });
     let mut ctl = Ctl::new(
-        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
-        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        Paths {
+            config_dir: d.join("cfg"),
+            install_dir: d.join("install"),
+            app_exe: d.join("install").join("ofvpn.exe"),
+        },
+        Secrets {
+            small: Box::new(FileStore::new(d.join("small.json"))),
+            big: Box::new(FileStore::new(d.join("big.json"))),
+        },
         svc.clone(),
         sink.clone(),
     );
@@ -1633,7 +1855,8 @@ fn dns_fallback_consent_flow() {
     assert!(svc.started.lock().unwrap().is_empty());
     ctl.answer_dns_fallback(false, false);
     wait_for("refused after decline", || {
-        ctl.state().conn == "off" && ctl.state().dns_fallback_offer.is_none()
+        ctl.state().conn == "off"
+            && ctl.state().dns_fallback_offer.is_none()
             && sink.toasts.lock().unwrap().iter().any(|x| x.title == nodepin::ALL_UNRESOLVED)
     });
     assert_eq!(ctl.state().settings["nodeDnsFallback"], json!("ask"));
@@ -1751,9 +1974,15 @@ fn compatible_background_reload_waits_for_connections_but_revocation_and_apply_n
                 _ => Err("connection status unavailable".into()),
             }
         }
-        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
-        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> { Ok(false) }
-        fn install(&self) -> Result<(), String> { Ok(()) }
+        fn is_ready(&self, clash: &ClashClient) -> bool {
+            self.service.is_ready(clash)
+        }
+        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     let d = tmp("idle-reload");
@@ -1839,7 +2068,9 @@ fn compatible_background_reload_waits_for_connections_but_revocation_and_apply_n
         // Race an in-flight config change not serialized by data_ops (wan CF measurement,
         // pin cache refresh, or manual fallback group state).
         inner.upgrade().unwrap().lock().unwrap().settings.cf_ips.push(CfIp {
-            ip: "104.16.0.8".into(), ms: 20.0, mbps: None,
+            ip: "104.16.0.8".into(),
+            ms: 20.0,
+            mbps: None,
         });
     }));
     assert_eq!(ctl.apply_pending_reload().unwrap_err().code, "SETTINGS_KEPT_PREVIOUS");
@@ -1920,11 +2151,15 @@ fn start_retries_fresh_readiness_errors_once_and_leaves_rollback_alone() {
         occupied: Mutex<Option<TcpListener>>,
     }
     impl CoreBackend for Scripted {
-        fn is_ready(&self, clash: &ClashClient) -> bool { self.service.is_ready(clash) }
+        fn is_ready(&self, clash: &ClashClient) -> bool {
+            self.service.is_ready(clash)
+        }
         fn select_primary_if_needed(&self, clash: &ClashClient, target: &str) -> Result<bool, String> {
             self.service.select_primary_if_needed(clash, target)
         }
-        fn install(&self) -> Result<(), String> { self.service.install() }
+        fn install(&self) -> Result<(), String> {
+            self.service.install()
+        }
         fn call(&self, req: &Request) -> Result<Response, String> {
             if let Request::Start { config, .. } = req {
                 let addr = config["experimental"]["clash_api"]["external_controller"].as_str().unwrap();
@@ -2008,8 +2243,15 @@ fn takeover_modes_drive_the_system_proxy() {
         installs: AtomicUsize::new(0),
     });
     let mut ctl = Ctl::new(
-        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
-        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        Paths {
+            config_dir: d.join("cfg"),
+            install_dir: d.join("install"),
+            app_exe: d.join("install").join("ofvpn.exe"),
+        },
+        Secrets {
+            small: Box::new(FileStore::new(d.join("small.json"))),
+            big: Box::new(FileStore::new(d.join("big.json"))),
+        },
         svc.clone(),
         sink.clone(),
     );
@@ -2017,7 +2259,9 @@ fn takeover_modes_drive_the_system_proxy() {
     let sys = Arc::new(MemoryBackend(Mutex::new(users.clone())));
     ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), d.join("cfg").join("sysproxy-backup.json")));
     ctl.import(YAML, false, None).unwrap();
-    let inbounds = |c: &Value| c["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let inbounds = |c: &Value| {
+        c["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
     let last = || svc.started.lock().unwrap().last().cloned().unwrap();
 
     // default TUN: no system proxy touched
@@ -2078,7 +2322,10 @@ fn takeover_modes_drive_the_system_proxy() {
     wait_for("refused", || ctl.state().conn == "off" && sink.toasts.lock().unwrap().iter().any(|t| t.tone == "bad"));
     assert_eq!(svc.started.lock().unwrap().len(), n);
     let t = sink.toasts.lock().unwrap();
-    assert_eq!(t.iter().rev().find(|t| t.tone == "bad").unwrap().title, ofvpn_core::user_error::msg("PROXY_PORT_IN_USE"));
+    assert_eq!(
+        t.iter().rev().find(|t| t.tone == "bad").unwrap().title,
+        ofvpn_core::user_error::msg("PROXY_PORT_IN_USE")
+    );
     assert_eq!(sys.read().unwrap(), users);
     drop(hold);
     let _ = std::fs::remove_dir_all(&d);
@@ -2097,11 +2344,19 @@ fn dns_policy_reaches_the_config() {
     assert_eq!(server("dns-remote").unwrap()["server"], "9.9.9.9");
     assert_eq!(server("dns-cn").unwrap()["server"], "1.12.12.12");
     assert!(server("dns-fakeip").is_none());
-    assert_eq!(c["route"]["rules"][1], json!({"protocol": "dns", "outbound": "proxy"}), "hijack off: into the tunnel, never direct");
+    assert_eq!(
+        c["route"]["rules"][1],
+        json!({"protocol": "dns", "outbound": "proxy"}),
+        "hijack off: into the tunnel, never direct"
+    );
     assert!(ofvpn_core::killswitch::audit(&c).is_empty());
     // leaking / free-form choices can't even be saved
-    assert!(ctl.set_settings(&json!({"dns": {"remote": "alidns", "cn": "alidns", "fakeip": true, "hijack": true}})).is_err());
-    assert!(ctl.set_settings(&json!({"dns": {"remote": "8.8.4.4", "cn": "alidns", "fakeip": true, "hijack": true}})).is_err());
+    assert!(ctl
+        .set_settings(&json!({"dns": {"remote": "alidns", "cn": "alidns", "fakeip": true, "hijack": true}}))
+        .is_err());
+    assert!(ctl
+        .set_settings(&json!({"dns": {"remote": "8.8.4.4", "cn": "alidns", "fakeip": true, "hijack": true}}))
+        .is_err());
 }
 
 #[test]
@@ -2117,8 +2372,15 @@ fn repair_service_reports_uac_denied_and_failure() {
         installs: AtomicUsize::new(0),
     });
     let ctl = Ctl::new(
-        Paths { config_dir: d.join("cfg"), install_dir: d.join("install"), app_exe: d.join("install").join("ofvpn.exe") },
-        Secrets { small: Box::new(FileStore::new(d.join("small.json"))), big: Box::new(FileStore::new(d.join("big.json"))) },
+        Paths {
+            config_dir: d.join("cfg"),
+            install_dir: d.join("install"),
+            app_exe: d.join("install").join("ofvpn.exe"),
+        },
+        Secrets {
+            small: Box::new(FileStore::new(d.join("small.json"))),
+            big: Box::new(FileStore::new(d.join("big.json"))),
+        },
         svc.clone(),
         sink.clone(),
     );
@@ -2302,7 +2564,10 @@ fn cf_rows_say_which_lines_优选_applies_to_and_why_not() {
         // 第三方订阅里也有符合形状的线路，但优选从不下手
         g.parsed.insert("t1".into(), vec![vless("别人的 CF 线路", "x.example.com", "t1")]);
     }
-    let rows = { let g = ctl.lock(); Ctl::cf_rows(&g, &Ctl::all_nodes(&g)) };
+    let rows = {
+        let g = ctl.lock();
+        Ctl::cf_rows(&g, &Ctl::all_nodes(&g))
+    };
     assert_eq!(rows.len(), 4, "every source's lines are listed (optimization is shape-based)");
     assert!(rows[0].active && rows[0].capable, "usable line comes first");
     assert_eq!(rows[0].node, "好线路");
@@ -2317,7 +2582,10 @@ fn cf_rows_say_which_lines_优选_applies_to_and_why_not() {
 
     // 关闭优选：能力还在，但不再生效，原因要说清楚
     ctl.set_settings(&json!({"cfMode": "none"})).unwrap();
-    let rows = { let g = ctl.lock(); Ctl::cf_rows(&g, &Ctl::all_nodes(&g)) };
+    let rows = {
+        let g = ctl.lock();
+        Ctl::cf_rows(&g, &Ctl::all_nodes(&g))
+    };
     let good = rows.iter().find(|r| r.node == "好线路").unwrap();
     assert!(good.capable && !good.active);
     assert_eq!(good.reason, "优选已关闭");
@@ -2334,8 +2602,18 @@ fn a_backup_restores_the_setup_and_says_what_it_could_not() {
     ctl.secrets.big.set(&key_body("t1"), &Secret::new(links())).unwrap();
     {
         let mut g = ctl.lock();
-        g.settings.upsert_source(SourceMeta { id: OWN.into(), name: "我的订阅".into(), origin: "url".into(), ..Default::default() });
-        g.settings.upsert_source(SourceMeta { id: "t1".into(), name: "朋友的".into(), origin: "inline".into(), ..Default::default() });
+        g.settings.upsert_source(SourceMeta {
+            id: OWN.into(),
+            name: "我的订阅".into(),
+            origin: "url".into(),
+            ..Default::default()
+        });
+        g.settings.upsert_source(SourceMeta {
+            id: "t1".into(),
+            name: "朋友的".into(),
+            origin: "inline".into(),
+            ..Default::default()
+        });
         g.settings.traffic = TrafficSettings { mode: Mode::Proxy, proxy_port: 20808, ..TrafficSettings::default() };
     }
     ctl.save_profile("家里", None).unwrap();
@@ -2373,7 +2651,10 @@ fn a_backup_restores_the_setup_and_says_what_it_could_not() {
     assert!(st.sources.iter().all(|s| s.enabled), "both sources are usable again");
     assert!(st.nodes.iter().any(|n| n.name.contains("东京")), "the inline list is re-parsed without a refresh");
     ctl2.import_backup(&std::fs::read_to_string(&plain.path).unwrap(), None).unwrap();
-    assert!(ctl2.secrets.small.get(&key_url(OWN)).unwrap().is_none(), "old URLs must not survive a secret-less restore");
+    assert!(
+        ctl2.secrets.small.get(&key_url(OWN)).unwrap().is_none(),
+        "old URLs must not survive a secret-less restore"
+    );
     assert!(ctl2.secrets.big.get(&key_body("t1")).unwrap().is_none(), "old inline credentials must not survive");
 
     // the secret-less file restores the shape, disables what has no link, and says so
@@ -2401,7 +2682,9 @@ fn a_deep_link_becomes_a_prompt_and_never_imports_by_itself() {
     assert!(!ctl.offer_link("--tray"), "an argument that is not a link is ignored");
     assert!(ctl.state().link_offer.is_none());
 
-    assert!(ctl.offer_link("clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%3Ftoken%3DSECRET&name=%E5%AE%B6%E9%87%8C"));
+    assert!(ctl.offer_link(
+        "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%3Ftoken%3DSECRET&name=%E5%AE%B6%E9%87%8C"
+    ));
     let o = ctl.state().link_offer.clone().unwrap();
     assert_eq!(o.host, "sub.example.com");
     assert_eq!(o.name.as_deref(), Some("家里"));
@@ -2434,7 +2717,13 @@ fn editing_a_source_replaces_its_content_in_place() {
     ctl.secrets.big.set(&key_body("t1"), &Secret::new("trojan://p@a.example.com:443#只有一条\n")).unwrap();
     {
         let mut g = ctl.lock();
-        g.settings.upsert_source(SourceMeta { id: "t1".into(), name: "朋友的".into(), origin: "inline".into(), in_auto: true, ..Default::default() });
+        g.settings.upsert_source(SourceMeta {
+            id: "t1".into(),
+            name: "朋友的".into(),
+            origin: "inline".into(),
+            in_auto: true,
+            ..Default::default()
+        });
     }
     ctl.load_cached();
     assert_eq!(ctl.state().nodes.len(), 1, "the first body is in effect");
@@ -2462,7 +2751,10 @@ fn editing_a_source_replaces_its_content_in_place() {
         let mut g = ctl.lock();
         g.settings.upsert_source(SourceMeta { id: "u1".into(), origin: "url".into(), ..Default::default() });
     }
-    assert_eq!(ctl.set_source("u1", &json!({ "url": "http://sub.example/api" })).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+    assert_eq!(
+        ctl.set_source("u1", &json!({ "url": "http://sub.example/api" })).unwrap_err().code,
+        "SUB_URL_NOT_HTTPS"
+    );
     assert_eq!(ctl.set_source("u1", &json!({ "body": "vless://x" })).unwrap_err().code, "CANNOT_CHANGE");
     // an inline source cannot take a url either
     assert_eq!(ctl.set_source("t1", &json!({ "url": "https://a.example/api" })).unwrap_err().code, "CANNOT_CHANGE");
@@ -2580,8 +2872,10 @@ fn cf_copy_selection_and_resolve_prefer_selected_and_node_delays() {
     let base = &state.nodes[0];
     assert_eq!((base.name.as_str(), base.ms, base.optimized_index), ("CFLine", Some(90), None));
     let copy = &state.nodes[1];
-    assert_eq!((copy.optimized_base.as_deref(), copy.optimized_index, copy.optimized_ip.as_deref()),
-        (Some("CFLine"), Some(1), Some("104.16.1.1")));
+    assert_eq!(
+        (copy.optimized_base.as_deref(), copy.optimized_index, copy.optimized_ip.as_deref()),
+        (Some("CFLine"), Some(1), Some("104.16.1.1"))
+    );
     assert_eq!(copy.source_id, base.source_id);
     assert_eq!(copy.ms, Some(55));
     ctl.disconnect();
@@ -2649,7 +2943,8 @@ fn spawn_monitor_zero_delay_and_two_failures_threshold() {
 fn offline_test_never_populates_delays_and_cf_rows_ignores_stale_delays() {
     let d = tmp("offline-no-leak");
     let (ctl, _, _) = mk(&d);
-    let link = "vless://11111111-1111-1111-1111-111111111111@198.51.100.88:443?security=tls&type=ws&sni=cf.example#CFDirect";
+    let link =
+        "vless://11111111-1111-1111-1111-111111111111@198.51.100.88:443?security=tls&type=ws&sni=cf.example#CFDirect";
     ctl.import(link, false, None).unwrap();
     // 只有未连接态的非 CF 节点或仅运行节点延迟段时，不应往 g.delays 写离线 TCPing 结果
     let link_plain = "trojan://pw@203.0.113.10:443#PlainNode";
@@ -2682,11 +2977,8 @@ fn scheduled_cf_defers_direct_probes_but_keeps_the_proxy_delays_and_retries_when
         }
     }));
     // Non-443 port keeps per-line gain measurements out of this local test.
-    ctl.import(
-        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
-        false,
-        None,
-    ).unwrap();
+    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
+        .unwrap();
     let api = NodeTestApi::new(|_| (200, r#"{"Sample":42}"#.into()));
     api.attach(&ctl);
     {
@@ -2736,11 +3028,8 @@ fn manual_cf_still_runs_with_tun_and_a_deferred_schedule() {
             vec![]
         }
     }));
-    ctl.import(
-        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
-        false,
-        None,
-    ).unwrap();
+    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
+        .unwrap();
     {
         let mut g = ctl.lock();
         g.conn = "on".into();
@@ -2762,11 +3051,8 @@ fn scheduled_cf_does_not_publish_results_if_protection_changes_during_the_probe(
         service.status.lock().unwrap().protected = true;
         vec![cfip::IpResult { ip: [192, 0, 2, 1].into(), latency_us: 25_000, download_bps: None }]
     }));
-    ctl.import(
-        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
-        false,
-        None,
-    ).unwrap();
+    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
+        .unwrap();
     ctl.lock().settings.schedule = "weekly".into();
     ctl.run_scheduled_test();
     wait_for("results from changed path discarded", || ctl.lock().scheduled_cf_deferred);
@@ -2932,11 +3218,8 @@ fn proxy_sub_fetch_never_falls_back_to_direct_on_real_tcp_socket() {
         {
             let mut g = ctl.lock();
             g.conn = conn_state.into();
-            g.applied = Some(TrafficSettings {
-                mode: Mode::Proxy,
-                proxy_port: dead_proxy_port,
-                ..TrafficSettings::default()
-            });
+            g.applied =
+                Some(TrafficSettings { mode: Mode::Proxy, proxy_port: dead_proxy_port, ..TrafficSettings::default() });
             if let Some(m) = g.settings.source_mut(&sid) {
                 m.last_error = None;
             }
@@ -2966,7 +3249,8 @@ fn proxy_sub_fetch_never_falls_back_to_direct_on_real_tcp_socket() {
         assert_eq!(ref_err.msg, expected_msg);
         assert_eq!(ctl.state().sources[0].last_error.as_deref(), Some(expected_msg));
 
-        let edit_err = ctl.set_source(&sid, &json!({ "url": format!("https://127.0.0.1:{direct_port}/new") })).unwrap_err();
+        let edit_err =
+            ctl.set_source(&sid, &json!({ "url": format!("https://127.0.0.1:{direct_port}/new") })).unwrap_err();
         assert_eq!(edit_err.code, "SUB_PROXY_UNAVAILABLE");
         assert_eq!(edit_err.msg, expected_msg);
         assert_eq!(ctl.secrets.small.get(&key_url(&sid)).unwrap().unwrap().expose(), sub_url);
@@ -3024,11 +3308,7 @@ fn proxy_sub_fetch_strategy_and_disconnected_direct_refresh() {
             m.origin = "url".into();
         }
         g.conn = "on".into();
-        g.applied = Some(TrafficSettings {
-            mode: Mode::Proxy,
-            proxy_port: 17890,
-            ..TrafficSettings::default()
-        });
+        g.applied = Some(TrafficSettings { mode: Mode::Proxy, proxy_port: 17890, ..TrafficSettings::default() });
     }
 
     // 1. 代理失败：只通过代理调用一次，绝无 None 直连尝试
@@ -3049,11 +3329,7 @@ fn proxy_sub_fetch_strategy_and_disconnected_direct_refresh() {
     {
         let mut g = ctl.lock();
         g.conn = "down".into();
-        g.applied = Some(TrafficSettings {
-            mode: Mode::Both,
-            proxy_port: 17890,
-            ..TrafficSettings::default()
-        });
+        g.applied = Some(TrafficSettings { mode: Mode::Both, proxy_port: 17890, ..TrafficSettings::default() });
         if let Some(m) = g.settings.source_mut(&sid) {
             m.last_error = None;
         }
@@ -3226,10 +3502,8 @@ fn group_pending_invalidates_on_edit_and_decline_never_writes_invalid_manual_mem
     // 1. 编辑 routing 组时应立即清除尚未确认的 group_pending
     {
         let mut g = ctl.lock();
-        g.group_pending.insert(
-            "ai".into(),
-            PendingGroupSwitch { from: "A".into(), to: "B".into(), from_ip: None, to_ip: None },
-        );
+        g.group_pending
+            .insert("ai".into(), PendingGroupSwitch { from: "A".into(), to: "B".into(), from_ip: None, to_ip: None });
     }
     ctl.set_settings(&json!({
         "routing": {
@@ -3244,10 +3518,8 @@ fn group_pending_invalidates_on_edit_and_decline_never_writes_invalid_manual_mem
     // 2. 若 pending 的 from ("A") 已不在组 ["B", "C"] 内，decline 不得写入非法 manual_member
     {
         let mut g = ctl.lock();
-        g.group_pending.insert(
-            "ai".into(),
-            PendingGroupSwitch { from: "A".into(), to: "B".into(), from_ip: None, to_ip: None },
-        );
+        g.group_pending
+            .insert("ai".into(), PendingGroupSwitch { from: "A".into(), to: "B".into(), from_ip: None, to_ip: None });
     }
     ctl.confirm_group_switch("ai", false).unwrap();
     assert!(ctl.lock().group_pending.is_empty());
@@ -3261,10 +3533,8 @@ fn group_pending_invalidates_on_edit_and_decline_never_writes_invalid_manual_mem
     api.attach(&ctl);
     {
         let mut g = ctl.lock();
-        g.group_pending.insert(
-            "ai".into(),
-            PendingGroupSwitch { from: "B".into(), to: "A".into(), from_ip: None, to_ip: None },
-        );
+        g.group_pending
+            .insert("ai".into(), PendingGroupSwitch { from: "B".into(), to: "A".into(), from_ip: None, to_ip: None });
     }
     let err = ctl.confirm_group_switch("ai", true).unwrap_err();
     assert_eq!(err.code, "CANNOT_CHANGE");
@@ -3384,9 +3654,7 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
     let st = ctl.check_update(false).unwrap();
     assert_eq!(st.latest_version.as_deref(), Some("9.9.9"));
     assert!(st.has_badge);
-    wait_for("background update download completes and verifies", || {
-        ctl.state().update.status == "ready"
-    });
+    wait_for("background update download completes and verifies", || ctl.state().update.status == "ready");
     let ready_st = ctl.state().update;
     assert!(ready_st.has_badge);
     let installer_path = PathBuf::from(ready_st.downloaded_path.as_ref().unwrap());
@@ -3421,17 +3689,27 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
     impl CoreBackend for StubbornSvc {
         fn call(&self, req: &Request) -> Result<Response, String> {
             match req {
-                Request::Stop => Ok(Response::Status(CoreStatus { running: true, wanted: true, protected: true, ..CoreStatus::default() })),
+                Request::Stop => Ok(Response::Status(CoreStatus {
+                    running: true,
+                    wanted: true,
+                    protected: true,
+                    ..CoreStatus::default()
+                })),
                 _ => Ok(Response::Status(CoreStatus::default())),
             }
         }
-        fn install(&self) -> Result<(), String> { Ok(()) }
+        fn install(&self) -> Result<(), String> {
+            Ok(())
+        }
     }
     let d2 = tmp("update-disconnect-fail");
     let sink2 = Arc::new(Sink::default());
     let mut ctl2 = Ctl::new(
         Paths { config_dir: d2.join("cfg"), install_dir: d2.join("install"), app_exe: d2.join("install/ofVPN.exe") },
-        Secrets { small: Box::new(FileStore::new(d2.join("small.json"))), big: Box::new(FileStore::new(d2.join("big.json"))) },
+        Secrets {
+            small: Box::new(FileStore::new(d2.join("small.json"))),
+            big: Box::new(FileStore::new(d2.join("big.json"))),
+        },
         Arc::new(StubbornSvc),
         sink2,
     );
@@ -3491,7 +3769,15 @@ fn feedback_issue_url_excludes_sensitive_data_and_validates_category() {
     assert!(qp["title"].starts_with("[Bug] "));
     assert!(qp["body"].contains(env!("CARGO_PKG_VERSION")));
     assert!(qp["body"].contains("1 个订阅 / 1 条节点"));
-    for secret_piece in ["secret-user", "secret-pass", "sub.example.com", "sub_token_999", "SecretNode-123", "203.0.113.88", "super_secret_pw"] {
+    for secret_piece in [
+        "secret-user",
+        "secret-pass",
+        "sub.example.com",
+        "sub_token_999",
+        "SecretNode-123",
+        "203.0.113.88",
+        "super_secret_pw",
+    ] {
         assert!(!url.contains(secret_piece), "issue URL leaked secret piece {secret_piece}: {url}");
     }
 
@@ -3557,7 +3843,8 @@ fn isp_custom_scope_and_cross_subscription_chain_validate() {
     assert_eq!(exit_ob["server"], "198.51.100.22");
     assert_eq!(exit_ob["detour"], "proxy");
     let proxy_ob = outbounds.iter().find(|o| o["tag"] == "proxy").unwrap();
-    let proxy_members: Vec<&str> = proxy_ob["outbounds"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    let proxy_members: Vec<&str> =
+        proxy_ob["outbounds"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     assert!(proxy_members.contains(&"SubA-Entry"));
     assert!(!proxy_members.contains(&"SubB-Exit"), "出口节点绝不进入前置入口防环路");
 
@@ -3620,8 +3907,9 @@ fn autostart_history_reconnect_obeys_safety_boundaries() {
         .and_then(|o| o["default"].as_str());
     assert_eq!(proxy_default, Some("Line-Two"));
     drop(started);
-    wait_for("non-blocking startup failure notice", ||
-        sink.toasts.lock().unwrap().iter().any(|toast| toast.title == "开机自动连接失败"));
+    wait_for("non-blocking startup failure notice", || {
+        sink.toasts.lock().unwrap().iter().any(|toast| toast.title == "开机自动连接失败")
+    });
     assert_eq!(ctl.lock().settings.selected.as_deref(), Some("Line-One"));
     assert_eq!(svc.started.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&d);
@@ -3652,7 +3940,11 @@ fn save_isp_falls_back_selected_node_excluded_by_entry_scope() {
         None,
     )
     .unwrap();
-    assert_ne!(ctl.lock().settings.selected.as_deref(), Some("SubB-Exit"), "被入口范围排除或作为出口的选中项应自动回退");
+    assert_ne!(
+        ctl.lock().settings.selected.as_deref(),
+        Some("SubB-Exit"),
+        "被入口范围排除或作为出口的选中项应自动回退"
+    );
     let built = ctl.build_config("127.0.0.1:19092").unwrap();
     assert_eq!(built.config["route"]["final"], "isp-exit");
     let _ = std::fs::remove_dir_all(&d);
@@ -3762,12 +4054,9 @@ fn line_only_profile_switch_uses_clash_and_publishes_only_success() {
     impl CoreBackend for ProtectedService {
         fn call(&self, request: &Request) -> Result<Response, String> {
             Ok(match request {
-                Request::Status => Response::Status(CoreStatus {
-                    wanted: true,
-                    running: true,
-                    protected: true,
-                    ..Default::default()
-                }),
+                Request::Status => {
+                    Response::Status(CoreStatus { wanted: true, running: true, protected: true, ..Default::default() })
+                }
                 Request::Ping => Response::Pong { service_version: "test".into() },
                 Request::Stop => Response::Status(CoreStatus::default()),
                 Request::Start { .. } => {
@@ -3789,11 +4078,7 @@ fn line_only_profile_switch_uses_clash_and_publishes_only_success() {
     ctl.backend = svc.clone();
     ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.1".into())));
     ctl.set_tun_conflict_probe(|| None);
-    ctl.import(
-        "trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two",
-        false,
-        None,
-    ).unwrap();
+    ctl.import("trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two", false, None).unwrap();
     let first_profile = {
         let mut g = ctl.lock();
         let p = Profile {
@@ -3868,11 +4153,7 @@ fn select_node_hot_switch_syncs_running_profile_and_active_without_polluting_old
     let dir = tmp("select-node-sync-profile-exit-ip");
     let (mut ctl, _, _) = mk(&dir);
     ctl.exit_ip_probe = Some(Arc::new(|| Some("203.0.113.2".into())));
-    ctl.import(
-        "trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two",
-        false,
-        None,
-    ).unwrap();
+    ctl.import("trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two", false, None).unwrap();
     {
         let mut g = ctl.lock();
         let p = Profile {
@@ -3886,10 +4167,8 @@ fn select_node_hot_switch_syncs_running_profile_and_active_without_polluting_old
             ..Default::default()
         };
         g.settings.selected = Some("One".into());
-        g.settings.profiles = vec![
-            p.clone(),
-            Profile { id: "two".into(), name: "Second".into(), selected: Some("Two".into()), ..p },
-        ];
+        g.settings.profiles =
+            vec![p.clone(), Profile { id: "two".into(), name: "Second".into(), selected: Some("Two".into()), ..p }];
     }
     let switched = Arc::new(AtomicUsize::new(0));
     let sw = switched.clone();
@@ -3932,11 +4211,7 @@ fn select_node_hot_switch_syncs_running_profile_and_active_without_polluting_old
 fn apply_profile_and_apply_pending_reload_do_not_hold_data_ops_during_connection_ops() {
     let dir = tmp("no-data-ops-while-reloading");
     let (ctl, _, _) = mk(&dir);
-    ctl.import(
-        "trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two",
-        false,
-        None,
-    ).unwrap();
+    ctl.import("trojan://dummy@198.51.100.9:443#One\ntrojan://dummy@198.51.100.10:443#Two", false, None).unwrap();
     {
         let mut g = ctl.lock();
         let p = Profile {
@@ -3950,10 +4225,8 @@ fn apply_profile_and_apply_pending_reload_do_not_hold_data_ops_during_connection
             ..Default::default()
         };
         g.settings.selected = Some("One".into());
-        g.settings.profiles = vec![
-            p.clone(),
-            Profile { id: "two".into(), name: "Second".into(), selected: Some("Two".into()), ..p },
-        ];
+        g.settings.profiles =
+            vec![p.clone(), Profile { id: "two".into(), name: "Second".into(), selected: Some("Two".into()), ..p }];
         g.conn = "on".into();
         g.gen = 1;
     }
@@ -3962,9 +4235,7 @@ fn apply_profile_and_apply_pending_reload_do_not_hold_data_ops_during_connection
     let conn_guard = ctl.connection_ops.lock().unwrap();
     let ctl_bg = ctl.clone();
     let t1 = std::thread::spawn(move || ctl_bg.apply_profile("two"));
-    wait_for("apply_profile persisted new selection", || {
-        ctl.lock().settings.selected.as_deref() == Some("Two")
-    });
+    wait_for("apply_profile persisted new selection", || ctl.lock().settings.selected.as_deref() == Some("Two"));
     // 带超时断言 rename_profile（需 data_ops），避免退化时永久挂死测试套件
     let (r1_tx, r1_rx) = std::sync::mpsc::channel();
     let ctl_r1 = ctl.clone();
@@ -4052,9 +4323,7 @@ fn defer_busy_reload_never_defers_without_clash_and_bounds_probe_errors() {
 
     // 第 3 次失败后自动回退为强制重载，触发服务端重启并清除 pending_reload
     ctl.resume_deferred_reload(1, &clash);
-    wait_for("forced reload started after bounded probe errors", || {
-        !svc.started.lock().unwrap().is_empty()
-    });
+    wait_for("forced reload started after bounded probe errors", || !svc.started.lock().unwrap().is_empty());
     ctl.disconnect();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4065,11 +4334,8 @@ fn scheduled_speedtest_preserves_manual_node_delays() {
     let (mut ctl, _, _) = mk(&dir);
     let service = Arc::new(RunningSvc::new(&dir));
     ctl.backend = service;
-    ctl.import(
-        "vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample",
-        false,
-        None,
-    ).unwrap();
+    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
+        .unwrap();
     let api = NodeTestApi::new(|_| (200, r#"{"Sample":42}"#.into()));
     api.attach(&ctl);
     {
@@ -4110,7 +4376,16 @@ fn cage_gets_a_stable_loopback_port_and_starts_blocked() {
         *g.settings.cage_ports.get("claude").expect("port written back")
     };
     assert!(g_port(cfg, "cage-in-claude") == port, "inbound uses the assigned port");
-    assert_eq!(cfg["outbounds"].as_array().unwrap().iter().filter(|o| o["tag"] == "cage-out-claude").map(|o| o["default"].as_str().unwrap()).collect::<Vec<_>>(), vec!["cage-block"]);
+    assert_eq!(
+        cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["tag"] == "cage-out-claude")
+            .map(|o| o["default"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["cage-block"]
+    );
     let rules = cfg["route"]["rules"].as_array().unwrap();
     assert_eq!(rules[0]["action"], "sniff");
     assert!(rules[1..].iter().any(|r| r["inbound"] == json!(["cage-in-claude"])));
@@ -4160,7 +4435,13 @@ fn process_binding_travels_with_start_and_a_toggle_forces_a_new_start() {
 }
 
 fn g_port(cfg: &Value, tag: &str) -> u16 {
-    cfg["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == tag).map(|i| i["listen_port"].as_u64().unwrap() as u16).unwrap()
+    cfg["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tag"] == tag)
+        .map(|i| i["listen_port"].as_u64().unwrap() as u16)
+        .unwrap()
 }
 
 /// 笼的命名空间与出口选择是策略边界：一个改坏的手写设置不能悄悄变成"不设防"。
@@ -4200,7 +4481,9 @@ fn a_cage_never_becomes_an_arbitrary_process_launcher() {
         g.conn = "on".into();
     }
     // 任意 program / args 的执行面必须不存在。
-    assert!(ctl.launch_caged("claude", &json!({ "kind": "cli", "program": "powershell.exe", "args": ["-c", "whoami"] })).is_err());
+    assert!(ctl
+        .launch_caged("claude", &json!({ "kind": "cli", "program": "powershell.exe", "args": ["-c", "whoami"] }))
+        .is_err());
     assert!(ctl.launch_caged("claude", &json!({ "kind": "browser", "browser": "firefox" })).is_err());
     assert!(ctl.launch_caged("nope", &json!({ "kind": "browser", "browser": "chrome" })).is_err());
     let _ = std::fs::remove_dir_all(&d);
@@ -4413,7 +4696,8 @@ fn adopted_core_check_groups_marks_missing_fail_closed_groups_blocked() {
             ],
             "rules": []
         }
-    })).unwrap();
+    }))
+    .unwrap();
 
     // Simulate an adopted running core where both strict groups were compiled to reject
     // (so neither has a /proxies/group-<id> outbound), while /version proves Clash is alive.
@@ -4463,7 +4747,8 @@ fn set_settings_invalidates_group_runtime_snapshot_when_fail_closed_changes() {
             ],
             "rules": []
         }
-    })).unwrap();
+    }))
+    .unwrap();
     {
         let mut g = ctl.lock();
         g.group_available.insert("work".into(), Vec::new());
@@ -4487,7 +4772,8 @@ fn set_settings_invalidates_group_runtime_snapshot_when_fail_closed_changes() {
             ],
             "rules": []
         }
-    })).unwrap();
+    }))
+    .unwrap();
     assert!(!ctl.lock().group_available.contains_key("work"));
     assert_eq!(ctl.state().group_status[0].state, "ok");
 

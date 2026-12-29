@@ -10,9 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const GITHUB_REPO_URL: &str = "https://github.com/ofwangzi/of-vpn";
 pub const GITHUB_RELEASES_LATEST_URL: &str = "https://github.com/ofwangzi/of-vpn/releases/latest";
-pub const DEFAULT_ENDPOINTS: &[&str] = &[
-    "https://github.com/ofwangzi/of-vpn/releases/latest/download/latest.json",
-];
+pub const DEFAULT_ENDPOINTS: &[&str] = &["https://github.com/ofwangzi/of-vpn/releases/latest/download/latest.json"];
 /// 发布流水线专用 Ed25519 签名公钥（对应私钥保存在仓库 Secrets `OFVPN_UPDATE_SIGNING_KEY`）。
 pub const DEFAULT_PUBLIC_KEY_HEX: &str = "9428b59f7f0ed7d47db541ce5449afbdc181fa53fac1cdabe13e72d0027e6eff";
 /// 自动静默检查更新的最小间隔（24 小时）。
@@ -159,16 +157,11 @@ pub fn verify_manifest_signature(
     let sig = Signature::from_bytes(&sig_arr);
 
     let payload = canonical_payload(manifest.version.trim(), &sha_norm, manifest.size);
-    vk.verify_strict(payload.as_bytes(), &sig)
-        .map_err(|_| "Ed25519 signature verification failed".to_string())
+    vk.verify_strict(payload.as_bytes(), &sig).map_err(|_| "Ed25519 signature verification failed".to_string())
 }
 
 /// 手动跟踪有限次数的安全重定向，禁止由 `https://` 降级跳转到 `http://` 或非回环明文地址。
-fn get_checked(
-    agent: &ureq::Agent,
-    raw_url: &str,
-    allow_http_loopback: bool,
-) -> Result<ureq::Response, String> {
+fn get_checked(agent: &ureq::Agent, raw_url: &str, allow_http_loopback: bool) -> Result<ureq::Response, String> {
     validate_download_url(raw_url, allow_http_loopback)?;
     let mut current = url::Url::parse(raw_url.trim()).map_err(|_| "invalid update URL".to_string())?;
     for hop in 0..=5 {
@@ -180,9 +173,7 @@ fn get_checked(
             let loc = resp
                 .header("location")
                 .ok_or_else(|| format!("redirect HTTP {} missing Location header", resp.status()))?;
-            let next = current
-                .join(loc.trim())
-                .map_err(|_| "redirect URL is malformed".to_string())?;
+            let next = current.join(loc.trim()).map_err(|_| "redirect URL is malformed".to_string())?;
             validate_download_url(next.as_str(), allow_http_loopback)?;
             if current.scheme() == "https" && next.scheme() != "https" {
                 return Err("redirect downgrade from https to non-https is forbidden".into());
@@ -258,7 +249,12 @@ fn open_locked_installer(path: &Path) -> Result<std::fs::File, String> {
 }
 
 /// 通过已打开的锁定文件句柄校验精确字节长度与 SHA-256 摘要。
-fn verify_open_file_digest(f: &mut std::fs::File, path: &Path, expected_sha256: &str, expected_size: u64) -> Result<(), String> {
+fn verify_open_file_digest(
+    f: &mut std::fs::File,
+    path: &Path,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> Result<(), String> {
     use std::io::{Seek, SeekFrom};
     let meta = f.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?;
     if !meta.is_file() || meta.len() != expected_size {
@@ -520,7 +516,12 @@ mod tests {
     #[test]
     fn signature_verification_rejects_tampered_fields_and_http() {
         let body = b"fake-nsis-installer-payload";
-        let (manifest, pub_hex) = test_sign([7u8; 32], "0.4.4", body, "https://github.com/ofwangzi/of-vpn/releases/download/v0.4.4/setup.exe");
+        let (manifest, pub_hex) = test_sign(
+            [7u8; 32],
+            "0.4.4",
+            body,
+            "https://github.com/ofwangzi/of-vpn/releases/download/v0.4.4/setup.exe",
+        );
         assert!(verify_manifest_signature(&manifest, &pub_hex, false).is_ok());
 
         let mut bad_ver = manifest.clone();
@@ -586,10 +587,7 @@ mod tests {
         });
 
         let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).redirects(0).build();
-        let endpoints = vec![
-            format!("http://{addr}/missing.json"),
-            format!("http://{addr}/latest.json"),
-        ];
+        let endpoints = vec![format!("http://{addr}/missing.json"), format!("http://{addr}/latest.json")];
         let fetched = fetch_manifest(&agent, &endpoints, &pub_hex, true).expect("fallback endpoint should succeed");
         assert_eq!(fetched, manifest);
 
@@ -619,7 +617,12 @@ mod tests {
     #[test]
     fn locked_installer_handle_blocks_toctou_overwrite_until_released() {
         let body = b"signed-installer-bytes-for-lock-test";
-        let (manifest, pub_hex) = test_sign([11u8; 32], "0.5.1", body, "https://github.com/ofwangzi/of-vpn/releases/download/v0.5.1/setup.exe");
+        let (manifest, pub_hex) = test_sign(
+            [11u8; 32],
+            "0.5.1",
+            body,
+            "https://github.com/ofwangzi/of-vpn/releases/download/v0.5.1/setup.exe",
+        );
         let dir = std::env::temp_dir().join(format!("ofvpn-upd-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

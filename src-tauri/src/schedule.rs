@@ -28,20 +28,17 @@ enum Sun {
 
 /// 离线计算本地日出与日落分钟数（NOAA 近似太阳高度角算法，无任何网络请求）。
 fn sun_minutes(date: Date, lat: f64, lon: f64, tz_hours: f64) -> Option<Sun> {
-    if !(-90.0..=90.0).contains(&lat)
-        || !(-180.0..=180.0).contains(&lon)
-        || !(-12.0..=14.0).contains(&tz_hours)
-    {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) || !(-12.0..=14.0).contains(&tz_hours) {
         return None;
     }
     let days = f64::from(time::util::days_in_year(date.year()));
     let gamma = std::f64::consts::TAU / days * f64::from(date.ordinal() - 1);
     let eqtime = 229.18
-        * (0.000075 + 0.001868 * gamma.cos() - 0.032077 * gamma.sin()
+        * (0.000075 + 0.001868 * gamma.cos()
+            - 0.032077 * gamma.sin()
             - 0.014615 * (2.0 * gamma).cos()
             - 0.040849 * (2.0 * gamma).sin());
-    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
-        - 0.006758 * (2.0 * gamma).cos()
+    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin() - 0.006758 * (2.0 * gamma).cos()
         + 0.000907 * (2.0 * gamma).sin()
         - 0.002697 * (3.0 * gamma).cos()
         + 0.00148 * (3.0 * gamma).sin();
@@ -110,7 +107,11 @@ fn resolve_at(sched: Option<&Value>, now: OffsetDateTime) -> &'static str {
             .unwrap_or(7 * 60);
         is_in_dark_range(now_min, start, end)
     };
-    if dark { "dark" } else { "light" }
+    if dark {
+        "dark"
+    } else {
+        "light"
+    }
 }
 
 #[cfg(test)]

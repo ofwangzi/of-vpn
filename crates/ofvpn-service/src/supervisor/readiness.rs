@@ -112,7 +112,9 @@ fn owns_listener(addr: SocketAddr, pid: u32) -> bool {
             }
             let rows = unsafe { std::slice::from_raw_parts(bytes.add(offset).cast::<MIB_TCP6ROW_OWNER_PID>(), count) };
             rows.iter().any(|r| {
-                r.dwOwningPid == pid && r.dwLocalPort as u16 == port && r.ucLocalAddr == v6.ip().octets()
+                r.dwOwningPid == pid
+                    && r.dwLocalPort as u16 == port
+                    && r.ucLocalAddr == v6.ip().octets()
                     && r.dwLocalScopeId == v6.scope_id()
             })
         }

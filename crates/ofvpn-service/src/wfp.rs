@@ -145,16 +145,20 @@ impl Wfp {
                     let f = unsafe { &*entry };
                     if !f.providerKey.is_null()
                         && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
-                        && same_guid(&f.subLayerKey, &SUBLAYER_KEY) {
+                        && same_guid(&f.subLayerKey, &SUBLAYER_KEY)
+                    {
                         ids.push(f.filterId);
                         if f.numFilterConditions > 0 && !f.filterCondition.is_null() {
                             // SAFETY: 过滤器条目包含 numFilterConditions 个连续条件结构。
-                            let conds = unsafe { std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize) };
+                            let conds = unsafe {
+                                std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize)
+                            };
                             for c in conds {
                                 if same_guid(&c.fieldKey, &FWPM_CONDITION_ALE_PACKAGE_ID)
                                     && c.conditionValue.r#type == FWP_SID
                                 {
-                                    let sid = unsafe { c.conditionValue.Anonymous.sid } as windows_sys::Win32::Security::PSID;
+                                    let sid =
+                                        unsafe { c.conditionValue.Anonymous.sid } as windows_sys::Win32::Security::PSID;
                                     if let Some(bytes) = sid_bytes(sid) {
                                         if !pkg_sids.contains(&bytes) {
                                             pkg_sids.push(bytes);
@@ -299,7 +303,11 @@ fn rule_layers(r: &Rule) -> &'static [GUID] {
         Family::V4 => &LAYERS_V4[..],
         Family::V6 => &LAYERS_V6[..],
     };
-    if r.connect_only { &all[..1] } else { all }
+    if r.connect_only {
+        &all[..1]
+    } else {
+        all
+    }
 }
 
 fn filter_flags(permit: bool) -> u32 {
@@ -619,7 +627,9 @@ fn package_cond(store: &mut CondStore, name: &str) -> Result<FWPM_FILTER_CONDITI
 /// against this descriptor grants FWP_ACTRL_MATCH_FILTER (0x1, SDDL "CC"): i.e. the process
 /// runs as `sid` (incl. elevated / sandboxed processes of that user). The SID was validated (`S-1-5-21-…`) when the service was installed.
 fn user_cond(store: &mut CondStore, sid: &str) -> Result<FWPM_FILTER_CONDITION0, String> {
-    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
     use windows_sys::Win32::Security::GetSecurityDescriptorLength;
     let system = sid == crate::acl::SID_SYSTEM;
     if !system && !crate::pipe::valid_sid(sid) {
@@ -635,7 +645,9 @@ fn user_cond(store: &mut CondStore, sid: &str) -> Result<FWPM_FILTER_CONDITION0,
     });
     let mut sd: *mut c_void = null_mut();
     // SAFETY: sddl is NUL-terminated; sd is freed by CondStore.
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut())
+    } == 0
         || sd.is_null()
     {
         return Err(format!("proxy guard: bad security descriptor ({})", std::io::Error::last_os_error()));
@@ -643,11 +655,25 @@ fn user_cond(store: &mut CondStore, sid: &str) -> Result<FWPM_FILTER_CONDITION0,
     let size = unsafe { GetSecurityDescriptorLength(sd) };
     let p = Box::into_raw(Box::new(FWP_BYTE_BLOB { size, data: sd as *mut u8 }));
     store.sds.push((p, sd));
-    Ok(cond(FWPM_CONDITION_ALE_USER_ID, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_CONDITION_VALUE0_0 { sd: p }))
+    Ok(cond(
+        FWPM_CONDITION_ALE_USER_ID,
+        FWP_MATCH_EQUAL,
+        FWP_SECURITY_DESCRIPTOR_TYPE,
+        FWP_CONDITION_VALUE0_0 { sd: p },
+    ))
 }
 
-fn cond(field: GUID, match_type: FWP_MATCH_TYPE, ty: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0) -> FWPM_FILTER_CONDITION0 {
-    FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: match_type, conditionValue: FWP_CONDITION_VALUE0 { r#type: ty, Anonymous: value } }
+fn cond(
+    field: GUID,
+    match_type: FWP_MATCH_TYPE,
+    ty: FWP_DATA_TYPE,
+    value: FWP_CONDITION_VALUE0_0,
+) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field,
+        matchType: match_type,
+        conditionValue: FWP_CONDITION_VALUE0 { r#type: ty, Anonymous: value },
+    }
 }
 
 fn addr_cond(store: &mut CondStore, field: GUID, n: &Net) -> Result<FWPM_FILTER_CONDITION0, String> {
@@ -686,7 +712,12 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
                     return Err("FwpmGetAppIdFromFileName0 returned null blob".into());
                 }
                 store.app_ids.push(blob);
-                cond(FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0_0 { byteBlob: blob })
+                cond(
+                    FWPM_CONDITION_ALE_APP_ID,
+                    FWP_MATCH_EQUAL,
+                    FWP_BYTE_BLOB_TYPE,
+                    FWP_CONDITION_VALUE0_0 { byteBlob: blob },
+                )
             }
             Cond::LocalAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_LOCAL_ADDRESS, n)?,
             Cond::RemoteAddr(n) => addr_cond(&mut store, FWPM_CONDITION_IP_REMOTE_ADDRESS, n)?,
@@ -734,11 +765,21 @@ mod tests {
     fn persistent_filters_survive_a_closed_session_and_are_recovered() {
         let mut first = Wfp::open().unwrap();
         assert!(first.filters.is_empty(), "disconnect the real ofVPN service before this test");
-        first.apply(&Plan { rules: vec![Rule {
-            name: "ofVPN persistent recovery test".into(), family: Family::V4,
-            permit: false, weight: 1, connect_only: true,
-            conds: vec![Cond::App(std::env::current_exe().unwrap()), Cond::RemoteAddr(Net::parse("198.51.100.0/24").unwrap())],
-        }] }).unwrap();
+        first
+            .apply(&Plan {
+                rules: vec![Rule {
+                    name: "ofVPN persistent recovery test".into(),
+                    family: Family::V4,
+                    permit: false,
+                    weight: 1,
+                    connect_only: true,
+                    conds: vec![
+                        Cond::App(std::env::current_exe().unwrap()),
+                        Cond::RemoteAddr(Net::parse("198.51.100.0/24").unwrap()),
+                    ],
+                }],
+            })
+            .unwrap();
         drop(first); // models the service losing every handle, without explicit disarm
         let mut recovered = Wfp::open().unwrap();
         assert!(!recovered.filters.is_empty());
@@ -947,38 +988,25 @@ mod tests {
         assert_eq!(next, vec![third_party.clone()]);
 
         // 2. 新增两个笼容器：保留第三方条目及其 Attributes，并追加新容器。
-        let (next, changed) = reconcile_loopback_exemptions(
-            std::slice::from_ref(&third_party),
-            &[],
-            &[cage_a.clone(), cage_b.clone()],
-        );
+        let (next, changed) =
+            reconcile_loopback_exemptions(std::slice::from_ref(&third_party), &[], &[cage_a.clone(), cage_b.clone()]);
         assert!(changed);
         assert_eq!(next, vec![third_party.clone(), (cage_a.clone(), 0), (cage_b.clone(), 0)]);
 
         // 3. 再次同步同一集合：幂等，不触发写入。
-        let (same, changed) = reconcile_loopback_exemptions(
-            &next,
-            &[cage_a.clone(), cage_b.clone()],
-            &[cage_a.clone(), cage_b.clone()],
-        );
+        let (same, changed) =
+            reconcile_loopback_exemptions(&next, &[cage_a.clone(), cage_b.clone()], &[cage_a.clone(), cage_b.clone()]);
         assert!(!changed);
         assert_eq!(same, next);
 
         // 4. 移除 cage_a，仅保留第三方与 cage_b。
-        let (after_drop, changed) = reconcile_loopback_exemptions(
-            &next,
-            &[cage_a.clone(), cage_b.clone()],
-            std::slice::from_ref(&cage_b),
-        );
+        let (after_drop, changed) =
+            reconcile_loopback_exemptions(&next, &[cage_a.clone(), cage_b.clone()], std::slice::from_ref(&cage_b));
         assert!(changed);
         assert_eq!(after_drop, vec![third_party.clone(), (cage_b.clone(), 0)]);
 
         // 5. 彻底清理：所有 ofVPN 托管容器移除，第三方条目完好无损。
-        let (cleared, changed) = reconcile_loopback_exemptions(
-            &after_drop,
-            std::slice::from_ref(&cage_b),
-            &[],
-        );
+        let (cleared, changed) = reconcile_loopback_exemptions(&after_drop, std::slice::from_ref(&cage_b), &[]);
         assert!(changed);
         assert_eq!(cleared, vec![third_party]);
     }

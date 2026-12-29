@@ -52,7 +52,9 @@ fn wide(s: &str) -> Vec<u16> {
 /// 创建（或复用）名为 `name` 的 AppContainer 配置，返回它的 SID。
 #[cfg(windows)]
 pub fn ensure(name: &str) -> Result<Container, String> {
-    use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    };
     use windows_sys::Win32::Security::PSID;
     validate_no_nul(name, "AppContainer 名称")?;
     let profile = wide(name);
@@ -61,7 +63,14 @@ pub fn ensure(name: &str) -> Result<Container, String> {
     let mut sid: PSID = std::ptr::null_mut();
     // SAFETY: 三个字符串都以 NUL 结尾；不声明 capability（进程创建时再按需给）。
     let hr = unsafe {
-        CreateAppContainerProfile(profile.as_ptr(), display.as_ptr(), description.as_ptr(), std::ptr::null(), 0, &mut sid)
+        CreateAppContainerProfile(
+            profile.as_ptr(),
+            display.as_ptr(),
+            description.as_ptr(),
+            std::ptr::null(),
+            0,
+            &mut sid,
+        )
     };
     if hr == 0 && !sid.is_null() {
         return Ok(Container { sid });
@@ -93,8 +102,8 @@ pub fn ensure(_name: &str) -> Result<Container, String> {
 pub fn grant_dir(dir: &Path, container: &Container, mask: u32) -> Result<(), String> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT,
-        TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+        SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
     let dir_str = dir.to_string_lossy();
@@ -174,8 +183,8 @@ pub fn spawn(container: &Container, program: &Path, args: &[String]) -> Result<u
     use windows_sys::Win32::Security::{SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute,
-        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
-        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
     };
     let cap_string = wide(CAPABILITY_INTERNET_CLIENT);
     let mut cap_sid = std::ptr::null_mut();

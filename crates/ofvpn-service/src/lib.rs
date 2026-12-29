@@ -15,10 +15,10 @@ pub mod acl;
 pub mod conns;
 pub mod fwplan;
 pub mod logging;
+mod policy;
 pub mod proxy_cleanup;
 pub mod server;
 pub mod supervisor;
-mod policy;
 
 #[cfg(windows)]
 pub mod pipe;

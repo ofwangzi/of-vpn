@@ -615,9 +615,7 @@ fn domain_matches(host: &str, suffix: &str) -> bool {
     if host == suffix {
         return true;
     }
-    host.len() > suffix.len()
-        && host.ends_with(suffix)
-        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+    host.len() > suffix.len() && host.ends_with(suffix) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
 }
 
 /// 对目标主机做本地只读流量情报分类。
@@ -823,10 +821,7 @@ mod tests {
 
     #[test]
     fn extracts_only_valid_cage_ids_from_connection_chains() {
-        assert_eq!(
-            cage_from_chains(&["LosAngeles-REALITY".into(), "cage-out-claude".into()]),
-            Some("claude".into())
-        );
+        assert_eq!(cage_from_chains(&["LosAngeles-REALITY".into(), "cage-out-claude".into()]), Some("claude".into()));
         assert_eq!(cage_from_chains(&["cage-in-codex-2".into()]), Some("codex-2".into()));
         assert_eq!(cage_from_chains(&["cage-probe".into(), "direct".into()]), None);
         assert_eq!(cage_from_chains(&["cage-out-Invalid_ID".into()]), None);

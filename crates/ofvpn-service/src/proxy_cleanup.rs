@@ -13,24 +13,13 @@ const PROXY_TYPE_AUTO_DETECT: u32 = 8;
 pub fn ofvpn_bypass() -> String {
     let mut v = vec!["localhost".to_string(), "127.*".into(), "10.*".into()];
     v.extend((16..=31).map(|i| format!("172.{i}.*")));
-    v.extend([
-        "192.168.*".into(),
-        "169.254.*".into(),
-        "[::1]".into(),
-        "*.local".into(),
-        "<local>".into(),
-    ]);
+    v.extend(["192.168.*".into(), "169.254.*".into(), "[::1]".into(), "*.local".into(), "<local>".into()]);
     v.join(";")
 }
 
 /// 仅当注册表中的代理设置明确具备 ofVPN 特征（启用回环 `127.0.0.1:<port>`、绕过列表精确匹配、
 /// 且未设置 PAC）时返回 `true`，防止卸载误清其他客户端的代理。
-pub fn is_ofvpn_proxy_settings(
-    enable: u32,
-    server: Option<&str>,
-    bypass: Option<&str>,
-    pac_url: Option<&str>,
-) -> bool {
+pub fn is_ofvpn_proxy_settings(enable: u32, server: Option<&str>, bypass: Option<&str>, pac_url: Option<&str>) -> bool {
     if enable == 0 {
         return false;
     }
@@ -80,18 +69,8 @@ mod tests {
         assert!(is_ofvpn_proxy_settings(1, Some("127.0.0.1:17890"), Some(&bp), None));
         assert!(is_ofvpn_proxy_settings(1, Some("127.0.0.1:20000"), Some(&bp), Some("")));
         assert!(!is_ofvpn_proxy_settings(0, Some("127.0.0.1:17890"), Some(&bp), None));
-        assert!(!is_ofvpn_proxy_settings(
-            1,
-            Some("127.0.0.1:7890"),
-            Some("<local>"),
-            None
-        ));
-        assert!(!is_ofvpn_proxy_settings(
-            1,
-            Some("127.0.0.1:17890"),
-            Some(&bp),
-            Some("http://corp.example/proxy.pac")
-        ));
+        assert!(!is_ofvpn_proxy_settings(1, Some("127.0.0.1:7890"), Some("<local>"), None));
+        assert!(!is_ofvpn_proxy_settings(1, Some("127.0.0.1:17890"), Some(&bp), Some("http://corp.example/proxy.pac")));
         assert!(!is_ofvpn_proxy_settings(1, Some("127.0.0.1:notaport"), Some(&bp), None));
     }
 
@@ -109,7 +88,8 @@ mod tests {
 
         // 存在 PAC/WPAD 时必须跳过，避免破坏其他客户端或企业环境配置
         let mut pac_blob = blob.clone();
-        pac_blob[8..12].copy_from_slice(&(PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL).to_le_bytes());
+        pac_blob[8..12]
+            .copy_from_slice(&(PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL).to_le_bytes());
         assert!(clear_default_connection_settings_proxy_flag(&pac_blob).is_none());
 
         assert!(clear_default_connection_settings_proxy_flag(&[0u8; 8]).is_none());

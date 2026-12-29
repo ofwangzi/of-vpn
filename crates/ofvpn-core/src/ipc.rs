@@ -88,7 +88,9 @@ pub struct CoreStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
-    Pong { service_version: String },
+    Pong {
+        service_version: String,
+    },
     Status(CoreStatus),
     Logs {
         /// Oldest first, so the UI can append as-is.
@@ -98,7 +100,9 @@ pub enum Response {
         /// Older lines exist that are not in `lines`.
         truncated: bool,
     },
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>> {
@@ -186,8 +190,8 @@ impl PipeDeadline {
     #[cfg(windows)]
     pub fn arm(deadline: Instant) -> std::io::Result<Self> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::System::IO::CancelSynchronousIo;
         use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
+        use windows_sys::Win32::System::IO::CancelSynchronousIo;
         // Open before starting any blocking I/O. Failure must abort the operation.
         let raw = unsafe { OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId()) };
         if raw.is_null() {
@@ -605,7 +609,12 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let req = Request::Start { config: serde_json::json!({"a": 1}), allow_lan: false, bound_cages: vec!["claude".into()], client_exe: Some(r"C:\Program Files\ofVPN\ofvpn.exe".into()) };
+        let req = Request::Start {
+            config: serde_json::json!({"a": 1}),
+            allow_lan: false,
+            bound_cages: vec!["claude".into()],
+            client_exe: Some(r"C:\Program Files\ofVPN\ofvpn.exe".into()),
+        };
         let bytes = encode(&req).unwrap();
         assert!(std::str::from_utf8(&bytes).unwrap().starts_with(r#"{"op":"start""#));
         let back: Request = read_message(&mut &bytes[..]).unwrap().unwrap();
@@ -669,10 +678,16 @@ mod tests {
     /// 旧客户端（没有进程绑定字段）发来的 Start 仍然要能读懂：绑定字段缺省 = 不绑定。
     #[test]
     fn an_old_client_start_still_parses() {
-        let req: Request = read_message(&mut &b"{\"op\":\"start\",\"config\":{},\"allow_lan\":false}\n"[..]).unwrap().unwrap();
+        let req: Request =
+            read_message(&mut &b"{\"op\":\"start\",\"config\":{},\"allow_lan\":false}\n"[..]).unwrap().unwrap();
         assert_eq!(
             req,
-            Request::Start { config: serde_json::json!({}), allow_lan: false, bound_cages: Vec::new(), client_exe: None }
+            Request::Start {
+                config: serde_json::json!({}),
+                allow_lan: false,
+                bound_cages: Vec::new(),
+                client_exe: None
+            }
         );
     }
 }

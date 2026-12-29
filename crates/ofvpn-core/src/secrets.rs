@@ -420,15 +420,19 @@ mod tests {
         let path = dir.join("values.json");
         let _ = std::fs::remove_file(&path);
         let barrier = Arc::new(Barrier::new(24));
-        let threads: Vec<_> = (0..24).map(|i| {
-            let store = make(path.clone()); // independent store objects, sharing only the file
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                store.set(&format!("key-{i}"), &Secret::new(format!("dummy-{i}"))).unwrap();
+        let threads: Vec<_> = (0..24)
+            .map(|i| {
+                let store = make(path.clone()); // independent store objects, sharing only the file
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.set(&format!("key-{i}"), &Secret::new(format!("dummy-{i}"))).unwrap();
+                })
             })
-        }).collect();
-        for t in threads { t.join().unwrap(); }
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
         let store = make(path);
         for i in 0..24 {
             assert_eq!(store.get(&format!("key-{i}")).unwrap().unwrap().expose(), format!("dummy-{i}"));

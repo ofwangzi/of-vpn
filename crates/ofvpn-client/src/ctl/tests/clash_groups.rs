@@ -289,7 +289,6 @@ fn saved_profile_manual_group_collision_is_avoided_for_subscription_groups() {
     );
 }
 
-
 const CLASH_WITH_RULES: &str = r#"
 proxies:
   - {name: hk-node-1, type: trojan, server: 192.0.2.1, port: 443, password: demo-pw}
@@ -397,4 +396,30 @@ fn optional_clash_rule_migration_maps_targets_dedupes_and_caps() {
     assert_eq!(res2.migrated_rules, 0);
     assert_eq!(res2.deduped_rules, 6);
     assert_eq!(routing(&ctl).rules.len(), 6);
+}
+
+#[test]
+fn migrated_clash_rule_notes_use_the_language_at_import_time() {
+    let dir = tmp("clash-rule-note-language");
+    let (ctl, _, _) = mk(&dir);
+    let first = ctl.import_with_locale(CLASH_WITH_RULES, false, Some("airport".into()), true, Some("zh-CN")).unwrap();
+    assert_eq!(first.migrated_rules, 6);
+    assert!(routing(&ctl).rules.iter().all(|r| r.note == "导入自 airport"));
+
+    ctl.set_settings(&json!({"language": "en"})).unwrap();
+    let extra = CLASH_WITH_RULES.replace("video.example.com", "english.example.com");
+    let second = ctl.import_with_locale(&extra, false, Some("second".into()), true, Some("en")).unwrap();
+    assert_eq!(second.migrated_rules, 1);
+    let table = routing(&ctl);
+    assert_eq!(table.rules.iter().find(|r| r.value == "english.example.com").unwrap().note, "Imported from second");
+    assert!(table.rules.iter().filter(|r| r.value != "english.example.com").all(|r| r.note == "导入自 airport"));
+
+    // Without an explicit UI locale, the saved language setting applies; an explicit locale wins.
+    let third = extra.replace("english.example.com", "fallback.example.com");
+    ctl.import_with_options(&third, false, Some("third".into()), true).unwrap();
+    let fourth = extra.replace("english.example.com", "chinese.example.com");
+    ctl.import_with_locale(&fourth, false, Some("fourth".into()), true, Some("zh-CN")).unwrap();
+    let table = routing(&ctl);
+    assert_eq!(table.rules.iter().find(|r| r.value == "fallback.example.com").unwrap().note, "Imported from third");
+    assert_eq!(table.rules.iter().find(|r| r.value == "chinese.example.com").unwrap().note, "导入自 fourth");
 }

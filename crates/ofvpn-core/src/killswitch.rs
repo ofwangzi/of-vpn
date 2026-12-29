@@ -34,8 +34,18 @@ const OFFLINE_DNS_TYPES: &[&str] = &["fakeip", "hosts"];
 const DIRECT_DNS_RULE_SETS: &[&str] = &["geosite-cn"];
 /// Keys of a DNS rule that belong to its action, not its matcher.
 const DNS_ACTION_KEYS: &[&str] = &[
-    "action", "server", "strategy", "disable_cache", "rewrite_ttl", "client_subnet", "method", "no_drop", "rcode",
-    "answer", "ns", "extra",
+    "action",
+    "server",
+    "strategy",
+    "disable_cache",
+    "rewrite_ttl",
+    "client_subnet",
+    "method",
+    "no_drop",
+    "rcode",
+    "answer",
+    "ns",
+    "extra",
 ];
 
 /// Returns a list of violated invariants (empty = OK).
@@ -73,8 +83,14 @@ struct OutboundGraph<'a> {
 
 impl<'a> OutboundGraph<'a> {
     fn new(config: &'a Value) -> Self {
-        Self { nodes: config["outbounds"].as_array().into_iter().flatten()
-            .filter_map(|o| o["tag"].as_str().map(|tag| (tag, o))).collect() }
+        Self {
+            nodes: config["outbounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o["tag"].as_str().map(|tag| (tag, o)))
+                .collect(),
+        }
     }
 
     fn tunnel(&self, tag: &str, secure_only: bool) -> bool {
@@ -92,16 +108,21 @@ impl<'a> OutboundGraph<'a> {
                 return false;
             }
             let members_ok = if matches!(ty, "selector" | "urltest") {
-                o["outbounds"].as_array().is_some_and(|members| !members.is_empty()
-                    && members.iter().all(|m| m.as_str().is_some_and(|t| self.walk(t, secure_only, seen, depth + 1))))
+                o["outbounds"].as_array().is_some_and(|members| {
+                    !members.is_empty()
+                        && members
+                            .iter()
+                            .all(|m| m.as_str().is_some_and(|t| self.walk(t, secure_only, seen, depth + 1)))
+                })
             } else {
                 matches!(ty, "vless" | "hysteria2" | "vmess" | "trojan" | "shadowsocks" | "tuic" | "anytls")
                     || (matches!(ty, "socks" | "http") && o["detour"].is_string())
             };
-            members_ok && match o.get("detour") {
-                None => true,
-                Some(d) => d.as_str().is_some_and(|t| self.walk(t, secure_only, seen, depth + 1)),
-            }
+            members_ok
+                && match o.get("detour") {
+                    None => true,
+                    Some(d) => d.as_str().is_some_and(|t| self.walk(t, secure_only, seen, depth + 1)),
+                }
         });
         seen.remove(tag);
         result
@@ -210,7 +231,8 @@ pub fn audit_inbounds(config: &Value, allow_lan: bool) -> Vec<String> {
             }
             continue;
         }
-        match i["listen"].as_str().map(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()) {
+        match i["listen"].as_str().map(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>())
+        {
             Some(Ok(ip)) if ip.is_loopback() => {}
             // 允许局域网连接: wildcard only, only for the mixed listener, only when asked for.
             Some(Ok(ip)) if allow_lan && ty == "mixed" && ip.is_unspecified() => {}
@@ -233,7 +255,10 @@ pub fn audit_inbounds(config: &Value, allow_lan: bool) -> Vec<String> {
 fn tun_addr_ok(ip: IpAddr, prefix: u8) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            (24..=32).contains(&prefix) && !v4.is_unspecified() && !v4.is_multicast() && (v4.is_private() || v4.is_link_local())
+            (24..=32).contains(&prefix)
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && (v4.is_private() || v4.is_link_local())
         }
         IpAddr::V6(v6) => {
             (112..=128).contains(&prefix)
@@ -270,15 +295,41 @@ pub fn audit_dns_routing(config: &Value) -> Vec<String> {
 
 const DOMAIN_MATCHERS: &[&str] = &["domain", "domain_suffix", "domain_keyword"];
 /// Keys of a route rule that belong to its action, not its matcher.
-const ROUTE_ACTION_KEYS: &[&str] = &["action", "outbound", "server", "strategy", "disable_cache", "rewrite_ttl", "client_subnet", "override_address", "override_port", "network_strategy", "udp_disable_domain_unmapping", "udp_connect", "udp_timeout", "tls_fragment", "tls_record_fragment"];
+const ROUTE_ACTION_KEYS: &[&str] = &[
+    "action",
+    "outbound",
+    "server",
+    "strategy",
+    "disable_cache",
+    "rewrite_ttl",
+    "client_subnet",
+    "override_address",
+    "override_port",
+    "network_strategy",
+    "udp_disable_domain_unmapping",
+    "udp_connect",
+    "udp_timeout",
+    "tls_fragment",
+    "tls_record_fragment",
+];
 /// A rule routed `direct` must be narrowed by at least one of these (otherwise it is "everything
 /// direct", e.g. `{ "outbound": "direct" }` or `{ "network": "tcp", "outbound": "direct" }`).
-const NARROW_MATCHERS: &[&str] =
-    &["domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "process_name", "process_path", "rule_set"];
+const NARROW_MATCHERS: &[&str] = &[
+    "domain",
+    "domain_suffix",
+    "domain_keyword",
+    "ip_cidr",
+    "ip_is_private",
+    "process_name",
+    "process_path",
+    "rule_set",
+];
 
 fn matcher_of(r: &Value, action_keys: &[&str]) -> serde_json::Map<String, Value> {
     r.as_object()
-        .map(|o| o.iter().filter(|(k, _)| !action_keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+        .map(|o| {
+            o.iter().filter(|(k, _)| !action_keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
+        })
         .unwrap_or_default()
 }
 
@@ -653,10 +704,12 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
     for r in dns["rules"].as_array().into_iter().flatten() {
         let action = r["action"].as_str().unwrap_or("route");
         let local_answer = matches!(action, "predefined" | "reject");
-        let suffixes: Vec<&str> = r["domain_suffix"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let suffixes: Vec<&str> =
+            r["domain_suffix"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let is_ptr = r["query_type"].as_array().is_some_and(|q| q.iter().any(|t| t == "PTR"));
         // the rule's matchers are exactly `k` (action fields don't count)
-        let only = |k: &str| r.as_object().is_some_and(|o| o.keys().all(|x| x == k || DNS_ACTION_KEYS.contains(&x.as_str())));
+        let only =
+            |k: &str| r.as_object().is_some_and(|o| o.keys().all(|x| x == k || DNS_ACTION_KEYS.contains(&x.as_str())));
         if local_answer && only("domain_suffix") && PRIVATE_DNS_SUFFIXES.iter().all(|p| suffixes.contains(p)) {
             private_handled = true;
         }
@@ -695,7 +748,8 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
         v.push("PTR queries are not answered locally".into());
     }
 
-    let resolver = |o: &Value| o["domain_resolver"].as_str().or(o["domain_resolver"]["server"].as_str()).map(str::to_string);
+    let resolver =
+        |o: &Value| o["domain_resolver"].as_str().or(o["domain_resolver"]["server"].as_str()).map(str::to_string);
     match config["route"]["default_domain_resolver"]
         .as_str()
         .or(config["route"]["default_domain_resolver"]["server"].as_str())
@@ -709,7 +763,9 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
     let group_types = ["urltest", "selector"];
     let node_tags: HashSet<&str> = outbounds
         .iter()
-        .filter(|o| o["server"].is_string() && o["detour"].is_null() && !group_types.contains(&o["type"].as_str().unwrap_or("")))
+        .filter(|o| {
+            o["server"].is_string() && o["detour"].is_null() && !group_types.contains(&o["type"].as_str().unwrap_or(""))
+        })
         .filter_map(|o| o["tag"].as_str())
         .collect();
     for o in &outbounds {
@@ -724,15 +780,17 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
     // route `resolve` actions: an outside resolver only for exactly the names whose DNS goes
     // there anyway (geosite-cn, or the matcher of a user direct domain rule)
     for r in config["route"]["rules"].as_array().into_iter().flatten().filter(|r| r["action"] == "resolve") {
-        let server = r["server"].as_str().or(config["route"]["default_domain_resolver"]["server"].as_str()).unwrap_or("");
+        let server =
+            r["server"].as_str().or(config["route"]["default_domain_resolver"]["server"].as_str()).unwrap_or("");
         if !is_outside(server) {
             continue;
         }
         let m = matcher_of(r, ROUTE_ACTION_KEYS);
         let sets: Vec<&str> = r["rule_set"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let cn_only = m.len() == 1 && !sets.is_empty() && sets.iter().all(|s| DIRECT_DNS_RULE_SETS.contains(s));
-        let user_direct =
-            !m.is_empty() && m.keys().all(|k| DOMAIN_MATCHERS.contains(&k.as_str())) && direct_route_matchers.contains(&m);
+        let user_direct = !m.is_empty()
+            && m.keys().all(|k| DOMAIN_MATCHERS.contains(&k.as_str()))
+            && direct_route_matchers.contains(&m);
         if !cn_only && !user_direct {
             v.push(format!("route rule {r} resolves names via {server}, outside the tunnel"));
         }

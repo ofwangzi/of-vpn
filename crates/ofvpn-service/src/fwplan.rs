@@ -187,7 +187,9 @@ pub fn tun_nets(config: &Value) -> Vec<Net> {
 fn usable_tun_net(n: &Net) -> bool {
     match n.addr {
         std::net::IpAddr::V4(ip) => (24..=32).contains(&n.prefix) && (ip.is_private() || ip.is_link_local()),
-        std::net::IpAddr::V6(ip) => (112..=128).contains(&n.prefix) && (ip.is_unique_local() || ip.is_unicast_link_local()),
+        std::net::IpAddr::V6(ip) => {
+            (112..=128).contains(&n.prefix) && (ip.is_unique_local() || ip.is_unicast_link_local())
+        }
     }
 }
 
@@ -245,7 +247,11 @@ pub fn build(singbox: &Path, tun: &[Net], allow_lan: bool, lan_proxy: Option<u16
     let net = |s: &str| Net::parse(s).expect("static prefix");
     for f in [Family::V4, Family::V6] {
         rules.push(core("loopback", f, vec![Cond::Loopback]));
-        rules.push(core("sing-box", f, vec![Cond::App(singbox.to_path_buf()), Cond::User(crate::acl::SID_SYSTEM.into())]));
+        rules.push(core(
+            "sing-box",
+            f,
+            vec![Cond::App(singbox.to_path_buf()), Cond::User(crate::acl::SID_SYSTEM.into())],
+        ));
     }
     for n in tun {
         rules.push(core("tunnel", n.family(), vec![Cond::LocalAddr(*n)]));
@@ -392,7 +398,10 @@ pub fn cage_ports(config: &Value) -> Vec<(String, u16)> {
         .flatten()
         .filter(|i| i["type"] == "mixed")
         .filter_map(|i| {
-            let id = i["tag"].as_str()?.strip_prefix(ofvpn_core::cage::IN_PREFIX).filter(|id| ofvpn_core::cage::valid_id(id))?;
+            let id = i["tag"]
+                .as_str()?
+                .strip_prefix(ofvpn_core::cage::IN_PREFIX)
+                .filter(|id| ofvpn_core::cage::valid_id(id))?;
             Some((id.to_string(), i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0)?))
         })
         .collect()
@@ -577,20 +586,23 @@ impl Marker {
             .iter()
             .filter(|r| r.name == NAME_CAGE_PERMIT)
             .filter_map(|r| {
-                let name = r.conds.iter().find_map(|c| if let Cond::Package(n) = c { Some(n.clone()) } else { None })?;
+                let name =
+                    r.conds.iter().find_map(|c| if let Cond::Package(n) = c { Some(n.clone()) } else { None })?;
                 Some((port_of(r)?, name))
             })
             .collect();
         cages.sort();
         cages.dedup();
-        let probe = plan
-            .rules
-            .iter()
-            .filter(|r| r.name == NAME_PROBE_PERMIT)
-            .find_map(|r| {
-                let exe = r.conds.iter().find_map(|c| if let Cond::App(p) = c { Some(p.to_string_lossy().into_owned()) } else { None })?;
-                Some((port_of(r)?, exe))
-            });
+        let probe = plan.rules.iter().filter(|r| r.name == NAME_PROBE_PERMIT).find_map(|r| {
+            let exe = r.conds.iter().find_map(|c| {
+                if let Cond::App(p) = c {
+                    Some(p.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })?;
+            Some((port_of(r)?, exe))
+        });
         Marker { tun, allow_lan, lan_port, guards, cages, probe }
     }
 
@@ -631,18 +643,26 @@ impl Marker {
                 probe: None,
             };
         }
-        let tun = v["tun"].as_array().into_iter().flatten().filter_map(|s| s.as_str().and_then(Net::parse)).filter(usable_tun_net).collect();
+        let tun = v["tun"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().and_then(Net::parse))
+            .filter(usable_tun_net)
+            .collect();
         let port = |p: &Value| p.as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
         let guards = match version {
             Some(MARKER_VERSION) | Some(2) => {
                 let (ports, owners) = (v["guardPorts"].as_array(), v["guardOwners"].as_array());
                 match (ports, owners) {
                     // 系统代理 + 每个笼 + 探活入口；再多出来的记录不可信，按"认不出来"处理。
-                    (Some(ports), Some(owners)) if ports.len() == owners.len() && ports.len() <= MAX_GUARD_PORTS => ports
-                        .iter()
-                        .zip(owners)
-                        .filter_map(|(p, o)| Some((port(p)?, o.as_str()?.to_string())))
-                        .collect(),
+                    (Some(ports), Some(owners)) if ports.len() == owners.len() && ports.len() <= MAX_GUARD_PORTS => {
+                        ports
+                            .iter()
+                            .zip(owners)
+                            .filter_map(|(p, o)| Some((port(p)?, o.as_str()?.to_string())))
+                            .collect()
+                    }
                     _ => Vec::new(),
                 }
             }
@@ -767,7 +787,9 @@ impl Firewall {
             }
         }
         #[cfg(windows)]
-        { self.wfp = None; }
+        {
+            self.wfp = None;
+        }
         self.armed = None;
         Ok(())
     }
@@ -837,13 +859,19 @@ mod tests {
         // a loopback listener needs no permit
         c["inbounds"][0]["listen"] = "127.0.0.1".into();
         assert_eq!(lan_proxy_port(&c), None);
-        assert!(!plan_for(&c, Path::new("sing-box.exe")).rules.iter().any(|r| r.name.ends_with("permit LAN proxy port")));
+        assert!(!plan_for(&c, Path::new("sing-box.exe"))
+            .rules
+            .iter()
+            .any(|r| r.name.ends_with("permit LAN proxy port")));
         // a cage port is never the LAN proxy port, even if it somehow bound the wildcard address
         let mut cage = c.clone();
         cage["inbounds"][0]["tag"] = json!("cage-in-claude");
         cage["inbounds"][0]["listen"] = json!("0.0.0.0");
         assert_eq!(lan_proxy_port(&cage), None);
-        assert!(!plan_for(&cage, Path::new("sing-box.exe")).rules.iter().any(|r| r.name.ends_with("permit LAN proxy port")));
+        assert!(!plan_for(&cage, Path::new("sing-box.exe"))
+            .rules
+            .iter()
+            .any(|r| r.name.ends_with("permit LAN proxy port")));
     }
 
     #[test]
@@ -1040,7 +1068,11 @@ mod tests {
             .filter(|r| r.name.contains("local proxy"))
             .all(|r| r.conds.contains(&Cond::RemotePort(17890))));
         assert_eq!(ks.with_guard_owner("S-1-5-21-9-9-9-1002"), ks, "no guard, nothing to move");
-        assert_eq!(Marker::from_json(&Marker::of(&both).to_json()).plan(Path::new("sing-box.exe")), both, "the crash marker restores the guard too");
+        assert_eq!(
+            Marker::from_json(&Marker::of(&both).to_json()).plan(Path::new("sing-box.exe")),
+            both,
+            "the crash marker restores the guard too"
+        );
     }
 
     #[test]
@@ -1064,7 +1096,8 @@ mod tests {
         let moved = plan.with_guard_owner("S-1-5-21-9-9-9-1002");
         assert_eq!(moved.guard_ports(), plan.guard_ports());
         assert!(!moved.rules.iter().any(|r| r.conds.contains(&Cond::User(sid.into()))));
-        let v1 = json!({ "v": 1, "tun": [], "allowLan": false, "lanPort": null, "guardPort": 17890, "guardOwner": sid });
+        let v1 =
+            json!({ "v": 1, "tun": [], "allowLan": false, "lanPort": null, "guardPort": 17890, "guardOwner": sid });
         assert_eq!(Marker::from_json(&v1).guards, vec![(17890, sid.to_string())]);
         let malformed = json!({ "v": 2, "tun": [], "guardPorts": [17890], "guardOwners": [] });
         assert!(Marker::from_json(&malformed).guards.is_empty());
@@ -1084,11 +1117,8 @@ mod tests {
     #[test]
     fn bound_cages_and_the_probe_port_are_guarded_by_identity() {
         let sid = "S-1-5-21-1-2-3-1001";
-        let exe = if cfg!(windows) {
-            Path::new(r"C:\Program Files\ofVPN\ofvpn.exe")
-        } else {
-            Path::new("/opt/ofvpn/ofvpn")
-        };
+        let exe =
+            if cfg!(windows) { Path::new(r"C:\Program Files\ofVPN\ofvpn.exe") } else { Path::new("/opt/ofvpn/ofvpn") };
         let cfg = cage_cfg();
         assert_eq!(cage_ports(&cfg), vec![("claude".to_string(), 24001), ("codex".to_string(), 24003)]);
         assert_eq!(probe_port(&cfg), Some(24002));
@@ -1111,8 +1141,12 @@ mod tests {
             assert!(block.weight > WEIGHT_PROXY_OWNER);
             assert!(permit.connect_only && block.connect_only);
             let probe = rules.iter().find(|r| r.family == f && r.name == NAME_PROBE_PERMIT).unwrap();
-            assert!(probe.conds.contains(&Cond::App(exe.to_path_buf())) && probe.conds.contains(&Cond::RemotePort(24002)));
-            assert!(rules.iter().any(|r| r.family == f && r.name == NAME_PROBE_BLOCK && r.conds.contains(&Cond::RemotePort(24002))));
+            assert!(
+                probe.conds.contains(&Cond::App(exe.to_path_buf())) && probe.conds.contains(&Cond::RemotePort(24002))
+            );
+            assert!(rules
+                .iter()
+                .any(|r| r.family == f && r.name == NAME_PROBE_BLOCK && r.conds.contains(&Cond::RemotePort(24002))));
         }
         // 未绑定的笼退回 owner 守卫。
         assert!(rules.iter().any(|r| r.name == NAME_PROXY_PERMIT
@@ -1132,11 +1166,8 @@ mod tests {
     #[test]
     fn the_marker_keeps_process_binding_through_a_crash() {
         let sid = "S-1-5-21-1-2-3-1001";
-        let exe = if cfg!(windows) {
-            Path::new(r"C:\Program Files\ofVPN\ofvpn.exe")
-        } else {
-            Path::new("/opt/ofvpn/ofvpn")
-        };
+        let exe =
+            if cfg!(windows) { Path::new(r"C:\Program Files\ofVPN\ofvpn.exe") } else { Path::new("/opt/ofvpn/ofvpn") };
         let cfg = cage_cfg();
         let bound: BTreeSet<String> = ["claude".to_string()].into_iter().collect();
         let mut plan = plan_for(&cfg, Path::new("sing-box.exe"));
@@ -1148,7 +1179,8 @@ mod tests {
         assert_eq!(back, marker);
         // 规则顺序不影响过滤结果（WFP 按权重裁决），恢复出来的规则集合必须与原计划完全一致。
         let mut want: Vec<String> = plan.rules.iter().map(|r| format!("{r:?}")).collect();
-        let mut got: Vec<String> = back.plan(Path::new("sing-box.exe")).rules.iter().map(|r| format!("{r:?}")).collect();
+        let mut got: Vec<String> =
+            back.plan(Path::new("sing-box.exe")).rules.iter().map(|r| format!("{r:?}")).collect();
         want.sort();
         got.sort();
         assert_eq!(got, want);

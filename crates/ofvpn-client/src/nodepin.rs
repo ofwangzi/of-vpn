@@ -28,8 +28,16 @@ use std::time::Duration;
 /// (Cisco), AdGuard (non-filtering), DNS.SB — two addresses each, five operators, so one blocked
 /// provider does not stop pinning. (Quad9 answers DoH only over HTTP/2 → 505 here, not used.)
 pub const DOH_ENDPOINTS: &[&str] = &[
-    "1.1.1.1", "8.8.8.8", "208.67.222.222", "94.140.14.140", "185.222.222.222",
-    "1.0.0.1", "8.8.4.4", "208.67.220.220", "94.140.14.141", "45.11.45.11",
+    "1.1.1.1",
+    "8.8.8.8",
+    "208.67.222.222",
+    "94.140.14.140",
+    "185.222.222.222",
+    "1.0.0.1",
+    "8.8.4.4",
+    "208.67.220.220",
+    "94.140.14.141",
+    "45.11.45.11",
 ];
 /// Domestic DoH by IP — the **disclosed, user-consented fallback** for node names only, used
 /// when every foreign endpoint is unreachable and the user agreed (never silent, never for
@@ -96,7 +104,9 @@ fn unusable(ip: &IpAddr) -> bool {
 fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
-        && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && host
+            .split('.')
+            .all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
 /// RFC 1035 query (id 0 as RFC 8484 recommends, RD set) for `host`, `qtype` 1 = A / 28 = AAAA.
@@ -213,9 +223,8 @@ impl DohResolver {
         if !valid_host(host) {
             return None;
         }
-        let live_indices: Vec<usize> = (0..self.shared.endpoints.len())
-            .filter(|&i| !self.shared.dead[i].load(Ordering::Relaxed))
-            .collect();
+        let live_indices: Vec<usize> =
+            (0..self.shared.endpoints.len()).filter(|&i| !self.shared.dead[i].load(Ordering::Relaxed)).collect();
         if live_indices.is_empty() {
             return None;
         }
@@ -231,11 +240,8 @@ impl DohResolver {
                 let host = host.to_string();
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let res = if done.load(Ordering::Relaxed) {
-                        None
-                    } else {
-                        resolve_endpoint(&shared, &done, i, &host)
-                    };
+                    let res =
+                        if done.load(Ordering::Relaxed) { None } else { resolve_endpoint(&shared, &done, i, &host) };
                     if res.is_some() {
                         done.store(true, Ordering::Relaxed);
                     }
@@ -261,7 +267,13 @@ fn resolve_endpoint(shared: &Shared, done: &AtomicBool, i: usize, host: &str) ->
             return None;
         }
         let q = build_query(host, qtype)?;
-        match shared.agent.post(ep).set("content-type", "application/dns-message").set("accept", "application/dns-message").send_bytes(&q) {
+        match shared
+            .agent
+            .post(ep)
+            .set("content-type", "application/dns-message")
+            .set("accept", "application/dns-message")
+            .send_bytes(&q)
+        {
             Ok(r) => {
                 let mut body = Vec::new();
                 if r.into_reader().take(4096).read_to_end(&mut body).is_ok() {
@@ -351,11 +363,21 @@ mod tests {
         assert_eq!(parse_answer(b"garbage", 1), None);
         assert_eq!(parse_answer(&m[..m.len() - 2], 1), None, "truncated message");
         // sinkhole / poisoned / fake-IP answers are never pinned
-        for bad in [[0, 0, 0, 0], [127, 0, 0, 1], [10, 1, 2, 3], [192, 168, 1, 1], [198, 18, 0, 5], [100, 64, 1, 1], [240, 0, 0, 1]] {
+        for bad in [
+            [0, 0, 0, 0],
+            [127, 0, 0, 1],
+            [10, 1, 2, 3],
+            [192, 168, 1, 1],
+            [198, 18, 0, 5],
+            [100, 64, 1, 1],
+            [240, 0, 0, 1],
+        ] {
             assert_eq!(parse_answer(&response(1, &[(1, bad.to_vec())], 0), 1), None, "{bad:?}");
         }
         // IPv4-mapped IPv6 sinkholes / fake-IPs must also be rejected
-        for bad_v6 in ["::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:198.18.0.5", "::ffff:192.168.1.1", "::ffff:0.0.0.0"] {
+        for bad_v6 in
+            ["::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:198.18.0.5", "::ffff:192.168.1.1", "::ffff:0.0.0.0"]
+        {
             let octets = bad_v6.parse::<std::net::Ipv6Addr>().unwrap().octets().to_vec();
             assert_eq!(parse_answer(&response(28, &[(28, octets)], 0), 28), None, "{bad_v6}");
         }
@@ -381,7 +403,10 @@ mod tests {
         assert!(DOH_ENDPOINTS.len() >= 8);
         for ep in DOH_ENDPOINTS {
             let ip: IpAddr = ep.parse().unwrap();
-            assert!(!["223.5.5.5", "223.6.6.6", "119.29.29.29", "1.12.12.12", "114.114.114.114"].contains(ep), "{ip}: no mainland resolver");
+            assert!(
+                !["223.5.5.5", "223.6.6.6", "119.29.29.29", "1.12.12.12", "114.114.114.114"].contains(ep),
+                "{ip}: no mainland resolver"
+            );
         }
     }
 
@@ -397,8 +422,14 @@ mod tests {
     fn merge_keeps_stale_pins() {
         let hosts = vec!["a.example.com".to_string(), "b.example.com".to_string()];
         let mut old = Pins::new();
-        old.insert("b.example.com".into(), Pin { ip: "198.51.100.2".parse().unwrap(), at: 1000, via: PinVia::Domestic });
-        old.insert("gone.example.com".into(), Pin { ip: "198.51.100.3".parse().unwrap(), at: 1000, via: PinVia::Foreign });
+        old.insert(
+            "b.example.com".into(),
+            Pin { ip: "198.51.100.2".parse().unwrap(), at: 1000, via: PinVia::Domestic },
+        );
+        old.insert(
+            "gone.example.com".into(),
+            Pin { ip: "198.51.100.3".parse().unwrap(), at: 1000, via: PinVia::Foreign },
+        );
         let mut fresh = BTreeMap::new();
         fresh.insert("a.example.com".to_string(), "198.51.100.1".parse().unwrap());
         let m = merge(&old, &hosts, &fresh, 2000 + 365 * 86_400, PinVia::Foreign);
@@ -425,7 +456,13 @@ mod tests {
     #[test]
     fn resolves_in_parallel_with_injected_resolver() {
         let hosts: Vec<String> = (0..40).map(|i| format!("n{i}.example.com")).collect();
-        let r = resolve_all(&hosts, &|h: &str| if h.starts_with("n1") { None } else { Some("198.51.100.9".parse().unwrap()) });
+        let r = resolve_all(&hosts, &|h: &str| {
+            if h.starts_with("n1") {
+                None
+            } else {
+                Some("198.51.100.9".parse().unwrap())
+            }
+        });
         assert_eq!(r.len(), 40 - 11);
     }
 

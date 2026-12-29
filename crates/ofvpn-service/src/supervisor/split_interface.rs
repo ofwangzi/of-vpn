@@ -13,8 +13,13 @@ fn alias_matches_utf16(alias_buf: &[u16], name: &str) -> bool {
 /// The binder enforces the alias at every dial. Refuse a cold apply before touching the old
 /// core if Windows already knows the configured interface is unavailable.
 pub(super) fn verify(config: &Value) -> Result<(), String> {
-    let Some(name) = config["outbounds"].as_array().into_iter().flatten()
-        .find(|o| o["tag"] == DATA_TAG).and_then(|o| o["bind_interface"].as_str()) else {
+    let Some(name) = config["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["tag"] == DATA_TAG)
+        .and_then(|o| o["bind_interface"].as_str())
+    else {
         return Ok(());
     };
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -22,7 +27,9 @@ pub(super) fn verify(config: &Value) -> Result<(), String> {
     // a valid NET_LUID obtained from the null-terminated alias.
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     let alias = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut row.InterfaceLuid) };
-    if alias != 0 || unsafe { GetIfEntry2(&mut row) } != 0 || row.OperStatus != IfOperStatusUp
+    if alias != 0
+        || unsafe { GetIfEntry2(&mut row) } != 0
+        || row.OperStatus != IfOperStatusUp
         || !alias_matches_utf16(&row.Alias, name)
     {
         return Err(format!("共存网卡「{name}」不存在或未连接"));

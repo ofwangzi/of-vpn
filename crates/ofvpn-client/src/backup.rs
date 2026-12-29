@@ -194,14 +194,17 @@ fn build_aad(
     aad
 }
 
-fn derive_key(passphrase: &str, salt: &[u8], m_cost: u32, t_cost: u32, p_cost: u32) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
-    let params = Params::new(m_cost, t_cost, p_cost, Some(KEY_LEN))
-        .map_err(|_| "备份加密参数无效".to_string())?;
+fn derive_key(
+    passphrase: &str,
+    salt: &[u8],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
+    let params = Params::new(m_cost, t_cost, p_cost, Some(KEY_LEN)).map_err(|_| "备份加密参数无效".to_string())?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    argon2
-        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
-        .map_err(|_| "备份密钥派生失败".to_string())?;
+    argon2.hash_password_into(passphrase.as_bytes(), salt, key.as_mut()).map_err(|_| "备份密钥派生失败".to_string())?;
     Ok(key)
 }
 
@@ -246,9 +249,7 @@ impl Backup {
         OsRng.fill_bytes(&mut nonce_bytes);
 
         let key = derive_key(passphrase, &salt, m_cost, t_cost, p_cost)?;
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(self).map_err(|_| "备份序列化失败".to_string())?,
-        );
+        let plaintext = Zeroizing::new(serde_json::to_vec(self).map_err(|_| "备份序列化失败".to_string())?);
         let aad = build_aad(
             ENCRYPTED_BACKUP_FORMAT,
             ENCRYPTED_BACKUP_VERSION,
@@ -262,10 +263,7 @@ impl Backup {
         );
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
         let ciphertext = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce_bytes),
-                Payload { msg: plaintext.as_ref(), aad: &aad },
-            )
+            .encrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: plaintext.as_ref(), aad: &aad })
             .map_err(|_| "备份加密失败".to_string())?;
 
         let envelope = EncryptedBackupEnvelope {
@@ -273,13 +271,7 @@ impl Backup {
             version: ENCRYPTED_BACKUP_VERSION,
             app: self.app.clone(),
             at: self.at,
-            kdf: EncryptedBackupKdf {
-                name: KDF_ARGON2ID.into(),
-                m_cost,
-                t_cost,
-                p_cost,
-                salt: BASE64.encode(salt),
-            },
+            kdf: EncryptedBackupKdf { name: KDF_ARGON2ID.into(), m_cost, t_cost, p_cost, salt: BASE64.encode(salt) },
             cipher: CIPHER_XCHACHA20_POLY1305.into(),
             nonce: BASE64.encode(nonce_bytes),
             ciphertext: BASE64.encode(ciphertext),
@@ -299,13 +291,23 @@ impl Backup {
     /// (both secret-less backups and legacy plaintext backups with secrets).
     pub fn parse_with_passphrase(text: &str, passphrase: Option<&str>) -> Result<Backup, BackupParseError> {
         if text.len() > MAX_ENCRYPTED_BYTES {
-            return Err(BackupParseError::Invalid("备份文件超过 8 MB".into()));
+            #[derive(Deserialize)]
+            struct FormatOnly {
+                #[serde(default)]
+                format: Value,
+            }
+            let plaintext =
+                serde_json::from_str::<FormatOnly>(text).ok().is_some_and(|f| f.format.as_str() == Some(BACKUP_FORMAT));
+            let msg = if plaintext {
+                format!("备份文件超过 {} MB", MAX_PLAINTEXT_BYTES / (1024 * 1024))
+            } else {
+                format!("加密备份文件超过 {} MB", MAX_ENCRYPTED_BYTES / (1024 * 1024))
+            };
+            return Err(BackupParseError::Invalid(msg));
         }
         let v: Value = serde_json::from_str(text)
             .map_err(|_| BackupParseError::Invalid("这不是一个有效的 JSON 文件".to_string()))?;
-        let obj = v
-            .as_object()
-            .ok_or_else(|| BackupParseError::Invalid("不是 ofVPN 的备份文件".to_string()))?;
+        let obj = v.as_object().ok_or_else(|| BackupParseError::Invalid("不是 ofVPN 的备份文件".to_string()))?;
         match obj.get("format").and_then(Value::as_str) {
             Some(BACKUP_FORMAT) => Self::parse(text).map_err(BackupParseError::Invalid),
             Some(ENCRYPTED_BACKUP_FORMAT) => Self::decrypt_and_parse(obj, passphrase),
@@ -329,16 +331,10 @@ impl Backup {
         let env: EncryptedBackupEnvelope = serde_json::from_value(Value::Object(obj.clone()))
             .map_err(|_| BackupParseError::Invalid("加密备份格式损坏".into()))?;
         if env.kdf.name != KDF_ARGON2ID {
-            return Err(BackupParseError::Invalid(format!(
-                "不支持的备份密钥派生算法：{}",
-                env.kdf.name
-            )));
+            return Err(BackupParseError::Invalid(format!("不支持的备份密钥派生算法：{}", env.kdf.name)));
         }
         if env.cipher != CIPHER_XCHACHA20_POLY1305 {
-            return Err(BackupParseError::Invalid(format!(
-                "不支持的备份加密算法：{}",
-                env.cipher
-            )));
+            return Err(BackupParseError::Invalid(format!("不支持的备份加密算法：{}", env.cipher)));
         }
         if !(MIN_ARGON2_M_COST..=MAX_ARGON2_M_COST).contains(&env.kdf.m_cost)
             || !(MIN_ARGON2_T_COST..=MAX_ARGON2_T_COST).contains(&env.kdf.t_cost)
@@ -386,10 +382,7 @@ impl Backup {
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
         let plaintext = Zeroizing::new(
             cipher
-                .decrypt(
-                    XNonce::from_slice(&nonce_bytes),
-                    Payload { msg: &ciphertext, aad: &aad },
-                )
+                .decrypt(XNonce::from_slice(&nonce_bytes), Payload { msg: &ciphertext, aad: &aad })
                 .map_err(|_| BackupParseError::WrongPassphrase)?,
         );
         let plain_str = Zeroizing::new(
@@ -426,11 +419,13 @@ impl Backup {
         // Section by section first: these are the parts a user can plausibly break by hand, and a
         // fixed sentence ("备份内容不完整") would hide which one it was.
         if let Some(t) = raw.get("traffic") {
-            let t: TrafficSettings = serde_json::from_value(t.clone()).map_err(|_| "接管方式无效：认不出这个值".to_string())?;
+            let t: TrafficSettings =
+                serde_json::from_value(t.clone()).map_err(|_| "接管方式无效：认不出这个值".to_string())?;
             ofvpn_core::traffic::validate_traffic(&t).map_err(|e| format!("接管方式无效：{e}"))?;
         }
         if let Some(d) = raw.get("dns") {
-            let d: DnsSettings = serde_json::from_value(d.clone()).map_err(|_| "DNS 设置无效：认不出这个值".to_string())?;
+            let d: DnsSettings =
+                serde_json::from_value(d.clone()).map_err(|_| "DNS 设置无效：认不出这个值".to_string())?;
             ofvpn_core::traffic::validate_dns(&d).map_err(|e| format!("DNS 设置无效：{e}"))?;
         }
         if let Some(r) = raw.get("routing") {
@@ -444,9 +439,15 @@ impl Backup {
         })?;
         settings.normalize();
         settings = settings.patched(&serde_json::json!({})).map_err(|_| "备份设置包含无效的选项".to_string())?;
-        let valid_id = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'));
+        let valid_id = |s: &str| {
+            !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        };
         let mut ids = std::collections::HashSet::new();
-        if settings.sources.len() > 200 || settings.sources.iter().any(|m| !valid_id(&m.id) || !ids.insert(m.id.clone()) || !matches!(m.origin.as_str(), "url" | "inline")) {
+        if settings.sources.len() > 200
+            || settings.sources.iter().any(|m| {
+                !valid_id(&m.id) || !ids.insert(m.id.clone()) || !matches!(m.origin.as_str(), "url" | "inline")
+            })
+        {
             return Err("备份的订阅编号、类型或数量无效".into());
         }
         ids.clear();
@@ -454,7 +455,11 @@ impl Backup {
             return Err("备份里的配置方案太多".into());
         }
         for p in &mut settings.profiles {
-            if !valid_id(&p.id) || !ids.insert(p.id.clone()) || p.name.trim().is_empty() || p.name.chars().count() > crate::settings::MAX_PROFILE_NAME {
+            if !valid_id(&p.id)
+                || !ids.insert(p.id.clone())
+                || p.name.trim().is_empty()
+                || p.name.chars().count() > crate::settings::MAX_PROFILE_NAME
+            {
                 return Err("备份的配置方案编号或名称无效".into());
             }
             ofvpn_core::traffic::validate_traffic(&p.traffic).map_err(|_| "备份的配置方案接管方式无效".to_string())?;
@@ -463,7 +468,8 @@ impl Backup {
             p.traffic.split_tunnel = p.traffic.split_tunnel.take().map(|split| split.normalized()).transpose()?;
             p.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&p.dns.real_ip_domains)
                 .map_err(|_| "备份的配置方案真实 IP 域名无效".to_string())?;
-            p.routing = ofvpn_core::rules::validate(&p.routing).map_err(|_| "备份的配置方案分流规则无效".to_string())?;
+            p.routing =
+                ofvpn_core::rules::validate(&p.routing).map_err(|_| "备份的配置方案分流规则无效".to_string())?;
         }
         // 本机运行时状态不随备份迁移：旧内核监听端口、剪贴板去重哈希、上次连接线路与更新检查时间戳。
         settings.last_listen = None;
@@ -482,12 +488,15 @@ impl Backup {
                 || url.len() > 2560
                 || url.trim() != url
                 || url.chars().any(char::is_control)
-                || url::Url::parse(url).ok().is_none_or(|u| u.scheme() != "https" || u.host_str().is_none()) {
+                || url::Url::parse(url).ok().is_none_or(|u| u.scheme() != "https" || u.host_str().is_none())
+            {
                 return Err("备份中的订阅链接无效或没有对应的订阅".into());
             }
         }
         for (id, body) in &secrets.bodies {
-            if !settings.sources.iter().any(|s| &s.id == id && s.origin == "inline") || body.len() > crate::ctl::MAX_IMPORT {
+            if !settings.sources.iter().any(|s| &s.id == id && s.origin == "inline")
+                || body.len() > crate::ctl::MAX_IMPORT
+            {
                 return Err("备份中的线路正文太大或没有对应的订阅".into());
             }
             if ofvpn_core::subscription::parse_any(body).map_or(true, |(_, r)| r.nodes.is_empty()) {
@@ -500,7 +509,9 @@ impl Backup {
         if secrets.isp_password.as_ref().is_some_and(String::is_empty) {
             secrets.isp_password = None;
         }
-        if secrets.upload_key.as_ref().is_some_and(|s| s.len() > 2560) || secrets.isp_password.as_ref().is_some_and(|s| s.len() > 2560) {
+        if secrets.upload_key.as_ref().is_some_and(|s| s.len() > 2560)
+            || secrets.isp_password.as_ref().is_some_and(|s| s.len() > 2560)
+        {
             return Err("备份里的密钥超过凭据存储上限".into());
         }
         Ok(Backup {
@@ -559,8 +570,19 @@ mod tests {
 
     fn sample() -> Settings {
         let mut s = Settings { theme: "dark".into(), ..Settings::default() };
-        s.sources.push(SourceMeta { id: OWN.into(), name: "我的订阅".into(), origin: "url".into(), ..Default::default() });
-        s.sources.push(SourceMeta { id: "t1".into(), name: "朋友的".into(), origin: "inline".into(), format: "links".into(), ..Default::default() });
+        s.sources.push(SourceMeta {
+            id: OWN.into(),
+            name: "我的订阅".into(),
+            origin: "url".into(),
+            ..Default::default()
+        });
+        s.sources.push(SourceMeta {
+            id: "t1".into(),
+            name: "朋友的".into(),
+            origin: "inline".into(),
+            format: "links".into(),
+            ..Default::default()
+        });
         s.profiles.push(Profile { id: "p1".into(), name: "家里".into(), created_at: 5, ..Default::default() });
         s.last_listen = Some("127.0.0.1:51234".into());
         s.last_connected_line = Some("东京 REALITY".into());
@@ -583,8 +605,10 @@ mod tests {
         let text = b.to_json();
         // The latency-test fallback target is a public probe URL, not a secret; anything else
         // that looks like a URL would mean a subscription/token leaked into the backup.
-        assert!(!text.replace(crate::settings::DEFAULT_NODE_TEST_FALLBACK, "").contains("http"),
-                "no URL other than the probe target may appear in a secret-less backup");
+        assert!(
+            !text.replace(crate::settings::DEFAULT_NODE_TEST_FALLBACK, "").contains("http"),
+            "no URL other than the probe target may appear in a secret-less backup"
+        );
         assert!(!Backup::is_encrypted(&text));
         let back = Backup::parse_with_passphrase(&text, None).unwrap();
         assert_eq!(back.settings.theme, "dark");
@@ -634,18 +658,10 @@ mod tests {
     #[test]
     fn encrypted_backup_requires_passphrase_and_rejects_wrong_passphrase() {
         let backup = Backup::new(sample(), sample_secrets());
-        let enc = backup
-            .to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST)
-            .unwrap();
+        let enc = backup.to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST).unwrap();
 
-        assert_eq!(
-            Backup::parse_with_passphrase(&enc, None).unwrap_err(),
-            BackupParseError::PassphraseRequired
-        );
-        assert_eq!(
-            Backup::parse_with_passphrase(&enc, Some("")).unwrap_err(),
-            BackupParseError::PassphraseRequired
-        );
+        assert_eq!(Backup::parse_with_passphrase(&enc, None).unwrap_err(), BackupParseError::PassphraseRequired);
+        assert_eq!(Backup::parse_with_passphrase(&enc, Some("")).unwrap_err(), BackupParseError::PassphraseRequired);
         assert_eq!(
             Backup::parse_with_passphrase(&enc, Some("demo-pass-2")).unwrap_err(),
             BackupParseError::WrongPassphrase
@@ -655,9 +671,7 @@ mod tests {
     #[test]
     fn encrypted_backup_rejects_tampered_ciphertext_and_header() {
         let backup = Backup::new(sample(), sample_secrets());
-        let enc = backup
-            .to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST)
-            .unwrap();
+        let enc = backup.to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST).unwrap();
 
         // Flip a bit in ciphertext
         let mut env: EncryptedBackupEnvelope = serde_json::from_str(&enc).unwrap();
@@ -710,9 +724,7 @@ mod tests {
         ));
 
         // Unsupported KDF / cipher / out-of-bounds mCost
-        let enc = backup
-            .to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST)
-            .unwrap();
+        let enc = backup.to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST).unwrap();
         let mut bad_kdf: EncryptedBackupEnvelope = serde_json::from_str(&enc).unwrap();
         bad_kdf.kdf.name = "pbkdf2".into();
         assert!(matches!(
@@ -739,15 +751,11 @@ mod tests {
     fn two_encryptions_use_distinct_random_salt_and_nonce() {
         let backup = Backup::new(sample(), sample_secrets());
         let a: EncryptedBackupEnvelope = serde_json::from_str(
-            &backup
-                .to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST)
-                .unwrap(),
+            &backup.to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST).unwrap(),
         )
         .unwrap();
         let b: EncryptedBackupEnvelope = serde_json::from_str(
-            &backup
-                .to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST)
-                .unwrap(),
+            &backup.to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST).unwrap(),
         )
         .unwrap();
         assert_ne!(a.kdf.salt, b.kdf.salt);
@@ -764,6 +772,35 @@ mod tests {
         assert_eq!(back.settings.clipboard_seen, None);
         assert_eq!(back.settings.last_connected_line, None);
         assert_eq!(back.settings.last_update_check_at, None);
+    }
+
+    #[test]
+    fn oversized_backups_report_the_limit_of_their_format() {
+        let mut plain = Backup::new(sample(), BackupSecrets::default()).to_json();
+        plain.push_str(&" ".repeat(MAX_PLAINTEXT_BYTES + 1 - plain.len()));
+        assert_eq!(Backup::parse(&plain).unwrap_err(), "备份文件超过 8 MB");
+        assert_eq!(
+            Backup::parse_with_passphrase(&plain, None).unwrap_err(),
+            BackupParseError::Invalid("备份文件超过 8 MB".into())
+        );
+
+        // An encrypted envelope between 8 and 12 MB passes the size check and reaches decryption.
+        let mut enc = Backup::new(sample(), sample_secrets())
+            .to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST)
+            .unwrap();
+        enc.push_str(&" ".repeat(MAX_PLAINTEXT_BYTES + 1 - enc.len()));
+        assert_eq!(Backup::parse_with_passphrase(&enc, None).unwrap_err(), BackupParseError::PassphraseRequired);
+
+        enc.push_str(&" ".repeat(MAX_ENCRYPTED_BYTES + 1 - enc.len()));
+        assert_eq!(
+            Backup::parse_with_passphrase(&enc, Some("demo-pass-1")).unwrap_err(),
+            BackupParseError::Invalid("加密备份文件超过 12 MB".into())
+        );
+        plain.push_str(&" ".repeat(MAX_ENCRYPTED_BYTES + 1 - plain.len()));
+        assert_eq!(
+            Backup::parse_with_passphrase(&plain, None).unwrap_err(),
+            BackupParseError::Invalid("备份文件超过 8 MB".into())
+        );
     }
 
     #[test]

@@ -168,8 +168,10 @@ pub fn repair_missing_installed_autostart() -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_NOEXPAND, RRF_RT_ANY};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let Some(root) = ["ProgramW6432", "ProgramFiles"].into_iter()
-        .filter_map(std::env::var_os).find(|p| std::path::Path::new(p).is_absolute())
+    let Some(root) = ["ProgramW6432", "ProgramFiles"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|p| std::path::Path::new(p).is_absolute())
     else {
         return Ok(());
     };
@@ -188,8 +190,15 @@ pub fn repair_missing_installed_autostart() -> Result<(), String> {
     let name = w("ofVPN");
     let mut bytes = 0;
     let rc = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_ANY | RRF_NOEXPAND,
-            std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes)
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_ANY | RRF_NOEXPAND,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
     };
     match rc {
         ERROR_SUCCESS => Ok(()),
@@ -234,9 +243,9 @@ pub fn read_clipboard_text(app_exe: &std::path::Path) -> Option<String> {
 #[cfg(windows)]
 fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32) -> std::io::Result<String> {
     use std::io;
-    use std::time::{Duration, Instant};
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{WaitForSingleObject, CREATE_NO_WINDOW};
 
@@ -273,7 +282,9 @@ fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32
     // reader process exits. Waiting for EOF must respect the same deadline.
     let remaining = Duration::from_millis(u64::from(timeout_ms)).saturating_sub(started.elapsed());
     receiver.recv_timeout(remaining).map_err(|error| match error {
-        std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "clipboard output timed out"),
+        std::sync::mpsc::RecvTimeoutError::Timeout => {
+            io::Error::new(io::ErrorKind::TimedOut, "clipboard output timed out")
+        }
         std::sync::mpsc::RecvTimeoutError::Disconnected => io::Error::other("clipboard output reader failed"),
     })?
 }
@@ -385,7 +396,9 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
     impl Drop for Block {
         fn drop(&mut self) {
-            unsafe { GlobalFree(self.0); }
+            unsafe {
+                GlobalFree(self.0);
+            }
         }
     }
 
@@ -411,8 +424,18 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
         // EmptyClipboard assigns ownership to the window passed to OpenClipboard.
         // A null owner cannot reliably publish data.
         let owner = CreateWindowExW(
-            0, wide("STATIC").as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE,
-            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+            0,
+            wide("STATIC").as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
         );
         if owner.is_null() {
             return Err("clipboard owner creation failed".into());
@@ -473,9 +496,9 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
-        DestroyWindow, RegisterClassW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG,
-        PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_POWERBROADCAST, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowLongPtrW,
+        RegisterClassW, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC,
+        PBT_APMRESUMESUSPEND, WM_POWERBROADCAST, WNDCLASSW,
     };
 
     type Cb = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
@@ -492,12 +515,7 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
         cb("network");
     }
 
-    unsafe extern "system" fn power_wndproc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
+    unsafe extern "system" fn power_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_POWERBROADCAST {
             let ev = wparam as u32;
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
@@ -531,7 +549,8 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
             ..std::mem::zeroed()
         };
         if RegisterClassW(&wc) == 0
-            && windows_sys::Win32::Foundation::GetLastError() != windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
+            && windows_sys::Win32::Foundation::GetLastError()
+                != windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS
         {
             log::warn!("RegisterClassW for power watcher failed");
             return;
@@ -577,18 +596,8 @@ pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
     if a.contains("ofvpn") || d.contains("ofvpn") {
         return false;
     }
-    const TUN_PATTERNS: &[&str] = &[
-        "clash",
-        "mihomo",
-        "flclash",
-        "wintun",
-        "sing-box",
-        "singbox",
-        "v2rayn",
-        "nekoray",
-        "nekobox",
-        "hiddify",
-    ];
+    const TUN_PATTERNS: &[&str] =
+        &["clash", "mihomo", "flclash", "wintun", "sing-box", "singbox", "v2rayn", "nekoray", "nekobox", "hiddify"];
     TUN_PATTERNS.iter().any(|p| a.contains(p) || d.contains(p))
 }
 
@@ -596,9 +605,8 @@ pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
 /// 大小写不敏感判断该网卡是否为已显式配置的共存网卡。
 #[cfg(any(windows, test))]
 fn is_allowed_split_interface(alias: &str, allowed_interface: Option<&str>) -> bool {
-    allowed_interface.is_some_and(|allowed| {
-        alias.eq_ignore_ascii_case(allowed) || alias.to_lowercase() == allowed.to_lowercase()
-    })
+    allowed_interface
+        .is_some_and(|allowed| alias.eq_ignore_ascii_case(allowed) || alias.to_lowercase() == allowed.to_lowercase())
 }
 
 #[cfg(windows)]
@@ -712,9 +720,7 @@ pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    if !path.is_file()
-        || path.extension().and_then(|s| s.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("exe"))
-    {
+    if !path.is_file() || path.extension().and_then(|s| s.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("exe")) {
         return Err("installer file missing or not an .exe".into());
     }
     let verb = wide("runas");
@@ -844,9 +850,15 @@ mod tests {
     #[test]
     fn run_key_handles_unc_and_rejects_ambiguous_or_overlong_commands() {
         use std::path::Path;
-        for raw in [r"\\?\UNC\test-host\demo name\app.exe", r"\\?\unc\test-host\demo name\app.exe",
-                    r"\\test-host\demo name\app.exe"] {
-            assert_eq!(super::checked_autostart_cmd(Path::new(raw)).unwrap(), r#""\\test-host\demo name\app.exe" --tray"#);
+        for raw in [
+            r"\\?\UNC\test-host\demo name\app.exe",
+            r"\\?\unc\test-host\demo name\app.exe",
+            r"\\test-host\demo name\app.exe",
+        ] {
+            assert_eq!(
+                super::checked_autostart_cmd(Path::new(raw)).unwrap(),
+                r#""\\test-host\demo name\app.exe" --tray"#
+            );
         }
         for raw in ["", "app\0.exe", "app\n.exe", "app\".exe", r"C:\directory\"] {
             assert!(super::checked_autostart_cmd(Path::new(raw)).is_err());

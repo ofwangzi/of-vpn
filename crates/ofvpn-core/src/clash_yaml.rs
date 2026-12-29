@@ -4,8 +4,8 @@
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Tls, Transport, VlessSecurity};
 use crate::rules::{
-    normalize as normalize_rule, GroupKind, PolicyGroup, RuleAction, RuleKind, UserRule, MAX_GROUPS,
-    MAX_GROUP_MEMBERS, MAX_GROUP_NAME, MAX_MEMBER_TAG, MAX_RULES,
+    normalize as normalize_rule, GroupKind, PolicyGroup, RuleAction, RuleKind, UserRule, MAX_GROUPS, MAX_GROUP_MEMBERS,
+    MAX_GROUP_NAME, MAX_MEMBER_TAG, MAX_RULES,
 };
 use crate::subscription::{dedupe_names, pin_to_certificate_sha256, validate_uuid, ImportedRule, ParseReport};
 use regex::Regex;
@@ -80,8 +80,7 @@ fn transport(p: &Value) -> Result<Transport> {
                 .or_else(|| p.get("ws-opts"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            let host = s(&o, "host")
-                .or_else(|| o.get("headers").and_then(|h| s(h, "Host").or_else(|| s(h, "host"))));
+            let host = s(&o, "host").or_else(|| o.get("headers").and_then(|h| s(h, "Host").or_else(|| s(h, "host"))));
             Transport::HttpUpgrade { path: s(&o, "path").unwrap_or_else(|| "/".into()), host }
         }
         "grpc" => {
@@ -206,7 +205,8 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
                     None => Some("30s".into()),
                 }
             };
-            let default_up_mbps = s(p, "up").or_else(|| s(p, "upmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
+            let default_up_mbps =
+                s(p, "up").or_else(|| s(p, "upmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
             let default_down_mbps =
                 s(p, "down").or_else(|| s(p, "downmbps")).and_then(|v| crate::subscription::parse_hy2_mbps(&v));
             NodeKind::Hysteria2 {
@@ -532,11 +532,8 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
             RuleKind::ProcessName => 4,
             RuleKind::ProcessPath => 5,
         };
-        let dedupe_val = if norm.kind == RuleKind::ProcessName {
-            norm.value.to_ascii_lowercase()
-        } else {
-            norm.value.clone()
-        };
+        let dedupe_val =
+            if norm.kind == RuleKind::ProcessName { norm.value.to_ascii_lowercase() } else { norm.value.clone() };
         if !seen.insert((kind_disc, dedupe_val)) {
             continue;
         }
@@ -544,12 +541,7 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
             report.truncated_rules += 1;
             continue;
         }
-        report.rules.push(ImportedRule {
-            kind: norm.kind,
-            value: norm.value,
-            action: norm.action,
-            target,
-        });
+        report.rules.push(ImportedRule { kind: norm.kind, value: norm.value, action: norm.action, target });
     }
 
     let mut skipped_rules: Vec<(String, usize)> = skipped_counts.into_iter().collect();
@@ -813,13 +805,7 @@ rules:
         let r = parse(y).unwrap();
         assert_eq!(r.nodes.len(), 1);
         match &r.nodes[0].kind {
-            NodeKind::Hysteria2 {
-                default_up_mbps,
-                default_down_mbps,
-                server_ports,
-                hop_interval,
-                ..
-            } => {
+            NodeKind::Hysteria2 { default_up_mbps, default_down_mbps, server_ports, hop_interval, .. } => {
                 assert_eq!(*default_up_mbps, Some(50));
                 assert_eq!(*default_down_mbps, Some(200));
                 assert_eq!(server_ports, &vec!["20000:50000".to_string()]);
@@ -870,12 +856,60 @@ rules:
         let (_, r) = crate::subscription::parse_any(yaml).unwrap();
         assert_eq!(r.rules.len(), 6);
         assert_eq!(r.truncated_rules, 0);
-        assert_eq!(r.rules[0], ImportedRule { kind: RuleKind::Domain, value: "api.example.com".into(), action: RuleAction::Proxy, target: Some("Streaming".into()) });
-        assert_eq!(r.rules[1], ImportedRule { kind: RuleKind::DomainSuffix, value: "example.org".into(), action: RuleAction::Direct, target: None });
-        assert_eq!(r.rules[2], ImportedRule { kind: RuleKind::DomainKeyword, value: "adtrack".into(), action: RuleAction::Reject, target: None });
-        assert_eq!(r.rules[3], ImportedRule { kind: RuleKind::IpCidr, value: "203.0.113.0/24".into(), action: RuleAction::Proxy, target: Some("Streaming".into()) });
-        assert_eq!(r.rules[4], ImportedRule { kind: RuleKind::IpCidr, value: "2001:db8::/32".into(), action: RuleAction::Direct, target: None });
-        assert_eq!(r.rules[5], ImportedRule { kind: RuleKind::ProcessName, value: "Telegram.exe".into(), action: RuleAction::Proxy, target: Some("Streaming".into()) });
+        assert_eq!(
+            r.rules[0],
+            ImportedRule {
+                kind: RuleKind::Domain,
+                value: "api.example.com".into(),
+                action: RuleAction::Proxy,
+                target: Some("Streaming".into())
+            }
+        );
+        assert_eq!(
+            r.rules[1],
+            ImportedRule {
+                kind: RuleKind::DomainSuffix,
+                value: "example.org".into(),
+                action: RuleAction::Direct,
+                target: None
+            }
+        );
+        assert_eq!(
+            r.rules[2],
+            ImportedRule {
+                kind: RuleKind::DomainKeyword,
+                value: "adtrack".into(),
+                action: RuleAction::Reject,
+                target: None
+            }
+        );
+        assert_eq!(
+            r.rules[3],
+            ImportedRule {
+                kind: RuleKind::IpCidr,
+                value: "203.0.113.0/24".into(),
+                action: RuleAction::Proxy,
+                target: Some("Streaming".into())
+            }
+        );
+        assert_eq!(
+            r.rules[4],
+            ImportedRule {
+                kind: RuleKind::IpCidr,
+                value: "2001:db8::/32".into(),
+                action: RuleAction::Direct,
+                target: None
+            }
+        );
+        assert_eq!(
+            r.rules[5],
+            ImportedRule {
+                kind: RuleKind::ProcessName,
+                value: "Telegram.exe".into(),
+                action: RuleAction::Proxy,
+                target: Some("Streaming".into())
+            }
+        );
         let skipped: HashMap<String, usize> = r.skipped_rules.into_iter().collect();
         assert_eq!(skipped.get("GEOSITE"), Some(&1));
         assert_eq!(skipped.get("GEOIP"), Some(&1));
@@ -887,13 +921,17 @@ rules:
 
     #[test]
     fn caps_migratable_clash_rules_and_reports_truncation() {
-        let mut yaml = String::from("proxies:
+        let mut yaml = String::from(
+            "proxies:
   - { name: hk-1, type: trojan, server: hk.test, port: 443, password: demo-pw }
 rules:
-");
+",
+        );
         for i in 0..(MAX_RULES + 7) {
-            yaml.push_str(&format!("  - DOMAIN,host-{i}.example.test,Proxy
-"));
+            yaml.push_str(&format!(
+                "  - DOMAIN,host-{i}.example.test,Proxy
+"
+            ));
         }
         let (_, r) = crate::subscription::parse_any(&yaml).unwrap();
         assert_eq!(r.rules.len(), MAX_RULES);

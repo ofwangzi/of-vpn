@@ -370,7 +370,9 @@ pub struct Settings {
 /// Accepted presets for the subscription auto-refresh interval.
 pub const SUB_REFRESH_INTERVALS: [&str; 5] = ["3h", "6h", "12h", "24h", "off"];
 
-fn default_sub_refresh_interval() -> String { "12h".into() }
+fn default_sub_refresh_interval() -> String {
+    "12h".into()
+}
 
 /// Seconds between automatic subscription refreshes; None when automatic refresh is off.
 /// Unknown values fall back to the 12 hour default.
@@ -402,7 +404,9 @@ pub fn subscription_auto_refresh_due<'a>(
 pub const MAX_FAVORITE_NODES: usize = 2000;
 const MAX_FAVORITE_TAG_CHARS: usize = 512;
 
-fn default_node_sort() -> String { "default".into() }
+fn default_node_sort() -> String {
+    "default".into()
+}
 
 /// Trims, drops empty / oversized tags and removes duplicates while keeping the first occurrence.
 pub fn normalize_favorite_nodes(list: Vec<String>) -> Vec<String> {
@@ -415,11 +419,21 @@ pub fn normalize_favorite_nodes(list: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn default_ui_style() -> String { "classic".into() }
-fn default_language() -> String { "system".into() }
-fn default_node_dns_fallback() -> String { "ask".into() }
-fn default_node_test_fallback() -> String { DEFAULT_NODE_TEST_FALLBACK.into() }
-fn default_auto_check_update() -> bool { true }
+fn default_ui_style() -> String {
+    "classic".into()
+}
+fn default_language() -> String {
+    "system".into()
+}
+fn default_node_dns_fallback() -> String {
+    "ask".into()
+}
+fn default_node_test_fallback() -> String {
+    DEFAULT_NODE_TEST_FALLBACK.into()
+}
+fn default_auto_check_update() -> bool {
+    true
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -467,8 +481,31 @@ impl Default for Settings {
 }
 
 /// Fields the UI may change through `set_settings`.
-const PATCHABLE: &[&str] =
-    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion", "cages", "nodeSort", "favoriteNodes", "subRefreshInterval"];
+const PATCHABLE: &[&str] = &[
+    "theme",
+    "themeSchedule",
+    "uiStyle",
+    "language",
+    "syncSub",
+    "schedule",
+    "autostart",
+    "autoConnectOnStart",
+    "cfMode",
+    "cfNames",
+    "routing",
+    "traffic",
+    "dns",
+    "nodeDnsFallback",
+    "nodeTestFallback",
+    "uploadBase",
+    "hy2Bandwidth",
+    "autoCheckUpdate",
+    "skippedUpdateVersion",
+    "cages",
+    "nodeSort",
+    "favoriteNodes",
+    "subRefreshInterval",
+];
 
 /// A truncated file can still contain complete fields. Let serde identify their
 /// boundaries so incomplete strings, numbers and nested sections are never guessed.
@@ -724,7 +761,9 @@ impl Settings {
         self.isp.server = self.isp.server.trim().to_owned();
         if self.isp.exit_kind != "node" {
             let host = &self.isp.server;
-            if !valid_protocol || self.isp.port == 0 || host.is_empty()
+            if !valid_protocol
+                || self.isp.port == 0
+                || host.is_empty()
                 || host.contains(|c: char| c.is_control() || c.is_whitespace())
                 || (host.parse::<std::net::Ipv6Addr>().is_err() && url::Host::parse(host).is_err())
             {
@@ -1018,7 +1057,9 @@ mod tests {
             .patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "ipCidr", "value": "0.0.0.0/0", "action": "direct"}]}}))
             .unwrap_err();
         assert!(e.contains("第 1 条"), "{e}");
-        assert!(s.patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "regex", "value": "x", "action": "direct"}]}})).is_err());
+        assert!(s
+            .patched(&json!({"routing": {"rules": [{"id": "r1", "kind": "regex", "value": "x", "action": "direct"}]}}))
+            .is_err());
         assert!(Settings::default().routing.cn_direct, "国内直连 defaults on");
         let no_style: Settings = serde_json::from_value(json!({"theme": "dark"})).unwrap();
         assert_eq!(no_style.ui_style, "classic");
@@ -1058,9 +1099,12 @@ mod tests {
 
     #[test]
     fn corrupt_routing_siblings_do_not_delete_strict_pins() {
-        for rules in [json!("invalid"), json!([
-            {"id": "bad", "kind": "ipCidr", "value": "0.0.0.0/0", "action": "direct"}
-        ])] {
+        for rules in [
+            json!("invalid"),
+            json!([
+                {"id": "bad", "kind": "ipCidr", "value": "0.0.0.0/0", "action": "direct"}
+            ]),
+        ] {
             let routing = json!({
                 "cnDirect": false,
                 "groups": [{
@@ -1105,8 +1149,12 @@ mod tests {
         assert_eq!(p.traffic.proxy_port, 20808);
         assert!(s.patched(&json!({"traffic": {"mode": "proxy", "proxyPort": 80}})).is_err());
         assert!(s.patched(&json!({"traffic": {"mode": "off"}})).is_err());
-        let p = s.patched(&json!({"dns": {"remote": "google", "cn": "dnspod", "fakeip": false, "hijack": false}})).unwrap();
-        assert_eq!((p.dns.remote.as_str(), p.dns.cn.as_str(), p.dns.fakeip, p.dns.hijack), ("google", "dnspod", false, false));
+        let p =
+            s.patched(&json!({"dns": {"remote": "google", "cn": "dnspod", "fakeip": false, "hijack": false}})).unwrap();
+        assert_eq!(
+            (p.dns.remote.as_str(), p.dns.cn.as_str(), p.dns.fakeip, p.dns.hijack),
+            ("google", "dnspod", false, false)
+        );
         assert!(s.patched(&json!({"dns": {"remote": "9.9.9.11"}})).is_err(), "presets only");
         assert!(s.patched(&json!({"dns": {"remote": "alidns"}})).is_err(), "a CN resolver can't be the remote one");
         let saved = p.patched(&json!({"dns": {"realIpDomains": ["CAM.Example.", "*.device.example"]}})).unwrap();
@@ -1118,7 +1166,8 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ofvpn-settings-p02-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("settings.json");
-        std::fs::write(&f, r#"{"theme":"dark","traffic":{"mode":"wfp"},"dns":{"remote":"1.2.3.4","cn":"alidns"}}"#).unwrap();
+        std::fs::write(&f, r#"{"theme":"dark","traffic":{"mode":"wfp"},"dns":{"remote":"1.2.3.4","cn":"alidns"}}"#)
+            .unwrap();
         let l = Settings::load(&f);
         assert_eq!(l.theme, "dark");
         assert_eq!(l.traffic, TrafficSettings::default());
@@ -1153,7 +1202,12 @@ mod tests {
         let p = s.patched(&json!({"uploadBase": "  https://sub.example.com/  "})).unwrap();
         assert_eq!(p.upload_base, "https://sub.example.com");
         assert!(p.patched(&json!({"uploadBase": ""})).is_ok());
-        for bad in ["http://sub.example.com", "https://u:p@sub.example.com", "https://sub.example.com/x?y=1", "https://sub.example.com/x#f"] {
+        for bad in [
+            "http://sub.example.com",
+            "https://u:p@sub.example.com",
+            "https://sub.example.com/x?y=1",
+            "https://sub.example.com/x#f",
+        ] {
             assert!(s.patched(&json!({"uploadBase": bad})).is_err(), "{bad}");
         }
         let mut raw = serde_json::to_value(Settings::default()).unwrap();
@@ -1177,7 +1231,13 @@ mod tests {
         let mut s = Settings::default();
         s.upsert_source(SourceMeta { id: OWN.into(), ..Default::default() });
         s.upsert_source(SourceMeta { id: "t1".into(), enabled: false, ..Default::default() });
-        let snap = Profile { id: "p1".into(), name: "家里".into(), created_at: 1, sources: s.enabled_source_ids(), ..Default::default() };
+        let snap = Profile {
+            id: "p1".into(),
+            name: "家里".into(),
+            created_at: 1,
+            sources: s.enabled_source_ids(),
+            ..Default::default()
+        };
         assert_eq!(snap.sources, vec![OWN.to_string()], "only enabled sources are recorded");
         s.profiles.push(snap);
         assert_eq!(s.active_profile().map(|p| p.id.as_str()), Some("p1"));
@@ -1226,10 +1286,12 @@ mod tests {
         let original = Settings::default();
         let bad = json!({"traffic":{"splitTunnel":split},"dns":{"hijack":false}});
         assert!(original.patched(&bad).unwrap_err().contains("DNS 接管"));
-        let proxy = original.patched(&json!({
-            "traffic":{"mode":"proxy","splitTunnel":split},
-            "dns":{"hijack":false}
-        })).unwrap();
+        let proxy = original
+            .patched(&json!({
+                "traffic":{"mode":"proxy","splitTunnel":split},
+                "dns":{"hijack":false}
+            }))
+            .unwrap();
         assert_eq!(proxy.traffic.split_tunnel.as_ref().unwrap().dns_suffixes, ["corp.local"]);
         assert!(proxy.patched(&json!({"traffic":{"mode":"tun"}})).is_err());
         let active = proxy.patched(&json!({"traffic":{"mode":"tun"}, "dns":{"hijack":true}})).unwrap();
@@ -1397,7 +1459,8 @@ mod tests {
     #[test]
     fn truncated_json_keeps_only_complete_top_level_fields() {
         let path = std::env::temp_dir().join(format!("ofvpn-partial-{}.json", std::process::id()));
-        std::fs::write(&path, "\u{feff}{\"theme\":\"dark\",\"sources\":[{\"id\":\"demo\"}],\"isp\":{\"port\":").unwrap();
+        std::fs::write(&path, "\u{feff}{\"theme\":\"dark\",\"sources\":[{\"id\":\"demo\"}],\"isp\":{\"port\":")
+            .unwrap();
         let s = Settings::load(&path);
         assert_eq!(s.theme, "dark");
         assert!(s.source("demo").is_some());
@@ -1411,8 +1474,14 @@ mod tests {
 
     #[test]
     fn damaged_manual_isp_endpoints_do_not_activate_a_default_destination() {
-        for (server, port) in [("", 1080), ("test-host:1234", 1080), ("test host", 1080),
-                               ("test-host", 0), ("test-host", 65536), ("https://test-host", 1080)] {
+        for (server, port) in [
+            ("", 1080),
+            ("test-host:1234", 1080),
+            ("test host", 1080),
+            ("test-host", 0),
+            ("test-host", 65536),
+            ("https://test-host", 1080),
+        ] {
             let s = Settings::from_value(json!({"isp": {"enabled": true, "server": server, "port": port}}));
             assert!(!s.isp.enabled, "{server}:{port}");
         }
@@ -1441,9 +1510,11 @@ mod tests {
 
     #[test]
     fn schedule_patch_preserves_other_fields_and_rejects_signed_times() {
-        let s = Settings::default().patched(&json!({"themeSchedule": {
-            "darkStart": "21:15", "city": "demo-name", "lat": 42.0
-        }})).unwrap();
+        let s = Settings::default()
+            .patched(&json!({"themeSchedule": {
+                "darkStart": "21:15", "city": "demo-name", "lat": 42.0
+            }}))
+            .unwrap();
         let updated = s.patched(&json!({"themeSchedule": {"darkEnd": "08:45", "city": null}})).unwrap();
         assert_eq!(updated.theme_schedule.dark_start, "21:15");
         assert_eq!(updated.theme_schedule.lat, Some(42.0));
@@ -1455,8 +1526,15 @@ mod tests {
 
     #[test]
     fn https_settings_require_a_real_authority() {
-        for url in ["/", "https:test-host", "https:///path", "https://test-host:0",
-                    "https://test-host/a b", "https://test-\nhost", r"https://test-host\path"] {
+        for url in [
+            "/",
+            "https:test-host",
+            "https:///path",
+            "https://test-host:0",
+            "https://test-host/a b",
+            "https://test-\nhost",
+            r"https://test-host\path",
+        ] {
             assert!(normalize_upload_base(url).is_err(), "{url:?}");
             assert!(normalize_probe_url(url).is_err(), "{url:?}");
         }
@@ -1536,7 +1614,11 @@ mod favorite_tests {
 
     #[test]
     fn favorites_survive_settings_round_trip_and_old_files_load_defaults() {
-        let s = Settings { node_sort: "latency".into(), favorite_nodes: vec!["香港 01".into(), "新加坡 02".into()], ..Default::default() };
+        let s = Settings {
+            node_sort: "latency".into(),
+            favorite_nodes: vec!["香港 01".into(), "新加坡 02".into()],
+            ..Default::default()
+        };
         let text = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.node_sort, "latency");
@@ -1544,7 +1626,8 @@ mod favorite_tests {
         let old: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(old.node_sort, "default");
         assert!(old.favorite_nodes.is_empty());
-        let mut broken: Settings = serde_json::from_str(r#"{"nodeSort":"weird","favoriteNodes":["a","a"," "]}"#).unwrap();
+        let mut broken: Settings =
+            serde_json::from_str(r#"{"nodeSort":"weird","favoriteNodes":["a","a"," "]}"#).unwrap();
         broken.normalize();
         assert_eq!(broken.node_sort, "default");
         assert_eq!(broken.favorite_nodes, vec!["a".to_string()]);
@@ -1552,7 +1635,10 @@ mod favorite_tests {
 
     #[test]
     fn stale_favorites_are_dropped_quietly() {
-        let mut s = Settings { favorite_nodes: vec!["keep".into(), "gone".into(), "keep-优选1".into()], ..Default::default() };
+        let mut s = Settings {
+            favorite_nodes: vec!["keep".into(), "gone".into(), "keep-优选1".into()],
+            ..Default::default()
+        };
         let live: std::collections::HashSet<String> = ["keep".to_string(), "other".to_string()].into_iter().collect();
         assert!(s.prune_favorite_nodes(&live));
         assert_eq!(s.favorite_nodes, vec!["keep".to_string()]);

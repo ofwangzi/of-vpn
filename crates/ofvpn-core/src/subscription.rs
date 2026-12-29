@@ -142,9 +142,7 @@ pub struct Fetched {
 }
 
 fn resolve_https_redirect(current: &Url, location: &str) -> Result<Url> {
-    let next = current
-        .join(location.trim())
-        .map_err(|_| Error::Invalid("redirect URL is malformed".into()))?;
+    let next = current.join(location.trim()).map_err(|_| Error::Invalid("redirect URL is malformed".into()))?;
     if next.scheme() != "https" {
         return Err(Error::Invalid("redirect target must use https".into()));
     }
@@ -174,9 +172,8 @@ pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched
             if hop == 5 {
                 return Err(Error::Http("too many redirects".into()));
             }
-            let loc = r
-                .header("location")
-                .ok_or_else(|| Error::Http(format!("server returned HTTP {}", r.status())))?;
+            let loc =
+                r.header("location").ok_or_else(|| Error::Http(format!("server returned HTTP {}", r.status())))?;
             current = resolve_https_redirect(&current, loc)?;
             continue;
         }
@@ -191,10 +188,7 @@ pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched
     let mut raw = Vec::new();
     resp.into_reader().take(MAX_SUB_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_SUB_BYTES {
-        return Err(Error::Invalid(format!(
-            "subscription is larger than {} KB",
-            MAX_SUB_BYTES / 1024
-        )));
+        return Err(Error::Invalid(format!("subscription is larger than {} KB", MAX_SUB_BYTES / 1024)));
     }
     let body = String::from_utf8(raw)
         .map_err(|_| Error::Invalid("subscription is not valid UTF-8 (expected a base64 or plain link list)".into()))?;
@@ -756,10 +750,7 @@ pub fn parse_pin_pub_sha256(pin: &str) -> Result<String> {
 /// 32 raw bytes — see sing-box docs: `openssl dgst -sha256 -binary | openssl enc -base64`).
 pub fn pin_to_certificate_sha256(pin: &str) -> Result<String> {
     let pin = pin.trim();
-    let pin = pin
-        .strip_prefix("sha256:")
-        .or_else(|| pin.strip_prefix("SHA256:"))
-        .unwrap_or(pin);
+    let pin = pin.strip_prefix("sha256:").or_else(|| pin.strip_prefix("SHA256:")).unwrap_or(pin);
     let hexstr: String = pin.chars().filter(|c| !matches!(c, ':' | ' ' | '-' | '\t' | '\r' | '\n')).collect();
     let bytes = hex::decode(&hexstr).map_err(|_| Error::Parse("pinSHA256 is not hex".into()))?;
     if bytes.len() != 32 {
@@ -911,13 +902,7 @@ mod tests {
         )
         .unwrap();
         match &n.kind {
-            NodeKind::Hysteria2 {
-                default_up_mbps,
-                default_down_mbps,
-                server_ports,
-                hop_interval,
-                ..
-            } => {
+            NodeKind::Hysteria2 { default_up_mbps, default_down_mbps, server_ports, hop_interval, .. } => {
                 assert_eq!(*default_up_mbps, Some(50));
                 assert_eq!(*default_down_mbps, Some(200));
                 assert_eq!(server_ports, &vec!["20000:30000".to_string(), "40000:50000".to_string()]);
@@ -957,7 +942,8 @@ mod tests {
         assert!(matches!(&hy_sal.kind, NodeKind::Hysteria2 { obfs_password: Some(p), .. } if p == "demo-obfs"));
 
         // BOM followed by whitespace/newlines before Clash YAML or plain links
-        let clash_bom = "\u{feff}  \nproxies:\n  - { name: demo, type: trojan, server: test-host, port: 443, password: demo-pw }\n";
+        let clash_bom =
+            "\u{feff}  \nproxies:\n  - { name: demo, type: trojan, server: test-host, port: 443, password: demo-pw }\n";
         assert_eq!(detect_format(clash_bom), Format::Clash);
         let (fmt, rep) = parse_any(clash_bom).unwrap();
         assert_eq!(fmt, Format::Clash);

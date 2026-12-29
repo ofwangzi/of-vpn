@@ -14,17 +14,19 @@ use crate::backup;
 use crate::deeplink;
 use crate::nodepin;
 use crate::platform;
-use crate::settings::{write_atomic, CfIp, CfLineMeas, IspSettings, Profile, Settings, SourceMeta, MAX_PROFILES, MAX_PROFILE_NAME, OWN};
+use crate::settings::{
+    write_atomic, CfIp, CfLineMeas, IspSettings, Profile, Settings, SourceMeta, MAX_PROFILES, MAX_PROFILE_NAME, OWN,
+};
 use crate::stats::{Failover, Stats};
+use crate::sysproxy::SysProxy;
+use crate::updater;
 use ofvpn_core::cfip::{self, CfSelection, SpeedtestOptions};
 use ofvpn_core::clash::ClashClient;
 use ofvpn_core::ipc::{self, CoreStatus, Request, Response};
 use ofvpn_core::secrets::{keys, Secret, SecretStore};
 use ofvpn_core::singbox::{generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
-use ofvpn_core::traffic::{Mode, TrafficSettings};
-use crate::sysproxy::SysProxy;
-use crate::updater;
 use ofvpn_core::subscription::{self, Format, ParseReport, UserInfo};
+use ofvpn_core::traffic::{Mode, TrafficSettings};
 use ofvpn_core::user_error::{self, UserError};
 use ofvpn_core::version::CoreVersion;
 use ofvpn_core::{geo, Node};
@@ -404,11 +406,7 @@ struct PendingReloadRetry {
 
 impl PendingReloadRetry {
     fn snapshot(g: &Inner) -> Self {
-        Self {
-            routing: g.settings.routing.clone(),
-            cf_ips: g.settings.cf_ips.clone(),
-            pins: nodepin::usable(&g.pins),
-        }
+        Self { routing: g.settings.routing.clone(), cf_ips: g.settings.cf_ips.clone(), pins: nodepin::usable(&g.pins) }
     }
 }
 
@@ -795,7 +793,8 @@ pub struct Ctl {
 }
 
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
-pub type SubFetcher = Arc<dyn Fn(&Secret, Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> + Send + Sync>;
+pub type SubFetcher =
+    Arc<dyn Fn(&Secret, Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> + Send + Sync>;
 type InstallerLauncher = Arc<dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync>;
 type ExternalUrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 #[cfg(test)]
@@ -936,7 +935,11 @@ impl Ctl {
             backend,
             secrets: Arc::new(secrets),
             paths: Arc::new(paths),
-            pin_resolver: if cfg!(test) { Some(Arc::new(|_: &str| Some(std::net::IpAddr::from([198, 51, 100, 77])))) } else { None },
+            pin_resolver: if cfg!(test) {
+                Some(Arc::new(|_: &str| Some(std::net::IpAddr::from([198, 51, 100, 77]))))
+            } else {
+                None
+            },
             // Tests get "IPv6 works" so the generated configs stay deterministic.
             ipv6_probe: if cfg!(test) { Some(Arc::new(|| true)) } else { None },
             #[cfg(test)]
@@ -1064,7 +1067,10 @@ impl Ctl {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_update_installer_launcher(&mut self, f: impl Fn(&std::path::Path) -> Result<(), String> + Send + Sync + 'static) {
+    pub(crate) fn set_update_installer_launcher(
+        &mut self,
+        f: impl Fn(&std::path::Path) -> Result<(), String> + Send + Sync + 'static,
+    ) {
         self.update_installer_launcher = Some(Arc::new(f));
     }
 
@@ -1135,9 +1141,7 @@ impl Ctl {
                 None
             }
         };
-        via_proxy
-            .and_then(|p| nodepin::DohResolver::proxied(&format!("http://127.0.0.1:{p}")).ok())
-            .unwrap_or_default()
+        via_proxy.and_then(|p| nodepin::DohResolver::proxied(&format!("http://127.0.0.1:{p}")).ok()).unwrap_or_default()
     }
 
     fn store_pins(&self, hosts: &[String], fresh: &BTreeMap<String, std::net::IpAddr>, via: nodepin::PinVia) {
@@ -1208,7 +1212,11 @@ impl Ctl {
                 Ok(())
             }
             "never" => {
-                if refused { Err(nodepin::ALL_UNRESOLVED.into()) } else { Ok(()) }
+                if refused {
+                    Err(nodepin::ALL_UNRESOLVED.into())
+                } else {
+                    Ok(())
+                }
             }
             _ => {
                 if !refused {
@@ -1436,7 +1444,8 @@ impl Ctl {
                 let gg = geo::lookup(&n.name);
                 // Explicit tests measure this exact tag; history is per tag too (originals and
                 // copies are compared side by side, so never mix their readings).
-                let delay_test = g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n.as_ref());
+                let delay_test =
+                    g.node_delays.get(&n.name).filter(|(epoch, node, _)| *epoch == g.gen && node == n.as_ref());
                 let (explicit_ms, probe_reason, fallback_ms) = match delay_test.map(|t| &t.2) {
                     Some(DelayProbe::Ok(ms)) => (Some(*ms), None, None),
                     Some(DelayProbe::GoogleBlocked(fb)) => (None, Some("google".to_string()), Some(*fb)),
@@ -1505,44 +1514,48 @@ impl Ctl {
             })
             .collect();
         let cf_lines = Self::cf_rows(&g, &nodes);
-        let group_status = g.settings.routing.groups.iter().map(|gr| {
-            let pending = g.group_pending.get(&gr.id);
-            let manual = gr.manual_member.clone();
-            let blocked = gr.fail_closed && g.group_available.get(&gr.id).is_some_and(Vec::is_empty);
-            // An auto group's real member is only known from the core (urltest); guessing the
-            // first member would show a line the tunnel is not using.
-            let first_if_fallback = (gr.kind == ofvpn_core::rules::GroupKind::Fallback)
-                .then(|| {
-                    g.group_available
-                        .get(&gr.id)
-                        .and_then(|v| v.first())
-                        .cloned()
-                        .or_else(|| gr.members.first().cloned())
-                })
-                .flatten();
-            let current = manual.clone()
-                .or_else(|| g.group_current.get(&gr.id).cloned())
-                .or(first_if_fallback);
-            let state = if blocked {
-                "blocked"
-            } else if pending.is_some() {
-                "pending"
-            } else if manual.is_some() {
-                "manual"
-            } else if g.group_dead.contains(&gr.id) {
-                "dead"
-            } else {
-                "ok"
-            };
-            UiGroupStatus {
-                id: gr.id.clone(),
-                current: if blocked { None } else { current },
-                state: state.into(),
-                pending_to: pending.map(|p| p.to.clone()),
-                from_ip: pending.and_then(|p| p.from_ip.clone()),
-                to_ip: pending.and_then(|p| p.to_ip.clone()),
-            }
-        }).collect();
+        let group_status = g
+            .settings
+            .routing
+            .groups
+            .iter()
+            .map(|gr| {
+                let pending = g.group_pending.get(&gr.id);
+                let manual = gr.manual_member.clone();
+                let blocked = gr.fail_closed && g.group_available.get(&gr.id).is_some_and(Vec::is_empty);
+                // An auto group's real member is only known from the core (urltest); guessing the
+                // first member would show a line the tunnel is not using.
+                let first_if_fallback = (gr.kind == ofvpn_core::rules::GroupKind::Fallback)
+                    .then(|| {
+                        g.group_available
+                            .get(&gr.id)
+                            .and_then(|v| v.first())
+                            .cloned()
+                            .or_else(|| gr.members.first().cloned())
+                    })
+                    .flatten();
+                let current = manual.clone().or_else(|| g.group_current.get(&gr.id).cloned()).or(first_if_fallback);
+                let state = if blocked {
+                    "blocked"
+                } else if pending.is_some() {
+                    "pending"
+                } else if manual.is_some() {
+                    "manual"
+                } else if g.group_dead.contains(&gr.id) {
+                    "dead"
+                } else {
+                    "ok"
+                };
+                UiGroupStatus {
+                    id: gr.id.clone(),
+                    current: if blocked { None } else { current },
+                    state: state.into(),
+                    pending_to: pending.map(|p| p.to.clone()),
+                    from_ip: pending.and_then(|p| p.from_ip.clone()),
+                    to_ip: pending.and_then(|p| p.to_ip.clone()),
+                }
+            })
+            .collect();
         let mut settings = serde_json::to_value(&g.settings).unwrap_or(Value::Null);
         if let Some(o) = settings.as_object_mut() {
             for k in ["sources", "cfIps", "prevCfIps", "cfLines", "isp", "clipboardSeen", "profiles"] {
@@ -1590,22 +1603,31 @@ impl Ctl {
             },
             cf_lines,
             group_status,
-            cages: g.settings.cages.iter().map(|c| {
-                let rt = g.cage_runtime.get(&c.id);
-                let tel = g.cage_telemetry.get(&c.id);
-                UiCage {
-                    id: c.id.clone(),
-                    port: g.settings.cage_ports.get(&c.id).copied(),
-                    state: rt.map(|r| r.state.as_str()).filter(|s| !s.is_empty()).unwrap_or(cages::STATE_BLOCKED).to_owned(),
-                    reason_code: rt.map(|r| r.reason_code.clone()).unwrap_or_default(),
-                    exit_ip: rt.and_then(|r| r.exit_ip.clone()),
-                    pinned_ip: c.pinned_ip.map(|p| p.to_string()),
-                    egress: rt.and_then(|r| r.egress.clone()),
-                    checked_at: rt.and_then(|r| r.checked_at),
-                    observed_hosts: tel.map_or(0, |t| t.hosts.len()),
-                    unknown_hosts: tel.map_or(0, cages::CageTelemetryStore::unacked_unknown_count),
-                }
-            }).collect(),
+            cages: g
+                .settings
+                .cages
+                .iter()
+                .map(|c| {
+                    let rt = g.cage_runtime.get(&c.id);
+                    let tel = g.cage_telemetry.get(&c.id);
+                    UiCage {
+                        id: c.id.clone(),
+                        port: g.settings.cage_ports.get(&c.id).copied(),
+                        state: rt
+                            .map(|r| r.state.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(cages::STATE_BLOCKED)
+                            .to_owned(),
+                        reason_code: rt.map(|r| r.reason_code.clone()).unwrap_or_default(),
+                        exit_ip: rt.and_then(|r| r.exit_ip.clone()),
+                        pinned_ip: c.pinned_ip.map(|p| p.to_string()),
+                        egress: rt.and_then(|r| r.egress.clone()),
+                        checked_at: rt.and_then(|r| r.checked_at),
+                        observed_hosts: tel.map_or(0, |t| t.hosts.len()),
+                        unknown_hosts: tel.map_or(0, cages::CageTelemetryStore::unacked_unknown_count),
+                    }
+                })
+                .collect(),
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
             dns_fallback_offer: g.dns_fallback_offer.clone(),
             update: g.update.clone(),
@@ -1634,13 +1656,7 @@ impl Ctl {
         let mut out: Vec<UiConn> = list
             .iter()
             .map(|c| {
-                let process = c
-                    .metadata
-                    .process_path
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
+                let process = c.metadata.process_path.rsplit(['\\', '/']).next().unwrap_or_default().to_string();
                 let host = c.host().to_string();
                 let cage_id = ofvpn_core::intel::cage_from_chains(&c.chains);
                 let intel = ofvpn_core::intel::classify(&host);
@@ -1654,7 +1670,11 @@ impl Ctl {
                     process_path: c.metadata.process_path.clone(),
                     // chains: [proxy, auto, node] — show the node first, the way the UI reads
                     chain: c.chains.iter().rev().cloned().collect::<Vec<_>>().join(" → "),
-                    rule: if c.rule_payload.is_empty() { c.rule.clone() } else { format!("{}:{}", c.rule, c.rule_payload) },
+                    rule: if c.rule_payload.is_empty() {
+                        c.rule.clone()
+                    } else {
+                        format!("{}:{}", c.rule, c.rule_payload)
+                    },
                     up: c.upload,
                     down: c.download,
                     age: c.age_secs(now),
@@ -1682,11 +1702,9 @@ impl Ctl {
     /// tunnel is up: the interesting part is usually why it is down.
     pub fn logs(&self, lines: usize) -> Result<UiLog, UserError> {
         match self.backend.call(&Request::Logs { lines }) {
-            Ok(Response::Logs { lines, path, truncated }) => Ok(UiLog {
-                lines: lines.into_iter().map(|l| redact_diagnostic_text(&l)).collect(),
-                path,
-                truncated,
-            }),
+            Ok(Response::Logs { lines, path, truncated }) => {
+                Ok(UiLog { lines: lines.into_iter().map(|l| redact_diagnostic_text(&l)).collect(), path, truncated })
+            }
             Ok(Response::Error { message }) => Err(ue(&message)),
             Ok(_) => Err(code("SERVICE_BAD_ANSWER", "unexpected answer for logs")),
             Err(e) => Err(ue(&e)),
@@ -1823,10 +1841,7 @@ impl Ctl {
                 Err(ofvpn_core::error::Error::Http(msg)) if msg.starts_with("server returned HTTP ") => {
                     Err(ue_sub(&msg))
                 }
-                Err(e) => Err(code(
-                    "SUB_PROXY_UNAVAILABLE",
-                    format!("subscription fetch via proxy failed: {e}"),
-                )),
+                Err(e) => Err(code("SUB_PROXY_UNAVAILABLE", format!("subscription fetch via proxy failed: {e}"))),
             };
         }
         self.run_sub_fetch(&Secret::new(u), None).map_err(|e| ue_sub(&e.to_string()))
@@ -1893,6 +1908,19 @@ impl Ctl {
         own: bool,
         name: Option<String>,
         migrate_rules: bool,
+    ) -> Result<Preview, UserError> {
+        self.import_with_locale(input, own, name, migrate_rules, None)
+    }
+
+    /// Same as import_with_options; locale is the UI language at import time and decides the
+    /// language of notes written on newly migrated rules. Existing stored notes are not changed.
+    pub fn import_with_locale(
+        &self,
+        input: &str,
+        own: bool,
+        name: Option<String>,
+        migrate_rules: bool,
+        locale: Option<&str>,
     ) -> Result<Preview, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         if input.len() > MAX_IMPORT {
@@ -2008,19 +2036,19 @@ impl Ctl {
                     };
                     (kind_disc(k), norm_v)
                 };
-                let mut existing_keys: HashSet<(u8, String)> = g
-                    .settings
-                    .routing
-                    .rules
-                    .iter()
-                    .map(|rule| key_of(rule.kind, &rule.value))
-                    .collect();
+                let mut existing_keys: HashSet<(u8, String)> =
+                    g.settings.routing.rules.iter().map(|rule| key_of(rule.kind, &rule.value)).collect();
                 let mut existing_ids: HashSet<String> =
                     g.settings.routing.rules.iter().map(|rule| rule.id.clone()).collect();
                 let mut migrated = 0usize;
                 let mut deduped = 0usize;
                 let mut truncated = 0usize;
-                let note = format!("导入自 {sub_name}");
+                let english = match locale {
+                    Some("en") => true,
+                    Some("zh-CN") => false,
+                    _ => g.settings.language == "en",
+                };
+                let note = if english { format!("Imported from {sub_name}") } else { format!("导入自 {sub_name}") };
                 let mut candidate_routing = g.settings.routing.clone();
                 for ir in imported_rules {
                     let key = key_of(ir.kind, &ir.value);
@@ -2034,10 +2062,7 @@ impl Ctl {
                     }
                     let group = if ir.action == ofvpn_core::rules::RuleAction::Proxy {
                         ir.target.as_deref().and_then(|target| {
-                            exact_groups
-                                .get(target)
-                                .or_else(|| lower_groups.get(&target.to_ascii_lowercase()))
-                                .cloned()
+                            exact_groups.get(target).or_else(|| lower_groups.get(&target.to_ascii_lowercase())).cloned()
                         })
                     } else {
                         None
@@ -2335,7 +2360,9 @@ impl Ctl {
                 g.parsed.values().flatten().map(|n| n.name.clone()).collect();
             g.delays.retain(|k, _| live.contains(k));
             let available = Self::expanded_nodes(&g);
-            if !available.is_empty() && g.settings.selected.as_ref().is_some_and(|id| !available.iter().any(|n| &n.name == id)) {
+            if !available.is_empty()
+                && g.settings.selected.as_ref().is_some_and(|id| !available.iter().any(|n| &n.name == id))
+            {
                 g.settings.selected = None;
             }
             // 节点池变更可能令策略组待确认切换失效，立即作废避免 reapply 窗口期误点击。
@@ -2511,8 +2538,8 @@ impl Ctl {
                 }
             }
         }
-        let reapply =
-            old.core_version != new.core_version || old.cf_mode != new.cf_mode
+        let reapply = old.core_version != new.core_version
+            || old.cf_mode != new.cf_mode
             || old.cf_names != new.cf_names
             || old.routing != new.routing
             || old.traffic != new.traffic
@@ -2649,11 +2676,7 @@ impl Ctl {
     }
 
     /// 判断节点是否符合当前链式代理的前置入口约束（不与出口节点重合且属于允许的入口来源范围）。
-    fn node_in_isp_entry(
-        isp: &IspSettings,
-        node: &Node,
-        source_ids: &HashMap<String, String>,
-    ) -> bool {
+    fn node_in_isp_entry(isp: &IspSettings, node: &Node, source_ids: &HashMap<String, String>) -> bool {
         if !isp.enabled {
             return true;
         }
@@ -2685,24 +2708,19 @@ impl Ctl {
         }
         isp.exit_node = isp.exit_node.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         isp.entry_group = isp.entry_group.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        isp.entry_sources = isp
-            .entry_sources
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        isp.entry_sources =
+            isp.entry_sources.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
         if isp.enabled {
             let g = self.lock();
             if isp.exit_kind == "server" {
-                if !["socks", "http"].contains(&isp.protocol.as_str()) || isp.server.trim().is_empty() || isp.port == 0 {
+                if !["socks", "http"].contains(&isp.protocol.as_str()) || isp.server.trim().is_empty() || isp.port == 0
+                {
                     return Err(code("ISP_INPUT", "isp input"));
                 }
             } else {
-                let exit_tag = isp
-                    .exit_node
-                    .as_deref()
-                    .ok_or_else(|| code("ISP_EXIT_NODE_MISSING", "missing exit node"))?;
+                let exit_tag =
+                    isp.exit_node.as_deref().ok_or_else(|| code("ISP_EXIT_NODE_MISSING", "missing exit node"))?;
                 let nodes = Self::expanded_nodes(&g);
                 if !nodes.iter().any(|n| n.name == exit_tag) {
                     return Err(logged(UserError {
@@ -2724,10 +2742,8 @@ impl Ctl {
                     }
                 }
                 "sources" => {
-                    let valid_src = isp
-                        .entry_sources
-                        .iter()
-                        .any(|id| g.settings.sources.iter().any(|m| m.enabled && m.id == *id));
+                    let valid_src =
+                        isp.entry_sources.iter().any(|id| g.settings.sources.iter().any(|m| m.enabled && m.id == *id));
                     if !valid_src {
                         return Err(code("ISP_SCOPE_NO_SOURCES", "no enabled entry source for scope=sources"));
                     }
@@ -2762,15 +2778,15 @@ impl Ctl {
                 if let Some(sel) = g.settings.selected.clone() {
                     let (_, source_ids) = Self::all_nodes_with_source(&g);
                     let nodes = Self::expanded_nodes(&g);
-                    let core = CoreVersion::parse(&g.settings.core_version)
-                        .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
-                    let still_valid = nodes
-                        .iter()
-                        .find(|n| n.name == sel)
-                        .is_some_and(|n| {
-                            Self::node_skip_reason(&g, n, &core).is_none()
-                                && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
-                        });
+                    let core = CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion {
+                        major: 1,
+                        minor: 14,
+                        patch: 7,
+                    });
+                    let still_valid = nodes.iter().find(|n| n.name == sel).is_some_and(|n| {
+                        Self::node_skip_reason(&g, n, &core).is_none()
+                            && Self::node_in_isp_entry(&g.settings.isp, n, &source_ids)
+                    });
                     if !still_valid {
                         let has_auto = nodes.iter().any(|n| {
                             !n.is_insecure()
@@ -2870,7 +2886,11 @@ impl Ctl {
     /// Secrets (subscription URLs, pasted link lists, upload key, ISP password) are included only
     /// when asked. They are then in clear text: DPAPI would tie the file to this Windows account on
     /// this machine, which defeats the point of a backup that can be restored on another PC.
-    pub fn export_backup(&self, with_secrets: bool, passphrase: Option<&str>) -> Result<backup::ExportReport, UserError> {
+    pub fn export_backup(
+        &self,
+        with_secrets: bool,
+        passphrase: Option<&str>,
+    ) -> Result<backup::ExportReport, UserError> {
         let passphrase = if with_secrets {
             let p = passphrase.unwrap_or("");
             if let Err(e) = backup::validate_passphrase(p) {
@@ -2897,17 +2917,25 @@ impl Ctl {
             for m in &settings.sources {
                 // an inline source *is* its body: without it there is nothing to restore
                 if m.origin == "inline" {
-                    if let Some(b) = self.secrets.big.get(&key_body(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
+                    if let Some(b) =
+                        self.secrets.big.get(&key_body(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
+                    {
                         secrets.bodies.insert(m.id.clone(), b.expose().to_string());
                     }
-                } else if let Some(u) = self.secrets.small.get(&key_url(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
+                } else if let Some(u) =
+                    self.secrets.small.get(&key_url(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
+                {
                     secrets.urls.insert(m.id.clone(), u.expose().to_string());
                 }
             }
-            if let Some(k) = self.secrets.small.get(keys::UPLOAD_KEY).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
+            if let Some(k) =
+                self.secrets.small.get(keys::UPLOAD_KEY).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
+            {
                 secrets.upload_key = Some(k.expose().to_string());
             }
-            if let Some(p) = self.secrets.small.get(keys::ISP_PASSWORD).map_err(|e| code("BACKUP_WRITE", e.to_string()))? {
+            if let Some(p) =
+                self.secrets.small.get(keys::ISP_PASSWORD).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
+            {
                 secrets.isp_password = Some(p.expose().to_string());
             }
         }
@@ -2930,7 +2958,11 @@ impl Ctl {
             path = dir.join(format!("{base}-{n}.json"));
         }
         write_atomic(&path, text.as_bytes()).map_err(|e| code("BACKUP_WRITE", e.to_string()))?;
-        log::info!("backup written to {} ({} bytes, secrets: {has_secrets}, encrypted: {encrypted})", path.display(), text.len());
+        log::info!(
+            "backup written to {} ({} bytes, secrets: {has_secrets}, encrypted: {encrypted})",
+            path.display(),
+            text.len()
+        );
         Ok(backup::ExportReport {
             path: path.to_string_lossy().into_owned(),
             bytes: text.len() as u64,
@@ -2950,36 +2982,57 @@ impl Ctl {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let _connection = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
         let b = backup::Backup::parse_with_passphrase(text, passphrase).map_err(|err| match err {
-            backup::BackupParseError::PassphraseRequired => code("BACKUP_PASSPHRASE_REQUIRED", "encrypted backup requires passphrase"),
-            backup::BackupParseError::WrongPassphrase => code("BACKUP_WRONG_PASSPHRASE", "backup AEAD decryption failed"),
+            backup::BackupParseError::PassphraseRequired => {
+                code("BACKUP_PASSPHRASE_REQUIRED", "encrypted backup requires passphrase")
+            }
+            backup::BackupParseError::WrongPassphrase => {
+                code("BACKUP_WRONG_PASSPHRASE", "backup AEAD decryption failed")
+            }
             backup::BackupParseError::Invalid(e) => UserError { code: "BACKUP_INVALID", msg: e.clone(), detail: e },
         })?;
         let previous = self.lock().settings.clone();
-        let mut report = backup::ImportReport { sources: b.settings.sources.len(), profiles: b.settings.profiles.len(), ..Default::default() };
+        let mut report = backup::ImportReport {
+            sources: b.settings.sources.len(),
+            profiles: b.settings.profiles.len(),
+            ..Default::default()
+        };
         let ids: BTreeSet<String> = previous.sources.iter().chain(&b.settings.sources).map(|m| m.id.clone()).collect();
         let mut changes = Vec::new();
         // Snapshot every value before touching any store. Missing values are explicit deletes:
         // a secret-less restore must never resurrect a source's old URL or cached inline body.
         for id in ids {
             changes.push(SecretChange {
-                big: false, key: key_url(&id),
+                big: false,
+                key: key_url(&id),
                 before: self.secrets.small.get(&key_url(&id)).map_err(|e| ue(&e.to_string()))?,
                 after: b.secrets.urls.get(&id).cloned().map(Secret::new),
             });
             changes.push(SecretChange {
-                big: true, key: key_body(&id),
+                big: true,
+                key: key_body(&id),
                 before: self.secrets.big.get(&key_body(&id)).map_err(|e| ue(&e.to_string()))?,
                 after: b.secrets.bodies.get(&id).cloned().map(Secret::new),
             });
         }
         for (key, value) in [(keys::UPLOAD_KEY, &b.secrets.upload_key), (keys::ISP_PASSWORD, &b.secrets.isp_password)] {
-            changes.push(SecretChange { big: false, key: key.into(), before: self.secrets.small.get(key).map_err(|e| ue(&e.to_string()))?, after: value.clone().map(Secret::new) });
+            changes.push(SecretChange {
+                big: false,
+                key: key.into(),
+                before: self.secrets.small.get(key).map_err(|e| ue(&e.to_string()))?,
+                after: value.clone().map(Secret::new),
+            });
         }
-        report.restored_secrets = b.secrets.urls.len() + b.secrets.bodies.len()
-            + usize::from(b.secrets.upload_key.is_some()) + usize::from(b.secrets.isp_password.is_some());
+        report.restored_secrets = b.secrets.urls.len()
+            + b.secrets.bodies.len()
+            + usize::from(b.secrets.upload_key.is_some())
+            + usize::from(b.secrets.isp_password.is_some());
         let mut s = b.settings;
         for m in s.sources.iter_mut() {
-            let restored = if m.origin == "inline" { b.secrets.bodies.contains_key(&m.id) } else { b.secrets.urls.contains_key(&m.id) };
+            let restored = if m.origin == "inline" {
+                b.secrets.bodies.contains_key(&m.id)
+            } else {
+                b.secrets.urls.contains_key(&m.id)
+            };
             if !restored {
                 m.enabled = false;
                 m.last_error = Some("这个备份里没有它的订阅链接，重新填写后再打开".into());
@@ -3021,7 +3074,13 @@ impl Ctl {
         // immediately instead of after a manual refresh
         self.load_cached();
         self.after_sources_changed();
-        log::info!("backup restored: {} sources, {} profiles, {} secrets, {} without url", report.sources, report.profiles, report.restored_secrets, report.missing_urls);
+        log::info!(
+            "backup restored: {} sources, {} profiles, {} secrets, {} without url",
+            report.sources,
+            report.profiles,
+            report.restored_secrets,
+            report.missing_urls
+        );
         Ok(report)
     }
 
@@ -3038,7 +3097,12 @@ impl Ctl {
             + usize::from(autostart.is_some_and(|v| platform::set_autostart(v).is_err()));
         UserError {
             code: "BACKUP_WRITE",
-            msg: if failed == 0 { "备份没有恢复，已保留原来的设置和密钥" } else { "恢复失败，部分设置或密钥未能还原，请保留备份文件并重试" }.into(),
+            msg: if failed == 0 {
+                "备份没有恢复，已保留原来的设置和密钥"
+            } else {
+                "恢复失败，部分设置或密钥未能还原，请保留备份文件并重试"
+            }
+            .into(),
             detail: format!("{detail}; rollback failures: {failed}"),
         }
     }
@@ -3226,12 +3290,15 @@ impl Ctl {
         o.real_ip_domains.clone_from(&dns.real_ip_domains);
         o.dns_hijack = dns.hijack;
         // Unpinned names are skipped by the generator; with nothing left, say why (no CN fallback).
-        let unpinned = |n: &Node| n.server.parse::<std::net::IpAddr>().is_err() && !o.pinned_ips.contains_key(&n.server.to_ascii_lowercase());
+        let unpinned = |n: &Node| {
+            n.server.parse::<std::net::IpAddr>().is_err() && !o.pinned_ips.contains_key(&n.server.to_ascii_lowercase())
+        };
         if !all.is_empty() && all.iter().all(unpinned) {
             return Err(nodepin::ALL_UNRESOLVED.into());
         }
         // 严格出口笼：端口在这里定下来并写回设置，热重载 / 重启后保持不变。
-        let taken: Vec<u16> = listen.rsplit(':').next().and_then(|p| p.parse().ok()).into_iter().chain(o.mixed_port).collect();
+        let taken: Vec<u16> =
+            listen.rsplit(':').next().and_then(|p| p.parse().ok()).into_iter().chain(o.mixed_port).collect();
         let assigned = cages::assign(&settings, &taken)?;
         if let Some(assigned) = &assigned {
             o.cages = assigned.instances.clone();
@@ -3250,18 +3317,22 @@ impl Ctl {
         }
         // The controller port is ephemeral and the main selector's choice can be changed
         // through Clash. Everything else still has to match the running config exactly.
-        let primary_selector = gen.config["outbounds"].as_array().and_then(|outbounds| {
-            outbounds.iter().position(|o| o["type"] == "selector" && o["tag"] == TAG_PROXY)
-        }).ok_or("missing primary selector")?;
+        let primary_selector = gen.config["outbounds"]
+            .as_array()
+            .and_then(|outbounds| outbounds.iter().position(|o| o["type"] == "selector" && o["tag"] == TAG_PROXY))
+            .ok_or("missing primary selector")?;
         let addr = gen.config["experimental"]["clash_api"]["external_controller"].take();
         let default = gen.config["outbounds"][primary_selector]["default"].take();
         let mut digest = Sha256::new();
         digest.update([u8::from(o.allow_lan)]);
         digest.update(serde_json::to_vec(&gen.config).map_err(|e| e.to_string())?);
         // Pinning the first fallback member can leave JSON unchanged but pauses its watchdog.
-        let watchdog_pins: Vec<_> = settings.routing.groups.iter().filter_map(|group| {
-            Some((group.id.as_str(), group.manual_member.as_deref()?))
-        }).collect();
+        let watchdog_pins: Vec<_> = settings
+            .routing
+            .groups
+            .iter()
+            .filter_map(|group| Some((group.id.as_str(), group.manual_member.as_deref()?)))
+            .collect();
         for pin in &watchdog_pins {
             digest.update(serde_json::to_vec(pin).map_err(|e| e.to_string())?);
         }
@@ -3270,7 +3341,15 @@ impl Ctl {
         let bound_cages: Vec<String> =
             settings.cages.iter().filter(|c| c.enabled && c.process_bound).map(|c| c.id.clone()).collect();
         digest.update(serde_json::to_vec(&bound_cages).map_err(|e| e.to_string())?);
-        let reload_safety = reload::ReloadSafety::capture(&gen.config, &optimized, &cf_ranges, o.allow_lan, &watchdog_pins, &bound_cages).ok();
+        let reload_safety = reload::ReloadSafety::capture(
+            &gen.config,
+            &optimized,
+            &cf_ranges,
+            o.allow_lan,
+            &watchdog_pins,
+            &bound_cages,
+        )
+        .ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
         Ok(BuiltConfig {
@@ -3372,8 +3451,8 @@ impl Ctl {
                 log::info!("autostart connect skipped: no previously connected line recorded");
                 return Ok(());
             };
-            let core = CoreVersion::parse(&g.settings.core_version)
-                .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
+            let core =
+                CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 7 });
             let (_, source_ids) = Self::all_nodes_with_source(&g);
             let nodes = Self::expanded_nodes(&g);
             let usable = nodes.iter().find(|n| n.name == last).is_some_and(|n| {
@@ -3540,8 +3619,11 @@ impl Ctl {
             // The loopback proxy port must be free — unless it is held by our own running core with
             // the same port (reapply while connected).
             if traffic.mode.system_proxy() {
-                let ours =
-                    self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy() && a.proxy_port == traffic.proxy_port);
+                let ours = self
+                    .lock()
+                    .applied
+                    .as_ref()
+                    .is_some_and(|a| a.mode.system_proxy() && a.proxy_port == traffic.proxy_port);
                 if !ours && std::net::TcpListener::bind(("127.0.0.1", traffic.proxy_port)).is_err() {
                     return Err(format!("proxy port in use: {}", traffic.proxy_port));
                 }
@@ -3756,8 +3838,8 @@ impl Ctl {
             }
             Self::configured_primary(&g, built, true)?
         };
-        let changed = self.backend.select_primary_if_needed(&clash, &target)
-            .map_err(|e| format!("primary selector: {e}"))?;
+        let changed =
+            self.backend.select_primary_if_needed(&clash, &target).map_err(|e| format!("primary selector: {e}"))?;
         let settings = {
             let mut g = self.lock();
             if g.gen != epoch || g.conn != "on" {
@@ -3803,7 +3885,8 @@ impl Ctl {
             // A metadata-only update should not retune a manual line's valid optimized IP.
             let optimized = format!("{default}-优选");
             if let Some(last) = g.settings.last_connected_line.as_deref().filter(|last| {
-                (*last == default || last.strip_prefix(&optimized).is_some_and(|i| i.parse::<u8>().is_ok())) && allowed(last)
+                (*last == default || last.strip_prefix(&optimized).is_some_and(|i| i.parse::<u8>().is_ok()))
+                    && allowed(last)
             }) {
                 return Ok(last.to_owned());
             }
@@ -3817,7 +3900,9 @@ impl Ctl {
     fn spawn_tunnel_repin(&self, gen: u64) {
         let need = {
             let g = self.lock();
-            g.pins.values().any(|p| p.via == nodepin::PinVia::Domestic || now_s().saturating_sub(p.at) >= nodepin::REFRESH_AFTER)
+            g.pins
+                .values()
+                .any(|p| p.via == nodepin::PinVia::Domestic || now_s().saturating_sub(p.at) >= nodepin::REFRESH_AFTER)
         };
         if !need {
             return;
@@ -3885,8 +3970,7 @@ impl Ctl {
                         }
                         let inner = user_error::classify_core(&error.detail);
                         log::warn!("reapply {}: {}", inner.code, inner.detail);
-                        let desc = (inner.code != "UNKNOWN" && inner.msg != error.msg)
-                            .then_some(inner.msg);
+                        let desc = (inner.code != "UNKNOWN" && inner.msg != error.msg).then_some(inner.msg);
                         me.toast(&error.msg, desc, "warn");
                     }
                     Err(_) => {
@@ -3906,7 +3990,10 @@ impl Ctl {
             if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || g.protection_lost || g.proxy_drift {
                 return false;
             }
-            let compatible = g.applied_reload_safety.as_ref().zip(built.reload_safety.as_ref())
+            let compatible = g
+                .applied_reload_safety
+                .as_ref()
+                .zip(built.reload_safety.as_ref())
                 .is_some_and(|(current, next)| current.may_wait_for_idle(next));
             if !compatible {
                 return false;
@@ -3959,7 +4046,8 @@ impl Ctl {
             }
             Err(_) => {
                 let mut g = self.lock();
-                if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.pending_reload || g.reapply_worker {
+                if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.pending_reload || g.reapply_worker
+                {
                     return;
                 }
                 g.deferred_reload_probe_errs = g.deferred_reload_probe_errs.saturating_add(1);
@@ -4023,7 +4111,10 @@ impl Ctl {
             let mut g = self.lock();
             if g.gen == epoch && g.conn != "off" {
                 g.conn_stage.clear();
-                g.pending_reload = g.pending_reload && old_running && g.applied_reload_safety.is_some() && g.reapply_pending.is_none()
+                g.pending_reload = g.pending_reload
+                    && old_running
+                    && g.applied_reload_safety.is_some()
+                    && g.reapply_pending.is_none()
                     && retry.is_some_and(|retry| retry == PendingReloadRetry::snapshot(&g));
                 if !old_running {
                     g.conn = "down".into();
@@ -4083,7 +4174,11 @@ impl Ctl {
                 g.applied = applied;
             }
             drop(g);
-            self.toast("没能确认连接已断开", Some("后台服务未确认停止，系统代理仍保留。请重试断开，或修复服务后再试。".into()), "bad");
+            self.toast(
+                "没能确认连接已断开",
+                Some("后台服务未确认停止，系统代理仍保留。请重试断开，或修复服务后再试。".into()),
+                "bad",
+            );
         }
         self.save_stats();
         self.emit();
@@ -4246,9 +4341,13 @@ impl Ctl {
             if id.is_none() {
                 let nodes = Self::all_nodes(&g);
                 let has_own = nodes.iter().any(Node::is_own);
-                let core = CoreVersion::parse(&g.settings.core_version).ok_or_else(|| code("CANNOT_CHANGE", "invalid core version"))?;
-                let eligible = nodes.iter().any(|n| !n.is_insecure() && Self::node_skip_reason(&g, n, &core).is_none()
-                    && (n.is_own() || !has_own || g.settings.source(&n.source).is_some_and(|m| m.in_auto)));
+                let core = CoreVersion::parse(&g.settings.core_version)
+                    .ok_or_else(|| code("CANNOT_CHANGE", "invalid core version"))?;
+                let eligible = nodes.iter().any(|n| {
+                    !n.is_insecure()
+                        && Self::node_skip_reason(&g, n, &core).is_none()
+                        && (n.is_own() || !has_own || g.settings.source(&n.source).is_some_and(|m| m.in_auto))
+                });
                 if !eligible {
                     return Err(code("NO_AUTO_LINES", "no node is eligible for automatic selection"));
                 }
@@ -4334,7 +4433,10 @@ impl Ctl {
                                     Ok(ms) if ms > 0 => Some(true),
                                     Ok(_) => Some(false),
                                     Err(ofvpn_core::error::Error::Http(ref msg))
-                                        if msg == "clash api HTTP 504" && clash.alive() => Some(false),
+                                        if msg == "clash api HTTP 504" && clash.alive() =>
+                                    {
+                                        Some(false)
+                                    }
                                     Err(_) => None,
                                 }
                             };
@@ -4585,9 +4687,10 @@ impl Ctl {
                         return;
                     }
                     // Let a line switch settle and take the latest request at the end of the window.
-                    let (mut g, _) = me.exit_ip_wake.wait_timeout_while(
-                        g, Duration::from_secs(1), |state| state.exit_ip_pending.is_some(),
-                    ).unwrap_or_else(|p| p.into_inner());
+                    let (mut g, _) = me
+                        .exit_ip_wake
+                        .wait_timeout_while(g, Duration::from_secs(1), |state| state.exit_ip_pending.is_some())
+                        .unwrap_or_else(|p| p.into_inner());
                     let Some(gen) = g.exit_ip_pending.take() else { continue };
                     if g.gen != gen || !matches!(g.conn.as_str(), "on" | "down") || !g.conn_stage.is_empty() {
                         continue;
@@ -4596,7 +4699,9 @@ impl Ctl {
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     me.refresh_exit_ip(gen, active, selected);
-                })).is_err() {
+                }))
+                .is_err()
+                {
                     log::error!("exit ip worker panicked; resetting worker state");
                     return;
                 }
@@ -4606,8 +4711,12 @@ impl Ctl {
 
     fn refresh_exit_ip(&self, gen: u64, active: Option<String>, selected: Option<String>) {
         let current = |g: &Inner| {
-            g.gen == gen && matches!(g.conn.as_str(), "on" | "down") && g.conn_stage.is_empty()
-                && g.exit_ip_pending.is_none() && g.active == active && g.settings.selected == selected
+            g.gen == gen
+                && matches!(g.conn.as_str(), "on" | "down")
+                && g.conn_stage.is_empty()
+                && g.exit_ip_pending.is_none()
+                && g.active == active
+                && g.settings.selected == selected
         };
         let agent = self.exit_agent();
         for attempt in 0..3 {
@@ -4615,8 +4724,10 @@ impl Ctl {
             let g = if attempt == 0 {
                 g
             } else {
-                self.exit_ip_wake.wait_timeout_while(g, Duration::from_secs(4), |g| current(g))
-                    .unwrap_or_else(|p| p.into_inner()).0
+                self.exit_ip_wake
+                    .wait_timeout_while(g, Duration::from_secs(4), |g| current(g))
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0
             };
             if !current(&g) {
                 return;
@@ -4649,22 +4760,23 @@ impl Ctl {
     // ── speed test ──
 
     fn node_test_targets(g: &Inner) -> Vec<Node> {
-        let core = CoreVersion::parse(&g.settings.core_version)
-            .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        let core =
+            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
         let cf_ips: Vec<Ipv4Addr> = g.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
         let all = cfip::expand(&Self::all_nodes(g), &g.settings.cf_selection(), &cf_ips);
         all.into_iter().filter(|n| Self::node_skip_reason(g, n, &core).is_none()).collect()
     }
 
     fn node_test_current(g: &Inner, epoch: u64, clash: &Arc<ClashClient>, cancel: &Arc<AtomicBool>) -> bool {
-        g.gen == epoch && matches!(g.conn.as_str(), "on" | "down")
+        g.gen == epoch
+            && matches!(g.conn.as_str(), "on" | "down")
             && g.clash.as_ref().is_some_and(|c| Arc::ptr_eq(c, clash))
             && g.test_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, cancel))
     }
 
     fn node_still_eligible(g: &Inner, node: &Node) -> bool {
-        let core = CoreVersion::parse(&g.settings.core_version)
-            .unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        let core =
+            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
         if Self::node_skip_reason(g, node, &core).is_some() {
             return false;
         }
@@ -4713,11 +4825,14 @@ impl Ctl {
             if nodes.is_empty() {
                 return Err(code("NO_USABLE_LINES", "no eligible node to test"));
             }
-            g.node_test = Some(NodeTestProgress { pending: nodes.iter().map(|n| n.name.clone()).collect(), done: 0, total: nodes.len() });
+            g.node_test = Some(NodeTestProgress {
+                pending: nodes.iter().map(|n| n.name.clone()).collect(),
+                done: 0,
+                total: nodes.len(),
+            });
             g.test_cancel = Some(cancel.clone());
-            let fallback = crate::settings::normalize_probe_url(&g.settings.node_test_fallback)
-                .ok()
-                .filter(|u| !u.is_empty());
+            let fallback =
+                crate::settings::normalize_probe_url(&g.settings.node_test_fallback).ok().filter(|u| !u.is_empty());
             (g.clash.clone().unwrap(), nodes, g.gen, g.sources_rev, fallback)
         };
         self.emit();
@@ -4734,7 +4849,10 @@ impl Ctl {
                     let (me, clash, cancel, failed, api_failed, stale, fallback, queue, last_emit) =
                         (&me, &clash, &cancel, &failed, &api_failed, &stale, &fallback, &queue, &last_emit);
                     scope.spawn(move || loop {
-                        if cancel.load(Ordering::Relaxed) || api_failed.load(Ordering::Relaxed) || stale.load(Ordering::Relaxed) {
+                        if cancel.load(Ordering::Relaxed)
+                            || api_failed.load(Ordering::Relaxed)
+                            || stale.load(Ordering::Relaxed)
+                        {
                             return;
                         }
                         let Some(node) = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front() else {
@@ -4758,7 +4876,10 @@ impl Ctl {
                                 // Transport, auth, malformed JSON and other server errors say
                                 // nothing about the line, even when /version still responds.
                                 Err(ofvpn_core::error::Error::Http(ref message))
-                                    if message == "clash api HTTP 504" && clash.alive() => Ok(None),
+                                    if message == "clash api HTTP 504" && clash.alive() =>
+                                {
+                                    Ok(None)
+                                }
                                 Err(_) => {
                                     api_failed.store(true, Ordering::Relaxed);
                                     Err(())
@@ -4816,7 +4937,9 @@ impl Ctl {
             });
             let (cancelled, done) = {
                 let mut g = me.lock();
-                if !g.test_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) { return; }
+                if !g.test_cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
+                    return;
+                }
                 if g.sources_rev != sources_rev || !Self::node_test_current(&g, epoch, &clash, &cancel) {
                     stale.store(true, Ordering::Relaxed);
                 }
@@ -4827,12 +4950,20 @@ impl Ctl {
             if cancelled {
                 me.toast("已取消线路测速", Some(format!("已保留 {done} 条已完成结果，未完成线路保持原样")), "warn");
             } else if stale.load(Ordering::Relaxed) {
-                me.toast("线路测速已停止", Some(format!("连接或线路已变化，过期结果已忽略；已保留 {done} 条已完成结果")), "warn");
+                me.toast(
+                    "线路测速已停止",
+                    Some(format!("连接或线路已变化，过期结果已忽略；已保留 {done} 条已完成结果")),
+                    "warn",
+                );
             } else if api_failed.load(Ordering::Relaxed) {
                 me.toast("线路测速已停止", Some(format!("连接组件的测速接口不可达或响应异常，无法判断线路好坏；已保留 {done} 条已完成结果，其余保持原样")), "warn");
             } else {
                 let failed = failed.load(Ordering::Relaxed);
-                me.toast("线路测速完成", Some(format!("已完成 {done} 条线路，{failed} 条未测通")), if failed > 0 { "warn" } else { "ok" });
+                me.toast(
+                    "线路测速完成",
+                    Some(format!("已完成 {done} 条线路，{failed} 条未测通")),
+                    if failed > 0 { "warn" } else { "ok" },
+                );
             }
             me.emit();
         });
@@ -4905,11 +5036,13 @@ impl Ctl {
     /// its public registration fields. Never called automatically.
     pub fn lookup_ip_info(&self, ip: &str) -> Result<ofvpn_core::ipinfo::IpInfo, UserError> {
         let agent = self.exit_agent();
-        ofvpn_core::ipinfo::lookup_with_agent(&agent, Some(ip)).map_err(|_| logged(UserError {
-            code: "IP_INFO_FAILED",
-            msg: "查询归属失败，请检查网络后重试".into(),
-            detail: "ipinfo lookup failed".into(),
-        }))
+        ofvpn_core::ipinfo::lookup_with_agent(&agent, Some(ip)).map_err(|_| {
+            logged(UserError {
+                code: "IP_INFO_FAILED",
+                msg: "查询归属失败，请检查网络后重试".into(),
+                detail: "ipinfo lookup failed".into(),
+            })
+        })
     }
 
     /// User pins one member of a fallback group: the watchdog pauses for that group.
@@ -4926,7 +5059,12 @@ impl Ctl {
         let data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let (settings, fail_closed, selected) = {
             let mut g = self.lock();
-            let gr = g.settings.routing.groups.iter_mut().find(|x| x.id == id)
+            let gr = g
+                .settings
+                .routing
+                .groups
+                .iter_mut()
+                .find(|x| x.id == id)
                 .ok_or_else(|| code("CANNOT_CHANGE", "策略组不存在"))?;
             if let Some(member) = member {
                 if gr.kind != ofvpn_core::rules::GroupKind::Fallback {
@@ -4939,7 +5077,9 @@ impl Ctl {
             gr.manual_member = member.map(str::to_owned);
             let fail_closed = gr.fail_closed;
             let first = gr.members.first().cloned();
-            let selected = gr.manual_member.clone()
+            let selected = gr
+                .manual_member
+                .clone()
                 .or_else(|| g.group_available.get(id).and_then(|v| v.first()).cloned())
                 .or(first);
             g.group_pending.remove(id);
@@ -4974,13 +5114,13 @@ impl Ctl {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let (p, clash, epoch) = {
             let mut g = self.lock();
-            let Some(p) = g.group_pending.get(id).cloned() else { return Ok(()); };
-            let group_valid = g
-                .settings
-                .routing
-                .groups
-                .iter()
-                .find(|x| x.id == id && x.kind == ofvpn_core::rules::GroupKind::Fallback && x.manual_member.is_none());
+            let Some(p) = g.group_pending.get(id).cloned() else {
+                return Ok(());
+            };
+            let group_valid =
+                g.settings.routing.groups.iter().find(|x| {
+                    x.id == id && x.kind == ofvpn_core::rules::GroupKind::Fallback && x.manual_member.is_none()
+                });
             let Some(gr) = group_valid else {
                 g.group_pending.remove(id);
                 drop(g);
@@ -5028,7 +5168,12 @@ impl Ctl {
             g.group_current.insert(id.to_string(), p.to.clone());
             g.group_fails.remove(id);
             g.group_dead.remove(id);
-            g.stats.add_failover(Failover { at: now_ms(), from: p.from.clone(), to: p.to.clone(), why: "策略组回退（已确认换出口 IP）".into() });
+            g.stats.add_failover(Failover {
+                at: now_ms(),
+                from: p.from.clone(),
+                to: p.to.clone(),
+                why: "策略组回退（已确认换出口 IP）".into(),
+            });
             drop(g);
             self.toast("已切换策略组出口", Some(format!("{} → {}", p.from, p.to)), "warn");
         } else {
@@ -5098,7 +5243,11 @@ impl Ctl {
         }
         let nodes = Self::all_nodes(g);
         let server = |name: &str| {
-            nodes.iter().find(|n| n.name == name).map(|n| n.server.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+            nodes
+                .iter()
+                .find(|n| n.name == name)
+                .map(|n| n.server.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
         };
         matches!((server(cur), server(next)), (Some(a), Some(b)) if a == b)
     }
@@ -5296,7 +5445,10 @@ impl Ctl {
                         g.group_current.insert(gr.id.clone(), next.clone());
                         g.group_dead.remove(&gr.id);
                         g.stats.add_failover(Failover {
-                            at: now_ms(), from: current, to: next.clone(), why: "策略组回退（同出口 IP）".into(),
+                            at: now_ms(),
+                            from: current,
+                            to: next.clone(),
+                            why: "策略组回退（同出口 IP）".into(),
                         });
                     }
                     self.toast(&format!("策略组「{}」已回退", gr.name), Some(format!("切换到 {next}")), "warn");
@@ -5307,7 +5459,8 @@ impl Ctl {
                         &format!("策略组「{}」需要确认切换出口 IP", gr.name),
                         Some(format!(
                             "{} → {}（{} → {}）",
-                            p.from, p.to,
+                            p.from,
+                            p.to,
                             p.from_ip.clone().unwrap_or_else(|| "未知".into()),
                             p.to_ip.clone().unwrap_or_else(|| "未知".into())
                         )),
@@ -5342,7 +5495,10 @@ impl Ctl {
             let ms = match clash.proxy_delay(&tag, url, 5000) {
                 Ok(ms) => (ms > 0).then_some(ms),
                 Err(ofvpn_core::error::Error::Http(ref message))
-                    if message == "clash api HTTP 504" && clash.alive() => None,
+                    if message == "clash api HTTP 504" && clash.alive() =>
+                {
+                    None
+                }
                 Err(_) => return Err(code("PROBE_FAILED", "health probe api failed")),
             };
             targets.push(UiProbe { name: name.into(), ms });
@@ -5351,7 +5507,8 @@ impl Ctl {
     }
 
     fn scheduled_cf_path_open(g: &Inner) -> bool {
-        g.settings.schedule != "off" && g.conn_stage.is_empty()
+        g.settings.schedule != "off"
+            && g.conn_stage.is_empty()
             && match g.conn.as_str() {
                 "off" => true,
                 "on" | "down" => g.applied.as_ref().is_some_and(|a| a.mode == Mode::Proxy),
@@ -5368,7 +5525,9 @@ impl Ctl {
         };
         let Ok(Response::Status(status)) = self.backend.call(&Request::Status) else { return None };
         let g = self.lock();
-        (Self::scheduled_cf_path_open(&g) && g.gen == epoch && !status.protected
+        (Self::scheduled_cf_path_open(&g)
+            && g.gen == epoch
+            && !status.protected
             && (g.conn != "off" || (!status.wanted && !status.running)))
             .then_some(epoch)
     }
@@ -5381,14 +5540,21 @@ impl Ctl {
                 "weekly" => 604_800,
                 _ => return,
             };
-            if g.test == "running" || g.node_test.is_some()
+            if g.test == "running"
+                || g.node_test.is_some()
                 || g.settings.cf_tested_at.is_some_and(|t| now_s().saturating_sub(t) < interval)
             {
                 return;
             }
             let sel = g.settings.cf_selection();
-            let has_cf = g.settings.sources.iter().filter(|m| m.enabled)
-                .filter_map(|m| g.parsed.get(&m.id)).flatten().any(|n| sel.is_cf(n));
+            let has_cf = g
+                .settings
+                .sources
+                .iter()
+                .filter(|m| m.enabled)
+                .filter_map(|m| g.parsed.get(&m.id))
+                .flatten()
+                .any(|n| sel.is_cf(n));
             if !has_cf {
                 return;
             }
@@ -5437,12 +5603,14 @@ impl Ctl {
         // 2) Cloudflare optimized IPs (所有已启用源中满足 CF 条件的节点)
         let has_cf = nodes.iter().any(|n| sel.is_cf(n));
         if !has_cf {
-            return Ok(Some(if clash.is_some() {
-                "没有能优选的线路，只更新了延迟"
-            } else {
-                "未连接时仅支持优选 Cloudflare IP，请先连接后再测节点延迟"
-            }
-            .into()));
+            return Ok(Some(
+                if clash.is_some() {
+                    "没有能优选的线路，只更新了延迟"
+                } else {
+                    "未连接时仅支持优选 Cloudflare IP，请先连接后再测节点延迟"
+                }
+                .into(),
+            ));
         }
         if cancelled() {
             return Err("cancelled".into());
@@ -5860,8 +6028,8 @@ impl Ctl {
             let mut g = self.lock();
             g.settings.last_update_check_at = Some(checked_at);
             let show_badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
-            let same_downloading =
-                g.update.status == "downloading" && g.update.latest_version.as_deref() == Some(manifest.version.as_str());
+            let same_downloading = g.update.status == "downloading"
+                && g.update.latest_version.as_deref() == Some(manifest.version.as_str());
             g.update.latest_version = Some(manifest.version.clone());
             g.update.notes = (!manifest.notes.trim().is_empty()).then(|| manifest.notes.clone());
             g.update.pub_date = (!manifest.pub_date.trim().is_empty()).then(|| manifest.pub_date.clone());
@@ -5982,7 +6150,8 @@ impl Ctl {
                         if g.update_cancel.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
                             g.update_cancel = None;
                             if g.update.status == "downloading" {
-                                g.update.status = if g.update.latest_version.is_some() { "available" } else { "idle" }.into();
+                                g.update.status =
+                                    if g.update.latest_version.is_some() { "available" } else { "idle" }.into();
                                 g.update.downloaded_bytes = 0;
                             }
                             true
@@ -6047,10 +6216,8 @@ impl Ctl {
     pub fn install_update(&self) -> Result<bool, UserError> {
         let (manifest, path) = {
             let g = self.lock();
-            let manifest = g
-                .update_manifest
-                .clone()
-                .ok_or_else(|| code("UPDATE_NOT_READY", "missing update manifest"))?;
+            let manifest =
+                g.update_manifest.clone().ok_or_else(|| code("UPDATE_NOT_READY", "missing update manifest"))?;
             let path = g
                 .update
                 .downloaded_path
@@ -6122,13 +6289,8 @@ impl Ctl {
                 "question" | "help" => ("[Question]", "question"),
                 _ => ("[Bug]", "bug"),
             };
-            let clean_summary: String = summary
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(100)
-                .collect();
+            let clean_summary: String =
+                summary.unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(100).collect();
             let title = if clean_summary.is_empty() {
                 format!("{prefix} 问题反馈")
             } else {
@@ -6153,12 +6315,9 @@ impl Ctl {
             );
             (title, body, labels)
         };
-        let mut u = url::Url::parse(&format!("{}/issues/new", updater::GITHUB_REPO_URL))
-            .expect("static GitHub issue URL");
-        u.query_pairs_mut()
-            .append_pair("title", &title)
-            .append_pair("labels", labels)
-            .append_pair("body", &body);
+        let mut u =
+            url::Url::parse(&format!("{}/issues/new", updater::GITHUB_REPO_URL)).expect("static GitHub issue URL");
+        u.query_pairs_mut().append_pair("title", &title).append_pair("labels", labels).append_pair("body", &body);
         u.to_string()
     }
 
@@ -6240,11 +6399,7 @@ impl Ctl {
 /// 匹配文本中的敏感键值凭据（如 `{"password": "..."}`、`password = ...`、`password is ...`、`Bearer ...`），
 /// 返回需要替换为 `[REDACTED]` 的字节区间 `(val_start, val_end)`；空引号值返回 `None`。
 fn match_sensitive_kv(raw: &str, i: usize) -> Option<(usize, usize)> {
-    let boundary_ok = i == 0
-        || !raw[..i]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let boundary_ok = i == 0 || !raw[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     if !boundary_ok {
         return None;
     }
@@ -6278,9 +6433,8 @@ fn match_sensitive_kv(raw: &str, i: usize) -> Option<(usize, usize)> {
             "token",
             "secret",
         ];
-        let key = KEYS
-            .iter()
-            .find(|k| bytes.len() >= k.len() && bytes[..k.len()].eq_ignore_ascii_case(k.as_bytes()))?;
+        let key =
+            KEYS.iter().find(|k| bytes.len() >= k.len() && bytes[..k.len()].eq_ignore_ascii_case(k.as_bytes()))?;
         let mut cur = key.len();
         // 允许键名紧跟 JSON / YAML 闭合引号（例如 "password": "..."）
         if cur < bytes.len() && matches!(bytes[cur], b'"' | b'\'') {
@@ -6424,10 +6578,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
                 && bytes[13] == b'-'
                 && bytes[18] == b'-'
                 && bytes[23] == b'-'
-                && bytes
-                    .iter()
-                    .enumerate()
-                    .all(|(idx, c)| matches!(idx, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
+                && bytes.iter().enumerate().all(|(idx, c)| matches!(idx, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
             if is_uuid
                 && (i == 0 || !raw[..i].chars().next_back().is_some_and(|c| c.is_ascii_hexdigit()))
                 && !raw[i + 36..].chars().next().is_some_and(|c| c.is_ascii_hexdigit())

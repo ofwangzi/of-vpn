@@ -34,12 +34,11 @@ use windows_sys::Win32::Security::Authorization::{
     SDDL_REVISION_1, SE_FILE_OBJECT, TREE_SEC_INFO_RESET,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR,
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY, HKEY_LOCAL_MACHINE,
-    HKEY_USERS, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS,
+    KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 
 pub use ofvpn_core::ipc::{
@@ -602,7 +601,9 @@ pub fn uninstall() -> Result<(), InstallError> {
     // 服务删除后 Parameters\OwnerSid 也会随之被删除，因此必须提前读取原桌面用户的 SID。
     let owner_sid = read_owner_sid().ok().filter(|s| valid_sid(s));
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let svc = match mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS) {
+    let svc = match mgr
+        .open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS)
+    {
         Ok(svc) => Some(svc),
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => None,
         Err(e) => return Err(e.into()),
@@ -616,7 +617,9 @@ pub fn uninstall() -> Result<(), InstallError> {
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             while svc.query_status()?.current_state != ServiceState::Stopped {
                 if std::time::Instant::now() >= deadline {
-                    return Err(InstallError::Acl("service did not stop; firewall protection and recovery files were retained".into()));
+                    return Err(InstallError::Acl(
+                        "service did not stop; firewall protection and recovery files were retained".into(),
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -733,12 +736,8 @@ fn cleanup_owner_user_state(owner_sid: &str) {
     let server = hku_read_sz(&inet_key, "ProxyServer");
     let bypass = hku_read_sz(&inet_key, "ProxyOverride");
     let pac_url = hku_read_sz(&inet_key, "AutoConfigURL");
-    if !crate::proxy_cleanup::is_ofvpn_proxy_settings(
-        enable,
-        server.as_deref(),
-        bypass.as_deref(),
-        pac_url.as_deref(),
-    ) {
+    if !crate::proxy_cleanup::is_ofvpn_proxy_settings(enable, server.as_deref(), bypass.as_deref(), pac_url.as_deref())
+    {
         return;
     }
     let zero: u32 = 0;
@@ -854,18 +853,16 @@ fn service_main(_args: Vec<OsString>) {
         let current_owner = || {
             if reload.swap(false, Ordering::SeqCst) {
                 match read_owner_sid() {
-                    Ok(s) if valid_sid(&s) => {
-                        match sup.set_owner(&s) {
-                            Ok(()) => {
-                                *owner.lock().unwrap_or_else(|p| p.into_inner()) = s;
-                                log::warn!("owner changed by a repair; serving the new owner");
-                            }
-                            Err(e) => {
-                                log::error!("owner reload: proxy guard could not be moved: {e}");
-                                reload.store(true, Ordering::SeqCst);
-                            }
+                    Ok(s) if valid_sid(&s) => match sup.set_owner(&s) {
+                        Ok(()) => {
+                            *owner.lock().unwrap_or_else(|p| p.into_inner()) = s;
+                            log::warn!("owner changed by a repair; serving the new owner");
                         }
-                    }
+                        Err(e) => {
+                            log::error!("owner reload: proxy guard could not be moved: {e}");
+                            reload.store(true, Ordering::SeqCst);
+                        }
+                    },
                     Ok(_) | Err(_) => {
                         log::error!("owner reload: unusable owner SID in the registry, keeping the old one")
                     }

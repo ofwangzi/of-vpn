@@ -19,9 +19,7 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
             // The client is unprivileged and `core-data` is SYSTEM + Administrators only, so it
             // cannot read the file itself: the service reads it and hands over the tail.
             Some(path) => match crate::logging::tail(path, lines) {
-                Ok((lines, truncated)) => {
-                    Response::Logs { lines, path: path.display().to_string(), truncated }
-                }
+                Ok((lines, truncated)) => Response::Logs { lines, path: path.display().to_string(), truncated },
                 Err(e) => Response::Error { message: format!("cannot read the service log ({})", e.kind()) },
             },
             None => Response::Error { message: "the service log is not available".into() },

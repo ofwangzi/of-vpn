@@ -86,10 +86,7 @@ pub(super) struct CageTelemetryStore {
 impl CageTelemetryStore {
     /// 未确认的未知主机数量（用于 UI 徽标提示）。
     pub(super) fn unacked_unknown_count(&self) -> usize {
-        self.hosts
-            .values()
-            .filter(|h| h.intel.purpose == Purpose::Unknown && !h.acknowledged)
-            .count()
+        self.hosts.values().filter(|h| h.intel.purpose == Purpose::Unknown && !h.acknowledged).count()
     }
 }
 
@@ -190,14 +187,7 @@ pub(super) fn ingest_connections(
             store.seen_conns.insert(c.id.clone(), (c.upload, c.download));
             (true, c.upload, c.download)
         };
-        let proc_name = c
-            .metadata
-            .process_path
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let proc_name = c.metadata.process_path.rsplit(['\\', '/']).next().unwrap_or_default().trim().to_string();
         if let Some(entry) = store.hosts.get_mut(&host) {
             entry.last_seen = entry.last_seen.max(now);
             if is_new_conn {
@@ -213,12 +203,7 @@ pub(super) fn ingest_connections(
             }
         } else {
             if store.hosts.len() >= MAX_OBSERVED_HOSTS {
-                if let Some(oldest) = store
-                    .hosts
-                    .iter()
-                    .min_by_key(|(_, h)| h.last_seen)
-                    .map(|(k, _)| k.clone())
-                {
+                if let Some(oldest) = store.hosts.iter().min_by_key(|(_, h)| h.last_seen).map(|(k, _)| k.clone()) {
                     store.hosts.remove(&oldest);
                 }
             }
@@ -362,9 +347,7 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
     let now = now_s();
     let (report, changed) = {
         let mut g = me.lock();
-        let changed = live_conns
-            .as_deref()
-            .is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now));
+        let changed = live_conns.as_deref().is_some_and(|list| ingest_connections(&mut g.cage_telemetry, list, now));
         let cage = g.settings.cages.iter().find(|c| c.id == id).cloned().ok_or("找不到此隔离环境")?;
         let rt = g.cage_runtime.get(id).cloned();
         let connected = matches!(g.conn.as_str(), "on" | "down");
@@ -396,10 +379,7 @@ pub(super) fn telemetry(me: &Ctl, id: &str) -> Result<CageTelemetryReport, Strin
         hosts.sort_by(|a, b| {
             let a_prio = a.intel.purpose == Purpose::Unknown && !a.acknowledged;
             let b_prio = b.intel.purpose == Purpose::Unknown && !b.acknowledged;
-            b_prio
-                .cmp(&a_prio)
-                .then_with(|| b.last_seen.cmp(&a.last_seen))
-                .then_with(|| a.host.cmp(&b.host))
+            b_prio.cmp(&a_prio).then_with(|| b.last_seen.cmp(&a.last_seen)).then_with(|| a.host.cmp(&b.host))
         });
 
         let mut summary = CageSummary { total: hosts.len(), ..Default::default() };
@@ -671,7 +651,12 @@ fn open(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, egress: &str, ip: 
     if !already {
         if let Err(e) = clash.select(&out_tag, egress) {
             log::warn!("cage {}: could not open: {e}", cage.id);
-            return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_OPEN_FAILED, None, Some(egress.into())));
+            return record(
+                me,
+                gen,
+                &cage.id,
+                runtime(STATE_UNAVAILABLE, REASON_OPEN_FAILED, None, Some(egress.into())),
+            );
         }
     }
     record(me, gen, &cage.id, runtime(STATE_OPEN, REASON_NONE, Some(ip.to_owned()), Some(egress.to_owned())));
@@ -934,10 +919,7 @@ mod tests {
     #[test]
     fn system_program_files_browsers_do_not_require_dacl_write() {
         let roots = [r"C:\Program Files", r"C:\Program Files (x86)\"];
-        assert!(!needs_browser_dir_grant(
-            Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            &roots,
-        ));
+        assert!(!needs_browser_dir_grant(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), &roots,));
         assert!(!needs_browser_dir_grant(
             Path::new(r"c:/program files (x86)/Microsoft/Edge/Application/msedge.exe"),
             &roots,
@@ -948,10 +930,7 @@ mod tests {
             &roots,
         ));
         // 避免前缀误伤（Program Files Extra 不是 Program Files）
-        assert!(needs_browser_dir_grant(
-            Path::new(r"C:\Program Files Extra\Chrome\chrome.exe"),
-            &roots,
-        ));
+        assert!(needs_browser_dir_grant(Path::new(r"C:\Program Files Extra\Chrome\chrome.exe"), &roots,));
     }
 
     #[test]
