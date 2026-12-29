@@ -8,7 +8,7 @@ import { NodeGlideList } from './NodeGlideList';
 import type { GlassOptics } from '../components/liquid-glass/glass-layer';
 import { GlassBtn } from './gl/NativeGlass';
 import { AUTO_ID } from '../copy';
-import { ConnStatus, ConnSwitch, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from './shared';
+import { ConflictBanner, ConnStatus, ConnSwitch, CorpVpnStatusLine, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from './shared';
 import { lineTail } from './lineTail';
 import { WorldMap } from './WorldMap';
 import { IExpand } from './icons';
@@ -123,10 +123,12 @@ export function TrayCardContent({ variant, onExpand }: TrayCardContentProps) {
             <WorldMap width={mapW} state={os} mode={mode} exitGeo={node.geo} exitLabel={node.city} nodeKey={node.id} dotR={0.85} labels={false} />
           </div>
         </div>
+        <ConflictBanner compact />
         <ProtectionBanner compact />
         <ProxyDriftBanner compact />
         <ProxyOnlyBanner compact />
         {conn === 'down' && <DownBanner compact />}
+        <CorpVpnStatusLine compact />
         {dnsFallbackOffer && (
           <button type="button" onClick={openFull} className="btn w-full shrink-0 text-[length:var(--fs-caption)]">
             {tr('tray.dnsPending')}

@@ -6,7 +6,7 @@ import { WorldMap } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
 import { computeCapsuleMetrics } from '../ui/capsuleOptics';
 import { useApp, useSpeed } from '../store';
-import { ConnButton, ConnStatus, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
+import { ConflictBanner, ConnButton, ConnStatus, CorpVpnStatusLine, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
 import { lineTail } from '../ui/lineTail';
 import { OrbBubble, OrbLive } from '../ui/OfOrb';
 import { StyleSwitch } from '../ui/fluent';
@@ -355,6 +355,7 @@ export default function Home() {
 
   const banners = (
     <>
+      <ConflictBanner />
       <ProtectionBanner />
       <ProxyDriftBanner />
       <ProxyOnlyBanner />
@@ -483,6 +484,7 @@ export default function Home() {
         <div className="grid flex-auto grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-[var(--sp-4)]">
           <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
             <Hero subtitle={heroSubtitle} height={HERO_H} />
+            <CorpVpnStatusLine />
             {metricsCard}
             <Health />
             {overviewCard}
@@ -502,6 +504,7 @@ export default function Home() {
       <h1 className="sr-only">{tr('nav.home')}</h1>
       <Hero subtitle={heroSubtitle} height={176} />
       {banners}
+      <CorpVpnStatusLine />
       {metricsCard}
       <div className="grid-2-sym flex-auto">
         {quickSwitchCard}

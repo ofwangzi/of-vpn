@@ -20,6 +20,7 @@
 //! handing a config to the core), including the DNS invariants of [`audit_dns`].
 
 use crate::cage;
+use crate::netguard;
 use crate::rules;
 use crate::singbox::{PRIVATE_DNS_SUFFIXES, TAG_AUTO, TAG_DIRECT, TAG_PROXY};
 use crate::split_tunnel;
@@ -59,7 +60,11 @@ pub fn audit(config: &Value) -> Vec<String> {
 /// address is still refused (that would silently expose the proxy to one network only).
 pub fn audit_with(config: &Value, allow_lan: bool) -> Vec<String> {
     let mut v = audit_inbounds(config, allow_lan);
-    if let Err(e) = split_tunnel::audit(config) {
+    let split_result = match strip_valid_corp_dns_for_split_audit(config) {
+        Some(filtered) => split_tunnel::audit(&filtered),
+        None => split_tunnel::audit(config),
+    };
+    if let Err(e) = split_result {
         v.push(e);
     }
     v.extend(audit_outbounds(config));
@@ -299,7 +304,23 @@ pub fn audit_inbounds(config: &Value, allow_lan: bool) -> Vec<String> {
                     _ => v.push(format!("tun address {a} is not a usable interface address")),
                 }
             }
+            if let Some(excludes) = i.get("route_exclude_address") {
+                match excludes.as_array() {
+                    Some(arr) => {
+                        for entry in arr {
+                            match entry.as_str() {
+                                Some(cidr) if netguard::is_safe_exclude_cidr(cidr) => {}
+                                _ => v.push(format!("tun route_exclude_address {entry} is not a safe exclude CIDR")),
+                            }
+                        }
+                    }
+                    None => v.push("tun route_exclude_address must be an array of safe CIDRs".into()),
+                }
+            }
             continue;
+        }
+        if i.get("route_exclude_address").is_some() {
+            v.push(format!("inbound {tag} must not set route_exclude_address"));
         }
         match i["listen"].as_str().map(|l| l.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>())
         {
@@ -409,7 +430,17 @@ fn matcher_of(r: &Value, action_keys: &[&str]) -> serde_json::Map<String, Value>
 /// and not overlapping fake-IP/TUN; no public DoH resolvers; keywords ≥ 3 characters.
 pub fn audit_routes(config: &Value) -> Vec<String> {
     let mut v = Vec::new();
+    let graph = OutboundGraph::new(config);
     for r in config["route"]["rules"].as_array().into_iter().flatten() {
+        if is_stun_route_rule(r) {
+            let rejected = r["action"].as_str() == Some("reject") && r.get("outbound").is_none();
+            let tunneled = (r.get("action").is_none() || r["action"].as_str() == Some("route"))
+                && r["outbound"].as_str().is_some_and(|tag| graph.tunnel(tag, false));
+            if !rejected && !tunneled {
+                v.push(format!("STUN route rule {r} must route to a tunnel outbound, never direct"));
+            }
+            continue;
+        }
         if r["outbound"] != TAG_DIRECT {
             continue;
         }
@@ -728,12 +759,22 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
     let graph = OutboundGraph::new(config);
     let tunnel_outbound = |tag: &str| graph.tunnel(tag, false);
     let mut outside: HashSet<String> = HashSet::new();
+    let mut corp_dns_tags: HashSet<String> = HashSet::new();
     let mut known: HashSet<String> = HashSet::new();
     for s in dns["servers"].as_array().into_iter().flatten() {
         let tag = s["tag"].as_str().unwrap_or("").to_string();
         known.insert(tag.clone());
         let ty = s["type"].as_str().unwrap_or("");
         if OFFLINE_DNS_TYPES.contains(&ty) {
+            continue;
+        }
+        if tag.starts_with("dns-corp-") {
+            if is_valid_corp_dns_server(s) {
+                corp_dns_tags.insert(tag.clone());
+            } else {
+                v.push(format!("corp dns server {tag} must be a direct UDP server with IP literal on port 53"));
+            }
+            outside.insert(tag.clone());
             continue;
         }
         match s["detour"].as_str() {
@@ -797,6 +838,18 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
         if !is_outside(server) {
             continue;
         }
+        if corp_dns_tags.contains(server) {
+            let valid_corp_rule = action == "route"
+                && only("domain_suffix")
+                && !suffixes.is_empty()
+                && suffixes.iter().all(|s| is_valid_corp_dns_suffix(s));
+            if !valid_corp_rule {
+                v.push(format!("dns rule {r} sends queries to corp dns {server} without explicit domain_suffix"));
+            } else if !(private_handled && ptr_handled) {
+                v.push("LAN suffixes / PTR can reach an outside resolver before being answered locally".into());
+            }
+            continue;
+        }
         let sets: Vec<&str> = r["rule_set"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let cn_only = only("rule_set") && !sets.is_empty() && sets.iter().all(|s| DIRECT_DNS_RULE_SETS.contains(s));
         // A user's direct domain rule: the DNS rule must have exactly the matcher of a route
@@ -855,6 +908,10 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
         if !is_outside(server) {
             continue;
         }
+        if corp_dns_tags.contains(server) {
+            v.push(format!("route rule {r} resolves names via corp dns {server}"));
+            continue;
+        }
         let m = matcher_of(r, ROUTE_ACTION_KEYS);
         let sets: Vec<&str> = r["rule_set"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let cn_only = m.len() == 1 && !sets.is_empty() && sets.iter().all(|s| DIRECT_DNS_RULE_SETS.contains(s));
@@ -873,4 +930,181 @@ fn is_outside_later(dns: &Value, tag: &str, tunnel: &dyn Fn(&str) -> bool) -> bo
     dns["servers"].as_array().into_iter().flatten().filter(|s| s["tag"] == tag).any(|s| {
         !OFFLINE_DNS_TYPES.contains(&s["type"].as_str().unwrap_or("")) && !s["detour"].as_str().is_some_and(tunnel)
     })
+}
+
+/// 判断标签是否为合法的企业 VPN DNS 服务器命名（`dns-corp-<数字>`）。
+fn is_corp_dns_tag(tag: &str) -> bool {
+    tag.strip_prefix("dns-corp-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 校验企业 VPN UDP DNS 服务器定义：IP 字面量（非环回/未指定/多播）、端口 53、经 `direct` 直连、无 `bind_interface` 或 `domain_resolver`。
+fn is_valid_corp_dns_server(s: &Value) -> bool {
+    let Some(tag) = s["tag"].as_str() else {
+        return false;
+    };
+    if !is_corp_dns_tag(tag)
+        || s["type"].as_str() != Some("udp")
+        || s["server_port"].as_u64() != Some(53)
+        || s["detour"].as_str() != Some(TAG_DIRECT)
+        || s.get("bind_interface").is_some()
+        || s.get("domain_resolver").is_some()
+    {
+        return false;
+    }
+    s["server"]
+        .as_str()
+        .and_then(|raw| raw.parse::<IpAddr>().ok())
+        .is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+}
+
+/// 校验企业 VPN DNS 路由规则中的域名后缀：必须为明确的合法后缀，非保留局域网裸后缀、非通用 TLD、非公共 DoH 域名。
+fn is_valid_corp_dns_suffix(raw: &str) -> bool {
+    let normalized = raw.trim().trim_matches('.').to_ascii_lowercase();
+    !normalized.is_empty()
+        && normalized == raw
+        && !PRIVATE_DNS_SUFFIXES.contains(&normalized.as_str())
+        && normalized.parse::<IpAddr>().is_err()
+        && rules::check_direct_matcher("domain_suffix", &normalized).is_none()
+}
+
+/// 判断路由规则是否匹配 STUN 协议。
+fn is_stun_route_rule(r: &Value) -> bool {
+    r["protocol"].as_str() == Some("stun")
+        || r["protocol"].as_array().is_some_and(|a| a.iter().any(|p| p.as_str() == Some("stun")))
+}
+
+/// `split_tunnel::audit` 将所有 `type == "udp"` 的 DNS 服务器视为 `split_tunnel` 专属服务器；
+/// 在调用前仅剔除已通过严格校验的企业 VPN `dns-corp-*` 服务器，避免误报，同时保留对非法 UDP 服务器的拦截。
+fn strip_valid_corp_dns_for_split_audit(config: &Value) -> Option<Value> {
+    let has_corp = config["dns"]["servers"]
+        .as_array()
+        .is_some_and(|servers| servers.iter().any(is_valid_corp_dns_server));
+    if !has_corp {
+        return None;
+    }
+    let mut cloned = config.clone();
+    if let Some(servers) = cloned["dns"]["servers"].as_array_mut() {
+        servers.retain(|s| !is_valid_corp_dns_server(s));
+    }
+    Some(cloned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netguard::{CorpVpnManualOverrides, DetectedCorpVpn};
+    use crate::node::{Node, NodeKind, Tls, Transport};
+    use crate::secrets::Secret;
+    use crate::singbox::{generate, GenOptions};
+    use crate::version::CoreVersion;
+    use serde_json::json;
+
+    fn sample_node() -> Node {
+        Node {
+            name: "demo-node".into(),
+            server: "192.0.2.1".into(),
+            port: 443,
+            kind: NodeKind::Trojan { password: "secret".into(), tls: Tls::default(), transport: Transport::Tcp },
+            source: String::new(),
+        }
+    }
+
+    fn corp_config() -> Value {
+        let mut opts = GenOptions::new(
+            CoreVersion::parse(crate::PINNED_SING_BOX_VERSION).unwrap(),
+            Secret::new("a".repeat(64)),
+            "rules",
+        );
+        opts.corp_vpns = vec![DetectedCorpVpn {
+            name: "GlobalProtect".into(),
+            interface: "Ethernet 2".into(),
+            subnets: vec!["10.50.0.0/16".into(), "172.22.3.0/24".into()],
+            dns_servers: vec!["10.50.0.53".into()],
+            dns_suffixes: vec!["corp.example".into()],
+            endpoint_ips: vec!["203.0.113.10".into()],
+        }];
+        opts.corp_vpn_manual = CorpVpnManualOverrides {
+            extra_cidrs: vec!["192.168.90.0/24".into()],
+            extra_domains: vec!["internal.corp.example".into()],
+        };
+        generate(&[sample_node()], &opts).unwrap().config
+    }
+
+    #[test]
+    fn valid_corp_vpn_config_passes_audit() {
+        let cfg = corp_config();
+        assert!(audit(&cfg).is_empty(), "{:?}", audit(&cfg));
+    }
+
+    #[test]
+    fn unsafe_route_exclude_address_fails_audit() {
+        let base = corp_config();
+        for bad in [
+            json!(["0.0.0.0/0"]),
+            json!(["0.0.0.0/1"]),
+            json!(["128.0.0.0/1"]),
+            json!(["::/0"]),
+            json!(["127.0.0.0/8"]),
+            json!(["172.19.0.0/30"]),
+            json!("10.50.0.0/16"),
+        ] {
+            let mut cfg = base.clone();
+            cfg["inbounds"][0]["route_exclude_address"] = bad.clone();
+            let errs = audit(&cfg);
+            assert!(
+                errs.iter().any(|e| e.contains("route_exclude_address")),
+                "expected route_exclude_address rejection for {bad}, got {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_corp_dns_and_direct_stun_fail_audit() {
+        let base = corp_config();
+
+        // dns-corp-* 不能作为默认 DNS
+        let mut bad_final = base.clone();
+        bad_final["dns"]["final"] = json!("dns-corp-0");
+        assert!(!audit(&bad_final).is_empty());
+
+        let mut bad_default = base.clone();
+        bad_default["route"]["default_domain_resolver"] = json!({ "server": "dns-corp-0" });
+        assert!(!audit(&bad_default).is_empty());
+
+        // dns-corp-* 必须使用 IP 字面量且端口为 53
+        let mut bad_host = base.clone();
+        let corp_idx = bad_host["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|s| s["tag"] == "dns-corp-0")
+            .unwrap();
+        bad_host["dns"]["servers"][corp_idx]["server"] = json!("dns.corp.example");
+        assert!(!audit(&bad_host).is_empty());
+
+        let mut bad_port = base.clone();
+        bad_port["dns"]["servers"][corp_idx]["server_port"] = json!(5353);
+        assert!(!audit(&bad_port).is_empty());
+
+        // dns-corp-* 规则必须限定明确 domain_suffix
+        let mut bad_dns_rule = base.clone();
+        bad_dns_rule["dns"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "query_type": ["A"], "action": "route", "server": "dns-corp-0" }));
+        assert!(!audit(&bad_dns_rule).is_empty());
+
+        // STUN 规则绝不允许直连
+        let mut bad_stun = base.clone();
+        let stun_idx = bad_stun["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|r| r["protocol"] == "stun")
+            .unwrap();
+        bad_stun["route"]["rules"][stun_idx]["outbound"] = json!(TAG_DIRECT);
+        let stun_errs = audit(&bad_stun);
+        assert!(stun_errs.iter().any(|e| e.contains("STUN")), "{stun_errs:?}");
+    }
 }

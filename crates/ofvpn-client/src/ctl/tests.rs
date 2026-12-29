@@ -5696,3 +5696,270 @@ fn manual_node_duplicate_truncates_64_char_name_and_manual_decode_rejects_corrup
     assert!(crate::manual::decode_manual("not-manual").is_err());
     assert!(crate::manual::decode_manual("ofvpn-manual-nodes-v1\n{bad json}").is_err());
 }
+
+fn clash_verge_takeover_snapshot() -> NetworkSnapshot {
+    use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
+    NetworkSnapshot {
+        adapters: vec![
+            AdapterInfo {
+                index: 2,
+                luid: 2,
+                alias: "Ethernet".into(),
+                description: "Intel(R) Ethernet Connection".into(),
+                oper_up: true,
+                ..Default::default()
+            },
+            AdapterInfo {
+                index: 12,
+                luid: 12,
+                alias: "Clash Verge".into(),
+                description: "Wintun Userspace Tunnel".into(),
+                oper_up: true,
+                ..Default::default()
+            },
+        ],
+        routes: vec![
+            RouteEntry {
+                interface_index: 2,
+                interface_luid: 2,
+                destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix_len: 0,
+                next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                metric: 25,
+            },
+            RouteEntry {
+                interface_index: 12,
+                interface_luid: 12,
+                destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix_len: 0,
+                next_hop: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                metric: 1,
+            },
+        ],
+        system_proxy: None,
+    }
+}
+
+fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
+    use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
+    NetworkSnapshot {
+        adapters: vec![
+            AdapterInfo {
+                index: 2,
+                luid: 2,
+                alias: "Ethernet".into(),
+                description: "Intel(R) Ethernet Connection".into(),
+                oper_up: true,
+                ..Default::default()
+            },
+            AdapterInfo {
+                index: 15,
+                luid: 15,
+                alias: "Ethernet 2".into(),
+                description: "PANGP Virtual Ethernet Adapter".into(),
+                oper_up: true,
+                dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 50, 0, 53))],
+                dns_suffixes: vec!["corp.example".into()],
+                unicast_addrs: vec![IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2))],
+            },
+        ],
+        routes: vec![
+            RouteEntry {
+                interface_index: 2,
+                interface_luid: 2,
+                destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix_len: 0,
+                next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                metric: 25,
+            },
+            RouteEntry {
+                interface_index: 2,
+                interface_luid: 2,
+                destination: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                prefix_len: 32,
+                next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                metric: 5,
+            },
+            RouteEntry {
+                interface_index: 15,
+                interface_luid: 15,
+                destination: IpAddr::V4(Ipv4Addr::new(10, 50, 0, 0)),
+                prefix_len: 16,
+                next_hop: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1)),
+                metric: 10,
+            },
+        ],
+        system_proxy: None,
+    }
+}
+
+#[test]
+fn netguard_preconnect_clash_verge_conflict_refuses_connect() {
+    let d = tmp("netguard-clash-conflict");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+    ctl.set_netguard_probe(clash_verge_takeover_snapshot);
+
+    ctl.connect();
+    wait_for("Clash Verge default-route conflict refuses connection", || {
+        ctl.state().conn == "off"
+            && sink.toasts.lock().unwrap().iter().any(|t| t.title == "Clash Verge 正在接管网络，请先关闭")
+    });
+
+    assert!(svc.started.lock().unwrap().is_empty(), "core must not be started on conflict");
+    let conflict = ctl.state().conflict.expect("state().conflict should be populated");
+    assert_eq!(conflict.kind, ConflictKind::DefaultRouteTakeover);
+    assert_eq!(conflict.program, "Clash Verge");
+    assert_eq!(conflict.message, "Clash Verge 正在接管网络，请先关闭");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn netguard_preconnect_globalprotect_split_tunnel_succeeds_and_excludes_routes() {
+    let d = tmp("netguard-gp-split");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+    ctl.set_netguard_probe(globalprotect_split_tunnel_snapshot);
+
+    // 连接前主动刷新也能提前暴露已检测到的分流模式企业 VPN。
+    ctl.refresh_netguard();
+    assert_eq!(ctl.state().corp_vpns.len(), 1);
+    assert_eq!(ctl.state().corp_vpns[0].name, "GlobalProtect");
+
+    ctl.connect();
+    wait_for("GlobalProtect split-tunnel connect reaches on", || ctl.state().conn == "on");
+
+    let st = ctl.state();
+    assert!(st.conflict.is_none());
+    assert_eq!(st.corp_vpns.len(), 1);
+    assert_eq!(st.corp_vpns[0].name, "GlobalProtect");
+
+    let starts = svc.started.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    let cfg = &starts[0];
+    let tun = cfg["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "tun")
+        .expect("tun inbound must exist");
+    let excludes: Vec<&str> = tun["route_exclude_address"]
+        .as_array()
+        .expect("route_exclude_address must be generated")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(excludes.contains(&"10.50.0.0/16"), "excludes={excludes:?}");
+    assert!(excludes.contains(&"203.0.113.10/32"), "excludes={excludes:?}");
+
+    let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+    assert!(
+        dns_servers.iter().any(|s| s["tag"] == "dns-corp-0" && s["server"] == "10.50.0.53"),
+        "expected dns-corp-0 in {dns_servers:?}"
+    );
+    let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+    assert!(
+        dns_rules.iter().any(|r| {
+            r["server"] == "dns-corp-0"
+                && r["domain_suffix"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|v| v == "corp.example"))
+        }),
+        "expected dns-corp-0 suffix rule in {dns_rules:?}"
+    );
+    drop(starts);
+
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn netguard_live_takeover_disconnects_fail_closed() {
+    let d = tmp("netguard-live-takeover");
+    let (mut ctl, sink, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+
+    let snap = Arc::new(Mutex::new(NetworkSnapshot::default()));
+    let snap_probe = snap.clone();
+    ctl.set_netguard_probe(move || snap_probe.lock().unwrap().clone());
+
+    ctl.connect();
+    wait_for("connected before live takeover", || ctl.state().conn == "on");
+    assert!(ctl.state().conflict.is_none());
+
+    *snap.lock().unwrap() = clash_verge_takeover_snapshot();
+    ctl.check_live_netguard();
+
+    let st = ctl.state();
+    assert_eq!(st.conn, "off", "live takeover must disconnect fail-closed");
+    assert!(!svc.status.lock().unwrap().running, "service core should be stopped");
+    let conflict = st.conflict.expect("live takeover should set state().conflict");
+    assert_eq!(conflict.kind, ConflictKind::DefaultRouteTakeover);
+    assert_eq!(conflict.program, "Clash Verge");
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| {
+            t.title == "检测到外部接管，已自动断开保护"
+                && t.description.as_deref() == Some(conflict.message.as_str())
+                && t.tone == "bad"
+        }),
+        "expected fail-closed takeover toast"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn netguard_live_corp_vpn_updates_state_toasts_and_reapplies() {
+    let d = tmp("netguard-live-corp");
+    let (mut ctl, sink, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+
+    let snap = Arc::new(Mutex::new(NetworkSnapshot::default()));
+    let snap_probe = snap.clone();
+    ctl.set_netguard_probe(move || snap_probe.lock().unwrap().clone());
+
+    ctl.connect();
+    wait_for("connected before corp vpn appears", || ctl.state().conn == "on");
+    svc.status.lock().unwrap().protected = true;
+    assert_eq!(svc.started.lock().unwrap().len(), 1);
+    assert!(ctl.state().corp_vpns.is_empty());
+
+    *snap.lock().unwrap() = globalprotect_split_tunnel_snapshot();
+    ctl.check_live_netguard();
+
+    wait_for("live corp vpn triggers config reapply", || {
+        svc.started.lock().unwrap().len() >= 2 && !ctl.lock().reapply_worker
+    });
+
+    let st = ctl.state();
+    assert!(st.conflict.is_none());
+    assert_eq!(st.corp_vpns.len(), 1);
+    assert_eq!(st.corp_vpns[0].name, "GlobalProtect");
+    let expected_toast = st.corp_vpns[0].summary_zh();
+    assert!(
+        sink.toasts.lock().unwrap().iter().any(|t| t.title == expected_toast),
+        "expected corp vpn toast `{expected_toast}`"
+    );
+
+    let starts = svc.started.lock().unwrap();
+    let latest = starts.last().unwrap();
+    let tun = latest["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "tun")
+        .expect("tun inbound must exist");
+    assert!(tun.get("route_exclude_address").is_some());
+    assert!(latest["dns"]["servers"].as_array().unwrap().iter().any(|s| s["tag"] == "dns-corp-0"));
+    drop(starts);
+
+    ctl.disconnect();
+    let _ = std::fs::remove_dir_all(&d);
+}

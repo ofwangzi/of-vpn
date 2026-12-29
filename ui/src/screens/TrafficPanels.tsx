@@ -3,7 +3,7 @@ import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
 import type { SplitTunnelSettings, TrafficMode } from '../backend';
 import { Check } from './Nodes';
-import { ConnStatus } from '../ui/shared';
+import { ConnStatus, formatCorpVpnSummary } from '../ui/shared';
 import { PageHeader, SegmentedControl, Tabs, Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '../ui/kit';
 import { IWarn } from '../ui/icons';
 import { Panel, Row } from '../ui/Win';
@@ -134,10 +134,20 @@ function splitTunnelDraft(config: SplitTunnelSettings | null | undefined) {
 }
 
 export function SplitTunnelPanel() {
-  const { traffic, saveTraffic, tr } = useApp();
+  const { traffic, saveTraffic, corpVpns, locale, tr } = useApp();
   const [draft, setDraft] = useState<ReturnType<typeof splitTunnelDraft> | null>(null);
   const [saving, setSaving] = useState(false);
+  const [advOpen, setAdvOpen] = useState(() =>
+    typeof location !== 'undefined' && new URLSearchParams(location.search).get('advcorp') === '1',
+  );
+  const [extraCidrsDraft, setExtraCidrsDraft] = useState<string | null>(null);
+  const [extraDomainsDraft, setExtraDomainsDraft] = useState<string | null>(null);
+  const [savingManual, setSavingManual] = useState(false);
   const split = traffic.splitTunnel;
+  const savedExtraCidrs = (traffic.corpVpnManual?.extraCidrs ?? []).join('\n');
+  const savedExtraDomains = (traffic.corpVpnManual?.extraDomains ?? []).join('\n');
+  const extraCidrsText = extraCidrsDraft ?? savedExtraCidrs;
+  const extraDomainsText = extraDomainsDraft ?? savedExtraDomains;
   const save = async (splitTunnel: SplitTunnelSettings | null) => {
     setSaving(true);
     try {
@@ -146,8 +156,51 @@ export function SplitTunnelPanel() {
       setSaving(false);
     }
   };
+  const saveManual = async () => {
+    if (savingManual) return;
+    setSavingManual(true);
+    try {
+      const ok = await saveTraffic({
+        ...traffic,
+        corpVpnManual: {
+          extraCidrs: splitLines(extraCidrsText),
+          extraDomains: splitLines(extraDomainsText),
+        },
+      });
+      if (ok) {
+        setExtraCidrsDraft(null);
+        setExtraDomainsDraft(null);
+      }
+    } finally {
+      setSavingManual(false);
+    }
+  };
   return (
     <Panel title={tr('traffic.splitTitle')}>
+      {corpVpns.length > 0 && (
+        <div data-testid="settings-corp-vpn-detected" className="mb-2 flex flex-col gap-1.5">
+          {corpVpns.map(vpn => (
+            <div
+              key={`${vpn.name}:${vpn.interface}`}
+              className="flex items-start gap-2 rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--info)_28%,transparent)] bg-[var(--info-bg)] px-3 py-2 text-[length:var(--fs-caption)] leading-snug text-[var(--text)]"
+            >
+              <span
+                aria-hidden="true"
+                className="mt-[5px] size-[6px] shrink-0 rounded-full"
+                style={{ background: 'var(--info)' }}
+              />
+              <div className="min-w-0 flex-1 break-words" data-selectable>
+                <div className="font-medium">{formatCorpVpnSummary(vpn, tr, locale)}</div>
+                {vpn.subnets.length > 0 && (
+                  <div className="mt-0.5 break-all font-mono text-[length:var(--fs-micro)] text-[var(--muted)]">
+                    {vpn.subnets.join(', ')}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
       <Row label={split?.interface || tr('traffic.splitEmpty')} hint={<>
         {tr('traffic.splitHint')}
         <span className="mt-1 block">{tr('traffic.splitScope')}</span>
@@ -200,6 +253,80 @@ export function SplitTunnelPanel() {
             className="btn disabled:opacity-50">{tr('traffic.splitRemove')}</button>}
         </div>
       </form>}
+      <div className="mt-2 border-t border-[var(--line)] pt-2">
+        <button
+          type="button"
+          data-testid="corp-vpn-advanced-toggle"
+          aria-expanded={advOpen}
+          onClick={() => setAdvOpen(v => !v)}
+          className="flex w-full min-w-0 items-center gap-1.5 py-1 text-left text-[length:var(--fs-caption)] text-[var(--muted)] transition-colors hover:text-[var(--text)]"
+        >
+          <svg
+            aria-hidden="true"
+            className={`shrink-0 transition-transform duration-150 ${advOpen ? 'rotate-90' : ''}`}
+            width="12"
+            height="12"
+            viewBox="0 0 16 16"
+            fill="none"
+          >
+            <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          <span className="min-w-0 break-words">{tr('corpVpn.advancedToggle')}</span>
+        </button>
+        {advOpen && (
+          <form
+            data-testid="corp-vpn-manual-form"
+            className="mt-2 grid min-w-0 gap-3"
+            onSubmit={e => {
+              e.preventDefault();
+              void saveManual();
+            }}
+          >
+            <fieldset className="grid min-w-0 gap-3" disabled={savingManual}>
+              <label className="grid min-w-0 gap-1 text-[length:var(--fs-body)] font-medium">
+                {tr('corpVpn.extraCidrs')}
+                <textarea
+                  data-testid="corp-vpn-extra-cidrs"
+                  className="fld w-full min-w-0 px-2 py-2 font-mono text-[length:var(--fs-caption)]"
+                  rows={2}
+                  value={extraCidrsText}
+                  placeholder="10.88.0.0/16"
+                  onChange={e => setExtraCidrsDraft(e.target.value)}
+                  spellCheck={false}
+                />
+                <span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">
+                  {tr('corpVpn.extraCidrsHint')}
+                </span>
+              </label>
+              <label className="grid min-w-0 gap-1 text-[length:var(--fs-body)] font-medium">
+                {tr('corpVpn.extraDomains')}
+                <textarea
+                  data-testid="corp-vpn-extra-domains"
+                  className="fld w-full min-w-0 px-2 py-2 font-mono text-[length:var(--fs-caption)]"
+                  rows={2}
+                  value={extraDomainsText}
+                  placeholder={'oa.corp.com'}
+                  onChange={e => setExtraDomainsDraft(e.target.value)}
+                  spellCheck={false}
+                />
+                <span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">
+                  {tr('corpVpn.extraDomainsHint')}
+                </span>
+              </label>
+            </fieldset>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                data-testid="corp-vpn-manual-save"
+                disabled={savingManual}
+                className="btn-accent disabled:opacity-50"
+              >
+                {tr(savingManual ? 'common.saving' : 'common.save')}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
     </Panel>
   );
 }

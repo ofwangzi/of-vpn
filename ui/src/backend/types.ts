@@ -110,6 +110,26 @@ export interface CuratedRuleSet { id: CuratedId; enabled: boolean; action: RuleA
 export interface Routing { cnDirect: boolean; rules: UserRule[]; groups?: PolicyGroup[]; ruleSets?: CuratedRuleSet[] }
 /** P0-2 takeover mode (settings.traffic). proxyPort: loopback mixed listener (127.0.0.1 only). */
 export type TrafficMode = 'tun' | 'proxy' | 'both';
+export type ConflictKind = 'defaultRouteTakeover' | 'fullTunnelCorpVpn' | 'systemProxyTakeover';
+export interface ConflictInfo {
+  kind: ConflictKind;
+  program: string;
+  adapter?: string | null;
+  detail: string;
+  message: string;
+}
+export interface DetectedCorpVpn {
+  name: string;
+  interface: string;
+  subnets: string[];
+  dnsServers: string[];
+  dnsSuffixes: string[];
+  endpointIps: string[];
+}
+export interface CorpVpnManualOverrides {
+  extraCidrs: string[];
+  extraDomains: string[];
+}
 export interface SplitTunnelSettings {
   interface: string;
   cidrs: string[];
@@ -123,6 +143,7 @@ export interface TrafficSettings {
   ipv6: boolean;
   preserveConnections?: boolean;
   splitTunnel?: SplitTunnelSettings | null;
+  corpVpnManual?: CorpVpnManualOverrides;
 }
 /** P0-2 DNS policy (settings.dns): preset ids only. */
 export interface DnsSettings { remote: string; cn: string; fakeip: boolean; hijack: boolean; realIpDomains?: string[] }
@@ -267,6 +288,10 @@ export interface AppState {
   /** takeover of the running core; null while off */
   appliedMode: TrafficMode | null; proxyDrift: boolean; serviceRepair: 'idle' | 'running';
   pendingReload?: boolean;
+  /** 网络接管冲突检测结果 */
+  conflict?: ConflictInfo | null;
+  /** 自动检测到的分流模式企业 VPN 列表 */
+  corpVpns?: DetectedCorpVpn[];
   /** 应用更新状态 */
   update?: UiUpdateState;
 }

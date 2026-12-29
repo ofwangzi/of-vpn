@@ -1,0 +1,1356 @@
+//! 纯 Rust、与操作系统无关的网络环境冲突检测与企业 VPN 分流识别模块。
+//!
+//! 职责边界：
+//! - 仅基于传入的 [`NetworkSnapshot`] 快照做确定性分析，不直接调用任何系统 API。
+//! - 识别接管默认路由的第三方代理/全隧道企业 VPN，以及接管系统代理的外部代理。
+//! - 识别分流模式（split-tunnel）的企业 VPN，提取内网网段、DNS 服务器、DNS 后缀与物理网卡上的网关端点路由。
+//! - 提供 CIDR 归一化与安全排除校验辅助函数。
+
+use crate::rules::Cidr;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// 默认的 ofVPN TUN 接口名称。
+const DEFAULT_OUR_TUN_NAME: &str = "ofVPN";
+
+/// 不允许加入排除路由的保留网段（环回地址与 ofVPN 自身 TUN 地址段）。
+const UNSAFE_EXCLUDE_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "::1/128",
+    "172.19.0.0/30",
+    "fdfe:dcba:9876::/126",
+];
+
+/// 网络适配器快照信息。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AdapterInfo {
+    pub index: u32,
+    pub luid: u64,
+    pub alias: String,
+    pub description: String,
+    pub oper_up: bool,
+    pub dns_servers: Vec<IpAddr>,
+    pub dns_suffixes: Vec<String>,
+    pub unicast_addrs: Vec<IpAddr>,
+}
+
+/// 系统路由表项快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteEntry {
+    pub interface_index: u32,
+    pub interface_luid: u64,
+    pub destination: IpAddr,
+    pub prefix_len: u8,
+    pub next_hop: IpAddr,
+    pub metric: u32,
+}
+
+/// 系统代理设置快照。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemProxyInfo {
+    pub enabled: bool,
+    pub server: String,
+}
+
+/// 完整的网络状态快照。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkSnapshot {
+    pub adapters: Vec<AdapterInfo>,
+    pub routes: Vec<RouteEntry>,
+    pub system_proxy: Option<SystemProxyInfo>,
+}
+
+/// 网络冲突类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictKind {
+    DefaultRouteTakeover,
+    FullTunnelCorpVpn,
+    SystemProxyTakeover,
+}
+
+/// 检测到的网络冲突详情。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictInfo {
+    pub kind: ConflictKind,
+    pub program: String,
+    pub adapter: Option<String>,
+    pub detail: String,
+    pub message: String,
+}
+
+/// 检测到的分流模式企业 VPN 信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedCorpVpn {
+    pub name: String,
+    pub interface: String,
+    pub subnets: Vec<String>,
+    pub dns_servers: Vec<String>,
+    pub dns_suffixes: Vec<String>,
+    pub endpoint_ips: Vec<String>,
+}
+
+impl DetectedCorpVpn {
+    /// 生成供界面展示的中文摘要文案。
+    pub fn summary_zh(&self) -> String {
+        if self.dns_suffixes.is_empty() {
+            format!("检测到公司 VPN（{}），内网 {} 个网段已自动绕开", self.name, self.subnets.len())
+        } else {
+            format!(
+                "检测到公司 VPN（{}），内网 {} 个网段、{} 已自动绕开",
+                self.name,
+                self.subnets.len(),
+                self.dns_suffixes.join("、")
+            )
+        }
+    }
+}
+
+/// 用户手动补充的企业 VPN 绕过覆盖项。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorpVpnManualOverrides {
+    #[serde(default)]
+    pub extra_cidrs: Vec<String>,
+    #[serde(default)]
+    pub extra_domains: Vec<String>,
+}
+
+/// 网络检测总报告。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetGuardReport {
+    pub conflict: Option<ConflictInfo>,
+    pub corp_vpns: Vec<DetectedCorpVpn>,
+}
+
+/// 分析网络快照，识别冲突程序（默认路由接管、全隧道企业 VPN、外部系统代理）与分流企业 VPN。
+pub fn analyze_network(
+    snapshot: &NetworkSnapshot,
+    our_tun_name: &str,
+    our_proxy_port: Option<u16>,
+    check_sysproxy: bool,
+) -> NetGuardReport {
+    let mut default_conflicts: Vec<(u32, u32, ConflictInfo)> = Vec::new();
+    let mut corp_vpns: Vec<DetectedCorpVpn> = Vec::new();
+    let physical_endpoints = detect_physical_endpoint_ips(snapshot, our_tun_name);
+
+    for adapter in &snapshot.adapters {
+        if !adapter.oper_up {
+            continue;
+        }
+        if is_our_tun(adapter, our_tun_name) || is_loopback_adapter(adapter) || is_ignored_virtual_switch(adapter) {
+            continue;
+        }
+        if !is_virtual_or_vpn_adapter(adapter) {
+            continue;
+        }
+
+        let adapter_routes: Vec<&RouteEntry> =
+            snapshot.routes.iter().filter(|r| route_matches_adapter(r, adapter)).collect();
+
+        if adapter_routes.is_empty() {
+            // 仅安装或无任何活跃路由的虚拟网卡不构成冲突，也不属于分流 VPN。
+            continue;
+        }
+
+        let (name, is_corp_vpn) = friendly_adapter_name(&adapter.alias, &adapter.description);
+        let iface_label = adapter_display_interface(adapter);
+
+        if let Some((min_metric, detail)) = inspect_default_route(&adapter_routes) {
+            let (kind, message) = if is_corp_vpn {
+                (ConflictKind::FullTunnelCorpVpn, format!("公司 VPN（{name}）正在接管全部流量，请先断开它"))
+            } else {
+                (ConflictKind::DefaultRouteTakeover, format!("{name} 正在接管网络，请先关闭"))
+            };
+            default_conflicts.push((
+                min_metric,
+                adapter.index,
+                ConflictInfo { kind, program: name, adapter: Some(iface_label), detail, message },
+            ));
+            continue;
+        }
+
+        let subnets = collect_specific_subnets(adapter, &adapter_routes);
+        if subnets.is_empty() {
+            continue;
+        }
+
+        let dns_servers = collect_dns_servers(&adapter.dns_servers);
+        let dns_suffixes = normalize_dns_suffixes(&adapter.dns_suffixes);
+
+        corp_vpns.push(DetectedCorpVpn {
+            name,
+            interface: iface_label,
+            subnets,
+            dns_servers,
+            dns_suffixes,
+            endpoint_ips: physical_endpoints.clone(),
+        });
+    }
+
+    // 多个默认路由冲突时，优先报告 metric 最小（优先级最高）的适配器，保证结果确定性。
+    default_conflicts.sort_by_key(|(metric, index, _)| (*metric, *index));
+    let mut conflict = default_conflicts.into_iter().next().map(|(_, _, info)| info);
+
+    if conflict.is_none() && check_sysproxy {
+        if let Some(sysproxy) = snapshot.system_proxy.as_ref() {
+            conflict = check_system_proxy_conflict(sysproxy, our_proxy_port);
+        }
+    }
+
+    NetGuardReport { conflict, corp_vpns }
+}
+
+/// 根据网卡别名和描述推断友好的产品名称，并返回该产品是否属于企业/传统 VPN（`is_corp_vpn`）。
+pub fn friendly_adapter_name(alias: &str, description: &str) -> (String, bool) {
+    let alias_trimmed = alias.trim();
+    let desc_trimmed = description.trim();
+    let alias_lower = alias_trimmed.to_ascii_lowercase();
+    let combined = format!("{alias_lower} {}", desc_trimmed.to_ascii_lowercase());
+
+    // 优先匹配精确/品牌名；更具体的代理客户端（如 Clash Verge、FlClash）置于通用 Clash 之前。
+    if combined.contains("globalprotect") || combined.contains("pangp") || combined.contains("palo alto") {
+        return ("GlobalProtect".into(), true);
+    }
+    if combined.contains("anyconnect") || combined.contains("cisco") {
+        return ("Cisco AnyConnect".into(), true);
+    }
+    if combined.contains("forticlient") || combined.contains("fortinet") || combined.contains("fortissl") {
+        return ("FortiClient".into(), true);
+    }
+    if combined.contains("pulse") || combined.contains("ivanti") || combined.contains("juniper") {
+        return ("Pulse Secure".into(), true);
+    }
+    if combined.contains("easyconnect") || combined.contains("sangfor") || combined.contains("atrust") {
+        return ("EasyConnect".into(), true);
+    }
+    if combined.contains("clash verge") || combined.contains("clash-verge") || combined.contains("clashverge") {
+        return ("Clash Verge".into(), false);
+    }
+    if combined.contains("flclash") {
+        return ("FlClash".into(), false);
+    }
+    if combined.contains("mihomo")
+        || combined.contains("clash")
+        || combined.contains("metacubex")
+        || combined.contains("meta tun")
+    {
+        return ("Clash / Mihomo".into(), false);
+    }
+    if combined.contains("v2rayn") || combined.contains("v2ray") {
+        return ("v2rayN".into(), false);
+    }
+    if combined.contains("nekoray") || combined.contains("nekobox") {
+        return ("Nekoray".into(), false);
+    }
+    if combined.contains("hiddify") {
+        return ("Hiddify".into(), false);
+    }
+    if combined.contains("sing-box") || combined.contains("singbox") {
+        return ("sing-box".into(), false);
+    }
+    if combined.contains("shadowsocks") {
+        return ("Shadowsocks".into(), false);
+    }
+    if combined.contains("wireguard") || has_interface_prefix(&alias_lower, "wg") {
+        return ("WireGuard".into(), true);
+    }
+    if combined.contains("openvpn")
+        || combined.contains("tap-windows")
+        || combined.contains("tap-win")
+        || combined.contains("wintap")
+    {
+        return ("OpenVPN".into(), true);
+    }
+    if combined.contains("tailscale") {
+        return ("Tailscale".into(), true);
+    }
+    if combined.contains("zerotier") {
+        return ("ZeroTier".into(), true);
+    }
+    if combined.contains("softether") {
+        return ("SoftEther VPN".into(), true);
+    }
+    if combined.contains("checkpoint") || combined.contains("check point") {
+        return ("Check Point VPN".into(), true);
+    }
+    if combined.contains("big-ip") || combined.contains("f5 networks") {
+        return ("F5 BIG-IP".into(), true);
+    }
+    if combined.contains("sonicwall") || combined.contains("netextender") {
+        return ("SonicWall".into(), true);
+    }
+    if combined.contains("hillstone") {
+        return ("Hillstone VPN".into(), true);
+    }
+    if combined.contains("cloudflare warp") || combined.contains("cloudflarewarp") {
+        return ("Cloudflare WARP".into(), false);
+    }
+
+    let fallback = if !alias_trimmed.is_empty() { alias_trimmed } else { desc_trimmed };
+    (fallback.to_string(), false)
+}
+
+/// 归一化 CIDR 字符串（将主机位清零为网络地址；单个 IP 会补全为 `/32` 或 `/128`）。
+pub fn normalize_cidr(raw: &str) -> Option<String> {
+    Cidr::parse(raw).map(|c| c.to_string())
+}
+
+/// 校验给定 CIDR 是否可以安全地加入排除路由（`route_exclude_address`）。
+///
+/// 拒绝无效格式、`/0` 与 `/1` 宽泛路由、环回地址（`127.0.0.0/8`、`::1/128`）
+/// 以及 ofVPN 自身 TUN 网段（`172.19.0.0/30`、`fdfe:dcba:9876::/126`）及其重叠前缀。
+pub fn is_safe_exclude_cidr(raw: &str) -> bool {
+    let Some(cidr) = Cidr::parse(raw) else {
+        return false;
+    };
+    if cidr.prefix <= 1 {
+        return false;
+    }
+    !UNSAFE_EXCLUDE_CIDRS
+        .iter()
+        .filter_map(|s| Cidr::parse(s))
+        .any(|reserved| cidr.addr.is_ipv4() == reserved.addr.is_ipv4() && cidr.overlaps(&reserved))
+}
+
+/// 探测物理网卡上指向公网 IP 的 `/32` 端点主机路由（用于识别企业 VPN 网关直连路由）。
+pub fn detect_physical_endpoint_ips(snapshot: &NetworkSnapshot, our_tun_name: &str) -> Vec<String> {
+    let physical_adapters: Vec<&AdapterInfo> = snapshot
+        .adapters
+        .iter()
+        .filter(|adapter| {
+            adapter.oper_up
+                && !is_our_tun(adapter, our_tun_name)
+                && !is_loopback_adapter(adapter)
+                && !is_ignored_virtual_switch(adapter)
+                && !is_virtual_or_vpn_adapter(adapter)
+        })
+        .collect();
+
+    if physical_adapters.is_empty() {
+        return Vec::new();
+    }
+
+    let mut endpoints = BTreeSet::new();
+    for route in &snapshot.routes {
+        if route.prefix_len != 32 || route.next_hop.is_unspecified() {
+            continue;
+        }
+        let IpAddr::V4(dest_v4) = route.destination else {
+            continue;
+        };
+        if !is_public_ipv4(dest_v4) {
+            continue;
+        }
+        if physical_adapters.iter().any(|adapter| route_matches_adapter(route, adapter)) {
+            endpoints.insert(dest_v4.to_string());
+        }
+    }
+
+    endpoints.into_iter().collect()
+}
+
+/// 判断适配器是否为 ofVPN 自身创建的 TUN 接口。
+fn is_our_tun(adapter: &AdapterInfo, our_tun_name: &str) -> bool {
+    let alias = adapter.alias.trim();
+    let custom = our_tun_name.trim();
+    if alias.eq_ignore_ascii_case(DEFAULT_OUR_TUN_NAME) {
+        return true;
+    }
+    if !custom.is_empty() && alias.eq_ignore_ascii_case(custom) {
+        return true;
+    }
+    adapter.description.to_ascii_lowercase().contains("ofvpn")
+}
+
+/// 判断是否为环回适配器。
+fn is_loopback_adapter(adapter: &AdapterInfo) -> bool {
+    let alias = adapter.alias.trim().to_ascii_lowercase();
+    let desc = adapter.description.trim().to_ascii_lowercase();
+    alias == "lo" || alias == "lo0" || alias.contains("loopback") || desc.contains("loopback")
+}
+
+/// 判断是否为应当忽略的虚拟交换机、虚拟机、容器或系统辅助适配器。
+fn is_ignored_virtual_switch(adapter: &AdapterInfo) -> bool {
+    let alias = adapter.alias.trim().to_ascii_lowercase();
+    let combined = format!("{alias} {}", adapter.description.trim().to_ascii_lowercase());
+
+    const IGNORED_KEYWORDS: &[&str] = &[
+        "hyper-v",
+        "vethernet",
+        "wsl",
+        "docker",
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "parallels",
+        "qemu",
+        "podman",
+        "virbr",
+        "veth",
+        "teredo",
+        "isatap",
+        "6to4",
+        "ip-https",
+        "iphttps",
+        "wan miniport",
+        "bluetooth",
+        "kernel debug",
+        "npcap",
+        "microsoft wi-fi direct",
+        "wi-fi direct",
+    ];
+
+    if IGNORED_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+        return true;
+    }
+
+    has_interface_prefix(&alias, "docker") || has_interface_prefix(&alias, "br") || has_interface_prefix(&alias, "virbr")
+}
+
+/// 判断适配器是否为第三方虚拟网卡 / VPN / TUN / TAP / Wintun 适配器。
+fn is_virtual_or_vpn_adapter(adapter: &AdapterInfo) -> bool {
+    let alias = adapter.alias.trim().to_ascii_lowercase();
+    let desc = adapter.description.trim().to_ascii_lowercase();
+    let combined = format!("{alias} {desc}");
+
+    const VPN_KEYWORDS: &[&str] = &[
+        "clash",
+        "mihomo",
+        "flclash",
+        "metacubex",
+        "v2ray",
+        "sing-box",
+        "singbox",
+        "nekoray",
+        "nekobox",
+        "hiddify",
+        "shadowsocks",
+        "karing",
+        "wintun",
+        "wireguard",
+        "openvpn",
+        "globalprotect",
+        "pangp",
+        "palo alto",
+        "anyconnect",
+        "cisco",
+        "forticlient",
+        "fortinet",
+        "fortissl",
+        "pulse",
+        "ivanti",
+        "juniper",
+        "easyconnect",
+        "sangfor",
+        "atrust",
+        "tailscale",
+        "zerotier",
+        "tap-windows",
+        "tap-win",
+        "wintap",
+        "softether",
+        "checkpoint",
+        "check point",
+        "big-ip",
+        "f5 networks",
+        "sonicwall",
+        "netextender",
+        "hillstone",
+        "nordlynx",
+        "mullvad",
+        "protonvpn",
+        "expressvpn",
+        "cloudflare warp",
+        "cloudflarewarp",
+    ];
+
+    if VPN_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+        return true;
+    }
+
+    if has_interface_prefix(&alias, "utun")
+        || has_interface_prefix(&alias, "tun")
+        || has_interface_prefix(&alias, "wg")
+        || has_interface_prefix(&alias, "tap")
+        || has_interface_prefix(&alias, "ppp")
+        || has_interface_prefix(&alias, "zt")
+    {
+        return true;
+    }
+
+    // 独立词匹配，防止误命中普通物理网卡名称。
+    contains_word(&combined, "tun")
+        || contains_word(&combined, "tap")
+        || contains_word(&combined, "vpn")
+        || contains_word(&desc, "tunnel")
+}
+
+/// 匹配类 Unix 或通用虚拟接口前缀（如 `tun0`、`utun3`、`wg0`、`wg-corp`），避免误伤普通英文单词。
+fn has_interface_prefix(alias_lower: &str, prefix: &str) -> bool {
+    let Some(rest) = alias_lower.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '_' | ' '))
+}
+
+/// 按非字母数字边界检查独立词是否出现。
+fn contains_word(haystack: &str, word: &str) -> bool {
+    haystack.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == word)
+}
+
+/// 返回用于报告展示的适配器名称（优先 alias，回退 description）。
+fn adapter_display_interface(adapter: &AdapterInfo) -> String {
+    let alias = adapter.alias.trim();
+    if !alias.is_empty() { alias.to_string() } else { adapter.description.trim().to_string() }
+}
+
+/// 判断路由表项是否属于指定适配器（同时有非零 LUID 时优先按 LUID 匹配，否则按 index 匹配）。
+fn route_matches_adapter(route: &RouteEntry, adapter: &AdapterInfo) -> bool {
+    if adapter.luid != 0 && route.interface_luid != 0 {
+        route.interface_luid == adapter.luid
+    } else if adapter.index != 0 && route.interface_index != 0 {
+        route.interface_index == adapter.index
+    } else {
+        false
+    }
+}
+
+/// 检查某适配器的路由集合是否接管了默认路由。
+///
+/// 满足以下任一条件即判定为拥有默认路由：
+/// - `0.0.0.0/0`
+/// - `::/0`
+/// - 同时拥有 `0.0.0.0/1` 和 `128.0.0.0/1`
+/// - 同时拥有 `::/1` 和 `8000::/1`
+fn inspect_default_route(routes: &[&RouteEntry]) -> Option<(u32, String)> {
+    let mut v4_default: Option<u32> = None;
+    let mut v6_default: Option<u32> = None;
+    let mut v4_lo_half: Option<u32> = None;
+    let mut v4_hi_half: Option<u32> = None;
+    let mut v6_lo_half: Option<u32> = None;
+    let mut v6_hi_half: Option<u32> = None;
+
+    for route in routes {
+        match (route.destination, route.prefix_len) {
+            (IpAddr::V4(_), 0) => update_min(&mut v4_default, route.metric),
+            (IpAddr::V4(v4), 1) => {
+                if (u32::from(v4) & 0x8000_0000) == 0 {
+                    update_min(&mut v4_lo_half, route.metric);
+                } else {
+                    update_min(&mut v4_hi_half, route.metric);
+                }
+            }
+            (IpAddr::V6(_), 0) => update_min(&mut v6_default, route.metric),
+            (IpAddr::V6(v6), 1) => {
+                if (u128::from(v6) & (1u128 << 127)) == 0 {
+                    update_min(&mut v6_lo_half, route.metric);
+                } else {
+                    update_min(&mut v6_hi_half, route.metric);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut matched_details: Vec<&'static str> = Vec::new();
+    let mut min_metric: Option<u32> = None;
+
+    if let Some(m) = v4_default {
+        matched_details.push("0.0.0.0/0");
+        update_min(&mut min_metric, m);
+    }
+    if let (Some(lo), Some(hi)) = (v4_lo_half, v4_hi_half) {
+        matched_details.push("0.0.0.0/1 + 128.0.0.0/1");
+        update_min(&mut min_metric, lo.min(hi));
+    }
+    if let Some(m) = v6_default {
+        matched_details.push("::/0");
+        update_min(&mut min_metric, m);
+    }
+    if let (Some(lo), Some(hi)) = (v6_lo_half, v6_hi_half) {
+        matched_details.push("::/1 + 8000::/1");
+        update_min(&mut min_metric, lo.min(hi));
+    }
+
+    min_metric.map(|m| (m, matched_details.join(", ")))
+}
+
+fn update_min(slot: &mut Option<u32>, candidate: u32) {
+    *slot = Some(match *slot {
+        Some(cur) => cur.min(candidate),
+        None => candidate,
+    });
+}
+
+/// 收集适配器上的特定非默认路由（已归一化网络地址、去重、排序）。
+fn collect_specific_subnets(adapter: &AdapterInfo, routes: &[&RouteEntry]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for route in routes {
+        let Some((net_addr, prefix)) = normalize_route(route.destination, route.prefix_len) else {
+            continue;
+        };
+        if should_exclude_specific_route(adapter, net_addr, prefix) {
+            continue;
+        }
+        out.insert(format!("{net_addr}/{prefix}"));
+    }
+    out.into_iter().collect()
+}
+
+/// 将 `(IpAddr, prefix_len)` 的主机位清零并校验前缀长度合法性。
+fn normalize_route(addr: IpAddr, prefix_len: u8) -> Option<(IpAddr, u8)> {
+    match addr {
+        IpAddr::V4(v4) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) };
+            Some((IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask)), prefix_len))
+        }
+        IpAddr::V6(v6) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 { 0 } else { u128::MAX << (128 - prefix_len) };
+            Some((IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask)), prefix_len))
+        }
+        _ => None,
+    }
+}
+
+/// 判断单条归一化后的路由是否应从分流内网网段列表中排除。
+fn should_exclude_specific_route(adapter: &AdapterInfo, net_addr: IpAddr, prefix_len: u8) -> bool {
+    // 排除默认路由（/0）与半区路由（/1）。
+    if prefix_len <= 1 {
+        return true;
+    }
+
+    match net_addr {
+        IpAddr::V4(v4) => {
+            // 环回 127.0.0.0/8
+            if prefix_len >= 8 && v4.is_loopback() {
+                return true;
+            }
+            // 链路本地 169.254.0.0/16
+            if prefix_len >= 16 && v4.is_link_local() {
+                return true;
+            }
+            // 多播 224.0.0.0/4
+            if prefix_len >= 4 && v4.is_multicast() {
+                return true;
+            }
+            // 广播 255.255.255.255/32
+            if prefix_len == 32 && v4.is_broadcast() {
+                return true;
+            }
+            // 适配器自身的 /32 单播 IP 路由
+            if prefix_len == 32 && adapter.unicast_addrs.contains(&IpAddr::V4(v4)) {
+                return true;
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            // 环回 ::1/128
+            if prefix_len == 128 && v6.is_loopback() {
+                return true;
+            }
+            // 链路本地 fe80::/10
+            if prefix_len >= 10 && is_ipv6_link_local(v6) {
+                return true;
+            }
+            // 多播 ff00::/8
+            if prefix_len >= 8 && v6.is_multicast() {
+                return true;
+            }
+            // 适配器自身的 /128 单播 IP 路由
+            if prefix_len == 128 && adapter.unicast_addrs.contains(&IpAddr::V6(v6)) {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// 判断 IPv6 地址是否属于 `fe80::/10` 链路本地范围（稳定版 Rust 兼容实现）。
+fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// 判断 IPv4 地址是否为可路由的公网地址（不排除 RFC 5737 文档测试网段，便于测试与通用识别）。
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    if v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+    {
+        return false;
+    }
+    // 0.0.0.0/8（当前网络）
+    if a == 0 {
+        return false;
+    }
+    // 100.64.0.0/10（CGNAT / 运营商共享地址）
+    if a == 100 && (64..=127).contains(&b) {
+        return false;
+    }
+    // 198.18.0.0/15（基准测试 / FakeIP 常用池）
+    if a == 198 && (b == 18 || b == 19) {
+        return false;
+    }
+    // 240.0.0.0/4（保留地址）
+    if a >= 240 {
+        return false;
+    }
+    true
+}
+
+/// 收集非环回、非未指定的 DNS 服务器地址并保序去重。
+fn collect_dns_servers(servers: &[IpAddr]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for ip in servers {
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        let s = ip.to_string();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// 归一化 DNS 后缀：小写化、去除首尾点号、丢弃空项及裸 `.local`/`.lan`、保序去重。
+fn normalize_dns_suffixes(suffixes: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in suffixes {
+        let normalized = raw.trim().trim_matches('.').to_ascii_lowercase();
+        if normalized.is_empty() || normalized == "local" || normalized == "lan" {
+            continue;
+        }
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// 检测外部系统代理接管冲突。
+fn check_system_proxy_conflict(sysproxy: &SystemProxyInfo, our_proxy_port: Option<u16>) -> Option<ConflictInfo> {
+    if !sysproxy.enabled {
+        return None;
+    }
+    let server = sysproxy.server.trim();
+    if server.is_empty() {
+        return None;
+    }
+
+    let endpoints = parse_proxy_endpoints(server);
+    if endpoints.is_empty() {
+        return None;
+    }
+
+    // 所有代理端点都指向本机环回且端口与 ofVPN 自身代理端口一致时，不视为冲突。
+    if let Some(our_port) = our_proxy_port {
+        if endpoints.iter().all(|(host, port)| is_loopback_host(host) && *port == Some(our_port)) {
+            return None;
+        }
+    }
+
+    // 优先使用非自身端口来推断外部代理软件名称。
+    let inferred_port = endpoints
+        .iter()
+        .find_map(|(host, port)| {
+            if let Some(our_port) = our_proxy_port {
+                if is_loopback_host(host) && *port == Some(our_port) {
+                    return None;
+                }
+            }
+            *port
+        })
+        .or_else(|| endpoints.iter().find_map(|(_, port)| *port));
+
+    let name = infer_proxy_program_name(inferred_port);
+    Some(ConflictInfo {
+        kind: ConflictKind::SystemProxyTakeover,
+        program: name.to_string(),
+        adapter: None,
+        detail: server.to_string(),
+        message: format!("{name}（{server}）正在接管系统代理，请先关闭"),
+    })
+}
+
+/// 解析 Windows `ProxyServer` 字符串（支持 `host:port`、`http://host:port`、`http=host:port;https=host:port` 等格式）。
+fn parse_proxy_endpoints(server: &str) -> Vec<(String, Option<u16>)> {
+    let mut endpoints = Vec::new();
+    for part in server.split(';') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        // 处理 `http=127.0.0.1:7890` 这类按协议分项的格式。
+        let value = match entry.split_once('=') {
+            Some((_, rhs)) => rhs.trim(),
+            None => entry,
+        };
+        if value.is_empty() {
+            continue;
+        }
+        // 去除可选 scheme 前缀与尾部路径。
+        let without_scheme = match value.split_once("://") {
+            Some((_, rest)) => rest,
+            None => value,
+        };
+        let authority = without_scheme.split('/').next().unwrap_or("").trim();
+        if authority.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = authority.strip_prefix('[') {
+            if let Some((host, after_bracket)) = rest.split_once(']') {
+                let port = after_bracket.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+                endpoints.push((host.to_string(), port));
+                continue;
+            }
+        }
+
+        if let Some((host, port_str)) = authority.rsplit_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                endpoints.push((host.to_string(), Some(port)));
+                continue;
+            }
+        }
+
+        endpoints.push((authority.to_string(), None));
+    }
+    endpoints
+}
+
+/// 判断主机名或 IP 字面量是否为本机环回地址。
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// 根据常见代理端口推断软件名称。
+fn infer_proxy_program_name(port: Option<u16>) -> &'static str {
+    match port {
+        Some(7890 | 7897) => "Clash",
+        Some(10808 | 10809) => "v2rayN",
+        Some(2080 | 2081) => "Nekoray",
+        _ => "外部代理",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn v6(s: &str) -> IpAddr {
+        IpAddr::V6(s.parse::<Ipv6Addr>().unwrap())
+    }
+
+    fn adapter(index: u32, alias: &str, description: &str, oper_up: bool) -> AdapterInfo {
+        AdapterInfo {
+            index,
+            luid: u64::from(index) * 1000,
+            alias: alias.to_string(),
+            description: description.to_string(),
+            oper_up,
+            dns_servers: Vec::new(),
+            dns_suffixes: Vec::new(),
+            unicast_addrs: Vec::new(),
+        }
+    }
+
+    fn route(index: u32, destination: IpAddr, prefix_len: u8, next_hop: IpAddr, metric: u32) -> RouteEntry {
+        RouteEntry {
+            interface_index: index,
+            interface_luid: u64::from(index) * 1000,
+            destination,
+            prefix_len,
+            next_hop,
+            metric,
+        }
+    }
+
+    #[test]
+    fn empty_and_physical_only_snapshot_has_no_conflicts() {
+        let report = analyze_network(&NetworkSnapshot::default(), "ofVPN", Some(17890), true);
+        assert_eq!(report, NetGuardReport::default());
+
+        let snap = NetworkSnapshot {
+            adapters: vec![
+                adapter(1, "Loopback Pseudo-Interface 1", "Software Loopback Interface 1", true),
+                adapter(2, "Ethernet", "Intel(R) Ethernet Connection I219-V", true),
+                adapter(3, "Wi-Fi", "Intel(R) Wi-Fi 6E AX211 160MHz", true),
+                adapter(4, "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", true),
+                adapter(5, "DockerNAT", "Hyper-V Virtual Ethernet Adapter #2", true),
+                adapter(6, "VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter for VMnet8", true),
+                adapter(7, "VirtualBox Host-Only Network", "VirtualBox Host-Only Ethernet Adapter", true),
+            ],
+            routes: vec![
+                route(2, v4(0, 0, 0, 0), 0, v4(192, 168, 1, 1), 25),
+                route(3, v4(0, 0, 0, 0), 0, v4(192, 168, 1, 1), 35),
+                route(4, v4(172, 24, 0, 0), 20, v4(0, 0, 0, 0), 10),
+                route(5, v4(172, 17, 0, 0), 16, v4(0, 0, 0, 0), 10),
+                route(6, v4(192, 168, 152, 0), 24, v4(0, 0, 0, 0), 10),
+                route(7, v4(192, 168, 56, 0), 24, v4(0, 0, 0, 0), 10),
+            ],
+            system_proxy: None,
+        };
+
+        let report = analyze_network(&snap, "ofVPN", Some(17890), true);
+        assert!(report.conflict.is_none());
+        assert!(report.corp_vpns.is_empty());
+    }
+
+    #[test]
+    fn ignores_our_own_tun_case_insensitively() {
+        let snap = NetworkSnapshot {
+            adapters: vec![
+                adapter(10, "ofvpn", "Wintun Userspace Tunnel", true),
+                adapter(11, "CustomTun", "Wintun Userspace Tunnel", true),
+            ],
+            routes: vec![
+                route(10, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1),
+                route(11, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1),
+            ],
+            system_proxy: None,
+        };
+
+        let report = analyze_network(&snap, "customtun", None, false);
+        assert!(report.conflict.is_none());
+        assert!(report.corp_vpns.is_empty());
+    }
+
+    #[test]
+    fn mere_installation_without_active_routes_is_never_a_conflict() {
+        let mut down_clash = adapter(10, "Clash", "Wintun Userspace Tunnel", false);
+        down_clash.unicast_addrs.push(v4(198, 18, 0, 1));
+
+        let mut idle_gp = adapter(11, "Ethernet 2", "PANGP Virtual Ethernet Adapter", true);
+        idle_gp.unicast_addrs.push(v4(10, 99, 0, 5));
+
+        let snap = NetworkSnapshot {
+            adapters: vec![down_clash, idle_gp],
+            routes: vec![
+                // 已停用网卡上的路由应被忽略。
+                route(10, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1),
+                // 仅有自身主机路由/链路本地/多播/广播时，不算有效分流路由。
+                route(11, v4(10, 99, 0, 5), 32, v4(0, 0, 0, 0), 1),
+                route(11, v4(127, 0, 0, 1), 32, v4(0, 0, 0, 0), 1),
+                route(11, v4(169, 254, 0, 0), 16, v4(0, 0, 0, 0), 1),
+                route(11, v4(224, 0, 0, 0), 4, v4(0, 0, 0, 0), 1),
+                route(11, v4(255, 255, 255, 255), 32, v4(0, 0, 0, 0), 1),
+            ],
+            system_proxy: None,
+        };
+
+        let report = analyze_network(&snap, "ofVPN", None, true);
+        assert!(report.conflict.is_none());
+        assert!(report.corp_vpns.is_empty());
+    }
+
+    #[test]
+    fn detects_third_party_proxy_default_route_takeover() {
+        let snap = NetworkSnapshot {
+            adapters: vec![
+                adapter(2, "Ethernet", "Realtek PCIe GbE Family Controller", true),
+                adapter(12, "Mihomo", "Wintun Userspace Tunnel", true),
+            ],
+            routes: vec![
+                route(2, v4(0, 0, 0, 0), 0, v4(192, 168, 1, 1), 25),
+                route(12, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1),
+            ],
+            system_proxy: None,
+        };
+
+        let report = analyze_network(&snap, "ofVPN", None, true);
+        let conflict = report.conflict.expect("应检测到第三方代理默认路由冲突");
+        assert_eq!(conflict.kind, ConflictKind::DefaultRouteTakeover);
+        assert_eq!(conflict.program, "Clash / Mihomo");
+        assert_eq!(conflict.adapter.as_deref(), Some("Mihomo"));
+        assert_eq!(conflict.message, "Clash / Mihomo 正在接管网络，请先关闭");
+        assert!(report.corp_vpns.is_empty());
+    }
+
+    #[test]
+    fn detects_full_tunnel_corp_vpn_via_default_and_half_routes() {
+        // IPv4 双 /1 半区路由（0.0.0.0/1 + 128.0.0.0/1）
+        let snap_v4_halves = NetworkSnapshot {
+            adapters: vec![adapter(20, "Ethernet 2", "PANGP Virtual Ethernet Adapter", true)],
+            routes: vec![
+                route(20, v4(0, 0, 0, 0), 1, v4(10, 0, 0, 1), 5),
+                route(20, v4(128, 0, 0, 0), 1, v4(10, 0, 0, 1), 5),
+            ],
+            system_proxy: None,
+        };
+        let report = analyze_network(&snap_v4_halves, "ofVPN", None, true);
+        let conflict = report.conflict.expect("应检测到全隧道企业 VPN");
+        assert_eq!(conflict.kind, ConflictKind::FullTunnelCorpVpn);
+        assert_eq!(conflict.program, "GlobalProtect");
+        assert_eq!(conflict.message, "公司 VPN（GlobalProtect）正在接管全部流量，请先断开它");
+
+        // IPv6 ::/0 默认路由
+        let snap_v6_default = NetworkSnapshot {
+            adapters: vec![adapter(21, "Cisco", "Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter", true)],
+            routes: vec![route(21, v6("::"), 0, v6("::"), 2)],
+            system_proxy: None,
+        };
+        let report_v6 = analyze_network(&snap_v6_default, "ofVPN", None, true);
+        let conflict_v6 = report_v6.conflict.expect("应检测到 IPv6 ::/0 全隧道企业 VPN");
+        assert_eq!(conflict_v6.kind, ConflictKind::FullTunnelCorpVpn);
+        assert_eq!(conflict_v6.program, "Cisco AnyConnect");
+
+        // IPv6 双 /1 半区路由（::/1 + 8000::/1）
+        let snap_v6_halves = NetworkSnapshot {
+            adapters: vec![adapter(22, "FlClash", "Wintun Userspace Tunnel", true)],
+            routes: vec![
+                route(22, v6("::"), 1, v6("::"), 2),
+                route(22, v6("8000::"), 1, v6("::"), 2),
+            ],
+            system_proxy: None,
+        };
+        let report_v6_halves = analyze_network(&snap_v6_halves, "ofVPN", None, true);
+        let conflict_v6_halves = report_v6_halves.conflict.expect("应检测到 IPv6 半区默认路由冲突");
+        assert_eq!(conflict_v6_halves.kind, ConflictKind::DefaultRouteTakeover);
+        assert_eq!(conflict_v6_halves.program, "FlClash");
+        assert_eq!(conflict_v6_halves.message, "FlClash 正在接管网络，请先关闭");
+
+        // 仅存在单条 0.0.0.0/1 不构成默认路由接管，且 /1 路由也会从分流网段中被排除。
+        let snap_single_half = NetworkSnapshot {
+            adapters: vec![adapter(23, "utun3", "", true)],
+            routes: vec![route(23, v4(0, 0, 0, 0), 1, v4(0, 0, 0, 0), 5)],
+            system_proxy: None,
+        };
+        let report_single = analyze_network(&snap_single_half, "ofVPN", None, true);
+        assert!(report_single.conflict.is_none());
+        assert!(report_single.corp_vpns.is_empty());
+    }
+
+    #[test]
+    fn system_proxy_conflict_detection_and_exclusions() {
+        // Clash 端口 7890
+        let snap_clash = NetworkSnapshot {
+            system_proxy: Some(SystemProxyInfo { enabled: true, server: "127.0.0.1:7890".into() }),
+            ..Default::default()
+        };
+        let rep = analyze_network(&snap_clash, "ofVPN", Some(17890), true);
+        let c = rep.conflict.expect("应检测到 Clash 系统代理冲突");
+        assert_eq!(c.kind, ConflictKind::SystemProxyTakeover);
+        assert_eq!(c.program, "Clash");
+        assert_eq!(c.adapter, None);
+        assert_eq!(c.message, "Clash（127.0.0.1:7890）正在接管系统代理，请先关闭");
+
+        // check_sysproxy = false 时不报告系统代理冲突
+        assert!(analyze_network(&snap_clash, "ofVPN", Some(17890), false).conflict.is_none());
+
+        // http=...;https=... 多协议格式 + v2rayN 端口 10809
+        let snap_v2ray = NetworkSnapshot {
+            system_proxy: Some(SystemProxyInfo {
+                enabled: true,
+                server: "http=127.0.0.1:10809;https=127.0.0.1:10809".into(),
+            }),
+            ..Default::default()
+        };
+        let c_v2ray = analyze_network(&snap_v2ray, "ofVPN", Some(17890), true).conflict.unwrap();
+        assert_eq!(c_v2ray.program, "v2rayN");
+        assert_eq!(c_v2ray.message, "v2rayN（http=127.0.0.1:10809;https=127.0.0.1:10809）正在接管系统代理，请先关闭");
+
+        // Nekoray 端口 2080
+        let snap_neko = NetworkSnapshot {
+            system_proxy: Some(SystemProxyInfo { enabled: true, server: "http://localhost:2080".into() }),
+            ..Default::default()
+        };
+        let c_neko = analyze_network(&snap_neko, "ofVPN", None, true).conflict.unwrap();
+        assert_eq!(c_neko.program, "Nekoray");
+
+        // 未知端口 -> 外部代理
+        let snap_other = NetworkSnapshot {
+            system_proxy: Some(SystemProxyInfo { enabled: true, server: "proxy.corp.com:8080".into() }),
+            ..Default::default()
+        };
+        let c_other = analyze_network(&snap_other, "ofVPN", Some(17890), true).conflict.unwrap();
+        assert_eq!(c_other.program, "外部代理");
+        assert_eq!(c_other.message, "外部代理（proxy.corp.com:8080）正在接管系统代理，请先关闭");
+
+        // 自身代理端口（127.0.0.1 / localhost / [::1] / 多协议格式）均不应冲突
+        for self_server in [
+            "127.0.0.1:17890",
+            "localhost:17890",
+            "[::1]:17890",
+            "http=127.0.0.1:17890;https=localhost:17890",
+        ] {
+            let snap_self = NetworkSnapshot {
+                system_proxy: Some(SystemProxyInfo { enabled: true, server: self_server.into() }),
+                ..Default::default()
+            };
+            assert!(
+                analyze_network(&snap_self, "ofVPN", Some(17890), true).conflict.is_none(),
+                "自身代理 {self_server} 不应触发冲突"
+            );
+        }
+
+        // 非环回地址即使端口相同也视为外部代理冲突
+        let snap_non_loopback = NetworkSnapshot {
+            system_proxy: Some(SystemProxyInfo { enabled: true, server: "192.168.1.9:17890".into() }),
+            ..Default::default()
+        };
+        assert!(analyze_network(&snap_non_loopback, "ofVPN", Some(17890), true).conflict.is_some());
+
+        // 未启用或 server 为空不冲突
+        let snap_disabled = NetworkSnapshot {
+            system_proxy: Some(SystemProxyInfo { enabled: false, server: "127.0.0.1:7890".into() }),
+            ..Default::default()
+        };
+        assert!(analyze_network(&snap_disabled, "ofVPN", None, true).conflict.is_none());
+
+        let snap_empty = NetworkSnapshot {
+            system_proxy: Some(SystemProxyInfo { enabled: true, server: "   ".into() }),
+            ..Default::default()
+        };
+        assert!(analyze_network(&snap_empty, "ofVPN", None, true).conflict.is_none());
+
+        // 默认路由冲突优先于系统代理冲突
+        let snap_both = NetworkSnapshot {
+            adapters: vec![adapter(30, "Clash Verge", "Wintun Userspace Tunnel", true)],
+            routes: vec![route(30, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1)],
+            system_proxy: Some(SystemProxyInfo { enabled: true, server: "127.0.0.1:7897".into() }),
+        };
+        let both_conflict = analyze_network(&snap_both, "ofVPN", Some(17890), true).conflict.unwrap();
+        assert_eq!(both_conflict.kind, ConflictKind::DefaultRouteTakeover);
+        assert_eq!(both_conflict.program, "Clash Verge");
+    }
+
+    #[test]
+    fn route_matching_supports_luid_only_and_index_only() {
+        let mut by_luid = adapter(0, "WireGuard", "WireGuard Tunnel", true);
+        by_luid.luid = 999_001;
+
+        let mut by_index = adapter(42, "Tailscale", "Tailscale Tunnel", true);
+        by_index.luid = 0;
+
+        let snap = NetworkSnapshot {
+            adapters: vec![by_luid, by_index],
+            routes: vec![
+                RouteEntry {
+                    interface_index: 0,
+                    interface_luid: 999_001,
+                    destination: v4(10, 20, 0, 0),
+                    prefix_len: 16,
+                    next_hop: v4(10, 20, 0, 1),
+                    metric: 5,
+                },
+                RouteEntry {
+                    interface_index: 42,
+                    interface_luid: 0,
+                    destination: v4(100, 64, 0, 0),
+                    prefix_len: 10,
+                    next_hop: v4(0, 0, 0, 0),
+                    metric: 5,
+                },
+            ],
+            system_proxy: None,
+        };
+
+        let report = analyze_network(&snap, "ofVPN", None, false);
+        assert!(report.conflict.is_none());
+        assert_eq!(report.corp_vpns.len(), 2);
+        assert_eq!(report.corp_vpns[0].name, "WireGuard");
+        assert_eq!(report.corp_vpns[0].subnets, vec!["10.20.0.0/16"]);
+        assert_eq!(report.corp_vpns[1].name, "Tailscale");
+        assert_eq!(report.corp_vpns[1].subnets, vec!["100.64.0.0/10"]);
+    }
+
+    #[test]
+    fn detects_split_tunnel_corp_vpn_with_normalization_and_endpoint_ips() {
+        let phys = adapter(2, "Ethernet", "Intel(R) Ethernet Connection I219-V", true);
+
+        let mut gp = adapter(15, "Ethernet 2", "PANGP Virtual Ethernet Adapter", true);
+        gp.unicast_addrs = vec![v4(10, 88, 0, 2), v6("fd00:88::2")];
+        gp.dns_servers = vec![v4(127, 0, 0, 1), v4(10, 50, 0, 53), v4(10, 50, 0, 53), v6("::1"), v6("fd00:50::53")];
+        gp.dns_suffixes = vec![
+            " .Corp.Com. ".into(),
+            ".local".into(),
+            "LAN".into(),
+            "".into(),
+            "corp.com".into(),
+            "internal.corp.local.".into(),
+        ];
+
+        let snap = NetworkSnapshot {
+            adapters: vec![phys, gp],
+            routes: vec![
+                // 物理网卡默认路由与 VPN 公网网关 /32 路由
+                route(2, v4(0, 0, 0, 0), 0, v4(192, 168, 1, 1), 25),
+                route(2, v4(203, 0, 113, 10), 32, v4(192, 168, 1, 1), 5),
+                // next_hop 为 unspecified 或私有地址的 /32 路由不应被当作公网网关端点
+                route(2, v4(198, 51, 100, 2), 32, v4(0, 0, 0, 0), 5),
+                route(2, v4(192, 168, 1, 50), 32, v4(192, 168, 1, 1), 5),
+                // GlobalProtect 分流内网路由（含非规范主机位与重复项）
+                route(15, v4(10, 50, 1, 99), 16, v4(10, 88, 0, 1), 10),
+                route(15, v4(10, 50, 2, 1), 16, v4(10, 88, 0, 1), 10),
+                route(15, v4(172, 22, 3, 4), 24, v4(10, 88, 0, 1), 10),
+                route(15, v6("fd00:50::abcd"), 48, v6("::"), 10),
+                // 应被排除的噪声路由
+                route(15, v4(10, 88, 0, 2), 32, v4(0, 0, 0, 0), 1),
+                route(15, v6("fd00:88::2"), 128, v6("::"), 1),
+                route(15, v4(127, 0, 0, 0), 8, v4(0, 0, 0, 0), 1),
+                route(15, v6("::1"), 128, v6("::"), 1),
+                route(15, v4(169, 254, 0, 0), 16, v4(0, 0, 0, 0), 1),
+                route(15, v6("fe80::1"), 64, v6("::"), 1),
+                route(15, v4(224, 0, 0, 0), 4, v4(0, 0, 0, 0), 1),
+                route(15, v6("ff02::1"), 128, v6("::"), 1),
+                route(15, v4(255, 255, 255, 255), 32, v4(0, 0, 0, 0), 1),
+                route(15, v4(0, 0, 0, 0), 1, v4(0, 0, 0, 0), 1),
+            ],
+            system_proxy: None,
+        };
+
+        let report = analyze_network(&snap, "ofVPN", Some(17890), true);
+        assert!(report.conflict.is_none());
+        assert_eq!(report.corp_vpns.len(), 1);
+
+        let vpn = &report.corp_vpns[0];
+        assert_eq!(vpn.name, "GlobalProtect");
+        assert_eq!(vpn.interface, "Ethernet 2");
+        assert_eq!(vpn.subnets, vec!["10.50.0.0/16", "172.22.3.0/24", "fd00:50::/48"]);
+        assert_eq!(vpn.dns_servers, vec!["10.50.0.53", "fd00:50::53"]);
+        assert_eq!(vpn.dns_suffixes, vec!["corp.com", "internal.corp.local"]);
+        assert_eq!(vpn.endpoint_ips, vec!["203.0.113.10"]);
+        assert_eq!(
+            vpn.summary_zh(),
+            "检测到公司 VPN（GlobalProtect），内网 3 个网段、corp.com、internal.corp.local 已自动绕开"
+        );
+    }
+
+    #[test]
+    fn summary_zh_formats_with_and_without_suffixes() {
+        let with_one = DetectedCorpVpn {
+            name: "GlobalProtect".into(),
+            interface: "Ethernet 2".into(),
+            subnets: vec!["10.0.0.0/8".into(), "172.20.0.0/16".into(), "192.168.100.0/24".into()],
+            dns_servers: vec!["10.0.0.53".into()],
+            dns_suffixes: vec!["corp.com".into()],
+            endpoint_ips: Vec::new(),
+        };
+        assert_eq!(with_one.summary_zh(), "检测到公司 VPN（GlobalProtect），内网 3 个网段、corp.com 已自动绕开");
+
+        let without = DetectedCorpVpn { dns_suffixes: Vec::new(), ..with_one };
+        assert_eq!(without.summary_zh(), "检测到公司 VPN（GlobalProtect），内网 3 个网段已自动绕开");
+    }
+
+    #[test]
+    fn friendly_adapter_name_covers_known_products_and_fallbacks() {
+        let cases = [
+            ("Ethernet 2", "PANGP Virtual Ethernet Adapter", "GlobalProtect", true),
+            ("GlobalProtect", "", "GlobalProtect", true),
+            ("Ethernet 3", "Cisco AnyConnect Secure Mobility Client", "Cisco AnyConnect", true),
+            ("fortissl", "Fortinet SSL VPN Virtual Ethernet Adapter", "FortiClient", true),
+            ("Pulse", "Ivanti Secure Access", "Pulse Secure", true),
+            ("EasyConnect", "Sangfor SSL VPN", "EasyConnect", true),
+            ("Clash Verge", "Wintun Userspace Tunnel", "Clash Verge", false),
+            ("FlClash", "Wintun Userspace Tunnel", "FlClash", false),
+            ("Mihomo", "Wintun Userspace Tunnel", "Clash / Mihomo", false),
+            ("Clash", "Wintun Userspace Tunnel", "Clash / Mihomo", false),
+            ("v2rayN", "Wintun Userspace Tunnel", "v2rayN", false),
+            ("wg0", "WireGuard Tunnel", "WireGuard", true),
+            ("Ethernet 4", "TAP-Windows Adapter V9", "OpenVPN", true),
+            ("Tailscale", "Tailscale Tunnel", "Tailscale", true),
+            ("ZeroTier One", "ZeroTier Virtual Port", "ZeroTier", true),
+            ("utun5", "", "utun5", false),
+            ("", "Custom Virtual Adapter", "Custom Virtual Adapter", false),
+        ];
+
+        for (alias, desc, expected_name, expected_corp) in cases {
+            assert_eq!(
+                friendly_adapter_name(alias, desc),
+                (expected_name.to_string(), expected_corp),
+                "alias={alias:?}, desc={desc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_cidr_and_safe_exclude_validation() {
+        assert_eq!(normalize_cidr("10.1.2.3/8").as_deref(), Some("10.0.0.0/8"));
+        assert_eq!(normalize_cidr(" 192.168.1.42/24 ").as_deref(), Some("192.168.1.0/24"));
+        assert_eq!(normalize_cidr("10.0.0.1").as_deref(), Some("10.0.0.1/32"));
+        assert_eq!(normalize_cidr("2001:db8:1::9/48").as_deref(), Some("2001:db8:1::/48"));
+        assert_eq!(normalize_cidr("10.0.0.1/33"), None);
+        assert_eq!(normalize_cidr("2001:db8::/129"), None);
+        assert_eq!(normalize_cidr("invalid"), None);
+        assert_eq!(normalize_cidr(""), None);
+
+        // 安全排除项应返回 true
+        for safe in ["10.0.0.0/8", "172.20.0.0/16", "192.168.100.5/24", "203.0.113.10/32", "fd00:1234::/48"] {
+            assert!(is_safe_exclude_cidr(safe), "{safe} 应当被允许");
+        }
+
+        // 危险或无效项应返回 false
+        for unsafe_cidr in [
+            "",
+            "not-a-cidr",
+            "0.0.0.0/0",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+            "::/0",
+            "::/1",
+            "8000::/1",
+            "127.0.0.0/8",
+            "127.0.0.1/32",
+            "::1/128",
+            "172.19.0.0/30",
+            "172.19.0.1/32",
+            "172.19.0.0/24",
+            "fdfe:dcba:9876::/126",
+            "fdfe:dcba:9876::1/128",
+        ] {
+            assert!(!is_safe_exclude_cidr(unsafe_cidr), "{unsafe_cidr} 应当被拒绝");
+        }
+    }
+
+    #[test]
+    fn serde_camel_case_and_defaults() {
+        let overrides: CorpVpnManualOverrides = serde_json::from_str("{}").unwrap();
+        assert!(overrides.extra_cidrs.is_empty());
+        assert!(overrides.extra_domains.is_empty());
+
+        let report = NetGuardReport {
+            conflict: Some(ConflictInfo {
+                kind: ConflictKind::FullTunnelCorpVpn,
+                program: "GlobalProtect".into(),
+                adapter: Some("Ethernet 2".into()),
+                detail: "0.0.0.0/0".into(),
+                message: "公司 VPN（GlobalProtect）正在接管全部流量，请先断开它".into(),
+            }),
+            corp_vpns: vec![DetectedCorpVpn {
+                name: "WireGuard".into(),
+                interface: "wg0".into(),
+                subnets: vec!["10.10.0.0/16".into()],
+                dns_servers: vec!["10.10.0.1".into()],
+                dns_suffixes: vec!["corp.example".into()],
+                endpoint_ips: vec!["203.0.113.5".into()],
+            }],
+        };
+
+        let val = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["conflict"]["kind"], "fullTunnelCorpVpn");
+        assert_eq!(val["corpVpns"][0]["dnsServers"][0], "10.10.0.1");
+        assert_eq!(val["corpVpns"][0]["dnsSuffixes"][0], "corp.example");
+        assert_eq!(val["corpVpns"][0]["endpointIps"][0], "203.0.113.5");
+    }
+}
