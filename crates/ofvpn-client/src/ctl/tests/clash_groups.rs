@@ -288,3 +288,113 @@ fn saved_profile_manual_group_collision_is_avoided_for_subscription_groups() {
         "subscription group ID must not collide with a manual group stored in a saved profile"
     );
 }
+
+
+const CLASH_WITH_RULES: &str = r#"
+proxies:
+  - {name: hk-node-1, type: trojan, server: 192.0.2.1, port: 443, password: demo-pw}
+  - {name: sg-node, type: trojan, server: 192.0.2.3, port: 443, password: demo-pw}
+proxy-groups:
+  - {name: Streaming, type: select, proxies: [hk-node-1, sg-node]}
+rules:
+  - DOMAIN,video.example.com,Streaming
+  - DOMAIN-SUFFIX,direct.example.org,DIRECT
+  - DOMAIN-KEYWORD,ads-demo,REJECT
+  - IP-CIDR,203.0.113.0/24,Streaming,no-resolve
+  - IP-CIDR6,2001:db8::/32,DIRECT,no-resolve
+  - PROCESS-NAME,MediaPlayer.exe,UnknownGroup
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - RULE-SET,ads,REJECT
+  - MATCH,Streaming
+"#;
+
+#[test]
+fn local_inline_import_skips_refresh_and_survives_backup_roundtrip() {
+    let dir = tmp("local-inline-backup");
+    let (ctl, _, _) = mk(&dir);
+    let pv = ctl.import(CLASH_WITH_RULES, false, Some("local-file".into())).unwrap();
+    assert_eq!(pv.ok, 2);
+    assert_eq!(pv.migratable_rules, 6);
+    assert_eq!(pv.migrated_rules, 0, "rule migration must stay off by default");
+    assert!(routing(&ctl).rules.is_empty());
+
+    let src = &ctl.state().sources[0];
+    assert_eq!(src.origin, "inline");
+    assert_eq!(src.name, "local-file");
+    assert!(src.masked.is_none());
+
+    // Refresh must cleanly skip local/inline subscriptions with no URL.
+    ctl.refresh(Some(src.id.clone())).unwrap();
+    ctl.refresh(None).unwrap();
+
+    // Backup export + import must preserve the local subscription and its nodes.
+    let path = ctl.export_backup(true).unwrap().path;
+    let (restored, _, _) = mk(&tmp("local-inline-restored"));
+    let report = restored.import_backup(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(report.sources, 1);
+    assert_eq!(report.missing_urls, 0);
+    assert_eq!(restored.state().sources[0].origin, "inline");
+    assert_eq!(restored.state().nodes.len(), 2);
+}
+
+#[test]
+fn optional_clash_rule_migration_maps_targets_dedupes_and_caps() {
+    let dir = tmp("clash-rule-migration");
+    let (ctl, _, _) = mk(&dir);
+    // Pre-populate one existing rule that overlaps with CLASH_WITH_RULES.
+    ctl.set_settings(&json!({
+        "routing": {
+            "rules": [
+                { "id": "existing-1", "kind": "domainSuffix", "value": "direct.example.org", "action": "direct", "enabled": true, "note": "mine" }
+            ]
+        }
+    }))
+    .unwrap();
+
+    let preview = ctl.preview(CLASH_WITH_RULES, false);
+    assert_eq!(preview.migratable_rules, 6);
+    assert_eq!(preview.truncated_rules, 0);
+    assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "GEOSITE" && *c == 1));
+    assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "GEOIP" && *c == 1));
+    assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "RULE-SET" && *c == 1));
+    assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "MATCH" && *c == 1));
+
+    let res = ctl.import_with_options(CLASH_WITH_RULES, false, Some("airport".into()), true).unwrap();
+    assert_eq!(res.migrated_rules, 5);
+    assert_eq!(res.deduped_rules, 1);
+    assert_eq!(res.truncated_rules, 0);
+
+    let table = routing(&ctl);
+    assert_eq!(table.rules.len(), 6);
+    let streaming_id = table.groups.iter().find(|g| g.name == "Streaming").unwrap().id.clone();
+
+    let domain = table.rules.iter().find(|r| r.value == "video.example.com").unwrap();
+    assert_eq!(domain.kind, rules::RuleKind::Domain);
+    assert_eq!(domain.action, rules::RuleAction::Proxy);
+    assert_eq!(domain.group.as_deref(), Some(streaming_id.as_str()));
+
+    let reject = table.rules.iter().find(|r| r.value == "ads-demo").unwrap();
+    assert_eq!(reject.kind, rules::RuleKind::DomainKeyword);
+    assert_eq!(reject.action, rules::RuleAction::Reject);
+    assert!(reject.group.is_none());
+
+    let cidr4 = table.rules.iter().find(|r| r.value == "203.0.113.0/24").unwrap();
+    assert_eq!(cidr4.kind, rules::RuleKind::IpCidr);
+    assert_eq!(cidr4.group.as_deref(), Some(streaming_id.as_str()));
+
+    let cidr6 = table.rules.iter().find(|r| r.value == "2001:db8::/32").unwrap();
+    assert_eq!(cidr6.kind, rules::RuleKind::IpCidr);
+    assert_eq!(cidr6.action, rules::RuleAction::Direct);
+
+    let proc_rule = table.rules.iter().find(|r| r.value == "MediaPlayer.exe").unwrap();
+    assert_eq!(proc_rule.kind, rules::RuleKind::ProcessName);
+    assert_eq!(proc_rule.action, rules::RuleAction::Proxy);
+    assert!(proc_rule.group.is_none(), "unknown group target must fall back to default proxy");
+
+    // Re-importing with rule migration enabled must dedupe all 6 rules cleanly.
+    let res2 = ctl.import_with_options(CLASH_WITH_RULES, false, Some("airport-2".into()), true).unwrap();
+    assert_eq!(res2.migrated_rules, 0);
+    assert_eq!(res2.deduped_rules, 6);
+    assert_eq!(routing(&ctl).rules.len(), 6);
+}

@@ -467,7 +467,7 @@ function useStore() {
   }, []);
   const removeSource = useCallback((id: string) => callVoid(api.removeSource(id)), [callVoid]);
   const refreshSource = useCallback((id?: string) => callVoid(api.refreshSources(id)), [callVoid]);
-  const importSource = useCallback((input: string, own: boolean, name?: string) => api.importSource(input, own, name), []);
+  const importSource = useCallback((input: string, own: boolean, name?: string, migrateRules?: boolean) => api.importSource(input, own, name, migrateRules), []);
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
   const revealSource = useCallback((id: string) => api.revealSource(id), []);

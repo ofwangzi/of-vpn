@@ -191,7 +191,7 @@ impl Backup {
             }
         }
         for (id, body) in &secrets.bodies {
-            if !settings.sources.iter().any(|s| &s.id == id && s.origin == "inline") || body.len() > 2 * 1024 * 1024 {
+            if !settings.sources.iter().any(|s| &s.id == id && s.origin == "inline") || body.len() > crate::ctl::MAX_IMPORT {
                 return Err("备份中的线路正文太大或没有对应的订阅".into());
             }
             if ofvpn_core::subscription::parse_any(body).map_or(true, |(_, r)| r.nodes.is_empty()) {

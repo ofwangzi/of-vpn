@@ -3,8 +3,11 @@
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Tls, Transport, VlessSecurity};
-use crate::rules::{GroupKind, PolicyGroup, MAX_GROUPS, MAX_GROUP_MEMBERS, MAX_GROUP_NAME, MAX_MEMBER_TAG};
-use crate::subscription::{dedupe_names, pin_to_certificate_sha256, validate_uuid, ParseReport};
+use crate::rules::{
+    normalize as normalize_rule, GroupKind, PolicyGroup, RuleAction, RuleKind, UserRule, MAX_GROUPS,
+    MAX_GROUP_MEMBERS, MAX_GROUP_NAME, MAX_MEMBER_TAG, MAX_RULES,
+};
+use crate::subscription::{dedupe_names, pin_to_certificate_sha256, validate_uuid, ImportedRule, ParseReport};
 use regex::Regex;
 use serde_yaml::Value;
 use sha2::{Digest, Sha256};
@@ -397,7 +400,108 @@ pub fn parse(body: &str) -> Result<ParseReport> {
     if let Some((value, names)) = groups {
         parse_groups(value, &names, &mut r);
     }
+    if let Some(rules_val) = doc.get("rules") {
+        parse_rules(rules_val, &mut r);
+    }
     Ok(r)
+}
+
+fn parse_rules(value: &Value, report: &mut ParseReport) {
+    let Some(entries) = value.as_sequence() else {
+        report.warnings.push("rules: expected a list".into());
+        return;
+    };
+    let mut skipped_counts: HashMap<String, usize> = HashMap::new();
+    let mut seen: HashSet<(u8, String)> = HashSet::new();
+
+    for entry in entries {
+        let Some(raw_line) = entry.as_str() else {
+            *skipped_counts.entry("INVALID".into()).or_default() += 1;
+            continue;
+        };
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 2 {
+            *skipped_counts.entry("INVALID".into()).or_default() += 1;
+            continue;
+        }
+        let rule_type = parts[0].to_ascii_uppercase();
+        let kind = match rule_type.as_str() {
+            "DOMAIN" => RuleKind::Domain,
+            "DOMAIN-SUFFIX" => RuleKind::DomainSuffix,
+            "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
+            "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr,
+            "PROCESS-NAME" => RuleKind::ProcessName,
+            other => {
+                let label = if other.is_empty() { "INVALID" } else { other };
+                *skipped_counts.entry(label.to_string()).or_default() += 1;
+                continue;
+            }
+        };
+        if parts.len() < 3 || parts[1].is_empty() || parts[2].is_empty() {
+            *skipped_counts.entry(rule_type).or_default() += 1;
+            continue;
+        }
+        let raw_value = parts[1];
+        let raw_target = parts[2];
+        let (action, target) = if raw_target.eq_ignore_ascii_case("DIRECT") {
+            (RuleAction::Direct, None)
+        } else if raw_target.eq_ignore_ascii_case("REJECT") || raw_target.eq_ignore_ascii_case("REJECT-DROP") {
+            (RuleAction::Reject, None)
+        } else if raw_target.eq_ignore_ascii_case("PASS") || raw_target.eq_ignore_ascii_case("COMPATIBLE") {
+            *skipped_counts.entry(rule_type).or_default() += 1;
+            continue;
+        } else {
+            (RuleAction::Proxy, Some(raw_target.to_string()))
+        };
+
+        let candidate = UserRule {
+            id: "probe".into(),
+            kind,
+            value: raw_value.to_string(),
+            action,
+            group: None,
+            enabled: true,
+            note: String::new(),
+        };
+        let Ok(norm) = normalize_rule(&candidate) else {
+            *skipped_counts.entry("INVALID".into()).or_default() += 1;
+            continue;
+        };
+        let kind_disc = match norm.kind {
+            RuleKind::Domain => 0,
+            RuleKind::DomainSuffix => 1,
+            RuleKind::DomainKeyword => 2,
+            RuleKind::IpCidr => 3,
+            RuleKind::ProcessName => 4,
+            RuleKind::ProcessPath => 5,
+        };
+        let dedupe_val = if norm.kind == RuleKind::ProcessName {
+            norm.value.to_ascii_lowercase()
+        } else {
+            norm.value.clone()
+        };
+        if !seen.insert((kind_disc, dedupe_val)) {
+            continue;
+        }
+        if report.rules.len() >= MAX_RULES {
+            report.truncated_rules += 1;
+            continue;
+        }
+        report.rules.push(ImportedRule {
+            kind: norm.kind,
+            value: norm.value,
+            action: norm.action,
+            target,
+        });
+    }
+
+    let mut skipped_rules: Vec<(String, usize)> = skipped_counts.into_iter().collect();
+    skipped_rules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    report.skipped_rules = skipped_rules;
 }
 
 #[cfg(test)]
@@ -688,5 +792,58 @@ rules:
             &r.nodes[2].kind,
             NodeKind::Hysteria2 { sni: Some(s), certificate_sha256: Some(_), obfs_password: None, insecure: false, .. } if s == "hy.test"
         ));
+    }
+
+    #[test]
+    fn parses_migratable_clash_rules_and_counts_skipped_types() {
+        let yaml = r#"proxies:
+  - { name: hk-1, type: trojan, server: hk.test, port: 443, password: demo-pw }
+proxy-groups:
+  - { name: Streaming, type: select, proxies: [hk-1] }
+rules:
+  - DOMAIN,api.example.com,Streaming
+  - DOMAIN-SUFFIX,example.org,DIRECT
+  - DOMAIN-KEYWORD,adtrack,REJECT
+  - IP-CIDR,203.0.113.0/24,Streaming,no-resolve
+  - IP-CIDR6,2001:db8::/32,DIRECT,no-resolve
+  - PROCESS-NAME,Telegram.exe,Streaming
+  - DOMAIN,api.example.com,DIRECT
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - RULE-SET,ads,REJECT
+  - MATCH,Streaming
+  - IP-CIDR,0.0.0.0/0,DIRECT
+"#;
+        let (_, r) = crate::subscription::parse_any(yaml).unwrap();
+        assert_eq!(r.rules.len(), 6);
+        assert_eq!(r.truncated_rules, 0);
+        assert_eq!(r.rules[0], ImportedRule { kind: RuleKind::Domain, value: "api.example.com".into(), action: RuleAction::Proxy, target: Some("Streaming".into()) });
+        assert_eq!(r.rules[1], ImportedRule { kind: RuleKind::DomainSuffix, value: "example.org".into(), action: RuleAction::Direct, target: None });
+        assert_eq!(r.rules[2], ImportedRule { kind: RuleKind::DomainKeyword, value: "adtrack".into(), action: RuleAction::Reject, target: None });
+        assert_eq!(r.rules[3], ImportedRule { kind: RuleKind::IpCidr, value: "203.0.113.0/24".into(), action: RuleAction::Proxy, target: Some("Streaming".into()) });
+        assert_eq!(r.rules[4], ImportedRule { kind: RuleKind::IpCidr, value: "2001:db8::/32".into(), action: RuleAction::Direct, target: None });
+        assert_eq!(r.rules[5], ImportedRule { kind: RuleKind::ProcessName, value: "Telegram.exe".into(), action: RuleAction::Proxy, target: Some("Streaming".into()) });
+        let skipped: HashMap<String, usize> = r.skipped_rules.into_iter().collect();
+        assert_eq!(skipped.get("GEOSITE"), Some(&1));
+        assert_eq!(skipped.get("GEOIP"), Some(&1));
+        assert_eq!(skipped.get("RULE-SET"), Some(&1));
+        assert_eq!(skipped.get("MATCH"), Some(&1));
+        // 0.0.0.0/0 DIRECT is rejected by the leak guard and counted as INVALID
+        assert_eq!(skipped.get("INVALID"), Some(&1));
+    }
+
+    #[test]
+    fn caps_migratable_clash_rules_and_reports_truncation() {
+        let mut yaml = String::from("proxies:
+  - { name: hk-1, type: trojan, server: hk.test, port: 443, password: demo-pw }
+rules:
+");
+        for i in 0..(MAX_RULES + 7) {
+            yaml.push_str(&format!("  - DOMAIN,host-{i}.example.test,Proxy
+"));
+        }
+        let (_, r) = crate::subscription::parse_any(&yaml).unwrap();
+        assert_eq!(r.rules.len(), MAX_RULES);
+        assert_eq!(r.truncated_rules, 7);
     }
 }

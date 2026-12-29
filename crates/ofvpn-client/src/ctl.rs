@@ -52,7 +52,7 @@ fn uniq_labels(v: &[String]) -> Vec<String> {
 /// Largest pasted subscription body we parse. A URL fetch is capped at 2 MB by the HTTP layer; a
 /// pasted link list or Clash YAML had no cap at all, and a 100 MB paste (or a malicious backup that
 /// sets one) would be parsed — and deduped — on the UI thread.
-pub const MAX_IMPORT: usize = 4 * 1024 * 1024;
+pub const MAX_IMPORT: usize = 5 * 1024 * 1024;
 
 pub fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -572,6 +572,16 @@ pub struct Preview {
     pub skipped: Vec<String>,
     pub insecure: usize,
     pub ignored: Vec<String>,
+    /// Number of Clash rules that can be migrated to custom rules (after normalization & dedupe).
+    pub migratable_rules: usize,
+    /// Skipped/unsupported Clash rule types and their counts, e.g. [("GEOSITE", 12), ("MATCH", 1)].
+    pub skipped_rule_types: Vec<(String, usize)>,
+    /// Number of migratable Clash rules dropped due to the MAX_RULES cap.
+    pub truncated_rules: usize,
+    /// Number of rules actually migrated during import (0 on preview or when opt-in is off).
+    pub migrated_rules: usize,
+    /// Number of migratable rules skipped during import because an identical rule already existed.
+    pub deduped_rules: usize,
     /// Chinese sentence only. The raw cause stays in the log.
     pub error: Option<String>,
     pub error_code: Option<String>,
@@ -885,6 +895,11 @@ fn build_preview(fmt: Option<Format>, r: &ParseReport, is_url: bool) -> Preview 
         skipped: r.skipped.clone(),
         insecure: r.nodes.iter().filter(|n| n.is_insecure()).count(),
         ignored,
+        migratable_rules: r.rules.len(),
+        skipped_rule_types: r.skipped_rules.clone(),
+        truncated_rules: r.truncated_rules,
+        migrated_rules: 0,
+        deduped_rules: 0,
         error: None,
         error_code: None,
         suggested_name: None,
@@ -1867,6 +1882,17 @@ impl Ctl {
 
     /// Imports a subscription URL, share-link list or Clash YAML. `own` = our subscription.
     pub fn import(&self, input: &str, own: bool, name: Option<String>) -> Result<Preview, UserError> {
+        self.import_with_options(input, own, name, false)
+    }
+
+    /// Imports a subscription with optional Clash rule migration into custom routing rules.
+    pub fn import_with_options(
+        &self,
+        input: &str,
+        own: bool,
+        name: Option<String>,
+        migrate_rules: bool,
+    ) -> Result<Preview, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         if input.len() > MAX_IMPORT {
             return Err(code("IMPORT_TOO_LARGE", format!("import {} bytes", input.len())));
@@ -1906,11 +1932,12 @@ impl Ctl {
         } else {
             (t.clone(), None)
         };
-        let (fmt, r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
+        let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("import skipped {}", r.skipped.len())));
         }
-        let preview = build_preview(Some(fmt), &r, is_url);
+        let mut preview = build_preview(Some(fmt), &r, is_url);
+        let imported_rules = if migrate_rules { std::mem::take(&mut r.rules) } else { Vec::new() };
         if is_url {
             self.secrets.small.set(&key_url(&id), &Secret::new(t.clone())).map_err(|e| ue(&e.to_string()))?;
         }
@@ -1948,10 +1975,100 @@ impl Ctl {
             userinfo,
             last_error: None,
         };
+        let sub_name = meta.name.clone();
         let settings = {
             let mut g = self.lock();
             g.settings.upsert_source(meta);
             g.install_subscription(&id, r);
+            if migrate_rules && !imported_rules.is_empty() {
+                let mut exact_groups: HashMap<String, String> = HashMap::new();
+                let mut lower_groups: HashMap<String, String> = HashMap::new();
+                for grp in &g.settings.routing.groups {
+                    if grp.source_subscription.as_deref() == Some(id.as_str()) {
+                        exact_groups.insert(grp.name.clone(), grp.id.clone());
+                        lower_groups.entry(grp.name.to_ascii_lowercase()).or_insert_with(|| grp.id.clone());
+                    }
+                }
+                let kind_disc = |k: ofvpn_core::rules::RuleKind| -> u8 {
+                    match k {
+                        ofvpn_core::rules::RuleKind::Domain => 0,
+                        ofvpn_core::rules::RuleKind::DomainSuffix => 1,
+                        ofvpn_core::rules::RuleKind::DomainKeyword => 2,
+                        ofvpn_core::rules::RuleKind::IpCidr => 3,
+                        ofvpn_core::rules::RuleKind::ProcessName => 4,
+                        ofvpn_core::rules::RuleKind::ProcessPath => 5,
+                    }
+                };
+                let key_of = |k: ofvpn_core::rules::RuleKind, v: &str| -> (u8, String) {
+                    let norm_v = if k == ofvpn_core::rules::RuleKind::ProcessName {
+                        v.to_ascii_lowercase()
+                    } else {
+                        v.to_string()
+                    };
+                    (kind_disc(k), norm_v)
+                };
+                let mut existing_keys: HashSet<(u8, String)> = g
+                    .settings
+                    .routing
+                    .rules
+                    .iter()
+                    .map(|rule| key_of(rule.kind, &rule.value))
+                    .collect();
+                let mut existing_ids: HashSet<String> =
+                    g.settings.routing.rules.iter().map(|rule| rule.id.clone()).collect();
+                let mut migrated = 0usize;
+                let mut deduped = 0usize;
+                let mut truncated = 0usize;
+                let note = format!("导入自 {sub_name}");
+                let mut candidate_routing = g.settings.routing.clone();
+                for ir in imported_rules {
+                    let key = key_of(ir.kind, &ir.value);
+                    if existing_keys.contains(&key) {
+                        deduped += 1;
+                        continue;
+                    }
+                    if candidate_routing.rules.len() >= ofvpn_core::rules::MAX_RULES {
+                        truncated += 1;
+                        continue;
+                    }
+                    let group = if ir.action == ofvpn_core::rules::RuleAction::Proxy {
+                        ir.target.as_deref().and_then(|target| {
+                            exact_groups
+                                .get(target)
+                                .or_else(|| lower_groups.get(&target.to_ascii_lowercase()))
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    let rule_id = loop {
+                        let cand = format!("clash-r-{}", hex::encode(rand::random::<[u8; 4]>()));
+                        if existing_ids.insert(cand.clone()) {
+                            break cand;
+                        }
+                    };
+                    let candidate = ofvpn_core::rules::UserRule {
+                        id: rule_id,
+                        kind: ir.kind,
+                        value: ir.value,
+                        action: ir.action,
+                        group,
+                        enabled: true,
+                        note: note.clone(),
+                    };
+                    if let Ok(norm) = ofvpn_core::rules::normalize(&candidate) {
+                        existing_keys.insert(key);
+                        candidate_routing.rules.push(norm);
+                        migrated += 1;
+                    }
+                }
+                if let Ok(validated) = ofvpn_core::rules::validate(&candidate_routing) {
+                    g.settings.routing = validated;
+                    preview.migrated_rules = migrated;
+                    preview.deduped_rules = deduped;
+                    preview.truncated_rules += truncated;
+                }
+            }
             if is_url {
                 g.masked.insert(id.clone(), mask_url(&t));
             }

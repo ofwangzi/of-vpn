@@ -7,7 +7,7 @@
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Transport, VlessSecurity};
-use crate::rules::PolicyGroup;
+use crate::rules::{PolicyGroup, RuleAction, RuleKind};
 use crate::secrets::Secret;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -19,11 +19,30 @@ use url::Url;
 
 const MAX_SUB_BYTES: u64 = 2 * 1024 * 1024;
 
+/// A Clash rule that can optionally be migrated into an ofVPN custom rule.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedRule {
+    pub kind: RuleKind,
+    pub value: String,
+    pub action: RuleAction,
+    /// Original Clash target name when `action == RuleAction::Proxy` (e.g. a proxy-group name).
+    /// Resolved to an imported PolicyGroup ID during import when matched, else default proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ParseReport {
     pub nodes: Vec<Node>,
     /// Clash groups using the unique tags in `nodes`. The client assigns subscription ownership.
     pub groups: Vec<PolicyGroup>,
+    /// Migratable Clash rules parsed from `rules:`. Never auto-applied; only imported when opted in.
+    pub rules: Vec<ImportedRule>,
+    /// Counts of skipped/unsupported Clash rule types (e.g. `("GEOSITE", 12)`, `("MATCH", 1)`).
+    pub skipped_rules: Vec<(String, usize)>,
+    /// Number of migratable Clash rules dropped because the per-import cap (`MAX_RULES`) was reached.
+    pub truncated_rules: usize,
     pub warnings: Vec<String>,
     /// Short label per skipped entry (protocol display name, e.g. "WireGuard", "SSR") for the UI.
     pub skipped: Vec<String>,

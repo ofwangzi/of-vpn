@@ -153,9 +153,17 @@ async fn preview_import(c: State<'_, Ctl>, input: String, own: bool) -> R<Previe
     tauri::async_runtime::spawn_blocking(move || c.preview(&input, own)).await.map_err(task_err)
 }
 #[tauri::command]
-async fn import_source(c: State<'_, Ctl>, input: String, own: bool, name: Option<String>) -> R<Preview> {
+async fn import_source(
+    c: State<'_, Ctl>,
+    input: String,
+    own: bool,
+    name: Option<String>,
+    migrate_rules: Option<bool>,
+) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.import(&input, own, name)).await.map_err(task_err)?
+    tauri::async_runtime::spawn_blocking(move || c.import_with_options(&input, own, name, migrate_rules.unwrap_or(false)))
+        .await
+        .map_err(task_err)?
 }
 #[tauri::command]
 async fn refresh_sources(c: State<'_, Ctl>, id: Option<String>) -> R<()> {

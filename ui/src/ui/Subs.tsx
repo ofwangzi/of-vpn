@@ -11,7 +11,15 @@ import { Check } from '../screens/Nodes';
 import { Glass } from './Glass';
 import { Dialog } from './kit';
 import { ILock } from './icons';
-import { importPreviewKey, resolveImportPreview, type CachedPreview } from './subsModel';
+import {
+  decodeImportFileBytes,
+  importPreviewKey,
+  resolveImportPreview,
+  suggestedNameFromFile,
+  validateImportFileMeta,
+  type CachedPreview,
+  type ImportFileErrorCode,
+} from './subsModel';
 
 /** 小标签：自建 VPS / 第三方 / 格式 / 风险提示 */
 export function Tag({ tone = 'muted', children }: { tone?: 'ok' | 'bad' | 'muted' | 'text'; children: ReactNode }) {
@@ -278,13 +286,59 @@ function AddSubDialogInner({ initial }: { initial: string }) {
   const [pvState, setPvState] = useState<CachedPreview | null>(null);
   const [importing, setImporting] = useState(false);
   const importingRef = useRef(false);
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [migrateRules, setMigrateRules] = useState(false);
   const [kind, setKind] = useState<'self' | 'third'>(() => {
     try { return localStorage.getItem('ofvpn.addKind') === 'self' ? 'self' : 'third'; }
     catch { return 'third'; }
   });
   const asOwn = kind === 'self';
   const textRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
+
+  const fileErrorText = (code: ImportFileErrorCode): string => {
+    switch (code) {
+      case 'unsupported_ext': return tr('subs.fileErrUnsupportedExt');
+      case 'too_large': return tr('subs.fileErrTooLarge');
+      case 'empty': return tr('subs.fileErrEmpty');
+      case 'not_text': return tr('subs.fileErrNotText');
+    }
+  };
+
+  const handleLocalFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    setFileError(null);
+    const metaErr = validateImportFileMeta(file.name, file.size);
+    if (metaErr) {
+      setFileError(fileErrorText(metaErr));
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const decoded = decodeImportFileBytes(new Uint8Array(buf));
+      if (!decoded.ok) {
+        setFileError(fileErrorText(decoded.code));
+        return;
+      }
+      setFileName(file.name);
+      setText(decoded.text);
+      setMigrateRules(false);
+      // Local files have no HTTPS URL and are always third-party static subscriptions.
+      if (kind === 'self') {
+        setKind('third');
+      }
+      const stem = suggestedNameFromFile(file.name);
+      if (!nameTouched && stem) {
+        setName(stem);
+      }
+    } catch {
+      setFileError(tr('subs.fileErrNotText'));
+    }
+  };
+
   useEffect(() => {
     const my = ++seq.current;
     const v = text.trim();
@@ -299,7 +353,11 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     return () => { seq.current += 1; clearTimeout(h); };
   }, [text, previewImport, asOwn]);
   const { pv: effectivePv, checking: effectiveChecking } = resolveImportPreview(text, asOwn, pvState, EMPTY_PV);
-  const effectiveName = nameTouched ? name : (effectivePv.suggestedName ?? (effectivePv.format === '分享链接' ? tr('subs.sharedLinesDefault') : ''));
+  const fileSuggestedName = fileName ? suggestedNameFromFile(fileName) : '';
+  const effectiveName = nameTouched ? name : (fileSuggestedName || effectivePv.suggestedName || (effectivePv.format === '分享链接' ? tr('subs.sharedLinesDefault') : ''));
+  const migratableCount = effectivePv.migratableRules ?? 0;
+  const skippedRuleTypes = effectivePv.skippedRuleTypes ?? [];
+  const truncatedRules = effectivePv.truncatedRules ?? 0;
   const close = () => { if (!importingRef.current) setAddOpen(null); };
   const doImport = async () => {
     if (importingRef.current) return;
@@ -307,9 +365,14 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     setImporting(true);
     try {
       const n = effectiveName.trim();
-      const r = await importSource(text.trim(), asOwn, n || undefined);
+      const shouldMigrate = migrateRules && migratableCount > 0;
+      const r = await importSource(text.trim(), asOwn, n || undefined, shouldMigrate);
       setAddOpen(null);
       toast({ title: tr('subs.importedToast', { name: n || tr('subs.newSubDefault'), count: r.ok }), description: asOwn ? tr('subs.importedSelfDesc') : tr('subs.importedThirdDesc'), tone: 'ok' });
+      if (shouldMigrate && ((r.migratedRules ?? 0) > 0 || (r.dedupedRules ?? 0) > 0)) {
+        const desc = (r.dedupedRules ?? 0) > 0 ? tr('subs.migratedRulesDeduped', { deduped: r.dedupedRules ?? 0 }) : undefined;
+        setTimeout(() => toast({ title: tr('subs.migratedRulesToast', { count: r.migratedRules ?? 0 }), description: desc, tone: 'ok' }), 200);
+      }
       if (r.skipped.length) setTimeout(() => toast({ title: tr('subs.skippedUnsupported', { count: r.skipped.length }), tone: 'warn' }), 350);
       if (r.insecure) setTimeout(() => toast({ title: tr('subs.insecureToast', { count: r.insecure }), description: tr('subs.insecureToastDesc'), tone: 'warn' }), 700);
     } catch (e) {
@@ -325,14 +388,75 @@ function AddSubDialogInner({ initial }: { initial: string }) {
         <Btn primary disabled={!recognised || effectivePv.ok === 0 || effectiveChecking || importing} onClick={doImport}>{importing ? tr('common.importing') : tr('common.import')}</Btn>
       </>}>
       {demo && (
-        <div className="mb-[var(--sp-2)] flex gap-1.5 text-[length:var(--fs-caption)]">
+        <div className="mb-[var(--sp-2)] flex flex-wrap gap-1.5 text-[length:var(--fs-caption)]">
           {([['url', tr('subs.sampleUrl')], ['yaml', tr('subs.sampleYaml')], ['links', tr('subs.sampleLinks')]] as const).map(([k, l]) => (
-            <button key={k} type="button" onClick={() => setText(demo!.samples[k])} className="h-[26px] cursor-pointer rounded-[var(--r-ctrl-inner)] bg-[var(--sel)] px-2.5 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
+            <button key={k} type="button" onClick={() => { setFileName(null); setFileError(null); setMigrateRules(false); setText(demo!.samples[k]); }} className="h-[26px] cursor-pointer rounded-[var(--r-ctrl-inner)] bg-[var(--sel)] px-2.5 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
           ))}
         </div>
       )}
-      <textarea ref={textRef} aria-label={tr('subs.inputAria')} value={text} onChange={e => setText(e.target.value)} spellCheck={false} placeholder={tr('subs.inputPlaceholder')}
-        className="fld mono scroll-thin h-[132px] w-full resize-none px-3 py-2 text-[length:var(--fs-caption)] leading-[1.55] text-[var(--text)] outline-none" />
+      <div
+        data-testid="sub-dropzone"
+        onDragEnter={e => { e.preventDefault(); e.stopPropagation(); setDragActive(true); }}
+        onDragOver={e => { e.preventDefault(); e.stopPropagation(); if (!dragActive) setDragActive(true); }}
+        onDragLeave={e => { e.preventDefault(); e.stopPropagation(); if (e.currentTarget === e.target) setDragActive(false); }}
+        onDrop={e => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragActive(false);
+          const dropped = e.dataTransfer?.files?.[0];
+          void handleLocalFile(dropped);
+        }}
+        className={`rounded-[var(--r-card)] border border-dashed p-2 transition-colors ${dragActive ? 'border-[var(--accent)] bg-[var(--accent)]/10' : 'border-[var(--line2)] bg-[var(--bg)]/60'}`}
+      >
+        <textarea ref={textRef} aria-label={tr('subs.inputAria')} value={text} onChange={e => { setText(e.target.value); setFileName(null); setFileError(null); setMigrateRules(false); }} spellCheck={false} placeholder={tr('subs.inputPlaceholder')}
+          className="fld mono scroll-thin h-[120px] w-full resize-none px-3 py-2 text-[length:var(--fs-caption)] leading-[1.55] text-[var(--text)] outline-none" />
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-[length:var(--fs-caption)]">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".yaml,.yml,.txt,text/plain,application/x-yaml,text/yaml"
+            className="hidden"
+            data-testid="sub-file-input"
+            onChange={e => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              void handleLocalFile(f);
+            }}
+          />
+          <button
+            type="button"
+            data-testid="sub-file-pick"
+            disabled={importing}
+            onClick={() => fileInputRef.current?.click()}
+            className="h-[28px] shrink-0 cursor-pointer rounded-[var(--r-ctrl-inner)] border border-[var(--line2)] bg-[var(--sel)] px-2.5 font-medium text-[var(--text)] hover:border-[var(--accent)] disabled:opacity-50"
+          >
+            {tr('subs.filePickBtn')}
+          </button>
+          {fileName ? (
+            <span data-testid="sub-file-chip" className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-[var(--r-ctrl-inner)] bg-[var(--accent)]/12 px-2 py-0.5 text-[var(--accent)]">
+              <span className="truncate">{tr('subs.fileLoadedTag', { name: fileName })}</span>
+              <button
+                type="button"
+                aria-label={tr('subs.fileClearAria')}
+                onClick={() => { setFileName(null); setFileError(null); setText(''); setMigrateRules(false); }}
+                className="shrink-0 cursor-pointer font-semibold hover:opacity-75"
+              >×</button>
+            </span>
+          ) : (
+            <span className="min-w-[180px] flex-1 text-[var(--muted)]">
+              {dragActive ? tr('subs.fileDropActive') : tr('subs.fileDropHint')}
+            </span>
+          )}
+        </div>
+        {fileName && (
+          <div className="mt-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.fileLocalNoRefresh')}</div>
+        )}
+        {fileError && (
+          <div role="alert" data-testid="sub-file-error" className="mt-1.5 text-[length:var(--fs-caption)] font-medium text-[var(--bad)]">
+            {fileError}
+          </div>
+        )}
+      </div>
 
       <div className="mt-[var(--sp-3)] rounded-[var(--r-card)] border border-[var(--line)] bg-[var(--bg)] px-3.5 py-3">
         <div className="flex items-center gap-2 text-[length:var(--fs-caption)]">
@@ -352,6 +476,33 @@ function AddSubDialogInner({ initial }: { initial: string }) {
               <div className="mt-2 flex flex-col gap-0.5 text-[length:var(--fs-caption)] text-[var(--muted)]">
                 {effectivePv.skipped.length > 0 && <span className="text-[var(--warn)]">{tr('subs.skippedUnsupported', { count: effectivePv.skipped.length })}</span>}
                 {effectivePv.ignored.length > 0 && <span>{tr('subs.ignoredParts', { items: effectivePv.ignored.map(item => trIgnoredPart(item, locale)).join(', ') })}</span>}
+              </div>
+            )}
+            {(migratableCount > 0 || skippedRuleTypes.length > 0) && (
+              <div data-testid="sub-rule-migration" className="mt-2.5 border-t border-[var(--line)] pt-2.5 text-[length:var(--fs-caption)]">
+                {migratableCount > 0 && (
+                  <label className="flex cursor-pointer items-start gap-2 select-none">
+                    <input
+                      type="checkbox"
+                      data-testid="migrate-rules-checkbox"
+                      checked={migrateRules}
+                      onChange={e => setMigrateRules(e.target.checked)}
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium text-[var(--text)]">{tr('subs.migrateRulesCheck', { count: migratableCount })}</span>
+                      <span className="block text-[var(--muted)]">{tr('subs.migrateRulesHint')}</span>
+                      {truncatedRules > 0 && (
+                        <span className="block text-[var(--warn)]">{tr('subs.migrateRulesTruncated', { count: truncatedRules })}</span>
+                      )}
+                    </span>
+                  </label>
+                )}
+                {skippedRuleTypes.length > 0 && (
+                  <div className="mt-1 text-[var(--muted)]">
+                    {tr('subs.skippedRulesSummary', { items: skippedRuleTypes.map(([k, n]) => `${k} ×${n}`).join(', ') })}
+                  </div>
+                )}
               </div>
             )}
           </>

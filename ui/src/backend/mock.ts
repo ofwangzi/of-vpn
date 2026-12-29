@@ -1,7 +1,8 @@
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
-import { normalizePolicyGroup, normalizeValue, parseImportedPolicyGroups, removePolicyGroupsForSource, validateRouting } from '../screens/rulesModel';
+import { MAX_RULES, normalizePolicyGroup, normalizeValue, parseImportedPolicyGroups, removePolicyGroupsForSource, validateRouting } from '../screens/rulesModel';
+import { parseClashRulesPreview } from '../ui/subsModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
 import { isCurrentAsyncOperation } from './mockModel';
 import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
@@ -258,6 +259,16 @@ proxy-groups:
       - 香港 01
       - 台北 02
 rules:
+  - DOMAIN,api.example.com,Demo Group
+  - DOMAIN-SUFFIX,direct.example.org,DIRECT
+  - DOMAIN-KEYWORD,ads-demo,REJECT
+  - IP-CIDR,203.0.113.0/24,Demo Group,no-resolve
+  - PROCESS-NAME,Telegram.exe,Demo Group
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - RULE-SET,ads,REJECT
+  - MATCH,Demo Group
+rules:
   - MATCH,DIRECT`,
   links: `trojan://demo-node#香港
 vmess://demo-node#大阪
@@ -283,10 +294,19 @@ function mockPreview(text: string): Preview {
   const yamlTypes = (y: string) => (y.split(/^proxies:/m)[1] ?? '').split(/^[^\s-]/m, 1)[0]
     .split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
   if (/^https:\/\/\S+$/.test(s)) {
-    out.format = '订阅地址'; tally(yamlTypes(SAMPLE_INPUT.yaml)); out.ignored = ['分流规则']; out.suggestedName = '星河机场'; return out;
+    out.format = '订阅地址'; tally(yamlTypes(SAMPLE_INPUT.yaml));
+    const parsedRules = parseClashRulesPreview(SAMPLE_INPUT.yaml);
+    out.migratableRules = parsedRules.rules.length;
+    out.skippedRuleTypes = parsedRules.skippedTypes;
+    out.truncatedRules = parsedRules.truncated;
+    out.ignored = ['分流规则']; out.suggestedName = '星河机场'; return out;
   }
   if (/^\s*proxies:/m.test(s)) {
     out.format = 'Clash YAML'; tally(yamlTypes(s));
+    const parsedRules = parseClashRulesPreview(s);
+    out.migratableRules = parsedRules.rules.length;
+    out.skippedRuleTypes = parsedRules.skippedTypes;
+    out.truncatedRules = parsedRules.truncated;
     if (/^\s*rules:/m.test(s)) out.ignored.push('分流规则');
     if (/^\s*dns:/m.test(s)) out.ignored.push('DNS');
     if (/^\s*script:/m.test(s)) out.ignored.push('脚本');
@@ -413,7 +433,7 @@ export const api: Api = {
   exportDiagnostics: async () =>
     'C:\\Users\\you\\AppData\\Roaming\\app.ofvpn.client\\diagnostics\\ofvpn-diag-20261203-0810.txt',
   previewImport: async input => mockPreview(input),
-  importSource: async (input, ownSrc, name) => {
+  importSource: async (input, ownSrc, name, migrateRules) => {
     const pv = mockPreview(input);
     if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
     const id = `s${Date.now()}-${++sourceSequence}`;
@@ -422,12 +442,37 @@ export const api: Api = {
       if (!/^https:\/\/\S+$/.test(trimmed)) return null;
       try { return new URL(trimmed).host; } catch { return null; }
     })();
-    state.sources.push({ id, name: name || (ownSrc ? (parsedHost || '我的 VPS') : '新订阅'), own: ownSrc, kind: ownSrc ? 'self' : 'third', format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
+    const subName = name || (ownSrc ? (parsedHost || '我的 VPS') : '新订阅');
+    state.sources.push({ id, name: subName, own: ownSrc, kind: ownSrc ? 'self' : 'third', format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
       masked: parsedHost ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: parsedHost ? 'url' : 'inline', count: pv.ok,
       skipped: pv.skipped.length, skippedLabels: pv.skipped, updatedAt: now(), userinfo: null, enabled: true, auto: ownSrc, allowInsecure: false, insecureCount: pv.insecure, lastError: null });
-    const importedGroups = parseImportedPolicyGroups(pv.format === 'Clash YAML' ? trimmed : parsedHost ? SAMPLE_INPUT.yaml : '', id);
+    const yamlBody = pv.format === 'Clash YAML' ? trimmed : parsedHost ? SAMPLE_INPUT.yaml : '';
+    const importedGroups = parseImportedPolicyGroups(yamlBody, id);
     if (importedGroups.length) {
       state.settings.routing = { ...state.settings.routing, groups: [...(state.settings.routing.groups ?? []), ...importedGroups] };
+    }
+    if (migrateRules && yamlBody) {
+      const parsed = parseClashRulesPreview(yamlBody);
+      const groupByName = new Map(importedGroups.map(g => [g.name.toLowerCase(), g.id]));
+      const existing = state.settings.routing.rules ?? [];
+      const seen = new Set(existing.map(r => `${r.kind}:${r.kind === 'processName' ? r.value.toLowerCase() : r.value}`));
+      const added = [...existing];
+      let migrated = 0;
+      let deduped = 0;
+      let truncated = parsed.truncated;
+      for (const ir of parsed.rules) {
+        const k = `${ir.kind}:${ir.kind === 'processName' ? ir.value.toLowerCase() : ir.value}`;
+        if (seen.has(k)) { deduped += 1; continue; }
+        if (added.length >= MAX_RULES) { truncated += 1; continue; }
+        seen.add(k);
+        const group = ir.action === 'proxy' && ir.target ? (groupByName.get(ir.target.toLowerCase()) ?? null) : null;
+        added.push({ id: `clash-r-${Date.now()}-${++sourceSequence}`, kind: ir.kind, value: ir.value, action: ir.action, group, enabled: true, note: `导入自 ${subName}` });
+        migrated += 1;
+      }
+      state.settings.routing = { ...state.settings.routing, rules: added };
+      pv.migratedRules = migrated;
+      pv.dedupedRules = deduped;
+      pv.truncatedRules = truncated;
     }
     if (ownSrc && !state.nodes.some(n => n.src === 'own')) state.nodes.unshift(...OWN_NODES);
     state.sources.sort((a, b) => Number(b.own) - Number(a.own));
