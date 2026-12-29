@@ -44,6 +44,8 @@ export const api: Api = {
   testNodes: id => invoke('test_nodes', { id: id ?? null }),
   cancelTest: () => invoke('cancel_test'),
   setSettings: patch => invoke('set_settings', { patch }),
+  getHotkeyStatus: (retry = false) => invoke('get_hotkey_status', { retry }),
+  setHotkeyRecording: recording => invoke('set_hotkey_recording', { recording }),
   launchCaged: (id, spec) => invoke('launch_caged', { id, spec }),
   getCageTelemetry: id => invoke('get_cage_telemetry', { id }),
   ackCageHost: (id, host) => invoke('ack_cage_host', { id, host }),

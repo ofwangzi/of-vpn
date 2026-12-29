@@ -14,6 +14,7 @@ import { ReleaseNotes } from '../ui/ReleaseNotes';
 import { DEFAULT_NODE_TEST_FALLBACK, validateProbeUrl } from './trafficModel';
 import { ProfilesPanel } from './Profiles';
 import { BackupPanel } from './Backup';
+import { HotkeysPanel } from './Hotkeys';
 import { DnsPanel, ServicePanel, SplitTunnelPanel, TrafficPanel } from './TrafficPanels';
 import Isp from './Isp';
 import AdvancedPanel from './Advanced';
@@ -358,6 +359,8 @@ export default function Settings() {
               />
             </Row>
           </Section>
+
+          <HotkeysPanel />
 
           <BackupPanel />
 
