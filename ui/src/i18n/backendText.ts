@@ -162,6 +162,8 @@ const EXACT_EN: Record<string, string> = {
   '没有这个方案': ERROR_CODE_EN.NO_SUCH_PROFILE,
   '找不到这个方案': ERROR_CODE_EN.NO_SUCH_PROFILE,
   '这个备份文件读不了': ERROR_CODE_EN.BACKUP_INVALID,
+  '备份文件超过 8 MB': 'Backup file exceeds 8 MB.',
+  '加密备份文件超过 12 MB': 'Encrypted backup file exceeds 12 MB.',
   '这不是一个有效的 JSON 文件': 'This is not a valid JSON file.',
   '不是 ofVPN 的备份文件': 'This is not an ofVPN backup file.',
   '检查更新失败，请检查网络或稍后重试': ERROR_CODE_EN.UPDATE_CHECK_FAILED,

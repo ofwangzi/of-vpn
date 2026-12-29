@@ -299,7 +299,20 @@ impl Backup {
     /// (both secret-less backups and legacy plaintext backups with secrets).
     pub fn parse_with_passphrase(text: &str, passphrase: Option<&str>) -> Result<Backup, BackupParseError> {
         if text.len() > MAX_ENCRYPTED_BYTES {
-            return Err(BackupParseError::Invalid("备份文件超过 8 MB".into()));
+            #[derive(Deserialize)]
+            struct FormatOnly {
+                #[serde(default)]
+                format: Value,
+            }
+            let plaintext = serde_json::from_str::<FormatOnly>(text)
+                .ok()
+                .is_some_and(|f| f.format.as_str() == Some(BACKUP_FORMAT));
+            let msg = if plaintext {
+                format!("备份文件超过 {} MB", MAX_PLAINTEXT_BYTES / (1024 * 1024))
+            } else {
+                format!("加密备份文件超过 {} MB", MAX_ENCRYPTED_BYTES / (1024 * 1024))
+            };
+            return Err(BackupParseError::Invalid(msg));
         }
         let v: Value = serde_json::from_str(text)
             .map_err(|_| BackupParseError::Invalid("这不是一个有效的 JSON 文件".to_string()))?;
@@ -764,6 +777,38 @@ mod tests {
         assert_eq!(back.settings.clipboard_seen, None);
         assert_eq!(back.settings.last_connected_line, None);
         assert_eq!(back.settings.last_update_check_at, None);
+    }
+
+    #[test]
+    fn oversized_backups_report_the_limit_of_their_format() {
+        let mut plain = Backup::new(sample(), BackupSecrets::default()).to_json();
+        plain.push_str(&" ".repeat(MAX_PLAINTEXT_BYTES + 1 - plain.len()));
+        assert_eq!(Backup::parse(&plain).unwrap_err(), "备份文件超过 8 MB");
+        assert_eq!(
+            Backup::parse_with_passphrase(&plain, None).unwrap_err(),
+            BackupParseError::Invalid("备份文件超过 8 MB".into())
+        );
+
+        // An encrypted envelope between 8 and 12 MB passes the size check and reaches decryption.
+        let mut enc = Backup::new(sample(), sample_secrets())
+            .to_encrypted_json_with_params("demo-pass-1", TEST_M_COST, TEST_T_COST, TEST_P_COST)
+            .unwrap();
+        enc.push_str(&" ".repeat(MAX_PLAINTEXT_BYTES + 1 - enc.len()));
+        assert_eq!(
+            Backup::parse_with_passphrase(&enc, None).unwrap_err(),
+            BackupParseError::PassphraseRequired
+        );
+
+        enc.push_str(&" ".repeat(MAX_ENCRYPTED_BYTES + 1 - enc.len()));
+        assert_eq!(
+            Backup::parse_with_passphrase(&enc, Some("demo-pass-1")).unwrap_err(),
+            BackupParseError::Invalid("加密备份文件超过 12 MB".into())
+        );
+        plain.push_str(&" ".repeat(MAX_ENCRYPTED_BYTES + 1 - plain.len()));
+        assert_eq!(
+            Backup::parse_with_passphrase(&plain, None).unwrap_err(),
+            BackupParseError::Invalid("备份文件超过 8 MB".into())
+        );
     }
 
     #[test]

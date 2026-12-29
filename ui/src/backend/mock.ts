@@ -1,3 +1,4 @@
+import { tr as translate } from '../i18n';
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
@@ -469,7 +470,7 @@ export const api: Api = {
         if (added.length >= MAX_RULES) { truncated += 1; continue; }
         seen.add(k);
         const group = ir.action === 'proxy' && ir.target ? (groupByName.get(ir.target.toLowerCase()) ?? null) : null;
-        added.push({ id: `clash-r-${Date.now()}-${++sourceSequence}`, kind: ir.kind, value: ir.value, action: ir.action, group, enabled: true, note: `导入自 ${subName}` });
+        added.push({ id: `clash-r-${Date.now()}-${++sourceSequence}`, kind: ir.kind, value: ir.value, action: ir.action, group, enabled: true, note: translate('rules.importedFromNote', { name: subName }) });
         migrated += 1;
       }
       state.settings.routing = { ...state.settings.routing, rules: added };

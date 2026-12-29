@@ -1894,6 +1894,19 @@ impl Ctl {
         name: Option<String>,
         migrate_rules: bool,
     ) -> Result<Preview, UserError> {
+        self.import_with_locale(input, own, name, migrate_rules, None)
+    }
+
+    /// Same as import_with_options; locale is the UI language at import time and decides the
+    /// language of notes written on newly migrated rules. Existing stored notes are not changed.
+    pub fn import_with_locale(
+        &self,
+        input: &str,
+        own: bool,
+        name: Option<String>,
+        migrate_rules: bool,
+        locale: Option<&str>,
+    ) -> Result<Preview, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         if input.len() > MAX_IMPORT {
             return Err(code("IMPORT_TOO_LARGE", format!("import {} bytes", input.len())));
@@ -2020,7 +2033,12 @@ impl Ctl {
                 let mut migrated = 0usize;
                 let mut deduped = 0usize;
                 let mut truncated = 0usize;
-                let note = format!("导入自 {sub_name}");
+                let english = match locale {
+                    Some("en") => true,
+                    Some("zh-CN") => false,
+                    _ => g.settings.language == "en",
+                };
+                let note = if english { format!("Imported from {sub_name}") } else { format!("导入自 {sub_name}") };
                 let mut candidate_routing = g.settings.routing.clone();
                 for ir in imported_rules {
                     let key = key_of(ir.kind, &ir.value);

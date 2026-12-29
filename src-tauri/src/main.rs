@@ -165,9 +165,21 @@ async fn import_source(
     own: bool,
     name: Option<String>,
     migrate_rules: Option<bool>,
+    locale: Option<String>,
 ) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.import_with_options(&input, own, name, migrate_rules.unwrap_or(false)))
+    tauri::async_runtime::spawn_blocking(move || {
+        let migrate = migrate_rules.unwrap_or(false);
+        let locale = match locale.as_deref() {
+            Some(l @ ("en" | "zh-CN")) => Some(l.to_string()),
+            _ if migrate => {
+                let setting = c.state().settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
+                Some(resolve_tray_lang(&setting).to_string())
+            }
+            _ => None,
+        };
+        c.import_with_locale(&input, own, name, migrate, locale.as_deref())
+    })
         .await
         .map_err(task_err)?
 }

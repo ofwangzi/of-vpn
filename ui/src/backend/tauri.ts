@@ -2,6 +2,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { LogicalSize } from '@tauri-apps/api/dpi';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { getLocale } from '../i18n';
 import type { Api, Demo } from './types';
 
 const win = () => getCurrentWebviewWindow();
@@ -17,7 +18,7 @@ export const api: Api = {
   getAppLogs: lines => invoke('get_app_logs', { lines: lines ?? null }),
   exportDiagnostics: () => invoke('export_diagnostics'),
   previewImport: (input, own) => invoke('preview_import', { input, own }),
-  importSource: (input, own, name, migrateRules) => invoke('import_source', { input, own, name: name ?? null, migrateRules: migrateRules ?? false }),
+  importSource: (input, own, name, migrateRules) => invoke('import_source', { input, own, name: name ?? null, migrateRules: migrateRules ?? false, locale: getLocale() }),
   refreshSources: id => invoke('refresh_sources', { id: id ?? null }),
   removeSource: id => invoke('remove_source', { id }),
   setSource: (id, patch) => invoke('set_source', { id, patch }),

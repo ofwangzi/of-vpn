@@ -15,6 +15,10 @@ function parsedErrorOf(e: unknown): { code?: string; msg?: string } | null {
 }
 
 function formatParsed(p: { code?: string; msg?: string }): string | null {
+  // Keep the format-specific size limit instead of the generic English BACKUP_INVALID message.
+  if (p.code === 'BACKUP_INVALID' && (p.msg === '备份文件超过 8 MB' || p.msg === '加密备份文件超过 12 MB')) {
+    return trBackendText(p.msg);
+  }
   if (p.code) {
     const byCode = trErrorCode(p.code);
     if (byCode) return byCode;
