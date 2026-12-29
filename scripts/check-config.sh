@@ -18,7 +18,10 @@ OUT="$(mktemp -d "$PWD/out/.check.XXXXXXXX")"
 trap 'rm -rf -- "$OUT"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-FX=crates/ofvpn-core/tests/fixtures
+# Expand the fixture templates into the temporary directory.
+FX="$OUT/fixtures"
+mkdir -p "$FX"
+OFVPN_EXPORT_FIXTURES="$FX" "$cargo" test -q -p ofvpn-core --test integration export_subscription_fixtures >/dev/null
 for f in sub_base64 sub_plain all_protocols; do
   "$cargo" run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf-ips 104.16.1.1,172.64.2.2 --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f.json"
   "$cargo" run -q -p ofvpn-cli -- gen "$FX/$f.txt" --cf none --rules "$RULES" --fake-pin 198.51.100.7 -o "$OUT/cli-$f-nocf.json"
@@ -47,6 +50,7 @@ for c in "$OUT"/*.json; do
   if ./bin/sing-box check -c "$c"; then echo "OK   ${c##*/}"; else echo "FAIL ${c##*/}"; fail=1; fi
 done
 (( fail == 0 )) || exit 1
+rm -rf -- "$FX"
 # Retain the previous successful fixtures on a generation or validation failure.
 if [[ -e out/check || -L out/check ]]; then
   old="$OUT.previous"

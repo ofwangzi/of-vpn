@@ -1067,7 +1067,10 @@ fn test_nodes_down_connection_can_measure_an_allowed_manual_only_line() {
     assert!(api.requests.lock().unwrap()[0].starts_with("GET /proxies/Manual/delay?"));
 }
 
-const U: &str = "11111111-2222-4333-8444-555555555555";
+#[allow(non_snake_case)]
+fn U() -> &'static str {
+    ofvpn_core::test_fixtures::fx("[[fake:uuid]]")
+}
 
 fn links() -> String {
     String::from(
@@ -1078,15 +1081,20 @@ fn links() -> String {
     )
 }
 
-const YAML: &str = r#"
+#[allow(non_snake_case)]
+fn YAML() -> &'static str {
+    ofvpn_core::test_fixtures::fx(
+        r#"
 proxies:
-  - { name: 首尔 01, type: tuic, server: 203.0.113.105, port: 443, uuid: 11111111-2222-4333-8444-555555555555, password: p, skip-cert-verify: true }
+  - { name: 首尔 01, type: tuic, server: 203.0.113.105, port: 443, uuid: [[fake:uuid]], password: p, skip-cert-verify: true }
   - { name: 洛杉矶 02, type: ss, server: 203.0.113.104, port: 8388, cipher: aes-256-gcm, password: p }
   - { name: 伦敦 03, type: ssr, server: 203.0.113.108, port: 443, cipher: none, password: x }
 rules:
   - MATCH,DIRECT
 dns: { enable: true }
-"#;
+"#,
+    )
+}
 
 #[test]
 fn preview_and_import_third_party() {
@@ -1097,7 +1105,7 @@ fn preview_and_import_third_party() {
     assert_eq!(p.ok, 3);
     assert_eq!(p.insecure, 1);
     assert_eq!(p.skipped, vec!["WireGuard"]);
-    let p = ctl.preview(YAML, false);
+    let p = ctl.preview(YAML(), false);
     assert_eq!(p.format, "Clash YAML");
     assert_eq!(p.skipped, vec!["SSR"]);
     assert_eq!(p.ignored, vec!["DNS", "分流规则"]);
@@ -1107,7 +1115,7 @@ fn preview_and_import_third_party() {
     assert!(serde_json::to_value(&err).unwrap().get("detail").is_none());
     assert!(!err.msg.contains("http"));
     ctl.import(&links(), false, Some("朋友分享".into())).unwrap();
-    ctl.import(YAML, false, None).unwrap();
+    ctl.import(YAML(), false, None).unwrap();
     let st = ctl.state();
     assert_eq!(st.sources.len(), 2);
     assert!(st.sources.iter().all(|s| !s.own && !s.auto && !s.allow_insecure && s.masked.is_none()));
@@ -1143,11 +1151,12 @@ fn own_source_policy_rejected_patch() {
     let d = tmp("own");
     let (ctl, _, _) = mk(&d);
     // simulate an own source from cache (no network): write body + meta directly
-    let pk = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc%3D";
+    let pk = ofvpn_core::test_fixtures::fx("[[fake:key-7-url]]");
     let body = format!(
-        "vless://{U}@cf.example.com:443?security=tls&type=ws&path=%2Fw&sni=cf.example.com#洛杉矶 WS\n\
+        "vless://{fx_u}@cf.example.com:443?security=tls&type=ws&path=%2Fw&sni=cf.example.com#洛杉矶 WS\n\
          hysteria2://fakepw@203.0.113.2:443?pinPubSha256={pk}#东京 Hy2\n\
-         hysteria2://fakepw@203.0.113.3:443#新加坡 nopin"
+         hysteria2://fakepw@203.0.113.3:443#新加坡 nopin",
+        fx_u = U()
     );
     ctl.secrets.big.set(&key_body(OWN), &Secret::new(body)).unwrap();
     ctl.secrets.small.set(&key_url(OWN), &Secret::new("https://sub.example.invalid/sub/FAKE_TOKEN")).unwrap();
@@ -1316,7 +1325,7 @@ fn probe_health_measures_three_targets_through_the_active_line() {
 fn connect_builds_service_valid_config() {
     let d = tmp("conn");
     let (ctl, sink, svc) = mk(&d);
-    ctl.import(YAML, false, None).unwrap();
+    ctl.import(YAML(), false, None).unwrap();
     ctl.connect();
     for _ in 0..100 {
         if ctl.state().conn == "off" && !svc.started.lock().unwrap().is_empty() {
@@ -1388,9 +1397,9 @@ fn mask_and_settings_patch() {
 /// scripts/check-config.sh can run `sing-box check` (pinned 1.14.4) on them.
 #[test]
 fn full_client_configs_validate() {
-    let fixture = include_str!("../../../ofvpn-core/tests/fixtures/all_protocols.txt");
-    let pk = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc%3D";
-    let cert = "ec20fae9136d58b0f0e6ea1cd979730103a5b42b846b7c30d10ff97c124495d45"[..64].to_string();
+    let fixture = ofvpn_core::test_fixtures::all_protocols();
+    let pk = ofvpn_core::test_fixtures::fx("[[fake:key-7-url]]");
+    let cert = ofvpn_core::test_fixtures::fx("[[fake:cert-client]]")[..64].to_string();
     let own_body = format!(
         "{fixture}\nhysteria2://fakepw@203.0.113.5:443?sni=h2.example.com&pinSHA256={cert}#Hy2 certonly\n\
          hysteria2://fakepw@203.0.113.6:443?sni=h3.example.com&pinPubSha256={pk}&insecure=1#Hy2 pinned+insecure\n\
@@ -2258,7 +2267,7 @@ fn takeover_modes_drive_the_system_proxy() {
     let users = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
     let sys = Arc::new(MemoryBackend(Mutex::new(users.clone())));
     ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), d.join("cfg").join("sysproxy-backup.json")));
-    ctl.import(YAML, false, None).unwrap();
+    ctl.import(YAML(), false, None).unwrap();
     let inbounds = |c: &Value| {
         c["inbounds"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap().to_string()).collect::<Vec<_>>()
     };
@@ -2335,7 +2344,7 @@ fn takeover_modes_drive_the_system_proxy() {
 fn dns_policy_reaches_the_config() {
     let d = tmp("dnspolicy");
     let (ctl, _, svc) = mk(&d);
-    ctl.import(YAML, false, None).unwrap();
+    ctl.import(YAML(), false, None).unwrap();
     ctl.set_settings(&json!({"dns": {"remote": "quad9", "cn": "dnspod", "fakeip": false, "hijack": false}})).unwrap();
     ctl.connect();
     wait_for("started", || !svc.started.lock().unwrap().is_empty());
@@ -2802,8 +2811,8 @@ fn a_machine_without_ipv6_gets_an_ipv4_only_config() {
 fn self_hosted_source_edits_preserve_own_identity_and_clear_all() {
     let d = tmp("multi-own-edit");
     let (ctl, _, _) = mk(&d);
-    let node_a = "vless://11111111-1111-1111-1111-111111111111@v1.example:443?security=tls&type=ws#SelfA";
-    let node_b = "vless://22222222-2222-2222-2222-222222222222@v2.example:443?security=tls&type=ws#SelfB";
+    let node_a = ofvpn_core::test_fixtures::fx("vless://[[fake:uuid-one]]@v1.example:443?security=tls&type=ws#SelfA");
+    let node_b = ofvpn_core::test_fixtures::fx("vless://[[fake:uuid-two]]@v2.example:443?security=tls&type=ws#SelfB");
     {
         let mut g = ctl.lock();
         g.settings.upsert_source(SourceMeta {
@@ -2845,7 +2854,9 @@ fn self_hosted_source_edits_preserve_own_identity_and_clear_all() {
 fn cf_copy_selection_and_resolve_prefer_selected_and_node_delays() {
     let d = tmp("cf-copy-resolve");
     let (ctl, _, _) = mk(&d);
-    let link = "vless://11111111-1111-1111-1111-111111111111@cf.example:443?security=tls&type=ws&sni=cf.example#CFLine";
+    let link = ofvpn_core::test_fixtures::fx(
+        "vless://[[fake:uuid-one]]@cf.example:443?security=tls&type=ws&sni=cf.example#CFLine",
+    );
     ctl.import(link, false, None).unwrap();
     {
         let mut g = ctl.lock();
@@ -2943,8 +2954,9 @@ fn spawn_monitor_zero_delay_and_two_failures_threshold() {
 fn offline_test_never_populates_delays_and_cf_rows_ignores_stale_delays() {
     let d = tmp("offline-no-leak");
     let (ctl, _, _) = mk(&d);
-    let link =
-        "vless://11111111-1111-1111-1111-111111111111@198.51.100.88:443?security=tls&type=ws&sni=cf.example#CFDirect";
+    let link = ofvpn_core::test_fixtures::fx(
+        "vless://[[fake:uuid-one]]@198.51.100.88:443?security=tls&type=ws&sni=cf.example#CFDirect",
+    );
     ctl.import(link, false, None).unwrap();
     // 只有未连接态的非 CF 节点或仅运行节点延迟段时，不应往 g.delays 写离线 TCPing 结果
     let link_plain = "trojan://pw@203.0.113.10:443#PlainNode";
@@ -2977,8 +2989,12 @@ fn scheduled_cf_defers_direct_probes_but_keeps_the_proxy_delays_and_retries_when
         }
     }));
     // Non-443 port keeps per-line gain measurements out of this local test.
-    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
-        .unwrap();
+    ctl.import(
+        ofvpn_core::test_fixtures::fx("vless://[[fake:uuid-one]]@cf.example:8443?security=tls&type=ws#Sample"),
+        false,
+        None,
+    )
+    .unwrap();
     let api = NodeTestApi::new(|_| (200, r#"{"Sample":42}"#.into()));
     api.attach(&ctl);
     {
@@ -3028,8 +3044,12 @@ fn manual_cf_still_runs_with_tun_and_a_deferred_schedule() {
             vec![]
         }
     }));
-    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
-        .unwrap();
+    ctl.import(
+        ofvpn_core::test_fixtures::fx("vless://[[fake:uuid-one]]@cf.example:8443?security=tls&type=ws#Sample"),
+        false,
+        None,
+    )
+    .unwrap();
     {
         let mut g = ctl.lock();
         g.conn = "on".into();
@@ -3051,8 +3071,12 @@ fn scheduled_cf_does_not_publish_results_if_protection_changes_during_the_probe(
         service.status.lock().unwrap().protected = true;
         vec![cfip::IpResult { ip: [192, 0, 2, 1].into(), latency_us: 25_000, download_bps: None }]
     }));
-    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
-        .unwrap();
+    ctl.import(
+        ofvpn_core::test_fixtures::fx("vless://[[fake:uuid-one]]@cf.example:8443?security=tls&type=ws#Sample"),
+        false,
+        None,
+    )
+    .unwrap();
     ctl.lock().settings.schedule = "weekly".into();
     ctl.run_scheduled_test();
     wait_for("results from changed path discarded", || ctl.lock().scheduled_cf_deferred);
@@ -3123,18 +3147,20 @@ fn preview_cache_is_reused_by_matching_import() {
 
 #[test]
 fn diagnostics_and_app_logs_redact_sensitive_tokens() {
-    let sample = "fetch https://user:pw@sub.example.com/s/secret_tok?k=1 failed \
-                  vless://11111111-2222-3333-4444-555555555555@example.com:443#N \
-                  Bearer mySecretBearer99 uuid=11111111-2222-3333-4444-555555555555 \
-                  upload_key=0123456789abcdef0123456789abcdef \
+    let sample = ofvpn_core::test_fixtures::fx(
+        "fetch https://user:pw@sub.example.com/s/secret_tok?k=1 failed \
+                  vless://[[fake:uuid-redact]]@example.com:443#N \
+                  Bearer mySecretBearer99 uuid=[[fake:uuid-redact]] \
+                  upload_key=[[fake:upload-hex]] \
                   {\"password\": \"hunter2\", \"empty\": {\"password\": \"\"}} \
                   password = foo_bar password is baz123 token: \"tok_abc\" \
-                  upload_key = secret001 tokenizer=keepme author: alice";
+                  upload_key = secret001 tokenizer=keepme author: alice",
+    );
     let r = redact_diagnostic_text(sample);
     assert!(!r.contains("secret_tok"), "{r}");
-    assert!(!r.contains("11111111-2222-3333-4444-555555555555"), "{r}");
+    assert!(!r.contains(ofvpn_core::test_fixtures::fx("[[fake:uuid-redact]]")), "{r}");
     assert!(!r.contains("mySecretBearer99"), "{r}");
-    assert!(!r.contains("0123456789abcdef0123456789abcdef"), "{r}");
+    assert!(!r.contains(ofvpn_core::test_fixtures::fx("[[fake:upload-hex]]")), "{r}");
     assert!(!r.contains("hunter2"), "{r}");
     assert!(!r.contains("foo_bar"), "{r}");
     assert!(!r.contains("baz123"), "{r}");
@@ -4334,8 +4360,12 @@ fn scheduled_speedtest_preserves_manual_node_delays() {
     let (mut ctl, _, _) = mk(&dir);
     let service = Arc::new(RunningSvc::new(&dir));
     ctl.backend = service;
-    ctl.import("vless://11111111-1111-1111-1111-111111111111@cf.example:8443?security=tls&type=ws#Sample", false, None)
-        .unwrap();
+    ctl.import(
+        ofvpn_core::test_fixtures::fx("vless://[[fake:uuid-one]]@cf.example:8443?security=tls&type=ws#Sample"),
+        false,
+        None,
+    )
+    .unwrap();
     let api = NodeTestApi::new(|_| (200, r#"{"Sample":42}"#.into()));
     api.attach(&ctl);
     {
@@ -4782,9 +4812,12 @@ fn set_settings_invalidates_group_runtime_snapshot_when_fail_closed_changes() {
 
 #[test]
 fn redact_diagnostic_text_still_redacts_uuid_before_chinese_text_and_extra_schemes() {
-    let sample = "id=00000000-0000-0000-0000-000000000000 连接失败; proxy socks5://demo-user:demo-pass@1.2.3.4:1080 link clash://install-config?url=demo";
+    let sample = ofvpn_core::test_fixtures::fx("id=[[fake:uuid-nil]] 连接失败; proxy socks5://demo-user:demo-pass@1.2.3.4:1080 link clash://install-config?url=demo");
     let r = redact_diagnostic_text(sample);
-    assert!(!r.contains("00000000-0000-0000-0000-000000000000"), "UUID before non-ASCII text must be redacted: {r}");
+    assert!(
+        !r.contains(ofvpn_core::test_fixtures::fx("[[fake:uuid-nil]]")),
+        "UUID before non-ASCII text must be redacted: {r}"
+    );
     assert!(r.contains("[UUID_REDACTED]"), "UUID placeholder missing: {r}");
     assert!(r.contains("socks5://[REDACTED]"), "socks5 URI must be redacted: {r}");
     assert!(r.contains("clash://[REDACTED]"), "clash deeplink must be redacted: {r}");
@@ -4923,7 +4956,10 @@ fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_ba
 
     // 1. Add via single share link (Shadowsocks + AnyTLS).
     let ss_tag = ctl
-        .add_manual_node(Some("ss://YWVzLTI1Ni1nY206ZGVtby1wYXNz@198.51.100.10:8388#Manual%20SS".into()), None)
+        .add_manual_node(
+            Some(ofvpn_core::test_fixtures::fx("ss://[[fake:ss-demo]]@198.51.100.10:8388#Manual%20SS").into()),
+            None,
+        )
         .unwrap();
     assert_eq!(ss_tag, "Manual SS");
 
@@ -4962,7 +4998,7 @@ fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_ba
                 "port": 443,
                 "kind": {
                     "protocol": "vless",
-                    "uuid": "00000000-0000-4000-8000-000000000001",
+                    "uuid": ofvpn_core::test_fixtures::fx("[[fake:uuid-demo-one]]"),
                     "flow": "xtls-rprx-vision",
                     "security": {
                         "type": "reality",
@@ -5020,13 +5056,17 @@ fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_ba
             in_auto: false,
             ..SourceMeta::default()
         });
-        let sub_node =
-            ofvpn_core::subscription::parse_link("ss://YWVzLTI1Ni1nY206ZGVtby1wYXNz@198.51.100.20:8388#Shared%20Name")
-                .unwrap();
+        let sub_node = ofvpn_core::subscription::parse_link(ofvpn_core::test_fixtures::fx(
+            "ss://[[fake:ss-demo]]@198.51.100.20:8388#Shared%20Name",
+        ))
+        .unwrap();
         g.parsed.insert(sub_id.clone(), vec![sub_node]);
     }
     let collided_tag = ctl
-        .add_manual_node(Some("ss://YWVzLTI1Ni1nY206ZGVtby1wYXNz@198.51.100.21:8388#Shared%20Name".into()), None)
+        .add_manual_node(
+            Some(ofvpn_core::test_fixtures::fx("ss://[[fake:ss-demo]]@198.51.100.21:8388#Shared%20Name").into()),
+            None,
+        )
         .unwrap();
     assert_eq!(collided_tag, "Shared Name (2)");
     let fetched = ctl.get_manual_node(&collided_tag).unwrap();

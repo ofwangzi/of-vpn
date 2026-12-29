@@ -1,3 +1,4 @@
+import { FAKE_UUID_1 } from './testFixtures';
 import type { ManualNode } from './types';
 import { tr as translate } from '../i18n';
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
@@ -525,13 +526,13 @@ function parseMockShareLink(raw: string): ManualNode {
     const name = frag || `${server}:${port}`;
     const sni = u.searchParams.get('sni') || server;
     if (scheme === 'vless') {
-      return { name, server, port, kind: { protocol: 'vless', uuid: u.username || '00000000-0000-4000-8000-000000000001', flow: u.searchParams.get('flow') || null, security: { type: 'tls', sni, fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } }, source: 'manual' };
+      return { name, server, port, kind: { protocol: 'vless', uuid: u.username || FAKE_UUID_1, flow: u.searchParams.get('flow') || null, security: { type: 'tls', sni, fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } }, source: 'manual' };
     }
     if (scheme === 'trojan') {
       return { name, server, port, kind: { protocol: 'trojan', password: decodeURIComponent(u.username || 'demo-password'), tls: { sni, fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } }, source: 'manual' };
     }
     if (scheme === 'tuic') {
-      return { name, server, port, kind: { protocol: 'tuic', uuid: u.username || '00000000-0000-4000-8000-000000000001', password: decodeURIComponent(u.password || 'demo-password'), congestion_control: 'bbr', udp_relay_mode: 'native', tls: { sni, fingerprint: null, alpn: ['h3'], insecure: false } }, source: 'manual' };
+      return { name, server, port, kind: { protocol: 'tuic', uuid: u.username || FAKE_UUID_1, password: decodeURIComponent(u.password || 'demo-password'), congestion_control: 'bbr', udp_relay_mode: 'native', tls: { sni, fingerprint: null, alpn: ['h3'], insecure: false } }, source: 'manual' };
     }
     if (scheme === 'anytls') {
       return { name, server, port, kind: { protocol: 'anytls', password: decodeURIComponent(u.username || 'demo-password'), tls: { sni, fingerprint: 'chrome', alpn: [], insecure: false }, idle_session_check_interval: null, idle_session_timeout: null, min_idle_session: null }, source: 'manual' };
@@ -539,7 +540,7 @@ function parseMockShareLink(raw: string): ManualNode {
     return { name, server, port, kind: { protocol: 'hysteria2', password: decodeURIComponent(u.username || 'demo-password'), sni, certificate_sha256: null, public_key_sha256: null, obfs_password: null, insecure: false, default_up_mbps: null, default_down_mbps: null, server_ports: [], hop_interval: null }, source: 'manual' };
   }
   if (scheme === 'vmess') {
-    return { name: frag || 'Manual VMess', server: 'vmess.example.invalid', port: 443, kind: { protocol: 'vmess', uuid: '00000000-0000-4000-8000-000000000001', alter_id: 0, cipher: 'auto', tls: { sni: 'vmess.example.invalid', fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'ws', path: '/', host: null, max_early_data: null } }, source: 'manual' };
+    return { name: frag || 'Manual VMess', server: 'vmess.example.invalid', port: 443, kind: { protocol: 'vmess', uuid: FAKE_UUID_1, alter_id: 0, cipher: 'auto', tls: { sni: 'vmess.example.invalid', fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'ws', path: '/', host: null, max_early_data: null } }, source: 'manual' };
   }
   throw { code: 'MANUAL_NODE_INVALID', msg: '无法识别这条分享链接' };
 }
@@ -729,7 +730,7 @@ export const api: Api = {
           name: candidate,
           server: 'node.example.invalid',
           port: 443,
-          kind: { protocol: 'vless', uuid: '00000000-0000-4000-8000-000000000001', flow: null, security: { type: 'tls', sni: 'node.example.invalid', fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } },
+          kind: { protocol: 'vless', uuid: FAKE_UUID_1, flow: null, security: { type: 'tls', sni: 'node.example.invalid', fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } },
           source: 'manual',
         };
     manualStore.set(candidate, cloned);

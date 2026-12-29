@@ -328,9 +328,18 @@ mod tests {
     use super::*;
 
     // Obviously fake keys: 32 repeated bytes, never real key material.
-    const PRIV: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    const PUB: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
-    const PSK: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    #[allow(non_snake_case)]
+    fn PRIV() -> &'static str {
+        crate::test_fixtures::fx("[[fake:key-0]]")
+    }
+    #[allow(non_snake_case)]
+    fn PUB() -> &'static str {
+        crate::test_fixtures::fx("[[fake:key-1]]")
+    }
+    #[allow(non_snake_case)]
+    fn PSK() -> &'static str {
+        crate::test_fixtures::fx("[[fake:key-2]]")
+    }
 
     fn wg(n: &Node) -> (&String, &Vec<String>, &Option<u32>, &Vec<WireguardPeer>) {
         match &n.kind {
@@ -343,26 +352,30 @@ mod tests {
     fn parses_wireguard_and_wg_links() {
         let link = format!(
             "wireguard://{}@wg.example.test:51820?publickey={}&address=10.0.0.2/32,fd00::2/128&presharedkey={}&reserved=1,2,3&mtu=1408&keepalive=25#WG%20One",
-            pct_encode(PRIV),
-            pct_encode(PUB),
-            pct_encode(PSK)
+            pct_encode(PRIV()),
+            pct_encode(PUB()),
+            pct_encode(PSK())
         );
         let n = parse_link(&link).unwrap();
         assert_eq!((n.name.as_str(), n.server.as_str(), n.port), ("WG One", "wg.example.test", 51820));
         let (priv_key, addr, mtu, peers) = wg(&n);
-        assert_eq!(priv_key, PRIV);
+        assert_eq!(priv_key, PRIV());
         assert_eq!(addr, &vec!["10.0.0.2/32".to_string(), "fd00::2/128".to_string()]);
         assert_eq!(*mtu, Some(1408));
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].public_key, PUB);
-        assert_eq!(peers[0].pre_shared_key.as_deref(), Some(PSK));
+        assert_eq!(peers[0].public_key, PUB());
+        assert_eq!(peers[0].pre_shared_key.as_deref(), Some(PSK()));
         assert_eq!(peers[0].reserved, Some([1, 2, 3]));
         assert_eq!(peers[0].persistent_keepalive, Some(25));
         assert_eq!(n.protocol(), "wireguard");
         assert_eq!(n.group(), "WireGuard");
 
-        let short =
-            format!("wg://{PRIV}@[2001:db8::1]:2408?publicKey={PUB}&ip=172.16.0.2&reserved={}", pct_encode("AQID"));
+        let short = format!(
+            "wg://{fx_priv}@[2001:db8::1]:2408?publicKey={fx_pub}&ip=172.16.0.2&reserved={}",
+            pct_encode("AQID"),
+            fx_priv = PRIV(),
+            fx_pub = PUB()
+        );
         let n = parse_link(&short).unwrap();
         assert_eq!((n.server.as_str(), n.port), ("2001:db8::1", 2408));
         let (_, addr, _, peers) = wg(&n);
@@ -393,10 +406,14 @@ mod tests {
     #[test]
     fn rejects_bad_links_without_echoing_keys() {
         for bad in [
-            format!("wireguard://{}@h.example.test:1?address=10.0.0.2", pct_encode(PRIV)),
-            format!("wireguard://{}@h.example.test:1?publickey={PUB}", pct_encode(PRIV)),
+            format!("wireguard://{}@h.example.test:1?address=10.0.0.2", pct_encode(PRIV())),
+            format!("wireguard://{}@h.example.test:1?publickey={fx_pub}", pct_encode(PRIV()), fx_pub = PUB()),
             "wireguard://short@h.example.test:1?publickey=x&address=10.0.0.2".to_string(),
-            format!("wireguard://{}@h.example.test?publickey={PUB}&address=10.0.0.2", pct_encode(PRIV)),
+            format!(
+                "wireguard://{}@h.example.test?publickey={fx_pub}&address=10.0.0.2",
+                pct_encode(PRIV()),
+                fx_pub = PUB()
+            ),
         ] {
             let e = parse_link(&bad).unwrap_err().to_string();
             assert!(!e.contains("AAAA"), "{e}");
@@ -406,7 +423,7 @@ mod tests {
     #[test]
     fn parses_clash_flat_and_peers_forms() {
         let flat: Value = serde_yaml::from_str(&format!(
-            "name: wg-flat\ntype: wireguard\nserver: 203.0.113.7\nport: 51820\nip: 10.0.0.2\nipv6: fd00::2\nprivate-key: {PRIV}\npublic-key: {PUB}\npre-shared-key: {PSK}\nreserved: [0, 1, 2]\nmtu: 1280\nudp: true\n"
+            "name: wg-flat\ntype: wireguard\nserver: 203.0.113.7\nport: 51820\nip: 10.0.0.2\nipv6: fd00::2\nprivate-key: {fx_priv}\npublic-key: {fx_pub}\npre-shared-key: {fx_psk}\nreserved: [0, 1, 2]\nmtu: 1280\nudp: true\n", fx_priv = PRIV(), fx_pub = PUB(), fx_psk = PSK()
         ))
         .unwrap();
         let n = parse_clash(&flat).unwrap();
@@ -415,10 +432,10 @@ mod tests {
         assert_eq!(addr.len(), 2);
         assert_eq!(*mtu, Some(1280));
         assert_eq!(peers[0].reserved, Some([0, 1, 2]));
-        assert_eq!(peers[0].pre_shared_key.as_deref(), Some(PSK));
+        assert_eq!(peers[0].pre_shared_key.as_deref(), Some(PSK()));
 
         let multi: Value = serde_yaml::from_str(&format!(
-            "name: wg-peers\ntype: wireguard\nip: 10.0.0.3/32\nprivate-key: {PRIV}\npeers:\n  - server: a.example.test\n    port: 51820\n    public-key: {PUB}\n    allowed-ips: [0.0.0.0/0]\n  - server: b.example.test\n    port: 51821\n    public-key: {PSK}\n"
+            "name: wg-peers\ntype: wireguard\nip: 10.0.0.3/32\nprivate-key: {fx_priv}\npeers:\n  - server: a.example.test\n    port: 51820\n    public-key: {fx_pub}\n    allowed-ips: [0.0.0.0/0]\n  - server: b.example.test\n    port: 51821\n    public-key: {fx_psk}\n", fx_priv = PRIV(), fx_pub = PUB(), fx_psk = PSK()
         ))
         .unwrap();
         let n = parse_clash(&multi).unwrap();

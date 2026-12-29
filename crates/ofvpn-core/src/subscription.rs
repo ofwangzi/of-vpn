@@ -821,9 +821,9 @@ mod tests {
 
     #[test]
     fn pin_conversion() {
-        // SHA-256("") = e3b0c442...b855 ; base64 = 47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
-        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        // SHA-256 of the empty input, encoded as hex and base64.
+        let hex = crate::test_fixtures::fx("[[fake:empty-hex]]");
+        let b64 = crate::test_fixtures::fx("[[fake:empty-b64]]");
         assert_eq!(pin_to_certificate_sha256(hex).unwrap(), b64);
         let colon: Vec<String> =
             hex.as_bytes().chunks(2).map(|c| String::from_utf8(c.to_vec()).unwrap().to_uppercase()).collect();
@@ -834,9 +834,9 @@ mod tests {
 
     #[test]
     fn hy2_pin_pub_sha256_preferred_over_pin_sha256() {
-        let pk = "+/8HBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        let pk = crate::test_fixtures::fx("[[fake:key-special]]");
         let enc = percent_encoding::utf8_percent_encode(pk, percent_encoding::NON_ALPHANUMERIC);
-        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let hex = crate::test_fixtures::fx("[[fake:empty-hex]]");
         let n = parse_link(&format!(
             "hysteria2://fakepw@hy2.example.com:443?sni=www.example.com&pinSHA256={hex}&pinPubSha256={enc}&insecure=1#H"
         ))
@@ -855,7 +855,7 @@ mod tests {
         match &n.kind {
             NodeKind::Hysteria2 { public_key_sha256, certificate_sha256, .. } => {
                 assert!(public_key_sha256.is_none());
-                assert_eq!(certificate_sha256.as_deref(), Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="));
+                assert_eq!(certificate_sha256.as_deref(), Some(crate::test_fixtures::fx("[[fake:empty-b64]]")));
             }
             k => panic!("{k:?}"),
         }
@@ -932,7 +932,7 @@ mod tests {
     #[test]
     fn case_insensitive_vless_and_hy2_obfs_and_bom_whitespace() {
         let n = parse_link(
-            "vless://11111111-2222-4333-8444-555555555555@test-host:443?encryption=NONE&security=TLS&type=WS&headerType=NONE&path=%2Fws%3Fed%3D0#Upper",
+            crate::test_fixtures::fx("vless://[[fake:uuid]]@test-host:443?encryption=NONE&security=TLS&type=WS&headerType=NONE&path=%2Fws%3Fed%3D0#Upper"),
         )
         .unwrap();
         assert!(matches!(
@@ -961,18 +961,18 @@ mod tests {
         assert_eq!(rep.nodes.len(), 1);
 
         // pinSHA256 with sha256: prefix
-        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let hex = crate::test_fixtures::fx("[[fake:empty-hex]]");
+        let b64 = crate::test_fixtures::fx("[[fake:empty-b64]]");
         assert_eq!(pin_to_certificate_sha256(&format!("  sha256:{hex} \n")).unwrap(), b64);
     }
 
     #[test]
     fn parses_vless_httpupgrade_anytls_and_reports_skipped_xhttp() {
         let body = [
-            "vless://11111111-2222-4333-8444-555555555555@hu.example.test:443?security=tls&type=httpupgrade&host=cdn.example.test&path=/up#VL-HU",
+            crate::test_fixtures::fx("vless://[[fake:uuid]]@hu.example.test:443?security=tls&type=httpupgrade&host=cdn.example.test&path=/up#VL-HU"),
             "anytls://demo-pass@any.example.test:443?sni=any.example.test#Any-1",
-            "vless://11111111-2222-4333-8444-555555555555@xh.example.test:443?security=tls&type=xhttp&path=/xh#VL-XH",
-            "vless://11111111-2222-4333-8444-555555555555@sh.example.test:443?security=tls&type=splithttp&path=/sh#VL-SH",
+            crate::test_fixtures::fx("vless://[[fake:uuid]]@xh.example.test:443?security=tls&type=xhttp&path=/xh#VL-XH"),
+            crate::test_fixtures::fx("vless://[[fake:uuid]]@sh.example.test:443?security=tls&type=splithttp&path=/sh#VL-SH"),
             "ssr://demo-unsupported",
         ].join("\n");
         let rep = parse_subscription(&body).unwrap();
@@ -988,8 +988,9 @@ mod tests {
         assert_eq!(rep.skipped, vec!["xhttp 传输暂不支持", "xhttp 传输暂不支持", "SSR"]);
 
         // Reality over httpupgrade is unsupported
-        assert!(parse_link(
-            "vless://11111111-2222-4333-8444-555555555555@hu.example.test:443?security=reality&sni=sni.test&pbk=demo-pbk&type=httpupgrade#Bad"
-        ).is_err());
+        assert!(parse_link(crate::test_fixtures::fx(
+            "vless://[[fake:uuid]]@hu.example.test:443?security=reality&sni=sni.test&pbk=demo-pbk&type=httpupgrade#Bad"
+        ))
+        .is_err());
     }
 }

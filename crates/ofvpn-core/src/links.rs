@@ -338,7 +338,10 @@ mod tests {
         assert!(matches!(parse_ss(&format!("{link}/?pl%75gin=demo")), Err(Error::Unsupported(_))));
     }
 
-    const U: &str = "11111111-2222-4333-8444-555555555555";
+    #[allow(non_snake_case)]
+    fn U() -> &'static str {
+        crate::test_fixtures::fx("[[fake:uuid]]")
+    }
 
     #[test]
     fn vmess_bool_tls_host_sni_and_skip_cert_verify() {
@@ -346,7 +349,7 @@ mod tests {
             "add": "[::1]",
             "alpn": "h2, ,",
             "port": 443,
-            "id": U,
+            "id": U(),
             "aid": 0,
             "scy": "AUTO",
             "net": "WS",
@@ -396,7 +399,8 @@ mod tests {
         let body = STANDARD.encode("chacha20-ietf-poly1305:pw@203.0.113.21:8388");
         assert_eq!(parse_link(&format!("ss://{body}#L")).unwrap().port, 8388);
         // 2022 plain userinfo
-        let n = parse_link("ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.22:443#P").unwrap();
+        let n = parse_link(crate::test_fixtures::fx("ss://2022-blake3-aes-128-gcm:[[fake:ss2022]]@203.0.113.22:443#P"))
+            .unwrap();
         assert_eq!(n.server, "203.0.113.22");
         assert!(parse_link(&format!("ss://{}@203.0.113.1:1#x", STANDARD.encode("rc4-md5:pw"))).is_err());
         assert!(parse_link(&format!("ss://{ui}@203.0.113.1:1/?plugin=obfs-local#x")).is_err());
@@ -404,7 +408,7 @@ mod tests {
 
     #[test]
     fn vmess() {
-        let j = serde_json::json!({"v":"2","ps":"VM 美国","add":"vm.example.com","port":"443","id":U,"aid":"0","scy":"auto",
+        let j = serde_json::json!({"v":"2","ps":"VM 美国","add":"vm.example.com","port":"443","id":U(),"aid":"0","scy":"auto",
             "net":"ws","type":"none","host":"vm.example.com","path":"/vm","tls":"tls","sni":"vm.example.com"});
         let n = parse_link(&format!("vmess://{}", STANDARD.encode(j.to_string()))).unwrap();
         assert_eq!(n.name, "VM 美国");
@@ -417,7 +421,7 @@ mod tests {
     /// silently skipped every vmess node it contained.
     #[test]
     fn vmess_with_a_name_fragment() {
-        let j = serde_json::json!({"v":"2","ps":"from-json","add":"vm.example.com","port":"8443","id":U,"aid":"0",
+        let j = serde_json::json!({"v":"2","ps":"from-json","add":"vm.example.com","port":"8443","id":U(),"aid":"0",
             "scy":"auto","net":"tcp","type":"none","tls":""});
         let b64 = STANDARD.encode(j.to_string());
         // fragment only
@@ -442,13 +446,14 @@ mod tests {
     #[test]
     fn tuic() {
         let n = parse_link(&format!(
-            "tuic://{U}:fakepw@203.0.113.30:443?congestion_control=bbr&alpn=h3&sni=t.example.com#TU"
+            "tuic://{fx_u}:fakepw@203.0.113.30:443?congestion_control=bbr&alpn=h3&sni=t.example.com#TU",
+            fx_u = U()
         ))
         .unwrap();
         assert!(matches!(&n.kind, NodeKind::Tuic { tls, .. } if tls.alpn == vec!["h3"]));
         // Empty or whitespace password in tuic://uuid:@host:port must be rejected
-        assert!(parse_tuic(&format!("tuic://{U}:@test-host:443#Empty")).is_err());
-        assert!(parse_tuic(&format!("tuic://{U}:%20@test-host:443#Blank")).is_err());
+        assert!(parse_tuic(&format!("tuic://{fx_u}:@test-host:443#Empty", fx_u = U())).is_err());
+        assert!(parse_tuic(&format!("tuic://{fx_u}:%20@test-host:443#Blank", fx_u = U())).is_err());
     }
 
     #[test]
@@ -457,7 +462,7 @@ mod tests {
             parse_trojan("trojan://demo-pw@test-host:443?security=TLS&type=WS&headerType=NONE&path=/ws#T").unwrap();
         assert!(matches!(&tr.kind, NodeKind::Trojan { transport: Transport::Ws { path, .. }, .. } if path == "/ws"));
         assert!(matches!(parse_ss("ss://aes-128-gcm:demo-pw@test-host:443/?PLUGIN=obfs"), Err(Error::Unsupported(_))));
-        let j = serde_json::json!({"add":"test-host","port":443,"id":U,"tls":"tls","insecure":true});
+        let j = serde_json::json!({"add":"test-host","port":443,"id":U(),"tls":"tls","insecure":true});
         let vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(j.to_string()))).unwrap();
         assert!(vm.is_insecure());
     }
@@ -517,7 +522,7 @@ mod tests {
             if path == "/hu" && h == "cdn.example.test"
         ));
 
-        let vm_hu = serde_json::json!({"add":"vm.example.test","port":443,"id":U,"net":"httpupgrade","host":"cdn.example.test","path":"/vhu","tls":"tls"});
+        let vm_hu = serde_json::json!({"add":"vm.example.test","port":443,"id":U(),"net":"httpupgrade","host":"cdn.example.test","path":"/vhu","tls":"tls"});
         let vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(vm_hu.to_string()))).unwrap();
         assert!(matches!(
             &vm.kind,
@@ -528,7 +533,7 @@ mod tests {
         let err_tr = parse_trojan("trojan://demo-pass@tr.example.test:443?type=xhttp#XH").unwrap_err();
         assert!(matches!(err_tr, Error::Unsupported(ref m) if m == "transport xhttp"));
         let vm_xh =
-            serde_json::json!({"add":"vm.example.test","port":443,"id":U,"net":"splithttp","path":"/xh","tls":"tls"});
+            serde_json::json!({"add":"vm.example.test","port":443,"id":U(),"net":"splithttp","path":"/xh","tls":"tls"});
         let err_vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(vm_xh.to_string()))).unwrap_err();
         assert!(matches!(err_vm, Error::Unsupported(ref m) if m == "transport xhttp"));
     }

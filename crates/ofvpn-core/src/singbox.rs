@@ -1241,13 +1241,13 @@ mod tests {
             server: server.into(),
             port: 51820,
             kind: NodeKind::Wireguard {
-                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                private_key: crate::test_fixtures::fx("[[fake:key-0]]").into(),
                 local_address: vec!["10.0.0.2/32".into(), "fd00::2/128".into()],
                 mtu: Some(1408),
                 peers: vec![crate::wireguard::WireguardPeer {
                     server: server.into(),
                     port: 51820,
-                    public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+                    public_key: crate::test_fixtures::fx("[[fake:key-1]]").into(),
                     pre_shared_key: None,
                     allowed_ips: vec![],
                     reserved: Some([1, 2, 3]),
@@ -1500,7 +1500,7 @@ mod tests {
                 port: 443,
                 source: "sample-source".into(),
                 kind: NodeKind::Vless {
-                    uuid: "11111111-2222-4333-8444-555555555555".into(),
+                    uuid: crate::test_fixtures::fx("[[fake:uuid]]").into(),
                     flow: None,
                     security: VlessSecurity::Tls {
                         sni: None,
