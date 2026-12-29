@@ -7,6 +7,7 @@ import { MAX_RULES, normalizePolicyGroup, normalizeValue, parseImportedPolicyGro
 import { parseClashRulesPreview } from '../ui/subsModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
 import { isCurrentAsyncOperation } from './mockModel';
+import { HOTKEY_ACTIONS, hotkeyParts, mergeHotkeys, recordHotkey, type Hotkeys, type HotkeyStatus } from '../screens/hotkeysModel';
 import type { CuratedId, Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
@@ -93,6 +94,9 @@ const state: AppState = {
   cfTestedAt: now() - 86400,
   settings: { theme: pick('theme', ['system', 'light', 'dark', 'auto'] as const, 'system'), themeSchedule: { mode: 'custom', darkStart: '19:00', darkEnd: '07:00', lat: null, lon: null, city: null }, uiStyle: MOCK_STYLE, language: pick('lang', ['system', 'zh-CN', 'en'] as const, 'system'), syncSub: false, schedule: 'weekly', autostart: true, autoConnectOnStart: false, lastConnectedLine: '洛杉矶 REALITY',
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
+    hotkeys: q.get('hotkeys') === 'demo'
+      ? { toggleConnection: 'Ctrl+Alt+C', toggleWindow: 'Ctrl+Alt+W', toggleRouting: 'Ctrl+Alt+R' }
+      : { toggleConnection: null, toggleWindow: null, toggleRouting: null },
     autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null, nodeSort: pick('nodeSort', ['default', 'latency'] as const, 'default'), favoriteNodes: (q.get('fav') ?? '').split(',').filter(Boolean), subRefreshInterval: pick('subRefresh', ['3h', '6h', '12h', '24h', 'off'] as const, '12h'),
     // ?rules=0 starts with an empty table
     routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null, failClosed: false }], rules: q.get('rules') === '0' ? [] : [
@@ -242,6 +246,24 @@ const push = () => {
   });
   emit('state', structuredClone(state));
 };
+// Mock-only simulation: Ctrl+Alt+X (or a ?hotkeyConflict=... combination) is owned by another app.
+let mockRecording = false;
+let mockHotkeysStopped = false;
+const mockTaken = new Set(['Ctrl+Alt+X']);
+{
+  const conflict = q.get('hotkeyConflict');
+  if (conflict) mockTaken.add(conflict);
+}
+function mockHotkeyStatus(): HotkeyStatus[] {
+  const h: Hotkeys = state.settings.hotkeys ?? {};
+  return HOTKEY_ACTIONS.map(action => {
+    const shortcut = h[action] ?? null;
+    const conflict = !!shortcut && mockTaken.has(shortcut);
+    return { action, shortcut, registered: !!shortcut && !conflict && !mockRecording && !mockHotkeysStopped, error: conflict ? 'conflict' : null };
+  });
+}
+function publishMockHotkeys() { emit('hotkeys-status', mockHotkeyStatus()); }
+
 const toast = (t: ToastMsg) => emit('toast', t);
 
 export const SAMPLE_INPUT = {
@@ -900,6 +922,10 @@ export const api: Api = {
       if (!Array.isArray(p.favoriteNodes)) throw { code: 'CANNOT_CHANGE', msg: 'bad favoriteNodes' };
       p = { ...p, favoriteNodes: [...new Set(p.favoriteNodes.map(f => String(f).trim()).filter(Boolean))] };
     }
+    if (p.hotkeys !== undefined) {
+      try { p = { ...p, hotkeys: mergeHotkeys(state.settings.hotkeys, p.hotkeys) }; }
+      catch (e) { throw { code: 'CANNOT_CHANGE', msg: e instanceof Error ? e.message : 'bad hotkeys' }; }
+    }
     if (p.subRefreshInterval !== undefined && !['3h', '6h', '12h', '24h', 'off'].includes(p.subRefreshInterval)) throw { code: 'CANNOT_CHANGE', msg: 'bad subRefreshInterval' };
     if (p.hy2Bandwidth) {
       const merged: Record<string, Hy2Bandwidth | null> = { ...state.settings.hy2Bandwidth };
@@ -910,6 +936,7 @@ export const api: Api = {
       p = { ...p, hy2Bandwidth: merged };
     }
     Object.assign(state.settings, p); syncApplied(); push();
+    if (p.hotkeys !== undefined) publishMockHotkeys();
     if (p.uiStyle || p.theme) emit('chrome', { backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' });
   },
   saveProfile: async (name, id) => {
@@ -998,15 +1025,22 @@ export const api: Api = {
       };
     }
     if (parsed.format !== 'ofvpn-backup') throw { code: 'BACKUP_INVALID', msg: '不是 ofVPN 的备份文件' };
-    if (parsed.settings) Object.assign(state.settings, parsed.settings);
+    if (parsed.settings) {
+      if (parsed.settings.hotkeys !== undefined) {
+        try { parsed.settings.hotkeys = mergeHotkeys({}, parsed.settings.hotkeys); }
+        catch { throw { code: 'BACKUP_INVALID', msg: '备份设置包含无效的选项' }; }
+      }
+      Object.assign(state.settings, parsed.settings);
+      publishMockHotkeys();
+    }
     if (parsed.profiles) state.profiles = parsed.profiles;
     push();
     return { sources: state.sources.length, profiles: state.profiles.length, restoredSecrets: 0, missingUrls: 0 };
   },
   saveIsp: async (isp, pw) => { state.isp = isp; if (pw) state.ispHasPassword = true; push(); },
   saveUploadKey: async k => { state.hasUploadKey = !!k; push(); },
-  resetConfig: async () => { push(); },
-  clearLocalData: async () => { state.sources = []; state.nodes = []; push(); },
+  resetConfig: async () => { state.settings.hotkeys = mergeHotkeys({}, {}); publishMockHotkeys(); push(); },
+  clearLocalData: async () => { state.sources = []; state.nodes = []; state.settings.hotkeys = mergeHotkeys({}, {}); publishMockHotkeys(); push(); },
   clipboardCheck: async (): Promise<ClipOffer | null> => {
     if (clipShown || (q.get('clipdemo') !== '1' && q.get('clip') !== '1')) return null;
     clipShown = true;
@@ -1019,7 +1053,9 @@ export const api: Api = {
   answerDnsFallback: async () => { state.dnsFallbackOffer = null; push(); },
   openMain: async () => {},
   hideWindow: async () => {},
-  quitApp: async () => {},
+  getHotkeyStatus: async () => mockHotkeyStatus(),
+  setHotkeyRecording: async recording => { mockRecording = recording; return mockHotkeyStatus(); },
+  quitApp: async () => { mockHotkeysStopped = true; },
   minimize: async () => {},
   toggleMaximize: async () => {},
   resizeWindow: async () => {},
@@ -1077,3 +1113,26 @@ export const demo: Demo | null = {
   toast,
   traffic: (up: number, down: number) => emit('traffic', { up, down }),
 };
+
+// Browser demo: simulate registered shortcuts inside the page.
+if (typeof window !== 'undefined') {
+  window.addEventListener('keydown', e => {
+    if (mockRecording || mockHotkeysStopped || e.repeat) return;
+    const rec = recordHotkey(e);
+    if (rec.kind !== 'combo') return;
+    const st = mockHotkeyStatus().find(x => x.registered && x.shortcut === rec.value);
+    if (!st) return;
+    e.preventDefault();
+    if (st.action === 'toggleConnection') {
+      if (state.conn === 'connecting') return;
+      if (['on', 'down'].includes(state.conn)) void api.disconnect();
+      else if (state.nodes.some(n => !n.skipped)) void api.connect();
+    } else if (st.action === 'toggleRouting') {
+      if (state.conn !== 'connecting') {
+        void api.setSettings({ routing: { ...state.settings.routing, cnDirect: !state.settings.routing.cnDirect } });
+      }
+    } else if (st.action === 'toggleWindow') {
+      toast({ title: translate('hotkeys.toggleWindow'), description: hotkeyParts(rec.value).join(' + '), tone: 'ok' });
+    }
+  });
+}

@@ -51,6 +51,8 @@
     "allow-run-test",
     "allow-test-nodes",
     "allow-set-settings",
+    "allow-get-hotkey-status",
+    "allow-set-hotkey-recording",
     "allow-launch-caged",
     "allow-get-cage-telemetry",
     "allow-ack-cage-host",

@@ -207,7 +207,9 @@ export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; 
   /** 收藏（置顶）的线路 tag */
   favoriteNodes?: string[];
   /** 订阅自动刷新间隔：'3h' | '6h' | '12h'（默认）| '24h' | 'off' */
-  subRefreshInterval?: SubRefreshInterval }
+  subRefreshInterval?: SubRefreshInterval;
+  /** 全局快捷键，默认全部关闭 */
+  hotkeys?: import('../screens/hotkeysModel').Hotkeys }
 export type SubRefreshInterval = '3h' | '6h' | '12h' | '24h' | 'off';
 /** 应用更新状态（对应 ofvpn_client::updater::UiUpdateState） */
 export interface UiUpdateState {
@@ -288,6 +290,7 @@ export interface Chrome { backdrop: 'mica' | 'solid'; accentLight: string; accen
 export interface Events {
   state: AppState; toast: ToastMsg; traffic: { up: number; down: number }; visibility: boolean;
   chrome: Chrome; 'snap-hover': boolean; maximized: boolean; 'tray-confirm-proxy-only': null;
+  'hotkeys-status': import('../screens/hotkeysModel').HotkeyStatus[];
 }
 
 
@@ -383,6 +386,8 @@ export interface Api {
   testNodes(id?: string): Promise<void>;
   cancelTest(): Promise<void>;
   setSettings(patch: Partial<Settings>): Promise<void>;
+  getHotkeyStatus(retry?: boolean): Promise<import('../screens/hotkeysModel').HotkeyStatus[]>;
+  setHotkeyRecording(recording: boolean): Promise<import('../screens/hotkeysModel').HotkeyStatus[]>;
   /** 在笼里启动浏览器：入口指向笼的 loopback 端口。只接受 Chrome / Edge。 */
   launchCaged(id: string, spec: { kind: 'browser'; browser: 'chrome' | 'edge'; url?: string }): Promise<Launched>;
   /** 读取单个笼的当次会话流量情报、未知连接发现与诚实诊断报告。 */

@@ -1436,6 +1436,11 @@ impl Ctl {
         None
     }
 
+    /// Current global shortcut settings, without building a full application snapshot.
+    pub fn hotkeys(&self) -> crate::hotkeys::Hotkeys {
+        self.lock().settings.hotkeys.clone()
+    }
+
     pub fn state(&self) -> AppState {
         let g = self.lock();
         let isp_has_password = g.isp_has_password;

@@ -365,6 +365,9 @@ pub struct Settings {
     /// 本地文件 / 粘贴导入的静态订阅（origin == "inline"）从不自动刷新。
     #[serde(default = "default_sub_refresh_interval")]
     pub sub_refresh_interval: String,
+    /// 全局快捷键，默认全部关闭。
+    #[serde(default)]
+    pub hotkeys: crate::hotkeys::Hotkeys,
 }
 
 /// Accepted presets for the subscription auto-refresh interval.
@@ -476,6 +479,7 @@ impl Default for Settings {
             node_sort: "default".into(),
             favorite_nodes: Vec::new(),
             sub_refresh_interval: "12h".into(),
+            hotkeys: crate::hotkeys::Hotkeys::default(),
         }
     }
 }
@@ -505,6 +509,7 @@ const PATCHABLE: &[&str] = &[
     "nodeSort",
     "favoriteNodes",
     "subRefreshInterval",
+    "hotkeys",
 ];
 
 /// A truncated file can still contain complete fields. Let serde identify their
@@ -607,6 +612,9 @@ impl Settings {
             if let Some(ports) = o.get_mut("cagePorts").and_then(Value::as_object_mut) {
                 ports.retain(|_, v| u16::deserialize(&*v).is_ok());
             }
+            if let Some(hotkeys) = o.get_mut("hotkeys") {
+                crate::hotkeys::Hotkeys::recover(hotkeys);
+            }
             if let Some(schedule) = o.get_mut("themeSchedule") {
                 recover_fields::<ThemeSchedule>(schedule);
             }
@@ -661,6 +669,7 @@ impl Settings {
     /// Kept separate from `normalize()` so `Backup::parse` can reject corrupt backups
     /// instead of silently repairing them.
     fn sanitize_loaded(&mut self) {
+        self.hotkeys.sanitize();
         let mut ids = HashSet::new();
         self.sources.retain(|m| !m.id.trim().is_empty() && ids.insert(m.id.clone()));
         normalize_policy(&mut self.routing, &mut self.traffic, &mut self.dns);
@@ -835,6 +844,9 @@ impl Settings {
                         overrides.insert(key.clone(), bandwidth.clone());
                     }
                 }
+            } else if k == "hotkeys" {
+                let updates = crate::hotkeys::Hotkeys::check_patch(v)?;
+                cur[k].as_object_mut().ok_or("bad hotkeys")?.extend(updates.clone());
             } else if k == "themeSchedule" {
                 let updates = v.as_object().ok_or("bad themeSchedule")?;
                 cur[k].as_object_mut().ok_or("bad themeSchedule")?.extend(updates.clone());
@@ -893,6 +905,7 @@ impl Settings {
             return Err("bad coreVersion".into());
         }
         let mut s = s;
+        s.hotkeys = s.hotkeys.validated()?;
         s.favorite_nodes = normalize_favorite_nodes(std::mem::take(&mut s.favorite_nodes));
         if s.skipped_update_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
             s.skipped_update_version = None;

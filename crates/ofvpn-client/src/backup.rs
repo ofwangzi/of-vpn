@@ -432,6 +432,9 @@ impl Backup {
             let r: Routing = serde_json::from_value(r.clone()).map_err(|_| "分流规则无效：认不出这个表".to_string())?;
             ofvpn_core::rules::validate(&r).map_err(|e| format!("分流规则无效：{e}"))?;
         }
+        if let Some(hotkeys) = raw.get("hotkeys") {
+            crate::hotkeys::Hotkeys::check_patch(hotkeys).map_err(|_| "备份设置包含无效的选项".to_string())?;
+        }
         let mut settings: Settings = serde_json::from_value(raw).map_err(|e| {
             // the rest of the shape is not user-editable; keep the technical text in the log
             log::warn!("backup settings could not be read: {e}");

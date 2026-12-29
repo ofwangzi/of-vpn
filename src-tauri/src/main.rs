@@ -7,10 +7,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chrome;
+mod hotkeys;
 mod instance;
 mod placement;
 mod schedule;
 mod tray_menu;
+use hotkeys::{get_hotkey_status, set_hotkey_recording};
 
 use placement::{Display, Rect};
 
@@ -38,6 +40,7 @@ impl EventSink for Sink {
         let snap = tray_menu::TraySnapshot::from_state(s);
         let lang = s.settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
         let _ = self.0.run_on_main_thread(move || sync_tray_menu(&app, &snap, &lang));
+        hotkeys::schedule(&self.0);
     }
     fn toast(&self, t: &ToastMsg) {
         let _ = self.0.emit("toast", t);
@@ -510,6 +513,7 @@ async fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> 
     let patch_theme =
         patch.get("theme").is_some() || patch.get("themeSchedule").is_some() || patch.get("uiStyle").is_some();
     let patch_lang = patch.get("language").is_some();
+    let patch_hotkeys = patch.get("hotkeys").is_some();
     let s = tauri::async_runtime::spawn_blocking(move || -> R<Option<Value>> {
         ctl.set_settings(&patch)?;
         Ok((patch_theme || patch_lang).then(|| ctl.state().settings))
@@ -524,6 +528,9 @@ async fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> 
             let lang = s.get("language").and_then(Value::as_str).unwrap_or("system");
             apply_tray_language(&app, lang);
         }
+    }
+    if patch_hotkeys {
+        hotkeys::sync_now(&app, false).await?;
     }
     Ok(())
 }
@@ -675,8 +682,10 @@ async fn quit(app: AppHandle, ctl: Ctl) -> R<()> {
     if QUITTING.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
+    hotkeys::stop_for_exit(&app).await;
     if let Err(e) = tauri::async_runtime::spawn_blocking(move || ctl.shutdown()).await {
         QUITTING.store(false, Ordering::Release);
+        hotkeys::restore_after_failed_quit(&app).await;
         return Err(task_err(e));
     }
     app.exit(0);
@@ -730,6 +739,7 @@ async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     let ok = tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await.map_err(task_err)??;
     if ok {
         QUITTING.store(true, Ordering::Release);
+        hotkeys::stop_for_exit(&app).await;
         app.exit(0);
     }
     Ok(())
@@ -1000,6 +1010,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             run_test,
             test_nodes,
             set_settings,
+            get_hotkey_status,
+            set_hotkey_recording,
             launch_caged,
             get_cage_telemetry,
             ack_cage_host,
@@ -1140,6 +1152,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .build(app)?;
 
+            hotkeys::init(&handle);
             spawn_handoff(handle.clone(), cfg)?;
             // a link that started this process needs no file round trip
             if let Some(l) = link {
@@ -1183,6 +1196,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     log::warn!("could not hide {}: {e}", w.label());
                 }
             }
+            WindowEvent::Focused(false) if w.label() == "main" => hotkeys::stop_recording(w.app_handle()),
             WindowEvent::Focused(true) if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true) => {
                 let _ = w.emit_to(w.label(), "visibility", true);
             }
@@ -1194,7 +1208,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 api.prevent_exit();
                 request_quit(app);
             }
-            tauri::RunEvent::Exit => QUITTING.store(true, Ordering::Release),
+            tauri::RunEvent::Exit => {
+                QUITTING.store(true, Ordering::Release);
+                hotkeys::shutdown(app);
+            }
             _ => {}
         });
     Ok(())

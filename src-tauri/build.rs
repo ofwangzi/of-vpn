@@ -39,6 +39,8 @@ const COMMANDS: &[&str] = &[
     "run_test",
     "test_nodes",
     "set_settings",
+    "get_hotkey_status",
+    "set_hotkey_recording",
     "launch_caged",
     "get_cage_telemetry",
     "ack_cage_host",
