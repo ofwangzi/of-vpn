@@ -48,3 +48,20 @@ export function getSessionLogLevelFilter(): LogLevelFilter {
 export function setSessionLogLevelFilter(v: LogLevelFilter): void {
   sessionLevelFilter = normalizeLogLevelFilter(v);
 }
+
+/**
+ * Keyword search combined with the level filter. Levels are resolved on the full list first, so a
+ * continuation line (e.g. a stack trace) that matches the keyword keeps the level of its entry
+ * even when the entry's first line does not match the keyword.
+ */
+export function filterLogs(lines: readonly string[], query: string, filter: LogLevelFilter): string[] {
+  const needle = query.trim().toLowerCase();
+  if (filter === 'all') return needle ? lines.filter(l => l.toLowerCase().includes(needle)) : [...lines];
+  let current: LogLevel = 'info';
+  const out: string[] = [];
+  for (const line of lines) {
+    current = logLineLevel(line) ?? current;
+    if (current === filter && (!needle || line.toLowerCase().includes(needle))) out.push(line);
+  }
+  return out;
+}

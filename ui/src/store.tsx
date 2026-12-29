@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type LanguageMode, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
-import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC } from './screens/trafficModel';
+import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC, proxyOnlyWarning } from './screens/trafficModel';
 import { AUTO_ID, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
 import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trSkippedLabel, trToast, type DictKey, type Locale } from './i18n';
@@ -436,6 +436,31 @@ function useStore() {
     try { await api.setSettings({ traffic }); return true; }
     catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
   }, []);
+  // Tray → 仅系统代理: the tray menu never switches directly; it shows the main window and asks
+  // this window to run the same 「保护不完整」 confirmation as 设置 → 网络 → 接管方式.
+  const proxyConfirmRef = useRef({ traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, locale, view, saveTraffic, askConfirm });
+  useEffect(() => {
+    proxyConfirmRef.current = { traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, locale, view, saveTraffic, askConfirm };
+  });
+  const proxyConfirmBusy = useRef(false);
+  useEffect(() => {
+    if (view === 'tray') return;
+    return api.on('tray-confirm-proxy-only', () => {
+      const cur = proxyConfirmRef.current;
+      if (cur.view === 'tray' || proxyConfirmBusy.current || cur.traffic.mode === 'proxy') return;
+      proxyConfirmBusy.current = true;
+      void (async () => {
+        try {
+          const ok = await cur.askConfirm(proxyOnlyWarning(cur.locale), trBase('traffic.proxyOnlyConfirmBtn', undefined, cur.locale), { title: trBase('traffic.proxyOnlyConfirmTitle', undefined, cur.locale), danger: true });
+          if (!ok) return;
+          const latest = proxyConfirmRef.current.traffic;
+          if (latest.mode !== 'proxy') await proxyConfirmRef.current.saveTraffic({ ...latest, mode: 'proxy' });
+        } finally {
+          proxyConfirmBusy.current = false;
+        }
+      })();
+    });
+  }, [view]);
   const saveDns = useCallback(async (dns: DnsSettings) => {
     try { await api.setSettings({ dns }); return true; }
     catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }

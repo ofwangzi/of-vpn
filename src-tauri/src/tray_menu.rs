@@ -82,6 +82,9 @@ pub enum Action {
     Connect,
     Disconnect,
     SetMode(&'static str),
+    /// 仅系统代理 weakens protection: the tray must not switch directly. The main window is
+    /// brought up and shows the same 「保护不完整」 confirmation the settings page uses.
+    ConfirmProxyOnly,
     SetCnDirect(bool),
     Open,
     Quit,
@@ -97,7 +100,7 @@ pub fn action_for(id: &str, conn: &str) -> Option<Action> {
             }
         }
         ID_MODE_TUN => Action::SetMode("tun"),
-        ID_MODE_PROXY => Action::SetMode("proxy"),
+        ID_MODE_PROXY => Action::ConfirmProxyOnly,
         ID_MODE_BOTH => Action::SetMode("both"),
         ID_ROUTE_CN => Action::SetCnDirect(true),
         ID_ROUTE_GLOBAL => Action::SetCnDirect(false),
@@ -166,6 +169,15 @@ pub fn mode_patch(s: &TraySnapshot, mode: &str) -> Option<Value> {
         return None;
     }
     Some(json!({ "traffic": { "mode": mode } }))
+}
+
+/// Event sent to the main window when the tray asks to switch to 仅系统代理.
+pub const EV_CONFIRM_PROXY_ONLY: &str = "tray-confirm-proxy-only";
+
+/// Whether a tray request to switch to 仅系统代理 should open the confirmation: only when the
+/// switch would actually change something (not already in proxy mode).
+pub fn proxy_only_needs_confirm(s: &TraySnapshot) -> bool {
+    mode_patch(s, "proxy").is_some()
 }
 
 /// Settings patch that flips 国内直连. `routing` is replaced as a whole on save, so the
@@ -296,11 +308,23 @@ mod tests {
         assert_eq!(action_for(ID_TOGGLE, "off"), Some(Action::Connect));
         assert_eq!(action_for(ID_TOGGLE, "down"), Some(Action::Disconnect));
         assert_eq!(action_for(ID_TOGGLE, "on"), Some(Action::Disconnect));
-        assert_eq!(action_for(ID_MODE_PROXY, "off"), Some(Action::SetMode("proxy")));
+        assert_eq!(action_for(ID_MODE_PROXY, "off"), Some(Action::ConfirmProxyOnly));
+        assert_eq!(action_for(ID_MODE_TUN, "off"), Some(Action::SetMode("tun")));
+        assert_eq!(action_for(ID_MODE_BOTH, "off"), Some(Action::SetMode("both")));
         assert_eq!(action_for(ID_ROUTE_GLOBAL, "off"), Some(Action::SetCnDirect(false)));
         assert_eq!(action_for(ID_OPEN, "off"), Some(Action::Open));
         assert_eq!(action_for(ID_QUIT, "off"), Some(Action::Quit));
         assert_eq!(action_for("nope", "off"), None);
+    }
+
+    #[test]
+    fn tray_proxy_only_asks_for_confirmation_unless_already_active() {
+        assert!(proxy_only_needs_confirm(&state("off", "tun", true, true)));
+        assert!(proxy_only_needs_confirm(&state("on", "both", true, true)));
+        assert!(!proxy_only_needs_confirm(&state("on", "proxy", true, true)));
+        let mut lan = state("off", "both", true, true);
+        lan.allow_lan = true;
+        assert!(proxy_only_needs_confirm(&lan));
     }
 
     #[test]
