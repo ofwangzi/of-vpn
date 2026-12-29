@@ -14,17 +14,18 @@ pub fn is_manual_body(body: &str) -> bool {
     body.starts_with(MANUAL_PREFIX)
 }
 
-pub fn decode_manual(body: &str) -> Result<Vec<Node>, String> {
+fn manual_entries<T: serde::de::DeserializeOwned>(body: &str) -> Result<Vec<T>, String> {
     let json = body.strip_prefix(MANUAL_PREFIX).ok_or_else(|| "不是手动节点数据".to_string())?;
-    let nodes: Vec<Node> = serde_json::from_str(json).map_err(|_| "手动节点数据损坏".to_string())?;
+    let nodes: Vec<T> = serde_json::from_str(json).map_err(|_| "手动节点数据损坏".to_string())?;
     if nodes.len() > MAX_MANUAL {
         return Err("手动节点最多 200 个".into());
     }
-    let mut out = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        out.push(normalize_node(n)?);
-    }
-    Ok(out)
+    Ok(nodes)
+}
+
+pub fn decode_manual(body: &str) -> Result<Vec<Node>, String> {
+    // Keep the editable list all-or-nothing so saving cannot silently erase a bad entry.
+    manual_entries(body)?.into_iter().map(normalize_node).collect()
 }
 
 pub fn encode_manual(nodes: &[Node]) -> String {
@@ -32,8 +33,21 @@ pub fn encode_manual(nodes: &[Node]) -> String {
 }
 
 pub fn manual_report(body: &str) -> Result<ParseReport, String> {
-    let nodes = decode_manual(body)?;
-    Ok(ParseReport { nodes, ..ParseReport::default() })
+    // Read-only loading can still use the other nodes if an older WireGuard entry
+    // has an invalid field, including a value that fails typed deserialization.
+    let mut report = ParseReport::default();
+    for (i, item) in manual_entries::<serde_json::Value>(body)?.into_iter().enumerate() {
+        let wireguard = item["kind"]["protocol"] == "wireguard";
+        match serde_json::from_value(item).map_err(|_| bad("手动节点数据损坏")).and_then(normalize_node) {
+            Ok(node) => report.nodes.push(node),
+            Err(e) if wireguard => {
+                report.warnings.push(format!("manual node {}: skipped: {e}", i + 1));
+                report.skipped.push("WireGuard".into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(report)
 }
 
 pub fn parse_single_share_link(raw: &str) -> Result<Node, String> {
@@ -289,15 +303,13 @@ pub fn validate_node(n: &Node) -> Result<(), String> {
             wg::normalize_key(private_key, "private key")
                 .map_err(|_| bad("WireGuard 私钥无效（需为 32 字节 Base64）"))?;
             if local_address.is_empty() || local_address.len() > 8 {
-                return Err(bad("WireGuard 本地地址不能为空"));
+                return Err(bad("WireGuard 本地地址需为 1–8 个"));
             }
-            for a in local_address {
-                wg::normalize_address(a).map_err(|_| bad("WireGuard 本地地址无效"))?;
-            }
-            if mtu.is_some_and(|m| !(576..=65535).contains(&m)) {
+            wg::normalize_local_addresses(local_address).map_err(|_| bad("WireGuard 本地地址无效或重复"))?;
+            if mtu.is_some_and(|m| !wg::MTU_RANGE.contains(&m)) {
                 return Err(bad("WireGuard MTU 需为 576–65535"));
             }
-            if peers.is_empty() || peers.len() > 16 {
+            if peers.is_empty() || peers.len() > wg::MAX_PEERS {
                 return Err(bad("WireGuard 至少需要一个对端"));
             }
             for pr in peers {
@@ -319,9 +331,6 @@ pub fn validate_node(n: &Node) -> Result<(), String> {
                 for a in &pr.allowed_ips {
                     wg::normalize_cidr(a).map_err(|_| bad("WireGuard AllowedIPs 无效"))?;
                 }
-                if pr.persistent_keepalive == Some(0) {
-                    return Err(bad("WireGuard 保活间隔无效"));
-                }
             }
         }
     }
@@ -330,8 +339,16 @@ pub fn validate_node(n: &Node) -> Result<(), String> {
 
 pub fn normalize_node(mut n: Node) -> Result<Node, String> {
     n.name = n.name.trim().to_string();
-    let srv = n.server.trim();
-    n.server = srv.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(srv).to_string();
+    let wireguard = matches!(n.kind, NodeKind::Wireguard { .. });
+    let clean_server = |raw: &str| {
+        let s = raw.trim();
+        s.strip_prefix('[')
+            .and_then(|ip| ip.strip_suffix(']'))
+            .filter(|ip| !wireguard || ip.parse::<std::net::Ipv6Addr>().is_ok())
+            .unwrap_or(s)
+            .to_string()
+    };
+    n.server = clean_server(&n.server);
     n.source = MANUAL_SOURCE.into();
     n.kind = match n.kind {
         NodeKind::Shadowsocks { method, password } => {
@@ -417,16 +434,16 @@ pub fn normalize_node(mut n: Node) -> Result<Node, String> {
             let mut peers: Vec<_> = peers
                 .into_iter()
                 .map(|mut pr| {
-                    let srv = pr.server.trim();
-                    pr.server = srv.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(srv).to_string();
+                    pr.server = clean_server(&pr.server);
                     pr.public_key = key(&pr.public_key, "public key");
                     pr.pre_shared_key =
                         pr.pre_shared_key.filter(|k| !k.trim().is_empty()).map(|k| key(&k, "pre-shared key"));
+                    pr.persistent_keepalive = pr.persistent_keepalive.filter(|&k| k != 0);
+                    // A malformed list must not collapse to the empty (default route) sentinel.
                     pr.allowed_ips = pr
                         .allowed_ips
                         .iter()
                         .map(|a| wg::normalize_cidr(a).unwrap_or_else(|_| a.trim().to_string()))
-                        .filter(|a| !a.is_empty())
                         .collect();
                     pr
                 })
@@ -452,4 +469,75 @@ pub fn normalize_node(mut n: Node) -> Result<Node, String> {
     };
     validate_node(&n)?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wg_node() -> Node {
+        let private = ofvpn_core::test_fixtures::fx("[[fake:key-7]]");
+        let public = ofvpn_core::test_fixtures::fx("[[fake:key-1]]");
+        parse_single_share_link(&format!("wg://{private}@[2001:db8::1]:51820?pk={public}&ip=10.0.0.2#manual")).unwrap()
+    }
+
+    #[test]
+    fn wireguard_manual_report_isolates_bad_entries_without_rewriting_storage() {
+        let good = wg_node();
+        let mut bad = good.clone();
+        bad.name = "duplicate-address".into();
+        let NodeKind::Wireguard { local_address, .. } = &mut bad.kind else { unreachable!() };
+        local_address.push("10.0.0.2/24".into());
+        let mut malformed = serde_json::to_value(&good).unwrap();
+        malformed["kind"]["peers"][0]["reserved"] = serde_json::json!([1, 2]);
+        let body = format!("{MANUAL_PREFIX}{}", serde_json::json!([bad, good, malformed]));
+        let report = manual_report(&body).unwrap();
+        assert_eq!(report.nodes.len(), 1);
+        assert_eq!(report.nodes[0].name, "manual");
+        assert_eq!(report.skipped, ["WireGuard", "WireGuard"]);
+        assert_eq!(report.warnings.len(), 2);
+        assert!(!format!("{report:?}").contains(ofvpn_core::test_fixtures::fx("[[fake:key-7]]")));
+        assert!(decode_manual(&body).is_err());
+    }
+
+    #[test]
+    fn wireguard_manual_checks_the_whole_address_list() {
+        let mut n = wg_node();
+        let NodeKind::Wireguard { local_address, .. } = &mut n.kind else { unreachable!() };
+        local_address.push("10.0.0.2/24".into());
+        assert!(validate_node(&n).is_err());
+        assert!(normalize_node(n).is_err());
+    }
+
+    #[test]
+    fn wireguard_manual_does_not_drop_invalid_allowed_ips() {
+        let mut n = wg_node();
+        let NodeKind::Wireguard { peers, .. } = &mut n.kind else { unreachable!() };
+        peers[0].allowed_ips.push(" ".into());
+        assert!(normalize_node(n).is_err());
+    }
+
+    #[test]
+    fn wireguard_manual_brackets_must_enclose_ipv6() {
+        let mut n = wg_node();
+        n.server = "[example.test]".into();
+        assert!(normalize_node(n).is_err());
+        let mut n = wg_node();
+        let NodeKind::Wireguard { peers, .. } = &mut n.kind else { unreachable!() };
+        peers.push(peers[0].clone());
+        peers[1].server = "[192.0.2.1]".into();
+        assert!(normalize_node(n).is_err());
+    }
+
+    #[test]
+    fn wireguard_manual_zero_keepalive_means_disabled() {
+        let mut n = wg_node();
+        n.server = "[2001:db8::2]".into();
+        let NodeKind::Wireguard { peers, .. } = &mut n.kind else { unreachable!() };
+        peers[0].persistent_keepalive = Some(0);
+        let n = normalize_node(n).unwrap();
+        let NodeKind::Wireguard { peers, .. } = n.kind else { unreachable!() };
+        assert_eq!(peers[0].server, "2001:db8::2");
+        assert_eq!(peers[0].persistent_keepalive, None);
+    }
 }

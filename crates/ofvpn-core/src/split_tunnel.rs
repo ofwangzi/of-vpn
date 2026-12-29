@@ -183,6 +183,16 @@ fn contains_suffix(name: &str, suffix: &str) -> bool {
 /// Audit the optional extensions as one whole. No reference to a reserved route/transport
 /// may operate outside the generated shape, even if a caller bypasses settings validation.
 pub(crate) fn audit(config: &Value) -> Result<(), String> {
+    // Only the dedicated direct outbound may be bound to a split interface.
+    // A userspace endpoint must never claim the split tag or its private resolver.
+    if config["endpoints"].as_array().into_iter().flatten().any(|e| {
+        e["tag"] == DATA_TAG
+            || e.get("bind_interface").is_some()
+            || e["domain_resolver"] == DNS_TAG
+            || e["domain_resolver"]["server"] == DNS_TAG
+    }) {
+        return Err("unsafe interface-bound split tunnel policy".into());
+    }
     let outbounds = config["outbounds"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let inbounds = config["inbounds"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let servers = config["dns"]["servers"].as_array().map(Vec::as_slice).unwrap_or(&[]);

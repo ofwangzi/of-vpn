@@ -276,20 +276,28 @@ export function validateManualForm(f: ManualNodeForm): DictKey | null {
     if (!f.password) return 'manual.errPassword';
   }
   if (f.protocol === 'wireguard') {
+    if (/[\[\]:]/.test(server) && isIp(unbracketWgIp(server)) !== 6) return 'manual.errServer';
     if (!isWgKey(f.wgPrivateKey)) return 'manual.errWgPrivateKey';
     if (!isWgKey(f.wgPublicKey)) return 'manual.errWgPublicKey';
     if (f.wgPreSharedKey.trim() && !isWgKey(f.wgPreSharedKey)) return 'manual.errWgPreSharedKey';
-    const addrs = splitCsv(f.wgLocalAddress);
-    if (!addrs.length || !addrs.every(isWgAddress)) return 'manual.errWgAddress';
-    if (!splitCsv(f.wgAllowedIps).every(isWgAddress)) return 'manual.errWgAllowedIps';
+    const addrs = f.wgLocalAddress.split(',');
+    if (addrs.length > 8 || !addrs.every(isWgAddress)) return 'manual.errWgAddress';
+    const ips = addrs.map(a => {
+      const ip = unbracketWgIp(a.trim().split('/')[0]!);
+      return ip.includes(':') ? new URL(`http://[${ip}]/`).hostname : ip;
+    });
+    if (ips.includes('255.255.255.255') || new Set(ips).size !== ips.length) return 'manual.errWgAddress';
+    // A blank field means default routes. Never turn a malformed list into that default.
+    const allowed = f.wgAllowedIps.trim() ? f.wgAllowedIps.split(',') : [];
+    if (allowed.length > 64 || !allowed.every(isWgAddress)) return 'manual.errWgAllowedIps';
     if (f.wgMtu.trim()) {
       const m = Number(f.wgMtu.trim());
-      if (!Number.isInteger(m) || m < 576 || m > 65535) return 'manual.errWgMtu';
+      if (!/^\d+$/.test(f.wgMtu.trim()) || m < 576 || m > 65535) return 'manual.errWgMtu';
     }
     if (f.wgReserved.trim() && !parseWgReserved(f.wgReserved)) return 'manual.errWgReserved';
     if (f.wgKeepalive.trim()) {
       const k = Number(f.wgKeepalive.trim());
-      if (!Number.isInteger(k) || k < 1 || k > 65535) return 'manual.errWgKeepalive';
+      if (!/^\d+$/.test(f.wgKeepalive.trim()) || k > 65535) return 'manual.errWgKeepalive';
     }
   }
   if (f.protocol === 'vless' && f.vlessSecurity === 'reality') {
@@ -301,7 +309,7 @@ export function validateManualForm(f: ManualNodeForm): DictKey | null {
 
 export function formToNode(f: ManualNodeForm): ManualNode {
   const name = f.name.trim();
-  const server = f.server.trim().replace(/^\[|\]$/g, '');
+  const server = f.protocol === 'wireguard' ? unbracketWgIp(f.server.trim()) : f.server.trim().replace(/^\[|\]$/g, '');
   const port = Number(f.port.trim());
   let kind: ManualNodeKind;
   switch (f.protocol) {
@@ -382,7 +390,7 @@ export function formToNode(f: ManualNodeForm): ManualNode {
         pre_shared_key: f.wgPreSharedKey.trim() ? normalizeWgKey(f.wgPreSharedKey) : null,
         allowed_ips: splitCsv(f.wgAllowedIps).map(normalizeWgAddress),
         reserved,
-        persistent_keepalive: f.wgKeepalive.trim() ? Number(f.wgKeepalive.trim()) : null,
+        persistent_keepalive: Number(f.wgKeepalive.trim()) || null,
       };
       kind = {
         protocol: 'wireguard',
@@ -407,14 +415,13 @@ export function formToNode(f: ManualNodeForm): ManualNode {
   return { name, server, port, kind, source: 'manual' };
 }
 
-function b64Bytes(raw: string): number | null {
-  const t = raw.trim().replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-  if (!/^[A-Za-z0-9+/]*$/.test(t) || t.length % 4 === 1) return null;
-  return Math.floor((t.length * 6) / 8);
-}
-
 export function isWgKey(raw: string): boolean {
-  return b64Bytes(raw) === 32;
+  // 32 bytes have 43 base64 digits and one optional padding character.
+  // Match Rust's strict decoder, including the final unused bits.
+  const t = raw.trim();
+  if (!/^(?:[A-Za-z0-9+/]{43}|[A-Za-z0-9_-]{43})=?$/.test(t)) return false;
+  const padded = normalizeWgKey(t);
+  return btoa(atob(padded)) === padded;
 }
 
 export function normalizeWgKey(raw: string): string {
@@ -435,11 +442,15 @@ function isIp(s: string): 4 | 6 | null {
   return null;
 }
 
+function unbracketWgIp(ip: string): string {
+  return ip.startsWith('[') && ip.endsWith(']') && ip.includes(':') ? ip.slice(1, -1) : ip;
+}
+
 export function isWgAddress(raw: string): boolean {
   const t = raw.trim();
   const [ip, prefix, extra] = t.split('/');
   if (extra !== undefined) return false;
-  const fam = isIp(ip ?? '');
+  const fam = isIp(unbracketWgIp(ip ?? ''));
   if (!fam) return false;
   if (prefix === undefined) return true;
   if (!/^\d{1,3}$/.test(prefix)) return false;
@@ -447,13 +458,14 @@ export function isWgAddress(raw: string): boolean {
 }
 
 export function normalizeWgAddress(raw: string): string {
-  const t = raw.trim();
-  if (t.includes('/')) return t;
-  return `${t}/${isIp(t) === 6 ? 128 : 32}`;
+  const [address, prefix] = raw.trim().split('/');
+  const ip = unbracketWgIp(address ?? '');
+  return `${ip}/${prefix ?? (isIp(ip) === 6 ? 128 : 32)}`;
 }
 
 export function parseWgReserved(raw: string): [number, number, number] | null {
-  const parts = raw.trim().replace(/^\[|\]$/g, '').split(',').map(x => x.trim());
+  const t = raw.trim();
+  const parts = (t.startsWith('[') && t.endsWith(']') ? t.slice(1, -1) : t).split(',').map(x => x.trim());
   if (parts.length !== 3) return null;
   const nums = parts.map(x => (/^\d{1,3}$/.test(x) ? Number(x) : NaN));
   if (nums.some(n => !Number.isInteger(n) || n > 255)) return null;

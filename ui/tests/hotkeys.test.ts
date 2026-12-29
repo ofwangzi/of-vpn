@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  findHotkeyConflict, hotkeyParts, HOTKEY_ACTIONS, mergeHotkeys, normalizeHotkey, recordHotkey,
+  findHotkeyConflict, hotkeyErrorText, hotkeyParts, HOTKEY_ACTIONS, mergeHotkeys, normalizeHotkey, recordHotkey,
   type KeyInput,
 } from '../src/screens/hotkeysModel.ts';
 import { zhCN } from '../src/i18n/zh-CN.ts';
@@ -50,5 +50,21 @@ test('hotkey actions have Chinese and English labels', () => {
   for (const a of HOTKEY_ACTIONS) {
     assert.ok(zhCN[('hotkeys.' + a) as keyof typeof zhCN]);
     assert.ok(en[('hotkeys.' + a) as keyof typeof zhCN]);
+  }
+});
+
+test('pending hotkey errors and duplicate action labels follow a locale switch', () => {
+  for (const key of ['hotkeys.invalid', 'hotkeys.reserved', 'hotkeys.saveFailed', 'hotkeys.statusFailed'] as const) {
+    assert.equal(hotkeyErrorText(key, k => zhCN[k]), zhCN[key]);
+    assert.equal(hotkeyErrorText(key, k => en[k]), en[key]);
+    assert.notEqual(zhCN[key], en[key]);
+  }
+  const error = { duplicate: 'toggleWindow' } as const;
+  for (const dict of [zhCN, en]) {
+    const text = hotkeyErrorText(error, (key, params) => {
+      if (key === 'hotkeys.duplicate') assert.equal(params?.action, dict['hotkeys.toggleWindow']);
+      return dict[key];
+    });
+    assert.equal(text, dict['hotkeys.duplicate']);
   }
 });

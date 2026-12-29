@@ -51,6 +51,11 @@ const RESERVED: &[&str] = &[
     cage::TAG_PROBE_IN,
 ];
 
+/// Shared by generation and the service's endpoint allowlist.
+pub fn is_reserved_node_tag(tag: &str) -> bool {
+    RESERVED.contains(&tag) || cage::is_reserved_name(tag)
+}
+
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
 /// Preset-IP DoH used only to resolve a custom remote provider's hostname, inside the tunnel.
@@ -221,13 +226,23 @@ impl GenOptions {
     }
 }
 
-#[derive(Debug)]
 pub struct Generated {
     pub config: Value,
     pub node_tags: Vec<String>,
     /// 本轮配置中实际写入内核的策略组成员列表（按组内顺序排列）。
     pub group_members: BTreeMap<String, Vec<String>>,
     pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for Generated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The config contains the unredacted credentials needed by sing-box.
+        f.debug_struct("Generated")
+            .field("node_tags", &self.node_tags)
+            .field("group_members", &self.group_members)
+            .field("warnings", &self.warnings)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
@@ -267,7 +282,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             warnings.push("node with invalid name skipped".into());
             continue;
         }
-        if RESERVED.contains(&n.name.as_str()) || cage::is_reserved_name(&n.name) {
+        if is_reserved_node_tag(&n.name) {
             warnings.push(format!("node '{}': name is reserved, skipped", n.name));
             continue;
         }
@@ -930,14 +945,19 @@ fn pinned_peer_address(server: &str, opts: &GenOptions) -> Result<String> {
 }
 
 fn wireguard_endpoint(n: &Node, opts: &GenOptions) -> Result<Value> {
+    use crate::wireguard as wg;
     let NodeKind::Wireguard { private_key, local_address, mtu, peers } = &n.kind else {
         return Err(Error::Invalid("not a wireguard node".into()));
     };
-    if peers.is_empty() {
-        return Err(Error::Invalid("wireguard node has no peer".into()));
+    // Saved nodes can bypass share-link and Clash parsing. Reject the entire endpoint
+    // before its tag enters any selector if even one peer is unusable.
+    let private_key = wg::normalize_key(private_key, "private key")?;
+    let local_address = wg::normalize_local_addresses(local_address)?;
+    if mtu.is_some_and(|m| !wg::MTU_RANGE.contains(&m)) {
+        return Err(Error::Invalid("invalid wireguard mtu".into()));
     }
-    if local_address.is_empty() {
-        return Err(Error::Invalid("wireguard node has no local address".into()));
+    if peers.is_empty() || peers.len() > wg::MAX_PEERS {
+        return Err(Error::Invalid("invalid wireguard peer count".into()));
     }
     let mut peer_json = Vec::with_capacity(peers.len());
     for p in peers {
@@ -945,23 +965,24 @@ fn wireguard_endpoint(n: &Node, opts: &GenOptions) -> Result<Value> {
             return Err(Error::Invalid("node requires a nonzero port".into()));
         }
         let allowed: Vec<String> = if p.allowed_ips.is_empty() {
-            crate::wireguard::DEFAULT_ALLOWED_IPS.iter().map(|s| s.to_string()).collect()
+            wg::DEFAULT_ALLOWED_IPS.iter().map(|s| s.to_string()).collect()
         } else {
-            p.allowed_ips.clone()
+            p.allowed_ips.iter().map(|a| wg::normalize_cidr(a)).collect::<Result<_>>()?
         };
+        let public_key = wg::normalize_key(&p.public_key, "public key")?;
         let mut pj = json!({
             "address": pinned_peer_address(&p.server, opts)?,
             "port": p.port,
-            "public_key": p.public_key,
+            "public_key": public_key,
             "allowed_ips": allowed,
         });
         if let Some(psk) = p.pre_shared_key.as_deref().filter(|k| !k.is_empty()) {
-            pj["pre_shared_key"] = json!(psk);
+            pj["pre_shared_key"] = json!(wg::normalize_key(psk, "pre-shared key")?);
         }
         if let Some(r) = p.reserved {
             pj["reserved"] = json!(r);
         }
-        if let Some(k) = p.persistent_keepalive {
+        if let Some(k) = p.persistent_keepalive.filter(|&k| k != 0) {
             pj["persistent_keepalive_interval"] = json!(k);
         }
         peer_json.push(pj);
@@ -1255,6 +1276,272 @@ mod tests {
                 }],
             },
             source: "manual".into(),
+        }
+    }
+
+    #[test]
+    fn wireguard_local_checker() {
+        use crate::test_fixtures::fx;
+        let private = fx("[[fake:key-7]]");
+        let public = fx("[[fake:key-1]]");
+        let psk = fx("[[fake:key-2]]");
+        let link = format!("wg://{private}@[2001:db8::1]:51820?ip=10.0.0.2&ipv6=fd00::2&pk={public}&psk={psk}&reserved=1,2,3&keepalive=25&mtu=1408#entry");
+        let mut nodes = crate::subscription::parse_subscription(&link).unwrap().nodes;
+        let clash = format!(
+            "proxies:
+  - name: exit
+    type: wireguard
+    ip: 10.0.0.3
+    ipv6: fd00::3
+    private-key: {private}
+    port: 51820
+    mtu: 0
+    peers:
+      - server: '[2001:db8::2]'
+        public-key: {public}
+        allowed-ips: ['::/0']
+      - server: second.example.test
+        public-key: {psk}
+        allowed-ips: [0.0.0.0/0]"
+        );
+        nodes.extend(crate::clash_yaml::parse(&clash).unwrap().nodes);
+        let mut opts = options();
+        opts.cache_file = None;
+        opts.routing.cn_direct = false;
+        opts.pinned_ips.insert("second.example.test".into(), "192.0.2.2".parse().unwrap());
+
+        let plain = generate(&nodes, &opts).unwrap();
+        assert_eq!(plain.node_tags, ["entry", "exit"]);
+        let eps = plain.config["endpoints"].as_array().unwrap();
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0]["peers"][0]["reserved"], json!([1, 2, 3]));
+        assert_eq!(eps[1]["peers"][1]["address"], "192.0.2.2");
+        assert!(eps[1].get("mtu").is_none());
+        check_wireguard_config(&plain.config);
+
+        opts.dns_hijack = false;
+        for exit_kind in ["server", "node"] {
+            opts.isp_exit = Some(IspExit {
+                enabled: true,
+                exit_kind: exit_kind.into(),
+                protocol: "http".into(),
+                server: "192.0.2.9".into(),
+                exit_node: Some("exit".into()),
+                ..IspExit::default()
+            });
+            let config = generate(&nodes, &opts).unwrap().config;
+            let outbounds = config["outbounds"].as_array().unwrap();
+            let auto = outbounds.iter().find(|o| o["tag"] == TAG_AUTO).unwrap();
+            assert!(auto["outbounds"].as_array().unwrap().iter().any(|m| m == "entry"));
+            assert_eq!(config["route"]["final"], TAG_ISP);
+            let exits = if exit_kind == "node" { config["endpoints"].as_array().unwrap() } else { outbounds };
+            let exit = exits.iter().find(|e| e["tag"] == TAG_ISP).unwrap();
+            assert_eq!(exit["detour"], TAG_PROXY);
+            let rules = config["route"]["rules"].as_array().unwrap();
+            assert!(rules.iter().any(|r| r["protocol"] == "dns" && r["outbound"] == TAG_PROXY));
+            assert!(rules.iter().any(|r| r["ip_cidr"] == json!(rules::PUBLIC_DNS_NETS) && r["outbound"] == TAG_PROXY));
+            assert!(rules
+                .iter()
+                .any(|r| r["domain_suffix"] == json!(rules::PUBLIC_DOH_HOSTS) && r["outbound"] == TAG_PROXY));
+            check_wireguard_config(&config);
+        }
+
+        let mut grouped = grouped(&["entry"]);
+        grouped.cache_file = None;
+        grouped.routing.cn_direct = false;
+        grouped.pinned_ips = opts.pinned_ips;
+        grouped.isp_exit = opts.isp_exit;
+        grouped.isp_exit.as_mut().unwrap().entry_group = Some("sample".into());
+        let config = generate(&nodes, &grouped).unwrap().config;
+        assert_eq!(config["endpoints"][1]["detour"], "group-sample");
+        assert_eq!(config["route"]["final"], TAG_ISP);
+        check_wireguard_config(&config);
+    }
+
+    fn check_wireguard_config(config: &Value) {
+        assert_references(config);
+        assert!(crate::killswitch::audit(config).is_empty());
+        // External validation is opt-in: CI runs unit tests before installing sing-box,
+        // and a PATH lookup on Windows can fail in unexpected ways.
+        let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin").join(if cfg!(windows) {
+            "sing-box.exe"
+        } else {
+            "sing-box"
+        });
+        let Some(binary) = std::env::var_os("OFVPN_TEST_SING_BOX")
+            .map(std::path::PathBuf::from)
+            .or_else(|| binary.is_file().then_some(binary))
+        else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("ofvpn-wg-{}.json", rand::random::<u64>()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).unwrap();
+        let result = serde_json::to_writer(file, config)
+            .map(|_| std::process::Command::new(binary).args(["check", "-c"]).arg(&path).output());
+        std::fs::remove_file(path).unwrap();
+        let output = result.unwrap().expect("could not run sing-box check");
+        assert!(output.status.success(), "sing-box check failed");
+    }
+
+    #[test]
+    fn wireguard_bad_saved_nodes_are_skipped_before_selection() {
+        let mut nodes = vec![node("demo-node")];
+        for i in 0..10 {
+            let mut n = wg_node(&format!("bad-{i}"), "192.0.2.1");
+            let NodeKind::Wireguard { private_key, local_address, mtu, peers } = &mut n.kind else { unreachable!() };
+            match i {
+                0 => *private_key = "invalid".into(),
+                1 => peers[0].public_key.clear(),
+                2 => peers[0].pre_shared_key = Some("invalid".into()),
+                3 => local_address.push("10.0.0.2/24".into()),
+                4 => local_address.push("fd00::1/129".into()),
+                5 => *mtu = Some(65536),
+                6 => peers[0].allowed_ips.push("192.0.2.1/40".into()),
+                7 => peers[0].port = 0,
+                8 => local_address.clear(),
+                _ => peers.clear(),
+            }
+            nodes.push(n);
+        }
+        nodes.push(wg_node("usable", "2001:db8::1"));
+        let g = generate(&nodes, &options()).unwrap();
+        assert_eq!(g.node_tags, ["demo-node", "usable"]);
+        assert_eq!(g.warnings.len(), 10);
+        assert_eq!(g.config["endpoints"].as_array().unwrap().len(), 1);
+        assert_references(&g.config);
+    }
+
+    #[test]
+    fn wireguard_bad_exit_is_not_bypassed_or_logged_with_keys() {
+        let private = crate::test_fixtures::fx("[[fake:key-7]]");
+        let psk = crate::test_fixtures::fx("[[fake:key-2]]");
+        let mut bad = wg_node("bad-exit", "192.0.2.1");
+        let NodeKind::Wireguard { private_key, peers, .. } = &mut bad.kind else { unreachable!() };
+        *private_key = private.into();
+        peers[0].pre_shared_key = Some(format!("{psk}!"));
+        let nodes = [node("demo-node"), bad];
+        let mut opts = options();
+        let g = generate(&nodes, &opts).unwrap();
+        assert_eq!(g.node_tags, ["demo-node"]);
+        assert_eq!(g.warnings.len(), 1);
+        opts.isp_exit = Some(IspExit {
+            enabled: true,
+            exit_kind: "node".into(),
+            exit_node: Some("bad-exit".into()),
+            ..IspExit::default()
+        });
+        let error = generate(&nodes, &opts).unwrap_err();
+        assert!(error.to_string().contains("exit node"));
+        for text in [format!("{g:?}"), error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains(private) && !text.contains(psk));
+        }
+    }
+
+    #[test]
+    fn wireguard_all_peers_must_be_pinned_and_normalized() {
+        use base64::{
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+            Engine,
+        };
+        let mut n = wg_node("wg", "2001:db8::1");
+        let NodeKind::Wireguard { private_key, local_address, peers, .. } = &mut n.kind else { unreachable!() };
+        *private_key = URL_SAFE_NO_PAD.encode([251; 32]);
+        *local_address = vec!["10.0.0.2".into(), "fd00::1".into()];
+        let mut second = peers[0].clone();
+        second.server = "Second.example.test".into();
+        second.public_key = URL_SAFE_NO_PAD.encode([252; 32]);
+        second.pre_shared_key = Some(URL_SAFE_NO_PAD.encode([253; 32]));
+        second.allowed_ips = vec!["fd00::3".into()];
+        second.persistent_keepalive = Some(0);
+        peers.push(second);
+        let nodes = [node("demo-node"), n];
+        let mut opts = options();
+        let g = generate(&nodes, &opts).unwrap();
+        assert_eq!(g.node_tags, ["demo-node"]);
+        assert!(g.config.get("endpoints").is_none());
+        opts.pinned_ips.insert("second.example.test".into(), "2001:db8::2".parse().unwrap());
+        let g = generate(&nodes, &opts).unwrap();
+        let endpoint = &g.config["endpoints"][0];
+        assert!(endpoint["private_key"] == STANDARD.encode([251; 32]));
+        assert_eq!(endpoint["address"], json!(["10.0.0.2/32", "fd00::1/128"]));
+        let peer = &endpoint["peers"][1];
+        assert_eq!(peer["address"], "2001:db8::2");
+        assert_eq!(peer["allowed_ips"], json!(["fd00::3/128"]));
+        assert!(peer["public_key"] == STANDARD.encode([252; 32]));
+        assert!(peer["pre_shared_key"] == STANDARD.encode([253; 32]));
+        assert!(peer.get("persistent_keepalive_interval").is_none());
+        assert_references(&g.config);
+    }
+
+    #[test]
+    fn wireguard_secrets_stay_out_of_debug_and_warnings() {
+        let private = crate::test_fixtures::fx("[[fake:key-7]]");
+        let public = crate::test_fixtures::fx("[[fake:key-1]]");
+        let psk = crate::test_fixtures::fx("[[fake:key-2]]");
+        let link = format!("wg://{private}@192.0.2.1:51820?pk={public}&ip=10.0.0.2&psk={psk}");
+        let fetched = crate::subscription::Fetched { body: format!("{link}\n{link}!"), userinfo: None };
+        let report = crate::subscription::parse_subscription(&fetched.body).unwrap();
+        assert_eq!(report.nodes.len(), 1);
+        assert_eq!(report.skipped, ["WireGuard"]);
+        let n = &report.nodes[0];
+        let NodeKind::Wireguard { peers, .. } = &n.kind else { unreachable!() };
+        let g = generate(&report.nodes, &options()).unwrap();
+        assert!(g.config["endpoints"][0]["private_key"] == private);
+        assert!(g.config["endpoints"][0]["peers"][0]["pre_shared_key"] == psk);
+        for text in [
+            format!("{fetched:?}"),
+            format!("{report:#?}"),
+            format!("{n:?}"),
+            format!("{:?}", n.kind),
+            format!("{peers:?}"),
+            format!("{g:#?}"),
+            format!("{:?}", report.warnings),
+        ] {
+            assert!(!text.contains(private) && !text.contains(psk));
+        }
+    }
+
+    #[test]
+    fn wireguard_audit_checks_peer_pins_and_shared_tag_namespace() {
+        let g = generate(&[node("demo-node"), wg_node("wg", "2001:db8::1")], &options()).unwrap();
+        let audit = crate::killswitch::audit_outbounds;
+        assert!(audit(&g.config).is_empty());
+        assert!(crate::split_tunnel::audit(&g.config).is_ok());
+        for (key, value) in [
+            ("tag", json!(split_tunnel::DATA_TAG)),
+            ("bind_interface", json!("Ethernet")),
+            ("domain_resolver", json!({"server": split_tunnel::DNS_TAG})),
+        ] {
+            let mut invalid = g.config.clone();
+            invalid["endpoints"][0][key] = value;
+            assert!(crate::split_tunnel::audit(&invalid).is_err());
+        }
+        let mut duplicate = g.config.clone();
+        let ep = duplicate["endpoints"][0].clone();
+        duplicate["endpoints"].as_array_mut().unwrap().push(ep);
+        assert!(!audit(&duplicate).is_empty());
+        duplicate["endpoints"][1]["tag"] = json!("demo-node");
+        assert!(!audit(&duplicate).is_empty());
+        let mut misplaced = g.config.clone();
+        let ep = misplaced["endpoints"].as_array_mut().unwrap().pop().unwrap();
+        misplaced["outbounds"].as_array_mut().unwrap().push(ep);
+        assert!(!audit(&misplaced).is_empty());
+        for peers in [
+            json!([]),
+            json!(null),
+            json!([{"address": "192.0.2.2", "port": 0}]),
+            json!([{"address": "192.0.2.1", "port": 51820}, {"address": "unpinned.example.test", "port": 51820}]),
+        ] {
+            let mut config = g.config.clone();
+            config["endpoints"][0]["peers"] = peers;
+            assert!(!audit(&config).is_empty());
         }
     }
 

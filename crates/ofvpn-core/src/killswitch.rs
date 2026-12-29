@@ -119,7 +119,7 @@ impl<'a> OutboundGraph<'a> {
             } else {
                 matches!(ty, "vless" | "hysteria2" | "vmess" | "trojan" | "shadowsocks" | "tuic" | "anytls")
                     || (matches!(ty, "socks" | "http") && o["detour"].is_string())
-                    || (ty == "wireguard" && o.get("peers").is_some())
+                    || (ty == "wireguard" && wireguard_peers_pinned(o))
             };
             members_ok
                 && match o.get("detour") {
@@ -132,11 +132,25 @@ impl<'a> OutboundGraph<'a> {
     }
 }
 
+// The client must pin every endpoint address before handing the config to sing-box.
+fn wireguard_peers_pinned(endpoint: &Value) -> bool {
+    endpoint["peers"].as_array().is_some_and(|peers| {
+        !peers.is_empty()
+            && peers.iter().all(|p| {
+                p["address"].as_str().is_some_and(|s| s.parse::<IpAddr>().is_ok())
+                    && p["port"].as_u64().is_some_and(|port| (1..=65535).contains(&port))
+            })
+    })
+}
+
 pub fn audit_outbounds(config: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     let mut tags = HashSet::new();
     let graph = OutboundGraph::new(config);
-    for o in config["outbounds"].as_array().into_iter().flatten() {
+    // Endpoint and outbound tags occupy the same namespace in selectors and detours.
+    let outbounds = config["outbounds"].as_array().into_iter().flatten().map(|o| (o, false));
+    let endpoints = config["endpoints"].as_array().into_iter().flatten().map(|o| (o, true));
+    for (o, is_endpoint) in outbounds.chain(endpoints) {
         let Some(tag) = o["tag"].as_str().filter(|t| !t.is_empty()) else {
             errors.push("outbound has no nonempty tag".into());
             continue;
@@ -145,6 +159,14 @@ pub fn audit_outbounds(config: &Value) -> Vec<String> {
             errors.push(format!("duplicate outbound tag {tag}"));
         }
         let ty = o["type"].as_str().unwrap_or("");
+        if ty == "wireguard" {
+            if !is_endpoint {
+                errors.push(format!("wireguard {tag} must be an endpoint"));
+            }
+            if !wireguard_peers_pinned(o) {
+                errors.push(format!("wireguard endpoint {tag} requires pinned peers with valid ports"));
+            }
+        }
         let direct_tag = tag == TAG_DIRECT || tag == split_tunnel::DATA_TAG;
         if (ty == "direct") != direct_tag || (ty == "direct" && o.get("detour").is_some()) {
             errors.push("direct outbound must have its sole canonical tag and no detour".into());

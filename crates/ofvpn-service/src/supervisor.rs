@@ -318,7 +318,10 @@ fn walk_forbidden<'a>(v: &'a Value, path: &mut Vec<PathSeg<'a>>, out: &mut Vec<S
         Value::Object(m) => {
             for (k, x) in m {
                 path.push(PathSeg::Key(k.as_str()));
-                if FORBIDDEN_KEYS.contains(&k.as_str()) {
+                // Only the root array is permitted, under policy::validate's WireGuard
+                // allowlist. Still descend into every field, including endpoint peers.
+                let root_endpoints = path.len() == 1 && k == "endpoints";
+                if !root_endpoints && FORBIDDEN_KEYS.contains(&k.as_str()) {
                     out.push(format_path(path));
                     if out.len() >= MAX_REPORTED {
                         path.pop();
@@ -679,13 +682,13 @@ impl Supervisor {
         if experimental(old) != experimental(new) {
             return false;
         }
-        let new_nodes: HashMap<_, _> = new["outbounds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|node| Some((node["tag"].as_str()?, node)))
-            .collect();
-        old["outbounds"].as_array().into_iter().flatten().all(|node| {
+        // Endpoint tags share the selector namespace with outbounds. Their entire
+        // configuration (including every key and peer pin) must remain authorized.
+        fn nodes(config: &Value) -> impl Iterator<Item = &Value> {
+            ["outbounds", "endpoints"].into_iter().filter_map(|k| config[k].as_array()).flatten()
+        }
+        let new_nodes: HashMap<_, _> = nodes(new).filter_map(|node| Some((node["tag"].as_str()?, node))).collect();
+        nodes(old).all(|node| {
             let Some(other) = node["tag"].as_str().and_then(|tag| new_nodes.get(tag).copied()) else { return false };
             if node == other {
                 return true;
@@ -1394,6 +1397,215 @@ mod tests {
 
     fn check(c: &Value) -> Result<(), String> {
         validate_config(c, Path::new("/opt/ofvpn/rules"), false)
+    }
+
+    fn generated_wireguard(exit: bool) -> Value {
+        use ofvpn_core::{secrets::Secret, singbox, test_fixtures::fx, version::CoreVersion};
+        let mut opts = singbox::GenOptions::new(
+            CoreVersion::parse(ofvpn_core::PINNED_SING_BOX_VERSION).unwrap(),
+            Secret::new("test ".repeat(8)),
+            "/opt/ofvpn/rules",
+        );
+        opts.routing.cn_direct = false;
+        if exit {
+            opts.isp_exit = Some(singbox::IspExit {
+                enabled: true,
+                exit_kind: "node".into(),
+                exit_node: Some("exit".into()),
+                ..Default::default()
+            });
+        }
+        let private = fx("[[fake:key-7]]");
+        let public = fx("[[fake:key-1]]");
+        let psk = fx("[[fake:key-2]]");
+        let link = format!("wg://{private}@[2001:db8::1]:51820?ip=10.0.0.2&ipv6=fd00::2&publickey={public}");
+        let report = ofvpn_core::subscription::parse_subscription(&format!(
+            "{link}&psk={psk}&mtu=1408&reserved=1,2,3&keepalive=25#entry\n{link}#exit"
+        ))
+        .unwrap();
+        let mut nodes = report.nodes;
+        let ofvpn_core::node::NodeKind::Wireguard { peers, .. } = &mut nodes[0].kind else { unreachable!() };
+        let mut other = peers[0].clone();
+        other.server = "192.0.2.10".into();
+        other.public_key = psk.into();
+        other.pre_shared_key = None;
+        other.allowed_ips = vec!["10.10.0.0/16".into()];
+        peers.push(other);
+        singbox::generate(&nodes, &opts).unwrap().config
+    }
+
+    #[test]
+    fn wireguard_generated_configs_pass_both_service_gates() {
+        assert!(check(&good()).is_ok());
+        for exit in [false, true] {
+            let config = generated_wireguard(exit);
+            assert_eq!(config["endpoints"].as_array().unwrap().len(), 2);
+            assert_eq!(config["endpoints"][0]["peers"].as_array().unwrap().len(), 2);
+            assert!(crate::policy::validate(&config).is_ok());
+            assert!(check(&config).is_ok());
+            // Only the real TUN contributes local-address permits, even when
+            // the userspace endpoint has full-tunnel routes.
+            let mut without_endpoints = config.clone();
+            without_endpoints.as_object_mut().unwrap().remove("endpoints");
+            let core = Path::new("sing-box.exe");
+            assert!(fwplan::plan_for(&config, core) == fwplan::plan_for(&without_endpoints, core));
+        }
+        let mut grouped = generated_wireguard(true);
+        grouped["outbounds"].as_array_mut().unwrap().push(json!({
+            "type":"selector", "tag":"group-entry", "outbounds":["entry"], "default":"entry"
+        }));
+        grouped["endpoints"][1]["detour"] = json!("group-entry");
+        assert!(check(&grouped).is_ok());
+        let group = grouped["outbounds"].as_array_mut().unwrap().last_mut().unwrap();
+        group["outbounds"] = json!(["isp-exit"]);
+        group["default"] = json!("isp-exit");
+        assert!(check(&grouped).is_err());
+    }
+
+    #[test]
+    fn wireguard_only_allows_generated_userspace_fields() {
+        let config = generated_wireguard(false);
+        for (pointer, fields) in [
+            (
+                "/endpoints/0",
+                &[
+                    "system",
+                    "name",
+                    "interface_name",
+                    "listen_port",
+                    "worker_count",
+                    "private_key_path",
+                    "bind_interface",
+                    "routing_mark",
+                    "netns",
+                    "domain_resolver",
+                    "endpoints",
+                    "output",
+                    "future_option",
+                ][..],
+            ),
+            (
+                "/endpoints/0/peers/1",
+                &[
+                    "system",
+                    "bind_interface",
+                    "detour",
+                    "key_path",
+                    "pre_shared_key_path",
+                    "endpoints",
+                    "output",
+                    "future_option",
+                ][..],
+            ),
+        ] {
+            for field in fields {
+                let mut bad = config.clone();
+                bad.pointer_mut(pointer).unwrap()[*field] = json!(true);
+                assert!(crate::policy::validate(&bad).is_err(), "{pointer}/{field}");
+                assert!(check(&bad).is_err(), "{pointer}/{field}");
+            }
+        }
+        let mut bad = config.clone();
+        bad["endpoints"][0]["system"] = json!(false);
+        assert!(check(&bad).is_err());
+        for key in ["endpoints", "key_path", "output", "services"] {
+            let mut bad = config.clone();
+            bad["endpoints"][0]["peers"][0]["reserved"] = json!([{(key): true}, 1, 2]);
+            let mut forbidden = Vec::new();
+            walk_forbidden(&bad, &mut Vec::new(), &mut forbidden);
+            assert_eq!(forbidden, [format!("$.endpoints[0].peers[0].reserved[0].{key}")]);
+            assert!(check(&bad).is_err());
+        }
+        // A nested key is still forbidden even outside the endpoint validator.
+        let mut bad = config;
+        bad["log"]["level"] = json!({"endpoints":[]});
+        assert!(check(&bad).unwrap_err().contains("forbidden"));
+    }
+
+    #[test]
+    fn wireguard_rejects_bad_shapes_and_detours() {
+        let config = generated_wireguard(false);
+        for (pointer, value) in [
+            ("/endpoints", json!({})),
+            ("/endpoints", json!([])),
+            ("/endpoints", Value::Null),
+            ("/endpoints/0", json!("invalid")),
+            ("/endpoints/0/type", json!("tailscale")),
+            ("/endpoints/0/tag", json!("")),
+            ("/endpoints/0/tag", json!("cage-block")),
+            ("/endpoints/0/tag", json!("direct")),
+            ("/endpoints/0/tag", json!("proxy")),
+            ("/endpoints/0/mtu", json!(0)),
+            ("/endpoints/0/mtu", json!(65536)),
+            ("/endpoints/0/private_key", json!("invalid")),
+            ("/endpoints/0/address", json!([])),
+            ("/endpoints/0/address", json!(["10.0.0.2"])),
+            ("/endpoints/0/address", json!(["10.0.0.2/32", "10.0.0.2/24"])),
+            ("/endpoints/0/peers", json!([])),
+            ("/endpoints/0/peers", json!({})),
+            ("/endpoints/0/peers/0", Value::Null),
+            ("/endpoints/0/peers/1/address", json!("unresolved.test")),
+            ("/endpoints/0/peers/0/port", json!(0)),
+            ("/endpoints/0/peers/0/port", json!(65536)),
+            ("/endpoints/0/peers/0/port", json!("51820")),
+            ("/endpoints/0/peers/0/public_key", json!("invalid")),
+            ("/endpoints/0/peers/0/pre_shared_key", Value::Null),
+            ("/endpoints/0/peers/0/allowed_ips", json!([])),
+            ("/endpoints/0/peers/0/allowed_ips", json!(["::/129"])),
+            ("/endpoints/0/peers/0/reserved", json!([1, 2])),
+            ("/endpoints/0/peers/0/reserved", json!([0, 1, 256])),
+            ("/endpoints/0/peers/0/reserved", json!([1, 2, "3"])),
+            ("/endpoints/0/peers/0/persistent_keepalive_interval", json!(0)),
+            ("/endpoints/0/peers/0/persistent_keepalive_interval", json!(65536)),
+        ] {
+            let mut bad = config.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(crate::policy::validate(&bad).is_err(), "{pointer}");
+            assert!(check(&bad).is_err(), "{pointer}");
+        }
+        for (pointer, fields) in [
+            ("/endpoints/0", &["type", "tag", "address", "private_key", "peers"][..]),
+            ("/endpoints/0/peers/1", &["address", "port", "public_key", "allowed_ips"][..]),
+        ] {
+            for field in fields {
+                let mut bad = config.clone();
+                bad.pointer_mut(pointer).unwrap().as_object_mut().unwrap().remove(*field);
+                assert!(check(&bad).is_err(), "{pointer}/{field}");
+            }
+        }
+        let mut bad = config;
+        let peer = bad["endpoints"][0]["peers"][0].clone();
+        bad["endpoints"][0]["peers"] = Value::Array(vec![peer; ofvpn_core::wireguard::MAX_PEERS + 1]);
+        assert!(check(&bad).is_err());
+        let mut bad = generated_wireguard(false);
+        bad["endpoints"][0]["detour"] = json!("proxy");
+        assert!(check(&bad).is_err());
+        let mut exit = generated_wireguard(true);
+        for detour in [json!("direct"), json!("entry"), json!("group-missing"), json!("isp-exit"), Value::Null] {
+            exit["endpoints"][1]["detour"] = detour;
+            assert!(check(&exit).is_err());
+        }
+        exit["endpoints"][1].as_object_mut().unwrap().remove("detour");
+        assert!(check(&exit).is_err());
+    }
+
+    #[test]
+    fn wireguard_recovery_must_not_restore_changed_or_removed_peers() {
+        let old = generated_wireguard(true);
+        assert!(Supervisor::same_recovery_policy(&old, &old));
+        for pointer in [
+            "/endpoints/0/private_key",
+            "/endpoints/0/peers/0/pre_shared_key",
+            "/endpoints/0/peers/1/address",
+            "/endpoints/1/detour",
+        ] {
+            let mut new = old.clone();
+            *new.pointer_mut(pointer).unwrap() = json!("changed");
+            assert!(!Supervisor::same_recovery_policy(&old, &new), "{pointer}");
+        }
+        let mut removed = old.clone();
+        removed["endpoints"].as_array_mut().unwrap().pop();
+        assert!(!Supervisor::same_recovery_policy(&old, &removed));
     }
 
     /// 笼只放宽它自己的那两处（loopback mixed 监听 + `cage-block` 出站）；别的形状一律照旧拒绝。
