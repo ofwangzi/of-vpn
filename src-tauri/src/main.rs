@@ -403,16 +403,18 @@ async fn reset_config(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
 }
 /// 导出备份: writes the file itself (the UI has no file dialog) and returns where it went.
 #[tauri::command]
-async fn export_backup(c: State<'_, Ctl>, with_secrets: bool) -> R<ExportReport> {
+async fn export_backup(c: State<'_, Ctl>, with_secrets: bool, passphrase: Option<String>) -> R<ExportReport> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.export_backup(with_secrets)).await.map_err(task_err)?
+    let passphrase = passphrase.map(zeroize::Zeroizing::new);
+    tauri::async_runtime::spawn_blocking(move || c.export_backup(with_secrets, passphrase.as_deref().map(String::as_str))).await.map_err(task_err)?
 }
 /// 恢复备份: the UI reads the picked file and hands the text over.
 #[tauri::command]
-async fn import_backup(app: AppHandle, c: State<'_, Ctl>, json: String) -> R<ImportReport> {
+async fn import_backup(app: AppHandle, c: State<'_, Ctl>, json: String, passphrase: Option<String>) -> R<ImportReport> {
     let c = c.inner().clone();
+    let passphrase = passphrase.map(zeroize::Zeroizing::new);
     let (report, s) = tauri::async_runtime::spawn_blocking(move || -> R<(ImportReport, Value)> {
-        let report = c.import_backup(&json)?;
+        let report = c.import_backup(&json, passphrase.as_deref().map(String::as_str))?;
         Ok((report, c.state().settings))
     })
     .await

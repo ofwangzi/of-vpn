@@ -339,7 +339,7 @@ fn failed_backup_write_restores_previous_secrets_and_settings() {
         upload_key: Some("new-key".into()), ..Default::default()
     }).to_json();
     *small.fail.lock().unwrap() = Some(keys::UPLOAD_KEY.into());
-    assert_eq!(ctl.import_backup(&text).unwrap_err().code, "BACKUP_WRITE");
+    assert_eq!(ctl.import_backup(&text, None).unwrap_err().code, "BACKUP_WRITE");
     assert_eq!(small.get(&key_url(OWN)).unwrap().unwrap().expose(), "https://old.example/sub");
     assert_eq!(small.get(keys::UPLOAD_KEY).unwrap().unwrap().expose(), "old-key");
     assert_eq!(ctl.secrets.big.get(&key_body("inline")).unwrap().unwrap().expose(), original_body);
@@ -349,7 +349,7 @@ fn failed_backup_write_restores_previous_secrets_and_settings() {
     // A settings-file replacement failure must roll back the secret stores too.
     std::fs::remove_file(d.join("cfg/settings.json")).unwrap();
     std::fs::create_dir(d.join("cfg/settings.json")).unwrap();
-    assert_eq!(ctl.import_backup(&text).unwrap_err().code, "BACKUP_WRITE");
+    assert_eq!(ctl.import_backup(&text, None).unwrap_err().code, "BACKUP_WRITE");
     assert_eq!(small.get(&key_url(OWN)).unwrap().unwrap().expose(), "https://old.example/sub");
     assert_eq!(ctl.lock().settings, settings);
 }
@@ -2341,44 +2341,52 @@ fn a_backup_restores_the_setup_and_says_what_it_could_not() {
     ctl.save_profile("家里", None).unwrap();
 
     // without secrets: no token may appear in the file
-    let plain = ctl.export_backup(false).unwrap();
+    let plain = ctl.export_backup(false, None).unwrap();
+    assert!(!plain.encrypted);
     assert!(!plain.with_secrets);
     assert_eq!((plain.sources, plain.profiles), (2, 1));
     let text = std::fs::read_to_string(&plain.path).unwrap();
     assert!(!text.contains("SECRETTOKEN"), "a secret-less backup must not carry the token");
     assert!(plain.path.contains("backups"));
 
-    // with secrets: the URL and the pasted list are both in there
-    let full = ctl.export_backup(true).unwrap();
+    // with secrets requires a passphrase (>= 8 chars) and encrypts the file
+    assert_eq!(ctl.export_backup(true, None).unwrap_err().code, "BACKUP_PASSPHRASE_TOO_SHORT");
+    assert_eq!(ctl.export_backup(true, Some("short")).unwrap_err().code, "BACKUP_PASSPHRASE_TOO_SHORT");
+    let full = ctl.export_backup(true, Some("demo-pass-1")).unwrap();
     assert!(full.with_secrets);
+    assert!(full.encrypted);
     let text = std::fs::read_to_string(&full.path).unwrap();
-    assert!(text.contains("SECRETTOKEN") && text.contains("trojan://fakepw@t.example.com"));
+    assert!(backup::Backup::is_encrypted(&text));
+    assert!(!text.contains("SECRETTOKEN") && !text.contains("trojan://fakepw@t.example.com"));
 
-    // restore into a fresh install
+    // restore into a fresh install: missing/wrong passphrase must fail without mutating state
     let d2 = tmp("backup-restore");
     let (ctl2, _, _) = mk(&d2);
-    let r = ctl2.import_backup(&text).unwrap();
+    assert_eq!(ctl2.import_backup(&text, None).unwrap_err().code, "BACKUP_PASSPHRASE_REQUIRED");
+    assert_eq!(ctl2.import_backup(&text, Some("demo-pass-2")).unwrap_err().code, "BACKUP_WRONG_PASSPHRASE");
+    assert!(ctl2.state().sources.is_empty(), "failed decrypt must not modify state");
+    let r = ctl2.import_backup(&text, Some("demo-pass-1")).unwrap();
     assert_eq!((r.sources, r.profiles, r.restored_secrets, r.missing_urls), (2, 1, 2, 0));
     let st = ctl2.state();
     assert_eq!(st.settings["traffic"]["proxyPort"], 20808, "settings travel");
     assert_eq!(st.profiles[0].name, "家里");
     assert!(st.sources.iter().all(|s| s.enabled), "both sources are usable again");
     assert!(st.nodes.iter().any(|n| n.name.contains("东京")), "the inline list is re-parsed without a refresh");
-    ctl2.import_backup(&std::fs::read_to_string(&plain.path).unwrap()).unwrap();
+    ctl2.import_backup(&std::fs::read_to_string(&plain.path).unwrap(), None).unwrap();
     assert!(ctl2.secrets.small.get(&key_url(OWN)).unwrap().is_none(), "old URLs must not survive a secret-less restore");
     assert!(ctl2.secrets.big.get(&key_body("t1")).unwrap().is_none(), "old inline credentials must not survive");
 
     // the secret-less file restores the shape, disables what has no link, and says so
     let d3 = tmp("backup-nosecrets");
     let (ctl3, _, _) = mk(&d3);
-    let r = ctl3.import_backup(&std::fs::read_to_string(&plain.path).unwrap()).unwrap();
+    let r = ctl3.import_backup(&std::fs::read_to_string(&plain.path).unwrap(), None).unwrap();
     assert_eq!(r.missing_urls, 2);
     let st = ctl3.state();
     assert!(st.sources.iter().all(|s| !s.enabled));
     assert!(st.sources.iter().all(|s| s.last_error.as_deref().is_some_and(|e| e.contains("重新填写"))));
 
     // a file that is not ours is refused with a sentence, not a serde message
-    assert_eq!(ctl3.import_backup("{}").unwrap_err().msg, "不是 ofVPN 的备份文件");
+    assert_eq!(ctl3.import_backup("{}", None).unwrap_err().msg, "不是 ofVPN 的备份文件");
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&d2);
     let _ = std::fs::remove_dir_all(&d3);
@@ -4564,12 +4572,12 @@ fn export_backup_strips_machine_local_cage_ports_and_import_clears_transient_sta
     }
     assert!(ctl.offer_link("clash://install-config?url=https%3A%2F%2Fa.example%2Fsub"));
 
-    let exported = ctl.export_backup(false).unwrap();
+    let exported = ctl.export_backup(false, None).unwrap();
     let text = std::fs::read_to_string(&exported.path).unwrap();
     assert!(!text.contains("23456"), "machine-local cage_ports must not be exported: {text}");
     assert!(!text.contains("23457"), "machine-local cage_probe_port must not be exported: {text}");
 
-    ctl.import_backup(&text).unwrap();
+    ctl.import_backup(&text, None).unwrap();
     let g = ctl.lock();
     assert!(g.group_current.is_empty());
     assert!(g.delays.is_empty());

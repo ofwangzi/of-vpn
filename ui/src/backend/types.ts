@@ -227,8 +227,8 @@ export interface Profile {
   routing: Routing; traffic: TrafficSettings; dns: DnsSettings;
 }
 /** 导出备份 (mirrors ofvpn_client::backup::ExportReport). `withSecrets`: the file holds the
- *  subscription URLs / upload key / ISP password in clear text. */
-export interface ExportReport { path: string; bytes: number; sources: number; profiles: number; withSecrets: boolean }
+ *  subscription URLs / upload key / ISP password (passphrase-encrypted when `encrypted` is true). */
+export interface ExportReport { path: string; bytes: number; sources: number; profiles: number; withSecrets: boolean; encrypted?: boolean }
 /** 恢复备份 (mirrors ofvpn_client::backup::ImportReport). `missingUrls`: sources that came back
  *  without a link and were left disabled. */
 export interface ImportReport { sources: number; profiles: number; restoredSecrets: number; missingUrls: number }
@@ -335,10 +335,10 @@ export interface Api {
   applyProfile(id: string): Promise<void>;
   renameProfile(id: string, name: string): Promise<void>;
   deleteProfile(id: string): Promise<void>;
-  /** 导出备份: the backend writes the file and returns where; secrets only when asked */
-  exportBackup(withSecrets: boolean): Promise<ExportReport>;
-  /** 恢复备份: replaces the whole setup with the file's */
-  importBackup(json: string): Promise<ImportReport>;
+  /** 导出备份: the backend writes the file and returns where; secrets require a passphrase */
+  exportBackup(withSecrets: boolean, passphrase?: string | null): Promise<ExportReport>;
+  /** 恢复备份: replaces the whole setup with the file's; encrypted backups require a passphrase */
+  importBackup(json: string, passphrase?: string | null): Promise<ImportReport>;
   saveIsp(isp: IspSettings, password?: string | null): Promise<void>;
   saveUploadKey(key: string | null): Promise<void>;
   resetConfig(): Promise<void>;

@@ -56,7 +56,7 @@ English | [简体中文](README.zh-CN.md)
 - **Cloudflare Optimized IPs**
   - Built-in TLS-handshake latency testing for Cloudflare edge IPs, generating local optimized copies without mutating your original subscriptions.
 - **Local-First Privacy & Signed Auto-Updates**
-  - Subscriptions, tokens, and proxy credentials are stored exclusively in Windows Credential Manager / DPAPI — never written in plaintext to configs or logs.
+  - Subscriptions, tokens, and proxy credentials are stored exclusively in Windows Credential Manager / DPAPI — never written in plaintext to configs or logs. Exported backups that include secrets are encrypted with a user passphrase (Argon2id + XChaCha20-Poly1305).
   - Diagnostic exports and issue feedback templates automatically redact URLs, tokens, UUIDs, and credentials.
   - In-app updates verify **Ed25519 signatures** and **SHA-256 checksums** before prompting to disconnect and install.
 

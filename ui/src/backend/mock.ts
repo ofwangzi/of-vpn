@@ -769,14 +769,53 @@ export const api: Api = {
     if (at < 0) throw { code: 'NO_SUCH_PROFILE', msg: '找不到这个方案' };
     state.profiles.splice(at, 1); push();
   },
-  exportBackup: async withSecrets => ({
-    // the mock never writes a file: the path is what the real backend would return
-    path: 'C:\\Users\\you\\AppData\\Roaming\\ofVPN\\backups\\ofvpn-backup-20261115-1146.json',
-    bytes: 4096, sources: state.sources.length, profiles: state.profiles.length, withSecrets,
-  }),
-  importBackup: async json => {
-    let parsed: { format?: string; settings?: Partial<AppState['settings']>; sources?: unknown[]; profiles?: Profile[] };
+  exportBackup: async (withSecrets, passphrase) => {
+    if (withSecrets) {
+      const p = passphrase ?? '';
+      if (!p.trim() || [...p].length < 8) {
+        throw { code: 'BACKUP_PASSPHRASE_TOO_SHORT', msg: '备份口令至少需要 8 个字符' };
+      }
+    }
+    return {
+      // the mock never writes a file: the path is what the real backend would return
+      path: 'C:\\Users\\you\\AppData\\Roaming\\ofVPN\\backups\\ofvpn-backup-20261115-1146.json',
+      bytes: withSecrets ? 4864 : 4096,
+      sources: state.sources.length,
+      profiles: state.profiles.length,
+      withSecrets,
+      encrypted: withSecrets,
+    };
+  },
+  importBackup: async (json, passphrase) => {
+    let parsed: {
+      format?: string;
+      settings?: Partial<AppState['settings']>;
+      sources?: unknown[];
+      profiles?: Profile[];
+      mockPassphrase?: string;
+      mockPayload?: { settings?: Partial<AppState['settings']>; profiles?: Profile[]; restoredSecrets?: number };
+    };
     try { parsed = JSON.parse(json) as typeof parsed; } catch { throw { code: 'BACKUP_INVALID', msg: '这不是一个有效的 JSON 文件' }; }
+    if (parsed.format === 'ofvpn-backup-encrypted') {
+      if (!passphrase) {
+        throw { code: 'BACKUP_PASSPHRASE_REQUIRED', msg: '这个备份已加密，请输入备份口令' };
+      }
+      if (parsed.mockPassphrase && passphrase !== parsed.mockPassphrase) {
+        throw { code: 'BACKUP_WRONG_PASSPHRASE', msg: '备份口令不正确，或备份文件已损坏' };
+      }
+      if (!parsed.mockPassphrase) {
+        throw { code: 'BACKUP_WRONG_PASSPHRASE', msg: '备份口令不正确，或备份文件已损坏' };
+      }
+      if (parsed.mockPayload?.settings) Object.assign(state.settings, parsed.mockPayload.settings);
+      if (parsed.mockPayload?.profiles) state.profiles = parsed.mockPayload.profiles;
+      push();
+      return {
+        sources: state.sources.length,
+        profiles: state.profiles.length,
+        restoredSecrets: parsed.mockPayload?.restoredSecrets ?? 1,
+        missingUrls: 0,
+      };
+    }
     if (parsed.format !== 'ofvpn-backup') throw { code: 'BACKUP_INVALID', msg: '不是 ofVPN 的备份文件' };
     if (parsed.settings) Object.assign(state.settings, parsed.settings);
     if (parsed.profiles) state.profiles = parsed.profiles;

@@ -2870,7 +2870,16 @@ impl Ctl {
     /// Secrets (subscription URLs, pasted link lists, upload key, ISP password) are included only
     /// when asked. They are then in clear text: DPAPI would tie the file to this Windows account on
     /// this machine, which defeats the point of a backup that can be restored on another PC.
-    pub fn export_backup(&self, with_secrets: bool) -> Result<backup::ExportReport, UserError> {
+    pub fn export_backup(&self, with_secrets: bool, passphrase: Option<&str>) -> Result<backup::ExportReport, UserError> {
+        let passphrase = if with_secrets {
+            let p = passphrase.unwrap_or("");
+            if let Err(e) = backup::validate_passphrase(p) {
+                return Err(code("BACKUP_PASSPHRASE_TOO_SHORT", e));
+            }
+            Some(p)
+        } else {
+            None
+        };
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let settings = {
             let g = self.lock();
@@ -2902,8 +2911,13 @@ impl Ctl {
                 secrets.isp_password = Some(p.expose().to_string());
             }
         }
-        let with_secrets = !secrets.is_empty();
-        let text = backup::Backup::new(settings.clone(), secrets).to_json();
+        let has_secrets = !secrets.is_empty();
+        let encrypted = passphrase.is_some();
+        let backup_doc = backup::Backup::new(settings.clone(), secrets);
+        let text = match passphrase {
+            Some(p) => backup_doc.to_encrypted_json(p).map_err(|e| code("BACKUP_WRITE", e))?,
+            None => backup_doc.to_json(),
+        };
         let dir = self.paths.config_dir.join("backups");
         let base = format!("ofvpn-backup-{}", backup::stamp(now_s()));
         // Two exports inside the same minute must not overwrite each other: the second one is
@@ -2916,13 +2930,14 @@ impl Ctl {
             path = dir.join(format!("{base}-{n}.json"));
         }
         write_atomic(&path, text.as_bytes()).map_err(|e| code("BACKUP_WRITE", e.to_string()))?;
-        log::info!("backup written to {} ({} bytes, secrets: {with_secrets})", path.display(), text.len());
+        log::info!("backup written to {} ({} bytes, secrets: {has_secrets}, encrypted: {encrypted})", path.display(), text.len());
         Ok(backup::ExportReport {
             path: path.to_string_lossy().into_owned(),
             bytes: text.len() as u64,
             sources: settings.sources.len(),
             profiles: settings.profiles.len(),
-            with_secrets,
+            with_secrets: has_secrets,
+            encrypted,
         })
     }
 
@@ -2931,10 +2946,14 @@ impl Ctl {
     /// Replace, not merge: a half-merged setup is a third thing neither file describes. A source
     /// that came back without its URL is restored **disabled** with the reason on it, so a refresh
     /// does not fail on every start — the user re-enters that one link and turns it back on.
-    pub fn import_backup(&self, text: &str) -> Result<backup::ImportReport, UserError> {
+    pub fn import_backup(&self, text: &str, passphrase: Option<&str>) -> Result<backup::ImportReport, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let _connection = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let b = backup::Backup::parse(text).map_err(|e| UserError { code: "BACKUP_INVALID", msg: e.clone(), detail: e })?;
+        let b = backup::Backup::parse_with_passphrase(text, passphrase).map_err(|err| match err {
+            backup::BackupParseError::PassphraseRequired => code("BACKUP_PASSPHRASE_REQUIRED", "encrypted backup requires passphrase"),
+            backup::BackupParseError::WrongPassphrase => code("BACKUP_WRONG_PASSPHRASE", "backup AEAD decryption failed"),
+            backup::BackupParseError::Invalid(e) => UserError { code: "BACKUP_INVALID", msg: e.clone(), detail: e },
+        })?;
         let previous = self.lock().settings.clone();
         let mut report = backup::ImportReport { sources: b.settings.sources.len(), profiles: b.settings.profiles.len(), ..Default::default() };
         let ids: BTreeSet<String> = previous.sources.iter().chain(&b.settings.sources).map(|m| m.id.clone()).collect();

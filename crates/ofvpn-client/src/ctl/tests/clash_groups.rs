@@ -221,9 +221,9 @@ fn backup_restore_reserves_missing_url_group_tags_until_url_replacement() {
     ctl.import("https://sub.test/feed", false, None).unwrap();
     let id = ctl.state().sources[0].id.clone();
     let before = routing(&ctl);
-    let path = ctl.export_backup(true).unwrap().path;
+    let path = ctl.export_backup(true, Some("demo-pass-1")).unwrap().path;
     let (mut restored, _, _) = mk(&tmp("group-restored"));
-    restored.import_backup(&std::fs::read_to_string(path).unwrap()).unwrap();
+    restored.import_backup(&std::fs::read_to_string(path).unwrap(), Some("demo-pass-1")).unwrap();
     assert_eq!(routing(&restored), before);
     assert!(restored.state().nodes.is_empty());
     restored.import(CLASH, false, None).unwrap();
@@ -329,9 +329,9 @@ fn local_inline_import_skips_refresh_and_survives_backup_roundtrip() {
     ctl.refresh(None).unwrap();
 
     // Backup export + import must preserve the local subscription and its nodes.
-    let path = ctl.export_backup(true).unwrap().path;
+    let path = ctl.export_backup(true, Some("demo-pass-1")).unwrap().path;
     let (restored, _, _) = mk(&tmp("local-inline-restored"));
-    let report = restored.import_backup(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let report = restored.import_backup(&std::fs::read_to_string(path).unwrap(), Some("demo-pass-1")).unwrap();
     assert_eq!(report.sources, 1);
     assert_eq!(report.missing_urls, 0);
     assert_eq!(restored.state().sources[0].origin, "inline");
