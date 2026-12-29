@@ -202,6 +202,36 @@ async fn remove_source(c: State<'_, Ctl>, id: String) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.remove_source(&id)).await.map_err(task_err)?
 }
+
+#[tauri::command]
+async fn add_manual_node(c: State<'_, Ctl>, link: Option<String>, node: Option<Value>) -> R<String> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.add_manual_node(link, node)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn get_manual_node(c: State<'_, Ctl>, name: String) -> R<Value> {
+    require_id(&name)?;
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.get_manual_node(&name)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn update_manual_node(c: State<'_, Ctl>, name: String, node: Value) -> R<String> {
+    require_id(&name)?;
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.update_manual_node(&name, node)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn delete_manual_node(c: State<'_, Ctl>, name: String) -> R<()> {
+    require_id(&name)?;
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.delete_manual_node(&name)).await.map_err(task_err)?
+}
+#[tauri::command]
+async fn duplicate_manual_node(c: State<'_, Ctl>, name: String) -> R<String> {
+    require_id(&name)?;
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.duplicate_manual_node(&name)).await.map_err(task_err)?
+}
 #[tauri::command]
 async fn set_source(c: State<'_, Ctl>, id: String, patch: Value) -> R<()> {
     require_id(&id)?;
@@ -950,6 +980,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             refresh_sources,
             remove_source,
             set_source,
+            add_manual_node,
+            get_manual_node,
+            update_manual_node,
+            delete_manual_node,
+            duplicate_manual_node,
             reveal_own,
             reveal_source,
             probe_health,

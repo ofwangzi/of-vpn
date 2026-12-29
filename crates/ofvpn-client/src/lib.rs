@@ -3,6 +3,7 @@ pub mod applog;
 pub mod backup;
 pub mod ctl;
 pub mod deeplink;
+pub mod manual;
 pub mod nodepin;
 pub mod platform;
 pub mod settings;

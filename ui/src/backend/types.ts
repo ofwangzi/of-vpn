@@ -290,6 +290,57 @@ export interface Events {
   chrome: Chrome; 'snap-hover': boolean; maximized: boolean; 'tray-confirm-proxy-only': null;
 }
 
+
+export interface ManualTls {
+  sni: string | null;
+  fingerprint: string | null;
+  alpn: string[];
+  insecure: boolean;
+}
+export type ManualTransport =
+  | { type: 'tcp' }
+  | { type: 'ws'; path: string; host: string | null; max_early_data: number | null }
+  | { type: 'grpc'; service_name: string }
+  | { type: 'httpupgrade'; path: string; host: string | null };
+export type ManualVlessSecurity =
+  | { type: 'none' }
+  | { type: 'tls'; sni: string | null; fingerprint: string | null; alpn: string[]; insecure: boolean }
+  | { type: 'reality'; sni: string; public_key: string; short_id: string; fingerprint: string };
+export type ManualNodeKind =
+  | { protocol: 'vless'; uuid: string; flow: string | null; security: ManualVlessSecurity; transport: ManualTransport }
+  | { protocol: 'vmess'; uuid: string; alter_id: number; cipher: string; tls: ManualTls | null; transport: ManualTransport }
+  | { protocol: 'trojan'; password: string; tls: ManualTls; transport: ManualTransport }
+  | { protocol: 'shadowsocks'; method: string; password: string }
+  | {
+      protocol: 'hysteria2';
+      password: string;
+      sni: string | null;
+      certificate_sha256: string | null;
+      public_key_sha256: string | null;
+      obfs_password: string | null;
+      insecure: boolean;
+      default_up_mbps: number | null;
+      default_down_mbps: number | null;
+      server_ports: string[];
+      hop_interval: string | null;
+    }
+  | { protocol: 'tuic'; uuid: string; password: string; congestion_control: string | null; udp_relay_mode: string | null; tls: ManualTls }
+  | {
+      protocol: 'anytls';
+      password: string;
+      tls: ManualTls;
+      idle_session_check_interval: string | null;
+      idle_session_timeout: string | null;
+      min_idle_session: number | null;
+    };
+export interface ManualNode {
+  name: string;
+  server: string;
+  port: number;
+  kind: ManualNodeKind;
+  source?: string;
+}
+
 export interface Api {
   readonly kind: 'tauri' | 'mock';
   getState(): Promise<AppState>;
@@ -310,6 +361,11 @@ export interface Api {
   removeSource(id: string): Promise<void>;
   /** `url` / `body` replace the subscription's content in place (编辑订阅), keeping its id and switches. */
   setSource(id: string, patch: Partial<{ name: string; enabled: boolean; auto: boolean; allowInsecure: boolean; url: string; body: string }>): Promise<void>;
+  addManualNode(link: string | null, node: ManualNode | null): Promise<string>;
+  getManualNode(name: string): Promise<ManualNode>;
+  updateManualNode(name: string, node: ManualNode): Promise<string>;
+  deleteManualNode(name: string): Promise<void>;
+  duplicateManualNode(name: string): Promise<string>;
   revealOwn(): Promise<string>;
   revealSource(id: string): Promise<string>;
   probeHealth(): Promise<UiHealth>;

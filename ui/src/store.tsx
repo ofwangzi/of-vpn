@@ -1,3 +1,4 @@
+import type { ManualNode } from './backend';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSettings, type LanguageMode, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC, proxyOnlyWarning } from './screens/trafficModel';
@@ -498,6 +499,18 @@ function useStore() {
   const refreshSource = useCallback((id?: string) => callVoid(api.refreshSources(id)), [callVoid]);
   const importSource = useCallback((input: string, own: boolean, name?: string, migrateRules?: boolean) => api.importSource(input, own, name, migrateRules), []);
   const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
+  const addManualNode = useCallback((link: string | null, node: ManualNode | null) => api.addManualNode(link, node), []);
+  const getManualNode = useCallback((name: string) => api.getManualNode(name), []);
+  const updateManualNode = useCallback((name: string, node: ManualNode) => api.updateManualNode(name, node), []);
+  const deleteManualNode = useCallback((name: string) => callVoid(api.deleteManualNode(name)), [callVoid]);
+  const duplicateManualNode = useCallback(async (name: string) => {
+    try {
+      return await api.duplicateManualNode(name);
+    } catch (e) {
+      toastRef.current({ title: userMsg(e, trBase('err.actionFailed')), tone: 'bad' });
+      return null;
+    }
+  }, []);
   const revealOwn = useCallback(() => api.revealOwn(), []);
   const revealSource = useCallback((id: string) => api.revealSource(id), []);
   const selectGroupMember = useCallback((id: string, member: string) => callVoid(api.selectGroupMember(id, member), trBase('err.switchGroup')), [callVoid]);
@@ -639,6 +652,7 @@ function useStore() {
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, visible,
     sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource, selectGroupMember, resumeGroupAuto, confirmGroupSwitch,
+    addManualNode, getManualNode, updateManualNode, deleteManualNode, duplicateManualNode,
     extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
     cfLines: st?.cfLines ?? [], groupStatus: st?.groupStatus ?? [],

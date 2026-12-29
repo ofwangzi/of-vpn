@@ -997,7 +997,12 @@ impl Ctl {
         let mut masked = HashMap::new();
         for m in &mut metas {
             if let Ok(Some(body)) = self.secrets.big.get(&key_body(&m.id)) {
-                if let Ok((_, mut r)) = subscription::parse_any(body.expose()) {
+                let report = if m.id == crate::manual::MANUAL_SOURCE {
+                    crate::manual::manual_report(body.expose()).ok()
+                } else {
+                    subscription::parse_any(body.expose()).ok().map(|(_, r)| r)
+                };
+                if let Some(mut r) = report {
                     // Cached settings already contain the user's group edits and pins.
                     m.assign_tags(&mut r.nodes, &mut used);
                     parsed.insert(m.id.clone(), r.nodes);
@@ -2232,6 +2237,9 @@ impl Ctl {
     }
 
     pub fn remove_source(&self, id: &str) -> Result<(), UserError> {
+        if id == crate::manual::MANUAL_SOURCE {
+            return Err(code("CANNOT_CHANGE", "手动节点请在线路列表中删除"));
+        }
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let _ = self.secrets.small.delete(&key_url(id));
         let _ = self.secrets.big.delete(&key_body(id));
@@ -2246,8 +2254,224 @@ impl Ctl {
         Ok(())
     }
 
+    fn manual_err(msg: impl Into<String>) -> UserError {
+        let msg = msg.into();
+        // Keep detail generic so node secrets or raw links can never enter logs.
+        logged(UserError { code: "MANUAL_NODE_INVALID", msg, detail: "manual node validation".into() })
+    }
+
+    fn manual_nodes(&self) -> Vec<Node> {
+        self.secrets
+            .big
+            .get(&key_body(crate::manual::MANUAL_SOURCE))
+            .ok()
+            .flatten()
+            .and_then(|b| crate::manual::decode_manual(b.expose()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Resolve a UI node id (which may be a deduplicated runtime tag) to its index in `nodes`
+    /// and its current runtime tag.
+    fn resolve_manual_node(&self, name: &str, nodes: &[Node]) -> Option<(usize, String)> {
+        let aliases = self
+            .lock()
+            .settings
+            .source(crate::manual::MANUAL_SOURCE)
+            .map(|m| m.tag_aliases.clone())
+            .unwrap_or_default();
+        if let Some((local, tag)) = aliases.iter().find(|(_, tag)| tag.as_str() == name) {
+            if let Some(idx) = nodes.iter().position(|n| n.name == *local) {
+                return Some((idx, tag.clone()));
+            }
+        }
+        nodes.iter().position(|n| n.name == name).map(|idx| {
+            let tag = aliases.get(name).cloned().unwrap_or_else(|| name.to_string());
+            (idx, tag)
+        })
+    }
+
+    /// Persist manual nodes and return their assigned runtime tags in the same order.
+    /// If `rename` is `Some((old_tag, idx))`, rewrites node references (favorites, selection,
+    /// policy groups) to the newly assigned tag at `idx` before pruning stale favorites.
+    fn store_manual(&self, mut nodes: Vec<Node>, rename: Option<(&str, usize)>) -> Result<Vec<String>, UserError> {
+        if nodes.len() > crate::manual::MAX_MANUAL {
+            return Err(Self::manual_err("手动节点最多 200 个"));
+        }
+        if nodes.is_empty() {
+            let _ = self.secrets.big.delete(&key_body(crate::manual::MANUAL_SOURCE));
+            let settings = {
+                let mut g = self.lock();
+                g.forget_subscription(crate::manual::MANUAL_SOURCE);
+                g.prune_favorites();
+                g.settings.clone()
+            };
+            self.save_settings(&settings);
+            self.after_sources_changed();
+            return Ok(Vec::new());
+        }
+        let body = crate::manual::encode_manual(&nodes);
+        self.secrets
+            .big
+            .set(&key_body(crate::manual::MANUAL_SOURCE), &Secret::new(body))
+            .map_err(|e| ue(&e.to_string()))?;
+        let (settings, tags) = {
+            let mut g = self.lock();
+            if g.settings.source(crate::manual::MANUAL_SOURCE).is_none() {
+                g.settings.upsert_source(SourceMeta {
+                    id: crate::manual::MANUAL_SOURCE.into(),
+                    name: "手动节点".into(),
+                    kind: "third".into(),
+                    origin: "inline".into(),
+                    format: "links".into(),
+                    enabled: true,
+                    in_auto: true,
+                    ..SourceMeta::default()
+                });
+            }
+            let mut used = HashSet::new();
+            for m in g.settings.sources.iter().filter(|m| m.id != crate::manual::MANUAL_SOURCE) {
+                if let Some(ns) = g.parsed.get(&m.id) {
+                    used.extend(ns.iter().map(|n| n.name.clone()));
+                }
+            }
+            for group in
+                g.settings.routing.groups.iter().chain(g.settings.profiles.iter().flat_map(|p| p.routing.groups.iter()))
+            {
+                used.insert(format!("group-{}", group.id));
+            }
+            if let Some(meta) = g.settings.source_mut(crate::manual::MANUAL_SOURCE) {
+                meta.node_count = nodes.len();
+                meta.name = "手动节点".into();
+                meta.origin = "inline".into();
+                meta.updated_at = Some(now_s());
+                meta.assign_tags(&mut nodes, &mut used);
+            }
+            let tags: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+            g.parsed.insert(crate::manual::MANUAL_SOURCE.into(), nodes);
+            if let Some((old_tag, idx)) = rename {
+                if let Some(new_tag) = tags.get(idx) {
+                    Self::rename_node_refs(&mut g.settings, old_tag, new_tag);
+                }
+            }
+            g.prune_favorites();
+            (g.settings.clone(), tags)
+        };
+        self.save_settings(&settings);
+        self.after_sources_changed();
+        Ok(tags)
+    }
+
+    fn rename_node_refs(settings: &mut Settings, old_tag: &str, new_tag: &str) {
+        if old_tag == new_tag {
+            return;
+        }
+        for fav in &mut settings.favorite_nodes {
+            if fav == old_tag {
+                *fav = new_tag.to_string();
+            }
+        }
+        if settings.selected.as_deref() == Some(old_tag) {
+            settings.selected = Some(new_tag.to_string());
+        }
+        for g in settings
+            .routing
+            .groups
+            .iter_mut()
+            .chain(settings.profiles.iter_mut().flat_map(|p| p.routing.groups.iter_mut()))
+        {
+            for m in &mut g.members {
+                if m == old_tag {
+                    *m = new_tag.to_string();
+                }
+            }
+            if g.manual_member.as_deref() == Some(old_tag) {
+                g.manual_member = Some(new_tag.to_string());
+            }
+        }
+    }
+
+    /// Add one manual node from a share link or a structured node. Returns the assigned runtime tag.
+    pub fn add_manual_node(&self, link: Option<String>, node: Option<Value>) -> Result<String, UserError> {
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let mut parsed = if let Some(link) = link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            crate::manual::parse_single_share_link(link).map_err(Self::manual_err)?
+        } else if let Some(node) = node {
+            serde_json::from_value::<Node>(node).map_err(|_| Self::manual_err("节点参数无效"))?
+        } else {
+            return Err(Self::manual_err("请粘贴分享链接或填写节点"));
+        };
+        if parsed.name.trim().is_empty() && !parsed.server.trim().is_empty() && parsed.port != 0 {
+            parsed.name = format!("{}:{}", parsed.server.trim(), parsed.port);
+        }
+        let node = crate::manual::normalize_node(parsed).map_err(Self::manual_err)?;
+        let mut nodes = self.manual_nodes();
+        if nodes.iter().any(|n| n.name == node.name) {
+            return Err(Self::manual_err("已有同名手动节点"));
+        }
+        nodes.push(node);
+        let tags = self.store_manual(nodes, None)?;
+        Ok(tags.last().cloned().unwrap_or_default())
+    }
+
+    pub fn get_manual_node(&self, name: &str) -> Result<Value, UserError> {
+        let nodes = self.manual_nodes();
+        let (idx, _) = self.resolve_manual_node(name, &nodes).ok_or_else(|| Self::manual_err("手动节点不存在"))?;
+        serde_json::to_value(&nodes[idx]).map_err(|e| ue(&e.to_string()))
+    }
+
+    pub fn update_manual_node(&self, name: &str, node: Value) -> Result<String, UserError> {
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let next = serde_json::from_value::<Node>(node).map_err(|_| Self::manual_err("节点参数无效"))?;
+        let next = crate::manual::normalize_node(next).map_err(Self::manual_err)?;
+        let mut nodes = self.manual_nodes();
+        let (idx, old_tag) =
+            self.resolve_manual_node(name, &nodes).ok_or_else(|| Self::manual_err("手动节点不存在"))?;
+        if nodes.iter().enumerate().any(|(i, n)| i != idx && n.name == next.name) {
+            return Err(Self::manual_err("已有同名手动节点"));
+        }
+        nodes[idx] = next;
+        let tags = self.store_manual(nodes, Some((&old_tag, idx)))?;
+        Ok(tags.get(idx).cloned().unwrap_or_default())
+    }
+
+    pub fn delete_manual_node(&self, name: &str) -> Result<(), UserError> {
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let mut nodes = self.manual_nodes();
+        let (idx, old_tag) =
+            self.resolve_manual_node(name, &nodes).ok_or_else(|| Self::manual_err("手动节点不存在"))?;
+        nodes.remove(idx);
+        {
+            let mut g = self.lock();
+            if g.settings.selected.as_deref() == Some(old_tag.as_str()) {
+                g.settings.selected = None;
+            }
+        }
+        self.store_manual(nodes, None)?;
+        Ok(())
+    }
+
+    pub fn duplicate_manual_node(&self, name: &str) -> Result<String, UserError> {
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let found = {
+            let g = self.lock();
+            g.parsed.values().flatten().find(|n| n.name == name).cloned()
+        };
+        let mut node = found.ok_or_else(|| Self::manual_err("线路不存在"))?;
+        let mut nodes = self.manual_nodes();
+        node.name = crate::manual::make_duplicate_name(&node.name, &nodes);
+        let node = crate::manual::normalize_node(node).map_err(Self::manual_err)?;
+        nodes.push(node);
+        let tags = self.store_manual(nodes, None)?;
+        Ok(tags.last().cloned().unwrap_or_default())
+    }
+
     /// patch keys: name, enabled, auto, allowInsecure (the last two: third-party only).
     pub fn set_source(&self, id: &str, patch: &Value) -> Result<(), UserError> {
+        if id == crate::manual::MANUAL_SOURCE
+            && patch.as_object().is_some_and(|o| o.contains_key("body") || o.contains_key("url"))
+        {
+            return Err(code("CANNOT_CHANGE", "手动节点请在线路列表中编辑"));
+        }
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         // Content (url / body) is fetched and parsed before anything is written; the cheap switches
         // are applied under the lock. They are kept apart so a broken new link cannot leave the

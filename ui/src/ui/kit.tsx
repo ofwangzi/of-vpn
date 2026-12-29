@@ -53,8 +53,8 @@ export function PageHeader({ title, subtitle, actions, crumb, onCrumb }: {
   title: string; subtitle?: ReactNode; actions?: ReactNode; crumb?: string; onCrumb?: () => void;
 }) {
   return (
-    <header className="flex min-h-[44px] items-start justify-between gap-[var(--sp-4)]">
-      <div className="min-w-0">
+    <header className="flex min-h-[44px] flex-wrap items-start justify-between gap-x-[var(--sp-4)] gap-y-[var(--sp-2)]">
+      <div className="min-w-[180px] flex-1">
         {crumb && (
           <button type="button" onClick={onCrumb} className="tbtn mb-[2px] text-[length:var(--fs-footnote)] text-[var(--muted)] hover:text-[var(--text)]">
             {crumb}
@@ -63,7 +63,7 @@ export function PageHeader({ title, subtitle, actions, crumb, onCrumb }: {
         <h1 className="page-title">{title}</h1>
         {subtitle && <p className="mt-[2px] text-[length:var(--fs-footnote)] text-[var(--muted)]">{subtitle}</p>}
       </div>
-      {actions && <div className="flex shrink-0 items-center gap-[var(--sp-2)]">{actions}</div>}
+      {actions && <div className="flex shrink-0 flex-wrap items-center gap-[var(--sp-2)]">{actions}</div>}
     </header>
   );
 }
