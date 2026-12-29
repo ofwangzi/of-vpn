@@ -1361,7 +1361,19 @@ mod tests {
     fn check_wireguard_config(config: &Value) {
         assert_references(config);
         assert!(crate::killswitch::audit(config).is_empty());
-        // Structural checks above always run. The real checker is optional on PATH.
+        // External validation is opt-in: CI runs unit tests before installing sing-box,
+        // and a PATH lookup on Windows can fail in unexpected ways.
+        let binary = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin").join(if cfg!(windows) {
+            "sing-box.exe"
+        } else {
+            "sing-box"
+        });
+        let Some(binary) = std::env::var_os("OFVPN_TEST_SING_BOX")
+            .map(std::path::PathBuf::from)
+            .or_else(|| binary.is_file().then_some(binary))
+        else {
+            return;
+        };
         let path = std::env::temp_dir().join(format!("ofvpn-wg-{}.json", rand::random::<u64>()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -1372,13 +1384,10 @@ mod tests {
         }
         let file = options.open(&path).unwrap();
         let result = serde_json::to_writer(file, config)
-            .map(|_| std::process::Command::new("sing-box").args(["check", "-c"]).arg(&path).output());
+            .map(|_| std::process::Command::new(binary).args(["check", "-c"]).arg(&path).output());
         std::fs::remove_file(path).unwrap();
-        match result.unwrap() {
-            Ok(output) => assert!(output.status.success(), "sing-box check failed"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => panic!("could not run sing-box check: {}", e.kind()),
-        }
+        let output = result.unwrap().expect("could not run sing-box check");
+        assert!(output.status.success(), "sing-box check failed");
     }
 
     #[test]
