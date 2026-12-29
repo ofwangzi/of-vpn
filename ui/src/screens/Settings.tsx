@@ -4,6 +4,7 @@ import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
 import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import type { LanguageMode, ThemeMode } from '../backend';
+import { normalizeSubRefreshInterval, SUB_REFRESH_LABEL, SUB_REFRESH_OPTIONS, type SubRefreshInterval } from './subRefreshModel';
 import { trBackendText, trCityLabel } from '../i18n';
 import { SUN_CITY_PRESETS } from '../themeSchedule';
 import { StyleSwitch } from '../ui/fluent';
@@ -202,10 +203,12 @@ function UpdateSectionRows() {
 
 export default function Settings() {
   const {
+    raw, setSettings,
     t, themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes,
     uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, langMode, setLanguage, locale, tr, rCtrl, autostart, setAutostart, autoConnectOnStart, setAutoConnectOnStart, lastConnectedLine, toast,
     resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings,
   } = useApp();
+  const subRefresh = normalizeSubRefreshInterval(raw?.settings.subRefreshInterval);
   const categories: { id: SettingsSection; label: string; hint: string }[] = [
     { id: 'general', label: tr('settings.catGeneral'), hint: tr('settings.catGeneralHint') },
     { id: 'network', label: tr('settings.catNetwork'), hint: tr('settings.catNetworkHint') },
@@ -394,6 +397,15 @@ export default function Settings() {
           <SplitTunnelPanel />
           <Isp embedded />
           <DnsPanel />
+          <Section title={tr('settings.subRefreshTitle')}>
+            <Row label={tr('settings.subRefreshLabel')} hint={subRefresh === 'off' ? tr('settings.subRefreshOffHint') : tr('settings.subRefreshHint')}>
+              <span data-testid="sub-refresh-interval" className="flex max-w-full flex-wrap justify-end">
+                <SegmentedControl<SubRefreshInterval> label={tr('settings.subRefreshAria')} value={subRefresh} size="sm"
+                  onChange={v => { if (v !== subRefresh) void setSettings({ subRefreshInterval: v }); }}
+                  items={SUB_REFRESH_OPTIONS.map(v => ({ value: v, label: tr(SUB_REFRESH_LABEL[v]) }))} />
+              </span>
+            </Row>
+          </Section>
           <AdvancedPanel>
             <div className="pb-[var(--sp-2)]">
               <div className="pb-[var(--sp-2)] text-[length:var(--fs-body)] font-medium">{tr('settings.probeTitle')}</div>

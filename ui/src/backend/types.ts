@@ -203,7 +203,10 @@ export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; 
   /** 线路页排序：'default' 订阅顺序 | 'latency' 延迟升序 */
   nodeSort?: 'default' | 'latency';
   /** 收藏（置顶）的线路 tag */
-  favoriteNodes?: string[] }
+  favoriteNodes?: string[];
+  /** 订阅自动刷新间隔：'3h' | '6h' | '12h'（默认）| '24h' | 'off' */
+  subRefreshInterval?: SubRefreshInterval }
+export type SubRefreshInterval = '3h' | '6h' | '12h' | '24h' | 'off';
 /** 应用更新状态（对应 ofvpn_client::updater::UiUpdateState） */
 export interface UiUpdateState {
   status: 'idle' | 'checking' | 'latest' | 'downloading' | 'ready' | 'error' | string;
