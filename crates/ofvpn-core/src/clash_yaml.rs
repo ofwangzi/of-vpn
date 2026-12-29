@@ -56,20 +56,39 @@ fn transport(p: &Value) -> Result<Transport> {
         "ws" => {
             let o = p.get("ws-opts").cloned().unwrap_or(Value::Null);
             let host = o.get("headers").and_then(|h| s(h, "Host").or_else(|| s(h, "host")));
-            let raw = s(&o, "path").unwrap_or_else(|| "/".into());
-            let (path, ed) = crate::subscription::split_early_data(&raw);
-            let med = o
-                .get("max-early-data")
-                .and_then(Value::as_u64)
-                .and_then(|x| u32::try_from(x).ok())
-                .filter(|n| *n > 0)
-                .or(ed);
-            Transport::Ws { path, host, max_early_data: med }
+            if b(&o, "v2ray-http-upgrade") {
+                Transport::HttpUpgrade {
+                    path: s(&o, "path").unwrap_or_else(|| "/".into()),
+                    host: s(&o, "host").or(host),
+                }
+            } else {
+                let raw = s(&o, "path").unwrap_or_else(|| "/".into());
+                let (path, ed) = crate::subscription::split_early_data(&raw);
+                let med = o
+                    .get("max-early-data")
+                    .and_then(Value::as_u64)
+                    .and_then(|x| u32::try_from(x).ok())
+                    .filter(|n| *n > 0)
+                    .or(ed);
+                Transport::Ws { path, host, max_early_data: med }
+            }
+        }
+        "httpupgrade" | "http-upgrade" => {
+            let o = p
+                .get("http-upgrade-opts")
+                .or_else(|| p.get("httpupgrade-opts"))
+                .or_else(|| p.get("ws-opts"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let host = s(&o, "host")
+                .or_else(|| o.get("headers").and_then(|h| s(h, "Host").or_else(|| s(h, "host"))));
+            Transport::HttpUpgrade { path: s(&o, "path").unwrap_or_else(|| "/".into()), host }
         }
         "grpc" => {
             let o = p.get("grpc-opts").cloned().unwrap_or(Value::Null);
             Transport::Grpc { service_name: s(&o, "grpc-service-name").unwrap_or_default() }
         }
+        "xhttp" | "splithttp" => return Err(Error::Unsupported("transport xhttp".into())),
         other => return Err(Error::Unsupported(format!("transport {other}"))),
     })
 }
@@ -214,6 +233,40 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
                 congestion_control: s(p, "congestion-controller"),
                 udp_relay_mode: s(p, "udp-relay-mode"),
                 tls: tls(p, "sni"),
+            }
+        }
+        "anytls" => {
+            if p.get("shadow-tls-opts").is_some_and(|v| !v.is_null())
+                || p.get("restls-opts").is_some_and(|v| !v.is_null())
+                || p.get("jls-opts").is_some_and(|v| !v.is_null())
+            {
+                return Err(Error::Unsupported("anytls wrapper opts".into()));
+            }
+            let password = s(p, "password").ok_or_else(|| Error::Parse("anytls password".into()))?;
+            let idle_session_check_interval = s(p, "idle-session-check-interval")
+                .or_else(|| s(p, "idle_session_check_interval"))
+                .map(|v| crate::subscription::parse_positive_duration(&v, "anytls idle-session-check-interval"))
+                .transpose()?;
+            let idle_session_timeout = s(p, "idle-session-timeout")
+                .or_else(|| s(p, "idle_session_timeout"))
+                .map(|v| crate::subscription::parse_positive_duration(&v, "anytls idle-session-timeout"))
+                .transpose()?;
+            let min_idle_session = p
+                .get("min-idle-session")
+                .or_else(|| p.get("min_idle_session"))
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| Error::Parse("anytls min-idle-session invalid".into()))
+                })
+                .transpose()?;
+            NodeKind::Anytls {
+                password,
+                tls: tls(p, "sni"),
+                idle_session_check_interval,
+                idle_session_timeout,
+                min_idle_session,
             }
         }
         other => return Err(Error::Unsupported(format!("clash proxy type {other}"))),
@@ -386,7 +439,7 @@ pub fn parse(body: &str) -> Result<ParseReport> {
             Err(e) => {
                 let name = s(p, "name").map(|n| format!(" ({n})")).unwrap_or_default();
                 r.warnings.push(format!("proxy {}{name}: skipped: {e}", i + 1));
-                r.skipped.push(crate::subscription::proto_label(&s(p, "type").unwrap_or_default()));
+                r.skipped.push(crate::subscription::skip_label(&s(p, "type").unwrap_or_default(), &e));
             }
         }
     }
@@ -845,5 +898,90 @@ rules:
         let (_, r) = crate::subscription::parse_any(&yaml).unwrap();
         assert_eq!(r.rules.len(), MAX_RULES);
         assert_eq!(r.truncated_rules, 7);
+    }
+
+    #[test]
+    fn parses_clash_anytls_httpupgrade_and_reports_skipped_xhttp() {
+        let body = r#"proxies:
+  - name: any-1
+    type: anytls
+    server: any.example.test
+    port: 443
+    password: demo-pass
+    sni: sni.example.test
+    client-fingerprint: chrome
+    alpn: [h2, http/1.1]
+    idle-session-check-interval: 30
+    idle-session-timeout: 45s
+    min-idle-session: 2
+  - name: any-wrapped
+    type: anytls
+    server: any.example.test
+    port: 443
+    password: demo-pass
+    shadow-tls-opts:
+      version: 3
+      password: wrap-pass
+  - name: vl-hu-mihomo
+    type: vless
+    server: hu.example.test
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    tls: true
+    network: ws
+    ws-opts:
+      path: /mihomo-hu
+      headers:
+        Host: cdn.example.test
+      v2ray-http-upgrade: true
+  - name: tr-hu-direct
+    type: trojan
+    server: hu2.example.test
+    port: 443
+    password: demo-pass
+    network: httpupgrade
+    http-upgrade-opts:
+      host: cdn2.example.test
+      path: /direct-hu
+  - name: vl-xhttp
+    type: vless
+    server: xh.example.test
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    tls: true
+    network: xhttp
+  - name: wg-node
+    type: wireguard
+    server: wg.example.test
+    port: 51820
+"#;
+        let r = parse(body).unwrap();
+        assert_eq!(r.nodes.len(), 3, "warnings: {:?}", r.warnings);
+        assert!(matches!(
+            &r.nodes[0].kind,
+            NodeKind::Anytls {
+                password,
+                tls,
+                idle_session_check_interval: Some(ci),
+                idle_session_timeout: Some(to),
+                min_idle_session: Some(2),
+            }
+            if password == "demo-pass"
+                && tls.sni.as_deref() == Some("sni.example.test")
+                && tls.fingerprint.as_deref() == Some("chrome")
+                && ci == "30s"
+                && to == "45s"
+        ));
+        assert!(matches!(
+            &r.nodes[1].kind,
+            NodeKind::Vless { transport: Transport::HttpUpgrade { path, host: Some(h) }, .. }
+            if path == "/mihomo-hu" && h == "cdn.example.test"
+        ));
+        assert!(matches!(
+            &r.nodes[2].kind,
+            NodeKind::Trojan { transport: Transport::HttpUpgrade { path, host: Some(h) }, .. }
+            if path == "/direct-hu" && h == "cdn2.example.test"
+        ));
+        assert_eq!(r.skipped, vec!["AnyTLS", "xhttp 传输暂不支持", "WireGuard"]);
     }
 }

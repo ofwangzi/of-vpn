@@ -2,7 +2,9 @@
 
 use crate::error::{Error, Result};
 use crate::node::{Node, NodeKind, Tls, Transport};
-use crate::subscription::{alpn_of, common, decode, insecure_flag, non_empty, split_early_data, validate_uuid};
+use crate::subscription::{
+    alpn_of, common, decode, insecure_flag, non_empty, parse_positive_duration, split_early_data, validate_uuid,
+};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use serde_json::Value;
@@ -40,6 +42,11 @@ pub(crate) fn transport_from(
             Transport::Ws { path, host, max_early_data: ed }
         }
         "grpc" => Transport::Grpc { service_name: service.unwrap_or_default() },
+        "httpupgrade" | "http-upgrade" => Transport::HttpUpgrade {
+            path: path.unwrap_or_else(|| "/".into()),
+            host,
+        },
+        "xhttp" | "splithttp" => return Err(Error::Unsupported("transport xhttp".into())),
         other => return Err(Error::Unsupported(format!("transport {other}"))),
     })
 }
@@ -102,6 +109,63 @@ pub fn parse_tuic(link: &str) -> Result<Node> {
         tls: q_tls(&c.q),
     };
     Ok(node(c.name, c.server, c.port, kind))
+}
+
+pub fn parse_anytls(link: &str) -> Result<Node> {
+    let u = url::Url::parse(link).map_err(|e| Error::Parse(format!("bad URL ({e})")))?;
+    let host = u.host_str().ok_or_else(|| Error::Parse("missing host".into()))?;
+    let server = crate::node::parse_server(&decode(host))?;
+    // Per AnyTLS URI scheme, port is optional and defaults to 443; explicit :0 is rejected.
+    let port = match u.port() {
+        Some(0) => return Err(Error::Parse("missing or zero port".into())),
+        Some(p) => p,
+        None => 443,
+    };
+    let user = decode(u.username());
+    if user.trim().is_empty() {
+        return Err(Error::Parse("missing anytls password".into()));
+    }
+    let password = match u.password().map(decode) {
+        Some(p) => format!("{user}:{p}"),
+        None => user,
+    };
+    let q: HashMap<String, String> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    let name = u.fragment().map(decode).unwrap_or_default().trim().to_string();
+    // Per AnyTLS URI scheme, an IP literal in `sni` must not be sent as TLS ServerName.
+    let sni = non_empty(&q, "sni")
+        .or_else(|| non_empty(&q, "peer"))
+        .filter(|v| v.parse::<std::net::IpAddr>().is_err());
+    let tls = Tls {
+        sni,
+        fingerprint: non_empty(&q, "fp").or_else(|| non_empty(&q, "fingerprint")),
+        alpn: alpn_of(&q),
+        insecure: insecure_flag(&q),
+    };
+    let idle_session_check_interval = non_empty(&q, "idle_session_check_interval")
+        .or_else(|| non_empty(&q, "idle-session-check-interval"))
+        .map(|v| parse_positive_duration(&v, "anytls idle_session_check_interval"))
+        .transpose()?;
+    let idle_session_timeout = non_empty(&q, "idle_session_timeout")
+        .or_else(|| non_empty(&q, "idle-session-timeout"))
+        .map(|v| parse_positive_duration(&v, "anytls idle_session_timeout"))
+        .transpose()?;
+    let min_idle_session = non_empty(&q, "min_idle_session")
+        .or_else(|| non_empty(&q, "min-idle-session"))
+        .map(|v| {
+            (!v.starts_with('+'))
+                .then(|| v.parse::<u32>().ok())
+                .flatten()
+                .ok_or_else(|| Error::Parse("anytls min_idle_session invalid".into()))
+        })
+        .transpose()?;
+    let kind = NodeKind::Anytls {
+        password,
+        tls,
+        idle_session_check_interval,
+        idle_session_timeout,
+        min_idle_session,
+    };
+    Ok(node(name, server, port, kind))
 }
 
 fn payload<'a>(link: &'a str, scheme: &str) -> Result<&'a str> {
@@ -403,5 +467,71 @@ mod tests {
         let j = serde_json::json!({"add":"test-host","port":443,"id":U,"tls":"tls","insecure":true});
         let vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(j.to_string()))).unwrap();
         assert!(vm.is_insecure());
+    }
+
+    #[test]
+    fn parses_anytls_links_with_defaults_and_options() {
+        let n = parse_link("anytls://demo-pass@any.example.test/?sni=sni.example.test&alpn=h2,http/1.1&fp=chrome#Any%20HK").unwrap();
+        assert_eq!(n.name, "Any HK");
+        assert_eq!(n.server, "any.example.test");
+        assert_eq!(n.port, 443);
+        assert_eq!(n.protocol(), "anytls");
+        assert_eq!(n.group(), "AnyTLS");
+        assert!(!n.is_insecure());
+        assert!(matches!(
+            &n.kind,
+            NodeKind::Anytls { password, tls, idle_session_check_interval: None, idle_session_timeout: None, min_idle_session: None }
+            if password == "demo-pass"
+                && tls.sni.as_deref() == Some("sni.example.test")
+                && tls.fingerprint.as_deref() == Some("chrome")
+                && tls.alpn == vec!["h2", "http/1.1"]
+        ));
+
+        // IPv6 host, explicit port, IP literal sni stripped per spec, insecure=1, idle params
+        let n2 = parse_link(
+            "anytls://user:pass@[2001:db8::1]:8443/?sni=198.51.100.1&insecure=1&idle_session_check_interval=45&idle_session_timeout=60s&min_idle_session=2#IPv6"
+        ).unwrap();
+        assert_eq!(n2.server, "2001:db8::1");
+        assert_eq!(n2.port, 8443);
+        assert!(n2.is_insecure());
+        assert!(matches!(
+            &n2.kind,
+            NodeKind::Anytls {
+                password,
+                tls,
+                idle_session_check_interval: Some(ci),
+                idle_session_timeout: Some(to),
+                min_idle_session: Some(2),
+            }
+            if password == "user:pass" && tls.sni.is_none() && ci == "45s" && to == "60s"
+        ));
+
+        // Explicit zero port and missing password rejected
+        assert!(parse_anytls("anytls://demo-pass@any.example.test:0#Zero").is_err());
+        assert!(parse_anytls("anytls://any.example.test:443#NoPass").is_err());
+    }
+
+    #[test]
+    fn parses_httpupgrade_and_rejects_xhttp_on_trojan_and_vmess() {
+        let tr = parse_trojan("trojan://demo-pass@tr.example.test:443?type=httpupgrade&host=cdn.example.test&path=/hu#HU").unwrap();
+        assert!(matches!(
+            &tr.kind,
+            NodeKind::Trojan { transport: Transport::HttpUpgrade { path, host: Some(h) }, .. }
+            if path == "/hu" && h == "cdn.example.test"
+        ));
+
+        let vm_hu = serde_json::json!({"add":"vm.example.test","port":443,"id":U,"net":"httpupgrade","host":"cdn.example.test","path":"/vhu","tls":"tls"});
+        let vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(vm_hu.to_string()))).unwrap();
+        assert!(matches!(
+            &vm.kind,
+            NodeKind::Vmess { transport: Transport::HttpUpgrade { path, host: Some(h) }, .. }
+            if path == "/vhu" && h == "cdn.example.test"
+        ));
+
+        let err_tr = parse_trojan("trojan://demo-pass@tr.example.test:443?type=xhttp#XH").unwrap_err();
+        assert!(matches!(err_tr, Error::Unsupported(ref m) if m == "transport xhttp"));
+        let vm_xh = serde_json::json!({"add":"vm.example.test","port":443,"id":U,"net":"splithttp","path":"/xh","tls":"tls"});
+        let err_vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(vm_xh.to_string()))).unwrap_err();
+        assert!(matches!(err_vm, Error::Unsupported(ref m) if m == "transport xhttp"));
     }
 }

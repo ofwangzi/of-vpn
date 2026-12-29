@@ -60,6 +60,7 @@ pub fn proto_label(t: &str) -> String {
         "ss" | "shadowsocks" => "SS".into(),
         "hysteria2" | "hy2" => "Hysteria2".into(),
         "tuic" => "TUIC".into(),
+        "anytls" => "AnyTLS".into(),
         "wireguard" | "wg" => "WireGuard".into(),
         "ssr" => "SSR".into(),
         "hysteria" => "Hysteria".into(),
@@ -69,6 +70,18 @@ pub fn proto_label(t: &str) -> String {
         "" => "未知".into(),
         o => o.to_string(),
     }
+}
+
+/// UI-facing skip label for a failed node entry. Distinguishes unsupported Xray `xhttp`/`splithttp`
+/// transport from the outer protocol so the import preview explains why the line was skipped.
+pub(crate) fn skip_label(proto: &str, err: &Error) -> String {
+    if let Error::Unsupported(reason) = err {
+        let low = reason.to_ascii_lowercase();
+        if low == "transport xhttp" || low == "transport splithttp" {
+            return "xhttp 传输暂不支持".into();
+        }
+    }
+    proto_label(proto)
 }
 
 /// `subscription-userinfo` header: `upload=…; download=…; total=…; expire=<unix>`.
@@ -275,7 +288,7 @@ pub fn parse_subscription(body: &str) -> Result<ParseReport> {
             Ok(node) => report.nodes.push(node),
             Err(e) => {
                 report.warnings.push(format!("line {}: skipped: {e}", i + 1));
-                report.skipped.push(proto_label(link_scheme(line)));
+                report.skipped.push(skip_label(link_scheme(line), &e));
             }
         }
     }
@@ -400,6 +413,7 @@ pub fn parse_link(link: &str) -> Result<Node> {
         "trojan" => crate::links::parse_trojan(link),
         "ss" => crate::links::parse_ss(link),
         "tuic" => crate::links::parse_tuic(link),
+        "anytls" => crate::links::parse_anytls(link),
         "" => Err(Error::Parse("not a link".into())),
         other => Err(Error::Unsupported(format!("scheme {other}"))),
     }
@@ -501,6 +515,11 @@ fn parse_vless(link: &str) -> Result<Node> {
             Transport::Ws { path, host: non_empty(q, "host"), max_early_data: ed }
         }
         "grpc" => Transport::Grpc { service_name: non_empty(q, "serviceName").unwrap_or_default() },
+        "httpupgrade" | "http-upgrade" => Transport::HttpUpgrade {
+            path: non_empty(q, "path").unwrap_or_else(|| "/".into()),
+            host: non_empty(q, "host"),
+        },
+        "xhttp" | "splithttp" => return Err(Error::Unsupported("transport xhttp".into())),
         other => return Err(Error::Unsupported(format!("transport {other}"))),
     };
     if matches!(security, VlessSecurity::Reality { .. })
@@ -657,6 +676,36 @@ pub(crate) fn parse_hy2_server_ports(raw: &str) -> Result<Vec<String>> {
         return Err(Error::Parse("hysteria2 server_ports empty".into()));
     }
     Ok(out)
+}
+
+/// 解析并规范化正持续时间（纯数字补 `"s"`，或保留有效 `ms`/`s`/`m`/`h` 单位）。
+pub(crate) fn parse_positive_duration(raw: &str, field: &str) -> Result<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return Err(Error::Parse(format!("{field} empty")));
+    }
+    if !t.starts_with('+') {
+        if let Ok(sec) = t.parse::<u64>() {
+            if sec == 0 {
+                return Err(Error::Parse(format!("{field} must be > 0")));
+            }
+            return Ok(format!("{sec}s"));
+        }
+    }
+    for unit in ["ms", "s", "m", "h"] {
+        if let Some(num) = t.strip_suffix(unit) {
+            let num = num.trim();
+            if !num.starts_with('+') {
+                if let Ok(v) = num.parse::<u64>() {
+                    if v > 0 {
+                        return Ok(format!("{v}{unit}"));
+                    }
+                }
+            }
+            return Err(Error::Parse(format!("{field} invalid")));
+        }
+    }
+    Err(Error::Parse(format!("{field} invalid")))
 }
 
 /// 解析并规范化 Hysteria2 端口跳跃间隔（纯数字补 `"s"`，或保留有效持续时间单位）。
@@ -918,5 +967,32 @@ mod tests {
         let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
         assert_eq!(pin_to_certificate_sha256(&format!("  sha256:{hex} \n")).unwrap(), b64);
+    }
+
+    #[test]
+    fn parses_vless_httpupgrade_anytls_and_reports_skipped_xhttp() {
+        let body = [
+            "vless://11111111-2222-4333-8444-555555555555@hu.example.test:443?security=tls&type=httpupgrade&host=cdn.example.test&path=/up#VL-HU",
+            "anytls://demo-pass@any.example.test:443?sni=any.example.test#Any-1",
+            "vless://11111111-2222-4333-8444-555555555555@xh.example.test:443?security=tls&type=xhttp&path=/xh#VL-XH",
+            "vless://11111111-2222-4333-8444-555555555555@sh.example.test:443?security=tls&type=splithttp&path=/sh#VL-SH",
+            "ssr://demo-unsupported",
+        ].join("\n");
+        let rep = parse_subscription(&body).unwrap();
+        assert_eq!(rep.nodes.len(), 2);
+        assert!(rep.nodes[0].is_cf_capable());
+        assert_eq!(rep.nodes[0].group(), "CF HTTPUpgrade");
+        assert!(matches!(
+            &rep.nodes[0].kind,
+            NodeKind::Vless { transport: Transport::HttpUpgrade { path, host: Some(h) }, .. }
+            if path == "/up" && h == "cdn.example.test"
+        ));
+        assert_eq!(proto_label(rep.nodes[1].protocol()), "AnyTLS");
+        assert_eq!(rep.skipped, vec!["xhttp 传输暂不支持", "xhttp 传输暂不支持", "SSR"]);
+
+        // Reality over httpupgrade is unsupported
+        assert!(parse_link(
+            "vless://11111111-2222-4333-8444-555555555555@hu.example.test:443?security=reality&sni=sni.test&pbk=demo-pbk&type=httpupgrade#Bad"
+        ).is_err());
     }
 }

@@ -160,4 +160,29 @@ export function parseClashRulesPreview(yaml: string): ClashRulesPreview {
 
   const skippedTypes = [...skipped.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   return { rules, skippedTypes, truncated };
+
+}
+
+/** Tally skipped protocol/reason labels while preserving first-seen order. */
+export function summarizeSkipped(skipped: readonly string[]): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const raw of skipped) {
+    const label = raw.trim() || '未知';
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return [...counts.entries()];
+}
+
+/** Format a localized breakdown of skipped labels (e.g. "xhttp 传输暂不支持 ×2、WireGuard"). */
+export function formatSkippedBreakdown(
+  skipped: readonly string[],
+  translateLabel: (label: string) => string,
+  separator: string,
+): string {
+  return summarizeSkipped(skipped)
+    .map(([label, n]) => {
+      const name = translateLabel(label);
+      return n > 1 ? `${name} ×${n}` : name;
+    })
+    .join(separator);
 }

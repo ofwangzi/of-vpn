@@ -130,6 +130,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
         keys(o, &["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "tls", "transport",
             "password", "username", "security", "alter_id", "method", "congestion_control", "udp_relay_mode", "obfs",
             "up_mbps", "down_mbps", "server_ports", "hop_interval",
+            "idle_session_check_interval", "idle_session_timeout", "min_idle_session",
             "outbounds", "default", "interrupt_exist_connections", "url", "interval", "tolerance", "detour", "domain_resolver", "bind_interface"], "outbound")?;
         resolver(o, "domain_resolver")?;
         optional(o, "tls", &["enabled", "server_name", "alpn", "insecure", "utls", "reality", "certificate_public_key_sha256", "certificate_sha256"], "outbound")?;
@@ -137,7 +138,7 @@ pub fn validate(config: &Value) -> Result<(), String> {
         optional(tls, "utls", &["enabled", "fingerprint"], "outbound.tls")?;
         optional(tls, "reality", &["enabled", "public_key", "short_id"], "outbound.tls")?;
         optional(o, "obfs", &["type", "password"], "outbound")?;
-        optional(o, "transport", &["type", "path", "headers", "max_early_data", "early_data_header_name", "service_name"], "outbound")?;
+        optional(o, "transport", &["type", "host", "path", "headers", "max_early_data", "early_data_header_name", "service_name"], "outbound")?;
         optional(&o["transport"], "headers", &["Host"], "outbound.transport")?;
     }
 
@@ -247,5 +248,34 @@ mod tests {
         ] {
             assert!(validate(&c).is_err(), "{c}");
         }
+    }
+
+    #[test]
+    fn allows_anytls_idle_fields_and_httpupgrade_transport_host() {
+        let cfg = json!({
+            "outbounds": [
+                {
+                    "type": "anytls",
+                    "tag": "any-1",
+                    "server": "198.51.100.21",
+                    "server_port": 443,
+                    "password": "demo-pass",
+                    "idle_session_check_interval": "30s",
+                    "idle_session_timeout": "45s",
+                    "min_idle_session": 2,
+                    "tls": { "enabled": true, "server_name": "any.example.test" }
+                },
+                {
+                    "type": "vless",
+                    "tag": "hu-1",
+                    "server": "198.51.100.20",
+                    "server_port": 443,
+                    "uuid": "11111111-2222-4333-8444-555555555555",
+                    "tls": { "enabled": true, "server_name": "hu.example.test" },
+                    "transport": { "type": "httpupgrade", "host": "cdn.example.test", "path": "/up" }
+                }
+            ]
+        });
+        assert!(validate(&cfg).is_ok(), "{:?}", validate(&cfg));
     }
 }

@@ -4,7 +4,7 @@ import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
 import { demo, type Preview } from '../backend';
 import { downCopy, userMsg } from '../copy';
-import { trBackendText, trClipHint, trIgnoredPart, trPreviewFormat } from '../i18n';
+import { trBackendText, trClipHint, trIgnoredPart, trPreviewFormat, trSkippedLabel } from '../i18n';
 import { useApp } from '../store';
 import type { Tok } from '../theme';
 import { Check } from '../screens/Nodes';
@@ -13,6 +13,7 @@ import { Dialog } from './kit';
 import { ILock } from './icons';
 import {
   decodeImportFileBytes,
+  formatSkippedBreakdown,
   importPreviewKey,
   resolveImportPreview,
   suggestedNameFromFile,
@@ -474,7 +475,14 @@ function AddSubDialogInner({ initial }: { initial: string }) {
             </div>
             {(effectivePv.skipped.length > 0 || effectivePv.ignored.length > 0) && (
               <div className="mt-2 flex flex-col gap-0.5 text-[length:var(--fs-caption)] text-[var(--muted)]">
-                {effectivePv.skipped.length > 0 && <span className="text-[var(--warn)]">{tr('subs.skippedUnsupported', { count: effectivePv.skipped.length })}</span>}
+                {effectivePv.skipped.length > 0 && (
+                  <span className="text-[var(--warn)]">
+                    {tr('subs.skippedDetail', {
+                      count: effectivePv.skipped.length,
+                      items: formatSkippedBreakdown(effectivePv.skipped, l => trSkippedLabel(l, locale), locale === 'zh-CN' ? '、' : ', '),
+                    })}
+                  </span>
+                )}
                 {effectivePv.ignored.length > 0 && <span>{tr('subs.ignoredParts', { items: effectivePv.ignored.map(item => trIgnoredPart(item, locale)).join(', ') })}</span>}
               </div>
             )}

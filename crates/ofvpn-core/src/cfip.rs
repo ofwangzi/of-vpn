@@ -478,7 +478,7 @@ fn iter_expanded_all<'a>(
                 if let VlessSecurity::Tls { sni, .. } = security {
                     sni.get_or_insert_with(|| n.server.clone());
                 }
-                if let Transport::Ws { host, .. } = transport {
+                if let Transport::Ws { host, .. } | Transport::HttpUpgrade { host, .. } = transport {
                     host.get_or_insert_with(|| n.server.clone());
                 }
             }

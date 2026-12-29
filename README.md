@@ -48,7 +48,7 @@ English | [简体中文](README.zh-CN.md)
   - Both the build pipeline and `ofvpn-service` verify the binary's SHA-256 hash before launching.
 - **Broad Protocol & Subscription Support**
   - Imports share-link lists (Base64 or plain text) and Clash / mihomo YAML subscriptions. Clash <code>proxy-groups</code> are imported automatically as policy groups, refresh with their subscription, and retain strict mode and valid member selections.
-  - Supports **VLESS** (REALITY / TLS, TCP / WS / gRPC), **Hysteria2** (with SPKI certificate pinning, port hopping & Brutal bandwidth), **VMess**, **Trojan**, **Shadowsocks** (AEAD & 2022), and **TUIC**.
+  - Supports **VLESS** (REALITY / TLS, TCP / WS / HTTPUpgrade / gRPC), **Hysteria2** (with SPKI certificate pinning, port hopping & Brutal bandwidth), **VMess** / **Trojan** (TCP / WS / HTTPUpgrade / gRPC), **Shadowsocks** (AEAD & 2022), **TUIC**, and **AnyTLS**.
   - Never imports remote routing rules or scripts from subscriptions; never silently enables insecure TLS.
 - **Flexible Routing & Traffic Takeover**
   - Supports **TUN**, **System Proxy**, or **Both**, with pre-flight conflict checks for other active TUN adapters or external system proxies.

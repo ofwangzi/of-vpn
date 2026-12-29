@@ -857,7 +857,7 @@ fn classify(text: &str) -> Option<ClipOffer> {
     let n = t
         .split_whitespace()
         .filter(|l| {
-            ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://"]
+            ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://", "anytls://"]
                 .iter()
                 .any(|p| l.starts_with(p))
         })
