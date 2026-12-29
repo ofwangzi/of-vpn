@@ -361,6 +361,41 @@ pub struct Settings {
     /// 与 selected 同一口径；已不存在的线路静默剔除。
     #[serde(default)]
     pub favorite_nodes: Vec<String>,
+    /// 订阅自动刷新间隔："3h" | "6h" | "12h"（默认）| "24h" | "off"。只作用于带地址的订阅；
+    /// 本地文件 / 粘贴导入的静态订阅（origin == "inline"）从不自动刷新。
+    #[serde(default = "default_sub_refresh_interval")]
+    pub sub_refresh_interval: String,
+}
+
+/// Accepted presets for the subscription auto-refresh interval.
+pub const SUB_REFRESH_INTERVALS: [&str; 5] = ["3h", "6h", "12h", "24h", "off"];
+
+fn default_sub_refresh_interval() -> String { "12h".into() }
+
+/// Seconds between automatic subscription refreshes; None when automatic refresh is off.
+/// Unknown values fall back to the 12 hour default.
+pub fn sub_refresh_interval_secs(interval: &str) -> Option<u64> {
+    match interval {
+        "3h" => Some(3 * 3600),
+        "6h" => Some(6 * 3600),
+        "24h" => Some(24 * 3600),
+        "off" => None,
+        _ => Some(12 * 3600),
+    }
+}
+
+/// Whether the background scheduler should refresh subscriptions now. Each item is a source's
+/// (origin, updated_at). Only URL sources count; inline (file / pasted) sources never trigger
+/// an automatic refresh.
+pub fn subscription_auto_refresh_due<'a>(
+    sources: impl IntoIterator<Item = (&'a str, Option<u64>)>,
+    interval: &str,
+    now: u64,
+) -> bool {
+    let Some(secs) = sub_refresh_interval_secs(interval) else { return false };
+    sources
+        .into_iter()
+        .any(|(origin, updated_at)| origin == "url" && updated_at.is_none_or(|t| now.saturating_sub(t) >= secs))
 }
 
 /// Upper bound on stored favorites (a hand-edited or imported file cannot grow without limit).
@@ -426,13 +461,14 @@ impl Default for Settings {
             skipped_update_version: None,
             node_sort: "default".into(),
             favorite_nodes: Vec::new(),
+            sub_refresh_interval: "12h".into(),
         }
     }
 }
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion", "cages", "nodeSort", "favoriteNodes"];
+    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion", "cages", "nodeSort", "favoriteNodes", "subRefreshInterval"];
 
 /// A truncated file can still contain complete fields. Let serde identify their
 /// boundaries so incomplete strings, numbers and nested sections are never guessed.
@@ -615,6 +651,9 @@ impl Settings {
             self.node_sort = "default".into();
         }
         self.favorite_nodes = normalize_favorite_nodes(std::mem::take(&mut self.favorite_nodes));
+        if !SUB_REFRESH_INTERVALS.contains(&self.sub_refresh_interval.as_str()) {
+            self.sub_refresh_interval = "12h".into();
+        }
         if self.ui_style != "classic" && self.ui_style != "win11" {
             self.ui_style = "classic".into();
         }
@@ -801,6 +840,9 @@ impl Settings {
         }
         if !["default", "latency"].contains(&s.node_sort.as_str()) {
             return Err("bad nodeSort".into());
+        }
+        if !SUB_REFRESH_INTERVALS.contains(&s.sub_refresh_interval.as_str()) {
+            return Err("bad subRefreshInterval".into());
         }
         if s.favorite_nodes.len() > MAX_FAVORITE_NODES {
             return Err("收藏的线路过多".into());
@@ -1515,5 +1557,65 @@ mod favorite_tests {
         assert!(s.prune_favorite_nodes(&live));
         assert_eq!(s.favorite_nodes, vec!["keep".to_string()]);
         assert!(!s.prune_favorite_nodes(&live));
+    }
+
+    #[test]
+    fn sub_refresh_interval_default_patch_and_validate() {
+        let s = Settings::default();
+        assert_eq!(s.sub_refresh_interval, "12h");
+        for v in SUB_REFRESH_INTERVALS {
+            let p = s.patched(&json!({ "subRefreshInterval": v })).unwrap();
+            assert_eq!(p.sub_refresh_interval, v);
+        }
+        for bad in [json!("1h"), json!(""), json!("OFF"), json!(12), json!(null), json!("12H")] {
+            assert!(s.patched(&json!({ "subRefreshInterval": bad })).is_err(), "{bad}");
+        }
+        // patching another field keeps the chosen interval
+        let p = s.patched(&json!({ "subRefreshInterval": "3h" })).unwrap();
+        let q = p.patched(&json!({ "nodeSort": "latency" })).unwrap();
+        assert_eq!(q.sub_refresh_interval, "3h");
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+        assert_eq!(back.sub_refresh_interval, "3h");
+        // older files without the field keep the previous 12 hour behaviour
+        let old: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(old.sub_refresh_interval, "12h");
+        let mut broken: Settings = serde_json::from_str(r#"{"subRefreshInterval":"weekly"}"#).unwrap();
+        broken.normalize();
+        assert_eq!(broken.sub_refresh_interval, "12h");
+    }
+
+    #[test]
+    fn subscription_auto_refresh_respects_interval_and_skips_inline_sources() {
+        let now = 1_000_000u64;
+        let h = 3600u64;
+        assert_eq!(sub_refresh_interval_secs("3h"), Some(3 * h));
+        assert_eq!(sub_refresh_interval_secs("6h"), Some(6 * h));
+        assert_eq!(sub_refresh_interval_secs("12h"), Some(12 * h));
+        assert_eq!(sub_refresh_interval_secs("24h"), Some(24 * h));
+        assert_eq!(sub_refresh_interval_secs("off"), None);
+        assert_eq!(sub_refresh_interval_secs("bogus"), Some(12 * h));
+
+        let four_hours_old = [("url", Some(now - 4 * h))];
+        assert!(subscription_auto_refresh_due(four_hours_old, "3h", now));
+        assert!(!subscription_auto_refresh_due(four_hours_old, "6h", now));
+        assert!(!subscription_auto_refresh_due(four_hours_old, "12h", now));
+        assert!(!subscription_auto_refresh_due(four_hours_old, "24h", now));
+
+        let thirteen_hours_old = [("url", Some(now - 13 * h))];
+        assert!(subscription_auto_refresh_due(thirteen_hours_old, "12h", now));
+        assert!(!subscription_auto_refresh_due(thirteen_hours_old, "24h", now));
+        let day_old = [("url", Some(now - 25 * h))];
+        assert!(subscription_auto_refresh_due(day_old, "24h", now));
+
+        // never refreshed yet: due unless automatic refresh is off
+        assert!(subscription_auto_refresh_due([("url", None)], "24h", now));
+        assert!(!subscription_auto_refresh_due([("url", None)], "off", now));
+        assert!(!subscription_auto_refresh_due(day_old, "off", now));
+
+        // static / inline sources never trigger a refresh, however old
+        assert!(!subscription_auto_refresh_due([("inline", None), ("inline", Some(0))], "3h", now));
+        assert!(!subscription_auto_refresh_due([("inline", Some(0)), ("url", Some(now - h))], "3h", now));
+        assert!(subscription_auto_refresh_due([("inline", Some(0)), ("url", Some(now - 3 * h))], "3h", now));
+        assert!(!subscription_auto_refresh_due([], "3h", now));
     }
 }

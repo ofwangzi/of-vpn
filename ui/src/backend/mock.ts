@@ -91,7 +91,7 @@ const state: AppState = {
   cfTestedAt: now() - 86400,
   settings: { theme: pick('theme', ['system', 'light', 'dark', 'auto'] as const, 'system'), themeSchedule: { mode: 'custom', darkStart: '19:00', darkEnd: '07:00', lat: null, lon: null, city: null }, uiStyle: MOCK_STYLE, language: pick('lang', ['system', 'zh-CN', 'en'] as const, 'system'), syncSub: false, schedule: 'weekly', autostart: true, autoConnectOnStart: false, lastConnectedLine: '洛杉矶 REALITY',
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
-    autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null, nodeSort: pick('nodeSort', ['default', 'latency'] as const, 'default'), favoriteNodes: (q.get('fav') ?? '').split(',').filter(Boolean),
+    autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null, nodeSort: pick('nodeSort', ['default', 'latency'] as const, 'default'), favoriteNodes: (q.get('fav') ?? '').split(',').filter(Boolean), subRefreshInterval: pick('subRefresh', ['3h', '6h', '12h', '24h', 'off'] as const, '12h'),
     // ?rules=0 starts with an empty table
     routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null, failClosed: false }], rules: q.get('rules') === '0' ? [] : [
       { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
@@ -396,6 +396,7 @@ const MOCK_LOG: string[] = [
   '2026-11-15 09:12:10Z WARN  ofvpn_service::core: outbound/vless[美国-优选1]: connection reset by peer',
   '2026-11-15 09:12:11Z INFO  ofvpn_service::supervisor: core restarted (1)',
   '2026-11-15 09:13:40Z INFO  ofvpn_service::core: router: loaded geoip-cn.srs in 41ms',
+  '2026-11-15 09:14:02Z ERROR ofvpn_service::supervisor: core exited unexpectedly (code 1), restarting',
 ];
 function mockLog(lines: number): UiLog {
   // one new line per refresh, so the page visibly follows a running service
@@ -427,6 +428,8 @@ export const api: Api = {
       path: 'C:\\Users\\you\\AppData\\Roaming\\app.ofvpn.client\\ofvpn.log',
       lines: [
         '2026-12-03 08:10:00Z WARN  ofvpn_client::ctl: subscription fetch via local proxy failed, retrying direct',
+        '2026-12-03 08:10:02Z INFO  ofvpn_client::ctl: subscription refreshed directly (2 sources)',
+        '2026-12-03 08:11:30Z ERROR ofvpn_client::ctl: reload rejected: generated config failed validation',
       ],
     };
   },
@@ -720,6 +723,7 @@ export const api: Api = {
       if (!Array.isArray(p.favoriteNodes)) throw { code: 'CANNOT_CHANGE', msg: 'bad favoriteNodes' };
       p = { ...p, favoriteNodes: [...new Set(p.favoriteNodes.map(f => String(f).trim()).filter(Boolean))] };
     }
+    if (p.subRefreshInterval !== undefined && !['3h', '6h', '12h', '24h', 'off'].includes(p.subRefreshInterval)) throw { code: 'CANNOT_CHANGE', msg: 'bad subRefreshInterval' };
     if (p.hy2Bandwidth) {
       const merged: Record<string, Hy2Bandwidth | null> = { ...state.settings.hy2Bandwidth };
       for (const [k, v] of Object.entries(p.hy2Bandwidth)) {

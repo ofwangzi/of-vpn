@@ -3,14 +3,9 @@ import { useApp } from '../store';
 import { StyleSwitch } from '../ui/fluent';
 import { SegmentedControl } from '../ui/kit';
 import { SubPageHeader } from '../ui/shared';
-import { isAtLogTail } from './logsModel';
+import { filterLogsByLevel, getSessionLogLevelFilter, isAtLogTail, logLineLevel, setSessionLogLevelFilter, type LogLevel, type LogLevelFilter } from './logsModel';
 
-function levelOf(line: string): 'err' | 'warn' | 'info' {
-  if (/\sERROR\s/.test(line)) return 'err';
-  if (/\sWARN\s/.test(line)) return 'warn';
-  return 'info';
-}
-const TONE: Record<'err' | 'warn' | 'info', string> = {
+const TONE: Record<LogLevel, string> = {
   err: 'text-[var(--bad)]',
   warn: 'log-warn text-[var(--warn)]',
   info: 'text-[var(--text)]',
@@ -20,6 +15,8 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   const { logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, logsAuto, setLogsAuto, openSettings, visible, tr } = useApp();
   const [tab, setTab] = useState<'service' | 'app'>('service');
   const [q, setQ] = useState('');
+  const [level, setLevelState] = useState<LogLevelFilter>(getSessionLogLevelFilter);
+  const setLevel = (v: LogLevelFilter) => { setSessionLogLevelFilter(v); setLevelState(v); };
   const box = useRef<HTMLDivElement | null>(null);
   const follow = useRef<Record<'service' | 'app', boolean>>({ service: true, app: true });
 
@@ -40,8 +37,9 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   const lines = useMemo(() => {
     const all = cur?.lines ?? [];
     const needle = q.trim().toLowerCase();
-    return needle ? all.filter(l => l.toLowerCase().includes(needle)) : all;
-  }, [cur, q]);
+    const matched = needle ? all.filter(l => l.toLowerCase().includes(needle)) : all;
+    return filterLogsByLevel(matched, level);
+  }, [cur, q, level]);
 
   useEffect(() => {
     const el = box.current;
@@ -62,7 +60,7 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
     <div role="status" className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('common.reading')}</div>
   ) : lines.length === 0 ? (
     <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="logs-empty">
-      {q.trim() ? tr('logs.emptyMatch') : tab === 'service' ? tr('logs.emptyService') : tr('logs.emptyApp')}
+      {q.trim() ? tr('logs.emptyMatch') : level !== 'all' && (cur?.lines.length ?? 0) > 0 ? tr('logs.emptyLevel') : tab === 'service' ? tr('logs.emptyService') : tr('logs.emptyApp')}
     </div>
   ) : (
     <div ref={box} onScroll={onScroll} data-testid="logs-body" id="logs-panel" role="region" aria-label={tab === 'service' ? tr('logs.serviceRegionAria') : tr('logs.appRegionAria')}
@@ -72,7 +70,7 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
         <div className="mb-1 text-[var(--muted)]">{tr('logs.truncated', { path: cur.path })}</div>
       )}
       {lines.map((l, i) => (
-        <div key={i} className={`cv-row whitespace-pre-wrap break-words ${TONE[levelOf(l)]}`}>{l}</div>
+        <div key={i} className={`cv-row whitespace-pre-wrap break-words ${TONE[logLineLevel(l) ?? 'info']}`}>{l}</div>
       ))}
     </div>
   );
@@ -84,6 +82,15 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
         <div className="flex flex-wrap items-center gap-[var(--sp-2)]">
           <SegmentedControl<'service' | 'app'> label={tr('logs.sourceAria')} value={tab} onChange={setTab}
             items={[{ value: 'service', label: tr('logs.serviceTab') }, { value: 'app', label: tr('logs.appTab') }]} />
+          <span data-testid="logs-level">
+            <SegmentedControl<LogLevelFilter> label={tr('logs.levelAria')} value={level} onChange={setLevel} size="sm"
+              items={[
+                { value: 'all', label: tr('logs.levelAll') },
+                { value: 'info', label: tr('logs.levelInfo') },
+                { value: 'warn', label: tr('logs.levelWarn') },
+                { value: 'err', label: tr('logs.levelError') },
+              ]} />
+          </span>
           <input value={q} onChange={e => setQ(e.target.value)} placeholder={tr('logs.filterPlaceholder')} aria-label={tr('logs.filterAria')}
             className="fld h-[32px] w-40 px-2.5 text-[length:var(--fs-body)] text-[var(--text)] outline-none placeholder:text-[var(--muted)]" />
           <button type="button" onClick={refresh} className="btn" data-testid="logs-refresh">{tr('common.refresh')}</button>

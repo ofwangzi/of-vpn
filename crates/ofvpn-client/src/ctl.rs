@@ -5737,10 +5737,11 @@ impl Ctl {
             std::thread::sleep(Duration::from_secs(600));
             let (due_refresh, due_update) = {
                 let g = me.lock();
-                let due_refresh =
-                    g.settings.sources.iter().any(|m| {
-                        m.origin == "url" && m.updated_at.is_none_or(|t| now_s().saturating_sub(t) >= 12 * 3600)
-                    });
+                let due_refresh = crate::settings::subscription_auto_refresh_due(
+                    g.settings.sources.iter().map(|m| (m.origin.as_str(), m.updated_at)),
+                    &g.settings.sub_refresh_interval,
+                    now_s(),
+                );
                 let due_update = g.settings.auto_check_update
                     && g.settings
                         .last_update_check_at
