@@ -354,6 +354,30 @@ pub struct Settings {
     /// 用户主动选择跳过提示的版本号（不再对其亮红点，除非更新版本出现）。
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// 线路页排序："default"（订阅顺序）| "latency"（延迟升序，未测速/超时排最后）。
+    #[serde(default = "default_node_sort")]
+    pub node_sort: String,
+    /// 收藏（置顶）的线路，按节点 tag 记录。tag 由 SourceMeta 的 tag_aliases 在订阅刷新间保持稳定，
+    /// 与 selected 同一口径；已不存在的线路静默剔除。
+    #[serde(default)]
+    pub favorite_nodes: Vec<String>,
+}
+
+/// Upper bound on stored favorites (a hand-edited or imported file cannot grow without limit).
+pub const MAX_FAVORITE_NODES: usize = 2000;
+const MAX_FAVORITE_TAG_CHARS: usize = 512;
+
+fn default_node_sort() -> String { "default".into() }
+
+/// Trims, drops empty / oversized tags and removes duplicates while keeping the first occurrence.
+pub fn normalize_favorite_nodes(list: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && t.chars().count() <= MAX_FAVORITE_TAG_CHARS && !t.chars().any(char::is_control))
+        .filter(|t| seen.insert(t.clone()))
+        .take(MAX_FAVORITE_NODES)
+        .collect()
 }
 
 fn default_ui_style() -> String { "classic".into() }
@@ -400,13 +424,15 @@ impl Default for Settings {
             auto_check_update: true,
             last_update_check_at: None,
             skipped_update_version: None,
+            node_sort: "default".into(),
+            favorite_nodes: Vec::new(),
         }
     }
 }
 
 /// Fields the UI may change through `set_settings`.
 const PATCHABLE: &[&str] =
-    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion", "cages"];
+    &["theme", "themeSchedule", "uiStyle", "language", "syncSub", "schedule", "autostart", "autoConnectOnStart", "cfMode", "cfNames", "routing", "traffic", "dns", "nodeDnsFallback", "nodeTestFallback", "uploadBase", "hy2Bandwidth", "autoCheckUpdate", "skippedUpdateVersion", "cages", "nodeSort", "favoriteNodes"];
 
 /// A truncated file can still contain complete fields. Let serde identify their
 /// boundaries so incomplete strings, numbers and nested sections are never guessed.
@@ -585,6 +611,10 @@ impl Settings {
         if !["auto", "none", "only"].contains(&self.cf_mode.as_str()) {
             self.cf_mode = "auto".into();
         }
+        if self.node_sort != "default" && self.node_sort != "latency" {
+            self.node_sort = "default".into();
+        }
+        self.favorite_nodes = normalize_favorite_nodes(std::mem::take(&mut self.favorite_nodes));
         if self.ui_style != "classic" && self.ui_style != "win11" {
             self.ui_style = "classic".into();
         }
@@ -769,6 +799,12 @@ impl Settings {
         if !["auto", "none", "only"].contains(&s.cf_mode.as_str()) {
             return Err("bad cfMode".into());
         }
+        if !["default", "latency"].contains(&s.node_sort.as_str()) {
+            return Err("bad nodeSort".into());
+        }
+        if s.favorite_nodes.len() > MAX_FAVORITE_NODES {
+            return Err("收藏的线路过多".into());
+        }
         if !["ask", "allow", "never"].contains(&s.node_dns_fallback.as_str()) {
             return Err("bad nodeDnsFallback".into());
         }
@@ -776,6 +812,7 @@ impl Settings {
             return Err("bad coreVersion".into());
         }
         let mut s = s;
+        s.favorite_nodes = normalize_favorite_nodes(std::mem::take(&mut s.favorite_nodes));
         if s.skipped_update_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
             s.skipped_update_version = None;
         }
@@ -794,6 +831,13 @@ impl Settings {
         ofvpn_core::cage::validate(s.cages.iter()).map_err(|e| format!("严格出口笼设置无效：{e}"))?;
         s.normalize_cage_ports();
         Ok(s)
+    }
+
+    /// Drops favorites whose node tag no longer exists. Returns whether anything was removed.
+    pub fn prune_favorite_nodes(&mut self, live: &std::collections::HashSet<String>) -> bool {
+        let before = self.favorite_nodes.len();
+        self.favorite_nodes.retain(|t| live.contains(t));
+        self.favorite_nodes.len() != before
     }
 
     pub fn source(&self, id: &str) -> Option<&SourceMeta> {
@@ -1423,5 +1467,53 @@ mod tests {
             .unwrap();
         assert_eq!(s.skipped_update_version, None);
         assert_eq!(s.theme_schedule.city, None);
+    }
+}
+
+#[cfg(test)]
+mod favorite_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn node_sort_and_favorites_default_patch_and_validate() {
+        let s = Settings::default();
+        assert_eq!(s.node_sort, "default");
+        assert!(s.favorite_nodes.is_empty());
+        let p = s.patched(&json!({"nodeSort": "latency", "favoriteNodes": [" 东京 Hysteria2 ", "洛杉矶 REALITY", "东京 Hysteria2", "", "bad\u{7}tag"]})).unwrap();
+        assert_eq!(p.node_sort, "latency");
+        assert_eq!(p.favorite_nodes, vec!["东京 Hysteria2".to_string(), "洛杉矶 REALITY".to_string()]);
+        assert!(p.patched(&json!({"nodeSort": "name"})).is_err());
+        assert!(p.patched(&json!({"favoriteNodes": "x"})).is_err());
+        let too_many: Vec<String> = (0..=MAX_FAVORITE_NODES).map(|i| format!("n{i}")).collect();
+        assert!(p.patched(&json!({"favoriteNodes": too_many})).is_err());
+        let q = p.patched(&json!({"theme": "dark"})).unwrap();
+        assert_eq!(q.node_sort, "latency");
+        assert_eq!(q.favorite_nodes, p.favorite_nodes);
+    }
+
+    #[test]
+    fn favorites_survive_settings_round_trip_and_old_files_load_defaults() {
+        let s = Settings { node_sort: "latency".into(), favorite_nodes: vec!["香港 01".into(), "新加坡 02".into()], ..Default::default() };
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.node_sort, "latency");
+        assert_eq!(back.favorite_nodes, s.favorite_nodes);
+        let old: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(old.node_sort, "default");
+        assert!(old.favorite_nodes.is_empty());
+        let mut broken: Settings = serde_json::from_str(r#"{"nodeSort":"weird","favoriteNodes":["a","a"," "]}"#).unwrap();
+        broken.normalize();
+        assert_eq!(broken.node_sort, "default");
+        assert_eq!(broken.favorite_nodes, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn stale_favorites_are_dropped_quietly() {
+        let mut s = Settings { favorite_nodes: vec!["keep".into(), "gone".into(), "keep-优选1".into()], ..Default::default() };
+        let live: std::collections::HashSet<String> = ["keep".to_string(), "other".to_string()].into_iter().collect();
+        assert!(s.prune_favorite_nodes(&live));
+        assert_eq!(s.favorite_nodes, vec!["keep".to_string()]);
+        assert!(!s.prune_favorite_nodes(&live));
     }
 }

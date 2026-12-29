@@ -91,7 +91,7 @@ const state: AppState = {
   cfTestedAt: now() - 86400,
   settings: { theme: pick('theme', ['system', 'light', 'dark', 'auto'] as const, 'system'), themeSchedule: { mode: 'custom', darkStart: '19:00', darkEnd: '07:00', lat: null, lon: null, city: null }, uiStyle: MOCK_STYLE, language: pick('lang', ['system', 'zh-CN', 'en'] as const, 'system'), syncSub: false, schedule: 'weekly', autostart: true, autoConnectOnStart: false, lastConnectedLine: '洛杉矶 REALITY',
     cfMode: 'auto', cfNames: [], cfTestedAt: now() - 86400, coreVersion: '1.14.7', selected: 'lax-r',
-    autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null,
+    autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null, nodeSort: pick('nodeSort', ['default', 'latency'] as const, 'default'), favoriteNodes: (q.get('fav') ?? '').split(',').filter(Boolean),
     // ?rules=0 starts with an empty table
     routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null, failClosed: false }], rules: q.get('rules') === '0' ? [] : [
       { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
@@ -714,6 +714,11 @@ export const api: Api = {
       const v = validateProbeUrl(p.nodeTestFallback);
       if ('error' in v) throw { code: 'CANNOT_CHANGE', msg: v.error };
       p = { ...p, nodeTestFallback: v.url };
+    }
+    if (p.nodeSort !== undefined && p.nodeSort !== 'default' && p.nodeSort !== 'latency') throw { code: 'CANNOT_CHANGE', msg: 'bad nodeSort' };
+    if (p.favoriteNodes !== undefined) {
+      if (!Array.isArray(p.favoriteNodes)) throw { code: 'CANNOT_CHANGE', msg: 'bad favoriteNodes' };
+      p = { ...p, favoriteNodes: [...new Set(p.favoriteNodes.map(f => String(f).trim()).filter(Boolean))] };
     }
     if (p.hy2Bandwidth) {
       const merged: Record<string, Hy2Bandwidth | null> = { ...state.settings.hy2Bandwidth };

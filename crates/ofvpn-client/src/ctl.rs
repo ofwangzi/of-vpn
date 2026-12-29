@@ -1021,6 +1021,7 @@ impl Ctl {
             }
         }
         g.parsed = parsed;
+        g.prune_favorites();
         g.masked = masked;
         g.pins = pins;
     }
@@ -2173,6 +2174,7 @@ impl Ctl {
         let settings = {
             let mut g = self.lock();
             g.forget_subscription(id);
+            g.prune_favorites();
             g.settings.clone()
         };
         self.save_settings(&settings);
@@ -2833,6 +2835,7 @@ impl Ctl {
             for id in &ids {
                 g.forget_subscription(id);
             }
+            g.prune_favorites();
             g.settings.clone()
         };
         self.save_settings(&settings);

@@ -199,7 +199,11 @@ export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; 
   routing: Routing; traffic: TrafficSettings; dns: DnsSettings; nodeDnsFallback?: 'ask' | 'allow' | 'never'; nodeTestFallback?: string; uploadBase?: string;
   autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null;
   /** 严格出口笼；空 = 不启用 */
-  cages?: Cage[]; cagePorts?: Record<string, number>; cageProbePort?: number | null }
+  cages?: Cage[]; cagePorts?: Record<string, number>; cageProbePort?: number | null;
+  /** 线路页排序：'default' 订阅顺序 | 'latency' 延迟升序 */
+  nodeSort?: 'default' | 'latency';
+  /** 收藏（置顶）的线路 tag */
+  favoriteNodes?: string[] }
 /** 应用更新状态（对应 ofvpn_client::updater::UiUpdateState） */
 export interface UiUpdateState {
   status: 'idle' | 'checking' | 'latest' | 'downloading' | 'ready' | 'error' | string;
