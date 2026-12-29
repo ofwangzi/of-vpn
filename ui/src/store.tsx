@@ -584,10 +584,14 @@ function useStore() {
   // ── 备份 / 恢复 ──
   // The file is written by the backend (there is no file dialog plugin), so the UI shows the path
   // it got back. A restore returns what it could not bring back instead of a bare "成功".
-  const exportBackup = useCallback(async (withSecrets: boolean) =>
-    await call(api.exportBackup(withSecrets), trBase('err.exportBackup')), [call]);
-  const importBackup = useCallback(async (json: string) =>
-    await call(api.importBackup(json), trBase('err.importBackup')), [call]);
+  const exportBackup = useCallback(async (withSecrets: boolean, passphrase?: string | null) =>
+    await call(api.exportBackup(withSecrets, passphrase ?? null), trBase('err.exportBackup')), [call]);
+  const importBackup = useCallback(async (json: string, passphrase?: string | null, opts?: { throwOnError?: boolean }) => {
+    if (opts?.throwOnError) {
+      return await api.importBackup(json, passphrase ?? null);
+    }
+    return await call(api.importBackup(json, passphrase ?? null), trBase('err.importBackup'));
+  }, [call]);
 
   // mock-only demo controls (DemoPanel, screenshot automation). `demo` is null in production.
   const setConn = useCallback((c: Conn) => demo?.setConn(c), []);
