@@ -84,6 +84,7 @@ export interface ClashRulesPreview {
   rules: ParsedClashRule[];
   skippedTypes: [string, number][];
   truncated: number;
+  geosite: { id: string; action: RuleAction; target: string | null }[];
 }
 
 const CLASH_RULE_KIND: Record<string, RuleKind> = {
@@ -95,15 +96,26 @@ const CLASH_RULE_KIND: Record<string, RuleKind> = {
   'PROCESS-NAME': 'processName',
 };
 
+
+const GEOSITE_CATEGORY: Record<string, string> = {
+  'category-ads-all': 'ads', 'category-ads': 'ads', netflix: 'netflix', youtube: 'youtube', disney: 'disney',
+  openai: 'ai', anthropic: 'ai', 'google-gemini': 'ai', 'category-ai-!cn': 'ai', 'category-ai': 'ai',
+  telegram: 'telegram', apple: 'apple', microsoft: 'microsoft', 'category-games': 'games', 'category-games-!cn': 'games', cn: 'cn',
+};
+export function clashGeositeCategory(name: string): string | null {
+  return GEOSITE_CATEGORY[name.trim().toLowerCase().split('@')[0]] ?? null;
+}
+
 /** Parse Clash YAML `rules:` lines for mock preview & UI-side unit tests. */
 export function parseClashRulesPreview(yaml: string): ClashRulesPreview {
   const match = /^rules:\s*$/m.exec(yaml);
-  if (!match) return { rules: [], skippedTypes: [], truncated: 0 };
+  if (!match) return { rules: [], skippedTypes: [], truncated: 0, geosite: [] };
   const after = yaml.slice(match.index + match[0].length);
   const lines = after.split(/\r?\n/);
   const rules: ParsedClashRule[] = [];
   const seen = new Set<string>();
   const skipped = new Map<string, number>();
+  const geosite: ClashRulesPreview['geosite'] = [];
   let truncated = 0;
 
   for (const rawLine of lines) {
@@ -122,6 +134,18 @@ export function parseClashRulesPreview(yaml: string): ClashRulesPreview {
       continue;
     }
     const ty = parts[0].toUpperCase();
+    if (ty === 'GEOSITE') {
+      const cat = parts.length >= 3 && parts[1] && parts[2] ? clashGeositeCategory(parts[1]) : null;
+      const t = (parts[2] ?? '').toUpperCase();
+      if (!cat || t === 'PASS' || t === 'COMPATIBLE') {
+        skipped.set('GEOSITE', (skipped.get('GEOSITE') ?? 0) + 1);
+        continue;
+      }
+      if (geosite.some(g => g.id === cat)) continue;
+      const action: RuleAction = t === 'DIRECT' ? 'direct' : t === 'REJECT' || t === 'REJECT-DROP' ? 'reject' : 'proxy';
+      geosite.push({ id: cat, action, target: action === 'proxy' ? parts[2] : null });
+      continue;
+    }
     const kind = CLASH_RULE_KIND[ty];
     if (!kind) {
       const label = ty || 'INVALID';
@@ -159,7 +183,7 @@ export function parseClashRulesPreview(yaml: string): ClashRulesPreview {
   }
 
   const skippedTypes = [...skipped.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  return { rules, skippedTypes, truncated };
+  return { rules, skippedTypes, truncated, geosite };
 
 }
 

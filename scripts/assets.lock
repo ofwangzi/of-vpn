@@ -17,3 +17,15 @@ sing-box-linux-amd64-exe - ad30edb02d7341fdadc7ec9d84e4a31206a001c6a6f99347bac3c
 # Rule sets: SagerNet/sing-geosite and SagerNet/sing-geoip, branch rule-set, pinned commits.
 geosite-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-cn.srs 54066c73eb8ecd1e02ff317d330832be641963a954daf4c936272cc8dde9f561
 geoip-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geoip/66c864fcfe1535549e0658569cb514dbd35756ba/geoip-cn.srs 29ed29ad2fee7a60dc1a94d73d6812a277e02aff46822689c8368be9caf45ed8
+# Curated GEOSITE categories, same pinned sing-geosite rule-set commit.
+geosite-category-ads-all.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-category-ads-all.srs 5577fd713d8479b6df9bcfe5832eab9d6d4fd5a34ea5748460618ed30526cb0c
+geosite-netflix.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-netflix.srs ee8d29d6231e70ad809923494b206012bfbb8ffa0befa828dbb99ea1eb725995
+geosite-youtube.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-youtube.srs 8817814137ae7174f378ad9b2dd67222cdb281017b0bb4117df6b9be46f1761e
+geosite-disney.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-disney.srs 4320bb412187c690662d23ae20fad699d495acd9f9a5c205a04a3528ecdc6f71
+geosite-openai.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-openai.srs 9efb4e1143b159c23a0269fe808099c6406ed6c899f27038da5064a47e955b97
+geosite-anthropic.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-anthropic.srs f58276f64f160d95043eb21f5444e0633d46c64143014069ef067a200f7ab2b4
+geosite-google-gemini.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-google-gemini.srs 7b3ce31eb99483b60097c99aa68b1466cec6787f37dd7a5b798b16b630112a03
+geosite-telegram.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-telegram.srs 924584651fb89cc9b8bc1d88836b922f6631bcc57997e85bd670efee7be406fe
+geosite-apple.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-apple.srs 37f806579cdbd07e746266e0778f1edaf14797e0244e889d6385b6d53cbde495
+geosite-microsoft.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-microsoft.srs 7827c1d3394074fbfa60ee19b2471a8f88471bf5ff80ac8c420847de5a1174a3
+geosite-category-games.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-category-games.srs 97df567780ae1f3987ad112c6cc54dfa3650d513a0c0e7baf19da202ceacd3d0

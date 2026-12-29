@@ -72,7 +72,7 @@ export function validateConfigs(root, cargo, core) {
       for (const rule of config.route?.rule_set ?? []) {
         if (typeof rule?.path !== 'string') throw new Error(`Invalid rule-set path in ${name}`);
         const filename = rule.path.split(/[\\/]/).at(-1);
-        if (!['geosite-cn.srs', 'geoip-cn.srs'].includes(filename)) throw new Error('Unexpected rule-set fixture');
+        if (!['geosite-cn.srs', 'geoip-cn.srs', 'geosite-category-ads-all.srs', 'geosite-netflix.srs', 'geosite-youtube.srs', 'geosite-disney.srs', 'geosite-openai.srs', 'geosite-anthropic.srs', 'geosite-google-gemini.srs', 'geosite-telegram.srs', 'geosite-apple.srs', 'geosite-microsoft.srs', 'geosite-category-games.srs'].includes(filename)) throw new Error('Unexpected rule-set fixture');
         rule.path = join(root, 'assets', 'rules', filename);
       }
       writeFileSync(path, JSON.stringify(config, null, 2));

@@ -19,7 +19,15 @@ use url::Url;
 
 const MAX_SUB_BYTES: u64 = 2 * 1024 * 1024;
 
-/// A Clash rule that can optionally be migrated into an ofVPN custom rule.
+/// A Clash GEOSITE rule mapped onto a curated category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedGeosite {
+    /// Curated category id, or "cn".
+    pub id: String,
+    pub action: RuleAction,
+    pub target: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedRule {
@@ -43,6 +51,8 @@ pub struct ParseReport {
     pub skipped_rules: Vec<(String, usize)>,
     /// Number of migratable Clash rules dropped because the per-import cap (`MAX_RULES`) was reached.
     pub truncated_rules: usize,
+    /// Clash GEOSITE rules that map onto a curated category (or cn = 国内直连).
+    pub geosite_categories: Vec<ImportedGeosite>,
     pub warnings: Vec<String>,
     /// Short label per skipped entry (protocol display name, e.g. "WireGuard", "SSR") for the UI.
     pub skipped: Vec<String>,

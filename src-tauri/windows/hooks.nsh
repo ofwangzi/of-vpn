@@ -100,6 +100,50 @@ Function ${un}OfvpnCoreFilesBusy
   Call ${un}OfvpnFileBusy
   Pop $R0
   IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-category-ads-all.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-netflix.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-youtube.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-disney.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-openai.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-anthropic.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-google-gemini.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-telegram.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-apple.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-microsoft.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
+  Push "$INSTDIR\rules\geosite-category-games.srs"
+  Call ${un}OfvpnFileBusy
+  Pop $R0
+  IntOp $R1 $R1 | $R0
   StrCpy $R0 $R1
   Pop $R1
   Exch $R0

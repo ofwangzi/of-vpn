@@ -66,7 +66,8 @@ test('parseClashRulesPreview converts 6 rule types, counts skipped types, dedupe
   assert.deepEqual(res.rules[5], { kind: 'processName', value: 'Telegram.exe', action: 'proxy', target: 'Streaming' });
 
   const skipped = new Map(res.skippedTypes);
-  assert.equal(skipped.get('GEOSITE'), 1);
+  assert.equal(skipped.get('GEOSITE'), undefined);
+  assert.deepEqual(res.geosite, [{ id: 'cn', action: 'direct', target: null }]);
   assert.equal(skipped.get('GEOIP'), 1);
   assert.equal(skipped.get('RULE-SET'), 1);
   assert.equal(skipped.get('MATCH'), 1);

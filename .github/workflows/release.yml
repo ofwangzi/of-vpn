@@ -108,11 +108,22 @@ jobs:
           mkdir -p "$dest/rules"
           cp -f bin/sing-box.exe "$dest/sing-box.exe"
           cp -f target/x86_64-pc-windows-msvc/release/ofvpn-service.exe "$dest/ofvpn-service.exe"
-          cp -f assets/rules/geosite-cn.srs assets/rules/geoip-cn.srs "$dest/rules/"
+          cp -f assets/rules/*.srs "$dest/rules/"
           test -s "$dest/sing-box.exe"
           test -s "$dest/ofvpn-service.exe"
           test -s "$dest/rules/geosite-cn.srs"
           test -s "$dest/rules/geoip-cn.srs"
+          test -s "$dest/rules/geosite-category-ads-all.srs"
+          test -s "$dest/rules/geosite-netflix.srs"
+          test -s "$dest/rules/geosite-youtube.srs"
+          test -s "$dest/rules/geosite-disney.srs"
+          test -s "$dest/rules/geosite-openai.srs"
+          test -s "$dest/rules/geosite-anthropic.srs"
+          test -s "$dest/rules/geosite-google-gemini.srs"
+          test -s "$dest/rules/geosite-telegram.srs"
+          test -s "$dest/rules/geosite-apple.srs"
+          test -s "$dest/rules/geosite-microsoft.srs"
+          test -s "$dest/rules/geosite-category-games.srs"
           # Re-check the pinned executable hash immediately before bundling.
           # Compare digests directly: sha256sum -c misparses CRLF lock lines and
           # Windows paths, and that must not turn into a skipped check.

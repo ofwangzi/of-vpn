@@ -488,6 +488,36 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
             "DOMAIN-KEYWORD" => RuleKind::DomainKeyword,
             "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr,
             "PROCESS-NAME" => RuleKind::ProcessName,
+            "GEOSITE" => {
+                if parts.len() < 3 || parts[1].is_empty() || parts[2].is_empty() {
+                    *skipped_counts.entry(rule_type).or_default() += 1;
+                    continue;
+                }
+                let Some(cat) = crate::rules::clash_geosite_category(parts[1]) else {
+                    *skipped_counts.entry(rule_type).or_default() += 1;
+                    continue;
+                };
+                let raw_target = parts[2];
+                let (action, target) = if raw_target.eq_ignore_ascii_case("DIRECT") {
+                    (RuleAction::Direct, None)
+                } else if raw_target.eq_ignore_ascii_case("REJECT") || raw_target.eq_ignore_ascii_case("REJECT-DROP") {
+                    (RuleAction::Reject, None)
+                } else if raw_target.eq_ignore_ascii_case("PASS") || raw_target.eq_ignore_ascii_case("COMPATIBLE") {
+                    *skipped_counts.entry(rule_type).or_default() += 1;
+                    continue;
+                } else {
+                    (RuleAction::Proxy, Some(raw_target.to_string()))
+                };
+                if report.geosite_categories.iter().any(|g| g.id == cat) {
+                    continue;
+                }
+                report.geosite_categories.push(crate::subscription::ImportedGeosite {
+                    id: cat.to_string(),
+                    action,
+                    target,
+                });
+                continue;
+            }
             other => {
                 let label = if other.is_empty() { "INVALID" } else { other };
                 *skipped_counts.entry(label.to_string()).or_default() += 1;
@@ -911,7 +941,9 @@ rules:
             }
         );
         let skipped: HashMap<String, usize> = r.skipped_rules.into_iter().collect();
-        assert_eq!(skipped.get("GEOSITE"), Some(&1));
+        assert_eq!(skipped.get("GEOSITE"), None);
+        assert_eq!(r.geosite_categories.len(), 1);
+        assert_eq!(r.geosite_categories[0].id, "cn");
         assert_eq!(skipped.get("GEOIP"), Some(&1));
         assert_eq!(skipped.get("RULE-SET"), Some(&1));
         assert_eq!(skipped.get("MATCH"), Some(&1));

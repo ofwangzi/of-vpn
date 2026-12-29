@@ -54,6 +54,17 @@ jobs:
           : > src-tauri/bundle-resources/ofvpn-service.exe
           : > src-tauri/bundle-resources/rules/geosite-cn.srs
           : > src-tauri/bundle-resources/rules/geoip-cn.srs
+          : > src-tauri/bundle-resources/rules/geosite-category-ads-all.srs
+          : > src-tauri/bundle-resources/rules/geosite-netflix.srs
+          : > src-tauri/bundle-resources/rules/geosite-youtube.srs
+          : > src-tauri/bundle-resources/rules/geosite-disney.srs
+          : > src-tauri/bundle-resources/rules/geosite-openai.srs
+          : > src-tauri/bundle-resources/rules/geosite-anthropic.srs
+          : > src-tauri/bundle-resources/rules/geosite-google-gemini.srs
+          : > src-tauri/bundle-resources/rules/geosite-telegram.srs
+          : > src-tauri/bundle-resources/rules/geosite-apple.srs
+          : > src-tauri/bundle-resources/rules/geosite-microsoft.srs
+          : > src-tauri/bundle-resources/rules/geosite-category-games.srs
 
       - name: cargo test
         run: cargo test --workspace --all-targets

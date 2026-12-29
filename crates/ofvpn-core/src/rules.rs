@@ -103,11 +103,69 @@ pub struct Routing {
     pub rules: Vec<UserRule>,
     #[serde(default)]
     pub groups: Vec<PolicyGroup>,
+    /// Curated GEOSITE categories. Stored order is ignored; generation uses catalog order.
+    /// Absent on older settings, which keeps every category off.
+    #[serde(default)]
+    pub rule_sets: Vec<CuratedRuleSet>,
+}
+
+/// One bundled category the user can toggle without writing rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratedRuleSet {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    pub action: RuleAction,
+    /// Named policy group; only valid with Proxy.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Fixed catalog. files are bundled local .srs names under the rules directory.
+pub struct CuratedDef {
+    pub id: &'static str,
+    pub files: &'static [&'static str],
+}
+
+pub const CURATED: &[CuratedDef] = &[
+    CuratedDef { id: "ads", files: &["geosite-category-ads-all.srs"] },
+    CuratedDef { id: "netflix", files: &["geosite-netflix.srs"] },
+    CuratedDef { id: "youtube", files: &["geosite-youtube.srs"] },
+    CuratedDef { id: "disney", files: &["geosite-disney.srs"] },
+    CuratedDef { id: "ai", files: &["geosite-openai.srs", "geosite-anthropic.srs", "geosite-google-gemini.srs"] },
+    CuratedDef { id: "telegram", files: &["geosite-telegram.srs"] },
+    CuratedDef { id: "apple", files: &["geosite-apple.srs"] },
+    CuratedDef { id: "microsoft", files: &["geosite-microsoft.srs"] },
+    CuratedDef { id: "games", files: &["geosite-category-games.srs"] },
+];
+
+pub fn curated_def(id: &str) -> Option<&'static CuratedDef> {
+    CURATED.iter().find(|d| d.id == id)
+}
+
+/// Map a Clash GEOSITE name to a curated category, or cn for the existing 国内直连 switch.
+pub fn clash_geosite_category(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n.split('@').next().unwrap_or(&n);
+    Some(match n {
+        "category-ads-all" | "category-ads" => "ads",
+        "netflix" => "netflix",
+        "youtube" => "youtube",
+        "disney" => "disney",
+        "openai" | "anthropic" | "google-gemini" | "category-ai-!cn" | "category-ai" => "ai",
+        "telegram" => "telegram",
+        "apple" => "apple",
+        "microsoft" => "microsoft",
+        "category-games" | "category-games-!cn" => "games",
+        "cn" => "cn",
+        _ => return None,
+    })
 }
 
 impl Default for Routing {
     fn default() -> Self {
-        Routing { cn_direct: true, rules: Vec::new(), groups: Vec::new() }
+        Routing { cn_direct: true, rules: Vec::new(), groups: Vec::new(), rule_sets: Vec::new() }
     }
 }
 
@@ -559,7 +617,100 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
         }
         out.push(n);
     }
-    Ok(Routing { cn_direct: routing.cn_direct, rules: out, groups })
+    let mut rule_sets = Vec::with_capacity(routing.rule_sets.len());
+    for (i, c) in routing.rule_sets.iter().enumerate() {
+        let id = c.id.trim().to_ascii_lowercase();
+        if curated_def(&id).is_none() {
+            return Err(format!("第 {} 个分类规则集：未知分类", i + 1));
+        }
+        if rule_sets.iter().any(|x: &CuratedRuleSet| x.id == id) {
+            return Err(format!("第 {} 个分类规则集：分类重复", i + 1));
+        }
+        let group = c.group.as_ref().map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        if let Some(gid) = &group {
+            if c.action != RuleAction::Proxy {
+                return Err(format!("分类规则集 {id}：只有「走代理」可以选择策略组"));
+            }
+            if !groups.iter().any(|g| &g.id == gid) {
+                return Err(format!("分类规则集 {id}：策略组不存在"));
+            }
+        }
+        rule_sets.push(CuratedRuleSet { id, enabled: c.enabled, action: c.action, group });
+    }
+    Ok(Routing { cn_direct: routing.cn_direct, rules: out, groups, rule_sets })
+}
+
+fn curated_tags(def: &CuratedDef) -> Vec<String> {
+    def.files.iter().map(|f| f.trim_end_matches(".srs").to_string()).collect()
+}
+
+/// Enabled curated categories in catalog order, placed after user rules and before 国内直连.
+pub fn curated_route_rules(sets: &[CuratedRuleSet], proxy_out: &str, direct_out: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for def in CURATED {
+        let Some(c) = sets.iter().find(|c| c.enabled && c.id == def.id) else { continue };
+        let tags = curated_tags(def);
+        let mut o = serde_json::Map::new();
+        o.insert("rule_set".into(), json!(tags));
+        match c.action {
+            RuleAction::Direct => {
+                o.insert("outbound".into(), json!(direct_out));
+            }
+            RuleAction::Proxy => {
+                let target = c.group.as_ref().map(|g| format!("group-{g}")).unwrap_or_else(|| proxy_out.to_string());
+                o.insert("outbound".into(), json!(target));
+            }
+            RuleAction::Reject => {
+                o.insert("action".into(), json!("reject"));
+            }
+        }
+        out.push(Value::Object(o));
+    }
+    out
+}
+
+/// DNS mirror for curated categories. Direct categories are intentionally not sent to the CN
+/// resolver: the connection still goes direct, while the name is resolved through the tunnel.
+pub fn curated_dns_rules(
+    sets: &[CuratedRuleSet],
+    fakeip: &str,
+    remote_dns: &str,
+    real_ip: Option<&Value>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for def in CURATED {
+        let Some(c) = sets.iter().find(|c| c.enabled && c.id == def.id) else { continue };
+        let tags = curated_tags(def);
+        match c.action {
+            RuleAction::Direct => {}
+            RuleAction::Reject => out.push(json!({ "rule_set": tags, "action": "predefined", "rcode": "NXDOMAIN" })),
+            RuleAction::Proxy => {
+                if let Some(real_ip) = real_ip {
+                    out.push(json!({
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [{ "rule_set": tags }, real_ip],
+                        "action": "route",
+                        "server": remote_dns,
+                    }));
+                }
+                out.push(json!({ "rule_set": tags, "query_type": ["A", "AAAA"], "server": fakeip }));
+                out.push(json!({ "rule_set": tags, "server": remote_dns }));
+            }
+        }
+    }
+    out
+}
+
+/// Local rule-set files referenced by enabled curated categories.
+pub fn curated_rule_files(sets: &[CuratedRuleSet]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for def in CURATED {
+        if sets.iter().any(|c| c.enabled && c.id == def.id) {
+            out.extend(def.files.iter().copied());
+        }
+    }
+    out
 }
 
 fn matcher(r: &UserRule) -> (&'static str, Value) {
@@ -943,19 +1094,28 @@ mod tests {
         let mut a = rule(DomainSuffix, "a.example", Direct);
         let mut b = rule(DomainSuffix, "A.EXAMPLE", Proxy);
         b.id = "r2".into();
-        let r = Routing { cn_direct: true, rules: vec![a.clone(), b.clone()], groups: Vec::new() };
+        let r =
+            Routing { cn_direct: true, rules: vec![a.clone(), b.clone()], groups: Vec::new(), rule_sets: Vec::new() };
         assert!(validate(&r).unwrap_err().contains("第 2 条"));
         b.value = "b.example".into();
         b.id = "r1".into();
-        assert!(validate(&Routing { cn_direct: true, rules: vec![a.clone(), b.clone()], groups: Vec::new() })
-            .unwrap_err()
-            .contains("id"));
+        assert!(validate(&Routing {
+            cn_direct: true,
+            rules: vec![a.clone(), b.clone()],
+            groups: Vec::new(),
+            rule_sets: Vec::new()
+        })
+        .unwrap_err()
+        .contains("id"));
         a.id = "bad id!".into();
-        assert!(validate(&Routing { cn_direct: true, rules: vec![a], groups: Vec::new() }).is_err());
+        assert!(
+            validate(&Routing { cn_direct: true, rules: vec![a], groups: Vec::new(), rule_sets: Vec::new() }).is_err()
+        );
         let many = Routing {
             cn_direct: true,
             rules: vec![rule(Domain, "x.example", Proxy); MAX_RULES + 1],
             groups: Vec::new(),
+            rule_sets: Vec::new(),
         };
         assert!(validate(&many).is_err());
         // defaults: CN direct on, no rules
@@ -1082,7 +1242,7 @@ mod tests {
         };
         let mut r = rule(DomainSuffix, "anthropic.com", Proxy);
         r.group = Some("ai".into());
-        let routing = Routing { cn_direct: true, rules: vec![r.clone()], groups: vec![group] };
+        let routing = Routing { cn_direct: true, rules: vec![r.clone()], groups: vec![group], rule_sets: Vec::new() };
         let v = validate(&routing).unwrap();
         assert_eq!(v.groups[0].name, "AI 出口");
         let routes = route_rules(&v.rules, "proxy", "direct", "dns-cn");
@@ -1106,5 +1266,59 @@ mod tests {
         bad.groups[0].kind = GroupKind::Auto;
         bad.groups[0].manual_member = Some("RAKsmart Hy2".into());
         assert!(validate(&bad).is_err(), "auto groups pick by latency, a pin is meaningless");
+    }
+
+    #[test]
+    fn curated_categories_validate_and_compile_in_catalog_order() {
+        let set = |id: &str, action: RuleAction| CuratedRuleSet { id: id.into(), enabled: true, action, group: None };
+        let routing = Routing {
+            rule_sets: vec![
+                set("games", RuleAction::Direct),
+                set("ads", RuleAction::Reject),
+                set("ai", RuleAction::Proxy),
+            ],
+            ..Routing::default()
+        };
+        let v = validate(&routing).unwrap();
+        let routes = curated_route_rules(&v.rule_sets, "proxy", "direct");
+        assert_eq!(routes[0], json!({ "rule_set": ["geosite-category-ads-all"], "action": "reject" }));
+        assert_eq!(
+            routes[1],
+            json!({ "rule_set": ["geosite-openai", "geosite-anthropic", "geosite-google-gemini"], "outbound": "proxy" })
+        );
+        assert_eq!(routes[2], json!({ "rule_set": ["geosite-category-games"], "outbound": "direct" }));
+        let dns = curated_dns_rules(&v.rule_sets, "dns-fakeip", "dns-remote", None);
+        assert_eq!(
+            dns[0],
+            json!({ "rule_set": ["geosite-category-ads-all"], "action": "predefined", "rcode": "NXDOMAIN" })
+        );
+        assert!(dns.iter().all(|d| d["server"] != "dns-cn"), "direct categories must not use the CN resolver");
+        assert_eq!(
+            curated_rule_files(&v.rule_sets),
+            vec![
+                "geosite-category-ads-all.srs",
+                "geosite-openai.srs",
+                "geosite-anthropic.srs",
+                "geosite-google-gemini.srs",
+                "geosite-category-games.srs"
+            ]
+        );
+        let old: Routing = serde_json::from_str(r#"{"cnDirect":false,"rules":[]}"#).unwrap();
+        assert!(old.rule_sets.is_empty());
+        assert!(validate(&Routing { rule_sets: vec![set("unknown", Proxy)], ..Routing::default() }).is_err());
+        assert!(validate(&Routing { rule_sets: vec![set("ads", Proxy), set("ads", Direct)], ..Routing::default() })
+            .is_err());
+        let mut grouped = set("netflix", Direct);
+        grouped.group = Some("g".into());
+        assert!(validate(&Routing { rule_sets: vec![grouped], ..Routing::default() }).is_err());
+    }
+
+    #[test]
+    fn clash_geosite_names_map_to_curated_categories() {
+        assert_eq!(clash_geosite_category("NETFLIX"), Some("netflix"));
+        assert_eq!(clash_geosite_category("openai@cn"), Some("ai"));
+        assert_eq!(clash_geosite_category("category-ads-all"), Some("ads"));
+        assert_eq!(clash_geosite_category("cn"), Some("cn"));
+        assert_eq!(clash_geosite_category("google"), None);
     }
 }
