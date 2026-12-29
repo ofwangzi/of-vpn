@@ -6,7 +6,7 @@ import { MAX_RULES, normalizePolicyGroup, normalizeValue, parseImportedPolicyGro
 import { parseClashRulesPreview } from '../ui/subsModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
 import { isCurrentAsyncOperation } from './mockModel';
-import type { Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
+import type { CuratedId, Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -297,7 +297,7 @@ function mockPreview(text: string): Preview {
   if (/^https:\/\/\S+$/.test(s)) {
     out.format = '订阅地址'; tally(yamlTypes(SAMPLE_INPUT.yaml));
     const parsedRules = parseClashRulesPreview(SAMPLE_INPUT.yaml);
-    out.migratableRules = parsedRules.rules.length;
+    out.migratableRules = parsedRules.rules.length + parsedRules.geosite.length;
     out.skippedRuleTypes = parsedRules.skippedTypes;
     out.truncatedRules = parsedRules.truncated;
     out.ignored = ['分流规则']; out.suggestedName = '星河机场'; return out;
@@ -305,7 +305,7 @@ function mockPreview(text: string): Preview {
   if (/^\s*proxies:/m.test(s)) {
     out.format = 'Clash YAML'; tally(yamlTypes(s));
     const parsedRules = parseClashRulesPreview(s);
-    out.migratableRules = parsedRules.rules.length;
+    out.migratableRules = parsedRules.rules.length + parsedRules.geosite.length;
     out.skippedRuleTypes = parsedRules.skippedTypes;
     out.truncatedRules = parsedRules.truncated;
     if (/^\s*rules:/m.test(s)) out.ignored.push('分流规则');
@@ -473,7 +473,22 @@ export const api: Api = {
         added.push({ id: `clash-r-${Date.now()}-${++sourceSequence}`, kind: ir.kind, value: ir.value, action: ir.action, group, enabled: true, note: translate('rules.importedFromNote', { name: subName }) });
         migrated += 1;
       }
-      state.settings.routing = { ...state.settings.routing, rules: added };
+      const ruleSets = [...(state.settings.routing.ruleSets ?? [])];
+      let cnDirect = state.settings.routing.cnDirect;
+      for (const geo of parsed.geosite) {
+        if (geo.id === 'cn') {
+          if (geo.action === 'reject') { deduped += 1; continue; }
+          const want = geo.action === 'direct';
+          if (cnDirect === want) deduped += 1;
+          else { cnDirect = want; migrated += 1; }
+          continue;
+        }
+        if (ruleSets.some(c => c.id === geo.id)) { deduped += 1; continue; }
+        const group = geo.action === 'proxy' && geo.target ? (groupByName.get(geo.target.toLowerCase()) ?? null) : null;
+        ruleSets.push({ id: geo.id as CuratedId, enabled: true, action: geo.action, group });
+        migrated += 1;
+      }
+      state.settings.routing = { ...state.settings.routing, rules: added, ruleSets, cnDirect };
       pv.migratedRules = migrated;
       pv.dedupedRules = deduped;
       pv.truncatedRules = truncated;
@@ -701,6 +716,7 @@ export const api: Api = {
       p = { ...p, routing: {
         cnDirect: p.routing.cnDirect,
         groups: (p.routing.groups ?? []).map(normalizePolicyGroup),
+        ...(p.routing.ruleSets ? { ruleSets: p.routing.ruleSets.map(c => ({ ...c, group: c.action === 'proxy' ? (c.group ?? null) : null })) } : {}),
         rules: p.routing.rules.map(r => {
           const n = normalizeValue(r.kind, r.action, r.value);
           return { ...r, value: 'value' in n ? n.value : r.value, note: r.note.trim().slice(0, 100) };

@@ -105,7 +105,9 @@ export interface PolicyGroup {
 }
 export interface UserRule { id: string; kind: RuleKind; value: string; action: RuleAction; group?: string | null; enabled: boolean; note: string }
 /** cnDirect = system rule 国内直连 (off = global mode). */
-export interface Routing { cnDirect: boolean; rules: UserRule[]; groups?: PolicyGroup[] }
+export type CuratedId = 'ads' | 'netflix' | 'youtube' | 'disney' | 'ai' | 'telegram' | 'apple' | 'microsoft' | 'games';
+export interface CuratedRuleSet { id: CuratedId; enabled: boolean; action: RuleAction; group?: string | null }
+export interface Routing { cnDirect: boolean; rules: UserRule[]; groups?: PolicyGroup[]; ruleSets?: CuratedRuleSet[] }
 /** P0-2 takeover mode (settings.traffic). proxyPort: loopback mixed listener (127.0.0.1 only). */
 export type TrafficMode = 'tun' | 'proxy' | 'both';
 export interface SplitTunnelSettings {

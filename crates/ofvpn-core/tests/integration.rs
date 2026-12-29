@@ -730,7 +730,7 @@ fn user_rules_and_global_mode() {
         ofvpn_core::rules::UserRule { enabled: false, ..urule("f", Domain, "off.example", Direct) },
     ];
     let mut o = opts("1.14.4");
-    o.routing = Routing { cn_direct: true, rules: rules.clone(), groups: Vec::new() };
+    o.routing = Routing { cn_direct: true, rules: rules.clone(), groups: Vec::new(), rule_sets: Vec::new() };
     let g = generate(&r.nodes, &o).unwrap();
     let c = &g.config;
     assert_eq!(audit(c), Vec::<String>::new());
@@ -778,7 +778,12 @@ fn user_rules_and_global_mode() {
 
     // ISP exit: a 代理 rule follows the ISP exit like final does
     let mut o2 = opts("1.14.4");
-    o2.routing = Routing { cn_direct: true, rules: vec![urule("b", Domain, "x.example", Proxy)], groups: Vec::new() };
+    o2.routing = Routing {
+        cn_direct: true,
+        rules: vec![urule("b", Domain, "x.example", Proxy)],
+        groups: Vec::new(),
+        rule_sets: Vec::new(),
+    };
     o2.isp_exit = Some(IspExit {
         enabled: true,
         protocol: "socks".into(),

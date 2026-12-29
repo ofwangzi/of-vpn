@@ -18,6 +18,10 @@ fn serve(ctl: &mut Ctl, body: &str) {
     ctl.set_sub_fetcher(Arc::new(move |_, _| Ok(subscription::Fetched { body: body.clone(), userinfo: None })));
 }
 
+fn table_cn(ctl: &Ctl) -> bool {
+    routing(ctl).cn_direct
+}
+
 fn routing(ctl: &Ctl) -> Routing {
     let routing = ctl.lock().settings.routing.clone();
     assert_eq!(rules::validate(&routing).unwrap(), routing);
@@ -314,7 +318,7 @@ fn local_inline_import_skips_refresh_and_survives_backup_roundtrip() {
     let (ctl, _, _) = mk(&dir);
     let pv = ctl.import(CLASH_WITH_RULES, false, Some("local-file".into())).unwrap();
     assert_eq!(pv.ok, 2);
-    assert_eq!(pv.migratable_rules, 6);
+    assert_eq!(pv.migratable_rules, 7);
     assert_eq!(pv.migrated_rules, 0, "rule migration must stay off by default");
     assert!(routing(&ctl).rules.is_empty());
 
@@ -352,16 +356,17 @@ fn optional_clash_rule_migration_maps_targets_dedupes_and_caps() {
     .unwrap();
 
     let preview = ctl.preview(CLASH_WITH_RULES, false);
-    assert_eq!(preview.migratable_rules, 6);
+    assert_eq!(preview.migratable_rules, 7);
     assert_eq!(preview.truncated_rules, 0);
-    assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "GEOSITE" && *c == 1));
+    assert!(!preview.skipped_rule_types.iter().any(|(k, _)| k == "GEOSITE"));
     assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "GEOIP" && *c == 1));
     assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "RULE-SET" && *c == 1));
     assert!(preview.skipped_rule_types.iter().any(|(k, c)| k == "MATCH" && *c == 1));
 
     let res = ctl.import_with_options(CLASH_WITH_RULES, false, Some("airport".into()), true).unwrap();
     assert_eq!(res.migrated_rules, 5);
-    assert_eq!(res.deduped_rules, 1);
+    assert_eq!(res.deduped_rules, 2, "existing rule plus GEOSITE,cn which already matches 国内直连");
+    assert!(table_cn(&ctl));
     assert_eq!(res.truncated_rules, 0);
 
     let table = routing(&ctl);
@@ -394,7 +399,7 @@ fn optional_clash_rule_migration_maps_targets_dedupes_and_caps() {
     // Re-importing with rule migration enabled must dedupe all 6 rules cleanly.
     let res2 = ctl.import_with_options(CLASH_WITH_RULES, false, Some("airport-2".into()), true).unwrap();
     assert_eq!(res2.migrated_rules, 0);
-    assert_eq!(res2.deduped_rules, 6);
+    assert_eq!(res2.deduped_rules, 7);
     assert_eq!(routing(&ctl).rules.len(), 6);
 }
 

@@ -53,6 +53,17 @@ fi
 if [[ $want == rules || $want == all ]]; then
   require_entry geosite-cn.srs
   require_entry geoip-cn.srs
+  require_entry geosite-category-ads-all.srs
+  require_entry geosite-netflix.srs
+  require_entry geosite-youtube.srs
+  require_entry geosite-disney.srs
+  require_entry geosite-openai.srs
+  require_entry geosite-anthropic.srs
+  require_entry geosite-google-gemini.srs
+  require_entry geosite-telegram.srs
+  require_entry geosite-apple.srs
+  require_entry geosite-microsoft.srs
+  require_entry geosite-category-games.srs
 fi
 
 require_sha256() {

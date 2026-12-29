@@ -231,6 +231,7 @@ export function removePolicyGroupsForSource(routing: Routing, sourceId: string):
     ...routing,
     groups: groups.filter(g => !removed.has(g.id)),
     rules: routing.rules.filter(rule => !rule.group || !removed.has(rule.group)),
+    ...(routing.ruleSets ? { ruleSets: routing.ruleSets.filter(c => !c.group || !removed.has(c.group)) } : {}),
   };
 }
 
@@ -287,6 +288,17 @@ export function validateRouting(r: Routing): string | null {
     if (seen.some(s => s.id === x.id)) return en ? `Rule #${i + 1}: duplicate ID` : `第 ${i + 1} 条规则：id 重复`;
     if (seen.some(s => s.kind === x.kind && s.value.toLowerCase() === n.value.toLowerCase())) return en ? `Rule #${i + 1}: duplicates an earlier rule` : `第 ${i + 1} 条规则：和前面的规则重复`;
     seen.push({ ...x, value: n.value });
+  }
+  const known = new Set(['ads', 'netflix', 'youtube', 'disney', 'ai', 'telegram', 'apple', 'microsoft', 'games']);
+  const seenSets = new Set<string>();
+  for (const [i, c] of (r.ruleSets ?? []).entries()) {
+    if (!known.has(c.id)) return en ? 'Category #' + (i + 1) + ': unknown category' : '第 ' + (i + 1) + ' 个分类规则集：未知分类';
+    if (seenSets.has(c.id)) return en ? 'Category #' + (i + 1) + ': duplicate category' : '第 ' + (i + 1) + ' 个分类规则集：分类重复';
+    seenSets.add(c.id);
+    if (c.group) {
+      if (c.action !== 'proxy') return en ? 'Category ' + c.id + ': only Proxy can use a policy group' : '分类规则集 ' + c.id + '：只有「走代理」可以选择策略组';
+      if (!ids.has(c.group)) return en ? 'Category ' + c.id + ': policy group does not exist' : '分类规则集 ' + c.id + '：策略组不存在';
+    }
   }
   return null;
 }

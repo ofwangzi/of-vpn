@@ -1,6 +1,7 @@
 import { useRef, useState, type ReactNode, type RefObject } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
-import type { RuleAction, RuleKind, Routing, UserRule } from '../backend';
+import type { CuratedId, CuratedRuleSet, RuleAction, RuleKind, Routing, UserRule } from '../backend';
+import type { DictKey } from '../i18n/zh-CN';
 import { useApp } from '../store';
 import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { StyleSwitch } from '../ui/fluent';
@@ -115,6 +116,65 @@ function FixedExitEntry({ enabled, exit, onOpen }: { enabled: boolean; exit: str
   );
 }
 
+
+const CURATED: { id: CuratedId; label: DictKey; hint?: DictKey; action: RuleAction }[] = [
+  { id: 'ads', label: 'rules.curated.ads', hint: 'rules.curated.adsHint', action: 'reject' },
+  { id: 'netflix', label: 'rules.curated.netflix', action: 'proxy' },
+  { id: 'youtube', label: 'rules.curated.youtube', action: 'proxy' },
+  { id: 'disney', label: 'rules.curated.disney', action: 'proxy' },
+  { id: 'ai', label: 'rules.curated.ai', hint: 'rules.curated.aiHint', action: 'proxy' },
+  { id: 'telegram', label: 'rules.curated.telegram', action: 'proxy' },
+  { id: 'apple', label: 'rules.curated.apple', action: 'proxy' },
+  { id: 'microsoft', label: 'rules.curated.microsoft', action: 'proxy' },
+  { id: 'games', label: 'rules.curated.games', action: 'proxy' },
+];
+
+function CuratedPanel({ routing, commit, saving }: { routing: Routing; commit: (next: Routing) => Promise<boolean>; saving: boolean }) {
+  const { tr, locale, t, rCtrl } = useApp();
+  const groups = routing.groups ?? [];
+  const sel = { size: 'sm' as const, radius: rCtrl, glideDuration: 180, popDuration: 160, accentColor: t.accent, surfaceColor: t.elevated, highlightColor: t.track, textColor: t.text };
+  const stored = routing.ruleSets ?? [];
+  const actionLabel = localizedActionLabel(locale);
+  const update = (id: CuratedId, patch: Partial<CuratedRuleSet>) => {
+    const def = CURATED.find(c => c.id === id)!;
+    const prev = stored.find(c => c.id === id) ?? { id, enabled: false, action: def.action, group: null };
+    const next = { ...prev, ...patch };
+    const ruleSets = stored.some(c => c.id === id) ? stored.map(c => (c.id === id ? next : c)) : [...stored, next];
+    return commit({ ...routing, ruleSets });
+  };
+  return (
+    <Panel title={tr('rules.curatedTitle')}>
+      <div className="flex flex-col" data-testid="curated-rules">
+        <p className="pb-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('rules.curatedHint')}</p>
+        {CURATED.map(def => {
+          const cur = stored.find(c => c.id === def.id);
+          const enabled = cur?.enabled ?? false;
+          const action = cur?.action ?? def.action;
+          const group = cur?.group ?? null;
+          const name = tr(def.label);
+          return (
+            <div key={def.id} data-testid={'curated-' + def.id} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2 border-t border-[var(--line)] py-2">
+              <span className="flex min-w-0 flex-col">
+                <span className={'text-[length:var(--fs-body)] ' + (enabled ? '' : 'text-[var(--muted)]')}>{name}</span>
+                {def.hint && <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr(def.hint)}</span>}
+              </span>
+              <GlideSelect {...sel} value={group ? 'group:' + group : action} disabled={saving}
+                onChange={v => {
+                  const g = v.startsWith('group:') ? v.slice(6) : null;
+                  void update(def.id, { group: g, action: g ? 'proxy' : (v as RuleAction) });
+                }}
+                menuWidth={180} ariaLabel={tr('rules.curatedAction', { name })}
+                options={[...ACTIONS.map(a => ({ value: a, label: actionLabel[a] })), ...groups.map(g => ({ value: 'group:' + g.id, label: g.name }))]} />
+              <StyleSwitch checked={enabled} onChange={v => void update(def.id, { enabled: v })} label={tr('rules.curatedEnable', { name })} />
+            </div>
+          );
+        })}
+        <p className="pt-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('rules.curatedBundled')}</p>
+      </div>
+    </Panel>
+  );
+}
+
 export default function Rules({ embedded = false }: { embedded?: boolean } = {}) {
   const { routing, saveRouting, setPage, isp, ispCfg, askConfirm, toast, locale, tr } = useApp();
   const { tier } = useViewport();
@@ -207,6 +267,8 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
               </ol>
             </div>
           </Panel>
+
+          <CuratedPanel routing={routing} commit={commit} saving={saving} />
 
           <Panel title={tr('rules.defaultTitle')}>
             <Row label={tr('rules.cnDirect')} hint={routing.cnDirect ? tr('rules.cnDirectOn') : tr('rules.cnDirectOff', { out })}>

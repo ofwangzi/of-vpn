@@ -138,7 +138,7 @@ export default function GroupsPanel() {
   };
   const remove = async (g: PolicyGroup) => {
     if (saving) return;
-    if (routing.rules.some(r => r.group === g.id)) {
+    if (routing.rules.some(r => r.group === g.id) || (routing.ruleSets ?? []).some(c => c.group === g.id)) {
       toast({ title: tr('groups.inUseTitle'), description: tr('groups.inUseDesc'), tone: 'warn' });
       return;
     }

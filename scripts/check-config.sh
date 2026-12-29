@@ -35,7 +35,7 @@ for p in clients:
     config = json.loads(p.read_text(encoding="utf-8"))
     for rule in config.get("route", {}).get("rule_set", []):
         filename = re.split(r"[\\/]", rule["path"])[-1]
-        if filename not in ("geosite-cn.srs", "geoip-cn.srs"):
+        if filename not in ("geosite-cn.srs", "geoip-cn.srs", "geosite-category-ads-all.srs", "geosite-netflix.srs", "geosite-youtube.srs", "geosite-disney.srs", "geosite-openai.srs", "geosite-anthropic.srs", "geosite-google-gemini.srs", "geosite-telegram.srs", "geosite-apple.srs", "geosite-microsoft.srs", "geosite-category-games.srs"):
             sys.exit(f"unexpected rule-set fixture in {p.name}")
         rule["path"] = str(rules / filename)
     p.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")

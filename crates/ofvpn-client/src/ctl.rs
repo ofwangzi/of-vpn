@@ -894,7 +894,7 @@ fn build_preview(fmt: Option<Format>, r: &ParseReport, is_url: bool) -> Preview 
         skipped: r.skipped.clone(),
         insecure: r.nodes.iter().filter(|n| n.is_insecure()).count(),
         ignored,
-        migratable_rules: r.rules.len(),
+        migratable_rules: r.rules.len() + r.geosite_categories.len(),
         skipped_rule_types: r.skipped_rules.clone(),
         truncated_rules: r.truncated_rules,
         migrated_rules: 0,
@@ -1967,6 +1967,7 @@ impl Ctl {
         }
         let mut preview = build_preview(Some(fmt), &r, is_url);
         let imported_rules = if migrate_rules { std::mem::take(&mut r.rules) } else { Vec::new() };
+        let imported_geosite = if migrate_rules { std::mem::take(&mut r.geosite_categories) } else { Vec::new() };
         if is_url {
             self.secrets.small.set(&key_url(&id), &Secret::new(t.clone())).map_err(|e| ue(&e.to_string()))?;
         }
@@ -2009,7 +2010,7 @@ impl Ctl {
             let mut g = self.lock();
             g.settings.upsert_source(meta);
             g.install_subscription(&id, r);
-            if migrate_rules && !imported_rules.is_empty() {
+            if migrate_rules && (!imported_rules.is_empty() || !imported_geosite.is_empty()) {
                 let mut exact_groups: HashMap<String, String> = HashMap::new();
                 let mut lower_groups: HashMap<String, String> = HashMap::new();
                 for grp in &g.settings.routing.groups {
@@ -2087,6 +2088,44 @@ impl Ctl {
                         candidate_routing.rules.push(norm);
                         migrated += 1;
                     }
+                }
+                for geo in imported_geosite {
+                    if geo.id == "cn" {
+                        let want = match geo.action {
+                            ofvpn_core::rules::RuleAction::Direct => true,
+                            ofvpn_core::rules::RuleAction::Proxy => false,
+                            ofvpn_core::rules::RuleAction::Reject => {
+                                deduped += 1;
+                                continue;
+                            }
+                        };
+                        if candidate_routing.cn_direct == want {
+                            deduped += 1;
+                        } else {
+                            candidate_routing.cn_direct = want;
+                            migrated += 1;
+                        }
+                        continue;
+                    }
+                    if candidate_routing.rule_sets.iter().any(|c| c.id == geo.id) {
+                        // Keep a category the user already configured.
+                        deduped += 1;
+                        continue;
+                    }
+                    let group = if geo.action == ofvpn_core::rules::RuleAction::Proxy {
+                        geo.target.as_deref().and_then(|target| {
+                            exact_groups.get(target).or_else(|| lower_groups.get(&target.to_ascii_lowercase())).cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    candidate_routing.rule_sets.push(ofvpn_core::rules::CuratedRuleSet {
+                        id: geo.id,
+                        enabled: true,
+                        action: geo.action,
+                        group,
+                    });
+                    migrated += 1;
                 }
                 if let Ok(validated) = ofvpn_core::rules::validate(&candidate_routing) {
                     g.settings.routing = validated;

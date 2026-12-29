@@ -185,6 +185,14 @@ fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> Ha
             }
         }
     }
+    for set in &mut routing.rule_sets {
+        if let Some(&strict) = set.group.as_ref().and_then(|gid| removed.get(gid)) {
+            set.group = None;
+            if strict {
+                set.action = RuleAction::Reject;
+            }
+        }
+    }
     removed
 }
 

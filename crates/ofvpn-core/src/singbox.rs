@@ -392,7 +392,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         if available.is_empty() {
             let mut targets =
                 routing.rules.iter_mut().filter(|r| r.enabled && r.group.as_ref() == Some(&g.id)).peekable();
-            if entry_group == Some(&g.id) || (!g.fail_closed && targets.peek().is_some()) {
+            let curated_hit = routing.rule_sets.iter().any(|c| c.enabled && c.group.as_ref() == Some(&g.id));
+            if entry_group == Some(&g.id) || (!g.fail_closed && (targets.peek().is_some() || curated_hit)) {
                 return Err(Error::Invalid(format!("policy group {} has no available member", g.id)));
             }
             // Use the normal reject compiler for both IP passes and the DNS mirror.
@@ -400,6 +401,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             for rule in targets {
                 rule.action = rules::RuleAction::Reject;
                 rule.group = None;
+                blocked = true;
+            }
+            for c in routing.rule_sets.iter_mut().filter(|c| c.enabled && c.group.as_ref() == Some(&g.id)) {
+                c.action = rules::RuleAction::Reject;
+                c.group = None;
                 blocked = true;
             }
             if blocked {
@@ -555,6 +561,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     route_rules.push(json!({ "domain_suffix": rules::PUBLIC_DOH_HOSTS, "outbound": TAG_PROXY }));
     // User rules, then the switchable system rule 国内直连. Off = global mode; final never changes.
     route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_CN));
+    // Curated categories sit after the user's own rules and before 国内直连, so a specific
+    // user rule still wins and a category can override the CN split.
+    route_rules.extend(rules::curated_route_rules(&routing.rule_sets, final_out, TAG_DIRECT));
     if let Some(split) = &split {
         route_rules.push(split.data_rule());
     }
@@ -590,6 +599,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         dns_rules.extend([split_dns, private_names]);
     }
     dns_rules.extend(user_dns);
+    dns_rules.extend(rules::curated_dns_rules(&routing.rule_sets, fakeip_server, DNS_REMOTE, real_ip.as_ref()));
     if routing.cn_direct {
         dns_rules.push(json!({ "rule_set": ["geosite-cn"], "server": DNS_CN }));
     }
@@ -600,14 +610,20 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         }
         dns_rules.push(json!({ "query_type": ["A", "AAAA"], "server": DNS_FAKEIP }));
     }
-    let rule_sets = if routing.cn_direct {
-        json!([
-            { "type": "local", "tag": "geosite-cn", "format": "binary", "path": rule_path("geosite-cn.srs") },
-            { "type": "local", "tag": "geoip-cn", "format": "binary", "path": rule_path("geoip-cn.srs") }
-        ])
-    } else {
-        json!([])
-    };
+    let mut rule_sets = Vec::new();
+    if routing.cn_direct {
+        rule_sets.push(
+            json!({ "type": "local", "tag": "geosite-cn", "format": "binary", "path": rule_path("geosite-cn.srs") }),
+        );
+        rule_sets
+            .push(json!({ "type": "local", "tag": "geoip-cn", "format": "binary", "path": rule_path("geoip-cn.srs") }));
+    }
+    // Bundled, hash-pinned local files. No remote download, so first run works offline.
+    for file in rules::curated_rule_files(&routing.rule_sets) {
+        let tag = file.trim_end_matches(".srs");
+        rule_sets.push(json!({ "type": "local", "tag": tag, "format": "binary", "path": rule_path(file) }));
+    }
+    let rule_sets = Value::Array(rule_sets);
     let mut experimental = Map::new();
     experimental.insert(
         "clash_api".into(),
@@ -1349,5 +1365,44 @@ mod tests {
         assert_eq!(hu_ob["transport"]["path"], "/up");
         assert_eq!(hu_ob["transport"]["host"], "hu.example.test");
         assert_references(&generated.config);
+    }
+
+    #[test]
+    fn curated_rule_sets_are_bundled_local_files_between_user_rules_and_cn_split() {
+        let mut opts = options();
+        opts.routing.cn_direct = false;
+        opts.routing.rule_sets = vec![
+            rules::CuratedRuleSet { id: "ads".into(), enabled: true, action: rules::RuleAction::Reject, group: None },
+            rules::CuratedRuleSet {
+                id: "netflix".into(),
+                enabled: true,
+                action: rules::RuleAction::Proxy,
+                group: None,
+            },
+            rules::CuratedRuleSet {
+                id: "apple".into(),
+                enabled: false,
+                action: rules::RuleAction::Direct,
+                group: None,
+            },
+        ];
+        let generated = generate(&[node("demo-node")], &opts).unwrap();
+        let sets = generated.config["route"]["rule_set"].as_array().unwrap();
+        let tags: Vec<&str> = sets.iter().map(|s| s["tag"].as_str().unwrap()).collect();
+        assert_eq!(tags, vec!["geosite-category-ads-all", "geosite-netflix"]);
+        assert!(sets.iter().all(|s| s["type"] == "local"));
+        let route = generated.config["route"]["rules"].as_array().unwrap();
+        let ads = route.iter().position(|r| r["rule_set"] == json!(["geosite-category-ads-all"])).unwrap();
+        let netflix = route.iter().position(|r| r["rule_set"] == json!(["geosite-netflix"])).unwrap();
+        assert!(ads < netflix);
+        assert_eq!(route[ads]["action"], "reject");
+        assert_eq!(route[netflix]["outbound"], "proxy");
+        if let Ok(dir) = std::env::var("OFVPN_DUMP_DIR") {
+            std::fs::write(
+                std::path::Path::new(&dir).join("core-curated.json"),
+                serde_json::to_vec_pretty(&generated.config).unwrap(),
+            )
+            .unwrap();
+        }
     }
 }
