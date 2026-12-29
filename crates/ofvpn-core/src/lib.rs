@@ -41,6 +41,7 @@ pub mod traffic;
 pub mod upload;
 pub mod user_error;
 pub mod version;
+pub mod wireguard;
 
 pub use error::{Error, Result};
 pub use node::{Insecure, Node, NodeKind, Transport, VlessSecurity};

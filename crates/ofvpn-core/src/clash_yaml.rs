@@ -105,6 +105,13 @@ fn tls(p: &Value, sni_key: &str) -> Tls {
 pub fn parse_proxy(p: &Value) -> Result<Node> {
     let ty = s(p, "type").ok_or_else(|| Error::Parse("proxy without type".into()))?.to_ascii_lowercase();
     let name = s(p, "name").unwrap_or_default();
+    if ty == "wireguard" || ty == "wg" {
+        // WireGuard may carry server/port only inside `peers:`.
+        if s(p, "plugin").is_some() {
+            return Err(Error::Unsupported("wireguard plugin".into()));
+        }
+        return crate::wireguard::parse_clash(p);
+    }
     let server =
         crate::node::parse_server(&s(p, "server").ok_or_else(|| Error::Parse("proxy without server".into()))?)?;
     let port = crate::node::parse_port(&s(p, "port").ok_or_else(|| Error::Parse("proxy without port".into()))?)?;

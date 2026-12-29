@@ -88,6 +88,8 @@ impl<'a> OutboundGraph<'a> {
                 .as_array()
                 .into_iter()
                 .flatten()
+                // WireGuard nodes are sing-box endpoints; their tags are referenced like outbounds.
+                .chain(config["endpoints"].as_array().into_iter().flatten())
                 .filter_map(|o| o["tag"].as_str().map(|tag| (tag, o)))
                 .collect(),
         }
@@ -117,6 +119,7 @@ impl<'a> OutboundGraph<'a> {
             } else {
                 matches!(ty, "vless" | "hysteria2" | "vmess" | "trojan" | "shadowsocks" | "tuic" | "anytls")
                     || (matches!(ty, "socks" | "http") && o["detour"].is_string())
+                    || (ty == "wireguard" && o.get("peers").is_some())
             };
             members_ok
                 && match o.get("detour") {

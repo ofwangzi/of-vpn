@@ -247,6 +247,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     }
     let mut warnings = Vec::new();
     let mut outbounds = Vec::new();
+    let mut endpoints: Vec<Value> = Vec::new();
     let mut tags = Vec::new();
     let mut auto_tags = Vec::new();
     let mut insecure_tags = HashSet::new();
@@ -293,7 +294,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         }
         // 链式订阅出口节点：单独构建为 `isp-exit`，严禁同时进入前置入口集合以杜绝 detour 环路。
         if exit_node_want.is_some_and(|want| want == n.name) {
-            match node_outbound(n, opts) {
+            match node_outbound_or_endpoint(n, opts) {
                 Ok(ob) => exit_node_ob = Some(ob),
                 Err(e) => return Err(Error::Invalid(format!("exit node '{}' unusable: {e}", n.name))),
             }
@@ -313,7 +314,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 continue;
             }
         }
-        match node_outbound(n, opts) {
+        match node_outbound_or_endpoint(n, opts) {
             Ok(ob) => {
                 tags.push(n.name.clone());
                 if n.is_insecure() {
@@ -321,7 +322,11 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 } else if n.is_own() || opts.auto_sources.contains(&n.source) {
                     auto_tags.push(n.name.clone());
                 }
-                outbounds.push(ob);
+                if is_wireguard_entry(&ob) {
+                    endpoints.push(ob);
+                } else {
+                    outbounds.push(ob);
+                }
             }
             Err(e) => warnings.push(format!("node '{}': skipped: {e}", n.name)),
         }
@@ -459,11 +464,19 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 exit_node_ob.ok_or_else(|| Error::Invalid("selected exit node is not available".into()))?;
             node_ob["tag"] = json!(TAG_ISP);
             node_ob["detour"] = json!(detour_target);
-            node_ob
+            if is_wireguard_entry(&node_ob) {
+                // A WireGuard exit is an endpoint; traffic reaches it through `final`.
+                endpoints.push(node_ob);
+                json!(null)
+            } else {
+                node_ob
+            }
         } else {
             isp_outbound(isp, &detour_target)?
         };
-        outbounds.push(ob);
+        if !ob.is_null() {
+            outbounds.push(ob);
+        }
         final_out = TAG_ISP;
     }
 
@@ -688,7 +701,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         dns_servers.push(fake);
     }
 
-    let config = json!({
+    let mut config = json!({
         "log": { "level": opts.log_level, "timestamp": true },
         "dns": {
             "servers": dns_servers,
@@ -708,6 +721,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         },
         "experimental": experimental,
     });
+    if !endpoints.is_empty() {
+        config["endpoints"] = json!(endpoints);
+    }
     Ok(Generated { config, node_tags: tags, group_members, warnings })
 }
 
@@ -891,6 +907,78 @@ fn transport_json(ob: &mut Value, t: &Transport, pinned_host: Option<&str>) {
     }
 }
 
+fn is_wireguard_entry(v: &Value) -> bool {
+    v["type"] == "wireguard" && v.get("peers").is_some()
+}
+
+/// Node outbound, or the WireGuard endpoint entry (sing-box 1.14 has no WireGuard outbound).
+fn node_outbound_or_endpoint(n: &Node, opts: &GenOptions) -> Result<Value> {
+    if matches!(&n.kind, NodeKind::Wireguard { .. }) {
+        return wireguard_endpoint(n, opts);
+    }
+    node_outbound(n, opts)
+}
+
+fn pinned_peer_address(server: &str, opts: &GenOptions) -> Result<String> {
+    if server.parse::<IpAddr>().is_ok() {
+        return Ok(server.to_string());
+    }
+    opts.pinned_ips
+        .get(&server.to_ascii_lowercase())
+        .map(|ip| ip.to_string())
+        .ok_or_else(|| Error::Unsupported(UNPINNED.into()))
+}
+
+fn wireguard_endpoint(n: &Node, opts: &GenOptions) -> Result<Value> {
+    let NodeKind::Wireguard { private_key, local_address, mtu, peers } = &n.kind else {
+        return Err(Error::Invalid("not a wireguard node".into()));
+    };
+    if peers.is_empty() {
+        return Err(Error::Invalid("wireguard node has no peer".into()));
+    }
+    if local_address.is_empty() {
+        return Err(Error::Invalid("wireguard node has no local address".into()));
+    }
+    let mut peer_json = Vec::with_capacity(peers.len());
+    for p in peers {
+        if p.port == 0 {
+            return Err(Error::Invalid("node requires a nonzero port".into()));
+        }
+        let allowed: Vec<String> = if p.allowed_ips.is_empty() {
+            crate::wireguard::DEFAULT_ALLOWED_IPS.iter().map(|s| s.to_string()).collect()
+        } else {
+            p.allowed_ips.clone()
+        };
+        let mut pj = json!({
+            "address": pinned_peer_address(&p.server, opts)?,
+            "port": p.port,
+            "public_key": p.public_key,
+            "allowed_ips": allowed,
+        });
+        if let Some(psk) = p.pre_shared_key.as_deref().filter(|k| !k.is_empty()) {
+            pj["pre_shared_key"] = json!(psk);
+        }
+        if let Some(r) = p.reserved {
+            pj["reserved"] = json!(r);
+        }
+        if let Some(k) = p.persistent_keepalive {
+            pj["persistent_keepalive_interval"] = json!(k);
+        }
+        peer_json.push(pj);
+    }
+    let mut ep = json!({
+        "type": "wireguard",
+        "tag": n.name,
+        "address": local_address,
+        "private_key": private_key,
+        "peers": peer_json,
+    });
+    if let Some(m) = mtu {
+        ep["mtu"] = json!(m);
+    }
+    Ok(ep)
+}
+
 fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
     if n.port == 0 && !matches!(&n.kind, NodeKind::Hysteria2 { server_ports, .. } if !server_ports.is_empty()) {
         return Err(Error::Invalid("node requires a nonzero port".into()));
@@ -1058,6 +1146,8 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             }
             Ok(ob)
         }
+        // WireGuard is emitted as an endpoint (see `wireguard_endpoint`).
+        NodeKind::Wireguard { .. } => wireguard_endpoint(n, opts),
     }
 }
 
@@ -1102,8 +1192,9 @@ mod tests {
 
     fn assert_references(config: &Value) {
         let outbounds = config["outbounds"].as_array().unwrap();
-        let tags: HashSet<_> = outbounds.iter().map(|ob| ob["tag"].as_str().unwrap()).collect();
-        assert_eq!(tags.len(), outbounds.len());
+        let endpoints: &[Value] = config["endpoints"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let tags: HashSet<_> = outbounds.iter().chain(endpoints).map(|ob| ob["tag"].as_str().unwrap()).collect();
+        assert_eq!(tags.len(), outbounds.len() + endpoints.len());
         assert!(tags.contains(config["route"]["final"].as_str().unwrap()));
         for ob in outbounds {
             if let Some(members) = ob["outbounds"].as_array() {
@@ -1142,6 +1233,82 @@ mod tests {
                 assert!(dns.contains(server), "{rule}");
             }
         }
+    }
+
+    fn wg_node(name: &str, server: &str) -> Node {
+        Node {
+            name: name.into(),
+            server: server.into(),
+            port: 51820,
+            kind: NodeKind::Wireguard {
+                private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                local_address: vec!["10.0.0.2/32".into(), "fd00::2/128".into()],
+                mtu: Some(1408),
+                peers: vec![crate::wireguard::WireguardPeer {
+                    server: server.into(),
+                    port: 51820,
+                    public_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into(),
+                    pre_shared_key: None,
+                    allowed_ips: vec![],
+                    reserved: Some([1, 2, 3]),
+                    persistent_keepalive: Some(25),
+                }],
+            },
+            source: "manual".into(),
+        }
+    }
+
+    #[test]
+    fn wireguard_nodes_become_endpoints_and_join_selectors() {
+        let g = generate(&[node("demo-node"), wg_node("wg-node", "wg.example.test")], &options()).unwrap();
+        assert!(g.config.get("endpoints").is_none(), "unpinned hostname peer is left out");
+        assert!(g.warnings.iter().any(|w| w.contains("wg-node") && w.contains("not resolved")), "{:?}", g.warnings);
+
+        let mut opts = options();
+        opts.pinned_ips.insert("wg.example.test".into(), "203.0.113.9".parse().unwrap());
+        let g = generate(
+            &[node("demo-node"), wg_node("wg-node", "wg.example.test"), wg_node("wg-ip", "198.51.100.4")],
+            &opts,
+        )
+        .unwrap();
+        assert_references(&g.config);
+        assert_eq!(g.node_tags, ["demo-node", "wg-node", "wg-ip"]);
+        let eps = g.config["endpoints"].as_array().unwrap();
+        assert_eq!(eps.len(), 2);
+        let ep = &eps[0];
+        assert_eq!(ep["type"], "wireguard");
+        assert_eq!(ep["tag"], "wg-node");
+        assert_eq!(ep["mtu"], 1408);
+        assert_eq!(ep["peers"][0]["address"], "203.0.113.9", "hostname peer uses the pinned IP");
+        assert_eq!(ep["peers"][0]["reserved"], json!([1, 2, 3]));
+        assert_eq!(ep["peers"][0]["persistent_keepalive_interval"], 25);
+        assert_eq!(ep["peers"][0]["allowed_ips"], json!(["0.0.0.0/0", "::/0"]));
+        assert_eq!(eps[1]["peers"][0]["address"], "198.51.100.4");
+        assert!(g.config["outbounds"].as_array().unwrap().iter().all(|o| o["type"] != "wireguard"));
+        let proxy = g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == TAG_PROXY).unwrap();
+        assert!(proxy["outbounds"].as_array().unwrap().iter().any(|m| m == "wg-ip"));
+        let plain = generate(&[node("demo-node")], &options()).unwrap();
+        assert!(plain.config.get("endpoints").is_none());
+    }
+
+    #[test]
+    fn wireguard_exit_node_is_an_endpoint_tagged_isp_exit() {
+        let mut opts = options();
+        opts.isp_exit = Some(IspExit {
+            enabled: true,
+            exit_kind: "node".into(),
+            exit_node: Some("wg-exit".into()),
+            scope: "all".into(),
+            ..IspExit::default()
+        });
+        let g = generate(&[node("demo-node"), wg_node("wg-exit", "198.51.100.5")], &opts).unwrap();
+        assert_references(&g.config);
+        assert_eq!(g.config["route"]["final"], TAG_ISP);
+        let ep = &g.config["endpoints"][0];
+        assert_eq!(ep["tag"], TAG_ISP);
+        assert_eq!(ep["detour"], TAG_PROXY);
+        assert!(g.config["outbounds"].as_array().unwrap().iter().all(|o| o["tag"] != TAG_ISP));
+        assert_eq!(g.node_tags, ["demo-node"]);
     }
 
     #[test]

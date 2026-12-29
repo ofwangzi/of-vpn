@@ -284,6 +284,46 @@ pub fn validate_node(n: &Node) -> Result<(), String> {
             }
             tls_ok(tls)?;
         }
+        NodeKind::Wireguard { private_key, local_address, mtu, peers } => {
+            use ofvpn_core::wireguard as wg;
+            wg::normalize_key(private_key, "private key")
+                .map_err(|_| bad("WireGuard 私钥无效（需为 32 字节 Base64）"))?;
+            if local_address.is_empty() || local_address.len() > 8 {
+                return Err(bad("WireGuard 本地地址不能为空"));
+            }
+            for a in local_address {
+                wg::normalize_address(a).map_err(|_| bad("WireGuard 本地地址无效"))?;
+            }
+            if mtu.is_some_and(|m| !(576..=65535).contains(&m)) {
+                return Err(bad("WireGuard MTU 需为 576–65535"));
+            }
+            if peers.is_empty() || peers.len() > 16 {
+                return Err(bad("WireGuard 至少需要一个对端"));
+            }
+            for pr in peers {
+                if !host_ok(pr.server.trim()) {
+                    return Err(bad("服务器地址无效"));
+                }
+                if pr.port == 0 {
+                    return Err(bad("端口需为 1–65535"));
+                }
+                wg::normalize_key(&pr.public_key, "public key")
+                    .map_err(|_| bad("WireGuard 对端公钥无效（需为 32 字节 Base64）"))?;
+                if let Some(k) = pr.pre_shared_key.as_deref().filter(|k| !k.trim().is_empty()) {
+                    wg::normalize_key(k, "pre-shared key")
+                        .map_err(|_| bad("WireGuard 预共享密钥无效（需为 32 字节 Base64）"))?;
+                }
+                if pr.allowed_ips.len() > 64 {
+                    return Err(bad("WireGuard AllowedIPs 无效"));
+                }
+                for a in &pr.allowed_ips {
+                    wg::normalize_cidr(a).map_err(|_| bad("WireGuard AllowedIPs 无效"))?;
+                }
+                if pr.persistent_keepalive == Some(0) {
+                    return Err(bad("WireGuard 保活间隔无效"));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -369,6 +409,44 @@ pub fn normalize_node(mut n: Node) -> Result<Node, String> {
                 idle_session_check_interval: clean_opt(idle_session_check_interval),
                 idle_session_timeout: clean_opt(idle_session_timeout),
                 min_idle_session,
+            }
+        }
+        NodeKind::Wireguard { private_key, local_address, mtu, peers } => {
+            use ofvpn_core::wireguard as wg;
+            let key = |k: &str, what: &str| wg::normalize_key(k, what).unwrap_or_else(|_| k.trim().to_string());
+            let mut peers: Vec<_> = peers
+                .into_iter()
+                .map(|mut pr| {
+                    let srv = pr.server.trim();
+                    pr.server = srv.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(srv).to_string();
+                    pr.public_key = key(&pr.public_key, "public key");
+                    pr.pre_shared_key =
+                        pr.pre_shared_key.filter(|k| !k.trim().is_empty()).map(|k| key(&k, "pre-shared key"));
+                    pr.allowed_ips = pr
+                        .allowed_ips
+                        .iter()
+                        .map(|a| wg::normalize_cidr(a).unwrap_or_else(|_| a.trim().to_string()))
+                        .filter(|a| !a.is_empty())
+                        .collect();
+                    pr
+                })
+                .collect();
+            // The node address shown in the UI is the first peer.
+            if let Some(first) = peers.first_mut() {
+                first.server = n.server.clone();
+                first.port = n.port;
+            }
+            NodeKind::Wireguard {
+                private_key: key(&private_key, "private key"),
+                local_address: local_address
+                    .iter()
+                    .flat_map(|a| {
+                        a.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).collect::<Vec<_>>()
+                    })
+                    .map(|a| wg::normalize_address(&a).unwrap_or(a))
+                    .collect(),
+                mtu,
+                peers,
             }
         }
     };
