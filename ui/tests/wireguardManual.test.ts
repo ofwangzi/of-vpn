@@ -8,6 +8,35 @@ const PRIV = fakeBytes(0);
 const PUB = fakeBytes(1);
 const PSK = fakeBytes(2);
 
+test('WireGuard manual validation matches address, key and keepalive rules', () => {
+  const f = {
+    ...emptyManualForm('wireguard'), name: 'entry', server: '[2001:db8::1]', port: '51820',
+    wgPrivateKey: PRIV, wgPublicKey: PUB, wgLocalAddress: '[fd00::1]/64', wgKeepalive: '0',
+  };
+  assert.equal(validateManualForm(f), null);
+  const n = formToNode(f);
+  assert.equal(n.server, '2001:db8::1');
+  if (n.kind.protocol !== 'wireguard') assert.fail('expected WireGuard');
+  assert.deepEqual(n.kind.local_address, ['fd00::1/64']);
+  assert.equal(n.kind.peers[0]!.persistent_keepalive, null);
+  for (const server of ['[example.test]', '[2001:db8::1', '192.0.2.1]', 'host:80']) {
+    assert.equal(validateManualForm({ ...f, server }), 'manual.errServer');
+  }
+  for (const wgLocalAddress of ['10.0.0.2,10.0.0.2/24', 'fd00::1,fd00:0::1/64', '255.255.255.255']) {
+    assert.equal(validateManualForm({ ...f, wgLocalAddress }), 'manual.errWgAddress');
+  }
+  for (const wgAllowedIps of [',', '::/0,,10.0.0.1']) {
+    assert.equal(validateManualForm({ ...f, wgAllowedIps }), 'manual.errWgAllowedIps');
+  }
+  assert.equal(validateManualForm({ ...f, wgReserved: '[1,2,3' }), 'manual.errWgReserved');
+  assert.equal(validateManualForm({ ...f, wgMtu: '1e3' }), 'manual.errWgMtu');
+  assert.equal(validateManualForm({ ...f, wgKeepalive: '65536' }), 'manual.errWgKeepalive');
+  assert.equal(validateManualForm({ ...f, wgPublicKey: PUB + '==' }), 'manual.errWgPublicKey');
+  assert.equal(validateManualForm({ ...f, wgPrivateKey: PRIV.slice(0, 42) + 'B' }), 'manual.errWgPrivateKey');
+  const urlSafe = fakeBytes(251).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+  assert.equal(validateManualForm({ ...f, wgPrivateKey: urlSafe }), null);
+});
+
 test('wireguard manual form validates and round-trips', () => {
   const f = emptyManualForm('wireguard');
   f.name = 'WG 01';

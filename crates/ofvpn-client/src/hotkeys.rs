@@ -183,8 +183,10 @@ impl Hotkeys {
     }
 
     pub fn from_settings(settings: &serde_json::Value) -> Hotkeys {
-        let mut h: Hotkeys =
-            settings.get("hotkeys").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+        let Some(mut raw) = settings.get("hotkeys").cloned() else { return Self::default() };
+        // Match Settings::from_value: one damaged action must not disable the others.
+        Self::recover(&mut raw);
+        let mut h: Hotkeys = serde_json::from_value(raw).unwrap_or_default();
         h.sanitize();
         h
     }
@@ -228,16 +230,20 @@ impl Registry {
     /// Applies the saved bindings. \`retry\` re-attempts combinations that previously failed.
     pub fn sync(&mut self, desired: &Hotkeys, retry: bool, os: &mut impl Registrar) {
         if self.stopped {
+            // A failed quit must restore the latest settings, without registering
+            // anything while the exit attempt is in progress.
+            self.desired = desired.clone();
             return;
         }
         let next = desired.entries();
+        let mut released = [None, None, None];
         // Unregister everything that is no longer wanted before registering new combinations,
         // which also allows two actions to swap their shortcuts.
         for i in 0..3 {
-            if let Some(cur) = self.registered[i].clone() {
-                if self.suspended || next[i] != Some(cur.as_str()) {
-                    match os.unregister(&cur) {
-                        Ok(()) => self.registered[i] = None,
+            if let Some(cur) = self.registered[i].as_deref() {
+                if self.suspended || next[i] != Some(cur) {
+                    match os.unregister(cur) {
+                        Ok(()) => released[i] = self.registered[i].take(),
                         Err(e) => {
                             log::warn!("could not unregister global shortcut {cur}: {e}");
                             // Keep tracking it so a later sync can try again.
@@ -246,17 +252,14 @@ impl Registry {
                 }
             }
         }
-        let previous = self.desired.clone();
-        self.desired = desired.clone();
+        let previous = std::mem::replace(&mut self.desired, desired.clone());
         if self.suspended {
+            self.errors = [None; 3];
             return;
         }
-        let available = if desired.is_empty() { true } else { os.ensure_available() };
+        let mut available = None;
         for i in 0..3 {
             let changed = !self.initialized || previous.entries()[i] != next[i];
-            // A shortcut may only just have been released by another action (swap).
-            let moved_owner =
-                next[i].is_some() && previous.entries().iter().enumerate().any(|(j, p)| j != i && *p == next[i]);
             if self.registered[i].as_deref() == next[i] {
                 self.errors[i] = None;
                 continue;
@@ -270,10 +273,17 @@ impl Registry {
                 self.errors[i] = None;
                 continue;
             };
-            if !(changed || moved_owner || retry) && self.errors[i].is_some() {
+            // A failed unregister may complete several syncs after the desired
+            // settings changed. Retry both the freed slot and its waiting owner.
+            let unblocked = released[i].is_some() || released.iter().flatten().any(|s| s == combo);
+            if !(changed || unblocked || retry) && self.errors[i].is_some() {
                 continue;
             }
-            if !available {
+            if self.registered.iter().flatten().any(|s| s == combo) {
+                self.errors[i] = Some(RegistrationError::Conflict);
+                continue;
+            }
+            if !*available.get_or_insert_with(|| os.ensure_available()) {
                 self.errors[i] = Some(RegistrationError::Unavailable);
                 continue;
             }
@@ -293,10 +303,14 @@ impl Registry {
 
     /// Temporarily releases shortcuts while the user records a new combination.
     pub fn set_suspended(&mut self, suspended: bool, os: &mut impl Registrar) {
-        if self.stopped || self.suspended == suspended {
+        if self.suspended == suspended {
             return;
         }
         self.suspended = suspended;
+        // Blur/unmount can end recording during a quit attempt.
+        if self.stopped {
+            return;
+        }
         let desired = self.desired.clone();
         self.initialized = false;
         self.sync(&desired, true, os);
@@ -326,7 +340,10 @@ impl Registry {
                 let shortcut = self.desired.entries()[i].map(str::to_string);
                 HotkeyStatus {
                     action: ACTIONS[i],
-                    registered: shortcut.is_some() && self.registered[i] == shortcut,
+                    registered: !self.stopped
+                        && !self.suspended
+                        && shortcut.is_some()
+                        && self.registered[i] == shortcut,
                     shortcut,
                     error: self.errors[i],
                 }
@@ -337,9 +354,11 @@ impl Registry {
     pub fn shutdown(&mut self, os: &mut impl Registrar) {
         self.stopped = true;
         for r in &mut self.registered {
-            if let Some(cur) = r.take() {
-                if let Err(e) = os.unregister(&cur) {
-                    log::warn!("could not unregister global shortcut {cur}: {e}");
+            if let Some(cur) = r.as_deref() {
+                match os.unregister(cur) {
+                    Ok(()) => *r = None,
+                    // Retain ownership for final shutdown or a failed quit.
+                    Err(e) => log::warn!("could not unregister global shortcut {cur}: {e}"),
                 }
             }
         }
@@ -363,21 +382,28 @@ mod tests {
     struct Fake {
         active: HashSet<String>,
         taken: HashSet<String>,
+        stuck: HashSet<String>,
+        unavailable: bool,
+        attempts: Vec<String>,
         init: usize,
     }
     impl Registrar for Fake {
         fn ensure_available(&mut self) -> bool {
             self.init += 1;
-            true
+            !self.unavailable
         }
         fn register(&mut self, s: &str) -> Result<(), RegistrationError> {
-            if self.taken.contains(s) {
+            self.attempts.push(s.to_string());
+            if self.taken.contains(s) || self.active.contains(s) {
                 return Err(RegistrationError::Conflict);
             }
             assert!(self.active.insert(s.to_string()), "double registration of {s}");
             Ok(())
         }
         fn unregister(&mut self, s: &str) -> Result<(), String> {
+            if self.stuck.contains(s) {
+                return Err("busy".into());
+            }
             assert!(self.active.remove(s), "unregister of inactive {s}");
             Ok(())
         }
@@ -458,11 +484,13 @@ mod tests {
 
     #[test]
     fn damaged_saved_bindings_are_disabled() {
-        let s = Settings::from_value(json!({"theme": "dark", "hotkeys": {
+        let raw = json!({"theme": "dark", "hotkeys": {
             "toggleConnection": "Ctrl+Alt+C", "toggleWindow": 5, "toggleRouting": "alt+ctrl+c", "unknown": 1
-        }}));
+        }});
+        let s = Settings::from_value(raw.clone());
         assert_eq!(s.theme, "dark");
         assert_eq!(s.hotkeys, h(Some("Ctrl+Alt+C"), None, None));
+        assert_eq!(Hotkeys::from_settings(&raw), s.hotkeys);
         let s = Settings::from_value(json!({"theme": "dark", "hotkeys": false}));
         assert_eq!(s.theme, "dark");
         assert!(s.hotkeys.is_empty());
@@ -491,6 +519,121 @@ mod tests {
         assert!(os.active.is_empty());
         r.sync(&a, true, &mut os);
         assert!(os.active.is_empty());
+    }
+
+    #[test]
+    fn retry_after_late_release_handles_both_owners_without_retrying_unrelated_conflicts() {
+        let mut os = Fake::default();
+        let mut r = Registry::default();
+        os.taken.insert("Ctrl+R".into());
+        r.sync(&h(Some("Ctrl+A"), None, Some("Ctrl+R")), false, &mut os);
+        os.stuck.insert("Ctrl+A".into());
+        let moved = h(Some("Ctrl+B"), Some("Ctrl+A"), Some("Ctrl+R"));
+        r.sync(&moved, false, &mut os);
+        assert_eq!(r.action_for(|s| s == "Ctrl+A"), None);
+        assert_eq!(r.status()[0].error, Some(RegistrationError::Failed));
+        assert_eq!(r.status()[1].error, Some(RegistrationError::Conflict));
+        os.stuck.clear();
+        os.attempts.clear();
+        r.sync(&moved, false, &mut os);
+        assert_eq!(os.attempts, ["Ctrl+B", "Ctrl+A"]);
+        assert_eq!(r.action_for(|s| s == "Ctrl+A"), Some("toggleWindow"));
+        assert_eq!(r.action_for(|s| s == "Ctrl+B"), Some("toggleConnection"));
+        assert_eq!(r.status()[2].error, Some(RegistrationError::Conflict));
+    }
+
+    #[test]
+    fn clearing_a_stuck_owner_retries_the_waiting_action() {
+        let mut os = Fake::default();
+        let mut r = Registry::default();
+        r.sync(&h(None, Some("Alt+W"), None), false, &mut os);
+        os.stuck.insert("Alt+W".into());
+        r.sync(&h(Some("Alt+W"), Some("Alt+B"), None), false, &mut os);
+        assert!(!r.status()[0].registered);
+        os.stuck.clear();
+        r.sync(&h(Some("Alt+W"), None, None), false, &mut os);
+        assert_eq!(r.action_for(|s| s == "Alt+W"), Some("toggleConnection"));
+        assert!(r.status().iter().all(|s| s.error.is_none()));
+    }
+
+    #[test]
+    fn shutdown_retains_failed_releases_for_retry_and_failed_quit() {
+        let mut os = Fake::default();
+        let mut r = Registry::default();
+        let desired = h(Some("Ctrl+A"), Some("Ctrl+B"), None);
+        r.sync(&desired, false, &mut os);
+        os.stuck.insert("Ctrl+A".into());
+        r.shutdown(&mut os);
+        assert!(r.status().iter().all(|s| !s.registered));
+        assert_eq!(r.action_for(|_| true), None);
+        os.attempts.clear();
+        r.resume_after_failed_quit(&mut os);
+        assert_eq!(os.attempts, ["Ctrl+B"]);
+        assert_eq!(r.action_for(|s| s == "Ctrl+A"), Some("toggleConnection"));
+        r.shutdown(&mut os);
+        os.stuck.clear();
+        r.shutdown(&mut os);
+        assert!(os.active.is_empty());
+    }
+
+    #[test]
+    fn failed_quit_honors_recording_end_and_settings_updates_while_stopped() {
+        let mut os = Fake::default();
+        let mut r = Registry::default();
+        r.sync(&h(Some("Ctrl+A"), None, None), false, &mut os);
+        r.set_suspended(true, &mut os);
+        r.shutdown(&mut os);
+        r.set_suspended(false, &mut os);
+        r.sync(&h(None, None, Some("Ctrl+R")), false, &mut os);
+        assert!(os.active.is_empty());
+        r.resume_after_failed_quit(&mut os);
+        assert_eq!(r.action_for(|s| s == "Ctrl+R"), Some("toggleRouting"));
+        assert_eq!(os.active.len(), 1);
+    }
+
+    #[test]
+    fn recording_suppresses_stuck_keys_and_uses_latest_bindings_on_resume() {
+        let mut os = Fake::default();
+        let mut r = Registry::default();
+        r.sync(&h(Some("Ctrl+A"), None, None), false, &mut os);
+        os.stuck.insert("Ctrl+A".into());
+        r.set_suspended(true, &mut os);
+        assert_eq!(r.action_for(|_| true), None);
+        assert!(!r.status()[0].registered);
+        os.stuck.clear();
+        r.sync(&h(None, Some("Alt+W"), None), false, &mut os);
+        assert!(os.active.is_empty());
+        r.set_suspended(false, &mut os);
+        assert_eq!(r.action_for(|s| s == "Alt+W"), Some("toggleWindow"));
+    }
+
+    #[test]
+    fn startup_unavailable_recovers_on_explicit_retry() {
+        let mut os = Fake { unavailable: true, ..Fake::default() };
+        let mut r = Registry::default();
+        let desired = h(Some("Ctrl+A"), None, None);
+        r.sync(&desired, false, &mut os);
+        assert_eq!(r.status()[0].error, Some(RegistrationError::Unavailable));
+        os.unavailable = false;
+        r.sync(&desired, false, &mut os);
+        assert_eq!(os.init, 1, "unrelated state events must not repeatedly initialize the plugin");
+        r.sync(&desired, true, &mut os);
+        assert_eq!(r.action_for(|_| true), Some("toggleConnection"));
+        assert_eq!(r.status()[0].error, None);
+    }
+
+    #[test]
+    fn backup_validation_normalizes_bindings_and_rejects_duplicates() {
+        // Exercise the same validation order as backup restore, without any file I/O.
+        let restore = |bindings: serde_json::Value| -> Result<Hotkeys, String> {
+            Hotkeys::check_patch(&bindings)?;
+            let mut settings: Settings = serde_json::from_value(json!({"hotkeys": bindings})).unwrap();
+            settings.normalize();
+            Ok(settings.patched(&json!({}))?.hotkeys)
+        };
+        assert_eq!(restore(json!({"toggleWindow":"shift+control+keyw"})).unwrap(), h(None, Some("Ctrl+Shift+W"), None));
+        assert!(restore(json!({"toggleConnection":"Ctrl+A","toggleWindow":"control+keya"})).is_err());
+        assert!(restore(json!({"toggleRouting":"Alt+F4"})).is_err());
     }
 
     #[test]

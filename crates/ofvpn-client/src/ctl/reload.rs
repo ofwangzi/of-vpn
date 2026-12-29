@@ -28,18 +28,26 @@ impl ReloadSafety {
         let mut policy = Sha256::new();
         policy.update([u8::from(allow_lan)]);
         let object = config.as_object().ok_or("invalid core config")?;
-        for (key, value) in object.iter().filter(|(key, _)| key.as_str() != "outbounds") {
+        for (key, value) in object.iter().filter(|(key, _)| !matches!(key.as_str(), "outbounds" | "endpoints")) {
             policy.update(serde_json::to_vec(&(key, value)).map_err(|e| e.to_string())?);
         }
         policy.update(serde_json::to_vec(watchdog_pins).map_err(|e| e.to_string())?);
         policy.update(serde_json::to_vec(bound_cages).map_err(|e| e.to_string())?);
 
         let list = config["outbounds"].as_array().ok_or("missing outbounds")?;
-        let mut outbounds = HashMap::with_capacity(list.len());
-        for outbound in list {
+        let endpoints = match config.get("endpoints") {
+            None => &[][..],
+            Some(Value::Array(entries)) if entries.iter().all(|e| e["type"] == "wireguard") => entries.as_slice(),
+            Some(_) => return Err("invalid endpoints".into()),
+        };
+        // Growth alone can wait. Include every peer and credential in the fixed
+        // fingerprint so changing an existing endpoint forces an immediate reload.
+        let mut outbounds = HashMap::with_capacity(list.len() + endpoints.len());
+        for outbound in list.iter().chain(endpoints) {
             let tag = outbound["tag"].as_str().filter(|t| !t.is_empty()).ok_or("missing outbound tag")?;
             let group = matches!(outbound["type"].as_str(), Some("selector" | "urltest"));
-            let retunable = optimized.contains(tag)
+            let retunable = outbound["type"] != "wireguard"
+                && optimized.contains(tag)
                 && outbound["server"]
                     .as_str()
                     .and_then(|ip| ip.parse().ok())
@@ -142,6 +150,24 @@ mod tests {
         )
         .unwrap();
         assert!(!base.may_wait_for_idle(&pin_changed));
+    }
+
+    #[test]
+    fn wireguard_additions_can_wait_but_removals_and_peer_changes_cannot() {
+        let capture = |cfg: &Value| ReloadSafety::capture(cfg, &HashSet::new(), &[], false, &[], &[]);
+        let mut cfg = sample_config(&["plain-node"], "104.16.1.1");
+        let old = capture(&cfg).unwrap();
+        cfg["endpoints"] = json!([{"type":"wireguard","tag":"wg","peers":[
+            {"address":"192.0.2.1"}, {"address":"2001:db8::1"}]}]);
+        cfg["outbounds"][0]["outbounds"] = json!(["plain-node", "wg"]);
+        let added = capture(&cfg).unwrap();
+        assert!(old.may_wait_for_idle(&added));
+        assert!(!added.may_wait_for_idle(&old));
+        let mut changed = cfg.clone();
+        changed["endpoints"][0]["peers"][1]["address"] = json!("2001:db8::2");
+        assert!(!added.may_wait_for_idle(&capture(&changed).unwrap()));
+        cfg["endpoints"][0]["tag"] = json!("plain-node");
+        assert!(capture(&cfg).is_err());
     }
 
     #[test]

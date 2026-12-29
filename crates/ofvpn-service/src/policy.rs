@@ -1,7 +1,9 @@
 //! The SYSTEM process only accepts the configuration dialect produced by this application.
 //! sing-box's own `check` accepts additional privileged features; it is not our policy boundary.
 
+use ofvpn_core::{singbox, wireguard};
 use serde_json::Value;
+use std::net::IpAddr;
 
 fn keys(value: &Value, allowed: &[&str], at: &str) -> Result<(), String> {
     let object = value.as_object().ok_or_else(|| format!("{at} must be an object"))?;
@@ -112,8 +114,112 @@ fn inbound_scoped_rule(rule: &Value) -> Result<(), String> {
     Ok(())
 }
 
+// Require the canonical inline form emitted by sing-box generation. Never include
+// a submitted key or serialized peer in a diagnostic.
+fn inline_key(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| s.len() == 44 && wireguard::normalize_key(s, "key").is_ok_and(|k| k == s))
+}
+
+fn wireguard_peer(peer: &Value) -> Result<(), String> {
+    keys(
+        peer,
+        &[
+            "address",
+            "port",
+            "public_key",
+            "pre_shared_key",
+            "allowed_ips",
+            "reserved",
+            "persistent_keepalive_interval",
+        ],
+        "wireguard.peer",
+    )?;
+    let positive_u16 = |v: &Value| v.as_u64().is_some_and(|n| (1..=65535).contains(&n));
+    if !peer["address"].as_str().is_some_and(|s| s.parse::<IpAddr>().is_ok())
+        || !positive_u16(&peer["port"])
+        || !inline_key(&peer["public_key"])
+        || peer.get("pre_shared_key").is_some_and(|k| !inline_key(k))
+        || peer.get("persistent_keepalive_interval").is_some_and(|k| !positive_u16(k))
+    {
+        return Err("invalid WireGuard peer".into());
+    }
+    let allowed = array(peer, "allowed_ips")?;
+    if allowed.is_empty()
+        || !allowed
+            .iter()
+            .all(|ip| ip.as_str().is_some_and(|s| wireguard::normalize_cidr(s).is_ok_and(|cidr| cidr == s)))
+    {
+        return Err("invalid WireGuard allowed IPs".into());
+    }
+    if peer.get("reserved").is_some() {
+        let bytes = array(peer, "reserved")?;
+        if bytes.len() != 3 || !bytes.iter().all(|b| b.as_u64().is_some_and(|v| v <= 255)) {
+            return Err("invalid WireGuard reserved bytes".into());
+        }
+    }
+    Ok(())
+}
+
+/// Only the app's userspace endpoints may run under SYSTEM. In particular no system
+/// device, listener, interface binding, path, resolver or arbitrary dial options.
+fn wireguard_endpoints(config: &Value) -> Result<(), String> {
+    let endpoints = array(config, "endpoints")?;
+    if endpoints.is_empty() {
+        return Err("expected a nonempty endpoints list".into());
+    }
+    for ep in endpoints {
+        keys(ep, &["type", "tag", "address", "private_key", "mtu", "peers", "detour"], "endpoint")?;
+        let tag = ep["tag"].as_str().ok_or("missing endpoint tag")?;
+        if ep["type"] != "wireguard"
+            || matches!(tag, "" | "." | "..")
+            || tag.trim() != tag
+            || tag.contains(char::is_control)
+            || !inline_key(&ep["private_key"])
+        {
+            return Err("invalid WireGuard endpoint".into());
+        }
+        if tag == singbox::TAG_ISP {
+            // Only the configured exit can dial through the main or a named entry group.
+            let detour = ep["detour"].as_str().ok_or("missing WireGuard exit detour")?;
+            if config["route"]["final"] != singbox::TAG_ISP
+                || !(detour == singbox::TAG_PROXY || detour.strip_prefix("group-").is_some_and(|id| !id.is_empty()))
+                || !array(config, "outbounds")?
+                    .iter()
+                    .any(|o| o["tag"] == detour && matches!(o["type"].as_str(), Some("selector" | "urltest")))
+            {
+                return Err("invalid WireGuard exit detour".into());
+            }
+        } else if singbox::is_reserved_node_tag(tag) || ep.get("detour").is_some() {
+            return Err("invalid WireGuard entry tag or detour".into());
+        }
+        if let Some(mtu) = ep.get("mtu") {
+            if !mtu.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| wireguard::MTU_RANGE.contains(&n)) {
+                return Err("invalid WireGuard MTU".into());
+            }
+        }
+        let addresses = array(ep, "address")?
+            .iter()
+            .map(|a| a.as_str().map(str::to_owned).ok_or("invalid WireGuard address"))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !wireguard::normalize_local_addresses(&addresses).is_ok_and(|list| list == addresses) {
+            return Err("invalid WireGuard local addresses".into());
+        }
+        let peers = array(ep, "peers")?;
+        if !(1..=wireguard::MAX_PEERS).contains(&peers.len()) {
+            return Err("invalid WireGuard peer count".into());
+        }
+        for peer in peers {
+            wireguard_peer(peer)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(config: &Value) -> Result<(), String> {
-    keys(config, &["log", "dns", "inbounds", "outbounds", "route", "experimental"], "$")?;
+    keys(config, &["log", "dns", "inbounds", "outbounds", "endpoints", "route", "experimental"], "$")?;
+    if config.get("endpoints").is_some() {
+        wireguard_endpoints(config)?;
+    }
     optional(config, "log", &["level", "timestamp", "disabled"], "$")?;
     optional(config, "experimental", &["cache_file", "clash_api"], "$")?;
     let exp = &config["experimental"];

@@ -16,6 +16,22 @@ const NAMED_KEYS = [
 
 export type HotkeyError = 'invalid' | 'reserved';
 
+export type HotkeyPanelError =
+  | 'hotkeys.invalid' | 'hotkeys.reserved' | 'hotkeys.saveFailed' | 'hotkeys.statusFailed'
+  | { duplicate: HotkeyAction };
+
+type ErrorTextKey = Exclude<HotkeyPanelError, object> | 'hotkeys.duplicate' | `hotkeys.${HotkeyAction}`;
+
+/** Translate both the message and its action label at render time. */
+export function hotkeyErrorText(
+  error: HotkeyPanelError,
+  tr: (key: ErrorTextKey, params?: { action: string }) => string,
+): string {
+  return typeof error === 'string'
+    ? tr(error)
+    : tr('hotkeys.duplicate', { action: tr(`hotkeys.${error.duplicate}`) });
+}
+
 function canonicalKey(key: string): string | null {
   const k = key.toUpperCase();
   if (/^[A-Z0-9]$/.test(k)) return k;

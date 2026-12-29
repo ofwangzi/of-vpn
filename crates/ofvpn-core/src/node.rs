@@ -28,7 +28,7 @@ pub struct Tls {
     pub insecure: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "lowercase")]
 pub enum NodeKind {
     Vless {
@@ -108,6 +108,24 @@ pub enum NodeKind {
         /// At least one peer; `server`/`port` of the node mirror the first peer.
         peers: Vec<crate::wireguard::WireguardPeer>,
     },
+}
+
+// Every protocol carries credentials. Keep the variant visible in node and report
+// diagnostics without formatting the private key, passwords or other authentication data.
+impl std::fmt::Debug for NodeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let variant = match self {
+            Self::Vless { .. } => "Vless",
+            Self::Hysteria2 { .. } => "Hysteria2",
+            Self::Vmess { .. } => "Vmess",
+            Self::Trojan { .. } => "Trojan",
+            Self::Shadowsocks { .. } => "Shadowsocks",
+            Self::Tuic { .. } => "Tuic",
+            Self::Anytls { .. } => "Anytls",
+            Self::Wireguard { .. } => "Wireguard",
+        };
+        f.debug_struct(variant).finish_non_exhaustive()
+    }
 }
 
 /// Why a node counts as insecure (see [`Node::insecure_reason`]).

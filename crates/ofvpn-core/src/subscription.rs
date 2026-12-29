@@ -145,10 +145,16 @@ impl UserInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Fetched {
     pub body: String,
     pub userinfo: Option<UserInfo>,
+}
+
+impl std::fmt::Debug for Fetched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fetched").field("userinfo", &self.userinfo).finish_non_exhaustive()
+    }
 }
 
 fn resolve_https_redirect(current: &Url, location: &str) -> Result<Url> {
