@@ -398,6 +398,23 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         _ => {}
     }
     let snap = tray_menu::TraySnapshot::from_state(&st);
+    if action == tray_menu::Action::ConfirmProxyOnly {
+        // Never switch to 仅系统代理 from the tray without the UI's 「保护不完整」 confirmation.
+        if tray_menu::proxy_only_needs_confirm(&snap) {
+            if let Err(e) = show_main(app) {
+                log::warn!("could not show main window: {e}");
+            }
+            if let Err(e) = app.emit_to("main", tray_menu::EV_CONFIRM_PROXY_ONLY, ()) {
+                log::warn!("could not ask main window to confirm proxy-only: {e}");
+            }
+        }
+        // Windows toggles the check mark natively on click; restore the state-derived checks.
+        if let Some(items) = app.try_state::<TrayMenuItems>() {
+            items.applied.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
+        refresh_tray_menu(app);
+        return;
+    }
     let patch = match action {
         tray_menu::Action::SetMode(mode) => tray_menu::mode_patch(&snap, mode),
         tray_menu::Action::SetCnDirect(on) => tray_menu::cn_direct_patch(&snap, on),
@@ -415,7 +432,7 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                         ctl.set_settings(&patch)?;
                     }
                 }
-                tray_menu::Action::Open | tray_menu::Action::Quit => {}
+                tray_menu::Action::Open | tray_menu::Action::Quit | tray_menu::Action::ConfirmProxyOnly => {}
             }
             Ok(())
         })

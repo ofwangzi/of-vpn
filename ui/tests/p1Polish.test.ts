@@ -47,7 +47,7 @@ test('log level filter choice is remembered for the session and rejects junk', (
 test('logs screen wires the level filter, keeps live region and combines with keyword search', () => {
   const src = fs.readFileSync(new URL('../src/screens/Logs.tsx', import.meta.url), 'utf8');
   assert.match(src, /data-testid="logs-level"/);
-  assert.match(src, /filterLogsByLevel\(matched, level\)/);
+  assert.match(src, /filterLogs\(all, q, level\)/);
   assert.match(src, /aria-live="polite"/);
   assert.match(src, /getSessionLogLevelFilter/);
 });

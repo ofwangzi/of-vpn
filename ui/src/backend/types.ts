@@ -285,7 +285,7 @@ export interface Stats { hours: Hour[]; groupSecs: Record<string, number>; failo
 export interface Chrome { backdrop: 'mica' | 'solid'; accentLight: string; accentDark: string }
 export interface Events {
   state: AppState; toast: ToastMsg; traffic: { up: number; down: number }; visibility: boolean;
-  chrome: Chrome; 'snap-hover': boolean; maximized: boolean;
+  chrome: Chrome; 'snap-hover': boolean; maximized: boolean; 'tray-confirm-proxy-only': null;
 }
 
 export interface Api {

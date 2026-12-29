@@ -3,7 +3,7 @@ import { useApp } from '../store';
 import { StyleSwitch } from '../ui/fluent';
 import { SegmentedControl } from '../ui/kit';
 import { SubPageHeader } from '../ui/shared';
-import { filterLogsByLevel, getSessionLogLevelFilter, isAtLogTail, logLineLevel, setSessionLogLevelFilter, type LogLevel, type LogLevelFilter } from './logsModel';
+import { filterLogs, getSessionLogLevelFilter, isAtLogTail, logLineLevel, setSessionLogLevelFilter, type LogLevel, type LogLevelFilter } from './logsModel';
 
 const TONE: Record<LogLevel, string> = {
   err: 'text-[var(--bad)]',
@@ -36,9 +36,7 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
 
   const lines = useMemo(() => {
     const all = cur?.lines ?? [];
-    const needle = q.trim().toLowerCase();
-    const matched = needle ? all.filter(l => l.toLowerCase().includes(needle)) : all;
-    return filterLogsByLevel(matched, level);
+    return filterLogs(all, q, level);
   }, [cur, q, level]);
 
   useEffect(() => {

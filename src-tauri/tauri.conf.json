@@ -26,7 +26,8 @@
         "center": true,
         "visible": true,
         "transparent": true,
-        "backgroundColor": "#00000000"
+        "backgroundColor": "#00000000",
+        "dragDropEnabled": false
       },
       {
         "label": "tray",
