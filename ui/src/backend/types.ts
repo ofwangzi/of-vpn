@@ -260,7 +260,10 @@ export interface AppState {
   update?: UiUpdateState;
 }
 export interface Preview { format: '订阅地址' | 'Clash YAML' | '分享链接' | '无法识别' | string; ok: number; protos: [string, number][];
-  skipped: string[]; insecure: number; ignored: string[]; error: string | null; errorCode?: string | null; suggestedName: string | null }
+  skipped: string[]; insecure: number; ignored: string[];
+  migratableRules?: number; skippedRuleTypes?: [string, number][]; truncatedRules?: number;
+  migratedRules?: number; dedupedRules?: number;
+  error: string | null; errorCode?: string | null; suggestedName: string | null }
 export interface ClipOffer { kind: 'url' | 'links' | 'clash'; hint: string }
 /** A clash:// / ofvpn:// link waiting for confirmation (mirrors ofvpn_client::ctl::LinkOffer).
  *  Carries no token: `masked` is the URL with its secret part replaced. */
@@ -293,7 +296,7 @@ export interface Api {
   /** 导出脱敏后的运行诊断报告并返回保存路径 */
   exportDiagnostics(): Promise<string>;
   previewImport(input: string, own: boolean): Promise<Preview>;
-  importSource(input: string, own: boolean, name?: string): Promise<Preview>;
+  importSource(input: string, own: boolean, name?: string, migrateRules?: boolean): Promise<Preview>;
   refreshSources(id?: string): Promise<void>;
   removeSource(id: string): Promise<void>;
   /** `url` / `body` replace the subscription's content in place (编辑订阅), keeping its id and switches. */

@@ -1,9 +1,15 @@
-import type { Preview } from '../backend/types.ts';
+import type { Preview, RuleAction, RuleKind } from '../backend/types.ts';
+import { MAX_RULES } from '../screens/rulesModel.ts';
 
 export interface CachedPreview {
   key: string;
   pv: Preview;
 }
+
+export const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
+export const ALLOWED_IMPORT_EXTENSIONS = ['.yaml', '.yml', '.txt'] as const;
+
+export type ImportFileErrorCode = 'unsupported_ext' | 'too_large' | 'empty' | 'not_text';
 
 export function importPreviewKey(input: string, asOwn: boolean): string {
   return `${asOwn ? '1' : '0'}:${input.trim()}`;
@@ -27,4 +33,131 @@ export function resolveImportPreview(
     return { pv: cached.pv, checking: false };
   }
   return { pv: empty, checking: true };
+}
+
+/** Validate file extension and byte size before reading a local subscription file. */
+export function validateImportFileMeta(name: string, size: number): ImportFileErrorCode | null {
+  const lower = name.trim().toLowerCase();
+  if (!ALLOWED_IMPORT_EXTENSIONS.some(ext => lower.endsWith(ext))) {
+    return 'unsupported_ext';
+  }
+  if (size <= 0) {
+    return 'empty';
+  }
+  if (size > MAX_IMPORT_FILE_BYTES) {
+    return 'too_large';
+  }
+  return null;
+}
+
+/** Decode file bytes as strict UTF-8 text and reject binary / NUL-containing files. */
+export function decodeImportFileBytes(bytes: Uint8Array): { ok: true; text: string } | { ok: false; code: ImportFileErrorCode } {
+  if (bytes.byteLength === 0) return { ok: false, code: 'empty' };
+  if (bytes.byteLength > MAX_IMPORT_FILE_BYTES) return { ok: false, code: 'too_large' };
+  for (let i = 0; i < bytes.byteLength; i++) {
+    if (bytes[i] === 0) return { ok: false, code: 'not_text' };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return { ok: false, code: 'not_text' };
+  }
+  if (!text.trim()) return { ok: false, code: 'empty' };
+  return { ok: true, text };
+}
+
+/** Derive a clean default subscription name from a local filename. */
+export function suggestedNameFromFile(fileName: string): string {
+  const base = fileName.trim().replace(/^.*[\\/]/, '').replace(/\.(yaml|yml|txt)$/i, '').trim();
+  return base.slice(0, 40);
+}
+
+export interface ParsedClashRule {
+  kind: RuleKind;
+  value: string;
+  action: RuleAction;
+  target: string | null;
+}
+
+export interface ClashRulesPreview {
+  rules: ParsedClashRule[];
+  skippedTypes: [string, number][];
+  truncated: number;
+}
+
+const CLASH_RULE_KIND: Record<string, RuleKind> = {
+  DOMAIN: 'domain',
+  'DOMAIN-SUFFIX': 'domainSuffix',
+  'DOMAIN-KEYWORD': 'domainKeyword',
+  'IP-CIDR': 'ipCidr',
+  'IP-CIDR6': 'ipCidr',
+  'PROCESS-NAME': 'processName',
+};
+
+/** Parse Clash YAML `rules:` lines for mock preview & UI-side unit tests. */
+export function parseClashRulesPreview(yaml: string): ClashRulesPreview {
+  const match = /^rules:\s*$/m.exec(yaml);
+  if (!match) return { rules: [], skippedTypes: [], truncated: 0 };
+  const after = yaml.slice(match.index + match[0].length);
+  const lines = after.split(/\r?\n/);
+  const rules: ParsedClashRule[] = [];
+  const seen = new Set<string>();
+  const skipped = new Map<string, number>();
+  let truncated = 0;
+
+  for (const rawLine of lines) {
+    if (/^\S/.test(rawLine) && !rawLine.startsWith('#') && !rawLine.startsWith('-')) break;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!trimmed.startsWith('-')) continue;
+    let body = trimmed.slice(1).trim();
+    if ((body.startsWith("'") && body.endsWith("'")) || (body.startsWith('"') && body.endsWith('"'))) {
+      body = body.slice(1, -1).trim();
+    }
+    if (!body) continue;
+    const parts = body.split(',').map(p => p.trim());
+    if (parts.length < 2) {
+      skipped.set('INVALID', (skipped.get('INVALID') ?? 0) + 1);
+      continue;
+    }
+    const ty = parts[0].toUpperCase();
+    const kind = CLASH_RULE_KIND[ty];
+    if (!kind) {
+      const label = ty || 'INVALID';
+      skipped.set(label, (skipped.get(label) ?? 0) + 1);
+      continue;
+    }
+    if (parts.length < 3 || !parts[1] || !parts[2]) {
+      skipped.set(ty, (skipped.get(ty) ?? 0) + 1);
+      continue;
+    }
+    const val = kind === 'processName' ? parts[1] : parts[1].toLowerCase();
+    const targetRaw = parts[2];
+    const upperTarget = targetRaw.toUpperCase();
+    let action: RuleAction;
+    let target: string | null = null;
+    if (upperTarget === 'DIRECT') {
+      action = 'direct';
+    } else if (upperTarget === 'REJECT' || upperTarget === 'REJECT-DROP') {
+      action = 'reject';
+    } else if (upperTarget === 'PASS' || upperTarget === 'COMPATIBLE') {
+      skipped.set(ty, (skipped.get(ty) ?? 0) + 1);
+      continue;
+    } else {
+      action = 'proxy';
+      target = targetRaw;
+    }
+    const dedupeKey = `${kind}:${kind === 'processName' ? val.toLowerCase() : val}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    if (rules.length >= MAX_RULES) {
+      truncated += 1;
+      continue;
+    }
+    rules.push({ kind, value: val, action, target });
+  }
+
+  const skippedTypes = [...skipped.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return { rules, skippedTypes, truncated };
 }

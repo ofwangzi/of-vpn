@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub const MAX_RULES: usize = 500;
+pub const MAX_RULES: usize = 2000;
 pub const MAX_VALUE: usize = 253;
 pub const MAX_GROUPS: usize = 32;
 pub const MAX_GROUP_MEMBERS: usize = 100;
