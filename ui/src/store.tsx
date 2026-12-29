@@ -3,7 +3,7 @@ import { api, demo, type AppState, type ClipOffer, type DnsSettings, type IspSet
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC } from './screens/trafficModel';
 import { AUTO_ID, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
-import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trToast, type DictKey, type Locale } from './i18n';
+import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trSkippedLabel, trToast, type DictKey, type Locale } from './i18n';
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
 import { rollbackFailedOverride } from './storeModel';
@@ -72,7 +72,11 @@ function toSource(s: UiSource, locale: Locale): Source {
     traffic: u?.total ? { used: Math.round(used * 10) / 10, total: Math.round((u.total / GB) * 10) / 10 } : undefined,
     expire: u?.expire ? ymd(u.expire) : undefined,
     enabled: s.enabled, auto: s.auto, allowInsecure: s.allowInsecure, insecureCount: s.insecureCount, lastError: s.lastError,
-    skipped: s.skipped ? trBase('subs.skippedTag', { count: s.skipped }, locale) : undefined,
+    skipped: s.skipped
+      ? s.skippedLabels?.length
+        ? `${trBase('subs.skippedTag', { count: s.skipped }, locale)} (${s.skippedLabels.map(l => trSkippedLabel(l, locale)).join(locale === 'zh-CN' ? '、' : ', ')})`
+        : trBase('subs.skippedTag', { count: s.skipped }, locale)
+      : undefined,
   };
 }
 

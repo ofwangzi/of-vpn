@@ -88,6 +88,16 @@ pub enum NodeKind {
         udp_relay_mode: Option<String>,
         tls: Tls,
     },
+    Anytls {
+        password: String,
+        tls: Tls,
+        #[serde(default)]
+        idle_session_check_interval: Option<String>,
+        #[serde(default)]
+        idle_session_timeout: Option<String>,
+        #[serde(default)]
+        min_idle_session: Option<u32>,
+    },
 }
 
 /// Why a node counts as insecure (see [`Node::insecure_reason`]).
@@ -131,6 +141,10 @@ pub enum Transport {
     },
     Grpc {
         service_name: String,
+    },
+    HttpUpgrade {
+        path: String,
+        host: Option<String>,
     },
 }
 
@@ -183,13 +197,13 @@ impl Node {
         self.source.is_empty()
     }
 
-    /// Whether this node can be fronted by Cloudflare (VLESS over WS/gRPC with TLS).
+    /// Whether this node can be fronted by Cloudflare (VLESS over WS/HTTPUpgrade/gRPC with TLS).
     pub fn is_cf_capable(&self) -> bool {
         matches!(
             &self.kind,
             NodeKind::Vless {
                 security: VlessSecurity::Tls { .. },
-                transport: Transport::Ws { .. } | Transport::Grpc { .. },
+                transport: Transport::Ws { .. } | Transport::HttpUpgrade { .. } | Transport::Grpc { .. },
                 ..
             }
         )
@@ -212,9 +226,10 @@ impl Node {
             NodeKind::Hysteria2 { insecure, certificate_sha256, public_key_sha256, .. } => {
                 skip(*insecure && certificate_sha256.is_none() && public_key_sha256.is_none())
             }
-            NodeKind::Vmess { tls: Some(t), .. } | NodeKind::Trojan { tls: t, .. } | NodeKind::Tuic { tls: t, .. } => {
-                skip(t.insecure)
-            }
+            NodeKind::Vmess { tls: Some(t), .. }
+            | NodeKind::Trojan { tls: t, .. }
+            | NodeKind::Tuic { tls: t, .. }
+            | NodeKind::Anytls { tls: t, .. } => skip(t.insecure),
             _ => None,
         }
     }
@@ -232,6 +247,7 @@ impl Node {
             NodeKind::Trojan { .. } => "trojan",
             NodeKind::Shadowsocks { .. } => "shadowsocks",
             NodeKind::Tuic { .. } => "tuic",
+            NodeKind::Anytls { .. } => "anytls",
         }
     }
 
@@ -240,6 +256,7 @@ impl Node {
         match &self.kind {
             NodeKind::Vless { security: VlessSecurity::Reality { .. }, .. } => "REALITY",
             NodeKind::Vless { transport: Transport::Ws { .. }, .. } => "CF WS",
+            NodeKind::Vless { transport: Transport::HttpUpgrade { .. }, .. } => "CF HTTPUpgrade",
             NodeKind::Vless { transport: Transport::Grpc { .. }, .. } => "CF gRPC",
             NodeKind::Vless { .. } => "VLESS",
             NodeKind::Hysteria2 { .. } => "Hysteria2",
@@ -247,6 +264,7 @@ impl Node {
             NodeKind::Trojan { .. } => "Trojan",
             NodeKind::Shadowsocks { .. } => "Shadowsocks",
             NodeKind::Tuic { .. } => "TUIC",
+            NodeKind::Anytls { .. } => "AnyTLS",
         }
     }
 }

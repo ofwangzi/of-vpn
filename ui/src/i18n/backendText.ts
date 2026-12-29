@@ -223,6 +223,15 @@ export function trErrorCode(code: string | null | undefined, locale: Locale = ge
   return ERROR_CODE_EN[code] ?? null;
 }
 
+/** 映射导入预览中被跳过的协议名或原因（如 xhttp 传输暂不支持、未知）。 */
+export function trSkippedLabel(label: string, locale: Locale = getLocale()): string {
+  if (!label || locale === 'zh-CN') return label;
+  const s = label.trim();
+  if (s === 'xhttp 传输暂不支持') return 'xhttp transport not supported';
+  if (s === '未知') return 'Unknown';
+  return label;
+}
+
 /** 映射导入预览中被忽略的订阅字段名（如 Clash YAML 的分流规则等）。 */
 export function trIgnoredPart(part: string, locale: Locale = getLocale()): string {
   if (!part || locale === 'zh-CN') return part;

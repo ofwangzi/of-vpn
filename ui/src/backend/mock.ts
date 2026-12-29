@@ -276,8 +276,8 @@ ss://demo-node#圣何塞`,
   url: 'https://sub.xinghe.example.invalid/api/subscribe?token=demo-sub',
 };
 
-const PNAME: Record<string, string> = { vmess: 'VMess', vless: 'VLESS', trojan: 'Trojan', ss: 'SS', hysteria2: 'Hysteria2', hy2: 'Hysteria2', tuic: 'TUIC', wireguard: 'WireGuard', ssr: 'SSR' };
-const OK = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'hy2', 'tuic'];
+const PNAME: Record<string, string> = { vmess: 'VMess', vless: 'VLESS', trojan: 'Trojan', ss: 'SS', hysteria2: 'Hysteria2', hy2: 'Hysteria2', tuic: 'TUIC', anytls: 'AnyTLS', wireguard: 'WireGuard', ssr: 'SSR', xhttp: 'xhttp 传输暂不支持' };
+const OK = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'hy2', 'tuic', 'anytls'];
 /** Mock-only approximation; the real app parses in Rust (crates/ofvpn-core). */
 function mockPreview(text: string): Preview {
   const s = text.trim();
@@ -292,7 +292,7 @@ function mockPreview(text: string): Preview {
   };
   // Count proxy types only. A proxy group's type is not a skipped protocol.
   const yamlTypes = (y: string) => (y.split(/^proxies:/m)[1] ?? '').split(/^[^\s-]/m, 1)[0]
-    .split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
+    .split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: /network:\s*(?:xhttp|splithttp)/i.test(r!.input) ? 'xhttp' : r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
   if (/^https:\/\/\S+$/.test(s)) {
     out.format = '订阅地址'; tally(yamlTypes(SAMPLE_INPUT.yaml));
     const parsedRules = parseClashRulesPreview(SAMPLE_INPUT.yaml);
@@ -313,7 +313,7 @@ function mockPreview(text: string): Preview {
     return out;
   }
   const lines = s.split(/\s+/).filter(l => /^[a-z0-9]+:\/\//i.test(l));
-  if (lines.length) { out.format = '分享链接'; tally(lines.map(l => ({ t: l.split('://')[0].toLowerCase(), insecure: /allowInsecure=1|insecure=1/.test(l) }))); }
+  if (lines.length) { out.format = '分享链接'; tally(lines.map(l => ({ t: /[?&]type=(?:xhttp|splithttp)(?:&|#|$)/i.test(l) ? 'xhttp' : l.split('://')[0].toLowerCase(), insecure: /allowInsecure=1|insecure=1/.test(l) }))); }
   return out;
 }
 

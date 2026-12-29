@@ -854,6 +854,13 @@ fn transport_json(ob: &mut Value, t: &Transport, pinned_host: Option<&str>) {
         Transport::Grpc { service_name } => {
             ob["transport"] = json!({ "type": "grpc", "service_name": service_name });
         }
+        Transport::HttpUpgrade { path, host } => {
+            let mut v = json!({ "type": "httpupgrade", "path": path });
+            if let Some(h) = host.as_deref().or(pinned_host) {
+                v["host"] = json!(h);
+            }
+            ob["transport"] = v;
+        }
     }
 }
 
@@ -942,6 +949,27 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             }
             t.fingerprint = None; // QUIC: uTLS not applicable
             ob["tls"] = tls_json(&t, &n.server);
+            Ok(ob)
+        }
+        NodeKind::Anytls {
+            password,
+            tls,
+            idle_session_check_interval,
+            idle_session_timeout,
+            min_idle_session,
+        } => {
+            let mut ob = base("anytls");
+            ob["password"] = json!(password);
+            if let Some(v) = idle_session_check_interval {
+                ob["idle_session_check_interval"] = json!(v);
+            }
+            if let Some(v) = idle_session_timeout {
+                ob["idle_session_timeout"] = json!(v);
+            }
+            if let Some(v) = min_idle_session {
+                ob["min_idle_session"] = json!(v);
+            }
+            ob["tls"] = tls_json(tls, &n.server);
             Ok(ob)
         }
         NodeKind::Hysteria2 {
@@ -1249,6 +1277,71 @@ mod tests {
         let hop = &generated.config["outbounds"][1];
         assert_eq!(hop["server_ports"], json!(["1200:1202"]));
         assert!(hop.get("server_port").is_none());
+        assert_references(&generated.config);
+    }
+
+    #[test]
+    fn generates_anytls_and_httpupgrade_outbounds_with_pinned_host_fallback() {
+        let mut opts = options();
+        opts.auto_sources.insert("sample-source".into());
+        opts.pinned_ips.insert("hu.example.test".into(), "198.51.100.20".parse().unwrap());
+        opts.pinned_ips.insert("any.example.test".into(), "198.51.100.21".parse().unwrap());
+        let nodes = vec![
+            Node {
+                name: "any-node".into(),
+                server: "any.example.test".into(),
+                port: 443,
+                source: "sample-source".into(),
+                kind: NodeKind::Anytls {
+                    password: "demo-pass".into(),
+                    tls: Tls {
+                        sni: Some("sni.example.test".into()),
+                        fingerprint: Some("chrome".into()),
+                        alpn: vec!["h2".into()],
+                        insecure: false,
+                    },
+                    idle_session_check_interval: Some("30s".into()),
+                    idle_session_timeout: Some("45s".into()),
+                    min_idle_session: Some(2),
+                },
+            },
+            Node {
+                name: "hu-node".into(),
+                server: "hu.example.test".into(),
+                port: 443,
+                source: "sample-source".into(),
+                kind: NodeKind::Vless {
+                    uuid: "11111111-2222-4333-8444-555555555555".into(),
+                    flow: None,
+                    security: VlessSecurity::Tls {
+                        sni: None,
+                        fingerprint: Some("chrome".into()),
+                        alpn: vec![],
+                        insecure: false,
+                    },
+                    transport: Transport::HttpUpgrade { path: "/up".into(), host: None },
+                },
+            },
+        ];
+        let generated = generate(&nodes, &opts).unwrap();
+        assert_eq!(generated.node_tags, ["any-node", "hu-node"]);
+        let any_ob = &generated.config["outbounds"][0];
+        assert_eq!(any_ob["type"], "anytls");
+        assert_eq!(any_ob["server"], "198.51.100.21");
+        assert_eq!(any_ob["server_port"], 443);
+        assert_eq!(any_ob["password"], "demo-pass");
+        assert_eq!(any_ob["idle_session_check_interval"], "30s");
+        assert_eq!(any_ob["idle_session_timeout"], "45s");
+        assert_eq!(any_ob["min_idle_session"], 2);
+        assert_eq!(any_ob["tls"]["enabled"], true);
+        assert_eq!(any_ob["tls"]["server_name"], "sni.example.test");
+        assert_eq!(any_ob["tls"]["utls"]["fingerprint"], "chrome");
+
+        let hu_ob = &generated.config["outbounds"][1];
+        assert_eq!(hu_ob["type"], "vless");
+        assert_eq!(hu_ob["transport"]["type"], "httpupgrade");
+        assert_eq!(hu_ob["transport"]["path"], "/up");
+        assert_eq!(hu_ob["transport"]["host"], "hu.example.test");
         assert_references(&generated.config);
     }
 }

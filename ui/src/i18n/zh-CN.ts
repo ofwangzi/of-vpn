@@ -315,6 +315,7 @@ export const zhCN = {
   'subs.willImport': '将导入 {count} 条线路',
   'subs.insecureSkippedTag': '未校验证书 {count} · 默认略过',
   'subs.skippedUnsupported': '已略过 {count} 条暂不支持的线路',
+  'subs.skippedDetail': '已略过 {count} 条暂不支持的线路：{items}',
   'subs.ignoredParts': '已忽略原配置中的{items}',
   'subs.filePickBtn': '选择本地文件',
   'subs.fileDropHint': '支持拖入 .yaml / .yml / .txt 文件（最大 5 MB）',

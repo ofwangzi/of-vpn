@@ -316,6 +316,7 @@ export const en: Record<DictKey, string> = {
   'subs.willImport': '{count} line(s) ready',
   'subs.insecureSkippedTag': '{count} unverified cert · skipped',
   'subs.skippedUnsupported': 'Skipped {count} unsupported line(s)',
+  'subs.skippedDetail': 'Skipped {count} unsupported line(s): {items}',
   'subs.ignoredParts': 'Ignored from config: {items}',
   'subs.filePickBtn': 'Choose local file',
   'subs.fileDropHint': 'Drop a .yaml / .yml / .txt file here (up to 5 MB)',
