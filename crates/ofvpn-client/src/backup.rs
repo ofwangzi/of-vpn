@@ -499,7 +499,12 @@ impl Backup {
             {
                 return Err("备份中的线路正文太大或没有对应的订阅".into());
             }
-            if ofvpn_core::subscription::parse_any(body).map_or(true, |(_, r)| r.nodes.is_empty()) {
+            let empty = if id == crate::manual::MANUAL_SOURCE {
+                crate::manual::manual_report(body).map_or(true, |r| r.nodes.is_empty())
+            } else {
+                ofvpn_core::subscription::parse_any(body).map_or(true, |(_, r)| r.nodes.is_empty())
+            };
+            if empty {
                 return Err("备份中的线路正文无法读取".into());
             }
         }

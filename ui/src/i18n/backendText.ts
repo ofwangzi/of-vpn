@@ -57,6 +57,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   LINE_NO_PIN: 'Skipped line (server identity cannot be verified).',
   NO_SUCH_SUB: 'Subscription not found.',
   CANNOT_CHANGE: 'This setting cannot be changed as requested.',
+  MANUAL_NODE_INVALID: 'Please check the manual node fields.',
   NO_SUB_URL: 'No subscription URL saved.',
   NOT_SELF_SOURCE: 'Only self-hosted VPS subscriptions can reveal their URL.',
   IP_INFO_FAILED: 'Failed to look up IP location. Check your network and retry.',

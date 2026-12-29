@@ -4915,3 +4915,161 @@ fn redact_diagnostic_text_hides_basic_auth_api_keys_and_extra_tunnel_uris() {
     assert!(r.contains("socks5h://[REDACTED]"), "socks5h URI not redacted: {r}");
     assert!(r.contains("wireguard://[REDACTED]"), "wireguard URI not redacted: {r}");
 }
+
+#[test]
+fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_backup() {
+    let dir = tmp("manual-nodes-e2e");
+    let (ctl, _, _) = mk(&dir);
+
+    // 1. Add via single share link (Shadowsocks + AnyTLS).
+    let ss_tag = ctl
+        .add_manual_node(Some("ss://YWVzLTI1Ni1nY206ZGVtby1wYXNz@198.51.100.10:8388#Manual%20SS".into()), None)
+        .unwrap();
+    assert_eq!(ss_tag, "Manual SS");
+
+    let anytls_tag = ctl
+        .add_manual_node(Some("anytls://demo-pass@198.51.100.11:443?sni=edge.example#Manual%20AnyTLS".into()), None)
+        .unwrap();
+    assert_eq!(anytls_tag, "Manual AnyTLS");
+
+    // Multi-line paste and invalid inputs are rejected cleanly.
+    assert!(ctl.add_manual_node(Some("ss://a\nss://b".into()), None).is_err());
+    assert!(ctl
+        .add_manual_node(
+            None,
+            Some(serde_json::json!({
+                "name": "Bad VLESS",
+                "server": "198.51.100.12",
+                "port": 443,
+                "kind": {
+                    "protocol": "vless",
+                    "uuid": "not-a-uuid",
+                    "flow": null,
+                    "security": { "type": "none" },
+                    "transport": { "type": "tcp" }
+                }
+            })),
+        )
+        .is_err());
+
+    // 2. Add via structured form JSON (VLESS Reality).
+    let vless_tag = ctl
+        .add_manual_node(
+            None,
+            Some(serde_json::json!({
+                "name": "Manual Reality",
+                "server": "203.0.113.5",
+                "port": 443,
+                "kind": {
+                    "protocol": "vless",
+                    "uuid": "00000000-0000-4000-8000-000000000001",
+                    "flow": "xtls-rprx-vision",
+                    "security": {
+                        "type": "reality",
+                        "sni": "example.com",
+                        "public_key": "demo-public-key",
+                        "short_id": "0102",
+                        "fingerprint": "chrome"
+                    },
+                    "transport": { "type": "tcp" }
+                }
+            })),
+        )
+        .unwrap();
+    assert_eq!(vless_tag, "Manual Reality");
+
+    // 3. Favorite + select + policy group reference survive rename.
+    {
+        let mut g = ctl.lock();
+        g.settings.favorite_nodes.push("Manual Reality".into());
+        g.settings.selected = Some("Manual Reality".into());
+        g.settings.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+            id: "grp1".into(),
+            name: "G1".into(),
+            kind: ofvpn_core::rules::GroupKind::Fallback,
+            members: vec!["Manual Reality".into()],
+            manual_member: Some("Manual Reality".into()),
+            fail_closed: false,
+            source_subscription: None,
+        });
+    }
+    let mut edited = ctl.get_manual_node("Manual Reality").unwrap();
+    edited["name"] = serde_json::json!("Manual Reality Renamed");
+    edited["port"] = serde_json::json!(8443);
+    let renamed = ctl.update_manual_node("Manual Reality", edited).unwrap();
+    assert_eq!(renamed, "Manual Reality Renamed");
+    {
+        let g = ctl.lock();
+        assert!(g.settings.favorite_nodes.contains(&"Manual Reality Renamed".to_string()));
+        assert_eq!(g.settings.selected.as_deref(), Some("Manual Reality Renamed"));
+        assert_eq!(g.settings.routing.groups[0].members, vec!["Manual Reality Renamed"]);
+        assert_eq!(g.settings.routing.groups[0].manual_member.as_deref(), Some("Manual Reality Renamed"));
+    }
+
+    // 4. Tag collision with an existing subscription node resolves transparently on get/update/delete.
+    let sub_id = "sub1".to_string();
+    {
+        let mut g = ctl.lock();
+        g.settings.upsert_source(SourceMeta {
+            id: sub_id.clone(),
+            name: "Sub 1".into(),
+            kind: "third".into(),
+            origin: "inline".into(),
+            format: "links".into(),
+            enabled: true,
+            in_auto: false,
+            ..SourceMeta::default()
+        });
+        let sub_node =
+            ofvpn_core::subscription::parse_link("ss://YWVzLTI1Ni1nY206ZGVtby1wYXNz@198.51.100.20:8388#Shared%20Name")
+                .unwrap();
+        g.parsed.insert(sub_id.clone(), vec![sub_node]);
+    }
+    let collided_tag = ctl
+        .add_manual_node(Some("ss://YWVzLTI1Ni1nY206ZGVtby1wYXNz@198.51.100.21:8388#Shared%20Name".into()), None)
+        .unwrap();
+    assert_eq!(collided_tag, "Shared Name (2)");
+    let fetched = ctl.get_manual_node(&collided_tag).unwrap();
+    assert_eq!(fetched["server"], "198.51.100.21");
+    ctl.delete_manual_node(&collided_tag).unwrap();
+    assert!(ctl.get_manual_node(&collided_tag).is_err());
+
+    // 5. Duplicate subscription node to manual leaves subscription read-only and truncates long names.
+    let dup_tag = ctl.duplicate_manual_node("Shared Name").unwrap();
+    assert_eq!(dup_tag, "Shared Name 副本");
+    assert!(ctl.get_manual_node(&dup_tag).is_ok());
+
+    // 6. Encrypted backup export & restore preserves manual nodes.
+    let exp = ctl.export_backup(true, Some("test-passphrase-123")).unwrap();
+    assert!(exp.encrypted && exp.with_secrets);
+    let backup_text = std::fs::read_to_string(&exp.path).unwrap();
+
+    let dir2 = tmp("manual-nodes-e2e-restore");
+    let (ctl2, _, _) = mk(&dir2);
+    ctl2.import_backup(&backup_text, Some("test-passphrase-123")).unwrap();
+    assert!(ctl2.get_manual_node("Manual SS").is_ok());
+    assert!(ctl2.get_manual_node("Manual Reality Renamed").is_ok());
+    assert!(ctl2.get_manual_node("Shared Name 副本").is_ok());
+
+    // 7. Removing the manual source via remove_source is blocked; deleting all manual nodes removes it cleanly.
+    assert!(ctl2.remove_source(crate::manual::MANUAL_SOURCE).is_err());
+    for n in ["Manual SS", "Manual AnyTLS", "Manual Reality Renamed", "Shared Name 副本"] {
+        ctl2.delete_manual_node(n).unwrap();
+    }
+    assert!(ctl2.lock().settings.source(crate::manual::MANUAL_SOURCE).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn manual_node_duplicate_truncates_64_char_name_and_manual_decode_rejects_corrupt() {
+    let long_name = "A".repeat(64);
+    let existing = vec![];
+    let dup = crate::manual::make_duplicate_name(&long_name, &existing);
+    assert!(dup.chars().count() <= 64, "dup too long: {}", dup.chars().count());
+    assert!(dup.ends_with(" 副本"));
+
+    assert!(crate::manual::decode_manual("not-manual").is_err());
+    assert!(crate::manual::decode_manual("ofvpn-manual-nodes-v1\n{bad json}").is_err());
+}

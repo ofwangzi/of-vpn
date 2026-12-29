@@ -1,3 +1,4 @@
+import type { ManualNode } from './types';
 import { tr as translate } from '../i18n';
 // Development / screenshot backend (VITE_BACKEND=mock). NOT included in production builds
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
@@ -411,6 +412,103 @@ function mockLog(lines: number): UiLog {
   return { lines: MOCK_LOG.slice(cut), path: LOG_PATH, truncated: cut > 0 };
 }
 
+
+const manualStore = new Map<string, ManualNode>();
+
+function mockProtoLabel(p: ManualNode['kind']['protocol']): string {
+  switch (p) {
+    case 'vless': return 'VLESS';
+    case 'vmess': return 'VMess';
+    case 'trojan': return 'Trojan';
+    case 'shadowsocks': return 'Shadowsocks';
+    case 'hysteria2': return 'Hysteria2';
+    case 'tuic': return 'TUIC';
+    case 'anytls': return 'AnyTLS';
+  }
+}
+
+function parseMockShareLink(raw: string): ManualNode {
+  const s = raw.trim();
+  if (!s || s.split(/\r?\n/).filter(l => l.trim()).length !== 1) {
+    throw { code: 'MANUAL_NODE_INVALID', msg: '请只粘贴一条分享链接' };
+  }
+  const hashIdx = s.indexOf('#');
+  const frag = hashIdx >= 0 ? decodeURIComponent(s.slice(hashIdx + 1)).trim() : '';
+  const body = hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+  const scheme = body.split('://')[0]?.toLowerCase() ?? '';
+  if (scheme === 'ss') {
+    const rest = body.slice(5);
+    const at = rest.lastIndexOf('@');
+    if (at < 0) throw { code: 'MANUAL_NODE_INVALID', msg: '无法识别这条分享链接' };
+    const hp = rest.slice(at + 1).split('?')[0];
+    const colon = hp.lastIndexOf(':');
+    const server = hp.slice(0, colon);
+    const port = Number(hp.slice(colon + 1));
+    if (!server || !port) throw { code: 'MANUAL_NODE_INVALID', msg: '无法识别这条分享链接' };
+    return { name: frag || `${server}:${port}`, server, port, kind: { protocol: 'shadowsocks', method: 'aes-256-gcm', password: 'demo-password' }, source: 'manual' };
+  }
+  if (['vless', 'trojan', 'hysteria2', 'hy2', 'tuic', 'anytls'].includes(scheme)) {
+    const u = new URL(body.replace(/^hy2:\/\//i, 'hysteria2://'));
+    const server = u.hostname.replace(/^\[|\]$/g, '');
+    const port = Number(u.port || '443');
+    const name = frag || `${server}:${port}`;
+    const sni = u.searchParams.get('sni') || server;
+    if (scheme === 'vless') {
+      return { name, server, port, kind: { protocol: 'vless', uuid: u.username || '00000000-0000-4000-8000-000000000001', flow: u.searchParams.get('flow') || null, security: { type: 'tls', sni, fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } }, source: 'manual' };
+    }
+    if (scheme === 'trojan') {
+      return { name, server, port, kind: { protocol: 'trojan', password: decodeURIComponent(u.username || 'demo-password'), tls: { sni, fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } }, source: 'manual' };
+    }
+    if (scheme === 'tuic') {
+      return { name, server, port, kind: { protocol: 'tuic', uuid: u.username || '00000000-0000-4000-8000-000000000001', password: decodeURIComponent(u.password || 'demo-password'), congestion_control: 'bbr', udp_relay_mode: 'native', tls: { sni, fingerprint: null, alpn: ['h3'], insecure: false } }, source: 'manual' };
+    }
+    if (scheme === 'anytls') {
+      return { name, server, port, kind: { protocol: 'anytls', password: decodeURIComponent(u.username || 'demo-password'), tls: { sni, fingerprint: 'chrome', alpn: [], insecure: false }, idle_session_check_interval: null, idle_session_timeout: null, min_idle_session: null }, source: 'manual' };
+    }
+    return { name, server, port, kind: { protocol: 'hysteria2', password: decodeURIComponent(u.username || 'demo-password'), sni, certificate_sha256: null, public_key_sha256: null, obfs_password: null, insecure: false, default_up_mbps: null, default_down_mbps: null, server_ports: [], hop_interval: null }, source: 'manual' };
+  }
+  if (scheme === 'vmess') {
+    return { name: frag || 'Manual VMess', server: 'vmess.example.invalid', port: 443, kind: { protocol: 'vmess', uuid: '00000000-0000-4000-8000-000000000001', alter_id: 0, cipher: 'auto', tls: { sni: 'vmess.example.invalid', fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'ws', path: '/', host: null, max_early_data: null } }, source: 'manual' };
+  }
+  throw { code: 'MANUAL_NODE_INVALID', msg: '无法识别这条分享链接' };
+}
+
+function syncMockManualSource() {
+  state.nodes = state.nodes.filter(n => n.sourceId !== 'manual');
+  const list = [...manualStore.values()];
+  if (list.length === 0) {
+    state.sources = state.sources.filter(s => s.id !== 'manual');
+  } else {
+    let src = state.sources.find(s => s.id === 'manual');
+    if (!src) {
+      src = { id: 'manual', name: '手动节点', own: false, kind: 'third', format: '分享链接', masked: null, origin: 'inline', count: list.length, skipped: 0, skippedLabels: [], updatedAt: now(), userinfo: null, enabled: true, auto: true, allowInsecure: false, insecureCount: 0, lastError: null };
+      state.sources.push(src);
+    } else {
+      src.count = list.length;
+      src.updatedAt = now();
+    }
+    for (const mn of list) {
+      state.nodes.push({
+        id: mn.name,
+        name: mn.name,
+        city: mn.name,
+        group: '手动节点',
+        proto: mockProtoLabel(mn.kind.protocol),
+        ms: 38,
+        delayTestFailed: false,
+        geo: [114.17, 22.32],
+        src: 'manual',
+        sourceId: 'manual',
+        insecure: false,
+        skipped: !src.enabled,
+        skipReason: null,
+      });
+    }
+  }
+  markSkipped();
+  push();
+}
+
 export const api: Api = {
   kind: 'mock',
   getState: async () => structuredClone(state),
@@ -500,10 +598,72 @@ export const api: Api = {
   },
   refreshSources: async id => { await wait(500); state.sources.forEach(s => { if (!id || s.id === id) s.updatedAt = now(); }); push(); },
   removeSource: async id => {
+    if (id === 'manual') throw { code: 'CANNOT_CHANGE', msg: '手动节点请在线路列表中删除' };
     state.sources = state.sources.filter(s => s.id !== id);
     state.nodes = state.nodes.filter(n => n.src !== id);
     state.settings.routing = removePolicyGroupsForSource(state.settings.routing, id);
     push();
+  },
+  addManualNode: async (link, node) => {
+    const parsed = link && link.trim() ? parseMockShareLink(link) : node;
+    if (!parsed) throw { code: 'MANUAL_NODE_INVALID', msg: '请粘贴分享链接或填写节点' };
+    const name = parsed.name.trim() || `${parsed.server}:${parsed.port}`;
+    if (manualStore.has(name)) throw { code: 'MANUAL_NODE_INVALID', msg: '已有同名手动节点' };
+    manualStore.set(name, { ...parsed, name, source: 'manual' });
+    syncMockManualSource();
+    return name;
+  },
+  getManualNode: async name => {
+    const found = manualStore.get(name);
+    if (!found) throw { code: 'MANUAL_NODE_INVALID', msg: '手动节点不存在' };
+    return structuredClone(found);
+  },
+  updateManualNode: async (name, node) => {
+    if (!manualStore.has(name)) throw { code: 'MANUAL_NODE_INVALID', msg: '手动节点不存在' };
+    const nextName = node.name.trim();
+    if (!nextName) throw { code: 'MANUAL_NODE_INVALID', msg: '名称需为 1–64 个字' };
+    if (nextName !== name && manualStore.has(nextName)) throw { code: 'MANUAL_NODE_INVALID', msg: '已有同名手动节点' };
+    manualStore.delete(name);
+    manualStore.set(nextName, { ...node, name: nextName, source: 'manual' });
+    if (nextName !== name) {
+      if (state.selected === name) state.selected = nextName;
+      if (state.settings.favoriteNodes) {
+        state.settings.favoriteNodes = state.settings.favoriteNodes.map(f => (f === name ? nextName : f));
+      }
+      for (const g of state.settings.routing.groups ?? []) {
+        g.members = g.members.map(m => (m === name ? nextName : m));
+        if (g.manualMember === name) g.manualMember = nextName;
+      }
+    }
+    syncMockManualSource();
+    return nextName;
+  },
+  deleteManualNode: async name => {
+    if (!manualStore.has(name)) throw { code: 'MANUAL_NODE_INVALID', msg: '手动节点不存在' };
+    manualStore.delete(name);
+    if (state.selected === name) state.selected = null;
+    syncMockManualSource();
+  },
+  duplicateManualNode: async name => {
+    const existing = manualStore.get(name);
+    const ui = state.nodes.find(n => n.id === name || n.name === name);
+    if (!existing && !ui) throw { code: 'MANUAL_NODE_INVALID', msg: '线路不存在' };
+    const base = (existing?.name ?? ui!.name).slice(0, 54);
+    let candidate = `${base} 副本`;
+    let i = 2;
+    while (manualStore.has(candidate)) { candidate = `${base} 副本 ${i++}`; }
+    const cloned: ManualNode = existing
+      ? { ...structuredClone(existing), name: candidate, source: 'manual' }
+      : {
+          name: candidate,
+          server: 'node.example.invalid',
+          port: 443,
+          kind: { protocol: 'vless', uuid: '00000000-0000-4000-8000-000000000001', flow: null, security: { type: 'tls', sni: 'node.example.invalid', fingerprint: 'chrome', alpn: [], insecure: false }, transport: { type: 'tcp' } },
+          source: 'manual',
+        };
+    manualStore.set(candidate, cloned);
+    syncMockManualSource();
+    return candidate;
   },
   setSource: async (id, p) => {
     const s = state.sources.find(x => x.id === id);

@@ -131,6 +131,7 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "LINE_NO_PIN", msg: "这条线路无法确认对方服务器身份，已略过" },
     ErrorSpec { code: "NO_SUCH_SUB", msg: "没有这个订阅" },
     ErrorSpec { code: "CANNOT_CHANGE", msg: "这项不能这样改" },
+    ErrorSpec { code: "MANUAL_NODE_INVALID", msg: "手动节点参数无效" },
     ErrorSpec { code: "REAL_IP_DOMAINS_INVALID", msg: "请检查真实 IP 名单。最多填写 64 个完整域名或带星号的子域名后缀。" },
     ErrorSpec { code: "SPLIT_TUNNEL_INVALID", msg: "请检查共存网卡名称、私有网段和内网 DNS。网段不能重叠，内网 DNS 必须位于其中一个网段内。" },
     ErrorSpec { code: "SPLIT_TUNNEL_NEEDS_DNS", msg: "使用内网 DNS 时，请开启「统一处理应用的 DNS 查询」。" },

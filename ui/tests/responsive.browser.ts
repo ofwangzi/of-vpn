@@ -215,6 +215,36 @@ async function run() {
   await pause();
   check(doc.activeElement === trigger && !byId('node-copies-popover'), 'Escape returns focus to the trigger');
 
+  // Manual node add / edit (masked secret + reveal toggle) / duplicate in Mini (360px) and Wide (1040px)
+  await resize(360, 'mini');
+  byId('nodes-add-manual').click();
+  await until(() => byId('manual-node-dialog'), 'manual node add dialog');
+  const linkBox = byId('manual-link-input') as HTMLTextAreaElement;
+  const nativeTaSet = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  nativeTaSet.call(linkBox, 'anytls://demo-pass@198.51.100.50:443?sni=edge.example#Manual%20Demo');
+  linkBox.dispatchEvent(new Event('input', { bubbles: true }));
+  await pause();
+  byId('manual-node-save').click();
+  await until(() => !byId('manual-node-dialog'), 'manual node saved');
+  await until(() => byId('node-edit-manual'), 'manual node edit button rendered');
+  const nodesScroll360 = el('main [data-scrolled]')!;
+  check(nodesScroll360.scrollWidth <= nodesScroll360.clientWidth, 'Nodes with manual node fits 360px without horizontal overflow');
+
+  byId('node-edit-manual').click();
+  await until(() => byId('manual-field-password'), 'manual edit dialog loaded password');
+  const pwdField = byId('manual-field-password') as HTMLInputElement;
+  check(pwdField.type === 'password', 'saved manual node password starts masked');
+  byId('manual-reveal-password').click();
+  await pause();
+  check((byId('manual-field-password') as HTMLInputElement).type === 'text', 'reveal toggle unmasks saved manual node password');
+  key(doc.activeElement as HTMLElement, 'Escape');
+  await until(() => !byId('manual-node-dialog'), 'manual edit dialog closes on Escape');
+
+  await resize(1040, 'wide');
+  await until(() => byId('node-inspector'), 'wide node inspector');
+  const dupBtn = byId('node-duplicate-manual');
+  check(Boolean(dupBtn), 'wide inspector shows duplicate-to-manual action for subscription nodes');
+
   // Every rendered decorative canvas must remain hidden from assistive tech and keyboard focus
   const canvases = [...doc.querySelectorAll('canvas')];
   check(canvases.every(c => c.getAttribute('aria-hidden') === 'true' && c.tabIndex === -1), 'all rendered canvases are aria-hidden and non-focusable');

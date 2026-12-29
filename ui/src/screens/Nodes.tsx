@@ -9,6 +9,7 @@ import { ConnStatus, DownBanner } from '../ui/shared';
 import { lineTail } from '../ui/lineTail';
 import { PageHeader, Tabs, Empty, SegmentedControl } from '../ui/kit';
 import { SourceCard } from '../ui/Subs';
+import { ManualNodeDialog } from '../ui/ManualNodeDialog';
 import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
 import { LiquidGlassSurface } from '../ui/gl/LiquidGlassSurface';
 import { GlassBtn, GlassSearchPill } from '../ui/gl/NativeGlass';
@@ -69,6 +70,7 @@ export default function Nodes() {
   const {
     nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested,
     nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, win11, reducedTransparency, setSettings,
+    deleteManualNode, duplicateManualNode, askConfirm, toast,
   } = useApp();
   const { tier } = useViewport();
   const masterDetail = isMasterDetailTier(tier);
@@ -80,6 +82,7 @@ export default function Nodes() {
   const [q, setQ] = useState('');
   const [src, setSrc] = useState<string>('all');
   const [proto, setProto] = useState('all');
+  const [manualModal, setManualModal] = useState<null | { mode: 'add' } | { mode: 'edit'; name: string }>(null);
   // 方案 1：优选 IP 锚定玻璃浮层 Popover（取代原地手风琴展开，保持主列表整齐紧凑）
   const [popAnchor, setPopAnchor] = useState<PopAnchor | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
@@ -231,6 +234,9 @@ export default function Nodes() {
             <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" role="status" data-testid="node-test-progress">
               {nodeTest ? tr('nodes.testedProgress', { done: nodeTest.done, total: nodeTest.total }) : test === 'running' ? tr('nodes.cfTesting') : ''}
             </span>
+            <GlassBtn variant="clear" size="sm" elevation="inset" onClick={() => setManualModal({ mode: 'add' })} data-testid="nodes-add-manual">
+              {tr('nodes.addManual')}
+            </GlassBtn>
             <LiquidActionButton
               state={nodeTest ? 'pending' : 'idle'}
               onAction={() => (nodeTest ? cancelTest() : testNodes(`set:${JSON.stringify(baseRows.map(l => l.name))}`))}
@@ -259,7 +265,7 @@ export default function Nodes() {
         <>
           {/* 单行紧凑工具栏：高频来源分段 + 协议下拉 + Apple 胶囊搜索框 */}
           <div className="flex flex-wrap items-center gap-[var(--sp-2)]">
-            {srcOptions.length <= 5 ? (
+            {tier !== 'mini' && srcOptions.length <= 5 ? (
               <SegmentedControl<string>
                 label={tr('nodes.allSources')}
                 value={effectiveSrc}
@@ -372,6 +378,9 @@ export default function Nodes() {
                     {bandwidthKey && raw?.settings.hy2Bandwidth?.[bandwidthKey] && (
                       <span title={tr('nodes.brutalTooltip')} data-testid="hy2-brutal-tag" className="tag shrink-0">Brutal</span>
                     )}
+                    {n.sourceId === 'manual' && (
+                      <span data-testid="node-manual-tag" className="tag shrink-0">{tr('nodes.manualTag')}</span>
+                    )}
                     {inUse && (
                       <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">
                         {inUseCopy ? `${tr('nodes.optTag', { index: inUseCopy.optimizedIndex ?? '' })} · ${tr('common.inUse')}` : tr('common.inUse')}
@@ -380,6 +389,39 @@ export default function Nodes() {
                   </button>
 
                   <div className="flex shrink-0 items-center gap-[var(--sp-1)]">
+                    {n.sourceId === 'manual' ? (
+                      <button
+                        type="button"
+                        aria-label={tr('nodes.editManualAria', { name: n.name })}
+                        title={tr('nodes.editManual')}
+                        onClick={e => { e.stopPropagation(); setManualModal({ mode: 'edit', name: n.id }); }}
+                        data-testid="node-edit-manual"
+                        className="flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--muted)] transition-colors duration-100 hover:bg-[var(--hover)] hover:text-[var(--text)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M12 20h9" />
+                          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                        </svg>
+                      </button>
+                    ) : !masterDetail ? (
+                      <button
+                        type="button"
+                        aria-label={tr('nodes.duplicateToManualAria', { name: n.name })}
+                        title={tr('nodes.duplicateToManual')}
+                        onClick={async e => {
+                          e.stopPropagation();
+                          const created = await duplicateManualNode(n.id);
+                          if (created) toast({ title: tr('nodes.duplicatedManualToast', { name: created }), tone: 'ok' });
+                        }}
+                        data-testid="node-duplicate-row"
+                        className="flex h-[22px] w-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--muted)] opacity-75 transition-colors duration-100 hover:bg-[var(--hover)] hover:text-[var(--text)] hover:opacity-100 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <rect x="9" y="9" width="13" height="13" rx="2" />
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                        </svg>
+                      </button>
+                    ) : null}
                     <FavoriteStar name={n.city || n.name} favorite={favoriteSet.has(n.id)} onToggle={() => toggleFav(n)} size={22} />
                     {/* 方案 1：优选锚定玻璃浮层触发器（宽度恒定不跳变，绝不撑散列表） */}
                     {copies.length > 0 && (
@@ -489,7 +531,43 @@ export default function Nodes() {
                       <GlassBtn variant="clear" size="sm" elevation="inset" disabled={!connected || busy || target.skipped} onClick={() => testNodes(target.id)}>
                         {tr('nodes.testOne')}
                       </GlassBtn>
+                      {target.sourceId === 'manual' ? (
+                        <>
+                          <GlassBtn variant="clear" size="sm" elevation="inset" onClick={() => setManualModal({ mode: 'edit', name: target.id })} data-testid="inspector-edit-manual">
+                            {tr('common.edit')}
+                          </GlassBtn>
+                          <button
+                            type="button"
+                            data-testid="inspector-delete-manual"
+                            onClick={async () => {
+                              const ok = await askConfirm(tr('nodes.deleteManualConfirm', { name: target.name }), tr('common.delete'), { danger: true });
+                              if (ok && await deleteManualNode(target.id)) {
+                                toast({ title: tr('nodes.deletedManualToast', { name: target.name }), tone: 'warn' });
+                              }
+                            }}
+                            className="btn btn-sm text-[var(--bad)]"
+                          >
+                            {tr('common.delete')}
+                          </button>
+                        </>
+                      ) : (
+                        <GlassBtn
+                          variant="clear"
+                          size="sm"
+                          elevation="inset"
+                          data-testid="node-duplicate-manual"
+                          onClick={async () => {
+                            const created = await duplicateManualNode(target.optimizedBase ?? target.id);
+                            if (created) toast({ title: tr('nodes.duplicatedManualToast', { name: created }), tone: 'ok' });
+                          }}
+                        >
+                          {tr('nodes.duplicateToManual')}
+                        </GlassBtn>
+                      )}
                     </div>
+                    {target.sourceId !== 'manual' && (
+                      <p className="text-[length:var(--fs-micro)] leading-relaxed text-[var(--muted)]">{tr('nodes.inspectorReadOnlyNote')}</p>
+                    )}
                   </div>
                 );
               })()}
@@ -629,6 +707,12 @@ export default function Nodes() {
           </div>
         </div>,
         document.body,
+      )}
+      {manualModal && (
+        <ManualNodeDialog
+          editName={manualModal.mode === 'edit' ? manualModal.name : null}
+          onClose={() => setManualModal(null)}
+        />
       )}
     </div>
   );

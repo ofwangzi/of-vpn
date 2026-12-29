@@ -205,7 +205,7 @@ export function SourceCard({ s }: { s: Source }) {
           <span className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="min-w-0 truncate text-[length:var(--fs-body)] font-semibold leading-5">{s.name}</span>
-              {s.kind === 'self' ? <Tag tone="ok">{tr('subs.tagSelf')}</Tag> : <Tag>{tr('subs.tagThird')}</Tag>}
+              {s.id === 'manual' ? <Tag tone="ok">{tr('subs.tagManual')}</Tag> : s.kind === 'self' ? <Tag tone="ok">{tr('subs.tagSelf')}</Tag> : <Tag>{tr('subs.tagThird')}</Tag>}
               <Tag>{s.origin === 'url' ? tr('subs.tagUrl') : trPreviewFormat(s.format, locale)}</Tag>
               {!s.enabled && <Tag>{tr('common.disabled')}</Tag>}
             </span>
@@ -234,7 +234,7 @@ export function SourceCard({ s }: { s: Source }) {
                   {busy ? tr('subs.updating') : tr('subs.updateNow')}
                 </button>
               )}
-              <button type="button" className="btn btn-sm" onClick={() => setEditing(true)}>{tr('common.edit')}</button>
+              {s.id !== 'manual' && <button type="button" className="btn btn-sm" onClick={() => setEditing(true)}>{tr('common.edit')}</button>}
             </div>
           </div>
 
@@ -254,16 +254,22 @@ export function SourceCard({ s }: { s: Source }) {
                 }} />
               </div>
             )}
-            <div className="flex items-center justify-between gap-3 border-t border-[var(--line)] pt-3">
-              <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-                {tr('subs.deleteHint', { name: s.name })}
+            {s.id === 'manual' ? (
+              <p className="border-t border-[var(--line)] pt-3 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+                {tr('subs.manualNote')}
+              </p>
+            ) : (
+              <div className="flex items-center justify-between gap-3 border-t border-[var(--line)] pt-3">
+                <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+                  {tr('subs.deleteHint', { name: s.name })}
+                </div>
+                <span className="shrink-0">
+                  <HoldButton {...hb} doneLabel={tr('common.deleted')} ariaLabel={tr('subs.deleteAria', { name: s.name })} holdHint={tr('subs.deleteHoldHint')} onHold={async () => {
+                    if (await removeSource(s.id)) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
+                  }}>{tr('subs.deleteBtn')}</HoldButton>
+                </span>
               </div>
-              <span className="shrink-0">
-                <HoldButton {...hb} doneLabel={tr('common.deleted')} ariaLabel={tr('subs.deleteAria', { name: s.name })} holdHint={tr('subs.deleteHoldHint')} onHold={async () => {
-                  if (await removeSource(s.id)) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
-                }}>{tr('subs.deleteBtn')}</HoldButton>
-              </span>
-            </div>
+            )}
           </div>
         </div>
       )}

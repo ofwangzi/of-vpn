@@ -117,6 +117,7 @@ export function trCfReason(reason: string, locale: Locale = currentLocale): stri
 export function trSourceName(name: string, locale: Locale = currentLocale): string {
   if (!name || locale === 'zh-CN') return name;
   if (name === '自建 VPS' || name === '自建订阅') return tr('format.selfHosted', undefined, locale);
+  if (name === '手动节点') return tr('nodes.manualSourceName', undefined, locale);
   return name;
 }
 
