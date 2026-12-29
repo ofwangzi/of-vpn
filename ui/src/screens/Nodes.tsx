@@ -533,16 +533,16 @@ export default function Nodes() {
                       </GlassBtn>
                       {target.sourceId === 'manual' ? (
                         <>
-                          <GlassBtn variant="clear" size="sm" elevation="inset" onClick={() => setManualModal({ mode: 'edit', name: target.id })} data-testid="inspector-edit-manual">
+                          <GlassBtn variant="clear" size="sm" elevation="inset" onClick={() => setManualModal({ mode: 'edit', name: target.optimizedBase ?? target.id })} data-testid="inspector-edit-manual">
                             {tr('common.edit')}
                           </GlassBtn>
                           <button
                             type="button"
                             data-testid="inspector-delete-manual"
                             onClick={async () => {
-                              const ok = await askConfirm(tr('nodes.deleteManualConfirm', { name: target.name }), tr('common.delete'), { danger: true });
-                              if (ok && await deleteManualNode(target.id)) {
-                                toast({ title: tr('nodes.deletedManualToast', { name: target.name }), tone: 'warn' });
+                              const ok = await askConfirm(tr('nodes.deleteManualConfirm', { name: target.optimizedBase ?? target.name }), tr('common.delete'), { danger: true });
+                              if (ok && await deleteManualNode(target.optimizedBase ?? target.id)) {
+                                toast({ title: tr('nodes.deletedManualToast', { name: target.optimizedBase ?? target.name }), tone: 'warn' });
                               }
                             }}
                             className="btn btn-sm text-[var(--bad)]"
@@ -710,8 +710,9 @@ export default function Nodes() {
       )}
       {manualModal && (
         <ManualNodeDialog
+          key={manualModal.mode === 'edit' ? `edit:${manualModal.name}` : 'add'}
           editName={manualModal.mode === 'edit' ? manualModal.name : null}
-          onClose={() => setManualModal(null)}
+          onClose={() => setManualModal(current => current === manualModal ? null : current)}
         />
       )}
     </div>

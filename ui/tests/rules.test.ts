@@ -193,18 +193,26 @@ rules:
   }]);
 });
 
-test('deleting a subscription removes imported groups and their routing references only', () => {
+test('deleting a subscription detaches its rules and keeps strict routes blocked', () => {
   const imported = { id: 'g-sub-alpha-0', name: 'Demo Group', type: 'fallback' as const, members: ['sample-node'], manualMember: null, sourceSubscription: 'sub-alpha' };
   const own = { id: 'own-group', name: 'Own Group', type: 'fallback' as const, members: ['sample-node'], manualMember: null };
-  const routing = {
-    cnDirect: true,
-    groups: [imported, own],
-    rules: [r('a', 'demo.example', { action: 'proxy', group: imported.id }), r('b', 'own.example', { action: 'proxy', group: own.id })],
-  };
-  assert.deepEqual(removePolicyGroupsForSource(routing, 'sub-alpha'), {
-    cnDirect: true,
-    groups: [own],
-    rules: [routing.rules[1]],
-  });
-  assert.deepEqual(removePolicyGroupsForSource(routing, 'missing'), routing);
+  const userRule = r('a', 'demo.example', { action: 'proxy', group: imported.id });
+  const ownRule = r('b', 'own.example', { action: 'proxy', group: own.id });
+  const category = { id: 'ai', enabled: false, action: 'proxy', group: imported.id } as const;
+  for (const failClosed of [false, true]) {
+    const routing = {
+      cnDirect: true,
+      groups: [{ ...imported, failClosed }, own],
+      rules: [userRule, ownRule],
+      ruleSets: [category],
+    };
+    const action = failClosed ? 'reject' : 'proxy';
+    assert.deepEqual(removePolicyGroupsForSource(routing, 'sub-alpha'), {
+      cnDirect: true,
+      groups: [own],
+      rules: [{ ...userRule, group: null, action }, ownRule],
+      ruleSets: [{ ...category, group: null, action }],
+    });
+    assert.deepEqual(removePolicyGroupsForSource(routing, 'missing'), routing);
+  }
 });

@@ -417,10 +417,15 @@ fn parse_groups(value: &Value, names: &[String], report: &mut ParseReport) {
         }
         // Identity uses the full original name, independent of order, membership and display limits.
         let digest = Sha256::digest(group.name.as_bytes());
+        let id = format!("clash-{}", hex::encode(&digest[..8]));
+        let name = group.name.chars().take(MAX_GROUP_NAME).collect::<String>().trim_end().to_owned();
+        if name != group.name {
+            report.full_group_names.insert(id.clone(), group.name.clone());
+        }
         report.groups.push(PolicyGroup {
-            id: format!("clash-{}", hex::encode(&digest[..8])),
+            id,
             source_subscription: None,
-            name: group.name.chars().take(MAX_GROUP_NAME).collect::<String>().trim_end().into(),
+            name,
             kind: group.kind,
             members: indices.into_iter().map(|i| report.nodes[i].name.clone()).collect(),
             manual_member: None,
@@ -515,6 +520,12 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
                 } else {
                     (RuleAction::Proxy, Some(raw_target.to_string()))
                 };
+                // 国内直连 is a switch. Blocking CN cannot be represented, so don't
+                // advertise it as migratable or consume a later supported CN rule.
+                if cat == "cn" && action == RuleAction::Reject {
+                    *skipped_counts.entry(rule_type).or_default() += 1;
+                    continue;
+                }
                 if report.geosite_categories.iter().any(|g| g.id == cat) {
                     continue;
                 }
@@ -601,6 +612,35 @@ proxy-groups:
 "#
         );
         crate::subscription::parse_any(&body).unwrap().1
+    }
+
+    #[test]
+    fn curated_geosite_skip_unsupported_cn_blocks_before_deduplication() {
+        let report = parse(
+            r#"proxies: []
+rules:
+  - GEOSITE,CN,REJECT
+  - GEOSITE,cn,REJECT-DROP
+  - GEOSITE,CN,DIRECT
+  - GEOSITE,unknown,DIRECT
+  - GEOSITE,netflix,PASS
+  - GEOSITE,OpenAI@cn,Stream
+  - GEOSITE,anthropic,DIRECT
+  - GEOSITE,category-ads,REJECT-DROP
+"#,
+        )
+        .unwrap();
+        assert_eq!(report.skipped_rules, [("GEOSITE".into(), 4)]);
+        let mapped: Vec<_> =
+            report.geosite_categories.iter().map(|g| (g.id.as_str(), g.action, g.target.as_deref())).collect();
+        assert_eq!(
+            mapped,
+            [
+                ("cn", RuleAction::Direct, None),
+                ("ai", RuleAction::Proxy, Some("Stream")),
+                ("ads", RuleAction::Reject, None),
+            ]
+        );
     }
 
     #[test]

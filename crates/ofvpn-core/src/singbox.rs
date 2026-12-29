@@ -124,7 +124,7 @@ pub struct GenOptions {
     pub core_version: CoreVersion,
     pub clash_listen: String,
     pub clash_secret: Secret,
-    /// Directory containing geosite-cn.srs and geoip-cn.srs (bundled with the app).
+    /// Directory containing the bundled CN and curated binary rule sets.
     pub rules_dir: String,
     pub remote_dns: String,
     pub cn_dns: String,
@@ -623,7 +623,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     }
     let user_dns = rules::dns_rules_with_real_ip(&routing.rules, DNS_CN, fakeip_server, DNS_REMOTE, real_ip.as_ref());
     if let Some((split, split_dns)) = split.as_ref().zip(split_dns) {
-        dns_rules.extend(split.scoped_dns_rules(&routing.rules));
+        dns_rules.extend(split.scoped_dns_rules(&routing));
         dns_rules.extend([split_dns, private_names]);
     }
     dns_rules.extend(user_dns);
@@ -1374,6 +1374,7 @@ mod tests {
         else {
             return;
         };
+        let binary = binary.canonicalize().expect("sing-box checker must be a local file path");
         let path = std::env::temp_dir().join(format!("ofvpn-wg-{}.json", rand::random::<u64>()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -1819,6 +1820,116 @@ mod tests {
         assert_eq!(hu_ob["transport"]["path"], "/up");
         assert_eq!(hu_ob["transport"]["host"], "hu.example.test");
         assert_references(&generated.config);
+    }
+
+    #[test]
+    fn curated_catalog_preserves_user_and_cn_precedence_in_both_tables() {
+        let mut opts = options();
+        opts.routing.rules = serde_json::from_value(json!([
+            {"id":"user", "kind":"domain", "value":"app.example", "action":"reject"}
+        ]))
+        .unwrap();
+        opts.routing.rule_sets = rules::CURATED
+            .iter()
+            .rev()
+            .map(|def| rules::CuratedRuleSet {
+                id: def.id.into(),
+                enabled: true,
+                group: None,
+                action: match def.id {
+                    "ads" => rules::RuleAction::Direct,
+                    "netflix" => rules::RuleAction::Reject,
+                    _ => rules::RuleAction::Proxy,
+                },
+            })
+            .collect();
+        opts.real_ip_domains = vec!["app.example".into(), "*.example.org".into()];
+        for fakeip in [true, false] {
+            opts.fakeip = fakeip;
+            let config = generate(&[node("entry")], &opts).unwrap().config;
+            assert_references(&config);
+            assert!(crate::killswitch::audit(&config).is_empty());
+            for section in ["route", "dns"] {
+                let table = config[section]["rules"].as_array().unwrap();
+                let user = table.iter().position(|r| r["domain"] == json!(["app.example"])).unwrap();
+                let mut start = user + 1;
+                for def in rules::CURATED {
+                    let tags = json!(rules::curated_tags(def));
+                    if section == "dns" && fakeip && def.id != "netflix" {
+                        assert_eq!(table[start]["rules"][0]["rule_set"], tags);
+                        assert_eq!(table[start]["server"], DNS_REMOTE);
+                        start += 1;
+                    }
+                    assert_eq!(table[start]["rule_set"], tags);
+                    if section == "route" {
+                        match def.id {
+                            "ads" => assert_eq!(table[start]["outbound"], TAG_DIRECT),
+                            "netflix" => assert_eq!(table[start]["action"], "reject"),
+                            _ => assert_eq!(table[start]["outbound"], TAG_PROXY),
+                        }
+                    } else if def.id == "netflix" {
+                        assert_eq!(table[start]["rcode"], "NXDOMAIN");
+                    } else {
+                        assert_eq!(table[start]["query_type"], json!(["A", "AAAA"]));
+                        assert_eq!(table[start]["server"], if fakeip { DNS_FAKEIP } else { DNS_REMOTE });
+                        start += 1;
+                        assert_eq!(table[start], json!({"rule_set":tags, "server":DNS_REMOTE}));
+                    }
+                    start += 1;
+                }
+                assert_eq!(table[start]["rule_set"], json!(["geosite-cn"]));
+                assert_eq!(table[start]["server"], DNS_CN);
+            }
+        }
+    }
+
+    #[test]
+    fn curated_only_group_blocks_dns_even_in_a_private_namespace_and_recovers() {
+        let mut opts = grouped(&["entry"]);
+        opts.routing.cn_direct = false;
+        opts.routing.rules.clear();
+        opts.routing.rule_sets = serde_json::from_value(json!([
+            {"id":"ai","action":"proxy","group":"sample","enabled":true},
+            {"id":"apple","action":"direct","enabled":true}
+        ]))
+        .unwrap();
+        opts.split_tunnel = Some(SplitTunnelSettings {
+            interface: "Corp VPN".into(),
+            cidrs: vec!["10.72.1.0/24".into()],
+            dns_server: Some("10.72.1.53".into()),
+            dns_suffixes: vec!["corp.example".into()],
+        });
+        let tags = json!(["geosite-openai", "geosite-anthropic", "geosite-google-gemini"]);
+        for blocked in [true, false] {
+            opts.routing.groups[0].manual_member = blocked.then(|| "missing".into());
+            let original = opts.routing.clone();
+            let generated = generate(&[node("entry")], &opts).unwrap();
+            assert_eq!(opts.routing, original);
+            assert_eq!(generated.group_members.is_empty(), blocked);
+            let config = generated.config;
+            assert_references(&config);
+            assert!(crate::killswitch::audit(&config).is_empty());
+            let route = config["route"]["rules"].as_array().unwrap().iter().find(|r| r["rule_set"] == tags).unwrap();
+            let dns = config["dns"]["rules"].as_array().unwrap();
+            let scoped = dns.iter().position(|r| r["rules"][1]["rule_set"] == tags).unwrap();
+            let private = dns.iter().position(|r| r["domain_suffix"] == json!(["corp.example"])).unwrap();
+            let ordinary = dns.iter().position(|r| r["rule_set"] == tags).unwrap();
+            assert!(scoped < private && private < ordinary);
+            if blocked {
+                assert_eq!(route["action"], "reject");
+                assert!(route.get("outbound").is_none());
+                assert_eq!(dns[scoped]["rcode"], "NXDOMAIN");
+                assert_eq!(dns[ordinary]["rcode"], "NXDOMAIN");
+            } else {
+                assert_eq!(route["outbound"], "group-sample");
+                assert_eq!(dns[scoped]["server"], split_tunnel::DNS_TAG);
+                assert_eq!(dns[ordinary]["server"], DNS_FAKEIP);
+            }
+        }
+        opts.routing.groups[0].fail_closed = false;
+        assert!(generate(&[node("other")], &opts).is_err());
+        opts.routing.rule_sets[0].enabled = false;
+        assert!(generate(&[node("other")], &opts).is_ok());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use ofvpn_core::traffic::{DnsSettings, TrafficSettings};
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -389,9 +389,8 @@ pub fn sub_refresh_interval_secs(interval: &str) -> Option<u64> {
     }
 }
 
-/// Whether the background scheduler should refresh subscriptions now. Each item is a source's
-/// (origin, updated_at). Only URL sources count; inline (file / pasted) sources never trigger
-/// an automatic refresh.
+/// Check the age of eligible sources. A timestamp from a later clock (for
+/// example, after a restore) must not postpone the next refresh indefinitely.
 pub fn subscription_auto_refresh_due<'a>(
     sources: impl IntoIterator<Item = (&'a str, Option<u64>)>,
     interval: &str,
@@ -400,7 +399,7 @@ pub fn subscription_auto_refresh_due<'a>(
     let Some(secs) = sub_refresh_interval_secs(interval) else { return false };
     sources
         .into_iter()
-        .any(|(origin, updated_at)| origin == "url" && updated_at.is_none_or(|t| now.saturating_sub(t) >= secs))
+        .any(|(origin, updated_at)| origin == "url" && updated_at.is_none_or(|t| t > now || now - t >= secs))
 }
 
 /// Upper bound on stored favorites (a hand-edited or imported file cannot grow without limit).
@@ -932,6 +931,90 @@ impl Settings {
         let before = self.favorite_nodes.len();
         self.favorite_nodes.retain(|t| live.contains(t));
         self.favorite_nodes.len() != before
+    }
+
+    /// Apply a complete old-tag to new-tag map once. A removed tag maps to None.
+    /// This runs on a candidate snapshot before changing either persistent store.
+    pub(crate) fn update_node_refs(&mut self, changes: &HashMap<String, Option<String>>) -> Result<(), &'static str> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let removed = |tag: &str| matches!(changes.get(tag), Some(None));
+        let update = |tag: &mut Option<String>| {
+            if let Some(next) = tag.as_ref().and_then(|s| changes.get(s)) {
+                tag.clone_from(next);
+            }
+        };
+        let update_list = |items: &mut Vec<String>| {
+            let mut seen = HashSet::new();
+            items.retain_mut(|tag| {
+                match changes.get(tag) {
+                    Some(None) => return false,
+                    Some(Some(next)) => tag.clone_from(next),
+                    None => {}
+                }
+                seen.insert(tag.clone())
+            });
+        };
+
+        if self.isp.enabled && self.isp.exit_kind == "node" && self.isp.exit_node.as_deref().is_some_and(removed) {
+            return Err("请先更换或停用正在使用这条线路的固定出口");
+        }
+        update(&mut self.isp.exit_node);
+        for cage in &mut self.cages {
+            if let ofvpn_core::cage::CageEgress::Node(tag) = &mut cage.egress {
+                if let Some(next) = changes.get(tag) {
+                    tag.clone_from(next.as_ref().ok_or("请先更换绑定这条线路的严格出口笼")?);
+                }
+            }
+        }
+        update(&mut self.selected);
+        update(&mut self.last_connected_line);
+        update_list(&mut self.favorite_nodes);
+        update_list(&mut self.cf_names);
+        self.cf_lines.retain_mut(|line| match changes.get(&line.node) {
+            Some(None) => false,
+            Some(Some(next)) => {
+                line.node.clone_from(next);
+                true
+            }
+            None => true,
+        });
+        for profile in &mut self.profiles {
+            update(&mut profile.selected);
+        }
+        for routing in std::iter::once(&mut self.routing).chain(self.profiles.iter_mut().map(|p| &mut p.routing)) {
+            let mut empty = HashSet::new();
+            for group in &mut routing.groups {
+                update_list(&mut group.members);
+                if group.fail_closed
+                    && (group.members.is_empty() || group.manual_member.as_deref().is_some_and(removed))
+                {
+                    return Err("请先修改使用这条线路的严格策略组（包括已保存的配置方案）");
+                }
+                update(&mut group.manual_member);
+                if group.members.is_empty() {
+                    empty.insert(group.id.clone());
+                }
+            }
+            // Ordinary groups that lose their only member follow subscription removal:
+            // explicit proxy rules retain their action and use the default selector.
+            routing.groups.retain(|g| !empty.contains(&g.id));
+            for target in
+                routing.rules.iter_mut().map(|r| &mut r.group).chain(routing.rule_sets.iter_mut().map(|r| &mut r.group))
+            {
+                if target.as_ref().is_some_and(|id| empty.contains(id)) {
+                    *target = None;
+                }
+            }
+        }
+        if self.isp.entry_group.as_ref().is_some_and(|id| !self.routing.groups.iter().any(|g| &g.id == id)) {
+            if self.isp.enabled {
+                return Err("请先修改固定出口的入口策略组");
+            }
+            self.isp.entry_group = None;
+        }
+        Ok(())
     }
 
     pub fn source(&self, id: &str) -> Option<&SourceMeta> {
@@ -1708,6 +1791,9 @@ mod favorite_tests {
 
         // never refreshed yet: due unless automatic refresh is off
         assert!(subscription_auto_refresh_due([("url", None)], "24h", now));
+        assert!(subscription_auto_refresh_due([("url", Some(u64::MAX))], "24h", now));
+        assert!(!subscription_auto_refresh_due([("url", Some(now + h))], "off", now));
+        assert!(!subscription_auto_refresh_due([("url", Some(now))], "3h", now));
         assert!(!subscription_auto_refresh_due([("url", None)], "off", now));
         assert!(!subscription_auto_refresh_due(day_old, "off", now));
 

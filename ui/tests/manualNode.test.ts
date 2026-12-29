@@ -3,7 +3,37 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { emptyManualForm, formToNode, nodeToForm, validateManualForm } from '../src/ui/manualNodeModel.ts';
+import { emptyManualForm, formToNode, nodeToForm, switchManualProtocol, validateManualForm } from '../src/ui/manualNodeModel.ts';
+
+test('switching protocols isolates private fields and restores the original draft', () => {
+  const drafts = {};
+  const first = { ...emptyManualForm('hysteria2'), name: 'one', server: '192.0.2.1', port: '443',
+    password: 'x'.repeat(8), obfsPassword: ' padded ', insecure: true, hy2DownMbps: 80 };
+  const second = switchManualProtocol(first, 'tuic', drafts);
+  assert.equal(second.password, '');
+  assert.equal(second.insecure, false);
+  assert.equal(second.hy2DownMbps, null);
+  const back = switchManualProtocol({ ...second, name: 'two' }, 'hysteria2', drafts);
+  assert.deepEqual(back, { ...first, name: 'two' });
+  assert.equal(nodeToForm(formToNode(back)).obfsPassword, first.obfsPassword);
+});
+
+test('editing a TUIC node keeps omitted optional settings unset', () => {
+  const node = formToNode({ ...emptyManualForm('tuic'), tuicCc: '', tuicUdp: '' });
+  assert.deepEqual(formToNode(nodeToForm(node)), node);
+});
+
+test('manual validation rejects malformed hosts, path tags and lossy numeric edits', () => {
+  const form = { ...emptyManualForm('vmess'), name: 'one', server: '[2001:db8::1]', port: '443', uuid: FAKE_UUID_1 };
+  assert.equal(validateManualForm(form), null);
+  assert.equal(formToNode(form).server, '2001:db8::1');
+  for (const server of ['[example.com]', '[2001:db8::1', 'example.com:443', 'host/path', '例'.repeat(85)]) {
+    assert.equal(validateManualForm({ ...form, server }), 'manual.errServer');
+  }
+  for (const name of ['.', '..', 'a\nb']) assert.equal(validateManualForm({ ...form, name }), 'manual.errName');
+  for (const port of ['1e2', '0x50', '80.0']) assert.equal(validateManualForm({ ...form, port }), 'manual.errPort');
+  for (const alterId of ['-1', '1.5', '4294967296']) assert.ok(validateManualForm({ ...form, alterId }));
+});
 
 test('manualNodeModel validates required fields across protocols', () => {
   const f = emptyManualForm('vless');

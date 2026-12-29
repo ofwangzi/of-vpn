@@ -45,6 +45,8 @@ pub struct ParseReport {
     pub nodes: Vec<Node>,
     /// Clash groups using the unique tags in `nodes`. The client assigns subscription ownership.
     pub groups: Vec<PolicyGroup>,
+    /// Original names of Clash groups with shortened display labels, by parser ID.
+    pub full_group_names: HashMap<String, String>,
     /// Migratable Clash rules parsed from `rules:`. Never auto-applied; only imported when opted in.
     pub rules: Vec<ImportedRule>,
     /// Counts of skipped/unsupported Clash rule types (e.g. `("GEOSITE", 12)`, `("MATCH", 1)`).

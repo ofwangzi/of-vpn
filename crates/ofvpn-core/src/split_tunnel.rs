@@ -3,7 +3,7 @@
 //! Capture the subnets at the TUN so the application's rules can still reject a flow.
 //! Only the core dials the selected interface. Ordinary applications get no new WFP permit.
 
-use crate::rules::{Cidr, RuleAction, RuleKind, UserRule};
+use crate::rules::{self, Cidr, Routing, RuleAction, RuleKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::IpAddr;
@@ -147,27 +147,34 @@ impl SplitTunnelSettings {
 
     /// Preserve first-match policy inside the enterprise namespace. An allowed query uses the
     /// enterprise transport even when an explicit rule sends the resulting data through a proxy.
-    pub(crate) fn scoped_dns_rules<'a>(&'a self, rules: &'a [UserRule]) -> impl Iterator<Item = Value> + 'a {
-        rules.iter().filter(|r| r.enabled).filter_map(|r| {
+    pub(crate) fn scoped_dns_rules<'a>(&'a self, routing: &'a Routing) -> impl Iterator<Item = Value> + 'a {
+        let user = routing.rules.iter().filter(|r| r.enabled).filter_map(|r| {
             let key = match r.kind {
                 RuleKind::Domain => "domain",
                 RuleKind::DomainSuffix => "domain_suffix",
                 RuleKind::DomainKeyword => "domain_keyword",
                 _ => return None,
             };
+            Some((json!({key: [r.value]}), r.action))
+        });
+        // Mirror catalog order before the suffix-wide allowance, including categories
+        // blocked because their strict group is unavailable.
+        let categories = rules::enabled_curated(&routing.rule_sets)
+            .map(|(def, c)| (json!({"rule_set": rules::curated_tags(def)}), c.action));
+        user.chain(categories).map(|(matcher, action)| {
             let mut rule = json!({
                 "type": "logical",
                 "mode": "and",
-                "rules": [self.dns_scope(), { key: [r.value] }],
+                "rules": [self.dns_scope(), matcher],
             });
-            if r.action == RuleAction::Reject {
+            if action == RuleAction::Reject {
                 rule["action"] = json!("predefined");
                 rule["rcode"] = json!("NXDOMAIN");
             } else {
                 rule["action"] = json!("route");
                 rule["server"] = json!(DNS_TAG);
             }
-            Some(rule)
+            rule
         })
     }
 
@@ -289,9 +296,12 @@ fn scoped_dns_route(rule: &Value, scope: &Value) -> bool {
     scope_matcher == scope
         && app_matcher.as_object().is_some_and(|m| {
             m.len() == 1
-                && m.iter().all(|(key, value)| {
-                    matches!(key.as_str(), "domain" | "domain_suffix" | "domain_keyword")
-                        && value.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string))
+                && m.iter().all(|(key, value)| match key.as_str() {
+                    "rule_set" => rules::is_curated_matcher(value),
+                    "domain" | "domain_suffix" | "domain_keyword" => {
+                        value.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string))
+                    }
+                    _ => false,
                 })
         })
         && *rule

@@ -56,6 +56,10 @@ fn uniq_labels(v: &[String]) -> Vec<String> {
 /// sets one) would be parsed — and deduped — on the UI thread.
 pub const MAX_IMPORT: usize = 5 * 1024 * 1024;
 
+// Persisted on settings-only restore, cleared when the user supplies content.
+// A profile or the enable switch can turn such a placeholder back on.
+const RESTORED_WITHOUT_CONTENT: &str = "这个备份里没有它的订阅链接，重新填写后再打开";
+
 pub fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -230,6 +234,19 @@ struct SecretChange {
     key: String,
     before: Option<Secret>,
     after: Option<Secret>,
+}
+
+/// One consistent read of the editable body and its UI identities, under data_ops.
+struct ManualNodes {
+    body: Option<Secret>,
+    nodes: Vec<Node>,
+    tags: Vec<String>,
+}
+
+impl ManualNodes {
+    fn index(&self, tag: &str) -> Result<usize, UserError> {
+        self.tags.iter().position(|t| t == tag).ok_or_else(|| Ctl::manual_err("手动节点不存在"))
+    }
 }
 
 fn key_url(id: &str) -> String {
@@ -964,18 +981,19 @@ impl Ctl {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn save_settings(&self, s: &Settings) {
-        if let Err(e) = s.save(&self.paths.config_dir.join("settings.json")) {
+    /// Some background writers (e.g. DNS consent and connection state) cannot take
+    /// data_ops. Always save the live settings under inner, so a delayed write cannot
+    /// undo a newer manual edit or restore.
+    fn save_settings(&self) {
+        if let Err(e) = self.lock().settings.save(&self.paths.config_dir.join("settings.json")) {
             log::warn!("settings save failed: {}", e.kind());
         }
     }
 
-    /// 在 data_ops 下把此刻的实时设置落盘。快照在 data_ops 里取，所以不会用旧快照盖掉并发达到的
-    /// 用户 patch（`set_settings` / `save_profile` / `apply_profile` 都是"改实时设置 + 同一把锁里写盘"）。
+    /// Queue a deferred write behind any in-flight data transaction.
     fn persist_settings(&self) {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let snapshot = self.lock().settings.clone();
-        self.save_settings(&snapshot);
+        self.save_settings();
     }
 
     fn toast(&self, title: &str, desc: Option<String>, tone: &str) {
@@ -987,24 +1005,32 @@ impl Ctl {
         self.sink.state(&s);
     }
 
-    /// Re-parses cached bodies (no network) — startup and after settings changes.
+    /// Upgrade older caches whose names were deduplicated only for enabled
+    /// sources. Startup and restore must assign the same aliases.
+    fn assign_cached_tags(metas: &mut [SourceMeta], parsed: &mut BTreeMap<String, Vec<Node>>) {
+        let mut ordered: Vec<_> = metas.iter_mut().collect();
+        ordered.sort_by_key(|m| !m.enabled);
+        let mut used = HashSet::new();
+        for m in ordered {
+            if let Some(nodes) = parsed.get_mut(&m.id) {
+                m.assign_tags(nodes, &mut used);
+            }
+        }
+    }
+
+    /// Re-parses cached bodies at startup without network access.
     fn load_cached(&self) {
         let mut metas = self.lock().settings.sources.clone();
-        // Upgrade older caches whose names were previously deduplicated only for enabled sources.
-        metas.sort_by_key(|m| !m.enabled);
-        let mut used = HashSet::new();
         let mut parsed = BTreeMap::new();
         let mut masked = HashMap::new();
-        for m in &mut metas {
+        for m in &metas {
             if let Ok(Some(body)) = self.secrets.big.get(&key_body(&m.id)) {
                 let report = if m.id == crate::manual::MANUAL_SOURCE {
                     crate::manual::manual_report(body.expose()).ok()
                 } else {
                     subscription::parse_any(body.expose()).ok().map(|(_, r)| r)
                 };
-                if let Some(mut r) = report {
-                    // Cached settings already contain the user's group edits and pins.
-                    m.assign_tags(&mut r.nodes, &mut used);
+                if let Some(r) = report {
                     parsed.insert(m.id.clone(), r.nodes);
                 }
             }
@@ -1014,6 +1040,7 @@ impl Ctl {
                 }
             }
         }
+        Self::assign_cached_tags(&mut metas, &mut parsed);
         let pins: nodepin::Pins = self
             .secrets
             .big
@@ -1271,12 +1298,8 @@ impl Ctl {
     pub fn answer_dns_fallback(&self, allow: bool, remember: bool) {
         let had = self.lock().dns_fallback_offer.take().is_some();
         if remember {
-            let settings = {
-                let mut g = self.lock();
-                g.settings.node_dns_fallback = if allow { "allow" } else { "never" }.into();
-                g.settings.clone()
-            };
-            self.save_settings(&settings);
+            self.lock().settings.node_dns_fallback = if allow { "allow" } else { "never" }.into();
+            self.save_settings();
         }
         let (lock, cv) = &*self.dns_fallback_answer;
         *lock.lock().unwrap_or_else(|p| p.into_inner()) = Some(allow);
@@ -2023,17 +2046,18 @@ impl Ctl {
             last_error: None,
         };
         let sub_name = meta.name.clone();
-        let settings = {
+        {
             let mut g = self.lock();
             g.settings.upsert_source(meta);
-            g.install_subscription(&id, r);
+            let full_names = g.install_subscription(&id, r);
             if migrate_rules && (!imported_rules.is_empty() || !imported_geosite.is_empty()) {
                 let mut exact_groups: HashMap<String, String> = HashMap::new();
                 let mut lower_groups: HashMap<String, String> = HashMap::new();
                 for grp in &g.settings.routing.groups {
                     if grp.source_subscription.as_deref() == Some(id.as_str()) {
-                        exact_groups.insert(grp.name.clone(), grp.id.clone());
-                        lower_groups.entry(grp.name.to_ascii_lowercase()).or_insert_with(|| grp.id.clone());
+                        let target = full_names.get(&grp.id).unwrap_or(&grp.name);
+                        exact_groups.insert(target.clone(), grp.id.clone());
+                        lower_groups.entry(target.to_ascii_lowercase()).or_insert_with(|| grp.id.clone());
                     }
                 }
                 let kind_disc = |k: ofvpn_core::rules::RuleKind| -> u8 {
@@ -2154,9 +2178,8 @@ impl Ctl {
             if is_url {
                 g.masked.insert(id.clone(), mask_url(&t));
             }
-            g.settings.clone()
-        };
-        self.save_settings(&settings);
+        }
+        self.save_settings();
         self.repin();
         self.after_sources_changed();
         Ok(preview)
@@ -2175,10 +2198,24 @@ impl Ctl {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let ids: Vec<(String, bool)> = {
             let g = self.lock();
+            let now = now_s();
             g.settings
                 .sources
                 .iter()
-                .filter(|m| m.origin == "url" && id.as_ref().is_none_or(|x| x == &m.id))
+                .filter(|m| {
+                    if !background {
+                        return m.origin == "url" && id.as_ref().is_none_or(|x| x == &m.id);
+                    }
+                    // Select each due source under data_ops. A failed refresh
+                    // leaves its own timestamp stale, never its neighbours'.
+                    m.enabled
+                        && m.last_error.as_deref() != Some(RESTORED_WITHOUT_CONTENT)
+                        && crate::settings::subscription_auto_refresh_due(
+                            [(m.origin.as_str(), m.updated_at)],
+                            &g.settings.sub_refresh_interval,
+                            now,
+                        )
+                })
                 .map(|m| (m.id.clone(), m.is_own()))
                 .collect()
         };
@@ -2203,7 +2240,7 @@ impl Ctl {
             match res {
                 Ok((fmt, r, ui)) => {
                     any_updated = true;
-                    let settings = {
+                    {
                         let mut g = self.lock();
                         if let Some(m) = g.settings.source_mut(&sid) {
                             m.format = fmt_key(fmt).into();
@@ -2215,23 +2252,21 @@ impl Ctl {
                             m.last_error = None;
                         }
                         g.install_subscription(&sid, r);
-                        g.settings.clone()
-                    };
-                    self.save_settings(&settings);
+                    }
+                    self.save_settings();
                 }
                 Err(e) => {
                     if background {
                         log::warn!("background refresh skipped for {sid}: {}", e.code);
                     } else {
-                        let settings = {
+                        {
                             let mut g = self.lock();
                             if let Some(m) = g.settings.source_mut(&sid) {
                                 m.last_error = Some(e.msg.clone());
                             }
                             errors.push(e);
-                            g.settings.clone()
-                        };
-                        self.save_settings(&settings);
+                        }
+                        self.save_settings();
                     }
                 }
             }
@@ -2255,13 +2290,12 @@ impl Ctl {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let _ = self.secrets.small.delete(&key_url(id));
         let _ = self.secrets.big.delete(&key_body(id));
-        let settings = {
+        {
             let mut g = self.lock();
             g.forget_subscription(id);
             g.prune_favorites();
-            g.settings.clone()
-        };
-        self.save_settings(&settings);
+        }
+        self.save_settings();
         self.after_sources_changed();
         Ok(())
     }
@@ -2272,134 +2306,184 @@ impl Ctl {
         logged(UserError { code: "MANUAL_NODE_INVALID", msg, detail: "manual node validation".into() })
     }
 
-    fn manual_nodes(&self) -> Vec<Node> {
-        self.secrets
+    fn manual_nodes(&self) -> Result<ManualNodes, UserError> {
+        let body = self
+            .secrets
             .big
             .get(&key_body(crate::manual::MANUAL_SOURCE))
-            .ok()
-            .flatten()
-            .and_then(|b| crate::manual::decode_manual(b.expose()).ok())
-            .unwrap_or_default()
-    }
-
-    /// Resolve a UI node id (which may be a deduplicated runtime tag) to its index in `nodes`
-    /// and its current runtime tag.
-    fn resolve_manual_node(&self, name: &str, nodes: &[Node]) -> Option<(usize, String)> {
-        let aliases = self
-            .lock()
-            .settings
-            .source(crate::manual::MANUAL_SOURCE)
-            .map(|m| m.tag_aliases.clone())
-            .unwrap_or_default();
-        if let Some((local, tag)) = aliases.iter().find(|(_, tag)| tag.as_str() == name) {
-            if let Some(idx) = nodes.iter().position(|n| n.name == *local) {
-                return Some((idx, tag.clone()));
-            }
+            .map_err(|_| Self::manual_err("无法读取手动节点，请稍后重试"))?;
+        let nodes = match &body {
+            Some(value) => crate::manual::decode_manual(value.expose()).map_err(Self::manual_err)?,
+            None => Vec::new(),
+        };
+        let g = self.lock();
+        let meta = g.settings.source(crate::manual::MANUAL_SOURCE);
+        if nodes.is_empty()
+            && (meta.is_some_and(|m| m.node_count > 0)
+                || g.parsed.get(crate::manual::MANUAL_SOURCE).is_some_and(|ns| !ns.is_empty()))
+        {
+            return Err(Self::manual_err("手动节点数据缺失，未覆盖已有设置"));
         }
-        nodes.iter().position(|n| n.name == name).map(|idx| {
-            let tag = aliases.get(name).cloned().unwrap_or_else(|| name.to_string());
-            (idx, tag)
-        })
+        let tags: Vec<_> = nodes
+            .iter()
+            .map(|node| meta.and_then(|m| m.tag_aliases.get(&node.name)).unwrap_or(&node.name).clone())
+            .collect();
+        if tags.iter().collect::<HashSet<_>>().len() != tags.len() {
+            return Err(Self::manual_err("手动节点名称冲突，未覆盖已有设置"));
+        }
+        Ok(ManualNodes { body, nodes, tags })
     }
 
-    /// Persist manual nodes and return their assigned runtime tags in the same order.
-    /// If `rename` is `Some((old_tag, idx))`, rewrites node references (favorites, selection,
-    /// policy groups) to the newly assigned tag at `idx` before pruning stale favorites.
-    fn store_manual(&self, mut nodes: Vec<Node>, rename: Option<(&str, usize)>) -> Result<Vec<String>, UserError> {
+    /// The index is in the unmodified body. Append at len, replace in place, or remove
+    /// with None. Publish the new node list only once the body and settings both persist.
+    fn store_manual(&self, list: ManualNodes, index: usize, replacement: Option<Node>) -> Result<String, UserError> {
+        use crate::manual::MANUAL_SOURCE;
+        let deleting = replacement.is_none();
+        let mut nodes = list.nodes.clone();
+        if let Some(node) = replacement {
+            if nodes.iter().enumerate().any(|(i, n)| i != index && n.name == node.name) {
+                return Err(Self::manual_err("已有同名手动节点"));
+            }
+            if matches!(node.name.as_str(), "." | "..") || ofvpn_core::singbox::is_reserved_node_tag(&node.name) {
+                return Err(Self::manual_err("名称与内置线路冲突，请换一个名称"));
+            }
+            if index == nodes.len() {
+                nodes.push(node);
+            } else {
+                nodes[index] = node;
+            }
+        } else {
+            nodes.remove(index);
+        }
         if nodes.len() > crate::manual::MAX_MANUAL {
             return Err(Self::manual_err("手动节点最多 200 个"));
         }
+        let after = if nodes.is_empty() {
+            None
+        } else {
+            let body = crate::manual::encode_manual(&nodes);
+            if body.len() > MAX_IMPORT {
+                return Err(Self::manual_err("手动节点数据超过备份大小限制"));
+            }
+            Some(Secret::new(body))
+        };
+        // data_ops serializes edits to the body. Keep inner from snapshot through
+        // publication as well, including while the two writes can still roll back.
+        let mut g = self.lock();
+        let mut settings = g.settings.clone();
+        let mut used = g.reserved_node_tags(MANUAL_SOURCE);
+        let new_index = |old: usize| {
+            if deleting && old == index {
+                None
+            } else {
+                Some(old - usize::from(deleting && old > index))
+            }
+        };
         if nodes.is_empty() {
-            let _ = self.secrets.big.delete(&key_body(crate::manual::MANUAL_SOURCE));
-            let settings = {
-                let mut g = self.lock();
-                g.forget_subscription(crate::manual::MANUAL_SOURCE);
-                g.prune_favorites();
-                g.settings.clone()
-            };
-            self.save_settings(&settings);
-            self.after_sources_changed();
-            return Ok(Vec::new());
-        }
-        let body = crate::manual::encode_manual(&nodes);
-        self.secrets
-            .big
-            .set(&key_body(crate::manual::MANUAL_SOURCE), &Secret::new(body))
-            .map_err(|e| ue(&e.to_string()))?;
-        let (settings, tags) = {
-            let mut g = self.lock();
-            if g.settings.source(crate::manual::MANUAL_SOURCE).is_none() {
-                g.settings.upsert_source(SourceMeta {
-                    id: crate::manual::MANUAL_SOURCE.into(),
+            if settings.isp.enabled && settings.isp.scope == "sources" && settings.isp.entry_sources == [MANUAL_SOURCE]
+            {
+                return Err(Self::manual_err("请先修改固定出口的入口来源"));
+            }
+            settings.isp.entry_sources.retain(|s| s != MANUAL_SOURCE);
+            settings.sources.retain(|m| m.id != MANUAL_SOURCE);
+            for profile in &mut settings.profiles {
+                profile.sources.retain(|s| s != MANUAL_SOURCE);
+            }
+        } else {
+            if settings.source(MANUAL_SOURCE).is_none() {
+                settings.upsert_source(SourceMeta {
+                    id: MANUAL_SOURCE.into(),
                     name: "手动节点".into(),
                     kind: "third".into(),
                     origin: "inline".into(),
-                    format: "links".into(),
-                    enabled: true,
                     in_auto: true,
                     ..SourceMeta::default()
                 });
             }
-            let mut used = HashSet::new();
-            for m in g.settings.sources.iter().filter(|m| m.id != crate::manual::MANUAL_SOURCE) {
-                if let Some(ns) = g.parsed.get(&m.id) {
-                    used.extend(ns.iter().map(|n| n.name.clone()));
+            let meta = settings.source_mut(MANUAL_SOURCE).unwrap();
+            if meta.node_count == 0 && list.body.is_none() && meta.last_error.is_some() {
+                // A settings-only restore has no manual nodes to enable until the first add.
+                meta.enabled = true;
+            }
+            meta.node_count = nodes.len();
+            meta.last_error = None;
+            meta.updated_at = Some(now_s());
+            // Reserve every surviving identity first, including names with literal suffixes.
+            // An earlier renamed row must not take a later row's tag.
+            meta.tag_aliases.clear();
+            for (i, old) in list.nodes.iter().enumerate() {
+                if new_index(i).is_some_and(|j| nodes[j].name == old.name) {
+                    meta.tag_aliases.insert(old.name.clone(), list.tags[i].clone());
                 }
             }
-            for group in
-                g.settings.routing.groups.iter().chain(g.settings.profiles.iter().flat_map(|p| p.routing.groups.iter()))
-            {
-                used.insert(format!("group-{}", group.id));
-            }
-            if let Some(meta) = g.settings.source_mut(crate::manual::MANUAL_SOURCE) {
-                meta.node_count = nodes.len();
-                meta.name = "手动节点".into();
-                meta.origin = "inline".into();
-                meta.updated_at = Some(now_s());
-                meta.assign_tags(&mut nodes, &mut used);
-            }
-            let tags: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
-            g.parsed.insert(crate::manual::MANUAL_SOURCE.into(), nodes);
-            if let Some((old_tag, idx)) = rename {
-                if let Some(new_tag) = tags.get(idx) {
-                    Self::rename_node_refs(&mut g.settings, old_tag, new_tag);
-                }
-            }
-            g.prune_favorites();
-            (g.settings.clone(), tags)
-        };
-        self.save_settings(&settings);
-        self.after_sources_changed();
-        Ok(tags)
-    }
+            meta.assign_tags(&mut nodes, &mut used);
+        }
 
-    fn rename_node_refs(settings: &mut Settings, old_tag: &str, new_tag: &str) {
-        if old_tag == new_tag {
-            return;
-        }
-        for fav in &mut settings.favorite_nodes {
-            if fav == old_tag {
-                *fav = new_tag.to_string();
+        let mut changes = HashMap::new();
+        let mut old_nodes = list.nodes;
+        for (i, old) in old_nodes.iter_mut().enumerate() {
+            old.name.clone_from(&list.tags[i]);
+            let next = new_index(i).map(|j| &nodes[j]);
+            if next.is_none_or(|n| n.name != old.name) {
+                changes.insert(old.name.clone(), next.map(|n| n.name.clone()));
             }
-        }
-        if settings.selected.as_deref() == Some(old_tag) {
-            settings.selected = Some(new_tag.to_string());
-        }
-        for g in settings
-            .routing
-            .groups
-            .iter_mut()
-            .chain(settings.profiles.iter_mut().flat_map(|p| p.routing.groups.iter_mut()))
-        {
-            for m in &mut g.members {
-                if m == old_tag {
-                    *m = new_tag.to_string();
+            if let Some(key) = old.hy2_bandwidth_key() {
+                let new_key =
+                    next.filter(|n| n.server == old.server && n.port == old.port).and_then(Node::hy2_bandwidth_key);
+                if new_key.as_ref() != Some(&key) {
+                    if let (Some(limit), Some(new_key)) = (settings.hy2_bandwidth.remove(&key), new_key) {
+                        settings.hy2_bandwidth.insert(new_key, limit);
+                    }
                 }
             }
-            if g.manual_member.as_deref() == Some(old_tag) {
-                g.manual_member = Some(new_tag.to_string());
-            }
         }
+        // The selected line, an exit or a group can point at an optimized copy.
+        // Only rewrite copies actually generated from these nodes, never another literal tag.
+        if !changes.is_empty() {
+            let ips: Vec<Ipv4Addr> = settings.cf_ips.iter().filter_map(|ip| ip.ip.parse().ok()).collect();
+            for (copy, origin) in cfip::iter_expanded(&old_nodes, &settings.cf_selection(), &ips) {
+                let Some((_, base)) = origin else { continue };
+                if used.contains(&copy.name) || list.tags.contains(&copy.name) {
+                    continue;
+                }
+                if let (Some(next), Some(suffix)) = (changes.get(base), copy.name.strip_prefix(base)) {
+                    changes.insert(copy.name.clone(), next.as_ref().map(|tag| format!("{tag}{suffix}")));
+                }
+            }
+            settings.update_node_refs(&changes).map_err(Self::manual_err)?;
+        }
+        let change = SecretChange { key: key_body(MANUAL_SOURCE), big: true, before: list.body, after };
+        if self.write_secret_change(&change, false).is_err()
+            || settings.save(&self.paths.config_dir.join("settings.json")).is_err()
+        {
+            let msg = if self.write_secret_change(&change, true).is_ok() {
+                "无法保存手动节点，已保留原来的数据"
+            } else {
+                "无法保存或还原手动节点，请检查本机存储"
+            };
+            return Err(Self::manual_err(msg));
+        }
+        let assigned = if deleting { String::new() } else { nodes[index].name.clone() };
+        let need_pins = {
+            let before = Self::node_hosts(&g);
+            g.settings = settings;
+            if nodes.is_empty() {
+                g.parsed.remove(MANUAL_SOURCE);
+            } else {
+                g.parsed.insert(MANUAL_SOURCE.into(), nodes);
+            }
+            g.group_current.retain(|_, tag| !changes.contains_key(tag));
+            g.group_available.retain(|_, members| !members.iter().any(|m| changes.contains_key(m)));
+            g.node_delays.retain(|tag, _| !changes.contains_key(tag));
+            g.node_exit_ips.retain(|tag, _| !changes.contains_key(tag));
+            Self::node_hosts(&g) != before
+        };
+        drop(g);
+        if need_pins {
+            self.repin();
+        }
+        self.after_sources_changed();
+        Ok(assigned)
     }
 
     /// Add one manual node from a share link or a structured node. Returns the assigned runtime tag.
@@ -2416,49 +2500,32 @@ impl Ctl {
             parsed.name = format!("{}:{}", parsed.server.trim(), parsed.port);
         }
         let node = crate::manual::normalize_node(parsed).map_err(Self::manual_err)?;
-        let mut nodes = self.manual_nodes();
-        if nodes.iter().any(|n| n.name == node.name) {
-            return Err(Self::manual_err("已有同名手动节点"));
-        }
-        nodes.push(node);
-        let tags = self.store_manual(nodes, None)?;
-        Ok(tags.last().cloned().unwrap_or_default())
+        let list = self.manual_nodes()?;
+        let index = list.nodes.len();
+        self.store_manual(list, index, Some(node))
     }
 
     pub fn get_manual_node(&self, name: &str) -> Result<Value, UserError> {
-        let nodes = self.manual_nodes();
-        let (idx, _) = self.resolve_manual_node(name, &nodes).ok_or_else(|| Self::manual_err("手动节点不存在"))?;
-        serde_json::to_value(&nodes[idx]).map_err(|e| ue(&e.to_string()))
+        let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let list = self.manual_nodes()?;
+        let idx = list.index(name)?;
+        serde_json::to_value(&list.nodes[idx]).map_err(|_| Self::manual_err("节点参数无效"))
     }
 
     pub fn update_manual_node(&self, name: &str, node: Value) -> Result<String, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let next = serde_json::from_value::<Node>(node).map_err(|_| Self::manual_err("节点参数无效"))?;
         let next = crate::manual::normalize_node(next).map_err(Self::manual_err)?;
-        let mut nodes = self.manual_nodes();
-        let (idx, old_tag) =
-            self.resolve_manual_node(name, &nodes).ok_or_else(|| Self::manual_err("手动节点不存在"))?;
-        if nodes.iter().enumerate().any(|(i, n)| i != idx && n.name == next.name) {
-            return Err(Self::manual_err("已有同名手动节点"));
-        }
-        nodes[idx] = next;
-        let tags = self.store_manual(nodes, Some((&old_tag, idx)))?;
-        Ok(tags.get(idx).cloned().unwrap_or_default())
+        let list = self.manual_nodes()?;
+        let index = list.index(name)?;
+        self.store_manual(list, index, Some(next))
     }
 
     pub fn delete_manual_node(&self, name: &str) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let mut nodes = self.manual_nodes();
-        let (idx, old_tag) =
-            self.resolve_manual_node(name, &nodes).ok_or_else(|| Self::manual_err("手动节点不存在"))?;
-        nodes.remove(idx);
-        {
-            let mut g = self.lock();
-            if g.settings.selected.as_deref() == Some(old_tag.as_str()) {
-                g.settings.selected = None;
-            }
-        }
-        self.store_manual(nodes, None)?;
+        let list = self.manual_nodes()?;
+        let index = list.index(name)?;
+        self.store_manual(list, index, None)?;
         Ok(())
     }
 
@@ -2469,12 +2536,11 @@ impl Ctl {
             g.parsed.values().flatten().find(|n| n.name == name).cloned()
         };
         let mut node = found.ok_or_else(|| Self::manual_err("线路不存在"))?;
-        let mut nodes = self.manual_nodes();
-        node.name = crate::manual::make_duplicate_name(&node.name, &nodes);
+        let list = self.manual_nodes()?;
+        node.name = crate::manual::make_duplicate_name(&node.name, &list.nodes);
         let node = crate::manual::normalize_node(node).map_err(Self::manual_err)?;
-        nodes.push(node);
-        let tags = self.store_manual(nodes, None)?;
-        Ok(tags.last().cloned().unwrap_or_default())
+        let index = list.nodes.len();
+        self.store_manual(list, index, Some(node))
     }
 
     /// patch keys: name, enabled, auto, allowInsecure (the last two: third-party only).
@@ -2511,9 +2577,7 @@ impl Ctl {
             self.replace_source_content(id, &input, is_url)?;
             self.repin();
         }
-        // 在 replace_source_content 更新元数据后再获取快照保存，避免旧快照覆盖更新后的状态
-        let settings = self.lock().settings.clone();
-        self.save_settings(&settings);
+        self.save_settings();
         self.after_sources_changed();
         Ok(())
     }
@@ -2678,9 +2742,8 @@ impl Ctl {
         }
         g.settings.clipboard_seen = Some(h.clone());
         g.clip_offer = Some(h);
-        let s = g.settings.clone();
         drop(g);
-        self.save_settings(&s);
+        self.save_settings();
         Some(offer)
     }
 
@@ -2742,14 +2805,12 @@ impl Ctl {
     pub fn set_settings(&self, patch: &Value) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let (old, new) = {
-            let g = self.lock();
-            (g.settings.clone(), g.settings.patched(patch).map_err(|e| ue(&e))?)
-        };
-        if old.autostart != new.autostart {
-            platform::set_autostart(new.autostart).map_err(|e| ue(&e))?;
-        }
-        {
             let mut g = self.lock();
+            let new = g.settings.patched(patch).map_err(|e| ue(&e))?;
+            let old = g.settings.clone();
+            if old.autostart != new.autostart {
+                platform::set_autostart(new.autostart).map_err(|e| ue(&e))?;
+            }
             if old.routing != new.routing {
                 // 策略组编辑或删除后，立即清理待确认弹窗与失效计数，并移除被删/成员已变更组的运行时快照。
                 g.group_pending.clear();
@@ -2781,8 +2842,9 @@ impl Ctl {
                 });
             }
             g.settings = new.clone();
-        }
-        self.save_settings(&new);
+            (old, new)
+        };
+        self.save_settings();
         if old.cages != new.cages {
             // 重新钉定 / 换出口：立刻把这个笼封死并切断它的连接，别让它在最多 20 秒的探活间隔里
             // 继续用旧出口；同时叫醒探活线程。
@@ -2836,7 +2898,7 @@ impl Ctl {
     pub fn save_profile(&self, name: &str, id: Option<String>) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let name = profile_name(name)?;
-        let s = {
+        {
             let mut g = self.lock();
             let snap = Profile {
                 id: id.clone().unwrap_or_else(|| format!("p{}", now_ms())),
@@ -2862,9 +2924,8 @@ impl Ctl {
                     g.settings.profiles.push(snap);
                 }
             }
-            g.settings.clone()
-        };
-        self.save_settings(&s);
+        }
+        self.save_settings();
         self.emit();
         Ok(())
     }
@@ -2873,7 +2934,7 @@ impl Ctl {
     /// Reuse the live core when its only change is the primary selector.
     pub fn apply_profile(&self, id: &str) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let s = {
+        {
             let mut g = self.lock();
             let p = g.settings.profile(id).cloned().ok_or_else(|| code("NO_SUCH_PROFILE", "no profile"))?;
             // a source the profile lists but that has since been deleted is simply skipped
@@ -2893,9 +2954,8 @@ impl Ctl {
                     g.settings.selected = None;
                 }
             }
-            g.settings.clone()
-        };
-        self.save_settings(&s);
+        }
+        self.save_settings();
         {
             let mut g = self.lock();
             let live: BTreeSet<String> = g.parsed.values().flatten().map(|n| n.name.clone()).collect();
@@ -2924,28 +2984,26 @@ impl Ctl {
     pub fn rename_profile(&self, id: &str, name: &str) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let name = profile_name(name)?;
-        let s = {
+        {
             let mut g = self.lock();
             g.settings.profile_mut(id).ok_or_else(|| code("NO_SUCH_PROFILE", "no profile"))?.name = name;
-            g.settings.clone()
-        };
-        self.save_settings(&s);
+        }
+        self.save_settings();
         self.emit();
         Ok(())
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let s = {
+        {
             let mut g = self.lock();
             let before = g.settings.profiles.len();
             g.settings.profiles.retain(|p| p.id != id);
             if g.settings.profiles.len() == before {
                 return Err(code("NO_SUCH_PROFILE", "no profile"));
             }
-            g.settings.clone()
-        };
-        self.save_settings(&s);
+        }
+        self.save_settings();
         self.emit();
         Ok(())
     }
@@ -3041,7 +3099,7 @@ impl Ctl {
             }
             None => None,
         };
-        let s = {
+        {
             let mut g = self.lock();
             if let Some(has) = isp_has_password {
                 g.isp_has_password = has;
@@ -3082,9 +3140,8 @@ impl Ctl {
                     }
                 }
             }
-            g.settings.clone()
-        };
-        self.save_settings(&s);
+        }
+        self.save_settings();
         self.after_sources_changed();
         Ok(())
     }
@@ -3121,15 +3178,14 @@ impl Ctl {
             let _ = self.secrets.small.delete(&key_url(id));
             let _ = self.secrets.big.delete(&key_body(id));
         }
-        let settings = {
+        {
             let mut g = self.lock();
             for id in &ids {
                 g.forget_subscription(id);
             }
             g.prune_favorites();
-            g.settings.clone()
-        };
-        self.save_settings(&settings);
+        }
+        self.save_settings();
         self.after_sources_changed();
         Ok(())
     }
@@ -3137,7 +3193,7 @@ impl Ctl {
     /// 重置配置: settings back to defaults, keeping sources, saved profiles and secrets.
     pub fn reset_config(&self) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let s = {
+        {
             let mut g = self.lock();
             let sources = std::mem::take(&mut g.settings.sources);
             // a profile is user data, not a setting: resetting the config must not delete them
@@ -3145,22 +3201,29 @@ impl Ctl {
             let last_listen = g.settings.last_listen.clone();
             g.settings = Settings { sources, profiles, last_listen, ..Settings::default() };
             g.reset_group_runtime();
-            g.settings.clone()
-        };
+        }
         let _ = platform::set_autostart(false);
-        self.save_settings(&s);
+        self.save_settings();
         self.after_sources_changed();
         Ok(())
     }
 
     // ── 备份 / 恢复 ──
 
+    fn read_backup_secret(&self, big: bool, key: &str) -> Result<Option<Secret>, UserError> {
+        let store = if big { &self.secrets.big } else { &self.secrets.small };
+        store.get(key).map_err(|_| UserError {
+            code: "BACKUP_WRITE",
+            msg: "无法读取本机存储，未更改任何备份或设置".into(),
+            detail: "backup storage read failed".into(),
+        })
+    }
+
     /// 导出备份: settings + sources + saved profiles into one JSON file under
     /// `%APPDATA%\ofVPN\backups\`, returning its path so the UI can show it.
     ///
-    /// Secrets (subscription URLs, pasted link lists, upload key, ISP password) are included only
-    /// when asked. They are then in clear text: DPAPI would tie the file to this Windows account on
-    /// this machine, which defeats the point of a backup that can be restored on another PC.
+    /// When requested, URLs, inline and manual nodes, the upload key and the ISP
+    /// password travel inside a passphrase-encrypted backup.
     pub fn export_backup(
         &self,
         with_secrets: bool,
@@ -3176,51 +3239,58 @@ impl Ctl {
             None
         };
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let settings = {
+        let (mut settings, has_upload_key, has_isp_password) = {
             let g = self.lock();
-            let mut s = g.settings.clone();
-            s.last_listen = None;
-            s.clipboard_seen = None;
-            s.last_connected_line = None;
-            s.last_update_check_at = None;
-            s.cage_ports.clear();
-            s.cage_probe_port = None;
-            s
+            (g.settings.clone(), g.has_upload_key, g.isp_has_password)
         };
+        settings.last_listen = None;
+        settings.clipboard_seen = None;
+        settings.last_connected_line = None;
+        settings.last_update_check_at = None;
+        settings.cage_ports.clear();
+        settings.cage_probe_port = None;
+        let export_error =
+            |msg: String| UserError { code: "BACKUP_WRITE", msg, detail: "backup export validation failed".into() };
         let mut secrets = backup::BackupSecrets::default();
         if with_secrets {
+            // Bound the aggregate *before* copying bodies out of the stores. The
+            // serializer also checks the actual JSON bytes, including escaping.
+            let mut remaining = backup::MAX_PLAINTEXT_BYTES;
+            let mut read = |big: bool, key: &str, required: bool| -> Result<Option<String>, UserError> {
+                let Some(value) = self.read_backup_secret(big, key)? else {
+                    return if required {
+                        Err(export_error("本机数据缺失，未导出备份".into()))
+                    } else {
+                        Ok(None)
+                    };
+                };
+                remaining = remaining
+                    .checked_sub(value.expose().len())
+                    .ok_or_else(|| export_error(backup::PLAINTEXT_TOO_LARGE.into()))?;
+                Ok(Some(value.expose().to_owned()))
+            };
             for m in &settings.sources {
-                // an inline source *is* its body: without it there is nothing to restore
+                let required = (m.enabled && m.last_error.as_deref() != Some(RESTORED_WITHOUT_CONTENT))
+                    || (m.id == crate::manual::MANUAL_SOURCE && m.node_count > 0);
                 if m.origin == "inline" {
-                    if let Some(b) =
-                        self.secrets.big.get(&key_body(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
-                    {
-                        secrets.bodies.insert(m.id.clone(), b.expose().to_string());
+                    if let Some(body) = read(true, &key_body(&m.id), required)? {
+                        secrets.bodies.insert(m.id.clone(), body);
                     }
-                } else if let Some(u) =
-                    self.secrets.small.get(&key_url(&m.id)).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
-                {
-                    secrets.urls.insert(m.id.clone(), u.expose().to_string());
+                } else if let Some(url) = read(false, &key_url(&m.id), required)? {
+                    secrets.urls.insert(m.id.clone(), url);
                 }
             }
-            if let Some(k) =
-                self.secrets.small.get(keys::UPLOAD_KEY).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
-            {
-                secrets.upload_key = Some(k.expose().to_string());
-            }
-            if let Some(p) =
-                self.secrets.small.get(keys::ISP_PASSWORD).map_err(|e| code("BACKUP_WRITE", e.to_string()))?
-            {
-                secrets.isp_password = Some(p.expose().to_string());
-            }
+            secrets.upload_key = read(false, keys::UPLOAD_KEY, has_upload_key)?;
+            secrets.isp_password = read(false, keys::ISP_PASSWORD, has_isp_password)?;
         }
         let has_secrets = !secrets.is_empty();
         let encrypted = passphrase.is_some();
-        let backup_doc = backup::Backup::new(settings.clone(), secrets);
+        let backup_doc = backup::Backup::new(settings, secrets);
         let text = match passphrase {
-            Some(p) => backup_doc.to_encrypted_json(p).map_err(|e| code("BACKUP_WRITE", e))?,
-            None => backup_doc.to_json(),
-        };
+            Some(p) => backup_doc.to_encrypted_json(p),
+            None => backup_doc.checked_plaintext(true),
+        }
+        .map_err(export_error)?;
         let dir = self.paths.config_dir.join("backups");
         let base = format!("ofvpn-backup-{}", backup::stamp(now_s()));
         // Two exports inside the same minute must not overwrite each other: the second one is
@@ -3241,8 +3311,8 @@ impl Ctl {
         Ok(backup::ExportReport {
             path: path.to_string_lossy().into_owned(),
             bytes: text.len() as u64,
-            sources: settings.sources.len(),
-            profiles: settings.profiles.len(),
+            sources: backup_doc.settings.sources.len(),
+            profiles: backup_doc.settings.profiles.len(),
             with_secrets: has_secrets,
             encrypted,
         })
@@ -3256,84 +3326,100 @@ impl Ctl {
     pub fn import_backup(&self, text: &str, passphrase: Option<&str>) -> Result<backup::ImportReport, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let _connection = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let b = backup::Backup::parse_with_passphrase(text, passphrase).map_err(|err| match err {
-            backup::BackupParseError::PassphraseRequired => {
-                code("BACKUP_PASSPHRASE_REQUIRED", "encrypted backup requires passphrase")
-            }
-            backup::BackupParseError::WrongPassphrase => {
-                code("BACKUP_WRONG_PASSPHRASE", "backup AEAD decryption failed")
-            }
-            backup::BackupParseError::Invalid(e) => UserError { code: "BACKUP_INVALID", msg: e.clone(), detail: e },
-        })?;
-        let previous = self.lock().settings.clone();
+        let backup::Restore { backup: b, mut parsed } =
+            backup::Backup::prepare_restore(text, passphrase).map_err(|err| match err {
+                backup::BackupParseError::PassphraseRequired => {
+                    code("BACKUP_PASSPHRASE_REQUIRED", "encrypted backup requires passphrase")
+                }
+                backup::BackupParseError::WrongPassphrase => {
+                    code("BACKUP_WRONG_PASSPHRASE", "backup AEAD decryption failed")
+                }
+                backup::BackupParseError::Invalid(e) => UserError { code: "BACKUP_INVALID", msg: e.clone(), detail: e },
+            })?;
+        let mut s = b.settings;
+        let mut secrets = b.secrets;
+        let (ids, previous_autostart) = {
+            let g = self.lock();
+            s.last_listen.clone_from(&g.settings.last_listen);
+            let ids: BTreeSet<_> = g.settings.sources.iter().chain(&s.sources).map(|m| m.id.clone()).collect();
+            (ids, g.settings.autostart)
+        };
+        let has_isp_password = secrets.isp_password.is_some();
+        let has_upload_key = secrets.upload_key.is_some();
         let mut report = backup::ImportReport {
-            sources: b.settings.sources.len(),
-            profiles: b.settings.profiles.len(),
+            sources: s.sources.len(),
+            profiles: s.profiles.len(),
+            restored_secrets: secrets.urls.len()
+                + secrets.bodies.len()
+                + usize::from(has_upload_key)
+                + usize::from(has_isp_password),
             ..Default::default()
         };
-        let ids: BTreeSet<String> = previous.sources.iter().chain(&b.settings.sources).map(|m| m.id.clone()).collect();
-        let mut changes = Vec::new();
-        // Snapshot every value before touching any store. Missing values are explicit deletes:
-        // a secret-less restore must never resurrect a source's old URL or cached inline body.
-        for id in ids {
-            changes.push(SecretChange {
-                big: false,
-                key: key_url(&id),
-                before: self.secrets.small.get(&key_url(&id)).map_err(|e| ue(&e.to_string()))?,
-                after: b.secrets.urls.get(&id).cloned().map(Secret::new),
-            });
-            changes.push(SecretChange {
-                big: true,
-                key: key_body(&id),
-                before: self.secrets.big.get(&key_body(&id)).map_err(|e| ue(&e.to_string()))?,
-                after: b.secrets.bodies.get(&id).cloned().map(Secret::new),
-            });
-        }
-        for (key, value) in [(keys::UPLOAD_KEY, &b.secrets.upload_key), (keys::ISP_PASSWORD, &b.secrets.isp_password)] {
-            changes.push(SecretChange {
-                big: false,
-                key: key.into(),
-                before: self.secrets.small.get(key).map_err(|e| ue(&e.to_string()))?,
-                after: value.clone().map(Secret::new),
-            });
-        }
-        report.restored_secrets = b.secrets.urls.len()
-            + b.secrets.bodies.len()
-            + usize::from(b.secrets.upload_key.is_some())
-            + usize::from(b.secrets.isp_password.is_some());
-        let mut s = b.settings;
+        let masked = secrets.urls.iter().map(|(id, url)| (id.clone(), mask_url(url))).collect();
         for m in s.sources.iter_mut() {
             let restored = if m.origin == "inline" {
-                b.secrets.bodies.contains_key(&m.id)
+                if let Some(nodes) = parsed.get(&m.id) {
+                    m.node_count = nodes.len();
+                    true
+                } else {
+                    false
+                }
             } else {
-                b.secrets.urls.contains_key(&m.id)
+                secrets.urls.contains_key(&m.id)
             };
-            if !restored {
+            if restored {
+                if m.last_error.as_deref() == Some(RESTORED_WITHOUT_CONTENT) {
+                    m.last_error = None;
+                }
+            } else {
                 m.enabled = false;
-                m.last_error = Some("这个备份里没有它的订阅链接，重新填写后再打开".into());
+                m.last_error = Some(RESTORED_WITHOUT_CONTENT.into());
+                if m.id == crate::manual::MANUAL_SOURCE {
+                    // A settings-only restore deliberately deleted this body. No former alias
+                    // can identify a newly created node.
+                    m.node_count = 0;
+                    m.tag_aliases.clear();
+                }
                 report.missing_urls += 1;
             }
         }
-        s.last_listen = previous.last_listen.clone();
+        Self::assign_cached_tags(&mut s.sources, &mut parsed);
+
+        // Snapshot every value before touching either store. Missing entries are
+        // explicit deletes, so a settings-only restore cannot reuse old data.
+        let mut changes = Vec::new();
+        let mut stage = |big, key: String, value: Option<String>| -> Result<(), UserError> {
+            let before = self.read_backup_secret(big, &key)?;
+            changes.push(SecretChange { big, key, before, after: value.map(Secret::new) });
+            Ok(())
+        };
+        for id in ids {
+            stage(false, key_url(&id), secrets.urls.remove(&id))?;
+            stage(true, key_body(&id), secrets.bodies.remove(&id))?;
+        }
+        stage(false, keys::UPLOAD_KEY.into(), secrets.upload_key)?;
+        stage(false, keys::ISP_PASSWORD.into(), secrets.isp_password)?;
         for (i, c) in changes.iter().enumerate() {
-            if let Err(e) = self.write_secret_change(c, false) {
-                return Err(self.backup_rollback_error(&changes[..=i], &e.to_string(), None));
+            if self.write_secret_change(c, false).is_err() {
+                // A failing write may already have changed its target.
+                return Err(self.backup_rollback_error(&changes[..=i], "secret write failed", None));
             }
         }
-        let restore_autostart = (s.autostart != previous.autostart).then_some(previous.autostart);
-        if restore_autostart.is_some() {
-            if let Err(e) = platform::set_autostart(s.autostart) {
-                return Err(self.backup_rollback_error(&changes, &e, restore_autostart));
-            }
+        let restore_autostart = (s.autostart != previous_autostart).then_some(previous_autostart);
+        if restore_autostart.is_some() && platform::set_autostart(s.autostart).is_err() {
+            return Err(self.backup_rollback_error(&changes, "autostart update failed", restore_autostart));
         }
-        if let Err(e) = s.save(&self.paths.config_dir.join("settings.json")) {
-            return Err(self.backup_rollback_error(&changes, &e.to_string(), restore_autostart));
-        }
-        let has_isp_password = b.secrets.isp_password.is_some();
-        let has_upload_key = b.secrets.upload_key.is_some();
         {
+            // Keep background settings writers out between disk commit and publication.
             let mut g = self.lock();
+            if s.save(&self.paths.config_dir.join("settings.json")).is_err() {
+                drop(g);
+                return Err(self.backup_rollback_error(&changes, "settings write failed", restore_autostart));
+            }
             g.settings = s;
+            g.parsed = parsed;
+            g.masked = masked;
+            g.prune_favorites();
             g.isp_has_password = has_isp_password;
             g.has_upload_key = has_upload_key;
             g.delays.clear();
@@ -3345,9 +3431,6 @@ impl Ctl {
             g.cage_runtime.clear();
             g.cage_telemetry.clear();
         }
-        // no network: re-parse whatever bodies the backup did carry, so the line list is there
-        // immediately instead of after a manual refresh
-        self.load_cached();
         self.after_sources_changed();
         log::info!(
             "backup restored: {} sources, {} profiles, {} secrets, {} without url",
@@ -4040,7 +4123,7 @@ impl Ctl {
                 log::warn!("system proxy not restored: {e}");
             }
         }
-        let (gen, settings) = {
+        let gen = {
             let mut g = self.lock();
             if g.gen != epoch || g.conn == "off" {
                 // disconnected while starting: undo a system proxy this attempt just set and stop core
@@ -4076,9 +4159,9 @@ impl Ctl {
             g.gen += 1;
             g.reset_group_runtime();
             g.group_available = group_members.into_iter().collect();
-            (g.gen, g.settings.clone())
+            g.gen
         };
-        self.save_settings(&settings);
+        self.save_settings();
         self.emit();
         self.spawn_monitor(gen, clash.clone());
         self.spawn_group_monitor(gen, clash.clone());
@@ -4115,7 +4198,7 @@ impl Ctl {
         };
         let changed =
             self.backend.select_primary_if_needed(&clash, &target).map_err(|e| format!("primary selector: {e}"))?;
-        let settings = {
+        let remember_line = {
             let mut g = self.lock();
             if g.gen != epoch || g.conn != "on" {
                 return Err("cancelled".into());
@@ -4132,13 +4215,13 @@ impl Ctl {
             g.deferred_reload_probe_errs = 0;
             if target != TAG_AUTO && g.settings.last_connected_line.as_deref() != Some(target.as_str()) {
                 g.settings.last_connected_line = Some(target);
-                Some(g.settings.clone())
+                true
             } else {
-                None
+                false
             }
         };
-        if let Some(settings) = settings {
-            self.save_settings(&settings);
+        if remember_line {
+            self.save_settings();
         }
         self.emit();
         if changed {
@@ -4581,7 +4664,7 @@ impl Ctl {
             let updated = {
                 let mut g = self.lock();
                 if &g.settings.selected != expected_selected || g.conn == "off" {
-                    None
+                    false
                 } else {
                     // 同步当前生效线路与匹配方案，防止出口 IP 探测写入旧线路或方案徽章不同步。
                     g.active = (target != TAG_AUTO).then(|| target.clone());
@@ -4593,14 +4676,14 @@ impl Ctl {
                         && g.settings.last_connected_line.as_deref() != Some(target.as_str())
                     {
                         g.settings.last_connected_line = Some(target);
-                        Some(g.settings.clone())
+                        true
                     } else {
-                        None
+                        false
                     }
                 }
             };
-            if let Some(s) = updated {
-                self.save_settings(&s);
+            if updated {
+                self.save_settings();
             }
         }
     }
@@ -4608,7 +4691,7 @@ impl Ctl {
     /// None = automatic. Already-automatic is not a switch.
     pub fn select_node(&self, id: Option<String>) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let (settings, apply_live) = {
+        let (selected, apply_live) = {
             let mut g = self.lock();
             if g.settings.selected == id {
                 return Ok(());
@@ -4640,12 +4723,11 @@ impl Ctl {
                 }
             }
             g.settings.selected = id;
-            (g.settings.clone(), matches!(g.conn.as_str(), "connecting" | "on" | "down"))
+            (g.settings.selected.clone(), matches!(g.conn.as_str(), "connecting" | "on" | "down"))
         };
-        self.save_settings(&settings);
+        self.save_settings();
         if apply_live {
             let me = self.clone();
-            let selected = settings.selected;
             std::thread::spawn(move || {
                 let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
                 let clash = {
@@ -4794,7 +4876,7 @@ impl Ctl {
                             }
                         }
                     }
-                    let mut save_last_line = None;
+                    let mut save_last_line = false;
                     if g.active != active {
                         active_fails = 0;
                         g.active = active.clone();
@@ -4805,14 +4887,14 @@ impl Ctl {
                         if let Some(ref cur) = active {
                             if g.settings.last_connected_line.as_deref() != Some(cur.as_str()) {
                                 g.settings.last_connected_line = Some(cur.clone());
-                                save_last_line = Some(g.settings.clone());
+                                save_last_line = true;
                                 changed = true;
                             }
                         }
                     }
                     drop(g);
-                    if let Some(s) = save_last_line {
-                        me.save_settings(&s);
+                    if save_last_line {
+                        me.save_settings();
                     }
                 }
                 // ISP exit: periodic re-probe recovers (or pauses) without a reconnect (FR06).
@@ -5332,7 +5414,7 @@ impl Ctl {
 
     fn set_group_pin(&self, id: &str, member: Option<&str>) -> Result<(), UserError> {
         let data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let (settings, fail_closed, selected) = {
+        let (fail_closed, selected) = {
             let mut g = self.lock();
             let gr = g
                 .settings
@@ -5363,9 +5445,9 @@ impl Ctl {
             if let Some(line) = &selected {
                 g.group_current.insert(id.to_string(), line.clone());
             }
-            (g.settings.clone(), fail_closed, selected)
+            (fail_closed, selected)
         };
-        self.save_settings(&settings);
+        self.save_settings();
         drop(data);
         if fail_closed {
             // Strict pins change the selector's membership, or replace it with reject rules.
@@ -5482,7 +5564,7 @@ impl Ctl {
                 (g.settings.clone(), pinned)
             };
             if pinned {
-                self.save_settings(&settings);
+                self.save_settings();
                 if settings.routing.groups.iter().any(|gr| gr.id == id && gr.fail_closed) {
                     self.reapply();
                 }
@@ -5945,7 +6027,7 @@ impl Ctl {
         if cancelled() {
             return Err("cancelled".into());
         }
-        let (settings, sync) = {
+        let sync = {
             let pins = self.lock().pins.clone();
             // what 优选 actually changes, per line (own CF-capable lines only)
             let lines = measure_cf_lines(&nodes, &sel, &pins, &ips, now_s());
@@ -5956,12 +6038,12 @@ impl Ctl {
             g.settings.prev_cf_ips = std::mem::replace(&mut g.settings.cf_ips, ips.clone());
             g.settings.cf_tested_at = Some(now_s());
             g.settings.cf_lines = lines;
-            (g.settings.clone(), g.settings.sync_sub)
+            g.settings.sync_sub && !g.settings.upload_base.is_empty()
         };
-        self.save_settings(&settings);
+        self.save_settings();
         // 3) optional upload to OUR subscription service only
         let mut msg = "只在官方地址段里测，保留前 5 个".to_string();
-        if sync && !settings.upload_base.is_empty() {
+        if sync {
             match self.upload(&ips, &ranges) {
                 Ok(()) => msg = "已写回订阅".into(),
                 Err(e) => {
@@ -6178,22 +6260,14 @@ impl Ctl {
         let me = self.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(600));
-            let (due_refresh, due_update) = {
+            let due_update = {
                 let g = me.lock();
-                let due_refresh = crate::settings::subscription_auto_refresh_due(
-                    g.settings.sources.iter().map(|m| (m.origin.as_str(), m.updated_at)),
-                    &g.settings.sub_refresh_interval,
-                    now_s(),
-                );
-                let due_update = g.settings.auto_check_update
+                g.settings.auto_check_update
                     && g.settings
                         .last_update_check_at
-                        .is_none_or(|t| now_s().saturating_sub(t) >= updater::CHECK_INTERVAL_SECS);
-                (due_refresh, due_update)
+                        .is_none_or(|t| now_s().saturating_sub(t) >= updater::CHECK_INTERVAL_SECS)
             };
-            if due_refresh {
-                me.refresh_background();
-            }
+            me.refresh_background();
             me.run_scheduled_test();
             if due_update {
                 let _ = me.check_update(false);
@@ -6262,7 +6336,7 @@ impl Ctl {
         let checked_at = now_s();
         let current_ver = self.lock().update.current_version.clone();
         if !updater::is_newer(&manifest.version, &current_ver) {
-            let settings = {
+            {
                 let mut g = self.lock();
                 g.settings.last_update_check_at = Some(checked_at);
                 g.update = updater::UiUpdateState {
@@ -6280,9 +6354,8 @@ impl Ctl {
                     release_url: updater::GITHUB_RELEASES_LATEST_URL.into(),
                 };
                 g.update_manifest = None;
-                g.settings.clone()
-            };
-            self.save_settings(&settings);
+            }
+            self.save_settings();
             self.emit();
             if manual {
                 self.toast("已是最新版本", Some(format!("当前版本 v{current_ver}")), "ok");
@@ -6299,7 +6372,7 @@ impl Ctl {
         )
         .is_ok();
 
-        let (already_downloading, settings, state_now) = {
+        let (already_downloading, state_now) = {
             let mut g = self.lock();
             g.settings.last_update_check_at = Some(checked_at);
             let show_badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
@@ -6323,9 +6396,9 @@ impl Ctl {
                 g.update.downloaded_bytes = 0;
                 g.update.downloaded_path = None;
             }
-            (same_downloading, g.settings.clone(), g.update.clone())
+            (same_downloading, g.update.clone())
         };
-        self.save_settings(&settings);
+        self.save_settings();
         self.emit();
 
         if !already_verified && !already_downloading {

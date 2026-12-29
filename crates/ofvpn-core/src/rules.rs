@@ -640,15 +640,28 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
     Ok(Routing { cn_direct: routing.cn_direct, rules: out, groups, rule_sets })
 }
 
-fn curated_tags(def: &CuratedDef) -> Vec<String> {
-    def.files.iter().map(|f| f.trim_end_matches(".srs").to_string()).collect()
+pub(crate) fn enabled_curated(sets: &[CuratedRuleSet]) -> impl Iterator<Item = (&'static CuratedDef, &CuratedRuleSet)> {
+    CURATED.iter().filter_map(|def| sets.iter().find(|c| c.enabled && c.id == def.id).map(|c| (def, c)))
+}
+
+pub(crate) fn curated_tags(def: &CuratedDef) -> Vec<&'static str> {
+    def.files.iter().map(|f| f.trim_end_matches(".srs")).collect()
+}
+
+/// Logical DNS matchers can contain exactly one complete category, including all three AI files.
+pub fn is_curated_matcher(tags: &Value) -> bool {
+    tags.as_array().is_some_and(|tags| {
+        CURATED.iter().any(|def| {
+            tags.len() == def.files.len()
+                && tags.iter().zip(def.files).all(|(tag, file)| tag.as_str() == file.strip_suffix(".srs"))
+        })
+    })
 }
 
 /// Enabled curated categories in catalog order, placed after user rules and before 国内直连.
 pub fn curated_route_rules(sets: &[CuratedRuleSet], proxy_out: &str, direct_out: &str) -> Vec<Value> {
     let mut out = Vec::new();
-    for def in CURATED {
-        let Some(c) = sets.iter().find(|c| c.enabled && c.id == def.id) else { continue };
+    for (def, c) in enabled_curated(sets) {
         let tags = curated_tags(def);
         let mut o = serde_json::Map::new();
         o.insert("rule_set".into(), json!(tags));
@@ -678,13 +691,13 @@ pub fn curated_dns_rules(
     real_ip: Option<&Value>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
-    for def in CURATED {
-        let Some(c) = sets.iter().find(|c| c.enabled && c.id == def.id) else { continue };
+    for (def, c) in enabled_curated(sets) {
         let tags = curated_tags(def);
         match c.action {
-            RuleAction::Direct => {}
             RuleAction::Reject => out.push(json!({ "rule_set": tags, "action": "predefined", "rcode": "NXDOMAIN" })),
-            RuleAction::Proxy => {
+            // Claim the name even for direct traffic. Falling through could select a later
+            // category's NXDOMAIN or the CN resolver. FakeIP preserves the name for routing.
+            RuleAction::Direct | RuleAction::Proxy => {
                 if let Some(real_ip) = real_ip {
                     out.push(json!({
                         "type": "logical",
@@ -704,13 +717,7 @@ pub fn curated_dns_rules(
 
 /// Local rule-set files referenced by enabled curated categories.
 pub fn curated_rule_files(sets: &[CuratedRuleSet]) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    for def in CURATED {
-        if sets.iter().any(|c| c.enabled && c.id == def.id) {
-            out.extend(def.files.iter().copied());
-        }
-    }
-    out
+    enabled_curated(sets).flat_map(|(def, _)| def.files.iter().copied()).collect()
 }
 
 fn matcher(r: &UserRule) -> (&'static str, Value) {
@@ -1293,6 +1300,7 @@ mod tests {
             json!({ "rule_set": ["geosite-category-ads-all"], "action": "predefined", "rcode": "NXDOMAIN" })
         );
         assert!(dns.iter().all(|d| d["server"] != "dns-cn"), "direct categories must not use the CN resolver");
+        assert_eq!(dns.last().unwrap(), &json!({"rule_set": ["geosite-category-games"], "server": "dns-remote"}));
         assert_eq!(
             curated_rule_files(&v.rule_sets),
             vec![

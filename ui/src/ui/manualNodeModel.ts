@@ -130,6 +130,18 @@ export function emptyManualForm(protocol: ManualProtocol = 'vless'): ManualNodeF
   };
 }
 
+/** A protocol change must not carry over a password, a TLS exception, or hidden peers.
+ * Keep the original draft available if the user switches back before saving. */
+export function switchManualProtocol(
+  current: ManualNodeForm,
+  protocol: ManualProtocol,
+  drafts: Partial<Record<ManualProtocol, ManualNodeForm>>,
+): ManualNodeForm {
+  drafts[current.protocol] = current;
+  const next = drafts[protocol] ?? emptyManualForm(protocol);
+  return { ...next, name: current.name, server: current.server, port: current.port };
+}
+
 function splitCsv(raw: string): string[] {
   return raw.split(',').map(s => s.trim()).filter(Boolean);
 }
@@ -231,8 +243,8 @@ export function nodeToForm(node: ManualNode): ManualNodeForm {
     case 'tuic':
       f.uuid = k.uuid;
       f.password = k.password;
-      f.tuicCc = k.congestion_control ?? 'bbr';
-      f.tuicUdp = k.udp_relay_mode ?? 'native';
+      f.tuicCc = k.congestion_control ?? '';
+      f.tuicUdp = k.udp_relay_mode ?? '';
       fillTls(f, k.tls);
       break;
     case 'anytls':
@@ -263,11 +275,14 @@ const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0
 
 export function validateManualForm(f: ManualNodeForm): DictKey | null {
   const name = f.name.trim();
-  if (!name || [...name].length > 64) return 'manual.errName';
+  if (!name || name === '.' || name === '..' || [...name].length > 64 || /\p{Cc}/u.test(name)) return 'manual.errName';
   const server = f.server.trim();
-  if (!server || server.length > 253 || /\s/.test(server)) return 'manual.errServer';
+  if (!server || new TextEncoder().encode(server).length > 253 || /[\s/\\@?#%\p{Cc}]/u.test(server)) return 'manual.errServer';
+  if (/[[\]:]/.test(server) && isIp(unbracketIp(server)) !== 6) return 'manual.errServer';
   const port = Number(f.port.trim());
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return 'manual.errPort';
+  if (!/^\d+$/.test(f.port.trim()) || port < 1 || port > 65535) return 'manual.errPort';
+  if (f.protocol === 'vmess' && f.alterId.trim() &&
+      (!/^\d+$/.test(f.alterId.trim()) || Number(f.alterId.trim()) > 4294967295)) return 'manual.alterId';
 
   if (f.protocol === 'vless' || f.protocol === 'vmess' || f.protocol === 'tuic') {
     if (!UUID_RE.test(f.uuid.trim())) return 'manual.errUuid';
@@ -276,14 +291,13 @@ export function validateManualForm(f: ManualNodeForm): DictKey | null {
     if (!f.password) return 'manual.errPassword';
   }
   if (f.protocol === 'wireguard') {
-    if (/[\[\]:]/.test(server) && isIp(unbracketWgIp(server)) !== 6) return 'manual.errServer';
     if (!isWgKey(f.wgPrivateKey)) return 'manual.errWgPrivateKey';
     if (!isWgKey(f.wgPublicKey)) return 'manual.errWgPublicKey';
     if (f.wgPreSharedKey.trim() && !isWgKey(f.wgPreSharedKey)) return 'manual.errWgPreSharedKey';
     const addrs = f.wgLocalAddress.split(',');
     if (addrs.length > 8 || !addrs.every(isWgAddress)) return 'manual.errWgAddress';
     const ips = addrs.map(a => {
-      const ip = unbracketWgIp(a.trim().split('/')[0]!);
+      const ip = unbracketIp(a.trim().split('/')[0]!);
       return ip.includes(':') ? new URL(`http://[${ip}]/`).hostname : ip;
     });
     if (ips.includes('255.255.255.255') || new Set(ips).size !== ips.length) return 'manual.errWgAddress';
@@ -309,7 +323,7 @@ export function validateManualForm(f: ManualNodeForm): DictKey | null {
 
 export function formToNode(f: ManualNodeForm): ManualNode {
   const name = f.name.trim();
-  const server = f.protocol === 'wireguard' ? unbracketWgIp(f.server.trim()) : f.server.trim().replace(/^\[|\]$/g, '');
+  const server = unbracketIp(f.server.trim());
   const port = Number(f.port.trim());
   let kind: ManualNodeKind;
   switch (f.protocol) {
@@ -363,7 +377,7 @@ export function formToNode(f: ManualNodeForm): ManualNode {
         sni: optStr(f.sni),
         certificate_sha256: f.hy2CertSha256,
         public_key_sha256: f.hy2PubKeySha256,
-        obfs_password: optStr(f.obfsPassword),
+        obfs_password: f.obfsPassword || null,
         insecure: f.insecure,
         default_up_mbps: f.hy2UpMbps,
         default_down_mbps: f.hy2DownMbps,
@@ -442,7 +456,7 @@ function isIp(s: string): 4 | 6 | null {
   return null;
 }
 
-function unbracketWgIp(ip: string): string {
+function unbracketIp(ip: string): string {
   return ip.startsWith('[') && ip.endsWith(']') && ip.includes(':') ? ip.slice(1, -1) : ip;
 }
 
@@ -450,7 +464,7 @@ export function isWgAddress(raw: string): boolean {
   const t = raw.trim();
   const [ip, prefix, extra] = t.split('/');
   if (extra !== undefined) return false;
-  const fam = isIp(unbracketWgIp(ip ?? ''));
+  const fam = isIp(unbracketIp(ip ?? ''));
   if (!fam) return false;
   if (prefix === undefined) return true;
   if (!/^\d{1,3}$/.test(prefix)) return false;
@@ -459,7 +473,7 @@ export function isWgAddress(raw: string): boolean {
 
 export function normalizeWgAddress(raw: string): string {
   const [address, prefix] = raw.trim().split('/');
-  const ip = unbracketWgIp(address ?? '');
+  const ip = unbracketIp(address ?? '');
   return `${ip}/${prefix ?? (isIp(ip) === 6 ? 128 : 32)}`;
 }
 

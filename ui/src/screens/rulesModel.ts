@@ -222,16 +222,20 @@ export function normalizePolicyGroup(group: PolicyGroup): PolicyGroup {
   };
 }
 
-/** Remove groups imported from a deleted subscription and rules that target them. */
+/** Keep strict blocks in place if their subscription disappears, as the client does. */
 export function removePolicyGroupsForSource(routing: Routing, sourceId: string): Routing {
   const groups = routing.groups ?? [];
-  const removed = new Set(groups.filter(g => g.sourceSubscription === sourceId).map(g => g.id));
+  const removed = new Map(groups.filter(g => g.sourceSubscription === sourceId).map(g => [g.id, g.failClosed]));
   if (!removed.size) return routing;
+  const detach = (id: string): { group: null; action: RuleAction } =>
+    ({ group: null, action: removed.get(id) ? 'reject' : 'proxy' });
   return {
     ...routing,
     groups: groups.filter(g => !removed.has(g.id)),
-    rules: routing.rules.filter(rule => !rule.group || !removed.has(rule.group)),
-    ...(routing.ruleSets ? { ruleSets: routing.ruleSets.filter(c => !c.group || !removed.has(c.group)) } : {}),
+    rules: routing.rules.map(r => r.group && removed.has(r.group) ? { ...r, ...detach(r.group) } : r),
+    ...(routing.ruleSets ? {
+      ruleSets: routing.ruleSets.map(c => c.group && removed.has(c.group) ? { ...c, ...detach(c.group) } : c),
+    } : {}),
   };
 }
 
