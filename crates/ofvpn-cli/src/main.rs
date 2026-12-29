@@ -37,9 +37,8 @@ fn cli(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let args: Result<Vec<_>, _> = args
-        .map(|arg| arg.into_string().map_err(|_| "argument is not valid UTF-8".to_string()))
-        .collect();
+    let args: Result<Vec<_>, _> =
+        args.map(|arg| arg.into_string().map_err(|_| "argument is not valid UTF-8".to_string())).collect();
     match args.and_then(|a| run(&a, input, out, err)).and_then(|()| out.flush().map_err(output_error)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -135,13 +134,15 @@ fn check_output(a: &Args) -> Result<(), String> {
     let Some(output) = a.flags.get("o") else { return Ok(()) };
     let resolve = |s: &str| {
         let path = Path::new(s);
-        path.canonicalize().or_else(|_| {
-            let absolute = std::path::absolute(path)?;
-            match (absolute.parent(), absolute.file_name()) {
-                (Some(dir), Some(name)) => dir.canonicalize().map(|dir| dir.join(name)),
-                _ => Ok(absolute),
-            }
-        }).map_err(|e| format!("resolving {s:?}: {e}"))
+        path.canonicalize()
+            .or_else(|_| {
+                let absolute = std::path::absolute(path)?;
+                match (absolute.parent(), absolute.file_name()) {
+                    (Some(dir), Some(name)) => dir.canonicalize().map(|dir| dir.join(name)),
+                    _ => Ok(absolute),
+                }
+            })
+            .map_err(|e| format!("resolving {s:?}: {e}"))
     };
     let dest = resolve(output)?;
     if dest.is_dir() {

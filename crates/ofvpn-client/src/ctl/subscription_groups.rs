@@ -84,7 +84,9 @@ impl Inner {
     /// A source whose cache is missing (e.g. restored from a backup before its first refresh) keeps
     /// its favorites until it is parsed.
     pub(super) fn prune_favorites(&mut self) -> bool {
-        if self.settings.favorite_nodes.is_empty() || !self.settings.sources.iter().all(|m| self.parsed.contains_key(&m.id)) {
+        if self.settings.favorite_nodes.is_empty()
+            || !self.settings.sources.iter().all(|m| self.parsed.contains_key(&m.id))
+        {
             return false;
         }
         let live: HashSet<String> = self.parsed.values().flatten().map(|n| n.name.clone()).collect();
@@ -159,7 +161,10 @@ fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> Ha
             return false;
         };
         // Preserve a strict pin even if the upstream refresh drops that node, so fail_closed rejects until restored or unpinned.
-        let pin = old.manual_member.take().filter(|m| new.kind == GroupKind::Fallback && (old.fail_closed || new.members.contains(m)));
+        let pin = old
+            .manual_member
+            .take()
+            .filter(|m| new.kind == GroupKind::Fallback && (old.fail_closed || new.members.contains(m)));
         *old = PolicyGroup { manual_member: pin, fail_closed: old.fail_closed, ..new.clone() };
         true
     });
@@ -189,10 +194,9 @@ fn matches_base_or_collision_suffix(candidate: &str, base: &str) -> bool {
     if candidate == base {
         return true;
     }
-    candidate
-        .strip_prefix(base)
-        .and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok_and(|k| k >= 2))
+    candidate.strip_prefix(base).and_then(|rest| rest.strip_prefix('-')).is_some_and(|n| {
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok_and(|k| k >= 2)
+    })
 }
 
 #[cfg(test)]

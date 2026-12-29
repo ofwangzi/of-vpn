@@ -173,9 +173,8 @@ pub fn write_pending(dir: &Path, p: &Pending) -> io::Result<()> {
 
 fn is_pending(name: &str) -> bool {
     // The unnumbered message is from earlier builds.
-    name == PENDING || name.strip_prefix("pending-link-")
-        .and_then(|n| n.strip_suffix(".json"))
-        .is_some_and(|id| {
+    name == PENDING
+        || name.strip_prefix("pending-link-").and_then(|n| n.strip_suffix(".json")).is_some_and(|id| {
             let mut fields = id.split('-');
             (0..3).all(|_| fields.next().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
                 && fields.next().is_none()
@@ -271,9 +270,12 @@ fn claim_and_read_pending(dir: &Path, path: &Path) -> ClaimOutcome {
 /// Claim before reading so two readers cannot both consume the same message. Never follow a
 /// symlink or try to read a directory, device or FIFO as a message.
 pub fn take_pending(dir: &Path) -> Option<Pending> {
-    let mut candidates: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(is_pending)
-            && entry.file_type().is_ok_and(|ty| !ty.is_dir()))
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(is_pending) && entry.file_type().is_ok_and(|ty| !ty.is_dir())
+        })
         .map(|entry| entry.path())
         .collect();
     candidates.sort();
@@ -353,11 +355,7 @@ mod tests {
 
     #[test]
     fn malformed_arguments_do_not_hide_later_links_or_force_show_on_tray_launch() {
-        let mut args: Vec<OsString> = vec![
-            "--tray".into(),
-            "http://example.com".into(),
-            "clash://bad\nlink".into(),
-        ];
+        let mut args: Vec<OsString> = vec!["--tray".into(), "http://example.com".into(), "clash://bad\nlink".into()];
         #[cfg(windows)]
         {
             use std::os::windows::ffi::OsStringExt;
@@ -419,19 +417,14 @@ mod tests {
                         let barrier = &barrier;
                         scope.spawn(move || {
                             barrier.wait();
-                            std::iter::from_fn(|| take_pending(path))
-                                .map(|p| p.link.unwrap())
-                                .collect::<Vec<_>>()
+                            std::iter::from_fn(|| take_pending(path)).map(|p| p.link.unwrap()).collect::<Vec<_>>()
                         })
                     })
                     .collect();
                 readers.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
             });
             links.sort();
-            assert_eq!(
-                links,
-                (0..count).map(|i| format!("clash://demo-{i:02}")).collect::<Vec<_>>()
-            );
+            assert_eq!(links, (0..count).map(|i| format!("clash://demo-{i:02}")).collect::<Vec<_>>());
             assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
             fs::remove_dir_all(d).unwrap();
         }
@@ -454,11 +447,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn single_instance_mutex_releases_on_drop() {
-        let name = format!(
-            "Local\\ofVPN-ui-test-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        );
+        let name = format!("Local\\ofVPN-ui-test-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
         let guard = claim_named(&name).unwrap().unwrap();
         assert!(claim_named(&name).unwrap().is_none());
         drop(guard);

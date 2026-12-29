@@ -77,7 +77,8 @@ impl Stats {
             }
         }
         if let Some(rows) = raw["failover"].as_array() {
-            stats.failover = rows.iter().filter(|row| row.is_object()).filter_map(|row| Failover::deserialize(row).ok()).collect();
+            stats.failover =
+                rows.iter().filter(|row| row.is_object()).filter_map(|row| Failover::deserialize(row).ok()).collect();
             stats.prune_failovers();
         }
         stats
@@ -157,7 +158,7 @@ mod tests {
     fn failover_keeps_the_seven_day_window_and_a_hard_cap() {
         let mut s = Stats::default();
         let now = 1_000_000_000_000u64; // arbitrary unix ms
-        // 25 switches spread over the last 6 days: the old truncate(20) undercounted these.
+                                        // 25 switches spread over the last 6 days: the old truncate(20) undercounted these.
         for i in 0..25u64 {
             s.add_failover(Failover { at: now - i * 6 * 3_600_000, from: "a".into(), to: "b".into(), why: "t".into() });
         }

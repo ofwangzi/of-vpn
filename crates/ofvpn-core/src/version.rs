@@ -24,9 +24,7 @@ impl CoreVersion {
         let token = token.strip_prefix('v').or_else(|| token.strip_prefix('V')).unwrap_or(token);
         let core = token.split(['-', '+']).next()?;
         let parse_num = |part: &str| -> Option<u32> {
-            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| part.parse().ok())
-                .flatten()
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse().ok()).flatten()
         };
         let mut it = core.split('.');
         let major = parse_num(it.next()?)?;

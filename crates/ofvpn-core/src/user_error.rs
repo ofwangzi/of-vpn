@@ -294,7 +294,8 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     if l.contains("共存网卡") && l.contains("不存在或未连接") {
         return "SPLIT_TUNNEL_ADAPTER_DOWN";
     }
-    if l.contains("共存配置") || l.contains("共存网段") || l.contains("共存网卡") || l.contains("企业 dns") {
+    if l.contains("共存配置") || l.contains("共存网段") || l.contains("共存网卡") || l.contains("企业 dns")
+    {
         return "SPLIT_TUNNEL_INVALID";
     }
     if l.contains("install location unsafe") {
@@ -601,7 +602,10 @@ mod tests {
         assert_eq!(classify("invalid input: ipc message too large").code, "SERVICE_IPC");
         assert_eq!(classify_core("proxy port in use: 17890").code, "PROXY_PORT_IN_USE");
         assert_eq!(classify_core("system proxy: system proxy write failed (5)").code, "SYSPROXY_FAILED");
-        assert_eq!(classify_core("需要管理员授权才能安装或修复 ofVPN 核心服务（UAC 被拒绝）").code, "SERVICE_INSTALL_DENIED");
+        assert_eq!(
+            classify_core("需要管理员授权才能安装或修复 ofVPN 核心服务（UAC 被拒绝）").code,
+            "SERVICE_INSTALL_DENIED"
+        );
         assert_eq!(classify_core("核心服务安装失败（退出码 1）").code, "SERVICE_INSTALL_FAILED");
         assert_eq!(classify_core("核心服务安装失败（超时）").code, "SERVICE_INSTALL_FAILED");
         assert_eq!(classify("invalid input: service closed connection").code, "SERVICE_IPC");
@@ -652,10 +656,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(sub_proxy_err["code"], "SUB_PROXY_UNAVAILABLE");
-        assert_eq!(
-            sub_proxy_err["msg"],
-            "代理连接不可用，未直连更新。请恢复代理后重试，或主动断开后手动更新。"
-        );
+        assert_eq!(sub_proxy_err["msg"], "代理连接不可用，未直连更新。请恢复代理后重试，或主动断开后手动更新。");
         assert!(sub_proxy_err.get("detail").is_none());
         assert_eq!(classify_core("conflict: tun: Mihomo").code, "CONFLICT_TUN_ADAPTER");
         assert_eq!(

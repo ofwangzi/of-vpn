@@ -46,7 +46,12 @@ pub struct ProxyState {
 
 impl ProxyState {
     pub fn ours(port: u16) -> ProxyState {
-        ProxyState { flags: DIRECT | PROXY, server: Some(format!("127.0.0.1:{port}")), bypass: Some(bypass()), autoconfig_url: None }
+        ProxyState {
+            flags: DIRECT | PROXY,
+            server: Some(format!("127.0.0.1:{port}")),
+            bypass: Some(bypass()),
+            autoconfig_url: None,
+        }
     }
     /// Set by ofVPN (any port): loopback manual proxy with our bypass list, no PAC / WPAD.
     fn is_ours(&self) -> bool {
@@ -54,7 +59,8 @@ impl ProxyState {
     }
 
     fn our_port(&self) -> Option<u16> {
-        if self.flags & (AUTO_PROXY_URL | AUTO_DETECT) != 0 || self.flags & PROXY == 0
+        if self.flags & (AUTO_PROXY_URL | AUTO_DETECT) != 0
+            || self.flags & PROXY == 0
             || self.autoconfig_url.as_deref().is_some_and(|s| !s.trim().is_empty())
         {
             return None;
@@ -139,8 +145,7 @@ impl SysProxy {
         let before = self.backend.read()?;
         if fresh {
             let keep = if before.is_ours() {
-                Self::read_state_file(&displaced_path)?
-                    .unwrap_or(ProxyState { flags: DIRECT, ..Default::default() })
+                Self::read_state_file(&displaced_path)?.unwrap_or(ProxyState { flags: DIRECT, ..Default::default() })
             } else {
                 before.clone()
             };
@@ -240,11 +245,8 @@ impl SysProxy {
         if cur.flags & PROXY != 0 {
             if let Some(server) = cur.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(addr) = parse_loopback_proxy_addr(server) {
-                    let alive = std::net::TcpStream::connect_timeout(
-                        &addr,
-                        std::time::Duration::from_millis(150),
-                    )
-                    .is_ok();
+                    let alive =
+                        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok();
                     return Some(if alive {
                         format!("active loopback proxy ({addr})")
                     } else {
@@ -257,9 +259,7 @@ impl SysProxy {
                 return Some(format!("external proxy ({server})"));
             }
         }
-        if cur.flags & AUTO_PROXY_URL != 0
-            && cur.autoconfig_url.as_deref().is_some_and(|u| !u.trim().is_empty())
-        {
+        if cur.flags & AUTO_PROXY_URL != 0 && cur.autoconfig_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
             return Some("external PAC proxy".into());
         }
         None
@@ -336,7 +336,10 @@ mod win {
     pub struct WinInet;
 
     fn opt(id: u32) -> INTERNET_PER_CONN_OPTIONW {
-        INTERNET_PER_CONN_OPTIONW { dwOption: id, Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: std::ptr::null_mut() } }
+        INTERNET_PER_CONN_OPTIONW {
+            dwOption: id,
+            Value: INTERNET_PER_CONN_OPTIONW_0 { pszValue: std::ptr::null_mut() },
+        }
     }
 
     fn list(opts: &mut [INTERNET_PER_CONN_OPTIONW]) -> INTERNET_PER_CONN_OPTION_LISTW {
@@ -373,7 +376,13 @@ mod win {
             let mut l = list(&mut opts);
             let mut size = l.dwSize;
             unsafe {
-                if InternetQueryOptionW(std::ptr::null(), INTERNET_OPTION_PER_CONNECTION_OPTION, &mut l as *mut _ as _, &mut size) == 0 {
+                if InternetQueryOptionW(
+                    std::ptr::null(),
+                    INTERNET_OPTION_PER_CONNECTION_OPTION,
+                    &mut l as *mut _ as _,
+                    &mut size,
+                ) == 0
+                {
                     return Err(format!("system proxy read failed ({})", std::io::Error::last_os_error()));
                 }
                 Ok(ProxyState {
@@ -388,14 +397,25 @@ mod win {
         fn write(&self, s: &ProxyState) -> Result<(), String> {
             let w = |v: &Option<String>| v.as_deref().unwrap_or("").encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
             let (mut server, mut bypass, mut pac) = (w(&s.server), w(&s.bypass), w(&s.autoconfig_url));
-            let mut opts = [opt(INTERNET_PER_CONN_FLAGS), opt(INTERNET_PER_CONN_PROXY_SERVER), opt(INTERNET_PER_CONN_PROXY_BYPASS), opt(INTERNET_PER_CONN_AUTOCONFIG_URL)];
+            let mut opts = [
+                opt(INTERNET_PER_CONN_FLAGS),
+                opt(INTERNET_PER_CONN_PROXY_SERVER),
+                opt(INTERNET_PER_CONN_PROXY_BYPASS),
+                opt(INTERNET_PER_CONN_AUTOCONFIG_URL),
+            ];
             opts[0].Value.dwValue = s.flags;
             opts[1].Value.pszValue = server.as_mut_ptr();
             opts[2].Value.pszValue = bypass.as_mut_ptr();
             opts[3].Value.pszValue = pac.as_mut_ptr();
             let l = list(&mut opts);
             unsafe {
-                if InternetSetOptionW(std::ptr::null(), INTERNET_OPTION_PER_CONNECTION_OPTION, &l as *const _ as _, l.dwSize) == 0 {
+                if InternetSetOptionW(
+                    std::ptr::null(),
+                    INTERNET_OPTION_PER_CONNECTION_OPTION,
+                    &l as *const _ as _,
+                    l.dwSize,
+                ) == 0
+                {
                     return Err(format!("system proxy write failed ({})", std::io::Error::last_os_error()));
                 }
                 // tell running WinINet apps (browsers, ...) to re-read the settings
@@ -425,14 +445,23 @@ mod tests {
 
     #[test]
     fn apply_and_restore_round_trip() {
-        let corp = ProxyState { flags: DIRECT | AUTO_PROXY_URL | AUTO_DETECT, server: None, bypass: None, autoconfig_url: Some("http://wpad.corp.example/proxy.pac".into()) };
+        let corp = ProxyState {
+            flags: DIRECT | AUTO_PROXY_URL | AUTO_DETECT,
+            server: None,
+            bypass: None,
+            autoconfig_url: Some("http://wpad.corp.example/proxy.pac".into()),
+        };
         let (sp, b, path) = mk("rt", corp.clone());
         assert!(!sp.pending());
         sp.apply(17890).unwrap();
         assert!(sp.pending() && path.exists());
         let now = b.read().unwrap();
         assert_eq!(now, ProxyState::ours(17890));
-        assert_eq!(now.flags & (AUTO_DETECT | AUTO_PROXY_URL), 0, "WPAD / PAC would take precedence over the manual proxy");
+        assert_eq!(
+            now.flags & (AUTO_DETECT | AUTO_PROXY_URL),
+            0,
+            "WPAD / PAC would take precedence over the manual proxy"
+        );
         assert!(now.bypass.unwrap().contains("192.168.*"));
         assert!(sp.is_applied(17890) && !sp.is_applied(17891));
         // drift + re-apply keeps the ORIGINAL backup
@@ -449,7 +478,12 @@ mod tests {
     fn restore_leaves_someone_elses_proxy_alone() {
         let (sp, b, _) = mk("other", ProxyState { flags: DIRECT, ..Default::default() });
         sp.apply(20000).unwrap();
-        let other = ProxyState { flags: DIRECT | PROXY, server: Some("127.0.0.1:7890".into()), bypass: Some("<local>".into()), autoconfig_url: None };
+        let other = ProxyState {
+            flags: DIRECT | PROXY,
+            server: Some("127.0.0.1:7890".into()),
+            bypass: Some("<local>".into()),
+            autoconfig_url: None,
+        };
         b.write(&other).unwrap();
         assert!(sp.restore().unwrap());
         assert_eq!(b.read().unwrap(), other);
@@ -582,8 +616,12 @@ mod tests {
     fn failed_apply_rolls_back_fresh_backup_and_preserves_displaced_snapshot() {
         struct FailingWriteBackend(ProxyState);
         impl ProxyBackend for FailingWriteBackend {
-            fn read(&self) -> Result<ProxyState, String> { Ok(self.0.clone()) }
-            fn write(&self, _: &ProxyState) -> Result<(), String> { Err("wininet denied".into()) }
+            fn read(&self) -> Result<ProxyState, String> {
+                Ok(self.0.clone())
+            }
+            fn write(&self, _: &ProxyState) -> Result<(), String> {
+                Err("wininet denied".into())
+            }
         }
         let dir = std::env::temp_dir().join(format!("ofvpn-sysproxy-fail-apply-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -604,8 +642,15 @@ mod tests {
         let mut state = ProxyState::ours(1234);
         state.bypass = Some(format!(" ; {} ; ", bypass().to_ascii_uppercase().replace(';', " ; ")));
         assert!(state.is_ours());
-        for server in ["127.0.0.1:", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:+1",
-                       "127.0.0.1:1234;https=test-host:80", "127.0.0.2:1234", "localhost:1234"] {
+        for server in [
+            "127.0.0.1:",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:+1",
+            "127.0.0.1:1234;https=test-host:80",
+            "127.0.0.2:1234",
+            "localhost:1234",
+        ] {
             state.server = Some(server.into());
             assert!(!state.is_ours(), "{server}");
         }
@@ -694,8 +739,16 @@ mod tests {
 
     #[test]
     fn parse_loopback_proxy_addr_scans_all_entries_and_case_insensitive_localhost() {
-        for invalid in ["localhost:0", "localhost:+1", "[::1]:0", "127.0.0.1:65536", "foo://localhost:80",
-                        "http://localhost:80/path", "=127.0.0.1:80", "http://test-host/?a=localhost:80"] {
+        for invalid in [
+            "localhost:0",
+            "localhost:+1",
+            "[::1]:0",
+            "127.0.0.1:65536",
+            "foo://localhost:80",
+            "http://localhost:80/path",
+            "=127.0.0.1:80",
+            "http://test-host/?a=localhost:80",
+        ] {
             assert_eq!(parse_loopback_proxy_addr(invalid), None, "{invalid}");
         }
         assert_eq!(
@@ -710,10 +763,7 @@ mod tests {
             parse_loopback_proxy_addr("LOCALHOST:10808"),
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 10808)))
         );
-        assert_eq!(
-            parse_loopback_proxy_addr("[::1]:7890"),
-            Some("[::1]:7890".parse().unwrap())
-        );
+        assert_eq!(parse_loopback_proxy_addr("[::1]:7890"), Some("[::1]:7890".parse().unwrap()));
         assert_eq!(parse_loopback_proxy_addr("http=10.0.0.2:8080"), None);
     }
 }

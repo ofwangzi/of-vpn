@@ -196,11 +196,7 @@ pub fn tail(path: &Path, want: usize) -> std::io::Result<(Vec<String>, bool)> {
     f.take(len - offset).read_to_end(&mut buf)?;
     drop(guard);
     // Skip a partial line before decoding, including any split UTF-8 character.
-    let start = if offset == 0 {
-        0
-    } else {
-        buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1)
-    };
+    let start = if offset == 0 { 0 } else { buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1) };
     let text = String::from_utf8_lossy(&buf[start..]);
     let mut newest = text.lines().rev();
     let mut lines: Vec<String> = newest.by_ref().take(want).map(String::from).collect();

@@ -15,7 +15,9 @@ mod tray_menu;
 use placement::{Display, Rect};
 
 use ofvpn_client::backup::{ExportReport, ImportReport};
-use ofvpn_client::ctl::{AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg, UiConn, UiLog};
+use ofvpn_client::ctl::{
+    AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg, UiConn, UiLog,
+};
 use ofvpn_client::settings::IspSettings;
 use ofvpn_client::stats::Stats;
 use ofvpn_core::user_error::{self, UserError};
@@ -125,7 +127,9 @@ async fn export_diagnostics(c: State<'_, Ctl>) -> R<String> {
 /// 配置方案: snapshot the current setup (`id` = overwrite that profile, 更新).
 #[tauri::command]
 async fn save_profile(c: State<'_, Ctl>, name: String, id: Option<String>) -> R<()> {
-    if let Some(id) = &id { require_id(id)?; }
+    if let Some(id) = &id {
+        require_id(id)?;
+    }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.save_profile(&name, id)).await.map_err(task_err)?
 }
@@ -173,19 +177,22 @@ async fn import_source(
         let locale = match locale.as_deref() {
             Some(l @ ("en" | "zh-CN")) => Some(l.to_string()),
             _ if migrate => {
-                let setting = c.state().settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
+                let setting =
+                    c.state().settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
                 Some(resolve_tray_lang(&setting).to_string())
             }
             _ => None,
         };
         c.import_with_locale(&input, own, name, migrate, locale.as_deref())
     })
-        .await
-        .map_err(task_err)?
+    .await
+    .map_err(task_err)?
 }
 #[tauri::command]
 async fn refresh_sources(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
-    if let Some(id) = &id { require_id(id)?; }
+    if let Some(id) = &id {
+        require_id(id)?;
+    }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.refresh(id)).await.map_err(task_err)?
 }
@@ -260,7 +267,9 @@ async fn clear_subscription(c: State<'_, Ctl>) -> R<()> {
 }
 #[tauri::command]
 async fn select_node(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
-    if let Some(id) = &id { require_id(id)?; }
+    if let Some(id) = &id {
+        require_id(id)?;
+    }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.select_node(id)).await.map_err(task_err)?
 }
@@ -281,7 +290,9 @@ async fn run_test(c: State<'_, Ctl>) -> R<()> {
 }
 #[tauri::command]
 async fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
-    if let Some(id) = &id { require_id(id)?; }
+    if let Some(id) = &id {
+        require_id(id)?;
+    }
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.test_nodes(id)).await.map_err(task_err)?
 }
@@ -466,9 +477,8 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
 async fn set_settings(app: AppHandle, c: State<'_, Ctl>, patch: Value) -> R<()> {
     require_patch(&patch)?;
     let ctl = c.inner().clone();
-    let patch_theme = patch.get("theme").is_some()
-        || patch.get("themeSchedule").is_some()
-        || patch.get("uiStyle").is_some();
+    let patch_theme =
+        patch.get("theme").is_some() || patch.get("themeSchedule").is_some() || patch.get("uiStyle").is_some();
     let patch_lang = patch.get("language").is_some();
     let s = tauri::async_runtime::spawn_blocking(move || -> R<Option<Value>> {
         ctl.set_settings(&patch)?;
@@ -544,7 +554,11 @@ async fn reset_config(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
 async fn export_backup(c: State<'_, Ctl>, with_secrets: bool, passphrase: Option<String>) -> R<ExportReport> {
     let c = c.inner().clone();
     let passphrase = passphrase.map(zeroize::Zeroizing::new);
-    tauri::async_runtime::spawn_blocking(move || c.export_backup(with_secrets, passphrase.as_deref().map(String::as_str))).await.map_err(task_err)?
+    tauri::async_runtime::spawn_blocking(move || {
+        c.export_backup(with_secrets, passphrase.as_deref().map(String::as_str))
+    })
+    .await
+    .map_err(task_err)?
 }
 /// 恢复备份: the UI reads the picked file and hands the text over.
 #[tauri::command]
@@ -748,19 +762,27 @@ fn display(m: &tauri::Monitor) -> Option<Display> {
     let work = m.work_area();
     Display::new(
         Rect {
-            x: m.position().x.into(), y: m.position().y.into(),
-            w: m.size().width.into(), h: m.size().height.into(),
+            x: m.position().x.into(),
+            y: m.position().y.into(),
+            w: m.size().width.into(),
+            h: m.size().height.into(),
         },
         Rect {
-            x: work.position.x.into(), y: work.position.y.into(),
-            w: work.size.width.into(), h: work.size.height.into(),
+            x: work.position.x.into(),
+            y: work.position.y.into(),
+            w: work.size.width.into(),
+            h: work.size.height.into(),
         },
         m.scale_factor(),
     )
 }
 
 fn current_display(w: &WebviewWindow) -> Option<Display> {
-    w.current_monitor().ok().flatten().as_ref().and_then(display)
+    w.current_monitor()
+        .ok()
+        .flatten()
+        .as_ref()
+        .and_then(display)
         .or_else(|| w.primary_monitor().ok().flatten().as_ref().and_then(display))
 }
 
@@ -795,10 +817,12 @@ fn toggle_tray(app: &AppHandle, icon: tauri::Rect, click: PhysicalPosition<f64>)
     };
     let point = (click.x, click.y);
     let screen = placement::display_at(&displays, point)
-        .or_else(|| displays.iter().copied().find(|d| {
-            let rect = icon_at(d.scale);
-            rect.valid() && d.bounds.contains(rect.center())
-        }))
+        .or_else(|| {
+            displays.iter().copied().find(|d| {
+                let rect = icon_at(d.scale);
+                rect.valid() && d.bounds.contains(rect.center())
+            })
+        })
         .or_else(|| current_display(&w));
     if let Some(screen) = screen {
         let mut rect = icon_at(screen.scale);
@@ -889,8 +913,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = instance::config_dir()?;
     ofvpn_client::applog::init(&cfg);
     if args.len() == 1 && args[0] == "--cleanup-user-state" {
-        let restored = ofvpn_client::sysproxy::SysProxy::platform(cfg.join("sysproxy-backup.json"))
-            .restore_any_leftover();
+        let restored =
+            ofvpn_client::sysproxy::SysProxy::platform(cfg.join("sysproxy-backup.json")).restore_any_leftover();
         let _ = ofvpn_client::platform::set_autostart(false);
         log::info!("cleanup user state finished (proxy_restored={restored})");
         return Ok(());
@@ -1005,10 +1029,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &tray_menu::TraySnapshot::from_state(&app.state::<Ctl>().state()),
                 resolve_tray_lang(lang),
             );
-            let toggle = MenuItem::with_id(app, tray_menu::ID_TOGGLE, initial.toggle.label, initial.toggle.enabled, None::<&str>)?;
+            let toggle = MenuItem::with_id(
+                app,
+                tray_menu::ID_TOGGLE,
+                initial.toggle.label,
+                initial.toggle.enabled,
+                None::<&str>,
+            )?;
             let mut modes = Vec::new();
             for it in &initial.modes {
-                modes.push(CheckMenuItem::with_id(app, it.id, it.label, it.enabled, it.checked.unwrap_or(false), None::<&str>)?);
+                modes.push(CheckMenuItem::with_id(
+                    app,
+                    it.id,
+                    it.label,
+                    it.enabled,
+                    it.checked.unwrap_or(false),
+                    None::<&str>,
+                )?);
             }
             let modes: [CheckMenuItem<tauri::Wry>; 3] = modes.try_into().map_err(|_| "tray mode items")?;
             let takeover = Submenu::with_id(app, tray_menu::ID_TAKEOVER, initial.takeover_label, true)?;
@@ -1017,7 +1054,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut routes = Vec::new();
             for it in &initial.routes {
-                routes.push(CheckMenuItem::with_id(app, it.id, it.label, it.enabled, it.checked.unwrap_or(false), None::<&str>)?);
+                routes.push(CheckMenuItem::with_id(
+                    app,
+                    it.id,
+                    it.label,
+                    it.enabled,
+                    it.checked.unwrap_or(false),
+                    None::<&str>,
+                )?);
             }
             let routes: [CheckMenuItem<tauri::Wry>; 2] = routes.try_into().map_err(|_| "tray routing items")?;
             let routing = Submenu::with_id(app, tray_menu::ID_ROUTING, initial.routing_label, true)?;

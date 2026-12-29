@@ -176,8 +176,13 @@ pub fn init(dir: &Path) -> std::io::Result<PathBuf> {
     let path = dir.join(LOG_FILE);
     let (file, written) = FileLogger::open(&path)?;
     let level = level_from_env();
-    let logger =
-        FileLogger { file: Mutex::new(Some(file)), path: path.clone(), written: AtomicU64::new(written), max: MAX_BYTES, level };
+    let logger = FileLogger {
+        file: Mutex::new(Some(file)),
+        path: path.clone(),
+        written: AtomicU64::new(written),
+        max: MAX_BYTES,
+        level,
+    };
     let _ = LOG_PATH.set(path.clone());
     if LOGGER.set(logger).is_ok() {
         if let Some(l) = LOGGER.get() {

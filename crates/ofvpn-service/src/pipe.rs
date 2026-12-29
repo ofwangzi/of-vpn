@@ -62,9 +62,9 @@ pub fn valid_sid(sid: &str) -> bool {
 /// (the pipe is a Unix socket there, dev only).
 #[cfg(windows)]
 fn sid_is_user(sid: &str) -> bool {
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{LookupAccountSidW, SidTypeUser, PSID};
-    use windows_sys::Win32::Foundation::LocalFree;
     let w: Vec<u16> = sid.encode_utf16().chain(std::iter::once(0)).collect();
     let mut psid: PSID = std::ptr::null_mut();
     // SAFETY: `w` is NUL-terminated; the SID is freed below.
@@ -78,7 +78,15 @@ fn sid_is_user(sid: &str) -> bool {
     let mut use_type = 0i32;
     // SAFETY: buffers and their lengths are valid pairs; `psid` is a real SID.
     let ok = unsafe {
-        LookupAccountSidW(std::ptr::null(), psid, name.as_mut_ptr(), &mut name_len, domain.as_mut_ptr(), &mut domain_len, &mut use_type)
+        LookupAccountSidW(
+            std::ptr::null(),
+            psid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut use_type,
+        )
     };
     // SAFETY: allocated by ConvertStringSidToSidW.
     unsafe { LocalFree(psid) };
@@ -141,10 +149,7 @@ impl Drop for OwnedHandle {
 
 fn normalize_win_path(p: &Path) -> String {
     let raw = p.to_string_lossy();
-    let stripped = raw
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.strip_prefix(r"\??\"))
-        .unwrap_or(&raw);
+    let stripped = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix(r"\??\")).unwrap_or(&raw);
     stripped.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
 }
 
@@ -213,9 +218,8 @@ fn verify_process_token(proc_handle: HANDLE) -> Result<(), String> {
     let mut il_buf = vec![0usize; (il_need as usize).div_ceil(std::mem::size_of::<usize>())];
     let il_bytes = (il_buf.len() * std::mem::size_of::<usize>()) as u32;
     // SAFETY: `il_buf` 按指针大小对齐且字节容量不少于 `il_need`。
-    let ok = unsafe {
-        GetTokenInformation(tok.0, TokenIntegrityLevel, il_buf.as_mut_ptr().cast(), il_bytes, &mut il_need)
-    };
+    let ok =
+        unsafe { GetTokenInformation(tok.0, TokenIntegrityLevel, il_buf.as_mut_ptr().cast(), il_bytes, &mut il_need) };
     if ok == 0 {
         return Err(format!("TokenIntegrityLevel query failed: {}", io::Error::last_os_error()));
     }
@@ -350,12 +354,7 @@ fn sleep_interruptible(total: Duration, stop: &AtomicBool) -> bool {
 /// Waits before the next attempt. `Ok(true)` = retry, `Ok(false)` = `stop` was set (return `Ok`),
 /// `Err` = the window is over and nothing protects the machine any more, so the service may exit
 /// (SCM recovery restarts it; a client that has gone in the meantime lets the retry succeed).
-fn wait_before_retry(
-    retry: &mut Retry,
-    sup: &Supervisor,
-    stop: &AtomicBool,
-    what: &str,
-) -> io::Result<bool> {
+fn wait_before_retry(retry: &mut Retry, sup: &Supervisor, stop: &AtomicBool, what: &str) -> io::Result<bool> {
     let (delay, expired) = retry.step();
     if expired {
         if sup.kill_switch_armed() || sup.proxy_guard_armed() {
@@ -606,11 +605,7 @@ mod tests {
     /// loop retried for ever, so the service never had a pipe again and logged nothing useful.
     #[test]
     fn retry_backs_off_and_ends_instead_of_looping_for_ever() {
-        let mut r = Retry::with(
-            Duration::from_millis(300),
-            Duration::from_millis(10),
-            Duration::from_millis(40),
-        );
+        let mut r = Retry::with(Duration::from_millis(300), Duration::from_millis(10), Duration::from_millis(40));
         let (d1, e1) = r.step();
         let (d2, _) = r.step();
         let (d3, _) = r.step();

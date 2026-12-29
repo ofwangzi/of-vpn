@@ -275,7 +275,10 @@ mod tests {
         assert_eq!(m.modes.iter().map(|i| i.label).collect::<Vec<_>>(), ["虚拟网卡", "仅系统代理", "两者都开"]);
         assert_eq!(m.modes.iter().map(|i| i.checked).collect::<Vec<_>>(), [Some(false), Some(true), Some(false)]);
         assert_eq!(m.routing_label, "分流");
-        assert_eq!(m.routes.iter().map(|i| (i.label, i.checked)).collect::<Vec<_>>(), [("国内直连", Some(false)), ("全局模式", Some(true))]);
+        assert_eq!(
+            m.routes.iter().map(|i| (i.label, i.checked)).collect::<Vec<_>>(),
+            [("国内直连", Some(false)), ("全局模式", Some(true))]
+        );
         let en = model(&state("off", "both", true, true), "en");
         assert_eq!(en.modes.iter().map(|i| i.label).collect::<Vec<_>>(), ["TUN", "Proxy Only", "Both"]);
         assert_eq!(en.modes[2].checked, Some(true));

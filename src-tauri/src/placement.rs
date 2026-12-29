@@ -21,10 +21,7 @@ impl Rect {
     }
 
     pub fn clamped(self, area: Rect, margin: f64) -> (i32, i32) {
-        (
-            clamp_axis(self.x, self.w, area.x, area.w, margin),
-            clamp_axis(self.y, self.h, area.y, area.h, margin),
-        )
+        (clamp_axis(self.x, self.w, area.x, area.w, margin), clamp_axis(self.y, self.h, area.y, area.h, margin))
     }
 }
 
@@ -36,7 +33,11 @@ fn clamp_axis(pos: f64, size: f64, origin: f64, length: f64, margin: f64) -> i32
 }
 
 pub fn scale(value: f64) -> f64 {
-    if value.is_finite() && value > 0.0 { value } else { 1.0 }
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,11 +78,7 @@ impl Display {
         } else {
             let above = icon.y - area.y;
             let below = area.y + area.h - icon.y - icon.h;
-            popup.y = if above < h + gap && below > above {
-                icon.y + icon.h + gap
-            } else {
-                icon.y - h - gap
-            };
+            popup.y = if above < h + gap && below > above { icon.y + icon.h + gap } else { icon.y - h - gap };
         }
         popup.clamped(area, gap)
     }

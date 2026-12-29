@@ -248,8 +248,20 @@ fn require_worker(child: &mut Child, worker: std::io::Result<std::thread::JoinHa
     })
 }
 
-const ALLOWED_OUTBOUNDS: &[&str] =
-    &["vless", "hysteria2", "vmess", "trojan", "shadowsocks", "tuic", "anytls", "urltest", "selector", "direct", "socks", "http"];
+const ALLOWED_OUTBOUNDS: &[&str] = &[
+    "vless",
+    "hysteria2",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "tuic",
+    "anytls",
+    "urltest",
+    "selector",
+    "direct",
+    "socks",
+    "http",
+];
 const ALLOWED_DNS: &[&str] = &["https", "fakeip", "udp"];
 /// Keys that make sing-box read or write arbitrary files / fetch remote content. The core runs
 /// as SYSTEM, so a config from the (unprivileged) UI must never contain them.
@@ -369,8 +381,7 @@ pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Res
         return Err("a cage inbound must be a mixed listener".into());
     }
     let plain: Vec<&Value> = inbounds.iter().filter(|i| !is_cage(i)).collect();
-    if plain.is_empty() || plain.len() > 2 || plain.iter().any(|i| i["type"] != "tun" && i["type"] != "mixed")
-    {
+    if plain.is_empty() || plain.len() > 2 || plain.iter().any(|i| i["type"] != "tun" && i["type"] != "mixed") {
         return Err("only a tun inbound and/or one loopback mixed inbound are allowed".into());
     }
     if plain.iter().filter(|i| i["type"] == "tun").count() > 1 {
@@ -379,9 +390,11 @@ pub fn validate_config(config: &Value, rules_dir: &Path, allow_lan: bool) -> Res
     if plain.iter().filter(|i| i["type"] == "mixed").count() > 1 {
         return Err("at most one mixed inbound is allowed".into());
     }
-    if inbounds.iter().filter(|i| i["type"] == "mixed").any(|i| {
-        !i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).is_some_and(|p| p > 0)
-    }) {
+    if inbounds
+        .iter()
+        .filter(|i| i["type"] == "mixed")
+        .any(|i| !i["listen_port"].as_u64().and_then(|p| u16::try_from(p).ok()).is_some_and(|p| p > 0))
+    {
         return Err("mixed inbound listen_port must be 1..=65535".into());
     }
     for ob in config["outbounds"].as_array().ok_or("no outbounds")? {
@@ -520,9 +533,8 @@ impl Supervisor {
     fn version(&self, _pins: &Pins, epoch: u64) -> Result<String, String> {
         let mut cmd = Command::new(&self.cfg.singbox);
         cmd.arg("version").stdout(Stdio::piped()).stderr(Stdio::null());
-        let (status, stdout) = preflight::run(cmd, Duration::from_secs(2), || {
-            self.disconnect_epoch.load(Ordering::Acquire) != epoch
-        })?;
+        let (status, stdout) =
+            preflight::run(cmd, Duration::from_secs(2), || self.disconnect_epoch.load(Ordering::Acquire) != epoch)?;
         let version = stdout.lines().next().unwrap_or("").trim();
         if !status.success() || version.is_empty() {
             return Err(format!("core version failed ({status})"));
@@ -667,7 +679,10 @@ impl Supervisor {
         if experimental(old) != experimental(new) {
             return false;
         }
-        let new_nodes: HashMap<_, _> = new["outbounds"].as_array().into_iter().flatten()
+        let new_nodes: HashMap<_, _> = new["outbounds"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter_map(|node| Some((node["tag"].as_str()?, node)))
             .collect();
         old["outbounds"].as_array().into_iter().flatten().all(|node| {
@@ -678,7 +693,8 @@ impl Supervisor {
             if !matches!(node["type"].as_str(), Some("selector" | "urltest")) {
                 return false;
             }
-            let (Some(mut old_group), Some(mut new_group)) = (node.as_object().cloned(), other.as_object().cloned()) else {
+            let (Some(mut old_group), Some(mut new_group)) = (node.as_object().cloned(), other.as_object().cloned())
+            else {
                 return false;
             };
             let (Some(Value::Array(old_members)), Some(Value::Array(new_members))) =
@@ -707,7 +723,9 @@ impl Supervisor {
         #[cfg(windows)]
         split_interface::verify(config)?;
         let controller: SocketAddr = config["experimental"]["clash_api"]["external_controller"]
-            .as_str().and_then(|s| s.parse().ok()).ok_or("clash_api address missing")?;
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("clash_api address missing")?;
         self.check_install_dir()?;
         let was_wanted = self.inner.lock().unwrap_or_else(|p| p.into_inner()).status.wanted || self.kill_switch_armed();
         // 热重启若二进制与规则集路径集合未变且仍持有未关闭的锁句柄，直接复用已验证的 Pins 与版本号
@@ -780,12 +798,8 @@ impl Supervisor {
             } else {
                 match owner.as_deref() {
                     Some(sid) => {
-                        let bound: BTreeSet<String> = binding
-                            .bound_cages
-                            .iter()
-                            .filter(|id| ofvpn_core::cage::valid_id(id))
-                            .cloned()
-                            .collect();
+                        let bound: BTreeSet<String> =
+                            binding.bound_cages.iter().filter(|id| ofvpn_core::cage::valid_id(id)).cloned().collect();
                         fwplan::guards(config, sid, &bound, client_exe.as_deref())
                     }
                     None => {
@@ -811,13 +825,19 @@ impl Supervisor {
         // an old cage port must not become reachable by ordinary processes while the core swaps.
         let mut transition = target.clone();
         if let Some(old) = old_plan {
-            transition.rules.extend(old.rules.into_iter().filter(|r| fwplan::guard_kind(r).is_some() && !guard.contains(r)));
+            transition
+                .rules
+                .extend(old.rules.into_iter().filter(|r| fwplan::guard_kind(r).is_some() && !guard.contains(r)));
         }
         let trim_guard = target != transition;
         let armed = if tun {
             self.arm(transition).map_err(|e| format!("kill switch (firewall) could not be enabled: {e}"))
         } else {
-            self.fw.lock().unwrap_or_else(|p| p.into_inner()).arm(transition).map_err(|e| format!("local proxy guard (firewall) could not be enabled: {e}"))
+            self.fw
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .arm(transition)
+                .map_err(|e| format!("local proxy guard (firewall) could not be enabled: {e}"))
         };
         if let Err(e) = armed {
             let _ = std::fs::remove_file(&staged);
@@ -979,7 +999,8 @@ impl Supervisor {
         let canonical = std::fs::canonicalize(path)
             .map_err(|e| format!("cage probe guard: client executable unreadable ({})", e.kind()))?;
         if let Some(dir) = &self.cfg.protected_dir {
-            let dir = std::fs::canonicalize(dir).map_err(|e| format!("cage probe guard: install dir unreadable ({})", e.kind()))?;
+            let dir = std::fs::canonicalize(dir)
+                .map_err(|e| format!("cage probe guard: install dir unreadable ({})", e.kind()))?;
             if !canonical.starts_with(&dir) {
                 return Err("cage probe guard: the client executable is outside the install dir".into());
             }
@@ -1116,7 +1137,9 @@ impl Supervisor {
                 bound_cages: marker
                     .cages
                     .iter()
-                    .filter_map(|(_, name)| name.strip_prefix(ofvpn_core::cage::APP_CONTAINER_PREFIX).map(str::to_string))
+                    .filter_map(|(_, name)| {
+                        name.strip_prefix(ofvpn_core::cage::APP_CONTAINER_PREFIX).map(str::to_string)
+                    })
                     .collect(),
                 client_exe: marker.probe.as_ref().map(|(_, exe)| exe.clone()),
             };
@@ -1296,7 +1319,11 @@ impl Supervisor {
 
     /// Whether the local proxy guard is armed.
     pub fn proxy_guard_armed(&self) -> bool {
-        self.fw.lock().unwrap_or_else(|p| p.into_inner()).armed().is_some_and(|p| p.rules.iter().any(|r| r.name.contains("local proxy")))
+        self.fw
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .armed()
+            .is_some_and(|p| p.rules.iter().any(|r| r.name.contains("local proxy")))
     }
 
     /// Stops only the core process; the firewall stays exactly as it is. Used when switching
@@ -1430,9 +1457,14 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dir = std::env::temp_dir().join(format!("ofvpn-core-recovery-{}-{}", std::process::id(), now()));
         let sup = Supervisor::new(SupervisorConfig {
-            singbox: root.join("bin/sing-box.exe"), expected_sha256: crate::PINNED_EXE_SHA256.into(),
-            work_dir: dir.clone(), max_restarts: 2, rules_dir: dir.clone(), rule_sha256: vec![],
-            protected_dir: None, owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
+            singbox: root.join("bin/sing-box.exe"),
+            expected_sha256: crate::PINNED_EXE_SHA256.into(),
+            work_dir: dir.clone(),
+            max_restarts: 2,
+            rules_dir: dir.clone(),
+            rule_sha256: vec![],
+            protected_dir: None,
+            owner_sid: Some("S-1-5-21-1-2-3-1001".into()),
         });
         *sup.fw.lock().unwrap_or_else(|p| p.into_inner()) = Firewall::simulated();
         struct Cleanup<'a>(&'a Supervisor);
@@ -1446,7 +1478,8 @@ mod tests {
         let port = || TcpListener::bind("127.0.0.1:0").unwrap();
         let (controller, mixed, node, occupied) = (port(), port(), port(), port());
         let mut cfg = good();
-        cfg["inbounds"] = json!([{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":mixed.local_addr().unwrap().port()}]);
+        cfg["inbounds"] =
+            json!([{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":mixed.local_addr().unwrap().port()}]);
         cfg["outbounds"][0]["server"] = json!("127.0.0.1");
         cfg["outbounds"][0]["server_port"] = json!(node.local_addr().unwrap().port());
         cfg["outbounds"][1]["url"] = json!("http://127.0.0.1/");
@@ -1455,7 +1488,8 @@ mod tests {
         drop((controller, mixed));
         let before = sup.start(cfg.clone(), false, Binding::default()).unwrap();
         let mut candidate = cfg.clone();
-        candidate["experimental"]["clash_api"]["external_controller"] = json!(occupied.local_addr().unwrap().to_string());
+        candidate["experimental"]["clash_api"]["external_controller"] =
+            json!(occupied.local_addr().unwrap().to_string());
         let err = sup.start(candidate.clone(), false, Binding::default()).unwrap_err();
         assert!(err.contains("previous configuration restored"), "{err}");
         let st = sup.status();
@@ -1486,7 +1520,8 @@ mod tests {
             }
         };
         until(&|s| {
-            s.restarts == 1 && !s.running
+            s.restarts == 1
+                && !s.running
                 && s.last_error.is_some_and(|e| e.starts_with(ofvpn_core::ipc::STARTUP_NOT_READY))
         });
         drop(blocked);
@@ -1745,11 +1780,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stalled_check_times_out_and_removes_staged_config() {
-        let s = preflight_core("check-timeout", r#"
+        let s = preflight_core(
+            "check-timeout",
+            r#"
             case "$1" in
               version) echo version ;;
               check) exec sleep 10 ;;
-            esac"#);
+            esac"#,
+        );
         let mut config = good();
         config["route"]["rule_set"] = json!([]);
         let before = std::time::Instant::now();
@@ -1764,11 +1802,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_check_keeps_the_final_diagnostic_after_large_output() {
-        let s = preflight_core("verbose-check", r#"
+        let s = preflight_core(
+            "verbose-check",
+            r#"
             case "$1" in
               version) echo version ;;
               check) printf '%70000s\n' warning >&2; echo 'certificate public key sha256 mismatch' >&2; exit 1 ;;
-            esac"#);
+            esac"#,
+        );
         let mut config = good();
         config["route"]["rule_set"] = json!([]);
         let error = s.start(config, false, Binding::default()).unwrap_err();
@@ -1780,11 +1821,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn trailing_blank_lines_do_not_hide_a_check_error() {
-        let s = preflight_core("blank-check", r#"
+        let s = preflight_core(
+            "blank-check",
+            r#"
             case "$1" in
               version) echo version ;;
               check) printf '%70000s\r\ninvalid route\r\n \r\n' warning >&2; exit 1 ;;
-            esac"#);
+            esac"#,
+        );
         let mut config = good();
         config["route"]["rule_set"] = json!([]);
         let error = s.start(config, false, Binding::default()).unwrap_err();
@@ -1796,11 +1840,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stop_interrupts_a_stalled_check_and_cleans_staged_config() {
-        let s = preflight_core("slow-check", r#"
+        let s = preflight_core(
+            "slow-check",
+            r#"
             case "$1" in
               version) echo version ;;
               check) touch "$3.started"; exec sleep 5 ;;
-            esac"#);
+            esac"#,
+        );
         let mut config = good();
         config["route"]["rule_set"] = json!([]);
         assert_stop_cancels_check(s, config);
@@ -1809,13 +1856,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stop_interrupts_the_rollback_check_without_reporting_a_recovery_failure() {
-        let s = preflight_core("rollback-check", r#"
+        let s = preflight_core(
+            "rollback-check",
+            r#"
             case "$1" in
               version) echo version ;;
               check) if test -f "$3.first"; then touch "$3.started"; exec sleep 5; fi
                      touch "$3.first" ;;
               run) exit 1 ;;
-            esac"#);
+            esac"#,
+        );
         let mut config = good();
         config["route"]["rule_set"] = json!([]);
         let bytes = serde_json::to_vec(&config).unwrap();
@@ -1992,9 +2042,8 @@ mod tests {
             })
         };
         let mut cfg = good();
-        cfg["experimental"]["clash_api"]["external_controller"] = json!(
-            std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
-        );
+        cfg["experimental"]["clash_api"]["external_controller"] =
+            json!(std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string());
         cfg["inbounds"][0]["address"] = json!(["172.19.0.1/30"]);
         cfg["route"]["rule_set"][0]["path"] = json!(rule.to_string_lossy());
 
@@ -2003,10 +2052,16 @@ mod tests {
         let mut unlisted = cfg.clone();
         std::fs::write(dir.join("rules").join("other.srs"), b"x").unwrap();
         unlisted["route"]["rule_set"][0]["path"] = json!(dir.join("rules").join("other.srs").to_string_lossy());
-        assert!(sup(ok_bin.clone()).start(unlisted, false, Binding::default()).unwrap_err().contains("not a pinned rule set"));
+        assert!(sup(ok_bin.clone())
+            .start(unlisted, false, Binding::default())
+            .unwrap_err()
+            .contains("not a pinned rule set"));
         let s_tampered = sup(ok_bin.clone());
         std::fs::write(&rule, b"tampered").unwrap();
-        assert!(s_tampered.start(cfg.clone(), false, Binding::default()).unwrap_err().contains("rule set geoip-cn.srs sha256 mismatch"));
+        assert!(s_tampered
+            .start(cfg.clone(), false, Binding::default())
+            .unwrap_err()
+            .contains("rule set geoip-cn.srs sha256 mismatch"));
         assert!(!s_tampered.kill_switch_armed());
         std::fs::write(&rule, b"fake rule set").unwrap();
 
@@ -2016,7 +2071,8 @@ mod tests {
         s.start(cfg.clone(), false, Binding::default()).unwrap();
         assert!(s.kill_switch_armed());
         let plan = s.fw.lock().unwrap_or_else(|p| p.into_inner()).armed().cloned().unwrap();
-        assert!(plan.rules.iter().any(|r| r.conds == vec![fwplan::Cond::App(dir.join("core-ok")), fwplan::Cond::User(crate::acl::SID_SYSTEM.into())]));
+        assert!(plan.rules.iter().any(|r| r.conds
+            == vec![fwplan::Cond::App(dir.join("core-ok")), fwplan::Cond::User(crate::acl::SID_SYSTEM.into())]));
         // a rejected config leaves the running tunnel and the kill switch alone
         let mut bad = cfg.clone();
         bad["inbounds"][0]["strict_route"] = json!(false);
@@ -2030,7 +2086,11 @@ mod tests {
         cfg2["inbounds"][0]["address"] = json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"]);
         s.fw.lock().unwrap_or_else(|p| p.into_inner()).log.clear();
         s.start(cfg2.clone(), false, Binding::default()).unwrap();
-        assert!(s.fw.lock().unwrap_or_else(|p| p.into_inner()).log.iter().all(|e| *e == "arm"), "{:?}", s.fw.lock().unwrap_or_else(|p| p.into_inner()).log);
+        assert!(
+            s.fw.lock().unwrap_or_else(|p| p.into_inner()).log.iter().all(|e| *e == "arm"),
+            "{:?}",
+            s.fw.lock().unwrap_or_else(|p| p.into_inner()).log
+        );
         assert!(s.kill_switch_armed() && s.status().running && s.status().pid != Some(pid0));
         assert!(dir.join("work").join(PROTECT_MARKER).exists());
         // same config again (reapply): still never disarmed
@@ -2091,9 +2151,12 @@ mod tests {
         assert!(!s2.kill_switch_armed());
         assert!(s2.restore_protection());
         assert!(s2.kill_switch_armed() && s2.status().wanted && s2.status().running);
-        assert_eq!(s2.fw.lock().unwrap_or_else(|p| p.into_inner()).armed(), s.fw.lock().unwrap_or_else(|p| p.into_inner()).armed());
+        assert_eq!(
+            s2.fw.lock().unwrap_or_else(|p| p.into_inner()).armed(),
+            s.fw.lock().unwrap_or_else(|p| p.into_inner()).armed()
+        );
         s.stop_core(false); // the "crashed" process's core
-                       // ...without a usable config: still re-armed and wanted (UI: down, blocked)
+                            // ...without a usable config: still re-armed and wanted (UI: down, blocked)
         s2.stop_core(false);
         let s3 = sup(dir.join("core-ok"));
         assert!(s3.restore_protection());
@@ -2130,7 +2193,10 @@ mod tests {
         assert!(s.kill_switch_armed() && !s.proxy_guard_armed(), "TUN only: no proxy port, no guard");
         s.fw.lock().unwrap_or_else(|p| p.into_inner()).log.clear();
         s.start(proxy_only.clone(), false, Binding::default()).unwrap();
-        assert!(!s.fw.lock().unwrap_or_else(|p| p.into_inner()).log.contains(&"disarm"), "never a moment without filters");
+        assert!(
+            !s.fw.lock().unwrap_or_else(|p| p.into_inner()).log.contains(&"disarm"),
+            "never a moment without filters"
+        );
         assert!(!s.kill_switch_armed() && s.proxy_guard_armed() && !dir.join("work").join(PROTECT_MARKER).exists());
         // without a known owner the proxy listener is refused (fail closed)
         // owner change while the guard is armed: moved in place, never disarmed
@@ -2163,7 +2229,10 @@ mod tests {
         let extra_rule = dir.join("rules").join("geosite-cn.srs");
         std::fs::write(&extra_rule, b"tampered-extra").unwrap();
         let mut cfg2 = cfg;
-        cfg2["route"]["rule_set"].as_array_mut().unwrap().push(json!({"tag": "geosite-cn", "type": "local", "format": "binary", "path": extra_rule}));
+        cfg2["route"]["rule_set"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"tag": "geosite-cn", "type": "local", "format": "binary", "path": extra_rule}));
         let err = s.start(cfg2, false, Binding::default()).unwrap_err();
         assert!(err.contains("geosite-cn.srs"), "unexpected err: {err}");
         assert!(s.status().running, "校验失败不应停掉旧核");

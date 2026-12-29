@@ -227,12 +227,15 @@ pub fn normalize_real_ip_domains(domains: &[String]) -> Result<Vec<String>, Stri
         let entry = entry.strip_suffix('.').unwrap_or(&entry);
         let name = entry.strip_prefix("*.").unwrap_or(entry);
         crate::rules::check_domain(name, false).map_err(|e| format!("第 {} 条真实 IP 域名：{e}", i + 1))?;
-        if name.len() > 253 || name.rsplit_once('.').is_none_or(|(_, tld)| !tld.bytes().any(|b| b.is_ascii_alphabetic())) {
+        if name.len() > 253
+            || name.rsplit_once('.').is_none_or(|(_, tld)| !tld.bytes().any(|b| b.is_ascii_alphabetic()))
+        {
             return Err(format!("第 {} 条真实 IP 域名：请输入完整域名，例如 example.com", i + 1));
         }
-        if crate::singbox::PRIVATE_DNS_SUFFIXES.iter().any(|suffix| {
-            name == *suffix || name.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
-        }) {
+        if crate::singbox::PRIVATE_DNS_SUFFIXES
+            .iter()
+            .any(|suffix| name == *suffix || name.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.')))
+        {
             return Err(format!("第 {} 条真实 IP 域名：局域网域名不能交给远端 DNS", i + 1));
         }
         normalized.push(entry.to_owned());
@@ -265,10 +268,31 @@ mod tests {
         assert!(!TrafficSettings::default().allow_lan && TrafficSettings::default().ipv6);
         assert!(validate_traffic(&TrafficSettings { allow_lan: true, ..Default::default() }).is_err(), "TUN only");
         assert!(validate_traffic(&TrafficSettings { mode: Mode::Both, allow_lan: true, ..Default::default() }).is_ok());
-        assert!(validate_dns(&DnsSettings { remote: "8.8.4.4".into(), ..d.clone() }).is_err(), "bare IPs are not DoH endpoints");
-        assert!(validate_dns(&DnsSettings { cn: "cloudflare".into(), ..d.clone() }).is_err(), "a remote preset is not a CN preset");
-        assert!(validate_dns(&DnsSettings { remote: "https://dns.example/dns-query".into(), cn: "https://223.5.5.5/dns-query".into(), ..d.clone() }).is_ok(), "custom DoH URLs");
-        for bad in ["http://dns.example/q", "https://u:p@dns.example/q", "https://dns.example/q#f", "https://dns.example:0/q", "https://", "tls://dns.example"] {
+        assert!(
+            validate_dns(&DnsSettings { remote: "8.8.4.4".into(), ..d.clone() }).is_err(),
+            "bare IPs are not DoH endpoints"
+        );
+        assert!(
+            validate_dns(&DnsSettings { cn: "cloudflare".into(), ..d.clone() }).is_err(),
+            "a remote preset is not a CN preset"
+        );
+        assert!(
+            validate_dns(&DnsSettings {
+                remote: "https://dns.example/dns-query".into(),
+                cn: "https://223.5.5.5/dns-query".into(),
+                ..d.clone()
+            })
+            .is_ok(),
+            "custom DoH URLs"
+        );
+        for bad in [
+            "http://dns.example/q",
+            "https://u:p@dns.example/q",
+            "https://dns.example/q#f",
+            "https://dns.example:0/q",
+            "https://",
+            "tls://dns.example",
+        ] {
             assert!(validate_dns(&DnsSettings { remote: bad.into(), ..d.clone() }).is_err(), "{bad}");
         }
         assert_eq!(normalize_doh_url("  https://dns.example/q  ").unwrap(), "https://dns.example/q");
@@ -285,8 +309,16 @@ mod tests {
         let names = ["  *.Hosts.Example. ", "Cam.Example.", "cam.example"].map(str::to_owned);
         assert_eq!(normalize_real_ip_domains(&names).unwrap(), ["*.hosts.example", "cam.example"]);
         for bad in [
-            "*", "*.com", "https://host.example", "10.0.0.1", "192.168.1.1:443", "bad..example",
-            "foo.*.example", "*.host.local", "device.home.arpa", "-host.example",
+            "*",
+            "*.com",
+            "https://host.example",
+            "10.0.0.1",
+            "192.168.1.1:443",
+            "bad..example",
+            "foo.*.example",
+            "*.host.local",
+            "device.home.arpa",
+            "-host.example",
         ] {
             assert!(normalize_real_ip_domains(&[bad.into()]).is_err(), "{bad}");
         }
@@ -305,6 +337,9 @@ mod tests {
         assert!(ts.contains(&format!("DEFAULT_PROXY_PORT = {DEFAULT_PROXY_PORT};")));
         assert!(ts.contains(&format!("MIN_PROXY_PORT = {MIN_PROXY_PORT};")));
         let d = DnsSettings::default();
-        assert!(ts.contains(&format!("DEFAULT_DNS: DnsSettings = {{ remote: '{}', cn: '{}', fakeip: true, hijack: true }}", d.remote, d.cn)));
+        assert!(ts.contains(&format!(
+            "DEFAULT_DNS: DnsSettings = {{ remote: '{}', cn: '{}', fakeip: true, hijack: true }}",
+            d.remote, d.cn
+        )));
     }
 }

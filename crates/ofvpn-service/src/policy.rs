@@ -45,7 +45,8 @@ fn logical_dns_rule(rule: &Value, split_dns: bool) -> Result<(), String> {
     if rule["server"] == ofvpn_core::singbox::DNS_REMOTE {
         keys(first, domain, "dns.rule.proxy")?;
         keys(second, &["domain", "domain_suffix", "query_type"], "dns.rule.real_ip")?;
-        if rule["action"] == "route" && rule.get("rcode").is_none()
+        if rule["action"] == "route"
+            && rule.get("rcode").is_none()
             && first.as_object().is_some_and(|obj| obj.len() == 1)
             && (second["domain"].is_array() || second["domain_suffix"].is_array())
             && second["query_type"].as_array().is_some_and(|q| q.len() == 2 && q[0] == "A" && q[1] == "AAAA")
@@ -56,9 +57,11 @@ fn logical_dns_rule(rule: &Value, split_dns: bool) -> Result<(), String> {
         keys(first, &["domain_suffix"], "dns.rule.split_scope")?;
         keys(second, domain, "dns.rule.split_match")?;
         let route = rule["action"] == "route"
-            && rule["server"] == ofvpn_core::split_tunnel::DNS_TAG && rule.get("rcode").is_none();
+            && rule["server"] == ofvpn_core::split_tunnel::DNS_TAG
+            && rule.get("rcode").is_none();
         let reject = rule["action"] == "predefined" && rule["rcode"] == "NXDOMAIN" && rule.get("server").is_none();
-        if (route || reject) && first["domain_suffix"].is_array()
+        if (route || reject)
+            && first["domain_suffix"].is_array()
             && second.as_object().is_some_and(|obj| obj.len() == 1)
         {
             return Ok(());
@@ -118,34 +121,123 @@ pub fn validate(config: &Value) -> Result<(), String> {
     if exp["cache_file"].get("path").is_some_and(|p| p != "cache.db") {
         return Err("cache_file.path must be cache.db".into());
     }
-    optional(exp, "clash_api", &["external_controller", "secret", "access_control_allow_origin", "access_control_allow_private_network"], "$.experimental")?;
+    optional(
+        exp,
+        "clash_api",
+        &["external_controller", "secret", "access_control_allow_origin", "access_control_allow_private_network"],
+        "$.experimental",
+    )?;
 
     for i in array(config, "inbounds")? {
-        keys(i, &["type", "tag", "interface_name", "address", "mtu", "auto_route", "strict_route", "stack", "listen", "listen_port", "route_address"], "inbound")?;
+        keys(
+            i,
+            &[
+                "type",
+                "tag",
+                "interface_name",
+                "address",
+                "mtu",
+                "auto_route",
+                "strict_route",
+                "stack",
+                "listen",
+                "listen_port",
+                "route_address",
+            ],
+            "inbound",
+        )?;
         if i["type"] == "tun" && i.get("interface_name").is_some_and(|n| n != "ofVPN") {
             return Err("tun interface_name must be ofVPN".into());
         }
     }
     for o in array(config, "outbounds")? {
-        keys(o, &["type", "tag", "server", "server_port", "uuid", "flow", "packet_encoding", "tls", "transport",
-            "password", "username", "security", "alter_id", "method", "congestion_control", "udp_relay_mode", "obfs",
-            "up_mbps", "down_mbps", "server_ports", "hop_interval",
-            "idle_session_check_interval", "idle_session_timeout", "min_idle_session",
-            "outbounds", "default", "interrupt_exist_connections", "url", "interval", "tolerance", "detour", "domain_resolver", "bind_interface"], "outbound")?;
+        keys(
+            o,
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "uuid",
+                "flow",
+                "packet_encoding",
+                "tls",
+                "transport",
+                "password",
+                "username",
+                "security",
+                "alter_id",
+                "method",
+                "congestion_control",
+                "udp_relay_mode",
+                "obfs",
+                "up_mbps",
+                "down_mbps",
+                "server_ports",
+                "hop_interval",
+                "idle_session_check_interval",
+                "idle_session_timeout",
+                "min_idle_session",
+                "outbounds",
+                "default",
+                "interrupt_exist_connections",
+                "url",
+                "interval",
+                "tolerance",
+                "detour",
+                "domain_resolver",
+                "bind_interface",
+            ],
+            "outbound",
+        )?;
         resolver(o, "domain_resolver")?;
-        optional(o, "tls", &["enabled", "server_name", "alpn", "insecure", "utls", "reality", "certificate_public_key_sha256", "certificate_sha256"], "outbound")?;
+        optional(
+            o,
+            "tls",
+            &[
+                "enabled",
+                "server_name",
+                "alpn",
+                "insecure",
+                "utls",
+                "reality",
+                "certificate_public_key_sha256",
+                "certificate_sha256",
+            ],
+            "outbound",
+        )?;
         let tls = &o["tls"];
         optional(tls, "utls", &["enabled", "fingerprint"], "outbound.tls")?;
         optional(tls, "reality", &["enabled", "public_key", "short_id"], "outbound.tls")?;
         optional(o, "obfs", &["type", "password"], "outbound")?;
-        optional(o, "transport", &["type", "host", "path", "headers", "max_early_data", "early_data_header_name", "service_name"], "outbound")?;
+        optional(
+            o,
+            "transport",
+            &["type", "host", "path", "headers", "max_early_data", "early_data_header_name", "service_name"],
+            "outbound",
+        )?;
         optional(&o["transport"], "headers", &["Host"], "outbound.transport")?;
     }
 
     optional(config, "dns", &["servers", "rules", "final"], "$")?;
     let dns_servers = array(&config["dns"], "servers")?;
     for s in dns_servers {
-        keys(s, &["type", "tag", "server", "server_port", "path", "detour", "inet4_range", "inet6_range", "domain_resolver", "bind_interface"], "dns.server")?;
+        keys(
+            s,
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "path",
+                "detour",
+                "inet4_range",
+                "inet6_range",
+                "domain_resolver",
+                "bind_interface",
+            ],
+            "dns.server",
+        )?;
         resolver(s, "domain_resolver")?;
     }
     let split_dns = dns_servers.iter().any(|server| server["tag"] == ofvpn_core::split_tunnel::DNS_TAG);
@@ -154,20 +246,51 @@ pub fn validate(config: &Value) -> Result<(), String> {
             logical_dns_rule(r, split_dns)?;
             continue;
         }
-        keys(r, &["domain", "domain_suffix", "domain_keyword", "query_type", "rule_set", "action", "server", "rcode"], "dns.rule")?;
+        keys(
+            r,
+            &["domain", "domain_suffix", "domain_keyword", "query_type", "rule_set", "action", "server", "rcode"],
+            "dns.rule",
+        )?;
         if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "predefined"))) {
             return Err("unsupported DNS action".into());
         }
     }
-    optional(config, "route", &["rules", "rule_set", "final", "auto_detect_interface", "default_domain_resolver", "find_process"], "$")?;
+    optional(
+        config,
+        "route",
+        &["rules", "rule_set", "final", "auto_detect_interface", "default_domain_resolver", "find_process"],
+        "$",
+    )?;
     resolver(&config["route"], "default_domain_resolver")?;
     for r in array(&config["route"], "rules")? {
-        keys(r, &["inbound", "domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "ip_version", "process_name", "process_path",
-            "port", "protocol", "rule_set", "action", "outbound", "server", "strategy"], "route.rule")?;
+        keys(
+            r,
+            &[
+                "inbound",
+                "domain",
+                "domain_suffix",
+                "domain_keyword",
+                "ip_cidr",
+                "ip_is_private",
+                "ip_version",
+                "process_name",
+                "process_path",
+                "port",
+                "protocol",
+                "rule_set",
+                "action",
+                "outbound",
+                "server",
+                "strategy",
+            ],
+            "route.rule",
+        )?;
         if r.get("inbound").is_some() {
             inbound_scoped_rule(r)?;
         }
-        if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "reject" | "sniff" | "hijack-dns" | "resolve"))) {
+        if r.get("action")
+            .is_some_and(|a| !matches!(a.as_str(), Some("route" | "reject" | "sniff" | "hijack-dns" | "resolve")))
+        {
             return Err("unsupported route action".into());
         }
     }

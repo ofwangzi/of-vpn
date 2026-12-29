@@ -116,28 +116,65 @@ impl Default for Routing {
 /// generator routes them (ports 443 / 853) into the tunnel before user rules and the CN split.
 pub const PUBLIC_DNS_NETS: &[&str] = &[
     // Cloudflare (1.1.1.1, cloudflare-dns.com, mozilla.cloudflare-dns.com)
-    "1.1.1.0/24", "1.0.0.0/24", "104.16.248.0/23", "162.159.36.0/24", "162.159.46.0/24", "162.159.61.0/24",
-    "172.64.41.0/24", "2606:4700:4700::/48", "2606:4700::6810:f800/120",
+    "1.1.1.0/24",
+    "1.0.0.0/24",
+    "104.16.248.0/23",
+    "162.159.36.0/24",
+    "162.159.46.0/24",
+    "162.159.61.0/24",
+    "172.64.41.0/24",
+    "2606:4700:4700::/48",
+    "2606:4700::6810:f800/120",
     // Google
-    "8.8.8.0/24", "8.8.4.0/24", "2001:4860:4860::/48",
+    "8.8.8.0/24",
+    "8.8.4.0/24",
+    "2001:4860:4860::/48",
     // Quad9
-    "9.9.9.0/24", "149.112.112.0/24", "2620:fe::/48",
+    "9.9.9.0/24",
+    "149.112.112.0/24",
+    "2620:fe::/48",
     // OpenDNS / Cisco
-    "208.67.216.0/21", "146.112.41.0/24", "2620:119:35::/48", "2620:119:53::/48",
+    "208.67.216.0/21",
+    "146.112.41.0/24",
+    "2620:119:35::/48",
+    "2620:119:53::/48",
     // AdGuard
-    "94.140.14.0/23", "2a10:50c0::/32",
+    "94.140.14.0/23",
+    "2a10:50c0::/32",
     // DNS.SB, NextDNS, CleanBrowsing, Mullvad, Control D
-    "185.222.222.0/24", "45.11.45.0/24", "45.90.28.0/22", "185.228.168.0/22", "194.242.2.0/24", "76.76.2.0/24",
+    "185.222.222.0/24",
+    "45.11.45.0/24",
+    "45.90.28.0/22",
+    "185.228.168.0/22",
+    "194.242.2.0/24",
+    "76.76.2.0/24",
     "76.76.10.0/24",
     // mainland: AliDNS, DNSPod, 114DNS, Baidu
-    "223.5.5.0/24", "223.6.6.0/24", "2400:3200::/32", "1.12.12.0/24", "120.53.53.0/24", "119.29.29.0/24",
-    "119.28.28.0/24", "114.114.114.0/24", "114.114.115.0/24", "180.76.76.0/24",
+    "223.5.5.0/24",
+    "223.6.6.0/24",
+    "2400:3200::/32",
+    "1.12.12.0/24",
+    "120.53.53.0/24",
+    "119.29.29.0/24",
+    "119.28.28.0/24",
+    "114.114.114.0/24",
+    "114.114.115.0/24",
+    "180.76.76.0/24",
 ];
 /// Processes whose traffic is (other apps') DNS: a direct rule for them would let every app's
 /// lookups bypass the tunnel (Windows DNS Client runs in svchost.exe and does DoH itself).
 pub const DNS_PROCESSES: &[&str] = &[
-    "svchost.exe", "system", "dns.exe", "dnscrypt-proxy.exe", "cloudflared.exe", "adguardhome.exe", "stubby.exe",
-    "unbound.exe", "coredns.exe", "acrylicservice.exe", "simplednscrypt.exe",
+    "svchost.exe",
+    "system",
+    "dns.exe",
+    "dnscrypt-proxy.exe",
+    "cloudflared.exe",
+    "adguardhome.exe",
+    "stubby.exe",
+    "unbound.exe",
+    "coredns.exe",
+    "acrylicservice.exe",
+    "simplednscrypt.exe",
 ];
 pub const PUBLIC_DOH_HOSTS: &[&str] = &[
     "dns.alidns.com",
@@ -424,7 +461,9 @@ pub fn normalize(r: &UserRule) -> Result<UserRule, String> {
     };
     // An explicit reject may narrow a corporate DNS suffix delegated to the private resolver.
     if r.action != RuleAction::Reject && matches!(r.kind, RuleKind::Domain | RuleKind::DomainSuffix) {
-        if let Some(sfx) = crate::singbox::PRIVATE_DNS_SUFFIXES.iter().find(|p| r.value == **p || r.value.ends_with(&format!(".{p}"))) {
+        if let Some(sfx) =
+            crate::singbox::PRIVATE_DNS_SUFFIXES.iter().find(|p| r.value == **p || r.value.ends_with(&format!(".{p}")))
+        {
             return Err(format!(
                 "以 .{sfx} 结尾的局域网名字由 ofVPN 在本机直接答复「不存在」（防止发到公网 DNS），这条规则不会生效。局域网设备请用 IP 访问，局域网地址本来就直连"
             ));
@@ -459,7 +498,10 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
     let mut out = Vec::with_capacity(routing.rules.len());
     let mut groups = Vec::with_capacity(routing.groups.len());
     for (i, g) in routing.groups.iter().enumerate() {
-        if g.id.is_empty() || g.id.len() > 48 || !g.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if g.id.is_empty()
+            || g.id.len() > 48
+            || !g.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Err(format!("第 {} 个策略组：id 无效", i + 1));
         }
         if groups.iter().any(|x: &PolicyGroup| x.id == g.id) {
@@ -595,7 +637,11 @@ pub fn dns_rules(rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &st
 }
 
 pub(crate) fn dns_rules_with_real_ip(
-    rules: &[UserRule], cn_dns: &str, fakeip: &str, remote_dns: &str, real_ip: Option<&Value>,
+    rules: &[UserRule],
+    cn_dns: &str,
+    fakeip: &str,
+    remote_dns: &str,
+    real_ip: Option<&Value>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for r in rules.iter().filter(|r| r.enabled) {
@@ -819,7 +865,16 @@ mod tests {
         assert!(err(IpCidr, "1.1.1.1", Direct).contains("公共 DNS"));
         assert!(err(IpCidr, "8.0.0.0/8", Direct).contains("公共 DNS"));
         // whole provider ranges, not just the well-known addresses (review round 2 item 5)
-        for v in ["104.16.0.0/12", "104.16.249.249", "162.159.0.0/16", "9.9.9.10", "223.5.5.5", "1.12.12.12", "2606:4700::/32", "94.140.14.140"] {
+        for v in [
+            "104.16.0.0/12",
+            "104.16.249.249",
+            "162.159.0.0/16",
+            "9.9.9.10",
+            "223.5.5.5",
+            "1.12.12.12",
+            "2606:4700::/32",
+            "94.140.14.140",
+        ] {
             assert!(err(IpCidr, v, Direct).contains("公共 DNS"), "{v}");
         }
         assert!(err(DomainSuffix, "alidns.com", Direct).contains("加密 DNS"));
@@ -859,7 +914,12 @@ mod tests {
     #[test]
     fn ui_lists_match() {
         let ts = include_str!("../../../ui/src/screens/rulesModel.ts");
-        for x in PUBLIC_DNS_NETS.iter().chain(PUBLIC_DOH_HOSTS).chain(DNS_PROCESSES).chain(crate::singbox::PRIVATE_DNS_SUFFIXES) {
+        for x in PUBLIC_DNS_NETS
+            .iter()
+            .chain(PUBLIC_DOH_HOSTS)
+            .chain(DNS_PROCESSES)
+            .chain(crate::singbox::PRIVATE_DNS_SUFFIXES)
+        {
             assert!(ts.contains(&format!("'{x}'")), "ui/src/screens/rulesModel.ts lacks {x}");
         }
     }
@@ -887,10 +947,16 @@ mod tests {
         assert!(validate(&r).unwrap_err().contains("第 2 条"));
         b.value = "b.example".into();
         b.id = "r1".into();
-        assert!(validate(&Routing { cn_direct: true, rules: vec![a.clone(), b.clone()], groups: Vec::new() }).unwrap_err().contains("id"));
+        assert!(validate(&Routing { cn_direct: true, rules: vec![a.clone(), b.clone()], groups: Vec::new() })
+            .unwrap_err()
+            .contains("id"));
         a.id = "bad id!".into();
         assert!(validate(&Routing { cn_direct: true, rules: vec![a], groups: Vec::new() }).is_err());
-        let many = Routing { cn_direct: true, rules: vec![rule(Domain, "x.example", Proxy); MAX_RULES + 1], groups: Vec::new() };
+        let many = Routing {
+            cn_direct: true,
+            rules: vec![rule(Domain, "x.example", Proxy); MAX_RULES + 1],
+            groups: Vec::new(),
+        };
         assert!(validate(&many).is_err());
         // defaults: CN direct on, no rules
         let d: Routing = serde_json::from_str("{}").unwrap();
@@ -918,7 +984,13 @@ mod tests {
         assert!(!r.iter().any(|x| x["server"] == "dns-remote"));
         // second pass (after the CN split): resolve in the tunnel once, then the IP rules again
         let late = ip_rules_by_name(&rs, "isp-exit", "direct", "dns-remote");
-        assert_eq!(late, vec![json!({ "action": "resolve", "server": "dns-remote" }), json!({ "ip_cidr": ["10.0.0.0/8"], "outbound": "isp-exit" })]);
+        assert_eq!(
+            late,
+            vec![
+                json!({ "action": "resolve", "server": "dns-remote" }),
+                json!({ "ip_cidr": ["10.0.0.0/8"], "outbound": "isp-exit" })
+            ]
+        );
         // no IP rule → no second pass; one resolve however many IP rules, order kept
         assert!(ip_rules_by_name(&rs[2..], "proxy", "direct", "dns-remote").is_empty());
         let two = [rule(IpCidr, "10.0.0.0/8", Proxy), rule(IpCidr, "203.0.113.0/24", Direct)];
@@ -946,7 +1018,8 @@ mod tests {
     fn policy_group_fail_closed_defaults_off_and_round_trips() {
         let mut group: PolicyGroup = serde_json::from_value(json!({
             "id": "work", "name": " Work ", "type": "fallback", "members": [" east "]
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(!group.fail_closed);
         assert!(group.source_subscription.is_none());
         assert!(serde_json::to_value(&group).unwrap().get("sourceSubscription").is_none());
@@ -999,9 +1072,13 @@ mod tests {
     #[test]
     fn policy_groups_validate_and_route_like_proxy() {
         let group = PolicyGroup {
-            id: "ai".into(), name: "AI 出口".into(), kind: GroupKind::Fallback,
+            id: "ai".into(),
+            name: "AI 出口".into(),
+            kind: GroupKind::Fallback,
             source_subscription: None,
-            members: vec!["RAKsmart REALITY".into(), "RAKsmart Hy2".into()], manual_member: None, fail_closed: false,
+            members: vec!["RAKsmart REALITY".into(), "RAKsmart Hy2".into()],
+            manual_member: None,
+            fail_closed: false,
         };
         let mut r = rule(DomainSuffix, "anthropic.com", Proxy);
         r.group = Some("ai".into());

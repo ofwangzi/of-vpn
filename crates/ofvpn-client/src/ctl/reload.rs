@@ -40,7 +40,9 @@ impl ReloadSafety {
             let tag = outbound["tag"].as_str().filter(|t| !t.is_empty()).ok_or("missing outbound tag")?;
             let group = matches!(outbound["type"].as_str(), Some("selector" | "urltest"));
             let retunable = optimized.contains(tag)
-                && outbound["server"].as_str().and_then(|ip| ip.parse().ok())
+                && outbound["server"]
+                    .as_str()
+                    .and_then(|ip| ip.parse().ok())
                     .is_some_and(|ip| ofvpn_core::cfip::in_ranges(ip, cf_ranges));
             let options = outbound.as_object().ok_or("invalid outbound")?;
             let mut fixed = Sha256::new();
@@ -67,11 +69,10 @@ impl ReloadSafety {
     }
 
     pub(super) fn may_wait_for_idle(&self, next: &Self) -> bool {
-        self.policy == next.policy && self.outbounds.iter().all(|(tag, old)| {
-            next.outbounds.get(tag).is_some_and(|new| {
-                old.fixed == new.fixed && old.members.is_subset(&new.members)
+        self.policy == next.policy
+            && self.outbounds.iter().all(|(tag, old)| {
+                next.outbounds.get(tag).is_some_and(|new| old.fixed == new.fixed && old.members.is_subset(&new.members))
             })
-        })
     }
 }
 
@@ -113,15 +114,8 @@ mod tests {
     fn group_growth_and_verified_cf_retune_may_defer_while_removal_or_non_cf_change_cannot() {
         let opt = HashSet::from(["cf-node".to_owned()]);
         let ranges = cf_ranges();
-        let base = ReloadSafety::capture(
-            &sample_config(&["cf-node"], "104.16.1.1"),
-            &opt,
-            &ranges,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        let base =
+            ReloadSafety::capture(&sample_config(&["cf-node"], "104.16.1.1"), &opt, &ranges, false, &[], &[]).unwrap();
         let added_and_retuned = ReloadSafety::capture(
             &sample_config(&["cf-node", "plain-node"], "104.17.2.2"),
             &opt,
@@ -134,15 +128,8 @@ mod tests {
         assert!(base.may_wait_for_idle(&added_and_retuned));
         assert!(!added_and_retuned.may_wait_for_idle(&base), "removing a group member must force immediate reload");
 
-        let bad_cf_ip = ReloadSafety::capture(
-            &sample_config(&["cf-node"], "203.0.113.5"),
-            &opt,
-            &ranges,
-            false,
-            &[],
-            &[],
-        )
-        .unwrap();
+        let bad_cf_ip =
+            ReloadSafety::capture(&sample_config(&["cf-node"], "203.0.113.5"), &opt, &ranges, false, &[], &[]).unwrap();
         assert!(!base.may_wait_for_idle(&bad_cf_ip), "switching to non-CF IP must force immediate reload");
 
         let pin_changed = ReloadSafety::capture(

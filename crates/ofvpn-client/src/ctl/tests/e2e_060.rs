@@ -8,9 +8,7 @@ use std::io::Cursor;
 
 fn serve_sub(ctl: &mut Ctl, body: &str) {
     let body = body.to_string();
-    ctl.set_sub_fetcher(Arc::new(move |_, _| {
-        Ok(subscription::Fetched { body: body.clone(), userinfo: None })
-    }));
+    ctl.set_sub_fetcher(Arc::new(move |_, _| Ok(subscription::Fetched { body: body.clone(), userinfo: None })));
 }
 
 fn validated_routing(ctl: &Ctl) -> Routing {
@@ -259,12 +257,8 @@ fn e2e_060_pre_060_settings_and_routing_migration() {
     std::fs::write(cfg_dir.join("settings.json"), serde_json::to_string_pretty(&legacy_settings).unwrap()).unwrap();
 
     let (ctl, _, _) = mk(&dir);
-    ctl.import(
-        "trojan://demo-pw@192.0.2.21:443#legacy-hk\ntrojan://demo-pw@192.0.2.22:443#legacy-us",
-        false,
-        None,
-    )
-    .unwrap();
+    ctl.import("trojan://demo-pw@192.0.2.21:443#legacy-hk\ntrojan://demo-pw@192.0.2.22:443#legacy-us", false, None)
+        .unwrap();
 
     let r = validated_routing(&ctl);
     assert!(r.cn_direct);
@@ -315,13 +309,8 @@ fn e2e_060_ofvpn_service_ipc_framing_and_start_validation() {
     req_bytes.extend_from_slice(&encode(&Request::Ping).unwrap());
     req_bytes.extend_from_slice(&encode(&Request::Status).unwrap());
     req_bytes.extend_from_slice(
-        &encode(&Request::Start {
-            config: built.config,
-            allow_lan: false,
-            bound_cages: vec![],
-            client_exe: None,
-        })
-        .unwrap(),
+        &encode(&Request::Start { config: built.config, allow_lan: false, bound_cages: vec![], client_exe: None })
+            .unwrap(),
     );
     req_bytes.extend_from_slice(&encode(&Request::Stop).unwrap());
 
@@ -389,7 +378,9 @@ fn e2e_060_large_subscription_unicode_and_high_rule_count_stress() {
             "  - {{name: \"分组-{code}\", type: fallback, include-all: true, filter: \"{prefix}\"}} \n"
         ));
     }
-    yaml.push_str("  - {name: \"嵌套汇总\", type: select, proxies: [\"分组-hk\", \"分组-jp\", \"分组-sg\", DIRECT, REJECT]}\n");
+    yaml.push_str(
+        "  - {name: \"嵌套汇总\", type: select, proxies: [\"分组-hk\", \"分组-jp\", \"分组-sg\", DIRECT, REJECT]}\n",
+    );
 
     ctl.import(&yaml, false, Some("Stress Sub".into())).unwrap();
     let mut r = validated_routing(&ctl);
@@ -402,8 +393,18 @@ fn e2e_060_large_subscription_unicode_and_high_rule_count_stress() {
     let group_ids: Vec<String> = r.groups.iter().map(|g| g.id.clone()).collect();
     for i in 0..100usize {
         let (kind, value, action, group) = match i % 4 {
-            0 => (RuleKind::Domain, format!("svc-{i:03}.stress.test"), RuleAction::Proxy, Some(group_ids[i % group_ids.len()].clone())),
-            1 => (RuleKind::DomainSuffix, format!("zone-{i:03}.example"), RuleAction::Proxy, Some(group_ids[(i + 1) % group_ids.len()].clone())),
+            0 => (
+                RuleKind::Domain,
+                format!("svc-{i:03}.stress.test"),
+                RuleAction::Proxy,
+                Some(group_ids[i % group_ids.len()].clone()),
+            ),
+            1 => (
+                RuleKind::DomainSuffix,
+                format!("zone-{i:03}.example"),
+                RuleAction::Proxy,
+                Some(group_ids[(i + 1) % group_ids.len()].clone()),
+            ),
             2 => (RuleKind::IpCidr, format!("203.0.113.{}/32", (i % 250) + 1), RuleAction::Direct, None),
             _ => (RuleKind::Domain, format!("ads-{i:03}.blocked.test"), RuleAction::Reject, None),
         };
@@ -752,10 +753,8 @@ fn e2e_060_service_policy_rejects_smuggled_cage_local_split_and_port_mutations()
     // 1. Smuggling a cage inbound rule to route to "direct" instead of its paired "cage-out-vault".
     let mut smuggled_cage = base.clone();
     let rules = smuggled_cage["route"]["rules"].as_array_mut().unwrap();
-    let cage_rule = rules
-        .iter_mut()
-        .find(|r| r["inbound"] == json!(["cage-in-vault"]))
-        .expect("cage-in-vault route rule");
+    let cage_rule =
+        rules.iter_mut().find(|r| r["inbound"] == json!(["cage-in-vault"])).expect("cage-in-vault route rule");
     cage_rule["outbound"] = json!("direct");
     assert!(
         validate_config(&smuggled_cage, &rules_dir, false).is_err(),
@@ -775,12 +774,7 @@ fn e2e_060_service_policy_rejects_smuggled_cage_local_split_and_port_mutations()
 
     // 3. Port 0 on a mixed inbound must be rejected.
     let mut zero_port = base.clone();
-    let mixed = zero_port["inbounds"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|i| i["type"] == "mixed")
-        .unwrap();
+    let mixed = zero_port["inbounds"].as_array_mut().unwrap().iter_mut().find(|i| i["type"] == "mixed").unwrap();
     mixed["listen_port"] = json!(0);
     assert!(validate_config(&zero_port, &rules_dir, false).is_err(), "port 0 mixed inbound must be rejected");
 

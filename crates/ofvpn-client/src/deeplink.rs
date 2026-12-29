@@ -197,14 +197,18 @@ mod tests {
         assert!(parse("clash://install-config").is_none(), "no query, no url");
         assert!(parse("clash://install-config?name=x").is_none(), "no url");
         assert!(parse("clash://install-config?url=").is_none(), "empty url");
-        assert!(parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fapi&url=https%3A%2F%2Fb.example%2F").is_some());
+        assert!(
+            parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fapi&url=https%3A%2F%2Fb.example%2F").is_some()
+        );
         let long = format!("clash://install-config?url=https%3A%2F%2Fa.example%2F{}", "x".repeat(MAX_LINK));
         assert!(parse(&long).is_none(), "oversized links are refused");
     }
 
     #[test]
     fn the_first_url_wins_and_unknown_parameters_are_ignored() {
-        let l = parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fone&foo=bar&url=https%3A%2F%2Fb.example%2Ftwo").unwrap();
+        let l =
+            parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fone&foo=bar&url=https%3A%2F%2Fb.example%2Ftwo")
+                .unwrap();
         assert_eq!(l.url, "https://a.example/one");
     }
 
@@ -224,9 +228,8 @@ mod tests {
     #[test]
     fn query_stops_at_the_first_fragment_and_decodes_exactly_once() {
         assert!(parse("ofvpn://import#note?url=https://test-host").is_none());
-        let link = parse(
-            r#""ClAsH-VeRgE://import?&%55rL=HTTPS://test-host/a%2520b%23part&&own=0&OWN=yes#&own=1""#,
-        ).unwrap();
+        let link =
+            parse(r#""ClAsH-VeRgE://import?&%55rL=HTTPS://test-host/a%2520b%23part&&own=0&OWN=yes#&own=1""#).unwrap();
         assert_eq!(link.url, "HTTPS://test-host/a%20b#part");
         assert!(!link.own, "a duplicate must not silently opt in");
         let padded = format!("{}{}", " ".repeat(MAX_NAME), "字".repeat(MAX_NAME + 1));
@@ -239,8 +242,14 @@ mod tests {
         for suffix in ["%", "%a", "%gg", "%ff", "%c3%28", "%00", "%09", "%E3%80%80"] {
             assert!(parse(&format!("ofvpn://import?url=https://test-host/{suffix}")).is_none(), "{suffix}");
         }
-        for url in ["https:test-host", "https:/test-host", "https:///test-host", "http://test-host:",
-                    "https://test-host:0", r"https://test-host\path"] {
+        for url in [
+            "https:test-host",
+            "https:/test-host",
+            "https:///test-host",
+            "http://test-host:",
+            "https://test-host:0",
+            r"https://test-host\path",
+        ] {
             assert!(parse(&format!("ofvpn://import?url={url}")).is_none(), "{url}");
         }
         assert!(parse("ofvpn://import?url=https://test-host&name=%ff").is_none());
@@ -287,7 +296,13 @@ mod tests {
         assert_eq!(l2.url, "https://a.example/api");
 
         assert!(parse("clash://install-config?url=https%3A%2F%2F").is_none(), "empty host must be rejected");
-        assert!(parse("clash://install-config?url=http%3A%2F%2F%3A80%2Fapi").is_none(), "missing host must be rejected");
-        assert!(parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fbad%20path").is_none(), "whitespace in url must be rejected");
+        assert!(
+            parse("clash://install-config?url=http%3A%2F%2F%3A80%2Fapi").is_none(),
+            "missing host must be rejected"
+        );
+        assert!(
+            parse("clash://install-config?url=https%3A%2F%2Fa.example%2Fbad%20path").is_none(),
+            "whitespace in url must be rejected"
+        );
     }
 }

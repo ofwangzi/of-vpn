@@ -42,10 +42,7 @@ pub(crate) fn transport_from(
             Transport::Ws { path, host, max_early_data: ed }
         }
         "grpc" => Transport::Grpc { service_name: service.unwrap_or_default() },
-        "httpupgrade" | "http-upgrade" => Transport::HttpUpgrade {
-            path: path.unwrap_or_else(|| "/".into()),
-            host,
-        },
+        "httpupgrade" | "http-upgrade" => Transport::HttpUpgrade { path: path.unwrap_or_else(|| "/".into()), host },
         "xhttp" | "splithttp" => return Err(Error::Unsupported("transport xhttp".into())),
         other => return Err(Error::Unsupported(format!("transport {other}"))),
     })
@@ -132,9 +129,7 @@ pub fn parse_anytls(link: &str) -> Result<Node> {
     let q: HashMap<String, String> = u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
     let name = u.fragment().map(decode).unwrap_or_default().trim().to_string();
     // Per AnyTLS URI scheme, an IP literal in `sni` must not be sent as TLS ServerName.
-    let sni = non_empty(&q, "sni")
-        .or_else(|| non_empty(&q, "peer"))
-        .filter(|v| v.parse::<std::net::IpAddr>().is_err());
+    let sni = non_empty(&q, "sni").or_else(|| non_empty(&q, "peer")).filter(|v| v.parse::<std::net::IpAddr>().is_err());
     let tls = Tls {
         sni,
         fingerprint: non_empty(&q, "fp").or_else(|| non_empty(&q, "fingerprint")),
@@ -158,13 +153,7 @@ pub fn parse_anytls(link: &str) -> Result<Node> {
                 .ok_or_else(|| Error::Parse("anytls min_idle_session invalid".into()))
         })
         .transpose()?;
-    let kind = NodeKind::Anytls {
-        password,
-        tls,
-        idle_session_check_interval,
-        idle_session_timeout,
-        min_idle_session,
-    };
+    let kind = NodeKind::Anytls { password, tls, idle_session_check_interval, idle_session_timeout, min_idle_session };
     Ok(node(name, server, port, kind))
 }
 
@@ -247,7 +236,10 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
     // vmess node from a subscription was skipped. `#` and `?` cannot occur in base64 (any alphabet),
     // so splitting on them first is safe.
     let rest = payload(link, "vmess")?;
-    let (payload, frag) = match rest.split_once('#') { Some((p, f)) => (p, Some(f)), None => (rest, None) };
+    let (payload, frag) = match rest.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (rest, None),
+    };
     let payload = payload.split('?').next().unwrap_or(payload);
     let raw = b64_any(payload).ok_or_else(|| Error::Parse("vmess body is not base64".into()))?;
     let v: Value = serde_json::from_slice(&raw).map_err(|_| Error::Parse("vmess body is not JSON".into()))?;
@@ -265,8 +257,11 @@ pub fn parse_vmess(link: &str) -> Result<Node> {
         return Err(Error::Unsupported("vmess tcp header".into()));
     }
     let (path, host) = (jstr(&v, "path"), jstr(&v, "host"));
-    let transport =
-        if net == "grpc" { transport_from("grpc", None, None, path)? } else { transport_from(&net, path, host.clone(), None)? };
+    let transport = if net == "grpc" {
+        transport_from("grpc", None, None, path)?
+    } else {
+        transport_from(&net, path, host.clone(), None)?
+    };
     let insecure =
         jbool_or_flag(&v, "allowInsecure") || jbool_or_flag(&v, "skip-cert-verify") || jbool_or_flag(&v, "insecure");
     let tls_enabled = match &v["tls"] {
@@ -458,12 +453,10 @@ mod tests {
 
     #[test]
     fn case_insensitive_trojan_ss_plugin_and_vmess_insecure_flag() {
-        let tr = parse_trojan("trojan://demo-pw@test-host:443?security=TLS&type=WS&headerType=NONE&path=/ws#T").unwrap();
+        let tr =
+            parse_trojan("trojan://demo-pw@test-host:443?security=TLS&type=WS&headerType=NONE&path=/ws#T").unwrap();
         assert!(matches!(&tr.kind, NodeKind::Trojan { transport: Transport::Ws { path, .. }, .. } if path == "/ws"));
-        assert!(matches!(
-            parse_ss("ss://aes-128-gcm:demo-pw@test-host:443/?PLUGIN=obfs"),
-            Err(Error::Unsupported(_))
-        ));
+        assert!(matches!(parse_ss("ss://aes-128-gcm:demo-pw@test-host:443/?PLUGIN=obfs"), Err(Error::Unsupported(_))));
         let j = serde_json::json!({"add":"test-host","port":443,"id":U,"tls":"tls","insecure":true});
         let vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(j.to_string()))).unwrap();
         assert!(vm.is_insecure());
@@ -471,7 +464,9 @@ mod tests {
 
     #[test]
     fn parses_anytls_links_with_defaults_and_options() {
-        let n = parse_link("anytls://demo-pass@any.example.test/?sni=sni.example.test&alpn=h2,http/1.1&fp=chrome#Any%20HK").unwrap();
+        let n =
+            parse_link("anytls://demo-pass@any.example.test/?sni=sni.example.test&alpn=h2,http/1.1&fp=chrome#Any%20HK")
+                .unwrap();
         assert_eq!(n.name, "Any HK");
         assert_eq!(n.server, "any.example.test");
         assert_eq!(n.port, 443);
@@ -513,7 +508,9 @@ mod tests {
 
     #[test]
     fn parses_httpupgrade_and_rejects_xhttp_on_trojan_and_vmess() {
-        let tr = parse_trojan("trojan://demo-pass@tr.example.test:443?type=httpupgrade&host=cdn.example.test&path=/hu#HU").unwrap();
+        let tr =
+            parse_trojan("trojan://demo-pass@tr.example.test:443?type=httpupgrade&host=cdn.example.test&path=/hu#HU")
+                .unwrap();
         assert!(matches!(
             &tr.kind,
             NodeKind::Trojan { transport: Transport::HttpUpgrade { path, host: Some(h) }, .. }
@@ -530,7 +527,8 @@ mod tests {
 
         let err_tr = parse_trojan("trojan://demo-pass@tr.example.test:443?type=xhttp#XH").unwrap_err();
         assert!(matches!(err_tr, Error::Unsupported(ref m) if m == "transport xhttp"));
-        let vm_xh = serde_json::json!({"add":"vm.example.test","port":443,"id":U,"net":"splithttp","path":"/xh","tls":"tls"});
+        let vm_xh =
+            serde_json::json!({"add":"vm.example.test","port":443,"id":U,"net":"splithttp","path":"/xh","tls":"tls"});
         let err_vm = parse_vmess(&format!("vmess://{}", STANDARD.encode(vm_xh.to_string()))).unwrap_err();
         assert!(matches!(err_vm, Error::Unsupported(ref m) if m == "transport xhttp"));
     }

@@ -289,7 +289,6 @@ fn saved_profile_manual_group_collision_is_avoided_for_subscription_groups() {
     );
 }
 
-
 const CLASH_WITH_RULES: &str = r#"
 proxies:
   - {name: hk-node-1, type: trojan, server: 192.0.2.1, port: 443, password: demo-pw}
@@ -413,11 +412,7 @@ fn migrated_clash_rule_notes_use_the_language_at_import_time() {
     assert_eq!(second.migrated_rules, 1);
     let table = routing(&ctl);
     assert_eq!(table.rules.iter().find(|r| r.value == "english.example.com").unwrap().note, "Imported from second");
-    assert!(table
-        .rules
-        .iter()
-        .filter(|r| r.value != "english.example.com")
-        .all(|r| r.note == "导入自 airport"));
+    assert!(table.rules.iter().filter(|r| r.value != "english.example.com").all(|r| r.note == "导入自 airport"));
 
     // Without an explicit UI locale, the saved language setting applies; an explicit locale wins.
     let third = extra.replace("english.example.com", "fallback.example.com");

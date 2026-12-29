@@ -39,7 +39,8 @@ fn main() {
             // sing-box-* download line would let another arch's entry (listed later)
             // silently relabel the pinned core version for this target.
             n if n == archive_key && f[1].contains("/download/v") => {
-                let v = f[1].split("/download/v").nth(1).and_then(|r| r.split('/').next()).expect("version in archive url");
+                let v =
+                    f[1].split("/download/v").nth(1).and_then(|r| r.split('/').next()).expect("version in archive url");
                 set_once(&mut version, n, v);
             }
             n if n.ends_with(".srs") => {
@@ -69,5 +70,10 @@ fn main() {
     assert!(!rules.is_empty(), "assets.lock lacks the rule-set hashes");
     // Rule sets are pinned too: the SYSTEM core only loads .srs files whose hash is listed here.
     println!("cargo:rustc-env=OFVPN_RULE_SHA256={}", rules.join(";"));
-    println!("cargo:rustc-env=OFVPN_CORE_PINNED_VERSION={}", version.unwrap_or_else(|| panic!("assets.lock lacks {archive_key} download line (pinned core version for {target_os}-{arch})")));
+    println!(
+        "cargo:rustc-env=OFVPN_CORE_PINNED_VERSION={}",
+        version.unwrap_or_else(|| panic!(
+            "assets.lock lacks {archive_key} download line (pinned core version for {target_os}-{arch})"
+        ))
+    );
 }

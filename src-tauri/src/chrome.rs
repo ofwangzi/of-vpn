@@ -40,11 +40,7 @@ pub fn chrome_info() -> Chrome {
             (DEFAULT_ACCENT_LIGHT.to_string(), DEFAULT_ACCENT_DARK.to_string(), false)
         }
     };
-    Chrome {
-        backdrop: if mica { "mica" } else { "solid" },
-        accent_light: light,
-        accent_dark: dark,
-    }
+    Chrome { backdrop: if mica { "mica" } else { "solid" }, accent_light: light, accent_dark: dark }
 }
 
 /// Apply Mica (Win11 style) or a solid backdrop (classic / Win10), plus rounded corners and the window theme.
@@ -185,7 +181,10 @@ pub fn lighten_hex(hex: &str, t: f32) -> String {
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || !t.is_finite() {
         return DEFAULT_ACCENT_DARK.to_string();
     }
-    let ok = u8::from_str_radix(&hex[0..2], 16).ok().zip(u8::from_str_radix(&hex[2..4], 16).ok()).zip(u8::from_str_radix(&hex[4..6], 16).ok());
+    let ok = u8::from_str_radix(&hex[0..2], 16)
+        .ok()
+        .zip(u8::from_str_radix(&hex[2..4], 16).ok())
+        .zip(u8::from_str_radix(&hex[4..6], 16).ok());
     let Some(((r, g), b)) = ok else {
         return DEFAULT_ACCENT_DARK.to_string();
     };
@@ -202,17 +201,18 @@ mod windows_impl {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY,
-        REG_DWORD, REG_SZ,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_BINARY, REG_DWORD, REG_SZ,
     };
     use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, RegisterClassExW, SetLayeredWindowAttributes,
-        SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTMAXBUTTON, IDC_ARROW, LWA_ALPHA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, WM_DESTROY,
-        WM_DWMCOLORIZATIONCOLORCHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-        WM_NCHITTEST, WM_SETTINGCHANGE, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, RegisterClassExW,
+        SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTMAXBUTTON, IDC_ARROW,
+        LWA_ALPHA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_DESTROY, WM_DWMCOLORIZATIONCOLORCHANGED,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE,
+        WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_VISIBLE,
     };
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -221,8 +221,19 @@ mod windows_impl {
     const CAP_W: i32 = 46;
     const CAP_H: i32 = 32;
     const SNAP_CLASS: &[u16] = &[
-        b'o' as u16, b'f' as u16, b'V' as u16, b'P' as u16, b'N' as u16, b'S' as u16, b'n' as u16, b'a' as u16,
-        b'p' as u16, b'M' as u16, b'a' as u16, b'x' as u16, 0,
+        b'o' as u16,
+        b'f' as u16,
+        b'V' as u16,
+        b'P' as u16,
+        b'N' as u16,
+        b'S' as u16,
+        b'n' as u16,
+        b'a' as u16,
+        b'p' as u16,
+        b'M' as u16,
+        b'a' as u16,
+        b'x' as u16,
+        0,
     ];
 
     #[derive(Clone)]
@@ -244,13 +255,9 @@ mod windows_impl {
     }
 
     fn nt_build() -> u32 {
-        read_sz(
-            HKEY_LOCAL_MACHINE,
-            w("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
-            w("CurrentBuildNumber"),
-        )
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+        read_sz(HKEY_LOCAL_MACHINE, w("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w("CurrentBuildNumber"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
     }
 
     pub fn apps_use_dark() -> bool {
@@ -378,25 +385,23 @@ mod windows_impl {
     }
 
     fn register_class() {
-        CLASS.get_or_init(|| {
-            unsafe {
-                let inst = GetModuleHandleW(std::ptr::null());
-                let cls = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: CS_HREDRAW | CS_VREDRAW,
-                    lpfnWndProc: Some(snap_proc),
-                    cbClsExtra: 0,
-                    cbWndExtra: 0,
-                    hInstance: inst,
-                    hIcon: std::ptr::null_mut(),
-                    hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                    hbrBackground: std::ptr::null_mut(),
-                    lpszMenuName: std::ptr::null(),
-                    lpszClassName: SNAP_CLASS.as_ptr(),
-                    hIconSm: std::ptr::null_mut(),
-                };
-                RegisterClassExW(&cls)
-            }
+        CLASS.get_or_init(|| unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(snap_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: inst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: SNAP_CLASS.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            RegisterClassExW(&cls)
         });
     }
 
@@ -461,7 +466,14 @@ mod windows_impl {
 
     const WM_NCDESTROY: u32 = 0x0082;
 
-    unsafe extern "system" fn main_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
+    unsafe extern "system" fn main_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        data: usize,
+    ) -> LRESULT {
         match msg {
             WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED if data != 0 => {
                 let app = unsafe { &*(data as *const AppHandle) };
@@ -483,7 +495,11 @@ mod windows_impl {
     fn open(root: HKEY, path: &[u16]) -> Option<HKEY> {
         let mut key = std::ptr::null_mut();
         let r = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut key) };
-        if r == 0 { Some(key) } else { None }
+        if r == 0 {
+            Some(key)
+        } else {
+            None
+        }
     }
 
     fn read_dword(root: HKEY, path: Vec<u16>, name: Vec<u16>) -> Option<u32> {
@@ -491,7 +507,9 @@ mod windows_impl {
         let mut kind = 0u32;
         let mut buf = [0u8; 4];
         let mut len = 4u32;
-        let r = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr(), &mut len) };
+        let r = unsafe {
+            RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr(), &mut len)
+        };
         unsafe { RegCloseKey(key) };
         if r == 0 && kind == REG_DWORD && len >= 4 {
             Some(u32::from_le_bytes(buf))
@@ -504,13 +522,17 @@ mod windows_impl {
         let key = open(root, &path)?;
         let mut kind = 0u32;
         let mut len = 0u32;
-        let status = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len) };
+        let status = unsafe {
+            RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len)
+        };
         if status != 0 || kind != REG_BINARY || !(1..=4096).contains(&len) {
             unsafe { RegCloseKey(key) };
             return None;
         }
         let mut buf = vec![0u8; len as usize];
-        let r = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr(), &mut len) };
+        let r = unsafe {
+            RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr(), &mut len)
+        };
         unsafe { RegCloseKey(key) };
         if r != 0 || kind != REG_BINARY {
             return None;
@@ -523,14 +545,25 @@ mod windows_impl {
         let key = open(root, &path)?;
         let mut kind = 0u32;
         let mut len = 0u32;
-        let status = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len) };
+        let status = unsafe {
+            RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut len)
+        };
         if status != 0 || kind != REG_SZ || !(2..=4096).contains(&len) || !len.is_multiple_of(2) {
             unsafe { RegCloseKey(key) };
             return None;
         }
         let mut buf = vec![0u16; (len as usize / 2).max(1)];
         let mut bytes = (buf.len() * 2) as u32;
-        let r = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null_mut(), &mut kind, buf.as_mut_ptr() as *mut u8, &mut bytes) };
+        let r = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bytes,
+            )
+        };
         unsafe { RegCloseKey(key) };
         if r != 0 || kind != REG_SZ || !bytes.is_multiple_of(2) {
             return None;

@@ -225,9 +225,7 @@ fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     // supported_groups (0x000a): x25519, secp256r1
     exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
     // signature_algorithms (0x000d): ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256
-    exts.extend_from_slice(&[
-        0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01,
-    ]);
+    exts.extend_from_slice(&[0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01]);
     // application_layer_protocol_negotiation (0x0010): h2, http/1.1
     exts.extend_from_slice(&[
         0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
@@ -518,7 +516,8 @@ mod tests {
     #[test]
     fn a_cancelled_speedtest_does_no_work() {
         let ranges = parse_ranges("104.16.0.0/13").unwrap();
-        let opts = SpeedtestOptions { samples: 16, cancel: Some(Arc::new(AtomicBool::new(true))), ..Default::default() };
+        let opts =
+            SpeedtestOptions { samples: 16, cancel: Some(Arc::new(AtomicBool::new(true))), ..Default::default() };
         let t = std::time::Instant::now();
         assert!(speedtest(&ranges, &opts).is_empty());
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "must not wait for the connect timeout");

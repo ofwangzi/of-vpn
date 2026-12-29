@@ -31,9 +31,13 @@ impl SplitTunnelSettings {
     /// Used both by configuration generation and when auditing a raw privileged request.
     pub fn normalized(&self) -> Result<Self, String> {
         let alias = self.interface.trim();
-        if alias.is_empty() || alias.encode_utf16().count() > 256
-            || alias.eq_ignore_ascii_case("ofvpn") || alias.to_ascii_lowercase().contains("loopback")
-            || alias.chars().any(|c| c.is_control() || matches!(c, '\\' | '/' | '<' | '>' | '"' | ':' | '|' | '?' | '*'))
+        if alias.is_empty()
+            || alias.encode_utf16().count() > 256
+            || alias.eq_ignore_ascii_case("ofvpn")
+            || alias.to_ascii_lowercase().contains("loopback")
+            || alias
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\\' | '/' | '<' | '>' | '"' | ':' | '|' | '?' | '*'))
         {
             return Err("共存配置需要有效的 Windows 网卡名称，且不能使用 ofVPN 或环回网卡".into());
         }
@@ -71,11 +75,18 @@ impl SplitTunnelSettings {
         let mut suffixes = Vec::<String>::new();
         for suffix in &self.dns_suffixes {
             let suffix = suffix.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-            if suffix.len() > 253 || !suffix.contains('.') || suffix.parse::<IpAddr>().is_ok()
-                || suffix.split('.').any(|label| label.is_empty() || label.len() > 63
-                    || label.starts_with('-') || label.ends_with('-')
-                    || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
-                || ["localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"].iter()
+            if suffix.len() > 253
+                || !suffix.contains('.')
+                || suffix.parse::<IpAddr>().is_ok()
+                || suffix.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+                || ["localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"]
+                    .iter()
                     .any(|reserved| contains_suffix(&suffix, reserved))
                 || suffixes.iter().any(|old| contains_suffix(old, &suffix) || contains_suffix(&suffix, old))
             {
@@ -124,7 +135,9 @@ impl SplitTunnelSettings {
 
     pub(crate) fn dns_transport(&self) -> Option<Value> {
         let server = self.dns_server.as_deref()?;
-        Some(json!({ "type": "udp", "tag": DNS_TAG, "server": server, "server_port": 53, "bind_interface": self.interface }))
+        Some(
+            json!({ "type": "udp", "tag": DNS_TAG, "server": server, "server_port": 53, "bind_interface": self.interface }),
+        )
     }
 
     pub(crate) fn dns_rule(&self) -> Option<Value> {
@@ -175,11 +188,18 @@ pub(crate) fn audit(config: &Value) -> Result<(), String> {
     let servers = config["dns"]["servers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let routes = config["route"]["rules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let dns_rules = config["dns"]["rules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let bound_outbounds: Vec<_> = outbounds.iter().filter(|o| o["tag"] == DATA_TAG || o.get("bind_interface").is_some()).collect();
-    let bound_dns: Vec<_> = servers.iter().filter(|s| s["tag"] == DNS_TAG || s.get("bind_interface").is_some() || s["type"] == "udp").collect();
+    let bound_outbounds: Vec<_> =
+        outbounds.iter().filter(|o| o["tag"] == DATA_TAG || o.get("bind_interface").is_some()).collect();
+    let bound_dns: Vec<_> = servers
+        .iter()
+        .filter(|s| s["tag"] == DNS_TAG || s.get("bind_interface").is_some() || s["type"] == "udp")
+        .collect();
     let data_routes: Vec<_> = routes.iter().enumerate().filter(|(_, r)| r["outbound"] == DATA_TAG).collect();
     let private_dns_rules: Vec<_> = dns_rules.iter().enumerate().filter(|(_, r)| r["server"] == DNS_TAG).collect();
-    if bound_outbounds.is_empty() && bound_dns.is_empty() && data_routes.is_empty() && private_dns_rules.is_empty()
+    if bound_outbounds.is_empty()
+        && bound_dns.is_empty()
+        && data_routes.is_empty()
+        && private_dns_rules.is_empty()
         && inbounds.iter().all(|i| i.get("route_address").is_none())
     {
         return Ok(());
@@ -188,24 +208,24 @@ pub(crate) fn audit(config: &Value) -> Result<(), String> {
     let [outbound] = bound_outbounds.as_slice() else { return Err(invalid()) };
     let [(data_index, data_rule)] = data_routes.as_slice() else { return Err(invalid()) };
     let tun = inbounds.iter().find(|i| i["type"] == "tun" && i["tag"] == TUN_TAG).ok_or_else(invalid)?;
-    if tun["auto_route"] != true || tun["strict_route"] != true
+    if tun["auto_route"] != true
+        || tun["strict_route"] != true
         || routes.iter().any(|r| r["outbound"] == "direct" && r.get("ip_is_private").is_some())
     {
         return Err(invalid());
     }
-    if outbounds.iter().any(|o| {
-        o["domain_resolver"] == DNS_TAG || o["domain_resolver"]["server"] == DNS_TAG
-    }) || routes.iter().any(|r| r["server"] == DNS_TAG) {
+    if outbounds.iter().any(|o| o["domain_resolver"] == DNS_TAG || o["domain_resolver"]["server"] == DNS_TAG)
+        || routes.iter().any(|r| r["server"] == DNS_TAG)
+    {
         return Err(invalid());
     }
     let parse_strings = |v: &Value| serde_json::from_value::<Vec<String>>(v.clone()).map_err(|_| invalid());
     let primary_dns_rule = private_dns_rules.iter().find(|(_, r)| r["domain_suffix"].is_array());
     let (dns_server, dns_suffixes) = match (bound_dns.as_slice(), primary_dns_rule) {
         ([], None) if private_dns_rules.is_empty() => (None, Vec::new()),
-        ([dns], Some((_, rule))) => (
-            Some(dns["server"].as_str().ok_or_else(invalid)?.into()),
-            parse_strings(&rule["domain_suffix"])?,
-        ),
+        ([dns], Some((_, rule))) => {
+            (Some(dns["server"].as_str().ok_or_else(invalid)?.into()), parse_strings(&rule["domain_suffix"])?)
+        }
         _ => return Err(invalid()),
     };
     let normalized = SplitTunnelSettings {
@@ -213,17 +233,21 @@ pub(crate) fn audit(config: &Value) -> Result<(), String> {
         cidrs: parse_strings(&data_rule["ip_cidr"])?,
         dns_server,
         dns_suffixes,
-    }.normalized()?;
-    let ipv6 = tun["address"].as_array().is_some_and(|addresses| {
-        addresses.iter().any(|address| address.as_str().is_some_and(|s| s.contains(':')))
-    });
+    }
+    .normalized()?;
+    let ipv6 = tun["address"]
+        .as_array()
+        .is_some_and(|addresses| addresses.iter().any(|address| address.as_str().is_some_and(|s| s.contains(':'))));
     normalized.validate_ipv6(ipv6)?;
     let nets = normalized.cidrs.iter().filter_map(|cidr| Cidr::parse(cidr)).collect::<Vec<_>>();
     let forbidden = tun["address"].as_array().into_iter().flatten().filter_map(Value::as_str).chain(
-        servers.iter().filter(|server| server["type"] == "fakeip")
+        servers
+            .iter()
+            .filter(|server| server["type"] == "fakeip")
             .flat_map(|server| [server["inet4_range"].as_str(), server["inet6_range"].as_str()].into_iter().flatten()),
     );
-    if **outbound != normalized.outbound() || **data_rule != normalized.data_rule()
+    if **outbound != normalized.outbound()
+        || **data_rule != normalized.data_rule()
         || tun["interface_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&normalized.interface))
         || forbidden.filter_map(Cidr::parse).any(|reserved| nets.iter().any(|net| net.overlaps(&reserved)))
         || tun["route_address"] != json!(normalized.capture_routes(ipv6))
@@ -235,10 +259,10 @@ pub(crate) fn audit(config: &Value) -> Result<(), String> {
     if let ([dns], Some((index, rule))) = (bound_dns.as_slice(), primary_dns_rule) {
         let ptr = json!({ "query_type": ["PTR"], "action": "predefined", "rcode": "NXDOMAIN" });
         let scope = normalized.dns_scope();
-        if Some(*dns) != normalized.dns_transport().as_ref() || Some(*rule) != normalized.dns_rule().as_ref()
+        if Some(*dns) != normalized.dns_transport().as_ref()
+            || Some(*rule) != normalized.dns_rule().as_ref()
             || private_dns_rules.iter().any(|(at, r)| {
-                *at > *index || !dns_rules[..*at].contains(&ptr)
-                    || (*at < *index && !scoped_dns_route(r, &scope))
+                *at > *index || !dns_rules[..*at].contains(&ptr) || (*at < *index && !scoped_dns_route(r, &scope))
             })
             || !routes.iter().any(|r| *r == json!({ "protocol": "dns", "action": "hijack-dns" }))
         {
@@ -252,24 +276,33 @@ fn scoped_dns_route(rule: &Value, scope: &Value) -> bool {
     let Some([scope_matcher, app_matcher]) = rule["rules"].as_array().map(Vec::as_slice) else {
         return false;
     };
-    scope_matcher == scope && app_matcher.as_object().is_some_and(|m| {
-        m.len() == 1 && m.iter().all(|(key, value)| {
-            matches!(key.as_str(), "domain" | "domain_suffix" | "domain_keyword")
-                && value.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string))
+    scope_matcher == scope
+        && app_matcher.as_object().is_some_and(|m| {
+            m.len() == 1
+                && m.iter().all(|(key, value)| {
+                    matches!(key.as_str(), "domain" | "domain_suffix" | "domain_keyword")
+                        && value.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string))
+                })
         })
-    }) && *rule == json!({
-        "type": "logical",
-        "mode": "and",
-        "rules": [scope_matcher, app_matcher],
-        "action": "route",
-        "server": DNS_TAG,
-    })
+        && *rule
+            == json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [scope_matcher, app_matcher],
+                "action": "route",
+                "server": DNS_TAG,
+            })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{links, secrets::Secret, singbox::{generate, GenOptions}, version::CoreVersion};
+    use crate::{
+        links,
+        secrets::Secret,
+        singbox::{generate, GenOptions},
+        version::CoreVersion,
+    };
 
     fn valid() -> SplitTunnelSettings {
         SplitTunnelSettings {
@@ -282,13 +315,15 @@ mod tests {
 
     fn generated() -> Value {
         let node = links::parse_trojan("trojan://test@198.51.100.5:443#Fixture").unwrap();
-        let mut opts = GenOptions::new(CoreVersion { major: 1, minor: 14, patch: 7 }, Secret::new("a".repeat(64)), "/rules");
+        let mut opts =
+            GenOptions::new(CoreVersion { major: 1, minor: 14, patch: 7 }, Secret::new("a".repeat(64)), "/rules");
         opts.routing.cn_direct = false;
         opts.split_tunnel = Some(SplitTunnelSettings { dns_suffixes: vec!["corp.example".into()], ..valid() });
         opts.routing.rules = serde_json::from_value(json!([
             {"id": "p", "kind": "domain", "value": "api.corp.example", "action": "proxy"},
             {"id": "b", "kind": "domainKeyword", "value": "api", "action": "reject"}
-        ])).unwrap();
+        ]))
+        .unwrap();
         generate(&[node], &opts).unwrap().config
     }
 
@@ -337,7 +372,8 @@ mod tests {
     fn split_tunnel_raw_policy_requires_the_same_interface_and_safe_capture() {
         let cfg = generated();
         let dns_idx = cfg["dns"]["servers"].as_array().unwrap().iter().position(|s| s["tag"] == DNS_TAG).unwrap();
-        let data_idx = cfg["route"]["rules"].as_array().unwrap().iter().position(|s| s["outbound"] == DATA_TAG).unwrap();
+        let data_idx =
+            cfg["route"]["rules"].as_array().unwrap().iter().position(|s| s["outbound"] == DATA_TAG).unwrap();
         let mut bypass = cfg.clone();
         bypass["dns"]["servers"][dns_idx]["bind_interface"] = json!("Wi-Fi");
         assert!(audit(&bypass).is_err());
@@ -351,7 +387,10 @@ mod tests {
         leak["route"]["rules"].as_array_mut().unwrap().insert(2, json!({"ip_is_private":true,"outbound":"direct"}));
         assert!(audit(&leak).is_err());
         let mut other_dns = cfg;
-        other_dns["dns"]["rules"].as_array_mut().unwrap().push(json!({"domain_suffix":["other.test"],"server":DNS_TAG}));
+        other_dns["dns"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"domain_suffix":["other.test"],"server":DNS_TAG}));
         assert!(audit(&other_dns).is_err());
     }
 }

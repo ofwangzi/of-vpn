@@ -20,13 +20,13 @@
 //!   final → `proxy` (or `isp-exit`) — never `direct`.
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
-use crate::error::{Error, Result};
 use crate::cage;
-use crate::rules::{self, Routing};
-use crate::traffic;
+use crate::error::{Error, Result};
 use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
+use crate::rules::{self, Routing};
 use crate::secrets::Secret;
 use crate::split_tunnel::{self, SplitTunnelSettings};
+use crate::traffic;
 use crate::version::CoreVersion;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -59,7 +59,8 @@ pub const DNS_FAKEIP: &str = "dns-fakeip";
 /// Warning text (after "node 'x': skipped: ") for a node whose server name has no pin.
 pub const UNPINNED: &str = "server name not resolved through foreign encrypted DNS";
 /// LAN-only suffixes (and reverse zones) that must never be sent to a public resolver.
-pub const PRIVATE_DNS_SUFFIXES: &[&str] = &["lan", "local", "localhost", "internal", "home.arpa", "in-addr.arpa", "ip6.arpa"];
+pub const PRIVATE_DNS_SUFFIXES: &[&str] =
+    &["lan", "local", "localhost", "internal", "home.arpa", "in-addr.arpa", "ip6.arpa"];
 
 /// 链式代理 / 固定出口配置：支持将前置入口（默认 `proxy` 或指定策略组）串联至手动 SOCKS5/HTTP 服务器或另一订阅中的节点。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,8 +232,13 @@ pub struct Generated {
 
 pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     validate_opts(opts)?;
-    let split = opts.split_tunnel.as_ref().filter(|_| opts.tun)
-        .map(SplitTunnelSettings::normalized).transpose().map_err(Error::Invalid)?;
+    let split = opts
+        .split_tunnel
+        .as_ref()
+        .filter(|_| opts.tun)
+        .map(SplitTunnelSettings::normalized)
+        .transpose()
+        .map_err(Error::Invalid)?;
     if let Some(split) = &split {
         split.validate_ipv6(opts.ipv6).map_err(Error::Invalid)?;
         if split.dns_server.is_some() && !opts.dns_hijack {
@@ -397,7 +403,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 blocked = true;
             }
             if blocked {
-                let reason = if g.manual_member.is_some() { "pinned member unavailable" } else { "no available member" };
+                let reason =
+                    if g.manual_member.is_some() { "pinned member unavailable" } else { "no available member" };
                 warnings.push(format!("policy group '{}': {reason}, fail-closed: rejecting matching traffic", g.id));
             }
             continue;
@@ -442,7 +449,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             None => TAG_PROXY.to_string(),
         };
         let ob = if isp.exit_kind == "node" {
-            let mut node_ob = exit_node_ob.ok_or_else(|| Error::Invalid("selected exit node is not available".into()))?;
+            let mut node_ob =
+                exit_node_ob.ok_or_else(|| Error::Invalid("selected exit node is not available".into()))?;
             node_ob["tag"] = json!(TAG_ISP);
             node_ob["detour"] = json!(detour_target);
             node_ob
@@ -488,7 +496,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 "type": "selector", "tag": out_tag, "outbounds": members,
                 "default": cage::TAG_BLOCK, "interrupt_exist_connections": true,
             }));
-            cage_inbounds.push(json!({ "type": "mixed", "tag": in_tag, "listen": "127.0.0.1", "listen_port": inst.port }));
+            cage_inbounds
+                .push(json!({ "type": "mixed", "tag": in_tag, "listen": "127.0.0.1", "listen_port": inst.port }));
             // IPv6 先拒：排在 DNS 规则之前，否则发往 IPv6 地址的 DNS 查询会绕过这条拒绝。
             cage_rules.push(json!({ "inbound": [in_tag], "ip_version": 6, "action": "reject" }));
             cage_rules.push(json!({ "inbound": [in_tag], "protocol": "quic", "action": "reject" }));
@@ -780,7 +789,9 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
         let mut seen = HashSet::new();
         for p in ports {
             if !seen.insert(p) {
-                return Err(Error::Invalid(format!("port {p} is used twice (cages, probe, system proxy and clash_api must differ)")));
+                return Err(Error::Invalid(format!(
+                    "port {p} is used twice (cages, probe, system proxy and clash_api must differ)"
+                )));
             }
         }
     }
@@ -868,7 +879,8 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
     if n.port == 0 && !matches!(&n.kind, NodeKind::Hysteria2 { server_ports, .. } if !server_ports.is_empty()) {
         return Err(Error::Invalid("node requires a nonzero port".into()));
     }
-    let pin = if n.server.parse::<IpAddr>().is_ok() { None } else { opts.pinned_ips.get(&n.server.to_ascii_lowercase()) };
+    let pin =
+        if n.server.parse::<IpAddr>().is_ok() { None } else { opts.pinned_ips.get(&n.server.to_ascii_lowercase()) };
     if pin.is_none() && n.server.parse::<IpAddr>().is_err() {
         // Never let sing-box resolve a node name: its only option would be a resolver outside
         // the tunnel (the tunnel does not exist yet). The client pins names via foreign DoH.
@@ -951,13 +963,7 @@ fn node_outbound(n: &Node, opts: &GenOptions) -> Result<Value> {
             ob["tls"] = tls_json(&t, &n.server);
             Ok(ob)
         }
-        NodeKind::Anytls {
-            password,
-            tls,
-            idle_session_check_interval,
-            idle_session_timeout,
-            min_idle_session,
-        } => {
+        NodeKind::Anytls { password, tls, idle_session_check_interval, idle_session_timeout, min_idle_session } => {
             let mut ob = base("anytls");
             ob["password"] = json!(password);
             if let Some(v) = idle_session_check_interval {

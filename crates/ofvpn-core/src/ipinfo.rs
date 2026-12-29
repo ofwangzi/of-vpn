@@ -48,10 +48,7 @@ pub fn lookup_with_agent(agent: &ureq::Agent, ip: Option<&str>) -> Result<IpInfo
         }
         None => ("", "https://api.ip.sb/geoip".to_string()),
     };
-    let resp = agent
-        .get(&url)
-        .call()
-        .map_err(|_| Error::Invalid("ip info: unreachable".into()))?;
+    let resp = agent.get(&url).call().map_err(|_| Error::Invalid("ip info: unreachable".into()))?;
     let mut body = Vec::new();
     resp.into_reader()
         .take(64 * 1024)
@@ -82,7 +79,8 @@ mod tests {
         assert_eq!(isp_only.ip, "1.2.3.4");
         assert!(parse("1.2.3.4", b"not json").is_err());
         // Blank organization/ip strings must fall back to isp / passed ip
-        let blank_fallback = parse("1.2.3.4", br#"{"ip":"  ","organization":"  ","isp":"Fallback ISP","city":""}"#).unwrap();
+        let blank_fallback =
+            parse("1.2.3.4", br#"{"ip":"  ","organization":"  ","isp":"Fallback ISP","city":""}"#).unwrap();
         assert_eq!(blank_fallback.ip, "1.2.3.4");
         assert_eq!(blank_fallback.organization.as_deref(), Some("Fallback ISP"));
         assert_eq!(blank_fallback.city, None);
