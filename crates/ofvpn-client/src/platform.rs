@@ -648,6 +648,296 @@ pub fn detect_conflicting_tun(_allowed_interface: Option<&str>) -> Option<String
     None
 }
 
+/// 采集当前系统的网络适配器、路由表与系统代理快照，供 `ofvpn_core::netguard` 做确定性冲突与企业 VPN 分析。
+#[cfg(windows)]
+pub fn capture_network_snapshot() -> ofvpn_core::netguard::NetworkSnapshot {
+    ofvpn_core::netguard::NetworkSnapshot {
+        adapters: collect_windows_adapters(),
+        routes: collect_windows_routes(),
+        system_proxy: read_windows_system_proxy(),
+    }
+}
+
+#[cfg(windows)]
+fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
+    use ofvpn_core::netguard::AdapterInfo;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        let len_u64 = (size as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+        buf.resize(len_u64, 0);
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                GAA_FLAG_INCLUDE_PREFIX,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            ok = true;
+            break;
+        }
+        if rc != ERROR_BUFFER_OVERFLOW || size == 0 {
+            log::warn!("GetAdaptersAddresses failed: {rc}");
+            return Vec::new();
+        }
+    }
+    if !ok || size == 0 {
+        return Vec::new();
+    }
+
+    let mut adapters = Vec::new();
+    unsafe {
+        let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !cur.is_null() {
+            let a = &*cur;
+            let if_index = a.Anonymous1.Anonymous.IfIndex;
+            let index = if if_index != 0 { if_index } else { a.Ipv6IfIndex };
+            let luid = a.Luid.Value;
+            let alias = pwstr_to_string(a.FriendlyName.cast_const());
+            let description = pwstr_to_string(a.Description.cast_const());
+            let oper_up = a.OperStatus == IfOperStatusUp;
+
+            let mut dns_servers = Vec::new();
+            let mut dns_cur = a.FirstDnsServerAddress;
+            while !dns_cur.is_null() {
+                let node = &*dns_cur;
+                if let Some(ip) = sockaddr_to_ip(node.Address.lpSockaddr.cast_const(), node.Address.iSockaddrLength) {
+                    dns_servers.push(ip);
+                }
+                dns_cur = node.Next;
+            }
+
+            let mut dns_suffixes = Vec::new();
+            let primary_suffix = pwstr_to_string(a.DnsSuffix.cast_const());
+            if !primary_suffix.is_empty() {
+                dns_suffixes.push(primary_suffix);
+            }
+            let mut suf_cur = a.FirstDnsSuffix;
+            while !suf_cur.is_null() {
+                let node = &*suf_cur;
+                let s = utf16_z(&node.String);
+                if !s.is_empty() && !dns_suffixes.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+                    dns_suffixes.push(s);
+                }
+                suf_cur = node.Next;
+            }
+
+            let mut unicast_addrs = Vec::new();
+            let mut uni_cur = a.FirstUnicastAddress;
+            while !uni_cur.is_null() {
+                let node = &*uni_cur;
+                if let Some(ip) = sockaddr_to_ip(node.Address.lpSockaddr.cast_const(), node.Address.iSockaddrLength) {
+                    unicast_addrs.push(ip);
+                }
+                uni_cur = node.Next;
+            }
+
+            adapters.push(AdapterInfo {
+                index,
+                luid,
+                alias,
+                description,
+                oper_up,
+                dns_servers,
+                dns_suffixes,
+                unicast_addrs,
+            });
+            cur = a.Next.cast_const();
+        }
+    }
+    adapters
+}
+
+#[cfg(windows)]
+fn collect_windows_routes() -> Vec<ofvpn_core::netguard::RouteEntry> {
+    use ofvpn_core::netguard::RouteEntry;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2};
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let rc = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) };
+    if rc != NO_ERROR || table.is_null() {
+        log::warn!("GetIpForwardTable2 failed: {rc}");
+        return Vec::new();
+    }
+
+    let mut routes = Vec::new();
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+        routes.reserve(count);
+        for row in rows {
+            let Some(destination) = sockaddr_inet_to_ip(&row.DestinationPrefix.Prefix) else {
+                continue;
+            };
+            let next_hop = sockaddr_inet_to_ip(&row.NextHop).unwrap_or(match destination {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            });
+            routes.push(RouteEntry {
+                interface_index: row.InterfaceIndex,
+                interface_luid: row.InterfaceLuid.Value,
+                destination,
+                prefix_len: row.DestinationPrefix.PrefixLength,
+                next_hop,
+                metric: row.Metric,
+            });
+        }
+        FreeMibTable(table.cast_const().cast());
+    }
+    routes
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy() -> Option<ofvpn_core::netguard::SystemProxyInfo> {
+    use ofvpn_core::netguard::SystemProxyInfo;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let enable_name = wide("ProxyEnable");
+    let server_name = wide("ProxyServer");
+
+    let mut enable_val = 0u32;
+    let mut enable_bytes = std::mem::size_of::<u32>() as u32;
+    let enable_rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            enable_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enable_val as *mut u32).cast(),
+            &mut enable_bytes,
+        )
+    };
+    let has_enable = enable_rc == ERROR_SUCCESS;
+
+    let mut server_bytes = 0u32;
+    let server_size_rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            server_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut server_bytes,
+        )
+    };
+    let server = if server_size_rc == ERROR_SUCCESS && server_bytes > 0 && server_bytes <= 64 * 1024 {
+        let mut buf = vec![0u16; (server_bytes as usize).div_ceil(2)];
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                server_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut server_bytes,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            let units = (server_bytes as usize / 2).min(buf.len());
+            Some(utf16_z(&buf[..units]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if !has_enable && server.is_none() {
+        return None;
+    }
+    Some(SystemProxyInfo { enabled: has_enable && enable_val != 0, server: server.unwrap_or_default() })
+}
+
+#[cfg(windows)]
+fn utf16_z(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+/// 将以 NUL 结尾的宽字符串指针安全转换为 `String`；空指针返回空字符串。
+#[cfg(windows)]
+unsafe fn pwstr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    const MAX_LEN: usize = 4096;
+    let mut len = 0usize;
+    while len < MAX_LEN && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)).trim().to_string()
+}
+
+/// 从 `SOCKADDR` 指针提取 IPv4/IPv6 地址，使用 `read_unaligned` 避免未对齐指针解引用。
+#[cfg(windows)]
+unsafe fn sockaddr_to_ip(
+    sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR,
+    sa_len: i32,
+) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6};
+
+    if sa.is_null() || sa_len < std::mem::size_of::<SOCKADDR>() as i32 {
+        return None;
+    }
+    let len = sa_len as usize;
+    let family = std::ptr::read_unaligned(sa).sa_family;
+    match family {
+        AF_INET if len >= std::mem::size_of::<SOCKADDR_IN>() => {
+            let sin = std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN>());
+            let b = sin.sin_addr.S_un.S_un_b;
+            Some(IpAddr::V4(Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4)))
+        }
+        AF_INET6 if len >= std::mem::size_of::<SOCKADDR_IN6>() => {
+            let sin6 = std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN6>());
+            Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.u.Byte)))
+        }
+        _ => None,
+    }
+}
+
+/// 从 `SOCKADDR_INET` 联合体提取 IPv4/IPv6 地址。
+#[cfg(windows)]
+unsafe fn sockaddr_inet_to_ip(
+    addr: &windows_sys::Win32::Networking::WinSock::SOCKADDR_INET,
+) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    match addr.si_family {
+        AF_INET => {
+            let b = addr.Ipv4.sin_addr.S_un.S_un_b;
+            Some(IpAddr::V4(Ipv4Addr::new(b.s_b1, b.s_b2, b.s_b3, b.s_b4)))
+        }
+        AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(addr.Ipv6.sin6_addr.u.Byte))),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_network_snapshot() -> ofvpn_core::netguard::NetworkSnapshot {
+    ofvpn_core::netguard::NetworkSnapshot::default()
+}
+
 /// 外链白名单校验：仅允许打开官方 GitHub 仓库及其 Issues / Releases 页面，防止任意 URI scheme 注入。
 pub fn is_allowed_external_url(raw: &str) -> bool {
     let trimmed = raw.trim();

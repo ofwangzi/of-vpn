@@ -106,7 +106,7 @@ const state: AppState = {
       { id: 'm3', kind: 'domainKeyword', value: 'adserver', action: 'reject', enabled: false, note: '' },
     ] },
     // ?mode=proxy|both, ?hijack=0
-    traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0' },
+    traffic: { mode: pick('mode', ['tun', 'proxy', 'both'] as const, 'tun'), proxyPort: 17890, allowLan: q.get('lan') === '1', ipv6: q.get('ipv6') !== '0', corpVpnManual: { extraCidrs: [], extraDomains: [] } },
     dns: { remote: 'cloudflare', cn: 'alidns', fakeip: true, hijack: q.get('hijack') !== '0', realIpDomains: [] },
     nodeTestFallback: q.get('probeoff') === '1' ? '' : 'https://cp.cloudflare.com/generate_204',
     uploadBase: q.get('upbase') ?? '',
@@ -123,6 +123,14 @@ const state: AppState = {
   nodeTest: null,
   appliedMode: null, proxyDrift: q.get('drift') === '1', serviceRepair: 'idle',
   pendingReload: q.get('pendingreload') === '1',
+  conflict: q.get('conflict') === 'clash'
+    ? { kind: 'defaultRouteTakeover', program: 'Clash Verge', adapter: 'Mihomo', detail: 'Mihomo', message: 'Clash Verge 正在接管网络，请先关闭' }
+    : q.get('conflict') === 'corp'
+      ? { kind: 'fullTunnelCorpVpn', program: 'GlobalProtect', adapter: 'PANGP', detail: 'GlobalProtect', message: '公司 VPN（GlobalProtect）正在接管全部流量，请先断开它' }
+      : null,
+  corpVpns: q.get('corpvpn') === '1'
+    ? [{ name: 'GlobalProtect', interface: 'PANGP Virtual Ethernet', subnets: ['10.10.0.0/16', '10.20.0.0/16', '172.16.8.0/24'], dnsServers: ['10.10.0.53'], dnsSuffixes: ['corp.com'], endpointIps: ['198.51.100.10'] }]
+    : [],
   update: q.get('update') === 'ready'
     ? { status: 'ready', hasBadge: true, currentVersion: '0.5.1', latestVersion: '0.5.2', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.5.2_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
     : { status: 'latest', hasBadge: false, currentVersion: '0.5.1', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
@@ -155,9 +163,9 @@ if (state.sources.length) {
   const enabled = state.sources.filter(s => s.enabled).map(s => s.id);
   state.profiles = [
     { id: 'p1', name: '家里', createdAt: now() - 86400 * 3, sources: enabled, selected: state.settings.selected,
-      routing: structuredClone(state.settings.routing), traffic: { ...state.settings.traffic }, dns: { ...state.settings.dns } },
+      routing: structuredClone(state.settings.routing), traffic: structuredClone(state.settings.traffic), dns: { ...state.settings.dns } },
     { id: 'p2', name: '公司', createdAt: now() - 86400, sources: enabled, selected: null,
-      routing: { cnDirect: false, rules: [] }, traffic: { ...state.settings.traffic, mode: 'proxy' }, dns: { ...state.settings.dns, fakeip: false } },
+      routing: { cnDirect: false, rules: [] }, traffic: { ...structuredClone(state.settings.traffic), mode: 'proxy' }, dns: { ...state.settings.dns, fakeip: false } },
   ];
   state.activeProfile = 'p1';
 }
@@ -1033,7 +1041,22 @@ export const api: Api = {
         }),
       } };
     }
-    if (p.traffic) { const e = validateTraffic(p.traffic); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    if (p.traffic) {
+      const e = validateTraffic(p.traffic);
+      if (e) throw { code: 'CANNOT_CHANGE', msg: e };
+      p = {
+        ...p,
+        traffic: {
+          ...p.traffic,
+          corpVpnManual: p.traffic.corpVpnManual
+            ? {
+                extraCidrs: [...p.traffic.corpVpnManual.extraCidrs],
+                extraDomains: [...p.traffic.corpVpnManual.extraDomains],
+              }
+            : structuredClone(state.settings.traffic.corpVpnManual ?? { extraCidrs: [], extraDomains: [] }),
+        },
+      };
+    }
     if (p.dns) { const e = validateDns(p.dns); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
     if (p.uploadBase !== undefined) {
       const v = validateUploadBase(p.uploadBase);
@@ -1075,7 +1098,7 @@ export const api: Api = {
       sources: state.sources.filter(x => x.enabled).map(x => x.id),
       selected: state.settings.selected,
       routing: structuredClone(state.settings.routing),
-      traffic: { ...state.settings.traffic },
+      traffic: structuredClone(state.settings.traffic),
       dns: { ...state.settings.dns },
     };
     const at = id ? state.profiles.findIndex(p => p.id === id) : -1;
@@ -1090,7 +1113,7 @@ export const api: Api = {
     state.selected = p.selected;
     state.settings.selected = p.selected;
     state.settings.routing = structuredClone(p.routing);
-    state.settings.traffic = { ...p.traffic };
+    state.settings.traffic = structuredClone(p.traffic);
     state.settings.dns = { ...p.dns };
     syncApplied(); push();
   },

@@ -23,6 +23,7 @@ use crate::updater;
 use ofvpn_core::cfip::{self, CfSelection, SpeedtestOptions};
 use ofvpn_core::clash::ClashClient;
 use ofvpn_core::ipc::{self, CoreStatus, Request, Response};
+use ofvpn_core::netguard::{self, ConflictInfo, ConflictKind, DetectedCorpVpn, NetworkSnapshot};
 use ofvpn_core::secrets::{keys, Secret, SecretStore};
 use ofvpn_core::singbox::{generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
 use ofvpn_core::subscription::{self, Format, ParseReport, UserInfo};
@@ -575,6 +576,10 @@ pub struct AppState {
     pub dns_fallback_offer: Option<DnsFallbackOffer>,
     /// 客户端应用更新状态（静默/手动检查、后台预下载、红点提示与就绪安装包路径）。
     pub update: updater::UiUpdateState,
+    /// 检测到的外部接管冲突（默认路由接管、全隧道企业 VPN、外部系统代理）。
+    pub conflict: Option<ConflictInfo>,
+    /// 检测到的分流模式企业 VPN 列表（自动排除内网网段与企业 DNS）。
+    pub corp_vpns: Vec<DetectedCorpVpn>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -736,6 +741,9 @@ struct Inner {
     update: updater::UiUpdateState,
     update_manifest: Option<updater::UpdateManifest>,
     update_cancel: Option<Arc<AtomicBool>>,
+    /// 最近一次网络环境检测发现的外部接管冲突与分流模式企业 VPN 列表。
+    conflict: Option<ConflictInfo>,
+    corp_vpns: Vec<DetectedCorpVpn>,
 }
 
 impl Inner {
@@ -795,6 +803,8 @@ pub struct Ctl {
     sub_fetcher: Option<SubFetcher>,
     /// 测试注入的双 TUN 虚拟网卡冲突探针；生产环境为 None，调用 `platform::detect_conflicting_tun()`。
     tun_conflict_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// 测试注入的网络环境快照探针；生产环境为 None，调用 `platform::capture_network_snapshot()`。
+    netguard_probe: Option<Arc<dyn Fn() -> NetworkSnapshot + Send + Sync>>,
     /// 网络/休眠恢复防抖窗口（默认 3 秒，测试可覆写）。
     net_resume_debounce: Duration,
     /// 更新源列表（默认 GitHub Releases，后续可按序加入自建/R2 镜像），支持多源回退。
@@ -966,6 +976,7 @@ impl Ctl {
             sysproxy: Arc::new(SysProxy::platform(paths_cfg.join("sysproxy-backup.json"))),
             sub_fetcher: None,
             tun_conflict_probe: if cfg!(test) { Some(Arc::new(|| None)) } else { None },
+            netguard_probe: if cfg!(test) { Some(Arc::new(NetworkSnapshot::default)) } else { None },
             net_resume_debounce: Duration::from_secs(3),
             update_endpoints: updater::DEFAULT_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
             update_pubkey_hex: updater::DEFAULT_PUBLIC_KEY_HEX.into(),
@@ -1087,6 +1098,11 @@ impl Ctl {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_netguard_probe(&mut self, f: impl Fn() -> NetworkSnapshot + Send + Sync + 'static) {
+        self.netguard_probe = Some(Arc::new(f));
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_net_resume_debounce(&mut self, d: Duration) {
         self.net_resume_debounce = d;
     }
@@ -1116,6 +1132,14 @@ impl Ctl {
         match &self.tun_conflict_probe {
             Some(f) => f(),
             None => platform::detect_conflicting_tun(allowed_interface),
+        }
+    }
+
+    /// 采集当前网络环境快照（单测可通过 `set_netguard_probe` 注入确定性快照）。
+    fn network_snapshot(&self) -> NetworkSnapshot {
+        match &self.netguard_probe {
+            Some(f) => f(),
+            None => platform::capture_network_snapshot(),
         }
     }
 
@@ -1671,6 +1695,8 @@ impl Ctl {
             link_offer: g.link_offer.as_ref().map(|(_, o)| o.clone()),
             dns_fallback_offer: g.dns_fallback_offer.clone(),
             update: g.update.clone(),
+            conflict: g.conflict.clone(),
+            corp_vpns: g.corp_vpns.clone(),
         }
     }
 
@@ -3543,10 +3569,10 @@ impl Ctl {
         // Cloudflare range math, `generate()` and the kill-switch audit are all slow, and this runs
         // on every connect attempt while the UI keeps calling `get_state` (which needs the same
         // lock). Holding it here stalled the whole window during a connect.
-        let (settings, nodes, base_source_ids, pins) = {
+        let (settings, nodes, base_source_ids, pins, corp_vpns) = {
             let g = self.lock();
             let (ns, sids) = Self::all_nodes_with_source(&g);
-            (g.settings.clone(), ns, sids, g.pins.clone())
+            (g.settings.clone(), ns, sids, g.pins.clone(), g.corp_vpns.clone())
         };
         let core = CoreVersion::parse(&settings.core_version).ok_or("内核版本设置无效")?;
         let cf_ips: Vec<Ipv4Addr> = settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
@@ -3641,6 +3667,8 @@ impl Ctl {
         o.split_tunnel.clone_from(&traffic.split_tunnel);
         o.ipv6 = traffic.ipv6;
         o.preserve_connections = traffic.preserve_connections;
+        o.corp_vpns = corp_vpns;
+        o.corp_vpn_manual = traffic.corp_vpn_manual.clone();
         let dns = &settings.dns;
         o.remote_dns = ofvpn_core::traffic::remote_spec(&dns.remote)?;
         o.cn_dns = ofvpn_core::traffic::cn_spec(&dns.cn)?;
@@ -3953,6 +3981,37 @@ impl Ctl {
         // handing the socket over, so a core that never answers is retried once on a fresh port
         // instead of failing the connect.
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
+        // 连接前网络环境检测：先识别第三方默认路由/全隧道企业 VPN/外部系统代理冲突，
+        // 若无冲突则立即写入检测到的分流模式企业 VPN，供下方 `build_config` 直接生成绕过规则。
+        {
+            let pre_traffic = self.lock().settings.traffic.clone();
+            let snap = self.network_snapshot();
+            let report = netguard::analyze_network(
+                &snap,
+                "ofVPN",
+                pre_traffic.mode.system_proxy().then_some(pre_traffic.proxy_port),
+                true,
+            );
+            if let Some(c) = report.conflict {
+                {
+                    let mut g = self.lock();
+                    g.conflict = Some(c.clone());
+                }
+                self.emit();
+                let kind = if c.kind == ConflictKind::SystemProxyTakeover { "sysproxy" } else { "tun" };
+                return Err(format!("conflict: {kind}: {}", c.message));
+            }
+            let netguard_changed = {
+                let mut g = self.lock();
+                let changed = g.conflict.is_some() || g.corp_vpns != report.corp_vpns;
+                g.conflict = None;
+                g.corp_vpns = report.corp_vpns;
+                changed
+            };
+            if netguard_changed {
+                self.emit();
+            }
+        }
         let mut previous_port = None;
         let (clash, listen, built, target, protection_lost) = loop {
             let first_attempt = previous_port.is_none();
@@ -6123,6 +6182,99 @@ impl Ctl {
         }
     }
 
+    /// 主动刷新一次网络环境检测，更新 `conflict` 与 `corp_vpns` 状态并按需推送给界面。
+    /// 即使处于未连接状态，也能提前展示检测到的分流模式企业 VPN 或外部接管冲突。
+    pub fn refresh_netguard(&self) {
+        let our_proxy_port = {
+            let g = self.lock();
+            let traffic = g.applied.as_ref().unwrap_or(&g.settings.traffic);
+            traffic.mode.system_proxy().then_some(traffic.proxy_port)
+        };
+        let snap = self.network_snapshot();
+        let report = netguard::analyze_network(&snap, "ofVPN", our_proxy_port, true);
+        let changed = {
+            let mut g = self.lock();
+            let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
+            if changed {
+                g.conflict = report.conflict;
+                g.corp_vpns = report.corp_vpns;
+            }
+            changed
+        };
+        if changed {
+            self.emit();
+        }
+    }
+
+    /// 连接态实时网络巡检：
+    /// - 检测到第三方接管冲突时立即记录冲突、通知用户并执行 fail-closed 断开；
+    /// - 检测到分流模式企业 VPN 变化时更新状态、对新增企业 VPN 弹窗提示，并触发配置重载绕开内网网段与企业 DNS。
+    /// - 若本次巡检执行了动作（因冲突断开或因企业 VPN 变化触发重载）返回 `true`，否则返回 `false`。
+    pub fn check_live_netguard(&self) -> bool {
+        let (epoch, applied) = {
+            let g = self.lock();
+            if g.conn != "on" {
+                return false;
+            }
+            let Some(applied) = g.applied.clone() else {
+                return false;
+            };
+            (g.gen, applied)
+        };
+        let snap = self.network_snapshot();
+        let report = netguard::analyze_network(
+            &snap,
+            "ofVPN",
+            applied.mode.system_proxy().then_some(applied.proxy_port),
+            true,
+        );
+        if let Some(c) = report.conflict {
+            {
+                let mut g = self.lock();
+                if !g.same_connection(epoch, "on") {
+                    return false;
+                }
+                g.conflict = Some(c.clone());
+            }
+            self.emit();
+            self.toast("检测到外部接管，已自动断开保护", Some(c.message.clone()), "bad");
+            self.disconnect();
+            return true;
+        }
+        let (changed, newly_detected) = {
+            let mut g = self.lock();
+            if !g.same_connection(epoch, "on") {
+                return false;
+            }
+            let cleared_conflict = g.conflict.take().is_some();
+            if report.corp_vpns != g.corp_vpns {
+                let newly: Vec<DetectedCorpVpn> = report
+                    .corp_vpns
+                    .iter()
+                    .filter(|vpn| {
+                        !g.corp_vpns.iter().any(|old| old.name == vpn.name && old.interface == vpn.interface)
+                    })
+                    .cloned()
+                    .collect();
+                g.corp_vpns = report.corp_vpns;
+                (true, Some(newly))
+            } else {
+                (cleared_conflict, None)
+            }
+        };
+        if changed {
+            self.emit();
+        }
+        if let Some(newly) = newly_detected {
+            for vpn in &newly {
+                self.toast(&vpn.summary_zh(), None, "ok");
+            }
+            self.reapply();
+            return true;
+        }
+        false
+    }
+
     /// A UI restart (crash, update, quit-without-disconnect) must not hide a tunnel the service
     /// still runs: the core keeps running, the kill switch stays armed and traffic keeps flowing.
     /// Showing 未连接 in that state is wrong, and the user's next click would start a second core.
@@ -6236,6 +6388,12 @@ impl Ctl {
         let probe = self.clone();
         std::thread::spawn(move || loop {
             probe.probe_service();
+            let conn = probe.lock().conn.clone();
+            if conn == "on" {
+                probe.check_live_netguard();
+            } else if conn == "off" {
+                probe.refresh_netguard();
+            }
             // connected: check the kill switch often (a crashed service is restarted within ~1 s)
             let connected = matches!(probe.lock().conn.as_str(), "on" | "down");
             std::thread::sleep(Duration::from_secs(if connected { 5 } else { 30 }));
@@ -6694,6 +6852,12 @@ impl Ctl {
     pub fn on_network_or_power_resume(&self, reason: &str) {
         let snapshot = {
             let mut g = self.lock();
+            if g.conn == "off" {
+                g.net_resume_trailing = None;
+                drop(g);
+                self.refresh_netguard();
+                return;
+            }
             if !matches!(g.conn.as_str(), "on" | "down") {
                 g.net_resume_trailing = None;
                 return;
@@ -6721,9 +6885,13 @@ impl Ctl {
             g.last_net_resume = Some(Instant::now());
             g.net_resume_trailing = None;
             let cur_v6 = g.applied.as_ref().map(|a| a.ipv6).unwrap_or(false);
-            (g.gen, g.settings.traffic.ipv6, cur_v6)
+            let is_on = g.conn == "on";
+            (g.gen, g.settings.traffic.ipv6, cur_v6, is_on)
         };
-        let (gen, want_v6, cur_v6) = snapshot;
+        let (gen, want_v6, cur_v6, is_on) = snapshot;
+        if is_on && self.check_live_netguard() {
+            return;
+        }
         let avail_v6 = self.ipv6_available();
         let target_v6 = want_v6 && avail_v6;
         if target_v6 != cur_v6 {

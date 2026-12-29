@@ -165,6 +165,14 @@ export const zhCN = {
   'banner.proxyOnlyTitle': '部分应用可能直接联网，当前模式不提供断线保护。',
   'banner.proxyOnlySummary': '哪些应用可能绕过代理？',
   'banner.goSettings': '前往设置',
+  'conflict.title': '网络接管冲突',
+  'corpVpn.detected': '检测到公司 VPN（{name}），内网 {count} 个网段、{suffixes} 已自动绕开',
+  'corpVpn.detectedNoSuffix': '检测到公司 VPN（{name}），内网 {count} 个网段已自动绕开',
+  'corpVpn.advancedToggle': '高级：手动补充内网网段与域名',
+  'corpVpn.extraCidrs': '补充内网网段',
+  'corpVpn.extraCidrsHint': '每行一个 CIDR，例如 10.88.0.0/16。自动检测未覆盖的内网网段可在此补充绕开。',
+  'corpVpn.extraDomains': '补充内网域名后缀',
+  'corpVpn.extraDomainsHint': '每行一个域名后缀，例如 oa.corp.com。匹配的域名将自动绕开代理。',
 
   // ── 首页 ──
   'home.exitLabel': '{city} · 出口',

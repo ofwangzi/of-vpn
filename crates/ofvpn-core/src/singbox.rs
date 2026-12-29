@@ -22,6 +22,7 @@
 
 use crate::cage;
 use crate::error::{Error, Result};
+use crate::netguard::{self, CorpVpnManualOverrides, DetectedCorpVpn};
 use crate::node::{Insecure, Node, NodeKind, Tls, Transport, VlessSecurity};
 use crate::rules::{self, Routing};
 use crate::secrets::Secret;
@@ -183,6 +184,10 @@ pub struct GenOptions {
     /// DNS packets are answered by sing-box (default). Off: they are routed through `proxy` as
     /// ordinary traffic — never `direct`, not even to a LAN resolver.
     pub dns_hijack: bool,
+    /// 自动检测到的分流模式企业 VPN 列表（生成排除路由与内网域名 DNS 转发）。
+    pub corp_vpns: Vec<DetectedCorpVpn>,
+    /// 用户手动补充的企业 VPN 绕过覆盖项（额外直连网段与内网域名）。
+    pub corp_vpn_manual: CorpVpnManualOverrides,
 }
 
 impl GenOptions {
@@ -222,6 +227,8 @@ impl GenOptions {
             fakeip: true,
             real_ip_domains: Vec::new(),
             dns_hijack: true,
+            corp_vpns: Vec::new(),
+            corp_vpn_manual: CorpVpnManualOverrides::default(),
         }
     }
 }
@@ -566,6 +573,15 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     } else {
         None
     };
+    let exclude_cidrs = collect_corp_exclude_cidrs(opts);
+    let direct_exclude_cidrs: Vec<&str> = exclude_cidrs
+        .iter()
+        .map(String::as_str)
+        .filter(|cidr| rules::check_direct_matcher("ip_cidr", cidr).is_none())
+        .collect();
+    let (corp_dns_servers, corp_dns_rules) = collect_corp_dns(opts);
+    let primary_outbound = final_out;
+
     // Cage rules come right after `sniff` and before everything else: a cage must not be
     // reachable by the DNS hijack rule, by private→direct, by user rules or by the CN split.
     let mut route_rules = vec![json!({ "action": "sniff" })];
@@ -581,12 +597,21 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         // being sent over a path the user switched off (a broken v6 route is the usual reason).
         route_rules.push(json!({ "ip_version": 6, "action": "reject" }));
     }
+    if !direct_exclude_cidrs.is_empty() {
+        // 企业 VPN 内网网段与公网网关端点直连，确保系统代理模式同样尊重企业 VPN 分流。
+        route_rules.push(json!({ "ip_cidr": direct_exclude_cidrs, "outbound": TAG_DIRECT }));
+    }
     route_rules.extend(opts.pre_rules.iter().cloned());
     // System rule: apps' own encrypted DNS (DoH / DoT to public resolvers, foreign or mainland)
     // always goes through the tunnel — before user rules and before the CN split, which would
     // otherwise send e.g. 223.5.5.5:443 direct.
     route_rules.push(json!({ "ip_cidr": rules::PUBLIC_DNS_NETS, "port": [443, 853], "outbound": TAG_PROXY }));
     route_rules.push(json!({ "domain_suffix": rules::PUBLIC_DOH_HOSTS, "outbound": TAG_PROXY }));
+    // WebRTC / STUN UDP 防泄漏：强制 STUN 协议与常见 ICE/TURN UDP 端口走主隧道出站，
+    // 排在国内直连规则之前，防止直连探测暴露真实公网 IP。
+    route_rules.push(json!({ "protocol": "stun", "outbound": primary_outbound }));
+    route_rules.push(json!({ "network": "udp", "port": [3478, 3479, 5349], "outbound": primary_outbound }));
+    route_rules.push(json!({ "network": "udp", "port_range": ["19302:19309"], "outbound": primary_outbound }));
     // User rules, then the switchable system rule 国内直连. Off = global mode; final never changes.
     route_rules.extend(rules::route_rules(&routing.rules, final_out, TAG_DIRECT, DNS_CN));
     // Curated categories sit after the user's own rules and before 国内直连, so a specific
@@ -626,6 +651,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         dns_rules.extend(split.scoped_dns_rules(&routing));
         dns_rules.extend([split_dns, private_names]);
     }
+    dns_rules.extend(corp_dns_rules);
     dns_rules.extend(user_dns);
     dns_rules.extend(rules::curated_dns_rules(&routing.rule_sets, fakeip_server, DNS_REMOTE, real_ip.as_ref()));
     if routing.cn_direct {
@@ -682,6 +708,9 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     if let Some(split) = &split {
         tun["route_address"] = json!(split.capture_routes(opts.ipv6));
     }
+    if !exclude_cidrs.is_empty() {
+        tun["route_exclude_address"] = json!(exclude_cidrs);
+    }
     let mut inbounds = Vec::new();
     if opts.tun {
         inbounds.push(tun);
@@ -708,6 +737,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     if let Some(server) = split.as_ref().and_then(SplitTunnelSettings::dns_transport) {
         dns_servers.push(server);
     }
+    dns_servers.extend(corp_dns_servers);
     if opts.fakeip {
         let mut fake = json!({ "type": "fakeip", "tag": DNS_FAKEIP, "inet4_range": "198.18.0.0/15" });
         if opts.ipv6 {
@@ -764,6 +794,123 @@ fn real_ip_matcher(domains: &[String]) -> Option<Value> {
         matcher["domain_suffix"] = json!(suffixes);
     }
     Some(matcher)
+}
+
+/// 收集并归一化企业 VPN 安全排除网段（来自自动检测的子网、网关端点 IP 与手动补充网段）。
+fn collect_corp_exclude_cidrs(opts: &GenOptions) -> Vec<String> {
+    let mut cidrs = BTreeSet::new();
+    let mut push_cidr = |raw: &str| {
+        let Some(normalized) = netguard::normalize_cidr(raw) else {
+            return;
+        };
+        if !netguard::is_safe_exclude_cidr(&normalized) {
+            return;
+        }
+        if !opts.ipv6 && normalized.contains(':') {
+            return;
+        }
+        cidrs.insert(normalized);
+    };
+
+    for vpn in &opts.corp_vpns {
+        for subnet in &vpn.subnets {
+            push_cidr(subnet);
+        }
+        for ep in &vpn.endpoint_ips {
+            let trimmed = ep.trim();
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                let host_cidr = if ip.is_ipv4() { format!("{ip}/32") } else { format!("{ip}/128") };
+                push_cidr(&host_cidr);
+            } else {
+                push_cidr(trimmed);
+            }
+        }
+    }
+    for extra in &opts.corp_vpn_manual.extra_cidrs {
+        push_cidr(extra);
+    }
+    cidrs.into_iter().collect()
+}
+
+/// 归一化并校验企业 VPN 内网域名后缀，过滤空项、保留局域网裸后缀、IP、通用 TLD 与公共 DoH 域名。
+fn normalize_corp_dns_suffix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_star = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    let normalized = without_star.trim_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || PRIVATE_DNS_SUFFIXES.contains(&normalized.as_str())
+        || normalized.parse::<IpAddr>().is_ok()
+        || rules::check_direct_matcher("domain_suffix", &normalized).is_some()
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// 为检测到的分流企业 VPN 生成内网 UDP DNS 服务器及对应的域名后缀路由规则。
+fn collect_corp_dns(opts: &GenOptions) -> (Vec<Value>, Vec<Value>) {
+    let extra_domains: Vec<String> = opts
+        .corp_vpn_manual
+        .extra_domains
+        .iter()
+        .filter_map(|d| normalize_corp_dns_suffix(d))
+        .collect();
+
+    let mut servers = Vec::new();
+    let mut dns_rules = Vec::new();
+    let mut attached_extra = false;
+
+    for vpn in &opts.corp_vpns {
+        let Some(dns_ip) = vpn.dns_servers.iter().find_map(|raw| {
+            let ip = raw.trim().parse::<IpAddr>().ok()?;
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                return None;
+            }
+            if !opts.ipv6 && ip.is_ipv6() {
+                return None;
+            }
+            Some(ip.to_string())
+        }) else {
+            continue;
+        };
+
+        let mut seen = HashSet::new();
+        let mut suffixes = Vec::new();
+        for raw in &vpn.dns_suffixes {
+            if let Some(s) = normalize_corp_dns_suffix(raw) {
+                if seen.insert(s.clone()) {
+                    suffixes.push(s);
+                }
+            }
+        }
+        if !attached_extra {
+            attached_extra = true;
+            for s in &extra_domains {
+                if seen.insert(s.clone()) {
+                    suffixes.push(s.clone());
+                }
+            }
+        }
+        if suffixes.is_empty() {
+            continue;
+        }
+
+        let tag = format!("dns-corp-{}", servers.len());
+        servers.push(json!({
+            "type": "udp",
+            "tag": tag,
+            "server": dns_ip,
+            "server_port": 53,
+            "detour": TAG_DIRECT,
+        }));
+        dns_rules.push(json!({
+            "domain_suffix": suffixes,
+            "action": "route",
+            "server": tag,
+        }));
+    }
+
+    (servers, dns_rules)
 }
 
 /// 将 DoH 预设 IP 或自定义 `https://...` URL 填充为 sing-box 1.14.4 支持的
@@ -1969,5 +2116,168 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn corp_vpn_generates_route_exclude_dns_and_direct_route() {
+        let mut opts = options();
+        opts.corp_vpns = vec![DetectedCorpVpn {
+            name: "GlobalProtect".into(),
+            interface: "Ethernet 2".into(),
+            subnets: vec!["10.50.1.99/16".into(), "fd00:50::1/48".into()],
+            dns_servers: vec!["127.0.0.1".into(), "10.50.0.53".into(), "fd00:50::53".into()],
+            dns_suffixes: vec!["corp.example".into()],
+            endpoint_ips: vec!["203.0.113.10".into()],
+        }];
+        opts.corp_vpn_manual = CorpVpnManualOverrides {
+            extra_cidrs: vec!["192.168.88.5/24".into()],
+            extra_domains: vec!["*.Internal.Corp.Example.".into()],
+        };
+
+        let config = generate(&[node("demo-node")], &opts).unwrap().config;
+        assert_references(&config);
+        assert!(crate::killswitch::audit(&config).is_empty(), "{:?}", crate::killswitch::audit(&config));
+
+        let tun = config["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
+        assert_eq!(
+            tun["route_exclude_address"],
+            json!(["10.50.0.0/16", "192.168.88.0/24", "203.0.113.10/32", "fd00:50::/48"])
+        );
+
+        let dns_servers = config["dns"]["servers"].as_array().unwrap();
+        assert!(dns_servers.contains(&json!({
+            "type": "udp",
+            "tag": "dns-corp-0",
+            "server": "10.50.0.53",
+            "server_port": 53,
+            "detour": TAG_DIRECT,
+        })));
+
+        let dns_rules = config["dns"]["rules"].as_array().unwrap();
+        let ptr_pos = dns_rules.iter().position(|r| r["query_type"] == json!(["PTR"])).unwrap();
+        let corp_dns_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": ["corp.example", "internal.corp.example"],
+                    "action": "route",
+                    "server": "dns-corp-0",
+                })
+            })
+            .unwrap();
+        let cn_dns_pos = dns_rules.iter().position(|r| r["rule_set"] == json!(["geosite-cn"])).unwrap();
+        assert!(ptr_pos < corp_dns_pos && corp_dns_pos < cn_dns_pos);
+
+        let routes = config["route"]["rules"].as_array().unwrap();
+        let priv_pos = routes.iter().position(|r| r["ip_is_private"] == true).unwrap();
+        let corp_route_pos = routes
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "ip_cidr": ["10.50.0.0/16", "192.168.88.0/24", "203.0.113.10/32", "fd00:50::/48"],
+                    "outbound": TAG_DIRECT,
+                })
+            })
+            .unwrap();
+        let stun_pos = routes.iter().position(|r| r["protocol"] == "stun").unwrap();
+        let cn_route_pos = routes.iter().position(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"])).unwrap();
+        assert!(priv_pos < corp_route_pos && corp_route_pos < stun_pos && stun_pos < cn_route_pos);
+
+        // 关闭 IPv6 时，自动过滤 IPv6 CIDR 与 IPv6 DNS 服务器
+        opts.ipv6 = false;
+        opts.corp_vpns[0].dns_servers = vec!["fd00:50::53".into()];
+        let config_v4 = generate(&[node("demo-node")], &opts).unwrap().config;
+        assert_references(&config_v4);
+        assert!(crate::killswitch::audit(&config_v4).is_empty(), "{:?}", crate::killswitch::audit(&config_v4));
+        let tun_v4 = config_v4["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
+        assert_eq!(tun_v4["route_exclude_address"], json!(["10.50.0.0/16", "192.168.88.0/24", "203.0.113.10/32"]));
+        assert!(config_v4["dns"]["servers"].as_array().unwrap().iter().all(|s| s["tag"] != "dns-corp-0"));
+    }
+
+    #[test]
+    fn corp_vpn_ignores_unsafe_exclude_cidrs() {
+        let mut opts = options();
+        opts.corp_vpns = vec![DetectedCorpVpn {
+            name: "BadVPN".into(),
+            interface: "Ethernet 3".into(),
+            subnets: vec![
+                "0.0.0.0/0".into(),
+                "0.0.0.0/1".into(),
+                "128.0.0.0/1".into(),
+                "::/0".into(),
+                "127.0.0.0/8".into(),
+                "::1/128".into(),
+                "172.19.0.0/30".into(),
+                "fdfe:dcba:9876::/126".into(),
+                "not-a-cidr".into(),
+            ],
+            dns_servers: Vec::new(),
+            dns_suffixes: Vec::new(),
+            endpoint_ips: vec!["127.0.0.1".into()],
+        }];
+        opts.corp_vpn_manual.extra_cidrs = vec!["0.0.0.0/0".into(), "127.0.0.1/32".into()];
+
+        let config = generate(&[node("demo-node")], &opts).unwrap().config;
+        assert!(crate::killswitch::audit(&config).is_empty());
+        let tun = config["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
+        assert!(tun.get("route_exclude_address").is_none());
+        assert!(config["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| !(r["outbound"] == TAG_DIRECT && r.get("ip_cidr").is_some())));
+
+        // 混入安全网段时，仅保留安全项
+        opts.corp_vpn_manual.extra_cidrs.push("10.66.0.0/16".into());
+        let config2 = generate(&[node("demo-node")], &opts).unwrap().config;
+        assert!(crate::killswitch::audit(&config2).is_empty());
+        let tun2 = config2["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
+        assert_eq!(tun2["route_exclude_address"], json!(["10.66.0.0/16"]));
+    }
+
+    #[test]
+    fn stun_udp_rules_precede_geosite_cn_direct_and_follow_primary_outbound() {
+        let opts = options();
+        let config = generate(&[node("demo-node")], &opts).unwrap().config;
+        assert_references(&config);
+        assert!(crate::killswitch::audit(&config).is_empty());
+        let routes = config["route"]["rules"].as_array().unwrap();
+        let doh_pos = routes.iter().position(|r| r["domain_suffix"] == json!(rules::PUBLIC_DOH_HOSTS)).unwrap();
+        let stun_proto = routes.iter().position(|r| r == &json!({ "protocol": "stun", "outbound": TAG_PROXY })).unwrap();
+        let stun_ports = routes
+            .iter()
+            .position(|r| r == &json!({ "network": "udp", "port": [3478, 3479, 5349], "outbound": TAG_PROXY }))
+            .unwrap();
+        let stun_range = routes
+            .iter()
+            .position(|r| r == &json!({ "network": "udp", "port_range": ["19302:19309"], "outbound": TAG_PROXY }))
+            .unwrap();
+        let cn_direct = routes.iter().position(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"])).unwrap();
+        assert!(doh_pos < stun_proto && stun_proto < stun_ports && stun_ports < stun_range && stun_range < cn_direct);
+
+        // 启用固定出口时，STUN 规则跟随 route.final（isp-exit）
+        let mut isp_opts = options();
+        isp_opts.isp_exit = Some(IspExit {
+            enabled: true,
+            protocol: "socks".into(),
+            server: "203.0.113.9".into(),
+            port: 1080,
+            ..IspExit::default()
+        });
+        let isp_cfg = generate(&[node("demo-node")], &isp_opts).unwrap().config;
+        assert_references(&isp_cfg);
+        assert!(crate::killswitch::audit(&isp_cfg).is_empty());
+        let isp_routes = isp_cfg["route"]["rules"].as_array().unwrap();
+        let isp_stun = isp_routes.iter().position(|r| r == &json!({ "protocol": "stun", "outbound": TAG_ISP })).unwrap();
+        let isp_ports = isp_routes
+            .iter()
+            .position(|r| r == &json!({ "network": "udp", "port": [3478, 3479, 5349], "outbound": TAG_ISP }))
+            .unwrap();
+        let isp_range = isp_routes
+            .iter()
+            .position(|r| r == &json!({ "network": "udp", "port_range": ["19302:19309"], "outbound": TAG_ISP }))
+            .unwrap();
+        let isp_cn = isp_routes.iter().position(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"])).unwrap();
+        assert!(isp_stun < isp_ports && isp_ports < isp_range && isp_range < isp_cn);
     }
 }

@@ -5,7 +5,8 @@ import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
 import { proxyOnlyShort } from '../screens/trafficModel';
-import { trConnStage } from '../i18n';
+import type { DetectedCorpVpn } from '../backend';
+import { trConnStage, type DictKey, type Locale } from '../i18n';
 import { fmtElapsed, useApp } from '../store';
 import { useRef, type ReactElement, type ReactNode } from 'react';
 import { IWarn } from './icons';
@@ -141,6 +142,68 @@ export function ConfirmHost() {
       </>}>
       <p className={`text-[length:var(--fs-body)] leading-relaxed text-[var(--text)] ${ask.danger ? 'rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] px-[var(--sp-3)] py-[var(--sp-2)]' : ''}`}>{ask.message}</p>
     </Dialog>
+  );
+}
+
+/** 格式化单个已检测分流企业 VPN 的状态摘要文案。 */
+export function formatCorpVpnSummary(
+  vpn: DetectedCorpVpn,
+  tr: (key: DictKey, vars?: Record<string, string | number>) => string,
+  locale: Locale,
+): string {
+  const suffixes = vpn.dnsSuffixes.filter(Boolean);
+  if (suffixes.length > 0) {
+    return tr('corpVpn.detected', {
+      name: vpn.name,
+      count: vpn.subnets.length,
+      suffixes: suffixes.join(locale === 'zh-CN' ? '、' : ', '),
+    });
+  }
+  return tr('corpVpn.detectedNoSuffix', {
+    name: vpn.name,
+    count: vpn.subnets.length,
+  });
+}
+
+/** 网络接管冲突告警横幅：当检测到其他代理或全隧道企业 VPN 抢占网络时显示。 */
+export function ConflictBanner({ compact = false }: { compact?: boolean }) {
+  const { conflict, tr } = useApp();
+  if (!conflict) return null;
+  return (
+    <div
+      data-testid="conflict-banner"
+      role="alert"
+      className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`}
+    >
+      <span className="mt-[2px] shrink-0"><IWarn /></span>
+      <div className="min-w-0 flex-1 break-words leading-snug" data-selectable>
+        <div className="font-semibold">{tr('conflict.title')}</div>
+        <div className="mt-0.5 text-[length:var(--fs-caption)] text-[var(--text)] opacity-90">{conflict.message}</div>
+      </div>
+    </div>
+  );
+}
+
+/** 自动检测到的分流企业 VPN 状态摘要条。 */
+export function CorpVpnStatusLine({ compact = false }: { compact?: boolean }) {
+  const { corpVpns, locale, tr } = useApp();
+  if (!corpVpns.length) return null;
+  return (
+    <div
+      data-testid="corp-vpn-status"
+      className={`flex shrink-0 items-start gap-2 rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--info)_28%,transparent)] bg-[var(--info-bg)] text-[var(--text)] ${compact ? 'px-2.5 py-1.5 text-[length:var(--fs-caption)]' : 'px-3 py-2 text-[length:var(--fs-caption)]'}`}
+    >
+      <span
+        aria-hidden="true"
+        className="mt-[5px] size-[6px] shrink-0 rounded-full"
+        style={{ background: 'var(--info)' }}
+      />
+      <div className="min-w-0 flex-1 space-y-0.5 break-words leading-snug" data-selectable>
+        {corpVpns.map(vpn => (
+          <div key={`${vpn.name}:${vpn.interface}`}>{formatCorpVpnSummary(vpn, tr, locale)}</div>
+        ))}
+      </div>
+    </div>
   );
 }
 

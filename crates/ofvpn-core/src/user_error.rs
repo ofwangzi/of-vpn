@@ -279,7 +279,25 @@ fn classify_kind(raw: &str, kind: Kind) -> UserError {
         return UserError { code: LINES_SKIPPED, msg: s.to_string(), detail: s.to_string() };
     }
     let code = pick_code(&l, kind);
+    if code == "CONFLICT_TUN_ADAPTER" {
+        if let Some(msg) = extract_friendly_conflict_msg(s, &l, "conflict: tun:") {
+            return UserError { code, msg: msg.to_string(), detail: s.to_string() };
+        }
+    } else if code == "CONFLICT_EXTERNAL_PROXY" {
+        if let Some(msg) = extract_friendly_conflict_msg(s, &l, "conflict: sysproxy:") {
+            return UserError { code, msg: msg.to_string(), detail: s.to_string() };
+        }
+    }
     UserError::from_code(code, s.to_string())
+}
+
+/// 若 `conflict: tun:` / `conflict: sysproxy:` 之后已包含面向用户的中文冲突提示（含“正在接管”），
+/// 直接保留该精确句子作为展示文案，便于用户看到具体冲突的程序或网卡名称。
+fn extract_friendly_conflict_msg<'a>(raw_trimmed: &'a str, lower: &str, prefix: &str) -> Option<&'a str> {
+    let idx = lower.find(prefix)?;
+    // `to_ascii_lowercase` 仅转换单字节 ASCII，字节偏移与原串完全对齐。
+    let payload = raw_trimmed[idx + prefix.len()..].trim();
+    payload.contains("正在接管").then_some(payload)
 }
 
 fn pick_code(l: &str, kind: Kind) -> &'static str {
@@ -664,5 +682,29 @@ mod tests {
             classify_core("conflict: sysproxy: dead loopback proxy (127.0.0.1:7890)").code,
             "CONFLICT_EXTERNAL_PROXY"
         );
+    }
+
+    #[test]
+    fn preserves_friendly_conflict_messages() {
+        let tun = classify_core("conflict: tun: Clash Verge 正在接管网络，请先关闭");
+        assert_eq!(tun.code, "CONFLICT_TUN_ADAPTER");
+        assert_eq!(tun.msg, "Clash Verge 正在接管网络，请先关闭");
+
+        let corp = classify_core("conflict: tun: 公司 VPN（GlobalProtect）正在接管全部流量，请先断开它");
+        assert_eq!(corp.code, "CONFLICT_TUN_ADAPTER");
+        assert_eq!(corp.msg, "公司 VPN（GlobalProtect）正在接管全部流量，请先断开它");
+
+        let sysproxy = classify_core("conflict: sysproxy: Clash（127.0.0.1:7890）正在接管系统代理，请先关闭");
+        assert_eq!(sysproxy.code, "CONFLICT_EXTERNAL_PROXY");
+        assert_eq!(sysproxy.msg, "Clash（127.0.0.1:7890）正在接管系统代理，请先关闭");
+
+        // 非用户友好中文提示仍回退到默认文案
+        let fallback_tun = classify_core("conflict: tun: Mihomo");
+        assert_eq!(fallback_tun.code, "CONFLICT_TUN_ADAPTER");
+        assert_eq!(fallback_tun.msg, msg("CONFLICT_TUN_ADAPTER"));
+
+        let fallback_sysproxy = classify_core("conflict: sysproxy: dead loopback proxy (127.0.0.1:7890)");
+        assert_eq!(fallback_sysproxy.code, "CONFLICT_EXTERNAL_PROXY");
+        assert_eq!(fallback_sysproxy.msg, msg("CONFLICT_EXTERNAL_PROXY"));
     }
 }

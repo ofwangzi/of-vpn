@@ -98,6 +98,9 @@ pub struct TrafficSettings {
     pub split_tunnel: Option<crate::split_tunnel::SplitTunnelSettings>,
     /// Let existing connections finish on their previous outbound after a primary line switch.
     pub preserve_connections: bool,
+    /// 用户手动补充的企业 VPN 绕过覆盖项（额外直连网段与内网域名）。
+    #[serde(default)]
+    pub corp_vpn_manual: crate::netguard::CorpVpnManualOverrides,
 }
 
 impl Default for TrafficSettings {
@@ -109,6 +112,7 @@ impl Default for TrafficSettings {
             ipv6: true,
             split_tunnel: None,
             preserve_connections: false,
+            corp_vpn_manual: crate::netguard::CorpVpnManualOverrides::default(),
         }
     }
 }

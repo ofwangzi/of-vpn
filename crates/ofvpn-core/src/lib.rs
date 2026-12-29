@@ -14,6 +14,7 @@
 //! * [`cage`] — strict exit cage: a loopback proxy pinned to exactly one egress.
 //! * [`intel`] — built-in read-only traffic intelligence & unknown-host discovery for cages.
 //! * [`killswitch`] — kill-switch policy description (TUN strict_route + firewall plan).
+//! * [`netguard`] — OS-independent network conflict detection and split-tunnel corporate VPN analysis.
 //! * [`traffic`] — takeover mode (TUN / system proxy / both) and the DNS presets (P0-2).
 //!
 //! Secrets (subscription URL/token, upload key, clash secret) are wrapped in [`secrets::Secret`],
@@ -30,6 +31,7 @@ pub mod ipc;
 pub mod ipinfo;
 pub mod killswitch;
 pub mod links;
+pub mod netguard;
 pub mod node;
 pub mod ofvpn_format;
 pub mod rules;

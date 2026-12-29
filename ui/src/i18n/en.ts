@@ -166,6 +166,14 @@ export const en: Record<DictKey, string> = {
   'banner.proxyOnlyTitle': 'Some apps may connect directly; kill switch is unavailable in this mode.',
   'banner.proxyOnlySummary': 'Which apps may bypass the proxy?',
   'banner.goSettings': 'Settings',
+  'conflict.title': 'Network takeover conflict',
+  'corpVpn.detected': 'Corporate VPN detected ({name}): {count} subnets and {suffixes} bypassed automatically',
+  'corpVpn.detectedNoSuffix': 'Corporate VPN detected ({name}): {count} subnets bypassed automatically',
+  'corpVpn.advancedToggle': 'Advanced: manually add internal subnets & domains',
+  'corpVpn.extraCidrs': 'Additional internal subnets',
+  'corpVpn.extraCidrsHint': 'One CIDR per line, e.g. 10.88.0.0/16. Add internal ranges not covered by auto-detection.',
+  'corpVpn.extraDomains': 'Additional internal domain suffixes',
+  'corpVpn.extraDomainsHint': 'One domain suffix per line, e.g. oa.corp.com. Matching domains bypass the tunnel.',
 
   // ── Home ──
   'home.exitLabel': '{city} · Exit',
