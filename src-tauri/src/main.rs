@@ -10,6 +10,7 @@ mod chrome;
 mod instance;
 mod placement;
 mod schedule;
+mod tray_menu;
 
 use placement::{Display, Rect};
 
@@ -21,7 +22,7 @@ use ofvpn_core::user_error::{self, UserError};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
 
@@ -30,6 +31,11 @@ struct Sink(AppHandle);
 impl EventSink for Sink {
     fn state(&self, s: &AppState) {
         let _ = self.0.emit("state", s);
+        // Keep the tray quick switches in step with changes made from the UI or elsewhere.
+        let app = self.0.clone();
+        let snap = tray_menu::TraySnapshot::from_state(s);
+        let lang = s.settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
+        let _ = self.0.run_on_main_thread(move || sync_tray_menu(&app, &snap, &lang));
     }
     fn toast(&self, t: &ToastMsg) {
         let _ = self.0.emit("toast", t);
@@ -268,8 +274,15 @@ async fn test_nodes(c: State<'_, Ctl>, id: Option<String>) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.test_nodes(id)).await.map_err(task_err)?
 }
 struct TrayMenuItems {
+    toggle: MenuItem<tauri::Wry>,
+    takeover: Submenu<tauri::Wry>,
+    modes: [CheckMenuItem<tauri::Wry>; 3],
+    routing: Submenu<tauri::Wry>,
+    routes: [CheckMenuItem<tauri::Wry>; 2],
     open: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
+    /// Last applied model, to skip redundant native updates on frequent state events.
+    applied: std::sync::Mutex<Option<(tray_menu::TrayMenuModel, &'static str)>>,
 }
 
 /// 根据设置值与系统默认区域解析托盘右键菜单语言（"zh-CN" | "en"）。
@@ -309,19 +322,115 @@ fn detect_system_lang() -> &'static str {
     "zh-CN"
 }
 
-fn tray_labels(lang: &str) -> (&'static str, &'static str) {
-    match resolve_tray_lang(lang) {
-        "en" => ("Open ofVPN", "Quit (Disconnect)"),
-        _ => ("打开 ofVPN", "退出（断开连接）"),
+fn apply_tray_language(app: &AppHandle, lang: &str) {
+    if let Some(c) = app.try_state::<Ctl>() {
+        let snap = tray_menu::TraySnapshot::from_state(&c.state());
+        sync_tray_menu(app, &snap, lang);
     }
 }
 
-fn apply_tray_language(app: &AppHandle, lang: &str) {
-    if let Some(items) = app.try_state::<TrayMenuItems>() {
-        let (open_lbl, quit_lbl) = tray_labels(lang);
-        let _ = items.open.set_text(open_lbl);
-        let _ = items.quit.set_text(quit_lbl);
+/// Applies the menu model for `snap` to the native tray menu (labels, enabled, checked).
+fn sync_tray_menu(app: &AppHandle, snap: &tray_menu::TraySnapshot, lang: &str) {
+    let Some(items) = app.try_state::<TrayMenuItems>() else { return };
+    let lang = resolve_tray_lang(lang);
+    let m = tray_menu::model(snap, lang);
+    let mut applied = items.applied.lock().unwrap_or_else(|p| p.into_inner());
+    if applied.as_ref() == Some(&(m.clone(), lang)) {
+        return;
     }
+    let _ = items.toggle.set_text(m.toggle.label);
+    let _ = items.toggle.set_enabled(m.toggle.enabled);
+    let _ = items.takeover.set_text(m.takeover_label);
+    let _ = items.takeover.set_enabled(m.takeover_enabled);
+    for (item, want) in items.modes.iter().zip(&m.modes) {
+        let _ = item.set_text(want.label);
+        let _ = item.set_enabled(want.enabled);
+        let _ = item.set_checked(want.checked.unwrap_or(false));
+    }
+    let _ = items.routing.set_text(m.routing_label);
+    let _ = items.routing.set_enabled(m.routing_enabled);
+    for (item, want) in items.routes.iter().zip(&m.routes) {
+        let _ = item.set_text(want.label);
+        let _ = item.set_enabled(want.enabled);
+        let _ = item.set_checked(want.checked.unwrap_or(false));
+    }
+    let _ = items.open.set_text(m.open.label);
+    let _ = items.quit.set_text(m.quit.label);
+    *applied = Some((m, lang));
+}
+
+/// Re-reads the controller state and refreshes the tray menu (after a tray action).
+fn refresh_tray_menu(app: &AppHandle) {
+    let Some(c) = app.try_state::<Ctl>() else { return };
+    let st = c.state();
+    let lang = st.settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
+    let snap = tray_menu::TraySnapshot::from_state(&st);
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || sync_tray_menu(&app2, &snap, &lang));
+}
+
+/// Surfaces a failed tray action through the same toast event the UI listens to, and brings
+/// the main window up so the (persistent) error toast is actually visible from the tray.
+fn tray_error(app: &AppHandle, e: &UserError) {
+    log::warn!("tray action {}: {}", e.code, e.detail);
+    let _ = app.emit("toast", ToastMsg { title: e.msg.clone(), description: None, tone: "bad".into() });
+    if let Err(err) = show_main(app) {
+        log::warn!("could not show main window: {err}");
+    }
+}
+
+fn handle_tray_menu(app: &AppHandle, id: &str) {
+    let Some(c) = app.try_state::<Ctl>() else { return };
+    let ctl = c.inner().clone();
+    let st = ctl.state();
+    let Some(action) = tray_menu::action_for(id, &st.conn) else { return };
+    match action {
+        tray_menu::Action::Open => {
+            if let Err(e) = show_main(app) {
+                log::warn!("could not show main window: {e}");
+            }
+            return;
+        }
+        tray_menu::Action::Quit => {
+            request_quit(app);
+            return;
+        }
+        _ => {}
+    }
+    let snap = tray_menu::TraySnapshot::from_state(&st);
+    let patch = match action {
+        tray_menu::Action::SetMode(mode) => tray_menu::mode_patch(&snap, mode),
+        tray_menu::Action::SetCnDirect(on) => tray_menu::cn_direct_patch(&snap, on),
+        _ => None,
+    };
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = tauri::async_runtime::spawn_blocking(move || -> R<()> {
+            match action {
+                // Same controller calls as the `connect` / `disconnect` / `set_settings` commands.
+                tray_menu::Action::Connect => ctl.connect(),
+                tray_menu::Action::Disconnect => ctl.disconnect(),
+                tray_menu::Action::SetMode(_) | tray_menu::Action::SetCnDirect(_) => {
+                    if let Some(patch) = patch {
+                        ctl.set_settings(&patch)?;
+                    }
+                }
+                tray_menu::Action::Open | tray_menu::Action::Quit => {}
+            }
+            Ok(())
+        })
+        .await
+        .map_err(task_err)
+        .and_then(|r| r);
+        if let Err(e) = result {
+            tray_error(&handle, &e);
+        }
+        // Windows toggles check marks natively on click; restore the state-derived checks.
+        if let Some(items) = handle.try_state::<TrayMenuItems>() {
+            items.applied.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
+        refresh_tray_menu(&handle);
+    });
 }
 
 #[tauri::command]
@@ -863,25 +972,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             chrome::install(&handle, &theme, &style);
 
             let lang = st.get("language").and_then(Value::as_str).unwrap_or("system");
-            let (open_lbl, quit_lbl) = tray_labels(lang);
-            let open = MenuItem::with_id(app, "open", open_lbl, true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
-            app.manage(TrayMenuItems { open: open.clone(), quit: quit.clone() });
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let initial = tray_menu::model(
+                &tray_menu::TraySnapshot::from_state(&app.state::<Ctl>().state()),
+                resolve_tray_lang(lang),
+            );
+            let toggle = MenuItem::with_id(app, tray_menu::ID_TOGGLE, initial.toggle.label, initial.toggle.enabled, None::<&str>)?;
+            let mut modes = Vec::new();
+            for it in &initial.modes {
+                modes.push(CheckMenuItem::with_id(app, it.id, it.label, it.enabled, it.checked.unwrap_or(false), None::<&str>)?);
+            }
+            let modes: [CheckMenuItem<tauri::Wry>; 3] = modes.try_into().map_err(|_| "tray mode items")?;
+            let takeover = Submenu::with_id(app, tray_menu::ID_TAKEOVER, initial.takeover_label, true)?;
+            for it in &modes {
+                takeover.append(it)?;
+            }
+            let mut routes = Vec::new();
+            for it in &initial.routes {
+                routes.push(CheckMenuItem::with_id(app, it.id, it.label, it.enabled, it.checked.unwrap_or(false), None::<&str>)?);
+            }
+            let routes: [CheckMenuItem<tauri::Wry>; 2] = routes.try_into().map_err(|_| "tray routing items")?;
+            let routing = Submenu::with_id(app, tray_menu::ID_ROUTING, initial.routing_label, true)?;
+            for it in &routes {
+                routing.append(it)?;
+            }
+            let open = MenuItem::with_id(app, "open", initial.open.label, true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", initial.quit.label, true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            app.manage(TrayMenuItems {
+                toggle: toggle.clone(),
+                takeover: takeover.clone(),
+                modes: modes.clone(),
+                routing: routing.clone(),
+                routes: routes.clone(),
+                open: open.clone(),
+                quit: quit.clone(),
+                applied: std::sync::Mutex::new(Some((initial, resolve_tray_lang(lang)))),
+            });
+            let menu = Menu::with_items(app, &[&toggle, &sep1, &takeover, &routing, &sep2, &open, &quit])?;
             TrayIconBuilder::with_id("ofvpn")
                 .icon(app.default_window_icon().cloned().ok_or("no icon")?)
                 .tooltip("ofVPN")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, e| match e.id.as_ref() {
-                    "open" => {
-                        if let Err(e) = show_main(app) {
-                            log::warn!("could not show main window: {e}");
-                        }
-                    }
-                    "quit" => request_quit(app),
-                    _ => {}
-                })
+                .on_menu_event(|app, e| handle_tray_menu(app, e.id.as_ref()))
                 .on_tray_icon_event(|tray, e| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,
