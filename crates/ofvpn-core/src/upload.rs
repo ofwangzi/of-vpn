@@ -106,7 +106,12 @@ mod tests {
         let key = Secret::new("00".repeat(32));
         let body = br#"{"ips":["104.16.1.1"]}"#;
         let sig = sign(&key, 1_700_000_000, &"0".repeat(32), body).unwrap();
-        assert_eq!(sig, include_str!("../tests/fixtures/sig_vector.txt").trim());
+        // Independent expected signature bytes, computed with Python.
+        let expected: [u8; 32] = [
+            206, 23, 195, 209, 112, 169, 252, 83, 165, 254, 28, 104, 42, 90, 245, 220, 75, 166, 253, 156, 249, 215,
+            167, 102, 120, 230, 201, 69, 105, 234, 196, 195,
+        ];
+        assert_eq!(sig, hex::encode(expected));
     }
 
     #[test]

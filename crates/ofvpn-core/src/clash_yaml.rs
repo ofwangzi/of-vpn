@@ -746,16 +746,19 @@ proxy-groups:
         crate::rules::validate(&crate::rules::Routing { groups: r.groups, ..Default::default() }).unwrap();
     }
 
-    const Y: &str = r#"
+    #[allow(non_snake_case)]
+    fn Y() -> &'static str {
+        crate::test_fixtures::fx(
+            r#"
 mixed-port: 7890
 dns: { enable: true, nameserver: [8.8.8.8] }
 proxies:
-  - { name: "R 美国", type: vless, server: 203.0.113.40, port: 443, uuid: 11111111-2222-4333-8444-555555555555, network: tcp, tls: true, flow: xtls-rprx-vision, servername: www.example.com, client-fingerprint: chrome, reality-opts: { public-key: KwCWMwCr2rwe2u9xZYhI_0jmfLegjD45pwJ-Zg0PgwA, short-id: 0123abcd } }
+  - { name: "R 美国", type: vless, server: 203.0.113.40, port: 443, uuid: [[fake:uuid]], network: tcp, tls: true, flow: xtls-rprx-vision, servername: www.example.com, client-fingerprint: chrome, reality-opts: { public-key: [[fake:reality]], short-id: 0123abcd } }
   - name: WS
     type: vmess
     server: vm.example.com
     port: 443
-    uuid: 11111111-2222-4333-8444-555555555555
+    uuid: [[fake:uuid]]
     alterId: 0
     cipher: auto
     tls: true
@@ -766,11 +769,13 @@ proxies:
   - { name: SS, type: ss, server: 203.0.113.41, port: 8388, cipher: aes-128-gcm, password: fakepw }
   - { name: SSR, type: ssr, server: 203.0.113.42, port: 1, cipher: none, password: x }
   - { name: OB, type: ss, server: 203.0.113.43, port: 1, cipher: aes-128-gcm, password: x, plugin: obfs }
-  - { name: H, type: hysteria2, server: 203.0.113.44, port: 443, password: fakepw, sni: h.example.com, fingerprint: "eda0fae9136d58b0f0e6ea1cd87973010a5b42b846b7c30d10ff97c212495d45" }
-  - { name: TU, type: tuic, server: 203.0.113.45, port: 443, uuid: 11111111-2222-4333-8444-555555555555, password: fakepw, alpn: [h3], congestion-controller: bbr }
+  - { name: H, type: hysteria2, server: 203.0.113.44, port: 443, password: fakepw, sni: h.example.com, fingerprint: "[[fake:cert-hex]]" }
+  - { name: TU, type: tuic, server: 203.0.113.45, port: 443, uuid: [[fake:uuid]], password: fakepw, alpn: [h3], congestion-controller: bbr }
 rules:
   - MATCH,DIRECT
-"#;
+"#,
+        )
+    }
 
     #[test]
     fn quoted_passwords_keep_spaces_but_blank_passwords_are_skipped() {
@@ -800,8 +805,8 @@ rules:
 
     #[test]
     fn parses_and_ignores_rest() {
-        assert!(looks_like_clash(Y));
-        let r = parse(Y).unwrap();
+        assert!(looks_like_clash(Y()));
+        let r = parse(Y()).unwrap();
         assert_eq!(r.nodes.len(), 6, "{:?}", r.warnings);
         assert_eq!(r.warnings.len(), 2);
         assert_eq!(r.skipped, vec!["SSR", "SS"]);
@@ -809,7 +814,7 @@ rules:
         assert_eq!(r.nodes[0].group(), "REALITY");
         assert!(r.nodes[2].is_insecure());
         assert!(
-            matches!(&r.nodes[4].kind, NodeKind::Hysteria2 { certificate_sha256: Some(c), .. } if c == "7aD66RNtWLDw5uoc2HlzAQpbQrhGt8MNEP+XwhJJXUU=")
+            matches!(&r.nodes[4].kind, NodeKind::Hysteria2 { certificate_sha256: Some(c), .. } if c == crate::test_fixtures::fx("[[fake:cert-b64]]"))
         );
         // nothing from rules/dns leaks into nodes
         assert!(r.nodes.iter().all(|n| n.name != "MATCH"));
@@ -824,7 +829,7 @@ rules:
 
     #[test]
     fn vmess_with_uppercase_ws_and_sni_fallback() {
-        let y = "proxies:\n  - { name: VM2, type: vmess, server: 203.0.113.49, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, sni: sni.example.com, network: WS, ws-opts: { path: /ws } }\n";
+        let y = crate::test_fixtures::fx("proxies:\n  - { name: VM2, type: vmess, server: 203.0.113.49, port: 443, uuid: [[fake:uuid]], tls: true, sni: sni.example.com, network: WS, ws-opts: { path: /ws } }\n");
         let r = parse(y).unwrap();
         assert_eq!(r.nodes.len(), 1);
         match &r.nodes[0].kind {
@@ -854,7 +859,7 @@ rules:
 
     #[test]
     fn handles_null_fields_case_folding_short_id_overflow_and_pinned_hy2() {
-        let body = "\u{feff}proxies:\n  - { name: vm-upper, type: vmess, server: test-host, port: 443, uuid: 11111111-2222-4333-8444-555555555555, cipher: AUTO, plugin: null, network: ws, ws-opts: { path: /ws, max-early-data: 4294967296 } }\n  - { name: vl-null-reality, type: vless, server: test-host, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, reality-opts: null, plugin: '' }\n  - { name: vl-bad-sid, type: vless, server: test-host, port: 443, uuid: 11111111-2222-4333-8444-555555555555, servername: sni.test, reality-opts: { public-key: demo-pbk, short-id: not-hex-zz } }\n  - { name: hy-pinned, type: hysteria2, server: test-host, port: 443, password: demo-pw, servername: hy.test, obfs: none, skip-cert-verify: true, fingerprint: 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' }\n";
+        let body = crate::test_fixtures::fx("\u{feff}proxies:\n  - { name: vm-upper, type: vmess, server: test-host, port: 443, uuid: [[fake:uuid]], cipher: AUTO, plugin: null, network: ws, ws-opts: { path: /ws, max-early-data: 4294967296 } }\n  - { name: vl-null-reality, type: vless, server: test-host, port: 443, uuid: [[fake:uuid]], tls: true, reality-opts: null, plugin: '' }\n  - { name: vl-bad-sid, type: vless, server: test-host, port: 443, uuid: [[fake:uuid]], servername: sni.test, reality-opts: { public-key: demo-pbk, short-id: not-hex-zz } }\n  - { name: hy-pinned, type: hysteria2, server: test-host, port: 443, password: demo-pw, servername: hy.test, obfs: none, skip-cert-verify: true, fingerprint: 'sha256:[[fake:empty-hex]]' }\n");
         let r = parse(body).unwrap();
         assert_eq!(r.nodes.len(), 3, "warnings: {:?}", r.warnings);
         assert_eq!(r.warnings.len(), 1);
@@ -979,7 +984,8 @@ rules:
 
     #[test]
     fn parses_clash_anytls_httpupgrade_and_reports_skipped_xhttp() {
-        let body = r#"proxies:
+        let body = crate::test_fixtures::fx(
+            r#"proxies:
   - name: any-1
     type: anytls
     server: any.example.test
@@ -1003,7 +1009,7 @@ rules:
     type: vless
     server: hu.example.test
     port: 443
-    uuid: 11111111-2222-4333-8444-555555555555
+    uuid: [[fake:uuid]]
     tls: true
     network: ws
     ws-opts:
@@ -1024,14 +1030,15 @@ rules:
     type: vless
     server: xh.example.test
     port: 443
-    uuid: 11111111-2222-4333-8444-555555555555
+    uuid: [[fake:uuid]]
     tls: true
     network: xhttp
   - name: wg-node
     type: wireguard
     server: wg.example.test
     port: 51820
-"#;
+"#,
+        );
         let r = parse(body).unwrap();
         assert_eq!(r.nodes.len(), 3, "warnings: {:?}", r.warnings);
         assert!(matches!(

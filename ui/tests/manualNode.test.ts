@@ -1,3 +1,4 @@
+import { FAKE_UUID_1, FAKE_UUID_2 } from '../src/backend/testFixtures.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +15,7 @@ test('manualNodeModel validates required fields across protocols', () => {
   assert.equal(validateManualForm(f), 'manual.errPort');
   f.port = '443';
   assert.equal(validateManualForm(f), 'manual.errUuid');
-  f.uuid = '00000000-0000-4000-8000-000000000001';
+  f.uuid = FAKE_UUID_1;
   assert.equal(validateManualForm(f), null);
 
   f.vlessSecurity = 'reality';
@@ -30,7 +31,7 @@ test('manualNodeModel round-trips VLESS Reality, Hysteria2, TUIC, AnyTLS, Trojan
   vless.name = 'Reality Node';
   vless.server = '[2001:db8::1]';
   vless.port = '443';
-  vless.uuid = '00000000-0000-4000-8000-000000000001';
+  vless.uuid = FAKE_UUID_1;
   vless.flow = 'xtls-rprx-vision';
   vless.vlessSecurity = 'reality';
   vless.sni = 'example.com';
@@ -55,7 +56,7 @@ test('manualNodeModel round-trips VLESS Reality, Hysteria2, TUIC, AnyTLS, Trojan
   tuic.name = 'TUIC Node';
   tuic.server = 'tuic.example.invalid';
   tuic.port = '443';
-  tuic.uuid = '00000000-0000-4000-8000-000000000002';
+  tuic.uuid = FAKE_UUID_2;
   tuic.password = 'demo-pass';
   tuic.alpn = 'h3';
   const n3 = formToNode(tuic);

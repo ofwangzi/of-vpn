@@ -2305,6 +2305,7 @@ dependencies = [
  "hmac",
  "libc",
  "log",
+ "ofvpn-core",
  "percent-encoding",
  "rand",
  "regex",

@@ -43,6 +43,10 @@ pub mod user_error;
 pub mod version;
 pub mod wireguard;
 
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod test_fixtures;
+
 pub use error::{Error, Result};
 pub use node::{Insecure, Node, NodeKind, Transport, VlessSecurity};
 pub use user_error::UserError;

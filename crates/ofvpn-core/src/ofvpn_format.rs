@@ -69,7 +69,7 @@ mod tests {
 
     #[test]
     fn own_body_needs_pin_pub_sha256() {
-        let pk = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        let pk = crate::test_fixtures::fx("[[fake:key-7]]");
         let ok = format!("hysteria2://fakepw@203.0.113.2:443?pinPubSha256={pk}#demo");
         assert!(is_ofvpn_subscription_body(&ok));
         assert!(!is_ofvpn_subscription_body("hysteria2://fakepw@203.0.113.2:443#demo"));

@@ -6,8 +6,14 @@ use ofvpn_core::subscription::parse_subscription;
 use ofvpn_core::version::CoreVersion;
 use ofvpn_core::{NodeKind, Transport, VlessSecurity};
 
-const PLAIN: &str = include_str!("fixtures/sub_plain.txt");
-const B64: &str = include_str!("fixtures/sub_base64.txt");
+#[allow(non_snake_case)]
+fn PLAIN() -> &'static str {
+    ofvpn_core::test_fixtures::sub_plain()
+}
+#[allow(non_snake_case)]
+fn B64() -> &'static str {
+    ofvpn_core::test_fixtures::sub_base64()
+}
 
 /// The client pins every node name before generating (nodepin); tests do the same with a
 /// documentation IP unless a test pins explicitly. `generate_raw` = no automatic pins.
@@ -27,8 +33,8 @@ fn opts(v: &str) -> GenOptions {
 
 #[test]
 fn base64_and_plain_equal() {
-    let a = parse_subscription(PLAIN).unwrap();
-    let b = parse_subscription(B64).unwrap();
+    let a = parse_subscription(PLAIN()).unwrap();
+    let b = parse_subscription(B64()).unwrap();
     assert_eq!(a.nodes, b.nodes);
     assert_eq!(a.nodes.len(), 4);
     assert_eq!(a.warnings.len(), 2, "{:?}", a.warnings);
@@ -40,7 +46,7 @@ fn base64_and_plain_equal() {
 
 #[test]
 fn parses_fields() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let reality = &r.nodes[0];
     assert_eq!(reality.name, "美国-REALITY");
     assert_eq!(reality.port, 443);
@@ -61,7 +67,7 @@ fn parses_fields() {
     match &r.nodes[1].kind {
         NodeKind::Hysteria2 { password, certificate_sha256, .. } => {
             assert_eq!(password, "fake-password-123");
-            assert_eq!(certificate_sha256.as_deref(), Some("7aD66RNtWLDw5uoc2HlzAQpbQrhGt8MNEP+XwhJJXUU="));
+            assert_eq!(certificate_sha256.as_deref(), Some(ofvpn_core::test_fixtures::fx("[[fake:cert-b64]]")));
         }
         k => panic!("{k:?}"),
     }
@@ -88,7 +94,7 @@ fn parses_fields() {
 
 #[test]
 fn generates_safe_config() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let ips = ["104.16.1.1".parse().unwrap(), "172.64.2.2".parse().unwrap()];
     let nodes = expand(&r.nodes, &CfSelection::Auto, &ips);
     assert_eq!(nodes.len(), 8);
@@ -116,7 +122,7 @@ fn generates_safe_config() {
 
 #[test]
 fn old_core_skips_pinned_hy2() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let g = generate(&r.nodes, &opts("1.14.4")).unwrap();
     assert_eq!(g.node_tags.len(), 3);
     assert!(g.warnings.iter().any(|w| w.contains("美国-Hy2")));
@@ -125,7 +131,7 @@ fn old_core_skips_pinned_hy2() {
 
 #[test]
 fn cf_selection_only_and_none() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let ips = ["104.16.1.1".parse().unwrap()];
     assert_eq!(expand(&r.nodes, &CfSelection::None, &ips).len(), 4);
     let only = expand(&r.nodes, &CfSelection::Only(vec!["CF-gRPC".into(), "美国-REALITY".into()]), &ips);
@@ -135,7 +141,7 @@ fn cf_selection_only_and_none() {
 
 #[test]
 fn isp_exit_detours_via_proxy() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let mut o = opts("1.14.4");
     o.isp_exit = Some(IspExit {
         enabled: true,
@@ -155,7 +161,7 @@ fn isp_exit_detours_via_proxy() {
 
 #[test]
 fn rejects_non_loopback_clash() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let mut o = opts("1.14.4");
     o.clash_listen = "0.0.0.0:9090".into();
     assert!(generate(&r.nodes, &o).is_err());
@@ -172,7 +178,10 @@ fn own_insecure_is_never_generated() {
     let own = tp("hysteria2://pw@203.0.113.12:443?insecure=1&sni=a.example.com#x", "");
     assert!(own.is_insecure());
     assert!(generate(std::slice::from_ref(&own), &opts("1.14.4")).is_err());
-    let ok = tp(&format!("hysteria2://pw@203.0.113.13:443?sni=b.example.com&pinPubSha256={PK_ENC}#y"), "");
+    let ok = tp(
+        &format!("hysteria2://pw@203.0.113.13:443?sni=b.example.com&pinPubSha256={fx_pk_enc}#y", fx_pk_enc = PK_ENC()),
+        "",
+    );
     let g = generate(&[own, ok], &opts("1.14.4")).unwrap();
     assert!(!g.config.to_string().contains("insecure"));
     assert_eq!(g.warnings.len(), 1);
@@ -180,8 +189,8 @@ fn own_insecure_is_never_generated() {
 
 #[test]
 fn hy2_bandwidth_overrides_only_the_configured_endpoint() {
-    let one = tp(&format!("hysteria2://pw@203.0.113.12:443?pinPubSha256={PK_ENC}#one"), "");
-    let two = tp(&format!("hysteria2://pw@203.0.113.13:443?pinPubSha256={PK_ENC}#two"), "");
+    let one = tp(&format!("hysteria2://pw@203.0.113.12:443?pinPubSha256={fx_pk_enc}#one", fx_pk_enc = PK_ENC()), "");
+    let two = tp(&format!("hysteria2://pw@203.0.113.13:443?pinPubSha256={fx_pk_enc}#two", fx_pk_enc = PK_ENC()), "");
     let mut o = opts("1.14.4");
     o.hy2_bandwidth.insert(
         one.hy2_bandwidth_key().unwrap(),
@@ -199,7 +208,13 @@ fn hy2_bandwidth_overrides_only_the_configured_endpoint() {
 
 #[test]
 fn third_party_policy() {
-    let own = tp(&format!("hysteria2://pw@203.0.113.13:443?sni=b.example.com&pinPubSha256={PK_ENC}#own"), "");
+    let own = tp(
+        &format!(
+            "hysteria2://pw@203.0.113.13:443?sni=b.example.com&pinPubSha256={fx_pk_enc}#own",
+            fx_pk_enc = PK_ENC()
+        ),
+        "",
+    );
     let t1 = tp("trojan://p@t.example.com:443?sni=t.example.com#t1", "src1");
     let bad = tp("trojan://p@t.example.com:443?allowInsecure=1#bad", "src1");
     let auto_of = |g: &ofvpn_core::singbox::Generated| {
@@ -277,9 +292,18 @@ fn third_party_policy() {
     assert!(audit(&g_chain.config).is_empty(), "链式订阅出口必须通过 kill-switch 审计");
 }
 
-const PK: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
-const PK_ENC: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc%3D";
-const HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+#[allow(non_snake_case)]
+fn PK() -> &'static str {
+    ofvpn_core::test_fixtures::fx("[[fake:key-7]]")
+}
+#[allow(non_snake_case)]
+fn PK_ENC() -> &'static str {
+    ofvpn_core::test_fixtures::fx("[[fake:key-7-url]]")
+}
+#[allow(non_snake_case)]
+fn HEX() -> &'static str {
+    ofvpn_core::test_fixtures::fx("[[fake:empty-hex]]")
+}
 
 fn hy2_tls(g: &ofvpn_core::singbox::Generated, tag: &str) -> serde_json::Value {
     g.config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == tag).unwrap()["tls"].clone()
@@ -289,13 +313,16 @@ fn hy2_tls(g: &ofvpn_core::singbox::Generated, tag: &str) -> serde_json::Value {
 fn hy2_public_key_pin_on_stable() {
     use base64::Engine;
     // `?fmt=ofvpn` output: same base64 link list, hy2 links carry pinPubSha256
-    let link = format!("hysteria2://pw@203.0.113.14:443?sni=h.example.com&insecure=1&pinPubSha256={PK_ENC}#h");
+    let link = format!(
+        "hysteria2://pw@203.0.113.14:443?sni=h.example.com&insecure=1&pinPubSha256={fx_pk_enc}#h",
+        fx_pk_enc = PK_ENC()
+    );
     let body = base64::engine::general_purpose::STANDARD.encode(link);
     let (_, r) = ofvpn_core::subscription::parse_any(&body).unwrap();
     assert!(!r.nodes[0].is_insecure(), "pinned node counts as verified");
     let g = generate(&r.nodes, &opts("1.14.4")).unwrap();
     let tls = hy2_tls(&g, "h");
-    assert_eq!(tls["certificate_public_key_sha256"][0], PK);
+    assert_eq!(tls["certificate_public_key_sha256"][0], PK());
     assert!(tls.get("insecure").is_none());
     assert!(generate(&r.nodes, &opts("1.12.0")).is_err());
 }
@@ -305,8 +332,8 @@ fn hy2_public_key_pin_on_stable() {
 #[test]
 fn hy2_policy_own() {
     let ok = tp("hysteria2://pw@203.0.113.1:443?sni=a.example.com#ok", "");
-    let pinned = tp(&format!("hysteria2://pw@203.0.113.2:443?pinPubSha256={PK_ENC}#pub"), "");
-    let certpin = tp(&format!("hysteria2://pw@203.0.113.3:443?pinSHA256={HEX}#cert"), "");
+    let pinned = tp(&format!("hysteria2://pw@203.0.113.2:443?pinPubSha256={fx_pk_enc}#pub", fx_pk_enc = PK_ENC()), "");
+    let certpin = tp(&format!("hysteria2://pw@203.0.113.3:443?pinSHA256={fx_hex}#cert", fx_hex = HEX()), "");
     let nopin_insecure = tp("hysteria2://pw@203.0.113.4:443?insecure=1#ins", "");
     let all = [ok, pinned, certpin, nopin_insecure];
     // 1.14.4: only the SPKI-pinned node survives
@@ -327,8 +354,8 @@ fn hy2_policy_third_party() {
     let src = "src1";
     let own = tp("trojan://p@own.example.com:443#own", "");
     let ca = tp("hysteria2://pw@hy.example.com:443?sni=hy.example.com#ca", src);
-    let pinned = tp(&format!("hysteria2://pw@203.0.113.2:443?pinPubSha256={PK_ENC}#pub"), src);
-    let certpin = tp(&format!("hysteria2://pw@203.0.113.3:443?pinSHA256={HEX}#cert"), src);
+    let pinned = tp(&format!("hysteria2://pw@203.0.113.2:443?pinPubSha256={fx_pk_enc}#pub", fx_pk_enc = PK_ENC()), src);
+    let certpin = tp(&format!("hysteria2://pw@203.0.113.3:443?pinSHA256={fx_hex}#cert", fx_hex = HEX()), src);
     let ins = tp("hysteria2://pw@203.0.113.4:443?insecure=1#ins", src);
     let tj_ins = tp("trojan://p@t.example.com:443?allowInsecure=1#tjins", src);
     let all = [own, ca, pinned, certpin, ins, tj_ins];
@@ -338,7 +365,7 @@ fn hy2_policy_third_party() {
     assert_eq!(g.node_tags, vec!["own", "ca", "pub"]);
     let tls = hy2_tls(&g, "ca");
     assert!(tls.get("insecure").is_none() && tls.get("certificate_public_key_sha256").is_none());
-    assert_eq!(hy2_tls(&g, "pub")["certificate_public_key_sha256"][0], PK);
+    assert_eq!(hy2_tls(&g, "pub")["certificate_public_key_sha256"][0], PK());
     assert!(g.warnings.iter().any(|w| w.contains("'cert'") && w.contains("1.15")), "{:?}", g.warnings);
 
     // per-source opt-in: insecure nodes generated (manual only), never in auto
@@ -357,12 +384,12 @@ fn hy2_policy_third_party() {
 #[test]
 fn all_protocols_generate() {
     use base64::Engine;
-    let vm = serde_json::json!({"ps":"VM","add":"vm.example.com","port":443,"id":"11111111-2222-4333-8444-555555555555","net":"grpc","path":"svc","tls":"tls"});
+    let vm = serde_json::json!({"ps":"VM","add":"vm.example.com","port":443,"id":ofvpn_core::test_fixtures::fx("[[fake:uuid]]"),"net":"grpc","path":"svc","tls":"tls"});
     let links = [
         format!("vmess://{}", base64::engine::general_purpose::STANDARD.encode(vm.to_string())),
         "trojan://p@t.example.com:443?type=ws&path=%2Fw#tj".into(),
         format!("ss://{}@203.0.113.20:8388#ss", base64::engine::general_purpose::STANDARD.encode("aes-256-gcm:p")),
-        "tuic://11111111-2222-4333-8444-555555555555:p@203.0.113.30:443?sni=u.example.com#tu".into(),
+        ofvpn_core::test_fixtures::fx("tuic://[[fake:uuid]]:p@203.0.113.30:443?sni=u.example.com#tu").into(),
     ];
     let nodes: Vec<_> = links.iter().map(|l| tp(l, "")).collect();
     let g = generate(&nodes, &opts("1.14.4")).unwrap();
@@ -377,7 +404,7 @@ fn all_protocols_generate() {
 #[test]
 fn audit_resolves_direct_aliases_nested_groups_cycles_and_duplicate_tags() {
     use serde_json::json;
-    let base = generate(&parse_subscription(PLAIN).unwrap().nodes, &opts("1.14.4")).unwrap().config;
+    let base = generate(&parse_subscription(PLAIN()).unwrap().nodes, &opts("1.14.4")).unwrap().config;
     let mut alias = base.clone();
     alias["outbounds"].as_array_mut().unwrap().push(json!({"type":"direct","tag":"looks-safe"}));
     alias["route"]["final"] = json!("looks-safe");
@@ -445,7 +472,9 @@ fn ipv6_rejection_is_independent_of_subscription_node_names() {
 
 #[test]
 fn duplicate_names_are_suffixed() {
-    let body = "vless://11111111-2222-4333-8444-555555555555@203.0.113.1:443?security=tls#A\nvless://11111111-2222-4333-8444-555555555555@203.0.113.2:443?security=tls#A";
+    let body = ofvpn_core::test_fixtures::fx(
+        "vless://[[fake:uuid]]@203.0.113.1:443?security=tls#A\nvless://[[fake:uuid]]@203.0.113.2:443?security=tls#A",
+    );
     let r = parse_subscription(body).unwrap();
     assert_eq!(r.nodes[0].name, "A");
     assert_eq!(r.nodes[1].name, "A (2)");
@@ -458,7 +487,7 @@ fn dns_server<'a>(c: &'a serde_json::Value, tag: &str) -> &'a serde_json::Value 
 /// DNS leak fix: only CN-split names and node server names may be resolved outside the tunnel.
 #[test]
 fn dns_goes_through_tunnel() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let mut o = opts("1.14.4");
     o.isp_exit = Some(IspExit {
         enabled: true,
@@ -524,7 +553,7 @@ fn dns_goes_through_tunnel() {
 
 #[test]
 fn audit_reports_dns_leaks() {
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let base = generate(&r.nodes, &opts("1.14.4")).unwrap().config;
     assert!(audit(&base).is_empty());
     let leaks = |f: &dyn Fn(&mut serde_json::Value)| {
@@ -591,7 +620,7 @@ fn audit_reports_dns_leaks() {
 #[test]
 fn vless_without_security_is_insecure() {
     use ofvpn_core::Insecure;
-    let uuid = "11111111-2222-4333-8444-555555555555";
+    let uuid = ofvpn_core::test_fixtures::fx("[[fake:uuid]]");
     let one = |link: &str, source: &str| {
         let mut n = parse_subscription(link).unwrap().nodes.remove(0);
         n.source = source.into();
@@ -659,7 +688,7 @@ fn vless_without_security_is_insecure() {
 #[test]
 fn pinned_node_ips() {
     use std::net::IpAddr;
-    let r = parse_subscription(include_str!("fixtures/all_protocols.txt")).unwrap();
+    let r = parse_subscription(ofvpn_core::test_fixtures::all_protocols()).unwrap();
     let hosts: Vec<String> =
         r.nodes.iter().filter(|n| n.server.parse::<IpAddr>().is_err()).map(|n| n.server.clone()).collect();
     assert!(hosts.len() >= 2, "fixture has named servers");
@@ -720,7 +749,7 @@ fn urule(
 fn user_rules_and_global_mode() {
     use ofvpn_core::rules::{Routing, RuleAction::*, RuleKind::*};
     use serde_json::json;
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let rules = vec![
         urule("a", DomainSuffix, "*.Corp.Example", Direct),
         urule("b", Domain, "www.baidu.com", Proxy),
@@ -817,7 +846,7 @@ fn user_rules_and_global_mode() {
 #[test]
 fn audit_reports_leaking_direct_routes() {
     use serde_json::json;
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let base = generate(&r.nodes, &opts("1.14.4")).unwrap().config;
     let with_rule = |rule: serde_json::Value| {
         let mut c = base.clone();
@@ -861,9 +890,9 @@ fn audit_reports_leaking_direct_routes() {
 /// Subscription rules never enter the user's routing table.
 #[test]
 fn subscription_rules_are_not_merged() {
-    let body = format!("{PLAIN}\nDOMAIN-SUFFIX,leak.example,DIRECT\nIP-CIDR,0.0.0.0/0,DIRECT\nMATCH,DIRECT\nrules:\n  - MATCH,DIRECT\n");
+    let body = format!("{fx_plain}\nDOMAIN-SUFFIX,leak.example,DIRECT\nIP-CIDR,0.0.0.0/0,DIRECT\nMATCH,DIRECT\nrules:\n  - MATCH,DIRECT\n", fx_plain = PLAIN());
     let r = parse_subscription(&body).unwrap();
-    assert_eq!(r.nodes.len(), parse_subscription(PLAIN).unwrap().nodes.len());
+    assert_eq!(r.nodes.len(), parse_subscription(PLAIN()).unwrap().nodes.len());
     let c = generate(&r.nodes, &opts("1.14.4")).unwrap().config;
     let s = c.to_string();
     assert!(!s.contains("leak.example") && !s.contains("0.0.0.0/0"));
@@ -901,7 +930,7 @@ tun: {enable: false}"#,
 // ── P0-2: takeover modes, loopback-only system proxy listener, DNS policy ──
 
 fn gen_mode(tun: bool, port: Option<u16>) -> serde_json::Value {
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let mut o = opts("1.14.4");
     o.tun = tun;
     o.mixed_port = port;
@@ -929,7 +958,7 @@ fn takeover_modes_generate_and_pass_audit() {
         assert_eq!(c["route"]["rules"][1], serde_json::json!({ "protocol": "dns", "action": "hijack-dns" }));
     }
     // neither inbound / low port refused by the generator
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let mut o = opts("1.14.4");
     o.tun = false;
     assert!(generate(&nodes, &o).is_err());
@@ -1016,7 +1045,7 @@ fn audit_refuses_a_tun_address_that_covers_the_internet() {
 
 #[test]
 fn dns_policy_options_never_leak() {
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let dns_server_of = |c: &serde_json::Value, tag: &str| {
         c["dns"]["servers"].as_array().unwrap().iter().find(|s| s["tag"] == tag).cloned()
     };
@@ -1089,7 +1118,7 @@ fn dns_policy_options_never_leak() {
 #[test]
 fn process_direct_never_uses_the_cn_resolver_for_other_names() {
     use ofvpn_core::rules::{RuleAction::*, RuleKind::*};
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let mut o = opts("1.14.4");
     o.routing.rules = vec![
         urule("p1", ProcessName, "chrome.exe", Direct),
@@ -1145,7 +1174,7 @@ fn process_direct_never_uses_the_cn_resolver_for_other_names() {
 #[test]
 fn audit_catches_cn_resolver_misuse() {
     use ofvpn_core::rules::{RuleAction::*, RuleKind::*};
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let mut o = opts("1.14.4");
     o.routing.rules =
         vec![urule("p1", ProcessName, "chrome.exe", Direct), urule("d1", DomainSuffix, "corp.example", Direct)];
@@ -1198,7 +1227,7 @@ fn audit_catches_cn_resolver_misuse() {
 
 #[test]
 fn allow_lan_widens_only_the_mixed_listener() {
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let mut o = opts("1.14.4");
     o.mixed_port = Some(17890);
     o.allow_lan = true;
@@ -1223,7 +1252,7 @@ fn allow_lan_widens_only_the_mixed_listener() {
 
 #[test]
 fn ipv6_off_removes_v6_from_the_tunnel() {
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let mut o = opts("1.14.4");
     o.ipv6 = false;
     let c = generate(&nodes, &o).unwrap().config;
@@ -1264,7 +1293,7 @@ fn ipv6_off_removes_v6_from_the_tunnel() {
 fn claude_never_leaks_to_cn_dns_or_direct() {
     use serde_json::json;
     const SENSITIVE: &[&str] = &["claude.ai", "api.anthropic.com", "anthropic.com", "console.anthropic.com"];
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let catches = |rule: &serde_json::Value, host: &str| -> bool {
         let exact = rule["domain"].as_array().is_some_and(|a| a.iter().any(|d| d.as_str() == Some(host)));
         let suffix = rule["domain_suffix"].as_array().is_some_and(|a| {
@@ -1365,7 +1394,7 @@ fn claude_never_leaks_to_cn_dns_or_direct() {
 
 #[test]
 fn custom_doh_urls_stay_inside_the_leak_audit() {
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let mut o = opts("1.14.4");
     o.remote_dns = "https://dns.example/dns-query".into();
     o.cn_dns = "https://cn.example/dns-query".into();
@@ -1431,7 +1460,7 @@ fn custom_doh_urls_stay_inside_the_leak_audit() {
 #[test]
 fn third_party_cf_copies_are_generated_and_audited() {
     use ofvpn_core::cfip::{expand, CfSelection};
-    let mut nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let mut nodes = parse_subscription(PLAIN()).unwrap().nodes;
     // Pretend the WS/TLS lines came from a third-party source.
     for n in &mut nodes {
         if n.is_cf_capable() {
@@ -1458,7 +1487,7 @@ fn third_party_cf_copies_are_generated_and_audited() {
 #[test]
 fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
     use ofvpn_core::rules::{GroupKind, PolicyGroup, RuleAction, RuleKind, UserRule};
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let member = nodes[0].name.clone();
     let mut o = opts("1.14.4");
     o.routing.groups.push(PolicyGroup {
@@ -1520,7 +1549,7 @@ fn fail_closed_groups_reject_only_their_rules_and_recover_when_available() {
     use ofvpn_core::rules::{GroupKind, PolicyGroup, RuleAction::Proxy, RuleKind::*, UserRule};
     use serde_json::json;
 
-    let nodes = parse_subscription(PLAIN).unwrap().nodes;
+    let nodes = parse_subscription(PLAIN()).unwrap().nodes;
     let pin = nodes[0].name.clone();
     let other = nodes[2].name.clone();
     let mut o = opts("1.14.10");
@@ -1634,7 +1663,7 @@ fn the_real_service_is_accepted() {
 #[test]
 fn hy2_subscription_defaults_bandwidth_and_port_hopping_generate_clean_config() {
     let sub = format!(
-        "hysteria2://fakepw@203.0.113.88:443?sni=hop.example.com&pinPubSha256={PK_ENC}&mport=20000-50000&hop_interval=30&upmbps=50&downmbps=200#RAK-Hy2"
+        "hysteria2://fakepw@203.0.113.88:443?sni=hop.example.com&pinPubSha256={fx_pk_enc}&mport=20000-50000&hop_interval=30&upmbps=50&downmbps=200#RAK-Hy2", fx_pk_enc = PK_ENC()
     );
     let r = parse_subscription(&sub).unwrap();
     assert_eq!(r.nodes.len(), 1);
@@ -1739,7 +1768,7 @@ fn mutate_route_rule(c: &serde_json::Value, idx: usize, f: impl FnOnce(&mut serd
 fn cage_starts_blocked_and_owns_its_traffic_end_to_end() {
     use ofvpn_core::cage::{CageEgress, TAG_BLOCK, TAG_PROBE, TAG_PROBE_IN};
     use serde_json::json;
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let egress = r.nodes[0].name.clone();
     let mut o = opts("1.14.7");
     o.cages = vec![cage_instance("claude", CageEgress::Node(egress.clone()), 24001)];
@@ -1786,7 +1815,7 @@ fn cage_starts_blocked_and_owns_its_traffic_end_to_end() {
 fn cage_with_unavailable_egress_stays_blocked() {
     use ofvpn_core::cage::{CageEgress, TAG_BLOCK};
     use serde_json::json;
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let mut o = opts("1.14.7");
     o.cages = vec![cage_instance("claude", CageEgress::Node("no-such-node".into()), 24001)];
     o.cage_probe_port = Some(24002);
@@ -1802,7 +1831,7 @@ fn cage_with_unavailable_egress_stays_blocked() {
 fn cage_can_pin_the_global_fixed_exit() {
     use ofvpn_core::cage::{CageEgress, TAG_BLOCK};
     use serde_json::json;
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let mut o = opts("1.14.7");
     o.isp_exit = Some(IspExit {
         enabled: true,
@@ -1823,7 +1852,7 @@ fn cage_can_pin_the_global_fixed_exit() {
 fn cage_tampering_is_rejected_by_the_audit() {
     use ofvpn_core::cage::{CageEgress, TAG_BLOCK};
     use serde_json::json;
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let egress = r.nodes[0].name.clone();
     let mut o = opts("1.14.7");
     o.cages = vec![cage_instance("claude", CageEgress::Node(egress.clone()), 24001)];
@@ -1881,7 +1910,7 @@ fn cage_tampering_is_rejected_by_the_audit() {
 fn cage_shape_gaps_are_rejected_by_the_audit() {
     use ofvpn_core::cage::{CageEgress, TAG_PROBE, TAG_PROBE_IN};
     use serde_json::json;
-    let r = parse_subscription(PLAIN).unwrap();
+    let r = parse_subscription(PLAIN()).unwrap();
     let egress = r.nodes[0].name.clone();
     let mut o = opts("1.14.7");
     o.cages = vec![cage_instance("claude", CageEgress::Node(egress.clone()), 24001)];
@@ -2042,5 +2071,20 @@ fn public_key_pin_wins_when_node_has_both_pins() {
         let tls = hy2_tls(&g, "demo");
         assert_eq!(tls["certificate_public_key_sha256"][0], "pub");
         assert!(tls.get("certificate_sha256").is_none());
+    }
+}
+
+#[test]
+fn export_subscription_fixtures() {
+    let fixtures = [
+        ("sub_plain", ofvpn_core::test_fixtures::sub_plain()),
+        ("sub_base64", ofvpn_core::test_fixtures::sub_base64()),
+        ("all_protocols", ofvpn_core::test_fixtures::all_protocols()),
+    ];
+    for (name, data) in fixtures {
+        assert!(!data.contains("[[fake:"));
+        if let Some(dir) = std::env::var_os("OFVPN_EXPORT_FIXTURES") {
+            std::fs::write(std::path::Path::new(&dir).join(format!("{name}.txt")), data).unwrap();
+        }
     }
 }

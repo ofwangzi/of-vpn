@@ -1,11 +1,12 @@
+import { fakeBytes } from '../src/backend/testFixtures.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { emptyManualForm, formToNode, nodeToForm, validateManualForm } from '../src/ui/manualNodeModel.ts';
 
 // Obviously fake keys: repeated bytes, never real key material.
-const PRIV = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
-const PUB = 'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
-const PSK = 'AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=';
+const PRIV = fakeBytes(0);
+const PUB = fakeBytes(1);
+const PSK = fakeBytes(2);
 
 test('wireguard manual form validates and round-trips', () => {
   const f = emptyManualForm('wireguard');

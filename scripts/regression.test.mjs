@@ -169,6 +169,7 @@ posix('Bash config validation handles spaces, both path separators and generator
   const cargo = put(root, 'demo cargo', [
     '#!/usr/bin/env bash',
     'if [[ $1 == run ]]; then while [[ $# -gt 1 ]]; do shift; done; printf "{}" > "$1"',
+    'elif [[ -n $OFVPN_EXPORT_FIXTURES ]]; then exit 0',
     "elif [[ $SKIP != yes ]]; then printf '%s' '" + sample + "' > \"$OFVPN_DUMP_DIR/client-demo.json\"; fi",
   ].join('\n'));
   put(root, 'bin/sing-box', '#!/bin/sh\nif [ "$1" = version ]; then echo demo-ver; else exit "$FAIL"; fi\n');

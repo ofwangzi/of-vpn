@@ -393,7 +393,7 @@ mod tests {
                     "tag": "hu-1",
                     "server": "198.51.100.20",
                     "server_port": 443,
-                    "uuid": "11111111-2222-4333-8444-555555555555",
+                    "uuid": ofvpn_core::test_fixtures::fx("[[fake:uuid]]"),
                     "tls": { "enabled": true, "server_name": "hu.example.test" },
                     "transport": { "type": "httpupgrade", "host": "cdn.example.test", "path": "/up" }
                 }
