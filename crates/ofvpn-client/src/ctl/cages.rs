@@ -571,7 +571,7 @@ fn run(me: &Ctl, gen: u64, clash: Arc<ClashClient>) {
             if g.gen != gen || !matches!(g.conn.as_str(), "on" | "down") {
                 return;
             }
-            (g.settings.cages.clone(), g.settings.cage_probe_port)
+            (g.settings.cages.clone(), g.applied_probe_port.or(g.settings.cage_probe_port))
         };
         let Some(probe_port) = probe_port else { continue };
         for cage in cages.iter().filter(|c| c.enabled) {

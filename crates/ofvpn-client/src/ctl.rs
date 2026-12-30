@@ -427,6 +427,8 @@ struct BuiltConfig {
     group_members: BTreeMap<String, Vec<String>>,
     /// 进程级绑定的笼 id：服务侧据此把笼口守卫从「同用户」收紧成「本笼 AppContainer」。
     bound_cages: Vec<String>,
+    /// 本份配置实际下发给 sing-box 的 `cage-probe-in` 端口（仅在 `Request::Start` 成功后提交到 `Inner`）。
+    applied_probe_port: Option<u16>,
     /// 本份配置实际下发给 sing-box 的 AI 防泄露路由规则快照（仅在 `Request::Start` 成功后提交到 `Inner`）。
     applied_ai_guard: Option<ofvpn_core::singbox::AiGuardRouting>,
     /// 生成本份配置时快照的 AI 防泄露固定节点 ID（仅启用时为 `Some`）。
@@ -753,6 +755,8 @@ struct Inner {
     /// From the last successful Start in this UI session. An adopted core has unknown settings.
     applied_fingerprint: Option<[u8; 32]>,
     applied_reload_safety: Option<reload::ReloadSafety>,
+    /// Loopback `cage-probe-in` port actually listening in the running core (committed on Start).
+    applied_probe_port: Option<u16>,
     /// Profile whose settings the RUNNING core was started with (None while off). The UI badge
     /// must reflect the running config, not the saved intent — a failed reapply keeps the old one.
     running_profile: Option<String>,
@@ -3877,6 +3881,7 @@ impl Ctl {
             traffic,
             group_members: gen.group_members,
             bound_cages,
+            applied_probe_port: o.cage_probe_port,
             applied_ai_guard,
             ai_guard_pinned_id,
         })
@@ -4052,6 +4057,7 @@ impl Ctl {
                     g.conn = if stopped { "off" } else { "down" }.into();
                     g.clash = None;
                     if stopped {
+                        g.applied_probe_port = None;
                         g.ai_guard.applied_routing = None;
                         if g.settings.ai_guard.enabled {
                             if g.conflict.is_some() {
@@ -4364,6 +4370,7 @@ impl Ctl {
             reload_safety,
             profile,
             selected,
+            applied_probe_port,
             applied_ai_guard,
             ai_guard_pinned_id,
             ..
@@ -4421,6 +4428,7 @@ impl Ctl {
             g.gen += 1;
             g.reset_group_runtime();
             g.group_available = group_members.into_iter().collect();
+            g.applied_probe_port = applied_probe_port;
             g.ai_guard.applied_routing = applied_ai_guard;
             if let Some(target) = effective_ai_target {
                 if g.settings.ai_guard.enabled
@@ -4497,6 +4505,7 @@ impl Ctl {
             g.conn_stage.clear();
             g.pending_reload = false;
             g.deferred_reload_probe_errs = 0;
+            g.applied_probe_port = built.applied_probe_port;
             g.ai_guard.applied_routing = built.applied_ai_guard.clone();
             if let Some(target) = ai_guard_target_state {
                 if g.settings.ai_guard.enabled
@@ -4790,6 +4799,7 @@ impl Ctl {
                     g.running_profile = None;
                     g.applied_fingerprint = None;
                     g.applied_reload_safety = None;
+                    g.applied_probe_port = None;
                     g.protection_lost = protection_lost;
                     g.deferred_reload_probe_errs = 0;
                 }
@@ -4823,6 +4833,7 @@ impl Ctl {
             g.applied = None;
             g.applied_fingerprint = None;
             g.applied_reload_safety = None;
+            g.applied_probe_port = None;
             g.proxy_drift = false;
             (g.gen, applied)
         };
@@ -4846,6 +4857,7 @@ impl Ctl {
             {
                 let mut g = self.lock();
                 g.protection_lost = false;
+                g.applied_probe_port = None;
                 g.ai_guard.applied_routing = None;
                 if g.gen == epoch {
                     if g.settings.ai_guard.enabled {
@@ -6694,6 +6706,7 @@ impl Ctl {
             g.gen += 1;
             g.reset_group_runtime();
             // Adopted process has unknown AI Guard rules (could be pre-enable or stale Protected).
+            g.applied_probe_port = None;
             g.ai_guard.applied_routing = None;
             if g.settings.ai_guard.enabled {
                 g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;

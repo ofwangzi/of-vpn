@@ -817,7 +817,8 @@ impl Settings {
         let ids: HashSet<&str> = self.cages.iter().map(|c| c.id.as_str()).collect();
         let mut ports = HashSet::new();
         self.cage_ports.retain(|id, port| ids.contains(id.as_str()) && *port != 0 && ports.insert(*port));
-        if self.cages.is_empty() || self.cage_probe_port.is_some_and(|p| p == 0 || ports.contains(&p)) {
+        let needs_probe = self.ai_guard.enabled || !self.cages.is_empty();
+        if !needs_probe || self.cage_probe_port.is_some_and(|p| p == 0 || ports.contains(&p)) {
             self.cage_probe_port = None;
         }
     }
@@ -1846,5 +1847,47 @@ mod favorite_tests {
         off.ai_guard.enabled = false;
         let off_patched = off.patched(&json!({ "dns": { "hijack": false } })).unwrap();
         assert!(!off_patched.dns.hijack);
+    }
+
+    #[test]
+    fn normalize_cage_ports_preserves_probe_port_while_ai_guard_enabled_without_cages() {
+        let mut s = Settings::default();
+        s.ai_guard.enabled = true;
+        s.ai_guard.pinned_node_id = Some("US-LA-01".into());
+        s.cage_probe_port = Some(24567);
+        assert!(s.cages.is_empty());
+
+        // Unrelated non-reapply patches must NOT wipe cage_probe_port while AI Guard is enabled.
+        for patch in [
+            json!({ "theme": "dark" }),
+            json!({ "language": "en" }),
+            json!({ "nodeSort": "latency" }),
+            json!({ "favoriteNodes": ["US-LA-01"] }),
+        ] {
+            let next = s.patched(&patch).unwrap();
+            assert_eq!(
+                next.cage_probe_port,
+                Some(24567),
+                "patch {patch} must preserve cage_probe_port when AI Guard is enabled and cages is empty"
+            );
+            s = next;
+        }
+
+        // Loading from disk with aiGuard.enabled=true and cages=[] preserves cage_probe_port.
+        let reloaded = Settings::from_value(serde_json::to_value(&s).unwrap());
+        assert_eq!(reloaded.cage_probe_port, Some(24567));
+
+        // Zero port is still cleared.
+        let zero = Settings::from_value(json!({
+            "aiGuard": { "enabled": true, "pinned_node_id": "US-LA-01" },
+            "cageProbePort": 0
+        }));
+        assert_eq!(zero.cage_probe_port, None);
+
+        // When BOTH AI Guard is disabled AND cages is empty, cage_probe_port is cleared.
+        let mut off = s.clone();
+        off.ai_guard.enabled = false;
+        let off_patched = off.patched(&json!({ "theme": "light" })).unwrap();
+        assert_eq!(off_patched.cage_probe_port, None);
     }
 }

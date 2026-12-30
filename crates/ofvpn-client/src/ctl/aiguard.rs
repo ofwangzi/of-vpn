@@ -488,6 +488,7 @@ pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, cfg: &AiGuardConfig, reason: &s
         g.applied = None;
         g.applied_fingerprint = None;
         g.applied_reload_safety = None;
+        g.applied_probe_port = None;
         g.proxy_drift = false;
         g.protection_lost = !stopped && had_tun;
         g.ai_guard.applied_routing = None;
@@ -880,7 +881,7 @@ fn probe_pinned_line(ctl: &Ctl, clash: &ClashClient, pinned_id: &str, domains: &
             let g = ctl.lock();
             let is_main =
                 g.active.as_deref() == Some(pinned_id) || (pinned_id == TAG_ISP && g.settings.isp.enabled);
-            (is_main, g.settings.cage_probe_port)
+            (is_main, g.applied_probe_port.or(g.settings.cage_probe_port))
         };
         // Always perform a LIVE IPv4 egress probe — never fall back to stale cached `known_ip` /
         // `g.exit_ip`, because stale IPs would mask egress IP drift or a broken line.
@@ -3419,5 +3420,92 @@ mod tests {
             ctl.lock().settings.dns.hijack,
             "import_backup must normalize dns.hijack=true when AI Guard is enabled"
         );
+    }
+
+    #[test]
+    fn non_reapply_settings_patch_preserves_cage_probe_port_without_cages() {
+        let dir = tmp_dir("preserve-probe-port");
+        let (ctl, _sink, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#HK-MAIN-01", false, None)
+            .unwrap();
+
+        {
+            let mut g = ctl.lock();
+            g.settings.selected = Some("HK-MAIN-01".into());
+            g.settings.ai_guard = AiGuardConfig {
+                enabled: true,
+                pinned_node_id: Some("US-LA-01".into()),
+                pinned_egress_ip: Some("203.0.113.10".into()),
+                ..Default::default()
+            };
+            g.settings.ai_guard.sanitize();
+            assert!(g.settings.cages.is_empty());
+        }
+
+        // Start core via real start_or_defer_core_with_ai_guard so probe port is assigned and committed.
+        let epoch = {
+            let mut g = ctl.lock();
+            g.conn = "connecting".into();
+            g.gen += 1;
+            g.gen
+        };
+        ctl.start_or_defer_core_with_ai_guard(epoch, crate::ctl::Reload::Now, false, Some(AiGuardState::Protected))
+            .unwrap();
+
+        let initial_port = {
+            let g = ctl.lock();
+            let port = g.settings.cage_probe_port.expect("cage_probe_port must be assigned for AI Guard");
+            assert_eq!(g.applied_probe_port, Some(port), "applied_probe_port must match running core probe port");
+            port
+        };
+        let started_probe_port = backend
+            .started_configs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == ofvpn_core::cage::TAG_PROBE_IN)
+            .and_then(|i| i["listen_port"].as_u64())
+            .expect("sing-box config must contain cage-probe-in inbound") as u16;
+        assert_eq!(started_probe_port, initial_port);
+
+        backend.events.lock().unwrap().clear();
+
+        // Non-reapply UI settings patches (theme, language, nodeSort, favoriteNodes) must NOT wipe
+        // cage_probe_port in memory, on disk, or in applied_probe_port, and must not trigger a reload.
+        for patch in [
+            serde_json::json!({ "theme": "dark" }),
+            serde_json::json!({ "language": "en" }),
+            serde_json::json!({ "nodeSort": "latency" }),
+            serde_json::json!({ "favoriteNodes": ["US-LA-01"] }),
+        ] {
+            ctl.set_settings(&patch).unwrap();
+            let g = ctl.lock();
+            assert_eq!(
+                g.settings.cage_probe_port,
+                Some(initial_port),
+                "patch {patch} must preserve settings.cage_probe_port"
+            );
+            assert_eq!(
+                g.applied_probe_port,
+                Some(initial_port),
+                "patch {patch} must preserve applied_probe_port"
+            );
+        }
+        assert!(
+            backend.events.lock().unwrap().is_empty(),
+            "non-reapply patches must not reload sing-box"
+        );
+
+        // Reloading settings.json from disk also preserves cage_probe_port.
+        let on_disk = crate::settings::Settings::load(&ctl.paths.config_dir.join("settings.json"));
+        assert_eq!(on_disk.cage_probe_port, Some(initial_port));
+
+        // Stopping clears applied_probe_port.
+        ctl.disconnect();
+        assert_eq!(ctl.lock().applied_probe_port, None);
     }
 }
