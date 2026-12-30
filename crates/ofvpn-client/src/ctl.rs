@@ -3284,17 +3284,21 @@ impl Ctl {
     /// 重置配置: settings back to defaults, keeping sources, saved profiles and secrets.
     pub fn reset_config(&self) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        {
+        let _connection = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let old_ai_guard = {
             let mut g = self.lock();
+            let old_ai_guard = g.settings.ai_guard.clone();
             let sources = std::mem::take(&mut g.settings.sources);
             // a profile is user data, not a setting: resetting the config must not delete them
             let profiles = std::mem::take(&mut g.settings.profiles);
             let last_listen = g.settings.last_listen.clone();
             g.settings = Settings { sources, profiles, last_listen, ..Settings::default() };
             g.reset_group_runtime();
-        }
+            old_ai_guard
+        };
         let _ = platform::set_autostart(false);
         self.save_settings();
+        aiguard::reconcile_after_settings_replace(self, &old_ai_guard);
         self.after_sources_changed();
         Ok(())
     }
@@ -3428,6 +3432,7 @@ impl Ctl {
                 backup::BackupParseError::Invalid(e) => UserError { code: "BACKUP_INVALID", msg: e.clone(), detail: e },
             })?;
         let mut s = b.settings;
+        s.ai_guard.sanitize();
         let mut secrets = b.secrets;
         let (ids, previous_autostart) = {
             let g = self.lock();
@@ -3500,13 +3505,14 @@ impl Ctl {
         if restore_autostart.is_some() && platform::set_autostart(s.autostart).is_err() {
             return Err(self.backup_rollback_error(&changes, "autostart update failed", restore_autostart));
         }
-        {
+        let old_ai_guard = {
             // Keep background settings writers out between disk commit and publication.
             let mut g = self.lock();
             if s.save(&self.paths.config_dir.join("settings.json")).is_err() {
                 drop(g);
                 return Err(self.backup_rollback_error(&changes, "settings write failed", restore_autostart));
             }
+            let old_ai_guard = g.settings.ai_guard.clone();
             g.settings = s;
             g.parsed = parsed;
             g.masked = masked;
@@ -3521,7 +3527,9 @@ impl Ctl {
             g.preview_cache = None;
             g.cage_runtime.clear();
             g.cage_telemetry.clear();
-        }
+            old_ai_guard
+        };
+        aiguard::reconcile_after_settings_replace(self, &old_ai_guard);
         self.after_sources_changed();
         log::info!(
             "backup restored: {} sources, {} profiles, {} secrets, {} without url",
@@ -5004,13 +5012,21 @@ impl Ctl {
             let mut active_fails = 0u32;
             let mut isp_fails = 0u32;
             let mut tick = 0u64;
+            let mut last_seen_probe_times: HashMap<String, String> = HashMap::new();
+            let mut stability_dirty = false;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
                 if me.lock().gen != gen {
                     return;
                 }
                 tick += 1;
-                let delays = clash.last_delays();
+                let delay_samples = clash.last_delay_samples();
+                let delays: ofvpn_core::error::Result<HashMap<String, u32>> = match &delay_samples {
+                    Ok(samples) => {
+                        Ok(samples.iter().map(|(k, v)| (k.clone(), v.as_ref().map_or(0, |h| h.delay))).collect())
+                    }
+                    Err(e) => Err(ofvpn_core::error::Error::Http(e.to_string())),
+                };
                 let now_proxy = clash.now(TAG_PROXY).ok().flatten();
                 let active = match now_proxy.as_deref() {
                     Some(TAG_AUTO) => clash.now(TAG_AUTO).ok().flatten(),
@@ -5020,10 +5036,11 @@ impl Ctl {
                 let mut active_changed = false;
                 let mut down_toast = false;
                 let mut up_toast = false;
-                // 在锁外做实时探测：`last_delays()` 对未测过的手动节点会返回 0，不能将 0 误判为断网
-                let active_alive = match (&delays, active.as_ref()) {
+                // 在锁外做实时探测：`last_delays()` 对未测过的手动节点会返回 0，不能将 0 误判为断网；
+                // 同时保留实测延迟毫秒数（Ok(ms)）以供 24 小时抖动统计，而非折叠为布尔值。
+                let active_probe: Option<Result<u32, ()>> = match (&delays, active.as_ref()) {
                     (Ok(d), Some(a)) => match d.get(a).copied() {
-                        Some(ms) if ms > 0 => Some(true),
+                        Some(ms) if ms > 0 => Some(Ok(ms)),
                         _ => {
                             let fallback = {
                                 let g = me.lock();
@@ -5031,23 +5048,23 @@ impl Ctl {
                                     .ok()
                                     .filter(|u| !u.is_empty())
                             };
-                            let probe = |url: &str| -> Option<bool> {
+                            let probe = |url: &str| -> Option<Result<u32, ()>> {
                                 match clash.proxy_delay(a, url, 2500) {
-                                    Ok(ms) if ms > 0 => Some(true),
-                                    Ok(_) => Some(false),
+                                    Ok(ms) if ms > 0 => Some(Ok(ms)),
+                                    Ok(_) => Some(Err(())),
                                     Err(ofvpn_core::error::Error::Http(ref msg))
                                         if msg == "clash api HTTP 504" && clash.alive() =>
                                     {
-                                        Some(false)
+                                        Some(Err(()))
                                     }
                                     Err(_) => None,
                                 }
                             };
                             match probe(PROBE_PRIMARY) {
-                                Some(true) => Some(true),
-                                Some(false) => match fallback.as_deref() {
+                                Some(Ok(ms)) => Some(Ok(ms)),
+                                Some(Err(())) => match fallback.as_deref() {
                                     Some(url) => probe(url),
-                                    None => Some(false),
+                                    None => Some(Err(())),
                                 },
                                 None => None,
                             }
@@ -5055,6 +5072,7 @@ impl Ctl {
                     },
                     _ => None,
                 };
+                let active_alive = active_probe.map(|r| r.is_ok());
                 {
                     let mut g = me.lock();
                     if g.gen != gen {
@@ -5074,8 +5092,13 @@ impl Ctl {
                                         why: "自动切换（延迟 / 超时）".into(),
                                     });
                                 }
-                                if let Some(ms) = d.get(a).filter(|v| **v > 0) {
-                                    g.stats.add_latency(now_s(), *ms);
+                                if let Some(ms) = d
+                                    .get(a)
+                                    .copied()
+                                    .filter(|v| *v > 0)
+                                    .or_else(|| active_probe.and_then(Result::ok).filter(|v| *v > 0))
+                                {
+                                    g.stats.add_latency(now_s(), ms);
                                 }
                                 let grp = g
                                     .settings
@@ -5195,11 +5218,22 @@ impl Ctl {
                     me.toast("已恢复连接", None, "ok");
                     changed = true;
                 }
+                if let Ok(ref samples) = delay_samples {
+                    if aiguard::record_monitor_delays(
+                        &me,
+                        samples,
+                        active.as_deref(),
+                        active_probe,
+                        tick.is_multiple_of(20),
+                        &mut last_seen_probe_times,
+                    ) {
+                        stability_dirty = true;
+                    }
+                }
                 if tick.is_multiple_of(20) {
-                    if let Some(ref cur) = active {
-                        let sample_ms = me.lock().delays.get(cur).copied().filter(|ms| *ms > 0);
-                        let ok = active_alive.unwrap_or(sample_ms.is_some());
-                        aiguard::record_stability_sample(&me, cur, ok, sample_ms, true);
+                    if stability_dirty {
+                        aiguard::save_stability(&me);
+                        stability_dirty = false;
                     }
                     me.save_stats();
                 }
@@ -6210,18 +6244,8 @@ impl Ctl {
         // 1) 节点延迟：仅在已连接时经隧道测量真实可用性；未连接时不再离线做直连 TCPing / 系统 DNS 解析
         if let Some(c) = &clash {
             if let Ok(d) = c.group_delay(TAG_PROXY, "https://www.gstatic.com/generate_204", 5000) {
-                let ts = now_s();
+                aiguard::record_group_delay_results(self, &d);
                 let mut g = self.lock();
-                for (name, &ms) in &d {
-                    g.ai_guard.stability.record(
-                        name,
-                        crate::stability::ProbeSample {
-                            ts_secs: ts,
-                            ok: ms > 0,
-                            latency_ms: (ms > 0).then_some(ms),
-                        },
-                    );
-                }
                 g.delays.extend(d);
                 g.tested = nodes.iter().map(|n| n.name.clone()).collect();
                 g.test_done = g.tested.len();
@@ -7021,6 +7045,9 @@ impl Ctl {
         };
         drop(_locked_installer);
         res.map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
+        // 安装器已成功启动且应用即将退出：在后台线程清理本应用创建的 NRPT 规则，
+        // 避免滞留阻断规则，也避免退出钩子在 UI 主线程做阻塞 IPC。
+        self.ai_guard_prepare_exit();
         Ok(true)
     }
 

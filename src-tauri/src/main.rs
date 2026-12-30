@@ -9,6 +9,7 @@
 mod chrome;
 mod hotkeys;
 mod instance;
+mod notify;
 mod placement;
 mod schedule;
 mod tray_menu;
@@ -33,6 +34,9 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
 
+static UI_LANG_EN: AtomicBool = AtomicBool::new(false);
+static AI_GUARD_EXIT_CLEANED: AtomicBool = AtomicBool::new(false);
+
 struct Sink(AppHandle);
 
 impl EventSink for Sink {
@@ -42,6 +46,7 @@ impl EventSink for Sink {
         let app = self.0.clone();
         let snap = tray_menu::TraySnapshot::from_state(s);
         let lang = s.settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
+        UI_LANG_EN.store(resolve_tray_lang(&lang) == "en", Ordering::Release);
         let _ = self.0.run_on_main_thread(move || sync_tray_menu(&app, &snap, &lang));
         hotkeys::schedule(&self.0);
     }
@@ -61,6 +66,7 @@ impl EventSink for Sink {
                 tone: "bad".into(),
             },
         );
+        notify::show_warning(&alert.title, &alert.body, UI_LANG_EN.load(Ordering::Acquire));
     }
 }
 
@@ -74,7 +80,17 @@ fn task_err(e: impl std::fmt::Display) -> UserError {
 
 fn ai_guard_err(msg: String) -> UserError {
     log::warn!("ai_guard: {msg}");
-    UserError { code: "", msg: msg.clone(), detail: msg }
+    let code = match msg.as_str() {
+        "请选择一条固定的 AI 线路" => "AI_GUARD_NO_LINE",
+        "AI 防泄露只能选择具体单节点或固定 ISP 出口，不能选择自动选择或策略组" => "AI_GUARD_INVALID_LINE",
+        "AI 防泄露未开启" => "AI_GUARD_NOT_ENABLED",
+        "当前没有待确认的出口 IP 变更" => "AI_GUARD_NO_PENDING_IP",
+        "未检测到新的出口 IP" => "AI_GUARD_NO_OBSERVED_IP",
+        "未知地区不允许对齐" => "AI_GUARD_UNKNOWN_REGION",
+        "当前没有可还原的时区和地区原始快照" => "AI_GUARD_NO_LOCALE_SNAPSHOT",
+        _ => "",
+    };
+    UserError { code, msg: msg.clone(), detail: msg }
 }
 
 fn require_id(id: &str) -> R<()> {
@@ -707,6 +723,7 @@ async fn quit(app: AppHandle, ctl: Ctl) -> R<()> {
         hotkeys::restore_after_failed_quit(&app).await;
         return Err(task_err(e));
     }
+    AI_GUARD_EXIT_CLEANED.store(true, Ordering::Release);
     app.exit(0);
     Ok(())
 }
@@ -813,6 +830,7 @@ async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     let ok = tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await.map_err(task_err)??;
     if ok {
         QUITTING.store(true, Ordering::Release);
+        AI_GUARD_EXIT_CLEANED.store(true, Ordering::Release);
         hotkeys::stop_for_exit(&app).await;
         app.exit(0);
     }
@@ -1155,6 +1173,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             chrome::install(&handle, &theme, &style);
 
             let lang = st.get("language").and_then(Value::as_str).unwrap_or("system");
+            UI_LANG_EN.store(resolve_tray_lang(lang) == "en", Ordering::Release);
+            notify::init(handle.clone());
             let initial = tray_menu::model(
                 &tray_menu::TraySnapshot::from_state(&app.state::<Ctl>().state()),
                 resolve_tray_lang(lang),
@@ -1293,8 +1313,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             tauri::RunEvent::Exit => {
                 QUITTING.store(true, Ordering::Release);
-                if let Some(c) = app.try_state::<Ctl>() {
-                    c.ai_guard_prepare_exit();
+                notify::shutdown();
+                // 正常 `quit()` 和 `install_update()` 已在后台线程完成 `ai_guard_prepare_exit()`，
+                // 仅在绕过常规退出路径的兜底场景才执行一次同步清理。
+                if !AI_GUARD_EXIT_CLEANED.swap(true, Ordering::AcqRel) {
+                    if let Some(c) = app.try_state::<Ctl>() {
+                        c.ai_guard_prepare_exit();
+                    }
                 }
                 hotkeys::shutdown(app);
             }
@@ -1328,5 +1353,16 @@ mod tests {
         assert!(should_prevent_close("main"));
         assert!(should_prevent_close("tray"));
         assert!(!should_prevent_close("other"));
+    }
+
+    #[test]
+    fn ai_guard_err_maps_known_messages_to_stable_codes() {
+        assert_eq!(ai_guard_err("请选择一条固定的 AI 线路".into()).code, "AI_GUARD_NO_LINE");
+        assert_eq!(ai_guard_err("未知地区不允许对齐".into()).code, "AI_GUARD_UNKNOWN_REGION");
+        assert_eq!(ai_guard_err("AI 防泄露未开启".into()).code, "AI_GUARD_NOT_ENABLED");
+        assert_eq!(
+            ai_guard_err("当前没有可还原的时区和地区原始快照".into()).code,
+            "AI_GUARD_NO_LOCALE_SNAPSHOT"
+        );
     }
 }

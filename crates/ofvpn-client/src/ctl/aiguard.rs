@@ -21,11 +21,11 @@ use ofvpn_core::aiguard::{
     blocked_telemetry_domains, check_corp_vpn_cidr_conflict, nrpt_block_domains, protected_domains, AiGuardConfig,
     AiGuardRouting, AiGuardState, AiGuardStatus, LineType,
 };
-use ofvpn_core::clash::{ClashClient, Connection};
+use ofvpn_core::clash::{ClashClient, Connection, DelayHistorySample};
 use ofvpn_core::ipc::Request;
 use ofvpn_core::singbox::{is_reserved_node_tag, TAG_ISP};
 use ofvpn_core::version::CoreVersion;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
@@ -238,22 +238,26 @@ pub(super) fn usable_concrete_node_tags(g: &Inner) -> Vec<String> {
     tags
 }
 
+/// 固定 ISP 出口的展示名称与线路类型。
+/// 仅当 `exit_kind == "node"` 且配置了具体节点名时按该节点名推断类型；
+/// 退回到通用占位标签「固定 ISP 出口」（如手填 SOCKS5/HTTP 服务器地址）时必须标记 `LineType::Unknown`，
+/// 绝不因标签含 "ISP" 而猜成「家宽」。
+fn isp_exit_display(isp: &crate::settings::IspSettings) -> (String, LineType) {
+    if isp.exit_kind == "node" {
+        if let Some(node_name) = isp.exit_node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let line_type = stability::infer_line_type(node_name, None);
+            return (node_name.to_owned(), line_type);
+        }
+    }
+    ("固定 ISP 出口".into(), LineType::Unknown)
+}
+
 fn pinned_node_display(g: &Inner) -> (Option<String>, LineType) {
     let Some(id) = g.settings.ai_guard.pinned_node_id.as_deref() else {
         return (None, LineType::Unknown);
     };
     if id == TAG_ISP {
-        let name = if g.settings.isp.exit_kind == "node" {
-            g.settings
-                .isp
-                .exit_node
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "固定 ISP 出口".into())
-        } else {
-            "固定 ISP 出口".into()
-        };
-        let line_type = stability::infer_line_type(&name, None);
+        let (name, line_type) = isp_exit_display(&g.settings.isp);
         return (Some(name), line_type);
     }
     let line_type = stability::infer_line_type(id, None);
@@ -328,6 +332,53 @@ pub(super) fn prepare_exit(ctl: &Ctl) {
     clear_nrpt_block(ctl);
 }
 
+/// 在 `reset_config` 或 `import_backup` 整份替换 `Settings` 后，同步协调 `g.ai_guard` 运行态、
+/// 存量 AI 连接与 Windows NRPT 规则，确保不留脏规则且不引入任何泄露窗口。
+pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfig) {
+    let (new_cfg, conn, clash) = {
+        let mut g = ctl.lock();
+        g.settings.ai_guard.sanitize();
+        let new_cfg = g.settings.ai_guard.clone();
+        g.ai_guard.observed_egress_ip = None;
+        g.ai_guard.reason = None;
+        g.ai_guard.corp_vpn_conflict = None;
+        g.ai_guard.notified_incident = None;
+        g.ai_guard.state = if !new_cfg.enabled {
+            AiGuardState::Off
+        } else if g.conn == "off" {
+            if g.conflict.is_some() {
+                AiGuardState::ConflictBlocked
+            } else {
+                AiGuardState::DisconnectedBlocked
+            }
+        } else {
+            // 已连接或连接中：强制切回 fail-closed 的 Checking，等待 reapply 重载并重新核验固定线路。
+            AiGuardState::Checking
+        };
+        (new_cfg, g.conn.clone(), g.clash.clone())
+    };
+
+    if !new_cfg.enabled {
+        if old_cfg.enabled {
+            clear_nrpt_block(ctl);
+        }
+        return;
+    }
+
+    if conn == "off" {
+        // 直接原地更新/下发 NRPT 规则（绝不先清除再写入），消除泄露窗口。
+        apply_nrpt_block(ctl, &new_cfg);
+        return;
+    }
+
+    // 已连接状态下先切断覆盖旧/新服务域名的存量 AI 连接，随后由 `after_sources_changed` 触发
+    // fail-closed 重载并重新核验新配置中的固定线路。
+    if let Some(clash) = clash {
+        let old_domains = nrpt_block_domains(old_cfg);
+        close_ai_connections(ctl, &clash, &old_domains);
+    }
+}
+
 // ───────────────────────────── 告警去重与连接切断 ─────────────────────────────
 
 fn emit_incident_once(ctl: &Ctl, incident_key: &str, title: &str, body: String) {
@@ -383,6 +434,121 @@ pub(super) fn save_stability(ctl: &Ctl) {
     if let Err(e) = tracker.save(&path) {
         log::warn!("ai_guard: failed to persist stability tracker: {e}");
     }
+}
+
+/// 将 `GET /group/proxy/delay` 的结果写入 24 小时稳定率追踪器：
+/// * 仅记录当前配置中的具体单节点（过滤 `auto`、`proxy`、`group-*` 等非具体出站）；
+/// * Clash API 会省略超时/失败节点，因此不在返回映射中的具体节点必须显式记录为 `ok: false`，
+///   避免将故障节点的 24h 可用率虚高到 100%。
+pub(super) fn record_group_delay_results(ctl: &Ctl, results: &HashMap<String, u32>) {
+    let ts = now_s();
+    let mut g = ctl.lock();
+    let concrete = usable_concrete_node_tags(&g);
+    for tag in &concrete {
+        let latency_ms = results.get(tag).copied().filter(|ms| *ms > 0);
+        g.ai_guard.stability.record(
+            tag,
+            ProbeSample {
+                ts_secs: ts,
+                ok: latency_ms.is_some(),
+                latency_ms,
+            },
+        );
+    }
+    if g.settings.isp.enabled {
+        if let Some(&ms) = results.get(TAG_ISP) {
+            let latency_ms = (ms > 0).then_some(ms);
+            g.ai_guard.stability.record(
+                TAG_ISP,
+                ProbeSample {
+                    ts_secs: ts,
+                    ok: latency_ms.is_some(),
+                    latency_ms,
+                },
+            );
+        }
+    }
+}
+
+/// 在 `spawn_monitor` 周期巡检期间，将 `/proxies` 延迟历史（覆盖全部具体节点，而不仅限于当前活跃节点）
+/// 以及当前活跃节点的实时探测延迟（保留 `proxy_delay` 实测毫秒数以计算抖动）写入 24 小时稳定率追踪器。
+///
+/// 返回 `true` 表示本次至少写入了一条新样本。
+pub(super) fn record_monitor_delays(
+    ctl: &Ctl,
+    samples: &HashMap<String, Option<DelayHistorySample>>,
+    active: Option<&str>,
+    active_probe: Option<Result<u32, ()>>,
+    record_unversioned: bool,
+    last_seen_times: &mut HashMap<String, String>,
+) -> bool {
+    let ts = now_s();
+    let mut recorded_any = false;
+    let mut recorded_this_tick = BTreeSet::new();
+
+    let mut g = ctl.lock();
+    let concrete = usable_concrete_node_tags(&g);
+    let has_isp = g.settings.isp.enabled;
+
+    let mut targets = concrete.clone();
+    if has_isp {
+        targets.push(TAG_ISP.to_string());
+    }
+
+    for tag in &targets {
+        let Some(Some(hist)) = samples.get(tag) else {
+            continue;
+        };
+        let should_record = if !hist.time.is_empty() {
+            if last_seen_times.get(tag).map(String::as_str) != Some(hist.time.as_str()) {
+                last_seen_times.insert(tag.clone(), hist.time.clone());
+                true
+            } else {
+                false
+            }
+        } else {
+            record_unversioned
+        };
+        if should_record {
+            let latency_ms = (hist.delay > 0).then_some(hist.delay);
+            g.ai_guard.stability.record(
+                tag,
+                ProbeSample {
+                    ts_secs: ts,
+                    ok: latency_ms.is_some(),
+                    latency_ms,
+                },
+            );
+            recorded_this_tick.insert(tag.clone());
+            recorded_any = true;
+        }
+    }
+
+    if record_unversioned {
+        if let Some(cur) = active {
+            if is_concrete_outbound(cur, &concrete, has_isp) && !recorded_this_tick.contains(cur) {
+                match active_probe {
+                    Some(Ok(ms)) if ms > 0 => {
+                        g.ai_guard.stability.record(
+                            cur,
+                            ProbeSample { ts_secs: ts, ok: true, latency_ms: Some(ms) },
+                        );
+                        recorded_any = true;
+                    }
+                    Some(Err(())) => {
+                        g.ai_guard.stability.record(
+                            cur,
+                            ProbeSample { ts_secs: ts, ok: false, latency_ms: None },
+                        );
+                        recorded_any = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    recorded_any
 }
 
 /// 外部网络接管冲突时：切换为 `ConflictBlocked`、切断 AI 连接（或未连接时下发 NRPT）、发单次通知。
@@ -991,18 +1157,11 @@ pub(super) fn candidates(ctl: &Ctl) -> Vec<AiLineCandidate> {
     }
 
     if g.settings.isp.enabled {
-        let isp_name = if g.settings.isp.exit_kind == "node" {
-            g.settings
-                .isp
-                .exit_node
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "固定 ISP 出口".into())
-        } else {
-            "固定 ISP 出口".into()
-        };
+        let (isp_name, isp_line_type) = isp_exit_display(&g.settings.isp);
         let isp_latency = g.delays.get(TAG_ISP).copied().filter(|v| *v > 0);
-        inputs.push(CandidateInput::fixed_isp_exit(TAG_ISP, isp_name, isp_latency));
+        let mut cand = CandidateInput::fixed_isp_exit(TAG_ISP, isp_name, isp_latency);
+        cand.explicit_line_type = Some(isp_line_type);
+        inputs.push(cand);
     }
 
     g.ai_guard.stability.rank_candidates(&inputs, now_s())
@@ -1888,5 +2047,386 @@ mod tests {
         assert_eq!(restored.restored_locale, "zh-CN");
         assert_eq!(*loc_backend.tz.lock().unwrap(), "China Standard Time");
         assert_eq!(*loc_backend.auto_tz.lock().unwrap(), Some(3));
+    }
+
+    #[test]
+    fn reset_config_clears_nrpt_and_resets_ai_guard_runtime_state() {
+        let dir = tmp_dir("reset-config");
+        let (ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+
+        let st = ctl
+            .ai_guard_set_config(AiGuardConfig {
+                enabled: true,
+                pinned_node_id: Some("US-LA-01".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st.state, AiGuardState::DisconnectedBlocked);
+        assert!(matches!(backend.events.lock().unwrap().last(), Some(OpEvent::SetAiDnsBlock(_))));
+
+        backend.events.lock().unwrap().clear();
+        ctl.reset_config().unwrap();
+
+        let after = ctl.ai_guard_status();
+        assert!(!after.enabled);
+        assert_eq!(after.state, AiGuardState::Off);
+        assert_eq!(after.reason, None);
+        assert_eq!(after.observed_egress_ip, None);
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[OpEvent::ClearAiDnsBlock],
+            "reset_config must clear NRPT rules when disabling AI Guard"
+        );
+    }
+
+    #[test]
+    fn import_backup_reconciles_nrpt_and_runtime_state_without_leak_window() {
+        let dir = tmp_dir("import-backup-sync");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01",
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Prepare a backup with AI Guard OFF
+        let export_off = ctl.export_backup(false, None).unwrap();
+        let backup_off_json = std::fs::read_to_string(&export_off.path).unwrap();
+
+        // Enable AI Guard (with Cursor also enabled) and export a backup with AI Guard ON
+        let mut cfg_on = AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("JP-TYO-01".into()),
+            ..Default::default()
+        };
+        cfg_on.services.insert(AiServiceId::Cursor, true);
+        ctl.ai_guard_set_config(cfg_on).unwrap();
+        let export_on = ctl.export_backup(false, None).unwrap();
+        let mut backup_on_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&export_on.path).unwrap()).unwrap();
+        // Verify hand-edited backup attempting to enable Claude still keeps Claude disabled in v1.
+        backup_on_val["settings"]["aiGuard"]["services"]["claude"] = json!(true);
+        let backup_on_json = serde_json::to_string(&backup_on_val).unwrap();
+
+        // 1. Disconnected: AI Guard ON -> import backup with AI Guard OFF => clears NRPT & state becomes Off
+        backend.events.lock().unwrap().clear();
+        ctl.import_backup(&backup_off_json, None).unwrap();
+        assert!(!ctl.ai_guard_status().enabled);
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::Off);
+        assert_eq!(backend.events.lock().unwrap().as_slice(), &[OpEvent::ClearAiDnsBlock]);
+
+        // 2. Disconnected: AI Guard OFF -> import backup with AI Guard ON => arms NRPT & state becomes DisconnectedBlocked
+        backend.events.lock().unwrap().clear();
+        ctl.import_backup(&backup_on_json, None).unwrap();
+        let st_on = ctl.ai_guard_status();
+        assert!(st_on.enabled);
+        assert_eq!(st_on.state, AiGuardState::DisconnectedBlocked);
+        assert!(!st_on.enabled_services.contains(&AiServiceId::Claude), "Claude must stay disabled in v1");
+        assert!(st_on.enabled_services.contains(&AiServiceId::Cursor));
+        {
+            let events = backend.events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(
+                matches!(&events[0], OpEvent::SetAiDnsBlock(d) if d.iter().any(|x| x == "cursor.sh")),
+                "import_backup with AI Guard enabled must arm NRPT immediately: {events:?}"
+            );
+        }
+
+        // 3. Disconnected: AI Guard ON -> import backup with AI Guard ON => updates NRPT directly (no ClearAiDnsBlock gap)
+        backend.events.lock().unwrap().clear();
+        ctl.import_backup(&backup_on_json, None).unwrap();
+        {
+            let events = backend.events.lock().unwrap();
+            assert!(
+                events.iter().all(|e| !matches!(e, OpEvent::ClearAiDnsBlock)),
+                "updating AI Guard while disconnected must never introduce a ClearAiDnsBlock leak window: {events:?}"
+            );
+            assert!(matches!(events.as_slice(), [OpEvent::SetAiDnsBlock(_)]));
+        }
+
+        // 4. Connected: AI Guard ON -> import backup with AI Guard ON (different pinned line)
+        //    must close existing AI connections and reload fail-closed Checking before verifying new line.
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01",
+            false,
+            None,
+        )
+        .unwrap();
+        let backup_on_with_nodes_json = {
+            let g = ctl.lock();
+            let mut s = g.settings.clone();
+            s.ai_guard.enabled = true;
+            s.ai_guard.pinned_node_id = Some("JP-TYO-01".into());
+            s.ai_guard.pinned_egress_ip = None;
+            let mut sec = crate::backup::BackupSecrets::default();
+            for m in &s.sources {
+                if m.origin == "inline" {
+                    if let Ok(Some(body)) = ctl.secrets.big.get(&super::super::key_body(&m.id)) {
+                        sec.bodies.insert(m.id.clone(), body.expose().to_owned());
+                    }
+                }
+            }
+            crate::backup::Backup::new(s, sec).checked_plaintext(false).unwrap()
+        };
+
+        ctl.set_ai_guard_probe(|tag| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(35),
+            egress_ipv4: Some(if tag == "US-LA-01" { "203.0.113.1".into() } else { "203.0.113.2".into() }),
+            ai_resolved_ips: vec![],
+        });
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        ctl.connect();
+        wait_for("Protected on US-LA-01", || ctl.ai_guard_status().state == AiGuardState::Protected);
+
+        *backend.live_conns.lock().unwrap() = vec![
+            conn_row("c-old-gemini", "gemini.google.com", "142.250.1.1"),
+            conn_row("c-normal", "example.com", "93.184.216.34"),
+        ];
+        backend.closed_conn_ids.lock().unwrap().clear();
+        backend.events.lock().unwrap().clear();
+
+        ctl.import_backup(&backup_on_with_nodes_json, None).unwrap();
+        wait_for("Protected on JP-TYO-01 after backup restore", || {
+            let st = ctl.ai_guard_status();
+            st.state == AiGuardState::Protected && st.pinned_node_id.as_deref() == Some("JP-TYO-01")
+        });
+
+        {
+            let closed = backend.closed_conn_ids.lock().unwrap();
+            assert!(closed.contains(&"c-old-gemini".to_string()));
+            assert!(!closed.contains(&"c-normal".to_string()));
+            let events = backend.events.lock().unwrap();
+            let first_start = events.iter().find(|e| matches!(e, OpEvent::Start { .. }));
+            assert_eq!(
+                first_start,
+                Some(&OpEvent::Start { ai_protected_outbound: None, ai_rejected: true }),
+                "first sing-box reload after connected backup import must be fail-closed: {events:?}"
+            );
+        }
+
+        ctl.disconnect();
+    }
+
+    #[test]
+    fn stability_ingestion_records_group_delay_failures_non_active_nodes_and_active_probe_latency() {
+        let dir = tmp_dir("stability-ingestion");
+        let (ctl, _, _) = make_ctl(&dir);
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01\ntrojan://dummy@198.51.100.11:443#SG-01",
+            false,
+            None,
+        )
+        .unwrap();
+
+        // 1. `record_group_delay_results`:
+        //    US-LA-01 responds (80ms), JP-TYO-01 is omitted (timeout), SG-01 returns 0 (failed),
+        //    and non-concrete group tags ("auto", "group-ai") are present in Clash API response.
+        let mut group_res = HashMap::new();
+        group_res.insert("US-LA-01".into(), 80u32);
+        group_res.insert("SG-01".into(), 0u32);
+        group_res.insert("auto".into(), 80u32);
+        group_res.insert("group-ai".into(), 80u32);
+        record_group_delay_results(&ctl, &group_res);
+
+        {
+            let g = ctl.lock();
+            assert_eq!(g.ai_guard.stability.samples("US-LA-01").len(), 1);
+            assert!(g.ai_guard.stability.samples("US-LA-01")[0].ok);
+            assert_eq!(g.ai_guard.stability.samples("US-LA-01")[0].latency_ms, Some(80));
+
+            assert_eq!(g.ai_guard.stability.samples("JP-TYO-01").len(), 1, "omitted dead node must be recorded");
+            assert!(!g.ai_guard.stability.samples("JP-TYO-01")[0].ok);
+            assert_eq!(g.ai_guard.stability.samples("JP-TYO-01")[0].latency_ms, None);
+
+            assert_eq!(g.ai_guard.stability.samples("SG-01").len(), 1);
+            assert!(!g.ai_guard.stability.samples("SG-01")[0].ok);
+
+            assert!(g.ai_guard.stability.samples("auto").is_empty(), "non-concrete tag auto must be ignored");
+            assert!(g.ai_guard.stability.samples("group-ai").is_empty(), "group tag must be ignored");
+        }
+
+        // 2. `record_monitor_delays`:
+        //    Non-active JP-TYO-01 & SG-01 have fresh urltest timestamps; active US-LA-01 has no urltest
+        //    history (None) but live proxy_delay returned Ok(64).
+        let mut samples = HashMap::new();
+        samples.insert("US-LA-01".into(), None);
+        samples.insert(
+            "JP-TYO-01".into(),
+            Some(DelayHistorySample { delay: 52, time: "2026-01-01T00:05:00Z".into() }),
+        );
+        samples.insert(
+            "SG-01".into(),
+            Some(DelayHistorySample { delay: 0, time: "2026-01-01T00:05:00Z".into() }),
+        );
+        samples.insert(
+            "auto".into(),
+            Some(DelayHistorySample { delay: 52, time: "2026-01-01T00:05:00Z".into() }),
+        );
+        let mut seen = HashMap::new();
+
+        // First call (tick 20: record_unversioned = true)
+        assert!(record_monitor_delays(&ctl, &samples, Some("US-LA-01"), Some(Ok(64)), true, &mut seen));
+        // Second call with identical timestamps and record_unversioned = false -> no duplicate samples!
+        assert!(!record_monitor_delays(&ctl, &samples, Some("US-LA-01"), Some(Ok(64)), false, &mut seen));
+
+        let g = ctl.lock();
+        let us = g.ai_guard.stability.samples("US-LA-01");
+        assert_eq!(us.len(), 2);
+        assert_eq!(us[1].ok, true);
+        assert_eq!(us[1].latency_ms, Some(64), "live proxy_delay latency must be preserved for jitter");
+
+        let jp = g.ai_guard.stability.samples("JP-TYO-01");
+        assert_eq!(jp.len(), 2, "non-active node urltest history must be ingested");
+        assert!(jp[1].ok);
+        assert_eq!(jp[1].latency_ms, Some(52));
+
+        let sg = g.ai_guard.stability.samples("SG-01");
+        assert_eq!(sg.len(), 2);
+        assert!(!sg[1].ok);
+        assert_eq!(sg[1].latency_ms, None);
+
+        assert!(g.ai_guard.stability.samples("auto").is_empty());
+    }
+
+    #[test]
+    fn fallback_fixed_isp_exit_never_guesses_residential() {
+        let dir = tmp_dir("isp-fallback-unknown");
+        let (ctl, _, _) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+
+        // Enable fixed ISP exit in generic SOCKS5 server mode (no residential proof).
+        {
+            let mut g = ctl.lock();
+            g.settings.isp.enabled = true;
+            g.settings.isp.exit_kind = "server".into();
+            g.settings.isp.server = "203.0.113.5".into();
+            g.settings.isp.port = 1080;
+            g.settings.isp.exit_node = None;
+        }
+
+        let cands = ctl.ai_guard_candidates();
+        let isp_cand = cands.iter().find(|c| c.id == TAG_ISP).expect("fixed ISP exit should be a candidate");
+        assert_eq!(isp_cand.name, "固定 ISP 出口");
+        assert_eq!(
+            isp_cand.line_type,
+            LineType::Unknown,
+            "generic fallback ISP server exit must be Unknown, never Residential"
+        );
+
+        let st = ctl
+            .ai_guard_set_config(AiGuardConfig {
+                enabled: true,
+                pinned_node_id: Some(TAG_ISP.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(st.pinned_node_name.as_deref(), Some("固定 ISP 出口"));
+        assert_eq!(
+            st.pinned_line_type,
+            LineType::Unknown,
+            "status must also report Unknown for fallback ISP exit"
+        );
+
+        // Contrast: when exit_kind == "node" with explicit residential exit node name, Residential is inferred.
+        {
+            let mut g = ctl.lock();
+            g.settings.isp.exit_kind = "node".into();
+            g.settings.isp.exit_node = Some("美国-洛杉矶-家宽".into());
+        }
+        let cands2 = ctl.ai_guard_candidates();
+        let isp_cand2 = cands2.iter().find(|c| c.id == TAG_ISP).unwrap();
+        assert_eq!(isp_cand2.line_type, LineType::Residential);
+        assert_eq!(ctl.ai_guard_status().pinned_line_type, LineType::Residential);
+    }
+
+    #[test]
+    fn install_update_clears_nrpt_only_after_installer_launches_successfully() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        let dir = tmp_dir("install-update-nrpt");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.set_ai_guard_probe(|_| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(30),
+            egress_ipv4: Some("203.0.113.10".into()),
+            ai_resolved_ips: vec![],
+        });
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Build a locally signed test installer file (ephemeral test key generated in memory).
+        let sk = SigningKey::from_bytes(&[23u8; 32]);
+        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let installer_path = dir.join("ofVPN_9.9.9_x64-setup.exe");
+        let payload = b"test installer payload for ai guard update cleanup";
+        std::fs::write(&installer_path, payload).unwrap();
+        let sha = hex::encode(Sha256::digest(payload));
+        let size = payload.len() as u64;
+        let canonical = crate::updater::canonical_payload("9.9.9", &sha, size);
+        let sig = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
+
+        let manifest = crate::updater::UpdateManifest {
+            version: "9.9.9".into(),
+            pub_date: "2026-01-01T00:00:00Z".into(),
+            notes: "test release".into(),
+            url: "https://example.com/ofVPN_9.9.9_x64-setup.exe".into(),
+            mirrors: vec![],
+            sha256: sha,
+            size,
+            signature: sig,
+        };
+
+        ctl.set_update_config(vec![], pub_hex, true);
+        {
+            let mut g = ctl.lock();
+            g.update_manifest = Some(manifest);
+            g.update.status = "ready".into();
+            g.update.downloaded_path = Some(installer_path.to_string_lossy().into_owned());
+        }
+
+        // Case 1: Installer launch FAILS -> NRPT must remain armed (never cleared before launch!)
+        let should_succeed = Arc::new(AtomicBool::new(false));
+        let should_succeed_flag = should_succeed.clone();
+        ctl.set_update_installer_launcher(move |_| {
+            if should_succeed_flag.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("launch failed".into())
+            }
+        });
+        backend.events.lock().unwrap().clear();
+        assert!(ctl.install_update().is_err());
+        assert!(
+            backend.events.lock().unwrap().iter().all(|e| !matches!(e, OpEvent::ClearAiDnsBlock)),
+            "failed installer launch must keep NRPT armed"
+        );
+
+        // Case 2: Installer launch SUCCEEDS -> disconnects (arms NRPT), launches, then clears NRPT on blocking thread!
+        ctl.connect();
+        wait_for("Protected before update", || ctl.ai_guard_status().state == AiGuardState::Protected);
+        should_succeed.store(true, Ordering::SeqCst);
+        backend.events.lock().unwrap().clear();
+        assert_eq!(ctl.install_update().unwrap(), true);
+        let events = backend.events.lock().unwrap();
+        let stop_pos = events.iter().position(|e| matches!(e, OpEvent::Stop)).unwrap();
+        let clear_pos = events.iter().position(|e| matches!(e, OpEvent::ClearAiDnsBlock)).unwrap();
+        assert!(
+            clear_pos > stop_pos,
+            "install_update must clear NRPT on its blocking thread after disconnect & launch: {events:?}"
+        );
     }
 }

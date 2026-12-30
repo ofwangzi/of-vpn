@@ -507,18 +507,20 @@ fn matches_keywords(lower: &str, tokens: &[&str], phrases: &[&str], short_tokens
 }
 
 /// Candidate ordering:
-/// - Tier 0: Sufficient 24h data with positive uptime -> `uptime_24h_pct` DESC, `jitter_ms` ASC,
-///   `current_latency_ms` ASC.
-/// - Tier 1: Insufficient 24h data but currently reachable -> `current_latency_ms` ASC,
-///   `jitter_ms` ASC.
-/// - Tier 2: Sufficient 24h data with 0% uptime but currently reachable -> `current_latency_ms` ASC.
-/// - Tier 3: Unreachable (and either insufficient data or 0% uptime) -> `uptime_24h_pct` DESC.
+/// - Tier 0: Sufficient 24h data with positive uptime AND currently reachable (`current_latency_ms.is_some()`)
+///   -> `uptime_24h_pct` DESC, `jitter_ms` ASC, `current_latency_ms` ASC.
+/// - Tier 1: Insufficient 24h data AND currently reachable -> `current_latency_ms` ASC, `jitter_ms` ASC.
+/// - Tier 2: Sufficient 24h data with 0% uptime AND currently reachable -> `current_latency_ms` ASC.
+/// - Tier 3: Sufficient 24h data with positive uptime, currently unprobed/unreachable (`current_latency_ms.is_none()`)
+///   -> `uptime_24h_pct` DESC, `jitter_ms` ASC (also preserves 24h ranking when disconnected).
+/// - Tier 4: Unreachable / unprobed with insufficient data or 0% uptime -> `uptime_24h_pct` DESC.
 fn candidate_tier(c: &AiLineCandidate) -> u8 {
     match (c.insufficient_data, c.uptime_24h_pct, c.current_latency_ms) {
-        (false, Some(u), _) if u > 0.0 => 0,
+        (false, Some(u), Some(_)) if u > 0.0 => 0,
         (true, _, Some(_)) => 1,
         (false, Some(_), Some(_)) => 2,
-        _ => 3,
+        (false, Some(u), None) if u > 0.0 => 3,
+        _ => 4,
     }
 }
 
@@ -531,7 +533,7 @@ fn compare_candidates(a: &AiLineCandidate, b: &AiLineCandidate) -> std::cmp::Ord
     }
 
     match candidate_tier(a) {
-        0 => {
+        0 | 3 => {
             let ua = a.uptime_24h_pct.unwrap_or(0.0);
             let ub = b.uptime_24h_pct.unwrap_or(0.0);
             let uptime_ord = if (ua - ub).abs() < 1e-9 { Ordering::Equal } else { ub.total_cmp(&ua) };
@@ -777,5 +779,63 @@ mod tests {
         assert!(recovered.nodes.is_empty());
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn live_newly_added_node_outranks_dead_low_uptime_24h_node_while_disconnected_keeps_24h_order() {
+        let mut tracker = StabilityTracker::new();
+        let now = 1_700_600_000u64;
+
+        // dead-24h: 16.7% uptime (1 ok, 5 fail) and currently unreachable (`current_latency_ms: None`)
+        for (i, ok) in [true, false, false, false, false, false].into_iter().enumerate() {
+            tracker.record(
+                "dead-24h",
+                ProbeSample { ts_secs: now - (5 - i as u64) * 600, ok, latency_ms: ok.then_some(60) },
+            );
+        }
+        // live-24h: 90% uptime and currently reachable
+        for i in 0..6u64 {
+            tracker.record(
+                "live-24h",
+                ProbeSample { ts_secs: now - (5 - i) * 600, ok: i != 0, latency_ms: (i != 0).then_some(90) },
+            );
+        }
+
+        // Connected scenario: dead 24h node vs live newly-added node (insufficient data) -> live node MUST win!
+        let connected = tracker.rank_candidates(
+            &[
+                CandidateInput::node("dead-24h", "美国-洛杉矶-01", None),
+                CandidateInput::node("new-live", "日本-东京-01", Some(45)),
+            ],
+            now,
+        );
+        assert_eq!(connected[0].id, "new-live");
+        assert!(connected[0].recommended);
+        assert_eq!(connected[1].id, "dead-24h");
+
+        // Connected scenario with a live 24h node -> live 24h node beats live new node, which beats dead 24h node.
+        let mixed = tracker.rank_candidates(
+            &[
+                CandidateInput::node("dead-24h", "美国-洛杉矶-01", None),
+                CandidateInput::node("new-live", "日本-东京-01", Some(45)),
+                CandidateInput::node("live-24h", "新加坡-01", Some(90)),
+            ],
+            now,
+        );
+        let mixed_ids: Vec<&str> = mixed.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(mixed_ids, vec!["live-24h", "new-live", "dead-24h"]);
+
+        // Disconnected scenario (all nodes have current_latency_ms == None):
+        // 24h-history nodes still outrank no-history nodes and sort by uptime DESC!
+        let disconnected = tracker.rank_candidates(
+            &[
+                CandidateInput::node("new-unprobed", "日本-东京-01", None),
+                CandidateInput::node("dead-24h", "美国-洛杉矶-01", None),
+                CandidateInput::node("live-24h", "新加坡-01", None),
+            ],
+            now,
+        );
+        let disc_ids: Vec<&str> = disconnected.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(disc_ids, vec!["live-24h", "dead-24h", "new-unprobed"]);
     }
 }

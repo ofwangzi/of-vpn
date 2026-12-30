@@ -34,6 +34,16 @@ struct ProxyInfo {
 struct History {
     #[serde(default)]
     delay: u32,
+    #[serde(default)]
+    time: String,
+}
+
+/// Latest delay observation for a proxy from `/proxies` (`delay == 0` with non-empty history means
+/// the last probe failed / timed out, distinct from a proxy with empty history that was never probed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelayHistorySample {
+    pub delay: u32,
+    pub time: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,8 +303,22 @@ impl ClashClient {
 
     /// Last urltest delay per outbound tag (0 = failed / untested), from `/proxies`.
     pub fn last_delays(&self) -> Result<HashMap<String, u32>> {
+        let samples = self.last_delay_samples()?;
+        Ok(samples.into_iter().map(|(k, v)| (k, v.map_or(0, |h| h.delay))).collect())
+    }
+
+    /// Latest probe history sample per outbound tag from `/proxies`.
+    /// Returns `None` for proxies with empty history (never probed) and `Some(DelayHistorySample)`
+    /// for proxies that have at least one probe result (`delay == 0` = failed probe).
+    pub fn last_delay_samples(&self) -> Result<HashMap<String, Option<DelayHistorySample>>> {
         let p: Proxies = self.get("/proxies")?.into_json()?;
-        Ok(p.proxies.into_iter().map(|(k, v)| (k, v.history.last().map(|h| h.delay).unwrap_or(0))).collect())
+        Ok(p.proxies
+            .into_iter()
+            .map(|(k, v)| {
+                let sample = v.history.last().map(|h| DelayHistorySample { delay: h.delay, time: h.time.clone() });
+                (k, sample)
+            })
+            .collect())
     }
 
     pub fn select(&self, group: &str, tag: &str) -> Result<()> {
@@ -749,5 +773,40 @@ mod tests {
         let v6: Connection =
             serde_json::from_str(r#"{"metadata":{"destinationIP":"2001:db8::1","destinationPort":"8443"}}"#).unwrap();
         assert_eq!(v6.dest(), "[2001:db8::1]:8443");
+    }
+
+    #[test]
+    fn last_delay_samples_distinguishes_untested_failed_and_measured_nodes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ClashClient::new(&listener.local_addr().unwrap().to_string(), Secret::random_hex32()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut conn = accept_request(&listener);
+            let body = r#"{
+                "proxies": {
+                    "node-ok": {"history": [{"time": "2026-01-01T00:00:00Z", "delay": 42}]},
+                    "node-fail": {"history": [{"time": "2026-01-01T00:01:00Z", "delay": 0}]},
+                    "node-untested": {"history": []}
+                }
+            }"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            conn.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let samples = client.last_delay_samples().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(
+            samples.get("node-ok"),
+            Some(&Some(DelayHistorySample { delay: 42, time: "2026-01-01T00:00:00Z".into() }))
+        );
+        assert_eq!(
+            samples.get("node-fail"),
+            Some(&Some(DelayHistorySample { delay: 0, time: "2026-01-01T00:01:00Z".into() }))
+        );
+        assert_eq!(samples.get("node-untested"), Some(&None));
     }
 }
