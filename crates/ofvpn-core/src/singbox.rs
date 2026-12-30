@@ -63,6 +63,10 @@ pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
 /// Preset-IP DoH used only to resolve a custom remote provider's hostname, inside the tunnel.
 pub const DNS_REMOTE_BOOT: &str = "dns-remote-boot";
+/// Dedicated DoH server for protected AI domains, detoured exclusively through the pinned AI outbound.
+pub const DNS_AI: &str = "dns-ai";
+/// Bootstrap DoH for a custom hostname `DNS_AI`, also detoured exclusively through the pinned AI outbound.
+const DNS_AI_BOOT: &str = "dns-ai-boot";
 pub const DNS_FAKEIP: &str = "dns-fakeip";
 /// Warning text (after "node 'x': skipped: ") for a node whose server name has no pin.
 pub const UNPINNED: &str = "server name not resolved through foreign encrypted DNS";
@@ -586,8 +590,8 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         .collect();
     let (corp_dns_servers, corp_dns_rules) = collect_corp_dns(opts);
     let primary_outbound = final_out;
-    let (ai_guard_route_rules, ai_guard_dns_rules) =
-        build_ai_guard_rules(opts.ai_guard.as_ref(), &tags, isp.is_some(), opts.fakeip, &mut warnings);
+    let (ai_guard_route_rules, ai_guard_dns_rules, ai_guard_dns_servers) =
+        build_ai_guard_rules(opts.ai_guard.as_ref(), &tags, isp.is_some(), opts.fakeip, &opts.remote_dns, &mut warnings);
 
     // Cage rules come right after `sniff` and before everything else: a cage must not be
     // reachable by the DNS hijack rule, by private→direct, by user rules or by the CN split.
@@ -739,6 +743,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         dns_servers.push(json!({ "type": "https", "tag": DNS_REMOTE_BOOT, "server": "1.1.1.1", "detour": TAG_PROXY }));
     }
     dns_servers.push(remote);
+    dns_servers.extend(ai_guard_dns_servers);
     // Direct by design, only for domains the CN split rule matches (they go direct anyway).
     // A custom CN provider's hostname resolves through the tunnel, never through itself.
     let mut cn = json!({ "type": "https", "tag": DNS_CN });
@@ -792,26 +797,32 @@ fn normalize_ai_guard_domains(raw: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// 生成 AI 防泄露（AI Guard）的最高优先级路由规则与仅 IPv4 DNS 规则。
+/// 生成 AI 防泄露（AI Guard）的最高优先级路由规则、专用固定出站 DoH 与仅 IPv4 DNS 规则。
 ///
 /// * 仅当 `pinned_outbound_tag` 明确指向本次配置中存在的具体单节点或 `isp-exit` 时放行；
 ///   其余情况（`None`、节点缺失、或指向 `auto`/`proxy`/`direct`/策略组等非固定出站）一律 fail-closed 拒绝。
 /// * 遥测屏蔽规则排在受保护放行规则之前。
-/// * IPv6 拒绝规则（`domain_suffix` + `ip_cidr: ["::/0"]`）排在受保护放行规则之前，配合 `strategy: "ipv4_only"`
-///   与 AAAA 空答复确保 AI 流量严格仅走 IPv4。
+/// * 放行态下：
+///   - 生成专用 DoH 服务器 `dns-ai`（以及需要域名引导时的 `dns-ai-boot`），严格通过固定出站 `detour`，
+///     绝不借道主 `proxy` 解析受保护 AI 域名；
+///   - 在 `dns.rules` 中对 `AAAA` / `HTTPS` / `SVCB` 返回空 `NOERROR`，防止 IPv6 解析与 TLS ECH 绕过 `domain_suffix`；
+///   - 在 `route.rules` 中使用 `action: "resolve"` + `server: "dns-ai"` + `strategy: "ipv4_only"`（不使用 sing-box 1.14
+///     已废弃的 `dns.rules[].strategy`），在拨号前解析为 IPv4（兼顾远程代理防 IPv6 出站与 WireGuard 端点兼容），
+///     紧跟 `ip_cidr: ["::/0"]` 拒绝规则与固定出站路由。
 fn build_ai_guard_rules(
     ai_guard: Option<&AiGuardRouting>,
     node_tags: &[String],
     has_isp_exit: bool,
     fakeip: bool,
+    remote_dns: &str,
     warnings: &mut Vec<String>,
-) -> (Vec<Value>, Vec<Value>) {
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
     let Some(ag) = ai_guard else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     let protected = normalize_ai_guard_domains(&ag.protected_domains);
     if protected.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let telemetry = normalize_ai_guard_domains(&ag.telemetry_domains);
 
@@ -828,25 +839,40 @@ fn build_ai_guard_rules(
 
     let mut route_rules = Vec::new();
     let mut dns_rules = Vec::new();
+    let mut dns_servers = Vec::new();
 
     if !telemetry.is_empty() {
         route_rules.push(json!({ "domain_suffix": telemetry, "action": "reject" }));
         dns_rules.push(json!({ "domain_suffix": telemetry, "action": "predefined", "rcode": "NXDOMAIN" }));
     }
 
-    // AI 流量严格拒绝 IPv6，且必须位于放行规则之前。
-    route_rules.push(json!({
-        "domain_suffix": protected,
-        "ip_cidr": ["::/0"],
-        "action": "reject",
-    }));
-
     match effective_pinned {
         Some(tag) => {
+            let mut ai_dns = json!({ "type": "https", "tag": DNS_AI, "detour": tag });
+            if fill_doh_server(&mut ai_dns, remote_dns, Some(DNS_AI_BOOT)) {
+                dns_servers.push(json!({ "type": "https", "tag": DNS_AI_BOOT, "server": "1.1.1.1", "detour": tag }));
+            }
+            dns_servers.push(ai_dns);
+
+            // 在拨号前强制经固定出站专用 DNS 仅做 IPv4 解析（禁止远程代理或 WireGuard 落到 IPv6）。
+            route_rules.push(json!({
+                "domain_suffix": protected,
+                "action": "resolve",
+                "server": DNS_AI,
+                "strategy": "ipv4_only",
+            }));
+            // AI 流量严格拒绝 IPv6，且必须位于放行规则之前。
+            route_rules.push(json!({
+                "domain_suffix": protected,
+                "ip_cidr": ["::/0"],
+                "action": "reject",
+            }));
             route_rules.push(json!({ "domain_suffix": protected, "outbound": tag }));
+
+            // 屏蔽 AAAA 以及 HTTPS/SVCB（防 TLS ECH 外层 SNI 绕过 domain_suffix 阻断规则与 ipv6hint 泄露）。
             dns_rules.push(json!({
                 "domain_suffix": protected,
-                "query_type": ["AAAA"],
+                "query_type": ["AAAA", "HTTPS", "SVCB"],
                 "action": "predefined",
                 "rcode": "NOERROR",
             }));
@@ -855,16 +881,20 @@ fn build_ai_guard_rules(
                     "domain_suffix": protected,
                     "query_type": ["A"],
                     "server": DNS_FAKEIP,
-                    "strategy": "ipv4_only",
                 }));
             }
             dns_rules.push(json!({
                 "domain_suffix": protected,
-                "server": DNS_REMOTE,
-                "strategy": "ipv4_only",
+                "server": DNS_AI,
             }));
         }
         None => {
+            // AI 流量严格拒绝 IPv6。
+            route_rules.push(json!({
+                "domain_suffix": protected,
+                "ip_cidr": ["::/0"],
+                "action": "reject",
+            }));
             // Fail-closed：严禁回退至 auto / proxy / direct。
             route_rules.push(json!({ "domain_suffix": protected, "action": "reject" }));
             dns_rules.push(json!({
@@ -875,7 +905,7 @@ fn build_ai_guard_rules(
         }
     }
 
-    (route_rules, dns_rules)
+    (route_rules, dns_rules, dns_servers)
 }
 
 fn real_ip_matcher(domains: &[String]) -> Option<Value> {
@@ -2426,6 +2456,17 @@ mod tests {
             .iter()
             .position(|r| r == &json!({ "domain_suffix": expected_telemetry, "action": "reject" }))
             .unwrap();
+        let resolve_pos = routes
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": expected_protected,
+                    "action": "resolve",
+                    "server": DNS_AI,
+                    "strategy": "ipv4_only",
+                })
+            })
+            .unwrap();
         let v6_reject_pos = routes
             .iter()
             .position(|r| {
@@ -2454,16 +2495,28 @@ mod tests {
         // Highest priority: right after hijack-dns, BEFORE private/corp VPN/direct/user/CN rules
         assert!(
             hijack_pos < tel_pos
-                && tel_pos < v6_reject_pos
+                && tel_pos < resolve_pos
+                && resolve_pos < v6_reject_pos
                 && v6_reject_pos < allow_pos
                 && allow_pos < priv_pos
                 && priv_pos < corp_pos
                 && corp_pos < user_direct_pos
                 && user_direct_pos < cn_pos,
-            "unexpected route order: hijack={hijack_pos} tel={tel_pos} v6={v6_reject_pos} allow={allow_pos} priv={priv_pos} corp={corp_pos} user={user_direct_pos} cn={cn_pos}"
+            "unexpected route order: hijack={hijack_pos} tel={tel_pos} resolve={resolve_pos} v6={v6_reject_pos} allow={allow_pos} priv={priv_pos} corp={corp_pos} user={user_direct_pos} cn={cn_pos}"
+        );
+
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert!(
+            dns_servers.iter().any(|s| s["tag"] == DNS_AI && s["detour"] == "us-res-1"),
+            "dns-ai server must detour strictly via pinned outbound us-res-1: {dns_servers:?}"
         );
 
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        // sing-box 1.14 rejects legacy `strategy` on dns.rules
+        assert!(
+            dns_rules.iter().all(|r| r.get("strategy").is_none()),
+            "dns.rules must not emit deprecated strategy field: {dns_rules:?}"
+        );
         let ptr_pos = dns_rules.iter().position(|r| r["query_type"] == json!(["PTR"])).unwrap();
         let dns_tel_pos = dns_rules
             .iter()
@@ -2475,12 +2528,12 @@ mod tests {
                 })
             })
             .unwrap();
-        let dns_aaaa_pos = dns_rules
+        let dns_block_v6_ech_pos = dns_rules
             .iter()
             .position(|r| {
                 r == &json!({
                     "domain_suffix": expected_protected,
-                    "query_type": ["AAAA"],
+                    "query_type": ["AAAA", "HTTPS", "SVCB"],
                     "action": "predefined",
                     "rcode": "NOERROR",
                 })
@@ -2493,17 +2546,15 @@ mod tests {
                     "domain_suffix": expected_protected,
                     "query_type": ["A"],
                     "server": DNS_FAKEIP,
-                    "strategy": "ipv4_only",
                 })
             })
             .unwrap();
-        let dns_v4_remote_pos = dns_rules
+        let dns_v4_ai_pos = dns_rules
             .iter()
             .position(|r| {
                 r == &json!({
                     "domain_suffix": expected_protected,
-                    "server": DNS_REMOTE,
-                    "strategy": "ipv4_only",
+                    "server": DNS_AI,
                 })
             })
             .unwrap();
@@ -2514,27 +2565,38 @@ mod tests {
             .unwrap();
         assert!(
             ptr_pos < dns_tel_pos
-                && dns_tel_pos < dns_aaaa_pos
-                && dns_aaaa_pos < dns_v4_fakeip_pos
-                && dns_v4_fakeip_pos < dns_v4_remote_pos
-                && dns_v4_remote_pos < corp_dns_pos
+                && dns_tel_pos < dns_block_v6_ech_pos
+                && dns_block_v6_ech_pos < dns_v4_fakeip_pos
+                && dns_v4_fakeip_pos < dns_v4_ai_pos
+                && dns_v4_ai_pos < corp_dns_pos
                 && corp_dns_pos < user_dns_pos
         );
 
-        // With fakeip disabled, DNS rule routes directly to DNS_REMOTE with strategy ipv4_only.
+        // With fakeip disabled, DNS rule routes directly to DNS_AI (detoured via pinned outbound) with no deprecated strategy.
         opts.fakeip = false;
         let cfg_nofake = generate(&[node("us-res-1"), node("jp-dc-2")], &opts).unwrap().config;
         assert_references(&cfg_nofake);
         assert!(crate::killswitch::audit(&cfg_nofake).is_empty());
         let dns_nofake = cfg_nofake["dns"]["rules"].as_array().unwrap();
+        assert!(dns_nofake.iter().all(|r| r.get("strategy").is_none()));
         assert!(dns_nofake.iter().any(|r| {
             r == &json!({
                 "domain_suffix": expected_protected,
-                "server": DNS_REMOTE,
-                "strategy": "ipv4_only",
+                "server": DNS_AI,
             })
         }));
         assert!(dns_nofake.iter().all(|r| r["server"] != DNS_FAKEIP));
+
+        // Custom hostname remote_dns must bootstrap dns-ai via dns-ai-boot detoured through pinned outbound.
+        opts.remote_dns = "https://dns.quad9.net/dns-query".into();
+        let cfg_custom_doh = generate(&[node("us-res-1"), node("jp-dc-2")], &opts).unwrap().config;
+        assert_references(&cfg_custom_doh);
+        assert!(crate::killswitch::audit(&cfg_custom_doh).is_empty());
+        let servers = cfg_custom_doh["dns"]["servers"].as_array().unwrap();
+        assert!(servers.iter().any(|s| s["tag"] == DNS_AI_BOOT && s["detour"] == "us-res-1"));
+        assert!(servers
+            .iter()
+            .any(|s| s["tag"] == DNS_AI && s["detour"] == "us-res-1" && s["domain_resolver"]["server"] == DNS_AI_BOOT));
     }
 
     #[test]
@@ -2626,7 +2688,7 @@ mod tests {
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
         let ai_dns_pos = dns_rules
             .iter()
-            .position(|r| r["domain_suffix"] == json!(["gemini.google.com"]) && r["strategy"] == "ipv4_only")
+            .position(|r| r["domain_suffix"] == json!(["gemini.google.com"]) && r["server"] == DNS_AI)
             .unwrap();
         let split_dns_pos = dns_rules.iter().position(|r| r["server"] == split_tunnel::DNS_TAG).unwrap();
         assert!(ai_dns_pos < split_dns_pos);

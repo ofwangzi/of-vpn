@@ -427,8 +427,8 @@ struct BuiltConfig {
     group_members: BTreeMap<String, Vec<String>>,
     /// 进程级绑定的笼 id：服务侧据此把笼口守卫从「同用户」收紧成「本笼 AppContainer」。
     bound_cages: Vec<String>,
-    /// 本份配置是否放行 AI 流量（未开启 AI 防泄露，或处于 Protected 且固定出站有效）。
-    ai_guard_allows_ai: bool,
+    /// 本份配置实际下发给 sing-box 的 AI 防泄露路由规则快照（仅在 `Request::Start` 成功后提交到 `Inner`）。
+    applied_ai_guard: Option<ofvpn_core::singbox::AiGuardRouting>,
     /// 生成本份配置时快照的 AI 防泄露固定节点 ID（仅启用时为 `Some`）。
     ai_guard_pinned_id: Option<String>,
 }
@@ -3850,7 +3850,7 @@ impl Ctl {
         .ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
-        let ai_guard_allows_ai = o.ai_guard.as_ref().is_none_or(|r| r.pinned_outbound_tag.is_some());
+        let applied_ai_guard = o.ai_guard.clone();
         let ai_guard_pinned_id =
             settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
         Ok(BuiltConfig {
@@ -3864,7 +3864,7 @@ impl Ctl {
             traffic,
             group_members: gen.group_members,
             bound_cages,
-            ai_guard_allows_ai,
+            applied_ai_guard,
             ai_guard_pinned_id,
         })
     }
@@ -4039,7 +4039,7 @@ impl Ctl {
                     g.conn = if stopped { "off" } else { "down" }.into();
                     g.clash = None;
                     if stopped {
-                        g.ai_guard.core_allows_ai = false;
+                        g.ai_guard.applied_routing = None;
                         if g.settings.ai_guard.enabled {
                             if g.conflict.is_some() {
                                 g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::ConflictBlocked;
@@ -4351,7 +4351,7 @@ impl Ctl {
             reload_safety,
             profile,
             selected,
-            ai_guard_allows_ai,
+            applied_ai_guard,
             ai_guard_pinned_id,
             ..
         } = built;
@@ -4408,7 +4408,7 @@ impl Ctl {
             g.gen += 1;
             g.reset_group_runtime();
             g.group_available = group_members.into_iter().collect();
-            g.ai_guard.core_allows_ai = ai_guard_allows_ai;
+            g.ai_guard.applied_routing = applied_ai_guard;
             if let Some(target) = effective_ai_target {
                 if g.settings.ai_guard.enabled
                     && (target != ofvpn_core::aiguard::AiGuardState::Protected
@@ -4484,7 +4484,7 @@ impl Ctl {
             g.conn_stage.clear();
             g.pending_reload = false;
             g.deferred_reload_probe_errs = 0;
-            g.ai_guard.core_allows_ai = built.ai_guard_allows_ai;
+            g.ai_guard.applied_routing = built.applied_ai_guard.clone();
             if let Some(target) = ai_guard_target_state {
                 if g.settings.ai_guard.enabled
                     && (target != ofvpn_core::aiguard::AiGuardState::Protected
@@ -4625,7 +4625,12 @@ impl Ctl {
     fn defer_busy_reload(&self, epoch: u64, built: &BuiltConfig) -> bool {
         let clash = {
             let g = self.lock();
-            if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || g.protection_lost || g.proxy_drift {
+            if g.gen != epoch
+                || !matches!(g.conn.as_str(), "on" | "down")
+                || g.protection_lost
+                || g.proxy_drift
+                || g.settings.ai_guard.enabled
+            {
                 return false;
             }
             let compatible = g
@@ -4734,10 +4739,22 @@ impl Ctl {
             if self.aborted(epoch) {
                 return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
             }
-            let (clash, applied) = {
+            let (clash, applied, ai_cfg, ai_needs_fail_closed) = {
                 let g = self.lock();
-                (g.clash.clone(), g.applied.clone())
+                let needs = g.ai_guard.needs_fail_closed_reload(&g.settings.ai_guard);
+                (g.clash.clone(), g.applied.clone(), g.settings.ai_guard.clone(), needs)
             };
+            let is_conflict = reason.starts_with("conflict:");
+            if ai_cfg.enabled && (is_conflict || ai_needs_fail_closed) {
+                let u = user_error::classify_core(&reason);
+                log::warn!(
+                    "ai_guard: reapply failed while running core is not fail-closed ({}): {}; stopping tunnel fail-closed",
+                    u.code,
+                    u.detail
+                );
+                aiguard::fail_closed_stop_tunnel(self, &ai_cfg, &u.msg, is_conflict);
+                return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
+            }
             let status = self.backend.call(&Request::Status);
             let old_running = matches!(&status,
                 Ok(Response::Status(st)) if st.wanted && st.running
@@ -4812,7 +4829,7 @@ impl Ctl {
             {
                 let mut g = self.lock();
                 g.protection_lost = false;
-                g.ai_guard.core_allows_ai = false;
+                g.ai_guard.applied_routing = None;
                 if g.gen == epoch {
                     if g.settings.ai_guard.enabled {
                         if !(g.conflict.is_some()
@@ -6643,7 +6660,8 @@ impl Ctl {
             return;
         }
         let clash = Arc::new(clash);
-        let (gen, traffic, ai_guard_enabled) = {
+        let _op_guard = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let (gen, traffic, ai_guard_enabled, ai_cfg) = {
             let mut g = self.lock();
             if !g.same_connection(epoch, "off") || g.clash.is_some() {
                 return;
@@ -6658,14 +6676,33 @@ impl Ctl {
             g.applied = Some(traffic.clone());
             g.gen += 1;
             g.reset_group_runtime();
-            g.ai_guard.core_allows_ai = true;
+            // Adopted process has unknown AI Guard rules (could be pre-enable or stale Protected).
+            g.ai_guard.applied_routing = None;
             if g.settings.ai_guard.enabled {
                 g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
             }
-            (g.gen, traffic, g.settings.ai_guard.enabled)
+            (g.gen, traffic, g.settings.ai_guard.enabled, g.settings.ai_guard.clone())
         };
         if ai_guard_enabled {
-            aiguard::clear_nrpt_block(self);
+            // CRITICAL: Do NOT clear NRPT before replacing the adopted core with a known fail-closed
+            // Checking config. `start_or_defer_core_with_ai_guard` closes existing AI connections,
+            // starts fail-closed sing-box, clears NRPT ONLY after `Request::Start` succeeds, and
+            // spawns all monitors. On failure, stop the tunnel with NRPT armed so we never fail open.
+            log::info!("adopted running core at {listen} with AI Guard enabled; reloading fail-closed before clearing NRPT");
+            if let Err(err) = self.start_or_defer_core_with_ai_guard(
+                gen,
+                Reload::Now,
+                true,
+                Some(ofvpn_core::aiguard::AiGuardState::Checking),
+            ) {
+                if !self.aborted(gen) {
+                    let is_conflict = err.starts_with("conflict:");
+                    let u = user_error::classify_core(&err);
+                    log::warn!("ai_guard: fail-closed reload on adopt_running_core failed ({}): {}", u.code, u.detail);
+                    aiguard::fail_closed_stop_tunnel(self, &ai_cfg, &u.msg, is_conflict);
+                }
+            }
+            return;
         }
         // Windows may have dropped our system proxy while the app was gone.
         if traffic.mode.system_proxy() && !self.sysproxy.is_applied(traffic.proxy_port) {
@@ -6679,10 +6716,7 @@ impl Ctl {
         self.spawn_group_monitor(gen, clash.clone());
         self.spawn_traffic(gen, clash.clone());
         self.spawn_exit_ip(gen);
-        cages::spawn(self, gen, clash.clone());
-        if ai_guard_enabled {
-            aiguard::spawn_monitor(self, gen, clash, true);
-        }
+        cages::spawn(self, gen, clash);
     }
 
     /// 独立的策略组巡检线程（每 6 秒检查一次组内切线与恢复），不与主探活循环互相阻塞。
