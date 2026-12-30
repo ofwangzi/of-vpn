@@ -514,7 +514,7 @@ pub(super) struct Assigned {
 /// 已分配过的端口原样复用：热重载时旧内核还占着它，换端口会让已经启动的浏览器全部断链。
 pub(super) fn assign(settings: &Settings, taken: &[u16]) -> Result<Option<Assigned>, String> {
     let enabled: Vec<&Cage> = settings.cages.iter().filter(|c| c.enabled).collect();
-    if enabled.is_empty() {
+    if enabled.is_empty() && !settings.ai_guard.enabled {
         return Ok(None);
     }
     let mut used: HashSet<u16> = taken.iter().copied().collect();
@@ -607,12 +607,16 @@ fn check_one(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, probe_port: u
     let Some(egress) = (egress.len() == 1).then(|| egress[0].clone()) else {
         return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_NO_EGRESS, None, None));
     };
-    if let Err(e) = clash.select(cage::TAG_PROBE, &egress) {
-        log::warn!("cage {}: probe selector not selectable: {e}", cage.id);
-        return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_PROBE_UNAVAILABLE, None, None));
-    }
-    // 探活要花几秒：期间用户可能停用了笼、换了出口或点了重新钉定，那这一轮的结论就作废。
-    let Some(ip) = probe_ip(probe_port) else {
+    let ip_opt = {
+        let _probe_guard = me.cage_probe_ops.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = clash.select(cage::TAG_PROBE, &egress) {
+            log::warn!("cage {}: probe selector not selectable: {e}", cage.id);
+            return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_PROBE_UNAVAILABLE, None, None));
+        }
+        // 探活要花几秒：期间用户可能停用了笼、换了出口或点了重新钉定，那这一轮的结论就作废。
+        probe_ip(probe_port)
+    };
+    let Some(ip) = ip_opt else {
         if let Some(cage) = current(me, gen, cage) {
             trip(me, gen, clash, &cage, &egress, None, REASON_UNREACHABLE);
         }

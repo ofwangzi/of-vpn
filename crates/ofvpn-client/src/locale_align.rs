@@ -37,6 +37,11 @@ pub const AUTO_TZ_DISABLED: u32 = 4;
 /// Canonical error returned when attempting to align to an unknown or unmappable region.
 pub const ERR_UNKNOWN_REGION: &str = "未知地区不允许对齐";
 
+/// Prefix returned by `SystemLocaleBackend::set_auto_timezone` when neither the privileged
+/// `ofvpn-service` IPC nor direct HKLM write has permission (`ERROR_ACCESS_DENIED`), allowing
+/// `align()` / `restore()` to degrade cleanly to a warning instead of aborting timezone/locale sync.
+pub const ERR_AUTO_TZ_ACCESS_DENIED: &str = "AUTO_TZ_ACCESS_DENIED";
+
 /// Target timezone, regional format, and browser accept-languages profile for a known region.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -746,8 +751,16 @@ pub fn align(
     let apply_result: Result<(), String> = (|| {
         // Step 1: Disable auto-timezone (if enabled) and set target timezone.
         if pre_call_auto_tz.is_some_and(|v| v != AUTO_TZ_DISABLED) {
-            backend.set_auto_timezone(AUTO_TZ_DISABLED).map_err(|e| format!("关闭自动设置时区失败：{e}"))?;
-            auto_tz_changed = true;
+            match backend.set_auto_timezone(AUTO_TZ_DISABLED) {
+                Ok(()) => auto_tz_changed = true,
+                Err(e) if e.contains(ERR_AUTO_TZ_ACCESS_DENIED) => {
+                    warnings.push(
+                        "无管理员权限关闭 Windows 自动时区开关（tzautoupdate），请确认核心服务已运行或手动关闭系统「自动设置时区」"
+                            .to_string(),
+                    );
+                }
+                Err(e) => return Err(format!("关闭自动设置时区失败：{e}")),
+            }
         }
         backend.set_timezone(&target.windows_tz_id).map_err(|e| format!("设置系统时区失败：{e}"))?;
         tz_changed = true;
@@ -845,7 +858,14 @@ pub fn restore(snapshot_path: &Path, backend: &dyn LocaleBackend) -> Result<Rest
 
     if let Some(orig_auto_tz) = snapshot.original_auto_tz {
         if let Err(e) = backend.set_auto_timezone(orig_auto_tz) {
-            errors.push(format!("还原自动设置时区状态失败：{e}"));
+            if e.contains(ERR_AUTO_TZ_ACCESS_DENIED) {
+                warnings.push(
+                    "无管理员权限还原 Windows 自动时区开关（tzautoupdate），请确认核心服务已运行或手动调整系统「自动设置时区」"
+                        .to_string(),
+                );
+            } else {
+                errors.push(format!("还原自动设置时区状态失败：{e}"));
+            }
         }
     }
 
@@ -1098,6 +1118,18 @@ mod win_impl {
         }
 
         fn set_auto_timezone(&self, start_value: u32) -> Result<(), String> {
+            // Primary path: delegate narrowly scoped `tzautoupdate\Start` update to the privileged
+            // `ofvpn-service` over the owner-SID-restricted named pipe.
+            match ofvpn_core::ipc::call(&ofvpn_core::ipc::Request::SetAutoTimezone { start: start_value }) {
+                Ok(ofvpn_core::ipc::Response::Status(_)) => return Ok(()),
+                Ok(ofvpn_core::ipc::Response::Error { message }) => {
+                    log::warn!("SetAutoTimezone IPC returned error: {message}; falling back to direct registry write");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("SetAutoTimezone IPC unavailable ({e}); falling back to direct registry write");
+                }
+            }
             let key = wide(r"SYSTEM\CurrentControlSet\Services\tzautoupdate");
             let name = wide("Start");
             let rc = unsafe {
@@ -1110,6 +1142,10 @@ mod win_impl {
                     std::mem::size_of::<u32>() as u32,
                 )
             };
+            const ERROR_ACCESS_DENIED: u32 = 5;
+            if rc == ERROR_ACCESS_DENIED {
+                return Err(format!("{}: 修改 tzautoupdate 注册表权限不足（错误码 {rc}）", super::ERR_AUTO_TZ_ACCESS_DENIED));
+            }
             if rc != ERROR_SUCCESS {
                 return Err(format!("修改 tzautoupdate 注册表失败（错误码 {rc}）"));
             }
@@ -1714,6 +1750,29 @@ mod tests {
         assert_eq!(found[0], BrowserProfile { browser: "Edge".into(), preferences_path: edge_default });
         assert_eq!(found[1], BrowserProfile { browser: "Edge".into(), preferences_path: edge_p1 });
         assert_eq!(found[2], BrowserProfile { browser: "Chrome".into(), preferences_path: chrome_default });
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_timezone_access_denied_warns_without_aborting_align_or_restore() {
+        let dir = temp_dir("auto-tz-denied");
+        let snap_path = dir.join(LOCALE_SNAPSHOT_FILENAME);
+        let backend = MockBackend::new("China Standard Time", Some(3), "zh-CN");
+        backend.add_virtual_browser("Chrome", "/virtual/chrome/Preferences", Some("zh-CN,zh"));
+        backend.state.borrow_mut().fail_set_auto_tz = Some(format!("{ERR_AUTO_TZ_ACCESS_DENIED}: win32=5"));
+
+        let res = align(&snap_path, &backend, "美国·洛杉矶", 1_700_005_000).unwrap();
+        assert_eq!(backend.state.borrow().tz, "Pacific Standard Time");
+        assert_eq!(backend.state.borrow().locale, "en-US");
+        assert_eq!(res.modified_browsers, vec!["Chrome"]);
+        assert!(res.warnings.iter().any(|w| w.contains("tzautoupdate")));
+
+        let rest = restore(&snap_path, &backend).unwrap();
+        assert_eq!(backend.state.borrow().tz, "China Standard Time");
+        assert_eq!(backend.state.borrow().locale, "zh-CN");
+        assert!(rest.warnings.iter().any(|w| w.contains("tzautoupdate")));
+        assert!(!snap_path.exists());
 
         let _ = std::fs::remove_dir_all(dir);
     }

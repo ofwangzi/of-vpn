@@ -875,28 +875,26 @@ fn probe_pinned_line(ctl: &Ctl, clash: &ClashClient, pinned_id: &str, domains: &
     }
 
     let egress_ipv4 = if reachable {
-        let (known_ip, is_active_main, cage_probe_port) = {
+        let (is_active_main, cage_probe_port) = {
             let g = ctl.lock();
-            let known = g.node_exit_ips.get(pinned_id).cloned().or_else(|| {
-                let active_match = g.active.as_deref() == Some(pinned_id)
-                    || (pinned_id == TAG_ISP && g.settings.isp.enabled);
-                active_match.then(|| g.exit_ip.clone()).flatten()
-            });
-            let is_main = g.active.as_deref() == Some(pinned_id)
-                || (pinned_id == TAG_ISP && g.settings.isp.enabled);
-            (known, is_main, g.settings.cage_probe_port)
+            let is_main =
+                g.active.as_deref() == Some(pinned_id) || (pinned_id == TAG_ISP && g.settings.isp.enabled);
+            (is_main, g.settings.cage_probe_port)
         };
+        // Always perform a LIVE IPv4 egress probe — never fall back to stale cached `known_ip` /
+        // `g.exit_ip`, because stale IPs would mask egress IP drift or a broken line.
         let raw_ip = if let Some(port) = cage_probe_port {
+            let _probe_guard = ctl.cage_probe_ops.lock().unwrap_or_else(|p| p.into_inner());
             if clash.select(ofvpn_core::cage::TAG_PROBE, pinned_id).is_ok() {
-                cages::probe_ip(port).or(known_ip)
+                cages::probe_ip(port)
             } else {
-                known_ip
+                None
             }
         } else if is_active_main {
             let agent = ctl.exit_agent();
-            ctl.probe_exit_once(&agent).or(known_ip)
+            ctl.probe_exit_once(&agent)
         } else {
-            known_ip
+            None
         };
         raw_ip.filter(|ip| ip.trim().parse::<Ipv4Addr>().is_ok())
     } else {
@@ -1100,45 +1098,77 @@ pub(super) fn verify_once(
         return AiGuardState::LineDropped;
     }
 
-    // Step 5: 校验出口 IPv4（若已知且变化 -> IpChanged + 切断 AI 连接 + 保持 fail-closed 等待确认）
+    // Step 5: 校验出口 IPv4（必须实测到合法 IPv4；无法验证时 fail-closed 进入 LineDropped，
+    // 出口变化时进入 IpChanged + 切断 AI 连接 + 保持 fail-closed 等待确认）
     let mut learned_ip = false;
-    let effective_egress_ip = match probe.egress_ipv4.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(obs_ip) => {
-            if let Some(pinned_ip) = cfg.pinned_egress_ip.as_deref() {
-                if pinned_ip != obs_ip {
-                    close_ai_connections(ctl, clash, &[]);
-                    {
-                        let mut g = ctl.lock();
-                        if g.gen != epoch || !g.settings.ai_guard.enabled {
-                            return g.ai_guard.state;
-                        }
-                        g.ai_guard.state = AiGuardState::IpChanged;
-                        g.ai_guard.observed_egress_ip = Some(obs_ip.to_owned());
-                        g.ai_guard.corp_vpn_conflict = None;
-                        g.ai_guard.reason = Some(format!(
-                            "固定线路「{line_label}」出口 IP 已变化（{pinned_ip} → {obs_ip}），请确认"
-                        ));
-                    }
-                    if needs_fail_closed_reload {
-                        let _ = reload_for_state(ctl, epoch, AiGuardState::IpChanged, holds_connection_ops);
-                    }
-                    ctl.emit();
-                    return AiGuardState::IpChanged;
-                }
-            } else {
-                let mut g = ctl.lock();
-                if g.gen == epoch
-                    && g.settings.ai_guard.pinned_node_id.as_deref() == Some(pinned_id.as_str())
-                    && g.settings.ai_guard.pinned_egress_ip.is_none()
-                {
-                    g.settings.ai_guard.pinned_egress_ip = Some(obs_ip.to_owned());
-                    learned_ip = true;
-                }
+    let measured_ipv4 = probe
+        .egress_ipv4
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.parse::<Ipv4Addr>().is_ok());
+    let Some(obs_ip) = measured_ipv4 else {
+        close_ai_connections(ctl, clash, &[]);
+        {
+            let mut g = ctl.lock();
+            if g.gen != epoch || !g.settings.ai_guard.enabled {
+                return g.ai_guard.state;
             }
-            Some(obs_ip.to_owned())
+            g.ai_guard.state = AiGuardState::LineDropped;
+            g.ai_guard.observed_egress_ip = None;
+            g.ai_guard.corp_vpn_conflict = None;
+            g.ai_guard.reason = Some(format!("固定线路「{line_label}」无法验证 IPv4 出口地址"));
         }
-        None => cfg.pinned_egress_ip.clone(),
+        if needs_fail_closed_reload {
+            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
+        }
+        emit_incident_once(
+            ctl,
+            &format!("egress_unverified:{pinned_id}"),
+            "AI 已断开",
+            format!("{line_label}线路掉线。线路恢复前，AI 服务不会切换线路，也不会直连。"),
+        );
+        ctl.emit();
+        return AiGuardState::LineDropped;
     };
+
+    if let Some(pinned_ip) = cfg.pinned_egress_ip.as_deref() {
+        if pinned_ip != obs_ip {
+            close_ai_connections(ctl, clash, &[]);
+            {
+                let mut g = ctl.lock();
+                if g.gen != epoch || !g.settings.ai_guard.enabled {
+                    return g.ai_guard.state;
+                }
+                g.ai_guard.state = AiGuardState::IpChanged;
+                g.ai_guard.observed_egress_ip = Some(obs_ip.to_owned());
+                g.ai_guard.corp_vpn_conflict = None;
+                g.ai_guard.reason = Some(format!(
+                    "固定线路「{line_label}」出口 IP 已变化（{pinned_ip} → {obs_ip}），请确认"
+                ));
+            }
+            if needs_fail_closed_reload {
+                let _ = reload_for_state(ctl, epoch, AiGuardState::IpChanged, holds_connection_ops);
+            }
+            ctl.emit();
+            return AiGuardState::IpChanged;
+        }
+    } else {
+        let mut g = ctl.lock();
+        if g.gen == epoch
+            && g.settings.ai_guard.pinned_node_id.as_deref() == Some(pinned_id.as_str())
+            && g.settings.ai_guard.pinned_egress_ip.is_none()
+        {
+            g.settings.ai_guard.pinned_egress_ip = Some(obs_ip.to_owned());
+            learned_ip = true;
+        }
+    }
+    {
+        let mut g = ctl.lock();
+        if g.gen == epoch {
+            g.node_exit_ips.insert(pinned_id.clone(), obs_ip.to_owned());
+        }
+    }
+    let effective_egress_ip = Some(obs_ip.to_owned());
     if learned_ip {
         ctl.save_settings();
     }
@@ -1557,12 +1587,14 @@ pub(super) fn locale_preview(ctl: &Ctl) -> LocalePreview {
 }
 
 pub(super) fn align_locale(ctl: &Ctl) -> Result<AlignResult, String> {
+    let _guard = ctl.locale_ops.lock().unwrap_or_else(|p| p.into_inner());
     let hint = target_region_hint(ctl).ok_or_else(|| locale_align::ERR_UNKNOWN_REGION.to_string())?;
     let snapshot_path = ctl.paths.config_dir.join(locale_align::LOCALE_SNAPSHOT_FILENAME);
     locale_align::align(&snapshot_path, ctl.locale_backend(), &hint, now_s())
 }
 
 pub(super) fn restore_locale(ctl: &Ctl) -> Result<RestoreResult, String> {
+    let _guard = ctl.locale_ops.lock().unwrap_or_else(|p| p.into_inner());
     let snapshot_path = ctl.paths.config_dir.join(locale_align::LOCALE_SNAPSHOT_FILENAME);
     locale_align::restore(&snapshot_path, ctl.locale_backend())
 }
@@ -3131,5 +3163,72 @@ mod tests {
         let nrpt_pos = events.iter().position(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).unwrap();
         let stop_pos = events.iter().position(|e| matches!(e, OpEvent::Stop)).unwrap();
         assert!(nrpt_pos < stop_pos, "SetAiDnsBlock must precede Stop on reapply conflict: {events:?}");
+    }
+
+    #[test]
+    fn ai_guard_provisions_probe_inbound_without_cages_and_fails_closed_when_egress_ipv4_unverified() {
+        let dir = tmp_dir("egress-probe-fail-closed");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#HK-MAIN-01",
+            false,
+            None,
+        )
+        .unwrap();
+        // Select a DIFFERENT main line (HK-MAIN-01) than the AI pinned line (US-LA-01), with 0 strict cages.
+        ctl.select_node(Some("HK-MAIN-01".into())).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            pinned_egress_ip: Some("203.0.113.10".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Even in Checking state with 0 cages enabled, generated config MUST include `cage-probe-in`
+        //    and `cage-probe` containing `US-LA-01` so production can measure US-LA-01's live IPv4 egress.
+        let built = ctl.build_config("127.0.0.1:19092").unwrap();
+        let inbounds = built.config["inbounds"].as_array().unwrap();
+        assert!(
+            inbounds.iter().any(|i| i["tag"] == ofvpn_core::cage::TAG_PROBE_IN),
+            "AI Guard must provision cage-probe-in even when 0 cages are enabled"
+        );
+        let outbounds = built.config["outbounds"].as_array().unwrap();
+        let probe_sel = outbounds
+            .iter()
+            .find(|o| o["tag"] == ofvpn_core::cage::TAG_PROBE)
+            .expect("AI Guard must provision cage-probe selector");
+        assert!(
+            probe_sel["outbounds"].as_array().unwrap().iter().any(|m| m.as_str() == Some("US-LA-01")),
+            "cage-probe must include the pinned AI outbound: {probe_sel}"
+        );
+
+        // 2. If live IPv4 egress probe returns None (or IPv6), verify_once MUST fail closed into LineDropped
+        //    instead of trusting stale pinned_egress_ip and entering Protected!
+        ctl.set_ai_guard_probe(|_| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(40),
+            egress_ipv4: None,
+            ai_resolved_ips: vec![],
+        });
+        ctl.connect();
+        wait_for("LineDropped when egress IPv4 cannot be verified", || {
+            ctl.ai_guard_status().state == AiGuardState::LineDropped
+        });
+        assert!(
+            ctl.ai_guard_status().reason.as_deref().is_some_and(|r| r.contains("IPv4")),
+            "reason should explain unverified IPv4: {:?}",
+            ctl.ai_guard_status().reason
+        );
+        assert!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(e, OpEvent::Start { ai_protected_outbound: Some(_), .. })),
+            "must NEVER start Protected config without verified live IPv4 egress"
+        );
+        ctl.disconnect();
     }
 }

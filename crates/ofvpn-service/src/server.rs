@@ -44,6 +44,16 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
                 Response::Error { message }
             }
         },
+        Request::SetAutoTimezone { start } => match crate::nrpt::set_auto_timezone_start(start) {
+            Ok(()) => {
+                log::info!("SetAutoTimezone applied (Start={start})");
+                Response::Status(sup.status())
+            }
+            Err(message) => {
+                log::error!("SetAutoTimezone failed: {message}");
+                Response::Error { message }
+            }
+        },
     }
 }
 
@@ -289,6 +299,25 @@ mod tests {
         let resp = handle(&sup, Request::SetAiDnsBlock { domains: vec![] });
         assert!(matches!(resp, Response::Status(_)));
         assert!(crate::nrpt::active_ai_dns_block().is_empty());
+
+        // Finding #6: oversized domain list must be rejected before mutating NRPT state.
+        let _ = handle(&sup, Request::SetAiDnsBlock { domains: vec!["chatgpt.com".into()] });
+        let too_many: Vec<String> = (0..=crate::nrpt::MAX_NRPT_DOMAINS).map(|i| format!("d{i}.example.com")).collect();
+        let resp = handle(&sup, Request::SetAiDnsBlock { domains: too_many });
+        assert!(matches!(resp, Response::Error { .. }), "oversized SetAiDnsBlock must be rejected");
+        assert_eq!(crate::nrpt::active_ai_dns_block(), vec!["chatgpt.com"], "existing NRPT state must be preserved");
+        let _ = crate::nrpt::clear_ai_dns_block();
+
+        // Finding #5: SetAutoTimezone strictly accepts only 2, 3, or 4.
+        for ok_val in [2u32, 3, 4] {
+            assert!(matches!(handle(&sup, Request::SetAutoTimezone { start: ok_val }), Response::Status(_)));
+        }
+        for bad_val in [0u32, 1, 5, 99, u32::MAX] {
+            assert!(
+                matches!(handle(&sup, Request::SetAutoTimezone { start: bad_val }), Response::Error { .. }),
+                "invalid tzautoupdate Start={bad_val} must be rejected"
+            );
+        }
 
         let resp = handle(&sup, Request::SetAiDnsBlock { domains: vec!["grok.com".into()] });
         assert!(matches!(resp, Response::Status(_)));

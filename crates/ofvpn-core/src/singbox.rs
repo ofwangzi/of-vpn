@@ -196,6 +196,8 @@ pub struct GenOptions {
     pub corp_vpn_manual: CorpVpnManualOverrides,
     /// AI 防泄露（AI Guard）固定出口与遥测阻断路由指令。
     pub ai_guard: Option<AiGuardRouting>,
+    /// AI 防泄露用于经 `cage-probe` 实测出口 IPv4 的目标出站（即使在 Checking/fail-closed 阶段也可由本客户端探活）。
+    pub ai_guard_probe_tag: Option<String>,
 }
 
 impl GenOptions {
@@ -238,6 +240,7 @@ impl GenOptions {
             corp_vpns: Vec::new(),
             corp_vpn_manual: CorpVpnManualOverrides::default(),
             ai_guard: None,
+            ai_guard_probe_tag: None,
         }
     }
 }
@@ -511,18 +514,35 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         final_out = TAG_ISP;
     }
 
-    // Strict exit cages (see crate::cage). Every cage is a loopback proxy whose whole port
-    // traffic can only leave through one pinned egress, and it is generated *blocked*: the
-    // client measures the real egress IP through the probe inbound before it opens the cage.
+    // Strict exit cages (see crate::cage) and AI Guard egress IPv4 probe. Every cage is a
+    // loopback proxy whose whole port traffic can only leave through one pinned egress, and it is
+    // generated *blocked*: the client measures the real egress IP through the probe inbound before
+    // it opens the cage. When AI Guard is enabled with a probe port, we also provision the
+    // WFP-guarded `cage-probe-in` / `cage-probe` selector including the pinned AI outbound so
+    // `ofvpn.exe` can measure the pinned line's live IPv4 egress even when the main line differs
+    // or AI Guard is still in `Checking`.
     let enabled_cages: Vec<&cage::CageInstance> = opts.cages.iter().filter(|c| c.cage.enabled).collect();
+    let ai_probe_egress = opts
+        .ai_guard_probe_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tag| {
+            if tags.iter().any(|t| t == tag) || (isp.is_some() && tag == TAG_ISP) {
+                Some(tag.to_string())
+            } else {
+                None
+            }
+        });
+    let provision_probe = !enabled_cages.is_empty() || (opts.ai_guard.is_some() && opts.cage_probe_port.is_some());
     let mut cage_rules = Vec::new();
     let mut cage_inbounds = Vec::new();
-    if !enabled_cages.is_empty() {
+    if provision_probe {
         let probe_port = opts
             .cage_probe_port
             .ok_or_else(|| Error::Invalid("cage probe port is required while a cage is enabled".into()))?;
-        outbounds.push(json!({ "type": "block", "tag": cage::TAG_BLOCK }));
         let mut probe_members: Vec<Value> = Vec::new();
+        let mut need_block_outbound = !enabled_cages.is_empty();
         for inst in &enabled_cages {
             let in_tag = cage::inbound_tag(&inst.cage.id);
             let out_tag = cage::outbound_tag(&inst.cage.id);
@@ -554,8 +574,17 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             cage_rules.push(json!({ "inbound": [in_tag], "protocol": "dns", "outbound": out_tag }));
             cage_rules.push(json!({ "inbound": [in_tag], "outbound": out_tag }));
         }
+        if let Some(tag) = &ai_probe_egress {
+            if !probe_members.iter().any(|m| m.as_str() == Some(tag.as_str())) {
+                probe_members.push(Value::from(tag.as_str()));
+            }
+        }
         if probe_members.is_empty() {
+            need_block_outbound = true;
             probe_members.push(Value::from(cage::TAG_BLOCK));
+        }
+        if need_block_outbound {
+            outbounds.push(json!({ "type": "block", "tag": cage::TAG_BLOCK }));
         }
         let probe_default = probe_members[0].clone();
         outbounds.push(json!({

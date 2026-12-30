@@ -811,6 +811,12 @@ pub struct Ctl {
     /// One node-pin run at a time: the start-up background re-pin and a connect's `pin_missing`
     /// share it, so the late one re-checks the pins instead of racing a second full DoH round.
     repin_ops: Arc<Mutex<()>>,
+    /// Serializes `cage-probe` selector switching + HTTP IP probes shared by strict exit cages
+    /// and AI Guard egress IPv4 verification.
+    cage_probe_ops: Arc<Mutex<()>>,
+    /// Serializes `align_locale` / `restore_locale` mutations to `ai_guard_locale_snapshot.json`
+    /// and Windows timezone/locale/browser settings.
+    locale_ops: Arc<Mutex<()>>,
     /// A newer exit request interrupts the old probe's retry delay.
     exit_ip_wake: Arc<Condvar>,
     /// Wakes the cage probe thread early (paired with `Inner.cage_kick`).
@@ -985,6 +991,8 @@ impl Ctl {
             connection_ops: Arc::new(Mutex::new(())),
             data_ops: Arc::new(Mutex::new(())),
             repin_ops: Arc::new(Mutex::new(())),
+            cage_probe_ops: Arc::new(Mutex::new(())),
+            locale_ops: Arc::new(Mutex::new(())),
             exit_ip_wake: Arc::new(Condvar::new()),
             cage_wake: Arc::new(Condvar::new()),
             ai_guard_wake: Arc::new(Condvar::new()),
@@ -3781,6 +3789,8 @@ impl Ctl {
             &ai_guard_concrete_tags,
             o.isp_exit.is_some(),
         );
+        o.ai_guard_probe_tag =
+            settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
         let dns = &settings.dns;
         o.remote_dns = ofvpn_core::traffic::remote_spec(&dns.remote)?;
         o.cn_dns = ofvpn_core::traffic::cn_spec(&dns.cn)?;

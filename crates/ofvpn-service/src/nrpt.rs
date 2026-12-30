@@ -34,6 +34,14 @@ pub const NRPT_COMMENT: &str = "Managed by ofVPN AI Anti-Leak";
 /// Upper bound on generated NRPT subkey names (well below Windows' 255-char registry key limit).
 pub const MAX_NRPT_KEY_LEN: usize = 64;
 
+/// Hard upper bound on domains accepted by a single `SetAiDnsBlock` IPC call, preventing
+/// `HKLM\SYSTEM` registry hive exhaustion and Windows `Dnscache` DoS.
+pub const MAX_NRPT_DOMAINS: usize = 256;
+
+/// Allowed `REG_DWORD` values for `HKLM\SYSTEM\CurrentControlSet\Services\tzautoupdate\Start`:
+/// `2` (Automatic), `3` (Manual / Windows default), `4` (Disabled).
+pub const AUTO_TZ_ALLOWED_STARTS: &[u32] = &[2, 3, 4];
+
 const MAX_SLUG_LEN: usize = 32;
 const HASH_HEX_LEN: usize = 16;
 
@@ -190,11 +198,28 @@ pub(crate) fn owned_keys_to_clear(existing_keys: &[String]) -> Vec<String> {
 
 /// Applies disconnected AI domain DNS blocking for `domains`.
 ///
+/// Rejects oversized domain lists (`> MAX_NRPT_DOMAINS`) before any normalization or Registry I/O.
 /// If the normalized domain list is empty, clears all existing ofVPN-owned NRPT rules and returns
 /// `Ok(0)`. Otherwise writes all new rules before removing stale owned rules (no unprotected gap)
 /// and returns the number of active blocked domains.
 pub fn apply_ai_dns_block(domains: &[String]) -> Result<usize, String> {
+    if domains.len() > MAX_NRPT_DOMAINS {
+        return Err(format!(
+            "too many NRPT domains: {} exceeds maximum of {MAX_NRPT_DOMAINS}",
+            domains.len()
+        ));
+    }
     platform::apply_ai_dns_block(domains)
+}
+
+/// Narrowly scoped privileged helper: updates ONLY the `Start` DWORD of the hardcoded
+/// `HKLM\SYSTEM\CurrentControlSet\Services\tzautoupdate` key to one of [`AUTO_TZ_ALLOWED_STARTS`]
+/// (`2`, `3`, or `4`).
+pub fn set_auto_timezone_start(start: u32) -> Result<(), String> {
+    if !AUTO_TZ_ALLOWED_STARTS.contains(&start) {
+        return Err(format!("invalid tzautoupdate Start value: {start} (allowed: 2, 3, 4)"));
+    }
+    platform::set_auto_timezone_start(start)
 }
 
 /// Removes all ofVPN-owned NRPT rules (`ofvpn-aiguard-*`) without touching any other NRPT entries.
@@ -486,14 +511,28 @@ mod platform {
         }
         Ok(removed)
     }
+
+    pub fn set_auto_timezone_start(start: u32) -> Result<(), String> {
+        let mut hkey: HKEY = null_mut();
+        let subkey = wide(r"SYSTEM\CurrentControlSet\Services\tzautoupdate");
+        // SAFETY: `subkey` is NUL-terminated; `hkey` receives the opened handle.
+        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("open tzautoupdate key failed (win32={rc})"));
+        }
+        let key = RegKey(hkey);
+        set_dword(key.0, "Start", start)
+    }
 }
 
 #[cfg(not(windows))]
 mod platform {
     use super::normalize_domains;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
 
     static ACTIVE_DOMAINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LAST_AUTO_TZ_START: AtomicU32 = AtomicU32::new(3);
 
     pub fn apply_ai_dns_block(domains: &[String]) -> Result<usize, String> {
         let normalized = normalize_domains(domains);
@@ -516,6 +555,11 @@ mod platform {
 
     pub fn active_ai_dns_block() -> Vec<String> {
         ACTIVE_DOMAINS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_auto_timezone_start(start: u32) -> Result<(), String> {
+        LAST_AUTO_TZ_START.store(start, Ordering::Release);
+        Ok(())
     }
 }
 

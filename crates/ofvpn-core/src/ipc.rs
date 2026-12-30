@@ -72,6 +72,11 @@ pub enum Request {
     },
     /// Remove all AI Guard NRPT DNS block rules created by ofVPN.
     ClearAiDnsBlock,
+    /// Configure Windows `tzautoupdate` service `Start` DWORD (`2`, `3`, or `4` only)
+    /// for AI Guard timezone alignment / restoration.
+    SetAutoTimezone {
+        start: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
