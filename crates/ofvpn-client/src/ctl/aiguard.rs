@@ -3299,4 +3299,64 @@ mod tests {
         );
         ctl.disconnect();
     }
+
+    #[test]
+    fn ai_guard_generated_configs_validate_and_dump_for_sing_box_check() {
+        let dir = tmp_dir("singbox-check-dump");
+        let (ctl, _, _) = make_ctl(&dir);
+        let wg_priv = ofvpn_core::test_fixtures::fx("[[fake:key-1]]").replace('=', "%3D").replace('+', "%2B").replace('/', "%2F");
+        let wg_pub = ofvpn_core::test_fixtures::fx("[[fake:key-2]]").replace('=', "%3D").replace('+', "%2B").replace('/', "%2F");
+        let links = format!(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\n\
+             trojan://dummy@198.51.100.10:443#HK-MAIN-01\n\
+             wireguard://{wg_priv}@198.51.100.20:51820?address=10.66.0.2%2F32&publickey={wg_pub}#WG-US-01"
+        );
+        ctl.import(&links, false, None).unwrap();
+
+        let rules_dir = dir.join("install/rules");
+        let cases: Vec<(&str, ofvpn_core::traffic::Mode, bool, &str, &str, AiGuardState)> = vec![
+            ("client-aiguard-tun-fakeip-protected.json", ofvpn_core::traffic::Mode::Tun, true, "cloudflare", "US-LA-01", AiGuardState::Protected),
+            ("client-aiguard-tun-fakeip-failclosed.json", ofvpn_core::traffic::Mode::Tun, true, "cloudflare", "US-LA-01", AiGuardState::LineDropped),
+            ("client-aiguard-sysproxy-protected.json", ofvpn_core::traffic::Mode::Proxy, false, "cloudflare", "US-LA-01", AiGuardState::Protected),
+            ("client-aiguard-sysproxy-failclosed.json", ofvpn_core::traffic::Mode::Proxy, false, "cloudflare", "US-LA-01", AiGuardState::Checking),
+            ("client-aiguard-tun-wireguard-protected.json", ofvpn_core::traffic::Mode::Tun, true, "cloudflare", "WG-US-01", AiGuardState::Protected),
+            ("client-aiguard-tun-custom-doh-protected.json", ofvpn_core::traffic::Mode::Tun, true, "https://dns.quad9.net/dns-query", "US-LA-01", AiGuardState::Protected),
+        ];
+
+        for (filename, mode, fakeip, remote_dns, pinned_node, ai_state) in cases {
+            {
+                let mut g = ctl.lock();
+                g.settings.traffic.mode = mode;
+                g.settings.traffic.proxy_port = 17890;
+                g.settings.dns.fakeip = fakeip;
+                g.settings.dns.remote = remote_dns.to_string();
+                g.settings.selected = Some("HK-MAIN-01".into());
+                g.settings.ai_guard = AiGuardConfig {
+                    enabled: true,
+                    pinned_node_id: Some(pinned_node.into()),
+                    pinned_egress_ip: Some("203.0.113.10".into()),
+                    block_telemetry: true,
+                    ..Default::default()
+                };
+                g.settings.ai_guard.sanitize();
+            }
+            let built = ctl.build_config_with_ai_guard("127.0.0.1:19095", Some(ai_state)).unwrap();
+            ofvpn_service::supervisor::validate_config(&built.config, &rules_dir, false)
+                .unwrap_or_else(|e| panic!("{filename} failed service policy/killswitch validation: {e}"));
+            // Verify sing-box 1.14 compliance: zero `strategy` keys on `dns.rules`.
+            if let Some(dns_rules) = built.config["dns"]["rules"].as_array() {
+                assert!(
+                    dns_rules.iter().all(|r| r.get("strategy").is_none()),
+                    "{filename}: deprecated dns.rules[].strategy must never be emitted"
+                );
+            }
+            if let Ok(dump_dir) = std::env::var("OFVPN_DUMP_DIR") {
+                std::fs::write(
+                    Path::new(&dump_dir).join(filename),
+                    serde_json::to_vec_pretty(&built.config).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
 }
