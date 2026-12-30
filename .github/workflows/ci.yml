@@ -89,6 +89,17 @@ jobs:
           npx tsc -b
           npm run build
 
+      # Workspace-wide cargo test/clippy unify features across all members and
+      # dev-dependencies (for example, ofvpn-service enables ToolHelp on windows-sys),
+      # which can mask missing crate features that break standalone release builds.
+      # Compile-check the shipped Windows packages in isolation with release features.
+      - name: Check Windows release packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --release --locked -p ofvpn-app --features tauri/custom-protocol --target x86_64-pc-windows-msvc
+          cargo check --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
+
   ubuntu:
     runs-on: ubuntu-latest
     timeout-minutes: 45
