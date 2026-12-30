@@ -5,18 +5,24 @@ import { Dialog, LinkButton, Row, Section, Tag } from '../ui/kit';
 import { StyleSwitch } from '../ui/fluent';
 import { IWarn } from '../ui/icons';
 import { Check } from './Nodes';
+import { trBackendText } from '../i18n';
 import {
   AI_SERVICES,
+  buildLocaleActionToast,
   formatEnabledServices,
   formatLineType,
   formatLocaleCurrentSummary,
   formatLocaleTargetSummary,
+  formatPinnedOrCandidateName,
   formatProtectedHomeLine,
   formatUptime24h,
   isLocaleAlignDisabled,
   needsLinePickerOnEnable,
   pickDefaultCandidateId,
   pinnedLineLabel,
+  shouldDedupeHomeConflictBanner,
+  shouldKeepHomeLinePickerOpen,
+  shouldShowLocaleRestoreWhenDisabled,
   withServiceToggled,
 } from './aiGuardModel';
 
@@ -115,7 +121,7 @@ export function AiGuardLinePickerDialog({
                   />
                   <span className="min-w-0 flex-1">
                     <span className="flex flex-wrap items-center gap-1.5 text-[length:var(--fs-callout)] font-semibold">
-                      <span className="truncate">{c.name}</span>
+                      <span className="truncate">{formatPinnedOrCandidateName(c.name, locale)}</span>
                       <Tag>{lineTypeLabel}</Tag>
                     </span>
                     {c.recommended && (
@@ -233,7 +239,7 @@ export function AiGuardSettings() {
       if (restoreFirst) {
         const restored = await restoreAiGuardLocale();
         if (!restored) return;
-        toast({ title: tr('aiGuard.restoredToast'), tone: 'ok' });
+        toast(buildLocaleActionToast('restore', restored, locale));
       }
       const res = await setAiGuardConfig({ ...aiGuardConfig, enabled: false });
       if (res) setDisableDialogOpen(false);
@@ -276,7 +282,7 @@ export function AiGuardSettings() {
     try {
       const res = await alignAiGuardLocale();
       if (res) {
-        toast({ title: tr('aiGuard.alignedToast'), description: res.alignedRegion, tone: 'ok' });
+        toast(buildLocaleActionToast('align', res, locale));
       }
     } finally {
       setLocaleBusy(null);
@@ -289,7 +295,7 @@ export function AiGuardSettings() {
     try {
       const res = await restoreAiGuardLocale();
       if (res) {
-        toast({ title: tr('aiGuard.restoredToast'), tone: 'ok' });
+        toast(buildLocaleActionToast('restore', res, locale));
       }
     } finally {
       setLocaleBusy(null);
@@ -298,7 +304,7 @@ export function AiGuardSettings() {
 
   const enabled = aiGuardConfig.enabled;
   const pinnedCandidate = aiGuardCandidates.find(c => c.id === aiGuardConfig.pinned_node_id) ?? null;
-  const pinnedName = pinnedCandidate?.name ?? pinnedLineLabel(aiGuardStatus, locale);
+  const pinnedName = pinnedCandidate ? formatPinnedOrCandidateName(pinnedCandidate.name, locale) : pinnedLineLabel(aiGuardStatus, locale);
   const pinnedType = formatLineType(pinnedCandidate?.lineType ?? aiGuardStatus.pinned_line_type, locale);
   const pinnedRate = formatUptime24h(pinnedCandidate?.uptime24hPct, pinnedCandidate?.insufficientData);
   const alignDisabled = isLocaleAlignDisabled(aiGuardLocale, localeBusy !== null);
@@ -374,7 +380,7 @@ export function AiGuardSettings() {
               {aiGuardLocale && aiGuardLocale.warnings.length > 0 && (
                 <div className="mt-2 flex flex-col gap-1 rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--warn)_35%,transparent)] bg-[var(--warn-bg)] px-3 py-2 text-[length:var(--fs-caption)] text-[var(--warn)]">
                   {aiGuardLocale.warnings.map((w, idx) => (
-                    <div key={idx}>{w}</div>
+                    <div key={idx}>{trBackendText(w, locale)}</div>
                   ))}
                 </div>
               )}
@@ -403,6 +409,37 @@ export function AiGuardSettings() {
               {tr('aiGuard.footnote')}
             </p>
           </>
+        )}
+        {shouldShowLocaleRestoreWhenDisabled(enabled, aiGuardLocale) && aiGuardLocale && (
+          <div className="border-t border-[var(--line)] pt-3" data-testid="ai-guard-disabled-locale-restore">
+            <div className="row-label">{tr('aiGuard.localeTitle')}</div>
+            <div className="row-hint flex flex-col gap-0.5">
+              <span>{formatLocaleCurrentSummary(aiGuardLocale, locale)}</span>
+              <span>
+                {aiGuardLocale.alignedRegion
+                  ? tr('aiGuard.localeAlignedShort', { region: trBackendText(aiGuardLocale.alignedRegion, locale) })
+                  : tr('aiGuard.localeAlignedUnknownRegion')}
+              </span>
+            </div>
+            {aiGuardLocale.warnings.length > 0 && (
+              <div className="mt-2 flex flex-col gap-1 rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--warn)_35%,transparent)] bg-[var(--warn-bg)] px-3 py-2 text-[length:var(--fs-caption)] text-[var(--warn)]">
+                {aiGuardLocale.warnings.map((w, idx) => (
+                  <div key={idx}>{trBackendText(w, locale)}</div>
+                ))}
+              </div>
+            )}
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="ai-guard-restore-locale"
+                className="btn disabled:opacity-50"
+                disabled={restoreDisabled}
+                onClick={() => { void onRestoreLocale(); }}
+              >
+                {localeBusy === 'restore' ? tr('aiGuard.restoringLocaleBtn') : tr('aiGuard.restoreLocaleBtn')}
+              </button>
+            </div>
+          </div>
         )}
       </Section>
 
@@ -471,6 +508,7 @@ export function AiGuardSettings() {
 
 export function AiGuardHome({ compact = false }: { compact?: boolean }) {
   const {
+    conflict,
     aiGuardStatus,
     aiGuardConfig,
     aiGuardCandidates,
@@ -489,6 +527,13 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
   const [picking, setPicking] = useState(false);
   const [candidatesLoading, setCandidatesLoading] = useState(false);
   const [pickerBusy, setPickerBusy] = useState(false);
+
+  // Reset the Home line-picker modal state if the monitor transitions out of a picker-eligible fault state.
+  useEffect(() => {
+    if (!shouldKeepHomeLinePickerOpen(aiGuardStatus.state)) {
+      setPicking(false);
+    }
+  }, [aiGuardStatus.state]);
 
   if (aiGuardStatus.state === 'off') return null;
 
@@ -652,7 +697,23 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
   }
 
   if (aiGuardStatus.state === 'conflict_blocked') {
-    const detail = aiGuardStatus.corp_vpn_conflict || aiGuardStatus.reason || tr('aiGuard.home.conflictDefault');
+    if (shouldDedupeHomeConflictBanner(aiGuardStatus, Boolean(conflict))) {
+      return (
+        <div
+          data-testid="ai-guard-home"
+          className={
+            'flex shrink-0 items-center gap-2 rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--bad)_28%,transparent)] bg-[var(--bad-bg)] text-[length:var(--fs-caption)] text-[var(--text)] ' +
+            (compact ? 'px-2.5 py-1.5' : 'px-3 py-2')
+          }
+        >
+          <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-[var(--bad)]" />
+          <span className="min-w-0 flex-1 truncate font-medium">{tr('aiGuard.home.conflictBlockedShort')}</span>
+          <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        </div>
+      );
+    }
+    const rawDetail = aiGuardStatus.corp_vpn_conflict || aiGuardStatus.reason;
+    const detail = rawDetail ? trBackendText(rawDetail, locale) : tr('aiGuard.home.conflictDefault');
     return (
       <div
         data-testid="ai-guard-home"

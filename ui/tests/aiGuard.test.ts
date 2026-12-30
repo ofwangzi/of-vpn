@@ -5,6 +5,7 @@ import type { AiGuardConfig, AiLineCandidate, LocalePreview } from '../src/backe
 import {
   AI_SERVICES,
   aiServiceName,
+  buildLocaleActionToast,
   formatEnabledServices,
   formatLineType,
   formatLocaleCurrentSummary,
@@ -15,8 +16,12 @@ import {
   needsLinePickerOnEnable,
   pickDefaultCandidateId,
   pinnedLineLabel,
+  shouldDedupeHomeConflictBanner,
+  shouldKeepHomeLinePickerOpen,
+  shouldShowLocaleRestoreWhenDisabled,
   withServiceToggled,
 } from '../src/screens/aiGuardModel.ts';
+import { ERROR_CODE_EN, trBackendText, trErrorCode } from '../src/i18n/index.ts';
 
 const CANDIDATES: AiLineCandidate[] = [
   { id: 'us-la', name: '美国 · 洛杉矶', lineType: 'residential', uptime24hPct: 99.9, jitterMs: 3, currentLatencyMs: 42, insufficientData: false, recommended: true, regionHint: '美国 · 洛杉矶' },
@@ -175,4 +180,137 @@ test('AiGuard Home diagram has no optional-preview badge and Settings/Home/TrayC
 
   const traySrc = fs.readFileSync(new URL('../src/ui/TrayCardContent.tsx', import.meta.url), 'utf8');
   assert.match(traySrc, /variant === 'mini' && <AiGuardHome compact \/>/);
+});
+
+test('Finding 5: locale restore remains accessible when AI Guard is disabled', () => {
+  const alignedPreview: LocalePreview = {
+    aligned: true,
+    alignedRegion: '美国 · 洛杉矶',
+    currentTz: 'Pacific Standard Time',
+    currentLocale: 'en-US',
+    currentBrowserLang: 'en-US,en',
+    target: null,
+    canAlign: false,
+    canRestore: true,
+    warnings: [],
+  };
+  assert.equal(shouldShowLocaleRestoreWhenDisabled(false, alignedPreview), true);
+  assert.equal(shouldShowLocaleRestoreWhenDisabled(true, alignedPreview), false);
+  assert.equal(shouldShowLocaleRestoreWhenDisabled(false, { ...alignedPreview, canRestore: false }), false);
+  assert.equal(shouldShowLocaleRestoreWhenDisabled(false, null), false);
+
+  const aiGuardSrc = fs.readFileSync(new URL('../src/screens/AiGuard.tsx', import.meta.url), 'utf8');
+  assert.match(aiGuardSrc, /data-testid="ai-guard-disabled-locale-restore"/);
+});
+
+test('Finding 7: locale align/restore toasts surface warnings with warn tone', () => {
+  const okAlign = buildLocaleActionToast('align', { alignedRegion: '美国 · 洛杉矶', warnings: [] }, 'en');
+  assert.equal(okAlign.tone, 'ok');
+  assert.equal(okAlign.description, 'United States · Los Angeles');
+
+  const warnAlign = buildLocaleActionToast(
+    'align',
+    {
+      alignedRegion: '美国 · 洛杉矶',
+      warnings: ['Edge 浏览器受公司策略管控（ForcedLanguages），已跳过网页首选语言修改'],
+    },
+    'en',
+  );
+  assert.equal(warnAlign.tone, 'warn');
+  assert.match(warnAlign.description ?? '', /United States · Los Angeles/);
+  assert.match(warnAlign.description ?? '', /Edge is managed by corporate policy \(ForcedLanguages\)/);
+
+  const warnRestore = buildLocaleActionToast(
+    'restore',
+    {
+      warnings: ['Chrome 浏览器受公司策略管控（ApplicationLocaleValue），已跳过语言还原'],
+    },
+    'zh-CN',
+  );
+  assert.equal(warnRestore.tone, 'warn');
+  assert.match(warnRestore.description ?? '', /Chrome 浏览器受公司策略管控/);
+
+  const okRestore = buildLocaleActionToast('restore', { warnings: [] }, 'zh-CN');
+  assert.equal(okRestore.tone, 'ok');
+  assert.equal(okRestore.description, undefined);
+});
+
+test('Finding 9: Home line picker resets when state leaves picker-eligible fault states', () => {
+  assert.equal(shouldKeepHomeLinePickerOpen('line_dropped'), true);
+  assert.equal(shouldKeepHomeLinePickerOpen('ip_changed'), true);
+  assert.equal(shouldKeepHomeLinePickerOpen('protected'), false);
+  assert.equal(shouldKeepHomeLinePickerOpen('checking'), false);
+  assert.equal(shouldKeepHomeLinePickerOpen('disconnected_blocked'), false);
+  assert.equal(shouldKeepHomeLinePickerOpen('conflict_blocked'), false);
+  assert.equal(shouldKeepHomeLinePickerOpen('off'), false);
+
+  const aiGuardSrc = fs.readFileSync(new URL('../src/screens/AiGuard.tsx', import.meta.url), 'utf8');
+  assert.match(aiGuardSrc, /if \(!shouldKeepHomeLinePickerOpen\(aiGuardStatus\.state\)\) \{\s*setPicking\(false\);/);
+});
+
+test('Finding 10: Home deduplicates global conflict banner and translates backend AI Guard strings in en locale', () => {
+  assert.equal(shouldDedupeHomeConflictBanner({ state: 'conflict_blocked', corp_vpn_conflict: null }, true), true);
+  assert.equal(shouldDedupeHomeConflictBanner({ state: 'conflict_blocked', corp_vpn_conflict: null }, false), false);
+  assert.equal(
+    shouldDedupeHomeConflictBanner(
+      { state: 'conflict_blocked', corp_vpn_conflict: 'AI 服务地址 198.51.200.88 落入公司 VPN 排除网段 198.51.200.0/24，可能导致 AI 流量经公司网络或直连发出' },
+      true,
+    ),
+    false,
+  );
+
+  // Error codes & backend Chinese strings translate cleanly in en mode (no stray Chinese characters)
+  for (const code of [
+    'AI_GUARD_NO_LINE',
+    'AI_GUARD_INVALID_LINE',
+    'AI_GUARD_NOT_ENABLED',
+    'AI_GUARD_NO_PENDING_IP',
+    'AI_GUARD_NO_OBSERVED_IP',
+    'AI_GUARD_UNKNOWN_REGION',
+    'AI_GUARD_NO_LOCALE_SNAPSHOT',
+  ]) {
+    const en = trErrorCode(code, 'en');
+    assert.ok(en && ERROR_CODE_EN[code], `missing en mapping for ${code}`);
+    assert.doesNotMatch(en, /[\u4e00-\u9fff]/);
+  }
+
+  for (const raw of [
+    '固定 ISP 出口',
+    '未知地区不允许对齐',
+    '当前没有可还原的时区和地区原始快照',
+    '美国 · 洛杉矶',
+    '英语（美国）',
+    'Edge 浏览器语言受公司策略管控（ForcedLanguages），对齐时将跳过',
+    '固定线路「固定 ISP 出口」不可达',
+    '固定线路出口 IP 203.0.113.5 落入公司 VPN 排除网段 203.0.113.0/24，AI 流量可能绕过固定线路',
+  ]) {
+    const translated = trBackendText(raw, 'en');
+    assert.notEqual(translated, raw, `expected English translation for: ${raw}`);
+    assert.doesNotMatch(translated, /[\u4e00-\u9fff]/, `Chinese leaked in en translation: ${translated}`);
+  }
+
+  const enPreview: LocalePreview = {
+    aligned: false,
+    alignedRegion: null,
+    currentTz: 'China Standard Time',
+    currentLocale: 'zh-CN',
+    currentBrowserLang: 'zh-CN,zh',
+    target: {
+      regionLabel: '美国 · 洛杉矶',
+      windowsTzId: 'Pacific Standard Time',
+      tzDisplay: 'UTC−08:00',
+      localeTag: 'en-US',
+      localeDisplay: '英语（美国）',
+      browserLang: 'en-US,en',
+      browserLangDisplay: 'English (US)',
+    },
+    canAlign: true,
+    canRestore: false,
+    warnings: [],
+  };
+  const enTargetSummary = formatLocaleTargetSummary(enPreview, 'en');
+  assert.doesNotMatch(enTargetSummary, /[\u4e00-\u9fff]/, `expected en locale target summary without Chinese, got: ${enTargetSummary}`);
+  assert.match(enTargetSummary, /United States · Los Angeles/);
+  assert.match(enTargetSummary, /English \(US\)/);
+  assert.equal(pinnedLineLabel({ pinned_node_id: 'isp-exit', pinned_node_name: '固定 ISP 出口' }, 'en'), 'Fixed ISP Exit');
 });

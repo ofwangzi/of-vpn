@@ -6,7 +6,7 @@ import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
 import { proxyOnlyShort } from '../screens/trafficModel';
 import type { DetectedCorpVpn } from '../backend';
-import { trConnStage, type DictKey, type Locale } from '../i18n';
+import { trBackendText, trConnStage, type DictKey, type Locale } from '../i18n';
 import { fmtElapsed, useApp } from '../store';
 import { useRef, type ReactElement, type ReactNode } from 'react';
 import { IWarn } from './icons';
@@ -167,7 +167,7 @@ export function formatCorpVpnSummary(
 
 /** 网络接管冲突告警横幅：当检测到其他代理或全隧道企业 VPN 抢占网络时显示。 */
 export function ConflictBanner({ compact = false }: { compact?: boolean }) {
-  const { conflict, tr } = useApp();
+  const { conflict, locale, tr } = useApp();
   if (!conflict) return null;
   return (
     <div
@@ -178,7 +178,7 @@ export function ConflictBanner({ compact = false }: { compact?: boolean }) {
       <span className="mt-[2px] shrink-0"><IWarn /></span>
       <div className="min-w-0 flex-1 break-words leading-snug" data-selectable>
         <div className="font-semibold">{tr('conflict.title')}</div>
-        <div className="mt-0.5 text-[length:var(--fs-caption)] text-[var(--text)] opacity-90">{conflict.message}</div>
+        <div className="mt-0.5 text-[length:var(--fs-caption)] text-[var(--text)] opacity-90">{trBackendText(conflict.message, locale)}</div>
       </div>
     </div>
   );
