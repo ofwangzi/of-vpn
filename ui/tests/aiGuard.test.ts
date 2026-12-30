@@ -283,11 +283,36 @@ test('Finding 10: Home deduplicates global conflict banner and translates backen
     'Edge 浏览器语言受公司策略管控（ForcedLanguages），对齐时将跳过',
     '固定线路「固定 ISP 出口」不可达',
     '固定线路出口 IP 203.0.113.5 落入公司 VPN 排除网段 203.0.113.0/24，AI 流量可能绕过固定线路',
+    '已断开连接以保持 AI 防泄露阻断',
+    'Clash Verge 正在接管网络，请先关闭',
+    '公司 VPN（GlobalProtect）正在接管全部流量，请先断开它',
+    'Clash（127.0.0.1:7890）正在接管系统代理，请先关闭',
+    '外部代理（proxy.corp.com:8080）正在接管系统代理，请先关闭',
   ]) {
     const translated = trBackendText(raw, 'en');
     assert.notEqual(translated, raw, `expected English translation for: ${raw}`);
     assert.doesNotMatch(translated, /[\u4e00-\u9fff]/, `Chinese leaked in en translation: ${translated}`);
   }
+  assert.equal(
+    trBackendText('Clash Verge 正在接管网络，请先关闭', 'en'),
+    'Clash Verge is taking over the network. Please close it first.',
+  );
+  assert.equal(
+    trBackendText('公司 VPN（GlobalProtect）正在接管全部流量，请先断开它', 'en'),
+    'Corporate VPN (GlobalProtect) is taking over all traffic. Please disconnect it first.',
+  );
+  assert.equal(
+    trBackendText('Clash（127.0.0.1:7890）正在接管系统代理，请先关闭', 'en'),
+    'Clash (127.0.0.1:7890) is taking over the system proxy. Please close it first.',
+  );
+  assert.equal(
+    trBackendText('外部代理（proxy.corp.com:8080）正在接管系统代理，请先关闭', 'en'),
+    'External proxy (proxy.corp.com:8080) is taking over the system proxy. Please close it first.',
+  );
+  assert.equal(
+    trBackendText('Clash Verge 正在接管网络，请先关闭', 'zh-CN'),
+    'Clash Verge 正在接管网络，请先关闭',
+  );
 
   const enPreview: LocalePreview = {
     aligned: false,

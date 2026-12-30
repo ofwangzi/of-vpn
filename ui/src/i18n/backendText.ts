@@ -243,7 +243,9 @@ const EXACT_EN: Record<string, string> = {
   '未知地区不允许对齐': ERROR_CODE_EN.AI_GUARD_UNKNOWN_REGION,
   '当前没有可还原的时区和地区原始快照': ERROR_CODE_EN.AI_GUARD_NO_LOCALE_SNAPSHOT,
   '固定 ISP 出口': 'Fixed ISP Exit',
+  '外部代理': 'External proxy',
   'AI 已断开': 'AI Disconnected',
+  '已断开连接以保持 AI 防泄露阻断': 'Disconnected to keep AI Leak Guard blocked',
   '未选择 AI 固定线路': 'No AI fixed line selected',
   '未选择 AI 固定线路。线路恢复前，AI 服务不会切换线路，也不会直连。':
     'No AI fixed line selected. AI services will not switch lines or connect directly.',
@@ -425,6 +427,16 @@ export function trBackendText(text: string, locale: Locale = getLocale()): strin
   }
   if ((m = /^AI 服务地址 (.+?) 落入公司 VPN 排除网段 (.+?)，可能导致 AI 流量经公司网络或直连发出$/.exec(s))) {
     return `AI service address ${m[1]} falls inside corporate VPN excluded range ${m[2]}; AI traffic could leak via corporate VPN or direct.`;
+  }
+  // netguard 外部网络接管冲突动态消息
+  if ((m = /^公司 VPN（(.+?)）正在接管全部流量，请先断开它$/.exec(s))) {
+    return `Corporate VPN (${trBackendText(m[1], locale)}) is taking over all traffic. Please disconnect it first.`;
+  }
+  if ((m = /^(.+?)（(.+?)）正在接管系统代理，请先关闭$/.exec(s))) {
+    return `${trBackendText(m[1], locale)} (${m[2]}) is taking over the system proxy. Please close it first.`;
+  }
+  if ((m = /^(.+?)\s+正在接管网络，请先关闭$/.exec(s))) {
+    return `${trBackendText(m[1], locale)} is taking over the network. Please close it first.`;
   }
   if ((m = /^(Edge|Chrome) 浏览器语言受公司策略管控（(.+?)），对齐时将跳过$/.exec(s))) {
     return `${m[1]} browser language is managed by corporate policy (${m[2]}) and will be skipped during alignment.`;

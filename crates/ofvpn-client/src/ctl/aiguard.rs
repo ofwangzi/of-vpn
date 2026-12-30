@@ -45,6 +45,17 @@ pub(crate) struct AiGuardProbeResult {
 
 pub(crate) type AiGuardProbe = Arc<dyn Fn(&str) -> AiGuardProbeResult + Send + Sync>;
 
+/// 显式探活（`run_test` / `test_nodes` / `verify_once` / 实时 `active_probe`）写入的最近样本记录，
+/// 用于避免随后一次 `spawn_monitor` 轮询 `/proxies` 时把同一条探活历史重复记账。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirectProbeRecord {
+    pub ts_secs: u64,
+    pub latency_ms: Option<u32>,
+}
+
+/// 显式探活与 `/proxies` 历史时间对齐的最大容差（秒）。
+const DIRECT_PROBE_DEDUP_WINDOW_SECS: u64 = 15;
+
 /// 保存在 `Controller`（`Inner`）中的 AI 防泄露运行期状态（非持久化）。
 #[derive(Debug, Clone, Default)]
 pub(super) struct AiGuardRuntime {
@@ -56,6 +67,12 @@ pub(super) struct AiGuardRuntime {
     pub notified_incident: Option<String>,
     /// 24 小时逐节点可用率与抖动本地追踪器。
     pub stability: StabilityTracker,
+    /// 当前正在运行的 sing-box 是否放行 AI 流量（未开启 AI 防泄露、处于 Protected、或刚接管未知运行态内核时为 true）。
+    pub core_allows_ai: bool,
+    /// 最近一次已写入稳定率追踪器的 Clash `/proxies` 延迟历史时间戳，用于跨 `spawn_monitor` 轮询去重。
+    pub last_seen_probe_times: HashMap<String, String>,
+    /// 最近一次显式探活写入记录，防止随后 3 秒内 `/proxies` 露出同一条历史时重复计数。
+    pub recent_direct_probes: HashMap<String, DirectProbeRecord>,
 }
 
 impl AiGuardRuntime {
@@ -68,8 +85,86 @@ impl AiGuardRuntime {
             corp_vpn_conflict: None,
             notified_incident: None,
             stability,
+            core_allows_ai: false,
+            last_seen_probe_times: HashMap::new(),
+            recent_direct_probes: HashMap::new(),
         }
     }
+
+    pub(super) fn mark_direct_probe(&mut self, node_id: &str, ts_secs: u64, latency_ms: Option<u32>) {
+        self.recent_direct_probes.retain(|_, r| ts_secs.saturating_sub(r.ts_secs) <= DIRECT_PROBE_DEDUP_WINDOW_SECS * 2);
+        self.recent_direct_probes.insert(node_id.to_owned(), DirectProbeRecord { ts_secs, latency_ms });
+    }
+}
+
+/// 解析 Clash API `/proxies` 返回的 RFC3339 时间戳（支持 `Z`、小数秒与 `±HH:MM` 偏移）为 Unix 秒。
+fn parse_rfc3339_unix_secs(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    let d2 = |i: usize| -> Option<i64> {
+        let a = b.get(i)?.checked_sub(b'0')?;
+        let c = b.get(i + 1)?.checked_sub(b'0')?;
+        if a > 9 || c > 9 {
+            return None;
+        }
+        Some(i64::from(a * 10 + c))
+    };
+    let year = d2(0)? * 100 + d2(2)?;
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let month = d2(5)?;
+    let day = d2(8)?;
+    let hour = d2(11)?;
+    let min = d2(14)?;
+    let sec = d2(17)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut pos = 19;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while b.get(pos).is_some_and(|c| c.is_ascii_digit()) {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+    let tz_offset_secs: i64 = match *b.get(pos)? {
+        b'Z' | b'z' => {
+            pos += 1;
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            let tz_h = d2(pos + 1)?;
+            if b.get(pos + 3) != Some(&b':') {
+                return None;
+            }
+            let tz_m = d2(pos + 4)?;
+            if tz_h > 23 || tz_m > 59 {
+                return None;
+            }
+            pos += 6;
+            let mag = tz_h * 3600 + tz_m * 60;
+            if sign == b'+' { mag } else { -mag }
+        }
+        _ => return None,
+    };
+    if pos != b.len() {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec - tz_offset_secs;
+    u64::try_from(secs).ok()
 }
 
 /// 精确校验 `id` 是否为当前配置中真实存在的具体出站（具体单节点或启用中的 `isp-exit`）。
@@ -332,10 +427,65 @@ pub(super) fn prepare_exit(ctl: &Ctl) {
     clear_nrpt_block(ctl);
 }
 
+/// 当已连接状态下无法安全切换为 fail-closed 的 sing-box 配置时（例如恢复无密钥备份导致 0 可用节点），
+/// 严格遵循「先下发 NRPT 阻断，再停止隧道」顺序断开连接，绝不保留旧的放行/未受保护内核继续运行。
+///
+/// 调用方必须持有 `connection_ops` 且未持有 `inner`。
+fn fail_closed_stop_tunnel(ctl: &Ctl, cfg: &AiGuardConfig, reason: &str) {
+    let had_tun = ctl.lock().applied.as_ref().is_some_and(|a| a.mode.tun());
+    // CRITICAL: 必须先启用未连接 NRPT DNS 阻断，再撤掉隧道。
+    apply_nrpt_block(ctl, cfg);
+    let stopped = super::confirmed_stopped(ctl.backend.call(&Request::Stop));
+    if stopped {
+        ctl.restore_system_proxy();
+    }
+    {
+        let mut g = ctl.lock();
+        g.reapply_pending = None;
+        g.pending_reload = false;
+        g.deferred_reload_probe_errs = 0;
+        g.gen += 1;
+        g.reset_group_runtime();
+        g.conn = if stopped { "off" } else { "down" }.into();
+        g.conn_stage = String::new();
+        g.since = None;
+        g.active = None;
+        g.exit_ip = None;
+        g.exit_ip_pending = None;
+        ctl.exit_ip_wake.notify_one();
+        ctl.ai_guard_wake.notify_all();
+        g.running_profile = None;
+        g.clash = None;
+        g.applied = None;
+        g.applied_fingerprint = None;
+        g.applied_reload_safety = None;
+        g.proxy_drift = false;
+        g.protection_lost = !stopped && had_tun;
+        g.ai_guard.core_allows_ai = false;
+        g.ai_guard.observed_egress_ip = None;
+        g.ai_guard.corp_vpn_conflict = None;
+        g.ai_guard.state = if !g.settings.ai_guard.enabled {
+            AiGuardState::Off
+        } else if g.conflict.is_some() {
+            AiGuardState::ConflictBlocked
+        } else if stopped {
+            AiGuardState::DisconnectedBlocked
+        } else {
+            AiGuardState::LineDropped
+        };
+        g.ai_guard.reason = (!stopped).then(|| reason.to_owned());
+    }
+    ctl.toast("已断开连接以保持 AI 防泄露阻断", Some(reason.to_owned()), "warn");
+    ctl.emit();
+}
+
 /// 在 `reset_config` 或 `import_backup` 整份替换 `Settings` 后，同步协调 `g.ai_guard` 运行态、
 /// 存量 AI 连接与 Windows NRPT 规则，确保不留脏规则且不引入任何泄露窗口。
-pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfig) {
-    let (new_cfg, conn, clash) = {
+///
+/// 调用方必须持有 `connection_ops`。返回 `true` 表示已同步完成已连接态的重载或 fail-closed 断连，
+/// 调用方无需再异步调度 `queue_reapply`。
+pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfig) -> bool {
+    let (new_cfg, conn, epoch, clash) = {
         let mut g = ctl.lock();
         g.settings.ai_guard.sanitize();
         let new_cfg = g.settings.ai_guard.clone();
@@ -343,6 +493,8 @@ pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfi
         g.ai_guard.reason = None;
         g.ai_guard.corp_vpn_conflict = None;
         g.ai_guard.notified_incident = None;
+        g.ai_guard.last_seen_probe_times.clear();
+        g.ai_guard.recent_direct_probes.clear();
         g.ai_guard.state = if !new_cfg.enabled {
             AiGuardState::Off
         } else if g.conn == "off" {
@@ -352,31 +504,56 @@ pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfi
                 AiGuardState::DisconnectedBlocked
             }
         } else {
-            // 已连接或连接中：强制切回 fail-closed 的 Checking，等待 reapply 重载并重新核验固定线路。
             AiGuardState::Checking
         };
-        (new_cfg, g.conn.clone(), g.clash.clone())
+        (new_cfg, g.conn.clone(), g.gen, g.clash.clone())
     };
 
     if !new_cfg.enabled {
         if old_cfg.enabled {
             clear_nrpt_block(ctl);
         }
-        return;
+        return false;
     }
 
     if conn == "off" {
         // 直接原地更新/下发 NRPT 规则（绝不先清除再写入），消除泄露窗口。
         apply_nrpt_block(ctl, &new_cfg);
-        return;
+        return false;
     }
 
-    // 已连接状态下先切断覆盖旧/新服务域名的存量 AI 连接，随后由 `after_sources_changed` 触发
-    // fail-closed 重载并重新核验新配置中的固定线路。
-    if let Some(clash) = clash {
-        let old_domains = nrpt_block_domains(old_cfg);
-        close_ai_connections(ctl, &clash, &old_domains);
+    // 已连接状态下先切断覆盖旧/新服务域名的存量 AI 连接。
+    let old_domains = nrpt_block_domains(old_cfg);
+    if let Some(ref c) = clash {
+        close_ai_connections(ctl, c, &old_domains);
     }
+
+    // 若尚处于首次连接排队阶段（未启动内核），先确保未连接 NRPT 已就绪，后续排队中的 connect 会以新配置 fail-closed 启动。
+    if conn == "connecting" && clash.is_none() {
+        apply_nrpt_block(ctl, &new_cfg);
+        ctl.emit();
+        return true;
+    }
+
+    // 仍在持有 `connection_ops` 期间同步重载 sing-box 为 fail-closed（Checking），
+    // 消除异步 `queue_reapply` 的瞬态泄露窗口；若新配置无法构建或重载失败（如无密钥备份导致 0 节点），
+    // 则先下发 NRPT 再停止隧道，绝不保留旧的放行内核继续运行。
+    {
+        let mut g = ctl.lock();
+        g.reapply_pending = None;
+        g.pending_reload = false;
+        g.deferred_reload_probe_errs = 0;
+    }
+    ctl.emit();
+
+    if let Err(err) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, true, Some(AiGuardState::Checking)) {
+        if !ctl.aborted(epoch) {
+            let u = ofvpn_core::user_error::classify_core(&err);
+            log::warn!("ai_guard: sync fail-closed reload after settings replace failed ({}): {}", u.code, u.detail);
+            fail_closed_stop_tunnel(ctl, &new_cfg, &u.msg);
+        }
+    }
+    true
 }
 
 // ───────────────────────────── 告警去重与连接切断 ─────────────────────────────
@@ -414,9 +591,11 @@ pub(super) fn close_ai_connections(ctl: &Ctl, clash: &ClashClient, extra_domains
 
 /// 记录单条节点探活样本到 24 小时稳定率追踪器；`save == true` 时在锁外原子落盘。
 pub(super) fn record_stability_sample(ctl: &Ctl, node_id: &str, ok: bool, latency_ms: Option<u32>, save: bool) {
+    let ts = now_s();
     let snapshot = {
         let mut g = ctl.lock();
-        g.ai_guard.stability.record(node_id, ProbeSample { ts_secs: now_s(), ok, latency_ms });
+        g.ai_guard.stability.record(node_id, ProbeSample { ts_secs: ts, ok, latency_ms });
+        g.ai_guard.mark_direct_probe(node_id, ts, latency_ms);
         save.then(|| g.ai_guard.stability.clone())
     };
     if let Some(tracker) = snapshot {
@@ -454,6 +633,7 @@ pub(super) fn record_group_delay_results(ctl: &Ctl, results: &HashMap<String, u3
                 latency_ms,
             },
         );
+        g.ai_guard.mark_direct_probe(tag, ts, latency_ms);
     }
     if g.settings.isp.enabled {
         if let Some(&ms) = results.get(TAG_ISP) {
@@ -466,21 +646,21 @@ pub(super) fn record_group_delay_results(ctl: &Ctl, results: &HashMap<String, u3
                     latency_ms,
                 },
             );
+            g.ai_guard.mark_direct_probe(TAG_ISP, ts, latency_ms);
         }
     }
 }
 
 /// 在 `spawn_monitor` 周期巡检期间，将 `/proxies` 延迟历史（覆盖全部具体节点，而不仅限于当前活跃节点）
-/// 以及当前活跃节点的实时探测延迟（保留 `proxy_delay` 实测毫秒数以计算抖动）写入 24 小时稳定率追踪器。
+/// 以及当前活跃节点真正发起实时 `proxy_delay` 探测得到的延迟写入 24 小时稳定率追踪器。
 ///
 /// 返回 `true` 表示本次至少写入了一条新样本。
 pub(super) fn record_monitor_delays(
     ctl: &Ctl,
     samples: &HashMap<String, Option<DelayHistorySample>>,
     active: Option<&str>,
-    active_probe: Option<Result<u32, ()>>,
+    live_active_probe: Option<Result<u32, ()>>,
     record_unversioned: bool,
-    last_seen_times: &mut HashMap<String, String>,
 ) -> bool {
     let ts = now_s();
     let mut recorded_any = false;
@@ -499,10 +679,23 @@ pub(super) fn record_monitor_delays(
         let Some(Some(hist)) = samples.get(tag) else {
             continue;
         };
+        let latency_ms = (hist.delay > 0).then_some(hist.delay);
         let should_record = if !hist.time.is_empty() {
-            if last_seen_times.get(tag).map(String::as_str) != Some(hist.time.as_str()) {
-                last_seen_times.insert(tag.clone(), hist.time.clone());
-                true
+            if g.ai_guard.last_seen_probe_times.get(tag).map(String::as_str) != Some(hist.time.as_str()) {
+                g.ai_guard.last_seen_probe_times.insert(tag.clone(), hist.time.clone());
+                let is_recent_direct_dup = parse_rfc3339_unix_secs(&hist.time).is_some_and(|hist_ts| {
+                    g.ai_guard.recent_direct_probes.get(tag).is_some_and(|rec| {
+                        rec.latency_ms == latency_ms
+                            && hist_ts.abs_diff(rec.ts_secs) <= DIRECT_PROBE_DEDUP_WINDOW_SECS
+                    })
+                });
+                if is_recent_direct_dup {
+                    g.ai_guard.recent_direct_probes.remove(tag);
+                    recorded_this_tick.insert(tag.clone());
+                    false
+                } else {
+                    true
+                }
             } else {
                 false
             }
@@ -510,7 +703,6 @@ pub(super) fn record_monitor_delays(
             record_unversioned
         };
         if should_record {
-            let latency_ms = (hist.delay > 0).then_some(hist.delay);
             g.ai_guard.stability.record(
                 tag,
                 ProbeSample {
@@ -526,13 +718,21 @@ pub(super) fn record_monitor_delays(
 
     if record_unversioned {
         if let Some(cur) = active {
-            if is_concrete_outbound(cur, &concrete, has_isp) && !recorded_this_tick.contains(cur) {
-                match active_probe {
+            let has_fresh_cached_history = samples
+                .get(cur)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|h| !h.time.is_empty() && h.delay > 0);
+            if is_concrete_outbound(cur, &concrete, has_isp)
+                && !recorded_this_tick.contains(cur)
+                && !has_fresh_cached_history
+            {
+                match live_active_probe {
                     Some(Ok(ms)) if ms > 0 => {
                         g.ai_guard.stability.record(
                             cur,
                             ProbeSample { ts_secs: ts, ok: true, latency_ms: Some(ms) },
                         );
+                        g.ai_guard.mark_direct_probe(cur, ts, Some(ms));
                         recorded_any = true;
                     }
                     Some(Err(())) => {
@@ -540,6 +740,7 @@ pub(super) fn record_monitor_delays(
                             cur,
                             ProbeSample { ts_secs: ts, ok: false, latency_ms: None },
                         );
+                        g.ai_guard.mark_direct_probe(cur, ts, None);
                         recorded_any = true;
                     }
                     _ => {}
@@ -681,20 +882,30 @@ fn reload_for_state(
     holds_connection_ops: bool,
 ) -> Result<(), String> {
     let _op_guard = (!holds_connection_ops).then(|| ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner()));
-    {
+    let cfg_for_fallback = {
         let mut g = ctl.lock();
         if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.settings.ai_guard.enabled {
             return Err("cancelled".into());
         }
-        g.ai_guard.state = target_state;
-    }
-    if let Err(e) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false) {
+        // CRITICAL: 升级为 `Protected` 时绝不在 `Request::Start` 完成前提前暴露 `Protected` 状态；
+        // 仅由 `start_or_defer_core_with_ai_guard` 在内核启动并就绪后的原子提交区写入 `Protected`。
+        // 降级为阻断态（LineDropped / IpChanged / ConflictBlocked）时立即更新为阻断态以保持 fail-closed。
+        if target_state != AiGuardState::Protected {
+            g.ai_guard.state = target_state;
+        }
+        g.settings.ai_guard.clone()
+    };
+    if let Err(e) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false, Some(target_state)) {
         if target_state == AiGuardState::Protected {
             let mut g = ctl.lock();
             if g.gen == epoch && g.settings.ai_guard.enabled {
                 g.ai_guard.state = AiGuardState::LineDropped;
                 g.ai_guard.reason = Some(format!("应用 AI 防泄露固定路由失败：{e}"));
             }
+        } else if !ctl.aborted(epoch) && ctl.lock().ai_guard.core_allows_ai {
+            let u = ofvpn_core::user_error::classify_core(&e);
+            log::warn!("ai_guard: fail-closed demote reload failed ({}): {}", u.code, u.detail);
+            fail_closed_stop_tunnel(ctl, &cfg_for_fallback, &u.msg);
         }
         return Err(e);
     }
@@ -713,7 +924,7 @@ pub(super) fn verify_once(
     clash: &ClashClient,
     holds_connection_ops: bool,
 ) -> AiGuardState {
-    let (cfg, prev_state, concrete_tags, has_isp, excluded_cidrs, display_name, has_netguard_conflict) = {
+    let (cfg, prev_state, core_allows_ai, concrete_tags, has_isp, excluded_cidrs, display_name, has_netguard_conflict) = {
         let g = ctl.lock();
         if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") {
             return g.ai_guard.state;
@@ -725,6 +936,7 @@ pub(super) fn verify_once(
         (
             g.settings.ai_guard.clone(),
             g.ai_guard.state,
+            g.ai_guard.core_allows_ai,
             usable_concrete_node_tags(&g),
             g.settings.isp.enabled,
             collect_corp_excluded_cidrs(&g),
@@ -732,10 +944,11 @@ pub(super) fn verify_once(
             g.conflict.clone(),
         )
     };
+    let needs_fail_closed_reload = prev_state == AiGuardState::Protected || core_allows_ai;
 
     if let Some(conflict) = has_netguard_conflict {
         on_netguard_conflict(ctl, &conflict.message);
-        if prev_state == AiGuardState::Protected {
+        if needs_fail_closed_reload {
             let _ = reload_for_state(ctl, epoch, AiGuardState::ConflictBlocked, holds_connection_ops);
         }
         ctl.emit();
@@ -754,7 +967,7 @@ pub(super) fn verify_once(
             g.ai_guard.corp_vpn_conflict = None;
             g.ai_guard.reason = Some("未选择 AI 固定线路".into());
         }
-        if prev_state == AiGuardState::Protected {
+        if needs_fail_closed_reload {
             let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
         }
         emit_incident_once(
@@ -782,7 +995,7 @@ pub(super) fn verify_once(
             g.ai_guard.corp_vpn_conflict = None;
             g.ai_guard.reason = Some(format!("固定线路「{line_label}」不存在或已从订阅移除"));
         }
-        if prev_state == AiGuardState::Protected {
+        if needs_fail_closed_reload {
             let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
         }
         emit_incident_once(
@@ -824,7 +1037,7 @@ pub(super) fn verify_once(
             g.ai_guard.corp_vpn_conflict = None;
             g.ai_guard.reason = Some(format!("固定线路「{line_label}」不可达"));
         }
-        if prev_state == AiGuardState::Protected {
+        if needs_fail_closed_reload {
             let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
         }
         emit_incident_once(
@@ -856,7 +1069,7 @@ pub(super) fn verify_once(
                             "固定线路「{line_label}」出口 IP 已变化（{pinned_ip} → {obs_ip}），请确认"
                         ));
                     }
-                    if prev_state == AiGuardState::Protected {
+                    if needs_fail_closed_reload {
                         let _ = reload_for_state(ctl, epoch, AiGuardState::IpChanged, holds_connection_ops);
                     }
                     ctl.emit();
@@ -895,7 +1108,7 @@ pub(super) fn verify_once(
             g.ai_guard.reason = Some(conflict_msg.clone());
             g.ai_guard.observed_egress_ip = None;
         }
-        if prev_state == AiGuardState::Protected {
+        if needs_fail_closed_reload {
             let _ = reload_for_state(ctl, epoch, AiGuardState::ConflictBlocked, holds_connection_ops);
         }
         emit_incident_once(ctl, &format!("corp_conflict:{conflict_msg}"), "AI 已断开", conflict_msg);
@@ -916,7 +1129,7 @@ pub(super) fn verify_once(
         g.ai_guard.notified_incident = None;
     }
 
-    if prev_state != AiGuardState::Protected {
+    if prev_state != AiGuardState::Protected || !core_allows_ai {
         if reload_for_state(ctl, epoch, AiGuardState::Protected, holds_connection_ops).is_err() {
             ctl.emit();
             return ctl.lock().ai_guard.state;
@@ -928,7 +1141,7 @@ pub(super) fn verify_once(
         }
     }
     ctl.emit();
-    AiGuardState::Protected
+    ctl.lock().ai_guard.state
 }
 
 /// 已连接期间的 AI 防泄露后台巡检线程。
@@ -1040,7 +1253,7 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
                 matches!(g.conn.as_str(), "on" | "down").then_some(g.gen)
             };
             if let Some(epoch) = epoch {
-                let _ = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false);
+                let _ = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false, None);
             }
         }
         ctl.emit();
@@ -1107,9 +1320,12 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
         return Ok(status(ctl));
     }
 
-    if let Err(e) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false) {
-        log::warn!("ai_guard: fail-closed reload on set_config failed: {e}");
-        ctl.emit();
+    if let Err(e) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false, Some(AiGuardState::Checking)) {
+        if !ctl.aborted(epoch) {
+            let u = ofvpn_core::user_error::classify_core(&e);
+            log::warn!("ai_guard: fail-closed reload on set_config failed ({}): {}", u.code, u.detail);
+            fail_closed_stop_tunnel(ctl, &next, &u.msg);
+        }
         return Ok(status(ctl));
     }
     let (new_epoch, new_clash) = {
@@ -1174,9 +1390,16 @@ pub(super) fn retry(ctl: &Ctl) -> Result<AiGuardStatus, String> {
     }
 
     let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-    let (conn, epoch, clash, prev_state, cfg) = {
+    let (conn, epoch, clash, prev_state, core_allows_ai, cfg) = {
         let g = ctl.lock();
-        (g.conn.clone(), g.gen, g.clash.clone(), g.ai_guard.state, g.settings.ai_guard.clone())
+        (
+            g.conn.clone(),
+            g.gen,
+            g.clash.clone(),
+            g.ai_guard.state,
+            g.ai_guard.core_allows_ai,
+            g.settings.ai_guard.clone(),
+        )
     };
     if conn == "off" {
         ctl.refresh_netguard();
@@ -1208,10 +1431,13 @@ pub(super) fn retry(ctl: &Ctl) -> Result<AiGuardStatus, String> {
     }
     ctl.emit();
 
-    let (verify_epoch, verify_clash) = if prev_state == AiGuardState::Protected {
-        if let Err(e) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false) {
-            log::warn!("ai_guard: fail-closed reload on retry failed: {e}");
-            ctl.emit();
+    let (verify_epoch, verify_clash) = if prev_state == AiGuardState::Protected || core_allows_ai {
+        if let Err(e) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false, Some(AiGuardState::Checking)) {
+            if !ctl.aborted(epoch) {
+                let u = ofvpn_core::user_error::classify_core(&e);
+                log::warn!("ai_guard: fail-closed reload on retry failed ({}): {}", u.code, u.detail);
+                fail_closed_stop_tunnel(ctl, &cfg, &u.msg);
+            }
             return Ok(status(ctl));
         }
         let g = ctl.lock();
@@ -2194,6 +2420,16 @@ mod tests {
         backend.events.lock().unwrap().clear();
 
         ctl.import_backup(&backup_on_with_nodes_json, None).unwrap();
+        // Fail-closed Start MUST have completed synchronously before import_backup returned (no transient leak window).
+        {
+            let events_now = backend.events.lock().unwrap();
+            let first_start_now = events_now.iter().find(|e| matches!(e, OpEvent::Start { .. }));
+            assert_eq!(
+                first_start_now,
+                Some(&OpEvent::Start { ai_protected_outbound: None, ai_rejected: true }),
+                "connected backup import must synchronously install fail-closed config before returning: {events_now:?}"
+            );
+        }
         wait_for("Protected on JP-TYO-01 after backup restore", || {
             let st = ctl.ai_guard_status();
             st.state == AiGuardState::Protected && st.pinned_node_id.as_deref() == Some("JP-TYO-01")
@@ -2210,9 +2446,266 @@ mod tests {
                 Some(&OpEvent::Start { ai_protected_outbound: None, ai_rejected: true }),
                 "first sing-box reload after connected backup import must be fail-closed: {events:?}"
             );
+            assert_eq!(
+                events.last(),
+                Some(&OpEvent::Start { ai_protected_outbound: Some("JP-TYO-01".into()), ai_rejected: false }),
+                "after verifying JP-TYO-01, sing-box must be started in Protected mode: {events:?}"
+            );
         }
 
         ctl.disconnect();
+    }
+
+    #[test]
+    fn connected_import_backup_with_zero_nodes_fails_closed_via_nrpt_before_stop() {
+        let dir = tmp_dir("import-backup-zero-nodes");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01",
+            false,
+            None,
+        )
+        .unwrap();
+        ctl.set_ai_guard_probe(|tag| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(35),
+            egress_ipv4: Some(if tag == "US-LA-01" { "203.0.113.1".into() } else { "203.0.113.2".into() }),
+            ai_resolved_ips: vec![],
+        });
+
+        // Build a settings-only backup (with_secrets: false -> 0 usable nodes upon restore) with AI Guard ON.
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("JP-TYO-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let export_settings_only = ctl.export_backup(false, None).unwrap();
+        let settings_only_json = std::fs::read_to_string(&export_settings_only.path).unwrap();
+
+        // Subcase A: Connected with AI Guard OFF (normal routing) -> import settings-only backup with AI Guard ON.
+        // Must close existing AI connections, arm NRPT BEFORE Stop, and disconnect fail-closed (never leave old core running).
+        ctl.ai_guard_set_config(AiGuardConfig { enabled: false, ..Default::default() }).unwrap();
+        ctl.connect();
+        wait_for("connected with AI Guard OFF", || ctl.state().conn == "on");
+
+        *backend.live_conns.lock().unwrap() = vec![
+            conn_row("c-ai-1", "chatgpt.com", "104.18.1.2"),
+            conn_row("c-non-ai-1", "example.com", "93.184.216.34"),
+        ];
+        backend.closed_conn_ids.lock().unwrap().clear();
+        backend.events.lock().unwrap().clear();
+
+        ctl.import_backup(&settings_only_json, None).unwrap();
+
+        assert_eq!(ctl.state().conn, "off", "failed reload on AI Guard backup must disconnect instead of keeping old core");
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        assert!(!backend.status.lock().unwrap().running, "old unguarded sing-box must be stopped");
+        {
+            let closed = backend.closed_conn_ids.lock().unwrap();
+            assert!(closed.contains(&"c-ai-1".to_string()));
+            assert!(!closed.contains(&"c-non-ai-1".to_string()));
+            let events = backend.events.lock().unwrap();
+            let nrpt_pos = events
+                .iter()
+                .position(|e| matches!(e, OpEvent::SetAiDnsBlock(d) if d.iter().any(|x| x == "gemini.google.com")))
+                .expect("NRPT block must be armed when stopping on failed connected backup import");
+            let stop_pos = events.iter().position(|e| matches!(e, OpEvent::Stop)).expect("old core must be stopped");
+            assert!(nrpt_pos < stop_pos, "SetAiDnsBlock must strictly precede Stop: {events:?}");
+        }
+
+        // Subcase B: Connected with AI Guard ON (Protected on US-LA-01) -> import settings-only backup with AI Guard ON (JP-TYO-01).
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01",
+            false,
+            None,
+        )
+        .unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        ctl.connect();
+        wait_for("Protected on US-LA-01 before zero-node import", || {
+            ctl.ai_guard_status().state == AiGuardState::Protected
+        });
+
+        *backend.live_conns.lock().unwrap() = vec![conn_row("c-ai-2", "gemini.google.com", "142.250.1.1")];
+        backend.closed_conn_ids.lock().unwrap().clear();
+        backend.events.lock().unwrap().clear();
+
+        ctl.import_backup(&settings_only_json, None).unwrap();
+
+        assert_eq!(ctl.state().conn, "off");
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        assert!(!backend.status.lock().unwrap().running, "old Protected US-LA-01 core must be stopped");
+        assert!(backend.closed_conn_ids.lock().unwrap().contains(&"c-ai-2".to_string()));
+        {
+            let events = backend.events.lock().unwrap();
+            let nrpt_pos = events
+                .iter()
+                .position(|e| matches!(e, OpEvent::SetAiDnsBlock(d) if d.iter().any(|x| x == "chatgpt.com")))
+                .expect("NRPT block must be armed before stopping old Protected core");
+            let stop_pos = events.iter().position(|e| matches!(e, OpEvent::Stop)).expect("old core must be stopped");
+            assert!(nrpt_pos < stop_pos, "SetAiDnsBlock must strictly precede Stop: {events:?}");
+        }
+    }
+
+    #[test]
+    fn verify_once_reloads_fail_closed_when_core_allows_ai_even_if_state_is_checking() {
+        let dir = tmp_dir("verify-core-allows-ai");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        let reachable = Arc::new(AtomicBool::new(true));
+        let reachable_probe = reachable.clone();
+        ctl.set_ai_guard_probe(move |_| AiGuardProbeResult {
+            reachable: reachable_probe.load(Ordering::SeqCst),
+            latency_ms: reachable_probe.load(Ordering::SeqCst).then_some(30),
+            egress_ipv4: reachable_probe.load(Ordering::SeqCst).then(|| "203.0.113.10".into()),
+            ai_resolved_ips: vec![],
+        });
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        ctl.connect();
+        wait_for("Protected before simulated Checking desync", || {
+            ctl.ai_guard_status().state == AiGuardState::Protected
+        });
+
+        // Simulate adopted/desynced state where UI state is Checking while the running core still allows AI.
+        let (epoch, clash) = {
+            let mut g = ctl.lock();
+            assert!(g.ai_guard.core_allows_ai);
+            g.ai_guard.state = AiGuardState::Checking;
+            (g.gen, g.clash.clone().unwrap())
+        };
+        reachable.store(false, Ordering::SeqCst);
+        backend.events.lock().unwrap().clear();
+
+        let st = verify_once(&ctl, epoch, &clash, false);
+        assert_eq!(st, AiGuardState::LineDropped);
+        assert!(!ctl.lock().ai_guard.core_allows_ai, "running core must now be fail-closed");
+        assert_eq!(
+            backend.events.lock().unwrap().as_slice(),
+            &[OpEvent::Start { ai_protected_outbound: None, ai_rejected: true }],
+            "verify_once must still reload sing-box fail-closed when core_allows_ai is true"
+        );
+        ctl.disconnect();
+    }
+
+    #[test]
+    fn stability_monitor_does_not_rerecord_stale_active_cache_or_double_count_group_delay() {
+        let dir = tmp_dir("stability-dedup");
+        let (ctl, _, _) = make_ctl(&dir);
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01",
+            false,
+            None,
+        )
+        .unwrap();
+
+        // 1. Cached /proxies latency with unchanged timestamp T1 must NOT be re-recorded every 60s tick!
+        let mut samples_t1 = HashMap::new();
+        samples_t1.insert(
+            "US-LA-01".into(),
+            Some(DelayHistorySample { delay: 75, time: "2026-01-01T00:05:00Z".into() }),
+        );
+        samples_t1.insert(
+            "JP-TYO-01".into(),
+            Some(DelayHistorySample { delay: 90, time: "2026-01-01T00:05:00Z".into() }),
+        );
+
+        assert!(record_monitor_delays(&ctl, &samples_t1, Some("US-LA-01"), None, false));
+        // Repeated 60s ticks (record_unversioned = true) with unchanged timestamp T1 must NOT fabricate duplicates,
+        // neither when live_active_probe is None nor defensively even if Some(Ok(75)) is passed.
+        for _ in 0..6 {
+            assert!(!record_monitor_delays(&ctl, &samples_t1, Some("US-LA-01"), None, true));
+            assert!(!record_monitor_delays(&ctl, &samples_t1, Some("US-LA-01"), Some(Ok(75)), true));
+        }
+        assert_eq!(
+            ctl.lock().ai_guard.stability.samples("US-LA-01").len(),
+            1,
+            "stale cached active latency must not be re-recorded across 60s ticks"
+        );
+        assert_eq!(ctl.lock().ai_guard.stability.samples("JP-TYO-01").len(), 1);
+
+        // 2. When timestamp genuinely advances to T2, both nodes record once.
+        let mut samples_t2 = HashMap::new();
+        samples_t2.insert(
+            "US-LA-01".into(),
+            Some(DelayHistorySample { delay: 82, time: "2026-01-01T00:10:00Z".into() }),
+        );
+        samples_t2.insert(
+            "JP-TYO-01".into(),
+            Some(DelayHistorySample { delay: 95, time: "2026-01-01T00:10:00Z".into() }),
+        );
+        assert!(record_monitor_delays(&ctl, &samples_t2, Some("US-LA-01"), None, true));
+        assert_eq!(ctl.lock().ai_guard.stability.samples("US-LA-01").len(), 2);
+        assert_eq!(ctl.lock().ai_guard.stability.samples("JP-TYO-01").len(), 2);
+
+        // 3. `run_test` (`record_group_delay_results`) must NOT be double-counted
+        //    by `spawn_monitor` 3 seconds later when `/proxies` exposes the newly stamped history
+        //    (whether formatted as UTC `Z` or local timezone offset `+08:00`), without issuing any extra HTTP call.
+        fn format_rfc3339_utc(unix_secs: u64) -> String {
+            let days = (unix_secs / 86400) as i64;
+            let sod = unix_secs % 86400;
+            let z = days + 719468;
+            let era = z.div_euclid(146097);
+            let doe = z - era * 146097;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            let y = yoe + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = mp + if mp < 10 { 3 } else { -9 };
+            let year = y + i64::from(m <= 2);
+            format!(
+                "{year:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.123Z",
+                sod / 3600,
+                (sod % 3600) / 60,
+                sod % 60
+            )
+        }
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T08:00:00+08:00"), Some(0));
+
+        let mut group_res = HashMap::new();
+        group_res.insert("US-LA-01".into(), 68u32);
+        group_res.insert("JP-TYO-01".into(), 110u32);
+        record_group_delay_results(&ctl, &group_res);
+
+        let t3_str = format_rfc3339_utc(now_s());
+        let mut samples_t3 = HashMap::new();
+        samples_t3.insert(
+            "US-LA-01".into(),
+            Some(DelayHistorySample { delay: 68, time: t3_str.clone() }),
+        );
+        samples_t3.insert(
+            "JP-TYO-01".into(),
+            Some(DelayHistorySample { delay: 110, time: t3_str }),
+        );
+
+        assert!(
+            !record_monitor_delays(&ctl, &samples_t3, Some("US-LA-01"), None, true),
+            "monitor must not double-count group_delay results already recorded by run_test"
+        );
+        assert_eq!(ctl.lock().ai_guard.stability.samples("US-LA-01").len(), 3);
+        assert_eq!(ctl.lock().ai_guard.stability.samples("JP-TYO-01").len(), 3);
+
+        // 4. A genuinely newer urltest timestamp T4 (5 minutes later) is still ingested normally.
+        let t4_str = format_rfc3339_utc(now_s() + 300);
+        let mut samples_t4 = HashMap::new();
+        samples_t4.insert(
+            "US-LA-01".into(),
+            Some(DelayHistorySample { delay: 71, time: t4_str }),
+        );
+        assert!(record_monitor_delays(&ctl, &samples_t4, Some("US-LA-01"), None, false));
+        assert_eq!(ctl.lock().ai_guard.stability.samples("US-LA-01").len(), 4);
     }
 
     #[test]
@@ -2270,17 +2763,15 @@ mod tests {
             "auto".into(),
             Some(DelayHistorySample { delay: 52, time: "2026-01-01T00:05:00Z".into() }),
         );
-        let mut seen = HashMap::new();
-
         // First call (tick 20: record_unversioned = true)
-        assert!(record_monitor_delays(&ctl, &samples, Some("US-LA-01"), Some(Ok(64)), true, &mut seen));
+        assert!(record_monitor_delays(&ctl, &samples, Some("US-LA-01"), Some(Ok(64)), true));
         // Second call with identical timestamps and record_unversioned = false -> no duplicate samples!
-        assert!(!record_monitor_delays(&ctl, &samples, Some("US-LA-01"), Some(Ok(64)), false, &mut seen));
+        assert!(!record_monitor_delays(&ctl, &samples, Some("US-LA-01"), Some(Ok(64)), false));
 
         let g = ctl.lock();
         let us = g.ai_guard.stability.samples("US-LA-01");
         assert_eq!(us.len(), 2);
-        assert_eq!(us[1].ok, true);
+        assert!(us[1].ok);
         assert_eq!(us[1].latency_ms, Some(64), "live proxy_delay latency must be preserved for jitter");
 
         let jp = g.ai_guard.stability.samples("JP-TYO-01");
@@ -2420,7 +2911,7 @@ mod tests {
         wait_for("Protected before update", || ctl.ai_guard_status().state == AiGuardState::Protected);
         should_succeed.store(true, Ordering::SeqCst);
         backend.events.lock().unwrap().clear();
-        assert_eq!(ctl.install_update().unwrap(), true);
+        assert!(ctl.install_update().unwrap());
         let events = backend.events.lock().unwrap();
         let stop_pos = events.iter().position(|e| matches!(e, OpEvent::Stop)).unwrap();
         let clear_pos = events.iter().position(|e| matches!(e, OpEvent::ClearAiDnsBlock)).unwrap();

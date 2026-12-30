@@ -96,45 +96,69 @@ fn localize_alert_body(body: &str) -> String {
             }
         }
     }
+    if let Some(name) = s
+        .strip_prefix("公司 VPN（")
+        .and_then(|rest| rest.strip_suffix("）正在接管全部流量，请先断开它"))
+    {
+        return format!("Corporate VPN ({name}) is taking over all traffic. Please disconnect it first.");
+    }
+    if let Some(head) = s.strip_suffix("）正在接管系统代理，请先关闭") {
+        if let Some((raw_name, server)) = head.rsplit_once('（') {
+            let name = if raw_name == "外部代理" { "External proxy" } else { raw_name };
+            return format!("{name} ({server}) is taking over the system proxy. Please close it first.");
+        }
+    }
+    if let Some(name) = s.strip_suffix(" 正在接管网络，请先关闭") {
+        let name = if name == "外部代理" { "External proxy" } else { name };
+        return format!("{name} is taking over the network. Please close it first.");
+    }
     s.to_string()
 }
 
 #[cfg(windows)]
 mod platform {
     use super::{encode_utf16_fixed, MAX_BODY_UTF16, MAX_TITLE_UTF16};
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Mutex, OnceLock};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
     use tauri::AppHandle;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME,
-        NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT,
-        NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+        NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, LoadIconW,
         PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, HWND_MESSAGE, IDI_WARNING,
-        MSG, WM_APP, WM_DESTROY, WNDCLASSW,
+        MSG, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WNDCLASSW,
     };
 
     const NOTIFY_ICON_ID: u32 = 0x4F46_4149;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const WM_APP_SHOW: u32 = WM_APP + 2;
     const WM_APP_QUIT: u32 = WM_APP + 3;
+    const WM_APP_CLEAR: u32 = WM_APP + 4;
+    const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 
     enum Cmd {
         Show { title: String, body: String },
+        Clear,
         Quit,
     }
 
     struct Worker {
         tx: Sender<Cmd>,
         hwnd: isize,
+        done_rx: Receiver<()>,
+        join_handle: JoinHandle<()>,
     }
 
     static WORKER: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
     static APP: OnceLock<AppHandle> = OnceLock::new();
+    static HAS_ACTIVE_ICON: AtomicBool = AtomicBool::new(false);
 
     struct WindowState {
         icon_added: bool,
@@ -162,28 +186,62 @@ mod platform {
         }
     }
 
-    pub fn shutdown() {
+    pub fn clear_warning() {
+        if !HAS_ACTIVE_ICON.load(Ordering::Acquire) {
+            return;
+        }
         let Some(cell) = WORKER.get() else { return };
-        if let Ok(mut guard) = cell.lock() {
-            if let Some(w) = guard.take() {
-                let _ = w.tx.send(Cmd::Quit);
-                unsafe {
-                    let _ = PostMessageW(w.hwnd as HWND, WM_APP_QUIT, 0, 0);
+        if let Ok(guard) = cell.lock() {
+            if let Some(w) = guard.as_ref() {
+                if w.tx.send(Cmd::Clear).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(w.hwnd as HWND, WM_APP_CLEAR, 0, 0);
+                    }
                 }
             }
+        }
+    }
+
+    pub fn shutdown() {
+        let Some(cell) = WORKER.get() else { return };
+        let worker = cell.lock().ok().and_then(|mut guard| guard.take());
+        let Some(w) = worker else { return };
+        let _ = w.tx.send(Cmd::Quit);
+        unsafe {
+            let _ = PostMessageW(w.hwnd as HWND, WM_APP_QUIT, 0, 0);
+        }
+        if w.done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT).is_ok() {
+            let _ = w.join_handle.join();
+        } else {
+            log::warn!("ai_guard notify worker did not exit within {SHUTDOWN_JOIN_TIMEOUT:?}");
         }
     }
 
     fn spawn_worker() -> Option<Worker> {
         let (tx, rx) = mpsc::channel::<Cmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<Option<isize>>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
 
         let spawn_res = std::thread::Builder::new().name("ai-guard-notify".into()).spawn(move || {
             let hwnd = unsafe { create_message_window() };
             if hwnd.is_null() {
                 let _ = ready_tx.send(None);
+                let _ = done_tx.send(());
                 return;
             }
+            struct ExitGuard {
+                hwnd: HWND,
+                done_tx: Option<Sender<()>>,
+            }
+            impl Drop for ExitGuard {
+                fn drop(&mut self) {
+                    unsafe { remove_icon(self.hwnd) };
+                    if let Some(tx) = self.done_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            let _exit_guard = ExitGuard { hwnd, done_tx: Some(done_tx) };
             let _ = ready_tx.send(Some(hwnd as isize));
 
             let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -192,10 +250,11 @@ mod platform {
                 if rc <= 0 {
                     break;
                 }
-                if msg.message == WM_APP_SHOW || msg.message == WM_APP_QUIT {
+                if msg.message == WM_APP_SHOW || msg.message == WM_APP_CLEAR || msg.message == WM_APP_QUIT {
                     while let Ok(cmd) = rx.try_recv() {
                         match cmd {
                             Cmd::Show { title, body } => unsafe { present_balloon(hwnd, &title, &body) },
+                            Cmd::Clear => unsafe { remove_icon(hwnd) },
                             Cmd::Quit => unsafe {
                                 remove_icon(hwnd);
                                 let _ = DestroyWindow(hwnd);
@@ -210,15 +269,20 @@ mod platform {
                     }
                 }
             }
-            unsafe { remove_icon(hwnd) };
         });
 
-        if let Err(e) = spawn_res {
-            log::warn!("ai_guard notify thread failed to start: {e}");
+        let join_handle = match spawn_res {
+            Ok(h) => h,
+            Err(e) => {
+                log::warn!("ai_guard notify thread failed to start: {e}");
+                return None;
+            }
+        };
+        let Some(hwnd) = ready_rx.recv().ok().flatten() else {
+            let _ = join_handle.join();
             return None;
-        }
-        let hwnd = ready_rx.recv().ok().flatten()?;
-        Some(Worker { tx, hwnd })
+        };
+        Some(Worker { tx, hwnd, done_rx, join_handle })
     }
 
     unsafe fn create_message_window() -> HWND {
@@ -270,8 +334,10 @@ mod platform {
         let msg = if already_added { NIM_MODIFY } else { NIM_ADD };
         if Shell_NotifyIconW(msg, &nid) != 0 {
             STATE.with(|s| s.borrow_mut().icon_added = true);
+            HAS_ACTIVE_ICON.store(true, Ordering::Release);
         } else if already_added && Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
             STATE.with(|s| s.borrow_mut().icon_added = true);
+            HAS_ACTIVE_ICON.store(true, Ordering::Release);
         } else {
             log::warn!("ai_guard: Shell_NotifyIconW failed to present system notification");
         }
@@ -284,6 +350,7 @@ mod platform {
             st.icon_added = false;
             was
         });
+        HAS_ACTIVE_ICON.store(false, Ordering::Release);
         if !should_delete {
             return;
         }
@@ -297,7 +364,10 @@ mod platform {
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_TRAY_CALLBACK {
             let event = (lparam as u32) & 0xFFFF;
-            if event == NIN_BALLOONUSERCLICK {
+            // 仅在用户主动点击通知/图标、线路恢复（Cmd::Clear）或退出（shutdown）时移除图标；
+            // 绝不在 NIN_BALLOONTIMEOUT / NIN_BALLOONHIDE 时立即删图标，以免从 Windows 操作中心
+            // 抹掉离线告警或破坏点击打开主窗口（NIN_BALLOONUSERCLICK）。
+            if event == NIN_BALLOONUSERCLICK || event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                 remove_icon(hwnd);
                 if let Some(app) = APP.get() {
                     let handle = app.clone();
@@ -305,10 +375,6 @@ mod platform {
                         let _ = crate::show_main(&handle);
                     });
                 }
-                return 0;
-            }
-            if event == NIN_BALLOONTIMEOUT || event == NIN_BALLOONHIDE {
-                remove_icon(hwnd);
                 return 0;
             }
         }
@@ -329,6 +395,8 @@ mod platform {
         log::info!("ai_guard system notification: {title} — {body}");
     }
 
+    pub fn clear_warning() {}
+
     pub fn shutdown() {}
 }
 
@@ -341,6 +409,10 @@ pub fn init(app: AppHandle) {
 pub fn show_warning(title: &str, body: &str, english: bool) {
     let (title, body) = localize_alert(title, body, english);
     platform::show_warning(title, body);
+}
+
+pub fn clear_warning() {
+    platform::clear_warning();
 }
 
 pub fn shutdown() {
@@ -390,5 +462,27 @@ mod tests {
         assert_eq!(en_t, "AI Disconnected");
         assert!(en_b.contains("美国·洛杉矶"));
         assert!(en_b.contains("will not switch lines or connect directly"));
+
+        // Netguard conflict templates must also be localized in English without leaking Chinese.
+        let (t1, b1) = localize_alert("AI 已断开", "Clash Verge 正在接管网络，请先关闭", true);
+        assert_eq!(t1, "AI Disconnected");
+        assert_eq!(b1, "Clash Verge is taking over the network. Please close it first.");
+
+        let (t2, b2) = localize_alert("AI 已断开", "公司 VPN（GlobalProtect）正在接管全部流量，请先断开它", true);
+        assert_eq!(t2, "AI Disconnected");
+        assert_eq!(b2, "Corporate VPN (GlobalProtect) is taking over all traffic. Please disconnect it first.");
+
+        let (t3, b3) = localize_alert("AI 已断开", "Clash（127.0.0.1:7890）正在接管系统代理，请先关闭", true);
+        assert_eq!(t3, "AI Disconnected");
+        assert_eq!(b3, "Clash (127.0.0.1:7890) is taking over the system proxy. Please close it first.");
+
+        let (t4, b4) = localize_alert("AI 已断开", "外部代理（proxy.corp.com:8080）正在接管系统代理，请先关闭", true);
+        assert_eq!(t4, "AI Disconnected");
+        assert_eq!(b4, "External proxy (proxy.corp.com:8080) is taking over the system proxy. Please close it first.");
+
+        // Chinese mode preserves original strings verbatim.
+        let (zh_t2, zh_b2) = localize_alert("AI 已断开", "Clash Verge 正在接管网络，请先关闭", false);
+        assert_eq!(zh_t2, "AI 已断开");
+        assert_eq!(zh_b2, "Clash Verge 正在接管网络，请先关闭");
     }
 }

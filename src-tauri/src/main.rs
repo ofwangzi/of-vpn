@@ -47,6 +47,12 @@ impl EventSink for Sink {
         let snap = tray_menu::TraySnapshot::from_state(s);
         let lang = s.settings.get("language").and_then(Value::as_str).unwrap_or("system").to_string();
         UI_LANG_EN.store(resolve_tray_lang(&lang) == "en", Ordering::Release);
+        if matches!(
+            s.ai_guard.state,
+            ofvpn_core::aiguard::AiGuardState::Protected | ofvpn_core::aiguard::AiGuardState::Off
+        ) {
+            notify::clear_warning();
+        }
         let _ = self.0.run_on_main_thread(move || sync_tray_menu(&app, &snap, &lang));
         hotkeys::schedule(&self.0);
     }
