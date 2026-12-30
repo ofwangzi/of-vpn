@@ -18,10 +18,13 @@ use placement::{Display, Rect};
 
 use ofvpn_client::backup::{ExportReport, ImportReport};
 use ofvpn_client::ctl::{
-    AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg, UiConn, UiLog,
+    AiGuardAlert, AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg, UiConn, UiLog,
 };
+use ofvpn_client::locale_align::{AlignResult, LocalePreview, RestoreResult};
 use ofvpn_client::settings::IspSettings;
+use ofvpn_client::stability::AiLineCandidate;
 use ofvpn_client::stats::Stats;
+use ofvpn_core::aiguard::{AiGuardConfig, AiGuardStatus};
 use ofvpn_core::user_error::{self, UserError};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +51,17 @@ impl EventSink for Sink {
     fn traffic(&self, up: u64, down: u64) {
         let _ = self.0.emit("traffic", json!({ "up": up, "down": down }));
     }
+    fn ai_guard_alert(&self, alert: &AiGuardAlert) {
+        let _ = self.0.emit("ai-guard-alert", alert);
+        let _ = self.0.emit(
+            "toast",
+            ToastMsg {
+                title: alert.title.clone(),
+                description: Some(alert.body.clone()),
+                tone: "bad".into(),
+            },
+        );
+    }
 }
 
 type R<T> = Result<T, UserError>;
@@ -56,6 +70,11 @@ fn task_err(e: impl std::fmt::Display) -> UserError {
     let u = user_error::classify(&e.to_string());
     log::warn!("task {}: {}", u.code, u.detail);
     u
+}
+
+fn ai_guard_err(msg: String) -> UserError {
+    log::warn!("ai_guard: {msg}");
+    UserError { code: "", msg: msg.clone(), detail: msg }
 }
 
 fn require_id(id: &str) -> R<()> {
@@ -713,6 +732,61 @@ async fn restore_system_proxy(c: State<'_, Ctl>) -> R<()> {
     let c = c.inner().clone();
     tauri::async_runtime::spawn_blocking(move || c.reassert_system_proxy()).await.map_err(task_err)?
 }
+#[tauri::command]
+async fn ai_guard_status(c: State<'_, Ctl>) -> R<AiGuardStatus> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_status()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn ai_guard_config(c: State<'_, Ctl>) -> R<AiGuardConfig> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_config()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn ai_guard_set_config(c: State<'_, Ctl>, config: AiGuardConfig) -> R<AiGuardStatus> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_set_config(config).map_err(ai_guard_err))
+        .await
+        .map_err(task_err)?
+}
+#[tauri::command]
+async fn ai_guard_candidates(c: State<'_, Ctl>) -> R<Vec<AiLineCandidate>> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_candidates()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn ai_guard_retry(c: State<'_, Ctl>) -> R<AiGuardStatus> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_retry().map_err(ai_guard_err))
+        .await
+        .map_err(task_err)?
+}
+#[tauri::command]
+async fn ai_guard_confirm_ip(c: State<'_, Ctl>) -> R<AiGuardStatus> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_confirm_ip().map_err(ai_guard_err))
+        .await
+        .map_err(task_err)?
+}
+#[tauri::command]
+async fn ai_guard_locale_preview(c: State<'_, Ctl>) -> R<LocalePreview> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_locale_preview()).await.map_err(task_err)
+}
+#[tauri::command]
+async fn ai_guard_align_locale(c: State<'_, Ctl>) -> R<AlignResult> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_align_locale().map_err(ai_guard_err))
+        .await
+        .map_err(task_err)?
+}
+#[tauri::command]
+async fn ai_guard_restore_locale(c: State<'_, Ctl>) -> R<RestoreResult> {
+    let c = c.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_restore_locale().map_err(ai_guard_err))
+        .await
+        .map_err(task_err)?
+}
 
 #[tauri::command]
 fn get_chrome() -> chrome::Chrome {
@@ -1041,7 +1115,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             open_release_page,
             sync_window_theme,
             repair_service,
-            restore_system_proxy
+            restore_system_proxy,
+            ai_guard_status,
+            ai_guard_config,
+            ai_guard_set_config,
+            ai_guard_candidates,
+            ai_guard_retry,
+            ai_guard_confirm_ip,
+            ai_guard_locale_preview,
+            ai_guard_align_locale,
+            ai_guard_restore_locale
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1210,6 +1293,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             tauri::RunEvent::Exit => {
                 QUITTING.store(true, Ordering::Release);
+                if let Some(c) = app.try_state::<Ctl>() {
+                    c.ai_guard_prepare_exit();
+                }
                 hotkeys::shutdown(app);
             }
             _ => {}

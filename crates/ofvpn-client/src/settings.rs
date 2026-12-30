@@ -368,6 +368,9 @@ pub struct Settings {
     /// 全局快捷键，默认全部关闭。
     #[serde(default)]
     pub hotkeys: crate::hotkeys::Hotkeys,
+    /// AI 防泄露（AI Guard）持久化设置，默认关闭。
+    #[serde(default)]
+    pub ai_guard: ofvpn_core::aiguard::AiGuardConfig,
 }
 
 /// Accepted presets for the subscription auto-refresh interval.
@@ -479,6 +482,7 @@ impl Default for Settings {
             favorite_nodes: Vec::new(),
             sub_refresh_interval: "12h".into(),
             hotkeys: crate::hotkeys::Hotkeys::default(),
+            ai_guard: ofvpn_core::aiguard::AiGuardConfig::default(),
         }
     }
 }
@@ -619,6 +623,9 @@ impl Settings {
             }
             if let Some(routing) = o.get_mut("routing") {
                 recover_fields::<Routing>(routing);
+            }
+            if let Some(ai_guard) = o.get_mut("aiGuard") {
+                recover_fields::<ofvpn_core::aiguard::AiGuardConfig>(ai_guard);
             }
             if let Some(isp) = o.get_mut("isp") {
                 // An invalid explicit port is different from a missing legacy field.
@@ -800,6 +807,7 @@ impl Settings {
         // Ports belong to cages that still exist; a renamed / deleted cage must not keep a port
         // reserved in the persisted table.
         self.normalize_cage_ports();
+        self.ai_guard.sanitize();
     }
 
     fn normalize_cage_ports(&mut self) {

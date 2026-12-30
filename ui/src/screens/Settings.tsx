@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { AiGuardSettings } from './AiGuard';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
@@ -396,6 +397,7 @@ export default function Settings() {
         </>}
 
         {settingsSection === 'network' && <>
+          <AiGuardSettings />
           <TrafficPanel />
           <SplitTunnelPanel />
           <Isp embedded />

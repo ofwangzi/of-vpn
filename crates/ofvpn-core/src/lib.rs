@@ -11,6 +11,7 @@
 //! * [`clash`] — clash_api client (status, delay tests, node selection, traffic).
 //! * [`geo`] — node name → exit city/coordinates for the map.
 //! * [`ipinfo`] — optional, explicitly triggered IP registration lookup (api.ip.sb).
+//! * [`aiguard`] — AI 防泄露（AI Guard）core model, domain/telemetry rules & corp VPN conflict detection.
 //! * [`cage`] — strict exit cage: a loopback proxy pinned to exactly one egress.
 //! * [`intel`] — built-in read-only traffic intelligence & unknown-host discovery for cages.
 //! * [`killswitch`] — kill-switch policy description (TUN strict_route + firewall plan).
@@ -20,6 +21,7 @@
 //! Secrets (subscription URL/token, upload key, clash secret) are wrapped in [`secrets::Secret`],
 //! whose `Debug`/`Display` never print the value.
 
+pub mod aiguard;
 pub mod cage;
 pub mod cfip;
 pub mod clash;

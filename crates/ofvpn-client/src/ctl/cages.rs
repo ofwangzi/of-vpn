@@ -663,27 +663,41 @@ fn open(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, egress: &str, ip: 
 }
 
 fn trip(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, egress: &str, ip: Option<String>, reason: &str) {
-    seal(clash, &cage.id);
+    seal(me, clash, &cage.id);
     record(me, gen, &cage.id, runtime(STATE_TRIPPED, reason, ip, Some(egress.to_owned())));
 }
 
+/// 通过 Clash API 选择性切断满足条件的存量连接（绝不调用 `close_all()` 误伤其他正常隧道流量）。
+pub(super) fn close_connections_where(
+    backend: &dyn super::CoreBackend,
+    clash: &ClashClient,
+    pred: impl Fn(&Connection) -> bool,
+) -> usize {
+    let Ok(connections) = backend.list_connections(clash) else {
+        return 0;
+    };
+    let mut closed = 0;
+    for c in connections.iter().filter(|c| pred(c)) {
+        if backend.close_connection(clash, &c.id).is_ok() {
+            closed += 1;
+        }
+    }
+    closed
+}
+
 /// 把一个笼切回 `cage-block` 并切断它自己的存量连接。
-fn seal(clash: &ClashClient, id: &str) {
+fn seal(me: &Ctl, clash: &ClashClient, id: &str) {
     let out_tag = cage::outbound_tag(id);
     if let Err(e) = clash.select(&out_tag, cage::TAG_BLOCK) {
         log::warn!("cage {id}: could not close: {e}");
     }
     // 只切断这个笼自己的连接；`close_all()` 会连用户正常隧道里的连接一起打断。
-    if let Ok(connections) = clash.connections() {
-        for c in connections.iter().filter(|c| c.chains.iter().any(|t| t == &out_tag)) {
-            let _ = clash.close_connection(&c.id);
-        }
-    }
+    close_connections_where(&*me.backend, clash, |c| c.chains.iter().any(|t| t == &out_tag));
 }
 
 /// 用户改了出口或清掉钉定值：不等下一轮探活，立刻把这个笼封死并回到「等待探活」。
 pub(super) fn reseal(me: &Ctl, clash: &ClashClient, id: &str) {
-    seal(clash, id);
+    seal(me, clash, id);
     let gen = me.lock().gen;
     record(me, gen, id, runtime(STATE_BLOCKED, REASON_NONE, None, None));
 }
@@ -737,7 +751,7 @@ fn record(me: &Ctl, gen: u64, id: &str, next: CageRuntime) {
 }
 
 /// 通过探活入口（`cage-probe-in`，与笼完全隔离）取当前出口 IP。
-fn probe_ip(port: u16) -> Option<String> {
+pub(super) fn probe_ip(port: u16) -> Option<String> {
     use std::io::Read;
     let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).ok()?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).proxy(proxy).build();

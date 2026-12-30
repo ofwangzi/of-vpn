@@ -214,6 +214,84 @@ export interface CageTelemetryReport {
   privacyGuide: PrivacyGuideItem[];
   redactedReport: Record<string, unknown>;
 }
+export type AiServiceId = 'gemini' | 'chat_gpt' | 'claude' | 'cursor' | 'grok';
+export type LineType = 'residential' | 'datacenter' | 'unknown';
+export type AiGuardState =
+  | 'off'
+  | 'checking'
+  | 'protected'
+  | 'line_dropped'
+  | 'disconnected_blocked'
+  | 'conflict_blocked'
+  | 'ip_changed';
+export interface AiGuardConfig {
+  enabled: boolean;
+  pinned_node_id: string | null;
+  pinned_egress_ip: string | null;
+  block_telemetry: boolean;
+  services: Record<AiServiceId, boolean>;
+}
+export interface AiGuardStatus {
+  state: AiGuardState;
+  enabled: boolean;
+  pinned_node_id: string | null;
+  pinned_node_name: string | null;
+  pinned_line_type: LineType;
+  pinned_egress_ip: string | null;
+  observed_egress_ip: string | null;
+  enabled_services: AiServiceId[];
+  block_telemetry: boolean;
+  reason: string | null;
+  corp_vpn_conflict: string | null;
+}
+export interface AiGuardAlert {
+  title: string;
+  body: string;
+}
+export interface AiLineCandidate {
+  id: string;
+  name: string;
+  lineType: LineType;
+  uptime24hPct: number | null;
+  jitterMs: number | null;
+  currentLatencyMs: number | null;
+  insufficientData: boolean;
+  recommended: boolean;
+  regionHint: string | null;
+}
+export interface LocaleTarget {
+  regionLabel: string;
+  windowsTzId: string;
+  tzDisplay: string;
+  localeTag: string;
+  localeDisplay: string;
+  browserLang: string;
+  browserLangDisplay: string;
+}
+export interface LocalePreview {
+  aligned: boolean;
+  alignedRegion: string | null;
+  currentTz: string;
+  currentLocale: string;
+  currentBrowserLang: string | null;
+  target: LocaleTarget | null;
+  canAlign: boolean;
+  canRestore: boolean;
+  warnings: string[];
+}
+export interface AlignResult {
+  alignedRegion: string;
+  target: LocaleTarget;
+  modifiedBrowsers: string[];
+  warnings: string[];
+}
+export interface RestoreResult {
+  restoredTzId: string;
+  restoredLocale: string;
+  restoredBrowsers: string[];
+  warnings: string[];
+}
+
 /** 启动器实际执行的命令与环境（mirrors ofvpn_client::ctl::Launched）。 */
 export interface Launched { program: string; args: string[]; env: [string, string][]; port: number }
 export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; theme: ThemeMode; themeSchedule?: ThemeSchedule; uiStyle: UiStyle; language?: LanguageMode; syncSub: boolean; schedule: 'off' | 'daily' | 'weekly'; autostart: boolean;
@@ -223,6 +301,8 @@ export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; 
   autoCheckUpdate?: boolean; lastUpdateCheckAt?: number | null; skippedUpdateVersion?: string | null;
   /** 严格出口笼；空 = 不启用 */
   cages?: Cage[]; cagePorts?: Record<string, number>; cageProbePort?: number | null;
+  /** AI 防泄露配置 */
+  aiGuard?: AiGuardConfig;
   /** 线路页排序：'default' 订阅顺序 | 'latency' 延迟升序 */
   nodeSort?: 'default' | 'latency';
   /** 收藏（置顶）的线路 tag */
@@ -292,6 +372,8 @@ export interface AppState {
   conflict?: ConflictInfo | null;
   /** 自动检测到的分流模式企业 VPN 列表 */
   corpVpns?: DetectedCorpVpn[];
+  /** AI 防泄露实时状态快照 */
+  aiGuard?: AiGuardStatus;
   /** 应用更新状态 */
   update?: UiUpdateState;
 }
@@ -316,6 +398,7 @@ export interface Events {
   state: AppState; toast: ToastMsg; traffic: { up: number; down: number }; visibility: boolean;
   chrome: Chrome; 'snap-hover': boolean; maximized: boolean; 'tray-confirm-proxy-only': null;
   'hotkeys-status': import('../screens/hotkeysModel').HotkeyStatus[];
+  'ai-guard-alert': AiGuardAlert;
 }
 
 
@@ -483,6 +566,16 @@ export interface Api {
   openReleasePage(): Promise<string>;
   /** 自动主题切换时同步原生窗口底色与标题栏明暗 */
   syncWindowTheme(mode: 'light' | 'dark'): Promise<void>;
+  /** AI 防泄露（AI Guard）状态、配置、候选线路、重试、确认 IP 与时区地区对齐/还原 */
+  aiGuardStatus(): Promise<AiGuardStatus>;
+  aiGuardConfig(): Promise<AiGuardConfig>;
+  aiGuardSetConfig(config: AiGuardConfig): Promise<AiGuardStatus>;
+  aiGuardCandidates(): Promise<AiLineCandidate[]>;
+  aiGuardRetry(): Promise<AiGuardStatus>;
+  aiGuardConfirmIp(): Promise<AiGuardStatus>;
+  aiGuardLocalePreview(): Promise<LocalePreview>;
+  aiGuardAlignLocale(): Promise<AlignResult>;
+  aiGuardRestoreLocale(): Promise<RestoreResult>;
   on<K extends keyof Events>(ev: K, cb: (x: Events[K]) => void): () => void;
 }
 

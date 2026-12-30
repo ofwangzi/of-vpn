@@ -4,6 +4,7 @@ import { useApp } from '../store';
 import { api, IS_MOCK } from '../backend';
 import { orbStateOf } from './orbState';
 import { Wordmark } from './Wordmark';
+import { AiGuardHome } from '../screens/AiGuard';
 import { NodeGlideList } from './NodeGlideList';
 import type { GlassOptics } from '../components/liquid-glass/glass-layer';
 import { GlassBtn } from './gl/NativeGlass';
@@ -128,6 +129,7 @@ export function TrayCardContent({ variant, onExpand }: TrayCardContentProps) {
         <ProxyDriftBanner compact />
         <ProxyOnlyBanner compact />
         {conn === 'down' && <DownBanner compact />}
+        {variant === 'mini' && <AiGuardHome compact />}
         <CorpVpnStatusLine compact />
         {dnsFallbackOffer && (
           <button type="button" onClick={openFull} className="btn w-full shrink-0 text-[length:var(--fs-caption)]">

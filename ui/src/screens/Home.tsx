@@ -11,6 +11,7 @@ import { lineTail } from '../ui/lineTail';
 import { OrbBubble, OrbLive } from '../ui/OfOrb';
 import { StyleSwitch } from '../ui/fluent';
 import { TrayCardContent } from '../ui/TrayCardContent';
+import { AiGuardHome } from './AiGuard';
 import { useViewport } from '../hooks/useViewportTier';
 import { normalizePolicyGroup } from './rulesModel';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
@@ -484,6 +485,7 @@ export default function Home() {
         <div className="grid flex-auto grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)] gap-[var(--sp-4)]">
           <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
             <Hero subtitle={heroSubtitle} height={HERO_H} />
+            <AiGuardHome />
             <CorpVpnStatusLine />
             {metricsCard}
             <Health />
@@ -504,6 +506,7 @@ export default function Home() {
       <h1 className="sr-only">{tr('nav.home')}</h1>
       <Hero subtitle={heroSubtitle} height={176} />
       {banners}
+      <AiGuardHome />
       <CorpVpnStatusLine />
       {metricsCard}
       <div className="grid-2-sym flex-auto">

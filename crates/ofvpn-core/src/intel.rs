@@ -164,6 +164,30 @@ const RULES: &[Rule] = &[
         mixed_use: false,
         basis_code: "officialAiService",
     },
+    Rule {
+        domain: "alkalimakersuite-pa.clients6.google.com",
+        vendor: "Google AI",
+        purpose: Purpose::Core,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "officialAiService",
+    },
+    Rule {
+        domain: "makersuite.google.com",
+        vendor: "Google AI",
+        purpose: Purpose::Core,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "officialAiService",
+    },
+    Rule {
+        domain: "bard.google.com",
+        vendor: "Google AI",
+        purpose: Purpose::Core,
+        confidence: Confidence::Confirmed,
+        mixed_use: false,
+        basis_code: "officialAiService",
+    },
     // ── AI 平台核心业务与身份认证 ──
     Rule {
         domain: "anthropic.com",
@@ -616,6 +640,23 @@ fn domain_matches(host: &str, suffix: &str) -> bool {
         return true;
     }
     host.len() > suffix.len() && host.ends_with(suffix) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+}
+
+/// 只读枚举内置情报规则表中的所有 `(domain, TrafficIntel)` 记录，供 AI 防泄露等模块复用。
+pub fn iter_rules() -> impl Iterator<Item = (&'static str, TrafficIntel)> {
+    RULES.iter().map(|rule| {
+        (
+            rule.domain,
+            TrafficIntel {
+                vendor: rule.vendor.into(),
+                purpose: rule.purpose,
+                confidence: rule.confidence,
+                mixed_use: rule.mixed_use,
+                basis_code: rule.basis_code.into(),
+                verified_at: INTEL_VERIFIED_AT.into(),
+            },
+        )
+    })
 }
 
 /// 对目标主机做本地只读流量情报分类。

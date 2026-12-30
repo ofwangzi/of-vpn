@@ -554,9 +554,22 @@ pub fn validate(config: &Value) -> Result<(), String> {
         }
         keys(
             r,
-            &["domain", "domain_suffix", "domain_keyword", "query_type", "rule_set", "action", "server", "rcode"],
+            &[
+                "domain",
+                "domain_suffix",
+                "domain_keyword",
+                "query_type",
+                "rule_set",
+                "action",
+                "server",
+                "rcode",
+                "strategy",
+            ],
             "dns.rule",
         )?;
+        if r.get("strategy").is_some_and(|s| s.as_str() != Some("ipv4_only")) {
+            return Err("unsupported DNS strategy".into());
+        }
         if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "predefined"))) {
             return Err("unsupported DNS action".into());
         }

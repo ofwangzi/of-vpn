@@ -9,7 +9,12 @@ import { parseClashRulesPreview } from '../ui/subsModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
 import { isCurrentAsyncOperation } from './mockModel';
 import { HOTKEY_ACTIONS, hotkeyParts, mergeHotkeys, recordHotkey, type Hotkeys, type HotkeyStatus } from '../screens/hotkeysModel';
-import type { CuratedId, Api, AppState, Chrome, Demo, ClipOffer, Hy2Bandwidth, Preview, Profile, Stats, ToastMsg, UiConn, UiLog, UiNode, UiSource } from './types';
+import type {
+  AiGuardConfig, AiGuardState, AiGuardStatus, AiLineCandidate, AiServiceId,
+  AlignResult, Api, AppState, Chrome, ClipOffer, CuratedId, Demo, Hy2Bandwidth,
+  LocalePreview, LocaleTarget, Preview, Profile, RestoreResult, Stats, ToastMsg,
+  UiConn, UiLog, UiNode, UiSource,
+} from './types';
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -83,8 +88,10 @@ const makeInitialNodes = (): UiNode[] => {
   }
   return base;
 };
+const aiParam = q.get('ai');
+const defaultConn = aiParam === 'disconnected' ? 'off' : 'on';
 const state: AppState = {
-  conn: pick('conn', ['off', 'connecting', 'on', 'down'] as const, 'on'),
+  conn: pick('conn', ['off', 'connecting', 'on', 'down'] as const, defaultConn),
   since: Date.now() - (2 * 3600 + 14 * 60 + 36) * 1000,
   selected: 'lax-r', active: 'lax-r', exitIp: '203.0.113.42',
   nodes: makeInitialNodes(),
@@ -131,6 +138,7 @@ const state: AppState = {
   corpVpns: q.get('corpvpn') === '1'
     ? [{ name: 'GlobalProtect', interface: 'PANGP Virtual Ethernet', subnets: ['10.10.0.0/16', '10.20.0.0/16', '172.16.8.0/24'], dnsServers: ['10.10.0.53'], dnsSuffixes: ['corp.com'], endpointIps: ['198.51.100.10'] }]
     : [],
+  aiGuard: undefined,
   update: q.get('update') === 'ready'
     ? { status: 'ready', hasBadge: true, currentVersion: '0.5.1', latestVersion: '0.5.2', notes: '### Security\n\n- **示例安全加固**：升级 `cookie` 至 `0.18.3` 并优化更新说明排版。\n\n### Changed\n\n- 改进版本说明预览体验。', pubDate: '2026-12-09', downloadedBytes: 18 * 1024 * 1024, totalBytes: 18 * 1024 * 1024, downloadedPath: 'C:\\Users\\demo\\AppData\\Local\\ofVPN\\updates\\ofVPN_0.5.2_x64-setup.exe', lastCheckedAt: now(), error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' }
     : { status: 'latest', hasBadge: false, currentVersion: '0.5.1', latestVersion: null, notes: null, pubDate: null, downloadedBytes: 0, totalBytes: 0, downloadedPath: null, lastCheckedAt: now() - 3600, error: null, releaseUrl: 'https://github.com/ofwangzi/of-vpn/releases/latest' },
@@ -181,7 +189,124 @@ if (state.sources.length) {
   }
 }
 
-const syncApplied = () => { state.appliedMode = state.conn === 'on' || state.conn === 'down' ? state.settings.traffic.mode : null; if (!state.appliedMode) state.proxyDrift = false; };
+const MOCK_AI_CANDIDATES: AiLineCandidate[] = [
+  { id: 'us-la', name: '美国 · 洛杉矶', lineType: 'residential', uptime24hPct: 99.9, jitterMs: 3, currentLatencyMs: 42, insufficientData: false, recommended: true, regionHint: '美国 · 洛杉矶' },
+  { id: 'jp-tyo', name: '日本 · 东京', lineType: 'residential', uptime24hPct: 99.2, jitterMs: 5, currentLatencyMs: 67, insufficientData: false, recommended: false, regionHint: '日本 · 东京' },
+  { id: 'sg', name: '新加坡', lineType: 'datacenter', uptime24hPct: 98.6, jitterMs: 8, currentLatencyMs: 74, insufficientData: false, recommended: false, regionHint: '新加坡' },
+  { id: 'de-fra', name: '德国 · 法兰克福', lineType: 'unknown', uptime24hPct: null, jitterMs: null, currentLatencyMs: 128, insufficientData: true, recommended: false, regionHint: '德国 · 法兰克福' },
+];
+
+const MOCK_LOCALE_TARGETS: Record<string, LocaleTarget> = {
+  'us-la': {
+    regionLabel: '美国 · 洛杉矶',
+    windowsTzId: 'Pacific Standard Time',
+    tzDisplay: 'UTC−08:00',
+    localeTag: 'en-US',
+    localeDisplay: '英语（美国）',
+    browserLang: 'en-US,en',
+    browserLangDisplay: 'English (US)',
+  },
+  'jp-tyo': {
+    regionLabel: '日本 · 东京',
+    windowsTzId: 'Tokyo Standard Time',
+    tzDisplay: 'UTC+09:00',
+    localeTag: 'ja-JP',
+    localeDisplay: '日语（日本）',
+    browserLang: 'ja-JP,ja,en-US,en',
+    browserLangDisplay: '日本語 (日本)',
+  },
+  sg: {
+    regionLabel: '新加坡',
+    windowsTzId: 'Singapore Standard Time',
+    tzDisplay: 'UTC+08:00',
+    localeTag: 'en-SG',
+    localeDisplay: '英语（新加坡）',
+    browserLang: 'en-SG,en,zh-CN',
+    browserLangDisplay: 'English (Singapore)',
+  },
+};
+
+const mockAiEnabledInit = !!aiParam && !['off', 'pick'].includes(aiParam);
+const mockAiConfig: AiGuardConfig = {
+  enabled: mockAiEnabledInit,
+  pinned_node_id: mockAiEnabledInit ? 'us-la' : null,
+  pinned_egress_ip: mockAiEnabledInit ? '203.0.113.42' : null,
+  block_telemetry: true,
+  services: { gemini: true, chat_gpt: true, claude: false, cursor: false, grok: false },
+};
+let mockAiRuntimeState: AiGuardState = (() => {
+  if (!mockAiEnabledInit) return 'off';
+  if (aiParam === 'dropped') return 'line_dropped';
+  if (aiParam === 'disconnected') return 'disconnected_blocked';
+  if (aiParam === 'ip_changed') return 'ip_changed';
+  if (aiParam === 'conflict') return 'conflict_blocked';
+  return state.conn === 'off' ? 'disconnected_blocked' : 'protected';
+})();
+let mockAiObservedIp: string | null = aiParam === 'ip_changed' ? '198.51.100.88' : null;
+let mockAiReason: string | null =
+  aiParam === 'dropped'
+    ? '固定线路「美国 · 洛杉矶」不可达'
+    : aiParam === 'ip_changed'
+      ? '固定线路「美国 · 洛杉矶」出口 IP 已变化（203.0.113.42 → 198.51.100.88），请确认'
+      : aiParam === 'conflict'
+        ? 'Clash Verge 正在接管网络，请先关闭'
+        : null;
+let mockAiCorpConflict: string | null = aiParam === 'conflict' ? 'Clash Verge 正在接管网络，请先关闭' : null;
+
+const mockLocaleOrig = { tz: 'China Standard Time', locale: 'zh-CN', browserLang: 'zh-CN,zh,en' };
+const mockLocaleState = {
+  aligned: aiParam === 'aligned',
+  alignedRegion: aiParam === 'aligned' ? '美国 · 洛杉矶' : null as string | null,
+  currentTz: aiParam === 'aligned' ? 'Pacific Standard Time' : mockLocaleOrig.tz,
+  currentLocale: aiParam === 'aligned' ? 'en-US' : mockLocaleOrig.locale,
+  currentBrowserLang: (aiParam === 'aligned' ? 'en-US,en' : mockLocaleOrig.browserLang) as string | null,
+  warnings: q.get('aiwarn') === '1' ? ['Edge 浏览器语言受公司策略管控（ForcedLanguages），对齐时将跳过'] : [] as string[],
+};
+
+function mockAiEffectiveServices(cfg: AiGuardConfig): AiServiceId[] {
+  const order: AiServiceId[] = ['gemini', 'chat_gpt', 'cursor', 'grok'];
+  return order.filter(s => !!cfg.services[s]);
+}
+
+function buildMockAiGuardStatus(): AiGuardStatus {
+  const cand = MOCK_AI_CANDIDATES.find(c => c.id === mockAiConfig.pinned_node_id) ?? null;
+  const node = state.nodes.find(n => n.id === mockAiConfig.pinned_node_id || n.name === mockAiConfig.pinned_node_id) ?? null;
+  return {
+    state: mockAiConfig.enabled ? mockAiRuntimeState : 'off',
+    enabled: mockAiConfig.enabled,
+    pinned_node_id: mockAiConfig.pinned_node_id,
+    pinned_node_name: cand?.name ?? node?.name ?? mockAiConfig.pinned_node_id,
+    pinned_line_type: cand?.lineType ?? 'unknown',
+    pinned_egress_ip: mockAiConfig.pinned_egress_ip,
+    observed_egress_ip: mockAiObservedIp,
+    enabled_services: mockAiEffectiveServices(mockAiConfig),
+    block_telemetry: mockAiConfig.block_telemetry,
+    reason: mockAiReason,
+    corp_vpn_conflict: mockAiCorpConflict,
+  };
+}
+
+function buildMockLocalePreview(): LocalePreview {
+  const target = mockAiConfig.pinned_node_id ? (MOCK_LOCALE_TARGETS[mockAiConfig.pinned_node_id] ?? null) : null;
+  return {
+    aligned: mockLocaleState.aligned,
+    alignedRegion: mockLocaleState.alignedRegion,
+    currentTz: mockLocaleState.currentTz,
+    currentLocale: mockLocaleState.currentLocale,
+    currentBrowserLang: mockLocaleState.currentBrowserLang,
+    target,
+    canAlign: target !== null,
+    canRestore: mockLocaleState.aligned,
+    warnings: [...mockLocaleState.warnings],
+  };
+}
+
+function syncMockAiGuard() {
+  state.settings.aiGuard = structuredClone(mockAiConfig);
+  state.aiGuard = buildMockAiGuardStatus();
+}
+
+const syncApplied = () => { state.appliedMode = state.conn === 'on' || state.conn === 'down' ? state.settings.traffic.mode : null; if (!state.appliedMode) state.proxyDrift = false; syncMockAiGuard(); };
 syncApplied();
 const markSkipped = () => {
   for (const n of state.nodes) {
@@ -881,11 +1006,22 @@ export const api: Api = {
     state.conn = 'connecting'; push();
     await wait(1600);
     if (!isCurrentAsyncOperation(operation, operationSequence) || state.conn !== 'connecting') return;
-    state.conn = 'on'; state.since = Date.now(); syncApplied(); push();
+    state.conn = 'on'; state.since = Date.now();
+    if (mockAiConfig.enabled) {
+      mockAiRuntimeState = state.conflict ? 'conflict_blocked' : 'protected';
+      mockAiObservedIp = null;
+      mockAiReason = state.conflict?.message ?? null;
+    }
+    syncApplied(); push();
   },
   disconnect: async () => {
     operationSequence++;
-    state.conn = 'off'; state.since = null; state.pendingReload = false; syncApplied(); push();
+    state.conn = 'off'; state.since = null; state.pendingReload = false;
+    if (mockAiConfig.enabled) {
+      mockAiRuntimeState = state.conflict ? 'conflict_blocked' : 'disconnected_blocked';
+      mockAiObservedIp = null;
+    }
+    syncApplied(); push();
   },
   applyPendingReload: async () => { state.pendingReload = false; push(); },
   cancelTest: async () => { testCancelled = true; },
@@ -1250,6 +1386,110 @@ export const api: Api = {
     return url;
   },
   syncWindowTheme: async () => {},
+  aiGuardStatus: async () => structuredClone(buildMockAiGuardStatus()),
+  aiGuardConfig: async () => structuredClone(mockAiConfig),
+  aiGuardSetConfig: async next => {
+    const clean: AiGuardConfig = {
+      enabled: !!next.enabled,
+      pinned_node_id: next.pinned_node_id?.trim() || null,
+      pinned_egress_ip: next.pinned_egress_ip?.trim() || null,
+      block_telemetry: next.block_telemetry !== false,
+      services: {
+        gemini: !!next.services?.gemini,
+        chat_gpt: !!next.services?.chat_gpt,
+        claude: false,
+        cursor: !!next.services?.cursor,
+        grok: !!next.services?.grok,
+      },
+    };
+    if (clean.enabled && !clean.pinned_node_id) {
+      throw { code: '', msg: '请选择一条固定的 AI 线路' };
+    }
+    const lineChanged = clean.pinned_node_id !== mockAiConfig.pinned_node_id;
+    Object.assign(mockAiConfig, clean);
+    if (lineChanged) {
+      mockAiConfig.pinned_egress_ip = '203.0.113.42';
+      mockAiObservedIp = null;
+      mockAiReason = null;
+      mockAiCorpConflict = null;
+    }
+    if (!mockAiConfig.enabled) {
+      mockAiRuntimeState = 'off';
+      mockAiObservedIp = null;
+      mockAiReason = null;
+      mockAiCorpConflict = null;
+    } else if (state.conn === 'off') {
+      mockAiRuntimeState = state.conflict ? 'conflict_blocked' : 'disconnected_blocked';
+    } else {
+      mockAiRuntimeState = state.conflict ? 'conflict_blocked' : 'protected';
+      if (!mockAiConfig.pinned_egress_ip) mockAiConfig.pinned_egress_ip = '203.0.113.42';
+    }
+    syncMockAiGuard();
+    push();
+    return structuredClone(buildMockAiGuardStatus());
+  },
+  aiGuardCandidates: async () => {
+    if (state.nodes.length === 0) return [];
+    return structuredClone(MOCK_AI_CANDIDATES);
+  },
+  aiGuardRetry: async () => {
+    if (!mockAiConfig.enabled) throw { code: '', msg: 'AI 防泄露未开启' };
+    if (state.conn === 'off') {
+      mockAiRuntimeState = state.conflict ? 'conflict_blocked' : 'disconnected_blocked';
+    } else {
+      mockAiRuntimeState = 'checking';
+      syncMockAiGuard(); push();
+      await wait(450);
+      mockAiRuntimeState = state.conflict ? 'conflict_blocked' : 'protected';
+      mockAiReason = null;
+      mockAiObservedIp = null;
+      mockAiCorpConflict = null;
+    }
+    syncMockAiGuard(); push();
+    return structuredClone(buildMockAiGuardStatus());
+  },
+  aiGuardConfirmIp: async () => {
+    if (!mockAiConfig.enabled) throw { code: '', msg: 'AI 防泄露未开启' };
+    if (mockAiRuntimeState !== 'ip_changed' || !mockAiObservedIp) {
+      throw { code: '', msg: '当前没有待确认的出口 IP 变更' };
+    }
+    mockAiConfig.pinned_egress_ip = mockAiObservedIp;
+    mockAiObservedIp = null;
+    mockAiReason = null;
+    mockAiRuntimeState = state.conn === 'off' ? 'disconnected_blocked' : 'protected';
+    syncMockAiGuard(); push();
+    return structuredClone(buildMockAiGuardStatus());
+  },
+  aiGuardLocalePreview: async () => structuredClone(buildMockLocalePreview()),
+  aiGuardAlignLocale: async (): Promise<AlignResult> => {
+    const target = mockAiConfig.pinned_node_id ? (MOCK_LOCALE_TARGETS[mockAiConfig.pinned_node_id] ?? null) : null;
+    if (!target) throw { code: '', msg: '未知地区不允许对齐' };
+    mockLocaleState.aligned = true;
+    mockLocaleState.alignedRegion = target.regionLabel;
+    mockLocaleState.currentTz = target.windowsTzId;
+    mockLocaleState.currentLocale = target.localeTag;
+    mockLocaleState.currentBrowserLang = target.browserLang;
+    return {
+      alignedRegion: target.regionLabel,
+      target: structuredClone(target),
+      modifiedBrowsers: mockLocaleState.warnings.length ? ['Chrome'] : ['Edge', 'Chrome'],
+      warnings: [...mockLocaleState.warnings],
+    };
+  },
+  aiGuardRestoreLocale: async (): Promise<RestoreResult> => {
+    if (!mockLocaleState.aligned) throw { code: '', msg: '没有可还原的时区和地区快照' };
+    mockLocaleState.aligned = false;
+    mockLocaleState.alignedRegion = null;
+    mockLocaleState.currentTz = mockLocaleOrig.tz;
+    mockLocaleState.currentLocale = mockLocaleOrig.locale;
+    mockLocaleState.currentBrowserLang = mockLocaleOrig.browserLang;
+    return {
+      restoredTzId: mockLocaleOrig.tz,
+      restoredLocale: mockLocaleOrig.locale,
+      restoredBrowsers: ['Edge', 'Chrome'],
+      warnings: [],
+    };
+  },
   getChrome: async () => ({ backdrop: state.settings.uiStyle === 'classic' ? 'solid' : 'mica', accentLight: '#0067C0', accentDark: '#4CC2FF' }),
   on(ev: string, cb: L) {
     (listeners[ev] ??= new Set()).add(cb);

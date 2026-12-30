@@ -333,7 +333,11 @@ pub fn install(user_sid: &str) -> Result<(), InstallError> {
             repoint(&svc, exe)?;
             svc
         }
-        Err(_) => mgr.create_service(&service_info(exe), SVC_ACCESS)?,
+        Err(_) => {
+            // Clean up any leftover ofVPN AI Guard NRPT rules from an earlier crashed install.
+            let _ = crate::nrpt::clear_ai_dns_block();
+            mgr.create_service(&service_info(exe), SVC_ACCESS)?
+        }
     };
     svc.set_description("Runs the official sing-box core for ofVPN (TUN). Controlled only by the installing user.")?;
     configure_recovery(&svc)?;
@@ -442,6 +446,9 @@ pub fn migrate() -> Result<(), InstallError> {
         if let Some(old) = previous {
             disarm_old_copy(&old);
         }
+    } else {
+        // Fresh reinstall with no existing service registration: clear any leftover AI Guard NRPT rules.
+        let _ = crate::nrpt::clear_ai_dns_block();
     }
     disarm_per_user_copies();
     Ok(())
@@ -628,6 +635,7 @@ pub fn uninstall() -> Result<(), InstallError> {
     // No live service may reinstall filters after cleanup. Also recover stale filters if the
     // registration has already been removed by an earlier interrupted uninstall.
     crate::wfp::Wfp::uninstall().map_err(InstallError::Acl)?;
+    let _ = crate::nrpt::clear_ai_dns_block();
     if let Some(svc) = svc {
         svc.delete()?;
     }
