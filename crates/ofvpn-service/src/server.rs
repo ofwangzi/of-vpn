@@ -24,6 +24,36 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
             },
             None => Response::Error { message: "the service log is not available".into() },
         },
+        Request::SetAiDnsBlock { domains } => match crate::nrpt::apply_ai_dns_block(&domains) {
+            Ok(count) => {
+                log::info!("SetAiDnsBlock applied ({count} domains)");
+                Response::Status(sup.status())
+            }
+            Err(message) => {
+                log::error!("SetAiDnsBlock failed: {message}");
+                Response::Error { message }
+            }
+        },
+        Request::ClearAiDnsBlock => match crate::nrpt::clear_ai_dns_block() {
+            Ok(removed) => {
+                log::info!("ClearAiDnsBlock removed {removed} rules");
+                Response::Status(sup.status())
+            }
+            Err(message) => {
+                log::error!("ClearAiDnsBlock failed: {message}");
+                Response::Error { message }
+            }
+        },
+        Request::SetAutoTimezone { start } => match crate::nrpt::set_auto_timezone_start(start) {
+            Ok(()) => {
+                log::info!("SetAutoTimezone applied (Start={start})");
+                Response::Status(sup.status())
+            }
+            Err(message) => {
+                log::error!("SetAutoTimezone failed: {message}");
+                Response::Error { message }
+            }
+        },
     }
 }
 
@@ -248,5 +278,53 @@ mod tests {
         assert!(lines[2].contains("\"result\":\"logs\"") && lines[2].contains("service.log"), "{}", lines[2]);
         assert!(lines[3].contains("bad request"));
         let _ = std::fs::remove_dir_all(&logdir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn set_and_clear_ai_dns_block_over_ipc() {
+        let _lock = crate::nrpt::TEST_STATE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = crate::nrpt::clear_ai_dns_block();
+        let sup = supervisor();
+
+        let resp = handle(
+            &sup,
+            Request::SetAiDnsBlock {
+                domains: vec!["ChatGPT.com".into(), ".gemini.google.com.".into(), "*.bad.com".into()],
+            },
+        );
+        assert!(matches!(resp, Response::Status(_)));
+        assert_eq!(crate::nrpt::active_ai_dns_block(), vec!["chatgpt.com", "gemini.google.com"]);
+
+        let resp = handle(&sup, Request::SetAiDnsBlock { domains: vec![] });
+        assert!(matches!(resp, Response::Status(_)));
+        assert!(crate::nrpt::active_ai_dns_block().is_empty());
+
+        // Finding #6: oversized domain list must be rejected before mutating NRPT state.
+        let _ = handle(&sup, Request::SetAiDnsBlock { domains: vec!["chatgpt.com".into()] });
+        let too_many: Vec<String> = (0..=crate::nrpt::MAX_NRPT_DOMAINS).map(|i| format!("d{i}.example.com")).collect();
+        let resp = handle(&sup, Request::SetAiDnsBlock { domains: too_many });
+        assert!(matches!(resp, Response::Error { .. }), "oversized SetAiDnsBlock must be rejected");
+        assert_eq!(crate::nrpt::active_ai_dns_block(), vec!["chatgpt.com"], "existing NRPT state must be preserved");
+        let _ = crate::nrpt::clear_ai_dns_block();
+
+        // Finding #5: SetAutoTimezone strictly accepts only 2, 3, or 4.
+        for ok_val in [2u32, 3, 4] {
+            assert!(matches!(handle(&sup, Request::SetAutoTimezone { start: ok_val }), Response::Status(_)));
+        }
+        for bad_val in [0u32, 1, 5, 99, u32::MAX] {
+            assert!(
+                matches!(handle(&sup, Request::SetAutoTimezone { start: bad_val }), Response::Error { .. }),
+                "invalid tzautoupdate Start={bad_val} must be rejected"
+            );
+        }
+
+        let resp = handle(&sup, Request::SetAiDnsBlock { domains: vec!["grok.com".into()] });
+        assert!(matches!(resp, Response::Status(_)));
+        assert_eq!(crate::nrpt::active_ai_dns_block(), vec!["grok.com"]);
+
+        let resp = handle(&sup, Request::ClearAiDnsBlock);
+        assert!(matches!(resp, Response::Status(_)));
+        assert!(crate::nrpt::active_ai_dns_block().is_empty());
     }
 }

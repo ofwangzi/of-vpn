@@ -81,6 +81,15 @@
     "allow-open-release-page",
     "allow-sync-window-theme",
     "allow-repair-service",
-    "allow-restore-system-proxy"
+    "allow-restore-system-proxy",
+    "allow-ai-guard-status",
+    "allow-ai-guard-config",
+    "allow-ai-guard-set-config",
+    "allow-ai-guard-candidates",
+    "allow-ai-guard-retry",
+    "allow-ai-guard-confirm-ip",
+    "allow-ai-guard-locale-preview",
+    "allow-ai-guard-align-locale",
+    "allow-ai-guard-restore-locale"
   ]
 }

@@ -333,7 +333,11 @@ pub fn install(user_sid: &str) -> Result<(), InstallError> {
             repoint(&svc, exe)?;
             svc
         }
-        Err(_) => mgr.create_service(&service_info(exe), SVC_ACCESS)?,
+        Err(_) => {
+            // Clean up any leftover ofVPN AI Guard NRPT rules from an earlier crashed install.
+            let _ = crate::nrpt::clear_ai_dns_block();
+            mgr.create_service(&service_info(exe), SVC_ACCESS)?
+        }
     };
     svc.set_description("Runs the official sing-box core for ofVPN (TUN). Controlled only by the installing user.")?;
     configure_recovery(&svc)?;
@@ -431,6 +435,12 @@ fn apply_new_owner(svc: &Service, dir: &Path) -> Result<(), InstallError> {
 /// restart it. Without an existing service this only hardens the directory.
 pub fn migrate() -> Result<(), InstallError> {
     let dir = prepare_install_dir()?;
+    // Always clear any leftover ofVPN AI Guard NRPT rules (and sinkhole block) on reinstall/upgrade,
+    // including when `ofVPNCore` is already registered in SCM after a prior UI crash.
+    // NSIS_HOOK_PREINSTALL has already stopped the app and tunnel before migrate runs.
+    if let Err(e) = crate::nrpt::clear_ai_dns_block() {
+        log::warn!("migrate: failed to clear leftover AI Guard NRPT rules: {e}");
+    }
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     if let Ok(svc) = mgr.open_service(SERVICE_NAME, SVC_ACCESS) {
         let previous = svc.query_config().ok().and_then(|c| binary_of(&c.executable_path.to_string_lossy()));
@@ -628,6 +638,7 @@ pub fn uninstall() -> Result<(), InstallError> {
     // No live service may reinstall filters after cleanup. Also recover stale filters if the
     // registration has already been removed by an earlier interrupted uninstall.
     crate::wfp::Wfp::uninstall().map_err(InstallError::Acl)?;
+    let _ = crate::nrpt::clear_ai_dns_block();
     if let Some(svc) = svc {
         svc.delete()?;
     }

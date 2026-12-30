@@ -368,6 +368,9 @@ pub struct Settings {
     /// 全局快捷键，默认全部关闭。
     #[serde(default)]
     pub hotkeys: crate::hotkeys::Hotkeys,
+    /// AI 防泄露（AI Guard）持久化设置，默认关闭。
+    #[serde(default)]
+    pub ai_guard: ofvpn_core::aiguard::AiGuardConfig,
 }
 
 /// Accepted presets for the subscription auto-refresh interval.
@@ -479,6 +482,7 @@ impl Default for Settings {
             favorite_nodes: Vec::new(),
             sub_refresh_interval: "12h".into(),
             hotkeys: crate::hotkeys::Hotkeys::default(),
+            ai_guard: ofvpn_core::aiguard::AiGuardConfig::default(),
         }
     }
 }
@@ -619,6 +623,9 @@ impl Settings {
             }
             if let Some(routing) = o.get_mut("routing") {
                 recover_fields::<Routing>(routing);
+            }
+            if let Some(ai_guard) = o.get_mut("aiGuard") {
+                recover_fields::<ofvpn_core::aiguard::AiGuardConfig>(ai_guard);
             }
             if let Some(isp) = o.get_mut("isp") {
                 // An invalid explicit port is different from a missing legacy field.
@@ -797,6 +804,10 @@ impl Settings {
             self.isp.entry_group = None;
         }
         self.isp.entry_sources.retain(|s| !s.trim().is_empty());
+        self.ai_guard.sanitize();
+        if self.ai_guard.enabled && !self.dns.hijack {
+            self.dns.hijack = true;
+        }
         // Ports belong to cages that still exist; a renamed / deleted cage must not keep a port
         // reserved in the persisted table.
         self.normalize_cage_ports();
@@ -806,7 +817,8 @@ impl Settings {
         let ids: HashSet<&str> = self.cages.iter().map(|c| c.id.as_str()).collect();
         let mut ports = HashSet::new();
         self.cage_ports.retain(|id, port| ids.contains(id.as_str()) && *port != 0 && ports.insert(*port));
-        if self.cages.is_empty() || self.cage_probe_port.is_some_and(|p| p == 0 || ports.contains(&p)) {
+        let needs_probe = self.ai_guard.enabled || !self.cages.is_empty();
+        if !needs_probe || self.cage_probe_port.is_some_and(|p| p == 0 || ports.contains(&p)) {
             self.cage_probe_port = None;
         }
     }
@@ -919,6 +931,9 @@ impl Settings {
         ofvpn_core::traffic::validate_traffic(&s.traffic)?;
         ofvpn_core::traffic::validate_dns(&s.dns)?;
         ofvpn_core::traffic::validate_split_dns(&s.traffic, &s.dns)?;
+        if s.ai_guard.enabled && !s.dns.hijack {
+            return Err("开启 AI 防泄露时需要启用 DNS 接管".into());
+        }
         s.traffic.split_tunnel = s.traffic.split_tunnel.map(|split| split.normalized()).transpose()?;
         s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains)?;
         ofvpn_core::cage::validate(s.cages.iter()).map_err(|e| format!("严格出口笼设置无效：{e}"))?;
@@ -1802,5 +1817,77 @@ mod favorite_tests {
         assert!(!subscription_auto_refresh_due([("inline", Some(0)), ("url", Some(now - h))], "3h", now));
         assert!(subscription_auto_refresh_due([("inline", Some(0)), ("url", Some(now - 3 * h))], "3h", now));
         assert!(!subscription_auto_refresh_due([], "3h", now));
+    }
+
+    #[test]
+    fn ai_guard_requires_dns_hijack_in_patched_and_normalized_settings() {
+        let mut s = Settings::default();
+        s.ai_guard.enabled = true;
+        s.ai_guard.pinned_node_id = Some("US-LA-01".into());
+        assert!(s.dns.hijack);
+
+        // Disabling dns.hijack while AI Guard is enabled must be rejected.
+        let err = s.patched(&json!({ "dns": { "hijack": false } })).unwrap_err();
+        assert!(err.contains("AI 防泄露") && err.contains("DNS"), "unexpected err: {err}");
+
+        // Other unrelated patches succeed when dns.hijack stays true.
+        let ok = s.patched(&json!({ "theme": "dark" })).unwrap();
+        assert!(ok.dns.hijack);
+
+        // On-disk / imported settings with aiGuard.enabled=true and dns.hijack=false normalize to hijack=true.
+        let loaded = Settings::from_value(json!({
+            "aiGuard": { "enabled": true, "pinned_node_id": "US-LA-01" },
+            "dns": { "hijack": false }
+        }));
+        assert!(loaded.ai_guard.enabled);
+        assert!(loaded.dns.hijack, "Settings::from_value must force dns.hijack=true while AI Guard is enabled");
+
+        // When AI Guard is disabled, dns.hijack=false remains allowed.
+        let mut off = Settings::default();
+        off.ai_guard.enabled = false;
+        let off_patched = off.patched(&json!({ "dns": { "hijack": false } })).unwrap();
+        assert!(!off_patched.dns.hijack);
+    }
+
+    #[test]
+    fn normalize_cage_ports_preserves_probe_port_while_ai_guard_enabled_without_cages() {
+        let mut s = Settings::default();
+        s.ai_guard.enabled = true;
+        s.ai_guard.pinned_node_id = Some("US-LA-01".into());
+        s.cage_probe_port = Some(24567);
+        assert!(s.cages.is_empty());
+
+        // Unrelated non-reapply patches must NOT wipe cage_probe_port while AI Guard is enabled.
+        for patch in [
+            json!({ "theme": "dark" }),
+            json!({ "language": "en" }),
+            json!({ "nodeSort": "latency" }),
+            json!({ "favoriteNodes": ["US-LA-01"] }),
+        ] {
+            let next = s.patched(&patch).unwrap();
+            assert_eq!(
+                next.cage_probe_port,
+                Some(24567),
+                "patch {patch} must preserve cage_probe_port when AI Guard is enabled and cages is empty"
+            );
+            s = next;
+        }
+
+        // Loading from disk with aiGuard.enabled=true and cages=[] preserves cage_probe_port.
+        let reloaded = Settings::from_value(serde_json::to_value(&s).unwrap());
+        assert_eq!(reloaded.cage_probe_port, Some(24567));
+
+        // Zero port is still cleared.
+        let zero = Settings::from_value(json!({
+            "aiGuard": { "enabled": true, "pinned_node_id": "US-LA-01" },
+            "cageProbePort": 0
+        }));
+        assert_eq!(zero.cage_probe_port, None);
+
+        // When BOTH AI Guard is disabled AND cages is empty, cage_probe_port is cleared.
+        let mut off = s.clone();
+        off.ai_guard.enabled = false;
+        let off_patched = off.patched(&json!({ "theme": "light" })).unwrap();
+        assert_eq!(off_patched.cage_probe_port, None);
     }
 }

@@ -160,17 +160,39 @@ pub struct ToastMsg {
     pub tone: String,
 }
 
+/// AI 防泄露（AI Guard）故障告警通知（同一故障仅发送一次，恢复静默）。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiGuardAlert {
+    pub title: String,
+    pub body: String,
+}
+
 pub trait EventSink: Send + Sync + 'static {
     fn state(&self, s: &AppState);
     fn toast(&self, t: &ToastMsg);
     /// bytes per second
     fn traffic(&self, up: u64, down: u64);
+    /// AI 防泄露单次故障通知；默认转发至 `toast`，宿主应用可覆写为系统原生通知或独立事件。
+    fn ai_guard_alert(&self, alert: &AiGuardAlert) {
+        self.toast(&ToastMsg {
+            title: alert.title.clone(),
+            description: Some(alert.body.clone()),
+            tone: "bad".into(),
+        });
+    }
 }
 
 /// Abstraction over the elevated service (real: named pipe + UAC install; tests: fake).
 pub trait CoreBackend: Send + Sync + 'static {
     fn has_active_connections(&self, clash: &ClashClient) -> Result<bool, String> {
         clash.has_active_connections().map_err(|e| e.to_string())
+    }
+    fn list_connections(&self, clash: &ClashClient) -> Result<Vec<ofvpn_core::clash::Connection>, String> {
+        clash.connections().map_err(|e| e.to_string())
+    }
+    fn close_connection(&self, clash: &ClashClient, id: &str) -> Result<(), String> {
+        clash.close_connection(id).map_err(|e| e.to_string())
     }
     fn call(&self, req: &Request) -> Result<Response, String>;
     /// Tests inject readiness here; production probes the authenticated Clash endpoint.
@@ -405,6 +427,12 @@ struct BuiltConfig {
     group_members: BTreeMap<String, Vec<String>>,
     /// 进程级绑定的笼 id：服务侧据此把笼口守卫从「同用户」收紧成「本笼 AppContainer」。
     bound_cages: Vec<String>,
+    /// 本份配置实际下发给 sing-box 的 `cage-probe-in` 端口（仅在 `Request::Start` 成功后提交到 `Inner`）。
+    applied_probe_port: Option<u16>,
+    /// 本份配置实际下发给 sing-box 的 AI 防泄露路由规则快照（仅在 `Request::Start` 成功后提交到 `Inner`）。
+    applied_ai_guard: Option<ofvpn_core::singbox::AiGuardRouting>,
+    /// 生成本份配置时快照的 AI 防泄露固定节点 ID（仅启用时为 `Some`）。
+    ai_guard_pinned_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -580,6 +608,8 @@ pub struct AppState {
     pub conflict: Option<ConflictInfo>,
     /// 检测到的分流模式企业 VPN 列表（自动排除内网网段与企业 DNS）。
     pub corp_vpns: Vec<DetectedCorpVpn>,
+    /// AI 防泄露（AI Guard）实时状态快照。
+    pub ai_guard: ofvpn_core::aiguard::AiGuardStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -725,6 +755,8 @@ struct Inner {
     /// From the last successful Start in this UI session. An adopted core has unknown settings.
     applied_fingerprint: Option<[u8; 32]>,
     applied_reload_safety: Option<reload::ReloadSafety>,
+    /// Loopback `cage-probe-in` port actually listening in the running core (committed on Start).
+    applied_probe_port: Option<u16>,
     /// Profile whose settings the RUNNING core was started with (None while off). The UI badge
     /// must reflect the running config, not the saved intent — a failed reapply keeps the old one.
     running_profile: Option<String>,
@@ -744,6 +776,10 @@ struct Inner {
     /// 最近一次网络环境检测发现的外部接管冲突与分流模式企业 VPN 列表。
     conflict: Option<ConflictInfo>,
     corp_vpns: Vec<DetectedCorpVpn>,
+    /// AI 防泄露运行期状态、告警去重与 24h 线路稳定率追踪。
+    ai_guard: aiguard::AiGuardRuntime,
+    /// 主动唤醒 AI 防泄露巡检线程的标记（配对 `Ctl.ai_guard_wake`）。
+    ai_guard_kick: bool,
 }
 
 impl Inner {
@@ -763,6 +799,8 @@ impl Inner {
         self.node_exit_ips.clear();
         self.cage_runtime.clear();
         self.cage_telemetry.clear();
+        self.ai_guard.last_seen_probe_times.clear();
+        self.ai_guard.recent_direct_probes.clear();
     }
 }
 
@@ -777,10 +815,18 @@ pub struct Ctl {
     /// One node-pin run at a time: the start-up background re-pin and a connect's `pin_missing`
     /// share it, so the late one re-checks the pins instead of racing a second full DoH round.
     repin_ops: Arc<Mutex<()>>,
+    /// Serializes `cage-probe` selector switching + HTTP IP probes shared by strict exit cages
+    /// and AI Guard egress IPv4 verification.
+    cage_probe_ops: Arc<Mutex<()>>,
+    /// Serializes `align_locale` / `restore_locale` mutations to `ai_guard_locale_snapshot.json`
+    /// and Windows timezone/locale/browser settings.
+    locale_ops: Arc<Mutex<()>>,
     /// A newer exit request interrupts the old probe's retry delay.
     exit_ip_wake: Arc<Condvar>,
     /// Wakes the cage probe thread early (paired with `Inner.cage_kick`).
     cage_wake: Arc<Condvar>,
+    /// Wakes the AI Guard monitor thread early (paired with `Inner.ai_guard_kick`).
+    ai_guard_wake: Arc<Condvar>,
     /// The connect thread waits here for the user's answer to a [`DnsFallbackOffer`].
     dns_fallback_answer: Arc<(Mutex<Option<bool>>, Condvar)>,
     sink: Arc<dyn EventSink>,
@@ -817,6 +863,10 @@ pub struct Ctl {
     update_installer_launcher: Option<InstallerLauncher>,
     /// 测试注入的外链打开器；生产环境为 None，调用 `platform::open_external_url`。
     external_url_opener: Option<ExternalUrlOpener>,
+    /// 测试注入的 AI 防泄露固定线路探测钩子；生产环境为 None，使用 Clash API + 出口探测。
+    ai_guard_probe: Option<aiguard::AiGuardProbe>,
+    /// 测试注入的时区与地区对齐 OS 后端；生产环境为 None，使用 `SystemLocaleBackend`。
+    locale_backend: Option<Arc<dyn crate::locale_align::LocaleBackend + Send + Sync>>,
 }
 
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
@@ -937,6 +987,7 @@ impl Ctl {
         let settings = Settings::load(&paths.config_dir.join("settings.json"));
         let paths_cfg = paths.config_dir.clone();
         let stats = Stats::load(&paths.config_dir.join("stats.json"));
+        let ai_guard_rt = aiguard::AiGuardRuntime::load(&paths.config_dir, settings.ai_guard.enabled);
         let isp_has_password = secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
         let has_upload_key = secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
         let last_update_check_at = settings.last_update_check_at;
@@ -944,8 +995,11 @@ impl Ctl {
             connection_ops: Arc::new(Mutex::new(())),
             data_ops: Arc::new(Mutex::new(())),
             repin_ops: Arc::new(Mutex::new(())),
+            cage_probe_ops: Arc::new(Mutex::new(())),
+            locale_ops: Arc::new(Mutex::new(())),
             exit_ip_wake: Arc::new(Condvar::new()),
             cage_wake: Arc::new(Condvar::new()),
+            ai_guard_wake: Arc::new(Condvar::new()),
             dns_fallback_answer: Arc::new((Mutex::new(None), Condvar::new())),
             inner: Arc::new(Mutex::new(Inner {
                 settings,
@@ -956,6 +1010,7 @@ impl Ctl {
                 isp_has_password,
                 has_upload_key,
                 update: updater::UiUpdateState { last_checked_at: last_update_check_at, ..Default::default() },
+                ai_guard: ai_guard_rt,
                 ..Default::default()
             })),
             sink,
@@ -983,9 +1038,20 @@ impl Ctl {
             update_allow_http_loopback: false,
             update_installer_launcher: None,
             external_url_opener: None,
+            ai_guard_probe: None,
+            locale_backend: None,
         };
         ctl.load_cached();
+        aiguard::on_startup(&ctl);
         ctl
+    }
+
+    fn locale_backend(&self) -> &dyn crate::locale_align::LocaleBackend {
+        static SYSTEM: crate::locale_align::SystemLocaleBackend = crate::locale_align::SystemLocaleBackend;
+        match &self.locale_backend {
+            Some(b) => b.as_ref(),
+            None => &SYSTEM,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1125,6 +1191,22 @@ impl Ctl {
     #[cfg(test)]
     pub(crate) fn set_external_url_opener(&mut self, f: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static) {
         self.external_url_opener = Some(Arc::new(f));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ai_guard_probe(
+        &mut self,
+        f: impl Fn(&str) -> aiguard::AiGuardProbeResult + Send + Sync + 'static,
+    ) {
+        self.ai_guard_probe = Some(Arc::new(f));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_locale_backend(
+        &mut self,
+        b: Arc<dyn crate::locale_align::LocaleBackend + Send + Sync>,
+    ) {
+        self.locale_backend = Some(b);
     }
 
     /// 探测除 ofVPN 自身以外的活跃 TUN 虚拟网卡。
@@ -1697,6 +1779,7 @@ impl Ctl {
             update: g.update.clone(),
             conflict: g.conflict.clone(),
             corp_vpns: g.corp_vpns.clone(),
+            ai_guard: aiguard::status_from_inner(&g),
         }
     }
 
@@ -2714,27 +2797,29 @@ impl Ctl {
         self.sources_changed(Reload::Now);
     }
 
-    fn sources_changed(&self, reload: Reload) {
+    fn prepare_sources_changed(&self) {
+        // Latency samples are keyed by node name. Without this, every subscription refresh left
+        // the old names in memory forever (a refresh that renames the nodes leaked one entry per
+        // node, for the life of the process).
+        let mut g = self.lock();
+        g.sources_rev += 1;
+        let live: std::collections::BTreeSet<String> =
+            g.parsed.values().flatten().map(|n| n.name.clone()).collect();
+        g.delays.retain(|k, _| live.contains(k));
+        let available = Self::expanded_nodes(&g);
+        if !available.is_empty()
+            && g.settings.selected.as_ref().is_some_and(|id| !available.iter().any(|n| &n.name == id))
         {
-            // Latency samples are keyed by node name. Without this, every subscription refresh left
-            // the old names in memory forever (a refresh that renames the nodes leaked one entry per
-            // node, for the life of the process).
-            let mut g = self.lock();
-            g.sources_rev += 1;
-            let live: std::collections::BTreeSet<String> =
-                g.parsed.values().flatten().map(|n| n.name.clone()).collect();
-            g.delays.retain(|k, _| live.contains(k));
-            let available = Self::expanded_nodes(&g);
-            if !available.is_empty()
-                && g.settings.selected.as_ref().is_some_and(|id| !available.iter().any(|n| &n.name == id))
-            {
-                g.settings.selected = None;
-            }
-            // 节点池变更可能令策略组待确认切换失效，立即作废避免 reapply 窗口期误点击。
-            g.group_pending.clear();
-            g.group_fails.clear();
-            g.group_dead.clear();
+            g.settings.selected = None;
         }
+        // 节点池变更可能令策略组待确认切换失效，立即作废避免 reapply 窗口期误点击。
+        g.group_pending.clear();
+        g.group_fails.clear();
+        g.group_dead.clear();
+    }
+
+    fn sources_changed(&self, reload: Reload) {
+        self.prepare_sources_changed();
         self.emit();
         self.queue_reapply(reload);
     }
@@ -2971,6 +3056,9 @@ impl Ctl {
             g.settings.routing = p.routing;
             g.settings.traffic = p.traffic;
             g.settings.dns = p.dns;
+            if g.settings.ai_guard.enabled && !g.settings.dns.hijack {
+                g.settings.dns.hijack = true;
+            }
             // the saved line may live in a subscription this profile does not enable: fall back to
             // 自动 instead of handing the generator a tag that does not exist. When nothing has been
             // fetched yet the node list is empty, and the saved choice is kept as-is.
@@ -3219,18 +3307,28 @@ impl Ctl {
     /// 重置配置: settings back to defaults, keeping sources, saved profiles and secrets.
     pub fn reset_config(&self) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        {
+        let old_ai_guard = {
             let mut g = self.lock();
+            let old_ai_guard = g.settings.ai_guard.clone();
             let sources = std::mem::take(&mut g.settings.sources);
             // a profile is user data, not a setting: resetting the config must not delete them
             let profiles = std::mem::take(&mut g.settings.profiles);
             let last_listen = g.settings.last_listen.clone();
             g.settings = Settings { sources, profiles, last_listen, ..Settings::default() };
             g.reset_group_runtime();
-        }
+            old_ai_guard
+        };
         let _ = platform::set_autostart(false);
         self.save_settings();
-        self.after_sources_changed();
+        self.prepare_sources_changed();
+        // Release `data_ops` BEFORE acquiring `connection_ops` inside `reconcile_after_settings_replace`
+        // to strictly honor Ctl's lock ordering and never stall settings writes during IPC/reloads.
+        drop(_data);
+        let handled = aiguard::reconcile_after_settings_replace(self, &old_ai_guard);
+        self.emit();
+        if !handled {
+            self.queue_reapply(Reload::Now);
+        }
         Ok(())
     }
 
@@ -3351,7 +3449,6 @@ impl Ctl {
     /// does not fail on every start — the user re-enters that one link and turns it back on.
     pub fn import_backup(&self, text: &str, passphrase: Option<&str>) -> Result<backup::ImportReport, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let _connection = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
         let backup::Restore { backup: b, mut parsed } =
             backup::Backup::prepare_restore(text, passphrase).map_err(|err| match err {
                 backup::BackupParseError::PassphraseRequired => {
@@ -3363,6 +3460,7 @@ impl Ctl {
                 backup::BackupParseError::Invalid(e) => UserError { code: "BACKUP_INVALID", msg: e.clone(), detail: e },
             })?;
         let mut s = b.settings;
+        s.ai_guard.sanitize();
         let mut secrets = b.secrets;
         let (ids, previous_autostart) = {
             let g = self.lock();
@@ -3435,13 +3533,14 @@ impl Ctl {
         if restore_autostart.is_some() && platform::set_autostart(s.autostart).is_err() {
             return Err(self.backup_rollback_error(&changes, "autostart update failed", restore_autostart));
         }
-        {
+        let old_ai_guard = {
             // Keep background settings writers out between disk commit and publication.
             let mut g = self.lock();
             if s.save(&self.paths.config_dir.join("settings.json")).is_err() {
                 drop(g);
                 return Err(self.backup_rollback_error(&changes, "settings write failed", restore_autostart));
             }
+            let old_ai_guard = g.settings.ai_guard.clone();
             g.settings = s;
             g.parsed = parsed;
             g.masked = masked;
@@ -3456,8 +3555,15 @@ impl Ctl {
             g.preview_cache = None;
             g.cage_runtime.clear();
             g.cage_telemetry.clear();
+            old_ai_guard
+        };
+        self.prepare_sources_changed();
+        drop(_data);
+        let handled = aiguard::reconcile_after_settings_replace(self, &old_ai_guard);
+        self.emit();
+        if !handled {
+            self.queue_reapply(Reload::Now);
         }
-        self.after_sources_changed();
         log::info!(
             "backup restored: {} sources, {} profiles, {} secrets, {} without url",
             report.sources,
@@ -3508,6 +3614,9 @@ impl Ctl {
         }
         let _ = self.secrets.big.delete(keys::NODE_IPS);
         let _ = platform::set_autostart(false);
+        if self.lock().settings.ai_guard.enabled {
+            aiguard::clear_nrpt_block(self);
+        }
         {
             let mut g = self.lock();
             g.settings = Settings::default();
@@ -3520,12 +3629,13 @@ impl Ctl {
             g.isp_has_password = false;
             g.has_upload_key = false;
             g.reset_group_runtime();
+            g.ai_guard = aiguard::AiGuardRuntime::default();
             g.link_offer = None;
             g.dns_fallback_offer = None;
             g.preview_cache = None;
             g.sources_rev += 1;
         }
-        for f in ["settings.json", "stats.json"] {
+        for f in ["settings.json", "stats.json", crate::stability::STABILITY_FILENAME] {
             let _ = std::fs::remove_file(self.paths.config_dir.join(f));
         }
         self.emit();
@@ -3564,15 +3674,26 @@ impl Ctl {
         }
     }
 
+    #[cfg(test)]
     fn build_config(&self, listen: &str) -> Result<BuiltConfig, String> {
+        self.build_config_with_ai_guard(listen, None)
+    }
+
+    fn build_config_with_ai_guard(
+        &self,
+        listen: &str,
+        ai_guard_state_override: Option<ofvpn_core::aiguard::AiGuardState>,
+    ) -> Result<BuiltConfig, String> {
         // Snapshot under the lock, then do the work outside it. The Credential Manager read, the
         // Cloudflare range math, `generate()` and the kill-switch audit are all slow, and this runs
         // on every connect attempt while the UI keeps calling `get_state` (which needs the same
         // lock). Holding it here stalled the whole window during a connect.
-        let (settings, nodes, base_source_ids, pins, corp_vpns) = {
+        let (settings, nodes, base_source_ids, pins, corp_vpns, ai_guard_state, ai_guard_concrete_tags) = {
             let g = self.lock();
             let (ns, sids) = Self::all_nodes_with_source(&g);
-            (g.settings.clone(), ns, sids, g.pins.clone(), g.corp_vpns.clone())
+            let concrete = aiguard::usable_concrete_node_tags(&g);
+            let effective_ai_state = ai_guard_state_override.unwrap_or(g.ai_guard.state);
+            (g.settings.clone(), ns, sids, g.pins.clone(), g.corp_vpns.clone(), effective_ai_state, concrete)
         };
         let core = CoreVersion::parse(&settings.core_version).ok_or("内核版本设置无效")?;
         let cf_ips: Vec<Ipv4Addr> = settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
@@ -3669,6 +3790,14 @@ impl Ctl {
         o.preserve_connections = traffic.preserve_connections;
         o.corp_vpns = corp_vpns;
         o.corp_vpn_manual = traffic.corp_vpn_manual.clone();
+        o.ai_guard = aiguard::build_routing(
+            &settings.ai_guard,
+            ai_guard_state,
+            &ai_guard_concrete_tags,
+            o.isp_exit.is_some(),
+        );
+        o.ai_guard_probe_tag =
+            settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
         let dns = &settings.dns;
         o.remote_dns = ofvpn_core::traffic::remote_spec(&dns.remote)?;
         o.cn_dns = ofvpn_core::traffic::cn_spec(&dns.cn)?;
@@ -3738,6 +3867,9 @@ impl Ctl {
         .ok();
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
+        let applied_ai_guard = o.ai_guard.clone();
+        let ai_guard_pinned_id =
+            settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
         Ok(BuiltConfig {
             config: gen.config,
             fingerprint: digest.finalize().into(),
@@ -3749,6 +3881,9 @@ impl Ctl {
             traffic,
             group_members: gen.group_members,
             bound_cages,
+            applied_probe_port: o.cage_probe_port,
+            applied_ai_guard,
+            ai_guard_pinned_id,
         })
     }
 
@@ -3878,6 +4013,12 @@ impl Ctl {
                 g.gen += 1;
                 g.reset_group_runtime();
             }
+            if g.settings.ai_guard.enabled {
+                g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
+                g.ai_guard.observed_egress_ip = None;
+                g.ai_guard.reason = None;
+                g.ai_guard.corp_vpn_conflict = None;
+            }
             (retry, g.gen)
         };
         self.emit();
@@ -3901,7 +4042,11 @@ impl Ctl {
                     g.conn = "down".into();
                     drop(g);
                 } else {
+                    let pre_stop_ai_cfg = g.settings.ai_guard.enabled.then(|| g.settings.ai_guard.clone());
                     drop(g);
+                    if let Some(cfg) = &pre_stop_ai_cfg {
+                        aiguard::apply_nrpt_block(&me, cfg);
+                    }
                     let stopped = confirmed_stopped(me.backend.call(&Request::Stop));
                     let mut g = me.lock();
                     if g.gen != epoch || g.conn == "off" {
@@ -3911,6 +4056,17 @@ impl Ctl {
                     // claim disconnected until the service acknowledges successful cleanup.
                     g.conn = if stopped { "off" } else { "down" }.into();
                     g.clash = None;
+                    if stopped {
+                        g.applied_probe_port = None;
+                        g.ai_guard.applied_routing = None;
+                        if g.settings.ai_guard.enabled {
+                            if g.conflict.is_some() {
+                                g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::ConflictBlocked;
+                            } else {
+                                g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::DisconnectedBlocked;
+                            }
+                        }
+                    }
                     drop(g);
                     if stopped {
                         me.restore_system_proxy();
@@ -3971,8 +4127,38 @@ impl Ctl {
     }
 
     fn start_or_defer_core(&self, epoch: u64, reload: Reload) -> Result<(), String> {
+        self.start_or_defer_core_with_ai_guard(epoch, reload, true, None)
+    }
+
+    fn start_or_defer_core_with_ai_guard(
+        &self,
+        epoch: u64,
+        reload: Reload,
+        reverify_ai_guard: bool,
+        ai_guard_target_state: Option<ofvpn_core::aiguard::AiGuardState>,
+    ) -> Result<(), String> {
         if self.aborted(epoch) {
             return Err("cancelled".into());
+        }
+        let effective_ai_target =
+            ai_guard_target_state.or_else(|| reverify_ai_guard.then_some(ofvpn_core::aiguard::AiGuardState::Checking));
+        // 连接 / 切主线 / 唤醒 / 重载：若开启 AI 防泄露，先切入 Checking（fail-closed）并切断存量 AI 连接。
+        if reverify_ai_guard {
+            let clash_to_close = {
+                let mut g = self.lock();
+                if g.settings.ai_guard.enabled {
+                    g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
+                    g.ai_guard.observed_egress_ip = None;
+                    g.ai_guard.reason = None;
+                    g.ai_guard.corp_vpn_conflict = None;
+                    g.clash.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(clash) = clash_to_close {
+                aiguard::close_ai_connections(self, &clash, &[]);
+            }
         }
         self.set_stage("解析节点地址");
         self.ensure_pins(epoch)?;
@@ -3997,6 +4183,7 @@ impl Ctl {
                     let mut g = self.lock();
                     g.conflict = Some(c.clone());
                 }
+                aiguard::on_netguard_conflict(self, &c.message);
                 self.emit();
                 let kind = if c.kind == ConflictKind::SystemProxyTakeover { "sysproxy" } else { "tun" };
                 return Err(format!("conflict: {kind}: {}", c.message));
@@ -4018,18 +4205,20 @@ impl Ctl {
             let port = Self::free_port(previous_port)?;
             previous_port = Some(port);
             let listen = format!("127.0.0.1:{port}");
-            let mut built = self.build_config(&listen)?;
+            let mut built = self.build_config_with_ai_guard(&listen, effective_ai_target)?;
             let traffic = &built.traffic;
             self.note_ipv6_downgrade(traffic);
             // 连接前预检：避免与其他客户端的 TUN 网卡双开套娃，或纯 TUN 下被残留外部系统代理劫持/阻断
             if traffic.mode.tun() {
                 let allowed = traffic.split_tunnel.as_ref().map(|split| split.interface.trim());
                 if let Some(other_tun) = self.detect_tun_conflict(allowed) {
+                    aiguard::on_netguard_conflict(self, &other_tun);
                     return Err(format!("conflict: tun: {other_tun}"));
                 }
             }
             if traffic.mode == Mode::Tun {
                 if let Some(ext_proxy) = self.sysproxy.external_proxy_conflict() {
+                    aiguard::on_netguard_conflict(self, &ext_proxy);
                     return Err(format!("conflict: sysproxy: {ext_proxy}"));
                 }
             }
@@ -4067,7 +4256,17 @@ impl Ctl {
                     self.toast(&u.msg, Some(buckets.join("、")), "warn");
                 }
             }
-            if self.reuse_running_config(epoch, &built)? {
+            if self.reuse_running_config(epoch, &built, effective_ai_target)? {
+                let (ai_enabled, clash_opt) = {
+                    let g = self.lock();
+                    (g.settings.ai_guard.enabled, g.clash.clone())
+                };
+                if ai_enabled && reverify_ai_guard {
+                    aiguard::clear_nrpt_block(self);
+                    if let Some(clash) = clash_opt {
+                        aiguard::spawn_monitor(self, epoch, clash, true);
+                    }
+                }
                 return Ok(());
             }
             if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
@@ -4164,7 +4363,18 @@ impl Ctl {
         // System proxy only once the listener answers (never point apps at a dead port first).
         // Failing to set it fails the connect: "connected" must mean traffic is taken over.
         self.set_stage("接管流量");
-        let BuiltConfig { traffic, group_members, fingerprint, reload_safety, profile, selected, .. } = built;
+        let BuiltConfig {
+            traffic,
+            group_members,
+            fingerprint,
+            reload_safety,
+            profile,
+            selected,
+            applied_probe_port,
+            applied_ai_guard,
+            ai_guard_pinned_id,
+            ..
+        } = built;
         if traffic.mode.system_proxy() {
             if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
                 if !self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy()) {
@@ -4182,7 +4392,7 @@ impl Ctl {
                 log::warn!("system proxy not restored: {e}");
             }
         }
-        let gen = {
+        let (gen, ai_guard_enabled) = {
             let mut g = self.lock();
             if g.gen != epoch || g.conn == "off" {
                 // disconnected while starting: undo a system proxy this attempt just set and stop core
@@ -4218,20 +4428,43 @@ impl Ctl {
             g.gen += 1;
             g.reset_group_runtime();
             g.group_available = group_members.into_iter().collect();
-            g.gen
+            g.applied_probe_port = applied_probe_port;
+            g.ai_guard.applied_routing = applied_ai_guard;
+            if let Some(target) = effective_ai_target {
+                if g.settings.ai_guard.enabled
+                    && (target != ofvpn_core::aiguard::AiGuardState::Protected
+                        || g.settings.ai_guard.pinned_node_id == ai_guard_pinned_id)
+                {
+                    g.ai_guard.state = target;
+                }
+            }
+            self.ai_guard_wake.notify_all();
+            (g.gen, g.settings.ai_guard.enabled)
         };
+        // CRITICAL: 仅在隧道与 fail-closed 规则确认生效之后，才清除未连接时的 NRPT 阻断规则。
+        if ai_guard_enabled && reverify_ai_guard {
+            aiguard::clear_nrpt_block(self);
+        }
         self.save_settings();
         self.emit();
         self.spawn_monitor(gen, clash.clone());
         self.spawn_group_monitor(gen, clash.clone());
         self.spawn_traffic(gen, clash.clone());
         self.spawn_exit_ip(gen);
-        cages::spawn(self, gen, clash);
+        cages::spawn(self, gen, clash.clone());
+        if ai_guard_enabled {
+            aiguard::spawn_monitor(self, gen, clash, reverify_ai_guard);
+        }
         self.spawn_tunnel_repin(gen);
         Ok(())
     }
 
-    fn reuse_running_config(&self, epoch: u64, built: &BuiltConfig) -> Result<bool, String> {
+    fn reuse_running_config(
+        &self,
+        epoch: u64,
+        built: &BuiltConfig,
+        ai_guard_target_state: Option<ofvpn_core::aiguard::AiGuardState>,
+    ) -> Result<bool, String> {
         let clash = {
             let g = self.lock();
             if g.gen != epoch || g.conn != "on" || g.applied_fingerprint != Some(built.fingerprint) {
@@ -4272,6 +4505,16 @@ impl Ctl {
             g.conn_stage.clear();
             g.pending_reload = false;
             g.deferred_reload_probe_errs = 0;
+            g.applied_probe_port = built.applied_probe_port;
+            g.ai_guard.applied_routing = built.applied_ai_guard.clone();
+            if let Some(target) = ai_guard_target_state {
+                if g.settings.ai_guard.enabled
+                    && (target != ofvpn_core::aiguard::AiGuardState::Protected
+                        || g.settings.ai_guard.pinned_node_id == built.ai_guard_pinned_id)
+                {
+                    g.ai_guard.state = target;
+                }
+            }
             if target != TAG_AUTO && g.settings.last_connected_line.as_deref() != Some(target.as_str()) {
                 g.settings.last_connected_line = Some(target);
                 true
@@ -4404,7 +4647,12 @@ impl Ctl {
     fn defer_busy_reload(&self, epoch: u64, built: &BuiltConfig) -> bool {
         let clash = {
             let g = self.lock();
-            if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || g.protection_lost || g.proxy_drift {
+            if g.gen != epoch
+                || !matches!(g.conn.as_str(), "on" | "down")
+                || g.protection_lost
+                || g.proxy_drift
+                || g.settings.ai_guard.enabled
+            {
                 return false;
             }
             let compatible = g
@@ -4513,10 +4761,22 @@ impl Ctl {
             if self.aborted(epoch) {
                 return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
             }
-            let (clash, applied) = {
+            let (clash, applied, ai_cfg, ai_needs_fail_closed) = {
                 let g = self.lock();
-                (g.clash.clone(), g.applied.clone())
+                let needs = g.ai_guard.needs_fail_closed_reload(&g.settings.ai_guard);
+                (g.clash.clone(), g.applied.clone(), g.settings.ai_guard.clone(), needs)
             };
+            let is_conflict = reason.starts_with("conflict:");
+            if ai_cfg.enabled && (is_conflict || ai_needs_fail_closed) {
+                let u = user_error::classify_core(&reason);
+                log::warn!(
+                    "ai_guard: reapply failed while running core is not fail-closed ({}): {}; stopping tunnel fail-closed",
+                    u.code,
+                    u.detail
+                );
+                aiguard::fail_closed_stop_tunnel(self, &ai_cfg, &u.msg, is_conflict);
+                return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
+            }
             let status = self.backend.call(&Request::Status);
             let old_running = matches!(&status,
                 Ok(Response::Status(st)) if st.wanted && st.running
@@ -4539,6 +4799,7 @@ impl Ctl {
                     g.running_profile = None;
                     g.applied_fingerprint = None;
                     g.applied_reload_safety = None;
+                    g.applied_probe_port = None;
                     g.protection_lost = protection_lost;
                     g.deferred_reload_probe_errs = 0;
                 }
@@ -4566,23 +4827,53 @@ impl Ctl {
             g.exit_ip = None;
             g.exit_ip_pending = None;
             self.exit_ip_wake.notify_one();
+            self.ai_guard_wake.notify_all();
             g.running_profile = None;
             g.clash = None;
             g.applied = None;
             g.applied_fingerprint = None;
             g.applied_reload_safety = None;
+            g.applied_probe_port = None;
             g.proxy_drift = false;
             (g.gen, applied)
         };
         self.emit();
         let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-        // A newer connect may already be queued while the previous start cleans up.
-        if self.lock().gen != epoch {
-            return;
+        // Re-read current AI Guard settings AFTER acquiring `connection_ops` so a concurrent
+        // `set_config(enabled = false)` cannot be undone by a stale snapshot re-arming NRPT.
+        let ai_guard_cfg = {
+            let g = self.lock();
+            if g.gen != epoch {
+                return;
+            }
+            g.settings.ai_guard.enabled.then(|| g.settings.ai_guard.clone())
+        };
+        // CRITICAL: 断开隧道前必须先启用未连接 NRPT DNS 阻断，再撤掉隧道。
+        if let Some(cfg) = &ai_guard_cfg {
+            aiguard::apply_nrpt_block(self, cfg);
         }
         let stopped = confirmed_stopped(self.backend.call(&Request::Stop));
         if stopped {
-            self.lock().protection_lost = false;
+            {
+                let mut g = self.lock();
+                g.protection_lost = false;
+                g.applied_probe_port = None;
+                g.ai_guard.applied_routing = None;
+                if g.gen == epoch {
+                    if g.settings.ai_guard.enabled {
+                        if !(g.conflict.is_some()
+                            && g.ai_guard.state == ofvpn_core::aiguard::AiGuardState::ConflictBlocked)
+                        {
+                            g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::DisconnectedBlocked;
+                            g.ai_guard.observed_egress_ip = None;
+                            g.ai_guard.reason = None;
+                            g.ai_guard.corp_vpn_conflict = None;
+                        }
+                    } else {
+                        g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Off;
+                    }
+                }
+            }
             self.restore_system_proxy();
         } else {
             let mut g = self.lock();
@@ -4786,6 +5077,25 @@ impl Ctl {
         };
         self.save_settings();
         if apply_live {
+            let ai_guard_enabled = self.lock().settings.ai_guard.enabled;
+            if ai_guard_enabled {
+                // 切换主线路：先将 AI 防泄露切入 Checking（fail-closed）并切断存量 AI 连接，
+                // 重载内核阻断 AI 后重新核验原固定线路，确认无误再放行。
+                let clash = {
+                    let mut g = self.lock();
+                    g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
+                    g.ai_guard.observed_egress_ip = None;
+                    g.ai_guard.reason = None;
+                    g.ai_guard.corp_vpn_conflict = None;
+                    g.clash.clone()
+                };
+                if let Some(c) = clash {
+                    aiguard::close_ai_connections(self, &c, &[]);
+                }
+                self.emit();
+                self.reapply();
+                return Ok(());
+            }
             let me = self.clone();
             std::thread::spawn(move || {
                 let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
@@ -4817,13 +5127,20 @@ impl Ctl {
             let mut active_fails = 0u32;
             let mut isp_fails = 0u32;
             let mut tick = 0u64;
+            let mut stability_dirty = false;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
                 if me.lock().gen != gen {
                     return;
                 }
                 tick += 1;
-                let delays = clash.last_delays();
+                let delay_samples = clash.last_delay_samples();
+                let delays: ofvpn_core::error::Result<HashMap<String, u32>> = match &delay_samples {
+                    Ok(samples) => {
+                        Ok(samples.iter().map(|(k, v)| (k.clone(), v.as_ref().map_or(0, |h| h.delay))).collect())
+                    }
+                    Err(e) => Err(ofvpn_core::error::Error::Http(e.to_string())),
+                };
                 let now_proxy = clash.now(TAG_PROXY).ok().flatten();
                 let active = match now_proxy.as_deref() {
                     Some(TAG_AUTO) => clash.now(TAG_AUTO).ok().flatten(),
@@ -4833,34 +5150,39 @@ impl Ctl {
                 let mut active_changed = false;
                 let mut down_toast = false;
                 let mut up_toast = false;
-                // 在锁外做实时探测：`last_delays()` 对未测过的手动节点会返回 0，不能将 0 误判为断网
-                let active_alive = match (&delays, active.as_ref()) {
+                // 在锁外做实时探测：`last_delays()` 对未测过的手动节点会返回 0，不能将 0 误判为断网；
+                // 同时保留实测延迟毫秒数（Ok(ms)）以供 24 小时抖动统计，而非折叠为布尔值。
+                // 仅当真正发起实时 `clash.proxy_delay()` 时才标记 `active_probe_live = true`，
+                // 避免每 60 秒把 `/proxies` 里的同一条陈旧缓存延迟重复写入稳定率追踪器。
+                let mut active_probe_live = false;
+                let active_probe: Option<Result<u32, ()>> = match (&delays, active.as_ref()) {
                     (Ok(d), Some(a)) => match d.get(a).copied() {
-                        Some(ms) if ms > 0 => Some(true),
+                        Some(ms) if ms > 0 => Some(Ok(ms)),
                         _ => {
+                            active_probe_live = true;
                             let fallback = {
                                 let g = me.lock();
                                 crate::settings::normalize_probe_url(&g.settings.node_test_fallback)
                                     .ok()
                                     .filter(|u| !u.is_empty())
                             };
-                            let probe = |url: &str| -> Option<bool> {
+                            let probe = |url: &str| -> Option<Result<u32, ()>> {
                                 match clash.proxy_delay(a, url, 2500) {
-                                    Ok(ms) if ms > 0 => Some(true),
-                                    Ok(_) => Some(false),
+                                    Ok(ms) if ms > 0 => Some(Ok(ms)),
+                                    Ok(_) => Some(Err(())),
                                     Err(ofvpn_core::error::Error::Http(ref msg))
                                         if msg == "clash api HTTP 504" && clash.alive() =>
                                     {
-                                        Some(false)
+                                        Some(Err(()))
                                     }
                                     Err(_) => None,
                                 }
                             };
                             match probe(PROBE_PRIMARY) {
-                                Some(true) => Some(true),
-                                Some(false) => match fallback.as_deref() {
+                                Some(Ok(ms)) => Some(Ok(ms)),
+                                Some(Err(())) => match fallback.as_deref() {
                                     Some(url) => probe(url),
-                                    None => Some(false),
+                                    None => Some(Err(())),
                                 },
                                 None => None,
                             }
@@ -4868,6 +5190,7 @@ impl Ctl {
                     },
                     _ => None,
                 };
+                let active_alive = active_probe.map(|r| r.is_ok());
                 {
                     let mut g = me.lock();
                     if g.gen != gen {
@@ -4887,8 +5210,13 @@ impl Ctl {
                                         why: "自动切换（延迟 / 超时）".into(),
                                     });
                                 }
-                                if let Some(ms) = d.get(a).filter(|v| **v > 0) {
-                                    g.stats.add_latency(now_s(), *ms);
+                                if let Some(ms) = d
+                                    .get(a)
+                                    .copied()
+                                    .filter(|v| *v > 0)
+                                    .or_else(|| active_probe.and_then(Result::ok).filter(|v| *v > 0))
+                                {
+                                    g.stats.add_latency(now_s(), ms);
                                 }
                                 let grp = g
                                     .settings
@@ -5008,7 +5336,23 @@ impl Ctl {
                     me.toast("已恢复连接", None, "ok");
                     changed = true;
                 }
+                if let Ok(ref samples) = delay_samples {
+                    let live_active_probe = active_probe_live.then_some(active_probe).flatten();
+                    if aiguard::record_monitor_delays(
+                        &me,
+                        samples,
+                        active.as_deref(),
+                        live_active_probe,
+                        tick.is_multiple_of(20),
+                    ) {
+                        stability_dirty = true;
+                    }
+                }
                 if tick.is_multiple_of(20) {
+                    if stability_dirty {
+                        aiguard::save_stability(&me);
+                        stability_dirty = false;
+                    }
                     me.save_stats();
                 }
                 if changed {
@@ -5327,6 +5671,20 @@ impl Ctl {
                                 return;
                             }
                             let name = node.name.clone();
+                            let (sample_ok, sample_ms) = match &verdict {
+                                DelayProbe::Ok(ms) | DelayProbe::GoogleBlocked(ms) => (true, Some(*ms)),
+                                DelayProbe::Unreachable => (false, None),
+                            };
+                            let ts = now_s();
+                            g.ai_guard.stability.record(
+                                &name,
+                                crate::stability::ProbeSample {
+                                    ts_secs: ts,
+                                    ok: sample_ok,
+                                    latency_ms: sample_ms,
+                                },
+                            );
+                            g.ai_guard.mark_direct_probe(&name, ts, sample_ms);
                             g.node_delays.insert(name.clone(), (epoch, node, verdict.clone()));
                             if !matches!(verdict, DelayProbe::Ok(_)) {
                                 failed.fetch_add(1, Ordering::Relaxed);
@@ -5382,6 +5740,9 @@ impl Ctl {
                 );
             }
             me.emit();
+            if done > 0 {
+                aiguard::save_stability(&me);
+            }
         });
         Ok(())
     }
@@ -6005,11 +6366,13 @@ impl Ctl {
         // 1) 节点延迟：仅在已连接时经隧道测量真实可用性；未连接时不再离线做直连 TCPing / 系统 DNS 解析
         if let Some(c) = &clash {
             if let Ok(d) = c.group_delay(TAG_PROXY, "https://www.gstatic.com/generate_204", 5000) {
+                aiguard::record_group_delay_results(self, &d);
                 let mut g = self.lock();
                 g.delays.extend(d);
                 g.tested = nodes.iter().map(|n| n.name.clone()).collect();
                 g.test_done = g.tested.len();
             }
+            aiguard::save_stability(self);
             self.emit();
         } else {
             let mut g = self.lock();
@@ -6147,7 +6510,7 @@ impl Ctl {
             };
         let drift = connected
             && applied.as_ref().is_some_and(|a| a.mode.system_proxy() && !self.sysproxy.is_applied(a.proxy_port));
-        let (changed, became_lost, recovered, new_drift) = {
+        let (changed, became_lost, recovered, new_drift, reapply_nrpt_cfg) = {
             let mut g = self.lock();
             if !g.same_connection(epoch, &state) {
                 return;
@@ -6156,11 +6519,17 @@ impl Ctl {
             let became = lost && !g.protection_lost;
             let recovered = connected && tun_expected && !lost && g.protection_lost;
             let new_drift = drift && !g.proxy_drift;
+            let became_ok = g.service != "ok" && new == "ok";
+            let reapply_nrpt_cfg =
+                (became_ok && g.conn == "off" && g.settings.ai_guard.enabled).then(|| g.settings.ai_guard.clone());
             g.service = new.into();
             g.protection_lost = lost;
             g.proxy_drift = drift;
-            (changed, became, recovered, new_drift)
+            (changed, became, recovered, new_drift, reapply_nrpt_cfg)
         };
+        if let Some(cfg) = reapply_nrpt_cfg {
+            aiguard::apply_nrpt_block(self, &cfg);
+        }
         if new_drift {
             self.toast(
                 "系统代理被其他程序改掉了",
@@ -6192,15 +6561,21 @@ impl Ctl {
         };
         let snap = self.network_snapshot();
         let report = netguard::analyze_network(&snap, "ofVPN", our_proxy_port, true);
-        let changed = {
+        let (changed, conflict_msg) = {
             let mut g = self.lock();
             let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
+            let conflict_msg = report.conflict.as_ref().map(|c| c.message.clone());
             if changed {
                 g.conflict = report.conflict;
                 g.corp_vpns = report.corp_vpns;
             }
-            changed
+            (changed, conflict_msg)
         };
+        if let Some(msg) = conflict_msg {
+            aiguard::on_netguard_conflict(self, &msg);
+        } else {
+            aiguard::on_netguard_cleared_disconnected(self);
+        }
         if changed {
             self.emit();
         }
@@ -6236,6 +6611,7 @@ impl Ctl {
                 }
                 g.conflict = Some(c.clone());
             }
+            aiguard::on_netguard_conflict(self, &c.message);
             self.emit();
             self.toast("检测到外部接管，已自动断开保护", Some(c.message.clone()), "bad");
             self.disconnect();
@@ -6313,7 +6689,8 @@ impl Ctl {
             return;
         }
         let clash = Arc::new(clash);
-        let (gen, traffic) = {
+        let _op_guard = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let (gen, traffic, ai_guard_enabled, ai_cfg) = {
             let mut g = self.lock();
             if !g.same_connection(epoch, "off") || g.clash.is_some() {
                 return;
@@ -6328,8 +6705,35 @@ impl Ctl {
             g.applied = Some(traffic.clone());
             g.gen += 1;
             g.reset_group_runtime();
-            (g.gen, traffic)
+            // Adopted process has unknown AI Guard rules (could be pre-enable or stale Protected).
+            g.applied_probe_port = None;
+            g.ai_guard.applied_routing = None;
+            if g.settings.ai_guard.enabled {
+                g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
+            }
+            (g.gen, traffic, g.settings.ai_guard.enabled, g.settings.ai_guard.clone())
         };
+        if ai_guard_enabled {
+            // CRITICAL: Do NOT clear NRPT before replacing the adopted core with a known fail-closed
+            // Checking config. `start_or_defer_core_with_ai_guard` closes existing AI connections,
+            // starts fail-closed sing-box, clears NRPT ONLY after `Request::Start` succeeds, and
+            // spawns all monitors. On failure, stop the tunnel with NRPT armed so we never fail open.
+            log::info!("adopted running core at {listen} with AI Guard enabled; reloading fail-closed before clearing NRPT");
+            if let Err(err) = self.start_or_defer_core_with_ai_guard(
+                gen,
+                Reload::Now,
+                true,
+                Some(ofvpn_core::aiguard::AiGuardState::Checking),
+            ) {
+                if !self.aborted(gen) {
+                    let is_conflict = err.starts_with("conflict:");
+                    let u = user_error::classify_core(&err);
+                    log::warn!("ai_guard: fail-closed reload on adopt_running_core failed ({}): {}", u.code, u.detail);
+                    aiguard::fail_closed_stop_tunnel(self, &ai_cfg, &u.msg, is_conflict);
+                }
+            }
+            return;
+        }
         // Windows may have dropped our system proxy while the app was gone.
         if traffic.mode.system_proxy() && !self.sysproxy.is_applied(traffic.proxy_port) {
             if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
@@ -6782,6 +7186,9 @@ impl Ctl {
         };
         drop(_locked_installer);
         res.map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
+        // 安装器已成功启动且应用即将退出：在后台线程清理本应用创建的 NRPT 规则，
+        // 避免滞留阻断规则，也避免退出钩子在 UI 主线程做阻塞 IPC。
+        self.ai_guard_prepare_exit();
         Ok(true)
     }
 
@@ -6894,8 +7301,13 @@ impl Ctl {
         }
         let avail_v6 = self.ipv6_available();
         let target_v6 = want_v6 && avail_v6;
-        if target_v6 != cur_v6 {
-            log::info!("resume ({reason}): ipv6 availability changed ({cur_v6} -> {target_v6}), reapplying");
+        let ai_guard_enabled = self.lock().settings.ai_guard.enabled;
+        if target_v6 != cur_v6 || ai_guard_enabled {
+            if ai_guard_enabled {
+                log::info!("resume ({reason}): AI Guard enabled, switching to fail-closed check and reapplying");
+            } else {
+                log::info!("resume ({reason}): ipv6 availability changed ({cur_v6} -> {target_v6}), reapplying");
+            }
             self.reapply();
         } else if self.lock().gen == gen {
             log::info!("resume ({reason}): refreshing exit ip");
@@ -6903,11 +7315,58 @@ impl Ctl {
         }
     }
 
+    // ── AI Guard (AI 防泄露) ──
+
+    pub fn ai_guard_status(&self) -> ofvpn_core::aiguard::AiGuardStatus {
+        aiguard::status(self)
+    }
+
+    pub fn ai_guard_config(&self) -> ofvpn_core::aiguard::AiGuardConfig {
+        aiguard::config(self)
+    }
+
+    pub fn ai_guard_set_config(
+        &self,
+        config: ofvpn_core::aiguard::AiGuardConfig,
+    ) -> Result<ofvpn_core::aiguard::AiGuardStatus, String> {
+        aiguard::set_config(self, config)
+    }
+
+    pub fn ai_guard_candidates(&self) -> Vec<crate::stability::AiLineCandidate> {
+        aiguard::candidates(self)
+    }
+
+    pub fn ai_guard_retry(&self) -> Result<ofvpn_core::aiguard::AiGuardStatus, String> {
+        aiguard::retry(self)
+    }
+
+    pub fn ai_guard_confirm_ip(&self) -> Result<ofvpn_core::aiguard::AiGuardStatus, String> {
+        aiguard::confirm_ip(self)
+    }
+
+    pub fn ai_guard_locale_preview(&self) -> crate::locale_align::LocalePreview {
+        aiguard::locale_preview(self)
+    }
+
+    pub fn ai_guard_align_locale(&self) -> Result<crate::locale_align::AlignResult, String> {
+        aiguard::align_locale(self)
+    }
+
+    pub fn ai_guard_restore_locale(&self) -> Result<crate::locale_align::RestoreResult, String> {
+        aiguard::restore_locale(self)
+    }
+
+    /// 干净退出应用前清理本功能创建的 `ofvpn-aiguard-*` NRPT 规则（关闭窗口到托盘不调用）。
+    pub fn ai_guard_prepare_exit(&self) {
+        aiguard::prepare_exit(self);
+    }
+
     /// Stop the core (quit). The kill switch is explicit-disconnect only.
     pub fn shutdown(&self) {
         if self.lock().conn != "off" {
             self.disconnect();
         }
+        self.ai_guard_prepare_exit();
         self.save_stats();
     }
 }
@@ -7123,6 +7582,7 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
     out
 }
 
+mod aiguard;
 mod cages;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;

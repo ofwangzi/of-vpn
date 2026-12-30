@@ -95,6 +95,13 @@ export const ERROR_CODE_EN: Record<string, string> = {
   OPEN_URL_FAILED: 'Could not open browser link. Please try again later.',
   CAGE_LAUNCH_FAILED: 'Could not launch this app inside the cage. Make sure the cage is connected and the browser or program is installed.',
   NO_SUCH_CAGE: 'That cage no longer exists. Refresh and try again.',
+  AI_GUARD_NO_LINE: 'Select a fixed line for AI Leak Guard first.',
+  AI_GUARD_INVALID_LINE: 'AI Leak Guard requires a concrete node or fixed ISP exit; automatic selection and policy groups are not allowed.',
+  AI_GUARD_NOT_ENABLED: 'AI Leak Guard is not enabled.',
+  AI_GUARD_NO_PENDING_IP: 'There is no pending exit IP change to confirm.',
+  AI_GUARD_NO_OBSERVED_IP: 'No new exit IP was detected.',
+  AI_GUARD_UNKNOWN_REGION: 'Cannot align timezone and region for an unknown region.',
+  AI_GUARD_NO_LOCALE_SNAPSHOT: 'No saved timezone and region snapshot to restore.',
   UNKNOWN: 'Something went wrong. Please try again.',
 };
 
@@ -102,6 +109,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
 const EXACT_EN: Record<string, string> = {
   'WireGuard 本地地址需为 1–8 个': 'Enter 1 to 8 WireGuard local addresses.',
   'WireGuard 本地地址无效或重复': 'WireGuard local addresses must be valid and unique.',
+  '开启 AI 防泄露时需要启用 DNS 接管': 'DNS interception is required while AI Leak Guard is enabled.',
   // UserError 中文正文兜底（当只拿到 msg 字符串而无 code 时）
   '订阅已失效，请联系订阅提供方': ERROR_CODE_EN.SUB_TOKEN_INVALID,
   '订阅服务器暂时拒绝访问，请稍后再试': ERROR_CODE_EN.SUB_TEMP_DENIED,
@@ -226,6 +234,63 @@ const EXACT_EN: Record<string, string> = {
   '演示模式下不会退出或启动安装程序': 'Preview mode does not quit or launch the installer.',
   '已准备反馈页面（演示模式）': 'Feedback page prepared (preview mode)',
   '已准备发行说明页面（演示模式）': 'Release notes page prepared (preview mode)',
+
+  // AI 防泄露（AI Guard）后端文案、错误与地区/语言标签
+  '请选择一条固定的 AI 线路': ERROR_CODE_EN.AI_GUARD_NO_LINE,
+  'AI 防泄露只能选择具体单节点或固定 ISP 出口，不能选择自动选择或策略组': ERROR_CODE_EN.AI_GUARD_INVALID_LINE,
+  'AI 防泄露未开启': ERROR_CODE_EN.AI_GUARD_NOT_ENABLED,
+  '当前没有待确认的出口 IP 变更': ERROR_CODE_EN.AI_GUARD_NO_PENDING_IP,
+  '未检测到新的出口 IP': ERROR_CODE_EN.AI_GUARD_NO_OBSERVED_IP,
+  '未知地区不允许对齐': ERROR_CODE_EN.AI_GUARD_UNKNOWN_REGION,
+  '当前没有可还原的时区和地区原始快照': ERROR_CODE_EN.AI_GUARD_NO_LOCALE_SNAPSHOT,
+  '固定 ISP 出口': 'Fixed ISP Exit',
+  '外部代理': 'External proxy',
+  'AI 已断开': 'AI Disconnected',
+  '已断开连接以保持 AI 防泄露阻断': 'Disconnected to keep AI Leak Guard blocked',
+  '无管理员权限关闭 Windows 自动时区开关（tzautoupdate），请确认核心服务已运行或手动关闭系统「自动设置时区」':
+    'No administrator permission to disable Windows automatic timezone (tzautoupdate); ensure the core service is running or disable "Set time zone automatically" in Windows Settings.',
+  '无管理员权限还原 Windows 自动时区开关（tzautoupdate），请确认核心服务已运行或手动调整系统「自动设置时区」':
+    'No administrator permission to restore Windows automatic timezone (tzautoupdate); ensure the core service is running or adjust "Set time zone automatically" in Windows Settings.',
+  '未选择 AI 固定线路': 'No AI fixed line selected',
+  '未选择 AI 固定线路。线路恢复前，AI 服务不会切换线路，也不会直连。':
+    'No AI fixed line selected. AI services will not switch lines or connect directly.',
+  // locale_align.rs 地区标签与区域格式展示名
+  '美国 · 洛杉矶': 'United States · Los Angeles',
+  '美国 · 圣何塞': 'United States · San Jose',
+  '美国 · 旧金山': 'United States · San Francisco',
+  '美国 · 西雅图': 'United States · Seattle',
+  '美国 · 凤凰城': 'United States · Phoenix',
+  '美国 · 丹佛': 'United States · Denver',
+  '美国 · 芝加哥': 'United States · Chicago',
+  '美国 · 达拉斯': 'United States · Dallas',
+  '美国 · 纽约': 'United States · New York',
+  '美国 · 阿什本': 'United States · Ashburn',
+  '美国 · 迈阿密': 'United States · Miami',
+  '日本 · 大阪': 'Japan · Osaka',
+  '日本 · 东京': 'Japan · Tokyo',
+  '新加坡': 'Singapore',
+  '英国 · 伦敦': 'United Kingdom · London',
+  '德国 · 法兰克福': 'Germany · Frankfurt',
+  '中国香港': 'Hong Kong',
+  '中国台湾 · 台北': 'Taiwan · Taipei',
+  '韩国 · 首尔': 'South Korea · Seoul',
+  '加拿大 · 温哥华': 'Canada · Vancouver',
+  '加拿大 · 多伦多': 'Canada · Toronto',
+  '澳大利亚 · 悉尼': 'Australia · Sydney',
+  '法国 · 巴黎': 'France · Paris',
+  '荷兰 · 阿姆斯特丹': 'Netherlands · Amsterdam',
+  '英语（美国）': 'English (US)',
+  '日语（日本）': 'Japanese (Japan)',
+  '英语（新加坡）': 'English (Singapore)',
+  '英语（英国）': 'English (UK)',
+  '德语（德国）': 'German (Germany)',
+  '中文（香港）': 'Chinese (Hong Kong)',
+  '中文（台湾）': 'Chinese (Taiwan)',
+  '韩语（韩国）': 'Korean (South Korea)',
+  '英语（加拿大）': 'English (Canada)',
+  '英语（澳大利亚）': 'English (Australia)',
+  '法语（法国）': 'French (France)',
+  '荷兰语（荷兰）': 'Dutch (Netherlands)',
 };
 
 /** 按稳定错误码返回对应英文提示（中文模式返回 null，交由后端中文文案原样展示）。 */
@@ -345,6 +410,110 @@ export function trBackendText(text: string, locale: Locale = getLocale()): strin
   }
   if ((m = /^核心服务安装失败（退出码\s*(\d+)）$/.exec(s))) {
     return `Core service installation failed (exit code ${m[1]})`;
+  }
+  // AI Guard 告警、冲突与时区对齐动态消息
+  if ((m = /^(.+?)线路掉线。线路恢复前，AI 服务不会切换线路，也不会直连。$/.exec(s))) {
+    return `${trBackendText(m[1], locale)} is down. AI services will not switch lines or connect directly until it recovers.`;
+  }
+  if ((m = /^固定线路「(.+?)」不存在或已从订阅移除$/.exec(s))) {
+    return `Fixed line "${trBackendText(m[1], locale)}" does not exist or was removed from the subscription.`;
+  }
+  if ((m = /^固定线路「(.+?)」不可达$/.exec(s))) {
+    return `Fixed line "${trBackendText(m[1], locale)}" is unreachable.`;
+  }
+  if ((m = /^固定线路「(.+?)」无法验证 IPv4 出口地址$/.exec(s))) {
+    return `Unable to verify IPv4 exit address for fixed line "${trBackendText(m[1], locale)}".`;
+  }
+  if ((m = /^固定线路「(.+?)」出口 IP 已变化（(.+?)\s*→\s*(.+?)），请确认$/.exec(s))) {
+    return `Fixed line "${trBackendText(m[1], locale)}" exit IP changed (${m[2]} → ${m[3]}). Please confirm.`;
+  }
+  if ((m = /^应用 AI 防泄露固定路由失败：(.+)$/.exec(s))) {
+    return `Failed to apply AI Leak Guard fixed routing: ${m[1]}`;
+  }
+  if ((m = /^固定线路出口 IP (.+?) 落入公司 VPN 排除网段 (.+?)，AI 流量可能绕过固定线路$/.exec(s))) {
+    return `Fixed line exit IP ${m[1]} falls inside corporate VPN excluded range ${m[2]}; AI traffic could bypass the fixed line.`;
+  }
+  if ((m = /^AI 服务地址 (.+?) 落入公司 VPN 排除网段 (.+?)，可能导致 AI 流量经公司网络或直连发出$/.exec(s))) {
+    return `AI service address ${m[1]} falls inside corporate VPN excluded range ${m[2]}; AI traffic could leak via corporate VPN or direct.`;
+  }
+  // netguard 外部网络接管冲突动态消息
+  if ((m = /^公司 VPN（(.+?)）正在接管全部流量，请先断开它$/.exec(s))) {
+    return `Corporate VPN (${trBackendText(m[1], locale)}) is taking over all traffic. Please disconnect it first.`;
+  }
+  if ((m = /^(.+?)（(.+?)）正在接管系统代理，请先关闭$/.exec(s))) {
+    return `${trBackendText(m[1], locale)} (${m[2]}) is taking over the system proxy. Please close it first.`;
+  }
+  if ((m = /^(.+?)\s+正在接管网络，请先关闭$/.exec(s))) {
+    return `${trBackendText(m[1], locale)} is taking over the network. Please close it first.`;
+  }
+  if ((m = /^(Edge|Chrome) 浏览器语言受公司策略管控（(.+?)），对齐时将跳过$/.exec(s))) {
+    return `${m[1]} browser language is managed by corporate policy (${m[2]}) and will be skipped during alignment.`;
+  }
+  if ((m = /^(Edge|Chrome) 浏览器受公司策略管控（(.+?)），已跳过网页首选语言修改$/.exec(s))) {
+    return `${m[1]} is managed by corporate policy (${m[2]}); skipped browser language change.`;
+  }
+  if ((m = /^(Edge|Chrome) 浏览器受公司策略管控（(.+?)），已跳过语言还原$/.exec(s))) {
+    return `${m[1]} is managed by corporate policy (${m[2]}); skipped browser language restore.`;
+  }
+  if ((m = /^(Edge|Chrome) 正在运行，请先完全关闭后再对齐或还原，否则浏览器退出时会覆盖网页语言修改$/.exec(s))) {
+    return `${m[1]} is currently running. Please close it completely before aligning or restoring, otherwise it will overwrite language changes on exit.`;
+  }
+  if ((m = /^(Edge|Chrome) 正在运行，已跳过网页首选语言修改（运行中修改会在退出时被覆盖）；请完全关闭 (Edge|Chrome) 后重新对齐$/.exec(s))) {
+    return `${m[1]} is currently running; skipped updating its preferred web languages (changes are overwritten on exit). Close ${m[1]} completely and align again.`;
+  }
+  if ((m = /^(Edge|Chrome) 正在运行，无法安全还原其网页首选语言，请完全关闭 (Edge|Chrome) 后重试还原$/.exec(s))) {
+    return `${m[1]} is currently running and cannot safely restore its web languages. Close ${m[1]} completely and retry restore.`;
+  }
+  if ((m = /^(.+?)（已自动回滚修改）$/.exec(s))) {
+    return `${trBackendText(m[1], locale)} (changes were rolled back automatically)`;
+  }
+  if ((m = /^(.+?)；部分回滚失败（(.+?)），已保留原始快照，请点击「还原」恢复原始设置$/.exec(s))) {
+    return `${trBackendText(m[1], locale)}; partial rollback failed (${m[2]}). Original snapshot was kept — click "Restore" to recover.`;
+  }
+  if ((m = /^部分还原失败（(.+?)），已保留原始快照以便重试$/.exec(s))) {
+    return `Partial restore failed (${m[1]}). Original snapshot was kept so you can retry.`;
+  }
+  if ((m = /^已恢复系统设置，但清理快照文件失败：(.+)$/.exec(s))) {
+    return `System settings were restored, but removing the snapshot file failed: ${m[1]}`;
+  }
+  if ((m = /^无法读取当前系统时区：(.+)$/.exec(s))) {
+    return `Unable to read current system timezone: ${m[1]}`;
+  }
+  if ((m = /^无法读取当前区域格式：(.+)$/.exec(s))) {
+    return `Unable to read current regional format: ${m[1]}`;
+  }
+  if ((m = /^读取当前系统时区失败：(.+)$/.exec(s))) {
+    return `Failed to read current system timezone: ${m[1]}`;
+  }
+  if ((m = /^读取自动设置时区状态失败：(.+)$/.exec(s))) {
+    return `Failed to read automatic timezone state: ${m[1]}`;
+  }
+  if ((m = /^读取当前系统区域格式失败：(.+)$/.exec(s))) {
+    return `Failed to read current system regional format: ${m[1]}`;
+  }
+  if ((m = /^关闭自动设置时区失败：(.+)$/.exec(s))) {
+    return `Failed to disable automatic timezone: ${m[1]}`;
+  }
+  if ((m = /^设置系统时区失败：(.+)$/.exec(s))) {
+    return `Failed to set system timezone: ${m[1]}`;
+  }
+  if ((m = /^设置区域格式失败：(.+)$/.exec(s))) {
+    return `Failed to set regional format: ${m[1]}`;
+  }
+  if ((m = /^修改 (Edge|Chrome) 浏览器网页首选语言失败：(.+)$/.exec(s))) {
+    return `Failed to update ${m[1]} preferred web language: ${m[2]}`;
+  }
+  if ((m = /^还原系统时区失败：(.+)$/.exec(s))) {
+    return `Failed to restore system timezone: ${m[1]}`;
+  }
+  if ((m = /^还原自动设置时区状态失败：(.+)$/.exec(s))) {
+    return `Failed to restore automatic timezone state: ${m[1]}`;
+  }
+  if ((m = /^还原区域格式失败：(.+)$/.exec(s))) {
+    return `Failed to restore regional format: ${m[1]}`;
+  }
+  if ((m = /^还原 (Edge|Chrome) 浏览器语言失败：(.+)$/.exec(s))) {
+    return `Failed to restore ${m[1]} browser language: ${m[2]}`;
   }
   return text;
 }

@@ -65,6 +65,18 @@ pub enum Request {
         #[serde(default)]
         lines: usize,
     },
+    /// Configure Windows NRPT DNS blocking for AI Guard domains while disconnected.
+    SetAiDnsBlock {
+        #[serde(default)]
+        domains: Vec<String>,
+    },
+    /// Remove all AI Guard NRPT DNS block rules created by ofVPN.
+    ClearAiDnsBlock,
+    /// Configure Windows `tzautoupdate` service `Start` DWORD (`2`, `3`, or `4` only)
+    /// for AI Guard timezone alignment / restoration.
+    SetAutoTimezone {
+        start: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -631,6 +643,14 @@ mod tests {
             read_message::<Request>(&mut &b"{\"op\":\"logs\"}\n"[..]).unwrap().unwrap(),
             Request::Logs { lines: 0 }
         );
+        let set_block = Request::SetAiDnsBlock { domains: vec!["gemini.google.com".into(), "chatgpt.com".into()] };
+        let b = encode(&set_block).unwrap();
+        assert!(std::str::from_utf8(&b).unwrap().starts_with(r#"{"op":"set_ai_dns_block""#));
+        assert_eq!(read_message::<Request>(&mut &b[..]).unwrap().unwrap(), set_block);
+        let clear_block = Request::ClearAiDnsBlock;
+        let b = encode(&clear_block).unwrap();
+        assert_eq!(std::str::from_utf8(&b).unwrap(), "{\"op\":\"clear_ai_dns_block\"}\n");
+        assert_eq!(read_message::<Request>(&mut &b[..]).unwrap().unwrap(), clear_block);
     }
 
     #[test]

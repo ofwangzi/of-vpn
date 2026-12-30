@@ -83,6 +83,15 @@ export const api: Api = {
   openFeedbackIssue: (category, summary) => invoke('open_feedback_issue', { category: category ?? null, summary: summary ?? null }),
   openReleasePage: () => invoke('open_release_page'),
   syncWindowTheme: mode => invoke('sync_window_theme', { mode }),
+  aiGuardStatus: () => invoke('ai_guard_status'),
+  aiGuardConfig: () => invoke('ai_guard_config'),
+  aiGuardSetConfig: config => invoke('ai_guard_set_config', { config }),
+  aiGuardCandidates: () => invoke('ai_guard_candidates'),
+  aiGuardRetry: () => invoke('ai_guard_retry'),
+  aiGuardConfirmIp: () => invoke('ai_guard_confirm_ip'),
+  aiGuardLocalePreview: () => invoke('ai_guard_locale_preview'),
+  aiGuardAlignLocale: () => invoke('ai_guard_align_locale'),
+  aiGuardRestoreLocale: () => invoke('ai_guard_restore_locale'),
   on(ev: string, cb: (x: never) => void) {
     // window-scoped listener: `visibility` is emitted to this window only; state/toast/traffic are broadcast
     let un: (() => void) | undefined;

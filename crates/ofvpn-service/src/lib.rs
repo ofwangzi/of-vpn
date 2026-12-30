@@ -10,11 +10,13 @@
 //! * [`acl`] — install-directory protection: Program Files only, hardened + verified ACLs.
 //! * [`logging`] — the service's log file (`core-data\service.log`); without it every `log::`
 //!   call in this crate went nowhere.
+//! * [`nrpt`] — Windows NRPT disconnected AI domain blocking and owned-prefix cleanup.
 
 pub mod acl;
 pub mod conns;
 pub mod fwplan;
 pub mod logging;
+pub mod nrpt;
 mod policy;
 pub mod proxy_cleanup;
 pub mod server;

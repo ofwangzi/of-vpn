@@ -1,0 +1,155 @@
+# Unsigned Windows NSIS test installer build.
+# Builds the complete Windows installer using the pinned official sing-box binary and
+# sha256-verified rule-sets, and uploads it ONLY as a GitHub Actions workflow artifact.
+# Never signs update manifests, never creates tags or GitHub Releases, and requires only
+# read-only repository permissions.
+name: Test Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/test-installer.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Versions agree
+        shell: bash
+        run: bash scripts/version.sh check
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-10-16
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch pinned assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            bindir="${RUNNER_TEMP}/bin"
+            mkdir -p "$bindir"
+            printf '%s\n' '#!/bin/sh' 'exec python "$@"' > "$bindir/python3"
+            chmod +x "$bindir/python3"
+            export PATH="$bindir:$PATH"
+          fi
+          command -v sha256sum
+          command -v curl
+          command -v python3
+          bash scripts/fetch-assets.sh windows
+          bash scripts/fetch-assets.sh rules
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build ofvpn-service
+        # NSIS starts this standalone binary before the UI on a fresh Windows
+        # install. Do not assume the VC++ Redistributable is installed.
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
+
+      - name: Stage bundle resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="src-tauri/bundle-resources"
+          mkdir -p "$dest/rules"
+          cp -f bin/sing-box.exe "$dest/sing-box.exe"
+          cp -f target/x86_64-pc-windows-msvc/release/ofvpn-service.exe "$dest/ofvpn-service.exe"
+          cp -f assets/rules/*.srs "$dest/rules/"
+          test -s "$dest/sing-box.exe"
+          test -s "$dest/ofvpn-service.exe"
+          test -s "$dest/rules/geosite-cn.srs"
+          test -s "$dest/rules/geoip-cn.srs"
+          test -s "$dest/rules/geosite-category-ads-all.srs"
+          test -s "$dest/rules/geosite-netflix.srs"
+          test -s "$dest/rules/geosite-youtube.srs"
+          test -s "$dest/rules/geosite-disney.srs"
+          test -s "$dest/rules/geosite-openai.srs"
+          test -s "$dest/rules/geosite-anthropic.srs"
+          test -s "$dest/rules/geosite-google-gemini.srs"
+          test -s "$dest/rules/geosite-telegram.srs"
+          test -s "$dest/rules/geosite-apple.srs"
+          test -s "$dest/rules/geosite-microsoft.srs"
+          test -s "$dest/rules/geosite-category-games.srs"
+          want=$(awk '$1=="sing-box.exe" {print $3}' scripts/assets.lock | tr -d '[:space:]')
+          got=$(sha256sum "$dest/sing-box.exe" | awk 'NR==1 { gsub(/\\/, "", $1); print $1 }' | tr -d '[:space:]')
+          want="${want,,}"
+          got="${got,,}"
+          if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ || "$got" != "$want" ]]; then
+            echo "SHA256 MISMATCH sing-box.exe before bundle" >&2
+            echo "expected $want" >&2
+            echo "actual   $got" >&2
+            exit 1
+          fi
+
+      - name: Verify staged service runtime dependencies
+        shell: pwsh
+        run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+
+      - name: Build Tauri app
+        shell: bash
+        run: |
+          set -euo pipefail
+          node ui/node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc
+
+      - name: Collect test installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="target/x86_64-pc-windows-msvc/release/bundle"
+          mkdir -p dist
+          find "$bundle" -type f -name '*-setup.exe' -print
+          find "$bundle" -type f -name '*-setup.exe' -exec cp -f {} dist/ \;
+          compgen -G 'dist/*-setup.exe' >/dev/null || { echo "no NSIS installer (*-setup.exe) produced" >&2; exit 1; }
+          python - << 'PY'
+          import hashlib, pathlib, sys
+          dist = pathlib.Path("dist")
+          installers = sorted(
+              (p for p in dist.iterdir() if p.is_file() and p.name.lower().endswith("-setup.exe")),
+              key=lambda p: p.name.lower(),
+          )
+          if len(installers) != 1:
+              sys.exit(f"expected exactly one NSIS installer in dist, found {len(installers)}")
+          for inst in installers:
+              size = inst.stat().st_size
+              if size < 15 * 1024 * 1024:
+                  sys.exit(f"{inst.name} is suspiciously small ({size} bytes): bundle resources missing?")
+              print(f"installer  {inst.name}  {size}")
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in installers]
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", newline="\n")
+          print((dist / "SHA256SUMS.txt").read_text())
+          PY
+
+      - name: Upload test installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ofvpn-windows-x64-test-installer
+          path: |
+            dist/*-setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

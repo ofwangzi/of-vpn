@@ -514,7 +514,7 @@ pub(super) struct Assigned {
 /// 已分配过的端口原样复用：热重载时旧内核还占着它，换端口会让已经启动的浏览器全部断链。
 pub(super) fn assign(settings: &Settings, taken: &[u16]) -> Result<Option<Assigned>, String> {
     let enabled: Vec<&Cage> = settings.cages.iter().filter(|c| c.enabled).collect();
-    if enabled.is_empty() {
+    if enabled.is_empty() && !settings.ai_guard.enabled {
         return Ok(None);
     }
     let mut used: HashSet<u16> = taken.iter().copied().collect();
@@ -571,7 +571,7 @@ fn run(me: &Ctl, gen: u64, clash: Arc<ClashClient>) {
             if g.gen != gen || !matches!(g.conn.as_str(), "on" | "down") {
                 return;
             }
-            (g.settings.cages.clone(), g.settings.cage_probe_port)
+            (g.settings.cages.clone(), g.applied_probe_port.or(g.settings.cage_probe_port))
         };
         let Some(probe_port) = probe_port else { continue };
         for cage in cages.iter().filter(|c| c.enabled) {
@@ -607,12 +607,16 @@ fn check_one(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, probe_port: u
     let Some(egress) = (egress.len() == 1).then(|| egress[0].clone()) else {
         return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_NO_EGRESS, None, None));
     };
-    if let Err(e) = clash.select(cage::TAG_PROBE, &egress) {
-        log::warn!("cage {}: probe selector not selectable: {e}", cage.id);
-        return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_PROBE_UNAVAILABLE, None, None));
-    }
-    // 探活要花几秒：期间用户可能停用了笼、换了出口或点了重新钉定，那这一轮的结论就作废。
-    let Some(ip) = probe_ip(probe_port) else {
+    let ip_opt = {
+        let _probe_guard = me.cage_probe_ops.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = clash.select(cage::TAG_PROBE, &egress) {
+            log::warn!("cage {}: probe selector not selectable: {e}", cage.id);
+            return record(me, gen, &cage.id, runtime(STATE_UNAVAILABLE, REASON_PROBE_UNAVAILABLE, None, None));
+        }
+        // 探活要花几秒：期间用户可能停用了笼、换了出口或点了重新钉定，那这一轮的结论就作废。
+        probe_ip(probe_port)
+    };
+    let Some(ip) = ip_opt else {
         if let Some(cage) = current(me, gen, cage) {
             trip(me, gen, clash, &cage, &egress, None, REASON_UNREACHABLE);
         }
@@ -663,27 +667,41 @@ fn open(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, egress: &str, ip: 
 }
 
 fn trip(me: &Ctl, gen: u64, clash: &ClashClient, cage: &Cage, egress: &str, ip: Option<String>, reason: &str) {
-    seal(clash, &cage.id);
+    seal(me, clash, &cage.id);
     record(me, gen, &cage.id, runtime(STATE_TRIPPED, reason, ip, Some(egress.to_owned())));
 }
 
+/// 通过 Clash API 选择性切断满足条件的存量连接（绝不调用 `close_all()` 误伤其他正常隧道流量）。
+pub(super) fn close_connections_where(
+    backend: &dyn super::CoreBackend,
+    clash: &ClashClient,
+    pred: impl Fn(&Connection) -> bool,
+) -> usize {
+    let Ok(connections) = backend.list_connections(clash) else {
+        return 0;
+    };
+    let mut closed = 0;
+    for c in connections.iter().filter(|c| pred(c)) {
+        if backend.close_connection(clash, &c.id).is_ok() {
+            closed += 1;
+        }
+    }
+    closed
+}
+
 /// 把一个笼切回 `cage-block` 并切断它自己的存量连接。
-fn seal(clash: &ClashClient, id: &str) {
+fn seal(me: &Ctl, clash: &ClashClient, id: &str) {
     let out_tag = cage::outbound_tag(id);
     if let Err(e) = clash.select(&out_tag, cage::TAG_BLOCK) {
         log::warn!("cage {id}: could not close: {e}");
     }
     // 只切断这个笼自己的连接；`close_all()` 会连用户正常隧道里的连接一起打断。
-    if let Ok(connections) = clash.connections() {
-        for c in connections.iter().filter(|c| c.chains.iter().any(|t| t == &out_tag)) {
-            let _ = clash.close_connection(&c.id);
-        }
-    }
+    close_connections_where(&*me.backend, clash, |c| c.chains.iter().any(|t| t == &out_tag));
 }
 
 /// 用户改了出口或清掉钉定值：不等下一轮探活，立刻把这个笼封死并回到「等待探活」。
 pub(super) fn reseal(me: &Ctl, clash: &ClashClient, id: &str) {
-    seal(clash, id);
+    seal(me, clash, id);
     let gen = me.lock().gen;
     record(me, gen, id, runtime(STATE_BLOCKED, REASON_NONE, None, None));
 }
@@ -737,7 +755,7 @@ fn record(me: &Ctl, gen: u64, id: &str, next: CageRuntime) {
 }
 
 /// 通过探活入口（`cage-probe-in`，与笼完全隔离）取当前出口 IP。
-fn probe_ip(port: u16) -> Option<String> {
+pub(super) fn probe_ip(port: u16) -> Option<String> {
     use std::io::Read;
     let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).ok()?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(8)).redirects(0).proxy(proxy).build();

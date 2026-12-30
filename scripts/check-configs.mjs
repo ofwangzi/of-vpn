@@ -54,6 +54,7 @@ export function validateConfigs(root, cargo, core) {
     for (const [pkg, filter] of [
       ['ofvpn-client', 'full_client_configs_validate'],
       ['ofvpn-client', 'explicitly_allowed_manual_only_source_connects_without_auto'],
+      ['ofvpn-client', 'ai_guard_generated_configs_validate_and_dump_for_sing_box_check'],
       ['ofvpn-core', 'ipv6_rejection_is_independent_of_subscription_node_names'],
       ['ofvpn-core', 'cage_starts_blocked_and_owns_its_traffic_end_to_end'],
     ]) {

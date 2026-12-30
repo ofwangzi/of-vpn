@@ -1,6 +1,6 @@
 import type { ManualNode } from './backend';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { api, demo, type AppState, type ClipOffer, type DetectedCorpVpn, type DnsSettings, type IspSettings, type LanguageMode, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
+import { api, demo, type AiGuardConfig, type AiGuardStatus, type AiLineCandidate, type AppState, type ClipOffer, type DetectedCorpVpn, type DnsSettings, type IspSettings, type LanguageMode, type LocalePreview, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC, proxyOnlyWarning } from './screens/trafficModel';
 import { AUTO_ID, userMsg } from './copy';
 import { GROUPS, type ExtNode, type Node, type Source } from './data';
@@ -84,6 +84,26 @@ function toSource(s: UiSource, locale: Locale): Source {
 const DEFAULT_ROUTING: Routing = { cnDirect: true, rules: [] };
 const EMPTY_NODE: Node = { id: '', name: '', city: '—', proto: '', group: '—', ms: null, exit: '—', geo: [0, 0] };
 const EMPTY_CORP_VPNS: DetectedCorpVpn[] = [];
+const DEFAULT_AI_GUARD_STATUS: AiGuardStatus = {
+  state: 'off',
+  enabled: false,
+  pinned_node_id: null,
+  pinned_node_name: null,
+  pinned_line_type: 'unknown',
+  pinned_egress_ip: null,
+  observed_egress_ip: null,
+  enabled_services: [],
+  block_telemetry: true,
+  reason: null,
+  corp_vpn_conflict: null,
+};
+const DEFAULT_AI_GUARD_CONFIG: AiGuardConfig = {
+  enabled: false,
+  pinned_node_id: null,
+  pinned_egress_ip: null,
+  block_telemetry: true,
+  services: { gemini: true, chat_gpt: true, claude: false, cursor: false, grok: false },
+};
 
 function useStore() {
   const [st, setSt] = useState<AppState | null>(null);
@@ -177,6 +197,74 @@ function useStore() {
     try { await p; return true; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return false; }
   }, []);
 
+  // ── AI 防泄露 (AI Guard) ──
+  const [aiGuardStatusOverride, setAiGuardStatusOverride] = useState<AiGuardStatus | null>(null);
+  const [aiGuardConfigState, setAiGuardConfigState] = useState<AiGuardConfig | null>(null);
+  const [aiGuardCandidates, setAiGuardCandidates] = useState<AiLineCandidate[]>([]);
+  const [aiGuardLocale, setAiGuardLocale] = useState<LocalePreview | null>(null);
+  const aiGuardSeqRef = useRef(0);
+  const refreshAiGuardStatus = useCallback(async () => {
+    const seq = ++aiGuardSeqRef.current;
+    try {
+      const next = await api.aiGuardStatus();
+      if (aiGuardSeqRef.current === seq) setAiGuardStatusOverride(next);
+      return next;
+    } catch { return undefined; }
+  }, []);
+  const refreshAiGuardConfig = useCallback(async () => {
+    try {
+      const next = await api.aiGuardConfig();
+      setAiGuardConfigState(next);
+      return next;
+    } catch { return undefined; }
+  }, []);
+  const loadAiGuardCandidates = useCallback(async () => {
+    try {
+      const list = await api.aiGuardCandidates();
+      setAiGuardCandidates(list);
+      return list;
+    } catch { return []; }
+  }, []);
+  const loadAiGuardLocalePreview = useCallback(async () => {
+    try {
+      const pv = await api.aiGuardLocalePreview();
+      setAiGuardLocale(pv);
+      return pv;
+    } catch { return undefined; }
+  }, []);
+  const setAiGuardConfig = useCallback(async (next: AiGuardConfig) => {
+    const res = await call(api.aiGuardSetConfig(next), trBase('aiGuard.err.setConfig'));
+    if (res) {
+      setAiGuardStatusOverride(res);
+      void refreshAiGuardConfig();
+      void loadAiGuardLocalePreview();
+    }
+    return res;
+  }, [call, refreshAiGuardConfig, loadAiGuardLocalePreview]);
+  const retryAiGuard = useCallback(async () => {
+    const res = await call(api.aiGuardRetry(), trBase('aiGuard.err.retry'));
+    if (res) setAiGuardStatusOverride(res);
+    return res;
+  }, [call]);
+  const confirmAiGuardIp = useCallback(async () => {
+    const res = await call(api.aiGuardConfirmIp(), trBase('aiGuard.err.confirmIp'));
+    if (res) {
+      setAiGuardStatusOverride(res);
+      void refreshAiGuardConfig();
+    }
+    return res;
+  }, [call, refreshAiGuardConfig]);
+  const alignAiGuardLocale = useCallback(async () => {
+    const res = await call(api.aiGuardAlignLocale(), trBase('aiGuard.err.alignLocale'));
+    if (res) void loadAiGuardLocalePreview();
+    return res;
+  }, [call, loadAiGuardLocalePreview]);
+  const restoreAiGuardLocale = useCallback(async () => {
+    const res = await call(api.aiGuardRestoreLocale(), trBase('aiGuard.err.restoreLocale'));
+    if (res) void loadAiGuardLocalePreview();
+    return res;
+  }, [call, loadAiGuardLocalePreview]);
+
   // ── backend subscription ──
   useEffect(() => {
     let alive = true;
@@ -186,6 +274,8 @@ function useStore() {
         if (!alive) return;
         gotPush = true;
         setSt(s);
+        if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
+        if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
         // 仅在后端状态已追平乐观设置时清理 override，避免测速进度等无关推送把外观瞬间回弹
         setThemeOverride(cur => (cur === null || s.settings.theme === cur ? null : cur));
         setScheduleOverride(cur => (cur === null || JSON.stringify(s.settings.themeSchedule) === JSON.stringify(cur) ? null : cur));
@@ -198,11 +288,19 @@ function useStore() {
         }
       }),
       api.on('toast', x => { if (alive) toast(trToast(x)); }),
+      api.on('ai-guard-alert', () => {
+        if (!alive || view === 'tray') return;
+        void refreshAiGuardStatus();
+      }),
       api.on('visibility', v => { if (alive) setVisible(v); }),
     ];
     api.getState().then(s => {
       if (!alive) return;
-      if (!gotPush) setSt(s);
+      if (!gotPush) {
+        setSt(s);
+        if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
+        if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
+      }
       if (!q.get('lang') && s.settings.language) {
         setLangOverride(cur => (cur === null || s.settings.language === cur ? null : cur));
         try { localStorage.setItem('ofvpn.language', s.settings.language); } catch { /* private mode */ }
@@ -215,7 +313,7 @@ function useStore() {
     const vis = () => setVisible(!document.hidden);
     document.addEventListener('visibilitychange', vis);
     return () => { alive = false; offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
-  }, [toast]);
+  }, [toast, view, refreshAiGuardStatus]);
 
   const prevModeRef = useRef<Mode | null>(null);
   const vtSeqRef = useRef(0);
@@ -285,6 +383,14 @@ function useStore() {
 
   const conn: Conn = st?.conn ?? 'off';
   const since = st?.since ?? null;
+  const pendingReload = st?.pendingReload ?? false;
+
+  // Refresh AI Guard status & config on connect / disconnect / reload transitions (main window only).
+  useEffect(() => {
+    if (view === 'tray' || !ready) return;
+    void refreshAiGuardStatus();
+    void refreshAiGuardConfig();
+  }, [view, ready, conn, pendingReload, refreshAiGuardStatus, refreshAiGuardConfig]);
 
   // ── clipboard prompt: one read per window focus (in the backend); prompt only, never auto-import ──
   const [clip, setClipRaw] = useState<ClipOffer | null>(null);
@@ -649,8 +755,13 @@ function useStore() {
     routing: st?.settings.routing ?? DEFAULT_ROUTING, saveRouting,
     traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, saveTraffic, dns: st?.settings.dns ?? DEFAULT_DNS, saveDns,
     appliedMode: st?.appliedMode ?? null, proxyDrift: st?.proxyDrift ?? false, serviceRepair: st?.serviceRepair ?? 'idle', repairService, restoreSystemProxy,
-    pendingReload: st?.pendingReload ?? false, applyPendingReload,
+    pendingReload, applyPendingReload,
     conflict: st?.conflict ?? null, corpVpns: st?.corpVpns ?? EMPTY_CORP_VPNS,
+    aiGuardStatus: aiGuardStatusOverride ?? st?.aiGuard ?? DEFAULT_AI_GUARD_STATUS,
+    aiGuardConfig: aiGuardConfigState ?? st?.settings.aiGuard ?? DEFAULT_AI_GUARD_CONFIG,
+    aiGuardCandidates, aiGuardLocale,
+    refreshAiGuardStatus, refreshAiGuardConfig, loadAiGuardCandidates, loadAiGuardLocalePreview,
+    setAiGuardConfig, retryAiGuard, confirmAiGuardIp, alignAiGuardLocale, restoreAiGuardLocale,
     isp: st?.isp.enabled ?? false, setIsp, ispCfg: st?.isp ?? null, ispHasPassword: st?.ispHasPassword ?? false, saveIsp, ispFail,
     toasts, toast, dropToast, visible,
     sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource, selectGroupMember, resumeGroupAuto, confirmGroupSwitch,

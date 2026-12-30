@@ -979,7 +979,7 @@ fn fallback_api_error_stops_the_round_and_keeps_previous_results() {
     let n = ctl.state().nodes.into_iter().find(|n| n.id == "One").unwrap();
     assert_eq!(n.ms, Some(99), "API failure must keep the previous reading");
     assert!(!n.delay_test_failed);
-    assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
+    wait_for("fallback API failure toast", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速已停止"));
 }
 
 #[test]

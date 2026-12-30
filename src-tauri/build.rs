@@ -71,6 +71,15 @@ const COMMANDS: &[&str] = &[
     "sync_window_theme",
     "repair_service",
     "restore_system_proxy",
+    "ai_guard_status",
+    "ai_guard_config",
+    "ai_guard_set_config",
+    "ai_guard_candidates",
+    "ai_guard_retry",
+    "ai_guard_confirm_ip",
+    "ai_guard_locale_preview",
+    "ai_guard_align_locale",
+    "ai_guard_restore_locale",
 ];
 
 fn main() {

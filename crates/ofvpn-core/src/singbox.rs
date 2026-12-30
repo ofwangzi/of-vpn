@@ -20,6 +20,8 @@
 //!   final → `proxy` (or `isp-exit`) — never `direct`.
 //! * experimental: clash_api on 127.0.0.1 with a random secret; cache_file storing fakeip.
 
+pub use crate::aiguard::AiGuardRouting;
+use crate::aiguard;
 use crate::cage;
 use crate::error::{Error, Result};
 use crate::netguard::{self, CorpVpnManualOverrides, DetectedCorpVpn};
@@ -61,6 +63,10 @@ pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
 /// Preset-IP DoH used only to resolve a custom remote provider's hostname, inside the tunnel.
 pub const DNS_REMOTE_BOOT: &str = "dns-remote-boot";
+/// Dedicated DoH server for protected AI domains, detoured exclusively through the pinned AI outbound.
+pub const DNS_AI: &str = "dns-ai";
+/// Bootstrap DoH for a custom hostname `DNS_AI`, also detoured exclusively through the pinned AI outbound.
+const DNS_AI_BOOT: &str = "dns-ai-boot";
 pub const DNS_FAKEIP: &str = "dns-fakeip";
 /// Warning text (after "node 'x': skipped: ") for a node whose server name has no pin.
 pub const UNPINNED: &str = "server name not resolved through foreign encrypted DNS";
@@ -188,6 +194,10 @@ pub struct GenOptions {
     pub corp_vpns: Vec<DetectedCorpVpn>,
     /// 用户手动补充的企业 VPN 绕过覆盖项（额外直连网段与内网域名）。
     pub corp_vpn_manual: CorpVpnManualOverrides,
+    /// AI 防泄露（AI Guard）固定出口与遥测阻断路由指令。
+    pub ai_guard: Option<AiGuardRouting>,
+    /// AI 防泄露用于经 `cage-probe` 实测出口 IPv4 的目标出站（即使在 Checking/fail-closed 阶段也可由本客户端探活）。
+    pub ai_guard_probe_tag: Option<String>,
 }
 
 impl GenOptions {
@@ -229,6 +239,8 @@ impl GenOptions {
             dns_hijack: true,
             corp_vpns: Vec::new(),
             corp_vpn_manual: CorpVpnManualOverrides::default(),
+            ai_guard: None,
+            ai_guard_probe_tag: None,
         }
     }
 }
@@ -502,18 +514,35 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         final_out = TAG_ISP;
     }
 
-    // Strict exit cages (see crate::cage). Every cage is a loopback proxy whose whole port
-    // traffic can only leave through one pinned egress, and it is generated *blocked*: the
-    // client measures the real egress IP through the probe inbound before it opens the cage.
+    // Strict exit cages (see crate::cage) and AI Guard egress IPv4 probe. Every cage is a
+    // loopback proxy whose whole port traffic can only leave through one pinned egress, and it is
+    // generated *blocked*: the client measures the real egress IP through the probe inbound before
+    // it opens the cage. When AI Guard is enabled with a probe port, we also provision the
+    // WFP-guarded `cage-probe-in` / `cage-probe` selector including the pinned AI outbound so
+    // `ofvpn.exe` can measure the pinned line's live IPv4 egress even when the main line differs
+    // or AI Guard is still in `Checking`.
     let enabled_cages: Vec<&cage::CageInstance> = opts.cages.iter().filter(|c| c.cage.enabled).collect();
+    let ai_probe_egress = opts
+        .ai_guard_probe_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tag| {
+            if tags.iter().any(|t| t == tag) || (isp.is_some() && tag == TAG_ISP) {
+                Some(tag.to_string())
+            } else {
+                None
+            }
+        });
+    let provision_probe = !enabled_cages.is_empty() || (opts.ai_guard.is_some() && opts.cage_probe_port.is_some());
     let mut cage_rules = Vec::new();
     let mut cage_inbounds = Vec::new();
-    if !enabled_cages.is_empty() {
+    if provision_probe {
         let probe_port = opts
             .cage_probe_port
             .ok_or_else(|| Error::Invalid("cage probe port is required while a cage is enabled".into()))?;
-        outbounds.push(json!({ "type": "block", "tag": cage::TAG_BLOCK }));
         let mut probe_members: Vec<Value> = Vec::new();
+        let mut need_block_outbound = !enabled_cages.is_empty();
         for inst in &enabled_cages {
             let in_tag = cage::inbound_tag(&inst.cage.id);
             let out_tag = cage::outbound_tag(&inst.cage.id);
@@ -545,8 +574,17 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
             cage_rules.push(json!({ "inbound": [in_tag], "protocol": "dns", "outbound": out_tag }));
             cage_rules.push(json!({ "inbound": [in_tag], "outbound": out_tag }));
         }
+        if let Some(tag) = &ai_probe_egress {
+            if !probe_members.iter().any(|m| m.as_str() == Some(tag.as_str())) {
+                probe_members.push(Value::from(tag.as_str()));
+            }
+        }
         if probe_members.is_empty() {
+            need_block_outbound = true;
             probe_members.push(Value::from(cage::TAG_BLOCK));
+        }
+        if need_block_outbound {
+            outbounds.push(json!({ "type": "block", "tag": cage::TAG_BLOCK }));
         }
         let probe_default = probe_members[0].clone();
         outbounds.push(json!({
@@ -561,7 +599,10 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
 
     let rules_dir = std::path::Path::new(&opts.rules_dir);
     let rule_path = |f: &str| rules_dir.join(f).to_string_lossy().into_owned();
-    let dns_rule = if opts.dns_hijack {
+    if opts.ai_guard.is_some() && !opts.dns_hijack {
+        warnings.push("ai_guard: forcing DNS interception (hijack-dns) to enforce AI DNS and ECH protection".into());
+    }
+    let dns_rule = if opts.dns_hijack || opts.ai_guard.is_some() {
         json!({ "protocol": "dns", "action": "hijack-dns" })
     } else {
         // Not answered locally, but never direct either (a LAN resolver would forward to the ISP).
@@ -581,12 +622,16 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         .collect();
     let (corp_dns_servers, corp_dns_rules) = collect_corp_dns(opts);
     let primary_outbound = final_out;
+    let (ai_guard_route_rules, ai_guard_dns_rules, ai_guard_dns_servers) =
+        build_ai_guard_rules(opts.ai_guard.as_ref(), &tags, isp.is_some(), opts.fakeip, &opts.remote_dns, &mut warnings);
 
     // Cage rules come right after `sniff` and before everything else: a cage must not be
     // reachable by the DNS hijack rule, by private→direct, by user rules or by the CN split.
     let mut route_rules = vec![json!({ "action": "sniff" })];
     route_rules.extend(cage_rules);
     route_rules.push(dns_rule);
+    // AI 防泄露规则紧跟在 hijack-dns 之后、所有企业 VPN 分流/直连/用户规则之前，保证最高优先级。
+    route_rules.extend(ai_guard_route_rules);
     if let Some(split) = &split {
         route_rules.push(split.raw_dns_block());
     } else {
@@ -646,6 +691,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         // instead of waiting on a v6 path that is switched off.
         dns_rules.push(json!({ "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR" }));
     }
+    dns_rules.extend(ai_guard_dns_rules);
     let user_dns = rules::dns_rules_with_real_ip(&routing.rules, DNS_CN, fakeip_server, DNS_REMOTE, real_ip.as_ref());
     if let Some((split, split_dns)) = split.as_ref().zip(split_dns) {
         dns_rules.extend(split.scoped_dns_rules(&routing));
@@ -729,6 +775,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         dns_servers.push(json!({ "type": "https", "tag": DNS_REMOTE_BOOT, "server": "1.1.1.1", "detour": TAG_PROXY }));
     }
     dns_servers.push(remote);
+    dns_servers.extend(ai_guard_dns_servers);
     // Direct by design, only for domains the CN split rule matches (they go direct anyway).
     // A custom CN provider's hostname resolves through the tunnel, never through itself.
     let mut cn = json!({ "type": "https", "tag": DNS_CN });
@@ -770,6 +817,127 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         config["endpoints"] = json!(endpoints);
     }
     Ok(Generated { config, node_tags: tags, group_members, warnings })
+}
+
+fn normalize_ai_guard_domains(raw: &[String]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for item in raw {
+        if let Some(norm) = aiguard::normalize_domain(item) {
+            set.insert(norm);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// 生成 AI 防泄露（AI Guard）的最高优先级路由规则、专用固定出站 DoH 与仅 IPv4 DNS 规则。
+///
+/// * 仅当 `pinned_outbound_tag` 明确指向本次配置中存在的具体单节点或 `isp-exit` 时放行；
+///   其余情况（`None`、节点缺失、或指向 `auto`/`proxy`/`direct`/策略组等非固定出站）一律 fail-closed 拒绝。
+/// * 遥测屏蔽规则排在受保护放行规则之前。
+/// * 放行态下：
+///   - 生成专用 DoH 服务器 `dns-ai`（以及需要域名引导时的 `dns-ai-boot`），严格通过固定出站 `detour`，
+///     绝不借道主 `proxy` 解析受保护 AI 域名；
+///   - 在 `dns.rules` 中对 `AAAA` / `HTTPS` / `SVCB` 返回空 `NOERROR`，防止 IPv6 解析与 TLS ECH 绕过 `domain_suffix`；
+///   - 在 `route.rules` 中使用 `action: "resolve"` + `server: "dns-ai"` + `strategy: "ipv4_only"`（不使用 sing-box 1.14
+///     已废弃的 `dns.rules[].strategy`），在拨号前解析为 IPv4（兼顾远程代理防 IPv6 出站与 WireGuard 端点兼容），
+///     紧跟 `ip_cidr: ["::/0"]` 拒绝规则与固定出站路由。
+fn build_ai_guard_rules(
+    ai_guard: Option<&AiGuardRouting>,
+    node_tags: &[String],
+    has_isp_exit: bool,
+    fakeip: bool,
+    remote_dns: &str,
+    warnings: &mut Vec<String>,
+) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let Some(ag) = ai_guard else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    let protected = normalize_ai_guard_domains(&ag.protected_domains);
+    if protected.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let telemetry = normalize_ai_guard_domains(&ag.telemetry_domains);
+
+    let effective_pinned = match ag.pinned_outbound_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tag) if node_tags.iter().any(|t| t == tag) || (has_isp_exit && tag == TAG_ISP) => Some(tag.to_string()),
+        Some(tag) => {
+            warnings.push(format!(
+                "ai_guard: pinned outbound '{tag}' is not available, fail-closed: rejecting AI traffic"
+            ));
+            None
+        }
+        None => None,
+    };
+
+    let mut route_rules = Vec::new();
+    let mut dns_rules = Vec::new();
+    let mut dns_servers = Vec::new();
+
+    if !telemetry.is_empty() {
+        route_rules.push(json!({ "domain_suffix": telemetry, "action": "reject" }));
+        dns_rules.push(json!({ "domain_suffix": telemetry, "action": "predefined", "rcode": "NXDOMAIN" }));
+    }
+
+    match effective_pinned {
+        Some(tag) => {
+            let mut ai_dns = json!({ "type": "https", "tag": DNS_AI, "detour": tag });
+            if fill_doh_server(&mut ai_dns, remote_dns, Some(DNS_AI_BOOT)) {
+                dns_servers.push(json!({ "type": "https", "tag": DNS_AI_BOOT, "server": "1.1.1.1", "detour": tag }));
+            }
+            dns_servers.push(ai_dns);
+
+            // 在拨号前强制经固定出站专用 DNS 仅做 IPv4 解析（禁止远程代理或 WireGuard 落到 IPv6）。
+            route_rules.push(json!({
+                "domain_suffix": protected,
+                "action": "resolve",
+                "server": DNS_AI,
+                "strategy": "ipv4_only",
+            }));
+            // AI 流量严格拒绝 IPv6，且必须位于放行规则之前。
+            route_rules.push(json!({
+                "domain_suffix": protected,
+                "ip_cidr": ["::/0"],
+                "action": "reject",
+            }));
+            route_rules.push(json!({ "domain_suffix": protected, "outbound": tag }));
+
+            // 屏蔽 AAAA 以及 HTTPS/SVCB（防 TLS ECH 外层 SNI 绕过 domain_suffix 阻断规则与 ipv6hint 泄露）。
+            dns_rules.push(json!({
+                "domain_suffix": protected,
+                "query_type": ["AAAA", "HTTPS", "SVCB"],
+                "action": "predefined",
+                "rcode": "NOERROR",
+            }));
+            if fakeip {
+                dns_rules.push(json!({
+                    "domain_suffix": protected,
+                    "query_type": ["A"],
+                    "server": DNS_FAKEIP,
+                }));
+            }
+            dns_rules.push(json!({
+                "domain_suffix": protected,
+                "server": DNS_AI,
+            }));
+        }
+        None => {
+            // AI 流量严格拒绝 IPv6。
+            route_rules.push(json!({
+                "domain_suffix": protected,
+                "ip_cidr": ["::/0"],
+                "action": "reject",
+            }));
+            // Fail-closed：严禁回退至 auto / proxy / direct。
+            route_rules.push(json!({ "domain_suffix": protected, "action": "reject" }));
+            dns_rules.push(json!({
+                "domain_suffix": protected,
+                "action": "predefined",
+                "rcode": "NXDOMAIN",
+            }));
+        }
+    }
+
+    (route_rules, dns_rules, dns_servers)
 }
 
 fn real_ip_matcher(domains: &[String]) -> Option<Value> {
@@ -2279,5 +2447,347 @@ mod tests {
             .unwrap();
         let isp_cn = isp_routes.iter().position(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"])).unwrap();
         assert!(isp_stun < isp_ports && isp_ports < isp_range && isp_range < isp_cn);
+    }
+
+    #[test]
+    fn ai_guard_pinned_routing_enforces_ipv4_telemetry_block_and_highest_priority() {
+        let mut opts = options();
+        opts.ipv6 = true;
+        opts.fakeip = true;
+        opts.corp_vpns = vec![DetectedCorpVpn {
+            name: "GlobalProtect".into(),
+            interface: "Ethernet 2".into(),
+            subnets: vec!["10.50.0.0/16".into()],
+            dns_servers: vec!["10.50.0.53".into()],
+            dns_suffixes: vec!["corp.example".into()],
+            endpoint_ips: vec!["203.0.113.10".into()],
+        }];
+        opts.routing.rules = serde_json::from_value(json!([
+            {"id": "user-ai", "kind": "domainSuffix", "value": "gemini.google.com", "action": "direct"},
+            {"id": "user-other", "kind": "domainSuffix", "value": "example.com", "action": "proxy"}
+        ]))
+        .unwrap();
+        opts.ai_guard = Some(AiGuardRouting {
+            protected_domains: vec!["Gemini.Google.Com.".into(), "*.chatgpt.com".into(), "chatgpt.com".into()],
+            telemetry_domains: vec!["browser-intake-datadoghq.com".into(), "google-analytics.com".into()],
+            pinned_outbound_tag: Some("us-res-1".into()),
+        });
+
+        let generated = generate(&[node("us-res-1"), node("jp-dc-2")], &opts).unwrap();
+        assert!(generated.warnings.is_empty(), "{:?}", generated.warnings);
+        let cfg = generated.config;
+        assert_references(&cfg);
+        assert!(crate::killswitch::audit(&cfg).is_empty(), "{:?}", crate::killswitch::audit(&cfg));
+
+        let expected_protected = json!(["chatgpt.com", "gemini.google.com"]);
+        let expected_telemetry = json!(["browser-intake-datadoghq.com", "google-analytics.com"]);
+
+        let routes = cfg["route"]["rules"].as_array().unwrap();
+        let hijack_pos = routes.iter().position(|r| r["action"] == "hijack-dns").unwrap();
+        let tel_pos = routes
+            .iter()
+            .position(|r| r == &json!({ "domain_suffix": expected_telemetry, "action": "reject" }))
+            .unwrap();
+        let resolve_pos = routes
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": expected_protected,
+                    "action": "resolve",
+                    "server": DNS_AI,
+                    "strategy": "ipv4_only",
+                })
+            })
+            .unwrap();
+        let v6_reject_pos = routes
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": expected_protected,
+                    "ip_cidr": ["::/0"],
+                    "action": "reject",
+                })
+            })
+            .unwrap();
+        let allow_pos = routes
+            .iter()
+            .position(|r| r == &json!({ "domain_suffix": expected_protected, "outbound": "us-res-1" }))
+            .unwrap();
+        let priv_pos = routes.iter().position(|r| r["ip_is_private"] == true).unwrap();
+        let corp_pos = routes
+            .iter()
+            .position(|r| r["outbound"] == TAG_DIRECT && r.get("ip_cidr").is_some())
+            .unwrap();
+        let user_direct_pos = routes
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(["gemini.google.com"]) && r["outbound"] == TAG_DIRECT)
+            .unwrap();
+        let cn_pos = routes.iter().position(|r| r["rule_set"] == json!(["geosite-cn", "geoip-cn"])).unwrap();
+
+        // Highest priority: right after hijack-dns, BEFORE private/corp VPN/direct/user/CN rules
+        assert!(
+            hijack_pos < tel_pos
+                && tel_pos < resolve_pos
+                && resolve_pos < v6_reject_pos
+                && v6_reject_pos < allow_pos
+                && allow_pos < priv_pos
+                && priv_pos < corp_pos
+                && corp_pos < user_direct_pos
+                && user_direct_pos < cn_pos,
+            "unexpected route order: hijack={hijack_pos} tel={tel_pos} resolve={resolve_pos} v6={v6_reject_pos} allow={allow_pos} priv={priv_pos} corp={corp_pos} user={user_direct_pos} cn={cn_pos}"
+        );
+
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert!(
+            dns_servers.iter().any(|s| s["tag"] == DNS_AI && s["detour"] == "us-res-1"),
+            "dns-ai server must detour strictly via pinned outbound us-res-1: {dns_servers:?}"
+        );
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        // sing-box 1.14 rejects legacy `strategy` on dns.rules
+        assert!(
+            dns_rules.iter().all(|r| r.get("strategy").is_none()),
+            "dns.rules must not emit deprecated strategy field: {dns_rules:?}"
+        );
+        let ptr_pos = dns_rules.iter().position(|r| r["query_type"] == json!(["PTR"])).unwrap();
+        let dns_tel_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": expected_telemetry,
+                    "action": "predefined",
+                    "rcode": "NXDOMAIN",
+                })
+            })
+            .unwrap();
+        let dns_block_v6_ech_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": expected_protected,
+                    "query_type": ["AAAA", "HTTPS", "SVCB"],
+                    "action": "predefined",
+                    "rcode": "NOERROR",
+                })
+            })
+            .unwrap();
+        let dns_v4_fakeip_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": expected_protected,
+                    "query_type": ["A"],
+                    "server": DNS_FAKEIP,
+                })
+            })
+            .unwrap();
+        let dns_v4_ai_pos = dns_rules
+            .iter()
+            .position(|r| {
+                r == &json!({
+                    "domain_suffix": expected_protected,
+                    "server": DNS_AI,
+                })
+            })
+            .unwrap();
+        let corp_dns_pos = dns_rules.iter().position(|r| r["server"] == "dns-corp-0").unwrap();
+        let user_dns_pos = dns_rules
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(["gemini.google.com"]) && r["server"] == DNS_CN)
+            .unwrap();
+        assert!(
+            ptr_pos < dns_tel_pos
+                && dns_tel_pos < dns_block_v6_ech_pos
+                && dns_block_v6_ech_pos < dns_v4_fakeip_pos
+                && dns_v4_fakeip_pos < dns_v4_ai_pos
+                && dns_v4_ai_pos < corp_dns_pos
+                && corp_dns_pos < user_dns_pos
+        );
+
+        // With fakeip disabled, DNS rule routes directly to DNS_AI (detoured via pinned outbound) with no deprecated strategy.
+        opts.fakeip = false;
+        let cfg_nofake = generate(&[node("us-res-1"), node("jp-dc-2")], &opts).unwrap().config;
+        assert_references(&cfg_nofake);
+        assert!(crate::killswitch::audit(&cfg_nofake).is_empty());
+        let dns_nofake = cfg_nofake["dns"]["rules"].as_array().unwrap();
+        assert!(dns_nofake.iter().all(|r| r.get("strategy").is_none()));
+        assert!(dns_nofake.iter().any(|r| {
+            r == &json!({
+                "domain_suffix": expected_protected,
+                "server": DNS_AI,
+            })
+        }));
+        assert!(dns_nofake.iter().all(|r| r["server"] != DNS_FAKEIP));
+
+        // Custom hostname remote_dns must bootstrap dns-ai via dns-ai-boot detoured through pinned outbound.
+        opts.remote_dns = "https://dns.quad9.net/dns-query".into();
+        let cfg_custom_doh = generate(&[node("us-res-1"), node("jp-dc-2")], &opts).unwrap().config;
+        assert_references(&cfg_custom_doh);
+        assert!(crate::killswitch::audit(&cfg_custom_doh).is_empty());
+        let servers = cfg_custom_doh["dns"]["servers"].as_array().unwrap();
+        assert!(servers.iter().any(|s| s["tag"] == DNS_AI_BOOT && s["detour"] == "us-res-1"));
+        assert!(servers
+            .iter()
+            .any(|s| s["tag"] == DNS_AI && s["detour"] == "us-res-1" && s["domain_resolver"]["server"] == DNS_AI_BOOT));
+    }
+
+    #[test]
+    fn ai_guard_fails_closed_when_pinned_tag_missing_none_or_non_concrete() {
+        let protected = vec!["gemini.google.com".to_string(), "chatgpt.com".to_string()];
+        let expected_protected = json!(["chatgpt.com", "gemini.google.com"]);
+
+        for (pinned, expect_warning) in [
+            (None, false),
+            (Some("deleted-node".to_string()), true),
+            (Some(TAG_AUTO.to_string()), true),
+            (Some(TAG_PROXY.to_string()), true),
+            (Some(TAG_DIRECT.to_string()), true),
+        ] {
+            let mut opts = options();
+            opts.ai_guard = Some(AiGuardRouting {
+                protected_domains: protected.clone(),
+                telemetry_domains: vec!["google-analytics.com".into()],
+                pinned_outbound_tag: pinned.clone(),
+            });
+            let generated = generate(&[node("us-res-1")], &opts).unwrap();
+            assert_eq!(
+                generated.warnings.iter().any(|w| w.contains("ai_guard") && w.contains("fail-closed")),
+                expect_warning,
+                "pinned={pinned:?}, warnings={:?}",
+                generated.warnings
+            );
+            let cfg = generated.config;
+            assert_references(&cfg);
+            assert!(crate::killswitch::audit(&cfg).is_empty(), "{:?}", crate::killswitch::audit(&cfg));
+
+            let routes = cfg["route"]["rules"].as_array().unwrap();
+            let v6_reject = routes
+                .iter()
+                .position(|r| {
+                    r == &json!({
+                        "domain_suffix": expected_protected,
+                        "ip_cidr": ["::/0"],
+                        "action": "reject",
+                    })
+                })
+                .unwrap();
+            let block_all = routes
+                .iter()
+                .position(|r| r == &json!({ "domain_suffix": expected_protected, "action": "reject" }))
+                .unwrap();
+            assert!(v6_reject < block_all);
+            // Must NEVER route protected AI domains to auto, proxy, direct, or any node.
+            assert!(routes
+                .iter()
+                .all(|r| !(r["domain_suffix"] == expected_protected && r.get("outbound").is_some())));
+
+            let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+            assert!(dns_rules.contains(&json!({
+                "domain_suffix": expected_protected,
+                "action": "predefined",
+                "rcode": "NXDOMAIN",
+            })));
+        }
+    }
+
+    #[test]
+    fn ai_guard_precedes_interface_split_tunnel_and_passes_audit() {
+        let mut opts = options();
+        opts.split_tunnel = Some(SplitTunnelSettings {
+            interface: "Corp VPN".into(),
+            cidrs: vec!["10.72.1.0/24".into()],
+            dns_server: Some("10.72.1.53".into()),
+            dns_suffixes: vec!["corp.example".into()],
+        });
+        opts.ai_guard = Some(AiGuardRouting {
+            protected_domains: vec!["gemini.google.com".into()],
+            telemetry_domains: vec!["google-analytics.com".into()],
+            pinned_outbound_tag: Some("us-res-1".into()),
+        });
+
+        let cfg = generate(&[node("us-res-1")], &opts).unwrap().config;
+        assert_references(&cfg);
+        assert!(crate::killswitch::audit(&cfg).is_empty(), "{:?}", crate::killswitch::audit(&cfg));
+
+        let routes = cfg["route"]["rules"].as_array().unwrap();
+        let ai_pos = routes
+            .iter()
+            .position(|r| r == &json!({ "domain_suffix": ["gemini.google.com"], "outbound": "us-res-1" }))
+            .unwrap();
+        let split_data_pos = routes.iter().position(|r| r["outbound"] == split_tunnel::DATA_TAG).unwrap();
+        assert!(ai_pos < split_data_pos);
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        let ai_dns_pos = dns_rules
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(["gemini.google.com"]) && r["server"] == DNS_AI)
+            .unwrap();
+        let split_dns_pos = dns_rules.iter().position(|r| r["server"] == split_tunnel::DNS_TAG).unwrap();
+        assert!(ai_dns_pos < split_dns_pos);
+    }
+
+    #[test]
+    fn ai_guard_forces_dns_hijack_even_when_dns_hijack_opt_is_false() {
+        let protected = vec!["chatgpt.com".to_string(), "openai.com".to_string()];
+        let expected_protected = json!(["chatgpt.com", "openai.com"]);
+
+        for pinned in [Some("us-res-1".to_string()), None] {
+            let mut opts = options();
+            opts.dns_hijack = false;
+            opts.tun = true;
+            opts.fakeip = true;
+            opts.ai_guard = Some(AiGuardRouting {
+                protected_domains: protected.clone(),
+                telemetry_domains: vec!["google-analytics.com".into()],
+                pinned_outbound_tag: pinned.clone(),
+            });
+
+            let generated = generate(&[node("us-res-1"), node("hk-main-1")], &opts).unwrap();
+            assert!(
+                generated.warnings.iter().any(|w| w.contains("ai_guard") && w.contains("hijack-dns")),
+                "pinned={pinned:?}: expected warning when forcing hijack-dns, got {:?}",
+                generated.warnings
+            );
+            let cfg = generated.config;
+            assert_references(&cfg);
+            assert!(crate::killswitch::audit(&cfg).is_empty(), "{:?}", crate::killswitch::audit(&cfg));
+
+            let routes = cfg["route"]["rules"].as_array().unwrap();
+            assert!(
+                routes.contains(&json!({ "protocol": "dns", "action": "hijack-dns" })),
+                "pinned={pinned:?}: must emit hijack-dns when AI Guard is active"
+            );
+            assert!(
+                !routes.contains(&json!({ "protocol": "dns", "outbound": TAG_PROXY })),
+                "pinned={pinned:?}: must NEVER bypass sing-box DNS router via proxy outbound when AI Guard is active"
+            );
+
+            let hijack_pos = routes.iter().position(|r| r == &json!({ "protocol": "dns", "action": "hijack-dns" })).unwrap();
+            let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+            if pinned.is_some() {
+                let resolve_pos = routes
+                    .iter()
+                    .position(|r| r["domain_suffix"] == expected_protected && r["action"] == "resolve")
+                    .unwrap();
+                assert!(hijack_pos < resolve_pos);
+                assert!(dns_rules.contains(&json!({
+                    "domain_suffix": expected_protected,
+                    "query_type": ["AAAA", "HTTPS", "SVCB"],
+                    "action": "predefined",
+                    "rcode": "NOERROR",
+                })));
+            } else {
+                let reject_pos = routes
+                    .iter()
+                    .position(|r| r == &json!({ "domain_suffix": expected_protected, "action": "reject" }))
+                    .unwrap();
+                assert!(hijack_pos < reject_pos);
+                assert!(dns_rules.contains(&json!({
+                    "domain_suffix": expected_protected,
+                    "action": "predefined",
+                    "rcode": "NXDOMAIN",
+                })));
+            }
+        }
     }
 }

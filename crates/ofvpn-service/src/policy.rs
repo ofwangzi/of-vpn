@@ -554,7 +554,16 @@ pub fn validate(config: &Value) -> Result<(), String> {
         }
         keys(
             r,
-            &["domain", "domain_suffix", "domain_keyword", "query_type", "rule_set", "action", "server", "rcode"],
+            &[
+                "domain",
+                "domain_suffix",
+                "domain_keyword",
+                "query_type",
+                "rule_set",
+                "action",
+                "server",
+                "rcode",
+            ],
             "dns.rule",
         )?;
         if r.get("action").is_some_and(|a| !matches!(a.as_str(), Some("route" | "predefined"))) {
@@ -610,6 +619,11 @@ pub fn validate(config: &Value) -> Result<(), String> {
             .is_some_and(|a| !matches!(a.as_str(), Some("route" | "reject" | "sniff" | "hijack-dns" | "resolve")))
         {
             return Err("unsupported route action".into());
+        }
+        if let Some(strategy) = r.get("strategy") {
+            if strategy.as_str() != Some("ipv4_only") || r["action"].as_str() != Some("resolve") {
+                return Err("route.rule strategy must be ipv4_only on a resolve action".into());
+            }
         }
     }
     for r in array(&config["route"], "rule_set")? {
@@ -685,6 +699,8 @@ mod tests {
             json!({"outbounds":[{"type":"trojan","netns":"x"}]}),
             json!({"inbounds":[{"type":"tun","exclude_interface":["Ethernet"]}]}),
             json!({"route":{"rules":[{"action":"bypass"}]}}),
+            json!({"dns":{"rules":[{"domain_suffix":["chatgpt.com"],"server":"dns-remote","strategy":"ipv4_only"}]}}),
+            json!({"route":{"rules":[{"domain_suffix":["chatgpt.com"],"outbound":"us-1","strategy":"ipv4_only"}]}}),
             json!({"experimental":{"cache_file":{"path":"protect.json"}}}),
         ] {
             assert!(validate(&c).is_err(), "{c}");
