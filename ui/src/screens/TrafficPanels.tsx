@@ -399,7 +399,8 @@ function DnsResolver({ kind, title, hint, presets }: { kind: 'remote' | 'cn'; ti
 }
 
 export function DnsPanel() {
-  const { t, rCtrl, dns, saveDns, traffic, askConfirm, nodeDnsFallback, saveNodeDnsFallback, locale, tr } = useApp();
+  const { t, rCtrl, dns, saveDns, traffic, aiGuardConfig, askConfirm, nodeDnsFallback, saveNodeDnsFallback, locale, tr } = useApp();
+  const hijackLockedByAiGuard = aiGuardConfig.enabled;
   const [domainsDraft, setDomainsDraft] = useState<string | null>(null);
   const [savingDomains, setSavingDomains] = useState(false);
   const savedDomains = (dns.realIpDomains ?? []).join('\n');
@@ -413,6 +414,7 @@ export function DnsPanel() {
     }
   };
   const setHijack = async (v: boolean) => {
+    if (!v && hijackLockedByAiGuard) return;
     if (!v && !(await askConfirm(hijackOffAsk(locale), tr('dns.hijackOffBtn'), { title: tr('dns.hijackOffTitle') }))) return;
     await saveDns({ ...dns, hijack: v });
   };
@@ -443,8 +445,8 @@ export function DnsPanel() {
             {!dns.fakeip && <span className="text-xs text-[var(--muted)]">{tr('dns.realIpDomainsInactive')}</span>}
           </div>
         </form>
-        <Row label={<span data-testid="dns-hijack"><Check label={tr('dns.hijackLabel')} checked={dns.hijack} onChange={v => void setHijack(v)} /></span>}
-          hint={dns.hijack ? tr('dns.hijackOnHint') : tr('dns.hijackOffHint')} />
+        <Row label={<span data-testid="dns-hijack"><Check label={tr('dns.hijackLabel')} checked={hijackLockedByAiGuard ? true : dns.hijack} disabled={hijackLockedByAiGuard} onChange={v => void setHijack(v)} /></span>}
+          hint={hijackLockedByAiGuard ? tr('dns.hijackAiGuardHint') : dns.hijack ? tr('dns.hijackOnHint') : tr('dns.hijackOffHint')} />
         <Row label={tr('dns.fallbackLabel')}
           hint={nodeDnsFallback === 'allow' ? tr('dns.fallbackAllowHint') : nodeDnsFallback === 'never' ? tr('dns.fallbackNeverHint') : tr('dns.fallbackAskHint')}>
           <span data-testid="dns-fallback-policy" data-value={nodeDnsFallback}>

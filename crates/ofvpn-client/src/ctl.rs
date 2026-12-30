@@ -3052,6 +3052,9 @@ impl Ctl {
             g.settings.routing = p.routing;
             g.settings.traffic = p.traffic;
             g.settings.dns = p.dns;
+            if g.settings.ai_guard.enabled && !g.settings.dns.hijack {
+                g.settings.dns.hijack = true;
+            }
             // the saved line may live in a subscription this profile does not enable: fall back to
             // 自动 instead of handing the generator a tag that does not exist. When nothing has been
             // fetched yet the node list is empty, and the saved choice is kept as-is.

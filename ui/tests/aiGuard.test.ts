@@ -344,3 +344,19 @@ test('Finding 10: Home deduplicates global conflict banner and translates backen
   assert.match(enTargetSummary, /English \(US\)/);
   assert.equal(pinnedLineLabel({ pinned_node_id: 'isp-exit', pinned_node_name: '固定 ISP 出口' }, 'en'), 'Fixed ISP Exit');
 });
+
+test('TrafficPanels locks DNS hijack toggle while AI Guard is enabled and backendText translates the validation error', () => {
+  const trafficPanels = fs.readFileSync(new URL('../src/screens/TrafficPanels.tsx', import.meta.url), 'utf8');
+  assert.match(trafficPanels, /const hijackLockedByAiGuard = aiGuardConfig\.enabled;/);
+  assert.match(trafficPanels, /disabled=\{hijackLockedByAiGuard\}/);
+  assert.match(trafficPanels, /dns\.hijackAiGuardHint/);
+
+  const zh = fs.readFileSync(new URL('../src/i18n/zh-CN.ts', import.meta.url), 'utf8');
+  const en = fs.readFileSync(new URL('../src/i18n/en.ts', import.meta.url), 'utf8');
+  assert.match(zh, /'dns\.hijackAiGuardHint':/);
+  assert.match(en, /'dns\.hijackAiGuardHint':/);
+  assert.equal(
+    trBackendText('开启 AI 防泄露时需要启用 DNS 接管', 'en'),
+    'DNS interception is required while AI Leak Guard is enabled.',
+  );
+});

@@ -558,6 +558,7 @@ export const zhCN = {
   'dns.hijackLabel': '统一处理应用的 DNS 查询',
   'dns.hijackOnHint': '统一接管应用的普通 DNS 请求，防止域名解析泄露',
   'dns.hijackOffHint': '已关闭；在虚拟网卡模式下，普通 DNS 请求仍会经由代理发送',
+  'dns.hijackAiGuardHint': '已由「AI 防泄露」强制启用，关闭 AI 防泄露后才可调整',
   'dns.hijackOffTitle': '关闭统一 DNS 查询',
   'dns.hijackOffBtn': '关闭统一查询',
   'dns.fallbackLabel': '连接失败时的备用解析',

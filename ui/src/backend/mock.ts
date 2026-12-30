@@ -1193,7 +1193,13 @@ export const api: Api = {
         },
       };
     }
-    if (p.dns) { const e = validateDns(p.dns); if (e) throw { code: 'CANNOT_CHANGE', msg: e }; }
+    if (p.dns) {
+      const e = validateDns(p.dns);
+      if (e) throw { code: 'CANNOT_CHANGE', msg: e };
+      if (mockAiConfig.enabled && p.dns.hijack === false) {
+        throw { code: 'CANNOT_CHANGE', msg: '开启 AI 防泄露时需要启用 DNS 接管' };
+      }
+    }
     if (p.uploadBase !== undefined) {
       const v = validateUploadBase(p.uploadBase);
       if ('error' in v) throw { code: 'CANNOT_CHANGE', msg: v.error };
@@ -1407,6 +1413,9 @@ export const api: Api = {
     }
     const lineChanged = clean.pinned_node_id !== mockAiConfig.pinned_node_id;
     Object.assign(mockAiConfig, clean);
+    if (clean.enabled && state.settings.dns) {
+      state.settings.dns = { ...state.settings.dns, hijack: true };
+    }
     if (lineChanged) {
       mockAiConfig.pinned_egress_ip = '203.0.113.42';
       mockAiObservedIp = null;

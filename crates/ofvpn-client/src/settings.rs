@@ -804,10 +804,13 @@ impl Settings {
             self.isp.entry_group = None;
         }
         self.isp.entry_sources.retain(|s| !s.trim().is_empty());
+        self.ai_guard.sanitize();
+        if self.ai_guard.enabled && !self.dns.hijack {
+            self.dns.hijack = true;
+        }
         // Ports belong to cages that still exist; a renamed / deleted cage must not keep a port
         // reserved in the persisted table.
         self.normalize_cage_ports();
-        self.ai_guard.sanitize();
     }
 
     fn normalize_cage_ports(&mut self) {
@@ -927,6 +930,9 @@ impl Settings {
         ofvpn_core::traffic::validate_traffic(&s.traffic)?;
         ofvpn_core::traffic::validate_dns(&s.dns)?;
         ofvpn_core::traffic::validate_split_dns(&s.traffic, &s.dns)?;
+        if s.ai_guard.enabled && !s.dns.hijack {
+            return Err("开启 AI 防泄露时需要启用 DNS 接管".into());
+        }
         s.traffic.split_tunnel = s.traffic.split_tunnel.map(|split| split.normalized()).transpose()?;
         s.dns.real_ip_domains = ofvpn_core::traffic::normalize_real_ip_domains(&s.dns.real_ip_domains)?;
         ofvpn_core::cage::validate(s.cages.iter()).map_err(|e| format!("严格出口笼设置无效：{e}"))?;
@@ -1810,5 +1816,35 @@ mod favorite_tests {
         assert!(!subscription_auto_refresh_due([("inline", Some(0)), ("url", Some(now - h))], "3h", now));
         assert!(subscription_auto_refresh_due([("inline", Some(0)), ("url", Some(now - 3 * h))], "3h", now));
         assert!(!subscription_auto_refresh_due([], "3h", now));
+    }
+
+    #[test]
+    fn ai_guard_requires_dns_hijack_in_patched_and_normalized_settings() {
+        let mut s = Settings::default();
+        s.ai_guard.enabled = true;
+        s.ai_guard.pinned_node_id = Some("US-LA-01".into());
+        assert!(s.dns.hijack);
+
+        // Disabling dns.hijack while AI Guard is enabled must be rejected.
+        let err = s.patched(&json!({ "dns": { "hijack": false } })).unwrap_err();
+        assert!(err.contains("AI 防泄露") && err.contains("DNS"), "unexpected err: {err}");
+
+        // Other unrelated patches succeed when dns.hijack stays true.
+        let ok = s.patched(&json!({ "theme": "dark" })).unwrap();
+        assert!(ok.dns.hijack);
+
+        // On-disk / imported settings with aiGuard.enabled=true and dns.hijack=false normalize to hijack=true.
+        let loaded = Settings::from_value(json!({
+            "aiGuard": { "enabled": true, "pinned_node_id": "US-LA-01" },
+            "dns": { "hijack": false }
+        }));
+        assert!(loaded.ai_guard.enabled);
+        assert!(loaded.dns.hijack, "Settings::from_value must force dns.hijack=true while AI Guard is enabled");
+
+        // When AI Guard is disabled, dns.hijack=false remains allowed.
+        let mut off = Settings::default();
+        off.ai_guard.enabled = false;
+        let off_patched = off.patched(&json!({ "dns": { "hijack": false } })).unwrap();
+        assert!(!off_patched.dns.hijack);
     }
 }

@@ -109,6 +109,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
 const EXACT_EN: Record<string, string> = {
   'WireGuard 本地地址需为 1–8 个': 'Enter 1 to 8 WireGuard local addresses.',
   'WireGuard 本地地址无效或重复': 'WireGuard local addresses must be valid and unique.',
+  '开启 AI 防泄露时需要启用 DNS 接管': 'DNS interception is required while AI Leak Guard is enabled.',
   // UserError 中文正文兜底（当只拿到 msg 字符串而无 code 时）
   '订阅已失效，请联系订阅提供方': ERROR_CODE_EN.SUB_TOKEN_INVALID,
   '订阅服务器暂时拒绝访问，请稍后再试': ERROR_CODE_EN.SUB_TEMP_DENIED,

@@ -599,7 +599,10 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
 
     let rules_dir = std::path::Path::new(&opts.rules_dir);
     let rule_path = |f: &str| rules_dir.join(f).to_string_lossy().into_owned();
-    let dns_rule = if opts.dns_hijack {
+    if opts.ai_guard.is_some() && !opts.dns_hijack {
+        warnings.push("ai_guard: forcing DNS interception (hijack-dns) to enforce AI DNS and ECH protection".into());
+    }
+    let dns_rule = if opts.dns_hijack || opts.ai_guard.is_some() {
         json!({ "protocol": "dns", "action": "hijack-dns" })
     } else {
         // Not answered locally, but never direct either (a LAN resolver would forward to the ISP).
@@ -2721,5 +2724,70 @@ mod tests {
             .unwrap();
         let split_dns_pos = dns_rules.iter().position(|r| r["server"] == split_tunnel::DNS_TAG).unwrap();
         assert!(ai_dns_pos < split_dns_pos);
+    }
+
+    #[test]
+    fn ai_guard_forces_dns_hijack_even_when_dns_hijack_opt_is_false() {
+        let protected = vec!["chatgpt.com".to_string(), "openai.com".to_string()];
+        let expected_protected = json!(["chatgpt.com", "openai.com"]);
+
+        for pinned in [Some("us-res-1".to_string()), None] {
+            let mut opts = options();
+            opts.dns_hijack = false;
+            opts.tun = true;
+            opts.fakeip = true;
+            opts.ai_guard = Some(AiGuardRouting {
+                protected_domains: protected.clone(),
+                telemetry_domains: vec!["google-analytics.com".into()],
+                pinned_outbound_tag: pinned.clone(),
+            });
+
+            let generated = generate(&[node("us-res-1"), node("hk-main-1")], &opts).unwrap();
+            assert!(
+                generated.warnings.iter().any(|w| w.contains("ai_guard") && w.contains("hijack-dns")),
+                "pinned={pinned:?}: expected warning when forcing hijack-dns, got {:?}",
+                generated.warnings
+            );
+            let cfg = generated.config;
+            assert_references(&cfg);
+            assert!(crate::killswitch::audit(&cfg).is_empty(), "{:?}", crate::killswitch::audit(&cfg));
+
+            let routes = cfg["route"]["rules"].as_array().unwrap();
+            assert!(
+                routes.contains(&json!({ "protocol": "dns", "action": "hijack-dns" })),
+                "pinned={pinned:?}: must emit hijack-dns when AI Guard is active"
+            );
+            assert!(
+                !routes.contains(&json!({ "protocol": "dns", "outbound": TAG_PROXY })),
+                "pinned={pinned:?}: must NEVER bypass sing-box DNS router via proxy outbound when AI Guard is active"
+            );
+
+            let hijack_pos = routes.iter().position(|r| r == &json!({ "protocol": "dns", "action": "hijack-dns" })).unwrap();
+            let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+            if pinned.is_some() {
+                let resolve_pos = routes
+                    .iter()
+                    .position(|r| r["domain_suffix"] == expected_protected && r["action"] == "resolve")
+                    .unwrap();
+                assert!(hijack_pos < resolve_pos);
+                assert!(dns_rules.contains(&json!({
+                    "domain_suffix": expected_protected,
+                    "query_type": ["AAAA", "HTTPS", "SVCB"],
+                    "action": "predefined",
+                    "rcode": "NOERROR",
+                })));
+            } else {
+                let reject_pos = routes
+                    .iter()
+                    .position(|r| r == &json!({ "domain_suffix": expected_protected, "action": "reject" }))
+                    .unwrap();
+                assert!(hijack_pos < reject_pos);
+                assert!(dns_rules.contains(&json!({
+                    "domain_suffix": expected_protected,
+                    "action": "predefined",
+                    "rcode": "NXDOMAIN",
+                })));
+            }
+        }
     }
 }

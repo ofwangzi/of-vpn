@@ -15,10 +15,10 @@ import { LiquidGlassSurface } from '../ui/gl/LiquidGlassSurface';
 import { GlassBtn, GlassSearchPill } from '../ui/gl/NativeGlass';
 import { favoriteKey, normNodeSort, sortNodeRows, toggleFavorite, type NodeSort } from './nodesSort';
 
-export function Check({ label, checked, onChange, ariaLabel }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string }) {
+export function Check({ label, checked, onChange, ariaLabel, disabled = false }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string; disabled?: boolean }) {
   const { t, rCtrl } = useApp();
   return (
-    <SpringCheck label={label} ariaLabel={ariaLabel ?? (label || undefined)} checked={checked} onChange={onChange} strike="none" doneOpacity={1}
+    <SpringCheck label={label} ariaLabel={ariaLabel ?? (label || undefined)} checked={checked} onChange={onChange} disabled={disabled} strike="none" doneOpacity={1}
       boxSize={18} boxRadius={Math.min(5, Math.max(4, rCtrl - 2))} fontSize={14} bounce={0.12} color={t.text} fillColor="var(--accent)" checkColor={t.accentInk} />
   );
 }

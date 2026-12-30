@@ -559,6 +559,7 @@ export const en: Record<DictKey, string> = {
   'dns.hijackLabel': 'Intercept Plain DNS Queries',
   'dns.hijackOnHint': 'Handles standard DNS requests from apps to prevent DNS leaks.',
   'dns.hijackOffHint': 'Disabled. In TUN mode, standard DNS queries still travel through the tunnel.',
+  'dns.hijackAiGuardHint': 'Required while AI Leak Guard is enabled. Disable AI Leak Guard to change this setting.',
   'dns.hijackOffTitle': 'Disable DNS Interception',
   'dns.hijackOffBtn': 'Disable',
   'dns.fallbackLabel': 'Fallback Server Lookup',

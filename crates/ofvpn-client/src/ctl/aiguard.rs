@@ -1326,6 +1326,9 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
             g.ai_guard.corp_vpn_conflict = None;
         }
         g.settings.ai_guard = next.clone();
+        if next.enabled && !g.settings.dns.hijack {
+            g.settings.dns.hijack = true;
+        }
         let conn = g.conn.clone();
         let clash = g.clash.clone();
         drop(g);
@@ -3350,6 +3353,13 @@ mod tests {
                     "{filename}: deprecated dns.rules[].strategy must never be emitted"
                 );
             }
+            assert!(
+                built.config["route"]["rules"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&serde_json::json!({ "protocol": "dns", "action": "hijack-dns" })),
+                "{filename}: AI Guard config must always enforce hijack-dns"
+            );
             if let Ok(dump_dir) = std::env::var("OFVPN_DUMP_DIR") {
                 std::fs::write(
                     Path::new(&dump_dir).join(filename),
@@ -3358,5 +3368,56 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn ai_guard_enforces_dns_hijack_across_enable_patch_profile_and_backup() {
+        let dir = tmp_dir("dns-hijack-enforcement");
+        let (ctl, _, _) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#HK-MAIN-01", false, None)
+            .unwrap();
+
+        // 1. User disables dns.hijack while AI Guard is off, saves a profile with hijack=false, then enables AI Guard.
+        ctl.set_settings(&serde_json::json!({ "dns": { "hijack": false } })).unwrap();
+        assert!(!ctl.lock().settings.dns.hijack);
+        ctl.save_profile("NoHijackProfile", None).unwrap();
+        let profile_id = ctl.lock().settings.profiles[0].id.clone();
+
+        let cfg = AiGuardConfig { enabled: true, pinned_node_id: Some("US-LA-01".into()), ..Default::default() };
+        ctl.ai_guard_set_config(cfg).unwrap();
+        assert!(
+            ctl.lock().settings.dns.hijack,
+            "enabling AI Guard must automatically re-enable dns.hijack"
+        );
+
+        // 2. Trying to disable dns.hijack while AI Guard is enabled must fail.
+        let err = ctl.set_settings(&serde_json::json!({ "dns": { "hijack": false } })).unwrap_err();
+        assert!(err.msg.contains("DNS"), "unexpected error: {:?}", err);
+        assert!(ctl.lock().settings.dns.hijack);
+
+        // 3. Switching to a saved profile that had dns.hijack=false must keep dns.hijack=true while AI Guard is enabled.
+        ctl.apply_profile(&profile_id).unwrap();
+        assert!(
+            ctl.lock().settings.dns.hijack,
+            "apply_profile must keep dns.hijack=true while AI Guard is enabled"
+        );
+        let built = ctl.build_config_with_ai_guard("127.0.0.1:19096", Some(AiGuardState::Protected)).unwrap();
+        let routes = built.config["route"]["rules"].as_array().unwrap();
+        assert!(routes.contains(&serde_json::json!({ "protocol": "dns", "action": "hijack-dns" })));
+        assert!(!routes.contains(&serde_json::json!({ "protocol": "dns", "outbound": "proxy" })));
+
+        // 4. Importing a backup containing aiGuard.enabled=true and dns.hijack=false must normalize dns.hijack=true.
+        let report = ctl.export_backup(false, None).unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report.path).unwrap()).unwrap();
+        raw["settings"]["dns"]["hijack"] = serde_json::json!(false);
+        let modified = serde_json::to_string_pretty(&raw).unwrap();
+
+        ctl.import_backup(&modified, None).unwrap();
+        assert!(ctl.lock().settings.ai_guard.enabled);
+        assert!(
+            ctl.lock().settings.dns.hijack,
+            "import_backup must normalize dns.hijack=true when AI Guard is enabled"
+        );
     }
 }
