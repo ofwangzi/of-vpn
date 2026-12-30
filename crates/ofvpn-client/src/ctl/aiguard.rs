@@ -512,9 +512,10 @@ pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, cfg: &AiGuardConfig, reason: &s
 /// 在 `reset_config` 或 `import_backup` 整份替换 `Settings` 后，同步协调 `g.ai_guard` 运行态、
 /// 存量 AI 连接与 Windows NRPT 规则，确保不留脏规则且不引入任何泄露窗口。
 ///
-/// 调用方必须持有 `connection_ops`。返回 `true` 表示已同步完成已连接态的重载或 fail-closed 断连，
-/// 调用方无需再异步调度 `queue_reapply`。
+/// 调用方必须在调用前释放 `data_ops`（本函数内部获取 `connection_ops` 以严格遵守锁序）。
+/// 返回 `true` 表示已同步完成已连接态的重载或 fail-closed 断连，调用方无需再异步调度 `queue_reapply`。
 pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfig) -> bool {
+    let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
     let (new_cfg, conn, epoch, clash) = {
         let mut g = ctl.lock();
         g.settings.ai_guard.sanitize();
@@ -908,6 +909,7 @@ fn reload_for_state(
     ctl: &Ctl,
     epoch: u64,
     target_state: AiGuardState,
+    expected_pinned_id: Option<&str>,
     holds_connection_ops: bool,
 ) -> Result<(), String> {
     let _op_guard = (!holds_connection_ops).then(|| ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner()));
@@ -915,6 +917,13 @@ fn reload_for_state(
         let mut g = ctl.lock();
         if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.settings.ai_guard.enabled {
             return Err("cancelled".into());
+        }
+        // Prevent TOCTOU: if the user switched `pinned_node_id` concurrently while `verify_once`
+        // was probing the previous node, refuse to promote the unverified new node to `Protected`.
+        if let Some(expected) = expected_pinned_id {
+            if g.settings.ai_guard.pinned_node_id.as_deref() != Some(expected) {
+                return Err("cancelled: pinned node changed".into());
+            }
         }
         // CRITICAL: 升级为 `Protected` 时绝不在 `Request::Start` 完成前提前暴露 `Protected` 状态；
         // 仅由 `start_or_defer_core_with_ai_guard` 在内核启动并就绪后的原子提交区写入 `Protected`。
@@ -997,7 +1006,7 @@ pub(super) fn verify_once(
     if let Some(conflict) = has_netguard_conflict {
         on_netguard_conflict(ctl, &conflict.message);
         if needs_fail_closed_reload {
-            let _ = reload_for_state(ctl, epoch, AiGuardState::ConflictBlocked, holds_connection_ops);
+            let _ = reload_for_state(ctl, epoch, AiGuardState::ConflictBlocked, None, holds_connection_ops);
         }
         ctl.emit();
         return AiGuardState::ConflictBlocked;
@@ -1016,7 +1025,7 @@ pub(super) fn verify_once(
             g.ai_guard.reason = Some("未选择 AI 固定线路".into());
         }
         if needs_fail_closed_reload {
-            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
+            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, None, holds_connection_ops);
         }
         emit_incident_once(
             ctl,
@@ -1044,7 +1053,7 @@ pub(super) fn verify_once(
             g.ai_guard.reason = Some(format!("固定线路「{line_label}」不存在或已从订阅移除"));
         }
         if needs_fail_closed_reload {
-            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
+            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, None, holds_connection_ops);
         }
         emit_incident_once(
             ctl,
@@ -1086,7 +1095,7 @@ pub(super) fn verify_once(
             g.ai_guard.reason = Some(format!("固定线路「{line_label}」不可达"));
         }
         if needs_fail_closed_reload {
-            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
+            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, None, holds_connection_ops);
         }
         emit_incident_once(
             ctl,
@@ -1119,7 +1128,7 @@ pub(super) fn verify_once(
             g.ai_guard.reason = Some(format!("固定线路「{line_label}」无法验证 IPv4 出口地址"));
         }
         if needs_fail_closed_reload {
-            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, holds_connection_ops);
+            let _ = reload_for_state(ctl, epoch, AiGuardState::LineDropped, None, holds_connection_ops);
         }
         emit_incident_once(
             ctl,
@@ -1147,7 +1156,7 @@ pub(super) fn verify_once(
                 ));
             }
             if needs_fail_closed_reload {
-                let _ = reload_for_state(ctl, epoch, AiGuardState::IpChanged, holds_connection_ops);
+                let _ = reload_for_state(ctl, epoch, AiGuardState::IpChanged, None, holds_connection_ops);
             }
             ctl.emit();
             return AiGuardState::IpChanged;
@@ -1189,7 +1198,7 @@ pub(super) fn verify_once(
             g.ai_guard.observed_egress_ip = None;
         }
         if needs_fail_closed_reload {
-            let _ = reload_for_state(ctl, epoch, AiGuardState::ConflictBlocked, holds_connection_ops);
+            let _ = reload_for_state(ctl, epoch, AiGuardState::ConflictBlocked, None, holds_connection_ops);
         }
         emit_incident_once(ctl, &format!("corp_conflict:{conflict_msg}"), "AI 已断开", conflict_msg);
         ctl.emit();
@@ -1199,7 +1208,10 @@ pub(super) fn verify_once(
     // Step 6: 健康 -> 静默清除故障去重标志，进入 Protected 并重载 sing-box 放行
     {
         let mut g = ctl.lock();
-        if g.gen != epoch || !g.settings.ai_guard.enabled {
+        if g.gen != epoch
+            || !g.settings.ai_guard.enabled
+            || g.settings.ai_guard.pinned_node_id.as_deref() != Some(pinned_id.as_str())
+        {
             return g.ai_guard.state;
         }
         g.ai_guard.observed_egress_ip = None;
@@ -1210,13 +1222,18 @@ pub(super) fn verify_once(
     }
 
     if prev_state != AiGuardState::Protected || !applied_matches_protected {
-        if reload_for_state(ctl, epoch, AiGuardState::Protected, holds_connection_ops).is_err() {
+        if reload_for_state(ctl, epoch, AiGuardState::Protected, Some(pinned_id.as_str()), holds_connection_ops)
+            .is_err()
+        {
             ctl.emit();
             return ctl.lock().ai_guard.state;
         }
     } else {
         let mut g = ctl.lock();
-        if g.gen == epoch && g.settings.ai_guard.enabled {
+        if g.gen == epoch
+            && g.settings.ai_guard.enabled
+            && g.settings.ai_guard.pinned_node_id.as_deref() == Some(pinned_id.as_str())
+        {
             g.ai_guard.state = AiGuardState::Protected;
         }
     }
@@ -1317,43 +1334,51 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
     };
 
     if !next.enabled {
-        {
+        // Serialize NRPT clearing & core reload against in-flight `disconnect()` / `connect()`
+        // so a concurrently disconnecting thread cannot re-arm NRPT after AI Guard is turned Off.
+        let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let epoch_to_reload = {
             let mut g = ctl.lock();
+            if g.settings.ai_guard.enabled {
+                return Ok(status(ctl));
+            }
             g.ai_guard.state = AiGuardState::Off;
             g.ai_guard.observed_egress_ip = None;
             g.ai_guard.reason = None;
             g.ai_guard.corp_vpn_conflict = None;
             g.ai_guard.notified_incident = None;
-        }
+            matches!(g.conn.as_str(), "on" | "down").then_some(g.gen)
+        };
         clear_nrpt_block(ctl);
-        if matches!(conn_state.as_str(), "on" | "down") {
-            let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-            let epoch = {
-                let g = ctl.lock();
-                matches!(g.conn.as_str(), "on" | "down").then_some(g.gen)
-            };
-            if let Some(epoch) = epoch {
-                let _ = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false, None);
-            }
+        if let Some(epoch) = epoch_to_reload {
+            let _ = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, false, None);
         }
         ctl.emit();
         return Ok(status(ctl));
     }
 
-    // Enabled while disconnected -> immediately apply NRPT block
+    // Enabled while disconnected -> serialize against connect/disconnect and apply NRPT block
     if conn_state == "off" {
-        {
+        let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let still_off = {
             let mut g = ctl.lock();
-            g.ai_guard.state = if g.conflict.is_some() {
-                AiGuardState::ConflictBlocked
+            if !g.settings.ai_guard.enabled || g.conn != "off" {
+                false
             } else {
-                AiGuardState::DisconnectedBlocked
-            };
-            g.ai_guard.observed_egress_ip = None;
-            g.ai_guard.corp_vpn_conflict = None;
+                g.ai_guard.state = if g.conflict.is_some() {
+                    AiGuardState::ConflictBlocked
+                } else {
+                    AiGuardState::DisconnectedBlocked
+                };
+                g.ai_guard.observed_egress_ip = None;
+                g.ai_guard.corp_vpn_conflict = None;
+                true
+            }
+        };
+        if still_off {
+            apply_nrpt_block(ctl, &next);
+            ctl.emit();
         }
-        apply_nrpt_block(ctl, &next);
-        ctl.emit();
         return Ok(status(ctl));
     }
 
@@ -3228,6 +3253,49 @@ mod tests {
                 .iter()
                 .all(|e| !matches!(e, OpEvent::Start { ai_protected_outbound: Some(_), .. })),
             "must NEVER start Protected config without verified live IPv4 egress"
+        );
+        ctl.disconnect();
+    }
+
+    #[test]
+    fn reload_for_state_rejects_toctou_when_pinned_node_changes_during_probe() {
+        let dir = tmp_dir("toctou-pinned-change");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01",
+            false,
+            None,
+        )
+        .unwrap();
+        ctl.set_ai_guard_probe(|_| AiGuardProbeResult {
+            reachable: false,
+            latency_ms: None,
+            egress_ipv4: None,
+            ai_resolved_ips: vec![],
+        });
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        ctl.connect();
+        wait_for("LineDropped fail-closed", || ctl.ai_guard_status().state == AiGuardState::LineDropped);
+
+        // Simulate user concurrently changing pinned_node_id to JP-TYO-01 while a stale verify_once
+        // finished probing US-LA-01 and attempts to call reload_for_state(..., Protected, Some("US-LA-01")).
+        let epoch = {
+            let mut g = ctl.lock();
+            g.settings.ai_guard.pinned_node_id = Some("JP-TYO-01".into());
+            g.gen
+        };
+        backend.events.lock().unwrap().clear();
+
+        let res = reload_for_state(&ctl, epoch, AiGuardState::Protected, Some("US-LA-01"), false);
+        assert!(res.is_err(), "stale Protected reload must abort when pinned_node_id changed");
+        assert!(
+            backend.events.lock().unwrap().is_empty(),
+            "must NOT start Protected config for unprobed JP-TYO-01"
         );
         ctl.disconnect();
     }

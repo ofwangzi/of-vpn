@@ -435,6 +435,12 @@ fn apply_new_owner(svc: &Service, dir: &Path) -> Result<(), InstallError> {
 /// restart it. Without an existing service this only hardens the directory.
 pub fn migrate() -> Result<(), InstallError> {
     let dir = prepare_install_dir()?;
+    // Always clear any leftover ofVPN AI Guard NRPT rules (and sinkhole block) on reinstall/upgrade,
+    // including when `ofVPNCore` is already registered in SCM after a prior UI crash.
+    // NSIS_HOOK_PREINSTALL has already stopped the app and tunnel before migrate runs.
+    if let Err(e) = crate::nrpt::clear_ai_dns_block() {
+        log::warn!("migrate: failed to clear leftover AI Guard NRPT rules: {e}");
+    }
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     if let Ok(svc) = mgr.open_service(SERVICE_NAME, SVC_ACCESS) {
         let previous = svc.query_config().ok().and_then(|c| binary_of(&c.executable_path.to_string_lossy()));
@@ -446,9 +452,6 @@ pub fn migrate() -> Result<(), InstallError> {
         if let Some(old) = previous {
             disarm_old_copy(&old);
         }
-    } else {
-        // Fresh reinstall with no existing service registration: clear any leftover AI Guard NRPT rules.
-        let _ = crate::nrpt::clear_ai_dns_block();
     }
     disarm_per_user_copies();
     Ok(())

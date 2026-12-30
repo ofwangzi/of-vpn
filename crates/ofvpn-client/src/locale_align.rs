@@ -144,6 +144,13 @@ pub trait LocaleBackend {
     /// Discover installed Edge / Chrome profiles with existing `Preferences` files.
     fn discover_browser_profiles(&self) -> Vec<BrowserProfile>;
 
+    /// Returns names of supported Chromium browsers (`"Edge"`, `"Chrome"`) that currently have
+    /// running processes. Chromium overwrites `Preferences` on exit, so callers warn or skip
+    /// modifying running browsers.
+    fn running_browsers(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Read `intl.accept_languages` from a Chromium `Preferences` JSON file.
     fn read_browser_accept_languages(&self, preferences_path: &Path) -> Result<Option<String>, String> {
         read_chromium_accept_languages(preferences_path)
@@ -634,6 +641,15 @@ pub fn preview(
         }
     }
 
+    let running = backend.running_browsers();
+    for browser in ["Edge", "Chrome"] {
+        if !policy_warned.contains(browser) && running.iter().any(|b| b == browser) {
+            warnings.push(format!(
+                "{browser} 正在运行，请先完全关闭后再对齐或还原，否则浏览器退出时会覆盖网页语言修改"
+            ));
+        }
+    }
+
     let snapshot = match load_snapshot(snapshot_path) {
         Ok(s) => s,
         Err(e) => {
@@ -678,8 +694,10 @@ pub fn align(
     let pre_call_locale = backend.get_locale().map_err(|e| format!("读取当前系统区域格式失败：{e}"))?;
 
     let all_profiles = backend.discover_browser_profiles();
+    let running_browsers = backend.running_browsers();
     let mut warnings = Vec::new();
     let mut policy_warned = BTreeSet::new();
+    let mut running_warned = BTreeSet::new();
     let mut eligible_profiles: Vec<(BrowserProfile, Option<String>)> = Vec::new();
 
     for profile in all_profiles {
@@ -688,6 +706,15 @@ pub fn align(
                 warnings.push(format!(
                     "{} 浏览器受公司策略管控（{policy}），已跳过网页首选语言修改",
                     profile.browser
+                ));
+            }
+            continue;
+        }
+        if running_browsers.iter().any(|b| b == &profile.browser) {
+            if running_warned.insert(profile.browser.clone()) {
+                warnings.push(format!(
+                    "{} 正在运行，已跳过网页首选语言修改（运行中修改会在退出时被覆盖）；请完全关闭 {} 后重新对齐",
+                    profile.browser, profile.browser
                 ));
             }
             continue;
@@ -873,13 +900,24 @@ pub fn restore(snapshot_path: &Path, backend: &dyn LocaleBackend) -> Result<Rest
         errors.push(format!("还原区域格式失败：{e}"));
     }
 
+    let running_browsers = backend.running_browsers();
     let mut policy_warned = BTreeSet::new();
+    let mut running_errored = BTreeSet::new();
     for bs in &snapshot.browser_snapshots {
         if let Some(policy) = backend.browser_policy_managed(&bs.browser) {
             if policy_warned.insert(bs.browser.clone()) {
                 warnings.push(format!(
                     "{} 浏览器受公司策略管控（{policy}），已跳过语言还原",
                     bs.browser
+                ));
+            }
+            continue;
+        }
+        if running_browsers.iter().any(|b| b == &bs.browser) {
+            if running_errored.insert(bs.browser.clone()) {
+                errors.push(format!(
+                    "{} 正在运行，无法安全还原其网页首选语言，请完全关闭 {} 后重试还原",
+                    bs.browser, bs.browser
                 ));
             }
             continue;
@@ -1223,6 +1261,36 @@ mod win_impl {
             };
             discover_chromium_profiles_under(&PathBuf::from(local_app_data))
         }
+
+        fn running_browsers(&self) -> Vec<String> {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+            };
+            let mut running = Vec::new();
+            // SAFETY: Toolhelp32 snapshot enumeration; handle is closed before returning.
+            unsafe {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snap == INVALID_HANDLE_VALUE {
+                    return running;
+                }
+                let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+                pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+                let mut more = Process32FirstW(snap, &mut pe) != 0;
+                while more {
+                    let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let exe = String::from_utf16_lossy(&pe.szExeFile[..n]);
+                    if exe.eq_ignore_ascii_case("msedge.exe") && !running.iter().any(|b| b == "Edge") {
+                        running.push("Edge".to_string());
+                    } else if exe.eq_ignore_ascii_case("chrome.exe") && !running.iter().any(|b| b == "Chrome") {
+                        running.push("Chrome".to_string());
+                    }
+                    more = Process32NextW(snap, &mut pe) != 0;
+                }
+                CloseHandle(snap);
+            }
+            running
+        }
     }
 }
 
@@ -1279,6 +1347,7 @@ mod tests {
         auto_tz: Option<u32>,
         locale: String,
         policies: BTreeMap<String, String>,
+        running_browsers: Vec<String>,
         profiles: Vec<BrowserProfile>,
         /// Optional in-memory browser accept_languages map when `use_real_files == false`.
         browser_langs: BTreeMap<PathBuf, Option<String>>,
@@ -1309,6 +1378,7 @@ mod tests {
                     auto_tz,
                     locale: locale.to_string(),
                     policies: BTreeMap::new(),
+                    running_browsers: Vec::new(),
                     profiles: Vec::new(),
                     browser_langs: BTreeMap::new(),
                     use_real_files: false,
@@ -1397,6 +1467,10 @@ mod tests {
 
         fn discover_browser_profiles(&self) -> Vec<BrowserProfile> {
             self.state.borrow().profiles.clone()
+        }
+
+        fn running_browsers(&self) -> Vec<String> {
+            self.state.borrow().running_browsers.clone()
         }
 
         fn read_browser_accept_languages(&self, preferences_path: &Path) -> Result<Option<String>, String> {
@@ -1772,6 +1846,48 @@ mod tests {
         assert_eq!(backend.state.borrow().tz, "China Standard Time");
         assert_eq!(backend.state.borrow().locale, "zh-CN");
         assert!(rest.warnings.iter().any(|w| w.contains("tzautoupdate")));
+        assert!(!snap_path.exists());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn running_chromium_browsers_are_skipped_with_warning_on_align_and_preserve_snapshot_on_restore() {
+        let dir = temp_dir("running-browsers");
+        let snap_path = dir.join(LOCALE_SNAPSHOT_FILENAME);
+        let backend = MockBackend::new("China Standard Time", Some(3), "zh-CN");
+        backend.add_virtual_browser("Chrome", "/virtual/chrome/Preferences", Some("zh-CN,zh"));
+        backend.add_virtual_browser("Edge", "/virtual/edge/Preferences", Some("zh-CN,zh"));
+        backend.state.borrow_mut().running_browsers = vec!["Chrome".into()];
+
+        // Preview warns that Chrome is running.
+        let prev = preview(&snap_path, &backend, Some("美国·洛杉矶"));
+        assert!(prev.warnings.iter().any(|w| w.contains("Chrome") && w.contains("正在运行")));
+
+        // Align skips running Chrome with warning, while updating closed Edge + timezone + locale.
+        let aligned = align(&snap_path, &backend, "美国·洛杉矶", 1_700_006_000).unwrap();
+        assert_eq!(aligned.modified_browsers, vec!["Edge"]);
+        assert!(aligned.warnings.iter().any(|w| w.contains("Chrome") && w.contains("已跳过")));
+        assert_eq!(
+            backend.state.borrow().browser_langs.get(&PathBuf::from("/virtual/chrome/Preferences")),
+            Some(&Some("zh-CN,zh".into())),
+            "running Chrome Preferences must not be touched"
+        );
+        assert_eq!(
+            backend.state.borrow().browser_langs.get(&PathBuf::from("/virtual/edge/Preferences")),
+            Some(&Some("en-US,en".into()))
+        );
+
+        // If Edge is now running during restore, restore refuses to drop the snapshot until Edge closes.
+        backend.state.borrow_mut().running_browsers = vec!["Edge".into()];
+        let err = restore(&snap_path, &backend).unwrap_err();
+        assert!(err.contains("Edge") && err.contains("正在运行"), "{err}");
+        assert!(snap_path.exists(), "snapshot must be preserved while Edge is still running");
+
+        // Once Edge closes, restore completes and cleans up the snapshot.
+        backend.state.borrow_mut().running_browsers.clear();
+        let rest = restore(&snap_path, &backend).unwrap();
+        assert_eq!(rest.restored_browsers, vec!["Edge"]);
         assert!(!snap_path.exists());
 
         let _ = std::fs::remove_dir_all(dir);

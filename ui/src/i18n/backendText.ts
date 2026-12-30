@@ -246,6 +246,10 @@ const EXACT_EN: Record<string, string> = {
   '外部代理': 'External proxy',
   'AI 已断开': 'AI Disconnected',
   '已断开连接以保持 AI 防泄露阻断': 'Disconnected to keep AI Leak Guard blocked',
+  '无管理员权限关闭 Windows 自动时区开关（tzautoupdate），请确认核心服务已运行或手动关闭系统「自动设置时区」':
+    'No administrator permission to disable Windows automatic timezone (tzautoupdate); ensure the core service is running or disable "Set time zone automatically" in Windows Settings.',
+  '无管理员权限还原 Windows 自动时区开关（tzautoupdate），请确认核心服务已运行或手动调整系统「自动设置时区」':
+    'No administrator permission to restore Windows automatic timezone (tzautoupdate); ensure the core service is running or adjust "Set time zone automatically" in Windows Settings.',
   '未选择 AI 固定线路': 'No AI fixed line selected',
   '未选择 AI 固定线路。线路恢复前，AI 服务不会切换线路，也不会直连。':
     'No AI fixed line selected. AI services will not switch lines or connect directly.',
@@ -416,6 +420,9 @@ export function trBackendText(text: string, locale: Locale = getLocale()): strin
   if ((m = /^固定线路「(.+?)」不可达$/.exec(s))) {
     return `Fixed line "${trBackendText(m[1], locale)}" is unreachable.`;
   }
+  if ((m = /^固定线路「(.+?)」无法验证 IPv4 出口地址$/.exec(s))) {
+    return `Unable to verify IPv4 exit address for fixed line "${trBackendText(m[1], locale)}".`;
+  }
   if ((m = /^固定线路「(.+?)」出口 IP 已变化（(.+?)\s*→\s*(.+?)），请确认$/.exec(s))) {
     return `Fixed line "${trBackendText(m[1], locale)}" exit IP changed (${m[2]} → ${m[3]}). Please confirm.`;
   }
@@ -446,6 +453,15 @@ export function trBackendText(text: string, locale: Locale = getLocale()): strin
   }
   if ((m = /^(Edge|Chrome) 浏览器受公司策略管控（(.+?)），已跳过语言还原$/.exec(s))) {
     return `${m[1]} is managed by corporate policy (${m[2]}); skipped browser language restore.`;
+  }
+  if ((m = /^(Edge|Chrome) 正在运行，请先完全关闭后再对齐或还原，否则浏览器退出时会覆盖网页语言修改$/.exec(s))) {
+    return `${m[1]} is currently running. Please close it completely before aligning or restoring, otherwise it will overwrite language changes on exit.`;
+  }
+  if ((m = /^(Edge|Chrome) 正在运行，已跳过网页首选语言修改（运行中修改会在退出时被覆盖）；请完全关闭 (Edge|Chrome) 后重新对齐$/.exec(s))) {
+    return `${m[1]} is currently running; skipped updating its preferred web languages (changes are overwritten on exit). Close ${m[1]} completely and align again.`;
+  }
+  if ((m = /^(Edge|Chrome) 正在运行，无法安全还原其网页首选语言，请完全关闭 (Edge|Chrome) 后重试还原$/.exec(s))) {
+    return `${m[1]} is currently running and cannot safely restore its web languages. Close ${m[1]} completely and retry restore.`;
   }
   if ((m = /^(.+?)（已自动回滚修改）$/.exec(s))) {
     return `${trBackendText(m[1], locale)} (changes were rolled back automatically)`;

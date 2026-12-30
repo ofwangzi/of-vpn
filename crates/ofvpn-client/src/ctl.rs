@@ -3300,7 +3300,6 @@ impl Ctl {
     /// 重置配置: settings back to defaults, keeping sources, saved profiles and secrets.
     pub fn reset_config(&self) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let _connection = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
         let old_ai_guard = {
             let mut g = self.lock();
             let old_ai_guard = g.settings.ai_guard.clone();
@@ -3315,6 +3314,8 @@ impl Ctl {
         let _ = platform::set_autostart(false);
         self.save_settings();
         self.prepare_sources_changed();
+        // Release `data_ops` BEFORE acquiring `connection_ops` inside `reconcile_after_settings_replace`
+        // to strictly honor Ctl's lock ordering and never stall settings writes during IPC/reloads.
         drop(_data);
         let handled = aiguard::reconcile_after_settings_replace(self, &old_ai_guard);
         self.emit();
@@ -3441,7 +3442,6 @@ impl Ctl {
     /// does not fail on every start — the user re-enters that one link and turns it back on.
     pub fn import_backup(&self, text: &str, passphrase: Option<&str>) -> Result<backup::ImportReport, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let _connection = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
         let backup::Restore { backup: b, mut parsed } =
             backup::Backup::prepare_restore(text, passphrase).map_err(|err| match err {
                 backup::BackupParseError::PassphraseRequired => {
@@ -4799,10 +4799,9 @@ impl Ctl {
     }
 
     pub fn disconnect(&self) {
-        let (epoch, applied, ai_guard_cfg) = {
+        let (epoch, applied) = {
             let mut g = self.lock();
             let applied = g.applied.clone();
-            let ai_guard_cfg = g.settings.ai_guard.enabled.then(|| g.settings.ai_guard.clone());
             g.reapply_pending = None;
             g.pending_reload = false;
             g.deferred_reload_probe_errs = 0;
@@ -4822,14 +4821,19 @@ impl Ctl {
             g.applied_fingerprint = None;
             g.applied_reload_safety = None;
             g.proxy_drift = false;
-            (g.gen, applied, ai_guard_cfg)
+            (g.gen, applied)
         };
         self.emit();
         let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-        // A newer connect may already be queued while the previous start cleans up.
-        if self.lock().gen != epoch {
-            return;
-        }
+        // Re-read current AI Guard settings AFTER acquiring `connection_ops` so a concurrent
+        // `set_config(enabled = false)` cannot be undone by a stale snapshot re-arming NRPT.
+        let ai_guard_cfg = {
+            let g = self.lock();
+            if g.gen != epoch {
+                return;
+            }
+            g.settings.ai_guard.enabled.then(|| g.settings.ai_guard.clone())
+        };
         // CRITICAL: 断开隧道前必须先启用未连接 NRPT DNS 阻断，再撤掉隧道。
         if let Some(cfg) = &ai_guard_cfg {
             aiguard::apply_nrpt_block(self, cfg);

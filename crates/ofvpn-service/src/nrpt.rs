@@ -474,6 +474,13 @@ mod platform {
             return Ok(0);
         }
         let _guard = NRPT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // Hard-block 127.0.0.254:53 in WFP BEFORE writing NRPT rules so local DNS services bound
+        // to `0.0.0.0:53` (ICS, AdGuard Home, SmartDNS, etc.) cannot forward sinkholed AI queries.
+        if let Ok(sinkhole_ip) = NRPT_SINKHOLE_DNS.parse::<std::net::Ipv4Addr>() {
+            if let Err(e) = crate::wfp::Wfp::arm_nrpt_sinkhole_block(sinkhole_ip, 53) {
+                log::warn!("failed to arm WFP sinkhole block for {NRPT_SINKHOLE_DNS}:53: {e}");
+            }
+        }
         let parent = create_or_open_policy_key()?;
 
         // Write all desired keys FIRST so there is never an unprotected gap during updates.
@@ -496,15 +503,17 @@ mod platform {
 
     pub fn clear_ai_dns_block() -> Result<usize, String> {
         let _guard = NRPT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(parent) = open_policy_key_if_exists()? else {
-            return Ok(0);
-        };
-        let existing = enumerate_subkeys(parent.0)?;
         let mut removed = 0usize;
-        for owned in owned_keys_to_clear(&existing) {
-            if delete_owned_subkey(parent.0, &owned)? {
-                removed += 1;
+        if let Some(parent) = open_policy_key_if_exists()? {
+            let existing = enumerate_subkeys(parent.0)?;
+            for owned in owned_keys_to_clear(&existing) {
+                if delete_owned_subkey(parent.0, &owned)? {
+                    removed += 1;
+                }
             }
+        }
+        if let Err(e) = crate::wfp::Wfp::clear_nrpt_sinkhole_block() {
+            log::warn!("failed to clear WFP sinkhole block: {e}");
         }
         if removed > 0 {
             flush_dns_cache();

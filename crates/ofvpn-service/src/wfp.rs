@@ -25,6 +25,9 @@ use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 const PROVIDER_KEY: GUID = GUID::from_u128(0x6f8c1d2a_4b3e_4c71_9a0e_0f5e1d7c2b10);
 /// {6f8c1d2a-4b3e-4c71-9a0e-0f5e1d7c2b11}
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x6f8c1d2a_4b3e_4c71_9a0e_0f5e1d7c2b11);
+/// {6f8c1d2a-4b3e-4c71-9a0e-0f5e1d7c2b12} — dedicated sublayer for AI Guard NRPT sinkhole block
+/// (isolated from the kill-switch sublayer so tunnel disconnect never removes the sinkhole block).
+const NRPT_SUBLAYER_KEY: GUID = GUID::from_u128(0x6f8c1d2a_4b3e_4c71_9a0e_0f5e1d7c2b12);
 /// WFP treats `FWP_UINT8` filter weights as range indices `0..=15`.
 const MAX_WFP_WEIGHT: u8 = 15;
 
@@ -112,6 +115,10 @@ impl Wfp {
     }
 
     fn owned_filters(&self) -> Result<(Vec<u64>, Vec<Vec<u8>>), String> {
+        self.owned_filters_in(SUBLAYER_KEY)
+    }
+
+    fn owned_filters_in(&self, sublayer: GUID) -> Result<(Vec<u64>, Vec<Vec<u8>>), String> {
         struct EnumHandle(HANDLE, HANDLE);
         impl Drop for EnumHandle {
             fn drop(&mut self) {
@@ -145,7 +152,7 @@ impl Wfp {
                     let f = unsafe { &*entry };
                     if !f.providerKey.is_null()
                         && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
-                        && same_guid(&f.subLayerKey, &SUBLAYER_KEY)
+                        && same_guid(&f.subLayerKey, &sublayer)
                     {
                         ids.push(f.filterId);
                         if f.numFilterConditions > 0 && !f.filterCondition.is_null() {
@@ -188,6 +195,66 @@ impl Wfp {
         Ok(!filters.is_empty())
     }
 
+    /// Hard-blocks outbound/loopback DNS traffic to the AI Guard NRPT sinkhole (`127.0.0.254:53`)
+    /// inside our dedicated `NRPT_SUBLAYER_KEY` so local DNS proxies bound to `0.0.0.0:53` cannot
+    /// intercept and forward sinkholed AI queries while ofVPN is disconnected.
+    pub fn arm_nrpt_sinkhole_block(ipv4: Ipv4Addr, port: u16) -> Result<(), String> {
+        let w = Self::open_engine()?;
+        let mut prov_name = wide("ofVPN kill switch");
+        let mut prov_desc = wide("Blocks traffic outside the ofVPN tunnel while connected");
+        let mut sub_name = wide("ofVPN AI Guard NRPT sinkhole");
+        let mut sub_desc = wide("Hard-blocks loopback DNS traffic to the ofVPN NRPT sinkhole");
+        let rule = Rule {
+            name: "ofVPN AI Guard NRPT sinkhole block".into(),
+            family: Family::V4,
+            permit: false,
+            weight: MAX_WFP_WEIGHT,
+            connect_only: true,
+            conds: vec![
+                Cond::RemoteAddr(Net { addr: IpAddr::V4(ipv4), prefix: 32 }),
+                Cond::RemotePort(port),
+            ],
+        };
+        w.txn(|| {
+            let mut service_name = wide(crate::SERVICE_NAME);
+            let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
+            provider.providerKey = PROVIDER_KEY;
+            provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+            provider.serviceName = service_name.as_mut_ptr();
+            provider.displayData.name = prov_name.as_mut_ptr();
+            provider.displayData.description = prov_desc.as_mut_ptr();
+            let rc = unsafe { FwpmProviderAdd0(w.engine, &provider, null_mut()) };
+            if rc != FWP_E_ALREADY_EXISTS as u32 {
+                check(rc, "FwpmProviderAdd0")?;
+            }
+            let mut provider_key = PROVIDER_KEY;
+            let mut sub: FWPM_SUBLAYER0 = unsafe { std::mem::zeroed() };
+            sub.subLayerKey = NRPT_SUBLAYER_KEY;
+            sub.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
+            sub.displayData.name = sub_name.as_mut_ptr();
+            sub.displayData.description = sub_desc.as_mut_ptr();
+            sub.providerKey = &mut provider_key;
+            sub.weight = 0xFFFF;
+            let rc = unsafe { FwpmSubLayerAdd0(w.engine, &sub, null_mut()) };
+            if rc != FWP_E_ALREADY_EXISTS as u32 {
+                check(rc, "FwpmSubLayerAdd0")?;
+            }
+            let (old, _) = w.owned_filters_in(NRPT_SUBLAYER_KEY)?;
+            w.delete(&old)?;
+            add_filter_in_sublayer(w.engine, FWPM_LAYER_ALE_AUTH_CONNECT_V4, NRPT_SUBLAYER_KEY, &rule)?;
+            Ok(())
+        })
+    }
+
+    /// Removes all persistent filters installed in `NRPT_SUBLAYER_KEY` without touching kill-switch filters.
+    pub fn clear_nrpt_sinkhole_block() -> Result<(), String> {
+        let w = Self::open_engine()?;
+        w.txn(|| {
+            let (old, _) = w.owned_filters_in(NRPT_SUBLAYER_KEY)?;
+            w.delete(&old)
+        })
+    }
+
     /// Installer recovery path, including when the service is already stopped. Only our
     /// provider/sublayer is touched. Persistent objects cannot be left behind on uninstall.
     pub fn uninstall() -> Result<(), String> {
@@ -197,6 +264,12 @@ impl Wfp {
         w.managed_loopback_sids = pkg_sids;
         w.clear()?;
         w.txn(|| {
+            let (nrpt_filters, _) = w.owned_filters_in(NRPT_SUBLAYER_KEY)?;
+            w.delete(&nrpt_filters)?;
+            let rc = unsafe { FwpmSubLayerDeleteByKey0(w.engine, &NRPT_SUBLAYER_KEY) };
+            if rc != FWP_E_SUBLAYER_NOT_FOUND as u32 {
+                check(rc, "FwpmSubLayerDeleteByKey0(NRPT)")?;
+            }
             let rc = unsafe { FwpmSubLayerDeleteByKey0(w.engine, &SUBLAYER_KEY) };
             if rc != FWP_E_SUBLAYER_NOT_FOUND as u32 {
                 check(rc, "FwpmSubLayerDeleteByKey0")?;
@@ -692,6 +765,10 @@ fn addr_cond(store: &mut CondStore, field: GUID, n: &Net) -> Result<FWPM_FILTER_
 }
 
 fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
+    add_filter_in_sublayer(engine, layer, SUBLAYER_KEY, r)
+}
+
+fn add_filter_in_sublayer(engine: HANDLE, layer: GUID, sublayer: GUID, r: &Rule) -> Result<u64, String> {
     validate_rule(r)?;
     let mut store = CondStore::default();
     let mut conds = Vec::with_capacity(r.conds.len());
@@ -742,7 +819,7 @@ fn add_filter(engine: HANDLE, layer: GUID, r: &Rule) -> Result<u64, String> {
     f.flags = filter_flags(r.permit);
     f.providerKey = &mut provider_key;
     f.layerKey = layer;
-    f.subLayerKey = SUBLAYER_KEY;
+    f.subLayerKey = sublayer;
     f.weight = FWP_VALUE0 { r#type: FWP_UINT8, Anonymous: FWP_VALUE0_0 { uint8: r.weight } };
     f.numFilterConditions = conds.len() as u32;
     f.filterCondition = if conds.is_empty() { null_mut() } else { conds.as_mut_ptr() };
