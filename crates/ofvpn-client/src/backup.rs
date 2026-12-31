@@ -28,8 +28,8 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use ofvpn_core::node::Node;
 use ofvpn_core::rules::Routing;
 use ofvpn_core::traffic::{DnsSettings, TrafficSettings};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -316,9 +316,9 @@ impl Backup {
         let plaintext = Zeroizing::new(self.checked_plaintext(false)?);
         let mut salt = [0u8; SALT_LEN];
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng
+        SysRng
             .try_fill_bytes(&mut salt)
-            .and_then(|_| OsRng.try_fill_bytes(&mut nonce_bytes))
+            .and_then(|_| SysRng.try_fill_bytes(&mut nonce_bytes))
             .map_err(|_| "无法生成备份加密参数".to_string())?;
 
         let key = derive_key(passphrase, &salt, params)?;

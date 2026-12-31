@@ -25,9 +25,9 @@ impl Secret {
     }
     /// 32 random bytes, hex-encoded (64 chars). Used for the clash_api secret.
     pub fn random_hex32() -> Self {
-        use rand::RngCore;
+        use rand::TryRng;
         let mut b = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut b);
+        rand::rngs::SysRng.try_fill_bytes(&mut b).expect("OS randomness unavailable");
         Secret(hex::encode(b))
     }
 }
