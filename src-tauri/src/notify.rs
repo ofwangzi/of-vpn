@@ -9,12 +9,15 @@ use std::sync::OnceLock;
 use tauri::AppHandle;
 
 /// Maximum UTF-16 code units in `NOTIFYICONDATAW::szInfoTitle` (including trailing NUL).
+#[cfg(any(windows, test))]
 pub const MAX_TITLE_UTF16: usize = 64;
 /// Maximum UTF-16 code units in `NOTIFYICONDATAW::szInfo` (including trailing NUL).
+#[cfg(any(windows, test))]
 pub const MAX_BODY_UTF16: usize = 256;
 
 /// Normalize control characters and encode `text` into a fixed-size NUL-terminated UTF-16 buffer
 /// without splitting surrogate pairs.
+#[cfg(any(windows, test))]
 pub fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     let mut buf = [0u16; N];
     if N <= 1 {
