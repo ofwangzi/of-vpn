@@ -2945,10 +2945,47 @@ impl Ctl {
     // ── settings / secrets ──
 
     pub fn set_settings(&self, patch: &Value) -> Result<(), UserError> {
+        self.apply_settings_update(|_| Ok(Some(patch.clone())))
+    }
+
+    /// Flips `settings.routing.cnDirect` atomically under `data_ops` against live settings,
+    /// preserving any concurrent updates to rules, policy groups, and rule sets.
+    pub fn set_cn_direct(&self, on: bool) -> Result<(), UserError> {
+        self.apply_settings_update(|cur| {
+            if cur.routing.cn_direct == on {
+                return Ok(None);
+            }
+            let mut routing = serde_json::to_value(&cur.routing).map_err(|e| ue(&e.to_string()))?;
+            routing["cnDirect"] = json!(on);
+            Ok(Some(json!({ "routing": routing })))
+        })
+    }
+
+    /// Switches `settings.traffic.mode` atomically under `data_ops` against live settings.
+    /// No-op when the mode is unrecognized, already active, or incompatible with live `allowLan`.
+    pub fn set_traffic_mode(&self, mode: &str) -> Result<(), UserError> {
+        let Some(target) = ofvpn_core::traffic::Mode::parse(mode) else {
+            return Ok(());
+        };
+        self.apply_settings_update(|cur| {
+            if cur.traffic.mode == target || (target == ofvpn_core::traffic::Mode::Tun && cur.traffic.allow_lan) {
+                return Ok(None);
+            }
+            Ok(Some(json!({ "traffic": { "mode": mode } })))
+        })
+    }
+
+    fn apply_settings_update(
+        &self,
+        make_patch: impl FnOnce(&Settings) -> Result<Option<Value>, UserError>,
+    ) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let (old, new) = {
             let mut g = self.lock();
-            let new = g.settings.patched(patch).map_err(|e| ue(&e))?;
+            let Some(patch) = make_patch(&g.settings)? else {
+                return Ok(());
+            };
+            let new = g.settings.patched(&patch).map_err(|e| ue(&e))?;
             let old = g.settings.clone();
             if old.autostart != new.autostart {
                 platform::set_autostart(new.autostart).map_err(|e| ue(&e))?;

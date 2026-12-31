@@ -6744,3 +6744,164 @@ fn https_to_http_downgrade_redirect_returns_dedicated_error_regardless_of_toggle
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Regression: a tray 国内直连 / 全局 toggle must read live `routing` under `data_ops` so any
+/// concurrent routing change (subscription import/refresh, rules edit, backup restore) between
+/// the tray decision and the write is never overwritten.
+#[test]
+fn set_cn_direct_preserves_concurrent_routing_updates_under_data_ops() {
+    let d = tmp("tray-cn-direct-race");
+    let (ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://demo-pass@198.51.100.11:443#LineOne", false, None).unwrap();
+    assert!(ctl.lock().settings.routing.cn_direct);
+
+    // Hold `data_ops` to simulate an in-flight routing update (e.g. rules edit / sub import)
+    // racing with a tray click that was decided while `routing` had no rules or groups.
+    let held = ctl.data_ops.lock().unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (me, flag) = (ctl.clone(), done.clone());
+    let tray_thread = std::thread::spawn(move || {
+        let res = me.set_cn_direct(false);
+        flag.store(true, Ordering::SeqCst);
+        res
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!done.load(Ordering::SeqCst), "set_cn_direct must wait on data_ops");
+
+    // Simulate newer rules, policy group, and rule set arriving before the tray write executes.
+    {
+        let mut g = ctl.lock();
+        g.settings.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+            id: "g-stream".into(),
+            source_subscription: None,
+            name: "Streaming".into(),
+            kind: ofvpn_core::rules::GroupKind::Auto,
+            members: vec!["LineOne".into()],
+            manual_member: None,
+            fail_closed: false,
+        });
+        g.settings.routing.rules.push(ofvpn_core::rules::UserRule {
+            id: "r-example".into(),
+            kind: ofvpn_core::rules::RuleKind::DomainSuffix,
+            value: "example.com".into(),
+            action: ofvpn_core::rules::RuleAction::Proxy,
+            group: Some("g-stream".into()),
+            enabled: true,
+            note: "added concurrently".into(),
+        });
+        g.settings.routing.rule_sets.push(ofvpn_core::rules::CuratedRuleSet {
+            id: "netflix".into(),
+            enabled: true,
+            action: ofvpn_core::rules::RuleAction::Proxy,
+            group: Some("g-stream".into()),
+        });
+    }
+    drop(held);
+    tray_thread.join().unwrap().unwrap();
+
+    // Verify in-memory state preserved all concurrent routing additions and flipped only cnDirect.
+    let st = ctl.state();
+    assert_eq!(st.settings["routing"]["cnDirect"], json!(false));
+    assert_eq!(st.settings["routing"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(st.settings["routing"]["rules"][0]["id"], json!("r-example"));
+    assert_eq!(st.settings["routing"]["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(st.settings["routing"]["groups"][0]["id"], json!("g-stream"));
+    assert_eq!(st.settings["routing"]["ruleSets"].as_array().unwrap().len(), 1);
+    assert_eq!(st.settings["routing"]["ruleSets"][0]["id"], json!("netflix"));
+
+    // Verify persisted settings.json matches.
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(d.join("cfg/settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["routing"]["cnDirect"], json!(false));
+    assert_eq!(on_disk["routing"]["rules"][0]["id"], json!("r-example"));
+    assert_eq!(on_disk["routing"]["groups"][0]["id"], json!("g-stream"));
+    assert_eq!(on_disk["routing"]["ruleSets"][0]["id"], json!("netflix"));
+
+    // Already in requested state -> no-op (no state emit, newer rules/groups stay untouched).
+    let emits_before = sink.states.load(Ordering::SeqCst);
+    ctl.set_cn_direct(false).unwrap();
+    assert_eq!(sink.states.load(Ordering::SeqCst), emits_before, "redundant set_cn_direct must be a no-op");
+
+    // While connected, flipping cnDirect triggers reload/reapply just like set_settings.
+    ctl.lock().conn = "on".into();
+    ctl.set_cn_direct(true).unwrap();
+    wait_for("reapply after set_cn_direct", || !ctl.lock().reapply_worker);
+    assert_eq!(svc.started.lock().unwrap().len(), 1);
+    assert_eq!(ctl.state().settings["routing"]["cnDirect"], json!(true));
+    assert_eq!(ctl.state().settings["routing"]["rules"][0]["id"], json!("r-example"));
+    assert_eq!(ctl.state().settings["routing"]["groups"][0]["id"], json!("g-stream"));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Regression: tray traffic mode switch reads live `traffic` under `data_ops`, respecting
+/// concurrent `allowLan` changes, preserving other `traffic` fields, keeping no-op behavior,
+/// and propagating validation failures.
+#[test]
+fn set_traffic_mode_reads_live_state_under_data_ops() {
+    let d = tmp("tray-traffic-mode-race");
+    let (ctl, sink, _) = mk(&d);
+    ctl.set_settings(&json!({ "traffic": { "mode": "both", "allowLan": false } })).unwrap();
+
+    // Hold `data_ops` while a tray click requests TUN mode; concurrently enable `allowLan`.
+    let held = ctl.data_ops.lock().unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (me, flag) = (ctl.clone(), done.clone());
+    let tray_thread = std::thread::spawn(move || {
+        let res = me.set_traffic_mode("tun");
+        flag.store(true, Ordering::SeqCst);
+        res
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!done.load(Ordering::SeqCst), "set_traffic_mode must wait on data_ops");
+
+    {
+        let mut g = ctl.lock();
+        g.settings.traffic.allow_lan = true;
+        g.settings.traffic.ipv6 = false;
+        g.settings.traffic.proxy_port = 17999;
+    }
+    let emits_before = sink.states.load(Ordering::SeqCst);
+    drop(held);
+    tray_thread.join().unwrap().unwrap();
+
+    // Live `allowLan` became true, so TUN switch must be a no-op without failing or clobbering fields.
+    assert_eq!(sink.states.load(Ordering::SeqCst), emits_before);
+    let traffic = &ctl.state().settings["traffic"];
+    assert_eq!(traffic["mode"], json!("both"));
+    assert_eq!(traffic["allowLan"], json!(true));
+    assert_eq!(traffic["ipv6"], json!(false));
+    assert_eq!(traffic["proxyPort"], json!(17999));
+
+    // Disable `allowLan` and switch to TUN: succeeds and preserves concurrent traffic fields.
+    ctl.set_settings(&json!({ "traffic": { "allowLan": false } })).unwrap();
+    ctl.set_traffic_mode("tun").unwrap();
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(d.join("cfg/settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["traffic"]["mode"], json!("tun"));
+    assert_eq!(on_disk["traffic"]["ipv6"], json!(false));
+    assert_eq!(on_disk["traffic"]["proxyPort"], json!(17999));
+
+    // Redundant and unknown mode values are no-ops.
+    let emits_before = sink.states.load(Ordering::SeqCst);
+    ctl.set_traffic_mode("tun").unwrap();
+    ctl.set_traffic_mode("bogus").unwrap();
+    assert_eq!(sink.states.load(Ordering::SeqCst), emits_before);
+
+    // Validation failures still surface as UserError (for the tray error toast).
+    ctl.set_settings(&json!({
+        "traffic": {
+            "mode": "proxy",
+            "splitTunnel": {
+                "interface": "CorpVPN",
+                "cidrs": ["10.0.0.0/16"],
+                "dnsServer": "10.0.0.53",
+                "dnsSuffixes": ["corp.example.com"]
+            }
+        },
+        "dns": { "hijack": false }
+    }))
+    .unwrap();
+    let err = ctl.set_traffic_mode("tun").unwrap_err();
+    assert_eq!(err.code, "SPLIT_TUNNEL_NEEDS_DNS");
+
+    let _ = std::fs::remove_dir_all(&d);
+}

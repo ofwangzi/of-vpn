@@ -71,11 +71,7 @@ impl EventSink for Sink {
         let _ = self.0.emit("ai-guard-alert", alert);
         let _ = self.0.emit(
             "toast",
-            ToastMsg {
-                title: alert.title.clone(),
-                description: Some(alert.body.clone()),
-                tone: "bad".into(),
-            },
+            ToastMsg { title: alert.title.clone(), description: Some(alert.body.clone()), tone: "bad".into() },
         );
         notify::show_warning(&alert.title, &alert.body, UI_LANG_EN.load(Ordering::Acquire));
     }
@@ -93,7 +89,9 @@ fn ai_guard_err(msg: String) -> UserError {
     log::warn!("ai_guard: {msg}");
     let code = match msg.as_str() {
         "请选择一条固定的 AI 线路" => "AI_GUARD_NO_LINE",
-        "AI 防泄露只能选择具体单节点或固定 ISP 出口，不能选择自动选择或策略组" => "AI_GUARD_INVALID_LINE",
+        "AI 防泄露只能选择具体单节点或固定 ISP 出口，不能选择自动选择或策略组" => {
+            "AI_GUARD_INVALID_LINE"
+        }
         "AI 防泄露未开启" => "AI_GUARD_NOT_ENABLED",
         "当前没有待确认的出口 IP 变更" => "AI_GUARD_NO_PENDING_IP",
         "未检测到新的出口 IP" => "AI_GUARD_NO_OBSERVED_IP",
@@ -499,8 +497,8 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         }
         _ => {}
     }
-    let snap = tray_menu::TraySnapshot::from_state(&st);
     if action == tray_menu::Action::ConfirmProxyOnly {
+        let snap = tray_menu::TraySnapshot::from_state(&st);
         // Never switch to 仅系统代理 from the tray without the UI's 「保护不完整」 confirmation.
         if tray_menu::proxy_only_needs_confirm(&snap) {
             if let Err(e) = show_main(app) {
@@ -517,11 +515,6 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         refresh_tray_menu(app);
         return;
     }
-    let patch = match action {
-        tray_menu::Action::SetMode(mode) => tray_menu::mode_patch(&snap, mode),
-        tray_menu::Action::SetCnDirect(on) => tray_menu::cn_direct_patch(&snap, on),
-        _ => None,
-    };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = tauri::async_runtime::spawn_blocking(move || -> R<()> {
@@ -529,11 +522,8 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                 // Same controller calls as the `connect` / `disconnect` / `set_settings` commands.
                 tray_menu::Action::Connect => ctl.connect(),
                 tray_menu::Action::Disconnect => ctl.disconnect(),
-                tray_menu::Action::SetMode(_) | tray_menu::Action::SetCnDirect(_) => {
-                    if let Some(patch) = patch {
-                        ctl.set_settings(&patch)?;
-                    }
-                }
+                tray_menu::Action::SetMode(mode) => ctl.set_traffic_mode(mode)?,
+                tray_menu::Action::SetCnDirect(on) => ctl.set_cn_direct(on)?,
                 tray_menu::Action::Open | tray_menu::Action::Quit | tray_menu::Action::ConfirmProxyOnly => {}
             }
             Ok(())
@@ -793,9 +783,7 @@ async fn ai_guard_candidates(c: State<'_, Ctl>) -> R<Vec<AiLineCandidate>> {
 #[tauri::command]
 async fn ai_guard_retry(c: State<'_, Ctl>) -> R<AiGuardStatus> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.ai_guard_retry().map_err(ai_guard_err))
-        .await
-        .map_err(task_err)?
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_retry().map_err(ai_guard_err)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn ai_guard_confirm_ip(c: State<'_, Ctl>) -> R<AiGuardStatus> {
@@ -1405,9 +1393,6 @@ mod tests {
         assert_eq!(ai_guard_err("请选择一条固定的 AI 线路".into()).code, "AI_GUARD_NO_LINE");
         assert_eq!(ai_guard_err("未知地区不允许对齐".into()).code, "AI_GUARD_UNKNOWN_REGION");
         assert_eq!(ai_guard_err("AI 防泄露未开启".into()).code, "AI_GUARD_NOT_ENABLED");
-        assert_eq!(
-            ai_guard_err("当前没有可还原的时区和地区原始快照".into()).code,
-            "AI_GUARD_NO_LOCALE_SNAPSHOT"
-        );
+        assert_eq!(ai_guard_err("当前没有可还原的时区和地区原始快照".into()).code, "AI_GUARD_NO_LOCALE_SNAPSHOT");
     }
 }
