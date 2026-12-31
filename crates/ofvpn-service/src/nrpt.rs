@@ -196,6 +196,92 @@ pub(crate) fn owned_keys_to_clear(existing_keys: &[String]) -> Vec<String> {
     existing_keys.iter().filter(|name| is_owned_nrpt_key(name)).cloned().collect()
 }
 
+/// Summary of mutations performed while reconciling NRPT rules and the WFP sinkhole block.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReconcileOutcome {
+    pub active_domains: usize,
+    pub wfp_rearmed: bool,
+    pub keys_written: usize,
+    pub keys_removed: usize,
+    pub dns_flushed: bool,
+}
+
+/// Storage abstraction used by [`reconcile_non_empty`] so Windows registry/WFP drift-checking
+/// and Linux unit tests share the exact same reconciliation logic.
+#[cfg(any(windows, test))]
+pub(crate) trait NrptStore {
+    fn is_sinkhole_armed(&mut self) -> Result<bool, String>;
+    fn arm_sinkhole(&mut self) -> Result<(), String>;
+    fn key_matches(&mut self, key_name: &str, domain: &str) -> Result<bool, String>;
+    fn write_key(&mut self, key_name: &str, domain: &str) -> Result<(), String>;
+    fn list_subkeys(&mut self) -> Result<Vec<String>, String>;
+    fn delete_owned_key(&mut self, key_name: &str) -> Result<bool, String>;
+    fn flush_dns(&mut self);
+}
+
+/// Reconciles a non-empty normalized domain list against live NRPT + WFP state.
+///
+/// Only arms WFP, writes NRPT registry keys, removes stale owned keys, and flushes the Windows
+/// DNS resolver cache when the live state is missing, drifted, or differs from `normalized`.
+#[cfg(any(windows, test))]
+pub(crate) fn reconcile_non_empty(
+    normalized: &[String],
+    store: &mut impl NrptStore,
+) -> Result<ReconcileOutcome, String> {
+    // Hard-block 127.0.0.254:53 in WFP BEFORE writing NRPT rules so local DNS services bound
+    // to `0.0.0.0:53` (ICS, AdGuard Home, SmartDNS, etc.) cannot forward sinkholed AI queries.
+    let mut wfp_rearmed = false;
+    match store.is_sinkhole_armed() {
+        Ok(true) => {}
+        Ok(false) => match store.arm_sinkhole() {
+            Ok(()) => wfp_rearmed = true,
+            Err(e) => log::warn!("failed to arm WFP sinkhole block for {NRPT_SINKHOLE_DNS}:53: {e}"),
+        },
+        Err(e) => {
+            log::warn!("failed to inspect WFP sinkhole block for {NRPT_SINKHOLE_DNS}:53: {e}");
+            match store.arm_sinkhole() {
+                Ok(()) => wfp_rearmed = true,
+                Err(arm_err) => log::warn!("failed to arm WFP sinkhole block for {NRPT_SINKHOLE_DNS}:53: {arm_err}"),
+            }
+        }
+    }
+
+    // Write any missing or drifted desired keys FIRST so there is never an unprotected gap.
+    let mut desired_keys = Vec::with_capacity(normalized.len());
+    let mut keys_written = 0usize;
+    for domain in normalized {
+        let key_name = nrpt_key_name(domain);
+        if !store.key_matches(&key_name, domain)? {
+            store.write_key(&key_name, domain)?;
+            keys_written += 1;
+        }
+        desired_keys.push(key_name);
+    }
+
+    // Remove only stale `ofvpn-aiguard-*` keys not in the desired set.
+    let existing = store.list_subkeys()?;
+    let mut keys_removed = 0usize;
+    for stale in stale_owned_keys(&existing, &desired_keys) {
+        if store.delete_owned_key(&stale)? {
+            keys_removed += 1;
+        }
+    }
+
+    let dns_flushed = wfp_rearmed || keys_written > 0 || keys_removed > 0;
+    if dns_flushed {
+        store.flush_dns();
+    }
+
+    Ok(ReconcileOutcome {
+        active_domains: normalized.len(),
+        wfp_rearmed,
+        keys_written,
+        keys_removed,
+        dns_flushed,
+    })
+}
+
 /// Applies disconnected AI domain DNS blocking for `domains`.
 ///
 /// Rejects oversized domain lists (`> MAX_NRPT_DOMAINS`) before any normalization or Registry I/O.
@@ -242,8 +328,9 @@ pub(crate) static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 #[cfg(windows)]
 mod platform {
     use super::{
-        encode_multi_sz, is_owned_nrpt_key, normalize_domains, nrpt_key_name, nrpt_name_entries, owned_keys_to_clear,
-        stale_owned_keys, NRPT_COMMENT, NRPT_CONFIG_GENERIC_DNS, NRPT_POLICY_PATH, NRPT_SINKHOLE_DNS, NRPT_VERSION,
+        encode_multi_sz, is_owned_nrpt_key, normalize_domains, nrpt_name_entries, owned_keys_to_clear,
+        reconcile_non_empty, NrptStore, NRPT_COMMENT, NRPT_CONFIG_GENERIC_DNS, NRPT_POLICY_PATH, NRPT_SINKHOLE_DNS,
+        NRPT_VERSION,
     };
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
@@ -254,8 +341,9 @@ mod platform {
     use windows_sys::Win32::Storage::FileSystem::DELETE;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW, HKEY,
-        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -467,6 +555,116 @@ mod platform {
         }
     }
 
+    fn read_dword(key: HKEY, name: &str) -> Option<u32> {
+        let wname = wide(name);
+        let mut val: u32 = 0;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `key` is valid; `wname` is NUL-terminated; `val` is 4 bytes.
+        let rc = unsafe {
+            RegGetValueW(
+                key,
+                null(),
+                wname.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut val as *mut u32).cast(),
+                &mut len,
+            )
+        };
+        (rc == ERROR_SUCCESS && len == std::mem::size_of::<u32>() as u32).then_some(val)
+    }
+
+    fn read_wide_value(key: HKEY, name: &str, flags: u32) -> Option<Vec<u16>> {
+        let wname = wide(name);
+        let mut byte_len: u32 = 0;
+        // SAFETY: querying required buffer size first with null output buffer.
+        let rc = unsafe { RegGetValueW(key, null(), wname.as_ptr(), flags, null_mut(), null_mut(), &mut byte_len) };
+        if rc != ERROR_SUCCESS || byte_len == 0 || (byte_len & 1) != 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize) / 2];
+        // SAFETY: `buf` holds `byte_len` bytes and `byte_len` is even.
+        let rc = unsafe {
+            RegGetValueW(key, null(), wname.as_ptr(), flags, null_mut(), buf.as_mut_ptr().cast(), &mut byte_len)
+        };
+        if rc != ERROR_SUCCESS || (byte_len & 1) != 0 {
+            return None;
+        }
+        buf.truncate((byte_len as usize) / 2);
+        Some(buf)
+    }
+
+    fn rule_key_matches(parent: HKEY, key_name: &str, domain: &str) -> bool {
+        if !is_owned_nrpt_key(key_name) {
+            return false;
+        }
+        let mut child: HKEY = null_mut();
+        let wsub = wide(key_name);
+        // SAFETY: `parent` is valid; `wsub` is NUL-terminated.
+        let rc = unsafe { RegOpenKeyExW(parent, wsub.as_ptr(), 0, KEY_READ, &mut child) };
+        if rc != ERROR_SUCCESS {
+            return false;
+        }
+        let child = RegKey(child);
+        if read_dword(child.0, "Version") != Some(NRPT_VERSION) {
+            return false;
+        }
+        if read_dword(child.0, "ConfigOptions") != Some(NRPT_CONFIG_GENERIC_DNS) {
+            return false;
+        }
+        let expected_names = encode_multi_sz(&nrpt_name_entries(domain));
+        if read_wide_value(child.0, "Name", RRF_RT_REG_MULTI_SZ).as_deref() != Some(expected_names.as_slice()) {
+            return false;
+        }
+        let expected_dns = wide(NRPT_SINKHOLE_DNS);
+        if read_wide_value(child.0, "GenericDNSServers", RRF_RT_REG_SZ).as_deref() != Some(expected_dns.as_slice()) {
+            return false;
+        }
+        let expected_comment = wide(NRPT_COMMENT);
+        read_wide_value(child.0, "Comment", RRF_RT_REG_SZ).as_deref() == Some(expected_comment.as_slice())
+    }
+
+    struct WindowsNrptStore {
+        parent: RegKey,
+        sinkhole_ip: Option<std::net::Ipv4Addr>,
+    }
+
+    impl NrptStore for WindowsNrptStore {
+        fn is_sinkhole_armed(&mut self) -> Result<bool, String> {
+            match self.sinkhole_ip {
+                Some(ip) => crate::wfp::Wfp::has_nrpt_sinkhole_block(ip, 53),
+                None => Ok(true),
+            }
+        }
+
+        fn arm_sinkhole(&mut self) -> Result<(), String> {
+            match self.sinkhole_ip {
+                Some(ip) => crate::wfp::Wfp::arm_nrpt_sinkhole_block(ip, 53),
+                None => Ok(()),
+            }
+        }
+
+        fn key_matches(&mut self, key_name: &str, domain: &str) -> Result<bool, String> {
+            Ok(rule_key_matches(self.parent.0, key_name, domain))
+        }
+
+        fn write_key(&mut self, key_name: &str, domain: &str) -> Result<(), String> {
+            write_rule_key(self.parent.0, key_name, domain)
+        }
+
+        fn list_subkeys(&mut self) -> Result<Vec<String>, String> {
+            enumerate_subkeys(self.parent.0)
+        }
+
+        fn delete_owned_key(&mut self, key_name: &str) -> Result<bool, String> {
+            delete_owned_subkey(self.parent.0, key_name)
+        }
+
+        fn flush_dns(&mut self) {
+            flush_dns_cache();
+        }
+    }
+
     pub fn apply_ai_dns_block(domains: &[String]) -> Result<usize, String> {
         let normalized = normalize_domains(domains);
         if normalized.is_empty() {
@@ -474,31 +672,22 @@ mod platform {
             return Ok(0);
         }
         let _guard = NRPT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        // Hard-block 127.0.0.254:53 in WFP BEFORE writing NRPT rules so local DNS services bound
-        // to `0.0.0.0:53` (ICS, AdGuard Home, SmartDNS, etc.) cannot forward sinkholed AI queries.
-        if let Ok(sinkhole_ip) = NRPT_SINKHOLE_DNS.parse::<std::net::Ipv4Addr>() {
-            if let Err(e) = crate::wfp::Wfp::arm_nrpt_sinkhole_block(sinkhole_ip, 53) {
-                log::warn!("failed to arm WFP sinkhole block for {NRPT_SINKHOLE_DNS}:53: {e}");
-            }
-        }
         let parent = create_or_open_policy_key()?;
-
-        // Write all desired keys FIRST so there is never an unprotected gap during updates.
-        let mut desired_keys = Vec::with_capacity(normalized.len());
-        for domain in &normalized {
-            let key_name = nrpt_key_name(domain);
-            write_rule_key(parent.0, &key_name, domain)?;
-            desired_keys.push(key_name);
+        let mut store = WindowsNrptStore {
+            parent,
+            sinkhole_ip: NRPT_SINKHOLE_DNS.parse::<std::net::Ipv4Addr>().ok(),
+        };
+        let outcome = reconcile_non_empty(&normalized, &mut store)?;
+        if outcome.dns_flushed {
+            log::info!(
+                "ai_guard NRPT reconciled: active={}, wfp_rearmed={}, keys_written={}, keys_removed={}",
+                outcome.active_domains,
+                outcome.wfp_rearmed,
+                outcome.keys_written,
+                outcome.keys_removed,
+            );
         }
-
-        // Remove only stale `ofvpn-aiguard-*` keys not in the new set.
-        let existing = enumerate_subkeys(parent.0)?;
-        for stale in stale_owned_keys(&existing, &desired_keys) {
-            delete_owned_subkey(parent.0, &stale)?;
-        }
-
-        flush_dns_cache();
-        Ok(normalized.len())
+        Ok(outcome.active_domains)
     }
 
     pub fn clear_ai_dns_block() -> Result<usize, String> {
@@ -748,5 +937,173 @@ mod tests {
         assert_eq!(clear_ai_dns_block().unwrap(), 1);
         assert!(active_ai_dns_block().is_empty());
         assert_eq!(clear_ai_dns_block().unwrap(), 0);
+    }
+
+    #[test]
+    fn reconcile_skips_redundant_writes_and_dns_flush_when_intact_and_repairs_drift() {
+        use std::collections::BTreeMap;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct RuleRecord {
+            version: u32,
+            names: Vec<String>,
+            config_options: u32,
+            dns_server: String,
+            comment: String,
+        }
+
+        impl RuleRecord {
+            fn expected(domain: &str) -> Self {
+                Self {
+                    version: NRPT_VERSION,
+                    names: nrpt_name_entries(domain),
+                    config_options: NRPT_CONFIG_GENERIC_DNS,
+                    dns_server: NRPT_SINKHOLE_DNS.into(),
+                    comment: NRPT_COMMENT.into(),
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct MockStore {
+            wfp_armed: bool,
+            keys: BTreeMap<String, RuleRecord>,
+            foreign_keys: Vec<String>,
+            wfp_arm_calls: usize,
+            write_calls: usize,
+            delete_calls: usize,
+            flush_calls: usize,
+        }
+
+        impl NrptStore for MockStore {
+            fn is_sinkhole_armed(&mut self) -> Result<bool, String> {
+                Ok(self.wfp_armed)
+            }
+            fn arm_sinkhole(&mut self) -> Result<(), String> {
+                self.wfp_arm_calls += 1;
+                self.wfp_armed = true;
+                Ok(())
+            }
+            fn key_matches(&mut self, key_name: &str, domain: &str) -> Result<bool, String> {
+                Ok(self.keys.get(key_name) == Some(&RuleRecord::expected(domain)))
+            }
+            fn write_key(&mut self, key_name: &str, domain: &str) -> Result<(), String> {
+                assert!(is_owned_nrpt_key(key_name));
+                self.write_calls += 1;
+                self.keys.insert(key_name.to_owned(), RuleRecord::expected(domain));
+                Ok(())
+            }
+            fn list_subkeys(&mut self) -> Result<Vec<String>, String> {
+                let mut all: Vec<String> = self.keys.keys().cloned().collect();
+                all.extend(self.foreign_keys.iter().cloned());
+                Ok(all)
+            }
+            fn delete_owned_key(&mut self, key_name: &str) -> Result<bool, String> {
+                assert!(is_owned_nrpt_key(key_name));
+                self.delete_calls += 1;
+                Ok(self.keys.remove(key_name).is_some())
+            }
+            fn flush_dns(&mut self) {
+                self.flush_calls += 1;
+            }
+        }
+
+        let mut store = MockStore {
+            foreign_keys: vec!["CorpVPN-SplitDNS".into(), "{11111111-2222-3333-4444-555555555555}".into()],
+            ..Default::default()
+        };
+        let initial = vec!["chatgpt.com".to_string(), "gemini.google.com".to_string()];
+
+        // 1. Initial apply arms WFP, writes both keys, and flushes DNS once.
+        let r1 = reconcile_non_empty(&initial, &mut store).unwrap();
+        assert_eq!(
+            r1,
+            ReconcileOutcome {
+                active_domains: 2,
+                wfp_rearmed: true,
+                keys_written: 2,
+                keys_removed: 0,
+                dns_flushed: true,
+            }
+        );
+
+        // 2. Repeated identical apply when protection is intact does ZERO work and ZERO DNS flush.
+        let r2 = reconcile_non_empty(&initial, &mut store).unwrap();
+        assert_eq!(
+            r2,
+            ReconcileOutcome {
+                active_domains: 2,
+                wfp_rearmed: false,
+                keys_written: 0,
+                keys_removed: 0,
+                dns_flushed: false,
+            }
+        );
+        assert_eq!((store.wfp_arm_calls, store.write_calls, store.delete_calls, store.flush_calls), (1, 2, 0, 1));
+
+        // 3. External drift: one NRPT key removed -> rewrites ONLY the missing key and flushes DNS.
+        let chatgpt_key = nrpt_key_name("chatgpt.com");
+        store.keys.remove(&chatgpt_key);
+        let r3 = reconcile_non_empty(&initial, &mut store).unwrap();
+        assert_eq!(
+            r3,
+            ReconcileOutcome {
+                active_domains: 2,
+                wfp_rearmed: false,
+                keys_written: 1,
+                keys_removed: 0,
+                dns_flushed: true,
+            }
+        );
+
+        // 4. External drift: one NRPT key value tampered -> rewrites ONLY that key and flushes DNS.
+        store.keys.get_mut(&chatgpt_key).unwrap().dns_server = "8.8.8.8".into();
+        let r4 = reconcile_non_empty(&initial, &mut store).unwrap();
+        assert_eq!(
+            r4,
+            ReconcileOutcome {
+                active_domains: 2,
+                wfp_rearmed: false,
+                keys_written: 1,
+                keys_removed: 0,
+                dns_flushed: true,
+            }
+        );
+        assert_eq!(store.keys[&chatgpt_key].dns_server, NRPT_SINKHOLE_DNS);
+
+        // 5. External drift: WFP sinkhole filter removed -> re-arms WFP without rewriting intact keys.
+        store.wfp_armed = false;
+        let r5 = reconcile_non_empty(&initial, &mut store).unwrap();
+        assert_eq!(
+            r5,
+            ReconcileOutcome {
+                active_domains: 2,
+                wfp_rearmed: true,
+                keys_written: 0,
+                keys_removed: 0,
+                dns_flushed: true,
+            }
+        );
+
+        // 6. Domain list changed -> adds new key, removes stale owned key, preserves foreign keys.
+        let updated = vec!["chatgpt.com".to_string(), "grok.com".to_string()];
+        let r6 = reconcile_non_empty(&updated, &mut store).unwrap();
+        assert_eq!(
+            r6,
+            ReconcileOutcome {
+                active_domains: 2,
+                wfp_rearmed: false,
+                keys_written: 1,
+                keys_removed: 1,
+                dns_flushed: true,
+            }
+        );
+        assert!(store.keys.contains_key(&nrpt_key_name("chatgpt.com")));
+        assert!(store.keys.contains_key(&nrpt_key_name("grok.com")));
+        assert!(!store.keys.contains_key(&nrpt_key_name("gemini.google.com")));
+        assert_eq!(
+            store.foreign_keys,
+            vec!["CorpVPN-SplitDNS".to_string(), "{11111111-2222-3333-4444-555555555555}".to_string()]
+        );
     }
 }

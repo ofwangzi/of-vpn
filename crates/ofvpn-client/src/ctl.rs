@@ -6520,8 +6520,14 @@ impl Ctl {
             let recovered = connected && tun_expected && !lost && g.protection_lost;
             let new_drift = drift && !g.proxy_drift;
             let became_ok = g.service != "ok" && new == "ok";
-            let reapply_nrpt_cfg =
-                (became_ok && g.conn == "off" && g.settings.ai_guard.enabled).then(|| g.settings.ai_guard.clone());
+            if new != "ok" {
+                g.ai_guard.invalidate_nrpt();
+            }
+            let nrpt_needs_restore = new == "ok"
+                && g.conn == "off"
+                && g.settings.ai_guard.enabled
+                && (became_ok || !g.ai_guard.nrpt_matches(&g.settings.ai_guard));
+            let reapply_nrpt_cfg = nrpt_needs_restore.then(|| g.settings.ai_guard.clone());
             g.service = new.into();
             g.protection_lost = lost;
             g.proxy_drift = drift;

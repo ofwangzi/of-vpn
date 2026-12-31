@@ -22,7 +22,7 @@ use ofvpn_core::aiguard::{
     AiGuardRouting, AiGuardState, AiGuardStatus, LineType,
 };
 use ofvpn_core::clash::{ClashClient, Connection, DelayHistorySample};
-use ofvpn_core::ipc::Request;
+use ofvpn_core::ipc::{Request, Response};
 use ofvpn_core::singbox::{is_reserved_node_tag, TAG_ISP};
 use ofvpn_core::version::CoreVersion;
 use std::collections::{BTreeSet, HashMap};
@@ -73,6 +73,10 @@ pub(super) struct AiGuardRuntime {
     pub last_seen_probe_times: HashMap<String, String>,
     /// 最近一次显式探活写入记录，防止随后 3 秒内 `/proxies` 露出同一条历史时重复计数。
     pub recent_direct_probes: HashMap<String, DirectProbeRecord>,
+    /// 最近一次已确认成功下发到服务的未连接 NRPT 域名集合；未下发、失败、已清除或服务离线时为 `None`。
+    pub applied_nrpt_domains: Option<Vec<String>>,
+    /// 单调递增的 NRPT 操作序号，避免并发 `SetAiDnsBlock` / `ClearAiDnsBlock` / 服务离线导致旧结果覆盖新状态。
+    pub nrpt_seq: u64,
 }
 
 impl AiGuardRuntime {
@@ -88,7 +92,26 @@ impl AiGuardRuntime {
             applied_routing: None,
             last_seen_probe_times: HashMap::new(),
             recent_direct_probes: HashMap::new(),
+            applied_nrpt_domains: None,
+            nrpt_seq: 0,
         }
+    }
+
+    /// 返回当前已确认下发的未连接 NRPT 规则是否已精确匹配 `cfg` 的域名集合。
+    pub(super) fn nrpt_matches(&self, cfg: &AiGuardConfig) -> bool {
+        let desired = nrpt_block_domains(cfg);
+        if desired.is_empty() {
+            self.applied_nrpt_domains.is_none()
+        } else {
+            self.applied_nrpt_domains.as_ref() == Some(&desired)
+        }
+    }
+
+    /// 标记已确认的未连接 NRPT 状态失效（在清除 NRPT、服务离线或需要强制重下发前调用）。
+    pub(super) fn invalidate_nrpt(&mut self) -> u64 {
+        self.nrpt_seq = self.nrpt_seq.wrapping_add(1);
+        self.applied_nrpt_domains = None;
+        self.nrpt_seq
     }
 
     /// 返回当前正在运行的 sing-box 是否已经对 `cfg` 的全部受保护域名与遥测域名实施了 fail-closed 阻断。
@@ -420,13 +443,49 @@ pub(super) fn apply_nrpt_block(ctl: &Ctl, cfg: &AiGuardConfig) {
         clear_nrpt_block(ctl);
         return;
     }
-    if let Err(e) = ctl.backend.call(&Request::SetAiDnsBlock { domains }) {
-        log::warn!("ai_guard: SetAiDnsBlock failed: {e}");
+    let seq = {
+        let mut g = ctl.lock();
+        g.ai_guard.nrpt_seq = g.ai_guard.nrpt_seq.wrapping_add(1);
+        g.ai_guard.nrpt_seq
+    };
+    match ctl.backend.call(&Request::SetAiDnsBlock { domains: domains.clone() }) {
+        Ok(Response::Status(_)) => {
+            let mut g = ctl.lock();
+            if g.ai_guard.nrpt_seq == seq {
+                if g.settings.ai_guard.enabled && nrpt_block_domains(&g.settings.ai_guard) == domains {
+                    g.ai_guard.applied_nrpt_domains = Some(domains);
+                } else {
+                    g.ai_guard.applied_nrpt_domains = None;
+                }
+            }
+        }
+        Ok(Response::Error { message }) => {
+            let mut g = ctl.lock();
+            if g.ai_guard.nrpt_seq == seq {
+                g.ai_guard.applied_nrpt_domains = None;
+            }
+            log::warn!("ai_guard: SetAiDnsBlock rejected by service: {message}");
+        }
+        Ok(other) => {
+            let mut g = ctl.lock();
+            if g.ai_guard.nrpt_seq == seq {
+                g.ai_guard.applied_nrpt_domains = None;
+            }
+            log::warn!("ai_guard: SetAiDnsBlock unexpected response: {other:?}");
+        }
+        Err(e) => {
+            let mut g = ctl.lock();
+            if g.ai_guard.nrpt_seq == seq {
+                g.ai_guard.applied_nrpt_domains = None;
+            }
+            log::warn!("ai_guard: SetAiDnsBlock failed: {e}");
+        }
     }
 }
 
 /// 清除本应用创建的全部 `ofvpn-aiguard-*` NRPT 规则。
 pub(super) fn clear_nrpt_block(ctl: &Ctl) {
+    ctl.lock().ai_guard.invalidate_nrpt();
     if let Err(e) = ctl.backend.call(&Request::ClearAiDnsBlock) {
         log::warn!("ai_guard: ClearAiDnsBlock failed: {e}");
     }
@@ -785,17 +844,22 @@ pub(super) fn record_monitor_delays(
     recorded_any
 }
 
-/// 外部网络接管冲突时：切换为 `ConflictBlocked`、切断 AI 连接（或未连接时下发 NRPT）、发单次通知。
+/// 外部网络接管冲突时：切换为 `ConflictBlocked`、切断 AI 连接（或未连接时确保 NRPT 生效）、发单次通知。
 pub(super) fn on_netguard_conflict(ctl: &Ctl, message: &str) {
-    let (enabled, cfg, clash, disconnected) = {
+    let (enabled, cfg, clash, should_apply_nrpt) = {
         let mut g = ctl.lock();
         if !g.settings.ai_guard.enabled {
             return;
         }
+        let prev_state = g.ai_guard.state;
+        let disconnected = g.conn == "off";
+        let nrpt_matches = g.ai_guard.nrpt_matches(&g.settings.ai_guard);
         g.ai_guard.state = AiGuardState::ConflictBlocked;
         g.ai_guard.reason = Some(message.to_owned());
         g.ai_guard.observed_egress_ip = None;
-        (g.settings.ai_guard.enabled, g.settings.ai_guard.clone(), g.clash.clone(), g.conn == "off")
+        let should_apply_nrpt =
+            disconnected && (prev_state != AiGuardState::ConflictBlocked || !nrpt_matches);
+        (g.settings.ai_guard.enabled, g.settings.ai_guard.clone(), g.clash.clone(), should_apply_nrpt)
     };
     if !enabled {
         return;
@@ -803,7 +867,7 @@ pub(super) fn on_netguard_conflict(ctl: &Ctl, message: &str) {
     if let Some(clash) = clash {
         close_ai_connections(ctl, &clash, &[]);
     }
-    if disconnected {
+    if should_apply_nrpt {
         apply_nrpt_block(ctl, &cfg);
     }
     emit_incident_once(ctl, &format!("netguard_conflict:{message}"), "AI 已断开", message.to_owned());
@@ -1727,6 +1791,8 @@ mod tests {
         started_configs: Mutex<Vec<Value>>,
         live_conns: Mutex<Vec<Connection>>,
         closed_conn_ids: Mutex<Vec<String>>,
+        service_up: AtomicBool,
+        reject_nrpt: AtomicBool,
     }
 
     impl RecordingBackend {
@@ -1738,6 +1804,8 @@ mod tests {
                 started_configs: Mutex::new(Vec::new()),
                 live_conns: Mutex::new(Vec::new()),
                 closed_conn_ids: Mutex::new(Vec::new()),
+                service_up: AtomicBool::new(true),
+                reject_nrpt: AtomicBool::new(false),
             }
         }
     }
@@ -1757,6 +1825,9 @@ mod tests {
             Ok(())
         }
         fn call(&self, req: &Request) -> Result<Response, String> {
+            if !self.service_up.load(Ordering::SeqCst) {
+                return Err("service unavailable".into());
+            }
             Ok(match req {
                 Request::Ping => Response::Pong { service_version: "test".into() },
                 Request::Start { config, allow_lan, .. } => {
@@ -1775,7 +1846,11 @@ mod tests {
                 }
                 Request::SetAiDnsBlock { domains } => {
                     self.events.lock().unwrap().push(OpEvent::SetAiDnsBlock(domains.clone()));
-                    Response::Status(self.status.lock().unwrap().clone())
+                    if self.reject_nrpt.load(Ordering::SeqCst) {
+                        Response::Error { message: "nrpt apply failed".into() }
+                    } else {
+                        Response::Status(self.status.lock().unwrap().clone())
+                    }
                 }
                 Request::ClearAiDnsBlock => {
                     self.events.lock().unwrap().push(OpEvent::ClearAiDnsBlock);
@@ -3507,5 +3582,393 @@ mod tests {
         // Stopping clears applied_probe_port.
         ctl.disconnect();
         assert_eq!(ctl.lock().applied_probe_port, None);
+    }
+
+    fn clash_tun_snapshot() -> NetworkSnapshot {
+        NetworkSnapshot {
+            adapters: vec![AdapterInfo {
+                index: 99,
+                luid: 99,
+                alias: "Clash".into(),
+                description: "Meta TUN".into(),
+                oper_up: true,
+                dns_servers: vec![],
+                dns_suffixes: vec![],
+                unicast_addrs: vec!["198.18.0.1".parse().unwrap()],
+            }],
+            routes: vec![RouteEntry {
+                interface_index: 99,
+                interface_luid: 99,
+                destination: "0.0.0.0".parse().unwrap(),
+                prefix_len: 0,
+                next_hop: "0.0.0.0".parse().unwrap(),
+                metric: 1,
+            }],
+            system_proxy: None,
+        }
+    }
+
+    fn clash_sysproxy_snapshot() -> NetworkSnapshot {
+        NetworkSnapshot {
+            adapters: vec![],
+            routes: vec![],
+            system_proxy: Some(ofvpn_core::netguard::SystemProxyInfo {
+                enabled: true,
+                server: "127.0.0.1:7890".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn disconnected_persistent_conflict_avoids_redundant_nrpt_but_restores_on_drift_and_changes() {
+        let dir = tmp_dir("persistent-conflict-dedup");
+        let (mut ctl, sink, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        // Establish initial service="ok" + applied NRPT baseline.
+        ctl.probe_service();
+        backend.events.lock().unwrap().clear();
+
+        let snap = Arc::new(Mutex::new(clash_tun_snapshot()));
+        let snap_ref = snap.clone();
+        ctl.set_netguard_probe(move || snap_ref.lock().unwrap().clone());
+
+        // 1. First conflict tick transitions DisconnectedBlocked -> ConflictBlocked and verifies NRPT once.
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::ConflictBlocked);
+        assert_eq!(sink.alerts.lock().unwrap().len(), 1);
+        assert_eq!(
+            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
+            1,
+            "entering ConflictBlocked should apply/verify NRPT once"
+        );
+
+        // 2. Subsequent 30s scheduler ticks during the same persistent conflict must NOT re-issue SetAiDnsBlock.
+        backend.events.lock().unwrap().clear();
+        for _ in 0..3 {
+            ctl.probe_service();
+            ctl.refresh_netguard();
+        }
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::ConflictBlocked);
+        assert!(
+            backend.events.lock().unwrap().is_empty(),
+            "persistent disconnected conflict must not repeatedly re-apply NRPT: {:?}",
+            backend.events.lock().unwrap()
+        );
+        assert_eq!(sink.alerts.lock().unwrap().len(), 1, "must not duplicate conflict alert");
+
+        // 3. If NRPT was cleared/removed, the next tick must restore it immediately.
+        clear_nrpt_block(&ctl);
+        backend.events.lock().unwrap().clear();
+        ctl.refresh_netguard();
+        assert_eq!(
+            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
+            1,
+            "must restore NRPT after it was cleared"
+        );
+
+        // 4. If SetAiDnsBlock fails (service returns Response::Error), next tick retries until it succeeds.
+        clear_nrpt_block(&ctl);
+        backend.reject_nrpt.store(true, Ordering::SeqCst);
+        backend.events.lock().unwrap().clear();
+        ctl.refresh_netguard();
+        assert_eq!(backend.events.lock().unwrap().len(), 1);
+        backend.reject_nrpt.store(false, Ordering::SeqCst);
+        ctl.refresh_netguard();
+        assert_eq!(
+            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
+            2,
+            "failed SetAiDnsBlock must not suppress retry on subsequent tick"
+        );
+        backend.events.lock().unwrap().clear();
+        ctl.refresh_netguard();
+        assert!(backend.events.lock().unwrap().is_empty(), "once restored, ticks go quiet again");
+
+        // 5. If service goes missing and recovers, probe_service must re-apply NRPT once and then stay quiet.
+        backend.service_up.store(false, Ordering::SeqCst);
+        ctl.probe_service();
+        assert_eq!(ctl.state().service, "missing");
+        backend.service_up.store(true, Ordering::SeqCst);
+        backend.events.lock().unwrap().clear();
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        assert_eq!(ctl.state().service, "ok");
+        assert_eq!(
+            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
+            1,
+            "service recovery must restore NRPT once without extra refresh_netguard churn"
+        );
+
+        // 6. Changing protected services/settings while disconnected in ConflictBlocked updates NRPT domains.
+        backend.events.lock().unwrap().clear();
+        let mut next_cfg = ctl.ai_guard_config();
+        next_cfg.services.insert(ofvpn_core::aiguard::AiServiceId::Grok, true);
+        ctl.ai_guard_set_config(next_cfg).unwrap();
+        assert!(
+            matches!(
+                backend.events.lock().unwrap().as_slice(),
+                [OpEvent::SetAiDnsBlock(domains)] if domains.iter().any(|d| d == "grok.com")
+            ),
+            "changing domains must update NRPT: {:?}",
+            backend.events.lock().unwrap()
+        );
+        backend.events.lock().unwrap().clear();
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        assert!(backend.events.lock().unwrap().is_empty(), "after domain update, steady ticks stay quiet");
+
+        // 7. When conflict clears, transitions back to DisconnectedBlocked and verifies NRPT once, then stays quiet.
+        *snap.lock().unwrap() = NetworkSnapshot::default();
+        backend.events.lock().unwrap().clear();
+        ctl.refresh_netguard();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        assert_eq!(
+            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
+            1
+        );
+        backend.events.lock().unwrap().clear();
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        assert!(backend.events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn checklist_distinct_main_and_pinned_line_drop_recovery_and_disconnect_nrpt() {
+        let dir = tmp_dir("checklist-s1-s2-s3");
+        let (mut ctl, sink, backend) = make_ctl(&dir);
+        ctl.import(
+            "trojan://dummy@198.51.100.9:443#US-LA-01\ntrojan://dummy@198.51.100.10:443#JP-TYO-01",
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Scenario 1: Pinned US line + different main line (JP), Gemini & ChatGPT enabled.
+        ctl.select_node(Some("JP-TYO-01".into())).unwrap();
+        let us_reachable = Arc::new(AtomicBool::new(true));
+        let us_flag = us_reachable.clone();
+        ctl.set_ai_guard_probe(move |tag| {
+            assert_eq!(tag, "US-LA-01", "AI Guard must only probe the pinned line");
+            let ok = us_flag.load(Ordering::SeqCst);
+            AiGuardProbeResult {
+                reachable: ok,
+                latency_ms: ok.then_some(45),
+                egress_ipv4: ok.then(|| "203.0.113.42".into()),
+                ai_resolved_ips: vec![],
+            }
+        });
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(ctl.lock().settings.dns.hijack, "enabling AI Guard must enforce DNS hijack");
+
+        ctl.connect();
+        wait_for("Scenario 1 Protected with distinct main line", || {
+            ctl.ai_guard_status().state == AiGuardState::Protected
+        });
+
+        let st = ctl.state();
+        assert_eq!(st.selected.as_deref(), Some("JP-TYO-01"));
+        assert_eq!(st.ai_guard.state, AiGuardState::Protected);
+        assert_eq!(st.ai_guard.pinned_node_id.as_deref(), Some("US-LA-01"));
+
+        // Verify live sing-box config routes Gemini & ChatGPT via US-LA-01 while main proxy stays JP-TYO-01.
+        {
+            let cfg = backend.started_configs.lock().unwrap().last().unwrap().clone();
+            let routes = cfg["route"]["rules"].as_array().unwrap();
+            assert!(
+                routes.iter().any(|r| {
+                    r["outbound"] == "US-LA-01"
+                        && r["domain_suffix"].as_array().is_some_and(|d| {
+                            d.iter().any(|x| x == "chatgpt.com") && d.iter().any(|x| x == "gemini.google.com")
+                        })
+                }),
+                "AI domains must route through pinned US-LA-01"
+            );
+            assert_eq!(cfg["route"]["final"], ofvpn_core::singbox::TAG_PROXY);
+            let proxy_sel = cfg["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == ofvpn_core::singbox::TAG_PROXY)
+                .unwrap();
+            assert_eq!(proxy_sel["default"], "JP-TYO-01", "ordinary sites must stay on main line JP-TYO-01");
+        }
+
+        // Scenario 2: Only pinned US line drops while main JP line remains healthy.
+        *backend.live_conns.lock().unwrap() = vec![
+            conn_row("ai-gpt", "chatgpt.com", "104.18.1.2"),
+            conn_row("ai-gem", "gemini.google.com", "142.250.1.1"),
+            conn_row("web-main", "baidu.com", "110.242.68.66"),
+        ];
+        us_reachable.store(false, Ordering::SeqCst);
+        let dropped = ctl.ai_guard_retry().unwrap();
+        assert_eq!(dropped.state, AiGuardState::LineDropped);
+        assert_eq!(
+            dropped.pinned_node_id.as_deref(),
+            Some("US-LA-01"),
+            "pinned line must never auto-switch to main line JP-TYO-01"
+        );
+        {
+            let closed = backend.closed_conn_ids.lock().unwrap();
+            assert!(closed.contains(&"ai-gpt".to_string()));
+            assert!(closed.contains(&"ai-gem".to_string()));
+            assert!(!closed.contains(&"web-main".to_string()), "ordinary main-line connection must stay open");
+        }
+        {
+            let cfg = backend.started_configs.lock().unwrap().last().unwrap().clone();
+            let (out, rejected) = inspect_ai_rules(&cfg);
+            assert_eq!(out, None);
+            assert!(rejected, "AI traffic must be rejected during LineDropped");
+            assert_eq!(cfg["route"]["final"], ofvpn_core::singbox::TAG_PROXY, "main line must remain usable");
+            assert!(cfg["dns"]["rules"].as_array().unwrap().iter().any(|r| {
+                r["action"] == "predefined"
+                    && r["rcode"] == "NXDOMAIN"
+                    && r["domain_suffix"].as_array().is_some_and(|d| d.iter().any(|x| x == "chatgpt.com"))
+            }));
+        }
+
+        // Pinned US line recovers with identical IPv4 -> silent recovery back to Protected.
+        let alerts_before = sink.alerts.lock().unwrap().len();
+        us_reachable.store(true, Ordering::SeqCst);
+        let recovered = ctl.ai_guard_retry().unwrap();
+        assert_eq!(recovered.state, AiGuardState::Protected);
+        assert_eq!(recovered.pinned_node_id.as_deref(), Some("US-LA-01"));
+        assert_eq!(sink.alerts.lock().unwrap().len(), alerts_before, "same-IP recovery must be silent");
+
+        // Scenario 3: Disconnect while keeping app open -> NRPT blocks AI domains only, ordinary domains untouched.
+        backend.events.lock().unwrap().clear();
+        ctl.disconnect();
+        assert_eq!(ctl.state().conn, "off");
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        let events = backend.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let OpEvent::SetAiDnsBlock(blocked_domains) = &events[0] else {
+            panic!("expected SetAiDnsBlock before Stop, got {events:?}");
+        };
+        assert_eq!(events[1], OpEvent::Stop);
+        assert!(blocked_domains.iter().any(|d| d == "chatgpt.com"));
+        assert!(blocked_domains.iter().any(|d| d == "gemini.google.com"));
+        for ordinary in ["baidu.com", "google.com", "example.com"] {
+            assert!(
+                !domain_matches_any(ordinary, blocked_domains),
+                "ordinary domain {ordinary} must NOT be blocked by disconnected NRPT"
+            );
+        }
+    }
+
+    #[test]
+    fn checklist_ipv6_disabled_and_clash_conflict_blocks_connect_until_cleared() {
+        let dir = tmp_dir("checklist-s5-ipv6-conflict");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.set_ai_guard_probe(|_| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(35),
+            egress_ipv4: Some("203.0.113.77".into()),
+            ai_resolved_ips: vec![],
+        });
+        ctl.set_settings(&json!({ "traffic": { "ipv6": false } })).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Connected with IPv6 OFF: generated TUN config omits IPv6 address, rejects ip_version 6,
+        //    and passes kill-switch audit (and fwplan::config_allows_ipv6 returns false).
+        ctl.connect();
+        wait_for("Protected with ipv6=false", || ctl.ai_guard_status().state == AiGuardState::Protected);
+        {
+            let cfg = backend.started_configs.lock().unwrap().last().unwrap().clone();
+            assert!(ofvpn_core::killswitch::audit(&cfg).is_empty());
+            assert!(!ofvpn_service::fwplan::config_allows_ipv6(&cfg), "WFP plan must enforce strict IPv6-off");
+            let tun = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+            let tun_addrs = tun["address"].as_array().unwrap();
+            assert!(
+                tun_addrs.iter().all(|a| !a.as_str().unwrap_or("").contains(':')),
+                "TUN must not assign an IPv6 address when ipv6=false: {tun_addrs:?}"
+            );
+            assert!(cfg["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["ip_version"] == 6 && r["action"] == "reject" && r.get("inbound").is_none()));
+        }
+
+        // 2. Disconnect -> Clash TUN takeover -> connect() must be refused, naming Clash, keeping NRPT armed.
+        ctl.disconnect();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+
+        let snap = Arc::new(Mutex::new(clash_tun_snapshot()));
+        let snap_ref = snap.clone();
+        ctl.set_netguard_probe(move || snap_ref.lock().unwrap().clone());
+
+        backend.events.lock().unwrap().clear();
+        ctl.connect();
+        wait_for("connect refused under Clash TUN conflict", || {
+            ctl.state().conn == "off" && ctl.ai_guard_status().state == AiGuardState::ConflictBlocked
+        });
+        assert!(
+            ctl.state().conflict.as_ref().is_some_and(|c| c.message.contains("Clash")),
+            "conflict banner must identify Clash: {:?}",
+            ctl.state().conflict
+        );
+        assert!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(e, OpEvent::Start { .. } | OpEvent::ClearAiDnsBlock)),
+            "must never start core or clear NRPT during Clash TUN conflict: {:?}",
+            backend.events.lock().unwrap()
+        );
+
+        // 3. Clash System Proxy takeover (127.0.0.1:7890) -> connect() is also refused, naming Clash.
+        *snap.lock().unwrap() = clash_sysproxy_snapshot();
+        ctl.refresh_netguard();
+        backend.events.lock().unwrap().clear();
+        ctl.connect();
+        wait_for("connect refused under Clash system proxy conflict", || {
+            ctl.state().conn == "off" && ctl.ai_guard_status().state == AiGuardState::ConflictBlocked
+        });
+        assert!(
+            ctl.state().conflict.as_ref().is_some_and(|c| c.message.contains("Clash")),
+            "system proxy conflict must identify Clash: {:?}",
+            ctl.state().conflict
+        );
+        assert!(
+            backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(e, OpEvent::Start { .. } | OpEvent::ClearAiDnsBlock)),
+            "must never start core or clear NRPT during Clash system proxy conflict"
+        );
+
+        // 4. Close Clash -> refresh clears conflict -> connect() succeeds and recovers Protected!
+        *snap.lock().unwrap() = NetworkSnapshot::default();
+        ctl.refresh_netguard();
+        assert_eq!(ctl.state().conflict, None);
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+
+        ctl.connect();
+        wait_for("connect recovers Protected after Clash closes", || {
+            ctl.state().conn == "on" && ctl.ai_guard_status().state == AiGuardState::Protected
+        });
+        assert_eq!(ctl.state().conflict, None);
+        ctl.disconnect();
     }
 }
