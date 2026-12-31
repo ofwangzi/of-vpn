@@ -724,7 +724,9 @@ async fn quit(app: AppHandle, ctl: Ctl) -> R<()> {
         return Ok(());
     }
     hotkeys::stop_for_exit(&app).await;
+    let ctl_restore = ctl.clone();
     if let Err(e) = tauri::async_runtime::spawn_blocking(move || ctl.shutdown()).await {
+        let _ = tauri::async_runtime::spawn_blocking(move || ctl_restore.ai_guard_restore_after_failed_exit()).await;
         QUITTING.store(false, Ordering::Release);
         hotkeys::restore_after_failed_quit(&app).await;
         return Err(task_err(e));
@@ -833,7 +835,17 @@ async fn cancel_update_download(c: State<'_, Ctl>) -> R<()> {
 #[tauri::command]
 async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     let ctl = c.inner().clone();
-    let ok = tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await.map_err(task_err)??;
+    let ctl_restore = ctl.clone();
+    let ok = match tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await {
+        Ok(res) => res?,
+        Err(e) => {
+            if !QUITTING.load(Ordering::Acquire) {
+                let _ = tauri::async_runtime::spawn_blocking(move || ctl_restore.ai_guard_restore_after_failed_exit())
+                    .await;
+            }
+            return Err(task_err(e));
+        }
+    };
     if ok {
         QUITTING.store(true, Ordering::Release);
         AI_GUARD_EXIT_CLEANED.store(true, Ordering::Release);

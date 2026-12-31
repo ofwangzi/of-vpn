@@ -73,6 +73,9 @@ pub(super) struct AiGuardRuntime {
     pub last_seen_probe_times: HashMap<String, String>,
     /// 最近一次显式探活写入记录，防止随后 3 秒内 `/proxies` 露出同一条历史时重复计数。
     pub recent_direct_probes: HashMap<String, DirectProbeRecord>,
+    /// 应用正在干净退出或退出以安装更新（仅内存态，绝不持久化）：
+    /// 置位后阻止后台定时器、在途刷新或断连流程在退出清理后重新下发 NRPT 规则。
+    pub exiting: bool,
 }
 
 impl AiGuardRuntime {
@@ -88,6 +91,7 @@ impl AiGuardRuntime {
             applied_routing: None,
             last_seen_probe_times: HashMap::new(),
             recent_direct_probes: HashMap::new(),
+            exiting: false,
         }
     }
 
@@ -448,20 +452,27 @@ fn clear_nrpt_block_locked(ctl: &Ctl) {
     }
 }
 
-/// 下发未连接阻断（Windows NRPT）规则；在 `nrpt_ops` 锁内重读实时配置，若配置关闭或无域名则清除。
+/// 下发未连接阻断（Windows NRPT）规则；在 `nrpt_ops` 锁内重读实时配置，若配置关闭或无域名则清除，
+/// 若应用已进入干净退出流程则跳过，绝不在退出清理后重新安装规则。
 pub(super) fn apply_nrpt_block(ctl: &Ctl) {
     let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
-    let cfg = ctl.lock().settings.ai_guard.clone();
+    let cfg = {
+        let g = ctl.lock();
+        if g.ai_guard.exiting {
+            return;
+        }
+        g.settings.ai_guard.clone()
+    };
     apply_nrpt_block_locked(ctl, &cfg);
 }
 
-/// 仅在当前仍处于未连接且启用 AI Guard 时，向服务核验并按需修复 NRPT 规则与 WFP sinkhole 阻断。
-/// 在 `nrpt_ops` 锁内重读 `conn` 与实时配置，避免与连接建立、设置变更或关闭 AI Guard 发生乱序竞态。
+/// 仅在当前仍处于未连接、未进入退出流程且启用 AI Guard 时，向服务核验并按需修复 NRPT 规则与 WFP sinkhole 阻断。
+/// 在 `nrpt_ops` 锁内重读 `exiting`、`conn` 与实时配置，避免与连接建立、设置变更、关闭 AI Guard 或干净退出发生乱序竞态。
 pub(super) fn sync_disconnected_nrpt(ctl: &Ctl) {
     let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
     let cfg = {
         let g = ctl.lock();
-        if g.conn != "off" || !g.settings.ai_guard.enabled {
+        if g.ai_guard.exiting || g.conn != "off" || !g.settings.ai_guard.enabled {
             return;
         }
         g.settings.ai_guard.clone()
@@ -496,9 +507,44 @@ pub(super) fn on_startup(ctl: &Ctl) {
     }
 }
 
-/// 应用干净退出前调用：移除本功能创建的 NRPT 规则（关闭到托盘不调用）。
+/// 应用干净退出前调用：在 `nrpt_ops` 锁内标记退出态并移除本功能创建的 NRPT 规则（关闭到托盘不调用）。
+/// 不修改持久化设置，下次启动会按已保存设置恢复保护；退出期间任何在途或后续刷新均不会重装 NRPT。
 pub(super) fn prepare_exit(ctl: &Ctl) {
-    clear_nrpt_block(ctl);
+    let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
+    ctl.lock().ai_guard.exiting = true;
+    clear_nrpt_block_locked(ctl);
+}
+
+/// 当退出流程异常中止且应用继续运行时调用：清除退出态标记，并在未连接且启用 AI 防泄露时立即恢复 NRPT 阻断。
+pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
+    let restored = {
+        let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = {
+            let mut g = ctl.lock();
+            g.ai_guard.exiting = false;
+            if g.conn != "off" || !g.settings.ai_guard.enabled {
+                return;
+            }
+            let conflict_msg = g.conflict.as_ref().map(|c| c.message.clone());
+            if let Some(message) = conflict_msg {
+                g.ai_guard.state = AiGuardState::ConflictBlocked;
+                g.ai_guard.reason = Some(message);
+                g.ai_guard.observed_egress_ip = None;
+            } else if g.ai_guard.state == AiGuardState::Off
+                || (g.ai_guard.state == AiGuardState::ConflictBlocked && g.ai_guard.corp_vpn_conflict.is_none())
+            {
+                g.ai_guard.state = AiGuardState::DisconnectedBlocked;
+                g.ai_guard.reason = None;
+                g.ai_guard.notified_incident = None;
+            }
+            g.settings.ai_guard.clone()
+        };
+        apply_nrpt_block_locked(ctl, &cfg);
+        true
+    };
+    if restored {
+        ctl.emit();
+    }
 }
 
 /// 当已连接状态下无法安全切换为 fail-closed 的 sing-box 配置时（例如恢复无密钥备份导致 0 可用节点、
@@ -834,7 +880,7 @@ pub(super) fn record_monitor_delays(
 pub(super) fn on_netguard_conflict(ctl: &Ctl, message: &str) {
     let (enabled, clash, disconnected) = {
         let mut g = ctl.lock();
-        if !g.settings.ai_guard.enabled {
+        if !g.settings.ai_guard.enabled || g.ai_guard.exiting {
             return;
         }
         g.ai_guard.state = AiGuardState::ConflictBlocked;
@@ -859,7 +905,7 @@ pub(super) fn on_netguard_conflict(ctl: &Ctl, message: &str) {
 pub(super) fn on_netguard_cleared_disconnected(ctl: &Ctl) {
     let should_sync = {
         let mut g = ctl.lock();
-        if g.settings.ai_guard.enabled && g.conn == "off" {
+        if g.settings.ai_guard.enabled && !g.ai_guard.exiting && g.conn == "off" {
             if g.ai_guard.state == AiGuardState::ConflictBlocked
                 && g.ai_guard.corp_vpn_conflict.is_none()
             {
@@ -4190,5 +4236,295 @@ mod tests {
         });
         assert_eq!(ctl.state().conflict, None);
         ctl.disconnect();
+    }
+
+    #[test]
+    fn clean_exit_blocks_inflight_and_subsequent_ticks_and_restores_on_relaunch() {
+        let dir = tmp_dir("clean-exit-nrpt-race");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://example@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com")
+                && backend.nrpt_state.lock().unwrap().wfp_armed,
+            "NRPT and WFP must be armed while disconnected before exit"
+        );
+
+        // 1. Race: in-flight disconnected ticks queued behind `shutdown()` on `nrpt_ops`
+        // must see `exiting == true` and NEVER re-arm NRPT after `prepare_exit` clears it.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let entered_ref = Mutex::new(Some(entered_tx));
+        *backend.nrpt_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            if matches!(req, Request::ClearAiDnsBlock) && !paused_once.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = entered_ref.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+
+        let ctl_exit = ctl.clone();
+        let t_exit = std::thread::spawn(move || ctl_exit.shutdown());
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("shutdown must enter ClearAiDnsBlock");
+
+        // Queue both an in-flight `sync_disconnected_nrpt` (30s tick) and an in-flight
+        // `apply_nrpt_block` behind `prepare_exit` on `nrpt_ops`.
+        let ctl_sync = ctl.clone();
+        let t_sync = std::thread::spawn(move || sync_disconnected_nrpt(&ctl_sync));
+        let ctl_apply = ctl.clone();
+        let t_apply = std::thread::spawn(move || apply_nrpt_block(&ctl_apply));
+
+        release_tx.send(()).unwrap();
+        t_exit.join().unwrap();
+        t_sync.join().unwrap();
+        t_apply.join().unwrap();
+        *backend.nrpt_hook.lock().unwrap() = None;
+
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.keys.is_empty(), "in-flight ticks must not re-install NRPT after shutdown");
+            assert!(!st.wfp_armed, "WFP sinkhole must remain cleared after shutdown");
+        }
+
+        // 2. Subsequent background timers / refreshes in the teardown window before process exit
+        // (service recovery probe, conflict tick, clean tick, power/network resume) must not re-arm NRPT.
+        backend.events.lock().unwrap().clear();
+        backend.service_up.store(false, Ordering::SeqCst);
+        ctl.probe_service();
+        backend.service_up.store(true, Ordering::SeqCst);
+        ctl.probe_service();
+        ctl.set_netguard_probe(clash_tun_snapshot);
+        ctl.refresh_netguard();
+        ctl.set_netguard_probe(NetworkSnapshot::default);
+        ctl.refresh_netguard();
+        ctl.on_network_or_power_resume("network");
+        apply_nrpt_block(&ctl);
+
+        assert!(
+            backend.events.lock().unwrap().iter().all(|e| !matches!(e, OpEvent::SetAiDnsBlock(_))),
+            "no background refresh may send SetAiDnsBlock after shutdown: {:?}",
+            backend.events.lock().unwrap()
+        );
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.keys.is_empty(), "NRPT must stay empty throughout teardown");
+            assert!(!st.wfp_armed, "WFP must stay cleared throughout teardown");
+        }
+        assert!(ctl.ai_guard_config().enabled, "saved AI Guard setting must stay enabled on disk");
+
+        // 3. Reverse race: an in-flight `SetAiDnsBlock` from `refresh_netguard()` already holds `nrpt_ops`
+        // when `shutdown()` starts -> `shutdown()` waits on `nrpt_ops`, sets `exiting`, and clears it.
+        let dir_rev = tmp_dir("clean-exit-nrpt-race-reverse");
+        let (ctl_rev, _, backend_rev) = make_ctl(&dir_rev);
+        ctl_rev.import("trojan://example@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl_rev
+            .ai_guard_set_config(AiGuardConfig {
+                enabled: true,
+                pinned_node_id: Some("US-LA-01".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        let release2_rx = Arc::new(Mutex::new(release2_rx));
+        let paused2 = Arc::new(AtomicBool::new(false));
+        let entered2_ref = Mutex::new(Some(entered2_tx));
+        *backend_rev.nrpt_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            if matches!(req, Request::SetAiDnsBlock { .. }) && !paused2.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = entered2_ref.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release2_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+
+        let ctl_rev_tick = ctl_rev.clone();
+        let t_rev_tick = std::thread::spawn(move || ctl_rev_tick.refresh_netguard());
+        entered2_rx.recv_timeout(Duration::from_secs(5)).expect("refresh_netguard must enter SetAiDnsBlock");
+
+        let ctl_rev_exit = ctl_rev.clone();
+        let t_rev_exit = std::thread::spawn(move || ctl_rev_exit.shutdown());
+        release2_tx.send(()).unwrap();
+        t_rev_tick.join().unwrap();
+        t_rev_exit.join().unwrap();
+        *backend_rev.nrpt_hook.lock().unwrap() = None;
+
+        {
+            let st = backend_rev.nrpt_state.lock().unwrap();
+            assert!(st.keys.is_empty(), "shutdown waiting behind in-flight SetAiDnsBlock must clear NRPT");
+            assert!(!st.wfp_armed, "WFP must be cleared after serialized shutdown");
+        }
+
+        // 4. Relaunch using the same config_dir: exiting state is NOT persisted, so the next launch
+        // immediately restores NRPT protection and continues normal conflict detection + drift repair.
+        let (mut ctl_next, _, backend_next) = make_ctl(&dir);
+        assert!(ctl_next.ai_guard_config().enabled, "relaunch must preserve saved AI Guard setting");
+        assert_eq!(ctl_next.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        {
+            let st = backend_next.nrpt_state.lock().unwrap();
+            assert!(st.keys.contains_key("chatgpt.com"), "relaunch must restore NRPT on startup");
+            assert!(st.wfp_armed, "relaunch must restore WFP on startup");
+        }
+
+        // External drift is still repaired on normal tick after relaunch.
+        backend_next.nrpt_state.lock().unwrap().keys.remove("chatgpt.com");
+        ctl_next.refresh_netguard();
+        assert!(
+            backend_next.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"),
+            "normal tick after relaunch must still repair missing NRPT rules"
+        );
+
+        // Normal conflict detection and recovery continue to work after relaunch.
+        ctl_next.set_netguard_probe(clash_tun_snapshot);
+        ctl_next.refresh_netguard();
+        assert_eq!(ctl_next.ai_guard_status().state, AiGuardState::ConflictBlocked);
+        assert!(backend_next.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"));
+        ctl_next.set_netguard_probe(NetworkSnapshot::default);
+        ctl_next.refresh_netguard();
+        assert_eq!(ctl_next.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+    }
+
+    #[test]
+    fn update_exit_blocks_post_launch_ticks_and_failed_update_or_exit_restores_protection() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        let dir = tmp_dir("update-and-failed-exit-nrpt");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://example@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.set_ai_guard_probe(|_| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(25),
+            egress_ipv4: Some("203.0.113.10".into()),
+            ai_resolved_ips: vec![],
+        });
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Prepare a locally signed test installer.
+        let sk = SigningKey::from_bytes(&[29u8; 32]);
+        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let installer_path = dir.join("ofVPN_9.9.9_x64-setup.exe");
+        let payload = b"test installer payload for update exit race";
+        std::fs::write(&installer_path, payload).unwrap();
+        let sha = hex::encode(Sha256::digest(payload));
+        let size = payload.len() as u64;
+        let canonical = crate::updater::canonical_payload("9.9.9", &sha, size);
+        let sig = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
+
+        let manifest = crate::updater::UpdateManifest {
+            version: "9.9.9".into(),
+            pub_date: "2026-01-01T00:00:00Z".into(),
+            notes: "test release".into(),
+            url: "https://example.com/ofVPN_9.9.9_x64-setup.exe".into(),
+            mirrors: vec![],
+            sha256: sha,
+            size,
+            signature: sig,
+        };
+
+        ctl.set_update_config(vec![], pub_hex, true);
+        {
+            let mut g = ctl.lock();
+            g.update_manifest = Some(manifest);
+            g.update.status = "ready".into();
+            g.update.downloaded_path = Some(installer_path.to_string_lossy().into_owned());
+        }
+
+        // 1. Failed update launch (e.g. user cancels UAC) -> app keeps running with full protection.
+        let should_succeed = Arc::new(AtomicBool::new(false));
+        let flag = should_succeed.clone();
+        ctl.set_update_installer_launcher(move |_| {
+            if flag.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("installer launch cancelled".into())
+            }
+        });
+
+        assert!(ctl.install_update().is_err());
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com")
+                && backend.nrpt_state.lock().unwrap().wfp_armed,
+            "failed install_update must leave NRPT and WFP armed"
+        );
+        // External drift after failed update must still be repaired on normal ticks.
+        backend.nrpt_state.lock().unwrap().keys.remove("chatgpt.com");
+        ctl.refresh_netguard();
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"),
+            "after failed update, normal 30s tick must still repair missing NRPT rules"
+        );
+
+        // 2. Failed exit recovery: if `ai_guard_prepare_exit()` ran before an exit failure and the app
+        // continues running, `ai_guard_restore_after_failed_exit()` clears the exiting guard, restores
+        // NRPT/WFP immediately, reconciles conflict state, and re-enables background repair.
+        ctl.ai_guard_prepare_exit();
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+
+        // A conflict tick during the aborted exit must not re-arm NRPT while `exiting` is set,
+        // but once exit fails and restores, ConflictBlocked + NRPT must both be restored cleanly.
+        ctl.set_netguard_probe(clash_tun_snapshot);
+        ctl.refresh_netguard();
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty(), "tick while exiting must not re-arm NRPT");
+
+        ctl.ai_guard_restore_after_failed_exit();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::ConflictBlocked);
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.keys.contains_key("chatgpt.com"), "failed exit recovery must re-arm NRPT");
+            assert!(st.wfp_armed, "failed exit recovery must re-arm WFP");
+        }
+        // Clear conflict and verify normal drift repair works again.
+        ctl.set_netguard_probe(NetworkSnapshot::default);
+        ctl.refresh_netguard();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        backend.nrpt_state.lock().unwrap().keys.remove("chatgpt.com");
+        ctl.refresh_netguard();
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"),
+            "after failed exit recovery, normal ticks must continue repairing NRPT"
+        );
+
+        // 3. Successful update launch: clears NRPT and suppresses subsequent background ticks.
+        should_succeed.store(true, Ordering::SeqCst);
+        assert!(ctl.install_update().unwrap());
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.keys.is_empty(), "successful install_update must clear NRPT");
+            assert!(!st.wfp_armed, "successful install_update must clear WFP");
+        }
+        backend.events.lock().unwrap().clear();
+        backend.service_up.store(false, Ordering::SeqCst);
+        ctl.probe_service();
+        backend.service_up.store(true, Ordering::SeqCst);
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        ctl.on_network_or_power_resume("power");
+        assert!(
+            backend.events.lock().unwrap().iter().all(|e| !matches!(e, OpEvent::SetAiDnsBlock(_))),
+            "background ticks after successful install_update must never re-arm NRPT: {:?}",
+            backend.events.lock().unwrap()
+        );
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+
+        // Next launch after update restores protection from saved settings.
+        let (ctl_after_update, _, backend_after_update) = make_ctl(&dir);
+        assert!(ctl_after_update.ai_guard_config().enabled);
+        assert!(backend_after_update.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"));
+        assert!(backend_after_update.nrpt_state.lock().unwrap().wfp_armed);
     }
 }
