@@ -195,6 +195,60 @@ impl Wfp {
         Ok(!filters.is_empty())
     }
 
+    /// Read-only probe: checks whether our dedicated `NRPT_SUBLAYER_KEY` already holds the exact
+    /// persistent hard-block filter for `ipv4:port` (and no extra/drifted filters).
+    pub fn has_nrpt_sinkhole_block(ipv4: Ipv4Addr, port: u16) -> Result<bool, String> {
+        let w = Self::open_engine()?;
+        struct EnumHandle(HANDLE, HANDLE);
+        impl Drop for EnumHandle {
+            fn drop(&mut self) {
+                // SAFETY: the enumeration and its parent engine are live until this guard drops.
+                unsafe { FwpmFilterDestroyEnumHandle0(self.0, self.1) };
+            }
+        }
+        let mut handle = null_mut();
+        check(unsafe { FwpmFilterCreateEnumHandle0(w.engine, null(), &mut handle) }, "FwpmFilterCreateEnumHandle0")?;
+        let _enumeration = EnumHandle(w.engine, handle);
+        let mut total_owned = 0usize;
+        let mut exact_matches = 0usize;
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = null_mut();
+            let mut count = 0;
+            let rc = unsafe { FwpmFilterEnum0(w.engine, handle, 256, &mut entries, &mut count) };
+            if rc != 0 {
+                if !entries.is_null() {
+                    unsafe { FwpmFreeMemory0(&mut entries as *mut _ as _) };
+                }
+                check(rc, "FwpmFilterEnum0")?;
+            }
+            if count > 0 && !entries.is_null() {
+                // SAFETY: successful enumeration returns `count` filter pointers owned by this page.
+                for &entry in unsafe { std::slice::from_raw_parts(entries, count as usize) } {
+                    if entry.is_null() {
+                        continue;
+                    }
+                    let f = unsafe { &*entry };
+                    if !f.providerKey.is_null()
+                        && same_guid(unsafe { &*f.providerKey }, &PROVIDER_KEY)
+                        && same_guid(&f.subLayerKey, &NRPT_SUBLAYER_KEY)
+                    {
+                        total_owned += 1;
+                        if matches_nrpt_sinkhole_filter(f, ipv4, port) {
+                            exact_matches += 1;
+                        }
+                    }
+                }
+            }
+            if !entries.is_null() {
+                unsafe { FwpmFreeMemory0(&mut entries as *mut _ as _) };
+            }
+            if count < 256 {
+                break;
+            }
+        }
+        Ok(total_owned == 1 && exact_matches == 1)
+    }
+
     /// Hard-blocks outbound/loopback DNS traffic to the AI Guard NRPT sinkhole (`127.0.0.254:53`)
     /// inside our dedicated `NRPT_SUBLAYER_KEY` so local DNS proxies bound to `0.0.0.0:53` cannot
     /// intercept and forward sinkholed AI queries while ofVPN is disconnected.
@@ -358,6 +412,47 @@ impl Wfp {
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+fn matches_nrpt_sinkhole_filter(f: &FWPM_FILTER0, ipv4: Ipv4Addr, port: u16) -> bool {
+    let required_flags = FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+    if !same_guid(&f.layerKey, &FWPM_LAYER_ALE_AUTH_CONNECT_V4)
+        || f.action.r#type != FWP_ACTION_BLOCK
+        || (f.flags & required_flags) != required_flags
+        || f.weight.r#type != FWP_UINT8
+        || unsafe { f.weight.Anonymous.uint8 } != MAX_WFP_WEIGHT
+        || f.numFilterConditions != 2
+        || f.filterCondition.is_null()
+    {
+        return false;
+    }
+    let expected_addr = u32::from(ipv4);
+    let mut has_addr = false;
+    let mut has_port = false;
+    // SAFETY: `f.filterCondition` is non-null with `f.numFilterConditions == 2`.
+    let conds = unsafe { std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize) };
+    for c in conds {
+        if c.matchType != FWP_MATCH_EQUAL {
+            return false;
+        }
+        if same_guid(&c.fieldKey, &FWPM_CONDITION_IP_REMOTE_ADDRESS)
+            && c.conditionValue.r#type == FWP_V4_ADDR_MASK
+        {
+            let ptr = unsafe { c.conditionValue.Anonymous.v4AddrMask };
+            if !ptr.is_null() {
+                let v4 = unsafe { &*ptr };
+                if v4.addr == expected_addr && v4.mask == u32::MAX {
+                    has_addr = true;
+                }
+            }
+        } else if same_guid(&c.fieldKey, &FWPM_CONDITION_IP_REMOTE_PORT)
+            && c.conditionValue.r#type == FWP_UINT16
+            && unsafe { c.conditionValue.Anonymous.uint16 } == port
+        {
+            has_port = true;
+        }
+    }
+    has_addr && has_port
 }
 
 impl Drop for Wfp {

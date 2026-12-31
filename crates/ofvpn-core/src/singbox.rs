@@ -534,7 +534,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
                 None
             }
         });
-    let provision_probe = !enabled_cages.is_empty() || (opts.ai_guard.is_some() && opts.cage_probe_port.is_some());
+    let provision_probe = provisions_probe_inbound(opts);
     let mut cage_rules = Vec::new();
     let mut cage_inbounds = Vec::new();
     if provision_probe {
@@ -1108,6 +1108,10 @@ fn fill_doh_server(obj: &mut Value, spec: &str, domain_resolver: Option<&str>) -
     false
 }
 
+fn provisions_probe_inbound(o: &GenOptions) -> bool {
+    o.cages.iter().any(|c| c.cage.enabled) || (o.ai_guard.is_some() && o.cage_probe_port.is_some())
+}
+
 fn validate_opts(o: &GenOptions) -> Result<()> {
     let addr: std::net::SocketAddr =
         o.clash_listen.parse().map_err(|_| Error::Invalid("clash_listen must be ip:port".into()))?;
@@ -1136,7 +1140,7 @@ fn validate_opts(o: &GenOptions) -> Result<()> {
         return Err(Error::Invalid("allow_lan needs the local proxy listener".into()));
     }
     cage::validate(o.cages.iter().map(|c| &c.cage)).map_err(Error::Invalid)?;
-    if o.cages.iter().any(|c| c.cage.enabled) {
+    if provisions_probe_inbound(o) {
         let probe = o
             .cage_probe_port
             .ok_or_else(|| Error::Invalid("cage probe port is required while a cage is enabled".into()))?;
@@ -2789,5 +2793,72 @@ mod tests {
                 })));
             }
         }
+    }
+
+    #[test]
+    fn ai_guard_zero_cages_validates_cage_probe_port_range_and_uniqueness() {
+        let make_opts = |probe_port: Option<u16>| {
+            let mut opts = options();
+            opts.clash_listen = "127.0.0.1:19090".into();
+            opts.mixed_port = Some(17890);
+            opts.cages.clear();
+            opts.cage_probe_port = probe_port;
+            opts.ai_guard = Some(AiGuardRouting {
+                protected_domains: vec!["chatgpt.com".into(), "gemini.google.com".into()],
+                telemetry_domains: vec![],
+                pinned_outbound_tag: Some("us-res-1".into()),
+            });
+            opts.ai_guard_probe_tag = Some("us-res-1".into());
+            opts
+        };
+
+        let nodes = [node("us-res-1"), node("jp-main-1")];
+
+        // Privileged / zero ports (< 1024) must be rejected even with 0 cages enabled.
+        for bad_port in [0u16, 80, 1023] {
+            let err = generate(&nodes, &make_opts(Some(bad_port))).unwrap_err();
+            assert!(
+                err.to_string().contains(">= 1024"),
+                "probe port {bad_port} must be rejected as < 1024, got: {err}"
+            );
+        }
+
+        // Colliding with clash_api port must be rejected.
+        let err_clash = generate(&nodes, &make_opts(Some(19090))).unwrap_err();
+        assert!(
+            err_clash.to_string().contains("used twice"),
+            "probe port colliding with clash_api must be rejected, got: {err_clash}"
+        );
+
+        // Colliding with mixed_port (system proxy) must be rejected.
+        let err_mixed = generate(&nodes, &make_opts(Some(17890))).unwrap_err();
+        assert!(
+            err_mixed.to_string().contains("used twice"),
+            "probe port colliding with mixed_port must be rejected, got: {err_mixed}"
+        );
+
+        // Valid unique probe port >= 1024 succeeds, provisions cage-probe-in, and passes kill-switch audit.
+        let generated = generate(&nodes, &make_opts(Some(24002))).unwrap();
+        assert_references(&generated.config);
+        assert!(
+            crate::killswitch::audit(&generated.config).is_empty(),
+            "{:?}",
+            crate::killswitch::audit(&generated.config)
+        );
+        assert!(generated.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["tag"] == cage::TAG_PROBE_IN && i["listen_port"] == 24002));
+
+        // Omitting cage_probe_port with 0 cages remains allowed and does not provision cage-probe-in.
+        let no_probe = generate(&nodes, &make_opts(None)).unwrap();
+        assert_references(&no_probe.config);
+        assert!(crate::killswitch::audit(&no_probe.config).is_empty());
+        assert!(!no_probe.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["tag"] == cage::TAG_PROBE_IN));
     }
 }
