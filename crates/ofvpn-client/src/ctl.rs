@@ -6532,7 +6532,7 @@ impl Ctl {
             let recovered = connected && tun_expected && !lost && g.protection_lost;
             let new_drift = drift && !g.proxy_drift;
             let became_ok = g.service != "ok" && new == "ok";
-            let restore_nrpt = became_ok && g.conn == "off" && g.settings.ai_guard.enabled;
+            let restore_nrpt = became_ok && g.conn == "off" && g.settings.ai_guard.enabled && !g.ai_guard.exiting;
             g.service = new.into();
             g.protection_lost = lost;
             g.proxy_drift = drift;
@@ -7160,6 +7160,10 @@ impl Ctl {
             return Err(code("UPDATE_SIG_INVALID", e));
         }
 
+        if self.lock().ai_guard.exiting {
+            return Ok(false);
+        }
+
         if self.lock().conn != "off" {
             self.disconnect();
             if self.lock().conn != "off" {
@@ -7186,6 +7190,11 @@ impl Ctl {
                 return Err(code("UPDATE_SIG_INVALID", e));
             }
         };
+
+        if self.lock().ai_guard.exiting {
+            drop(_locked_installer);
+            return Ok(false);
+        }
 
         let res = match &self.update_installer_launcher {
             Some(f) => f(&path),
@@ -7368,13 +7377,18 @@ impl Ctl {
         aiguard::prepare_exit(self);
     }
 
+    /// 退出流程异常中止且应用继续运行时恢复 AI 防泄露未连接阻断。
+    pub fn ai_guard_restore_after_failed_exit(&self) {
+        aiguard::restore_after_failed_exit(self);
+    }
+
     /// Stop the core (quit). The kill switch is explicit-disconnect only.
     pub fn shutdown(&self) {
         if self.lock().conn != "off" {
             self.disconnect();
         }
-        self.ai_guard_prepare_exit();
         self.save_stats();
+        self.ai_guard_prepare_exit();
     }
 }
 

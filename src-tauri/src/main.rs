@@ -21,6 +21,7 @@ use ofvpn_client::backup::{ExportReport, ImportReport};
 use ofvpn_client::ctl::{
     AiGuardAlert, AppState, ClipOffer, Ctl, EventSink, IpcBackend, Paths, Preview, Secrets, ToastMsg, UiConn, UiLog,
 };
+use ofvpn_client::exit_lifecycle::{ExitCoordinator, QuitStart, UpdateStart};
 use ofvpn_client::locale_align::{AlignResult, LocalePreview, RestoreResult};
 use ofvpn_client::settings::IspSettings;
 use ofvpn_client::stability::AiLineCandidate;
@@ -35,7 +36,11 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
 
 static UI_LANG_EN: AtomicBool = AtomicBool::new(false);
-static AI_GUARD_EXIT_CLEANED: AtomicBool = AtomicBool::new(false);
+static EXIT_LIFECYCLE: ExitCoordinator = ExitCoordinator::new();
+
+pub(crate) fn is_quitting() -> bool {
+    EXIT_LIFECYCLE.is_quitting()
+}
 
 struct Sink(AppHandle);
 
@@ -712,24 +717,32 @@ fn hide_window(w: WebviewWindow) -> R<()> {
     hide(&w).map_err(task_err)
 }
 
-static QUITTING: AtomicBool = AtomicBool::new(false);
-
 #[tauri::command]
 async fn quit_app(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     quit(app, c.inner().clone()).await
 }
 
 async fn quit(app: AppHandle, ctl: Ctl) -> R<()> {
-    if QUITTING.swap(true, Ordering::AcqRel) {
+    if EXIT_LIFECYCLE.begin_quit() != QuitStart::Proceed {
         return Ok(());
     }
     hotkeys::stop_for_exit(&app).await;
+    let ctl_restore = ctl.clone();
     if let Err(e) = tauri::async_runtime::spawn_blocking(move || ctl.shutdown()).await {
-        QUITTING.store(false, Ordering::Release);
-        hotkeys::restore_after_failed_quit(&app).await;
+        let restored = match tauri::async_runtime::spawn_blocking(move || {
+            EXIT_LIFECYCLE.recover_failed_quit(|| ctl_restore.ai_guard_restore_after_failed_exit())
+        })
+        .await
+        {
+            Ok(restored) => restored,
+            Err(_) => EXIT_LIFECYCLE.abort_failed_quit_recovery(),
+        };
+        if restored {
+            hotkeys::restore_after_failed_quit(&app).await;
+        }
         return Err(task_err(e));
     }
-    AI_GUARD_EXIT_CLEANED.store(true, Ordering::Release);
+    EXIT_LIFECYCLE.commit_quit_exit();
     app.exit(0);
     Ok(())
 }
@@ -832,13 +845,40 @@ async fn cancel_update_download(c: State<'_, Ctl>) -> R<()> {
 }
 #[tauri::command]
 async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
+    if EXIT_LIFECYCLE.begin_update() != UpdateStart::Proceed {
+        return Ok(());
+    }
     let ctl = c.inner().clone();
-    let ok = tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await.map_err(task_err)??;
+    let ctl_restore = ctl.clone();
+    let ok = match tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(err)) => {
+            if EXIT_LIFECYCLE.finish_update_without_exit() {
+                request_quit(&app);
+            }
+            return Err(err);
+        }
+        Err(e) => {
+            let should_quit = match tauri::async_runtime::spawn_blocking(move || {
+                EXIT_LIFECYCLE.recover_failed_update(|| ctl_restore.ai_guard_restore_after_failed_exit())
+            })
+            .await
+            {
+                Ok(rec) => rec.should_quit,
+                Err(_) => EXIT_LIFECYCLE.finish_update_without_exit(),
+            };
+            if should_quit {
+                request_quit(&app);
+            }
+            return Err(task_err(e));
+        }
+    };
     if ok {
-        QUITTING.store(true, Ordering::Release);
-        AI_GUARD_EXIT_CLEANED.store(true, Ordering::Release);
+        EXIT_LIFECYCLE.commit_update_exit();
         hotkeys::stop_for_exit(&app).await;
         app.exit(0);
+    } else if EXIT_LIFECYCLE.finish_update_without_exit() {
+        request_quit(&app);
     }
     Ok(())
 }
@@ -1013,7 +1053,7 @@ fn secrets(p: &Paths) -> Secrets {
 fn spawn_handoff(app: AppHandle, dir: std::path::PathBuf) -> std::io::Result<()> {
     std::thread::Builder::new().name("handoff".into()).spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        if QUITTING.load(Ordering::Acquire) {
+        if is_quitting() {
             break;
         }
         let Some(p) = instance::take_pending(&dir) else { continue };
@@ -1162,7 +1202,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ctl.spawn_scheduler();
             let ctl_watch = ctl.clone();
             ofvpn_client::platform::spawn_network_watcher(Arc::new(move |reason| {
-                if !QUITTING.load(Ordering::Acquire) {
+                if !is_quitting() {
                     ctl_watch.on_network_or_power_resume(reason);
                 }
             }));
@@ -1279,7 +1319,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let ctl_boot = app.state::<Ctl>().inner().clone();
                 std::thread::Builder::new().name("auto-connect".into()).spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    if !QUITTING.load(Ordering::Acquire) {
+                    if !is_quitting() {
                         let _ = ctl_boot.auto_connect_on_startup();
                     }
                 })?;
@@ -1318,15 +1358,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 request_quit(app);
             }
             tauri::RunEvent::Exit => {
-                QUITTING.store(true, Ordering::Release);
-                notify::shutdown();
                 // 正常 `quit()` 和 `install_update()` 已在后台线程完成 `ai_guard_prepare_exit()`，
-                // 仅在绕过常规退出路径的兜底场景才执行一次同步清理。
-                if !AI_GUARD_EXIT_CLEANED.swap(true, Ordering::AcqRel) {
+                // 仅在绕过常规退出路径或并发恢复未清理时执行一次同步兜底清理。
+                EXIT_LIFECYCLE.on_run_event_exit(|| {
                     if let Some(c) = app.try_state::<Ctl>() {
                         c.ai_guard_prepare_exit();
                     }
-                }
+                });
+                notify::shutdown();
                 hotkeys::shutdown(app);
             }
             _ => {}

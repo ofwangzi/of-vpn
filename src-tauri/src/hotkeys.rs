@@ -191,7 +191,7 @@ pub async fn restore_after_failed_quit(app: &AppHandle) {
 }
 
 fn on_pressed(app: &AppHandle, shortcut: &Shortcut) {
-    if QUITTING.load(Ordering::Acquire) {
+    if is_quitting() {
         return;
     }
     let Some(m) = app.try_state::<HotkeyManager>() else { return };
