@@ -50,3 +50,31 @@ test('HTTP subscription toggle copy, risk note, and error guidance stay aligned'
   assert.ok(settingsTsx.includes('allowHttpSubscriptions'));
   assert.ok(settingsTsx.includes('settings.allowHttpSubRisk'));
 });
+
+test('HTTPS-to-HTTP downgrade redirect uses dedicated Chinese and English messages without toggle guidance', () => {
+  const userErrorRs = fs.readFileSync(new URL('../../crates/ofvpn-core/src/user_error.rs', import.meta.url), 'utf8');
+  const match = userErrorRs.match(/code:\s*"SUB_URL_HTTPS_DOWNGRADE",\s*msg:\s*"([^"]+)"/);
+  assert.ok(match, 'SUB_URL_HTTPS_DOWNGRADE must exist in user_error.rs');
+  const zhMsg = match[1];
+  assert.match(zhMsg, /HTTPS/);
+  assert.match(zhMsg, /HTTP/);
+  assert.doesNotMatch(zhMsg, /设置 → 高级|允许未加密的 HTTP 订阅链接/);
+
+  const enMsg = trErrorCode('SUB_URL_HTTPS_DOWNGRADE', 'en') ?? '';
+  assert.match(enMsg, /HTTPS/i);
+  assert.match(enMsg, /unencrypted HTTP/i);
+  assert.match(enMsg, /blocked/i);
+  assert.doesNotMatch(enMsg, /Settings → Advanced|Allow unencrypted HTTP subscription URLs/);
+  assert.equal(trBackendText(zhMsg, 'en'), enMsg);
+
+  try {
+    setCurrentLocale('zh-CN');
+    assert.equal(trErrorCode('SUB_URL_HTTPS_DOWNGRADE'), null);
+    assert.equal(trBackendText(zhMsg), zhMsg);
+    setCurrentLocale('en');
+    assert.equal(trErrorCode('SUB_URL_HTTPS_DOWNGRADE'), enMsg);
+    assert.equal(trBackendText(zhMsg), enMsg);
+  } finally {
+    setCurrentLocale('zh-CN');
+  }
+});

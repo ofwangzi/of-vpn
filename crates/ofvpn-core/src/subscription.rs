@@ -202,6 +202,9 @@ fn resolve_redirect(current: &Url, location: &str, allow_http: bool) -> Result<U
     let next = current.join(loc).map_err(|_| Error::Invalid("redirect URL is malformed".into()))?;
     match next.scheme() {
         "https" => {}
+        "http" if current.scheme() == "https" => {
+            return Err(Error::Invalid("redirect downgraded from https to http".into()));
+        }
         "http" if allow_http && current.scheme() == "http" => {}
         "http" => return Err(Error::Invalid("redirect target must use https".into())),
         _ => return Err(Error::Invalid("unsupported redirect URL scheme".into())),
@@ -1009,7 +1012,20 @@ mod tests {
         assert_eq!(abs.as_str(), "https://cdn.example.com/sub");
         for allow_http in [false, true] {
             let err = resolve_redirect(&https_base, "http://example.com/plain", allow_http).unwrap_err();
-            assert!(err.to_string().contains("must use https"), "allow_http={allow_http}: {err}");
+            assert!(
+                err.to_string().contains("redirect downgraded from https to http"),
+                "allow_http={allow_http}: {err}"
+            );
+            assert_eq!(
+                crate::user_error::classify_subscription(&err.to_string()).code,
+                "SUB_URL_HTTPS_DOWNGRADE",
+                "allow_http={allow_http}: {err}"
+            );
+            let upper_err = resolve_redirect(&https_base, "HTTP://example.com/plain", allow_http).unwrap_err();
+            assert!(
+                upper_err.to_string().contains("redirect downgraded from https to http"),
+                "allow_http={allow_http}: {upper_err}"
+            );
             let file_err = resolve_redirect(&https_base, "file:///etc/passwd", allow_http).unwrap_err();
             assert!(file_err.to_string().contains("unsupported redirect URL scheme"), "{file_err}");
             let ftp_err = resolve_redirect(&https_base, "ftp://example.com/sub", allow_http).unwrap_err();
@@ -1026,10 +1042,9 @@ mod tests {
         let http_upgrade = resolve_redirect(&http_base, "https://cdn.example.com/sub", true).unwrap();
         assert_eq!(http_upgrade.as_str(), "https://cdn.example.com/sub");
         // After upgrading to HTTPS, a subsequent hop cannot downgrade back to HTTP.
-        assert!(resolve_redirect(&http_upgrade, "http://example.com/back", true)
-            .unwrap_err()
-            .to_string()
-            .contains("must use https"));
+        let re_downgrade = resolve_redirect(&http_upgrade, "http://example.com/back", true).unwrap_err();
+        assert!(re_downgrade.to_string().contains("redirect downgraded from https to http"), "{re_downgrade}");
+        assert_eq!(crate::user_error::classify_subscription(&re_downgrade.to_string()).code, "SUB_URL_HTTPS_DOWNGRADE");
         assert!(resolve_redirect(&http_base, "ftp://example.com/sub", true)
             .unwrap_err()
             .to_string()

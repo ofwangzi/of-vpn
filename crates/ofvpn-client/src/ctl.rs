@@ -762,6 +762,7 @@ struct Inner {
     has_upload_key: bool,
     sources_rev: u64,
     preview_cache: Option<(String, bool, Instant, subscription::Fetched)>,
+    preview_cache_epoch: u64,
     last_net_resume: Option<Instant>,
     /// 防抖窗口内被抑制的最近一次恢复事件原因，窗口结束后补做一次尾随复核。
     net_resume_trailing: Option<String>,
@@ -779,6 +780,13 @@ struct Inner {
 }
 
 impl Inner {
+    /// Clears cached subscription preview and advances its epoch so an in-flight preview
+    /// started before a reset, restore, clear, or HTTP toggle-off cannot repopulate it.
+    fn invalidate_preview_cache(&mut self) {
+        self.preview_cache = None;
+        self.preview_cache_epoch = self.preview_cache_epoch.wrapping_add(1);
+    }
+
     /// Results from blocking service calls belong to the connection that issued them.
     fn same_connection(&self, epoch: u64, state: &str) -> bool {
         self.gen == epoch && self.conn == state
@@ -918,7 +926,7 @@ fn hash_hex(s: &str) -> String {
 }
 
 fn starts_with_scheme_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    s.as_bytes().get(..prefix.len()).is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Classifies pasted / clipboard text without retaining it.
@@ -2026,7 +2034,10 @@ impl Ctl {
         }
         let is_https = !t.contains('\n') && starts_with_scheme_ci(t, "https://");
         let is_http = !t.contains('\n') && starts_with_scheme_ci(t, "http://");
-        let allow_http = self.lock().settings.allow_http_subscriptions;
+        let (allow_http, cache_epoch) = {
+            let g = self.lock();
+            (g.settings.allow_http_subscriptions, g.preview_cache_epoch)
+        };
         if is_http && !allow_http {
             return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
         }
@@ -2039,7 +2050,10 @@ impl Ctl {
             match self.fetch_body(own, t) {
                 Ok(f) => {
                     let body = f.body.clone();
-                    self.lock().preview_cache = Some((t.to_string(), own, Instant::now(), f));
+                    let mut g = self.lock();
+                    if g.preview_cache_epoch == cache_epoch && (!is_http || g.settings.allow_http_subscriptions) {
+                        g.preview_cache = Some((t.to_string(), own, Instant::now(), f));
+                    }
                     body
                 }
                 Err(e) => return preview_err("订阅地址", e),
@@ -2970,7 +2984,7 @@ impl Ctl {
                 });
             }
             if old.allow_http_subscriptions && !new.allow_http_subscriptions {
-                g.preview_cache = None;
+                g.invalidate_preview_cache();
             }
             g.settings = new.clone();
             (old, new)
@@ -3335,6 +3349,7 @@ impl Ctl {
             let profiles = std::mem::take(&mut g.settings.profiles);
             let last_listen = g.settings.last_listen.clone();
             g.settings = Settings { sources, profiles, last_listen, ..Settings::default() };
+            g.invalidate_preview_cache();
             g.reset_group_runtime();
             old_ai_guard
         };
@@ -3572,7 +3587,7 @@ impl Ctl {
             g.reset_group_runtime();
             g.link_offer = None;
             g.dns_fallback_offer = None;
-            g.preview_cache = None;
+            g.invalidate_preview_cache();
             g.cage_runtime.clear();
             g.cage_telemetry.clear();
             old_ai_guard
@@ -3650,7 +3665,7 @@ impl Ctl {
             g.ai_guard = aiguard::AiGuardRuntime::default();
             g.link_offer = None;
             g.dns_fallback_offer = None;
-            g.preview_cache = None;
+            g.invalidate_preview_cache();
             g.sources_rev += 1;
             had
         };

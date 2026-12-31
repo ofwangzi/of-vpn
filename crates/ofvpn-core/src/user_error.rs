@@ -41,6 +41,10 @@ const ERRORS: &[ErrorSpec] = &[
         code: "SUB_URL_NOT_HTTPS",
         msg: "当前仅允许 HTTPS 订阅链接。如需使用 HTTP 订阅，请到「设置 → 高级」开启「允许未加密的 HTTP 订阅链接」",
     },
+    ErrorSpec {
+        code: "SUB_URL_HTTPS_DOWNGRADE",
+        msg: "订阅链接从 HTTPS 重定向到了未加密的 HTTP 地址，为保护安全已拦截",
+    },
     ErrorSpec { code: "SUB_URL_UNSUPPORTED_SCHEME", msg: "不支持这种订阅链接协议，请使用有效的订阅链接" },
     ErrorSpec {
         code: "SUB_UNRECOGNIZED", msg: "没认出这是订阅内容。请确认复制的是订阅链接或线路链接"
@@ -410,6 +414,9 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     if l.contains("unsupported subscription url scheme") || l.contains("unsupported redirect url scheme") {
         return "SUB_URL_UNSUPPORTED_SCHEME";
     }
+    if l.contains("redirect downgraded from https to http") {
+        return "SUB_URL_HTTPS_DOWNGRADE";
+    }
     if l.contains("must use https") || l.contains("只支持 https") {
         return "SUB_URL_NOT_HTTPS";
     }
@@ -613,6 +620,12 @@ mod tests {
         assert!(msg("SUB_URL_NOT_HTTPS").contains("设置 → 高级"));
         assert!(msg("SUB_URL_NOT_HTTPS").contains("允许未加密的 HTTP 订阅链接"));
         assert_eq!(sub("invalid input: redirect target must use https").code, "SUB_URL_NOT_HTTPS");
+        assert_eq!(sub("invalid input: redirect downgraded from https to http").code, "SUB_URL_HTTPS_DOWNGRADE");
+        assert_eq!(sub("redirect downgraded from https to http").code, "SUB_URL_HTTPS_DOWNGRADE");
+        let downgrade_msg = msg("SUB_URL_HTTPS_DOWNGRADE");
+        assert!(downgrade_msg.contains("HTTPS") && downgrade_msg.contains("HTTP"), "{downgrade_msg}");
+        assert!(!downgrade_msg.contains("设置 → 高级"), "{downgrade_msg}");
+        assert!(!downgrade_msg.contains("允许未加密的 HTTP 订阅链接"), "{downgrade_msg}");
         assert_eq!(sub("invalid input: unsupported subscription URL scheme").code, "SUB_URL_UNSUPPORTED_SCHEME");
         assert_eq!(sub("invalid input: unsupported redirect URL scheme").code, "SUB_URL_UNSUPPORTED_SCHEME");
         assert_eq!(sub("parse error: subscription is neither base64 nor plain links").code, "SUB_UNRECOGNIZED");
