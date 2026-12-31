@@ -9,7 +9,7 @@ use crate::cfip::{in_ranges, Cidr4};
 use crate::error::{Error, Result};
 use crate::secrets::Secret;
 use hmac::{Hmac, KeyInit, Mac};
-use rand::RngCore;
+use rand::TryRng;
 use sha2::Sha256;
 use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,7 +37,7 @@ pub fn sign(key_hex: &Secret, ts: u64, nonce: &str, body: &[u8]) -> Result<Strin
 
 pub fn new_nonce() -> String {
     let mut b = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    rand::rngs::SysRng.try_fill_bytes(&mut b).expect("OS randomness unavailable");
     hex::encode(b)
 }
 
