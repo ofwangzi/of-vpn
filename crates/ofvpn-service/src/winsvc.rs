@@ -541,7 +541,7 @@ fn disarm_old_copy(exe: &Path) {
         })();
         match verdict {
             Ok(fin) => {
-                let info = FILE_DISPOSITION_INFO { DeleteFile: 1 as _ };
+                let info = FILE_DISPOSITION_INFO { DeleteFile: true };
                 if SetFileInformationByHandle(
                     h,
                     FileDispositionInfo,

@@ -29,7 +29,7 @@ ofvpn-core = { path = "../ofvpn-core", features = ["test-fixtures"] }
 ofvpn-service = { path = "../ofvpn-service" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_NetworkManagement_IpHelper",
