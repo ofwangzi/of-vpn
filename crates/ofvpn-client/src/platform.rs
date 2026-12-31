@@ -532,7 +532,7 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
     std::thread::spawn(move || unsafe {
         let mut handle: HANDLE = std::ptr::null_mut();
         let ctx = Box::into_raw(Box::new(cb_net)) as *const c_void;
-        let rc = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_iface_cb), ctx, 0, &mut handle);
+        let rc = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_iface_cb), ctx, false, &mut handle);
         if rc != 0 {
             let _ = Box::from_raw(ctx as *mut Cb);
             log::warn!("NotifyIpInterfaceChange failed: {rc}");
