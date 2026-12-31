@@ -6340,3 +6340,206 @@ fn ctl_real_http_loopback_import_and_redirect_gate() {
     srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn reset_config_clears_preview_cache_and_prevents_stale_reuse() {
+    let d = tmp("reset-clears-preview-cache");
+    let (mut ctl, _, _) = mk(&d);
+
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetches_cb = Arc::clone(&fetches);
+    let rev = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let rev_cb = Arc::clone(&rev);
+    ctl.set_sub_fetcher(Arc::new(move |_url: &Secret, _proxy: Option<&str>| {
+        fetches_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let body = if rev_cb.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            "trojan://sample@example.com:443#StaleLine"
+        } else {
+            "trojan://sample@example.com:443#FreshLine"
+        };
+        Ok(ofvpn_core::subscription::Fetched { body: body.into(), userinfo: None })
+    }));
+
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let pv = ctl.preview("http://example.com/sub", false);
+    assert!(pv.error.is_none(), "{pv:?}");
+    assert!(ctl.lock().preview_cache.is_some(), "preview should populate preview_cache");
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // reset_config resets allow_http_subscriptions to false and clears preview_cache.
+    ctl.reset_config().unwrap();
+    assert!(!ctl.lock().settings.allow_http_subscriptions);
+    assert!(ctl.lock().preview_cache.is_none(), "reset_config must clear preview_cache");
+
+    // Re-enabling the toggle within the 60s TTL must not reuse the pre-reset preview cache.
+    rev.store(2, std::sync::atomic::Ordering::SeqCst);
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let imp = ctl.import("http://example.com/sub", false, Some("ResetFresh".into())).unwrap();
+    assert_eq!(imp.ok, 1);
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2, "import must re-fetch after reset_config");
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "FreshLine"));
+    assert!(!ctl.state().nodes.iter().any(|n| n.name == "StaleLine"));
+
+    // reset_config also clears an HTTPS preview cache.
+    let https_pv = ctl.preview("https://example.com/secure", false);
+    assert!(https_pv.error.is_none(), "{https_pv:?}");
+    assert!(ctl.lock().preview_cache.is_some());
+    ctl.reset_config().unwrap();
+    assert!(ctl.lock().preview_cache.is_none());
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
+    use std::sync::mpsc;
+
+    enum Invalidator {
+        ToggleOff,
+        ToggleOffThenOn,
+        ResetThenToggleOn,
+    }
+
+    for (label, action) in [
+        ("toggle-off", Invalidator::ToggleOff),
+        ("toggle-off-then-on", Invalidator::ToggleOffThenOn),
+        ("reset-then-toggle-on", Invalidator::ResetThenToggleOn),
+    ] {
+        let d = tmp(&format!("inflight-preview-{label}"));
+        let (mut ctl, _, _) = mk(&d);
+
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started_tx = Mutex::new(Some(started_tx));
+        let release_rx = Mutex::new(release_rx);
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetches_cb = Arc::clone(&fetches);
+
+        ctl.set_sub_fetcher(Arc::new(move |_url: &Secret, _proxy: Option<&str>| {
+            let n = fetches_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(ofvpn_core::subscription::Fetched {
+                    body: "trojan://sample@example.com:443#StaleInFlight".into(),
+                    userinfo: None,
+                })
+            } else {
+                Ok(ofvpn_core::subscription::Fetched {
+                    body: "trojan://sample@example.com:443#FreshAfterInvalidation".into(),
+                    userinfo: None,
+                })
+            }
+        }));
+
+        ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+        let ctl_bg = ctl.clone();
+        let handle = std::thread::spawn(move || ctl_bg.preview("http://example.com/sub", false));
+
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("in-flight preview did not start");
+
+        match action {
+            Invalidator::ToggleOff => {
+                ctl.set_settings(&json!({ "allowHttpSubscriptions": false })).unwrap();
+            }
+            Invalidator::ToggleOffThenOn => {
+                ctl.set_settings(&json!({ "allowHttpSubscriptions": false })).unwrap();
+                ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+            }
+            Invalidator::ResetThenToggleOn => {
+                ctl.reset_config().unwrap();
+                ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+            }
+        }
+
+        let _ = release_tx.send(());
+        let pv = handle.join().unwrap();
+        assert!(pv.error.is_none(), "{label}: {pv:?}");
+        assert!(
+            ctl.lock().preview_cache.is_none(),
+            "{label}: in-flight preview started before invalidation must not populate preview_cache"
+        );
+
+        match action {
+            Invalidator::ToggleOff => {
+                let err = ctl.import("http://example.com/sub", false, None).unwrap_err();
+                assert_eq!(err.code, "SUB_URL_NOT_HTTPS");
+                assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+            Invalidator::ToggleOffThenOn | Invalidator::ResetThenToggleOn => {
+                let imp = ctl.import("http://example.com/sub", false, Some("Fresh".into())).unwrap();
+                assert_eq!(imp.ok, 1);
+                assert_eq!(
+                    fetches.load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "{label}: import must fetch fresh content instead of reusing pre-invalidation preview"
+                );
+                assert!(ctl.state().nodes.iter().any(|n| n.name == "FreshAfterInvalidation"));
+                assert!(!ctl.state().nodes.iter().any(|n| n.name == "StaleInFlight"));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn https_to_http_downgrade_redirect_returns_dedicated_error_regardless_of_toggle() {
+    let d = tmp("https-downgrade-error");
+    let (mut ctl, _, _) = mk(&d);
+
+    let fail_downgrade = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_cb = Arc::clone(&fail_downgrade);
+    ctl.set_sub_fetcher(Arc::new(move |_url: &Secret, _proxy: Option<&str>| {
+        if fail_cb.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(ofvpn_core::error::Error::Invalid("redirect downgraded from https to http".into()))
+        } else {
+            Ok(ofvpn_core::subscription::Fetched {
+                body: "trojan://sample@example.com:443#SecureLine".into(),
+                userinfo: None,
+            })
+        }
+    }));
+
+    // Import a valid HTTPS source first so we can also test refresh and edit downgrade paths.
+    ctl.import("https://example.com/sub", false, Some("HTTPS源".into())).unwrap();
+    let src_id = ctl.state().sources.iter().find(|s| s.name == "HTTPS源").unwrap().id.clone();
+
+    fail_downgrade.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    for allow_http in [false, true] {
+        ctl.set_settings(&json!({ "allowHttpSubscriptions": allow_http })).unwrap();
+
+        let pv = ctl.preview("https://example.com/downgrade", false);
+        assert_eq!(pv.error_code.as_deref(), Some("SUB_URL_HTTPS_DOWNGRADE"), "allow_http={allow_http}");
+        let pv_msg = pv.error.as_deref().unwrap_or("");
+        assert!(pv_msg.contains("HTTPS") && pv_msg.contains("HTTP"), "{pv_msg}");
+        assert!(!pv_msg.contains("设置 → 高级"), "{pv_msg}");
+        assert!(!pv_msg.contains("允许未加密的 HTTP 订阅链接"), "{pv_msg}");
+
+        let imp_err = ctl.import("https://example.com/downgrade", false, None).unwrap_err();
+        assert_eq!(imp_err.code, "SUB_URL_HTTPS_DOWNGRADE", "allow_http={allow_http}");
+        assert!(!imp_err.msg.contains("设置 → 高级"), "{}", imp_err.msg);
+
+        let ref_err = ctl.refresh(Some(src_id.clone())).unwrap_err();
+        assert_eq!(ref_err.code, "SUB_URL_HTTPS_DOWNGRADE", "allow_http={allow_http}");
+        let saved_err = ctl.state().sources.iter().find(|s| s.id == src_id).unwrap().last_error.clone();
+        assert_eq!(saved_err.as_deref(), Some(ref_err.msg.as_str()));
+
+        let edit_err = ctl.set_source(&src_id, &json!({ "url": "https://example.com/downgrade" })).unwrap_err();
+        assert_eq!(edit_err.code, "SUB_URL_HTTPS_DOWNGRADE", "allow_http={allow_http}");
+    }
+
+    // Via-proxy fetch path also preserves SUB_URL_HTTPS_DOWNGRADE (does not collapse into SUB_PROXY_UNAVAILABLE).
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings { mode: Mode::Proxy, proxy_port: 17890, ..TrafficSettings::default() });
+    }
+    let proxy_err = ctl.import("https://example.com/downgrade", false, None).unwrap_err();
+    assert_eq!(proxy_err.code, "SUB_URL_HTTPS_DOWNGRADE");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
