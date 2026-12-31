@@ -238,7 +238,7 @@ fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     body.extend_from_slice(&[0x03, 0x03]);
     // 32 bytes random
     let mut rnd = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
+    rand::rng().fill_bytes(&mut rnd);
     body.extend_from_slice(&rnd);
     // Session ID (empty)
     body.push(0x00);
@@ -356,7 +356,7 @@ pub fn speedtest(ranges: &[Cidr4], opts: &SpeedtestOptions) -> Vec<IpResult> {
     if cancelled(&opts.cancel) {
         return Vec::new();
     }
-    let ips = sample_ips(ranges, opts.samples, &mut rand::thread_rng());
+    let ips = sample_ips(ranges, opts.samples, &mut rand::rng());
     let (port, to, att) = (opts.port, Duration::from_millis(opts.connect_timeout_ms), opts.tcp_attempts);
     let stop = opts.cancel.clone();
     let lat_total = ips.len();
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn sampling_empty_or_smaller_ranges_is_bounded() {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         assert!(sample_ips(&[], 1, &mut rng).is_empty());
         let ranges = parse_ranges("127.0.0.1/32").unwrap();
         assert_eq!(sample_ips(&ranges, usize::MAX, &mut rng), [Ipv4Addr::LOCALHOST]);
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn sampling_stays_in_range() {
         let r = bundled_ranges();
-        let ips = sample_ips(&r, 300, &mut rand::thread_rng());
+        let ips = sample_ips(&r, 300, &mut rand::rng());
         assert_eq!(ips.len(), 300);
         assert!(ips.iter().all(|ip| in_ranges(*ip, &r)));
         assert!(ips.iter().all(|ip| ip.octets()[3] != 0 && ip.octets()[3] != 255));
