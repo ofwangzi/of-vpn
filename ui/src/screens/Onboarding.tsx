@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import Stepper, { Step } from '../components/rb/Stepper/Stepper';
 import { downCopy, userMsg } from '../copy';
 import { demo, type Preview, type UiStyle } from '../backend';
-import { trBackendText, trPreviewFormat, trSkippedLabel } from '../i18n';
+import { trBackendText, trErrorCode, trPreviewFormat, trSkippedLabel } from '../i18n';
 import { formatSkippedBreakdown } from '../ui/subsModel';
 import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
@@ -57,14 +57,15 @@ function StyleChoiceCard({ value, active, title, desc, selectedLabel, onPick }: 
 }
 
 export default function Onboarding() {
-  const { mode, t, setView, setPage, previewImport, importSource, rModal, uiStyle, setUiStyle, win11, reducedTransparency, locale, setLanguage, tr } = useApp();
+  const { raw, mode, t, setView, setPage, previewImport, importSource, rModal, uiStyle, setUiStyle, win11, reducedTransparency, locale, setLanguage, tr } = useApp();
   const apple = !win11;
   const q = new URLSearchParams(location.search);
   const rawStep = Number(q.get('step'));
   const initStep = Number.isInteger(rawStep) ? Math.min(3, Math.max(1, rawStep)) : 1;
   const [step, setStep] = useState(initStep);
   const [input, setInput] = useState(demo ? 'https://sub.example.invalid/s/demo-sub' : '');
-  const isUrl = /^https:\/\/\S+$/.test(input.trim());
+  const allowHttpSubs = raw?.settings.allowHttpSubscriptions === true;
+  const isUrl = (allowHttpSubs ? /^https?:\/\/\S+$/i : /^https:\/\/\S+$/i).test(input.trim());
   const [own, setOwn] = useState(false);
   const asOwn = own && isUrl;
   const [pv, setPv] = useState<Preview | null>(null);
@@ -161,7 +162,7 @@ export default function Onboarding() {
                 className="fld mono scroll-thin min-h-9 resize-none bg-[var(--surface)] px-[var(--sp-3)] py-[var(--sp-2)] text-[length:var(--fs-body)] text-[var(--text)] outline-none" />
               {isUrl && <Check label={tr('onboard.ownCheck')} checked={own} onChange={v => { setOwn(v); setRes(null); }} />}
               {previewBusy ? <div className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.detecting')}</div>
-                : err ? <div role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">{trBackendText(err, locale)}</div>
+                : err ? <div role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">{(pv?.error === err && trErrorCode(pv.errorCode, locale)) || trBackendText(err, locale)}</div>
                 : pv ? (
                   <div className="flex items-baseline justify-between gap-[var(--sp-2)] text-[length:var(--fs-caption)]" data-testid="onboard-preview">
                     <span className="text-[var(--muted)]">{tr('subs.detectedAs')} <span className="font-medium text-[var(--text)]">{trPreviewFormat(pv.format, locale)}</span></span>

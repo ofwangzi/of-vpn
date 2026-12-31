@@ -37,7 +37,11 @@ const ERRORS: &[ErrorSpec] = &[
         code: "NODE_DNS_FAILED",
         msg: "无法通过境外加密 DNS（1.1.1.1、8.8.8.8 等）解析节点地址，已拒绝连接，不会改用国内 DNS。请检查网络后重试。",
     },
-    ErrorSpec { code: "SUB_URL_NOT_HTTPS", msg: "请用 https 开头的链接" },
+    ErrorSpec {
+        code: "SUB_URL_NOT_HTTPS",
+        msg: "当前仅允许 HTTPS 订阅链接。如需使用 HTTP 订阅，请到「设置 → 高级」开启「允许未加密的 HTTP 订阅链接」",
+    },
+    ErrorSpec { code: "SUB_URL_UNSUPPORTED_SCHEME", msg: "不支持这种订阅链接协议，请使用有效的订阅链接" },
     ErrorSpec {
         code: "SUB_UNRECOGNIZED", msg: "没认出这是订阅内容。请确认复制的是订阅链接或线路链接"
     },
@@ -397,8 +401,14 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     if l.contains("not an ofvpn subscription") || l.contains("not ofvpn format") {
         return "SUB_NOT_OFVPN";
     }
-    if l.contains("subscription url is malformed") || l.contains("订阅地址格式不对") {
+    if l.contains("subscription url is malformed")
+        || l.contains("redirect url is malformed")
+        || l.contains("订阅地址格式不对")
+    {
         return "SUB_URL_INCOMPLETE";
+    }
+    if l.contains("unsupported subscription url scheme") || l.contains("unsupported redirect url scheme") {
+        return "SUB_URL_UNSUPPORTED_SCHEME";
     }
     if l.contains("must use https") || l.contains("只支持 https") {
         return "SUB_URL_NOT_HTTPS";
@@ -600,6 +610,11 @@ mod tests {
         assert_eq!(sub("http error: transport error (ConnectionFailed)").code, "SUB_UNREACHABLE");
         assert_eq!(sub("invalid input: subscription URL is malformed").code, "SUB_URL_INCOMPLETE");
         assert_eq!(sub("invalid input: subscription URL must use https").code, "SUB_URL_NOT_HTTPS");
+        assert!(msg("SUB_URL_NOT_HTTPS").contains("设置 → 高级"));
+        assert!(msg("SUB_URL_NOT_HTTPS").contains("允许未加密的 HTTP 订阅链接"));
+        assert_eq!(sub("invalid input: redirect target must use https").code, "SUB_URL_NOT_HTTPS");
+        assert_eq!(sub("invalid input: unsupported subscription URL scheme").code, "SUB_URL_UNSUPPORTED_SCHEME");
+        assert_eq!(sub("invalid input: unsupported redirect URL scheme").code, "SUB_URL_UNSUPPORTED_SCHEME");
         assert_eq!(sub("parse error: subscription is neither base64 nor plain links").code, "SUB_UNRECOGNIZED");
         assert_eq!(sub("parse error: decoded subscription is not UTF-8").code, "SUB_UNRECOGNIZED");
         assert_eq!(classify("invalid input: no usable nodes").code, "NO_USABLE_LINES");

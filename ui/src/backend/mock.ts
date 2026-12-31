@@ -105,7 +105,7 @@ const state: AppState = {
     hotkeys: q.get('hotkeys') === 'demo'
       ? { toggleConnection: 'Ctrl+Alt+C', toggleWindow: 'Ctrl+Alt+W', toggleRouting: 'Ctrl+Alt+R' }
       : { toggleConnection: null, toggleWindow: null, toggleRouting: null },
-    autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null, nodeSort: pick('nodeSort', ['default', 'latency'] as const, 'default'), favoriteNodes: (q.get('fav') ?? '').split(',').filter(Boolean), subRefreshInterval: pick('subRefresh', ['3h', '6h', '12h', '24h', 'off'] as const, '12h'),
+    autoCheckUpdate: true, lastUpdateCheckAt: now() - 3600, skippedUpdateVersion: null, nodeSort: pick('nodeSort', ['default', 'latency'] as const, 'default'), favoriteNodes: (q.get('fav') ?? '').split(',').filter(Boolean), subRefreshInterval: pick('subRefresh', ['3h', '6h', '12h', '24h', 'off'] as const, '12h'), allowHttpSubscriptions: false,
     // ?rules=0 starts with an empty table
     routing: { cnDirect: true, groups: [{ id: 'ai', name: 'AI 出口', type: 'fallback', members: ['洛杉矶 REALITY', '东京 Hysteria2'], manualMember: null, failClosed: false }], rules: q.get('rules') === '0' ? [] : [
       { id: 'm1', kind: 'domainSuffix', value: 'corp.example', action: 'direct', enabled: true, note: '公司内网' },
@@ -436,6 +436,9 @@ ss://demo-node#圣何塞`,
 
 const PNAME: Record<string, string> = { vmess: 'VMess', vless: 'VLESS', trojan: 'Trojan', ss: 'SS', hysteria2: 'Hysteria2', hy2: 'Hysteria2', tuic: 'TUIC', anytls: 'AnyTLS', wireguard: 'WireGuard', ssr: 'SSR', xhttp: 'xhttp 传输暂不支持' };
 const OK = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'hy2', 'tuic', 'anytls'];
+const MOCK_HTTP_DISABLED_MSG = '当前仅允许 HTTPS 订阅链接。如需使用 HTTP 订阅，请到「设置 → 高级」开启「允许未加密的 HTTP 订阅链接」';
+const MOCK_BAD_SCHEME_MSG = '不支持这种订阅链接协议，请使用有效的订阅链接';
+
 /** Mock-only approximation; the real app parses in Rust (crates/ofvpn-core). */
 function mockPreview(text: string): Preview {
   const s = text.trim();
@@ -451,7 +454,10 @@ function mockPreview(text: string): Preview {
   // Count proxy types only. A proxy group's type is not a skipped protocol.
   const yamlTypes = (y: string) => (y.split(/^proxies:/m)[1] ?? '').split(/^[^\s-]/m, 1)[0]
     .split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: /network:\s*(?:xhttp|splithttp)/i.test(r!.input) ? 'xhttp' : r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
-  if (/^https:\/\/\S+$/.test(s)) {
+  if (/^https?:\/\/\S+$/i.test(s)) {
+    if (/^http:\/\//i.test(s) && !state.settings.allowHttpSubscriptions) {
+      return { ...out, format: '订阅地址', error: MOCK_HTTP_DISABLED_MSG, errorCode: 'SUB_URL_NOT_HTTPS' };
+    }
     out.format = '订阅地址'; tally(yamlTypes(SAMPLE_INPUT.yaml));
     const parsedRules = parseClashRulesPreview(SAMPLE_INPUT.yaml);
     out.migratableRules = parsedRules.rules.length + parsedRules.geosite.length;
@@ -828,16 +834,19 @@ export const api: Api = {
   previewImport: async input => mockPreview(input),
   importSource: async (input, ownSrc, name, migrateRules) => {
     const pv = mockPreview(input);
+    if (pv.error) throw { code: pv.errorCode ?? 'SUB_URL_NOT_HTTPS', msg: pv.error };
     if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
     const id = `s${Date.now()}-${++sourceSequence}`;
     const trimmed = input.trim();
-    const parsedHost = (() => {
-      if (!/^https:\/\/\S+$/.test(trimmed)) return null;
-      try { return new URL(trimmed).host; } catch { return null; }
+    const parsedUrl = (() => {
+      if (!/^https?:\/\/\S+$/i.test(trimmed)) return null;
+      try { return new URL(trimmed); } catch { return null; }
     })();
+    const parsedHost = parsedUrl?.host ?? null;
+    const scheme = parsedUrl?.protocol ?? 'https:';
     const subName = name || (ownSrc ? (parsedHost || '我的 VPS') : '新订阅');
     state.sources.push({ id, name: subName, own: ownSrc, kind: ownSrc ? 'self' : 'third', format: ownSrc ? '自建订阅' : pv.format === '分享链接' ? '分享链接' : 'Clash YAML',
-      masked: parsedHost ? 'https://sub.new.example.invalid/s/••••••••' : null, origin: parsedHost ? 'url' : 'inline', count: pv.ok,
+      masked: parsedHost ? `${scheme}//${parsedHost}/s/••••••••` : null, origin: parsedHost ? 'url' : 'inline', count: pv.ok,
       skipped: pv.skipped.length, skippedLabels: pv.skipped, updatedAt: now(), userinfo: null, enabled: true, auto: ownSrc, allowInsecure: false, insecureCount: pv.insecure, lastError: null });
     const yamlBody = pv.format === 'Clash YAML' ? trimmed : parsedHost ? SAMPLE_INPUT.yaml : '';
     const importedGroups = parseImportedPolicyGroups(yamlBody, id);
@@ -887,7 +896,23 @@ export const api: Api = {
     push();
     return pv;
   },
-  refreshSources: async id => { await wait(500); state.sources.forEach(s => { if (!id || s.id === id) s.updatedAt = now(); }); push(); },
+  refreshSources: async id => {
+    await wait(500);
+    let err: { code: string; msg: string } | null = null;
+    state.sources.forEach(s => {
+      if (!id || s.id === id) {
+        if (s.origin === 'url' && s.masked?.startsWith('http://') && !state.settings.allowHttpSubscriptions) {
+          s.lastError = MOCK_HTTP_DISABLED_MSG;
+          err ??= { code: 'SUB_URL_NOT_HTTPS', msg: MOCK_HTTP_DISABLED_MSG };
+        } else {
+          s.updatedAt = now();
+          s.lastError = null;
+        }
+      }
+    });
+    push();
+    if (err) throw err;
+  },
   removeSource: async id => {
     if (id === 'manual') throw { code: 'CANNOT_CHANGE', msg: '手动节点请在线路列表中删除' };
     state.sources = state.sources.filter(s => s.id !== id);
@@ -955,10 +980,16 @@ export const api: Api = {
     Object.assign(s, switches);
     // 编辑订阅: same id, same switches, new content — the mock only mirrors the visible shape
     if (typeof url === 'string') {
-      if (!url.startsWith('https://')) throw { code: 'SUB_URL_NOT_HTTPS', msg: '请用 https 开头的链接' };
-      const afterHost = url.indexOf('/', url.indexOf('//') + 2);
-      s.masked = afterHost > 0 ? `${url.slice(0, afterHost + 1)}••••••••` : url;
+      const trimmed = url.trim();
+      if (/^http:\/\//i.test(trimmed)) {
+        if (!state.settings.allowHttpSubscriptions) throw { code: 'SUB_URL_NOT_HTTPS', msg: MOCK_HTTP_DISABLED_MSG };
+      } else if (!/^https:\/\//i.test(trimmed)) {
+        throw { code: 'SUB_URL_UNSUPPORTED_SCHEME', msg: MOCK_BAD_SCHEME_MSG };
+      }
+      const afterHost = trimmed.indexOf('/', trimmed.indexOf('//') + 2);
+      s.masked = afterHost > 0 ? `${trimmed.slice(0, afterHost + 1)}••••••••` : trimmed;
       s.updatedAt = now();
+      s.lastError = null;
     }
     if (typeof body === 'string' && body.trim()) s.updatedAt = now();
     markSkipped(); push();
@@ -1333,7 +1364,7 @@ export const api: Api = {
   },
   saveIsp: async (isp, pw) => { state.isp = isp; if (pw) state.ispHasPassword = true; push(); },
   saveUploadKey: async k => { state.hasUploadKey = !!k; push(); },
-  resetConfig: async () => { state.settings.hotkeys = mergeHotkeys({}, {}); publishMockHotkeys(); push(); },
+  resetConfig: async () => { state.settings.allowHttpSubscriptions = false; state.settings.hotkeys = mergeHotkeys({}, {}); publishMockHotkeys(); push(); },
   clearLocalData: async () => { state.sources = []; state.nodes = []; state.settings.hotkeys = mergeHotkeys({}, {}); publishMockHotkeys(); push(); },
   clipboardCheck: async (): Promise<ClipOffer | null> => {
     if (clipShown || (q.get('clipdemo') !== '1' && q.get('clip') !== '1')) return null;

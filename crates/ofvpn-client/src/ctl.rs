@@ -175,11 +175,7 @@ pub trait EventSink: Send + Sync + 'static {
     fn traffic(&self, up: u64, down: u64);
     /// AI 防泄露单次故障通知；默认转发至 `toast`，宿主应用可覆写为系统原生通知或独立事件。
     fn ai_guard_alert(&self, alert: &AiGuardAlert) {
-        self.toast(&ToastMsg {
-            title: alert.title.clone(),
-            description: Some(alert.body.clone()),
-            tone: "bad".into(),
-        });
+        self.toast(&ToastMsg { title: alert.title.clone(), description: Some(alert.body.clone()), tone: "bad".into() });
     }
 }
 
@@ -921,13 +917,17 @@ fn hash_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.trim().as_bytes()))
 }
 
+fn starts_with_scheme_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 /// Classifies pasted / clipboard text without retaining it.
 fn classify(text: &str) -> Option<ClipOffer> {
     let t = text.trim();
     if t.is_empty() || t.len() > 2 * 1024 * 1024 {
         return None;
     }
-    if !t.contains('\n') && (t.starts_with("https://") || t.starts_with("http://")) {
+    if !t.contains('\n') && (starts_with_scheme_ci(t, "https://") || starts_with_scheme_ci(t, "http://")) {
         let host = url::Url::parse(t).ok()?.host_str()?.to_string();
         return Some(ClipOffer { kind: "url".into(), hint: host });
     }
@@ -1207,10 +1207,7 @@ impl Ctl {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_locale_backend(
-        &mut self,
-        b: Arc<dyn crate::locale_align::LocaleBackend + Send + Sync>,
-    ) {
+    pub(crate) fn set_locale_backend(&mut self, b: Arc<dyn crate::locale_align::LocaleBackend + Send + Sync>) {
         self.locale_backend = Some(b);
     }
 
@@ -1961,35 +1958,44 @@ impl Ctl {
 
     // ── sources ──
 
-    /// 执行单次订阅 HTTP 请求（测试可注入替身，默认调用真实网络实现）。
-    fn run_sub_fetch(&self, url: &Secret, proxy: Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> {
+    /// 执行单次订阅请求（测试可注入替身，默认调用真实网络实现）；每次请求前均校验协议门控。
+    fn run_sub_fetch(
+        &self,
+        url: &Secret,
+        proxy: Option<&str>,
+        allow_http: bool,
+    ) -> ofvpn_core::error::Result<subscription::Fetched> {
+        subscription::validate_subscription_url(url.expose(), allow_http)?;
         if let Some(f) = &self.sub_fetcher {
             f(url, proxy)
         } else {
-            subscription::fetch_with_proxy(url, proxy)
+            subscription::fetch_with_options(url, proxy, allow_http)
         }
     }
 
-    /// 按当前代理状态拉取订阅：系统代理处于 `on`/`down` 时禁止回退直连，代理失败返回 `SUB_PROXY_UNAVAILABLE`。
+    /// 按当前持久化设置与代理状态拉取订阅：每次均重新检查 `allow_http_subscriptions`；
+    /// 系统代理处于 `on`/`down` 时禁止回退直连，代理失败返回 `SUB_PROXY_UNAVAILABLE`。
     fn fetch_body(&self, own: bool, url: &str) -> Result<subscription::Fetched, UserError> {
-        let u = if own {
-            ofvpn_core::ofvpn_format::own_fetch_url(url).ok_or_else(|| code("SUB_URL_INCOMPLETE", "own url"))?
-        } else {
-            url.to_string()
-        };
-        let proxy_url = {
+        let (allow_http, proxy_url) = {
             let g = self.lock();
-            if matches!(g.conn.as_str(), "on" | "down") {
+            let proxy = if matches!(g.conn.as_str(), "on" | "down") {
                 g.applied
                     .as_ref()
                     .filter(|a| a.mode.system_proxy())
                     .map(|a| format!("http://127.0.0.1:{}", a.proxy_port))
             } else {
                 None
-            }
+            };
+            (g.settings.allow_http_subscriptions, proxy)
+        };
+        subscription::validate_subscription_url(url, allow_http).map_err(|e| ue_sub(&e.to_string()))?;
+        let u = if own {
+            ofvpn_core::ofvpn_format::own_fetch_url(url).ok_or_else(|| code("SUB_URL_INCOMPLETE", "own url"))?
+        } else {
+            url.to_string()
         };
         if let Some(proxy) = proxy_url {
-            return match self.run_sub_fetch(&Secret::new(u), Some(&proxy)) {
+            return match self.run_sub_fetch(&Secret::new(u), Some(&proxy), allow_http) {
                 Ok(f) => Ok(f),
                 Err(ofvpn_core::error::Error::Invalid(msg)) => Err(ue_sub(&msg)),
                 Err(ofvpn_core::error::Error::Http(msg)) if msg.starts_with("server returned HTTP ") => {
@@ -1998,7 +2004,7 @@ impl Ctl {
                 Err(e) => Err(code("SUB_PROXY_UNAVAILABLE", format!("subscription fetch via proxy failed: {e}"))),
             };
         }
-        self.run_sub_fetch(&Secret::new(u), None).map_err(|e| ue_sub(&e.to_string()))
+        self.run_sub_fetch(&Secret::new(u), None, allow_http).map_err(|e| ue_sub(&e.to_string()))
     }
 
     fn reject_own_body(&self, body: &str) -> Result<(), UserError> {
@@ -2018,10 +2024,13 @@ impl Ctl {
         if t.is_empty() {
             return Preview { format: "无法识别".into(), ..Default::default() };
         }
-        let is_url = !t.contains('\n') && t.starts_with("https://");
-        if !t.contains('\n') && t.starts_with("http://") {
+        let is_https = !t.contains('\n') && starts_with_scheme_ci(t, "https://");
+        let is_http = !t.contains('\n') && starts_with_scheme_ci(t, "http://");
+        let allow_http = self.lock().settings.allow_http_subscriptions;
+        if is_http && !allow_http {
             return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
         }
+        let is_url = is_https || (is_http && allow_http);
         // Self sources are added as URLs; pasted content is a third-party import.
         if own && !is_url {
             return preview_err("订阅地址", code("OWN_NEEDS_URL", "self preview is not a url"));
@@ -2084,10 +2093,13 @@ impl Ctl {
         if t.is_empty() {
             return Err(code("EMPTY_INPUT", "empty import"));
         }
-        let is_url = !t.contains('\n') && t.starts_with("https://");
-        if !t.contains('\n') && t.starts_with("http://") {
+        let is_https = !t.contains('\n') && starts_with_scheme_ci(&t, "https://");
+        let is_http = !t.contains('\n') && starts_with_scheme_ci(&t, "http://");
+        let allow_http = self.lock().settings.allow_http_subscriptions;
+        if is_http && !allow_http {
             return Err(code("SUB_URL_NOT_HTTPS", "http url"));
         }
+        let is_url = is_https || (is_http && allow_http);
         if own && !is_url {
             return Err(code("OWN_NEEDS_URL", "self import is not a url"));
         }
@@ -2707,12 +2719,13 @@ impl Ctl {
         if t.len() > MAX_IMPORT {
             return Err(code("IMPORT_TOO_LARGE", format!("edit {} bytes", t.len())));
         }
-        if is_url && !t.starts_with("https://") {
-            return Err(code("SUB_URL_NOT_HTTPS", "edit url"));
-        }
-        // Credential Manager entries are capped; a longer "URL" is a paste of the whole body.
-        if is_url && t.len() > 2560 {
-            return Err(code("SUB_URL_INCOMPLETE", "edit url too long"));
+        if is_url {
+            let allow_http = self.lock().settings.allow_http_subscriptions;
+            subscription::validate_subscription_url(&t, allow_http).map_err(|e| ue_sub(&e.to_string()))?;
+            // Credential Manager entries are capped; a longer "URL" is a paste of the whole body.
+            if t.len() > 2560 {
+                return Err(code("SUB_URL_INCOMPLETE", "edit url too long"));
+            }
         }
         let (body, userinfo) = if is_url {
             let f = self.fetch_body(own, &t)?;
@@ -2808,8 +2821,7 @@ impl Ctl {
         // node, for the life of the process).
         let mut g = self.lock();
         g.sources_rev += 1;
-        let live: std::collections::BTreeSet<String> =
-            g.parsed.values().flatten().map(|n| n.name.clone()).collect();
+        let live: std::collections::BTreeSet<String> = g.parsed.values().flatten().map(|n| n.name.clone()).collect();
         g.delays.retain(|k, _| live.contains(k));
         let available = Self::expanded_nodes(&g);
         if !available.is_empty()
@@ -2956,6 +2968,9 @@ impl Ctl {
                     matches!(g.update.status.as_str(), "available" | "downloading" | "ready")
                         && new.skipped_update_version.as_deref() != Some(v)
                 });
+            }
+            if old.allow_http_subscriptions && !new.allow_http_subscriptions {
+                g.preview_cache = None;
             }
             g.settings = new.clone();
             (old, new)
@@ -3797,14 +3812,9 @@ impl Ctl {
         o.preserve_connections = traffic.preserve_connections;
         o.corp_vpns = corp_vpns;
         o.corp_vpn_manual = traffic.corp_vpn_manual.clone();
-        o.ai_guard = aiguard::build_routing(
-            &settings.ai_guard,
-            ai_guard_state,
-            &ai_guard_concrete_tags,
-            o.isp_exit.is_some(),
-        );
-        o.ai_guard_probe_tag =
-            settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
+        o.ai_guard =
+            aiguard::build_routing(&settings.ai_guard, ai_guard_state, &ai_guard_concrete_tags, o.isp_exit.is_some());
+        o.ai_guard_probe_tag = settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
         let dns = &settings.dns;
         o.remote_dns = ofvpn_core::traffic::remote_spec(&dns.remote)?;
         o.cn_dns = ofvpn_core::traffic::cn_spec(&dns.cn)?;
@@ -3875,8 +3885,7 @@ impl Ctl {
         gen.config["experimental"]["clash_api"]["external_controller"] = addr;
         gen.config["outbounds"][primary_selector]["default"] = default;
         let applied_ai_guard = o.ai_guard.clone();
-        let ai_guard_pinned_id =
-            settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
+        let ai_guard_pinned_id = settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
         Ok(BuiltConfig {
             config: gen.config,
             fingerprint: digest.finalize().into(),
@@ -5685,11 +5694,7 @@ impl Ctl {
                             let ts = now_s();
                             g.ai_guard.stability.record(
                                 &name,
-                                crate::stability::ProbeSample {
-                                    ts_secs: ts,
-                                    ok: sample_ok,
-                                    latency_ms: sample_ms,
-                                },
+                                crate::stability::ProbeSample { ts_secs: ts, ok: sample_ok, latency_ms: sample_ms },
                             );
                             g.ai_guard.mark_direct_probe(&name, ts, sample_ms);
                             g.node_delays.insert(name.clone(), (epoch, node, verdict.clone()));
@@ -6603,12 +6608,8 @@ impl Ctl {
             (g.gen, applied)
         };
         let snap = self.network_snapshot();
-        let report = netguard::analyze_network(
-            &snap,
-            "ofVPN",
-            applied.mode.system_proxy().then_some(applied.proxy_port),
-            true,
-        );
+        let report =
+            netguard::analyze_network(&snap, "ofVPN", applied.mode.system_proxy().then_some(applied.proxy_port), true);
         if let Some(c) = report.conflict {
             {
                 let mut g = self.lock();
@@ -6633,9 +6634,7 @@ impl Ctl {
                 let newly: Vec<DetectedCorpVpn> = report
                     .corp_vpns
                     .iter()
-                    .filter(|vpn| {
-                        !g.corp_vpns.iter().any(|old| old.name == vpn.name && old.interface == vpn.interface)
-                    })
+                    .filter(|vpn| !g.corp_vpns.iter().any(|old| old.name == vpn.name && old.interface == vpn.interface))
                     .cloned()
                     .collect();
                 g.corp_vpns = report.corp_vpns;
@@ -6724,7 +6723,9 @@ impl Ctl {
             // Checking config. `start_or_defer_core_with_ai_guard` closes existing AI connections,
             // starts fail-closed sing-box, clears NRPT ONLY after `Request::Start` succeeds, and
             // spawns all monitors. On failure, stop the tunnel with NRPT armed so we never fail open.
-            log::info!("adopted running core at {listen} with AI Guard enabled; reloading fail-closed before clearing NRPT");
+            log::info!(
+                "adopted running core at {listen} with AI Guard enabled; reloading fail-closed before clearing NRPT"
+            );
             if let Err(err) = self.start_or_defer_core_with_ai_guard(
                 gen,
                 Reload::Now,

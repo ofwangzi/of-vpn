@@ -309,6 +309,8 @@ export interface Settings { hy2Bandwidth?: Record<string, Hy2Bandwidth | null>; 
   favoriteNodes?: string[];
   /** 订阅自动刷新间隔：'3h' | '6h' | '12h'（默认）| '24h' | 'off' */
   subRefreshInterval?: SubRefreshInterval;
+  /** 允许未加密的 HTTP 订阅链接（默认关闭） */
+  allowHttpSubscriptions?: boolean;
   /** 全局快捷键，默认全部关闭 */
   hotkeys?: import('../screens/hotkeysModel').Hotkeys }
 export type SubRefreshInterval = '3h' | '6h' | '12h' | '24h' | 'off';

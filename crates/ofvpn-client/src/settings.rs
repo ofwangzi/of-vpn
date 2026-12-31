@@ -365,6 +365,9 @@ pub struct Settings {
     /// 本地文件 / 粘贴导入的静态订阅（origin == "inline"）从不自动刷新。
     #[serde(default = "default_sub_refresh_interval")]
     pub sub_refresh_interval: String,
+    /// 允许未加密的 HTTP 订阅链接（默认关闭，仅作用于订阅导入、编辑、刷新与重定向）。
+    #[serde(default)]
+    pub allow_http_subscriptions: bool,
     /// 全局快捷键，默认全部关闭。
     #[serde(default)]
     pub hotkeys: crate::hotkeys::Hotkeys,
@@ -481,6 +484,7 @@ impl Default for Settings {
             node_sort: "default".into(),
             favorite_nodes: Vec::new(),
             sub_refresh_interval: "12h".into(),
+            allow_http_subscriptions: false,
             hotkeys: crate::hotkeys::Hotkeys::default(),
             ai_guard: ofvpn_core::aiguard::AiGuardConfig::default(),
         }
@@ -512,6 +516,7 @@ const PATCHABLE: &[&str] = &[
     "nodeSort",
     "favoriteNodes",
     "subRefreshInterval",
+    "allowHttpSubscriptions",
     "hotkeys",
 ];
 
@@ -1889,5 +1894,39 @@ mod favorite_tests {
         off.ai_guard.enabled = false;
         let off_patched = off.patched(&json!({ "theme": "light" })).unwrap();
         assert_eq!(off_patched.cage_probe_port, None);
+    }
+
+    #[test]
+    fn allow_http_subscriptions_defaults_off_and_is_backward_compatible() {
+        let s = Settings::default();
+        assert!(!s.allow_http_subscriptions, "allow_http_subscriptions must default OFF");
+
+        // Old config JSON without the field loads cleanly as OFF.
+        let legacy: Settings = serde_json::from_value(json!({ "theme": "dark" })).unwrap();
+        assert!(!legacy.allow_http_subscriptions);
+        let legacy_loaded = Settings::from_value(json!({ "theme": "dark" }));
+        assert!(!legacy_loaded.allow_http_subscriptions);
+
+        // Corrupt non-boolean value recovers safely to OFF without dropping sibling fields.
+        let corrupt = Settings::from_value(json!({ "theme": "dark", "allowHttpSubscriptions": "yes" }));
+        assert_eq!(corrupt.theme, "dark");
+        assert!(!corrupt.allow_http_subscriptions);
+        assert!(s.patched(&json!({ "allowHttpSubscriptions": "yes" })).is_err());
+
+        // Patching ON and OFF persists across save/load.
+        let on = s.patched(&json!({ "allowHttpSubscriptions": true })).unwrap();
+        assert!(on.allow_http_subscriptions);
+        let d = std::env::temp_dir().join(format!("ofvpn-settings-http-sub-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("settings.json");
+        on.save(&f).unwrap();
+        let reloaded = Settings::load(&f);
+        assert!(reloaded.allow_http_subscriptions);
+
+        let off = reloaded.patched(&json!({ "allowHttpSubscriptions": false })).unwrap();
+        assert!(!off.allow_http_subscriptions);
+        off.save(&f).unwrap();
+        assert!(!Settings::load(&f).allow_http_subscriptions);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

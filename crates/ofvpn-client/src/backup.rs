@@ -568,7 +568,7 @@ impl Backup {
                 || url.len() > 2560
                 || url.trim() != url
                 || url.chars().any(char::is_control)
-                || url::Url::parse(url).ok().is_none_or(|u| u.scheme() != "https" || u.host_str().is_none())
+                || ofvpn_core::subscription::validate_subscription_url(url, true).is_err()
             {
                 return Err("备份中的订阅链接无效或没有对应的订阅".into());
             }
@@ -1043,6 +1043,20 @@ mod tests {
         assert_eq!(parsed.secrets.upload_key, None);
         assert_eq!(parsed.secrets.isp_password, None);
         assert!(parsed.secrets.is_empty());
+
+        // Saved HTTP subscription URLs survive backup/restore while other schemes remain rejected.
+        v["secrets"] = serde_json::json!({
+            "urls": { "own": "http://example.com/sub?feed=main" }
+        });
+        let http_parsed = Backup::parse(&v.to_string()).unwrap();
+        assert_eq!(http_parsed.secrets.urls.get("own").map(String::as_str), Some("http://example.com/sub?feed=main"));
+
+        for bad_scheme in ["ftp://example.com/sub", "file:///etc/passwd"] {
+            v["secrets"] = serde_json::json!({
+                "urls": { "own": bad_scheme }
+            });
+            assert!(Backup::parse(&v.to_string()).is_err(), "{bad_scheme} must be rejected in backup");
+        }
     }
 
     #[test]
