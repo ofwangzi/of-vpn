@@ -1,7 +1,7 @@
 use super::*;
 use ofvpn_core::rules::{self, GroupKind, Routing, RuleAction};
 
-const CLASH: &str = r#"proxies:
+pub(super) const CLASH: &str = r#"proxies:
   - {name: hk-node-1, type: trojan, server: 192.0.2.1, port: 443, password: demo-pw}
   - {name: hk-node-2, type: trojan, server: 192.0.2.2, port: 443, password: demo-pw}
   - {name: sg-node, type: trojan, server: 192.0.2.3, port: 443, password: demo-pw}

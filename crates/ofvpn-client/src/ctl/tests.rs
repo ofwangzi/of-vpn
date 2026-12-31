@@ -380,54 +380,55 @@ fn backup_export_refuses_unrestorable_files_and_preserves_settings_only_placehol
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Fail a numbered operation. Mutations deliberately return an error *after*
+// changing the value, as can happen on a storage flush failure.
+#[derive(Default)]
+struct StoreData {
+    values: BTreeMap<String, Secret>,
+    reads: usize,
+    writes: usize,
+    fail_read: usize,
+    fail_write: usize,
+}
+#[derive(Clone, Default)]
+struct FaultStore(Arc<Mutex<StoreData>>);
+impl FaultStore {
+    fn write(&self, key: &str, value: Option<Secret>) -> ofvpn_core::error::Result<()> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(value) = value {
+            data.values.insert(key.into(), value);
+        } else {
+            data.values.remove(key);
+        }
+        data.writes += 1;
+        if data.writes == data.fail_write {
+            return Err(ofvpn_core::error::Error::Secret("private diagnostic".into()));
+        }
+        Ok(())
+    }
+}
+impl SecretStore for FaultStore {
+    fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
+        let mut data = self.0.lock().unwrap();
+        data.reads += 1;
+        if data.reads == data.fail_read {
+            return Err(ofvpn_core::error::Error::Secret("private diagnostic".into()));
+        }
+        Ok(data.values.get(key).cloned())
+    }
+    fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> {
+        self.write(key, Some(value.clone()))
+    }
+    fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> {
+        self.write(key, None)
+    }
+}
+
 #[test]
 fn backup_store_failures_and_wrong_passphrase_are_atomic_on_a_populated_client() {
-    // Fail a numbered operation. Mutations deliberately return an error *after*
-    // changing the value, as can happen on a storage flush failure.
-    #[derive(Default)]
-    struct StoreData {
-        values: BTreeMap<String, Secret>,
-        reads: usize,
-        writes: usize,
-        fail_read: usize,
-        fail_write: usize,
-    }
-    #[derive(Clone, Default)]
-    struct Store(Arc<Mutex<StoreData>>);
-    impl Store {
-        fn write(&self, key: &str, value: Option<Secret>) -> ofvpn_core::error::Result<()> {
-            let mut data = self.0.lock().unwrap();
-            if let Some(value) = value {
-                data.values.insert(key.into(), value);
-            } else {
-                data.values.remove(key);
-            }
-            data.writes += 1;
-            if data.writes == data.fail_write {
-                return Err(ofvpn_core::error::Error::Secret("private diagnostic".into()));
-            }
-            Ok(())
-        }
-    }
-    impl SecretStore for Store {
-        fn get(&self, key: &str) -> ofvpn_core::error::Result<Option<Secret>> {
-            let mut data = self.0.lock().unwrap();
-            data.reads += 1;
-            if data.reads == data.fail_read {
-                return Err(ofvpn_core::error::Error::Secret("private diagnostic".into()));
-            }
-            Ok(data.values.get(key).cloned())
-        }
-        fn set(&self, key: &str, value: &Secret) -> ofvpn_core::error::Result<()> {
-            self.write(key, Some(value.clone()))
-        }
-        fn delete(&self, key: &str) -> ofvpn_core::error::Result<()> {
-            self.write(key, None)
-        }
-    }
     let dir = tmp("backup-faults");
     let (mut ctl, _, _) = mk(&dir);
-    let (small, big) = (Store::default(), Store::default());
+    let (small, big) = (FaultStore::default(), FaultStore::default());
     ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(big.clone()) });
     ctl.lock().settings.routing.cn_direct = false;
     ctl.add_manual_node(None, Some(manual_fixture("old"))).unwrap();
@@ -2906,6 +2907,81 @@ fn a_deep_link_becomes_a_prompt_and_never_imports_by_itself() {
     ctl.offer_link("ofvpn://import?url=https%3A%2F%2Fown.example.com%2Fapi&own=1");
     assert!(ctl.state().link_offer.unwrap().own);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rejected_source_edits_leave_switches_and_metadata_unchanged() {
+    let dir = tmp("source-patch");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(&links(), false, None).unwrap();
+    let settings = ctl.lock().settings.clone();
+    let id = &settings.sources[0].id;
+    for patch in [
+        json!({"allowInsecure": true, "auto": true, "unknown": true}),
+        json!({"name": "renamed", "enabled": false, "body": "invalid subscription"}),
+    ] {
+        assert!(ctl.set_source(id, &patch).is_err());
+        assert!(ctl.lock().settings == settings, "failed patch modified the live source");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn source_edit_rolls_back_both_stores_and_clash_groups_on_write_failure() {
+    let dir = tmp("source-rollback");
+    let (mut ctl, _, _) = mk(&dir);
+    let (small, big) = (FaultStore::default(), FaultStore::default());
+    ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(big.clone()) });
+    ctl.set_sub_fetcher(Arc::new(|url, _| {
+        let body = if url.expose().ends_with("/old") { clash_groups::CLASH.to_owned() } else { links() };
+        Ok(subscription::Fetched { body, userinfo: None })
+    }));
+    ctl.import("https://example.com/old", false, None).unwrap();
+    let settings = ctl.lock().settings.clone();
+    let id = &settings.sources[0].id;
+    let group = &settings.routing.groups[0];
+    ctl.lock().group_current.insert(group.id.clone(), group.members[0].clone());
+    ctl.lock().group_available.insert(group.id.clone(), group.members.clone());
+    let nodes = ctl.lock().parsed.clone();
+    let masked = ctl.lock().masked.clone();
+    let old_small = small.0.lock().unwrap().values.clone();
+    let old_big = big.0.lock().unwrap().values.clone();
+    let patch = json!({"url": "https://example.com/new", "name": "changed", "allowInsecure": true});
+    let check_failure = || {
+        let error = ctl.set_source(id, &patch).unwrap_err();
+        assert!(small.0.lock().unwrap().values == old_small, "URL changed after failed edit");
+        assert!(big.0.lock().unwrap().values == old_big, "cached body changed after failed edit");
+        assert!(!error.detail.contains("private diagnostic"));
+        let g = ctl.lock();
+        assert!(g.settings == settings && g.parsed == nodes && g.masked == masked);
+        assert_eq!(g.group_current[&group.id], group.members[0]);
+        assert_eq!(g.group_available[&group.id], group.members);
+    };
+    for store in [&small, &big] {
+        let mut data = store.0.lock().unwrap();
+        data.fail_read = data.reads + 1;
+        drop(data);
+        check_failure();
+    }
+    for store in [&big, &small] {
+        let mut data = store.0.lock().unwrap();
+        data.fail_write = data.writes + 1;
+        drop(data);
+        check_failure();
+    }
+    let file = dir.join("cfg/settings.json");
+    std::fs::rename(&file, dir.join("previous.json")).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    check_failure();
+    std::fs::remove_dir(&file).unwrap();
+    ctl.set_source(id, &patch).unwrap();
+    let g = ctl.lock();
+    assert!(g.settings.routing.groups.is_empty());
+    assert_eq!(g.settings.sources[0].name, "changed");
+    assert!(g.settings.sources[0].allow_insecure);
+    assert!(g.parsed != nodes);
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// 编辑订阅: replacing the pasted list keeps the source's id and switches, and a broken
