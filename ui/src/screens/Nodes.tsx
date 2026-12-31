@@ -127,15 +127,12 @@ export default function Nodes() {
   const sortMode = normNodeSort(raw?.settings.nodeSort);
   const favorites = useMemo(() => raw?.settings.favoriteNodes ?? [], [raw?.settings.favoriteNodes]);
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
-  const baseRows = useMemo(() => {
-    const withShownLatency = unorderedBaseRows.map(n => {
+  // Sort by the latency shown on the folded row. The comparison menu still needs the original.
+  const baseRows = useMemo(() =>
+    sortNodeRows(unorderedBaseRows, sortMode, favoriteSet, n => {
       const copies = copiesByBase.get(n.name) ?? [];
-      // 与行内延迟胶囊同一口径：选中 / 使用中的优选副本优先
-      const display = copies.find(c => c.id === selectedId) ?? copies.find(c => c.id === nodeId) ?? n;
-      return { ...n, ms: display.ms, delayTestFailed: display.delayTestFailed };
-    });
-    return sortNodeRows(withShownLatency, sortMode, favoriteSet);
-  }, [unorderedBaseRows, copiesByBase, selectedId, nodeId, sortMode, favoriteSet]);
+      return copies.find(c => c.id === selectedId) ?? copies.find(c => c.id === nodeId) ?? n;
+    }), [unorderedBaseRows, copiesByBase, selectedId, nodeId, sortMode, favoriteSet]);
   const setSortMode = (v: NodeSort) => { if (v !== sortMode) void setSettings({ nodeSort: v }); };
   const toggleFav = (line: { id: string; optimizedBase?: string | null }) => {
     void setSettings({ favoriteNodes: toggleFavorite(favorites, favoriteKey(line)) });
@@ -219,7 +216,7 @@ export default function Nodes() {
     setPopAnchor({ baseName, top, left, openUp });
   };
 
-  const popBase = popAnchor ? baseRows.find(b => b.name === popAnchor.baseName) ?? lines.find(l => !l.optimizedBase && l.name === popAnchor.baseName) ?? null : null;
+  const popBase = popAnchor ? lines.find(l => !l.optimizedBase && l.name === popAnchor.baseName) ?? null : null;
   const popCopies = popAnchor ? (copiesByBase.get(popAnchor.baseName) ?? []) : [];
 
   return (

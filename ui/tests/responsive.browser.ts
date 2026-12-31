@@ -191,7 +191,8 @@ async function run() {
   // Exercise the longest supported optimized list and an unavailable base.
   const nodes = app().nodes;
   const sample = nodes.find(n => n.optimizedIndex)!;
-  nodes.find(n => n.name === sample.optimizedBase)!.skipped = true;
+  const original = nodes.find(n => n.name === sample.optimizedBase)!;
+  original.skipped = true;
   for (let i = 3; i <= 5; i++) {
     nodes.push({ ...sample, id: 'demo' + i, name: 'demo' + i, optimizedIndex: i });
   }
@@ -205,6 +206,12 @@ async function run() {
   check(menu, 'queued scroll keeps the anchored menu open');
   check(menu?.getAttribute('aria-label') && trigger.getAttribute('aria-label'), 'menu and trigger have accessible names');
   check(menu.querySelector('button')?.disabled, 'the unavailable base is disabled');
+  check(app().selectedId === sample.id && byId('node-test-group').textContent?.includes(`${sample.ms} ms`),
+    'the folded row shows the selected optimized latency');
+  check(menu.querySelector('button')?.textContent?.includes(`${original.ms} ms`),
+    'the original line keeps its own latency when an optimized copy is selected');
+  check(byId('node-copy-delta').textContent === `-${original.ms! - sample.ms!} ms`,
+    'optimized latency savings are measured against the original line');
   key(menu, 'End');
   await pause();
   check(doc.activeElement?.getAttribute('data-testid') === 'node-copy-test', 'End reaches the last latency test');

@@ -29,9 +29,18 @@ export function sortLatency(line: SortableLine): number | null {
  * 收藏的线路始终置顶（两组内部各自按所选排序）。
  * default：保持订阅顺序；latency：延迟升序，未测速、超时与不可用排在该组最后。相同键保持原顺序（稳定排序）。
  */
-export function sortNodeRows<T extends SortableLine>(rows: readonly T[], mode: NodeSort, favorites: ReadonlySet<string>): T[] {
+export function sortNodeRows<T extends SortableLine>(
+  rows: readonly T[],
+  mode: NodeSort,
+  favorites: ReadonlySet<string>,
+  displayed: (row: T) => SortableLine = row => row,
+): T[] {
   return rows
-    .map((row, index) => ({ row, index, fav: favorites.has(favoriteKey(row)) ? 0 : 1, ms: mode === 'latency' ? sortLatency(row) : null }))
+    .map((row, index) => ({
+      row, index,
+      fav: favorites.has(favoriteKey(row)) ? 0 : 1,
+      ms: mode === 'latency' ? sortLatency(displayed(row)) : null,
+    }))
     .sort((a, b) => {
       if (a.fav !== b.fav) return a.fav - b.fav;
       if (mode === 'latency') {
