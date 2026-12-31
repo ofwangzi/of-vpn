@@ -28,7 +28,7 @@ zeroize = "1"
 time = { version = "0.3", features = ["local-offset"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Graphics_Dwm",
