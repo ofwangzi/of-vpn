@@ -5840,12 +5840,7 @@ fn netguard_preconnect_globalprotect_split_tunnel_succeeds_and_excludes_routes()
     let starts = svc.started.lock().unwrap();
     assert_eq!(starts.len(), 1);
     let cfg = &starts[0];
-    let tun = cfg["inbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["type"] == "tun")
-        .expect("tun inbound must exist");
+    let tun = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").expect("tun inbound must exist");
     let excludes: Vec<&str> = tun["route_exclude_address"]
         .as_array()
         .expect("route_exclude_address must be generated")
@@ -5864,9 +5859,7 @@ fn netguard_preconnect_globalprotect_split_tunnel_succeeds_and_excludes_routes()
     assert!(
         dns_rules.iter().any(|r| {
             r["server"] == "dns-corp-0"
-                && r["domain_suffix"]
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().any(|v| v == "corp.example"))
+                && r["domain_suffix"].as_array().is_some_and(|arr| arr.iter().any(|v| v == "corp.example"))
         }),
         "expected dns-corp-0 suffix rule in {dns_rules:?}"
     );
@@ -5950,12 +5943,8 @@ fn netguard_live_corp_vpn_updates_state_toasts_and_reapplies() {
 
     let starts = svc.started.lock().unwrap();
     let latest = starts.last().unwrap();
-    let tun = latest["inbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["type"] == "tun")
-        .expect("tun inbound must exist");
+    let tun =
+        latest["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").expect("tun inbound must exist");
     assert!(tun.get("route_exclude_address").is_some());
     assert!(latest["dns"]["servers"].as_array().unwrap().iter().any(|s| s["tag"] == "dns-corp-0"));
     drop(starts);
@@ -6082,12 +6071,8 @@ fn netguard_network_resume_triggers_live_corp_vpn_reapply_and_conflict_disconnec
     );
     let starts = svc.started.lock().unwrap();
     let latest = starts.last().unwrap();
-    let tun = latest["inbounds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["type"] == "tun")
-        .expect("tun inbound must exist");
+    let tun =
+        latest["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").expect("tun inbound must exist");
     assert!(tun.get("route_exclude_address").is_some());
     assert!(latest["dns"]["servers"].as_array().unwrap().iter().any(|s| s["tag"] == "dns-corp-0"));
     drop(starts);
@@ -6120,5 +6105,238 @@ fn netguard_network_resume_triggers_live_corp_vpn_reapply_and_conflict_disconnec
     assert_eq!(st.corp_vpns.len(), 1);
     assert_eq!(st.corp_vpns[0].name, "GlobalProtect");
 
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn http_subscription_gate_enforces_persisted_setting_on_import_edit_and_refresh() {
+    let d = tmp("http-sub-gate");
+    let (mut ctl, _, _) = mk(&d);
+
+    let fetches: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fetches_cb = Arc::clone(&fetches);
+    let body_v1 = "trojan://sample@example.com:443#HttpLineV1";
+    let body_v2 = "trojan://sample@example.com:443#HttpLineV2";
+    let body_https = "trojan://sample@example.com:443#HttpsLine";
+    let rev = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let rev_cb = Arc::clone(&rev);
+    ctl.set_sub_fetcher(Arc::new(move |url: &Secret, _proxy: Option<&str>| {
+        let u = url.expose().to_string();
+        fetches_cb.lock().unwrap().push(u.clone());
+        let body = if u.starts_with("https://") {
+            body_https
+        } else if rev_cb.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            body_v1
+        } else {
+            body_v2
+        };
+        Ok(ofvpn_core::subscription::Fetched { body: body.into(), userinfo: None })
+    }));
+
+    // 1. Default OFF: preview, import (lower/upper), deep link, and edit all reject HTTP without fetching.
+    assert_eq!(ctl.state().settings["allowHttpSubscriptions"], json!(false));
+
+    let pv_off = ctl.preview("http://example.com/sub?feed=main", false);
+    assert_eq!(pv_off.error_code.as_deref(), Some("SUB_URL_NOT_HTTPS"));
+    let pv_msg = pv_off.error.as_deref().unwrap_or("");
+    assert!(pv_msg.contains("设置 → 高级") && pv_msg.contains("允许未加密的 HTTP 订阅链接"), "{pv_msg}");
+
+    for url in ["http://example.com/sub?feed=main", "HTTP://example.com/sub?feed=upper"] {
+        let err = ctl.import(url, false, Some("HTTP测试".into())).unwrap_err();
+        assert_eq!(err.code, "SUB_URL_NOT_HTTPS");
+        assert!(err.msg.contains("设置 → 高级") && err.msg.contains("允许未加密的 HTTP 订阅链接"), "{}", err.msg);
+    }
+
+    assert!(ctl.offer_link("clash://install-config?url=http%3A%2F%2Fexample.com%2Fsub&name=DeepHttp"));
+    let link_err = ctl.accept_link().unwrap_err();
+    assert_eq!(link_err.code, "SUB_URL_NOT_HTTPS");
+    assert!(link_err.msg.contains("设置 → 高级"), "{}", link_err.msg);
+    assert!(fetches.lock().unwrap().is_empty(), "blocked HTTP calls must never reach fetcher");
+
+    // Import an HTTPS subscription while OFF to verify HTTPS works and stays independent.
+    ctl.import("https://example.com/secure", false, Some("HTTPS订阅".into())).unwrap();
+    let https_id = ctl.state().sources.iter().find(|s| s.name == "HTTPS订阅").unwrap().id.clone();
+    assert_eq!(fetches.lock().unwrap().len(), 1);
+
+    // Editing a URL source to HTTP while OFF is rejected before fetching.
+    let edit_err = ctl.set_source(&https_id, &json!({ "url": "http://example.com/edit" })).unwrap_err();
+    assert_eq!(edit_err.code, "SUB_URL_NOT_HTTPS");
+    assert_eq!(fetches.lock().unwrap().len(), 1);
+
+    // Non-HTTP(S) schemes are rejected when OFF.
+    for bad in ["ftp://example.com/sub", "file:///etc/passwd"] {
+        let e = ctl.set_source(&https_id, &json!({ "url": bad })).unwrap_err();
+        assert_eq!(e.code, "SUB_URL_UNSUPPORTED_SCHEME", "{bad}: {e:?}");
+    }
+    assert_eq!(fetches.lock().unwrap().len(), 1);
+
+    // 2. Turn ON: setting persists to disk, HTTP preview/import/edit/manual refresh/auto refresh work.
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    assert_eq!(ctl.state().settings["allowHttpSubscriptions"], json!(true));
+    assert!(
+        crate::settings::Settings::load(&d.join("cfg").join("settings.json")).allow_http_subscriptions,
+        "allowHttpSubscriptions must persist to settings.json"
+    );
+
+    let pv_on = ctl.preview("http://example.com/sub?feed=main", false);
+    assert!(pv_on.error.is_none(), "{pv_on:?}");
+    assert_eq!(pv_on.ok, 1);
+
+    let imp = ctl.import("http://example.com/sub?feed=main", false, Some("HTTP订阅".into())).unwrap();
+    assert_eq!(imp.ok, 1);
+    let http_src = ctl.state().sources.iter().find(|s| s.name == "HTTP订阅").unwrap().clone();
+    let http_id = http_src.id.clone();
+    assert_eq!(http_src.origin, "url");
+    assert!(http_src.masked.as_deref().is_some_and(|m| m.starts_with("http://example.com/")));
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "HttpLineV1"));
+
+    // Deep link HTTP import succeeds when ON.
+    assert!(ctl.offer_link("clash://install-config?url=http%3A%2F%2Fexample.com%2Fdeep&name=DeepHttp"));
+    let deep_pv = ctl.accept_link().unwrap();
+    assert_eq!(deep_pv.ok, 1);
+    let deep_id = ctl.state().sources.iter().find(|s| s.name == "DeepHttp").unwrap().id.clone();
+    ctl.remove_source(&deep_id).unwrap();
+
+    // Edit URL to another HTTP URL succeeds when ON.
+    ctl.set_source(&http_id, &json!({ "url": "http://example.com/sub?feed=updated" })).unwrap();
+
+    // Manual refresh succeeds when ON and picks up updated nodes.
+    rev.store(2, std::sync::atomic::Ordering::SeqCst);
+    ctl.refresh(Some(http_id.clone())).unwrap();
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "HttpLineV2"));
+
+    // Automatic background refresh succeeds when ON.
+    {
+        let mut g = ctl.lock();
+        g.settings.source_mut(&http_id).unwrap().updated_at = Some(1);
+    }
+    let before_bg_on = fetches.lock().unwrap().len();
+    ctl.refresh_background();
+    assert_eq!(fetches.lock().unwrap().len(), before_bg_on + 1);
+
+    // Non-HTTP(S) schemes remain rejected even when ON.
+    for bad in ["ftp://example.com/sub", "file:///etc/passwd", "gopher://example.com/sub"] {
+        let e = ctl.set_source(&http_id, &json!({ "url": bad })).unwrap_err();
+        assert_eq!(e.code, "SUB_URL_UNSUPPORTED_SCHEME", "{bad}: {e:?}");
+        let own_err = ctl.import(bad, true, None).unwrap_err();
+        assert_eq!(own_err.code, "OWN_NEEDS_URL", "{bad}: {own_err:?}");
+        let third_err = ctl.import(bad, false, None).unwrap_err();
+        assert_eq!(third_err.code, "NO_USABLE_LINES", "{bad}: {third_err:?}");
+    }
+
+    // Other HTTPS-only features are NOT weakened when allowHttpSubscriptions is ON.
+    assert!(crate::updater::validate_download_url("http://example.com/setup.exe", false).is_err());
+    assert!(crate::settings::normalize_upload_base("http://example.com").is_err());
+    assert!(crate::settings::normalize_probe_url("http://example.com/probe").is_err());
+
+    // 3. Turn OFF again: keep saved HTTP subscription and nodes, but block manual & automatic refreshes.
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": false })).unwrap();
+    assert!(!crate::settings::Settings::load(&d.join("cfg").join("settings.json")).allow_http_subscriptions);
+    assert!(ctl.state().sources.iter().any(|s| s.id == http_id), "saved HTTP subscription must be kept");
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "HttpLineV2"), "cached nodes must be kept");
+
+    let count_before_off_refresh = fetches.lock().unwrap().len();
+    let refresh_err = ctl.refresh(Some(http_id.clone())).unwrap_err();
+    assert_eq!(refresh_err.code, "SUB_URL_NOT_HTTPS");
+    assert!(
+        refresh_err.msg.contains("设置 → 高级") && refresh_err.msg.contains("允许未加密的 HTTP 订阅链接"),
+        "{}",
+        refresh_err.msg
+    );
+    assert_eq!(fetches.lock().unwrap().len(), count_before_off_refresh, "manual refresh must not fetch HTTP when OFF");
+    let src_after = ctl.state().sources.iter().find(|s| s.id == http_id).unwrap().clone();
+    assert_eq!(src_after.last_error.as_deref(), Some(refresh_err.msg.as_str()));
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "HttpLineV2"), "cached nodes must remain after blocked refresh");
+
+    // Automatic background refresh skips HTTP without fetching it, while still refreshing sibling HTTPS source.
+    {
+        let mut g = ctl.lock();
+        g.settings.source_mut(&http_id).unwrap().updated_at = Some(1);
+        g.settings.source_mut(&https_id).unwrap().updated_at = Some(1);
+    }
+    ctl.refresh_background();
+    let recorded = fetches.lock().unwrap();
+    assert_eq!(recorded.len(), count_before_off_refresh + 1, "only HTTPS sibling should refresh");
+    assert_eq!(recorded.last().map(String::as_str), Some("https://example.com/secure"));
+    drop(recorded);
+
+    // 4. Reloading Ctl from disk honors persisted OFF setting, and reset_config returns to OFF while keeping sources.
+    let (mut ctl_reloaded, _, _) = mk(&d);
+    ctl_reloaded.secrets = Arc::clone(&ctl.secrets);
+    ctl_reloaded.load_cached();
+    let reloaded_fetches = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reloaded_cb = Arc::clone(&reloaded_fetches);
+    ctl_reloaded.set_sub_fetcher(Arc::new(move |url: &Secret, _proxy: Option<&str>| {
+        reloaded_cb.lock().unwrap().push(url.expose().to_string());
+        Ok(ofvpn_core::subscription::Fetched { body: body_v2.into(), userinfo: None })
+    }));
+    assert_eq!(ctl_reloaded.state().settings["allowHttpSubscriptions"], json!(false));
+    assert_eq!(ctl_reloaded.refresh(Some(http_id.clone())).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+    assert!(reloaded_fetches.lock().unwrap().is_empty());
+
+    ctl_reloaded.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    ctl_reloaded.refresh(Some(http_id.clone())).unwrap();
+    assert_eq!(reloaded_fetches.lock().unwrap().len(), 1);
+
+    ctl_reloaded.reset_config().unwrap();
+    assert_eq!(ctl_reloaded.state().settings["allowHttpSubscriptions"], json!(false));
+    assert!(ctl_reloaded.state().sources.iter().any(|s| s.id == http_id));
+    assert_eq!(ctl_reloaded.refresh(Some(http_id.clone())).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+    assert_eq!(reloaded_fetches.lock().unwrap().len(), 1);
+
+    // A non-HTTP(S) URL in the secret store is refused on refresh even when allowHttpSubscriptions is ON.
+    ctl_reloaded.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    ctl_reloaded.secrets.small.set(&key_url(&http_id), &Secret::new("ftp://example.com/sub")).unwrap();
+    let bad_scheme_refresh = ctl_reloaded.refresh(Some(http_id)).unwrap_err();
+    assert_eq!(bad_scheme_refresh.code, "SUB_URL_UNSUPPORTED_SCHEME");
+    assert_eq!(reloaded_fetches.lock().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn ctl_real_http_loopback_import_and_redirect_gate() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first_line = String::new();
+            let _ = reader.read_line(&mut first_line);
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let resp = match path {
+                "/redir" => "HTTP/1.1 302 Found\r\nLocation: /feed\r\nConnection: close\r\n\r\n",
+                "/feed" => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+                    "trojan://sample@example.com:443#LoopbackLine\n"
+                ),
+                "/bad-scheme" => "HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nConnection: close\r\n\r\n",
+                _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n",
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let d = tmp("http-sub-loopback");
+    let (ctl, _, _) = mk(&d);
+
+    // OFF: refuses without hitting loopback.
+    assert_eq!(ctl.import(&format!("http://{addr}/redir"), false, None).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+
+    // ON: imports across HTTP -> HTTP redirect, rejects HTTP -> file:// redirect.
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let imported = ctl.import(&format!("http://{addr}/redir"), false, Some("回环HTTP".into())).unwrap();
+    assert_eq!(imported.ok, 1);
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "LoopbackLine"));
+
+    let bad_redir = ctl.import(&format!("http://{addr}/bad-scheme"), false, None).unwrap_err();
+    assert_eq!(bad_redir.code, "SUB_URL_UNSUPPORTED_SCHEME");
+
+    srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

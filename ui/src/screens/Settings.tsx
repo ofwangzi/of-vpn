@@ -211,6 +211,7 @@ export default function Settings() {
     resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings,
   } = useApp();
   const subRefresh = normalizeSubRefreshInterval(raw?.settings.subRefreshInterval);
+  const allowHttpSubscriptions = raw?.settings.allowHttpSubscriptions === true;
   const categories: { id: SettingsSection; label: string; hint: string }[] = [
     { id: 'general', label: tr('settings.catGeneral'), hint: tr('settings.catGeneralHint') },
     { id: 'network', label: tr('settings.catNetwork'), hint: tr('settings.catNetworkHint') },
@@ -421,6 +422,26 @@ export default function Settings() {
 
         {settingsSection === 'advanced' && <>
           <ServicePanel />
+          <Section title={tr('settings.subSecurityTitle')}>
+            <Row label={tr('settings.allowHttpSubLabel')} hint={tr('settings.allowHttpSubHint')}>
+              <span data-testid="allow-http-subscriptions">
+                <StyleSwitch
+                  checked={allowHttpSubscriptions}
+                  onChange={v => { void setSettings({ allowHttpSubscriptions: v }); }}
+                  label={tr('settings.allowHttpSubLabel')}
+                />
+              </span>
+            </Row>
+            {allowHttpSubscriptions && (
+              <div
+                role="note"
+                data-testid="allow-http-subscriptions-risk"
+                className="mt-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--warn)_35%,transparent)] bg-[var(--warn-bg)] px-3 py-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--warn)]"
+              >
+                {tr('settings.allowHttpSubRisk')}
+              </div>
+            )}
+          </Section>
           <Section title={tr('settings.logsTitle')} hint={tr('settings.logsHint')}>
             <Logs embedded />
           </Section>

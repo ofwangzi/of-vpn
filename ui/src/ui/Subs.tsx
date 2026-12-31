@@ -4,7 +4,7 @@ import HoldButton from '../components/rb/HoldButton/HoldButton';
 import type { Source } from '../data';
 import { demo, type Preview } from '../backend';
 import { downCopy, userMsg } from '../copy';
-import { trBackendText, trClipHint, trIgnoredPart, trPreviewFormat, trSkippedLabel } from '../i18n';
+import { trBackendText, trClipHint, trErrorCode, trIgnoredPart, trPreviewFormat, trSkippedLabel } from '../i18n';
 import { useApp } from '../store';
 import type { Tok } from '../theme';
 import { Check } from '../screens/Nodes';
@@ -358,7 +358,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
         p => { if (seq.current === my) setPvState({ key, pv: p }); },
         e => { if (seq.current === my) setPvState({ key, pv: { ...EMPTY_PV, error: userMsg(e) } }); },
       );
-    }, /^https?:\/\//.test(v) ? 700 : 250);
+    }, /^https?:\/\//i.test(v) ? 700 : 250);
     return () => { seq.current += 1; clearTimeout(h); };
   }, [text, previewImport, asOwn]);
   const { pv: effectivePv, checking: effectiveChecking } = resolveImportPreview(text, asOwn, pvState, EMPTY_PV);
@@ -477,9 +477,13 @@ function AddSubDialogInner({ initial }: { initial: string }) {
           <span className="text-[var(--muted)]">{tr('subs.detectedAs')}</span>
           <Tag tone={recognised ? 'text' : 'muted'}>{effectiveChecking ? tr('subs.detecting') : effectivePv.error ? tr('subs.cannotImport') : trPreviewFormat(effectivePv.format, locale)}</Tag>
           {effectivePv.format === '订阅地址' && !effectiveChecking && !effectivePv.error && <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.verifiedFetch')}</span>}
-          {effectivePv.error && !effectiveChecking && <span className="truncate text-[length:var(--fs-caption)] text-[var(--bad)]">{trBackendText(effectivePv.error, locale)}</span>}
           {recognised && <span className="tnum ml-auto text-[length:var(--fs-caption)] font-semibold">{tr('subs.willImport', { count: effectivePv.ok })}</span>}
         </div>
+        {effectivePv.error && !effectiveChecking && (
+          <p role="alert" className="mt-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--bad)]">
+            {trErrorCode(effectivePv.errorCode, locale) ?? trBackendText(effectivePv.error, locale)}
+          </p>
+        )}
         {recognised && (
           <>
             <div className="mt-2 flex flex-wrap gap-1.5">

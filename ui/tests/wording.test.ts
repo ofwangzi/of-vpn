@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
-import { setCurrentLocale, tr, trBackendText } from '../src/i18n/index.ts';
+import { setCurrentLocale, tr, trBackendText, trErrorCode } from '../src/i18n/index.ts';
 
 
 test('migrated rule notes have Chinese and English translations', () => {
@@ -29,4 +29,24 @@ test('backup size errors state the limit for each format in both languages', () 
   } finally {
     setCurrentLocale('zh-CN');
   }
+});
+
+test('HTTP subscription toggle copy, risk note, and error guidance stay aligned', () => {
+  const zhLabel = tr('settings.allowHttpSubLabel', undefined, 'zh-CN');
+  const zhRisk = tr('settings.allowHttpSubRisk', undefined, 'zh-CN');
+  assert.equal(zhLabel, '允许未加密的 HTTP 订阅链接');
+  assert.match(zhRisk, /篡改/);
+  assert.match(zhRisk, /明文/);
+
+  const userErrorRs = fs.readFileSync(new URL('../../crates/ofvpn-core/src/user_error.rs', import.meta.url), 'utf8');
+  assert.ok(userErrorRs.includes('设置 → 高级'));
+  assert.ok(userErrorRs.includes(zhLabel));
+
+  const enErr = trErrorCode('SUB_URL_NOT_HTTPS', 'en') ?? '';
+  assert.match(enErr, /Settings → Advanced/);
+  assert.ok(enErr.includes(tr('settings.allowHttpSubLabel', undefined, 'en')));
+
+  const settingsTsx = fs.readFileSync(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');
+  assert.ok(settingsTsx.includes('allowHttpSubscriptions'));
+  assert.ok(settingsTsx.includes('settings.allowHttpSubRisk'));
 });

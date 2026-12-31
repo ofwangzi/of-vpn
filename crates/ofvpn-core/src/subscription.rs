@@ -159,20 +159,63 @@ impl std::fmt::Debug for Fetched {
     }
 }
 
-fn resolve_https_redirect(current: &Url, location: &str) -> Result<Url> {
-    let next = current.join(location.trim()).map_err(|_| Error::Invalid("redirect URL is malformed".into()))?;
-    if next.scheme() != "https" {
-        return Err(Error::Invalid("redirect target must use https".into()));
+/// 校验订阅 URL 的协议与基本格式。默认仅允许 `https`；仅在显式开启 `allow_http` 时允许 `http`。
+/// 其他所有协议（如 `ftp`、`file`、`data`、`javascript` 等）一律拒绝。
+pub fn validate_subscription_url(raw: &str, allow_http: bool) -> Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err(Error::Invalid("subscription URL is malformed".into()));
+    }
+    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
+        if let Ok(parsed) = Url::parse(trimmed) {
+            return match parsed.scheme() {
+                "http" | "https" => Err(Error::Invalid("subscription URL is malformed".into())),
+                _ => Err(Error::Invalid("unsupported subscription URL scheme".into())),
+            };
+        }
+        return Err(Error::Invalid("subscription URL is malformed".into()));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let parsed = Url::parse(trimmed).map_err(|_| Error::Invalid("subscription URL is malformed".into()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::Invalid("unsupported subscription URL scheme".into()));
+    }
+    if !(raw_scheme.eq_ignore_ascii_case("https") || raw_scheme.eq_ignore_ascii_case("http"))
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || parsed.host_str().is_none()
+        || parsed.port() == Some(0)
+    {
+        return Err(Error::Invalid("subscription URL is malformed".into()));
+    }
+    if parsed.scheme() == "http" && !allow_http {
+        return Err(Error::Invalid("subscription URL must use https".into()));
+    }
+    Ok(parsed)
+}
+
+fn resolve_redirect(current: &Url, location: &str, allow_http: bool) -> Result<Url> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err(Error::Invalid("redirect URL is malformed".into()));
+    }
+    let next = current.join(loc).map_err(|_| Error::Invalid("redirect URL is malformed".into()))?;
+    match next.scheme() {
+        "https" => {}
+        "http" if allow_http && current.scheme() == "http" => {}
+        "http" => return Err(Error::Invalid("redirect target must use https".into())),
+        _ => return Err(Error::Invalid("unsupported redirect URL scheme".into())),
+    }
+    if next.host_str().is_none() || next.port() == Some(0) {
+        return Err(Error::Invalid("redirect URL is malformed".into()));
     }
     Ok(next)
 }
 
-/// 通过 HTTPS（可选本地代理）拉取订阅，手动跟踪有限次数的 HTTPS 重定向并拒绝协议降级。
-pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched> {
-    let mut current = Url::parse(url.expose()).map_err(|_| Error::Invalid("subscription URL is malformed".into()))?;
-    if current.scheme() != "https" {
-        return Err(Error::Invalid("subscription URL must use https".into()));
-    }
+/// 拉取订阅（默认仅允许 HTTPS；仅在 `allow_http` 为 true 时允许明文 HTTP），
+/// 手动跟踪有限次数的重定向并拒绝协议降级及其他一切非允许协议。
+pub fn fetch_with_options(url: &Secret, proxy_url: Option<&str>, allow_http: bool) -> Result<Fetched> {
+    let mut current = validate_subscription_url(url.expose(), allow_http)?;
     let mut builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .user_agent(concat!("ofVPN/", env!("CARGO_PKG_VERSION")))
@@ -192,7 +235,7 @@ pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched
             }
             let loc =
                 r.header("location").ok_or_else(|| Error::Http(format!("server returned HTTP {}", r.status())))?;
-            current = resolve_https_redirect(&current, loc)?;
+            current = resolve_redirect(&current, loc, allow_http)?;
             continue;
         }
         resp = Some(r);
@@ -211,6 +254,11 @@ pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched
     let body = String::from_utf8(raw)
         .map_err(|_| Error::Invalid("subscription is not valid UTF-8 (expected a base64 or plain link list)".into()))?;
     Ok(Fetched { body, userinfo })
+}
+
+/// 通过 HTTPS（可选本地代理）拉取订阅，手动跟踪有限次数的 HTTPS 重定向并拒绝协议降级。
+pub fn fetch_with_proxy(url: &Secret, proxy_url: Option<&str>) -> Result<Fetched> {
+    fetch_with_options(url, proxy_url, false)
 }
 
 /// Fetches a subscription over HTTPS. The URL is a secret (contains the device token) and is
@@ -904,14 +952,162 @@ mod tests {
     }
 
     #[test]
-    fn redirect_helper_rejects_downgrade_and_allows_https() {
-        let base = Url::parse("https://sub.example.com/api/v1?token=secret").unwrap();
-        let rel = resolve_https_redirect(&base, "/api/v2/sub?t=1").unwrap();
-        assert_eq!(rel.as_str(), "https://sub.example.com/api/v2/sub?t=1");
-        let abs = resolve_https_redirect(&base, "https://cdn.example.com/sub").unwrap();
+    fn subscription_url_validation_and_redirect_gate() {
+        // Default (allow_http = false): only HTTPS is accepted.
+        assert!(validate_subscription_url("https://example.com/sub?feed=main", false).is_ok());
+        assert!(validate_subscription_url("HTTPS://example.com/sub", false).is_ok());
+        let http_err = validate_subscription_url("http://example.com/sub?feed=main", false).unwrap_err();
+        assert!(http_err.to_string().contains("must use https"), "{http_err}");
+        let http_upper_err = validate_subscription_url("HTTP://example.com/sub", false).unwrap_err();
+        assert!(http_upper_err.to_string().contains("must use https"), "{http_upper_err}");
+
+        // Opt-in (allow_http = true): both HTTPS and HTTP are accepted.
+        assert!(validate_subscription_url("https://example.com/sub", true).is_ok());
+        assert!(validate_subscription_url("http://example.com/sub?feed=main", true).is_ok());
+        assert!(validate_subscription_url("HTTP://example.com/sub", true).is_ok());
+
+        // Non-HTTP(S) schemes remain rejected regardless of allow_http.
+        for bad_scheme in [
+            "ftp://example.com/sub",
+            "file:///etc/passwd",
+            "gopher://example.com/sub",
+            "ws://example.com/sub",
+            "wss://example.com/sub",
+            "data:text/plain,sample",
+            "javascript:void(0)",
+        ] {
+            for allow_http in [false, true] {
+                let err = validate_subscription_url(bad_scheme, allow_http).unwrap_err();
+                assert!(
+                    err.to_string().contains("unsupported subscription URL scheme"),
+                    "{bad_scheme} (allow_http={allow_http}): {err}"
+                );
+            }
+        }
+
+        // Malformed URLs remain rejected regardless of allow_http.
+        for malformed in [
+            "",
+            "https://",
+            "http://",
+            "https:example.com/sub",
+            "http://example.com:0/sub",
+            "https://example.com/sub\r\nHeader: bad",
+            "http://example.com/sub with spaces",
+        ] {
+            for allow_http in [false, true] {
+                let err = validate_subscription_url(malformed, allow_http).unwrap_err();
+                assert!(err.to_string().contains("malformed"), "{malformed:?} (allow_http={allow_http}): {err}");
+            }
+        }
+
+        // Redirects from HTTPS: allow HTTPS, reject downgrade to HTTP (both off and on), reject other schemes.
+        let https_base = Url::parse("https://example.com/api/v1?feed=main").unwrap();
+        let rel = resolve_redirect(&https_base, "/api/v2/sub?feed=next", false).unwrap();
+        assert_eq!(rel.as_str(), "https://example.com/api/v2/sub?feed=next");
+        let abs = resolve_redirect(&https_base, "https://cdn.example.com/sub", false).unwrap();
         assert_eq!(abs.as_str(), "https://cdn.example.com/sub");
-        assert!(resolve_https_redirect(&base, "http://sub.example.com/insecure").is_err());
-        assert!(resolve_https_redirect(&base, "file:///etc/passwd").is_err());
+        for allow_http in [false, true] {
+            let err = resolve_redirect(&https_base, "http://example.com/plain", allow_http).unwrap_err();
+            assert!(err.to_string().contains("must use https"), "allow_http={allow_http}: {err}");
+            let file_err = resolve_redirect(&https_base, "file:///etc/passwd", allow_http).unwrap_err();
+            assert!(file_err.to_string().contains("unsupported redirect URL scheme"), "{file_err}");
+            let ftp_err = resolve_redirect(&https_base, "ftp://example.com/sub", allow_http).unwrap_err();
+            assert!(ftp_err.to_string().contains("unsupported redirect URL scheme"), "{ftp_err}");
+        }
+
+        // Redirects from HTTP: rejected when off, allowed to HTTP or HTTPS upgrade when on; other schemes rejected.
+        let http_base = Url::parse("http://example.com/api/v1?feed=main").unwrap();
+        assert!(resolve_redirect(&http_base, "/api/v2/sub", false).unwrap_err().to_string().contains("must use https"));
+        let http_rel = resolve_redirect(&http_base, "/api/v2/sub", true).unwrap();
+        assert_eq!(http_rel.as_str(), "http://example.com/api/v2/sub");
+        let http_abs = resolve_redirect(&http_base, "http://cdn.example.com/sub", true).unwrap();
+        assert_eq!(http_abs.as_str(), "http://cdn.example.com/sub");
+        let http_upgrade = resolve_redirect(&http_base, "https://cdn.example.com/sub", true).unwrap();
+        assert_eq!(http_upgrade.as_str(), "https://cdn.example.com/sub");
+        // After upgrading to HTTPS, a subsequent hop cannot downgrade back to HTTP.
+        assert!(resolve_redirect(&http_upgrade, "http://example.com/back", true)
+            .unwrap_err()
+            .to_string()
+            .contains("must use https"));
+        assert!(resolve_redirect(&http_base, "ftp://example.com/sub", true)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported redirect URL scheme"));
+        assert!(resolve_redirect(&http_base, "file:///etc/passwd", true)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported redirect URL scheme"));
+    }
+
+    #[test]
+    fn fetch_with_options_enforces_http_gate_and_redirects_over_loopback() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first_line = String::new();
+                let _ = reader.read_line(&mut first_line);
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let resp = match path {
+                    "/direct" => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/plain\r\n",
+                        "subscription-userinfo: upload=10; download=20; total=100\r\n",
+                        "Connection: close\r\n\r\n",
+                        "trojan://sample@example.com:443#LineA\n"
+                    ),
+                    "/redir-ok" => {
+                        concat!("HTTP/1.1 302 Found\r\n", "Location: /direct\r\n", "Connection: close\r\n\r\n")
+                    }
+                    "/redir-bad-scheme" => concat!(
+                        "HTTP/1.1 302 Found\r\n",
+                        "Location: ftp://example.com/sub\r\n",
+                        "Connection: close\r\n\r\n"
+                    ),
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n",
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let direct_url = Secret::new(format!("http://{addr}/direct"));
+        // Default / off must fail before making any network connection.
+        let off_err = fetch_with_options(&direct_url, None, false).unwrap_err();
+        assert!(off_err.to_string().contains("must use https"), "{off_err}");
+        let proxy_off_err = fetch_with_proxy(&direct_url, None).unwrap_err();
+        assert!(proxy_off_err.to_string().contains("must use https"), "{proxy_off_err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "blocked HTTP fetch must not contact server");
+
+        // Enabled: direct HTTP fetch succeeds.
+        let fetched = fetch_with_options(&direct_url, None, true).unwrap();
+        assert!(fetched.body.contains("trojan://sample@example.com:443#LineA"));
+        assert_eq!(fetched.userinfo.as_ref().and_then(|u| u.total), Some(100));
+
+        // Enabled: HTTP -> HTTP relative redirect succeeds.
+        let redir_ok = Secret::new(format!("http://{addr}/redir-ok"));
+        let fetched2 = fetch_with_options(&redir_ok, None, true).unwrap();
+        assert!(fetched2.body.contains("trojan://sample@example.com:443#LineA"));
+
+        // Enabled: HTTP -> ftp:// redirect is still rejected.
+        let redir_bad = Secret::new(format!("http://{addr}/redir-bad-scheme"));
+        let bad_err = fetch_with_options(&redir_bad, None, true).unwrap_err();
+        assert!(bad_err.to_string().contains("unsupported redirect URL scheme"), "{bad_err}");
+
+        srv.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 
     #[test]
