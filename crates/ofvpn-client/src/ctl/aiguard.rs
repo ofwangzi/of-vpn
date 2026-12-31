@@ -1572,7 +1572,7 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
         let epoch_to_reload = {
             let mut g = ctl.lock();
             if g.settings.ai_guard.enabled {
-                return Ok(status(ctl));
+                return Ok(status_from_inner(&g));
             }
             g.ai_guard.state = AiGuardState::Off;
             g.ai_guard.observed_egress_ip = None;
@@ -2136,6 +2136,31 @@ mod tests {
             metadata: Metadata { host: host.into(), destination_ip: dest_ip.into(), ..Default::default() },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn superseded_disable_returns_current_status_without_blocking_reenable() {
+        let dir = tmp_dir("reenable");
+        let (ctl, _, backend) = make_ctl(&dir);
+        let enabled = AiGuardConfig { enabled: true, pinned_node_id: Some("sample line".into()), ..Default::default() };
+        ctl.ai_guard_set_config(enabled.clone()).unwrap();
+        backend.events.lock().unwrap().clear();
+
+        // Both setters publish their settings before waiting for connection_ops.
+        let op = ctl.connection_ops.lock().unwrap();
+        let disable = ctl.clone();
+        let first = std::thread::spawn(move || disable.ai_guard_set_config(AiGuardConfig::default()));
+        wait_for("disable saved", || !ctl.ai_guard_config().enabled);
+        let reenable = ctl.clone();
+        let second = std::thread::spawn(move || reenable.ai_guard_set_config(enabled));
+        wait_for("re-enable saved", || ctl.ai_guard_config().enabled);
+        drop(op);
+
+        wait_for("both config changes to return", || first.is_finished() && second.is_finished());
+        assert!(first.join().unwrap().unwrap().enabled);
+        assert!(second.join().unwrap().unwrap().enabled);
+        assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
+        assert!(!backend.events.lock().unwrap().iter().any(|e| matches!(e, OpEvent::ClearAiDnsBlock)));
     }
 
     #[test]
