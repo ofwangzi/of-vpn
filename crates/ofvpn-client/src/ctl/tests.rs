@@ -1543,8 +1543,11 @@ fn connect_builds_service_valid_config() {
     }
 }
 
+static CLIPBOARD_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn clipboard_prompt_once_and_take() {
+    let _clip_guard = CLIPBOARD_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let d = tmp("clip");
     let f = d.join("clip.txt");
     std::env::set_var("OFVPN_DEV_CLIPBOARD_FILE", &f);
@@ -1561,6 +1564,7 @@ fn clipboard_prompt_once_and_take() {
     assert_eq!(ctl.clipboard_check().unwrap().kind, "links");
     std::fs::write(&f, "changed").unwrap();
     assert!(ctl.clipboard_take().is_none(), "take only returns the offered content");
+    std::env::remove_var("OFVPN_DEV_CLIPBOARD_FILE");
 }
 
 #[test]
@@ -6398,15 +6402,25 @@ fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
         ToggleOff,
         ToggleOffThenOn,
         ResetThenToggleOn,
+        ImportBackup,
+        ImportBackupKeepingHttpOn,
+        ClearLocalData,
+        ClearLocalDataThenToggleOn,
     }
 
     for (label, action) in [
         ("toggle-off", Invalidator::ToggleOff),
         ("toggle-off-then-on", Invalidator::ToggleOffThenOn),
         ("reset-then-toggle-on", Invalidator::ResetThenToggleOn),
+        ("import-backup", Invalidator::ImportBackup),
+        ("import-backup-keeping-http-on", Invalidator::ImportBackupKeepingHttpOn),
+        ("clear-local-data", Invalidator::ClearLocalData),
+        ("clear-local-data-then-toggle-on", Invalidator::ClearLocalDataThenToggleOn),
     ] {
         let d = tmp(&format!("inflight-preview-{label}"));
         let (mut ctl, _, _) = mk(&d);
+
+        let backup_http_off = std::fs::read_to_string(ctl.export_backup(false, None).unwrap().path).unwrap();
 
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -6435,6 +6449,7 @@ fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
         }));
 
         ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+        let backup_http_on = std::fs::read_to_string(ctl.export_backup(false, None).unwrap().path).unwrap();
         let ctl_bg = ctl.clone();
         let handle = std::thread::spawn(move || ctl_bg.preview("http://example.com/sub", false));
 
@@ -6452,6 +6467,19 @@ fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
                 ctl.reset_config().unwrap();
                 ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
             }
+            Invalidator::ImportBackup => {
+                ctl.import_backup(&backup_http_off, None).unwrap();
+            }
+            Invalidator::ImportBackupKeepingHttpOn => {
+                ctl.import_backup(&backup_http_on, None).unwrap();
+            }
+            Invalidator::ClearLocalData => {
+                ctl.clear_local_data().unwrap();
+            }
+            Invalidator::ClearLocalDataThenToggleOn => {
+                ctl.clear_local_data().unwrap();
+                ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+            }
         }
 
         let _ = release_tx.send(());
@@ -6463,12 +6491,15 @@ fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
         );
 
         match action {
-            Invalidator::ToggleOff => {
+            Invalidator::ToggleOff | Invalidator::ImportBackup | Invalidator::ClearLocalData => {
                 let err = ctl.import("http://example.com/sub", false, None).unwrap_err();
                 assert_eq!(err.code, "SUB_URL_NOT_HTTPS");
                 assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
             }
-            Invalidator::ToggleOffThenOn | Invalidator::ResetThenToggleOn => {
+            Invalidator::ToggleOffThenOn
+            | Invalidator::ResetThenToggleOn
+            | Invalidator::ImportBackupKeepingHttpOn
+            | Invalidator::ClearLocalDataThenToggleOn => {
                 let imp = ctl.import("http://example.com/sub", false, Some("Fresh".into())).unwrap();
                 assert_eq!(imp.ok, 1);
                 assert_eq!(
@@ -6483,6 +6514,176 @@ fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
 
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+#[test]
+fn import_backup_and_clear_local_data_clear_preview_cache_and_prevent_stale_reuse() {
+    let d = tmp("backup-clear-preview-cache");
+    let (mut ctl, _, _) = mk(&d);
+
+    let backup_http_off = std::fs::read_to_string(ctl.export_backup(false, None).unwrap().path).unwrap();
+
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetches_cb = Arc::clone(&fetches);
+    let rev = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let rev_cb = Arc::clone(&rev);
+    ctl.set_sub_fetcher(Arc::new(move |_url: &Secret, _proxy: Option<&str>| {
+        fetches_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let r = rev_cb.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(ofvpn_core::subscription::Fetched {
+            body: format!("trojan://sample@example.com:443#LineRev{r}"),
+            userinfo: None,
+        })
+    }));
+
+    // 1. import_backup clears cached HTTP preview and forces re-fetch on subsequent import.
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let pv = ctl.preview("http://example.com/sub", false);
+    assert!(pv.error.is_none(), "{pv:?}");
+    assert!(ctl.lock().preview_cache.is_some());
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    ctl.import_backup(&backup_http_off, None).unwrap();
+    assert!(!ctl.lock().settings.allow_http_subscriptions);
+    assert!(ctl.lock().preview_cache.is_none(), "import_backup must clear preview_cache");
+
+    rev.store(2, std::sync::atomic::Ordering::SeqCst);
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let imp = ctl.import("http://example.com/sub", false, Some("AfterBackup".into())).unwrap();
+    assert_eq!(imp.ok, 1);
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "LineRev2"));
+    assert!(!ctl.state().nodes.iter().any(|n| n.name == "LineRev1"));
+
+    // import_backup also clears cached HTTPS preview.
+    let https_pv = ctl.preview("https://example.com/secure", false);
+    assert!(https_pv.error.is_none(), "{https_pv:?}");
+    assert!(ctl.lock().preview_cache.is_some());
+    ctl.import_backup(&backup_http_off, None).unwrap();
+    assert!(ctl.lock().preview_cache.is_none());
+
+    // 2. clear_local_data clears cached HTTP preview and forces re-fetch on subsequent import.
+    rev.store(3, std::sync::atomic::Ordering::SeqCst);
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let pv2 = ctl.preview("http://example.com/sub", false);
+    assert!(pv2.error.is_none(), "{pv2:?}");
+    assert!(ctl.lock().preview_cache.is_some());
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+    ctl.clear_local_data().unwrap();
+    assert!(!ctl.lock().settings.allow_http_subscriptions);
+    assert!(ctl.lock().preview_cache.is_none(), "clear_local_data must clear preview_cache");
+
+    rev.store(4, std::sync::atomic::Ordering::SeqCst);
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let imp2 = ctl.import("http://example.com/sub", false, Some("AfterClear".into())).unwrap();
+    assert_eq!(imp2.ok, 1);
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert!(ctl.state().nodes.iter().any(|n| n.name == "LineRev4"));
+    assert!(!ctl.state().nodes.iter().any(|n| n.name == "LineRev3"));
+
+    // clear_local_data also clears cached HTTPS preview.
+    let https_pv2 = ctl.preview("https://example.com/secure", false);
+    assert!(https_pv2.error.is_none(), "{https_pv2:?}");
+    assert!(ctl.lock().preview_cache.is_some());
+    ctl.clear_local_data().unwrap();
+    assert!(ctl.lock().preview_cache.is_none());
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn starts_with_scheme_ci_and_reachable_paths_handle_multibyte_utf8_without_panicking() {
+    // Direct helper checks: multi-byte characters straddling byte indices 7 ("http://") and 8 ("https://").
+    let non_ascii_cases = [
+        "你好世界",         // '世' spans bytes 6..9 (straddles 7 and 8)
+        "a你好世界",        // '世' spans bytes 7..10 (straddles 8)
+        "ab你好世界",       // '好' spans bytes 5..8 (straddles 7)
+        "🚀🎉🔥✨",         // '🎉' spans bytes 4..8 (straddles 7)
+        "a🚀🎉🔥",          // '🎉' spans bytes 5..9 (straddles 7 and 8)
+        "订阅链接测试内容", // multi-byte Chinese text
+        "你",               // shorter than scheme prefix
+        "",
+    ];
+    for s in non_ascii_cases {
+        assert!(!starts_with_scheme_ci(s, "http://"), "unexpected http match for {s:?}");
+        assert!(!starts_with_scheme_ci(s, "https://"), "unexpected https match for {s:?}");
+    }
+    // IDN HTTP URL: byte 7..10 is '中', which straddles byte index 8 when checking "https://".
+    assert!(starts_with_scheme_ci("http://中文.example/sub", "http://"));
+    assert!(!starts_with_scheme_ci("http://中文.example/sub", "https://"));
+    assert!(starts_with_scheme_ci("HTTP://中文.example/sub", "http://"));
+    assert!(!starts_with_scheme_ci("HTTP://中文.example/sub", "https://"));
+    assert!(starts_with_scheme_ci("HtTpS://中文.example/sub", "https://"));
+    assert!(!starts_with_scheme_ci("HtTpS://中文.example/sub", "http://"));
+
+    // 1. classify() path
+    for s in non_ascii_cases {
+        assert!(classify(s).is_none(), "expected None from classify({s:?})");
+    }
+    let idn_offer = classify("http://中文.example/sub").expect("IDN http URL should classify");
+    assert_eq!(idn_offer.kind, "url");
+    assert_eq!(idn_offer.hint, "xn--fiq228c.example");
+    let mixed_link_offer = classify("你好世界 trojan://sample@example.com:443#中文节点")
+        .expect("single-line share link with Chinese prefix should classify");
+    assert_eq!(mixed_link_offer.kind, "links");
+
+    let d = tmp("multibyte-scheme-check");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_sub_fetcher(Arc::new(|_url: &Secret, _proxy: Option<&str>| {
+        Ok(ofvpn_core::subscription::Fetched { body: "trojan://sample@example.com:443#IdnLine".into(), userinfo: None })
+    }));
+
+    // 2. preview() path
+    for s in ["你好世界", "a你好世界", "ab你好世界", "🚀🎉🔥✨", "a🚀🎉🔥"] {
+        let pv_third = ctl.preview(s, false);
+        assert_eq!(pv_third.format, "无法识别", "preview({s:?}, false): {pv_third:?}");
+        assert!(pv_third.error.is_some(), "preview({s:?}, false): {pv_third:?}");
+
+        let pv_own = ctl.preview(s, true);
+        assert_eq!(pv_own.error_code.as_deref(), Some("OWN_NEEDS_URL"), "preview({s:?}, true): {pv_own:?}");
+    }
+    let pv_idn_blocked = ctl.preview("http://中文.example/sub", false);
+    assert_eq!(pv_idn_blocked.error_code.as_deref(), Some("SUB_URL_NOT_HTTPS"));
+
+    // 3. import() path
+    for s in ["你好世界", "a你好世界", "ab你好世界", "🚀🎉🔥✨", "a🚀🎉🔥"] {
+        assert!(ctl.import(s, false, None).is_err(), "import({s:?}, false) should fail cleanly");
+        assert_eq!(ctl.import(s, true, None).unwrap_err().code, "OWN_NEEDS_URL");
+    }
+    let imp_idn_blocked = ctl.import("http://中文.example/sub", false, None).unwrap_err();
+    assert_eq!(imp_idn_blocked.code, "SUB_URL_NOT_HTTPS");
+
+    ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+    let pv_idn_ok = ctl.preview("http://中文.example/sub", false);
+    assert!(pv_idn_ok.error.is_none(), "{pv_idn_ok:?}");
+    assert_eq!(pv_idn_ok.ok, 1);
+    let imp_idn_ok = ctl.import("http://中文.example/sub", false, Some("中文域名".into())).unwrap();
+    assert_eq!(imp_idn_ok.ok, 1);
+
+    // 4. clipboard_check() path
+    {
+        let _clip_guard = CLIPBOARD_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let f = d.join("clip-utf8.txt");
+        std::env::set_var("OFVPN_DEV_CLIPBOARD_FILE", &f);
+
+        for s in ["你好世界", "a你好世界", "ab你好世界", "a🚀🎉🔥"] {
+            std::fs::write(&f, s).unwrap();
+            assert!(ctl.clipboard_check().is_none(), "clipboard_check({s:?}) should return None");
+        }
+        std::fs::write(&f, "http://中文.example/clipboard-sub").unwrap();
+        let clip_url = ctl.clipboard_check().expect("IDN http URL in clipboard should be offered");
+        assert_eq!(clip_url.kind, "url");
+        assert_eq!(clip_url.hint, "xn--fiq228c.example");
+
+        std::fs::write(&f, "你好世界 trojan://sample@example.com:443#中文节点").unwrap();
+        let clip_links = ctl.clipboard_check().expect("share link with Chinese prefix should be offered");
+        assert_eq!(clip_links.kind, "links");
+
+        std::env::remove_var("OFVPN_DEV_CLIPBOARD_FILE");
+    }
+
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]

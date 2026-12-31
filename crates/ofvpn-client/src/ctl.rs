@@ -926,7 +926,7 @@ fn hash_hex(s: &str) -> String {
 }
 
 fn starts_with_scheme_ci(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    s.as_bytes().get(..prefix.len()).is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Classifies pasted / clipboard text without retaining it.
