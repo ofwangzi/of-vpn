@@ -821,6 +821,10 @@ pub struct Ctl {
     /// Serializes `align_locale` / `restore_locale` mutations to `ai_guard_locale_snapshot.json`
     /// and Windows timezone/locale/browser settings.
     locale_ops: Arc<Mutex<()>>,
+    /// Serializes AI Guard NRPT (`SetAiDnsBlock` / `ClearAiDnsBlock`) IPC requests together with
+    /// live `settings.ai_guard` / `conn` reads so concurrent ticks and config/lifecycle changes
+    /// cannot overwrite newer protection with stale snapshots. Leaf lock above `inner`.
+    nrpt_ops: Arc<Mutex<()>>,
     /// A newer exit request interrupts the old probe's retry delay.
     exit_ip_wake: Arc<Condvar>,
     /// Wakes the cage probe thread early (paired with `Inner.cage_kick`).
@@ -997,6 +1001,7 @@ impl Ctl {
             repin_ops: Arc::new(Mutex::new(())),
             cage_probe_ops: Arc::new(Mutex::new(())),
             locale_ops: Arc::new(Mutex::new(())),
+            nrpt_ops: Arc::new(Mutex::new(())),
             exit_ip_wake: Arc::new(Condvar::new()),
             cage_wake: Arc::new(Condvar::new()),
             ai_guard_wake: Arc::new(Condvar::new()),
@@ -3614,11 +3619,9 @@ impl Ctl {
         }
         let _ = self.secrets.big.delete(keys::NODE_IPS);
         let _ = platform::set_autostart(false);
-        if self.lock().settings.ai_guard.enabled {
-            aiguard::clear_nrpt_block(self);
-        }
-        {
+        let had_ai_guard = {
             let mut g = self.lock();
+            let had = g.settings.ai_guard.enabled;
             g.settings = Settings::default();
             g.parsed.clear();
             g.masked.clear();
@@ -3634,6 +3637,10 @@ impl Ctl {
             g.dns_fallback_offer = None;
             g.preview_cache = None;
             g.sources_rev += 1;
+            had
+        };
+        if had_ai_guard {
+            aiguard::clear_nrpt_block(self);
         }
         for f in ["settings.json", "stats.json", crate::stability::STABILITY_FILENAME] {
             let _ = std::fs::remove_file(self.paths.config_dir.join(f));
@@ -4042,10 +4049,10 @@ impl Ctl {
                     g.conn = "down".into();
                     drop(g);
                 } else {
-                    let pre_stop_ai_cfg = g.settings.ai_guard.enabled.then(|| g.settings.ai_guard.clone());
+                    let ai_guard_enabled = g.settings.ai_guard.enabled;
                     drop(g);
-                    if let Some(cfg) = &pre_stop_ai_cfg {
-                        aiguard::apply_nrpt_block(&me, cfg);
+                    if ai_guard_enabled {
+                        aiguard::apply_nrpt_block(&me);
                     }
                     let stopped = confirmed_stopped(me.backend.call(&Request::Stop));
                     let mut g = me.lock();
@@ -4761,20 +4768,20 @@ impl Ctl {
             if self.aborted(epoch) {
                 return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
             }
-            let (clash, applied, ai_cfg, ai_needs_fail_closed) = {
+            let (clash, applied, ai_enabled, ai_needs_fail_closed) = {
                 let g = self.lock();
                 let needs = g.ai_guard.needs_fail_closed_reload(&g.settings.ai_guard);
-                (g.clash.clone(), g.applied.clone(), g.settings.ai_guard.clone(), needs)
+                (g.clash.clone(), g.applied.clone(), g.settings.ai_guard.enabled, needs)
             };
             let is_conflict = reason.starts_with("conflict:");
-            if ai_cfg.enabled && (is_conflict || ai_needs_fail_closed) {
+            if ai_enabled && (is_conflict || ai_needs_fail_closed) {
                 let u = user_error::classify_core(&reason);
                 log::warn!(
                     "ai_guard: reapply failed while running core is not fail-closed ({}): {}; stopping tunnel fail-closed",
                     u.code,
                     u.detail
                 );
-                aiguard::fail_closed_stop_tunnel(self, &ai_cfg, &u.msg, is_conflict);
+                aiguard::fail_closed_stop_tunnel(self, &u.msg, is_conflict);
                 return UserError::from_code("SETTINGS_NOT_APPLIED", reason);
             }
             let status = self.backend.call(&Request::Status);
@@ -4841,16 +4848,16 @@ impl Ctl {
         let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
         // Re-read current AI Guard settings AFTER acquiring `connection_ops` so a concurrent
         // `set_config(enabled = false)` cannot be undone by a stale snapshot re-arming NRPT.
-        let ai_guard_cfg = {
+        let ai_guard_enabled = {
             let g = self.lock();
             if g.gen != epoch {
                 return;
             }
-            g.settings.ai_guard.enabled.then(|| g.settings.ai_guard.clone())
+            g.settings.ai_guard.enabled
         };
         // CRITICAL: 断开隧道前必须先启用未连接 NRPT DNS 阻断，再撤掉隧道。
-        if let Some(cfg) = &ai_guard_cfg {
-            aiguard::apply_nrpt_block(self, cfg);
+        if ai_guard_enabled {
+            aiguard::apply_nrpt_block(self);
         }
         let stopped = confirmed_stopped(self.backend.call(&Request::Stop));
         if stopped {
@@ -6510,7 +6517,7 @@ impl Ctl {
             };
         let drift = connected
             && applied.as_ref().is_some_and(|a| a.mode.system_proxy() && !self.sysproxy.is_applied(a.proxy_port));
-        let (changed, became_lost, recovered, new_drift, reapply_nrpt_cfg) = {
+        let (changed, became_lost, recovered, new_drift, restore_nrpt) = {
             let mut g = self.lock();
             if !g.same_connection(epoch, &state) {
                 return;
@@ -6520,21 +6527,14 @@ impl Ctl {
             let recovered = connected && tun_expected && !lost && g.protection_lost;
             let new_drift = drift && !g.proxy_drift;
             let became_ok = g.service != "ok" && new == "ok";
-            if new != "ok" {
-                g.ai_guard.invalidate_nrpt();
-            }
-            let nrpt_needs_restore = new == "ok"
-                && g.conn == "off"
-                && g.settings.ai_guard.enabled
-                && (became_ok || !g.ai_guard.nrpt_matches(&g.settings.ai_guard));
-            let reapply_nrpt_cfg = nrpt_needs_restore.then(|| g.settings.ai_guard.clone());
+            let restore_nrpt = became_ok && g.conn == "off" && g.settings.ai_guard.enabled;
             g.service = new.into();
             g.protection_lost = lost;
             g.proxy_drift = drift;
-            (changed, became, recovered, new_drift, reapply_nrpt_cfg)
+            (changed, became, recovered, new_drift, restore_nrpt)
         };
-        if let Some(cfg) = reapply_nrpt_cfg {
-            aiguard::apply_nrpt_block(self, &cfg);
+        if restore_nrpt {
+            aiguard::sync_disconnected_nrpt(self);
         }
         if new_drift {
             self.toast(
@@ -6696,7 +6696,7 @@ impl Ctl {
         }
         let clash = Arc::new(clash);
         let _op_guard = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let (gen, traffic, ai_guard_enabled, ai_cfg) = {
+        let (gen, traffic, ai_guard_enabled) = {
             let mut g = self.lock();
             if !g.same_connection(epoch, "off") || g.clash.is_some() {
                 return;
@@ -6717,7 +6717,7 @@ impl Ctl {
             if g.settings.ai_guard.enabled {
                 g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
             }
-            (g.gen, traffic, g.settings.ai_guard.enabled, g.settings.ai_guard.clone())
+            (g.gen, traffic, g.settings.ai_guard.enabled)
         };
         if ai_guard_enabled {
             // CRITICAL: Do NOT clear NRPT before replacing the adopted core with a known fail-closed
@@ -6735,7 +6735,7 @@ impl Ctl {
                     let is_conflict = err.starts_with("conflict:");
                     let u = user_error::classify_core(&err);
                     log::warn!("ai_guard: fail-closed reload on adopt_running_core failed ({}): {}", u.code, u.detail);
-                    aiguard::fail_closed_stop_tunnel(self, &ai_cfg, &u.msg, is_conflict);
+                    aiguard::fail_closed_stop_tunnel(self, &u.msg, is_conflict);
                 }
             }
             return;

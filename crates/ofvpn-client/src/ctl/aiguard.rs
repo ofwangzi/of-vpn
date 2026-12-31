@@ -73,10 +73,6 @@ pub(super) struct AiGuardRuntime {
     pub last_seen_probe_times: HashMap<String, String>,
     /// 最近一次显式探活写入记录，防止随后 3 秒内 `/proxies` 露出同一条历史时重复计数。
     pub recent_direct_probes: HashMap<String, DirectProbeRecord>,
-    /// 最近一次已确认成功下发到服务的未连接 NRPT 域名集合；未下发、失败、已清除或服务离线时为 `None`。
-    pub applied_nrpt_domains: Option<Vec<String>>,
-    /// 单调递增的 NRPT 操作序号，避免并发 `SetAiDnsBlock` / `ClearAiDnsBlock` / 服务离线导致旧结果覆盖新状态。
-    pub nrpt_seq: u64,
 }
 
 impl AiGuardRuntime {
@@ -92,26 +88,7 @@ impl AiGuardRuntime {
             applied_routing: None,
             last_seen_probe_times: HashMap::new(),
             recent_direct_probes: HashMap::new(),
-            applied_nrpt_domains: None,
-            nrpt_seq: 0,
         }
-    }
-
-    /// 返回当前已确认下发的未连接 NRPT 规则是否已精确匹配 `cfg` 的域名集合。
-    pub(super) fn nrpt_matches(&self, cfg: &AiGuardConfig) -> bool {
-        let desired = nrpt_block_domains(cfg);
-        if desired.is_empty() {
-            self.applied_nrpt_domains.is_none()
-        } else {
-            self.applied_nrpt_domains.as_ref() == Some(&desired)
-        }
-    }
-
-    /// 标记已确认的未连接 NRPT 状态失效（在清除 NRPT、服务离线或需要强制重下发前调用）。
-    pub(super) fn invalidate_nrpt(&mut self) -> u64 {
-        self.nrpt_seq = self.nrpt_seq.wrapping_add(1);
-        self.applied_nrpt_domains = None;
-        self.nrpt_seq
     }
 
     /// 返回当前正在运行的 sing-box 是否已经对 `cfg` 的全部受保护域名与遥测域名实施了 fail-closed 阻断。
@@ -432,68 +409,75 @@ pub(super) fn status_from_inner(g: &Inner) -> AiGuardStatus {
 
 // ───────────────────────────── NRPT 规则下发 ─────────────────────────────
 
-/// 下发未连接阻断（Windows NRPT）规则；若配置关闭或无域名则清除。
-pub(super) fn apply_nrpt_block(ctl: &Ctl, cfg: &AiGuardConfig) {
+fn apply_nrpt_block_locked(ctl: &Ctl, cfg: &AiGuardConfig) {
     if !cfg.enabled {
-        clear_nrpt_block(ctl);
+        clear_nrpt_block_locked(ctl);
         return;
     }
     let domains = nrpt_block_domains(cfg);
     if domains.is_empty() {
-        clear_nrpt_block(ctl);
+        clear_nrpt_block_locked(ctl);
         return;
     }
-    let seq = {
-        let mut g = ctl.lock();
-        g.ai_guard.nrpt_seq = g.ai_guard.nrpt_seq.wrapping_add(1);
-        g.ai_guard.nrpt_seq
-    };
-    match ctl.backend.call(&Request::SetAiDnsBlock { domains: domains.clone() }) {
-        Ok(Response::Status(_)) => {
-            let mut g = ctl.lock();
-            if g.ai_guard.nrpt_seq == seq {
-                if g.settings.ai_guard.enabled && nrpt_block_domains(&g.settings.ai_guard) == domains {
-                    g.ai_guard.applied_nrpt_domains = Some(domains);
-                } else {
-                    g.ai_guard.applied_nrpt_domains = None;
-                }
-            }
-        }
+    match ctl.backend.call(&Request::SetAiDnsBlock { domains }) {
+        Ok(Response::Status(_)) => {}
         Ok(Response::Error { message }) => {
-            let mut g = ctl.lock();
-            if g.ai_guard.nrpt_seq == seq {
-                g.ai_guard.applied_nrpt_domains = None;
-            }
             log::warn!("ai_guard: SetAiDnsBlock rejected by service: {message}");
         }
         Ok(other) => {
-            let mut g = ctl.lock();
-            if g.ai_guard.nrpt_seq == seq {
-                g.ai_guard.applied_nrpt_domains = None;
-            }
             log::warn!("ai_guard: SetAiDnsBlock unexpected response: {other:?}");
         }
         Err(e) => {
-            let mut g = ctl.lock();
-            if g.ai_guard.nrpt_seq == seq {
-                g.ai_guard.applied_nrpt_domains = None;
-            }
             log::warn!("ai_guard: SetAiDnsBlock failed: {e}");
         }
     }
 }
 
+fn clear_nrpt_block_locked(ctl: &Ctl) {
+    match ctl.backend.call(&Request::ClearAiDnsBlock) {
+        Ok(Response::Status(_)) => {}
+        Ok(Response::Error { message }) => {
+            log::warn!("ai_guard: ClearAiDnsBlock rejected by service: {message}");
+        }
+        Ok(other) => {
+            log::warn!("ai_guard: ClearAiDnsBlock unexpected response: {other:?}");
+        }
+        Err(e) => {
+            log::warn!("ai_guard: ClearAiDnsBlock failed: {e}");
+        }
+    }
+}
+
+/// 下发未连接阻断（Windows NRPT）规则；在 `nrpt_ops` 锁内重读实时配置，若配置关闭或无域名则清除。
+pub(super) fn apply_nrpt_block(ctl: &Ctl) {
+    let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
+    let cfg = ctl.lock().settings.ai_guard.clone();
+    apply_nrpt_block_locked(ctl, &cfg);
+}
+
+/// 仅在当前仍处于未连接且启用 AI Guard 时，向服务核验并按需修复 NRPT 规则与 WFP sinkhole 阻断。
+/// 在 `nrpt_ops` 锁内重读 `conn` 与实时配置，避免与连接建立、设置变更或关闭 AI Guard 发生乱序竞态。
+pub(super) fn sync_disconnected_nrpt(ctl: &Ctl) {
+    let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
+    let cfg = {
+        let g = ctl.lock();
+        if g.conn != "off" || !g.settings.ai_guard.enabled {
+            return;
+        }
+        g.settings.ai_guard.clone()
+    };
+    apply_nrpt_block_locked(ctl, &cfg);
+}
+
 /// 清除本应用创建的全部 `ofvpn-aiguard-*` NRPT 规则。
 pub(super) fn clear_nrpt_block(ctl: &Ctl) {
-    ctl.lock().ai_guard.invalidate_nrpt();
-    if let Err(e) = ctl.backend.call(&Request::ClearAiDnsBlock) {
-        log::warn!("ai_guard: ClearAiDnsBlock failed: {e}");
-    }
+    let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
+    clear_nrpt_block_locked(ctl);
 }
 
 /// 应用启动时（已启用 AI 防泄露且尚未连接）：立即应用 NRPT 阻断规则。
 pub(super) fn on_startup(ctl: &Ctl) {
-    let cfg = {
+    let should_sync = {
         let mut g = ctl.lock();
         if !g.settings.ai_guard.enabled {
             g.ai_guard.state = AiGuardState::Off;
@@ -505,9 +489,11 @@ pub(super) fn on_startup(ctl: &Ctl) {
         if g.ai_guard.state == AiGuardState::Off {
             g.ai_guard.state = AiGuardState::DisconnectedBlocked;
         }
-        g.settings.ai_guard.clone()
+        true
     };
-    apply_nrpt_block(ctl, &cfg);
+    if should_sync {
+        sync_disconnected_nrpt(ctl);
+    }
 }
 
 /// 应用干净退出前调用：移除本功能创建的 NRPT 规则（关闭到托盘不调用）。
@@ -519,10 +505,10 @@ pub(super) fn prepare_exit(ctl: &Ctl) {
 /// 或发生外部接管冲突），严格遵循「先下发 NRPT 阻断，再停止隧道」顺序断开连接，绝不保留旧的放行/未受保护内核继续运行。
 ///
 /// 调用方必须持有 `connection_ops` 且未持有 `inner`。
-pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, cfg: &AiGuardConfig, reason: &str, is_conflict: bool) {
+pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, reason: &str, is_conflict: bool) {
     let had_tun = ctl.lock().applied.as_ref().is_some_and(|a| a.mode.tun());
     // CRITICAL: 必须先启用未连接 NRPT DNS 阻断，再撤掉隧道。
-    apply_nrpt_block(ctl, cfg);
+    apply_nrpt_block(ctl);
     let stopped = super::confirmed_stopped(ctl.backend.call(&Request::Stop));
     if stopped {
         ctl.restore_system_proxy();
@@ -609,7 +595,7 @@ pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfi
 
     if conn == "off" {
         // 直接原地更新/下发 NRPT 规则（绝不先清除再写入），消除泄露窗口。
-        apply_nrpt_block(ctl, &new_cfg);
+        apply_nrpt_block(ctl);
         return false;
     }
 
@@ -621,7 +607,7 @@ pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfi
 
     // 若尚处于首次连接排队阶段（未启动内核），先确保未连接 NRPT 已就绪，后续排队中的 connect 会以新配置 fail-closed 启动。
     if conn == "connecting" && clash.is_none() {
-        apply_nrpt_block(ctl, &new_cfg);
+        apply_nrpt_block(ctl);
         ctl.emit();
         return true;
     }
@@ -642,7 +628,7 @@ pub(super) fn reconcile_after_settings_replace(ctl: &Ctl, old_cfg: &AiGuardConfi
             let is_conflict = err.starts_with("conflict:");
             let u = ofvpn_core::user_error::classify_core(&err);
             log::warn!("ai_guard: sync fail-closed reload after settings replace failed ({}): {}", u.code, u.detail);
-            fail_closed_stop_tunnel(ctl, &new_cfg, &u.msg, is_conflict);
+            fail_closed_stop_tunnel(ctl, &u.msg, is_conflict);
         }
     }
     true
@@ -844,22 +830,17 @@ pub(super) fn record_monitor_delays(
     recorded_any
 }
 
-/// 外部网络接管冲突时：切换为 `ConflictBlocked`、切断 AI 连接（或未连接时确保 NRPT 生效）、发单次通知。
+/// 外部网络接管冲突时：切换为 `ConflictBlocked`、切断 AI 连接（或未连接时向服务核验/修复 NRPT 与 WFP）、发单次通知。
 pub(super) fn on_netguard_conflict(ctl: &Ctl, message: &str) {
-    let (enabled, cfg, clash, should_apply_nrpt) = {
+    let (enabled, clash, disconnected) = {
         let mut g = ctl.lock();
         if !g.settings.ai_guard.enabled {
             return;
         }
-        let prev_state = g.ai_guard.state;
-        let disconnected = g.conn == "off";
-        let nrpt_matches = g.ai_guard.nrpt_matches(&g.settings.ai_guard);
         g.ai_guard.state = AiGuardState::ConflictBlocked;
         g.ai_guard.reason = Some(message.to_owned());
         g.ai_guard.observed_egress_ip = None;
-        let should_apply_nrpt =
-            disconnected && (prev_state != AiGuardState::ConflictBlocked || !nrpt_matches);
-        (g.settings.ai_guard.enabled, g.settings.ai_guard.clone(), g.clash.clone(), should_apply_nrpt)
+        (g.settings.ai_guard.enabled, g.clash.clone(), g.conn == "off")
     };
     if !enabled {
         return;
@@ -867,32 +848,32 @@ pub(super) fn on_netguard_conflict(ctl: &Ctl, message: &str) {
     if let Some(clash) = clash {
         close_ai_connections(ctl, &clash, &[]);
     }
-    if should_apply_nrpt {
-        apply_nrpt_block(ctl, &cfg);
+    if disconnected {
+        sync_disconnected_nrpt(ctl);
     }
     emit_incident_once(ctl, &format!("netguard_conflict:{message}"), "AI 已断开", message.to_owned());
 }
 
-/// 未连接状态下外部接管冲突消失时，从 `ConflictBlocked` 回到 `DisconnectedBlocked`（保持 NRPT）。
+/// 未连接状态下无外部接管冲突时：若曾处于 `ConflictBlocked` 则回到 `DisconnectedBlocked`，
+/// 并向服务核验/按需修复 NRPT 与 WFP sinkhole 阻断（服务端只读校验无变更时不写注册表/不刷 DNS）。
 pub(super) fn on_netguard_cleared_disconnected(ctl: &Ctl) {
-    let changed = {
+    let should_sync = {
         let mut g = ctl.lock();
-        if g.settings.ai_guard.enabled
-            && g.conn == "off"
-            && g.ai_guard.state == AiGuardState::ConflictBlocked
-            && g.ai_guard.corp_vpn_conflict.is_none()
-        {
-            g.ai_guard.state = AiGuardState::DisconnectedBlocked;
-            g.ai_guard.reason = None;
-            g.ai_guard.notified_incident = None;
+        if g.settings.ai_guard.enabled && g.conn == "off" {
+            if g.ai_guard.state == AiGuardState::ConflictBlocked
+                && g.ai_guard.corp_vpn_conflict.is_none()
+            {
+                g.ai_guard.state = AiGuardState::DisconnectedBlocked;
+                g.ai_guard.reason = None;
+                g.ai_guard.notified_incident = None;
+            }
             true
         } else {
             false
         }
     };
-    if changed {
-        let cfg = ctl.lock().settings.ai_guard.clone();
-        apply_nrpt_block(ctl, &cfg);
+    if should_sync {
+        sync_disconnected_nrpt(ctl);
     }
 }
 
@@ -1009,7 +990,7 @@ fn reload_for_state(
             let is_conflict = e.starts_with("conflict:");
             let u = ofvpn_core::user_error::classify_core(&e);
             log::warn!("ai_guard: fail-closed demote reload failed ({}): {}", u.code, u.detail);
-            fail_closed_stop_tunnel(ctl, &cfg_for_fallback, &u.msg, is_conflict);
+            fail_closed_stop_tunnel(ctl, &u.msg, is_conflict);
         }
         return Err(e);
     }
@@ -1444,7 +1425,7 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
             }
         };
         if still_off {
-            apply_nrpt_block(ctl, &next);
+            apply_nrpt_block(ctl);
             ctl.emit();
         }
         return Ok(status(ctl));
@@ -1473,7 +1454,7 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
         (g.gen, matches!(g.conn.as_str(), "on" | "down"))
     };
     if !still_connected {
-        let nrpt_cfg = {
+        let should_apply_nrpt = {
             let mut g = ctl.lock();
             if g.settings.ai_guard.enabled && g.conn == "off" {
                 g.ai_guard.state = if g.conflict.is_some() {
@@ -1481,13 +1462,13 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
                 } else {
                     AiGuardState::DisconnectedBlocked
                 };
-                Some(g.settings.ai_guard.clone())
+                true
             } else {
-                None
+                false
             }
         };
-        if let Some(cfg_now) = nrpt_cfg {
-            apply_nrpt_block(ctl, &cfg_now);
+        if should_apply_nrpt {
+            apply_nrpt_block(ctl);
             ctl.emit();
         }
         return Ok(status(ctl));
@@ -1498,7 +1479,7 @@ pub(super) fn set_config(ctl: &Ctl, mut next: AiGuardConfig) -> Result<AiGuardSt
             let is_conflict = e.starts_with("conflict:");
             let u = ofvpn_core::user_error::classify_core(&e);
             log::warn!("ai_guard: fail-closed reload on set_config failed ({}): {}", u.code, u.detail);
-            fail_closed_stop_tunnel(ctl, &next, &u.msg, is_conflict);
+            fail_closed_stop_tunnel(ctl, &u.msg, is_conflict);
         }
         return Ok(status(ctl));
     }
@@ -1564,7 +1545,7 @@ pub(super) fn retry(ctl: &Ctl) -> Result<AiGuardStatus, String> {
     }
 
     let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-    let (conn, epoch, clash, needs_fc, cfg) = {
+    let (conn, epoch, clash, needs_fc) = {
         let g = ctl.lock();
         let needs_fc =
             g.ai_guard.state == AiGuardState::Protected || g.ai_guard.needs_fail_closed_reload(&g.settings.ai_guard);
@@ -1573,7 +1554,6 @@ pub(super) fn retry(ctl: &Ctl) -> Result<AiGuardStatus, String> {
             g.gen,
             g.clash.clone(),
             needs_fc,
-            g.settings.ai_guard.clone(),
         )
     };
     if conn == "off" {
@@ -1588,7 +1568,7 @@ pub(super) fn retry(ctl: &Ctl) -> Result<AiGuardStatus, String> {
             g.ai_guard.state = st;
             st
         };
-        apply_nrpt_block(ctl, &cfg);
+        apply_nrpt_block(ctl);
         ctl.emit();
         let _ = next_state;
         return Ok(status(ctl));
@@ -1612,7 +1592,7 @@ pub(super) fn retry(ctl: &Ctl) -> Result<AiGuardStatus, String> {
                 let is_conflict = e.starts_with("conflict:");
                 let u = ofvpn_core::user_error::classify_core(&e);
                 log::warn!("ai_guard: fail-closed reload on retry failed ({}): {}", u.code, u.detail);
-                fail_closed_stop_tunnel(ctl, &cfg, &u.msg, is_conflict);
+                fail_closed_stop_tunnel(ctl, &u.msg, is_conflict);
             }
             return Ok(status(ctl));
         }
@@ -1784,6 +1764,20 @@ mod tests {
         (None, false)
     }
 
+    #[derive(Default)]
+    struct MockNrptState {
+        wfp_armed: bool,
+        fail_wfp_arm: bool,
+        /// domain -> sinkhole DNS server value (expected: `"127.0.0.254"`).
+        keys: std::collections::BTreeMap<String, String>,
+        wfp_arm_writes: usize,
+        key_writes: usize,
+        key_deletes: usize,
+        dns_flushes: usize,
+    }
+
+    type NrptHook = Arc<dyn Fn(&Request) + Send + Sync>;
+
     struct RecordingBackend {
         rules: PathBuf,
         status: Mutex<CoreStatus>,
@@ -1793,6 +1787,8 @@ mod tests {
         closed_conn_ids: Mutex<Vec<String>>,
         service_up: AtomicBool,
         reject_nrpt: AtomicBool,
+        nrpt_state: Mutex<MockNrptState>,
+        nrpt_hook: Mutex<Option<NrptHook>>,
     }
 
     impl RecordingBackend {
@@ -1806,6 +1802,8 @@ mod tests {
                 closed_conn_ids: Mutex::new(Vec::new()),
                 service_up: AtomicBool::new(true),
                 reject_nrpt: AtomicBool::new(false),
+                nrpt_state: Mutex::new(MockNrptState::default()),
+                nrpt_hook: Mutex::new(None),
             }
         }
     }
@@ -1845,15 +1843,68 @@ mod tests {
                     Response::Status(CoreStatus::default())
                 }
                 Request::SetAiDnsBlock { domains } => {
+                    if let Some(hook) = self.nrpt_hook.lock().unwrap().clone() {
+                        hook(req);
+                    }
                     self.events.lock().unwrap().push(OpEvent::SetAiDnsBlock(domains.clone()));
                     if self.reject_nrpt.load(Ordering::SeqCst) {
                         Response::Error { message: "nrpt apply failed".into() }
                     } else {
-                        Response::Status(self.status.lock().unwrap().clone())
+                        // Mirror service-side reconcile_non_empty: read-only when intact,
+                        // repair only missing/drifted keys or WFP filter, and return Error if WFP arm fails.
+                        let mut st = self.nrpt_state.lock().unwrap();
+                        let mut wfp_rearmed = false;
+                        let mut wfp_err = None;
+                        if !st.wfp_armed {
+                            if st.fail_wfp_arm {
+                                wfp_err = Some("wfp sinkhole arm failed".to_string());
+                            } else {
+                                st.wfp_armed = true;
+                                st.wfp_arm_writes += 1;
+                                wfp_rearmed = true;
+                            }
+                        }
+                        let mut written = 0usize;
+                        for d in domains {
+                            if st.keys.get(d).map(String::as_str) != Some(ofvpn_service::nrpt::NRPT_SINKHOLE_DNS) {
+                                st.keys.insert(d.clone(), ofvpn_service::nrpt::NRPT_SINKHOLE_DNS.into());
+                                st.key_writes += 1;
+                                written += 1;
+                            }
+                        }
+                        let desired: BTreeSet<&str> = domains.iter().map(String::as_str).collect();
+                        let stale: Vec<String> =
+                            st.keys.keys().filter(|k| !desired.contains(k.as_str())).cloned().collect();
+                        let removed = stale.len();
+                        for k in stale {
+                            st.keys.remove(&k);
+                            st.key_deletes += 1;
+                        }
+                        if wfp_rearmed || written > 0 || removed > 0 {
+                            st.dns_flushes += 1;
+                        }
+                        drop(st);
+                        if let Some(message) = wfp_err {
+                            Response::Error { message }
+                        } else {
+                            Response::Status(self.status.lock().unwrap().clone())
+                        }
                     }
                 }
                 Request::ClearAiDnsBlock => {
+                    if let Some(hook) = self.nrpt_hook.lock().unwrap().clone() {
+                        hook(req);
+                    }
                     self.events.lock().unwrap().push(OpEvent::ClearAiDnsBlock);
+                    let mut st = self.nrpt_state.lock().unwrap();
+                    let removed = st.keys.len();
+                    st.keys.clear();
+                    st.key_deletes += removed;
+                    st.wfp_armed = false;
+                    if removed > 0 {
+                        st.dns_flushes += 1;
+                    }
+                    drop(st);
                     Response::Status(self.status.lock().unwrap().clone())
                 }
                 _ => Response::Status(self.status.lock().unwrap().clone()),
@@ -3620,8 +3671,8 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_persistent_conflict_avoids_redundant_nrpt_but_restores_on_drift_and_changes() {
-        let dir = tmp_dir("persistent-conflict-dedup");
+    fn disconnected_persistent_conflict_repairs_external_drift_without_redundant_writes() {
+        let dir = tmp_dir("persistent-conflict-drift-repair");
         let (mut ctl, sink, backend) = make_ctl(&dir);
         ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
         ctl.ai_guard_set_config(AiGuardConfig {
@@ -3630,15 +3681,22 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        // Establish initial service="ok" + applied NRPT baseline.
+        // Establish initial service="ok" + applied NRPT/WFP baseline.
         ctl.probe_service();
+        let baseline_counts = {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.wfp_armed);
+            assert!(st.keys.contains_key("chatgpt.com"));
+            assert!(st.keys.contains_key("gemini.google.com"));
+            (st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes)
+        };
         backend.events.lock().unwrap().clear();
 
         let snap = Arc::new(Mutex::new(clash_tun_snapshot()));
         let snap_ref = snap.clone();
         ctl.set_netguard_probe(move || snap_ref.lock().unwrap().clone());
 
-        // 1. First conflict tick transitions DisconnectedBlocked -> ConflictBlocked and verifies NRPT once.
+        // 1. Entering ConflictBlocked verifies NRPT once, emits 1 alert, and does 0 redundant writes/flushes.
         ctl.probe_service();
         ctl.refresh_netguard();
         assert_eq!(ctl.ai_guard_status().state, AiGuardState::ConflictBlocked);
@@ -3646,96 +3704,258 @@ mod tests {
         assert_eq!(
             backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
             1,
-            "entering ConflictBlocked should apply/verify NRPT once"
+            "30s tick must issue exactly one SetAiDnsBlock verification call"
         );
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!(
+                (st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes),
+                baseline_counts,
+                "intact NRPT/WFP state must not trigger redundant writes or DNS flushes"
+            );
+        }
 
-        // 2. Subsequent 30s scheduler ticks during the same persistent conflict must NOT re-issue SetAiDnsBlock.
+        // 2. Subsequent 30s ticks during the same persistent conflict keep verifying live state
+        //    with ZERO redundant WFP arms, registry writes/deletes, DNS flushes, or duplicate alerts.
         backend.events.lock().unwrap().clear();
         for _ in 0..3 {
             ctl.probe_service();
             ctl.refresh_netguard();
         }
         assert_eq!(ctl.ai_guard_status().state, AiGuardState::ConflictBlocked);
-        assert!(
-            backend.events.lock().unwrap().is_empty(),
-            "persistent disconnected conflict must not repeatedly re-apply NRPT: {:?}",
-            backend.events.lock().unwrap()
+        assert_eq!(
+            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
+            3,
+            "each 30s tick must verify live NRPT/WFP state via the service"
         );
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!((st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes), baseline_counts);
+        }
         assert_eq!(sink.alerts.lock().unwrap().len(), 1, "must not duplicate conflict alert");
 
-        // 3. If NRPT was cleared/removed, the next tick must restore it immediately.
-        clear_nrpt_block(&ctl);
-        backend.events.lock().unwrap().clear();
+        // 3. M1: External NRPT key deletion during persistent disconnected conflict (client has NO knowledge)
+        //    must be detected and repaired on the next 30s tick, touching ONLY the missing key.
+        backend.nrpt_state.lock().unwrap().keys.remove("chatgpt.com");
+        ctl.probe_service();
         ctl.refresh_netguard();
-        assert_eq!(
-            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
-            1,
-            "must restore NRPT after it was cleared"
-        );
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!(
+                st.keys.get("chatgpt.com").map(String::as_str),
+                Some(ofvpn_service::nrpt::NRPT_SINKHOLE_DNS),
+                "externally deleted NRPT key must be restored on the 30s tick"
+            );
+            assert_eq!(st.wfp_arm_writes, baseline_counts.0);
+            assert_eq!(st.key_writes, baseline_counts.1 + 1);
+            assert_eq!(st.dns_flushes, baseline_counts.3 + 1);
+        }
 
-        // 4. If SetAiDnsBlock fails (service returns Response::Error), next tick retries until it succeeds.
-        clear_nrpt_block(&ctl);
-        backend.reject_nrpt.store(true, Ordering::SeqCst);
-        backend.events.lock().unwrap().clear();
+        // 4. M1: External NRPT key value tampering during persistent disconnected conflict -> repaired on next tick.
+        backend.nrpt_state.lock().unwrap().keys.insert("gemini.google.com".into(), "8.8.8.8".into());
+        ctl.probe_service();
         ctl.refresh_netguard();
-        assert_eq!(backend.events.lock().unwrap().len(), 1);
-        backend.reject_nrpt.store(false, Ordering::SeqCst);
-        ctl.refresh_netguard();
-        assert_eq!(
-            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
-            2,
-            "failed SetAiDnsBlock must not suppress retry on subsequent tick"
-        );
-        backend.events.lock().unwrap().clear();
-        ctl.refresh_netguard();
-        assert!(backend.events.lock().unwrap().is_empty(), "once restored, ticks go quiet again");
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!(
+                st.keys.get("gemini.google.com").map(String::as_str),
+                Some(ofvpn_service::nrpt::NRPT_SINKHOLE_DNS),
+                "externally tampered NRPT key must be repaired on the 30s tick"
+            );
+            assert_eq!(st.key_writes, baseline_counts.1 + 2);
+            assert_eq!(st.dns_flushes, baseline_counts.3 + 2);
+        }
 
-        // 5. If service goes missing and recovers, probe_service must re-apply NRPT once and then stay quiet.
+        // 5. M1: External WFP sinkhole filter removal during persistent disconnected conflict -> re-armed on next tick
+        //    without rewriting intact NRPT keys.
+        backend.nrpt_state.lock().unwrap().wfp_armed = false;
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.wfp_armed, "externally removed WFP sinkhole filter must be re-armed on the 30s tick");
+            assert_eq!(st.wfp_arm_writes, baseline_counts.0 + 1);
+            assert_eq!(st.key_writes, baseline_counts.1 + 2, "intact NRPT keys must not be rewritten");
+            assert_eq!(st.dns_flushes, baseline_counts.3 + 3);
+        }
+
+        // 6. L1: Failed WFP arm returns Response::Error and is retried on subsequent 30s ticks until it succeeds,
+        //    without redundant key writes or DNS flushes while failing.
+        {
+            let mut st = backend.nrpt_state.lock().unwrap();
+            st.wfp_armed = false;
+            st.fail_wfp_arm = true;
+        }
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(!st.wfp_armed);
+            assert_eq!(st.wfp_arm_writes, baseline_counts.0 + 1);
+            assert_eq!(st.key_writes, baseline_counts.1 + 2);
+            assert_eq!(st.dns_flushes, baseline_counts.3 + 3);
+        }
+        backend.nrpt_state.lock().unwrap().fail_wfp_arm = false;
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.wfp_armed, "failed WFP arm must be retried and succeed once WFP recovers");
+            assert_eq!(st.wfp_arm_writes, baseline_counts.0 + 2);
+            assert_eq!(st.dns_flushes, baseline_counts.3 + 4);
+        }
+
+        // 7. Service outage + external loss + recovery -> probe_service restores immediately on recovery.
         backend.service_up.store(false, Ordering::SeqCst);
         ctl.probe_service();
         assert_eq!(ctl.state().service, "missing");
+        backend.nrpt_state.lock().unwrap().keys.remove("chatgpt.com");
         backend.service_up.store(true, Ordering::SeqCst);
-        backend.events.lock().unwrap().clear();
         ctl.probe_service();
-        ctl.refresh_netguard();
         assert_eq!(ctl.state().service, "ok");
-        assert_eq!(
-            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
-            1,
-            "service recovery must restore NRPT once without extra refresh_netguard churn"
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"),
+            "service recovery must immediately reconcile NRPT"
         );
 
-        // 6. Changing protected services/settings while disconnected in ConflictBlocked updates NRPT domains.
-        backend.events.lock().unwrap().clear();
+        // 8. Changing protected services while disconnected in ConflictBlocked updates NRPT domains.
         let mut next_cfg = ctl.ai_guard_config();
         next_cfg.services.insert(ofvpn_core::aiguard::AiServiceId::Grok, true);
         ctl.ai_guard_set_config(next_cfg).unwrap();
-        assert!(
-            matches!(
-                backend.events.lock().unwrap().as_slice(),
-                [OpEvent::SetAiDnsBlock(domains)] if domains.iter().any(|d| d == "grok.com")
-            ),
-            "changing domains must update NRPT: {:?}",
-            backend.events.lock().unwrap()
-        );
-        backend.events.lock().unwrap().clear();
+        assert!(backend.nrpt_state.lock().unwrap().keys.contains_key("grok.com"));
+        let after_update = {
+            let st = backend.nrpt_state.lock().unwrap();
+            (st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes)
+        };
         ctl.probe_service();
         ctl.refresh_netguard();
-        assert!(backend.events.lock().unwrap().is_empty(), "after domain update, steady ticks stay quiet");
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!((st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes), after_update);
+        }
 
-        // 7. When conflict clears, transitions back to DisconnectedBlocked and verifies NRPT once, then stays quiet.
+        // 9. When conflict clears, transitions back to DisconnectedBlocked; external drift in normal
+        //    disconnected state is ALSO detected and repaired on the 30s tick, with 0 writes when intact.
         *snap.lock().unwrap() = NetworkSnapshot::default();
-        backend.events.lock().unwrap().clear();
+        ctl.probe_service();
         ctl.refresh_netguard();
         assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
-        assert_eq!(
-            backend.events.lock().unwrap().iter().filter(|e| matches!(e, OpEvent::SetAiDnsBlock(_))).count(),
-            1
-        );
-        backend.events.lock().unwrap().clear();
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!((st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes), after_update);
+        }
+        backend.nrpt_state.lock().unwrap().keys.remove("grok.com");
         ctl.probe_service();
         ctl.refresh_netguard();
-        assert!(backend.events.lock().unwrap().is_empty());
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(
+                st.keys.contains_key("grok.com"),
+                "external NRPT drift in normal DisconnectedBlocked state must also be repaired on 30s tick"
+            );
+            assert_eq!(st.key_writes, after_update.1 + 1);
+            assert_eq!(st.dns_flushes, after_update.3 + 1);
+        }
+        let after_normal_repair = {
+            let st = backend.nrpt_state.lock().unwrap();
+            (st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes)
+        };
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!((st.wfp_arm_writes, st.key_writes, st.key_deletes, st.dns_flushes), after_normal_repair);
+        }
+    }
+
+    #[test]
+    fn concurrent_nrpt_requests_never_leave_stale_domains_or_rearm_after_disable() {
+        let dir = tmp_dir("concurrent-nrpt-serialization");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        ctl.set_netguard_probe(clash_tun_snapshot);
+
+        // Case 1 (L2): Slow 30s conflict tick in flight while user adds Grok concurrently.
+        // `nrpt_ops` must serialize the two IPC calls so the older tick NEVER runs after the new config.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let entered_tx_ref = Mutex::new(Some(entered_tx));
+        *backend.nrpt_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            if matches!(req, Request::SetAiDnsBlock { .. }) && !paused_once.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = entered_tx_ref.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+
+        let ctl_tick = ctl.clone();
+        let t_tick = std::thread::spawn(move || ctl_tick.refresh_netguard());
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("conflict tick must enter SetAiDnsBlock");
+
+        let ctl_cfg = ctl.clone();
+        let mut next_cfg = ctl.ai_guard_config();
+        next_cfg.services.insert(ofvpn_core::aiguard::AiServiceId::Grok, true);
+        let t_cfg = std::thread::spawn(move || ctl_cfg.ai_guard_set_config(next_cfg).unwrap());
+
+        // Wait until settings are updated in memory while `ai_guard_set_config` waits on `nrpt_ops`.
+        wait_for("settings updated with Grok while waiting on nrpt_ops", || {
+            ctl.ai_guard_config().services.get(&ofvpn_core::aiguard::AiServiceId::Grok) == Some(&true)
+        });
+        release_tx.send(()).unwrap();
+        t_tick.join().unwrap();
+        t_cfg.join().unwrap();
+        *backend.nrpt_hook.lock().unwrap() = None;
+
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.contains_key("grok.com"),
+            "newer Grok domain must remain active after concurrent conflict tick"
+        );
+
+        // Case 2 (L2 reverse): Settings change (disable AI Guard) is in flight while a conflict tick starts.
+        // Because `sync_disconnected_nrpt` re-reads live settings under `nrpt_ops`, the tick must NOT re-arm NRPT.
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        let release2_rx = Arc::new(Mutex::new(release2_rx));
+        let paused2 = Arc::new(AtomicBool::new(false));
+        let entered2_ref = Mutex::new(Some(entered2_tx));
+        *backend.nrpt_hook.lock().unwrap() = Some(Arc::new(move |req| {
+            if matches!(req, Request::ClearAiDnsBlock) && !paused2.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = entered2_ref.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release2_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+        }));
+
+        let ctl_disable = ctl.clone();
+        let mut off_cfg = ctl.ai_guard_config();
+        off_cfg.enabled = false;
+        let t_disable = std::thread::spawn(move || ctl_disable.ai_guard_set_config(off_cfg).unwrap());
+        entered2_rx.recv_timeout(Duration::from_secs(5)).expect("disable must enter ClearAiDnsBlock");
+
+        // Simulate a stale tick that already passed `on_netguard_conflict`'s outer check before disable
+        // by calling `sync_disconnected_nrpt` directly while `ClearAiDnsBlock` holds `nrpt_ops`.
+        let ctl_stale = ctl.clone();
+        let t_stale = std::thread::spawn(move || sync_disconnected_nrpt(&ctl_stale));
+        release2_tx.send(()).unwrap();
+        t_disable.join().unwrap();
+        t_stale.join().unwrap();
+        *backend.nrpt_hook.lock().unwrap() = None;
+
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.keys.is_empty(), "stale tick must never re-arm NRPT after AI Guard is disabled");
+            assert!(!st.wfp_armed, "WFP sinkhole must stay cleared after AI Guard is disabled");
+        }
     }
 
     #[test]

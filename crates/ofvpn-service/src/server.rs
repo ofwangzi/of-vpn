@@ -24,9 +24,11 @@ pub fn handle(sup: &Supervisor, req: Request) -> Response {
             },
             None => Response::Error { message: "the service log is not available".into() },
         },
-        Request::SetAiDnsBlock { domains } => match crate::nrpt::apply_ai_dns_block(&domains) {
-            Ok(count) => {
-                log::info!("SetAiDnsBlock applied ({count} domains)");
+        Request::SetAiDnsBlock { domains } => match crate::nrpt::reconcile_ai_dns_block(&domains) {
+            Ok((count, changed)) => {
+                if changed {
+                    log::info!("SetAiDnsBlock applied ({count} domains)");
+                }
                 Response::Status(sup.status())
             }
             Err(message) => {
