@@ -3,6 +3,7 @@ pub mod applog;
 pub mod backup;
 pub mod ctl;
 pub mod deeplink;
+pub mod exit_lifecycle;
 pub mod hotkeys;
 pub mod locale_align;
 pub mod manual;

@@ -515,35 +515,172 @@ pub(super) fn prepare_exit(ctl: &Ctl) {
     clear_nrpt_block_locked(ctl);
 }
 
-/// 当退出流程异常中止且应用继续运行时调用：清除退出态标记，并在未连接且启用 AI 防泄露时立即恢复 NRPT 阻断。
+/// 当退出流程异常中止且应用继续运行时调用：清除退出态标记，并按当前连接状态立即恢复 fail-closed 保护。
 pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
-    let restored = {
+    enum PostRestoreAction {
+        None,
+        EmitOnly,
+        ConflictAlert { message: String },
+        ConnectedConflict { epoch: u64, clash: Arc<ClashClient>, message: String, needs_fail_closed_reload: bool },
+        ConnectedReloadFailClosed { epoch: u64, clash: Arc<ClashClient>, target_state: AiGuardState },
+    }
+
+    let action = {
         let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let cfg = {
+        let (nrpt_cfg, action) = {
             let mut g = ctl.lock();
             g.ai_guard.exiting = false;
-            if g.conn != "off" || !g.settings.ai_guard.enabled {
+            if !g.settings.ai_guard.enabled {
                 return;
             }
+            let cfg = g.settings.ai_guard.clone();
             let conflict_msg = g.conflict.as_ref().map(|c| c.message.clone());
-            if let Some(message) = conflict_msg {
-                g.ai_guard.state = AiGuardState::ConflictBlocked;
-                g.ai_guard.reason = Some(message);
-                g.ai_guard.observed_egress_ip = None;
-            } else if g.ai_guard.state == AiGuardState::Off
-                || (g.ai_guard.state == AiGuardState::ConflictBlocked && g.ai_guard.corp_vpn_conflict.is_none())
-            {
-                g.ai_guard.state = AiGuardState::DisconnectedBlocked;
-                g.ai_guard.reason = None;
-                g.ai_guard.notified_incident = None;
+
+            if let Some(clash) = g.clash.clone() {
+                let epoch = g.gen;
+                if let Some(message) = conflict_msg {
+                    let needs_nrpt_fallback =
+                        g.protection_lost || g.ai_guard.applied_routing.is_none() || g.conn == "connecting";
+                    let needs_fc =
+                        g.ai_guard.state == AiGuardState::Protected || g.ai_guard.needs_fail_closed_reload(&cfg);
+                    g.ai_guard.state = AiGuardState::ConflictBlocked;
+                    g.ai_guard.reason = Some(message.clone());
+                    g.ai_guard.observed_egress_ip = None;
+                    (
+                        needs_nrpt_fallback.then_some(cfg),
+                        PostRestoreAction::ConnectedConflict {
+                            epoch,
+                            clash,
+                            message,
+                            needs_fail_closed_reload: needs_fc,
+                        },
+                    )
+                } else {
+                    let enforced_in_tunnel = !g.protection_lost
+                        && (g.ai_guard.enforces_fail_closed(&cfg)
+                            || (g.ai_guard.state == AiGuardState::Protected
+                                && cfg
+                                    .pinned_node_id
+                                    .as_deref()
+                                    .is_some_and(|id| g.ai_guard.matches_protected(&cfg, id))));
+                    if enforced_in_tunnel {
+                        // 隧道与 sing-box AI 防泄露规则均确认生效：不下发 NRPT 干扰放行，唤醒巡检立即复核。
+                        ctl.ai_guard_wake.notify_all();
+                        (None, PostRestoreAction::None)
+                    } else {
+                        // 断网保护失效或运行中内核缺少/偏离已核验的 AI 防泄露路由：
+                        // 先立即下发 NRPT 消除泄露窗口，再对活跃连接触发 fail-closed 重载（成功后由 start_core 清除 NRPT）。
+                        let target_state = if g.ai_guard.corp_vpn_conflict.is_some() {
+                            AiGuardState::ConflictBlocked
+                        } else if matches!(g.ai_guard.state, AiGuardState::Protected | AiGuardState::Off) {
+                            AiGuardState::Checking
+                        } else {
+                            g.ai_guard.state
+                        };
+                        g.ai_guard.state = target_state;
+                        g.ai_guard.observed_egress_ip = None;
+                        if target_state == AiGuardState::Checking {
+                            g.ai_guard.reason = None;
+                        }
+                        ctl.ai_guard_wake.notify_all();
+                        let post = if matches!(g.conn.as_str(), "on" | "down") {
+                            PostRestoreAction::ConnectedReloadFailClosed { epoch, clash, target_state }
+                        } else {
+                            PostRestoreAction::EmitOnly
+                        };
+                        (Some(cfg), post)
+                    }
+                }
+            } else {
+                // `conn == "off"`、`"down"`（例如 `shutdown()` 中 `disconnect()` 停止服务失败）或
+                // `"connecting"`（`Request::Start` 成功前的准备窗口）均无运行中的可控隧道，
+                // 必须立即重新下发未连接 NRPT/WFP 阻断。
+                g.ai_guard.applied_routing = None;
+                let post = if let Some(message) = conflict_msg {
+                    g.ai_guard.state = AiGuardState::ConflictBlocked;
+                    g.ai_guard.reason = Some(message.clone());
+                    g.ai_guard.observed_egress_ip = None;
+                    PostRestoreAction::ConflictAlert { message }
+                } else {
+                    if g.ai_guard.corp_vpn_conflict.is_none() {
+                        match g.conn.as_str() {
+                            "connecting" => {
+                                if g.ai_guard.state != AiGuardState::Checking {
+                                    g.ai_guard.state = AiGuardState::Checking;
+                                    g.ai_guard.reason = None;
+                                    g.ai_guard.observed_egress_ip = None;
+                                    g.ai_guard.notified_incident = None;
+                                }
+                            }
+                            "down" => {
+                                // 保留 `fail_closed_stop_tunnel` 显式设置的 `LineDropped`；
+                                // 其余状态（如失败 `disconnect()` 遗留的 `Protected`/`Off`/`Checking`/`ConflictBlocked`）
+                                // 一律归一为 `DisconnectedBlocked`。
+                                if g.ai_guard.state != AiGuardState::LineDropped {
+                                    g.ai_guard.state = AiGuardState::DisconnectedBlocked;
+                                    g.ai_guard.reason = None;
+                                    g.ai_guard.observed_egress_ip = None;
+                                    g.ai_guard.notified_incident = None;
+                                }
+                            }
+                            _ => {
+                                // `"off"` 下将任何意外的非 `DisconnectedBlocked` 状态归一为 `DisconnectedBlocked`。
+                                g.ai_guard.state = AiGuardState::DisconnectedBlocked;
+                                g.ai_guard.reason = None;
+                                g.ai_guard.observed_egress_ip = None;
+                                g.ai_guard.notified_incident = None;
+                            }
+                        }
+                    } else if g.ai_guard.state != AiGuardState::ConflictBlocked {
+                        g.ai_guard.state = AiGuardState::ConflictBlocked;
+                        g.ai_guard.observed_egress_ip = None;
+                    }
+                    PostRestoreAction::EmitOnly
+                };
+                (Some(cfg), post)
             }
-            g.settings.ai_guard.clone()
         };
-        apply_nrpt_block_locked(ctl, &cfg);
-        true
+        if let Some(cfg) = nrpt_cfg {
+            apply_nrpt_block_locked(ctl, &cfg);
+        }
+        action
     };
-    if restored {
-        ctl.emit();
+
+    match action {
+        PostRestoreAction::None => {}
+        PostRestoreAction::EmitOnly => ctl.emit(),
+        PostRestoreAction::ConflictAlert { message } => {
+            emit_incident_once(ctl, &format!("netguard_conflict:{message}"), "AI 已断开", message);
+            ctl.emit();
+        }
+        PostRestoreAction::ConnectedConflict { epoch, clash, message, needs_fail_closed_reload } => {
+            close_ai_connections(ctl, &clash, &[]);
+            if needs_fail_closed_reload {
+                let _ = reload_for_state(ctl, epoch, AiGuardState::ConflictBlocked, None, false);
+            }
+            emit_incident_once(ctl, &format!("netguard_conflict:{message}"), "AI 已断开", message);
+            ctl.emit();
+        }
+        PostRestoreAction::ConnectedReloadFailClosed { epoch, clash, target_state } => {
+            let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+            close_ai_connections(ctl, &clash, &[]);
+            {
+                let mut g = ctl.lock();
+                if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.settings.ai_guard.enabled {
+                    return;
+                }
+                g.ai_guard.state = target_state;
+            }
+            ctl.emit();
+            if let Err(err) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, true, Some(target_state)) {
+                if !ctl.aborted(epoch) {
+                    let is_conflict = err.starts_with("conflict:");
+                    let u = ofvpn_core::user_error::classify_core(&err);
+                    log::warn!("ai_guard: fail-closed reload after failed exit failed ({}): {}", u.code, u.detail);
+                    fail_closed_stop_tunnel(ctl, &u.msg, is_conflict);
+                }
+            }
+        }
     }
 }
 
@@ -1833,6 +1970,7 @@ mod tests {
         closed_conn_ids: Mutex<Vec<String>>,
         service_up: AtomicBool,
         reject_nrpt: AtomicBool,
+        fail_stop: AtomicBool,
         nrpt_state: Mutex<MockNrptState>,
         nrpt_hook: Mutex<Option<NrptHook>>,
     }
@@ -1848,6 +1986,7 @@ mod tests {
                 closed_conn_ids: Mutex::new(Vec::new()),
                 service_up: AtomicBool::new(true),
                 reject_nrpt: AtomicBool::new(false),
+                fail_stop: AtomicBool::new(false),
                 nrpt_state: Mutex::new(MockNrptState::default()),
                 nrpt_hook: Mutex::new(None),
             }
@@ -1885,8 +2024,12 @@ mod tests {
                 }
                 Request::Stop => {
                     self.events.lock().unwrap().push(OpEvent::Stop);
-                    *self.status.lock().unwrap() = CoreStatus::default();
-                    Response::Status(CoreStatus::default())
+                    if self.fail_stop.load(Ordering::SeqCst) {
+                        Response::Error { message: "stop failed".into() }
+                    } else {
+                        *self.status.lock().unwrap() = CoreStatus::default();
+                        Response::Status(CoreStatus::default())
+                    }
                 }
                 Request::SetAiDnsBlock { domains } => {
                     if let Some(hook) = self.nrpt_hook.lock().unwrap().clone() {
@@ -4526,5 +4669,286 @@ mod tests {
         assert!(ctl_after_update.ai_guard_config().enabled);
         assert!(backend_after_update.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"));
         assert!(backend_after_update.nrpt_state.lock().unwrap().wfp_armed);
+    }
+
+    #[test]
+    fn failed_exit_recovery_preserves_fail_closed_protection_in_every_state() {
+        let dir = tmp_dir("failed-exit-every-state");
+        let (mut ctl, sink, backend) = make_ctl(&dir);
+        ctl.import("trojan://example@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.set_ai_guard_probe(|_| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(20),
+            egress_ipv4: Some("203.0.113.20".into()),
+            ai_resolved_ips: vec![],
+        });
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. `conn == "down"` with `clash == None` (e.g. `shutdown()` ran `disconnect()` whose
+        //    `Request::Stop` failed, then cleared NRPT in `prepare_exit()`): recovery must
+        //    re-arm NRPT/WFP and normalize stale `Protected` state to `DisconnectedBlocked`.
+        ctl.connect();
+        wait_for("Protected before shutdown with failed stop", || {
+            ctl.ai_guard_status().state == AiGuardState::Protected
+        });
+        backend.fail_stop.store(true, Ordering::SeqCst);
+        ctl.shutdown();
+        backend.fail_stop.store(false, Ordering::SeqCst);
+        assert_eq!(ctl.state().conn, "down");
+        assert!(ctl.lock().clash.is_none());
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty(), "shutdown must have cleared NRPT");
+
+        ctl.ai_guard_restore_after_failed_exit();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        assert!(!ctl.lock().ai_guard.exiting);
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(st.keys.contains_key("chatgpt.com"), "failed-exit recovery in down(no clash) must re-arm NRPT");
+            assert!(st.wfp_armed, "failed-exit recovery in down(no clash) must re-arm WFP");
+        }
+
+        // 2. `conn == "connecting"` with `clash == None` (pre-Start setup window): recovery must
+        //    re-arm NRPT/WFP while keeping `Checking`.
+        ctl.disconnect();
+        assert_eq!(ctl.state().conn, "off");
+        ctl.ai_guard_prepare_exit();
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+        {
+            let mut g = ctl.lock();
+            g.conn = "connecting".into();
+            g.clash = None;
+            g.ai_guard.state = AiGuardState::Checking;
+        }
+        ctl.ai_guard_restore_after_failed_exit();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::Checking);
+        assert!(!ctl.lock().ai_guard.exiting);
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(
+                st.keys.contains_key("chatgpt.com"),
+                "failed-exit recovery in connecting(no clash) must re-arm NRPT"
+            );
+            assert!(st.wfp_armed, "failed-exit recovery in connecting(no clash) must re-arm WFP");
+        }
+
+        // 3. `conn == "off"` with unexpected stale non-Off state (`Protected`): recovery must
+        //    normalize it back to `DisconnectedBlocked` and re-arm NRPT/WFP.
+        {
+            let mut g = ctl.lock();
+            g.conn = "off".into();
+            g.clash = None;
+            g.ai_guard.state = AiGuardState::Protected;
+        }
+        ctl.ai_guard_prepare_exit();
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+        ctl.ai_guard_restore_after_failed_exit();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        assert!(backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"));
+        assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
+
+        // 4. `conn == "on"` with intact `Protected` tunnel and no conflict: recovery clears
+        //    `exiting` without arming NRPT (so tunnel-enforced `Protected` keeps working).
+        ctl.connect();
+        wait_for("Protected before intact connected recovery", || {
+            ctl.ai_guard_status().state == AiGuardState::Protected
+        });
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+        ctl.ai_guard_prepare_exit();
+        ctl.ai_guard_restore_after_failed_exit();
+        assert!(!ctl.lock().ai_guard.exiting);
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::Protected);
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.is_empty(),
+            "intact Protected tunnel must not have NRPT armed over it"
+        );
+
+        // 5. `conn == "on"` with missing/unverified `applied_routing` (or `protection_lost`):
+        //    recovery must force a fail-closed reload (rejecting AI in sing-box) and clear NRPT
+        //    only after the fail-closed start succeeds.
+        backend.events.lock().unwrap().clear();
+        ctl.ai_guard_prepare_exit();
+        {
+            let mut g = ctl.lock();
+            g.protection_lost = true;
+            g.ai_guard.applied_routing = None;
+        }
+        ctl.ai_guard_restore_after_failed_exit();
+        assert!(!ctl.lock().ai_guard.exiting);
+        {
+            let events = backend.events.lock().unwrap();
+            let set_idx = events
+                .iter()
+                .position(|e| matches!(e, OpEvent::SetAiDnsBlock(_)))
+                .expect("recovery with lost protection must immediately arm NRPT before reload");
+            let start_idx = events
+                .iter()
+                .position(|e| matches!(e, OpEvent::Start { ai_protected_outbound: None, ai_rejected: true }))
+                .expect("recovery with lost protection must reload sing-box fail-closed");
+            assert!(set_idx < start_idx, "NRPT fallback must be armed before fail-closed reload: {events:?}");
+        }
+        wait_for("re-verified Protected after fail-closed recovery reload", || {
+            ctl.ai_guard_status().state == AiGuardState::Protected
+        });
+
+        // 6. `conn == "on"` when an external takeover conflict was first detected while `exiting == true`:
+        //    recovery must immediately transition to ConflictBlocked, close active AI connections,
+        //    enforce fail-closed protection (stopping the tunnel with NRPT armed when reload sees conflict),
+        //    and emit the deferred "AI 已断开" alert once.
+        sink.alerts.lock().unwrap().clear();
+        backend.closed_conn_ids.lock().unwrap().clear();
+        backend.live_conns.lock().unwrap().push(Connection {
+            id: "ai-conn-exit-conflict".into(),
+            metadata: Metadata { host: "chatgpt.com".into(), ..Default::default() },
+            ..Default::default()
+        });
+        ctl.ai_guard_prepare_exit();
+        ctl.set_netguard_probe(clash_tun_snapshot);
+        ctl.refresh_netguard();
+        assert!(sink.alerts.lock().unwrap().is_empty(), "conflict alert must stay suppressed while exiting");
+
+        ctl.ai_guard_restore_after_failed_exit();
+        assert!(!ctl.lock().ai_guard.exiting);
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::ConflictBlocked);
+        assert!(
+            backend.closed_conn_ids.lock().unwrap().iter().any(|id| id == "ai-conn-exit-conflict"),
+            "connected conflict recovery must close active AI connections"
+        );
+        {
+            let st = backend.nrpt_state.lock().unwrap();
+            assert!(
+                st.keys.contains_key("chatgpt.com"),
+                "conflict recovery must leave NRPT armed after fail-closed stop"
+            );
+            assert!(st.wfp_armed, "conflict recovery must leave WFP armed");
+        }
+        {
+            let alerts = sink.alerts.lock().unwrap();
+            assert_eq!(alerts.len(), 1, "deferred conflict alert must be emitted immediately on failed exit recovery");
+            assert_eq!(alerts[0].title, "AI 已断开");
+            assert!(alerts[0].body.contains("Clash"), "alert body should identify Clash: {:?}", alerts[0]);
+        }
+    }
+
+    #[test]
+    fn failed_exit_recovery_emits_and_deduplicates_deferred_disconnected_conflict_alert() {
+        let dir = tmp_dir("failed-exit-deferred-alert");
+        let (mut ctl, sink, backend) = make_ctl(&dir);
+        ctl.import("trojan://example@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Conflict first detected while `exiting == true` -> suppressed during exit, emitted immediately
+        //    on `restore_after_failed_exit()`, and deduplicated on subsequent 30s ticks.
+        ctl.ai_guard_prepare_exit();
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+
+        ctl.set_netguard_probe(clash_tun_snapshot);
+        ctl.refresh_netguard();
+        assert!(sink.alerts.lock().unwrap().is_empty(), "alert must stay suppressed during exit teardown");
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty(), "NRPT must stay cleared during exit teardown");
+
+        ctl.ai_guard_restore_after_failed_exit();
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::ConflictBlocked);
+        assert!(backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"));
+        assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
+        {
+            let alerts = sink.alerts.lock().unwrap();
+            assert_eq!(alerts.len(), 1, "failed exit recovery must immediately emit deferred conflict alert");
+            assert_eq!(alerts[0].title, "AI 已断开");
+            assert!(alerts[0].body.contains("Clash"));
+        }
+
+        // Next 30s tick with the same conflict must NOT emit a duplicate alert.
+        ctl.refresh_netguard();
+        assert_eq!(sink.alerts.lock().unwrap().len(), 1, "subsequent conflict tick must stay deduplicated");
+
+        // 2. If conflict was ALREADY notified before exit, another aborted exit must not duplicate it.
+        ctl.ai_guard_prepare_exit();
+        ctl.ai_guard_restore_after_failed_exit();
+        assert_eq!(sink.alerts.lock().unwrap().len(), 1, "already-notified conflict must not double-notify");
+    }
+
+    #[test]
+    fn exit_coordinator_and_ctl_prevent_overlapping_quit_update_and_late_nrpt_rearm() {
+        use crate::exit_lifecycle::{ExitCoordinator, QuitStart, UpdateRecovery, UpdateStart};
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        let dir = tmp_dir("exit-coordinator-ctl-integration");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://example@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Prepare a valid signed test installer so we can verify `Ctl::install_update` refuses to
+        // launch once `exiting` is set.
+        let sk = SigningKey::from_bytes(&[31u8; 32]);
+        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let installer_path = dir.join("ofVPN_9.9.9_x64-setup.exe");
+        let payload = b"test installer payload for coordinator check";
+        std::fs::write(&installer_path, payload).unwrap();
+        let sha = hex::encode(Sha256::digest(payload));
+        let size = payload.len() as u64;
+        let canonical = crate::updater::canonical_payload("9.9.9", &sha, size);
+        let sig = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
+        let manifest = crate::updater::UpdateManifest {
+            version: "9.9.9".into(),
+            pub_date: "2026-01-01T00:00:00Z".into(),
+            notes: "test release".into(),
+            url: "https://example.com/ofVPN_9.9.9_x64-setup.exe".into(),
+            mirrors: vec![],
+            sha256: sha,
+            size,
+            signature: sig,
+        };
+        ctl.set_update_config(vec![], pub_hex, true);
+        {
+            let mut g = ctl.lock();
+            g.update_manifest = Some(manifest);
+            g.update.status = "ready".into();
+            g.update.downloaded_path = Some(installer_path.to_string_lossy().into_owned());
+        }
+        let launched = Arc::new(AtomicUsize::new(0));
+        let launched_ref = launched.clone();
+        ctl.set_update_installer_launcher(move |_| {
+            launched_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        // 1. Overlapping quit and RunEvent::Exit racing against a panicked update recovery:
+        //    NRPT must end up cleared with zero re-armed rules.
+        let coord = Arc::new(ExitCoordinator::new());
+        assert_eq!(coord.begin_update(), UpdateStart::Proceed);
+        assert_eq!(coord.begin_quit(), QuitStart::DeferredUntilUpdateFinishes);
+
+        // Simulate RunEvent::Exit winning before update's JoinError recovery runs.
+        assert!(coord.on_run_event_exit(|| ctl.ai_guard_prepare_exit()));
+        assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+
+        let rec = coord.recover_failed_update(|| ctl.ai_guard_restore_after_failed_exit());
+        assert_eq!(rec, UpdateRecovery { restored: false, should_quit: false });
+        assert!(
+            backend.nrpt_state.lock().unwrap().keys.is_empty(),
+            "late update panic recovery after RunEvent::Exit must never re-arm NRPT"
+        );
+        assert!(!backend.nrpt_state.lock().unwrap().wfp_armed);
+
+        // 2. Even if `Ctl::install_update()` is invoked directly after `prepare_exit()`, it must
+        //    return `Ok(false)` without launching the installer.
+        assert!(!ctl.install_update().unwrap());
+        assert_eq!(launched.load(Ordering::SeqCst), 0, "install_update must not launch installer after exiting");
     }
 }

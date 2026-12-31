@@ -7160,6 +7160,10 @@ impl Ctl {
             return Err(code("UPDATE_SIG_INVALID", e));
         }
 
+        if self.lock().ai_guard.exiting {
+            return Ok(false);
+        }
+
         if self.lock().conn != "off" {
             self.disconnect();
             if self.lock().conn != "off" {
@@ -7186,6 +7190,11 @@ impl Ctl {
                 return Err(code("UPDATE_SIG_INVALID", e));
             }
         };
+
+        if self.lock().ai_guard.exiting {
+            drop(_locked_installer);
+            return Ok(false);
+        }
 
         let res = match &self.update_installer_launcher {
             Some(f) => f(&path),
