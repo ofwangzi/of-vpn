@@ -1977,13 +1977,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn preflight_core(name: &str, script: &str) -> Supervisor {
+    fn write_test_executable(path: &Path, contents: &str) {
         use std::os::unix::fs::PermissionsExt;
+        // A concurrent fork can inherit a writable descriptor until exec, making our
+        // own exec fail with ETXTBSY. Only open the script for writing in a child.
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"umask 077; printf '%s' "$1" > "$2""#, "sh", contents])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn preflight_core(name: &str, script: &str) -> Supervisor {
         let dir = std::env::temp_dir().join(format!("ofvpn-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("core");
-        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_test_executable(&bin, &format!("#!/bin/sh\n{script}\n"));
         Supervisor::new(SupervisorConfig {
             expected_sha256: sha256_file(&bin).unwrap(),
             singbox: bin,
@@ -2121,7 +2133,8 @@ mod tests {
             let s = preflight_core("bad-version", script);
             let result = s.verify_binary();
             let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
-            assert!(result.unwrap_err().starts_with("core version failed"));
+            let error = result.unwrap_err();
+            assert!(error.starts_with("core version failed"), "{error}");
         }
     }
 
@@ -2131,7 +2144,8 @@ mod tests {
         let s = preflight_core("slow-version", "exec sleep 5");
         let result = s.verify_binary();
         let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
-        assert!(result.unwrap_err().contains("timed out"));
+        let error = result.unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
     }
 
     #[cfg(unix)]
@@ -2150,7 +2164,8 @@ mod tests {
         let before = std::time::Instant::now();
         let result = s.start(config, false, Binding::default());
         assert!(before.elapsed() < Duration::from_secs(8));
-        assert!(result.unwrap_err().contains("timed out"));
+        let error = result.unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
         assert!(!s.cfg.work_dir.join("config.check.json").exists());
         assert!(!s.config_path().exists() && !s.kill_switch_armed());
         let _ = std::fs::remove_dir_all(&s.cfg.work_dir);
@@ -2365,19 +2380,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kill_switch_lifecycle() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ofvpn-ks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(std::env::current_exe().unwrap(), dir.join("test-runner")).unwrap();
         let fake = |name: &str, check_ok: bool| {
             let p = dir.join(name);
             let check = if check_ok { "exit 0" } else { "echo bad >&2; exit 1" };
-            std::fs::write(
+            write_test_executable(
                 &p,
-                format!("#!/bin/sh\ncase \"$1\" in\n version) echo 'sing-box version 1.14.4';;\n check) {check};;\n run) export OFVPN_TEST_CORE_CONFIG=\"$4\"; exec \"$(dirname \"$0\")/test-runner\" --exact supervisor::tests::fake_controller;;\nesac\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+                &format!("#!/bin/sh\ncase \"$1\" in\n version) echo 'sing-box version 1.14.4';;\n check) {check};;\n run) export OFVPN_TEST_CORE_CONFIG=\"$4\"; exec \"$(dirname \"$0\")/test-runner\" --exact supervisor::tests::fake_controller;;\nesac\n"),
+            );
             p
         };
         std::fs::create_dir_all(dir.join("rules")).unwrap();
