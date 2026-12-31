@@ -532,6 +532,18 @@ mod tests {
         bad_sha.sha256 = "0".repeat(64);
         assert!(verify_manifest_signature(&bad_sha, &pub_hex, false).is_err());
 
+        let mut bad_size = manifest.clone();
+        bad_size.size += 1;
+        assert!(verify_manifest_signature(&bad_size, &pub_hex, false).is_err());
+
+        let mut bad_sig = manifest.clone();
+        let mut bytes = hex::decode(&manifest.signature).unwrap();
+        bytes[0] ^= 1;
+        bad_sig.signature = hex::encode(&bytes);
+        assert!(verify_manifest_signature(&bad_sig, &pub_hex, false).is_err());
+        bad_sig.signature = hex::encode(&bytes[1..]);
+        assert!(verify_manifest_signature(&bad_sig, &pub_hex, false).is_err());
+
         let mut bad_url = manifest.clone();
         bad_url.url = "http://evil.example/setup.exe".into();
         assert!(verify_manifest_signature(&bad_url, &pub_hex, false).is_err());
