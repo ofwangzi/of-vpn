@@ -5,8 +5,12 @@ import {
   createImportFileReader,
   decodeImportFileBytes,
   fileDragDepth,
+  importPreviewKey,
+  isMockRemoteUrl,
   parseClashRulesPreview,
+  resolveImportPreview,
   suggestedNameFromFile,
+  trimImportInput,
   validateImportFileMeta,
 } from '../src/ui/subsModel.ts';
 import { MAX_RULES } from '../src/screens/rulesModel.ts';
@@ -76,8 +80,68 @@ test('edits, clearing the field and invalid selections supersede pending file re
 });
 
 test('a URL-only local file cannot start a remote preview', () => {
-  const bytes = new TextEncoder().encode('\uFEFF  https://example.invalid/subscription\r\n');
-  assert.deepEqual(decodeImportFileBytes(bytes), { ok: false, code: 'url' });
+  const cases = [
+    '\uFEFF  https://example.com/sub\r\n',
+    '\u0085https://example.com/sub',
+    '\u0085http://example.com/sub',
+    '\uFEFF\u0085https://example.com/sub',
+    ' \uFEFF\u0085 https://example.com/sub\u0085',
+    '\u0085\uFEFFhttps://example.com/sub',
+    'https://example.com/sub\u0085',
+  ];
+  for (const sample of cases) {
+    const bytes = new TextEncoder().encode(sample);
+    assert.deepEqual(decodeImportFileBytes(bytes), { ok: false, code: 'url' }, `expected url error for ${JSON.stringify(sample)}`);
+  }
+
+  // Every character stripped by Rust str::trim() (Unicode White_Space) plus JS BOM (U+FEFF)
+  // must be rejected when placed before a remote URL in a local file.
+  const edgeChars: string[] = ['\uFEFF'];
+  for (let cp = 0; cp <= 0xFFFF; cp++) {
+    if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+    const ch = String.fromCodePoint(cp);
+    if (/^\p{White_Space}$/u.test(ch)) edgeChars.push(ch);
+  }
+  assert.ok(edgeChars.includes('\u0085'), 'Unicode White_Space must include U+0085');
+  for (const ch of edgeChars) {
+    const bytes = new TextEncoder().encode(`${ch}https://example.com/sub${ch}`);
+    assert.deepEqual(
+      decodeImportFileBytes(bytes),
+      { ok: false, code: 'url' },
+      `expected url error for U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`,
+    );
+  }
+
+  // Whitespace-only files including U+0085 and U+FEFF are treated as empty.
+  assert.deepEqual(decodeImportFileBytes(new TextEncoder().encode('\u0085')), { ok: false, code: 'empty' });
+  assert.deepEqual(decodeImportFileBytes(new TextEncoder().encode('\uFEFF\u0085 \t')), { ok: false, code: 'empty' });
+
+  // Valid local YAML prefixed with U+0085 or U+FEFF remains accepted as local content.
+  const yamlWithNel = new TextEncoder().encode('\u0085proxies:\n  - { name: hk, type: trojan, server: example.com, port: 443 }');
+  const decoded = decodeImportFileBytes(yamlWithNel);
+  assert.equal(decoded.ok, true);
+  assert.equal(trimImportInput('\u0085https://example.com/sub\u0085'), 'https://example.com/sub');
+});
+
+test('inlineOnly separates preview cache keys and blocks mock remote URL fetching', () => {
+  const empty = { format: '无法识别', ok: 0, protos: [], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: null };
+  const remotePv = { ...empty, format: '订阅地址', ok: 1 };
+  const remoteKey = importPreviewKey('https://example.com/sub', false, false);
+  const inlineKey = importPreviewKey('https://example.com/sub', false, true);
+  assert.notEqual(remoteKey, inlineKey);
+
+  // Cached remote preview must not satisfy an inlineOnly preview lookup.
+  const resolved = resolveImportPreview('\u0085https://example.com/sub', false, { key: remoteKey, pv: remotePv }, empty, true);
+  assert.equal(resolved.checking, true);
+  assert.equal(resolved.pv.ok, 0);
+
+  // Mock URL detection treats normal pasted/typed URLs (even with U+0085) as remote,
+  // but never treats inlineOnly content as a remote URL.
+  assert.equal(isMockRemoteUrl('https://example.com/sub', false), true);
+  assert.equal(isMockRemoteUrl('\u0085https://example.com/sub', false), true);
+  assert.equal(isMockRemoteUrl('https://example.com/sub', true), false);
+  assert.equal(isMockRemoteUrl('\u0085https://example.com/sub', true), false);
+  assert.equal(isMockRemoteUrl('\uFEFF\u0085https://example.com/sub', true), false);
 });
 
 test('validateImportFileMeta accepts .yaml/.yml/.txt up to 5 MB and rejects others', () => {

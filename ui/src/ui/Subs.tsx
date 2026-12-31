@@ -18,6 +18,7 @@ import {
   importPreviewKey,
   resolveImportPreview,
   suggestedNameFromFile,
+  trimImportInput,
   type CachedPreview,
   type ImportFileErrorCode,
 } from './subsModel';
@@ -348,20 +349,22 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     });
   };
 
+  const isLocalFile = fileName !== null;
+
   useEffect(() => {
     const my = ++seq.current;
-    const v = text.trim();
+    const v = trimImportInput(text);
     if (!v) return () => { seq.current += 1; };
-    const key = importPreviewKey(v, asOwn);
+    const key = importPreviewKey(v, asOwn, isLocalFile);
     const h = window.setTimeout(() => {
-      previewImport(v, asOwn).then(
+      previewImport(v, asOwn, isLocalFile).then(
         p => { if (seq.current === my) setPvState({ key, pv: p }); },
         e => { if (seq.current === my) setPvState({ key, pv: { ...EMPTY_PV, error: userMsg(e) } }); },
       );
-    }, /^https?:\/\//i.test(v) ? 700 : 250);
+    }, !isLocalFile && /^https?:\/\//i.test(v) ? 700 : 250);
     return () => { seq.current += 1; clearTimeout(h); };
-  }, [text, previewImport, asOwn]);
-  const { pv: effectivePv, checking: effectiveChecking } = resolveImportPreview(text, asOwn, pvState, EMPTY_PV);
+  }, [text, previewImport, asOwn, isLocalFile]);
+  const { pv: effectivePv, checking: effectiveChecking } = resolveImportPreview(text, asOwn, pvState, EMPTY_PV, isLocalFile);
   const fileSuggestedName = fileName ? suggestedNameFromFile(fileName) : '';
   const effectiveName = nameTouched ? name : (fileSuggestedName || effectivePv.suggestedName || (effectivePv.format === '分享链接' ? tr('subs.sharedLinesDefault') : ''));
   const migratableCount = effectivePv.migratableRules ?? 0;
@@ -377,7 +380,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     try {
       const n = effectiveName.trim();
       const shouldMigrate = migrateRules && migratableCount > 0;
-      const r = await importSource(text.trim(), asOwn, n || undefined, shouldMigrate);
+      const r = await importSource(trimImportInput(text), asOwn, n || undefined, shouldMigrate, isLocalFile);
       setAddOpen(null);
       toast({ title: tr('subs.importedToast', { name: n || tr('subs.newSubDefault'), count: r.ok }), description: asOwn ? tr('subs.importedSelfDesc') : tr('subs.importedThirdDesc'), tone: 'ok' });
       if (shouldMigrate && ((r.migratedRules ?? 0) > 0 || (r.dedupedRules ?? 0) > 0)) {

@@ -484,8 +484,8 @@ export interface Api {
   getAppLogs(lines?: number): Promise<UiLog>;
   /** 导出脱敏后的运行诊断报告并返回保存路径 */
   exportDiagnostics(): Promise<string>;
-  previewImport(input: string, own: boolean): Promise<Preview>;
-  importSource(input: string, own: boolean, name?: string, migrateRules?: boolean): Promise<Preview>;
+  previewImport(input: string, own: boolean, inlineOnly?: boolean): Promise<Preview>;
+  importSource(input: string, own: boolean, name?: string, migrateRules?: boolean, inlineOnly?: boolean): Promise<Preview>;
   refreshSources(id?: string): Promise<void>;
   removeSource(id: string): Promise<void>;
   /** `url` / `body` replace the subscription's content in place (编辑订阅), keeping its id and switches. */

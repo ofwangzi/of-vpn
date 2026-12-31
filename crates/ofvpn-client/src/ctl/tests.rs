@@ -6905,3 +6905,74 @@ fn set_traffic_mode_reads_live_state_under_data_ops() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Regression: local file content (`inline_only = true`) must never be fetched as a remote URL
+/// or stored with `origin = "url"`, even when wrapped in Unicode whitespace such as U+0085
+/// (NEXT LINE) or U+FEFF (BOM), while valid local files and normal pasted/typed URLs keep working.
+#[test]
+fn inline_only_import_never_fetches_urls_even_with_unicode_whitespace() {
+    let d = tmp("inline-only-no-url-fetch");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_sub_fetcher(Arc::new(|_, _| panic!("inline_only must never fetch remote URLs")));
+
+    let url_inputs = [
+        "https://example.com/sub",
+        "\u{0085}https://example.com/sub",
+        "\u{feff}\u{0085}https://example.com/sub",
+        " \u{0085} https://example.com/sub\u{0085}",
+        "http://example.com/sub",
+        "\u{0085}http://example.com/sub",
+    ];
+
+    for allow_http in [false, true] {
+        ctl.set_settings(&json!({ "allowHttpSubscriptions": allow_http })).unwrap();
+        for input in url_inputs {
+            let pv = ctl.preview_with_options(input, false, true);
+            assert_eq!(pv.ok, 0, "inline_only preview must not fetch {input:?}");
+            assert_ne!(pv.format, "订阅地址", "inline_only must not classify {input:?} as a remote URL");
+            assert!(ctl.lock().preview_cache.is_none());
+
+            let own_pv = ctl.preview_with_options(input, true, true);
+            assert_eq!(own_pv.error_code.as_deref(), Some("OWN_NEEDS_URL"));
+
+            let imp_err =
+                ctl.import_with_locale_and_options(input, false, Some("Local".into()), false, None, true).unwrap_err();
+            assert_eq!(imp_err.code, "NO_USABLE_LINES");
+            assert!(ctl.state().sources.is_empty());
+
+            let own_err =
+                ctl.import_with_locale_and_options(input, true, Some("Self".into()), false, None, true).unwrap_err();
+            assert_eq!(own_err.code, "OWN_NEEDS_URL");
+        }
+    }
+
+    // Valid local file content prefixed with U+0085 / U+FEFF still previews and imports inline.
+    let local_yaml = "\u{0085}proxies:\n  - { name: LocalLine, type: trojan, server: 192.0.2.1, port: 443, password: demo-password }\n";
+    let local_pv = ctl.preview_with_options(local_yaml, false, true);
+    assert_eq!(local_pv.format, "Clash YAML");
+    assert_eq!(local_pv.ok, 1);
+    let local_imp =
+        ctl.import_with_locale_and_options(local_yaml, false, Some("LocalFile".into()), false, None, true).unwrap();
+    assert_eq!(local_imp.ok, 1);
+    let local_src = ctl.state().sources.iter().find(|s| s.name == "LocalFile").unwrap().clone();
+    assert_eq!(local_src.origin, "inline");
+    assert!(ctl.secrets.small.get(&key_url(&local_src.id)).unwrap().is_none());
+
+    // Normal pasted/typed URLs (`inline_only = false`) continue to fetch and store as `origin = "url"`.
+    ctl.set_sub_fetcher(Arc::new(|url, _| {
+        assert_eq!(url.expose(), "https://example.com/sub");
+        Ok(ofvpn_core::subscription::Fetched {
+            body: "trojan://demo-pass@192.0.2.2:443#RemoteLine".into(),
+            userinfo: None,
+        })
+    }));
+    let remote_pv = ctl.preview("https://example.com/sub", false);
+    assert_eq!(remote_pv.format, "订阅地址");
+    assert_eq!(remote_pv.ok, 1);
+    let remote_imp = ctl.import("https://example.com/sub", false, Some("RemoteSub".into())).unwrap();
+    assert_eq!(remote_imp.ok, 1);
+    let remote_src = ctl.state().sources.iter().find(|s| s.name == "RemoteSub").unwrap().clone();
+    assert_eq!(remote_src.origin, "url");
+
+    let _ = std::fs::remove_dir_all(&d);
+}

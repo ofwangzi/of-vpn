@@ -205,9 +205,10 @@ async fn delete_profile(c: State<'_, Ctl>, id: String) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.delete_profile(&id)).await.map_err(task_err)?
 }
 #[tauri::command]
-async fn preview_import(c: State<'_, Ctl>, input: String, own: bool) -> R<Preview> {
+async fn preview_import(c: State<'_, Ctl>, input: String, own: bool, inline_only: Option<bool>) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.preview(&input, own)).await.map_err(task_err)
+    let inline = inline_only.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || c.preview_with_options(&input, own, inline)).await.map_err(task_err)
 }
 #[tauri::command]
 async fn import_source(
@@ -217,8 +218,10 @@ async fn import_source(
     name: Option<String>,
     migrate_rules: Option<bool>,
     locale: Option<String>,
+    inline_only: Option<bool>,
 ) -> R<Preview> {
     let c = c.inner().clone();
+    let inline = inline_only.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let migrate = migrate_rules.unwrap_or(false);
         let locale = match locale.as_deref() {
@@ -230,7 +233,7 @@ async fn import_source(
             }
             _ => None,
         };
-        c.import_with_locale(&input, own, name, migrate, locale.as_deref())
+        c.import_with_locale_and_options(&input, own, name, migrate, locale.as_deref(), inline)
     })
     .await
     .map_err(task_err)?

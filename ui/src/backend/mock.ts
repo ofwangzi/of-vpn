@@ -5,7 +5,7 @@ import { tr as translate } from '../i18n';
 // (vite.config.ts aliases `@backend` to tauri.ts unless VITE_BACKEND=mock).
 // All data is fictitious: RFC 5737 documentation IPs, *.example.invalid hosts, fake tokens.
 import { MAX_RULES, normalizePolicyGroup, normalizeValue, parseImportedPolicyGroups, removePolicyGroupsForSource, validateRouting } from '../screens/rulesModel';
-import { parseClashRulesPreview } from '../ui/subsModel';
+import { isMockRemoteUrl, parseClashRulesPreview, trimImportInput } from '../ui/subsModel';
 import { validateDns, validateProbeUrl, validateTraffic, validateUploadBase } from '../screens/trafficModel';
 import { isCurrentAsyncOperation } from './mockModel';
 import { HOTKEY_ACTIONS, hotkeyParts, mergeHotkeys, recordHotkey, type Hotkeys, type HotkeyStatus } from '../screens/hotkeysModel';
@@ -440,8 +440,8 @@ const MOCK_HTTP_DISABLED_MSG = '当前仅允许 HTTPS 订阅链接。如需使�
 const MOCK_BAD_SCHEME_MSG = '不支持这种订阅链接协议，请使用有效的订阅链接';
 
 /** Mock-only approximation; the real app parses in Rust (crates/ofvpn-core). */
-function mockPreview(text: string): Preview {
-  const s = text.trim();
+function mockPreview(text: string, inlineOnly = false): Preview {
+  const s = trimImportInput(text);
   const out: Preview = { format: '无法识别', ok: 0, protos: [], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: null };
   if (!s) return out;
   const tally = (types: { t: string; insecure: boolean }[]) => {
@@ -454,7 +454,7 @@ function mockPreview(text: string): Preview {
   // Count proxy types only. A proxy group's type is not a skipped protocol.
   const yamlTypes = (y: string) => (y.split(/^proxies:/m)[1] ?? '').split(/^[^\s-]/m, 1)[0]
     .split('\n').map(l => /type: (\w+)/.exec(l)).filter(Boolean).map(r => ({ t: /network:\s*(?:xhttp|splithttp)/i.test(r!.input) ? 'xhttp' : r![1], insecure: /skip-cert-verify: true/.test(r!.input) }));
-  if (/^https?:\/\/\S+$/i.test(s)) {
+  if (isMockRemoteUrl(s, inlineOnly)) {
     if (/^http:\/\//i.test(s) && !state.settings.allowHttpSubscriptions) {
       return { ...out, format: '订阅地址', error: MOCK_HTTP_DISABLED_MSG, errorCode: 'SUB_URL_NOT_HTTPS' };
     }
@@ -831,15 +831,15 @@ export const api: Api = {
   },
   exportDiagnostics: async () =>
     'C:\\Users\\you\\AppData\\Roaming\\app.ofvpn.client\\diagnostics\\ofvpn-diag-20261203-0810.txt',
-  previewImport: async input => mockPreview(input),
-  importSource: async (input, ownSrc, name, migrateRules) => {
-    const pv = mockPreview(input);
+  previewImport: async (input, _own, inlineOnly) => mockPreview(input, inlineOnly),
+  importSource: async (input, ownSrc, name, migrateRules, inlineOnly) => {
+    const pv = mockPreview(input, inlineOnly);
     if (pv.error) throw { code: pv.errorCode ?? 'SUB_URL_NOT_HTTPS', msg: pv.error };
     if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
     const id = `s${Date.now()}-${++sourceSequence}`;
-    const trimmed = input.trim();
+    const trimmed = trimImportInput(input);
     const parsedUrl = (() => {
-      if (!/^https?:\/\/\S+$/i.test(trimmed)) return null;
+      if (!isMockRemoteUrl(trimmed, inlineOnly)) return null;
       try { return new URL(trimmed); } catch { return null; }
     })();
     const parsedHost = parsedUrl?.host ?? null;

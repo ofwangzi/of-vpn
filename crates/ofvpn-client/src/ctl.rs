@@ -2025,6 +2025,12 @@ impl Ctl {
 
     /// Parses (and for URLs fetches) without storing anything.
     pub fn preview(&self, input: &str, own: bool) -> Preview {
+        self.preview_with_options(input, own, false)
+    }
+
+    /// Parses without storing anything. When `inline_only` is true (e.g. local file import),
+    /// content is always treated as inline text and never fetched as a remote URL.
+    pub fn preview_with_options(&self, input: &str, own: bool, inline_only: bool) -> Preview {
         if input.len() > MAX_IMPORT {
             return preview_err("无法识别", code("IMPORT_TOO_LARGE", format!("preview {} bytes", input.len())));
         }
@@ -2032,16 +2038,20 @@ impl Ctl {
         if t.is_empty() {
             return Preview { format: "无法识别".into(), ..Default::default() };
         }
-        let is_https = !t.contains('\n') && starts_with_scheme_ci(t, "https://");
-        let is_http = !t.contains('\n') && starts_with_scheme_ci(t, "http://");
         let (allow_http, cache_epoch) = {
             let g = self.lock();
             (g.settings.allow_http_subscriptions, g.preview_cache_epoch)
         };
-        if is_http && !allow_http {
-            return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
-        }
-        let is_url = is_https || (is_http && allow_http);
+        let (is_http, is_url) = if inline_only {
+            (false, false)
+        } else {
+            let is_https = !t.contains('\n') && starts_with_scheme_ci(t, "https://");
+            let is_http = !t.contains('\n') && starts_with_scheme_ci(t, "http://");
+            if is_http && !allow_http {
+                return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
+            }
+            (is_http, is_https || (is_http && allow_http))
+        };
         // Self sources are added as URLs; pasted content is a third-party import.
         if own && !is_url {
             return preview_err("订阅地址", code("OWN_NEEDS_URL", "self preview is not a url"));
@@ -2099,6 +2109,20 @@ impl Ctl {
         migrate_rules: bool,
         locale: Option<&str>,
     ) -> Result<Preview, UserError> {
+        self.import_with_locale_and_options(input, own, name, migrate_rules, locale, false)
+    }
+
+    /// Same as [`Self::import_with_locale`]; when `inline_only` is true (e.g. local file import),
+    /// content is never fetched as a remote URL or stored with `origin = "url"`.
+    pub fn import_with_locale_and_options(
+        &self,
+        input: &str,
+        own: bool,
+        name: Option<String>,
+        migrate_rules: bool,
+        locale: Option<&str>,
+        inline_only: bool,
+    ) -> Result<Preview, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         if input.len() > MAX_IMPORT {
             return Err(code("IMPORT_TOO_LARGE", format!("import {} bytes", input.len())));
@@ -2107,13 +2131,17 @@ impl Ctl {
         if t.is_empty() {
             return Err(code("EMPTY_INPUT", "empty import"));
         }
-        let is_https = !t.contains('\n') && starts_with_scheme_ci(&t, "https://");
-        let is_http = !t.contains('\n') && starts_with_scheme_ci(&t, "http://");
-        let allow_http = self.lock().settings.allow_http_subscriptions;
-        if is_http && !allow_http {
-            return Err(code("SUB_URL_NOT_HTTPS", "http url"));
-        }
-        let is_url = is_https || (is_http && allow_http);
+        let is_url = if inline_only {
+            false
+        } else {
+            let is_https = !t.contains('\n') && starts_with_scheme_ci(&t, "https://");
+            let is_http = !t.contains('\n') && starts_with_scheme_ci(&t, "http://");
+            let allow_http = self.lock().settings.allow_http_subscriptions;
+            if is_http && !allow_http {
+                return Err(code("SUB_URL_NOT_HTTPS", "http url"));
+            }
+            is_https || (is_http && allow_http)
+        };
         if own && !is_url {
             return Err(code("OWN_NEEDS_URL", "self import is not a url"));
         }
