@@ -6906,6 +6906,45 @@ fn set_traffic_mode_reads_live_state_under_data_ops() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn subscription_input_trims_bom_and_whitespace_at_both_ends() {
+    let d = tmp("subscription-trim");
+    let (mut ctl, _, _) = mk(&d);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    ctl.set_sub_fetcher(Arc::new(move |url, _| {
+        assert_eq!(url.expose(), "https://example.com/list");
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(subscription::Fetched { body: links(), userinfo: None })
+    }));
+
+    let input = "\u{feff}\u{0085} https://example.com/list\u{feff}\u{0085}";
+    let preview = ctl.preview(input, false);
+    assert_eq!(preview.format, "订阅地址");
+    assert!(preview.ok > 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Even an identical URL in the preview cache must be ignored for file content.
+    assert_eq!(ctl.preview_with_options(input, false, true).ok, 0);
+    let err = ctl.import_with_locale_and_options(input, false, None, false, None, true).unwrap_err();
+    assert_eq!(err.code, "NO_USABLE_LINES");
+    assert!(ctl.state().sources.is_empty());
+
+    let imported = ctl.import(input, false, None).unwrap();
+    assert_eq!(imported.ok, preview.ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let source = &ctl.state().sources[0];
+    assert_eq!(source.origin, "url");
+    ctl.set_source(&source.id, &json!({ "url": input })).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let http = "\u{feff}http://example.com/list\u{feff}";
+    assert_eq!(ctl.preview(http, false).error_code.as_deref(), Some("SUB_URL_NOT_HTTPS"));
+    assert_eq!(ctl.import(http, false, None).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+    assert_eq!(ctl.import("\u{feff}\u{0085}", false, None).unwrap_err().code, "EMPTY_INPUT");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Regression: local file content (`inline_only = true`) must never be fetched as a remote URL
 /// or stored with `origin = "url"`, even when wrapped in Unicode whitespace such as U+0085
 /// (NEXT LINE) or U+FEFF (BOM), while valid local files and normal pasted/typed URLs keep working.

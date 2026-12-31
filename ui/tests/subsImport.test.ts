@@ -7,7 +7,9 @@ import {
   fileDragDepth,
   importPreviewKey,
   isMockRemoteUrl,
+  isSingleHttpUrl,
   parseClashRulesPreview,
+  reduceImportInput,
   resolveImportPreview,
   suggestedNameFromFile,
   trimImportInput,
@@ -79,6 +81,57 @@ test('edits, clearing the field and invalid selections supersede pending file re
   assert.equal(reader.pending, false);
 });
 
+const url = 'https://example.com/list';
+const emptyInput = { text: '', fileName: null, inlineOnly: false };
+
+function loadLocalFile() {
+  const decoded = decodeImportFileBytes(new TextEncoder().encode('# comment\n' + url));
+  assert.equal(decoded.ok, true);
+  return reduceImportInput(emptyInput, { type: 'file', fileName: 'plans.txt', text: decoded.text });
+}
+
+test('editing a file down to a URL keeps preview and import inline-only after the chip disappears', () => {
+  const file = loadLocalFile();
+  assert.equal(file.fileName, 'plans.txt');
+  assert.equal(file.inlineOnly, true);
+  const edited = reduceImportInput(file, { type: 'edit', text: url });
+  assert.deepEqual(edited, { text: url, fileName: null, inlineOnly: true });
+  const wrapped = reduceImportInput(edited, { type: 'edit', text: '\u0085' + url + '\uFEFF' });
+  for (const { text, inlineOnly } of [edited, wrapped]) {
+    assert.ok(inlineOnly && isSingleHttpUrl(text));
+    assert.notEqual(importPreviewKey(text, false, inlineOnly), importPreviewKey(url, false));
+    assert.equal(isMockRemoteUrl(text, inlineOnly), false);
+  }
+  const revised = reduceImportInput(wrapped, { type: 'edit', text: '# another comment\n' + url });
+  assert.equal(revised.inlineOnly, true);
+  assert.equal(isSingleHttpUrl(revised.text), false);
+});
+
+test('clearing the chip or emptying the textarea lets a fresh typed or pasted URL work', () => {
+  const file = loadLocalFile();
+  const edited = reduceImportInput(file, { type: 'edit', text: url });
+  for (const cleared of [
+    reduceImportInput(file, { type: 'replace', text: '' }),
+    reduceImportInput(edited, { type: 'edit', text: '' }),
+    reduceImportInput(edited, { type: 'edit', text: ' \uFEFF\u0085\n' }),
+  ]) {
+    assert.equal(cleared.inlineOnly, false);
+    assert.equal(cleared.fileName, null);
+    const typed = reduceImportInput(cleared, { type: 'edit', text: 'h' });
+    for (const previous of [typed, cleared]) {
+      const fresh = reduceImportInput(previous, { type: 'edit', text: url });
+      assert.equal(isMockRemoteUrl(fresh.text, fresh.inlineOnly), true);
+      assert.equal(importPreviewKey(fresh.text, false, fresh.inlineOnly), importPreviewKey(url, false));
+    }
+  }
+});
+
+test('choosing a sample replaces file content and resets inline-only mode', () => {
+  const edited = reduceImportInput(loadLocalFile(), { type: 'edit', text: url });
+  const sample = reduceImportInput(edited, { type: 'replace', text: url });
+  assert.deepEqual(sample, { text: url, fileName: null, inlineOnly: false });
+});
+
 test('a URL-only local file cannot start a remote preview', () => {
   const cases = [
     '\uFEFF  https://example.com/sub\r\n',
@@ -97,7 +150,7 @@ test('a URL-only local file cannot start a remote preview', () => {
   // Every character stripped by Rust str::trim() (Unicode White_Space) plus JS BOM (U+FEFF)
   // must be rejected when placed before a remote URL in a local file.
   const edgeChars: string[] = ['\uFEFF'];
-  for (let cp = 0; cp <= 0xFFFF; cp++) {
+  for (let cp = 0; cp <= 0x10FFFF; cp++) {
     if (cp >= 0xD800 && cp <= 0xDFFF) continue;
     const ch = String.fromCodePoint(cp);
     if (/^\p{White_Space}$/u.test(ch)) edgeChars.push(ch);

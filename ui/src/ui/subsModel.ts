@@ -19,6 +19,24 @@ export function trimImportInput(input: string): string {
   return input.replace(IMPORT_EDGE_WS, '');
 }
 
+interface ImportInput {
+  text: string;
+  fileName: string | null;
+  inlineOnly: boolean;
+}
+
+type ImportInputAction =
+  | { type: 'file'; fileName: string; text: string }
+  | { type: 'edit' | 'replace'; text: string };
+
+/** Editing dismisses the filename chip. File content stays local until cleared or replaced. */
+export function reduceImportInput(state: ImportInput, action: ImportInputAction): ImportInput {
+  const { text } = action;
+  if (action.type === 'file') return { text, fileName: action.fileName, inlineOnly: true };
+  const inlineOnly = action.type === 'edit' && state.inlineOnly && trimImportInput(text) !== '';
+  return { text, fileName: null, inlineOnly };
+}
+
 /** True when trimmed input is a single http(s) URL that the backend treats as remote. */
 export function isSingleHttpUrl(input: string): boolean {
   return /^https?:\/\/[^\n]*$/i.test(trimImportInput(input));

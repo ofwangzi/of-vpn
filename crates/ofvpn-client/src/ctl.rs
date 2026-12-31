@@ -929,6 +929,12 @@ fn starts_with_scheme_ci(s: &str, prefix: &str) -> bool {
     s.as_bytes().get(..prefix.len()).is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// Match the UI's trimImportInput for URL detection and empty input. Inline bodies
+/// retain their BOM when parsed and stored, as they did before URL normalization.
+fn trim_import_input(input: &str) -> &str {
+    input.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 /// Classifies pasted / clipboard text without retaining it.
 fn classify(text: &str) -> Option<ClipOffer> {
     let t = text.trim();
@@ -2034,7 +2040,7 @@ impl Ctl {
         if input.len() > MAX_IMPORT {
             return preview_err("无法识别", code("IMPORT_TOO_LARGE", format!("preview {} bytes", input.len())));
         }
-        let t = input.trim();
+        let t = trim_import_input(input);
         if t.is_empty() {
             return Preview { format: "无法识别".into(), ..Default::default() };
         }
@@ -2069,7 +2075,7 @@ impl Ctl {
                 Err(e) => return preview_err("订阅地址", e),
             }
         } else {
-            t.to_string()
+            input.trim().to_string()
         };
         match subscription::parse_any(&body) {
             Ok((f, r)) => {
@@ -2127,7 +2133,7 @@ impl Ctl {
         if input.len() > MAX_IMPORT {
             return Err(code("IMPORT_TOO_LARGE", format!("import {} bytes", input.len())));
         }
-        let t = input.trim().to_string();
+        let t = trim_import_input(input).to_string();
         if t.is_empty() {
             return Err(code("EMPTY_INPUT", "empty import"));
         }
@@ -2167,7 +2173,7 @@ impl Ctl {
             };
             (f.body, f.userinfo)
         } else {
-            (t.clone(), None)
+            (input.trim().to_string(), None)
         };
         let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
@@ -2754,7 +2760,7 @@ impl Ctl {
     /// existing URL, body and node list are untouched — the user keeps a working subscription.
     fn replace_source_content(&self, id: &str, input: &str, is_url: bool) -> Result<Preview, UserError> {
         let own = id == OWN || self.lock().settings.source(id).is_some_and(|m| m.is_own());
-        let t = input.trim().to_string();
+        let t = if is_url { trim_import_input(input) } else { input.trim() }.to_string();
         if t.is_empty() {
             return Err(code("EMPTY_INPUT", "edit source"));
         }

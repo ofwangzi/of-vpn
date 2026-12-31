@@ -3,7 +3,7 @@ import Stepper, { Step } from '../components/rb/Stepper/Stepper';
 import { downCopy, userMsg } from '../copy';
 import { demo, type Preview, type UiStyle } from '../backend';
 import { trBackendText, trErrorCode, trPreviewFormat, trSkippedLabel } from '../i18n';
-import { formatSkippedBreakdown } from '../ui/subsModel';
+import { formatSkippedBreakdown, trimImportInput } from '../ui/subsModel';
 import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
 import { SegmentedControl } from '../ui/kit';
@@ -64,8 +64,9 @@ export default function Onboarding() {
   const initStep = Number.isInteger(rawStep) ? Math.min(3, Math.max(1, rawStep)) : 1;
   const [step, setStep] = useState(initStep);
   const [input, setInput] = useState(demo ? 'https://sub.example.invalid/s/demo-sub' : '');
+  const text = trimImportInput(input);
   const allowHttpSubs = raw?.settings.allowHttpSubscriptions === true;
-  const isUrl = (allowHttpSubs ? /^https?:\/\/\S+$/i : /^https:\/\/\S+$/i).test(input.trim());
+  const isUrl = (allowHttpSubs ? /^https?:\/\/\S+$/i : /^https:\/\/\S+$/i).test(text);
   const [own, setOwn] = useState(false);
   const asOwn = own && isUrl;
   const [pv, setPv] = useState<Preview | null>(null);
@@ -81,7 +82,6 @@ export default function Onboarding() {
 
   useEffect(() => {
     if (step !== 1) return;
-    const text = input.trim();
     const key = `${text}|${asOwn}`;
     if (!text) { recognized.current = ''; setPv(null); setErr(null); setPreviewBusy(false); return; }
     if (recognized.current === key) { setPreviewBusy(false); return; }
@@ -97,11 +97,10 @@ export default function Onboarding() {
         .finally(() => { if (!dead && previewSeqRef.current === seq) setPreviewBusy(false); });
     }, 350);
     return () => { dead = true; clearTimeout(h); setPreviewBusy(false); };
-  }, [step, input, asOwn, previewImport]);
+  }, [step, text, asOwn, previewImport]);
 
   useEffect(() => {
     if (step !== 3 || res) return;
-    const text = input.trim();
     const importKey = `${text}|${asOwn}|${nonce}`;
     if (!text || inFlightImportKeyRef.current === importKey) return;
     inFlightImportKeyRef.current = importKey;
@@ -121,8 +120,8 @@ export default function Onboarding() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, nonce]);
 
-  const masked = (() => { try { const u = new URL(input.trim()); return `${u.protocol}//${u.host}/••••••••`; } catch { return input.trim() ? tr('onboard.pastedContent') : ''; } })();
-  const nextDisabled = (step === 1 && (!input.trim() || previewBusy || !!err || !pv || pv.ok === 0)) || (step === 3 && (importBusy || !res));
+  const masked = (() => { try { const u = new URL(text); return `${u.protocol}//${u.host}/••••••••`; } catch { return text ? tr('onboard.pastedContent') : ''; } })();
+  const nextDisabled = (step === 1 && (!text || previewBusy || !!err || !pv || pv.ok === 0)) || (step === 3 && (importBusy || !res));
 
   return (
     <WinFrame>
