@@ -515,6 +515,22 @@ pub(super) fn prepare_exit(ctl: &Ctl) {
     clear_nrpt_block_locked(ctl);
 }
 
+fn enforced_in_tunnel(g: &Inner) -> bool {
+    let cfg = &g.settings.ai_guard;
+    !g.protection_lost
+        && !g.proxy_drift
+        && (g.ai_guard.enforces_fail_closed(cfg)
+            || (g.ai_guard.state == AiGuardState::Protected
+                && cfg.pinned_node_id.as_deref().is_some_and(|id| g.ai_guard.matches_protected(cfg, id))))
+}
+
+fn request_monitor_check(ctl: &Ctl, g: &mut Inner) {
+    // Recovery need not change the generation. Make the request visible to wait_timeout_while
+    // even when the monitor is still finishing its previous check.
+    g.ai_guard_kick = true;
+    ctl.ai_guard_wake.notify_all();
+}
+
 /// 当退出流程异常中止且应用继续运行时调用：清除退出态标记，并按当前连接状态立即恢复 fail-closed 保护。
 pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
     enum PostRestoreAction {
@@ -556,16 +572,9 @@ pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
                         },
                     )
                 } else {
-                    let enforced_in_tunnel = !g.protection_lost
-                        && (g.ai_guard.enforces_fail_closed(&cfg)
-                            || (g.ai_guard.state == AiGuardState::Protected
-                                && cfg
-                                    .pinned_node_id
-                                    .as_deref()
-                                    .is_some_and(|id| g.ai_guard.matches_protected(&cfg, id))));
-                    if enforced_in_tunnel {
+                    if enforced_in_tunnel(&g) {
                         // 隧道与 sing-box AI 防泄露规则均确认生效：不下发 NRPT 干扰放行，唤醒巡检立即复核。
-                        ctl.ai_guard_wake.notify_all();
+                        request_monitor_check(ctl, &mut g);
                         (None, PostRestoreAction::None)
                     } else {
                         // 断网保护失效或运行中内核缺少/偏离已核验的 AI 防泄露路由：
@@ -582,7 +591,6 @@ pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
                         if target_state == AiGuardState::Checking {
                             g.ai_guard.reason = None;
                         }
-                        ctl.ai_guard_wake.notify_all();
                         let post = if matches!(g.conn.as_str(), "on" | "down") {
                             PostRestoreAction::ConnectedReloadFailClosed { epoch, clash, target_state }
                         } else {
@@ -663,14 +671,30 @@ pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
         }
         PostRestoreAction::ConnectedReloadFailClosed { epoch, clash, target_state } => {
             let _op = ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-            close_ai_connections(ctl, &clash, &[]);
             {
+                let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
                 let mut g = ctl.lock();
-                if g.gen != epoch || !matches!(g.conn.as_str(), "on" | "down") || !g.settings.ai_guard.enabled {
+                if g.ai_guard.exiting || !g.settings.ai_guard.enabled || !matches!(g.conn.as_str(), "on" | "down") {
+                    return;
+                }
+                if g.gen != epoch {
+                    // A monitor reload can replace the core without clearing the fallback
+                    // armed above. Only release it for a confirmed, fully covered tunnel.
+                    if g.conn == "on"
+                        && g.clash.is_some()
+                        && g.conflict.is_none()
+                        && g.ai_guard.corp_vpn_conflict.is_none()
+                        && enforced_in_tunnel(&g)
+                    {
+                        request_monitor_check(ctl, &mut g);
+                        drop(g);
+                        clear_nrpt_block_locked(ctl);
+                    }
                     return;
                 }
                 g.ai_guard.state = target_state;
             }
+            close_ai_connections(ctl, &clash, &[]);
             ctl.emit();
             if let Err(err) = ctl.start_or_defer_core_with_ai_guard(epoch, Reload::Now, true, Some(target_state)) {
                 if !ctl.aborted(epoch) {
@@ -1866,7 +1890,7 @@ mod tests {
     use ofvpn_core::clash::{Connection, Metadata};
     use ofvpn_core::ipc::{CoreStatus, Response};
     use ofvpn_core::netguard::{AdapterInfo, NetworkSnapshot, RouteEntry};
-    use ofvpn_core::secrets::FileStore;
+    use ofvpn_core::secrets::{FileStore, Secret};
     use serde_json::{json, Value};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4694,6 +4718,127 @@ mod tests {
         assert!(ctl_after_update.ai_guard_config().enabled);
         assert!(backend_after_update.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com"));
         assert!(backend_after_update.nrpt_state.lock().unwrap().wfp_armed);
+    }
+
+    fn recovery_client() -> Arc<ClashClient> {
+        Arc::new(ClashClient::new("127.0.0.1:9090", Secret::new("placeholder")).unwrap())
+    }
+
+    #[test]
+    fn failed_exit_wakes_the_monitor_without_a_generation_change() {
+        let dir = tmp_dir("recovery-wake");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.set_ai_guard_probe(|_| AiGuardProbeResult {
+            reachable: true,
+            latency_ms: Some(20),
+            egress_ipv4: Some("192.0.2.1".into()),
+            ai_resolved_ips: vec![],
+        });
+        let cfg = AiGuardConfig { enabled: true, pinned_node_id: Some(TAG_ISP.into()), ..Default::default() };
+        let clash = recovery_client();
+        let epoch = {
+            let mut g = ctl.lock();
+            g.settings.isp.enabled = true;
+            g.settings.ai_guard = cfg.clone();
+            g.conn = "on".into();
+            g.clash = Some(clash.clone());
+            g.ai_guard.state = AiGuardState::Protected;
+            g.ai_guard.applied_routing = build_routing(&cfg, g.ai_guard.state, &[], true);
+            g.gen
+        };
+        ctl.ai_guard_prepare_exit();
+        ctl.ai_guard_restore_after_failed_exit();
+        assert!(ctl.lock().ai_guard_kick, "the monitor's wait predicate must let it run immediately");
+        // Even a monitor entering its wait just after notify_all must run before POLL.
+        let worker = ctl.clone();
+        let monitor = std::thread::spawn(move || run_monitor(&worker, epoch, clash, false));
+        wait_for("the monitor to verify the pinned exit", || ctl.ai_guard_config().pinned_egress_ip.is_some());
+        {
+            let mut g = ctl.lock();
+            assert_eq!(g.gen, epoch);
+            assert!(!g.ai_guard_kick);
+            g.gen += 1;
+            ctl.ai_guard_wake.notify_all();
+        }
+        monitor.join().unwrap();
+        assert!(!backend.nrpt_state.lock().unwrap().wfp_armed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_exit_rechecks_replacement_tunnel_before_removing_fallback() {
+        for case in [
+            "protected",
+            "blocking",
+            "lost",
+            "proxy drift",
+            "wrong pin",
+            "missing",
+            "partial",
+            "no controller",
+            "conflict",
+            "corp conflict",
+            "down",
+            "disconnected",
+        ] {
+            let dir = tmp_dir("recovery-reload");
+            let (ctl, _, backend) = make_ctl(&dir);
+            let cfg = AiGuardConfig { enabled: true, pinned_node_id: Some("sample".into()), ..Default::default() };
+            {
+                let mut g = ctl.lock();
+                g.settings.ai_guard = cfg.clone();
+                g.conn = "on".into();
+                g.clash = Some(recovery_client());
+            }
+            ctl.ai_guard_prepare_exit();
+            let op = ctl.connection_ops.lock().unwrap();
+            let worker = ctl.clone();
+            let recovery = std::thread::spawn(move || worker.ai_guard_restore_after_failed_exit());
+            wait_for("fallback before waiting for the core reload", || backend.nrpt_state.lock().unwrap().wfp_armed);
+
+            // An in-flight monitor reload publishes a new generation without clearing NRPT.
+            {
+                let mut g = ctl.lock();
+                g.gen += 1;
+                g.clash = Some(recovery_client());
+                g.ai_guard.state = if matches!(case, "blocking" | "partial") {
+                    AiGuardState::Checking
+                } else {
+                    AiGuardState::Protected
+                };
+                g.ai_guard.applied_routing = build_routing(&cfg, g.ai_guard.state, &["sample".into()], false);
+                match case {
+                    "lost" => g.protection_lost = true,
+                    "proxy drift" => g.proxy_drift = true,
+                    "wrong pin" => g.settings.ai_guard.pinned_node_id = Some("other".into()),
+                    "missing" => g.ai_guard.applied_routing = None,
+                    "partial" => g.ai_guard.applied_routing.as_mut().unwrap().protected_domains.clear(),
+                    "no controller" => g.clash = None,
+                    "conflict" => {
+                        let report = ofvpn_core::netguard::analyze_network(&clash_tun_snapshot(), "ofVPN", None, true);
+                        g.conflict = Some(report.conflict.unwrap());
+                    }
+                    "corp conflict" => g.ai_guard.corp_vpn_conflict = Some("overlap".into()),
+                    "down" => g.conn = "down".into(),
+                    "disconnected" => {
+                        g.conn = "off".into();
+                        g.clash = None;
+                    }
+                    _ => {}
+                }
+            }
+            backend.live_conns.lock().unwrap().push(conn_row("new session", &protected_domains(&cfg)[0], ""));
+            drop(op);
+            wait_for("recovery to release the operation lock", || recovery.is_finished());
+            recovery.join().unwrap();
+            let enforced = matches!(case, "protected" | "blocking");
+            assert!(backend.closed_conn_ids.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(ctl.lock().ai_guard_kick, enforced, "{case}");
+            let st = backend.nrpt_state.lock().unwrap();
+            assert_eq!(st.wfp_armed, !enforced, "{case}");
+            assert_eq!(st.keys.is_empty(), enforced, "{case}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
