@@ -11,8 +11,45 @@ export const ALLOWED_IMPORT_EXTENSIONS = ['.yaml', '.yml', '.txt'] as const;
 
 export type ImportFileErrorCode = 'unsupported_ext' | 'too_large' | 'empty' | 'not_text' | 'url';
 
-export function importPreviewKey(input: string, asOwn: boolean): string {
-  return `${asOwn ? '1' : '0'}:${input.trim()}`;
+// Union of Rust `str::trim()` (Unicode White_Space, including U+0085 NEXT LINE)
+// and JS `String.prototype.trim()` (which additionally strips U+FEFF BOM).
+const IMPORT_EDGE_WS = /^[\p{White_Space}\uFEFF]+|[\p{White_Space}\uFEFF]+$/gu;
+
+export function trimImportInput(input: string): string {
+  return input.replace(IMPORT_EDGE_WS, '');
+}
+
+interface ImportInput {
+  text: string;
+  fileName: string | null;
+  inlineOnly: boolean;
+}
+
+type ImportInputAction =
+  | { type: 'file'; fileName: string; text: string }
+  | { type: 'edit' | 'replace'; text: string };
+
+/** Editing dismisses the filename chip. File content stays local until cleared or replaced. */
+export function reduceImportInput(state: ImportInput, action: ImportInputAction): ImportInput {
+  const { text } = action;
+  if (action.type === 'file') return { text, fileName: action.fileName, inlineOnly: true };
+  const inlineOnly = action.type === 'edit' && state.inlineOnly && trimImportInput(text) !== '';
+  return { text, fileName: null, inlineOnly };
+}
+
+/** True when trimmed input is a single http(s) URL that the backend treats as remote. */
+export function isSingleHttpUrl(input: string): boolean {
+  return /^https?:\/\/[^\n]*$/i.test(trimImportInput(input));
+}
+
+/** True when mock preview/import should treat input as a remote http(s) URL. */
+export function isMockRemoteUrl(input: string, inlineOnly = false): boolean {
+  if (inlineOnly) return false;
+  return /^https?:\/\/[^\p{White_Space}\uFEFF]+$/iu.test(trimImportInput(input));
+}
+
+export function importPreviewKey(input: string, asOwn: boolean, inlineOnly = false): string {
+  return `${asOwn ? '1' : '0'}:${inlineOnly ? '1' : '0'}:${trimImportInput(input)}`;
 }
 
 /**
@@ -25,10 +62,11 @@ export function resolveImportPreview(
   asOwn: boolean,
   cached: CachedPreview | null,
   empty: Preview,
+  inlineOnly = false,
 ): { pv: Preview; checking: boolean } {
-  const trimmed = input.trim();
+  const trimmed = trimImportInput(input);
   if (!trimmed) return { pv: empty, checking: false };
-  const key = importPreviewKey(trimmed, asOwn);
+  const key = importPreviewKey(trimmed, asOwn, inlineOnly);
   if (cached && cached.key === key) {
     return { pv: cached.pv, checking: false };
   }
@@ -63,11 +101,11 @@ export function decodeImportFileBytes(bytes: Uint8Array): { ok: true; text: stri
   } catch {
     return { ok: false, code: 'not_text' };
   }
-  const trimmed = text.trim();
+  const trimmed = trimImportInput(text);
   if (!trimmed) return { ok: false, code: 'empty' };
   // Preview treats a single URL as a request to fetch a remote subscription.
-  // A local file must stay local, even when it has a BOM or trailing newline.
-  if (/^https?:\/\/[^\n]*$/i.test(trimmed)) return { ok: false, code: 'url' };
+  // A local file must stay local, even when surrounded by Unicode whitespace (e.g. U+0085) or a BOM.
+  if (isSingleHttpUrl(trimmed)) return { ok: false, code: 'url' };
   return { ok: true, text };
 }
 

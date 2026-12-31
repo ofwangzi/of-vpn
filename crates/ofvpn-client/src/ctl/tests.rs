@@ -6820,3 +6820,305 @@ fn https_to_http_downgrade_redirect_returns_dedicated_error_regardless_of_toggle
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Regression: a tray 国内直连 / 全局 toggle must read live `routing` under `data_ops` so any
+/// concurrent routing change (subscription import/refresh, rules edit, backup restore) between
+/// the tray decision and the write is never overwritten.
+#[test]
+fn set_cn_direct_preserves_concurrent_routing_updates_under_data_ops() {
+    let d = tmp("tray-cn-direct-race");
+    let (ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://demo-pass@198.51.100.11:443#LineOne", false, None).unwrap();
+    assert!(ctl.lock().settings.routing.cn_direct);
+
+    // Hold `data_ops` to simulate an in-flight routing update (e.g. rules edit / sub import)
+    // racing with a tray click that was decided while `routing` had no rules or groups.
+    let held = ctl.data_ops.lock().unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (me, flag) = (ctl.clone(), done.clone());
+    let tray_thread = std::thread::spawn(move || {
+        let res = me.set_cn_direct(false);
+        flag.store(true, Ordering::SeqCst);
+        res
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!done.load(Ordering::SeqCst), "set_cn_direct must wait on data_ops");
+
+    // Simulate newer rules, policy group, and rule set arriving before the tray write executes.
+    {
+        let mut g = ctl.lock();
+        g.settings.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+            id: "g-stream".into(),
+            source_subscription: None,
+            name: "Streaming".into(),
+            kind: ofvpn_core::rules::GroupKind::Auto,
+            members: vec!["LineOne".into()],
+            manual_member: None,
+            fail_closed: false,
+        });
+        g.settings.routing.rules.push(ofvpn_core::rules::UserRule {
+            id: "r-example".into(),
+            kind: ofvpn_core::rules::RuleKind::DomainSuffix,
+            value: "example.com".into(),
+            action: ofvpn_core::rules::RuleAction::Proxy,
+            group: Some("g-stream".into()),
+            enabled: true,
+            note: "added concurrently".into(),
+        });
+        g.settings.routing.rule_sets.push(ofvpn_core::rules::CuratedRuleSet {
+            id: "netflix".into(),
+            enabled: true,
+            action: ofvpn_core::rules::RuleAction::Proxy,
+            group: Some("g-stream".into()),
+        });
+    }
+    drop(held);
+    tray_thread.join().unwrap().unwrap();
+
+    // Verify in-memory state preserved all concurrent routing additions and flipped only cnDirect.
+    let st = ctl.state();
+    assert_eq!(st.settings["routing"]["cnDirect"], json!(false));
+    assert_eq!(st.settings["routing"]["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(st.settings["routing"]["rules"][0]["id"], json!("r-example"));
+    assert_eq!(st.settings["routing"]["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(st.settings["routing"]["groups"][0]["id"], json!("g-stream"));
+    assert_eq!(st.settings["routing"]["ruleSets"].as_array().unwrap().len(), 1);
+    assert_eq!(st.settings["routing"]["ruleSets"][0]["id"], json!("netflix"));
+
+    // Verify persisted settings.json matches.
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(d.join("cfg/settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["routing"]["cnDirect"], json!(false));
+    assert_eq!(on_disk["routing"]["rules"][0]["id"], json!("r-example"));
+    assert_eq!(on_disk["routing"]["groups"][0]["id"], json!("g-stream"));
+    assert_eq!(on_disk["routing"]["ruleSets"][0]["id"], json!("netflix"));
+
+    // Already in requested state -> no-op (no state emit, newer rules/groups stay untouched).
+    let emits_before = sink.states.load(Ordering::SeqCst);
+    ctl.set_cn_direct(false).unwrap();
+    assert_eq!(sink.states.load(Ordering::SeqCst), emits_before, "redundant set_cn_direct must be a no-op");
+
+    // While connected, flipping cnDirect triggers reload/reapply just like set_settings.
+    ctl.lock().conn = "on".into();
+    ctl.set_cn_direct(true).unwrap();
+    wait_for("reapply after set_cn_direct", || !ctl.lock().reapply_worker);
+    assert_eq!(svc.started.lock().unwrap().len(), 1);
+    assert_eq!(ctl.state().settings["routing"]["cnDirect"], json!(true));
+    assert_eq!(ctl.state().settings["routing"]["rules"][0]["id"], json!("r-example"));
+    assert_eq!(ctl.state().settings["routing"]["groups"][0]["id"], json!("g-stream"));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Regression: tray traffic mode switch reads live `traffic` under `data_ops`, respecting
+/// concurrent `allowLan` changes, preserving other `traffic` fields, keeping no-op behavior,
+/// and propagating validation failures.
+#[test]
+fn set_traffic_mode_reads_live_state_under_data_ops() {
+    let d = tmp("tray-traffic-mode-race");
+    let (ctl, sink, _) = mk(&d);
+    ctl.set_settings(&json!({ "traffic": { "mode": "both", "allowLan": false } })).unwrap();
+
+    // Hold `data_ops` while a tray click requests TUN mode; concurrently enable `allowLan`.
+    let held = ctl.data_ops.lock().unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (me, flag) = (ctl.clone(), done.clone());
+    let tray_thread = std::thread::spawn(move || {
+        let res = me.set_traffic_mode("tun");
+        flag.store(true, Ordering::SeqCst);
+        res
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!done.load(Ordering::SeqCst), "set_traffic_mode must wait on data_ops");
+
+    {
+        let mut g = ctl.lock();
+        g.settings.traffic.allow_lan = true;
+        g.settings.traffic.ipv6 = false;
+        g.settings.traffic.proxy_port = 17999;
+    }
+    let emits_before = sink.states.load(Ordering::SeqCst);
+    drop(held);
+    tray_thread.join().unwrap().unwrap();
+
+    // Live `allowLan` became true, so TUN switch must be a no-op without failing or clobbering fields.
+    assert_eq!(sink.states.load(Ordering::SeqCst), emits_before);
+    let traffic = &ctl.state().settings["traffic"];
+    assert_eq!(traffic["mode"], json!("both"));
+    assert_eq!(traffic["allowLan"], json!(true));
+    assert_eq!(traffic["ipv6"], json!(false));
+    assert_eq!(traffic["proxyPort"], json!(17999));
+
+    // Disable `allowLan` and switch to TUN: succeeds and preserves concurrent traffic fields.
+    ctl.set_settings(&json!({ "traffic": { "allowLan": false } })).unwrap();
+    ctl.set_traffic_mode("tun").unwrap();
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(d.join("cfg/settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["traffic"]["mode"], json!("tun"));
+    assert_eq!(on_disk["traffic"]["ipv6"], json!(false));
+    assert_eq!(on_disk["traffic"]["proxyPort"], json!(17999));
+
+    // Redundant and unknown mode values are no-ops.
+    let emits_before = sink.states.load(Ordering::SeqCst);
+    ctl.set_traffic_mode("tun").unwrap();
+    ctl.set_traffic_mode("bogus").unwrap();
+    assert_eq!(sink.states.load(Ordering::SeqCst), emits_before);
+
+    // Validation failures still surface as UserError (for the tray error toast).
+    ctl.set_settings(&json!({
+        "traffic": {
+            "mode": "proxy",
+            "splitTunnel": {
+                "interface": "CorpVPN",
+                "cidrs": ["10.0.0.0/16"],
+                "dnsServer": "10.0.0.53",
+                "dnsSuffixes": ["corp.example.com"]
+            }
+        },
+        "dns": { "hijack": false }
+    }))
+    .unwrap();
+    let err = ctl.set_traffic_mode("tun").unwrap_err();
+    assert_eq!(err.code, "SPLIT_TUNNEL_NEEDS_DNS");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn subscription_input_trims_bom_and_whitespace_at_both_ends() {
+    let d = tmp("subscription-trim");
+    let (mut ctl, _, _) = mk(&d);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    ctl.set_sub_fetcher(Arc::new(move |url, _| {
+        assert_eq!(url.expose(), "https://example.com/list");
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(subscription::Fetched { body: links(), userinfo: None })
+    }));
+
+    let input = "\u{feff}\u{0085} https://example.com/list\u{feff}\u{0085}";
+    let preview = ctl.preview(input, false);
+    assert_eq!(preview.format, "订阅地址");
+    assert!(preview.ok > 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Even an identical URL in the preview cache must be ignored for file content.
+    assert_eq!(ctl.preview_with_options(input, false, true).ok, 0);
+    let err = ctl.import_with_locale_and_options(input, false, None, false, None, true).unwrap_err();
+    assert_eq!(err.code, "NO_USABLE_LINES");
+    assert!(ctl.state().sources.is_empty());
+
+    let imported = ctl.import(input, false, None).unwrap();
+    assert_eq!(imported.ok, preview.ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let source = &ctl.state().sources[0];
+    assert_eq!(source.origin, "url");
+    ctl.set_source(&source.id, &json!({ "url": input })).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ctl.state().sources[0].masked, source.masked, "the same URL must keep its mask after editing");
+    assert!(ctl.secrets.small.get(&key_url(&source.id)).unwrap().unwrap().expose() == trim_import_input(input));
+
+    let http = "\u{feff}http://example.com/list\u{feff}";
+    assert_eq!(ctl.preview(http, false).error_code.as_deref(), Some("SUB_URL_NOT_HTTPS"));
+    assert_eq!(ctl.import(http, false, None).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+    assert_eq!(ctl.import("\u{feff}\u{0085}", false, None).unwrap_err().code, "EMPTY_INPUT");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn inline_source_edits_preserve_bom_and_ignore_cached_urls() {
+    let dir = tmp("inline-edits");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.set_sub_fetcher(Arc::new(|_, _| Ok(subscription::Fetched { body: links(), userinfo: None })));
+    let url = "\u{0085}\u{feff}https://example.com/subscription\u{feff} ";
+    let preview = ctl.preview(url, false);
+    assert!(preview.ok > 0);
+    ctl.set_sub_fetcher(Arc::new(|_, _| panic!("inline edits must never fetch or evict the remote preview")));
+
+    ctl.import_with_locale_and_options(YAML(), false, None, false, None, true).unwrap();
+    let settings = ctl.lock().settings.clone();
+    let id = &settings.sources[0].id;
+    for (body, expected) in [(url, "NO_USABLE_LINES"), ("\u{feff}\u{0085} ", "EMPTY_INPUT")] {
+        let err = ctl.set_source(id, &json!({ "body": body, "enabled": false })).unwrap_err();
+        assert_eq!(err.code, expected);
+        assert!(ctl.lock().settings == settings);
+        assert!(ctl.secrets.big.get(&key_body(id)).unwrap().unwrap().expose() == YAML().trim());
+    }
+
+    let yaml = format!("\u{0085}\u{feff}{}", clash_groups::CLASH);
+    ctl.set_source(id, &json!({ "body": yaml })).unwrap();
+    assert_eq!(ctl.state().sources[0].origin, "inline");
+    assert!(ctl.secrets.small.get(&key_url(id)).unwrap().is_none());
+    assert!(ctl.secrets.big.get(&key_body(id)).unwrap().unwrap().expose() == yaml.trim());
+    assert_eq!(ctl.import(url, false, None).unwrap().ok, preview.ok);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Regression: local file content (`inline_only = true`) must never be fetched as a remote URL
+/// or stored with `origin = "url"`, even when wrapped in Unicode whitespace such as U+0085
+/// (NEXT LINE) or U+FEFF (BOM), while valid local files and normal pasted/typed URLs keep working.
+#[test]
+fn inline_only_import_never_fetches_urls_even_with_unicode_whitespace() {
+    let d = tmp("inline-only-no-url-fetch");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.set_sub_fetcher(Arc::new(|_, _| panic!("inline_only must never fetch remote URLs")));
+
+    let url_inputs = [
+        "https://example.com/sub",
+        "\u{0085}https://example.com/sub",
+        "\u{feff}\u{0085}https://example.com/sub",
+        " \u{0085} https://example.com/sub\u{0085}",
+        "http://example.com/sub",
+        "\u{0085}http://example.com/sub",
+    ];
+
+    for allow_http in [false, true] {
+        ctl.set_settings(&json!({ "allowHttpSubscriptions": allow_http })).unwrap();
+        for input in url_inputs {
+            let pv = ctl.preview_with_options(input, false, true);
+            assert_eq!(pv.ok, 0, "inline_only preview must not fetch {input:?}");
+            assert_ne!(pv.format, "订阅地址", "inline_only must not classify {input:?} as a remote URL");
+            assert!(ctl.lock().preview_cache.is_none());
+
+            let own_pv = ctl.preview_with_options(input, true, true);
+            assert_eq!(own_pv.error_code.as_deref(), Some("OWN_NEEDS_URL"));
+
+            let imp_err =
+                ctl.import_with_locale_and_options(input, false, Some("Local".into()), false, None, true).unwrap_err();
+            assert_eq!(imp_err.code, "NO_USABLE_LINES");
+            assert!(ctl.state().sources.is_empty());
+
+            let own_err =
+                ctl.import_with_locale_and_options(input, true, Some("Self".into()), false, None, true).unwrap_err();
+            assert_eq!(own_err.code, "OWN_NEEDS_URL");
+        }
+    }
+
+    // Valid local file content prefixed with U+0085 / U+FEFF still previews and imports inline.
+    let local_yaml = "\u{0085}proxies:\n  - { name: LocalLine, type: trojan, server: 192.0.2.1, port: 443, password: demo-password }\n";
+    let local_pv = ctl.preview_with_options(local_yaml, false, true);
+    assert_eq!(local_pv.format, "Clash YAML");
+    assert_eq!(local_pv.ok, 1);
+    let local_imp =
+        ctl.import_with_locale_and_options(local_yaml, false, Some("LocalFile".into()), false, None, true).unwrap();
+    assert_eq!(local_imp.ok, 1);
+    let local_src = ctl.state().sources.iter().find(|s| s.name == "LocalFile").unwrap().clone();
+    assert_eq!(local_src.origin, "inline");
+    assert!(ctl.secrets.small.get(&key_url(&local_src.id)).unwrap().is_none());
+
+    // Normal pasted/typed URLs (`inline_only = false`) continue to fetch and store as `origin = "url"`.
+    ctl.set_sub_fetcher(Arc::new(|url, _| {
+        assert_eq!(url.expose(), "https://example.com/sub");
+        Ok(ofvpn_core::subscription::Fetched {
+            body: "trojan://demo-pass@192.0.2.2:443#RemoteLine".into(),
+            userinfo: None,
+        })
+    }));
+    let remote_pv = ctl.preview("https://example.com/sub", false);
+    assert_eq!(remote_pv.format, "订阅地址");
+    assert_eq!(remote_pv.ok, 1);
+    let remote_imp = ctl.import("https://example.com/sub", false, Some("RemoteSub".into())).unwrap();
+    assert_eq!(remote_imp.ok, 1);
+    let remote_src = ctl.state().sources.iter().find(|s| s.name == "RemoteSub").unwrap().clone();
+    assert_eq!(remote_src.origin, "url");
+
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -449,6 +449,7 @@ export const en: Record<DictKey, string> = {
   'subs.fileErrTooLarge': 'File must be 5 MB or smaller',
   'subs.fileErrEmpty': 'The selected file is empty',
   'subs.fileErrNotText': 'File content is not valid UTF-8 text',
+  'subs.fileErrUrl': 'URLs from local files won’t be fetched. To import a URL, clear this field and paste the URL directly.',
   'subs.migrateRulesCheck': 'Found {count} rules that can be migrated to custom rules',
   'subs.migrateRulesHint': 'Off by default; migrates domain, IP CIDR, and process rules with automatic deduplication',
   'subs.migrateRulesTruncated': 'Cap reached (2,000 rules); {count} rule(s) truncated',
