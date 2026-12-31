@@ -3,7 +3,7 @@
 //! types so it can be unit-tested on hosts that cannot build the desktop shell.
 
 use ofvpn_client::ctl::AppState;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 pub const ID_TOGGLE: &str = "tray-toggle";
 pub const ID_TAKEOVER: &str = "tray-takeover";
@@ -52,14 +52,12 @@ pub struct TraySnapshot {
     pub allow_lan: bool,
     /// `settings.routing.cnDirect`.
     pub cn_direct: bool,
-    /// Full `settings.routing`, carried over when flipping 国内直连.
-    pub routing: Value,
 }
 
 impl TraySnapshot {
     pub fn from_state(s: &AppState) -> Self {
         let traffic = s.settings.get("traffic");
-        let routing = s.settings.get("routing").cloned().unwrap_or(Value::Null);
+        let routing = s.settings.get("routing");
         TraySnapshot {
             conn: s.conn.clone(),
             usable_node: s.nodes.iter().any(|n| !n.skipped),
@@ -70,8 +68,7 @@ impl TraySnapshot {
                 .unwrap_or("tun")
                 .to_string(),
             allow_lan: traffic.and_then(|t| t.get("allowLan")).and_then(Value::as_bool) == Some(true),
-            cn_direct: routing.get("cnDirect").and_then(Value::as_bool).unwrap_or(true),
-            routing,
+            cn_direct: routing.and_then(|r| r.get("cnDirect")).and_then(Value::as_bool).unwrap_or(true),
         }
     }
 }
@@ -159,36 +156,13 @@ fn copy(lang: &str) -> Copy {
     }
 }
 
-/// Settings patch that switches the takeover mode, mirroring the UI's `saveTraffic`.
-/// `None` when the mode is already active or cannot apply (局域网共享 needs a proxy listener).
-pub fn mode_patch(s: &TraySnapshot, mode: &str) -> Option<Value> {
-    if !MODES.contains(&mode) || s.mode == mode {
-        return None;
-    }
-    if mode == "tun" && s.allow_lan {
-        return None;
-    }
-    Some(json!({ "traffic": { "mode": mode } }))
-}
-
 /// Event sent to the main window when the tray asks to switch to 仅系统代理.
 pub const EV_CONFIRM_PROXY_ONLY: &str = "tray-confirm-proxy-only";
 
 /// Whether a tray request to switch to 仅系统代理 should open the confirmation: only when the
 /// switch would actually change something (not already in proxy mode).
 pub fn proxy_only_needs_confirm(s: &TraySnapshot) -> bool {
-    mode_patch(s, "proxy").is_some()
-}
-
-/// Settings patch that flips 国内直连. `routing` is replaced as a whole on save, so the
-/// current rules and policy groups are carried over unchanged.
-pub fn cn_direct_patch(s: &TraySnapshot, on: bool) -> Option<Value> {
-    if s.cn_direct == on {
-        return None;
-    }
-    let mut routing = if s.routing.is_object() { s.routing.clone() } else { json!({}) };
-    routing["cnDirect"] = json!(on);
-    Some(json!({ "routing": routing }))
+    s.mode != "proxy"
 }
 
 /// `lang` is the resolved app language ("zh-CN" | "en").
@@ -236,14 +210,7 @@ mod tests {
     use super::*;
 
     fn state(conn: &str, mode: &str, cn: bool, usable: bool) -> TraySnapshot {
-        TraySnapshot {
-            conn: conn.into(),
-            usable_node: usable,
-            mode: mode.into(),
-            allow_lan: false,
-            cn_direct: cn,
-            routing: json!({ "cnDirect": cn, "rules": [], "groups": [] }),
-        }
+        TraySnapshot { conn: conn.into(), usable_node: usable, mode: mode.into(), allow_lan: false, cn_direct: cn }
     }
 
     #[test]
@@ -296,7 +263,6 @@ mod tests {
         let m = model(&s, "zh-CN");
         assert!(!m.modes[0].enabled);
         assert!(m.modes[1].enabled && m.modes[2].enabled);
-        assert!(mode_patch(&s, "tun").is_none());
     }
 
     #[test]
@@ -328,20 +294,5 @@ mod tests {
         let mut lan = state("off", "both", true, true);
         lan.allow_lan = true;
         assert!(proxy_only_needs_confirm(&lan));
-    }
-
-    #[test]
-    fn cn_direct_patch_keeps_rules_and_groups() {
-        let mut s = state("off", "tun", true, true);
-        s.routing["rules"] = json!([{ "id": "r1" }]);
-        s.routing["groups"] = json!([{ "id": "g1" }]);
-        let p = cn_direct_patch(&s, false).expect("patch");
-        assert_eq!(p["routing"]["cnDirect"], json!(false));
-        assert_eq!(p["routing"]["rules"], json!([{ "id": "r1" }]));
-        assert_eq!(p["routing"]["groups"], json!([{ "id": "g1" }]));
-        assert!(cn_direct_patch(&s, true).is_none());
-        assert_eq!(mode_patch(&s, "both"), Some(json!({ "traffic": { "mode": "both" } })));
-        assert!(mode_patch(&s, "tun").is_none());
-        assert!(mode_patch(&s, "bogus").is_none());
     }
 }

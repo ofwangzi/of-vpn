@@ -207,9 +207,10 @@ async fn delete_profile(c: State<'_, Ctl>, id: String) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.delete_profile(&id)).await.map_err(task_err)?
 }
 #[tauri::command]
-async fn preview_import(c: State<'_, Ctl>, input: String, own: bool) -> R<Preview> {
+async fn preview_import(c: State<'_, Ctl>, input: String, own: bool, inline_only: Option<bool>) -> R<Preview> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.preview(&input, own)).await.map_err(task_err)
+    let inline = inline_only.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || c.preview_with_options(&input, own, inline)).await.map_err(task_err)
 }
 #[tauri::command]
 async fn import_source(
@@ -219,8 +220,10 @@ async fn import_source(
     name: Option<String>,
     migrate_rules: Option<bool>,
     locale: Option<String>,
+    inline_only: Option<bool>,
 ) -> R<Preview> {
     let c = c.inner().clone();
+    let inline = inline_only.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let migrate = migrate_rules.unwrap_or(false);
         let locale = match locale.as_deref() {
@@ -232,7 +235,7 @@ async fn import_source(
             }
             _ => None,
         };
-        c.import_with_locale(&input, own, name, migrate, locale.as_deref())
+        c.import_with_locale_and_options(&input, own, name, migrate, locale.as_deref(), inline)
     })
     .await
     .map_err(task_err)?
@@ -499,8 +502,8 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         }
         _ => {}
     }
-    let snap = tray_menu::TraySnapshot::from_state(&st);
     if action == tray_menu::Action::ConfirmProxyOnly {
+        let snap = tray_menu::TraySnapshot::from_state(&st);
         // Never switch to 仅系统代理 from the tray without the UI's 「保护不完整」 confirmation.
         if tray_menu::proxy_only_needs_confirm(&snap) {
             if let Err(e) = show_main(app) {
@@ -517,11 +520,6 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         refresh_tray_menu(app);
         return;
     }
-    let patch = match action {
-        tray_menu::Action::SetMode(mode) => tray_menu::mode_patch(&snap, mode),
-        tray_menu::Action::SetCnDirect(on) => tray_menu::cn_direct_patch(&snap, on),
-        _ => None,
-    };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = tauri::async_runtime::spawn_blocking(move || -> R<()> {
@@ -529,11 +527,8 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                 // Same controller calls as the `connect` / `disconnect` / `set_settings` commands.
                 tray_menu::Action::Connect => ctl.connect(),
                 tray_menu::Action::Disconnect => ctl.disconnect(),
-                tray_menu::Action::SetMode(_) | tray_menu::Action::SetCnDirect(_) => {
-                    if let Some(patch) = patch {
-                        ctl.set_settings(&patch)?;
-                    }
-                }
+                tray_menu::Action::SetMode(mode) => ctl.set_traffic_mode(mode)?,
+                tray_menu::Action::SetCnDirect(on) => ctl.set_cn_direct(on)?,
                 tray_menu::Action::Open | tray_menu::Action::Quit | tray_menu::Action::ConfirmProxyOnly => {}
             }
             Ok(())

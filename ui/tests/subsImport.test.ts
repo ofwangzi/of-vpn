@@ -5,8 +5,14 @@ import {
   createImportFileReader,
   decodeImportFileBytes,
   fileDragDepth,
+  importPreviewKey,
+  isMockRemoteUrl,
+  isSingleHttpUrl,
   parseClashRulesPreview,
+  reduceImportInput,
+  resolveImportPreview,
   suggestedNameFromFile,
+  trimImportInput,
   validateImportFileMeta,
 } from '../src/ui/subsModel.ts';
 import { MAX_RULES } from '../src/screens/rulesModel.ts';
@@ -75,9 +81,120 @@ test('edits, clearing the field and invalid selections supersede pending file re
   assert.equal(reader.pending, false);
 });
 
+const url = 'https://example.com/list';
+const emptyInput = { text: '', fileName: null, inlineOnly: false };
+
+function loadLocalFile() {
+  const decoded = decodeImportFileBytes(new TextEncoder().encode('# comment\n' + url));
+  assert.equal(decoded.ok, true);
+  return reduceImportInput(emptyInput, { type: 'file', fileName: 'plans.txt', text: decoded.text });
+}
+
+test('editing a file down to a URL keeps preview and import inline-only after the chip disappears', () => {
+  const file = loadLocalFile();
+  assert.equal(file.fileName, 'plans.txt');
+  assert.equal(file.inlineOnly, true);
+  const edited = reduceImportInput(file, { type: 'edit', text: url });
+  assert.deepEqual(edited, { text: url, fileName: null, inlineOnly: true });
+  const wrapped = reduceImportInput(edited, { type: 'edit', text: '\u0085' + url + '\uFEFF' });
+  for (const { text, inlineOnly } of [edited, wrapped]) {
+    assert.ok(inlineOnly && isSingleHttpUrl(text));
+    assert.notEqual(importPreviewKey(text, false, inlineOnly), importPreviewKey(url, false));
+    assert.equal(isMockRemoteUrl(text, inlineOnly), false);
+  }
+  const revised = reduceImportInput(wrapped, { type: 'edit', text: '# another comment\n' + url });
+  assert.equal(revised.inlineOnly, true);
+  assert.equal(isSingleHttpUrl(revised.text), false);
+});
+
+test('clearing the chip or emptying the textarea lets a fresh typed or pasted URL work', () => {
+  const file = loadLocalFile();
+  const edited = reduceImportInput(file, { type: 'edit', text: url });
+  for (const cleared of [
+    reduceImportInput(file, { type: 'replace', text: '' }),
+    reduceImportInput(edited, { type: 'edit', text: '' }),
+    reduceImportInput(edited, { type: 'edit', text: ' \uFEFF\u0085\n' }),
+  ]) {
+    assert.equal(cleared.inlineOnly, false);
+    assert.equal(cleared.fileName, null);
+    const typed = reduceImportInput(cleared, { type: 'edit', text: 'h' });
+    for (const previous of [typed, cleared]) {
+      const fresh = reduceImportInput(previous, { type: 'edit', text: url });
+      assert.equal(isMockRemoteUrl(fresh.text, fresh.inlineOnly), true);
+      assert.equal(importPreviewKey(fresh.text, false, fresh.inlineOnly), importPreviewKey(url, false));
+    }
+  }
+});
+
+test('choosing a sample replaces file content and resets inline-only mode', () => {
+  const edited = reduceImportInput(loadLocalFile(), { type: 'edit', text: url });
+  const sample = reduceImportInput(edited, { type: 'replace', text: url });
+  assert.deepEqual(sample, { text: url, fileName: null, inlineOnly: false });
+});
+
 test('a URL-only local file cannot start a remote preview', () => {
-  const bytes = new TextEncoder().encode('\uFEFF  https://example.invalid/subscription\r\n');
-  assert.deepEqual(decodeImportFileBytes(bytes), { ok: false, code: 'url' });
+  const cases = [
+    '\uFEFF  https://example.com/sub\r\n',
+    '\u0085https://example.com/sub',
+    '\u0085http://example.com/sub',
+    '\uFEFF\u0085https://example.com/sub',
+    ' \uFEFF\u0085 https://example.com/sub\u0085',
+    '\u0085\uFEFFhttps://example.com/sub',
+    'https://example.com/sub\u0085',
+  ];
+  for (const sample of cases) {
+    const bytes = new TextEncoder().encode(sample);
+    assert.deepEqual(decodeImportFileBytes(bytes), { ok: false, code: 'url' }, `expected url error for ${JSON.stringify(sample)}`);
+  }
+
+  // Every character stripped by Rust str::trim() (Unicode White_Space) plus JS BOM (U+FEFF)
+  // must be rejected when placed before a remote URL in a local file.
+  const edgeChars: string[] = ['\uFEFF'];
+  for (let cp = 0; cp <= 0x10FFFF; cp++) {
+    if (cp >= 0xD800 && cp <= 0xDFFF) continue;
+    const ch = String.fromCodePoint(cp);
+    if (/^\p{White_Space}$/u.test(ch)) edgeChars.push(ch);
+  }
+  assert.ok(edgeChars.includes('\u0085'), 'Unicode White_Space must include U+0085');
+  for (const ch of edgeChars) {
+    const bytes = new TextEncoder().encode(`${ch}https://example.com/sub${ch}`);
+    assert.deepEqual(
+      decodeImportFileBytes(bytes),
+      { ok: false, code: 'url' },
+      `expected url error for U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`,
+    );
+  }
+
+  // Whitespace-only files including U+0085 and U+FEFF are treated as empty.
+  assert.deepEqual(decodeImportFileBytes(new TextEncoder().encode('\u0085')), { ok: false, code: 'empty' });
+  assert.deepEqual(decodeImportFileBytes(new TextEncoder().encode('\uFEFF\u0085 \t')), { ok: false, code: 'empty' });
+
+  // Valid local YAML prefixed with U+0085 or U+FEFF remains accepted as local content.
+  const yamlWithNel = new TextEncoder().encode('\u0085proxies:\n  - { name: hk, type: trojan, server: example.com, port: 443 }');
+  const decoded = decodeImportFileBytes(yamlWithNel);
+  assert.equal(decoded.ok, true);
+  assert.equal(trimImportInput('\u0085https://example.com/sub\u0085'), 'https://example.com/sub');
+});
+
+test('inlineOnly separates preview cache keys and blocks mock remote URL fetching', () => {
+  const empty = { format: '无法识别', ok: 0, protos: [], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: null };
+  const remotePv = { ...empty, format: '订阅地址', ok: 1 };
+  const remoteKey = importPreviewKey('https://example.com/sub', false, false);
+  const inlineKey = importPreviewKey('https://example.com/sub', false, true);
+  assert.notEqual(remoteKey, inlineKey);
+
+  // Cached remote preview must not satisfy an inlineOnly preview lookup.
+  const resolved = resolveImportPreview('\u0085https://example.com/sub', false, { key: remoteKey, pv: remotePv }, empty, true);
+  assert.equal(resolved.checking, true);
+  assert.equal(resolved.pv.ok, 0);
+
+  // Mock URL detection treats normal pasted/typed URLs (even with U+0085) as remote,
+  // but never treats inlineOnly content as a remote URL.
+  assert.equal(isMockRemoteUrl('https://example.com/sub', false), true);
+  assert.equal(isMockRemoteUrl('\u0085https://example.com/sub', false), true);
+  assert.equal(isMockRemoteUrl('https://example.com/sub', true), false);
+  assert.equal(isMockRemoteUrl('\u0085https://example.com/sub', true), false);
+  assert.equal(isMockRemoteUrl('\uFEFF\u0085https://example.com/sub', true), false);
 });
 
 test('validateImportFileMeta accepts .yaml/.yml/.txt up to 5 MB and rejects others', () => {

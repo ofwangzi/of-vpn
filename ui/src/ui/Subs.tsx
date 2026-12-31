@@ -16,8 +16,11 @@ import {
   fileDragDepth,
   formatSkippedBreakdown,
   importPreviewKey,
+  isSingleHttpUrl,
+  reduceImportInput,
   resolveImportPreview,
   suggestedNameFromFile,
+  trimImportInput,
   type CachedPreview,
   type ImportFileErrorCode,
 } from './subsModel';
@@ -287,14 +290,15 @@ export function AddSubDialog() {
 
 function AddSubDialogInner({ initial }: { initial: string }) {
   const { setAddOpen, toast, previewImport, importSource, locale, tr } = useApp();
-  const [text, setText] = useState(initial);
+  const [{ text, fileName, inlineOnly }, dispatchInput] = useReducer(reduceImportInput, {
+    text: initial, fileName: null, inlineOnly: false,
+  });
   const [name, setName] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [pvState, setPvState] = useState<CachedPreview | null>(null);
   const [importing, setImporting] = useState(false);
   const importingRef = useRef(false);
-  const [fileName, setFileName] = useState<string | null>(null);
-  const [fileError, setFileError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<ImportFileErrorCode | null>(null);
   const [fileReader] = useState(createImportFileReader);
   const [readingFile, setReadingFile] = useState(false);
   const [dragDepth, trackDrag] = useReducer(fileDragDepth, 0);
@@ -316,31 +320,29 @@ function AddSubDialogInner({ initial }: { initial: string }) {
       case 'too_large': return tr('subs.fileErrTooLarge');
       case 'empty': return tr('subs.fileErrEmpty');
       case 'not_text': return tr('subs.fileErrNotText');
-      case 'url': return tr('subs.cannotImport') + ' · ' + tr('subs.fileLocalNoRefresh');
+      case 'url': return tr('subs.fileErrUrl');
     }
   };
 
-  const editInput = (value: string) => {
+  const changeInput = (type: 'edit' | 'replace', value: string) => {
     fileReader.cancel();
     setReadingFile(false);
-    setFileName(null);
-    setFileError(null);
+    setReadError(null);
     setMigrateRules(false);
-    setText(value);
+    dispatchInput({ type, text: value });
   };
 
   const handleLocalFile = (file: File | undefined) => {
     if (!file || importingRef.current) return;
     setReadingFile(true);
-    setFileError(null);
+    setReadError(null);
     void fileReader.read(file, decoded => {
       setReadingFile(false);
       if (!decoded.ok) {
-        setFileError(fileErrorText(decoded.code));
+        setReadError(decoded.code);
         return;
       }
-      setFileName(file.name);
-      setText(decoded.text);
+      dispatchInput({ type: 'file', fileName: file.name, text: decoded.text });
       setMigrateRules(false);
       // The filename suggestion is derived below. Never overwrite a name
       // entered while the file was being read.
@@ -348,20 +350,24 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     });
   };
 
+  // An edit can turn a valid multiline file into a single URL. Reject it just like a URL-only file.
+  const blockedFileUrl = inlineOnly && isSingleHttpUrl(text);
+  const fileError = readError ?? (blockedFileUrl ? 'url' : null);
+  const importText = blockedFileUrl ? '' : trimImportInput(text);
+
   useEffect(() => {
     const my = ++seq.current;
-    const v = text.trim();
-    if (!v) return () => { seq.current += 1; };
-    const key = importPreviewKey(v, asOwn);
+    if (!importText) return () => { seq.current += 1; };
+    const key = importPreviewKey(importText, asOwn, inlineOnly);
     const h = window.setTimeout(() => {
-      previewImport(v, asOwn).then(
+      previewImport(importText, asOwn, inlineOnly).then(
         p => { if (seq.current === my) setPvState({ key, pv: p }); },
         e => { if (seq.current === my) setPvState({ key, pv: { ...EMPTY_PV, error: userMsg(e) } }); },
       );
-    }, /^https?:\/\//i.test(v) ? 700 : 250);
+    }, !inlineOnly && /^https?:\/\//i.test(importText) ? 700 : 250);
     return () => { seq.current += 1; clearTimeout(h); };
-  }, [text, previewImport, asOwn]);
-  const { pv: effectivePv, checking: effectiveChecking } = resolveImportPreview(text, asOwn, pvState, EMPTY_PV);
+  }, [importText, previewImport, asOwn, inlineOnly]);
+  const { pv: effectivePv, checking: effectiveChecking } = resolveImportPreview(importText, asOwn, pvState, EMPTY_PV, inlineOnly);
   const fileSuggestedName = fileName ? suggestedNameFromFile(fileName) : '';
   const effectiveName = nameTouched ? name : (fileSuggestedName || effectivePv.suggestedName || (effectivePv.format === '分享链接' ? tr('subs.sharedLinesDefault') : ''));
   const migratableCount = effectivePv.migratableRules ?? 0;
@@ -377,7 +383,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
     try {
       const n = effectiveName.trim();
       const shouldMigrate = migrateRules && migratableCount > 0;
-      const r = await importSource(text.trim(), asOwn, n || undefined, shouldMigrate);
+      const r = await importSource(importText, asOwn, n || undefined, shouldMigrate, inlineOnly);
       setAddOpen(null);
       toast({ title: tr('subs.importedToast', { name: n || tr('subs.newSubDefault'), count: r.ok }), description: asOwn ? tr('subs.importedSelfDesc') : tr('subs.importedThirdDesc'), tone: 'ok' });
       if (shouldMigrate && ((r.migratedRules ?? 0) > 0 || (r.dedupedRules ?? 0) > 0)) {
@@ -400,7 +406,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
       {demo && (
         <div className="mb-[var(--sp-2)] flex flex-wrap gap-1.5 text-[length:var(--fs-caption)]">
           {([['url', tr('subs.sampleUrl')], ['yaml', tr('subs.sampleYaml')], ['links', tr('subs.sampleLinks')]] as const).map(([k, l]) => (
-            <button key={k} type="button" onClick={() => editInput(demo!.samples[k])} className="h-[26px] cursor-pointer rounded-[var(--r-ctrl-inner)] bg-[var(--sel)] px-2.5 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
+            <button key={k} type="button" onClick={() => changeInput('replace', demo!.samples[k])} className="h-[26px] cursor-pointer rounded-[var(--r-ctrl-inner)] bg-[var(--sel)] px-2.5 text-[var(--muted)] hover:text-[var(--text)]">{l}</button>
           ))}
         </div>
       )}
@@ -422,7 +428,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
         }}
         className={`rounded-[var(--r-card)] border border-dashed p-2 transition-colors ${dragActive ? 'border-[var(--accent)] bg-[var(--accent)]/10' : 'border-[var(--line2)] bg-[var(--bg)]/60'}`}
       >
-        <textarea ref={textRef} aria-label={tr('subs.inputAria')} value={text} onChange={e => editInput(e.target.value)} spellCheck={false} placeholder={tr('subs.inputPlaceholder')}
+        <textarea ref={textRef} aria-label={tr('subs.inputAria')} value={text} onChange={e => changeInput('edit', e.target.value)} spellCheck={false} placeholder={tr('subs.inputPlaceholder')}
           className="fld mono scroll-thin h-[120px] w-full resize-none px-3 py-2 text-[length:var(--fs-caption)] leading-[1.55] text-[var(--text)] outline-none" />
         <div className="mt-2 flex flex-wrap items-center gap-2 text-[length:var(--fs-caption)]">
           <input
@@ -452,7 +458,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
               <button
                 type="button"
                 aria-label={tr('subs.fileClearAria')}
-                onClick={() => editInput('')}
+                onClick={() => changeInput('replace', '')}
                 className="shrink-0 cursor-pointer font-semibold hover:opacity-75"
               >×</button>
             </span>
@@ -467,7 +473,7 @@ function AddSubDialogInner({ initial }: { initial: string }) {
         )}
         {fileError && (
           <div role="alert" data-testid="sub-file-error" className="mt-1.5 text-[length:var(--fs-caption)] font-medium text-[var(--bad)]">
-            {fileError}
+            {fileErrorText(fileError)}
           </div>
         )}
       </div>

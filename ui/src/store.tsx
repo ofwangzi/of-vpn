@@ -604,8 +604,8 @@ function useStore() {
   }, []);
   const removeSource = useCallback((id: string) => callVoid(api.removeSource(id)), [callVoid]);
   const refreshSource = useCallback((id?: string) => callVoid(api.refreshSources(id)), [callVoid]);
-  const importSource = useCallback((input: string, own: boolean, name?: string, migrateRules?: boolean) => api.importSource(input, own, name, migrateRules), []);
-  const previewImport = useCallback((input: string, own: boolean) => api.previewImport(input, own), []);
+  const importSource = useCallback((input: string, own: boolean, name?: string, migrateRules?: boolean, inlineOnly?: boolean) => api.importSource(input, own, name, migrateRules, inlineOnly), []);
+  const previewImport = useCallback((input: string, own: boolean, inlineOnly?: boolean) => api.previewImport(input, own, inlineOnly), []);
   const addManualNode = useCallback((link: string | null, node: ManualNode | null) => api.addManualNode(link, node), []);
   const getManualNode = useCallback((name: string) => api.getManualNode(name), []);
   const updateManualNode = useCallback((name: string, node: ManualNode) => api.updateManualNode(name, node), []);

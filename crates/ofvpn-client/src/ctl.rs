@@ -929,6 +929,12 @@ fn starts_with_scheme_ci(s: &str, prefix: &str) -> bool {
     s.as_bytes().get(..prefix.len()).is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+/// Match the UI's trimImportInput for URL detection and empty input. Inline bodies
+/// retain their BOM when parsed and stored, as they did before URL normalization.
+fn trim_import_input(input: &str) -> &str {
+    input.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
 /// Classifies pasted / clipboard text without retaining it.
 fn classify(text: &str) -> Option<ClipOffer> {
     let t = text.trim();
@@ -2025,23 +2031,33 @@ impl Ctl {
 
     /// Parses (and for URLs fetches) without storing anything.
     pub fn preview(&self, input: &str, own: bool) -> Preview {
+        self.preview_with_options(input, own, false)
+    }
+
+    /// Parses without storing anything. When `inline_only` is true (e.g. local file import),
+    /// content is always treated as inline text and never fetched as a remote URL.
+    pub fn preview_with_options(&self, input: &str, own: bool, inline_only: bool) -> Preview {
         if input.len() > MAX_IMPORT {
             return preview_err("无法识别", code("IMPORT_TOO_LARGE", format!("preview {} bytes", input.len())));
         }
-        let t = input.trim();
+        let t = trim_import_input(input);
         if t.is_empty() {
             return Preview { format: "无法识别".into(), ..Default::default() };
         }
-        let is_https = !t.contains('\n') && starts_with_scheme_ci(t, "https://");
-        let is_http = !t.contains('\n') && starts_with_scheme_ci(t, "http://");
         let (allow_http, cache_epoch) = {
             let g = self.lock();
             (g.settings.allow_http_subscriptions, g.preview_cache_epoch)
         };
-        if is_http && !allow_http {
-            return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
-        }
-        let is_url = is_https || (is_http && allow_http);
+        let (is_http, is_url) = if inline_only {
+            (false, false)
+        } else {
+            let is_https = !t.contains('\n') && starts_with_scheme_ci(t, "https://");
+            let is_http = !t.contains('\n') && starts_with_scheme_ci(t, "http://");
+            if is_http && !allow_http {
+                return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
+            }
+            (is_http, is_https || (is_http && allow_http))
+        };
         // Self sources are added as URLs; pasted content is a third-party import.
         if own && !is_url {
             return preview_err("订阅地址", code("OWN_NEEDS_URL", "self preview is not a url"));
@@ -2059,7 +2075,7 @@ impl Ctl {
                 Err(e) => return preview_err("订阅地址", e),
             }
         } else {
-            t.to_string()
+            input.trim().to_string()
         };
         match subscription::parse_any(&body) {
             Ok((f, r)) => {
@@ -2099,21 +2115,39 @@ impl Ctl {
         migrate_rules: bool,
         locale: Option<&str>,
     ) -> Result<Preview, UserError> {
+        self.import_with_locale_and_options(input, own, name, migrate_rules, locale, false)
+    }
+
+    /// Same as [`Self::import_with_locale`]; when `inline_only` is true (e.g. local file import),
+    /// content is never fetched as a remote URL or stored with `origin = "url"`.
+    pub fn import_with_locale_and_options(
+        &self,
+        input: &str,
+        own: bool,
+        name: Option<String>,
+        migrate_rules: bool,
+        locale: Option<&str>,
+        inline_only: bool,
+    ) -> Result<Preview, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         if input.len() > MAX_IMPORT {
             return Err(code("IMPORT_TOO_LARGE", format!("import {} bytes", input.len())));
         }
-        let t = input.trim().to_string();
+        let t = trim_import_input(input).to_string();
         if t.is_empty() {
             return Err(code("EMPTY_INPUT", "empty import"));
         }
-        let is_https = !t.contains('\n') && starts_with_scheme_ci(&t, "https://");
-        let is_http = !t.contains('\n') && starts_with_scheme_ci(&t, "http://");
-        let allow_http = self.lock().settings.allow_http_subscriptions;
-        if is_http && !allow_http {
-            return Err(code("SUB_URL_NOT_HTTPS", "http url"));
-        }
-        let is_url = is_https || (is_http && allow_http);
+        let is_url = if inline_only {
+            false
+        } else {
+            let is_https = !t.contains('\n') && starts_with_scheme_ci(&t, "https://");
+            let is_http = !t.contains('\n') && starts_with_scheme_ci(&t, "http://");
+            let allow_http = self.lock().settings.allow_http_subscriptions;
+            if is_http && !allow_http {
+                return Err(code("SUB_URL_NOT_HTTPS", "http url"));
+            }
+            is_https || (is_http && allow_http)
+        };
         if own && !is_url {
             return Err(code("OWN_NEEDS_URL", "self import is not a url"));
         }
@@ -2139,7 +2173,7 @@ impl Ctl {
             };
             (f.body, f.userinfo)
         } else {
-            (t.clone(), None)
+            (input.trim().to_string(), None)
         };
         let (fmt, mut r) = subscription::parse_any(&body).map_err(|e| ue_sub(&e.to_string()))?;
         if r.nodes.is_empty() {
@@ -2726,7 +2760,7 @@ impl Ctl {
     /// existing URL, body and node list are untouched — the user keeps a working subscription.
     fn replace_source_content(&self, id: &str, input: &str, is_url: bool) -> Result<Preview, UserError> {
         let own = id == OWN || self.lock().settings.source(id).is_some_and(|m| m.is_own());
-        let t = input.trim().to_string();
+        let t = if is_url { trim_import_input(input) } else { input.trim() }.to_string();
         if t.is_empty() {
             return Err(code("EMPTY_INPUT", "edit source"));
         }
@@ -2945,10 +2979,47 @@ impl Ctl {
     // ── settings / secrets ──
 
     pub fn set_settings(&self, patch: &Value) -> Result<(), UserError> {
+        self.apply_settings_update(|_| Ok(Some(patch.clone())))
+    }
+
+    /// Flips `settings.routing.cnDirect` atomically under `data_ops` against live settings,
+    /// preserving any concurrent updates to rules, policy groups, and rule sets.
+    pub fn set_cn_direct(&self, on: bool) -> Result<(), UserError> {
+        self.apply_settings_update(|cur| {
+            if cur.routing.cn_direct == on {
+                return Ok(None);
+            }
+            let mut routing = serde_json::to_value(&cur.routing).map_err(|e| ue(&e.to_string()))?;
+            routing["cnDirect"] = json!(on);
+            Ok(Some(json!({ "routing": routing })))
+        })
+    }
+
+    /// Switches `settings.traffic.mode` atomically under `data_ops` against live settings.
+    /// No-op when the mode is unrecognized, already active, or incompatible with live `allowLan`.
+    pub fn set_traffic_mode(&self, mode: &str) -> Result<(), UserError> {
+        let Some(target) = ofvpn_core::traffic::Mode::parse(mode) else {
+            return Ok(());
+        };
+        self.apply_settings_update(|cur| {
+            if cur.traffic.mode == target || (target == ofvpn_core::traffic::Mode::Tun && cur.traffic.allow_lan) {
+                return Ok(None);
+            }
+            Ok(Some(json!({ "traffic": { "mode": mode } })))
+        })
+    }
+
+    fn apply_settings_update(
+        &self,
+        make_patch: impl FnOnce(&Settings) -> Result<Option<Value>, UserError>,
+    ) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let (old, new) = {
             let mut g = self.lock();
-            let new = g.settings.patched(patch).map_err(|e| ue(&e))?;
+            let Some(patch) = make_patch(&g.settings)? else {
+                return Ok(());
+            };
+            let new = g.settings.patched(&patch).map_err(|e| ue(&e))?;
             let old = g.settings.clone();
             if old.autostart != new.autostart {
                 platform::set_autostart(new.autostart).map_err(|e| ue(&e))?;

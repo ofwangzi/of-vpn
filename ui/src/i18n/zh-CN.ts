@@ -448,6 +448,7 @@ export const zhCN = {
   'subs.fileErrTooLarge': '文件不能超过 5 MB',
   'subs.fileErrEmpty': '所选文件为空',
   'subs.fileErrNotText': '文件内容不是有效的 UTF-8 文本',
+  'subs.fileErrUrl': '不会访问本地文件中的订阅地址。如需导入该地址，请先清空输入框，再粘贴订阅地址。',
   'subs.migrateRulesCheck': '发现 {count} 条可迁移规则，勾选后转为自定义规则',
   'subs.migrateRulesHint': '默认不导入；勾选后仅迁移域名、IP 段与进程规则，并与现有规则自动去重',
   'subs.migrateRulesTruncated': '超出上限（2000 条），已截断 {count} 条',
