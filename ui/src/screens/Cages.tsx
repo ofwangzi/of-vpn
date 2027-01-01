@@ -12,7 +12,7 @@ import { useViewport } from '../hooks/useViewportTier';
 import { useApp } from '../store';
 import { Copyable, StyleSwitch } from '../ui/fluent';
 import { GlassBtn } from '../ui/gl/NativeGlass';
-import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '../ui/kit';
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger, Section } from '../ui/kit';
 import { Panel, Row } from '../ui/Win';
 
 const PRESETS = ['claude', 'openai', 'gemini', 'cursor', 'grok', 'custom'] as const;
@@ -455,7 +455,7 @@ export default function Cages() {
         const unknownCount = rt?.unknownHosts ?? 0;
         const expanded = !!openIntel[cage.id];
         return (
-          <Panel key={cage.id} title={`${cage.id}${cage.preset ? ` · ${cage.preset}` : ''}`} right={
+          <Section key={cage.id} bodyClassName="@container" title={`${cage.id}${cage.preset ? ` · ${cage.preset}` : ''}`} actions={
             <div className="flex flex-wrap items-center gap-1.5">
               {observed > 0 && (
                 <span className="tag text-[var(--muted)]">{tr('cages.intelBadge', { total: observed })}</span>
@@ -490,7 +490,9 @@ export default function Cages() {
             </Row>
             <Row label={tr('cages.egress')}>
               <select
-                className="fld h-[34px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
+                className="fld h-[34px] max-w-[min(100cqw,22rem)] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
+                aria-label={tr('cages.egress')}
+                title={cage.egress === 'ispExit' ? tr('cages.egressIsp') : cage.egress.node}
                 value={egressLabel(cage.egress)}
                 onChange={e => {
                   const v = e.target.value;
@@ -540,7 +542,7 @@ export default function Cages() {
                 onClear={() => void clearTelemetry(cage.id)}
               />
             )}
-          </Panel>
+          </Section>
         );
       })}
     </CagesSection>

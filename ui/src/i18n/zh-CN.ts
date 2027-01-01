@@ -912,7 +912,7 @@ export const zhCN = {
   'settings.catNetwork': '网络',
   'settings.catNetworkHint': '流量接管、固定出口、DNS、测速复核与带宽设置',
   'settings.catAdvanced': '高级',
-  'settings.catAdvancedHint': '应用出口隔离、服务状态、订阅安全、日志、诊断、隐私与重置',
+  'settings.catAdvancedHint': '应用出口隔离、服务、订阅安全、日志、诊断、隐私与重置',
   'settings.appearance': '外观与语言',
   'settings.languageLabel': '界面语言',
   'settings.languageHint': '默认跟随系统语言，切换后界面与托盘菜单立即生效',

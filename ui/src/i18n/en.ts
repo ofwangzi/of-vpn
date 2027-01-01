@@ -913,7 +913,7 @@ export const en: Record<DictKey, string> = {
   'settings.catNetwork': 'Network',
   'settings.catNetworkHint': 'Traffic takeover, fixed exit, DNS, probe fallback & bandwidth',
   'settings.catAdvanced': 'Advanced',
-  'settings.catAdvancedHint': 'Exit cages, service, subscription security, logs, diagnostics, privacy & reset',
+  'settings.catAdvancedHint': 'Exit cages, security, logs, diagnostics, privacy & reset',
   'settings.appearance': 'Appearance & Language',
   'settings.languageLabel': 'Language',
   'settings.languageHint': 'Follows system language by default; updates UI and tray menu immediately',

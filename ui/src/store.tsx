@@ -36,8 +36,8 @@ function settingsTarget(section?: string | null, previousRequest = 0) {
 }
 
 function initialNavigation() {
-  const page = pick('page', [...pages, 'cages'] as const, 'home');
   const section = q.get('section');
+  const page = pick('page', [...pages, 'cages'] as const, section === 'cages' ? 'settings' : 'home');
   const cages = page === 'cages' || (page === 'settings' && section === 'advanced' && q.get('expand') === 'cages');
   return {
     page: page === 'cages' ? 'settings' as const : page,
