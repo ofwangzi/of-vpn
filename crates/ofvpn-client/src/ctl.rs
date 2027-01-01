@@ -939,7 +939,7 @@ fn trim_import_input(input: &str) -> &str {
 
 /// Classifies pasted / clipboard text without retaining it.
 fn classify(text: &str) -> Option<ClipOffer> {
-    let t = text.trim();
+    let t = trim_import_input(text);
     if t.is_empty() || t.len() > 2 * 1024 * 1024 {
         return None;
     }
@@ -953,9 +953,20 @@ fn classify(text: &str) -> Option<ClipOffer> {
     let n = t
         .split_whitespace()
         .filter(|l| {
-            ["vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://", "anytls://"]
-                .iter()
-                .any(|p| l.starts_with(p))
+            [
+                "vless://",
+                "vmess://",
+                "trojan://",
+                "ss://",
+                "hysteria2://",
+                "hy2://",
+                "tuic://",
+                "anytls://",
+                "wireguard://",
+                "wg://",
+            ]
+            .iter()
+            .any(|p| starts_with_scheme_ci(l, p))
         })
         .count();
     (n > 0).then(|| ClipOffer { kind: "links".into(), hint: format!("{n} 条分享链接") })

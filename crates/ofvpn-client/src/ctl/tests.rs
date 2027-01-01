@@ -7829,3 +7829,18 @@ fn wireguard_extra_peer_participates_in_pin_retry_and_fallback() {
     assert_eq!(built.config["endpoints"][0]["peers"][1]["address"], "198.51.100.4");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn clipboard_detects_supported_wireguard_and_mixed_case_links() {
+    let private = ofvpn_core::test_fixtures::fx("[[fake:key-7]]");
+    let public = ofvpn_core::test_fixtures::fx("[[fake:key-1]]");
+    let wg = format!("wg://{private}@192.0.2.1:51820?pk={public}&ip=10.0.0.2#東京");
+    let lines = [wg.clone(), wg.replacen("wg:", "WireGuard:", 1), "TrOjAn://example-password@192.0.2.2:443".into()];
+    for line in &lines {
+        assert!(subscription::parse_link(line).is_ok());
+        assert_eq!(classify(line).map(|o| o.kind), Some("links".into()));
+    }
+    let offer = classify(&format!("\u{feff}{}", lines.join("\n"))).unwrap();
+    assert_eq!(offer.hint, "3 条分享链接");
+    assert!(classify("東京\nunsupported://example").is_none());
+}
