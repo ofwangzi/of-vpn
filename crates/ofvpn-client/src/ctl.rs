@@ -781,7 +781,7 @@ struct Inner {
 
 impl Inner {
     /// Clears cached subscription preview and advances its epoch so an in-flight preview
-    /// started before a reset, restore, clear, or HTTP toggle-off cannot repopulate it.
+    /// started before a reset, restore, clear, or HTTP policy change cannot repopulate it.
     fn invalidate_preview_cache(&mut self) {
         self.preview_cache = None;
         self.preview_cache_epoch = self.preview_cache_epoch.wrapping_add(1);
@@ -3081,7 +3081,7 @@ impl Ctl {
                         && new.skipped_update_version.as_deref() != Some(v)
                 });
             }
-            if old.allow_http_subscriptions && !new.allow_http_subscriptions {
+            if old.allow_http_subscriptions != new.allow_http_subscriptions {
                 g.invalidate_preview_cache();
             }
             g.settings = new.clone();
