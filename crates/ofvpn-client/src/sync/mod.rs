@@ -32,3 +32,4 @@ pub use project::project_payload;
 
 pub const INVALID_PAYLOAD: SyncError =
     SyncError { code: "SYNC_INVALID_PAYLOAD", en: "Invalid sync data", zh: "同步数据无效" };
+pub mod crypto;
