@@ -14,9 +14,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 pub fn looks_like_clash(body: &str) -> bool {
-    body.lines().any(|l| l.trim_start().starts_with("proxies:"))
-        || body.trim_start().starts_with("{\"proxies\"")
-        || (body.trim_start().starts_with('{') && body.contains("\"proxies\""))
+    // A YAML mapping key can be quoted and separated from the colon by whitespace.
+    // Keep this cheap for clipboard checks, including flow mappings and JSON.
+    let proxies_key = |s: &str| {
+        s.split_once(':').is_some_and(|(key, _)| matches!(key.trim(), "proxies" | "'proxies'" | "\"proxies\""))
+    };
+    body.lines().any(proxies_key)
+        || body.trim_start().strip_prefix('{').is_some_and(|flow| flow.split(',').any(proxies_key))
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -858,6 +862,24 @@ rules:
         );
         // nothing from rules/dns leaks into nodes
         assert!(r.nodes.iter().all(|n| n.name != "MATCH"));
+    }
+
+    #[test]
+    fn detect_clash_with_quoted_keys_and_flow_mappings() {
+        use crate::subscription::{parse_any, Format};
+
+        let nodes = "[{type: trojan, name: 東京, server: test.example, port: 443, password: example-password}]";
+        for body in [
+            format!("---\n'proxies': {nodes}"),
+            format!("\"proxies\" : {nodes}"),
+            format!("proxies : {nodes}"),
+            format!("{{mode: rule, proxies: {nodes}}}"),
+        ] {
+            let (format, report) = parse_any(&body).unwrap();
+            assert_eq!(format, Format::Clash);
+            assert_eq!(report.nodes[0].name, "東京");
+        }
+        assert!(!looks_like_clash("trojan://example-password@test.example:443#proxies:"));
     }
 
     #[test]
