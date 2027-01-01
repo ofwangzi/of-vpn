@@ -4391,7 +4391,7 @@ impl Ctl {
                     (g.settings.ai_guard.enabled, g.clash.clone())
                 };
                 if ai_enabled && reverify_ai_guard {
-                    aiguard::clear_nrpt_block(self);
+                    aiguard::clear_nrpt_if_enforced(self, epoch);
                     if let Some(clash) = clash_opt {
                         aiguard::spawn_monitor(self, epoch, clash, true);
                     }
@@ -4413,7 +4413,10 @@ impl Ctl {
             if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
                 return Ok(());
             }
-            if self.aborted(epoch) {
+            // A disable may publish while an AI Guard transition is building its
+            // config or waiting for the service. Only the disable should reload then.
+            let guard_only = !reverify_ai_guard && ai_guard_target_state.is_some();
+            if self.aborted(epoch) || (guard_only && !self.lock().settings.ai_guard.enabled) {
                 return Err("cancelled".into());
             }
             let protection_lost = match self.backend.call(&Request::Start {
@@ -4572,7 +4575,7 @@ impl Ctl {
         };
         // CRITICAL: 仅在隧道与 fail-closed 规则确认生效之后，才清除未连接时的 NRPT 阻断规则。
         if ai_guard_enabled && reverify_ai_guard {
-            aiguard::clear_nrpt_block(self);
+            aiguard::clear_nrpt_if_enforced(self, gen);
         }
         self.save_settings();
         self.emit();
@@ -4596,7 +4599,10 @@ impl Ctl {
     ) -> Result<bool, String> {
         let clash = {
             let g = self.lock();
-            if g.gen != epoch || g.conn != "on" || g.applied_fingerprint != Some(built.fingerprint) {
+            if !g.same_connection(epoch, "on")
+                || g.applied_fingerprint != Some(built.fingerprint)
+                || (g.settings.ai_guard.enabled && (g.protection_lost || g.proxy_drift))
+            {
                 return Ok(false);
             }
             g.clash.clone()
