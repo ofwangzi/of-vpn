@@ -1151,7 +1151,7 @@ impl Ctl {
             }
         }
         Self::assign_cached_tags(&mut metas, &mut parsed);
-        let pins: nodepin::Pins = self
+        let mut pins: nodepin::Pins = self
             .secrets
             .big
             .get(keys::NODE_IPS)
@@ -1159,6 +1159,9 @@ impl Ctl {
             .flatten()
             .and_then(|s| serde_json::from_str(s.expose()).ok())
             .unwrap_or_default();
+        // An older cache can contain addresses the generator no longer accepts.
+        // Treat them as missing so startup and connect both retry resolution.
+        pins.retain(|_, pin| !nodepin::unusable(&pin.ip));
         let mut g = self.lock();
         for meta in metas {
             if let Some(source) = g.settings.source_mut(&meta.id) {

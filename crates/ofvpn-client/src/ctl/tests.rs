@@ -7856,6 +7856,21 @@ fn node_list_and_selection_skip_tags_rejected_by_sing_box() {
 }
 
 #[test]
+fn cached_unusable_pin_is_retried_before_building_config() {
+    let dir = tmp("reload-pins");
+    let (mut ctl, _, _) = mk(&dir);
+    // Simulate a saved address that today's pin filter rejects.
+    ctl.set_pin_resolver(Arc::new(|_| Some("::ffff:127.0.0.1".parse().unwrap())));
+    ctl.import("trojan://example-password@node.example.test:443#Tokyo", false, None).unwrap();
+    let (mut reopened, _, _) = mk(&dir);
+    reopened.set_pin_resolver(Arc::new(|_| Some("192.0.2.1".parse().unwrap())));
+    reopened.ensure_pins(0).unwrap();
+    reopened.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(reopened.lock().pins["node.example.test"].ip, "192.0.2.1".parse::<IpAddr>().unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn wireguard_extra_peer_participates_in_pin_retry_and_fallback() {
     let dir = tmp("wg-peer-pin");
     let (mut ctl, _, _) = mk(&dir);
