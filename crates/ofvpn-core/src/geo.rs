@@ -61,7 +61,13 @@ fn find(name: &str, table: &[(&[&str], &str, f64, f64)]) -> Option<Geo> {
 }
 
 pub fn lookup(name: &str) -> Geo {
-    find(name, CITIES).or_else(|| find(name, COUNTRIES)).unwrap_or(Geo { city: "美国".into(), lon: -98.5, lat: 39.8 })
+    let locate = |part: &str| find(part, CITIES).or_else(|| find(part, COUNTRIES));
+    // Relay names can include the entry region before the separator. Prefer a known exit region.
+    name.rsplit_once(['|', '｜']).and_then(|(_, exit)| locate(exit)).or_else(|| locate(name)).unwrap_or(Geo {
+        city: "美国".into(),
+        lon: -98.5,
+        lat: 39.8,
+    })
 }
 
 #[cfg(test)]
@@ -78,6 +84,9 @@ mod tests {
         assert_eq!(lookup("[1x] HY2|香港动态家宽-01HK").city, "香港");
         assert_eq!(lookup("HY2|01HK").city, "香港");
         assert_eq!(lookup("中转|CA-洛杉矶").city, "洛杉矶");
+        assert_eq!(lookup("🇭🇰 HK01中转|加拿大家宽CA"), canada);
+        assert_eq!(lookup("CA01中转｜日本家宽JP"), lookup("日本"));
+        assert_eq!(lookup("香港|未标注").city, "香港");
         assert_eq!(lookup("local").city, "美国");
     }
 
