@@ -19,8 +19,17 @@ pub fn looks_like_clash(body: &str) -> bool {
     let proxies_key = |s: &str| {
         s.split_once(':').is_some_and(|(key, _)| matches!(key.trim(), "proxies" | "'proxies'" | "\"proxies\""))
     };
-    body.lines().any(proxies_key)
-        || body.trim_start().strip_prefix('{').is_some_and(|flow| flow.split(',').any(proxies_key))
+    // YAML comments and directives can precede the root flow mapping. The
+    // document marker can also share a line with its opening brace.
+    let mut doc = body.trim_start();
+    loop {
+        doc = match doc.strip_prefix("---").filter(|rest| rest.starts_with(char::is_whitespace)) {
+            Some(rest) => rest.trim_start(),
+            None if doc.starts_with(['#', '%']) => doc.split_once('\n').map_or("", |(_, rest)| rest.trim_start()),
+            None => break,
+        };
+    }
+    doc.lines().any(proxies_key) || doc.strip_prefix('{').is_some_and(|flow| flow.split(',').any(proxies_key))
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -886,6 +895,16 @@ rules:
             assert_eq!(report.nodes[0].name, "東京");
         }
         assert!(!looks_like_clash("trojan://example-password@test.example:443#proxies:"));
+    }
+
+    #[test]
+    fn detect_flow_subscription_after_yaml_document_header() {
+        let flow = "{mode: rule, proxies: [{type: trojan, server: 192.0.2.1, port: 443, password: example-password}]}";
+        for header in ["# provider export\n", "--- ", "--- # subscription\n", "%YAML 1.2\n---\n"] {
+            let body = format!("{header}{flow}");
+            assert_eq!(parse(&body).unwrap().nodes.len(), 1);
+            assert_eq!(crate::subscription::parse_any(&body).unwrap().1.nodes.len(), 1);
+        }
     }
 
     #[test]
