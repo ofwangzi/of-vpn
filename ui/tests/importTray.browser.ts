@@ -645,6 +645,49 @@ async function onboarding() {
   check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
 }
 
+async function logs() {
+  let service = 0, client = 0;
+  const { api, visibility } = backend();
+  api.getLogs = async () => ({ lines: ['service ' + ++service], path: '', truncated: false });
+  api.getAppLogs = async () => ({ lines: ['app ' + ++client], path: '', truncated: false });
+  app().setPage('logs');
+  const body = () => byId('logs-body')?.textContent;
+  const toggle = () => el<HTMLButtonElement>('[role="switch"][aria-label="Auto-refresh"]')!.click();
+  await until(() => body() && app().appLogs, 'both log snapshots');
+  const before = body(), calls = client;
+  await render(async () => { toggle(); });
+  check(!app().logsAuto && body() === before && client === calls, 'switching off does not refresh either log');
+  await render(() => visibility(false));
+  await render(async () => { visibility(true); });
+  check(body() === before && client === calls, 'restoring the window leaves paused logs alone');
+  await render(async () => { byId('logs-refresh')!.click(); });
+  check(body() !== before && client === calls, 'manual refresh still updates only the active source');
+  const refreshed = body();
+  await render(async () => { toggle(); });
+  check(app().logsAuto && body() !== refreshed && client === calls + 1, 'resuming refreshes both sources');
+  await render(async () => { toggle(); });
+  app().setPage('home');
+  await until(() => !byId('logs-refresh'), 'logs unmounted');
+  const last = service;
+  await render(async () => { app().setPage('logs'); });
+  await until(() => byId('logs-refresh'), 'logs remounted');
+  check(!app().logsAuto && service > last, 'a newly opened page still reads logs with auto-refresh off');
+
+  // A delayed service response must still reach the screen after the next app log poll.
+  const slow = Promise.withResolvers<void>();
+  const previous = client;
+  let reads = 0;
+  api.getLogs = async () => {
+    const n = ++reads;
+    await slow.promise;
+    return { lines: ['delayed ' + n], path: '', truncated: false };
+  };
+  await render(async () => { toggle(); });
+  await until(() => client >= previous + 2, 'app logs continue while service is slow');
+  await render(async () => { slow.resolve(); await slow.promise; });
+  check(body() === 'delayed 1', 'a slow service response is not superseded by its own timer');
+}
+
 async function theme() {
   const synced: string[] = [];
   backend().api.syncWindowTheme = async mode => { synced.push(mode); };
@@ -696,7 +739,8 @@ async function run() {
     await popover();
   } else {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
-    if (flow === 'files') await files();
+    if (flow === 'logs') await logs();
+    else if (flow === 'files') await files();
     else if (flow === 'edits') await edits();
     else if (flow === 'replace') await replaceSource();
     else if (flow === 'traffic') await trafficSettings();

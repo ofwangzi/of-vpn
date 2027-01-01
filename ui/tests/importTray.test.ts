@@ -5,6 +5,7 @@ import { runMockBrowser } from './mockBrowser.ts';
 for (const [flow, name, expectedChecks] of [
   ['startup', 'Startup respects saved language and newer state pushes over stale data', 6],
   ['theme', 'Auto theme uses the current time on selection and window restore', 5],
+  ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 7],
   ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 6],
   ['files', 'Pick, drop, cancel and import local files with optional Clash rule migration', 35],
   ['edits', 'File edits stay inline-only across late previews until explicitly cleared', 12],
