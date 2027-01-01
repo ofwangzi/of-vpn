@@ -1,13 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Counter from '../components/rb/Counter/Counter';
 import { AUTO_ID, userMsg } from '../copy';
+import { trBackendText } from '../i18n';
 import { api, type IpInfo } from '../backend';
 import { WorldMap } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
 import { computeCapsuleMetrics } from '../ui/capsuleOptics';
 import { useApp, useSpeed } from '../store';
 import { ConflictBanner, ConnButton, ConnStatus, CorpVpnStatusLine, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
-import { lineTail } from '../ui/lineTail';
+import { lineTail, quickSourceLabel } from '../ui/lineTail';
 import { OrbBubble, OrbLive } from '../ui/OfOrb';
 import { StyleSwitch } from '../ui/fluent';
 import { TrayCardContent } from '../ui/TrayCardContent';
@@ -58,7 +59,7 @@ function Hero({ subtitle, height = HERO_H }: { subtitle: string; height?: number
       {w > 0 && (
         <div className="absolute left-0" style={{ top: MAP_TOP }}>
           <WorldMap width={w} state={os} mode={mode} exitGeo={node.geo} exitLabel={tr('home.exitLabel', { city: node.city })} nodeKey={node.id} labels={false}
-            band={{ top: 0, bottom: HERO_H - CAPSULE_BOTTOM - CAPSULE_H - 10 - MAP_TOP }} cover={HERO_H - MAP_TOP} />
+            maxHeight={height - CAPSULE_BOTTOM - CAPSULE_H - 2 * MAP_TOP} />
         </div>
       )}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[106px]" style={{ background: 'var(--hero-scrim)' }} />
@@ -269,17 +270,14 @@ export default function Home() {
   const speed = useSpeed();
   const { tier, expandWindow } = useViewport();
   const live = conn === 'on';
-  const sourceNameOf = useMemo(() => {
-    const m = new Map(sources.map(s => [s.id, s.name]));
+  const rows = useMemo(() => {
+    const byId = new Map(sources.map(s => [s.id, s]));
     const own = sources.find(s => s.own);
-    if (own && !m.has('own')) m.set('own', own.name);
-    return (src: string) => m.get(src) ?? '';
-  }, [sources]);
-
-  const rows = useMemo(() => [
-    ...nodes.filter(n => !n.optimizedIndex || n.id === selectedId).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? 'own', srcName: sourceNameOf(n.sourceId ?? 'own'), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-    ...extNodes.filter(n => !n.optimizedIndex || n.id === selectedId).map(n => ({ id: n.id, city: n.city, name: n.name, src: n.sourceId ?? n.src, srcName: sourceNameOf(n.sourceId ?? n.src), ms: n.ms, skipped: !!n.skipped, skipReason: n.skipReason })),
-  ], [nodes, extNodes, sourceNameOf, selectedId]);
+    if (own && !byId.has('own')) byId.set('own', own);
+    return [...nodes, ...extNodes]
+      .filter(n => !n.optimizedIndex || n.id === selectedId)
+      .map(n => ({ ...n, source: byId.get(n.sourceId ?? ('src' in n ? n.src : 'own')) }));
+  }, [nodes, extNodes, sources, selectedId]);
 
   const quick = useMemo(() => {
     const byMs = [...rows].sort((a, b) => (a.ms ?? 1e9) - (b.ms ?? 1e9));
@@ -312,7 +310,7 @@ export default function Home() {
   const manualFullName = selectedRow ? selectedRow.name : tr('home.selectedLine');
   const activeTail = lineTail(node.city, node.name);
   const heroSubtitle = conn === 'on'
-    ? [node.city + (activeTail ? ` ${activeTail}` : ''), activeRow?.srcName, autoMode ? tr('home.autoSelect') : tr('home.pinned')].filter(Boolean).join(' · ')
+    ? [node.city + (activeTail ? ` ${activeTail}` : ''), activeRow?.source?.name, autoMode ? tr('home.autoSelect') : tr('home.pinned')].filter(Boolean).join(' · ')
     : conn === 'connecting'
       ? tr('home.heroConnecting')
       : conn === 'down'
@@ -419,17 +417,24 @@ export default function Home() {
         </button>
         {quick.map(n => {
           const tail = lineTail(n.city, n.name);
-          const showSrc = dupCities.has(n.city) && n.srcName;
+          const title = n.skipped ? (n.skipReason ? trBackendText(n.skipReason, locale) : tr('nodes.skipped')) : n.name;
+          const source = dupCities.has(n.city) || n.id === selectedId ? n.source : undefined;
           return (
-            <button key={n.id} type="button" disabled={n.skipped} title={n.skipped ? n.skipReason ?? tr('home.unavailable') : n.name}
+            <button key={n.id} type="button" disabled={n.skipped} title={title}
               onClick={() => setNodeId(n.id)}
-              className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
-              <span className="min-w-0 max-w-[55%] truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
-              {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
-              {showSrc && <span className="tag shrink-0">{n.srcName}</span>}
+              className={`list-row w-full min-w-0 shrink-0 gap-[var(--sp-1)] overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
+              <span className="max-w-[40%] shrink-0 truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
+              <span className="flex min-w-0 flex-1 items-center gap-[var(--sp-1)]">
+                {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
+                {source?.name && (
+                  <span className="tag max-w-[min(80%,132px)] shrink-0" title={source.name}>
+                    <span className="min-w-0 truncate">{quickSourceLabel(source.name, source.url, tr(source.own ? 'subs.kindSelf' : 'subs.kindThird'))}</span>
+                  </span>
+                )}
+              </span>
               {n.id === node.id && live && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.inUse')}</span>}
               <span className="ml-auto shrink-0">
-                {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
+                {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('nodes.skipped')}</span></span>
                   : <MsPill ms={conn === 'down' ? null : n.ms} dim={conn === 'down'} tier={tierOf(n.ms)} />}
               </span>
             </button>

@@ -257,6 +257,7 @@ export const en: Record<DictKey, string> = {
   'nodes.googleFailTooltip': 'Primary probe failed; fallback probe {ms} ms. Auto-select uses the primary probe only.',
   'nodes.targetLimited': 'Restricted',
   'nodes.lineDownTooltip': 'Both primary and fallback probes failed. Switch to this line to verify manually.',
+  'nodes.skipped': 'Skipped',
   'nodes.lineDown': 'Unreachable',
   'nodes.optCount': 'Opt {count}',
   'nodes.optTag': 'Opt {index}',

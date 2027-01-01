@@ -333,7 +333,13 @@ pub(super) fn collect_corp_excluded_cidrs(g: &Inner) -> Vec<String> {
             }
         }
     }
-    for extra in &g.settings.traffic.corp_vpn_manual.extra_cidrs {
+    let traffic = &g.settings.traffic;
+    if let Some(split) = traffic.split_tunnel.as_ref().filter(|_| traffic.mode.tun()) {
+        if let Ok(active) = split.normalized() {
+            cidrs.extend(active.cidrs);
+        }
+    }
+    for extra in &traffic.corp_vpn_manual.extra_cidrs {
         let trimmed = extra.trim();
         if !trimmed.is_empty() {
             cidrs.insert(trimmed.to_owned());
@@ -2199,7 +2205,8 @@ mod tests {
         assert_eq!(second.join().unwrap().unwrap().state, AiGuardState::Off);
         // No nodes are available. Only the disable may attempt a reload, and its
         // build failure must never become a stale enable's fail-closed Stop.
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        // One attempt probes both before and after ensure_pins.
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(ctl.lock().conn, "on");
         assert_eq!(ctl.lock().ai_guard.state, AiGuardState::Off);
         assert!(backend.closed_conn_ids.lock().unwrap().is_empty());
@@ -2368,6 +2375,34 @@ mod tests {
         ctl.ai_guard_prepare_exit();
         let events = backend.events.lock().unwrap();
         assert_eq!(events.last(), Some(&OpEvent::ClearAiDnsBlock));
+    }
+
+    #[test]
+    fn post_pin_conflict_keeps_disconnected_nrpt_armed() {
+        let dir = tmp_dir("late-netguard-conflict");
+        let (mut ctl, _, backend) = make_ctl(&dir);
+        ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
+        ctl.ai_guard_set_config(AiGuardConfig {
+            enabled: true,
+            pinned_node_id: Some("US-LA-01".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let probes = AtomicUsize::new(0);
+        ctl.set_netguard_probe(move || {
+            if probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                NetworkSnapshot::default()
+            } else {
+                clash_tun_snapshot()
+            }
+        });
+        ctl.connect();
+        wait_for("blocked after pins", || {
+            ctl.state().conn == "off" && ctl.ai_guard_status().state == AiGuardState::ConflictBlocked
+        });
+        let events = backend.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(e, OpEvent::SetAiDnsBlock(_))));
+        assert!(!events.iter().any(|e| matches!(e, OpEvent::ClearAiDnsBlock | OpEvent::Start { .. })));
     }
 
     #[test]
@@ -2681,6 +2716,9 @@ mod tests {
                 luid: 99,
                 alias: "Clash".into(),
                 description: "Meta TUN".into(),
+                proxy_owner: None,
+                tunnel: true,
+                ppp: None,
                 oper_up: true,
                 dns_servers: vec![],
                 dns_suffixes: vec![],
@@ -3604,6 +3642,9 @@ mod tests {
                 luid: 99,
                 alias: "Clash".into(),
                 description: "Meta TUN".into(),
+                proxy_owner: None,
+                tunnel: true,
+                ppp: None,
                 oper_up: true,
                 dns_servers: vec![],
                 dns_suffixes: vec![],
@@ -3959,6 +4000,9 @@ mod tests {
                 luid: 99,
                 alias: "Clash".into(),
                 description: "Meta TUN".into(),
+                proxy_owner: None,
+                tunnel: true,
+                ppp: None,
                 oper_up: true,
                 dns_servers: vec![],
                 dns_suffixes: vec![],

@@ -256,6 +256,7 @@ export const zhCN = {
   'nodes.googleFailTooltip': '主测速目标未响应；复核目标 {ms} ms。自动选择仅参考主测速目标',
   'nodes.targetLimited': '目标受限',
   'nodes.lineDownTooltip': '主目标与复核目标均未响应，建议切换后手动验证可用性',
+  'nodes.skipped': '已略过',
   'nodes.lineDown': '线路不通',
   'nodes.optCount': '优选 {count}',
   'nodes.optTag': '优选{index}',

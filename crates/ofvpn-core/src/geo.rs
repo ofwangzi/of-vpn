@@ -16,13 +16,14 @@ const CITIES: &[(&[&str], &str, f64, f64)] = &[
     (&["凤凰城", "phoenix", "phx"], "凤凰城", -112.1, 33.4),
     (&["东京", "tokyo", "nrt", "hnd"], "东京", 139.7, 35.7),
     (&["新加坡", "singapore", "sin"], "新加坡", 103.8, 1.35),
-    (&["香港", "hong kong", "hkg"], "香港", 114.2, 22.3),
+    (&["香港", "hong kong", "hkg", "hk"], "香港", 114.2, 22.3),
     (&["法兰克福", "frankfurt", "fra"], "法兰克福", 8.7, 50.1),
     (&["伦敦", "london", "lhr"], "伦敦", -0.1, 51.5),
 ];
 
 const COUNTRIES: &[(&[&str], &str, f64, f64)] = &[
     (&["美国", "us", "usa", "united states"], "美国", -98.5, 39.8),
+    (&["加拿大", "ca", "canada"], "加拿大", -106.3, 56.1),
     (&["日本", "jp", "japan"], "日本", 139.7, 35.7),
     (&["德国", "de", "germany"], "德国", 10.4, 51.2),
 ];
@@ -36,7 +37,9 @@ pub struct Geo {
 
 fn tokens(name: &str) -> Vec<String> {
     name.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric() || c.is_whitespace())
+        // Subscription codes often touch a Chinese label or a sequence number (家宽CA, 01HK).
+        // Keep matching whole ASCII words so e.g. "research" cannot match "sea".
+        .split(|c: char| !c.is_ascii_alphabetic())
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
@@ -64,6 +67,19 @@ pub fn lookup(name: &str) -> Geo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_prefixes_and_region_codes() {
+        let canada = lookup("Canada");
+        assert_eq!(canada.city, "加拿大");
+        assert_eq!(lookup("【1.5x】中转|加拿大家宽CA"), canada);
+        assert_eq!(lookup("【1.5x】中转|加拿大家宽"), canada);
+        assert_eq!(lookup("中转|家宽ca"), canada);
+        assert_eq!(lookup("[1x] HY2|香港动态家宽-01HK").city, "香港");
+        assert_eq!(lookup("HY2|01HK").city, "香港");
+        assert_eq!(lookup("中转|CA-洛杉矶").city, "洛杉矶");
+        assert_eq!(lookup("local").city, "美国");
+    }
 
     #[test]
     fn lookups() {

@@ -60,11 +60,7 @@ pub fn audit(config: &Value) -> Vec<String> {
 /// address is still refused (that would silently expose the proxy to one network only).
 pub fn audit_with(config: &Value, allow_lan: bool) -> Vec<String> {
     let mut v = audit_inbounds(config, allow_lan);
-    let split_result = match strip_valid_corp_dns_for_split_audit(config) {
-        Some(filtered) => split_tunnel::audit(&filtered),
-        None => split_tunnel::audit(config),
-    };
-    if let Err(e) = split_result {
+    if let Err(e) = split_tunnel::audit(config) {
         v.push(e);
     }
     v.extend(audit_outbounds(config));
@@ -769,7 +765,7 @@ pub fn audit_dns(config: &Value) -> Vec<String> {
             continue;
         }
         if tag.starts_with("dns-corp-") {
-            if is_valid_corp_dns_server(s) {
+            if corp_dns_ip(s).is_some() {
                 corp_dns_tags.insert(tag.clone());
             } else {
                 v.push(format!("corp dns server {tag} must be a direct UDP server with IP literal on port 53"));
@@ -939,23 +935,19 @@ fn is_corp_dns_tag(tag: &str) -> bool {
 }
 
 /// 校验企业 VPN UDP DNS 服务器定义：IP 字面量（非环回/未指定/多播）、端口 53、经 `direct` 直连、无 `bind_interface` 或 `domain_resolver`。
-fn is_valid_corp_dns_server(s: &Value) -> bool {
-    let Some(tag) = s["tag"].as_str() else {
-        return false;
-    };
-    if !is_corp_dns_tag(tag)
+pub(crate) fn corp_dns_ip(s: &Value) -> Option<IpAddr> {
+    // Match the service's exact five-field allowlist. No binding, resolver
+    // override or additional dial options can enter the direct DNS exception.
+    if s.as_object()?.len() != 5
+        || !is_corp_dns_tag(s["tag"].as_str()?)
         || s["type"].as_str() != Some("udp")
         || s["server_port"].as_u64() != Some(53)
         || s["detour"].as_str() != Some(TAG_DIRECT)
-        || s.get("bind_interface").is_some()
-        || s.get("domain_resolver").is_some()
     {
-        return false;
+        return None;
     }
-    s["server"]
-        .as_str()
-        .and_then(|raw| raw.parse::<IpAddr>().ok())
-        .is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+    let ip = s["server"].as_str()?.parse::<IpAddr>().ok()?.to_canonical();
+    (!ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()).then_some(ip)
 }
 
 /// 校验企业 VPN DNS 路由规则中的域名后缀：必须为明确的合法后缀，非保留局域网裸后缀、非通用 TLD、非公共 DoH 域名。
@@ -972,22 +964,6 @@ fn is_valid_corp_dns_suffix(raw: &str) -> bool {
 fn is_stun_route_rule(r: &Value) -> bool {
     r["protocol"].as_str() == Some("stun")
         || r["protocol"].as_array().is_some_and(|a| a.iter().any(|p| p.as_str() == Some("stun")))
-}
-
-/// `split_tunnel::audit` 将所有 `type == "udp"` 的 DNS 服务器视为 `split_tunnel` 专属服务器；
-/// 在调用前仅剔除已通过严格校验的企业 VPN `dns-corp-*` 服务器，避免误报，同时保留对非法 UDP 服务器的拦截。
-fn strip_valid_corp_dns_for_split_audit(config: &Value) -> Option<Value> {
-    let has_corp = config["dns"]["servers"]
-        .as_array()
-        .is_some_and(|servers| servers.iter().any(is_valid_corp_dns_server));
-    if !has_corp {
-        return None;
-    }
-    let mut cloned = config.clone();
-    if let Some(servers) = cloned["dns"]["servers"].as_array_mut() {
-        servers.retain(|s| !is_valid_corp_dns_server(s));
-    }
-    Some(cloned)
 }
 
 #[cfg(test)]

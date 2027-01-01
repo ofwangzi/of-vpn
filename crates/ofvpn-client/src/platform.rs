@@ -1,5 +1,10 @@
 //! OS integration for the unprivileged client. Windows parts NEED REAL-WINDOWS TESTING.
 
+#[cfg(any(windows, test))]
+mod proxy_owner;
+#[cfg(any(windows, test))]
+mod ras;
+
 /// String SID of the current (unelevated) user, e.g. `S-1-5-21-…-1001`.
 #[cfg(windows)]
 pub fn current_user_sid() -> Result<String, String> {
@@ -589,63 +594,10 @@ pub fn spawn_network_watcher(on_change: std::sync::Arc<dyn Fn(&'static str) + Se
 #[cfg(not(windows))]
 pub fn spawn_network_watcher(_on_change: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>) {}
 
-/// 判断网卡别名或描述是否属于其他代理软件创建的活跃 TUN 虚拟网卡（显式排除 `ofVPN` 自身网卡）。
+/// Name classifier for diagnostics. Connection decisions also require an active route.
 pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
-    let a = alias.to_ascii_lowercase();
-    let d = desc.to_ascii_lowercase();
-    if a.contains("ofvpn") || d.contains("ofvpn") {
-        return false;
-    }
-    const TUN_PATTERNS: &[&str] =
-        &["clash", "mihomo", "flclash", "wintun", "sing-box", "singbox", "v2rayn", "nekoray", "nekobox", "hiddify"];
-    TUN_PATTERNS.iter().any(|p| a.contains(p) || d.contains(p))
-}
-
-/// 检测系统当前是否存在处于 `Up` 状态的其他代理软件虚拟网卡；若命中则返还可读标识。
-/// 大小写不敏感判断该网卡是否为已显式配置的共存网卡。
-#[cfg(any(windows, test))]
-fn is_allowed_split_interface(alias: &str, allowed_interface: Option<&str>) -> bool {
-    allowed_interface
-        .is_some_and(|allowed| alias.eq_ignore_ascii_case(allowed) || alias.to_lowercase() == allowed.to_lowercase())
-}
-
-#[cfg(windows)]
-pub fn detect_conflicting_tun(allowed_interface: Option<&str>) -> Option<String> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
-    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-
-    fn utf16_z(buf: &[u16]) -> String {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..len]).trim().to_string()
-    }
-
-    unsafe {
-        let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
-        if GetIfTable2(&mut table) != 0 || table.is_null() {
-            return None;
-        }
-        let count = (*table).NumEntries as usize;
-        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
-        let found = rows.iter().find_map(|row| {
-            if row.OperStatus != IfOperStatusUp {
-                return None;
-            }
-            let alias = utf16_z(&row.Alias);
-            let desc = utf16_z(&row.Description);
-            if !is_allowed_split_interface(&alias, allowed_interface) && is_conflicting_tun_adapter(&alias, &desc) {
-                Some(if !alias.is_empty() { alias } else { desc })
-            } else {
-                None
-            }
-        });
-        FreeMibTable(table as *const _);
-        found
-    }
-}
-
-#[cfg(not(windows))]
-pub fn detect_conflicting_tun(_allowed_interface: Option<&str>) -> Option<String> {
-    None
+    use ofvpn_core::netguard::{adapter_kind, AdapterKind};
+    matches!(adapter_kind(alias, desc), AdapterKind::Proxy(_) | AdapterKind::Wintun | AdapterKind::Tap)
 }
 
 /// 采集当前系统的网络适配器、路由表与系统代理快照，供 `ofvpn_core::netguard` 做确定性冲突与企业 VPN 分析。
@@ -660,10 +612,11 @@ pub fn capture_network_snapshot() -> ofvpn_core::netguard::NetworkSnapshot {
 
 #[cfg(windows)]
 fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
-    use ofvpn_core::netguard::AdapterInfo;
+    use ofvpn_core::netguard::{adapter_kind, AdapterInfo, AdapterKind};
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH,
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK,
+        IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
@@ -697,10 +650,16 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
     }
 
     let mut adapters = Vec::new();
+    let mut owners = None;
+    let mut connections = None;
     unsafe {
         let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !cur.is_null() {
             let a = &*cur;
+            if a.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                cur = a.Next.cast_const();
+                continue;
+            }
             let if_index = a.Anonymous1.Anonymous.IfIndex;
             let index = if if_index != 0 { if_index } else { a.Ipv6IfIndex };
             let luid = a.Luid.Value;
@@ -743,12 +702,31 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
                 uni_cur = node.Next;
             }
 
+            // GetAdaptersAddresses owns this NUL-terminated string for the life of buf.
+            let guid = if a.AdapterName.is_null() {
+                ""
+            } else {
+                std::ffi::CStr::from_ptr(a.AdapterName.cast()).to_str().unwrap_or_default()
+            };
+            let ppp = (oper_up && a.IfType == IF_TYPE_PPP)
+                .then(|| connections.get_or_insert_with(ras::Connections::capture).classify(guid));
+            let proxy_owner = if oper_up
+                && ppp.is_none()
+                && matches!(adapter_kind(&alias, &description), AdapterKind::Wintun | AdapterKind::Tap)
+            {
+                owners.get_or_insert_with(proxy_owner::ProxyOwners::capture).identify(guid, &unicast_addrs)
+            } else {
+                None
+            };
             adapters.push(AdapterInfo {
                 index,
                 luid,
                 alias,
-                description,
+                proxy_owner,
                 oper_up,
+                tunnel: matches!(a.IfType, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL | IF_TYPE_PPP),
+                ppp,
+                description,
                 dns_servers,
                 dns_suffixes,
                 unicast_addrs,
@@ -1103,8 +1081,8 @@ mod tests {
     }
 
     #[test]
-    fn tun_conflict_classifier_spares_ofvpn_and_physical_nics() {
-        assert!(!is_conflicting_tun_adapter("ofVPN", "Wintun Userspace Tunnel"));
+    fn tun_name_alone_cannot_establish_ownership() {
+        assert!(is_conflicting_tun_adapter("ofVPN", "Wintun Userspace Tunnel"));
         assert!(!is_conflicting_tun_adapter("WLAN", "ofVPN Virtual Adapter"));
         assert!(!is_conflicting_tun_adapter("以太网", "Intel(R) Ethernet Connection"));
         assert!(!is_conflicting_tun_adapter("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter"));
@@ -1112,6 +1090,11 @@ mod tests {
         assert!(is_conflicting_tun_adapter("Clash", "Meta Tunnel"));
         assert!(is_conflicting_tun_adapter("utun5", "FlClash Core Adapter"));
         assert!(is_conflicting_tun_adapter("tun0", "Wintun Userspace Tunnel"));
+        assert!(is_conflicting_tun_adapter("Meta", ""));
+        assert!(is_conflicting_tun_adapter("Clash Party", "Wintun Userspace Tunnel"));
+        assert!(is_conflicting_tun_adapter("Office OpenVPN", "Wintun Userspace Tunnel"));
+        assert!(is_conflicting_tun_adapter("GlobalProtect", "Wintun Userspace Tunnel"));
+        assert!(!is_conflicting_tun_adapter("Metadata", "Ethernet"));
     }
 
     #[test]
@@ -1130,11 +1113,13 @@ mod tests {
 
     #[test]
     fn allowed_split_interface_matching_is_case_insensitive() {
-        assert!(super::is_allowed_split_interface("Ethernet", Some("ethernet")));
-        assert!(super::is_allowed_split_interface("Wi-Fi", Some("WI-FI")));
-        assert!(super::is_allowed_split_interface("公司 VPN", Some("公司 vpn")));
-        assert!(!super::is_allowed_split_interface("Ethernet 2", Some("Ethernet")));
-        assert!(!super::is_allowed_split_interface("Ethernet", None));
+        use ofvpn_core::netguard::is_allowed_split_interface;
+        assert!(is_allowed_split_interface("Ethernet", Some("ethernet")));
+        assert!(is_allowed_split_interface("Wi-Fi", Some("WI-FI")));
+        assert!(is_allowed_split_interface("公司 VPN", Some("公司 vpn")));
+        assert!(!is_allowed_split_interface("Ethernet 2", Some("Ethernet")));
+        assert!(!is_allowed_split_interface("Ethernet", None));
+        assert!(!is_allowed_split_interface("", Some("")));
     }
 
     #[test]

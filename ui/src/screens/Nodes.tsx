@@ -1,6 +1,7 @@
 import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { AUTO_ID } from '../copy';
+import { trBackendText } from '../i18n';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useApp, type NodesTab } from '../store';
@@ -70,7 +71,7 @@ export default function Nodes() {
   const {
     nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested,
     nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, win11, reducedTransparency, setSettings,
-    deleteManualNode, duplicateManualNode, askConfirm, toast,
+    deleteManualNode, duplicateManualNode, askConfirm, toast, locale,
   } = useApp();
   const { tier } = useViewport();
   const masterDetail = isMasterDetailTier(tier);
@@ -347,7 +348,8 @@ export default function Nodes() {
               // 方案 B：将协议自然融入左侧线路副标题（如 CF WS · VLESS 或 Hysteria2），右侧仅保留单列定宽延迟玻璃胶囊
               const subMeta = tail ? `${tail} · ${n.proto}` : n.proto;
               const displayRow = activeCopy ?? inUseCopy ?? n;
-              const isTesting = pendingIds.has(displayRow.id) || (test === 'running' && !testedIds.has(displayRow.id));
+              const skippedReason = displayRow.skipped && displayRow.skipReason ? trBackendText(displayRow.skipReason, locale) : undefined;
+              const isTesting = !displayRow.skipped && (pendingIds.has(displayRow.id) || (test === 'running' && !testedIds.has(displayRow.id)));
               const canTest = !displayRow.skipped && connected && !busy;
               const runRowTest = () => testNodes(copies.length > 0 ? `group:${n.name}` : n.id);
               const testAria = copies.length > 0
@@ -367,11 +369,18 @@ export default function Nodes() {
                     type="button"
                     onClick={() => !n.skipped && setNodeId(n.id)}
                     disabled={n.skipped}
+                    title={skippedReason}
                     className={`flex h-[42px] min-w-0 flex-1 cursor-pointer items-center gap-[var(--sp-2)] overflow-hidden rounded-[var(--r-ctrl)] px-[var(--sp-2)] text-left ${n.skipped ? 'cursor-not-allowed opacity-60' : ''}`}
                     data-testid="node-select"
                   >
                     <span className="min-w-0 max-w-[80%] shrink-0 truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
                     <span className="min-w-0 truncate text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="node-original-name">{subMeta}</span>
+                    {displayRow.skipped && (
+                      <span className="tag shrink-0" data-testid="node-skipped">
+                        {tr('nodes.skipped')}
+                        {skippedReason && <span className="sr-only">{skippedReason}</span>}
+                      </span>
+                    )}
                     {bandwidthKey && raw?.settings.hy2Bandwidth?.[bandwidthKey] && (
                       <span title={tr('nodes.brutalTooltip')} data-testid="hy2-brutal-tag" className="tag shrink-0">Brutal</span>
                     )}
@@ -456,10 +465,8 @@ export default function Nodes() {
                       </button>
                     )}
 
-                    {/* 右侧单列严格 76px 定宽延迟 / 不可用状态胶囊 */}
-                    {displayRow.skipped ? (
-                      <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
-                    ) : isTesting ? (
+                    {/* 跳过是线路策略，延迟列只显示测速状态或读数。 */}
+                    {isTesting ? (
                       <RowSpinner />
                     ) : displayRow.delayTestFailed ? (() => {
                       const failLabel = displayRow.delayTestReason === 'google' ? tr('nodes.targetLimited') : tr('nodes.lineDown');
@@ -484,7 +491,7 @@ export default function Nodes() {
                           onClick={runRowTest}
                           disabled={!canTest}
                           aria-label={`${msLabel} · ${testAria}`}
-                          title={testTitle}
+                          title={skippedReason ?? testTitle}
                           data-testid={copies.length > 0 ? 'node-test-group' : 'node-test'}
                           className={`ms-pill ms-pill-btn tnum ${msTone}`}
                         >
@@ -518,7 +525,7 @@ export default function Nodes() {
                       <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorProto')}</span><span className="font-medium">{target.proto}</span></div>
                       <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorSource')}</span><span className="truncate font-medium">{srcObj?.name ?? target.src}</span></div>
                       <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorLatency')}</span><span className="tnum font-semibold" style={{ color: target.ms != null ? 'var(--ok)' : 'var(--muted)' }}>{target.ms != null ? `${target.ms} ms` : '—'}</span></div>
-                      <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorStatus')}</span><span className="font-medium">{target.skipped ? tr('home.unavailable') : isActive ? tr('common.inUse') : tr('common.enabled')}</span></div>
+                      <div className="row"><span className="text-[var(--muted)]">{tr('nodes.inspectorStatus')}</span><span className="font-medium" title={target.skipped && target.skipReason ? trBackendText(target.skipReason, locale) : undefined}>{target.skipped ? tr('nodes.skipped') : isActive ? tr('common.inUse') : tr('common.enabled')}</span></div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <GlassBtn variant="accent" size="sm" disabled={target.skipped || target.id === selectedId} onClick={() => setNodeId(target.id)}>
@@ -625,7 +632,7 @@ export default function Nodes() {
               {popCopies.map((c, ci) => {
                 const delta = c.ms !== null && popBase.ms !== null ? popBase.ms - c.ms : null;
                 const picked = selectedId === c.id;
-                const copyTesting = pendingIds.has(c.id) || (test === 'running' && !testedIds.has(c.id));
+                const copyTesting = !c.skipped && (pendingIds.has(c.id) || (test === 'running' && !testedIds.has(c.id)));
                 const canCopyTest = !c.skipped && connected && !busy;
                 return (
                   <div

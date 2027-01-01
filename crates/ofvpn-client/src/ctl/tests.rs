@@ -758,6 +758,73 @@ fn test_nodes_only_measures_the_requested_original_tag() {
     assert_eq!(svc.stops.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn hy2_policy_skip_is_not_a_failed_delay_probe() {
+    let d = tmp("hy2-policy");
+    let (ctl, sink, svc) = mk(&d);
+    let subscription = r#"proxies:
+  - name: "[1x] HY2|香港动态家宽-01HK"
+    type: hysteria2
+    server: hk.example.invalid
+    port: 443
+    password: placeholder
+    skip-cert-verify: true
+  - name: "[1x] HY2|香港动态家宽-02HK"
+    type: hysteria2
+    server: hk.example.invalid
+    port: 443
+    password: placeholder
+    skip-cert-verify: true
+  - name: "[1x] HY2|香港动态家宽-03HK"
+    type: hysteria2
+    server: hk.example.invalid
+    port: 443
+    password: placeholder
+"#;
+    // Same names, same protocol, with ordinary certificate verification on all three.
+    ctl.import(&subscription.replace("skip-cert-verify: true", "skip-cert-verify: false"), false, None).unwrap();
+    let verified = ctl.state();
+    assert_eq!(verified.nodes.len(), 3);
+    assert!(verified.nodes.iter().all(|n| !n.skipped && n.skip_reason.is_none() && n.ms.is_none()));
+    ctl.set_source(&verified.sources[0].id, &json!({"body": subscription})).unwrap();
+    let before = ctl.state();
+    assert_eq!(before.conn, "off");
+    assert_eq!(before.nodes.len(), 3);
+    assert!(before.nodes.iter().all(|n| n.ms.is_none() && !n.delay_test_failed && n.delay_test_reason.is_none()));
+    let blocked: Vec<_> = before.nodes.iter().filter(|n| n.skipped).collect();
+    assert_eq!(blocked.len(), 2);
+    for line in &blocked {
+        assert!(line.insecure);
+        assert_eq!(line.skip_reason.as_deref(), Some(user_error::msg("LINE_INSECURE")));
+        assert!(ctl.select_node(Some(line.id.clone())).is_err());
+    }
+    let eligible = before.nodes.iter().find(|n| n.name.ends_with("03HK")).unwrap();
+    assert!(!eligible.skipped);
+    ctl.select_node(Some(eligible.id.clone())).unwrap();
+
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.4"}"#.into())
+        } else {
+            (200, r#"{"delay":42}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    for line in &blocked {
+        assert_eq!(ctl.test_nodes(Some(line.id.clone())).unwrap_err().code, "NODE_UNAVAILABLE");
+    }
+    ctl.test_nodes(None).unwrap();
+    wait_for("eligible HY2 delay result", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    let after = ctl.state();
+    assert_eq!(after.nodes.iter().find(|n| n.id == eligible.id).unwrap().ms, Some(42));
+    for line in &blocked {
+        let skipped = after.nodes.iter().find(|n| n.id == line.id).unwrap();
+        assert!(skipped.skipped && !skipped.delay_test_failed && skipped.ms.is_none());
+    }
+    assert_eq!(api.requests.lock().unwrap().iter().filter(|r| r.contains("/delay?")).count(), 1);
+    assert!(svc.started.lock().unwrap().is_empty());
+}
+
 fn node_test_gate() -> Arc<(Mutex<bool>, Condvar)> {
     Arc::new((Mutex::new(false), Condvar::new()))
 }
@@ -5977,6 +6044,57 @@ fn clash_verge_takeover_snapshot() -> NetworkSnapshot {
     }
 }
 
+fn mihomo_split_routes_snapshot() -> NetworkSnapshot {
+    let mut snap = clash_verge_takeover_snapshot();
+    snap.adapters[1].alias = "Mihomo".into();
+    let mut route = snap.routes.pop().unwrap();
+    route.prefix_len = 16;
+    for n in 0..64 {
+        route.destination = [10, n, 0, 0].into();
+        snap.routes.push(route.clone());
+    }
+    snap
+}
+
+#[test]
+fn mihomo_split_routes_block_before_start() {
+    let d = tmp("netguard-mihomo");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://placeholder@198.51.100.31:443#Example", false, None).unwrap();
+    ctl.set_netguard_probe(mihomo_split_routes_snapshot);
+    ctl.refresh_netguard();
+    assert!(ctl.state().corp_vpns.is_empty());
+    assert_eq!(ctl.state().conflict.unwrap().program, "Clash / Mihomo");
+
+    ctl.connect();
+    wait_for("Mihomo split routes refuse connection", || {
+        ctl.state().conn == "off"
+            && sink.toasts.lock().unwrap().iter().any(|t| t.title == "Clash / Mihomo 正在接管网络，请先关闭")
+    });
+    assert!(svc.started.lock().unwrap().is_empty());
+    assert!(ctl.state().corp_vpns.is_empty());
+    assert_eq!(ctl.state().conflict.unwrap().kind, ConflictKind::DefaultRouteTakeover);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn generic_tap_routes_cannot_become_openvpn_exclusions() {
+    let d = tmp("netguard-generic-tap");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://placeholder@198.51.100.31:443#Example", false, None).unwrap();
+    let mut snap = mihomo_split_routes_snapshot();
+    snap.adapters[1].alias = "Office".into();
+    snap.adapters[1].description = "TAP-Windows Adapter V9".into();
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.connect();
+    wait_for("generic TAP refused", || {
+        ctl.state().conn == "off" && sink.toasts.lock().unwrap().iter().any(|t| t.title.contains("TAP"))
+    });
+    assert!(svc.started.lock().unwrap().is_empty());
+    assert!(ctl.state().corp_vpns.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
     use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
     NetworkSnapshot {
@@ -5994,6 +6112,9 @@ fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
                 luid: 15,
                 alias: "Ethernet 2".into(),
                 description: "PANGP Virtual Ethernet Adapter".into(),
+                proxy_owner: None,
+                tunnel: false,
+                ppp: None,
                 oper_up: true,
                 dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 50, 0, 53))],
                 dns_suffixes: vec!["corp.example".into()],
@@ -6053,6 +6174,304 @@ fn netguard_preconnect_clash_verge_conflict_refuses_connect() {
 }
 
 #[test]
+fn manual_office_wintun_learns_dns_and_endpoint_without_bypassing_split_policy() {
+    use ofvpn_core::split_tunnel::{SplitTunnelSettings, DNS_TAG};
+
+    let d = tmp("office-wintun");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#Office", false, None).unwrap();
+    let mut snap = globalprotect_split_tunnel_snapshot();
+    snap.adapters[1].alias = "Office".into();
+    snap.adapters[1].description = "Wintun Userspace Tunnel".into();
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.lock().settings.traffic.split_tunnel = Some(SplitTunnelSettings {
+        interface: "Office".into(),
+        cidrs: vec!["10.50.0.0/16".into(), "10.51.0.0/16".into()],
+        dns_server: None,
+        dns_suffixes: vec![],
+    });
+    ctl.refresh_netguard();
+    let state = ctl.state();
+    assert!(state.conflict.is_none());
+    let office = &state.corp_vpns[0];
+    assert_eq!(office.subnets, ["10.50.0.0/16"]);
+    assert_eq!(office.endpoint_ips, ["203.0.113.10"]);
+    assert_eq!(office.dns_servers, ["10.50.0.53"]);
+    assert_eq!(office.dns_suffixes, ["corp.example"]);
+    assert_eq!(aiguard::collect_corp_excluded_cidrs(&ctl.lock()), ["10.50.0.0/16", "10.51.0.0/16", "203.0.113.10/32"]);
+
+    let cfg = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    let tun = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+    assert_eq!(tun["route_exclude_address"], json!(["203.0.113.10/32"]));
+    assert!(tun["route_address"].as_array().unwrap().contains(&json!("10.50.0.0/16")));
+    assert!(cfg["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| { s["tag"] == DNS_TAG && s["server"] == "10.50.0.53" && s["bind_interface"] == "Office" }));
+    assert!(cfg["dns"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["server"] == DNS_TAG && r["domain_suffix"] == json!(["corp.example"])));
+    assert!(ofvpn_core::killswitch::audit(&cfg).is_empty());
+
+    {
+        let mut g = ctl.lock();
+        let split = g.settings.traffic.split_tunnel.as_mut().unwrap();
+        split.dns_server = Some("10.51.0.53".into());
+        split.dns_suffixes = vec!["manual.example".into()];
+    }
+    let configured = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    let servers = configured["dns"]["servers"].as_array().unwrap();
+    assert!(servers.iter().any(|s| s["tag"] == DNS_TAG && s["server"] == "10.51.0.53"));
+    assert!(!servers.iter().any(|s| s["server"] == "10.50.0.53"));
+
+    let mut g = ctl.lock();
+    g.settings.traffic.mode = Mode::Proxy;
+    g.corp_vpns.clear();
+    assert!(aiguard::collect_corp_excluded_cidrs(&g).is_empty());
+    drop(g);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn manual_tap_and_globalprotect_keep_separate_audited_dns_paths() {
+    use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
+    use ofvpn_core::split_tunnel::{SplitTunnelSettings, DNS_TAG};
+
+    let d = tmp("tap-and-globalprotect");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#Office", false, None).unwrap();
+    let mut snap = globalprotect_split_tunnel_snapshot();
+    snap.adapters.push(AdapterInfo {
+        index: 16,
+        luid: 16,
+        alias: "Office".into(),
+        description: "TAP-Windows Adapter V9".into(),
+        oper_up: true,
+        dns_servers: vec![IpAddr::from([10, 60, 0, 53])],
+        dns_suffixes: vec!["office".into(), "hq.office.example".into(), "office.example".into()],
+        ..Default::default()
+    });
+    snap.routes.push(RouteEntry {
+        interface_index: 16,
+        interface_luid: 16,
+        destination: IpAddr::from([10, 60, 0, 0]),
+        prefix_len: 16,
+        next_hop: IpAddr::from([10, 60, 0, 1]),
+        metric: 10,
+    });
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.lock().settings.traffic.split_tunnel = Some(SplitTunnelSettings {
+        interface: "Office".into(),
+        cidrs: vec!["10.60.0.0/16".into()],
+        dns_server: None,
+        dns_suffixes: vec![],
+    });
+    ctl.refresh_netguard();
+    let state = ctl.state();
+    assert!(state.conflict.is_none());
+    assert_eq!(state.corp_vpns.len(), 2);
+    let cfg = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    ofvpn_service::supervisor::validate_config(&cfg, &d.join("install/rules"), false).unwrap();
+    let servers = cfg["dns"]["servers"].as_array().unwrap();
+    assert!(servers
+        .iter()
+        .any(|s| s["tag"] == DNS_TAG && s["server"] == "10.60.0.53" && s["bind_interface"] == "Office"));
+    assert!(servers.iter().any(|s| s["tag"] == "dns-corp-0" && s["server"] == "10.50.0.53" && s["detour"] == "direct"));
+    let rules = cfg["dns"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["server"] == DNS_TAG && r["domain_suffix"] == json!(["office.example"])));
+    assert!(rules.iter().any(|r| r["server"] == "dns-corp-0" && r["domain_suffix"] == json!(["corp.example"])));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn netguard_public_office_routes_and_dns_reach_the_audited_config() {
+    let d = tmp("public-office-routes");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#Office", false, None).unwrap();
+    let mut snap = globalprotect_split_tunnel_snapshot();
+    snap.routes[2].destination = IpAddr::from([203, 0, 114, 0]);
+    snap.routes[2].prefix_len = 24;
+    snap.adapters[1].dns_servers = vec![IpAddr::from([203, 0, 114, 53])];
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.refresh_netguard();
+    let cfg = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    let tun = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+    assert!(tun["route_exclude_address"].as_array().unwrap().contains(&json!("203.0.114.0/24")));
+    assert!(cfg["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["tag"] == "dns-corp-0" && s["server"] == "203.0.114.53"));
+    assert!(ofvpn_core::killswitch::audit(&cfg).is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn netguard_start_rechecks_all_modes_and_publishes_late_conflicts_before_proxy_apply() {
+    use ofvpn_core::netguard::SystemProxyInfo;
+    for mode in [Mode::Proxy, Mode::Tun, Mode::Both] {
+        // Report 1 is preflight, 2 follows pins, 3 follows service setup, 4 precedes proxy apply.
+        for hit in 2..=if mode.system_proxy() { 4 } else { 3 } {
+            let d = tmp(&format!("late-conflict-{mode:?}-{hit}"));
+            let (mut ctl, sink, _) = mk(&d);
+            let svc = Arc::new(RunningSvc::new(&d));
+            ctl.backend = svc.clone();
+            ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+            let epoch = {
+                let mut g = ctl.lock();
+                g.settings.traffic.mode = mode;
+                g.settings.traffic.proxy_port = free_port();
+                g.conn = "connecting".into();
+                g.gen
+            };
+            let calls = AtomicUsize::new(0);
+            let states_before = Arc::new(AtomicUsize::new(0));
+            let before = states_before.clone();
+            let events = sink.clone();
+            ctl.set_netguard_probe(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) + 1 < hit {
+                    return NetworkSnapshot::default();
+                }
+                before.store(events.states.load(Ordering::SeqCst), Ordering::SeqCst);
+                NetworkSnapshot {
+                    system_proxy: Some(SystemProxyInfo { enabled: true, server: "127.0.0.1:7890".into() }),
+                    ..globalprotect_split_tunnel_snapshot()
+                }
+            });
+            let err = ctl.start_core(epoch).unwrap_err();
+            assert!(err.starts_with("conflict: sysproxy:"), "{mode:?}/{hit} {err}");
+            assert!(sink.states.load(Ordering::SeqCst) > states_before.load(Ordering::SeqCst));
+            assert_eq!(ctl.state().conflict.unwrap().detail, "127.0.0.1:7890");
+            assert_eq!(ctl.state().corp_vpns[0].name, "GlobalProtect");
+            assert_eq!(svc.started.lock().unwrap().len(), usize::from(hit == 4));
+            assert!(!svc.status.lock().unwrap().running);
+            assert!(!ctl.sysproxy.pending());
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+#[test]
+fn netguard_start_rebuilds_when_a_split_vpn_joins_or_leaves_during_setup() {
+    for (change, joins) in [(2, true), (2, false), (3, true), (3, false)] {
+        let d = tmp(&format!("late-office-{change}-{joins}"));
+        let (mut ctl, _, svc) = mk(&d);
+        ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+        let epoch = {
+            let mut g = ctl.lock();
+            g.conn = "connecting".into();
+            g.gen
+        };
+        let calls = AtomicUsize::new(0);
+        ctl.set_netguard_probe(move || {
+            if (calls.fetch_add(1, Ordering::SeqCst) + 1 >= change) == joins {
+                globalprotect_split_tunnel_snapshot()
+            } else {
+                NetworkSnapshot::default()
+            }
+        });
+        assert!(ctl.start_core(epoch).unwrap_err().contains("validated, not started"));
+        let starts = svc.started.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        let tun = starts[0]["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+        assert_eq!(
+            tun["route_exclude_address"].as_array().is_some_and(|routes| routes.contains(&json!("10.50.0.0/16"))),
+            joins
+        );
+        assert_eq!(starts[0]["dns"]["servers"].as_array().unwrap().iter().any(|s| s["server"] == "10.50.0.53"), joins);
+        assert_eq!(ctl.state().corp_vpns.len(), usize::from(joins));
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn netguard_cancelled_start_does_not_publish_the_late_probe_or_start() {
+    let d = tmp("netguard-cancel-at-gate");
+    let (mut ctl, _, svc) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+    let epoch = {
+        let mut g = ctl.lock();
+        g.conn = "connecting".into();
+        g.gen
+    };
+    let inner = ctl.inner.clone();
+    let calls = AtomicUsize::new(0);
+    ctl.set_netguard_probe(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+            inner.lock().unwrap().gen += 1;
+            clash_verge_takeover_snapshot()
+        } else {
+            NetworkSnapshot::default()
+        }
+    });
+    assert_eq!(ctl.start_core(epoch).unwrap_err(), "cancelled");
+    assert!(ctl.state().conflict.is_none());
+    assert!(svc.started.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn netguard_scheduler_adopts_the_background_tun_before_the_first_patrol() {
+    let d = tmp("adopt-background-tun");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    ctl.lock().settings.last_listen = Some(format!("127.0.0.1:{}", free_port()));
+    let mut own = clash_verge_takeover_snapshot();
+    own.adapters[1].alias = "ofVPN".into();
+    own.adapters[1].unicast_addrs = vec![IpAddr::from([172, 19, 0, 1])];
+    let snapshot = own.clone();
+    ctl.set_netguard_probe(move || snapshot.clone());
+    let traffic = ctl.lock().settings.traffic.clone();
+    assert!(ctl.network_report(&traffic).conflict.is_some(), "an alias and address alone do not prove ownership");
+    *svc.status.lock().unwrap() = CoreStatus { wanted: true, running: true, protected: true, ..Default::default() };
+    assert!(ctl.network_report(&traffic).conflict.is_none());
+    let (sent, received) = std::sync::mpsc::channel();
+    let inner = ctl.inner.clone();
+    ctl.set_netguard_probe(move || {
+        let g = inner.lock().unwrap();
+        let _ = sent.send((g.conn.clone(), g.applied.is_some()));
+        own.clone()
+    });
+    ctl.spawn_scheduler();
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), ("on".into(), true));
+    assert!(ctl.state().conflict.is_none());
+    ctl.disconnect();
+}
+
+#[test]
+fn netguard_adoption_leaves_a_replacement_system_proxy_alone() {
+    use crate::sysproxy::{MemoryBackend, ProxyState, SysProxy, PROXY};
+    use ofvpn_core::netguard::SystemProxyInfo;
+
+    let d = tmp("adopt-external-proxy");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    *svc.status.lock().unwrap() = CoreStatus { wanted: true, running: true, ..Default::default() };
+    ctl.backend = svc;
+    {
+        let mut g = ctl.lock();
+        g.settings.traffic.mode = Mode::Proxy;
+        g.settings.last_listen = Some(format!("127.0.0.1:{}", free_port()));
+    }
+    let original = ProxyState { flags: PROXY, server: Some("127.0.0.1:7890".into()), ..Default::default() };
+    let sys = Arc::new(MemoryBackend(Mutex::new(original.clone())));
+    ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), d.join("sysproxy-backup.json")));
+    ctl.set_netguard_probe(|| NetworkSnapshot {
+        system_proxy: Some(SystemProxyInfo { enabled: true, server: "127.0.0.1:7890".into() }),
+        ..Default::default()
+    });
+    ctl.adopt_running_core();
+    assert_eq!(sys.read().unwrap(), original);
+    assert!(ctl.check_live_netguard());
+    assert_eq!(sys.read().unwrap(), original);
+    assert_eq!(ctl.state().conn, "off");
+}
+
+#[test]
 fn netguard_preconnect_globalprotect_split_tunnel_succeeds_and_excludes_routes() {
     let d = tmp("netguard-gp-split");
     let (mut ctl, _, _) = mk(&d);
@@ -6108,7 +6527,16 @@ fn netguard_preconnect_globalprotect_split_tunnel_succeeds_and_excludes_routes()
 
 #[test]
 fn netguard_live_takeover_disconnects_fail_closed() {
-    let d = tmp("netguard-live-takeover");
+    check_live_takeover("netguard-live-takeover", clash_verge_takeover_snapshot(), "Clash Verge");
+}
+
+#[test]
+fn netguard_live_mihomo_split_routes_disconnect_without_exclusions() {
+    check_live_takeover("netguard-live-mihomo", mihomo_split_routes_snapshot(), "Clash / Mihomo");
+}
+
+fn check_live_takeover(test_dir: &str, takeover: NetworkSnapshot, program: &str) {
+    let d = tmp(test_dir);
     let (mut ctl, sink, _) = mk(&d);
     let svc = Arc::new(RunningSvc::new(&d));
     ctl.backend = svc.clone();
@@ -6122,15 +6550,16 @@ fn netguard_live_takeover_disconnects_fail_closed() {
     wait_for("connected before live takeover", || ctl.state().conn == "on");
     assert!(ctl.state().conflict.is_none());
 
-    *snap.lock().unwrap() = clash_verge_takeover_snapshot();
+    *snap.lock().unwrap() = takeover;
     ctl.check_live_netguard();
 
     let st = ctl.state();
     assert_eq!(st.conn, "off", "live takeover must disconnect fail-closed");
     assert!(!svc.status.lock().unwrap().running, "service core should be stopped");
+    assert!(st.corp_vpns.is_empty());
     let conflict = st.conflict.expect("live takeover should set state().conflict");
     assert_eq!(conflict.kind, ConflictKind::DefaultRouteTakeover);
-    assert_eq!(conflict.program, "Clash Verge");
+    assert_eq!(conflict.program, program);
     assert!(
         sink.toasts.lock().unwrap().iter().any(|t| {
             t.title == "检测到外部接管，已自动断开保护"

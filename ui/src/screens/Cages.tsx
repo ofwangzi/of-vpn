@@ -488,22 +488,22 @@ export default function Cages() {
                 <GlassBtn size="xs" disabled={busy === cage.id || !cage.enabled || !connected} onClick={() => launch(cage.id, 'edge', url)}>Edge</GlassBtn>
               </div>
             </Row>
-            <Row label={tr('cages.cli')} hint={tr('cages.cliHint')}>
-              {cage.processBound ? (
-                <p className="min-w-0 text-[length:var(--fs-caption)] leading-relaxed text-[var(--bad)]">{tr('cages.cliBound')}</p>
-              ) : (
-                <div className="flex min-w-0 flex-col gap-2">
-                  <input
-                    className="fld h-[34px] w-[140px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
-                    value={cli}
-                    onChange={e => setCli(e.target.value)}
-                    aria-label={tr('cages.cliLabel')}
-                  />
-                  <Copyable text={cmds.ps} label={tr('cages.cliPowerShell')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.ps}</Copyable>
-                  <Copyable text={cmds.cmd} label={tr('cages.cliCmd')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.cmd}</Copyable>
-                </div>
-              )}
-            </Row>
+            {/* Row's trailing slot is for compact controls. Long instructions need the full panel width. */}
+            <Row label={tr('cages.cli')} hint={tr('cages.cliHint')} />
+            {cage.processBound ? (
+              <p className="min-w-0 text-[length:var(--fs-caption)] leading-relaxed text-[var(--bad)]">{tr('cages.cliBound')}</p>
+            ) : (
+              <div className="flex min-w-0 flex-col gap-2">
+                <input
+                  className="fld h-[34px] w-[140px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
+                  value={cli}
+                  onChange={e => setCli(e.target.value)}
+                  aria-label={tr('cages.cliLabel')}
+                />
+                <Copyable text={cmds.ps} label={tr('cages.cliPowerShell')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.ps}</Copyable>
+                <Copyable text={cmds.cmd} label={tr('cages.cliCmd')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.cmd}</Copyable>
+              </div>
+            )}
             {expanded && (
               <CageIntelDrawer
                 cageId={cage.id}

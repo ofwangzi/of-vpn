@@ -413,6 +413,7 @@ struct PendingGroupSwitch {
 
 struct BuiltConfig {
     config: Value,
+    corp_vpns: Vec<DetectedCorpVpn>,
     fingerprint: [u8; 32],
     reload_safety: Option<reload::ReloadSafety>,
     primary_selector: usize,
@@ -855,7 +856,8 @@ pub struct Ctl {
     sysproxy: Arc<SysProxy>,
     /// 测试注入的订阅拉取器；生产环境为 None，直接调用 `subscription::fetch_with_proxy`。
     sub_fetcher: Option<SubFetcher>,
-    /// 测试注入的双 TUN 虚拟网卡冲突探针；生产环境为 None，调用 `platform::detect_conflicting_tun()`。
+    /// Test hook between the initial route check and the final preflight.
+    #[cfg(test)]
     tun_conflict_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// 测试注入的网络环境快照探针；生产环境为 None，调用 `platform::capture_network_snapshot()`。
     netguard_probe: Option<Arc<dyn Fn() -> NetworkSnapshot + Send + Sync>>,
@@ -1049,7 +1051,8 @@ impl Ctl {
             cf_speedtest: None,
             sysproxy: Arc::new(SysProxy::platform(paths_cfg.join("sysproxy-backup.json"))),
             sub_fetcher: None,
-            tun_conflict_probe: if cfg!(test) { Some(Arc::new(|| None)) } else { None },
+            #[cfg(test)]
+            tun_conflict_probe: None,
             netguard_probe: if cfg!(test) { Some(Arc::new(NetworkSnapshot::default)) } else { None },
             net_resume_debounce: Duration::from_secs(3),
             update_endpoints: updater::DEFAULT_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
@@ -1225,20 +1228,25 @@ impl Ctl {
         self.locale_backend = Some(b);
     }
 
-    /// 探测除 ofVPN 自身以外的活跃 TUN 虚拟网卡。
-    fn detect_tun_conflict(&self, allowed_interface: Option<&str>) -> Option<String> {
-        match &self.tun_conflict_probe {
-            Some(f) => f(),
-            None => platform::detect_conflicting_tun(allowed_interface),
-        }
-    }
-
-    /// 采集当前网络环境快照（单测可通过 `set_netguard_probe` 注入确定性快照）。
-    fn network_snapshot(&self) -> NetworkSnapshot {
-        match &self.netguard_probe {
+    /// Use identical evidence for the disconnected banner, connect preflight and live checks.
+    fn network_report(&self, traffic: &TrafficSettings) -> netguard::NetGuardReport {
+        let snapshot = match &self.netguard_probe {
             Some(f) => f(),
             None => platform::capture_network_snapshot(),
-        }
+        };
+        // A supervised TUN may already exist during UI adoption or immediately
+        // after Start. Neither an editable alias nor a running service alone suffices.
+        let applied_tun = self.lock().applied.as_ref().is_some_and(|current| current.mode.tun());
+        let own_tun = applied_tun
+            || (snapshot.adapters.iter().any(|a| netguard::is_our_tun(a, "ofVPN"))
+                && matches!(self.backend.call(&Request::Status), Ok(Response::Status(st)) if st.wanted && st.protected));
+        netguard::analyze_network_with_split(
+            &snapshot,
+            if own_tun { "ofVPN" } else { "" },
+            traffic.mode.system_proxy().then_some(traffic.proxy_port),
+            true,
+            traffic.split_tunnel.as_ref().filter(|_| traffic.mode.tun()),
+        )
     }
 
     /// Node server names (all sources, also disabled ones), lower case, without IP literals.
@@ -4027,6 +4035,7 @@ impl Ctl {
         let ai_guard_pinned_id = settings.ai_guard.enabled.then(|| settings.ai_guard.pinned_node_id.clone()).flatten();
         Ok(BuiltConfig {
             config: gen.config,
+            corp_vpns: o.corp_vpns,
             fingerprint: digest.finalize().into(),
             reload_safety,
             primary_selector,
@@ -4285,6 +4294,34 @@ impl Ctl {
         self.start_or_defer_core_with_ai_guard(epoch, reload, true, None)
     }
 
+    /// Publish one complete report from this start attempt. The probe can
+    /// block, so recheck ownership of the attempt before changing either field.
+    fn check_start_network(&self, epoch: u64, traffic: &TrafficSettings) -> Result<Vec<DetectedCorpVpn>, String> {
+        let report = self.network_report(traffic);
+        let changed = {
+            let mut g = self.lock();
+            if g.gen != epoch || g.conn == "off" {
+                return Err("cancelled".into());
+            }
+            let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
+            if changed {
+                g.conflict.clone_from(&report.conflict);
+                g.corp_vpns.clone_from(&report.corp_vpns);
+            }
+            changed
+        };
+        if let Some(c) = report.conflict {
+            aiguard::on_netguard_conflict(self, &c.message);
+            self.emit();
+            let kind = if c.kind == ConflictKind::SystemProxyTakeover { "sysproxy" } else { "tun" };
+            return Err(format!("conflict: {kind}: {}", c.message));
+        }
+        if changed {
+            self.emit();
+        }
+        Ok(report.corp_vpns)
+    }
+
     fn start_or_defer_core_with_ai_guard(
         &self,
         epoch: u64,
@@ -4315,6 +4352,8 @@ impl Ctl {
                 aiguard::close_ai_connections(self, &clash, &[]);
             }
         }
+        let pre_traffic = self.lock().settings.traffic.clone();
+        self.check_start_network(epoch, &pre_traffic)?;
         self.set_stage("解析节点地址");
         self.ensure_pins(epoch)?;
         // The clash_api port is picked per start. Probing by bind-then-release is a TOCTOU: any
@@ -4322,51 +4361,25 @@ impl Ctl {
         // handing the socket over, so a core that never answers is retried once on a fresh port
         // instead of failing the connect.
         let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
-        // 连接前网络环境检测：先识别第三方默认路由/全隧道企业 VPN/外部系统代理冲突，
-        // 若无冲突则立即写入检测到的分流模式企业 VPN，供下方 `build_config` 直接生成绕过规则。
-        {
-            let pre_traffic = self.lock().settings.traffic.clone();
-            let snap = self.network_snapshot();
-            let report = netguard::analyze_network(
-                &snap,
-                "ofVPN",
-                pre_traffic.mode.system_proxy().then_some(pre_traffic.proxy_port),
-                true,
-            );
-            if let Some(c) = report.conflict {
-                {
-                    let mut g = self.lock();
-                    g.conflict = Some(c.clone());
-                }
-                aiguard::on_netguard_conflict(self, &c.message);
-                self.emit();
-                let kind = if c.kind == ConflictKind::SystemProxyTakeover { "sysproxy" } else { "tun" };
-                return Err(format!("conflict: {kind}: {}", c.message));
-            }
-            let netguard_changed = {
-                let mut g = self.lock();
-                let changed = g.conflict.is_some() || g.corp_vpns != report.corp_vpns;
-                g.conflict = None;
-                g.corp_vpns = report.corp_vpns;
-                changed
-            };
-            if netguard_changed {
-                self.emit();
-            }
-        }
         let mut previous_port = None;
-        let (clash, listen, built, target, protection_lost) = loop {
+        let mut rebuilds = 0;
+        let (clash, listen, built, target, protection_lost, selection_applied) = loop {
+            if rebuilds > 3 {
+                return Err("公司 VPN 路由持续变化，请稍后重试".into());
+            }
+            // ensure_pins may wait for user input for up to 120 s. All modes,
+            // including Proxy, need fresh corporate DNS and conflict evidence.
+            let current = self.lock().settings.traffic.clone();
+            self.check_start_network(epoch, &current)?;
             let first_attempt = previous_port.is_none();
             let port = Self::free_port(previous_port)?;
-            previous_port = Some(port);
             let listen = format!("127.0.0.1:{port}");
             let mut built = self.build_config_with_ai_guard(&listen, effective_ai_target)?;
             let traffic = &built.traffic;
             self.note_ipv6_downgrade(traffic);
-            // 连接前预检：避免与其他客户端的 TUN 网卡双开套娃，或纯 TUN 下被残留外部系统代理劫持/阻断
+            #[cfg(test)]
             if traffic.mode.tun() {
-                let allowed = traffic.split_tunnel.as_ref().map(|split| split.interface.trim());
-                if let Some(other_tun) = self.detect_tun_conflict(allowed) {
+                if let Some(other_tun) = self.tun_conflict_probe.as_ref().and_then(|probe| probe()) {
                     aiguard::on_netguard_conflict(self, &other_tun);
                     return Err(format!("conflict: tun: {other_tun}"));
                 }
@@ -4445,6 +4458,16 @@ impl Ctl {
             if self.aborted(epoch) || (guard_only && !self.lock().settings.ai_guard.enabled) {
                 return Err("cancelled".into());
             }
+            // Service setup may have taken long enough for a VPN to arrive
+            // or leave. Compare against the actual inputs to generate().
+            if self.check_start_network(epoch, traffic)? != built.corp_vpns {
+                rebuilds += 1;
+                continue;
+            }
+            if self.aborted(epoch) || (guard_only && !self.lock().settings.ai_guard.enabled) {
+                return Err("cancelled".into());
+            }
+            previous_port = Some(port);
             let protection_lost = match self.backend.call(&Request::Start {
                 config: built.config.take(),
                 allow_lan: traffic.allow_lan,
@@ -4496,31 +4519,44 @@ impl Ctl {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            if alive {
-                break (clash, listen, built, target, protection_lost);
-            }
             if self.aborted(epoch) {
                 stop_now();
                 return Err("cancelled".into());
             }
-            if !first_attempt {
-                return Err("内核没有启动（clash_api 无响应）".into());
+            if !alive {
+                if !first_attempt {
+                    return Err("内核没有启动（clash_api 无响应）".into());
+                }
+                log::warn!("clash_api did not answer on {listen}, retrying on another loopback port");
+                continue;
             }
-            log::warn!("clash_api did not answer on {listen}, retrying on another loopback port");
+            // The core may have restored a cached selector before reading its configured default.
+            let selection_applied = self.backend.select_primary_if_needed(&clash, &target).is_ok();
+            if !selection_applied {
+                self.toast(user_error::msg("SWITCH_FAILED"), None, "warn");
+            }
+            self.set_stage("接管流量");
+            if traffic.mode.system_proxy() {
+                // Listener readiness is another wait. Never overwrite a proxy that
+                // appeared after Start. Undo only our own just-started core.
+                let latest = self.check_start_network(epoch, traffic);
+                if latest.as_ref() != Ok(&built.corp_vpns) {
+                    if self.lock().settings.ai_guard.enabled {
+                        aiguard::apply_nrpt_block(self);
+                    }
+                    let stopped = confirmed_stopped(self.backend.call(&Request::Stop));
+                    latest?;
+                    if !stopped {
+                        return Err("公司 VPN 路由已变化，未能确认内核停止".into());
+                    }
+                    rebuilds += 1;
+                    previous_port = None;
+                    continue;
+                }
+            }
+            break (clash, listen, built, target, protection_lost, selection_applied);
         };
-        if self.aborted(epoch) {
-            // 断开 arrived while the listener was coming up: stop it, the user asked for 未连接.
-            let _ = self.backend.call(&Request::Stop);
-            return Err("cancelled".into());
-        }
-        // The core may have restored a cached selector before reading its configured default.
-        let selection_applied = self.backend.select_primary_if_needed(&clash, &target).is_ok();
-        if !selection_applied {
-            self.toast(user_error::msg("SWITCH_FAILED"), None, "warn");
-        }
         // System proxy only once the listener answers (never point apps at a dead port first).
-        // Failing to set it fails the connect: "connected" must mean traffic is taken over.
-        self.set_stage("接管流量");
         let BuiltConfig {
             traffic,
             group_members,
@@ -6710,13 +6746,11 @@ impl Ctl {
     /// 主动刷新一次网络环境检测，更新 `conflict` 与 `corp_vpns` 状态并按需推送给界面。
     /// 即使处于未连接状态，也能提前展示检测到的分流模式企业 VPN 或外部接管冲突。
     pub fn refresh_netguard(&self) {
-        let our_proxy_port = {
+        let traffic = {
             let g = self.lock();
-            let traffic = g.applied.as_ref().unwrap_or(&g.settings.traffic);
-            traffic.mode.system_proxy().then_some(traffic.proxy_port)
+            g.applied.as_ref().unwrap_or(&g.settings.traffic).clone()
         };
-        let snap = self.network_snapshot();
-        let report = netguard::analyze_network(&snap, "ofVPN", our_proxy_port, true);
+        let report = self.network_report(&traffic);
         let (changed, conflict_msg) = {
             let mut g = self.lock();
             let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
@@ -6752,9 +6786,7 @@ impl Ctl {
             };
             (g.gen, applied)
         };
-        let snap = self.network_snapshot();
-        let report =
-            netguard::analyze_network(&snap, "ofVPN", applied.mode.system_proxy().then_some(applied.proxy_port), true);
+        let report = self.network_report(&applied);
         if let Some(c) = report.conflict {
             {
                 let mut g = self.lock();
@@ -6762,6 +6794,7 @@ impl Ctl {
                     return false;
                 }
                 g.conflict = Some(c.clone());
+                g.corp_vpns = report.corp_vpns;
             }
             aiguard::on_netguard_conflict(self, &c.message);
             self.emit();
@@ -6887,7 +6920,12 @@ impl Ctl {
             return;
         }
         // Windows may have dropped our system proxy while the app was gone.
-        if traffic.mode.system_proxy() && !self.sysproxy.is_applied(traffic.proxy_port) {
+        // Leave a replacement alone for the first live patrol to handle.
+        if traffic.mode.system_proxy()
+            && !self.sysproxy.is_applied(traffic.proxy_port)
+            && self.network_report(&traffic).conflict.is_none()
+            && !self.aborted(gen)
+        {
             if let Err(e) = self.sysproxy.apply(traffic.proxy_port) {
                 log::warn!("system proxy not re-applied after restart: {e}");
             }
@@ -6913,46 +6951,43 @@ impl Ctl {
         });
     }
 
+    /// Finish adoption before the first disconnected probe can see our own TUN.
+    fn reconcile_background_core(&self) {
+        self.adopt_running_core();
+        if self.sysproxy.pending() {
+            let epoch = {
+                let g = self.lock();
+                if g.conn != "off" {
+                    return;
+                }
+                g.gen
+            };
+            if confirmed_stopped(self.backend.call(&Request::Status)) {
+                let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+                if self.lock().same_connection(epoch, "off") {
+                    self.restore_system_proxy();
+                }
+            }
+        }
+    }
+
     pub fn spawn_scheduler(&self) {
         self.spawn_repin_if_stale();
-        // A system proxy left over by a crash / kill: restore it unless the service still runs a
-        // core that wants to be connected (then it keeps working, and the next disconnect restores).
-        {
-            let me = self.clone();
-            std::thread::spawn(move || {
-                // re-attach first: after adopting, `conn` is no longer "off" and the core must keep
-                // the system proxy it is serving
-                me.adopt_running_core();
-                if me.sysproxy.pending() {
-                    let epoch = {
-                        let g = me.lock();
-                        if g.conn != "off" {
-                            return;
-                        }
-                        g.gen
-                    };
-                    if confirmed_stopped(me.backend.call(&Request::Status)) {
-                        let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-                        if me.lock().same_connection(epoch, "off") {
-                            me.restore_system_proxy();
-                        }
-                    }
-                }
-            });
-        }
-        // service status for the UI (版本 · 服务正常 / 服务未运行): at start, then every 30 s
         let probe = self.clone();
-        std::thread::spawn(move || loop {
-            probe.probe_service();
-            let conn = probe.lock().conn.clone();
-            if conn == "on" {
-                probe.check_live_netguard();
-            } else if conn == "off" {
-                probe.refresh_netguard();
+        std::thread::spawn(move || {
+            probe.reconcile_background_core();
+            loop {
+                probe.probe_service();
+                let conn = probe.lock().conn.clone();
+                if conn == "on" {
+                    probe.check_live_netguard();
+                } else if conn == "off" {
+                    probe.refresh_netguard();
+                }
+                // connected: check the kill switch often (a crashed service is restarted within ~1 s)
+                let connected = matches!(probe.lock().conn.as_str(), "on" | "down");
+                std::thread::sleep(Duration::from_secs(if connected { 5 } else { 30 }));
             }
-            // connected: check the kill switch often (a crashed service is restarted within ~1 s)
-            let connected = matches!(probe.lock().conn.as_str(), "on" | "down");
-            std::thread::sleep(Duration::from_secs(if connected { 5 } else { 30 }));
         });
         // 启动后延迟 15 秒检查一次是否到达 24 小时更新检查周期（静默检查 + 自动预下载，仅亮红点提示）
         {

@@ -75,19 +75,7 @@ impl SplitTunnelSettings {
         let mut suffixes = Vec::<String>::new();
         for suffix in &self.dns_suffixes {
             let suffix = suffix.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-            if suffix.len() > 253
-                || !suffix.contains('.')
-                || suffix.parse::<IpAddr>().is_ok()
-                || suffix.split('.').any(|label| {
-                    label.is_empty()
-                        || label.len() > 63
-                        || label.starts_with('-')
-                        || label.ends_with('-')
-                        || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                })
-                || ["localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"]
-                    .iter()
-                    .any(|reserved| contains_suffix(&suffix, reserved))
+            if !valid_suffix(&suffix)
                 || suffixes.iter().any(|old| contains_suffix(old, &suffix) || contains_suffix(&suffix, old))
             {
                 return Err("企业 DNS 后缀必须是独立、互不重叠的多段域名".into());
@@ -100,6 +88,33 @@ impl SplitTunnelSettings {
             dns_server,
             dns_suffixes: suffixes,
         })
+    }
+
+    pub(crate) fn covers(&self, route: Cidr) -> bool {
+        self.cidrs.iter().filter_map(|s| Cidr::parse(s)).any(|scope| {
+            scope.addr.is_ipv4() == route.addr.is_ipv4() && scope.prefix <= route.prefix && scope.contains(route.addr)
+        })
+    }
+
+    pub(crate) fn contains_ip(&self, ip: IpAddr) -> bool {
+        self.cidrs.iter().filter_map(|cidr| Cidr::parse(cidr)).any(|net| net.contains(ip))
+    }
+
+    /// Windows search lists can include single labels and both a parent and its
+    /// children. Reduce only discovered scopes, then apply the full settings check.
+    pub(crate) fn discover_dns(&mut self, server: String, suffixes: Vec<String>) {
+        let mut scopes = Vec::<String>::new();
+        for suffix in suffixes {
+            if !valid_suffix(&suffix) || scopes.iter().any(|old| contains_suffix(&suffix, old)) {
+                continue;
+            }
+            scopes.retain(|old| !contains_suffix(old, &suffix));
+            scopes.push(suffix);
+        }
+        let candidate = Self { dns_server: Some(server), dns_suffixes: scopes, ..self.clone() };
+        if let Ok(valid) = candidate.normalized() {
+            *self = valid;
+        }
     }
 
     pub(crate) fn validate_ipv6(&self, ipv6: bool) -> Result<(), String> {
@@ -183,6 +198,22 @@ impl SplitTunnelSettings {
     }
 }
 
+fn valid_suffix(suffix: &str) -> bool {
+    suffix.len() <= 253
+        && suffix.contains('.')
+        && suffix.parse::<IpAddr>().is_err()
+        && suffix.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+        && !["localhost", "home.arpa", "in-addr.arpa", "ip6.arpa"]
+            .iter()
+            .any(|reserved| contains_suffix(suffix, reserved))
+}
+
 fn contains_suffix(name: &str, suffix: &str) -> bool {
     name == suffix || name.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
 }
@@ -207,10 +238,17 @@ pub(crate) fn audit(config: &Value) -> Result<(), String> {
     let dns_rules = config["dns"]["rules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let bound_outbounds: Vec<_> =
         outbounds.iter().filter(|o| o["tag"] == DATA_TAG || o.get("bind_interface").is_some()).collect();
-    let bound_dns: Vec<_> = servers
-        .iter()
-        .filter(|s| s["tag"] == DNS_TAG || s.get("bind_interface").is_some() || s["type"] == "udp")
-        .collect();
+    // Only validated corporate transports may coexist with the private
+    // resolver. Their suffix rules and defaults are checked by audit_dns.
+    let mut bound_dns = Vec::new();
+    let mut corp_dns = Vec::new();
+    for server in servers {
+        if let Some(ip) = crate::killswitch::corp_dns_ip(server) {
+            corp_dns.push(ip);
+        } else if server["tag"] == DNS_TAG || server.get("bind_interface").is_some() || server["type"] == "udp" {
+            bound_dns.push(server);
+        }
+    }
     let data_routes: Vec<_> = routes.iter().enumerate().filter(|(_, r)| r["outbound"] == DATA_TAG).collect();
     let private_dns_rules: Vec<_> = dns_rules.iter().enumerate().filter(|(_, r)| r["server"] == DNS_TAG).collect();
     if bound_outbounds.is_empty()
@@ -265,6 +303,7 @@ pub(crate) fn audit(config: &Value) -> Result<(), String> {
     );
     if **outbound != normalized.outbound()
         || **data_rule != normalized.data_rule()
+        || corp_dns.iter().any(|ip| nets.iter().any(|net| net.contains(*ip)))
         || tun["interface_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&normalized.interface))
         || forbidden.filter_map(Cidr::parse).any(|reserved| nets.iter().any(|net| net.overlaps(&reserved)))
         || tun["route_address"] != json!(normalized.capture_routes(ipv6))
@@ -368,6 +407,9 @@ mod tests {
         }
         assert!(SplitTunnelSettings { dns_server: Some("10.72.2.53".into()), ..valid() }.normalized().is_err());
         assert!(SplitTunnelSettings { dns_suffixes: vec!["local".into()], ..valid() }.normalized().is_err());
+        let overlapping =
+            SplitTunnelSettings { dns_suffixes: vec!["hq.corp.com".into(), "corp.com".into()], ..valid() };
+        assert!(overlapping.normalized().is_err());
     }
 
     #[test]
