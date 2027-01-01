@@ -137,13 +137,19 @@ impl UserInfo {
                 }
                 "expire" => {
                     if let Some(val) = n {
-                        u.expire = (val > 0).then_some(val);
+                        u.expire = Some(val);
                     }
                 }
                 _ => {}
             }
         }
-        (u != UserInfo::default()).then_some(u)
+        // A report containing only expire=0 explicitly clears a previous expiry.
+        // Distinguish it from a missing or malformed report before normalizing zero.
+        if u == UserInfo::default() {
+            return None;
+        }
+        u.expire = u.expire.filter(|&val| val != 0);
+        Some(u)
     }
 }
 
@@ -838,6 +844,8 @@ mod userinfo_tests {
         assert_eq!(u.total, Some(10737418240));
         assert_eq!(u.expire, Some(1893456000));
         assert_eq!(UserInfo::parse("upload=1;expire=0").unwrap().expire, None);
+        assert_eq!(UserInfo::parse("expire=0"), Some(UserInfo::default()));
+        assert!(UserInfo::parse("expire=bad").is_none());
         assert!(UserInfo::parse("garbage").is_none());
         // Non-finite or overflowing floats must never saturate into u64::MAX
         assert!(UserInfo::parse("upload=inf; download=Infinity; total=NaN; expire=1e300").is_none());

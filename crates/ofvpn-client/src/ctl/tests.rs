@@ -7861,3 +7861,29 @@ fn failed_repeat_preview_cannot_leave_an_old_body_for_import() {
     assert!(ctl.state().sources.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn refresh_clears_expiry_when_provider_explicitly_reports_zero() {
+    let dir = tmp("subscription-expiry");
+    let (mut ctl, _, _) = mk(&dir);
+    let serve = |ctl: &mut Ctl, info: &'static str| {
+        ctl.set_sub_fetcher(Arc::new(move |_, _| {
+            Ok(subscription::Fetched {
+                body: "trojan://example-password@192.0.2.1:443#Tokyo".into(),
+                userinfo: UserInfo::parse(info),
+            })
+        }));
+    };
+    serve(&mut ctl, "expire=123");
+    ctl.import("https://example.test/feed", false, None).unwrap();
+    let expiry = |ctl: &Ctl| ctl.state().sources[0].userinfo.as_ref().and_then(|u| u.expire);
+    assert_eq!(expiry(&ctl), Some(123));
+    serve(&mut ctl, "expire=bad");
+    ctl.refresh(None).unwrap();
+    assert_eq!(expiry(&ctl), Some(123));
+    serve(&mut ctl, "expire=0");
+    ctl.refresh(None).unwrap();
+    assert_eq!(expiry(&ctl), None);
+    assert_eq!(expiry(&mk(&dir).0), None);
+    let _ = std::fs::remove_dir_all(dir);
+}
