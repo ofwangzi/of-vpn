@@ -696,6 +696,47 @@ async function transparency() {
   check(!app().reducedTransparency, 'tray also follows turning the setting off');
 }
 
+async function connections() {
+  const { api } = backend();
+  const rows = await api.getConnections();
+  const initial = Promise.withResolvers<void>();
+  api.getConnections = async () => { await initial.promise; return rows; };
+  app().setPage('network');
+  await until(() => byId('conns-loading'), 'first connection read');
+  const pause = () => byId('conns-pause')!.click();
+  check(byId<HTMLButtonElement>('conns-pause')!.disabled, 'a pending first read cannot be frozen as an empty snapshot');
+  await render(async () => { initial.resolve(); await initial.promise; });
+  await until(() => byId('close-all-conns'), 'live connection list');
+  await render(() => pause());
+
+  let reads = 0;
+  const slow = Promise.withResolvers<void>();
+  const subsequent = Promise.withResolvers<void>();
+  api.getConnections = async () => {
+    await (++reads === 1 ? slow.promise : subsequent.promise);
+    return rows.slice(0, 1);
+  };
+  await render(() => pause());
+  check(reads === 1, 'resuming starts just one immediate read');
+  await new Promise(resolve => setTimeout(resolve, 2200));
+  check(reads === 1, 'the two-second poll does not supersede a slow connection read');
+  await render(async () => { slow.resolve(); await slow.promise; });
+  check(app().conns?.length === 1, 'the delayed list reaches the screen');
+  await render(async () => { subsequent.resolve(); await subsequent.promise; });
+
+  const failed = Promise.withResolvers<void>();
+  api.getConnections = async () => { await failed.promise; throw new Error('unavailable'); };
+  await render(() => pause());
+  await render(() => pause());
+  await render(() => pause());
+  await render(async () => { failed.resolve(); await failed.promise; });
+  check(!byId('conns-error') && byId('close-all-conns'), 'a late polling error cannot hide the frozen list');
+  await render(async () => { pause(); });
+  check(byId('conns-error'), 'resuming still reports a live read failure');
+  await render(() => pause());
+  check(byId('conns-error') && byId('conns-pause')?.textContent === app().tr('conns.pause'), 'a failed read cannot be frozen as an empty snapshot');
+}
+
 async function hotkeys() {
   const { api } = backend();
   const original = api.getHotkeyStatus;
@@ -884,6 +925,7 @@ async function run() {
   } else {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
     if (flow === 'notifications') await notifications();
+    else if (flow === 'connections') await connections();
     else if (flow === 'hotkeys') await hotkeys();
     else if (flow === 'logs') await logs();
     else if (flow === 'files') await files();

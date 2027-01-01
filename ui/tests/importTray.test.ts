@@ -6,6 +6,7 @@ for (const [flow, name, expectedChecks] of [
   ['startup', 'Startup respects saved language and newer state pushes over stale data', 10],
   ['theme', 'Auto theme uses the current time on selection and window restore', 5],
   ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 11],
+  ['connections', 'Connections keep slow polls and preserve the paused list on a late error', 8],
   ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 7],
   ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 10],
   ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 6],
