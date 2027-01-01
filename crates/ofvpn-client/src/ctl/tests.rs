@@ -7778,6 +7778,42 @@ fn removing_last_subscription_forgets_its_selected_node() {
 }
 
 #[test]
+fn removing_last_enabled_source_does_not_select_a_future_namesake() {
+    let dir = tmp("remove-enabled-selection");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import("trojan://example-password@192.0.2.1:443#Spare", false, None).unwrap();
+    let spare = ctl.state().sources[0].id.clone();
+    ctl.set_source(&spare, &json!({"enabled": false})).unwrap();
+    ctl.import("trojan://example-password@192.0.2.2:443#Tokyo", false, None).unwrap();
+    let active = ctl.state().nodes[0].source_id.clone();
+    ctl.select_node(Some("Tokyo".into())).unwrap();
+    ctl.remove_source(&active).unwrap();
+
+    let (reopened, _, _) = mk(&dir);
+    reopened.import("trojan://example-password@192.0.2.3:443#Tokyo", false, None).unwrap();
+    assert_eq!(reopened.state().selected, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn source_edit_falls_back_when_selected_tag_becomes_skipped() {
+    let dir = tmp("skipped-selection");
+    let (ctl, _, _) = mk(&dir);
+    let body = r#"proxies:
+  - {name: Tokyo, type: trojan, server: 192.0.2.1, port: 443, password: example-password, skip-cert-verify: false}
+  - {name: Osaka, type: trojan, server: 192.0.2.2, port: 443, password: example-password}"#;
+    ctl.import(body, false, None).unwrap();
+    let id = ctl.state().sources[0].id.clone();
+    ctl.select_node(Some("Tokyo".into())).unwrap();
+    ctl.set_source(&id, &json!({"body": body.replace("false", "true")})).unwrap();
+    let (reopened, _, _) = mk(&dir);
+    assert!(reopened.state().nodes.iter().any(|n| n.id == "Tokyo" && n.skipped));
+    reopened.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(reopened.state().selected, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn node_list_and_selection_skip_tags_rejected_by_sing_box() {
     let dir = tmp("skip-tags");
     let (ctl, _, _) = mk(&dir);

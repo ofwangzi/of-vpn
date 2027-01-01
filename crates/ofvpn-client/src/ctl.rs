@@ -2945,14 +2945,21 @@ impl Ctl {
 
     fn clear_missing_selection(g: &mut Inner) {
         let Some(selected) = &g.settings.selected else { return };
+        let core =
+            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        let selectable = |n: &Node| &n.name == selected && Self::node_skip_reason(g, n, &core).is_none();
         let mut enabled = g.settings.sources.iter().filter(|s| s.enabled).filter_map(|s| g.parsed.get(&s.id)).flatten();
-        if enabled.any(|n| &n.name == selected) {
+        if enabled.any(selectable) {
             return;
         }
         // A selected tag can also refer to a locally generated CF copy.
         let available = Self::expanded_nodes(g);
-        // Keep a saved choice when sources exist but their contents aren't loaded yet.
-        if g.settings.sources.is_empty() || (!available.is_empty() && !available.iter().any(|n| &n.name == selected)) {
+        // An empty list can mean a restored source hasn't loaded yet, or just that
+        // the last enabled source was removed. Only the former needs the saved tag.
+        if available.is_empty() && g.settings.sources.iter().any(|s| !g.parsed.contains_key(&s.id)) {
+            return;
+        }
+        if !available.iter().any(selectable) {
             g.settings.selected = None;
         }
     }
