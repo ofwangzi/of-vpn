@@ -302,7 +302,9 @@ pub(crate) fn strip_bom_and_ws(s: &str) -> &str {
 
 /// Decodes the subscription body into individual link lines.
 pub fn decode_body(body: &str) -> Result<Vec<String>> {
-    let trimmed = strip_bom_and_ws(body).trim_end();
+    // A pasted BOM at the end can break base64 or become an invisible part of the last tag.
+    let padding = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let trimmed = body.trim_matches(padding);
     let text = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
@@ -314,7 +316,7 @@ pub fn decode_body(body: &str) -> Result<Vec<String>> {
         String::from_utf8(bytes).map_err(|_| Error::Parse("decoded subscription is not UTF-8".into()))?
     };
     // A provider can also base64-encode a file that starts with a UTF-8 BOM.
-    let text = strip_bom_and_ws(&text);
+    let text = text.trim_matches(padding);
     Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
 }
 
@@ -868,6 +870,16 @@ mod tests {
         assert_eq!(report.nodes[0].name, "ok");
         assert_eq!(report.skipped, ["未知", "未知", "未知", "未知", "SSR"]);
         assert!(report.warnings.iter().all(|w| !w.contains("bad line") && !w.contains("bad input")));
+    }
+
+    #[test]
+    fn trailing_bom_does_not_change_the_last_tag_or_break_base64() {
+        let line = "trojan://example-password@192.0.2.1:443#Tokyo";
+        let wrapped = format!("\u{feff}{line}\u{feff} \n");
+        for body in [format!("{}\u{feff}", STANDARD.encode(line)), STANDARD.encode(&wrapped), wrapped] {
+            let (_, report) = parse_any(&body).unwrap();
+            assert_eq!(report.nodes[0].name, "Tokyo");
+        }
     }
 
     #[test]
