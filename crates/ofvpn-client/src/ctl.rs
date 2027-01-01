@@ -1249,22 +1249,22 @@ impl Ctl {
         )
     }
 
+    // The first WireGuard peer supplies node.server. Every other peer also needs a pin
+    // before sing-box can use this endpoint.
+    fn node_hostnames(node: &Node) -> impl Iterator<Item = String> + '_ {
+        let peers = match &node.kind {
+            ofvpn_core::NodeKind::Wireguard { peers, .. } => peers.as_slice(),
+            _ => &[],
+        };
+        std::iter::once(node.server.as_str())
+            .chain(peers.iter().skip(1).map(|p| p.server.as_str()))
+            .filter(|host| host.parse::<IpAddr>().is_err())
+            .map(str::to_ascii_lowercase)
+    }
+
     /// Node server names (all sources, also disabled ones), lower case, without IP literals.
     fn node_hosts(g: &Inner) -> Vec<String> {
-        let mut hs: Vec<String> = g
-            .parsed
-            .values()
-            .flatten()
-            .flat_map(|n| {
-                let mut hosts = vec![n.server.to_ascii_lowercase()];
-                // Extra WireGuard peers (Clash multi-peer) are pinned like the node server.
-                if let ofvpn_core::node::NodeKind::Wireguard { peers, .. } = &n.kind {
-                    hosts.extend(peers.iter().skip(1).map(|p| p.server.to_ascii_lowercase()));
-                }
-                hosts
-            })
-            .filter(|h| h.parse::<std::net::IpAddr>().is_err())
-            .collect();
+        let mut hs: Vec<String> = g.parsed.values().flatten().flat_map(Self::node_hostnames).collect();
         hs.sort();
         hs.dedup();
         hs
@@ -1327,21 +1327,15 @@ impl Ctl {
 
     fn has_unpinned(&self) -> bool {
         let g = self.lock();
-        Self::all_nodes(&g)
-            .iter()
-            .map(|n| n.server.to_ascii_lowercase())
-            .any(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(&h))
+        Self::all_nodes(&g).iter().flat_map(Self::node_hostnames).any(|h| !g.pins.contains_key(&h))
     }
 
     /// Unpinned name hosts of enabled sources only (the fallback must not resolve names the
     /// user disabled).
     fn unpinned_hosts(&self) -> Vec<String> {
         let g = self.lock();
-        let mut hs: Vec<String> = Self::all_nodes(&g)
-            .iter()
-            .map(|n| n.server.to_ascii_lowercase())
-            .filter(|h| h.parse::<std::net::IpAddr>().is_err() && !g.pins.contains_key(h))
-            .collect();
+        let mut hs: Vec<String> =
+            Self::all_nodes(&g).iter().flat_map(Self::node_hostnames).filter(|h| !g.pins.contains_key(h)).collect();
         hs.sort();
         hs.dedup();
         hs
@@ -1370,9 +1364,7 @@ impl Ctl {
         // only a total loss — nothing usable left — needs the fallback / consent decision.
         let refused = {
             let g = self.lock();
-            !Self::all_nodes(&g).iter().any(|n| {
-                n.server.parse::<std::net::IpAddr>().is_ok() || g.pins.contains_key(&n.server.to_ascii_lowercase())
-            })
+            Self::all_nodes(&g).iter().all(|n| Self::node_hostnames(n).any(|h| !g.pins.contains_key(&h)))
         };
         let policy = self.lock().settings.node_dns_fallback.clone();
         match policy.as_str() {
@@ -3983,9 +3975,7 @@ impl Ctl {
         o.real_ip_domains.clone_from(&dns.real_ip_domains);
         o.dns_hijack = dns.hijack;
         // Unpinned names are skipped by the generator; with nothing left, say why (no CN fallback).
-        let unpinned = |n: &Node| {
-            n.server.parse::<std::net::IpAddr>().is_err() && !o.pinned_ips.contains_key(&n.server.to_ascii_lowercase())
-        };
+        let unpinned = |n: &Node| Self::node_hostnames(n).any(|h| !o.pinned_ips.contains_key(&h));
         if !all.is_empty() && all.iter().all(unpinned) {
             return Err(nodepin::ALL_UNRESOLVED.into());
         }

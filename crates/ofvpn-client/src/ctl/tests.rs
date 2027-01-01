@@ -7793,3 +7793,39 @@ fn node_list_and_selection_skip_tags_rejected_by_sing_box() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn wireguard_extra_peer_participates_in_pin_retry_and_fallback() {
+    let dir = tmp("wg-peer-pin");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.set_pin_resolver(Arc::new(|_| None));
+    let body = ofvpn_core::test_fixtures::fx(
+        "proxies:
+  - name: wg
+    type: wireguard
+    ip: 10.0.0.3
+    private-key: [[fake:key-0]]
+    peers:
+      - {server: 192.0.2.1, port: 51820, public-key: [[fake:key-1]]}
+      - {server: Peer.example.test, port: 51821, public-key: [[fake:key-2]]}",
+    );
+    ctl.import(body, false, None).unwrap();
+    let id = ctl.state().sources[0].id.clone();
+    ctl.set_source(&id, &json!({"auto": true})).unwrap();
+    ctl.set_settings(&json!({"nodeDnsFallback": "never"})).unwrap();
+    assert_eq!(ctl.ensure_pins(0), Err(nodepin::ALL_UNRESOLVED.into()));
+    assert_eq!(ctl.build_config("127.0.0.1:9090").err().as_deref(), Some(nodepin::ALL_UNRESOLVED));
+    assert_eq!(ctl.unpinned_hosts(), ["peer.example.test"]);
+
+    ctl.set_source(&id, &json!({"enabled": false})).unwrap();
+    assert!(ctl.unpinned_hosts().is_empty());
+    ctl.set_source(&id, &json!({"enabled": true})).unwrap();
+    ctl.set_pin_resolver(Arc::new(|host| {
+        assert_eq!(host, "peer.example.test");
+        Some("198.51.100.4".parse().unwrap())
+    }));
+    ctl.ensure_pins(0).unwrap();
+    let built = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(built.config["endpoints"][0]["peers"][1]["address"], "198.51.100.4");
+    let _ = std::fs::remove_dir_all(dir);
+}
