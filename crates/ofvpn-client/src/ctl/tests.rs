@@ -7922,6 +7922,22 @@ fn clipboard_detects_supported_wireguard_and_mixed_case_links() {
 }
 
 #[test]
+fn failed_unrelated_preview_preserves_the_body_offered_for_import() {
+    let url = "https://example.test/feed";
+    for (other_url, own) in [("https://other.example.test/feed", false), (url, true)] {
+        let dir = tmp(if own { "preview-other-owner" } else { "preview-other-url" });
+        let (mut ctl, _, _) = mk(&dir);
+        ctl.set_sub_fetcher(Arc::new(|_, _| Ok(subscription::Fetched { body: links(), userinfo: None })));
+        assert_eq!(ctl.preview(url, false).ok, 3);
+        ctl.set_sub_fetcher(Arc::new(|_, _| Err(ofvpn_core::error::Error::Http("unavailable".into()))));
+        assert!(ctl.preview(other_url, own).error.is_some());
+        assert_eq!(ctl.import(url, false, None).unwrap().ok, 3);
+        assert!(ctl.lock().preview_cache.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn failed_repeat_preview_cannot_leave_an_old_body_for_import() {
     let dir = tmp("repeat-preview");
     let (mut ctl, _, _) = mk(&dir);

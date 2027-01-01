@@ -785,7 +785,12 @@ impl Inner {
     /// started before a reset, restore, clear, or HTTP policy change cannot repopulate it.
     fn invalidate_preview_cache(&mut self) {
         self.preview_cache = None;
+        self.advance_preview_epoch();
+    }
+
+    fn advance_preview_epoch(&mut self) -> u64 {
         self.preview_cache_epoch = self.preview_cache_epoch.wrapping_add(1);
+        self.preview_cache_epoch
     }
 
     /// Results from blocking service calls belong to the connection that issued them.
@@ -2074,10 +2079,10 @@ impl Ctl {
                 if is_http && !g.settings.allow_http_subscriptions {
                     return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
                 }
-                // Invalidate on start so neither an older completion nor a failed retry
-                // can leave a previous response available for import.
-                g.invalidate_preview_cache();
-                g.preview_cache_epoch
+                // Retire older requests and the previous response for this input.
+                // A failed fetch must not discard another subscription's preview.
+                g.preview_cache.take_if(|(u, o, ..)| u == t && *o == own);
+                g.advance_preview_epoch()
             };
             match self.fetch_body(own, t) {
                 Ok(f) => {
@@ -2180,9 +2185,8 @@ impl Ctl {
             let cached = {
                 let mut g = self.lock();
                 // Consume the preview and retire any older fetch still in flight.
-                let preview = g.preview_cache.take();
-                g.invalidate_preview_cache();
-                preview.and_then(|(u, o, at, f)| {
+                g.advance_preview_epoch();
+                g.preview_cache.take().and_then(|(u, o, at, f)| {
                     (u == t && o == own && at.elapsed() <= Duration::from_secs(60)).then_some(f)
                 })
             };
