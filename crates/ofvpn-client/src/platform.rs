@@ -591,14 +591,64 @@ pub fn spawn_network_watcher(_on_change: std::sync::Arc<dyn Fn(&'static str) + S
 
 /// 判断网卡别名或描述是否属于其他代理软件创建的活跃 TUN 虚拟网卡（显式排除 `ofVPN` 自身网卡）。
 pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
-    let a = alias.to_ascii_lowercase();
-    let d = desc.to_ascii_lowercase();
-    if a.contains("ofvpn") || d.contains("ofvpn") {
+    use ofvpn_core::netguard::{adapter_kind, AdapterKind};
+    if alias.trim().eq_ignore_ascii_case("ofvpn") || desc.to_ascii_lowercase().contains("ofvpn") {
         return false;
     }
-    const TUN_PATTERNS: &[&str] =
-        &["clash", "mihomo", "flclash", "wintun", "sing-box", "singbox", "v2rayn", "nekoray", "nekobox", "hiddify"];
-    TUN_PATTERNS.iter().any(|p| a.contains(p) || d.contains(p))
+    matches!(adapter_kind(alias, desc), AdapterKind::Proxy(_) | AdapterKind::Wintun)
+}
+
+#[cfg(any(windows, test))]
+fn clash_process_name(exe: &str) -> Option<&'static str> {
+    match exe.to_ascii_lowercase().as_str() {
+        "clash party.exe" | "clash-party.exe" | "clashparty.exe" => Some("Clash Party"),
+        "mihomo-smart.exe" => Some("Mihomo Smart"),
+        "clash-verge.exe" | "verge-mihomo.exe" => Some("Clash Verge"),
+        "flclash.exe" => Some("FlClash"),
+        "clash.exe" | "clash-meta.exe" | "mihomo.exe" => Some("Clash / Mihomo"),
+        _ => None,
+    }
+}
+
+/// Best-effort display hint for an otherwise anonymous Wintun. A process alone
+/// never triggers a conflict. Do not open processes or collect command lines.
+#[cfg(windows)]
+pub fn running_clash() -> Option<&'static str> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: Toolhelp owns the snapshot until transferred to OwnedHandle.
+    // dwSize describes the initialized entry buffer given to First/Next.
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+        let mut found = None;
+        while more != 0 {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            if let Some(app) = clash_process_name(&String::from_utf16_lossy(&entry.szExeFile[..end])) {
+                // Prefer the named desktop client over its shared core.
+                if app != "Clash / Mihomo" && app != "Mihomo Smart" {
+                    return Some(app);
+                }
+                found = Some(app);
+            }
+            more = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+        found
+    }
+}
+
+#[cfg(not(windows))]
+pub fn running_clash() -> Option<&'static str> {
+    None
 }
 
 /// 检测系统当前是否存在处于 `Up` 状态的其他代理软件虚拟网卡；若命中则返还可读标识。
@@ -632,10 +682,13 @@ pub fn detect_conflicting_tun(allowed_interface: Option<&str>) -> Option<String>
             }
             let alias = utf16_z(&row.Alias);
             let desc = utf16_z(&row.Description);
-            if !is_allowed_split_interface(&alias, allowed_interface) && is_conflicting_tun_adapter(&alias, &desc) {
-                Some(if !alias.is_empty() { alias } else { desc })
-            } else {
-                None
+            if !is_conflicting_tun_adapter(&alias, &desc) {
+                return None;
+            }
+            match ofvpn_core::netguard::adapter_kind(&alias, &desc) {
+                ofvpn_core::netguard::AdapterKind::Proxy(name) => Some(name.into()),
+                _ if is_allowed_split_interface(&alias, allowed_interface) => None,
+                _ => Some(if !alias.is_empty() { alias } else { desc }),
             }
         });
         FreeMibTable(table as *const _);
@@ -1112,6 +1165,21 @@ mod tests {
         assert!(is_conflicting_tun_adapter("Clash", "Meta Tunnel"));
         assert!(is_conflicting_tun_adapter("utun5", "FlClash Core Adapter"));
         assert!(is_conflicting_tun_adapter("tun0", "Wintun Userspace Tunnel"));
+        assert!(is_conflicting_tun_adapter("Meta", ""));
+        assert!(is_conflicting_tun_adapter("Clash Party", "Wintun Userspace Tunnel"));
+        assert!(!is_conflicting_tun_adapter("Office OpenVPN", "Wintun Userspace Tunnel"));
+        assert!(!is_conflicting_tun_adapter("GlobalProtect", "Wintun Userspace Tunnel"));
+        assert!(!is_conflicting_tun_adapter("Metadata", "Ethernet"));
+    }
+
+    #[test]
+    fn clash_hints_match_executables_only() {
+        use super::clash_process_name;
+        assert_eq!(clash_process_name("Clash Party.exe"), Some("Clash Party"));
+        assert_eq!(clash_process_name("MIHOMO-SMART.EXE"), Some("Mihomo Smart"));
+        assert_eq!(clash_process_name("mihomo.exe"), Some("Clash / Mihomo"));
+        assert_eq!(clash_process_name("clash-notes.exe"), None);
+        assert_eq!(clash_process_name("openvpn.exe"), None);
     }
 
     #[test]

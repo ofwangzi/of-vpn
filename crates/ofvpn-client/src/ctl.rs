@@ -1233,12 +1233,31 @@ impl Ctl {
         }
     }
 
-    /// 采集当前网络环境快照（单测可通过 `set_netguard_probe` 注入确定性快照）。
-    fn network_snapshot(&self) -> NetworkSnapshot {
-        match &self.netguard_probe {
+    /// Use identical evidence for the disconnected banner, connect preflight and live checks.
+    fn network_report(&self, traffic: &TrafficSettings) -> netguard::NetGuardReport {
+        let snapshot = match &self.netguard_probe {
             Some(f) => f(),
             None => platform::capture_network_snapshot(),
-        }
+        };
+        let clash = if self.netguard_probe.is_none()
+            && snapshot.adapters.iter().any(|a| {
+                a.oper_up
+                    && !a.alias.eq_ignore_ascii_case("ofVPN")
+                    && netguard::adapter_kind(&a.alias, &a.description) == netguard::AdapterKind::Wintun
+            }) {
+            platform::running_clash()
+        } else {
+            None
+        };
+        let allowed = traffic.split_tunnel.as_ref().filter(|_| traffic.mode.tun()).map(|s| s.interface.trim());
+        netguard::analyze_network_with_wintun(
+            &snapshot,
+            "ofVPN",
+            traffic.mode.system_proxy().then_some(traffic.proxy_port),
+            true,
+            allowed,
+            clash,
+        )
     }
 
     /// Node server names (all sources, also disabled ones), lower case, without IP literals.
@@ -4315,28 +4334,16 @@ impl Ctl {
                 aiguard::close_ai_connections(self, &clash, &[]);
             }
         }
-        self.set_stage("解析节点地址");
-        self.ensure_pins(epoch)?;
-        // The clash_api port is picked per start. Probing by bind-then-release is a TOCTOU: any
-        // process can take the port before sing-box binds it. That cannot be closed without
-        // handing the socket over, so a core that never answers is retried once on a fresh port
-        // instead of failing the connect.
-        let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         // 连接前网络环境检测：先识别第三方默认路由/全隧道企业 VPN/外部系统代理冲突，
         // 若无冲突则立即写入检测到的分流模式企业 VPN，供下方 `build_config` 直接生成绕过规则。
         {
             let pre_traffic = self.lock().settings.traffic.clone();
-            let snap = self.network_snapshot();
-            let report = netguard::analyze_network(
-                &snap,
-                "ofVPN",
-                pre_traffic.mode.system_proxy().then_some(pre_traffic.proxy_port),
-                true,
-            );
+            let report = self.network_report(&pre_traffic);
             if let Some(c) = report.conflict {
                 {
                     let mut g = self.lock();
                     g.conflict = Some(c.clone());
+                    g.corp_vpns = report.corp_vpns;
                 }
                 aiguard::on_netguard_conflict(self, &c.message);
                 self.emit();
@@ -4354,6 +4361,13 @@ impl Ctl {
                 self.emit();
             }
         }
+        self.set_stage("解析节点地址");
+        self.ensure_pins(epoch)?;
+        // The clash_api port is picked per start. Probing by bind-then-release is a TOCTOU: any
+        // process can take the port before sing-box binds it. That cannot be closed without
+        // handing the socket over, so a core that never answers is retried once on a fresh port
+        // instead of failing the connect.
+        let secret = self.secrets.small.clash_secret().map_err(|e| e.to_string())?;
         let mut previous_port = None;
         let (clash, listen, built, target, protection_lost) = loop {
             let first_attempt = previous_port.is_none();
@@ -6710,13 +6724,11 @@ impl Ctl {
     /// 主动刷新一次网络环境检测，更新 `conflict` 与 `corp_vpns` 状态并按需推送给界面。
     /// 即使处于未连接状态，也能提前展示检测到的分流模式企业 VPN 或外部接管冲突。
     pub fn refresh_netguard(&self) {
-        let our_proxy_port = {
+        let traffic = {
             let g = self.lock();
-            let traffic = g.applied.as_ref().unwrap_or(&g.settings.traffic);
-            traffic.mode.system_proxy().then_some(traffic.proxy_port)
+            g.applied.as_ref().unwrap_or(&g.settings.traffic).clone()
         };
-        let snap = self.network_snapshot();
-        let report = netguard::analyze_network(&snap, "ofVPN", our_proxy_port, true);
+        let report = self.network_report(&traffic);
         let (changed, conflict_msg) = {
             let mut g = self.lock();
             let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
@@ -6752,9 +6764,7 @@ impl Ctl {
             };
             (g.gen, applied)
         };
-        let snap = self.network_snapshot();
-        let report =
-            netguard::analyze_network(&snap, "ofVPN", applied.mode.system_proxy().then_some(applied.proxy_port), true);
+        let report = self.network_report(&applied);
         if let Some(c) = report.conflict {
             {
                 let mut g = self.lock();
@@ -6762,6 +6772,7 @@ impl Ctl {
                     return false;
                 }
                 g.conflict = Some(c.clone());
+                g.corp_vpns = report.corp_vpns;
             }
             aiguard::on_netguard_conflict(self, &c.message);
             self.emit();

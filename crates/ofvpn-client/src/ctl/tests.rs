@@ -5977,6 +5977,37 @@ fn clash_verge_takeover_snapshot() -> NetworkSnapshot {
     }
 }
 
+#[test]
+fn mihomo_split_routes_block_before_start() {
+    let d = tmp("netguard-mihomo");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://placeholder@198.51.100.31:443#Example", false, None).unwrap();
+    ctl.set_netguard_probe(|| {
+        let mut snap = clash_verge_takeover_snapshot();
+        snap.adapters[1].alias = "Mihomo".into();
+        let mut route = snap.routes.pop().unwrap();
+        route.prefix_len = 16;
+        for n in 0..64 {
+            route.destination = [10, n, 0, 0].into();
+            snap.routes.push(route.clone());
+        }
+        snap
+    });
+    ctl.refresh_netguard();
+    assert!(ctl.state().corp_vpns.is_empty());
+    assert_eq!(ctl.state().conflict.unwrap().program, "Clash / Mihomo");
+
+    ctl.connect();
+    wait_for("Mihomo split routes refuse connection", || {
+        ctl.state().conn == "off"
+            && sink.toasts.lock().unwrap().iter().any(|t| t.title == "Clash / Mihomo 正在接管网络，请先关闭")
+    });
+    assert!(svc.started.lock().unwrap().is_empty());
+    assert!(ctl.state().corp_vpns.is_empty());
+    assert_eq!(ctl.state().conflict.unwrap().kind, ConflictKind::DefaultRouteTakeover);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
     use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
     NetworkSnapshot {
