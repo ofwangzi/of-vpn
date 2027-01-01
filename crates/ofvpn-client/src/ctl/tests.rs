@@ -774,17 +774,33 @@ fn hy2_policy_skip_is_not_a_failed_delay_probe() {
     server: hk.example.invalid
     port: 443
     password: placeholder
+    skip-cert-verify: true
+  - name: "[1x] HY2|香港动态家宽-03HK"
+    type: hysteria2
+    server: hk.example.invalid
+    port: 443
+    password: placeholder
 "#;
-    ctl.import(subscription, false, None).unwrap();
+    // Same names, same protocol, with ordinary certificate verification on all three.
+    ctl.import(&subscription.replace("skip-cert-verify: true", "skip-cert-verify: false"), false, None).unwrap();
+    let verified = ctl.state();
+    assert_eq!(verified.nodes.len(), 3);
+    assert!(verified.nodes.iter().all(|n| !n.skipped && n.skip_reason.is_none() && n.ms.is_none()));
+    ctl.set_source(&verified.sources[0].id, &json!({"body": subscription})).unwrap();
     let before = ctl.state();
     assert_eq!(before.conn, "off");
-    assert_eq!(before.nodes.len(), 2);
+    assert_eq!(before.nodes.len(), 3);
     assert!(before.nodes.iter().all(|n| n.ms.is_none() && !n.delay_test_failed && n.delay_test_reason.is_none()));
-    let blocked = before.nodes.iter().find(|n| n.name.ends_with("01HK")).unwrap();
-    assert!(blocked.skipped);
-    assert_eq!(blocked.skip_reason.as_deref(), Some(user_error::msg("LINE_INSECURE")));
-    let eligible = before.nodes.iter().find(|n| n.name.ends_with("02HK")).unwrap();
+    let blocked: Vec<_> = before.nodes.iter().filter(|n| n.skipped).collect();
+    assert_eq!(blocked.len(), 2);
+    for line in &blocked {
+        assert!(line.insecure);
+        assert_eq!(line.skip_reason.as_deref(), Some(user_error::msg("LINE_INSECURE")));
+        assert!(ctl.select_node(Some(line.id.clone())).is_err());
+    }
+    let eligible = before.nodes.iter().find(|n| n.name.ends_with("03HK")).unwrap();
     assert!(!eligible.skipped);
+    ctl.select_node(Some(eligible.id.clone())).unwrap();
 
     let api = NodeTestApi::new(|request| {
         if request.starts_with("GET /version ") {
@@ -794,12 +810,17 @@ fn hy2_policy_skip_is_not_a_failed_delay_probe() {
         }
     });
     api.attach(&ctl);
+    for line in &blocked {
+        assert_eq!(ctl.test_nodes(Some(line.id.clone())).unwrap_err().code, "NODE_UNAVAILABLE");
+    }
     ctl.test_nodes(None).unwrap();
     wait_for("eligible HY2 delay result", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
     let after = ctl.state();
     assert_eq!(after.nodes.iter().find(|n| n.id == eligible.id).unwrap().ms, Some(42));
-    let skipped = after.nodes.iter().find(|n| n.id == blocked.id).unwrap();
-    assert!(skipped.skipped && !skipped.delay_test_failed && skipped.ms.is_none());
+    for line in &blocked {
+        let skipped = after.nodes.iter().find(|n| n.id == line.id).unwrap();
+        assert!(skipped.skipped && !skipped.delay_test_failed && skipped.ms.is_none());
+    }
     assert_eq!(api.requests.lock().unwrap().iter().filter(|r| r.contains("/delay?")).count(), 1);
     assert!(svc.started.lock().unwrap().is_empty());
 }

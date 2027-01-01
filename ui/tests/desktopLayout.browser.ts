@@ -96,8 +96,8 @@ async function checkQuickSwitch() {
 
 async function checkLatency() {
   const rows = () => doc().querySelectorAll<HTMLElement>('[data-testid="node-row"]');
-  await load(1280, 'page=nodes', () => rows().length === 4);
-  const [skipped, eligible, failed, limited] = rows();
+  await load(1280, 'page=nodes', () => rows().length === 5);
+  const [skipped, eligible, failed, limited, both] = rows();
   const pill = (row: HTMLElement) => row.querySelector<HTMLButtonElement>('.ms-pill')!;
   checks.push(['Skipped HY2 is untested and cannot be selected or tested',
     pill(skipped).textContent === '—' && pill(skipped).disabled
@@ -105,8 +105,11 @@ async function checkLatency() {
   checks.push(['Skip reason is available separately from the latency',
     !!skipped.querySelector('[data-testid="node-skipped"]') && pill(skipped).title.includes('服务器身份')]);
   checks.push(['Eligible HY2 is untested and selectable',
-    pill(eligible).textContent === '—' && !eligible.querySelector<HTMLButtonElement>('[data-testid="node-select"]')!.disabled]);
+    pill(eligible).textContent === '—' && !eligible.querySelector('[data-testid="node-skipped"]')
+    && !eligible.querySelector<HTMLButtonElement>('[data-testid="node-select"]')!.disabled]);
   checks.push(['Probe failures remain distinct', pill(failed).textContent === '线路不通' && pill(limited).textContent === '目标受限']);
+  checks.push(['A policy skip does not mask a recorded failure',
+    !!both.querySelector('[data-testid="node-skipped"]') && pill(both).textContent === '线路不通' && pill(both).disabled]);
 }
 
 async function run() {
