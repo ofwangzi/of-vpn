@@ -11,7 +11,9 @@ test('Chinese desktop layout and node states', { timeout: 45000 }, async t => {
       return code + `
         const name = '【1.5x】中转|加拿大家宽CA';
         const source = state.sources.find(s => s.id === 'xh');
-        Object.assign(source, { name: 'relay-west.example.invalid', masked: 'https://relay-west.example.invalid/' });
+        Object.assign(source, { name: q.has('renamed') ? '加拿大专线' : 'relay-west.example.invalid', masked: 'https://relay-west.example.invalid/' });
+        state.sources.find(s => s.own).name = 'sub.example.com';
+        state.nodes = ['01', '02', '03', '04', '05'].map(i => own(i, '美国', i + ' · 原生', null, [-98.5, 39.8]));
         const pinned = ext(name, source.id, name, 'VLESS', null, [-106.3, 56.1]);
         pinned.city = '加拿大';
         state.nodes.push(pinned);

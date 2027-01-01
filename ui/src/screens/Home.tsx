@@ -420,17 +420,15 @@ export default function Home() {
           return (
             <button key={n.id} type="button" disabled={n.skipped} title={n.skipped ? n.skipReason ?? tr('home.unavailable') : n.name}
               onClick={() => setNodeId(n.id)}
-              className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
-              <span className="@container min-w-0 flex-1">
-                <span className="flex items-center gap-x-[var(--sp-2)] @max-[248px]:flex-wrap">
-                  <span className="max-w-[55%] shrink-0 truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
-                  {tail && <span className="line-clamp-2 min-w-0 text-[length:var(--fs-footnote)] [overflow-wrap:anywhere] text-[var(--muted)] @max-[248px]:order-last @max-[248px]:basis-full" data-testid="node-original-name">{tail}</span>}
-                  {source?.name && (
-                    <span className="tag min-w-0 max-w-[41%] shrink-0 @max-[248px]:max-w-[65%]" title={source.name}>
-                      <span className="truncate">{quickSourceLabel(source.name, source.url)}</span>
-                    </span>
-                  )}
-                </span>
+              className={`list-row w-full min-w-0 shrink-0 gap-[var(--sp-1)] overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
+              <span className="max-w-[40%] shrink-0 truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
+              <span className="flex min-w-0 flex-1 items-center gap-[var(--sp-1)]">
+                {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
+                {source?.name && (
+                  <span className="tag max-w-[min(80%,132px)] shrink-0" title={source.name}>
+                    <span className="truncate">{quickSourceLabel(source.name, source.url, tr(source.own ? 'subs.kindSelf' : 'subs.kindThird'))}</span>
+                  </span>
+                )}
               </span>
               {n.id === node.id && live && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.inUse')}</span>}
               <span className="ml-auto shrink-0">

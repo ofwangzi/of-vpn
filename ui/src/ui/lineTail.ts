@@ -9,15 +9,15 @@ export function lineTail(city: string, name: string, proto?: string): string {
   return tail;
 }
 
-/** A URL import defaults to its hostname. Drop a long generated subdomain on
- * the small Home chip only, keeping user labels and short names like sub.*. */
-export function quickSourceLabel(name: string, maskedUrl: string | null): string {
+/** URL imports can default to a generated host. Prefer the localized source kind
+ * in that case. Never guess a provider domain or borrow another source's name. */
+export function quickSourceLabel(name: string, maskedUrl: string | null, kindLabel: string): string {
   if (!maskedUrl) return name;
   try {
     const host = new URL(maskedUrl).hostname;
     if (host !== name) return name;
     const [first, ...rest] = host.split('.');
-    return first.length >= 10 && rest.length >= 2 ? rest.join('.') : name;
+    return first.length >= 10 && rest.length >= 2 ? kindLabel : name;
   } catch {
     return name;
   }

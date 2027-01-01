@@ -68,19 +68,30 @@ async function checkCages() {
 async function checkQuickSwitch() {
   const name = '【1.5x】中转|加拿大家宽CA';
   const row = () => doc().querySelector<HTMLElement>(`button[title="${name}"]`);
-  for (const width of [1280, 900]) {
+  const fits = (el: HTMLElement) => el.clientWidth >= el.scrollWidth;
+  for (const width of [1280, 1040, 900, 816]) {
     await load(width, 'page=home', row);
-    const city = row()!.querySelector<HTMLElement>('[data-testid="node-location"]')!;
-    const tail = row()!.querySelector<HTMLElement>('[data-testid="node-original-name"]')!;
-    const source = row()!.querySelector<HTMLElement>('.tag')!;
-    checks.push([width + 'px region fits', city.textContent === '加拿大' && city.clientWidth >= city.scrollWidth]);
-    checks.push([width + 'px full pinned name fits', tail.textContent === name
-      && tail.clientHeight >= tail.scrollHeight && tail.clientWidth >= tail.scrollWidth]);
-    checks.push([width + 'px compact source fits', source.textContent === 'example.invalid'
-      && source.firstElementChild!.clientWidth >= source.firstElementChild!.scrollWidth]);
+    const pinned = row()!;
+    const city = pinned.querySelector<HTMLElement>('[data-testid="node-location"]')!;
+    const tail = pinned.querySelector<HTMLElement>('[data-testid="node-original-name"]')!;
+    const chip = pinned.querySelector<HTMLElement>('.tag')!;
+    const others = Array.from(pinned.parentElement!.querySelectorAll<HTMLElement>('button[title^="美国"]'));
+    const style = frame.contentWindow!.getComputedStyle(tail);
+    checks.push([width + 'px region fits', city.textContent === '加拿大' && fits(city)]);
+    checks.push([width + 'px pinned name stays on one line and only ellipsizes as needed',
+      tail.textContent === name && tail.clientWidth >= 85 && tail.clientHeight < 24
+      && style.whiteSpace === 'nowrap' && style.textOverflow === 'ellipsis' && (width === 900 ? !fits(tail) : fits(tail))]);
+    checks.push([width + 'px localized source fits with full original on hover', chip.textContent === '第三方'
+      && chip.title === 'relay-west.example.invalid' && fits(chip.querySelector('span')!)]);
+    checks.push([width + 'px same row height with other host labels intact', others.length === 5 && others.every(other => {
+      const label = other.querySelector<HTMLElement>('.tag > span')!;
+      return other.clientHeight === pinned.clientHeight && label.textContent === 'sub.example.com' && fits(label);
+    })]);
     checks.push([width + 'px full name retained in status and pinned hint',
       doc().body.textContent!.includes('点击右侧开始保护流量 · 已固定 ' + name) && doc().body.textContent!.includes('已固定 ' + name + '，不会自动换线')]);
   }
+  await load(1280, 'page=home&renamed=1', row);
+  checks.push(['Configured subscription label wins over its generated host', row()!.querySelector('.tag')?.textContent === '加拿大专线']);
 }
 
 async function checkLatency() {
