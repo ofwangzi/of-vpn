@@ -272,6 +272,11 @@ fn valid_hhmm(s: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    /// Inert until separately reviewed and confirmed on this device.
+    #[serde(default, skip_serializing_if = "crate::sync::PendingSyncTemplates::is_empty")]
+    pub pending_sync_templates: crate::sync::PendingSyncTemplates,
+    #[serde(default, skip_serializing_if = "crate::sync::PendingSyncRefs::is_empty")]
+    pub pending_sync_refs: crate::sync::PendingSyncRefs,
     pub hy2_bandwidth: BTreeMap<String, Hy2Bandwidth>,
     pub theme: String,
     /// 主题自动切换计划（`theme == "auto"` 时生效）。
@@ -452,6 +457,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             hy2_bandwidth: BTreeMap::new(),
+            pending_sync_templates: Default::default(),
+            pending_sync_refs: Default::default(),
             theme: "system".into(),
             theme_schedule: ThemeSchedule::default(),
             ui_style: "classic".into(),

@@ -24,3 +24,11 @@ pub type SyncResult<T> = Result<T, SyncError>;
 
 pub const RANDOM_FAILED: SyncError =
     SyncError { code: "SYNC_RANDOM_FAILED", en: "System randomness unavailable", zh: "无法获取系统随机数" };
+
+pub mod model;
+pub use model::*;
+pub(crate) mod project;
+pub use project::project_payload;
+
+pub const INVALID_PAYLOAD: SyncError =
+    SyncError { code: "SYNC_INVALID_PAYLOAD", en: "Invalid sync data", zh: "同步数据无效" };

@@ -1,0 +1,314 @@
+//! Version 1 wire allowlist. No Settings, raw Profile, runtime node, source
+//! metadata, or active security configuration is serializable through this API.
+use ofvpn_core::{
+    aiguard::AiServiceId,
+    node::{Node, NodeKind},
+    rules::{GroupKind, RuleAction, RuleKind},
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const TOMBSTONE_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncExportOptions {
+    pub include_secrets: bool,
+    pub include_ui_prefs: bool,
+}
+
+impl Default for SyncExportOptions {
+    fn default() -> Self {
+        Self { include_secrets: true, include_ui_prefs: false }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncSource {
+    pub sync_id: String,
+    pub name: String,
+    pub kind: String,
+    /// "url", "inline" or the singleton "manual" container.
+    pub origin: String,
+    pub format: String,
+    pub enabled: bool,
+    pub in_auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Input-only tripwire. A sender can never grant a certificate exception.
+    #[serde(default, alias = "allowInsecure", skip_serializing)]
+    pub allow_insecure: bool,
+}
+
+impl Drop for SyncSource {
+    fn drop(&mut self) {
+        self.url.zeroize();
+        self.body.zeroize();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncManualNode {
+    pub sync_id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<NodeKind>,
+    #[serde(default, alias = "allowInsecure", skip_serializing)]
+    pub allow_insecure: bool,
+}
+
+impl SyncManualNode {
+    pub fn node(&self) -> Option<Node> {
+        Some(Node {
+            name: self.name.clone(),
+            server: self.host.clone(),
+            port: self.port,
+            kind: self.credentials.clone()?,
+            source: crate::manual::MANUAL_SOURCE.into(),
+        })
+    }
+}
+
+impl Drop for SyncManualNode {
+    fn drop(&mut self) {
+        use NodeKind::*;
+        match &mut self.credentials {
+            Some(Vless { uuid, .. } | Vmess { uuid, .. }) => uuid.zeroize(),
+            Some(Tuic { uuid, password, .. }) => {
+                uuid.zeroize();
+                password.zeroize();
+            }
+            Some(Hysteria2 { password, obfs_password, .. }) => {
+                password.zeroize();
+                obfs_password.zeroize();
+            }
+            Some(Trojan { password, .. } | Shadowsocks { password, .. } | Anytls { password, .. }) => {
+                password.zeroize()
+            }
+            Some(Wireguard { private_key, peers, .. }) => {
+                private_key.zeroize();
+                for peer in peers {
+                    peer.pre_shared_key.zeroize();
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+/// Source-local names are used before the device assigns collision suffixes.
+/// Empty source or endpoint hints are unresolved, never a wildcard.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRef {
+    pub source_sync_id: String,
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_sync_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncGroup {
+    pub sync_id: String,
+    pub name: String,
+    pub kind: GroupKind,
+    pub members: Vec<NodeRef>,
+    pub manual_member: Option<NodeRef>,
+    pub fail_closed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupRef {
+    Custom(String),
+    /// Provider group definitions are never exported. Match the hash of
+    /// the full provider group name within the logical subscription.
+    Subscription {
+        source_sync_id: String,
+        name_hash: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncRule {
+    pub sync_id: String,
+    pub kind: RuleKind,
+    pub value: String,
+    pub action: RuleAction,
+    pub group: Option<GroupRef>,
+    pub enabled: bool,
+    pub note: String,
+    pub os_specific: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncRuleSet {
+    pub id: String,
+    pub enabled: bool,
+    pub action: RuleAction,
+    pub group: Option<GroupRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncRouting {
+    pub groups: Vec<SyncGroup>,
+    pub rules: Vec<SyncRule>,
+    pub rule_sets: Vec<SyncRuleSet>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncProfile {
+    pub sync_id: String,
+    pub name: String,
+    pub sources: Vec<String>,
+    pub selected: Option<NodeRef>,
+    pub cn_direct: bool,
+    pub routing: SyncRouting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPrefs {
+    pub language: String,
+    pub theme: String,
+    pub ui_style: String,
+    pub node_sort: String,
+    pub sub_refresh_interval: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressIntent {
+    IspExit,
+    Node(NodeRef),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingIsolationTemplate {
+    pub sync_id: String,
+    pub preset: Option<String>,
+    pub egress: EgressIntent,
+    pub process_bound: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingAiGuardTemplate {
+    pub protected_services: Vec<AiServiceId>,
+    pub block_telemetry: bool,
+    pub egress: Option<EgressIntent>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PendingSyncTemplates {
+    pub isolation: Vec<PendingIsolationTemplate>,
+    pub ai_guard: Option<PendingAiGuardTemplate>,
+}
+
+impl PendingSyncTemplates {
+    pub fn is_empty(&self) -> bool {
+        self.isolation.is_empty() && self.ai_guard.is_none()
+    }
+}
+
+/// Kept locally for explicit resolution after the corresponding subscription
+/// has refreshed. Never contains a URL, inline body or manual credential.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PendingSyncRefs {
+    pub favorites: Vec<NodeRef>,
+    pub routing: SyncRouting,
+    pub profiles: Vec<SyncProfile>,
+}
+
+impl PendingSyncRefs {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncKind {
+    Source,
+    ManualNode,
+    Favorite,
+    Group,
+    Rule,
+    RuleOrder,
+    RuleSet,
+    Profile,
+    UiPrefs,
+    Isolation,
+    AiGuard,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncTombstone {
+    pub kind: SyncKind,
+    pub sync_id: String,
+    /// Unix seconds, used only for retention, never as a conflict tie-breaker.
+    pub deleted_at: u64,
+    pub deleted_revision: u64,
+    pub deleted_by_device: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncPayload {
+    pub schema_version: u32,
+    pub sources: Vec<SyncSource>,
+    pub manual_nodes: Vec<SyncManualNode>,
+    pub favorites: Vec<NodeRef>,
+    pub routing: SyncRouting,
+    pub profiles: Vec<SyncProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_prefs: Option<UiPrefs>,
+    pub pending_templates: PendingSyncTemplates,
+    pub tombstones: Vec<SyncTombstone>,
+    /// Receiver-only lookup for downloaded nodes. Never sent, even with secrets enabled.
+    #[serde(skip)]
+    pub local_nodes: Vec<NodeRef>,
+}
+
+impl Default for SyncPayload {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            sources: vec![],
+            manual_nodes: vec![],
+            favorites: vec![],
+            routing: SyncRouting::default(),
+            profiles: vec![],
+            ui_prefs: None,
+            pending_templates: PendingSyncTemplates::default(),
+            tombstones: vec![],
+            local_nodes: vec![],
+        }
+    }
+}
+
+impl SyncPayload {
+    pub fn prune_tombstones(&mut self, now: u64) {
+        self.tombstones.retain(|t| now.saturating_sub(t.deleted_at) < TOMBSTONE_RETENTION_SECS);
+    }
+}
