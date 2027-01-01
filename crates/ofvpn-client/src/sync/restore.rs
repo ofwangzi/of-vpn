@@ -53,13 +53,34 @@ fn check_protection(before: &Settings, parsed: &Parsed, next: &Candidate) -> Syn
             return Err(PROTECTED_REFERENCE);
         }
     }
-    for group in before.routing.groups.iter().filter(|g| g.fail_closed) {
-        if !next
-            .settings
-            .routing
-            .groups
-            .iter()
-            .any(|g| g.id == group.id && g.fail_closed && g.manual_member == group.manual_member)
+    protect_strict_routes(&before.routing, &next.settings.routing)?;
+    for p in &before.profiles {
+        if let Some(profile) = next.settings.profiles.iter().find(|v| v.id == p.id) {
+            protect_strict_routes(&p.routing, &profile.routing)?;
+        }
+    }
+    Ok(())
+}
+
+// A selected conflict resolution is never permission to downgrade an existing
+// strict binding. Reject is safe when the intended target cannot yet be bound.
+fn protect_strict_routes(old: &Routing, next: &Routing) -> SyncResult<()> {
+    for group in old.groups.iter().filter(|g| g.fail_closed) {
+        let targets = |id: &Option<String>| id.as_ref() == Some(&group.id);
+        let safe = |enabled: bool, action: RuleAction, id: &Option<String>| {
+            enabled && (action == RuleAction::Reject || (action == RuleAction::Proxy && targets(id)))
+        };
+        if !next.groups.iter().any(|g| g.id == group.id && g.fail_closed && g.manual_member == group.manual_member)
+            || old.rules.iter().filter(|r| r.enabled && targets(&r.group)).any(|old| {
+                !next.rules.iter().any(|r| {
+                    r.id == old.id && r.kind == old.kind && r.value == old.value && safe(r.enabled, r.action, &r.group)
+                })
+            })
+            || old
+                .rule_sets
+                .iter()
+                .filter(|r| r.enabled && targets(&r.group))
+                .any(|old| !next.rule_sets.iter().any(|r| r.id == old.id && safe(r.enabled, r.action, &r.group)))
         {
             return Err(PROTECTED_REFERENCE);
         }
@@ -195,6 +216,9 @@ impl Bindings<'_> {
             });
         }
         let group = |target: &GroupRef| {
+            if matches!(target, GroupRef::Custom(id) if pending.groups.iter().any(|g|g.sync_id==*id)) {
+                return None;
+            }
             let mut matching = next.groups.iter().filter(|g| group_ref(g, self.settings).as_ref() == Some(target));
             let candidate = matching.next()?;
             matching.next().is_none().then(|| candidate.id.clone())
@@ -350,4 +374,39 @@ pub(crate) fn materialize(
     }
     check_protection(settings, parsed, &next)?;
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sync_never_converts_a_strict_route_to_auto_direct_or_disabled() {
+        let old:Routing=serde_json::from_value(json!({
+            "groups":[{"id":"strict","name":"strict","type":"fallback","members":["Work"],"manualMember":"Work","failClosed":true}],
+            "rules":[{"id":"r","kind":"domain","value":"strict.invalid","action":"proxy","group":"strict"}],
+            "ruleSets":[{"id":"ai","enabled":true,"action":"proxy","group":"strict"}]
+        })).unwrap();
+        for edit in [
+            |v: &mut Routing| v.groups[0].fail_closed = false,
+            |v: &mut Routing| v.groups[0].manual_member = None,
+            |v: &mut Routing| v.rules[0].group = None,
+            |v: &mut Routing| v.rules[0].enabled = false,
+            |v: &mut Routing| v.rules.clear(),
+            |v: &mut Routing| v.rule_sets[0].group = None,
+            |v: &mut Routing| {
+                v.rules[0].action = RuleAction::Direct;
+                v.rules[0].group = None;
+            },
+        ] {
+            let mut next = old.clone();
+            edit(&mut next);
+            assert_eq!(protect_strict_routes(&old, &next), Err(PROTECTED_REFERENCE));
+        }
+        let mut reject = old.clone();
+        reject.rules[0].action = RuleAction::Reject;
+        reject.rules[0].group = None;
+        protect_strict_routes(&old, &reject).unwrap();
+    }
 }

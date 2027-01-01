@@ -143,16 +143,27 @@ pub(super) fn prepare(
                     s.sync_id.clone_from(id);
                 }
             }
-            if let Some(prior) = incoming.insert(k, s.sync_id.clone()) {
-                sources.insert(s.sync_id.clone(), prior);
-                return false;
+            // With a common ancestor, independent IDs may legitimately
+            // share an endpoint. Collapsing them would fabricate a deletion.
+            if first {
+                match incoming.entry(k) {
+                    std::collections::hash_map::Entry::Occupied(prior) => {
+                        sources.insert(s.sync_id.clone(), String::clone(prior.get()));
+                        return false;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(s.sync_id.clone());
+                    }
+                }
             }
         }
         if !seen.insert(s.sync_id.clone()) {
             return false;
         }
         if let Some(old) = local.sources.iter().find(|old| old.sync_id == s.sync_id) {
-            if s.url.is_none() {
+            if s.url.is_none() || (first && identity(s) == identity(old)) {
+                // Equivalent spelling/fragment differences must not evict
+                // the device's downloaded cache or prompt for a conflict.
                 s.url.clone_from(&old.url);
             }
             if s.body.is_none() {
@@ -276,12 +287,12 @@ pub(super) fn missing(local: &SyncPayload, payload: &SyncPayload, preview: &mut 
             }
         }
     }
-    for c in &payload.pending_templates.isolation {
+    for c in &preview.pending_templates.isolation {
         if matches!(&c.egress,EgressIntent::Node(n) if missing(n)) {
             refs.push(change(SyncKind::Isolation, &c.sync_id, "Missing egress"));
         }
     }
-    if matches!(payload.pending_templates.ai_guard.as_ref().and_then(|ai|ai.egress.as_ref()),Some(EgressIntent::Node(n)) if missing(n))
+    if matches!(preview.pending_templates.ai_guard.as_ref().and_then(|ai|ai.egress.as_ref()),Some(EgressIntent::Node(n)) if missing(n))
     {
         refs.push(change(SyncKind::AiGuard, "ai_guard", "Missing egress"));
     }

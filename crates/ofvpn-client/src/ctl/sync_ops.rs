@@ -63,6 +63,14 @@ fn read_file(path: &Path) -> SyncResult<SyncEnvelope> {
     SyncEnvelope::parse(&data)
 }
 
+fn can_export_to(path: &Path) -> bool {
+    match path.try_exists() {
+        Ok(false) => true,
+        Ok(true) => read_file(path).is_ok(),
+        Err(_) => false,
+    }
+}
+
 fn read_payload(path: &Path, passphrase: &str) -> SyncResult<SyncPayload> {
     let payload = decrypt_envelope_with_passphrase(&read_file(path)?, passphrase)?;
     payload.validate()?;
@@ -246,7 +254,9 @@ impl Ctl {
             return Err(undo(changes));
         }
         if let Some((target, bytes)) = export {
-            if write_atomic(target, bytes).is_err() {
+            // A first export may just have created settings.json. Recheck
+            // here too so the selected path cannot replace a new local file.
+            if !can_export_to(target) || write_atomic(target, bytes).is_err() {
                 let failure = undo(changes);
                 if changed && snapshot.original.save(&path).is_err() {
                     return Err(ROLLBACK_FAILED);
@@ -266,7 +276,7 @@ impl Ctl {
         validate_passphrase(passphrase)?;
         let path = path.as_ref();
         // Refuse accidental replacement of settings, a legacy backup, etc.
-        if path.try_exists().map_err(|_| STORAGE)? && read_file(path).is_err() {
+        if !can_export_to(path) {
             return Err(STORAGE);
         }
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());

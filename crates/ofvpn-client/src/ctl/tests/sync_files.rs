@@ -301,3 +301,105 @@ fn explicitly_choosing_remote_cannot_replace_a_protected_endpoint() {
     assert_eq!(before, to.lock().settings);
     assert_eq!(to.get_manual_node("exit").unwrap()["server"], "192.0.2.4");
 }
+
+#[test]
+fn remote_choices_preserve_existing_cache_and_import_inline_nodes_idempotently() {
+    let dir = tmp("sync-repeated");
+    let (from, _, _) = mk(&dir.join("from"));
+    let (to, _, _) = mk(&dir.join("to"));
+    add_url(&from, "sender", "https://EXAMPLE.invalid:443/sub#test");
+    add_url(&to, "receiver", "https://example.invalid/sub");
+    to.secrets.big.set(&key_body("receiver"), &Secret::new("test-preserved-cache")).unwrap();
+    let inline = "proxies:\n - {name: Tokyo, type: trojan, server: example.invalid, port: 443, password: test-only}";
+    from.import(inline, false, Some("Pasted".into())).unwrap();
+    {
+        let mut g = from.lock();
+        g.settings.theme = "light".into();
+        g.settings.favorite_nodes.push("Tokyo".into());
+    }
+    to.lock().settings.theme = "dark".into();
+    let path = dir.join("file.json");
+    from.export_sync_file(&path, PASS, SyncExportOptions { include_ui_prefs: true, ..Default::default() }).unwrap();
+    let preview = to.preview_sync_file(&path, PASS).unwrap();
+    assert!(preview.conflicts.iter().any(|c| c.kind == SyncKind::Source));
+    assert!(preview.conflicts.iter().any(|c| c.kind == SyncKind::UiPrefs));
+    let report = to.apply_sync_file(&path, PASS, all_remote(&preview)).unwrap();
+    assert!(!report.routing_changed_while_connected);
+    let after = to.lock().settings.clone();
+    assert_eq!(after.theme, "light");
+    assert_eq!(after.sources.len(), 2);
+    assert_eq!(after.source("receiver").unwrap().name, "sender");
+    assert_eq!(to.secrets.small.get(&key_url("receiver")).unwrap().unwrap().expose(), "https://example.invalid/sub");
+    assert_eq!(to.secrets.big.get(&key_body("receiver")).unwrap().unwrap().expose(), "test-preserved-cache");
+    let pasted = after.sources.iter().find(|m| m.origin == "inline").unwrap();
+    assert_eq!(to.secrets.big.get(&key_body(&pasted.id)).unwrap().unwrap().expose(), inline);
+    assert_eq!(after.favorite_nodes, ["Tokyo"]);
+    assert_eq!(to.lock().parsed[&pasted.id][0].name, "Tokyo");
+    let repeated = to.apply_sync_file(&path, PASS, Default::default()).unwrap();
+    assert!(repeated.preview.added.is_empty() && repeated.preview.conflicts.is_empty());
+    assert_eq!(after, to.lock().settings);
+}
+
+#[test]
+fn mass_delete_requires_explicit_choice_and_restorable_local_copy() {
+    let dir = tmp("sync-mass-delete");
+    let (ctl, _, _) = mk(&dir);
+    for i in 0..5 {
+        add_url(&ctl, &format!("s{i}"), &format!("https://example.invalid/{i}"));
+    }
+    let mut deletion = SyncPayload::default();
+    {
+        let mut g = ctl.lock();
+        ensure_sync_ids(&mut g.settings, &mut []).unwrap();
+        for source in &g.settings.sources {
+            deletion.tombstones.push(SyncTombstone {
+                kind: SyncKind::Source,
+                sync_id: source.sync_id.clone().unwrap(),
+                deleted_at: now_s(),
+                deleted_revision: 1,
+                deleted_by_device: "test-device".into(),
+            });
+        }
+    }
+    let state = SyncLocalState::new().unwrap();
+    let key = create_vault_key().unwrap();
+    let wrapped = wrap_vault_key(&key, PASS, &state.vault_id, 1).unwrap();
+    let env = encrypt_envelope(&deletion, &key, wrapped, &state).unwrap();
+    let path = dir.join("delete.json");
+    std::fs::write(&path, env.to_bytes().unwrap()).unwrap();
+    let p = ctl.preview_sync_file(&path, PASS).unwrap();
+    assert_eq!(p.deleted.len(), 5);
+    assert!(p.mass_delete_warning);
+    assert_eq!(ctl.apply_sync_file(&path, PASS, Default::default()).unwrap_err().code, "SYNC_CONFIRM_MASS_DELETE");
+    assert_eq!(ctl.lock().settings.sources.len(), 5);
+    let mut options = SyncApplyOptions::default();
+    options.resolutions.insert("mass_delete".into(), Resolution::UseRemote);
+    let result = ctl.apply_sync_file(&path, PASS, options).unwrap();
+    assert!(ctl.lock().settings.sources.is_empty());
+    assert!(ctl.secrets.small.get(&key_url("s0")).unwrap().is_none());
+    let recovery = std::fs::read_to_string(result.recovery_path).unwrap();
+    let doc = backup::Backup::parse_with_passphrase(&recovery, Some(PASS)).unwrap();
+    assert_eq!(doc.secrets.urls.len(), 5);
+    assert_eq!(doc.settings.sources.len(), 5);
+}
+
+#[test]
+fn sync_rejects_plaintext_old_backup_oversized_files_and_overwrite_of_settings() {
+    let dir = tmp("sync-invalid");
+    let (ctl, _, _) = mk(&dir);
+    ctl.save_settings();
+    let settings = dir.join("cfg/settings.json");
+    let before = std::fs::read(&settings).unwrap();
+    assert_eq!(ctl.export_sync_file(&settings, PASS, Default::default()).unwrap_err().code, "SYNC_STORAGE_ERROR");
+    assert_eq!(before, std::fs::read(&settings).unwrap());
+    let path = dir.join("file.json");
+    let backup = backup::Backup::new(Settings::default(), Default::default());
+    std::fs::write(&path, backup.to_json()).unwrap();
+    assert_eq!(ctl.preview_sync_file(&path, PASS).unwrap_err(), CORRUPT_ENVELOPE);
+    std::fs::write(&path, serde_json::to_vec(&SyncPayload::default()).unwrap()).unwrap();
+    assert_eq!(ctl.apply_sync_file(&path, PASS, Default::default()).unwrap_err(), CORRUPT_ENVELOPE);
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(MAX_ENVELOPE_BYTES as u64 + 1).unwrap();
+    assert_eq!(ctl.preview_sync_file(&path, PASS).unwrap_err(), PAYLOAD_TOO_LARGE);
+    assert_eq!(before, std::fs::read(&settings).unwrap());
+}

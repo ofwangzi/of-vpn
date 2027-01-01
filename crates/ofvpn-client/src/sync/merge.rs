@@ -16,6 +16,8 @@ pub enum Resolution {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SyncApplyOptions {
+    /// Keys come from preview.conflicts. The reserved "mass_delete" key
+    /// requires UseRemote when preview.mass_delete_warning is set.
     pub resolutions: BTreeMap<String, Resolution>,
 }
 
@@ -132,7 +134,14 @@ impl Merge<'_> {
             } else {
                 conflict = true;
                 let summary = |v: Option<&T>| v.map(&label).unwrap_or_else(|| "Deleted".into());
-                match self.conflict(item.clone(), summary(a), summary(z)) {
+                let (mut local_summary, mut remote_summary) = (summary(a), summary(z));
+                if local_summary == remote_summary {
+                    // Credentials and raw source contents must never appear in
+                    // a preview even when they are the only differences.
+                    local_summary.push_str(" (local content)");
+                    remote_summary.push_str(" (remote content)");
+                }
+                match self.conflict(item.clone(), local_summary, remote_summary) {
                     Resolution::KeepLocal => a,
                     Resolution::UseRemote => z,
                 }
@@ -207,7 +216,7 @@ pub fn merge(
         &remote.sources,
         &b.sources,
         |s| s.sync_id.clone(),
-        |s| format!("{} ({}, {})", s.name, s.kind, s.origin),
+        |s| format!("{} ({}, {}, enabled = {}, auto = {})", s.name, s.kind, s.origin, s.enabled, s.in_auto),
     );
     if m.three_way && local.sources == b.sources {
         order_by(&mut sources, &remote.sources, |s| &s.sync_id);
@@ -247,7 +256,15 @@ pub fn merge(
                 format!("Remote order ({} rules)", r.rules.len()),
             ) == Resolution::UseRemote;
         if prefer_remote {
+            let prior: Vec<_> = rules.iter().map(|v| v.sync_id.clone()).collect();
             order_by(&mut rules, &r.rules, |v| &v.sync_id);
+            if l.rules == old.rules && prior.iter().ne(rules.iter().map(|v| &v.sync_id)) {
+                m.preview.updated.push(SyncChange {
+                    kind: SyncKind::RuleOrder,
+                    sync_id: "order".into(),
+                    label: "Rule order".into(),
+                });
+            }
         }
     }
     let rule_sets = m.table(

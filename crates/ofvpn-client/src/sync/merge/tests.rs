@@ -215,3 +215,47 @@ fn quarantine_and_redaction_do_not_delete_or_clear_existing_content() {
     assert!(malicious.sources[0].allow_insecure);
     assert!(!serde_json::to_string(&malicious).unwrap().contains("allow_insecure"));
 }
+
+#[test]
+fn normalized_duplicates_keep_the_local_url_and_three_way_keeps_distinct_ids() {
+    let mut first = sample();
+    let mut remote = first.clone();
+    remote.sources[0].url = Some("https://EXAMPLE.invalid:443/sub#test".into());
+    remote.sources[0].sync_id = "other".into();
+    let m = merge(&first, &remote, None, false, &Default::default());
+    assert!(m.preview.conflicts.is_empty());
+    assert!(m.payload.sources == first.sources);
+    first.sources[1].url = first.sources[0].url.clone();
+    let m = merge(&first, &first, Some(&first), false, &Default::default());
+    assert!(m.preview.deleted.is_empty());
+    assert!(m.payload.sources == first.sources);
+}
+
+#[test]
+fn insecure_tls_and_inline_contents_are_quarantined() {
+    use ofvpn_core::node::{NodeKind, Tls, Transport};
+    let mut remote = SyncPayload::default();
+    let mut inline = source("unsafe", "https://example.invalid/test");
+    inline.origin = "inline".into();
+    inline.url = None;
+    inline.body=Some("proxies:\n - {name: test, type: trojan, server: example.invalid, port: 443, password: test-only, skip-cert-verify: true}".into());
+    let report = ofvpn_core::subscription::parse_any(inline.body.as_deref().unwrap()).unwrap().1;
+    assert!(report.nodes[0].is_insecure());
+    remote.sources.push(inline);
+    remote.manual_nodes.push(SyncManualNode {
+        sync_id: "test".into(),
+        name: "test".into(),
+        host: "example.invalid".into(),
+        port: 443,
+        protocol: "trojan".into(),
+        allow_insecure: false,
+        credentials: Some(NodeKind::Trojan {
+            password: "test-only".into(),
+            tls: Tls { insecure: true, ..Default::default() },
+            transport: Transport::Tcp,
+        }),
+    });
+    let m = merge(&SyncPayload::default(), &remote, None, true, &Default::default());
+    assert_eq!(m.preview.skipped_unsafe.len(), 2);
+    assert!(m.payload.sources.is_empty() && m.payload.manual_nodes.is_empty());
+}
