@@ -2656,6 +2656,15 @@ impl Ctl {
             }
             settings.update_node_refs(&changes).map_err(Self::manual_err)?;
         }
+        // A manual edit can keep its tag but make the selected node unusable.
+        // Persist the fallback with the edited body, before publishing either.
+        if !deleting && settings.selected.as_ref() == Some(&nodes[index].name) {
+            let core =
+                CoreVersion::parse(&settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+            if Self::node_skip_reason(&g, &nodes[index], &core).is_some() {
+                settings.selected = None;
+            }
+        }
         let change = SecretChange { key: key_body(MANUAL_SOURCE), big: true, before: list.body, after };
         if self.write_secret_change(&change, false).is_err()
             || settings.save(&self.paths.config_dir.join("settings.json")).is_err()
@@ -2963,7 +2972,7 @@ impl Ctl {
         let available = Self::expanded_nodes(g);
         // An empty list can mean a restored source hasn't loaded yet, or just that
         // the last enabled source was removed. Only the former needs the saved tag.
-        if available.is_empty() && g.settings.sources.iter().any(|s| !g.parsed.contains_key(&s.id)) {
+        if available.is_empty() && g.settings.sources.iter().any(|s| s.enabled && !g.parsed.contains_key(&s.id)) {
             return;
         }
         if !available.iter().any(selectable) {

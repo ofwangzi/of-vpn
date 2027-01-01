@@ -5541,6 +5541,24 @@ fn manual_fixture(name: &str) -> Value {
 }
 
 #[test]
+fn manual_edit_persists_fallback_when_the_selected_node_becomes_skipped() {
+    let dir = tmp("manual-skipped-selection");
+    let (ctl, _, _) = mk(&dir);
+    let link = "trojan://example-password@192.0.2.1:443#Tokyo";
+    let tag = ctl.add_manual_node(Some(link.into()), None).unwrap();
+    ctl.add_manual_node(None, Some(manual_fixture("Spare"))).unwrap();
+    ctl.select_node(Some(tag.clone())).unwrap();
+    let mut form = ctl.get_manual_node(&tag).unwrap();
+    form["kind"]["tls"]["insecure"] = json!(true);
+    ctl.update_manual_node(&tag, form).unwrap();
+    assert_eq!(ctl.state().selected, None);
+    let (reopened, _, _) = mk(&dir);
+    assert_eq!(reopened.state().selected, None);
+    reopened.build_config("127.0.0.1:9090").unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn manual_share_link_trims_clipboard_bom() {
     let dir = tmp("manual-bom");
     let (ctl, _, _) = mk(&dir);
@@ -7814,6 +7832,25 @@ fn removing_last_enabled_source_does_not_select_a_future_namesake() {
 
     let (reopened, _, _) = mk(&dir);
     reopened.import("trojan://example-password@192.0.2.3:443#Tokyo", false, None).unwrap();
+    assert_eq!(reopened.state().selected, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn disabled_backup_placeholder_does_not_preserve_an_unrelated_selection() {
+    let dir = tmp("placeholder-selection");
+    let (ctl, _, _) = mk(&dir);
+    let mut settings = Settings::default();
+    settings.upsert_source(SourceMeta { id: "placeholder".into(), ..Default::default() });
+    let backup = backup::Backup::new(settings, Default::default()).to_json();
+    assert_eq!(ctl.import_backup(&backup, None).unwrap().missing_urls, 1);
+    assert!(!ctl.state().sources[0].enabled);
+    ctl.import("trojan://example-password@192.0.2.1:443#Tokyo", false, None).unwrap();
+    let id = ctl.state().nodes[0].source_id.clone();
+    ctl.select_node(Some("Tokyo".into())).unwrap();
+    ctl.remove_source(&id).unwrap();
+    let (reopened, _, _) = mk(&dir);
+    reopened.import("trojan://example-password@192.0.2.2:443#Tokyo", false, None).unwrap();
     assert_eq!(reopened.state().selected, None);
     let _ = std::fs::remove_dir_all(dir);
 }
