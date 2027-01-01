@@ -645,6 +645,19 @@ async function onboarding() {
   check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
 }
 
+async function notifications() {
+  const { visibility } = backend();
+  await render(() => visibility(false));
+  await render(() => app().toast({ title: 'Saved', tone: 'ok' }));
+  const timer = el('.glass-toast')!.getAnimations({ subtree: true })
+    .find(animation => animation.effect?.getTiming().duration === 4000)!;
+  check(timer.playState === 'paused', 'a success toast received while hidden waits until the window opens');
+  await render(() => visibility(true));
+  check(timer.playState === 'running', 'showing the window starts the visible countdown');
+  await render(() => visibility(false));
+  check(timer.playState === 'paused', 'hiding without a document visibility change pauses the countdown');
+}
+
 async function transparency() {
   const setting = 'ofvpn.reducedTransparency';
   localStorage.setItem(setting, '0');
@@ -810,7 +823,8 @@ async function run() {
     await popover();
   } else {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
-    if (flow === 'hotkeys') await hotkeys();
+    if (flow === 'notifications') await notifications();
+    else if (flow === 'hotkeys') await hotkeys();
     else if (flow === 'logs') await logs();
     else if (flow === 'files') await files();
     else if (flow === 'edits') await edits();
