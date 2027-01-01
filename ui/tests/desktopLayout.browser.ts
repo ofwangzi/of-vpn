@@ -4,17 +4,48 @@ const checks: [string, boolean][] = [];
 const doc = () => frame.contentDocument!;
 const pause = () => new Promise(resolve => setTimeout(resolve, 50));
 
-async function load(width: number, params: string, ready: () => unknown) {
+async function load(width: number, params: string, ready: () => unknown, conn = 'off') {
   frame.width = String(width);
   frame.height = '800';
   await new Promise<void>(resolve => {
     frame.onload = () => resolve();
-    frame.src = '/?view=main&lang=zh-CN&conn=off&freeze=1&demo=0&' + params;
+    frame.src = '/?view=main&lang=zh-CN&freeze=1&demo=0&conn=' + conn + '&' + params;
   });
   for (let i = 0; i < 120 && !ready(); i++) await pause();
   if (!ready()) throw new Error('Missing ' + params);
   await doc().fonts.ready;
   await pause();
+}
+
+async function checkMap() {
+  const map = () => doc().querySelector<SVGSVGElement>('[data-testid="world-map"]');
+  for (const width of [1280, 816]) {
+    let land: string | null = null;
+    for (const conn of ['off', 'on']) {
+      await load(width, 'page=home', map, conn);
+      const svg = map()!;
+      const viewport = svg.getBoundingClientRect();
+      const dots = svg.querySelector('path')!;
+      const fits = (element: SVGElement) => {
+        const b = element.getBoundingClientRect();
+        return b.left >= viewport.left - 0.1 && b.right <= viewport.right + 0.1
+          && b.top >= viewport.top - 0.1 && b.bottom <= viewport.bottom + 0.1;
+      };
+      const status = svg.parentElement!.parentElement!.querySelector('button')!;
+      const context = width + 'px ' + conn;
+      checks.push([context + ' complete dot grid fits above the controls',
+        fits(dots) && dots.getBoundingClientRect().height > 65 && viewport.bottom < status.getBoundingClientRect().top]);
+      const circles = Array.from(svg.querySelectorAll('circle'));
+      const arc = svg.querySelector<SVGPathElement>('.map-arc-draw');
+      if (conn === 'off') {
+        land = dots.getAttribute('d');
+        checks.push([context + ' no isolated marker', !circles.length && !arc]);
+      } else {
+        checks.push([context + ' same projection with visible curve and both endpoints',
+          dots.getAttribute('d') === land && !!arc && fits(arc) && circles.length === 3 && circles.every(fits)]);
+      }
+    }
+  }
 }
 
 async function checkCages() {
@@ -69,6 +100,7 @@ async function checkLatency() {
 
 async function run() {
   await checkCages();
+  await checkMap();
   await checkQuickSwitch();
   await checkLatency();
 }

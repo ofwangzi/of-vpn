@@ -58,7 +58,7 @@ function Hero({ subtitle, height = HERO_H }: { subtitle: string; height?: number
       {w > 0 && (
         <div className="absolute left-0" style={{ top: MAP_TOP }}>
           <WorldMap width={w} state={os} mode={mode} exitGeo={node.geo} exitLabel={tr('home.exitLabel', { city: node.city })} nodeKey={node.id} labels={false}
-            band={{ top: 0, bottom: HERO_H - CAPSULE_BOTTOM - CAPSULE_H - 10 - MAP_TOP }} cover={HERO_H - MAP_TOP} />
+            maxHeight={height - CAPSULE_BOTTOM - CAPSULE_H - 2 * MAP_TOP} />
         </div>
       )}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[106px]" style={{ background: 'var(--hero-scrim)' }} />
