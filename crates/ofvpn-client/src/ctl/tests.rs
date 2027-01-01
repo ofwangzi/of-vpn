@@ -7745,3 +7745,32 @@ fn inline_only_import_never_fetches_urls_even_with_unicode_whitespace() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn source_edit_persists_selection_fallback_across_restart() {
+    let dir = tmp("edit-selection");
+    let (ctl, _, _) = mk(&dir);
+    let line = "trojan://example-password@192.0.2.1:443#東京";
+    ctl.import(line, false, None).unwrap();
+    let id = ctl.state().sources[0].id.clone();
+    ctl.select_node(Some("東京".into())).unwrap();
+    ctl.set_source(&id, &json!({ "body": line.replace("東京", "大阪") })).unwrap();
+    assert_eq!(ctl.state().selected, None);
+    let (reopened, _, _) = mk(&dir);
+    assert_eq!(reopened.state().selected, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn removing_last_subscription_forgets_its_selected_node() {
+    let dir = tmp("remove-selection");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import("trojan://example-password@192.0.2.1:443#東京", false, None).unwrap();
+    let id = ctl.state().sources[0].id.clone();
+    ctl.select_node(Some("東京".into())).unwrap();
+    ctl.remove_source(&id).unwrap();
+    assert_eq!(ctl.state().selected, None);
+    let (reopened, _, _) = mk(&dir);
+    assert_eq!(reopened.state().selected, None);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -2818,6 +2818,8 @@ impl Ctl {
             (nodes, g.masked.clone(), g.group_current.clone(), g.group_available.clone())
         });
         apply(&mut g);
+        // Save the fallback in the same transaction as the source that removed the selected tag.
+        Self::clear_missing_selection(&mut g);
         if g.settings.save(&self.paths.config_dir.join("settings.json")).is_err() {
             g.settings = previous;
             if let Some((nodes, masked, current, available)) = old_content {
@@ -2933,6 +2935,20 @@ impl Ctl {
         self.sources_changed(Reload::Now);
     }
 
+    fn clear_missing_selection(g: &mut Inner) {
+        let Some(selected) = &g.settings.selected else { return };
+        let mut enabled = g.settings.sources.iter().filter(|s| s.enabled).filter_map(|s| g.parsed.get(&s.id)).flatten();
+        if enabled.any(|n| &n.name == selected) {
+            return;
+        }
+        // A selected tag can also refer to a locally generated CF copy.
+        let available = Self::expanded_nodes(g);
+        // Keep a saved choice when sources exist but their contents aren't loaded yet.
+        if g.settings.sources.is_empty() || (!available.is_empty() && !available.iter().any(|n| &n.name == selected)) {
+            g.settings.selected = None;
+        }
+    }
+
     fn prepare_sources_changed(&self) {
         // Latency samples are keyed by node name. Without this, every subscription refresh left
         // the old names in memory forever (a refresh that renames the nodes leaked one entry per
@@ -2941,12 +2957,7 @@ impl Ctl {
         g.sources_rev += 1;
         let live: std::collections::BTreeSet<String> = g.parsed.values().flatten().map(|n| n.name.clone()).collect();
         g.delays.retain(|k, _| live.contains(k));
-        let available = Self::expanded_nodes(&g);
-        if !available.is_empty()
-            && g.settings.selected.as_ref().is_some_and(|id| !available.iter().any(|n| &n.name == id))
-        {
-            g.settings.selected = None;
-        }
+        Self::clear_missing_selection(&mut g);
         // 节点池变更可能令策略组待确认切换失效，立即作废避免 reapply 窗口期误点击。
         g.group_pending.clear();
         g.group_fails.clear();
