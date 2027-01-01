@@ -733,22 +733,22 @@ function useStore() {
   const [logsAuto, setLogsAuto] = useState(true);
   const logsSeqRef = useRef(0);
   const appLogsSeqRef = useRef(0);
-  const loadLogs = useCallback(async (n = 500) => {
+  const loadLogs = useCallback(async (n = 500, signal?: AbortSignal) => {
     const seq = ++logsSeqRef.current;
     try {
       const next = await api.getLogs(n);
-      if (logsSeqRef.current === seq) { setLogs(next); setLogsErr(null); }
+      if (logsSeqRef.current === seq && !signal?.aborted) { setLogs(next); setLogsErr(null); }
     } catch (e) {
-      if (logsSeqRef.current === seq) setLogsErr(userMsg(e, trBase('err.readLogs')));
+      if (logsSeqRef.current === seq && !signal?.aborted) setLogsErr(userMsg(e, trBase('err.readLogs')));
     }
   }, []);
-  const loadAppLogs = useCallback(async (n = 500) => {
+  const loadAppLogs = useCallback(async (n = 500, signal?: AbortSignal) => {
     const seq = ++appLogsSeqRef.current;
     try {
       const next = await api.getAppLogs(n);
-      if (appLogsSeqRef.current === seq) { setAppLogs(next); setAppLogsErr(null); }
+      if (appLogsSeqRef.current === seq && !signal?.aborted) { setAppLogs(next); setAppLogsErr(null); }
     } catch (e) {
-      if (appLogsSeqRef.current === seq) setAppLogsErr(userMsg(e, trBase('err.readAppLogs')));
+      if (appLogsSeqRef.current === seq && !signal?.aborted) setAppLogsErr(userMsg(e, trBase('err.readAppLogs')));
     }
   }, []);
   const exportDiagnostics = useCallback(async () =>

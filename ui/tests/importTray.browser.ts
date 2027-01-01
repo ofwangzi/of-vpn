@@ -751,11 +751,21 @@ async function hotkeys() {
 async function logs() {
   let service = 0, client = 0;
   const { api, visibility } = backend();
-  api.getLogs = async () => ({ lines: ['service ' + ++service], path: '', truncated: false });
+  const first = Promise.withResolvers<void>();
+  api.getLogs = async () => {
+    const n = ++service;
+    await first.promise;
+    return { lines: ['service ' + n], path: '', truncated: false };
+  };
   api.getAppLogs = async () => ({ lines: ['app ' + ++client], path: '', truncated: false });
   app().setPage('logs');
   const body = () => byId('logs-body')?.textContent;
   const toggle = () => el<HTMLButtonElement>('[role="switch"][aria-label="Auto-refresh"]')!.click();
+  await until(() => service && app().appLogs, 'first app log snapshot');
+  await render(() => toggle());
+  await render(async () => { first.resolve(); await first.promise; });
+  check(!app().logsAuto && body()?.startsWith('service '), 'pausing while the first service read is pending still loads it');
+  await render(async () => { toggle(); });
   await until(() => body() && app().appLogs, 'both log snapshots');
   const before = body(), calls = client;
   await render(async () => { toggle(); });
@@ -789,6 +799,22 @@ async function logs() {
   await until(() => client >= previous + 2, 'app logs continue while service is slow');
   await render(async () => { slow.resolve(); await slow.promise; });
   check(body() === 'delayed 1', 'a slow service response is not superseded by its own timer');
+
+  await render(() => toggle());
+  const snapshot = app().appLogs;
+  const inFlight = Promise.withResolvers<void>();
+  api.getLogs = async () => {
+    await inFlight.promise;
+    return { lines: ['new service snapshot'], path: '', truncated: false };
+  };
+  api.getAppLogs = async () => { await inFlight.promise; throw new Error('read failed'); };
+  await render(() => toggle());
+  await render(() => toggle());
+  await render(async () => { inFlight.resolve(); await inFlight.promise; });
+  check(!app().logsAuto && body() === 'delayed 1', 'a late automatic response cannot replace paused log lines');
+  check(app().appLogs === snapshot && !app().appLogsErr, 'a late automatic error cannot cover the paused app log');
+  await render(async () => { byId('logs-refresh')!.click(); });
+  check(body() === 'new service snapshot', 'manual refresh still works after discarding a late automatic response');
 }
 
 async function theme() {

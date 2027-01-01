@@ -21,6 +21,7 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   // Both tabs share a scroll container. A null offset follows that source's tail.
   const pausedAt = useRef<Record<'service' | 'app', number | null>>({ service: null, app: null });
   const requestedInitialLogs = useRef(false);
+  const loaded = useRef({ service: false, app: false });
 
   // 组件挂载即拉取日志，解决嵌进「设置 → 高级」后一直卡在「读取中…」的问题
   useEffect(() => {
@@ -28,21 +29,26 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
     requestedInitialLogs.current = true;
     // Another request invalidates the previous response. A slow service read
     // must be able to finish without holding up the app log.
-    const poll = (load: () => Promise<void>) => {
+    const stop = new AbortController();
+    const poll = (source: 'service' | 'app', load: typeof loadLogs) => {
       let pending = false;
       return () => {
         if (pending) return;
         pending = true;
-        void load().finally(() => { pending = false; });
+        // Pause freezes an existing snapshot, but must let the first read finish.
+        void load(undefined, loaded.current[source] ? stop.signal : undefined).finally(() => {
+          loaded.current[source] = true;
+          pending = false;
+        });
       };
     };
-    const service = poll(loadLogs);
-    const app = poll(loadAppLogs);
+    const service = poll('service', loadLogs);
+    const app = poll('app', loadAppLogs);
     service();
     app();
     if (!logsAuto) return;
     const h = window.setInterval(() => { service(); app(); }, 3000);
-    return () => clearInterval(h);
+    return () => { stop.abort(); clearInterval(h); };
   }, [visible, logsAuto, loadLogs, loadAppLogs]);
 
   const cur = tab === 'service' ? logs : appLogs;
