@@ -32,13 +32,11 @@ export function resolveLocale(mode: LanguageMode | string | null | undefined, sy
 /** 从词典读取并完成 `{var}` 占位符插值。 */
 export function tr(key: DictKey, vars?: Record<string, string | number>, locale: Locale = currentLocale): string {
   const dict = DICTS[locale] ?? zhCN;
-  let text = dict[key] ?? zhCN[key] ?? key;
-  if (vars) {
-    for (const [k, v] of Object.entries(vars)) {
-      text = text.replaceAll(`{${k}}`, String(v));
-    }
-  }
-  return text;
+  const text = dict[key] ?? zhCN[key] ?? key;
+  if (!vars) return text;
+  // Substitute once so user-provided names cannot be read as further placeholders or $ patterns.
+  return text.replace(/\{(\w+)\}/g, (token, name: string) =>
+    Object.hasOwn(vars, name) ? String(vars[name]) : token);
 }
 
 /** 相对时间格式化（支持中英双语）。 */

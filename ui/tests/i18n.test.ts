@@ -54,6 +54,15 @@ test('中英文词典键集合 100% 对齐、无空字符串、且插值占位�
   }
 });
 
+test('confirmation prompts and import results preserve literal names in both languages', () => {
+  const name = '東京 $$ $& 🌐';
+  assert.equal(tr('nodes.deleteManualConfirm', { name }, 'en'), `Delete manual node "${name}"? This cannot be undone.`);
+  assert.equal(tr('nodes.deleteManualConfirm', { name }, 'zh-CN'), `确定删除手动节点「${name}」？删除后无法撤销。`);
+  const vars = { name: 'Line {count}', count: 2 };
+  assert.equal(tr('subs.importedToast', vars, 'en'), 'Imported Line {count} · 2 line(s)');
+  assert.equal(tr('subs.importedToast', vars, 'zh-CN'), '已导入 Line {count} · 2 条线路');
+});
+
 test('resolveLocale 正确解析 system / zh-CN / en 与常见浏览器语言代码', () => {
   assert.equal(resolveLocale('zh-CN', 'en-US'), 'zh-CN');
   assert.equal(resolveLocale('en', 'zh-CN'), 'en');
