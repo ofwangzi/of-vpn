@@ -4206,29 +4206,14 @@ fn on_network_or_power_resume_runs_trailing_check_after_debounce_window() {
 
 #[test]
 fn update_checks_downloads_badges_and_disconnects_before_install() {
-    use ed25519_dalek::{Signer, SigningKey};
     use std::io::{Read as _, Write as _};
 
     let payload = b"MZ-fake-ofvpn-setup-0.4.99-binary-content".to_vec();
-    let sha256 = hex::encode(Sha256::digest(&payload));
-    let sk = SigningKey::from_bytes(&[17u8; 32]);
-    let pub_hex = hex::encode(sk.verifying_key().to_bytes());
-    let canonical = crate::updater::canonical_payload("9.9.9", &sha256, payload.len() as u64);
-    let sig_hex = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let manifest_json = serde_json::to_vec(&crate::updater::UpdateManifest {
-        version: "9.9.9".into(),
-        pub_date: "2026-12-04T08:00:00Z".into(),
-        notes: "- 修复稳定性问题".into(),
-        url: format!("http://{addr}/ofVPN_9.9.9_x64-setup.exe"),
-        mirrors: Vec::new(),
-        sha256: sha256.clone(),
-        size: payload.len() as u64,
-        signature: sig_hex,
-    })
-    .unwrap();
+    let (manifest, pub_hex) =
+        crate::updater::tests::test_sign([17; 32], "9.9.9", &payload, &format!("http://{addr}/installer"));
+    let manifest_json = serde_json::to_vec(&manifest).unwrap();
 
     let stop_srv = Arc::new(AtomicBool::new(false));
     let stop_srv2 = stop_srv.clone();
@@ -4250,7 +4235,7 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
                     manifest_json.len()
                 );
                 let _ = s.write_all(&manifest_json);
-            } else if line.starts_with("GET /ofVPN_9.9.9_x64-setup.exe ") {
+            } else if line.starts_with("GET /installer ") {
                 let _ = write!(
                     s,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4267,7 +4252,7 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
     let (mut ctl, sink, svc) = mk(&d);
     ctl.set_update_config(
         vec![format!("http://{addr}/broken.json"), format!("http://{addr}/latest.json")],
-        pub_hex,
+        pub_hex.clone(),
         true,
     );
     let launched: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4284,6 +4269,8 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
     wait_for("background update download completes and verifies", || ctl.state().update.status == "ready");
     let ready_st = ctl.state().update;
     assert!(ready_st.has_badge);
+    assert_eq!(ready_st.total_bytes, payload.len() as u64);
+    assert_eq!(ready_st.downloaded_bytes, ready_st.total_bytes);
     let installer_path = PathBuf::from(ready_st.downloaded_path.as_ref().unwrap());
     assert!(installer_path.is_file());
     assert!(sink.toasts.lock().unwrap().iter().any(|t| t.title == "发现新版本并已就绪"));
@@ -4340,9 +4327,7 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
         Arc::new(StubbornSvc),
         sink2,
     );
-    let sk2 = SigningKey::from_bytes(&[17u8; 32]);
-    let pub_hex2 = hex::encode(sk2.verifying_key().to_bytes());
-    ctl2.set_update_config(vec![format!("http://{addr}/latest.json")], pub_hex2, true);
+    ctl2.set_update_config(vec![format!("http://{addr}/latest.json")], pub_hex, true);
     let launched_never = Arc::new(AtomicBool::new(false));
     let launched_never2 = launched_never.clone();
     ctl2.set_update_installer_launcher(move |_| {

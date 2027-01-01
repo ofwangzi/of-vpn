@@ -769,7 +769,7 @@ struct Inner {
     net_resume_trailing: Option<String>,
     /// 应用内更新状态、已验签的远端清单以及可中止的后台下载取消标志。
     update: updater::UiUpdateState,
-    update_manifest: Option<updater::UpdateManifest>,
+    update_manifest: Option<updater::ResolvedUpdate>,
     update_cancel: Option<Arc<AtomicBool>>,
     /// 最近一次网络环境检测发现的外部接管冲突与分流模式企业 VPN 列表。
     conflict: Option<ConflictInfo>,
@@ -7112,7 +7112,7 @@ impl Ctl {
             return Ok(self.lock().update.clone());
         }
 
-        let candidate_path = self.updates_dir().join(updater::installer_filename(&manifest.version));
+        let candidate_path = self.updates_dir().join(manifest.installer_filename());
         let already_verified = updater::verify_installer_before_exec(
             &candidate_path,
             &manifest,
@@ -7130,7 +7130,7 @@ impl Ctl {
             g.update.latest_version = Some(manifest.version.clone());
             g.update.notes = (!manifest.notes.trim().is_empty()).then(|| manifest.notes.clone());
             g.update.pub_date = (!manifest.pub_date.trim().is_empty()).then(|| manifest.pub_date.clone());
-            g.update.total_bytes = manifest.size;
+            g.update.total_bytes = manifest.asset.size;
             g.update.last_checked_at = Some(checked_at);
             g.update.error = None;
             g.update.has_badge = show_badge;
@@ -7138,7 +7138,7 @@ impl Ctl {
 
             if already_verified {
                 g.update.status = "ready".into();
-                g.update.downloaded_bytes = manifest.size;
+                g.update.downloaded_bytes = manifest.asset.size;
                 g.update.downloaded_path = Some(candidate_path.to_string_lossy().into_owned());
             } else if !same_downloading {
                 g.update.status = "available".into();
@@ -7162,7 +7162,7 @@ impl Ctl {
         Ok(self.lock().update.clone())
     }
 
-    fn spawn_update_download(&self, manifest: updater::UpdateManifest, manual_feedback: bool) {
+    fn spawn_update_download(&self, manifest: updater::ResolvedUpdate, manual_feedback: bool) {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut g = self.lock();
@@ -7171,7 +7171,7 @@ impl Ctl {
             }
             g.update.status = "downloading".into();
             g.update.downloaded_bytes = 0;
-            g.update.total_bytes = manifest.size;
+            g.update.total_bytes = manifest.asset.size;
             g.update.downloaded_path = None;
             g.update.error = None;
             g.update.has_badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
@@ -7225,8 +7225,8 @@ impl Ctl {
                         g.update_cancel = None;
                         let badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
                         g.update.status = "ready".into();
-                        g.update.downloaded_bytes = manifest.size;
-                        g.update.total_bytes = manifest.size;
+                        g.update.downloaded_bytes = manifest.asset.size;
+                        g.update.total_bytes = manifest.asset.size;
                         g.update.downloaded_path = Some(path.to_string_lossy().into_owned());
                         g.update.error = None;
                         g.update.has_badge = badge;

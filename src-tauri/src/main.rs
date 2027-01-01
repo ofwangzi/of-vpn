@@ -4,7 +4,7 @@
 //!
 //! NEEDS REAL-WINDOWS / WEBVIEW2 TESTING: tray icon + tray card positioning, transparent tray
 //! window, drag region, autostart `--tray`, clipboard, UAC service install, Mica/accent/Snap Layouts.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod chrome;
 mod hotkeys;
@@ -1018,9 +1018,17 @@ fn should_prevent_close(label: &str) -> bool {
     matches!(label, "main" | "tray")
 }
 
+#[cfg(not(windows))]
+fn resource_or_exe_dir(resources: Option<std::path::PathBuf>, exe_dir: std::path::PathBuf) -> std::path::PathBuf {
+    // Debian and AppImage put resources under usr/lib, separately from the usr/bin executable.
+    resources.filter(|dir| dir.join("ofvpn-service").is_file() || dir.join("rules").is_dir()).unwrap_or(exe_dir)
+}
+
 fn paths(app: &AppHandle) -> Result<Paths, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let install_dir = exe.parent().ok_or("missing executable directory")?.to_path_buf();
+    #[cfg(not(windows))]
+    let install_dir = resource_or_exe_dir(app.path().resource_dir().ok(), install_dir);
     Ok(Paths { config_dir: app.path().app_config_dir()?, install_dir, app_exe: exe })
 }
 
@@ -1371,6 +1379,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn bundled_resources_take_precedence_over_executable_directory() {
+        let root = std::env::temp_dir().join(format!("ofvpn-paths-{}", std::process::id()));
+        let bin = root.join("usr/bin");
+        let lib = root.join("usr/lib/ofVPN");
+        std::fs::create_dir_all(&lib).unwrap();
+        assert_eq!(resource_or_exe_dir(None, bin.clone()), bin);
+        assert_eq!(resource_or_exe_dir(Some(lib.clone()), bin.clone()), bin);
+        std::fs::create_dir(lib.join("rules")).unwrap();
+        assert_eq!(resource_or_exe_dir(Some(lib.clone()), bin.clone()), lib);
+        std::fs::remove_dir(lib.join("rules")).unwrap();
+        std::fs::write(lib.join("ofvpn-service"), b"").unwrap();
+        assert_eq!(resource_or_exe_dir(Some(lib.clone()), bin), lib);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn validates_ipc_identifiers_patches_and_log_bounds() {

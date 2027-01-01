@@ -233,3 +233,143 @@ jobs:
               --title "$title" \
               --notes "$notes"
           fi
+
+  linux:
+    needs: [checks, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve and verify release version
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/version.sh check
+          version=$(bash scripts/version.sh show | awk '$1 == "app" { print $2 }')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid application version" >&2; exit 1; }
+          tag="v$version"
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" != "$tag" ]]; then
+            echo "release tag $REF_NAME does not match application version $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libssl-dev \
+            file
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-10-16
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch pinned Linux assets
+        run: |
+          set -euo pipefail
+          bash scripts/fetch-assets.sh linux
+          bash scripts/fetch-assets.sh rules
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build ofvpn-service
+        run: cargo build --release --locked -p ofvpn-service
+
+      - name: Stage Linux bundle resources
+        run: |
+          set -euo pipefail
+          dest="src-tauri/bundle-resources"
+          mkdir -p "$dest/rules"
+          cp -f bin/sing-box "$dest/sing-box"
+          cp -f target/release/ofvpn-service "$dest/ofvpn-service"
+          chmod 0755 "$dest/sing-box" "$dest/ofvpn-service"
+          cp -f assets/rules/*.srs "$dest/rules/"
+          want=$(awk '$1=="sing-box-linux-amd64-exe" {print $3}' scripts/assets.lock | tr -d '[:space:]')
+          got=$(sha256sum "$dest/sing-box" | awk 'NR==1 {print $1}' | tr -d '[:space:]')
+          if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ || "${got,,}" != "${want,,}" ]]; then
+            echo "SHA256 MISMATCH sing-box before bundle (expected $want, got $got)" >&2
+            exit 1
+          fi
+
+      - name: Build Linux Tauri packages
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "1"
+        run: node ui/node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/tauri.linux.conf.json
+
+      - name: Collect Linux packages
+        run: |
+          set -euo pipefail
+          mkdir -p dist-linux
+          find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -exec cp -f {} dist-linux/ \;
+          find target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' -exec cp -f {} dist-linux/ \;
+          ls -lh dist-linux/
+          compgen -G 'dist-linux/*.deb' >/dev/null || { echo "missing .deb package" >&2; exit 1; }
+          compgen -G 'dist-linux/*.AppImage' >/dev/null || { echo "missing .AppImage package" >&2; exit 1; }
+          (cd dist-linux && sha256sum *.deb *.AppImage > SHA256SUMS-linux-x64.txt)
+          cat dist-linux/SHA256SUMS-linux-x64.txt
+
+      - name: Attest Linux package build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist-linux/*.deb,dist-linux/*.AppImage"
+
+      - name: Merge Linux entries into update manifest and upload to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OFVPN_UPDATE_SIGNING_KEY: ${{ secrets.OFVPN_UPDATE_SIGNING_KEY }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          VER="${TAG#v}"
+          deb=$(ls dist-linux/*.deb | head -n 1)
+          appimage=$(ls dist-linux/*.AppImage | head -n 1)
+          deb_name=$(basename "$deb")
+          appimage_name=$(basename "$appimage")
+          gh release download "$TAG" -p latest.json -D dist-linux
+          node scripts/sign-update.mjs sign \
+            --version "$VER" \
+            --platform linux-x86_64-deb \
+            --installer "$deb" \
+            --url "https://github.com/ofwangzi/of-vpn/releases/download/${TAG}/${deb_name}" \
+            --merge dist-linux/latest.json \
+            --out dist-linux/latest.json
+          node scripts/sign-update.mjs sign \
+            --version "$VER" \
+            --platform linux-x86_64-appimage \
+            --installer "$appimage" \
+            --url "https://github.com/ofwangzi/of-vpn/releases/download/${TAG}/${appimage_name}" \
+            --merge dist-linux/latest.json \
+            --out dist-linux/latest.json
+          gh release upload "$TAG" dist-linux/* --clobber

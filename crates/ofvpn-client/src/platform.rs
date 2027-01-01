@@ -1,5 +1,7 @@
 //! OS integration for the unprivileged client. Windows parts NEED REAL-WINDOWS TESTING.
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(any(windows, test))]
 mod proxy_owner;
 #[cfg(any(windows, test))]
@@ -224,7 +226,7 @@ pub fn set_autostart(_enable: bool) -> Result<(), String> {
 
 #[cfg(windows)]
 pub const CLIPBOARD_READER_ARG: &str = "--read-clipboard";
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const MAX_CLIPBOARD_UTF16: usize = 2 * 1024 * 1024;
 
 #[cfg(windows)]
@@ -294,7 +296,7 @@ fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32
     })?
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn read_clipboard_reply(stdout: impl std::io::Read) -> std::io::Result<String> {
     use std::io::{self, Read};
     const MAX_BYTES: u64 = (3 * MAX_CLIPBOARD_UTF16) as u64;
@@ -363,8 +365,22 @@ fn clipboard_string(units: &[u16]) -> Option<String> {
     String::from_utf16(&units[..n]).ok()
 }
 
-/// Non-Windows: development hook only (`OFVPN_DEV_CLIPBOARD_FILE`).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn read_clipboard_text(_app_exe: &std::path::Path) -> Option<String> {
+    if let Some(path) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        return read_clipboard_reply(std::fs::File::open(path).ok()?).ok();
+    }
+    [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-selection", "clipboard", "-out"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ]
+    .into_iter()
+    .find_map(|(program, args)| linux::clipboard(program, args, None).ok())
+    .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn read_clipboard_text(_app_exe: &std::path::Path) -> Option<String> {
     std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE").and_then(|p| std::fs::read_to_string(p).ok())
 }
@@ -466,7 +482,24 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    if let Some(path) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        return std::fs::write(path, text).map_err(|e| e.to_string());
+    }
+    for (program, args) in [
+        ("wl-copy", &["--type", "text/plain;charset=utf-8"][..]),
+        ("xclip", &["-selection", "clipboard", "-in"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ] {
+        if linux::clipboard(program, args, Some(text)).is_ok() {
+            return Ok(());
+        }
+    }
+    Err("clipboard unavailable: install wl-clipboard (Wayland), xclip or xsel (X11) and check the display".into())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     match std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
         Some(p) => std::fs::write(p, text).map_err(|e| e.to_string()),
@@ -944,7 +977,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// 使用系统默认浏览器打开白名单内的外链（非 Windows 开发构建返回明确错误，避免误触本地桌面）。
+/// 使用系统默认浏览器打开白名单内的外链。
 #[cfg(windows)]
 pub fn open_external_url(url: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -976,7 +1009,10 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     if !is_allowed_external_url(url) {
         return Err("external URL is outside allowlist".into());
     }
-    Err("opening external URLs is only supported on Windows".into())
+    #[cfg(target_os = "linux")]
+    return linux::xdg_open(url.trim());
+    #[cfg(not(target_os = "linux"))]
+    Err("opening external URLs is unavailable on this platform".into())
 }
 
 /// 提权启动本地已验签的 NSIS 更新安装程序（传入 `/UPDATE`）。
@@ -1020,7 +1056,13 @@ pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
+    let target = linux::prepare_installer(path).map_err(|e| format!("prepare update: {e}"))?;
+    linux::xdg_open(target)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
     if !path.is_file() {
         return Err("installer file missing".into());
