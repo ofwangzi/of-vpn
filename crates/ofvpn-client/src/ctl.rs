@@ -2176,7 +2176,10 @@ impl Ctl {
         let (body, userinfo) = if is_url {
             let cached = {
                 let mut g = self.lock();
-                g.preview_cache.take().and_then(|(u, o, at, f)| {
+                // Consume the preview and retire any older fetch still in flight.
+                let preview = g.preview_cache.take();
+                g.invalidate_preview_cache();
+                preview.and_then(|(u, o, at, f)| {
                     (u == t && o == own && at.elapsed() <= Duration::from_secs(60)).then_some(f)
                 })
             };

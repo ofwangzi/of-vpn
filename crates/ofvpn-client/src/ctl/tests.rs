@@ -7168,15 +7168,15 @@ fn in_flight_https_preview_cannot_replace_a_fresh_preview() {
     use std::sync::mpsc;
 
     const URL: &str = "https://example.com/preview";
-    for action in ["overlap", "clear", "reset", "restore", "disable-http", "enable-http"] {
+    for action in ["overlap", "import", "clear", "reset", "restore", "disable-http", "enable-http"] {
         let dir = tmp(&format!("inflight-https-{action}"));
         let (mut ctl, _, _) = mk(&dir);
         if action == "disable-http" {
             ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
         }
 
-        // Pause only the first fetch. A preview for the very same URL must still be
-        // cacheable with or without settings changes, even if the old request finishes last.
+        // Pause only the first fetch. A newer preview or import for the same URL
+        // must win even if the old request finishes last.
         let (started, wait_started) = mpsc::channel();
         let (release, wait_release) = mpsc::channel();
         let wait_release = Mutex::new(wait_release);
@@ -7195,7 +7195,7 @@ fn in_flight_https_preview_cannot_replace_a_fresh_preview() {
         let old = std::thread::spawn(move || other.preview(URL, false));
         wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
         match action {
-            "overlap" => {}
+            "overlap" | "import" => {}
             "clear" => ctl.clear_local_data().unwrap(),
             "reset" => ctl.reset_config().unwrap(),
             "restore" => {
@@ -7206,12 +7206,13 @@ fn in_flight_https_preview_cannot_replace_a_fresh_preview() {
             "enable-http" => ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap(),
             _ => unreachable!(),
         }
-        let fresh = ctl.preview(URL, false);
+        let fresh = if action == "import" { ctl.import(URL, false, None).unwrap() } else { ctl.preview(URL, false) };
         assert_eq!(fresh.ok, 3, "{action}");
         release.send(()).unwrap();
         assert_eq!(old.join().unwrap().ok, 1, "{action}");
         assert_eq!(ctl.import(URL, false, None).unwrap().ok, fresh.ok, "{action}");
-        assert_eq!(fetches.load(Ordering::SeqCst), 2, "{action}");
+        // An import consumes its result. Only a fresh preview can save another fetch.
+        assert_eq!(fetches.load(Ordering::SeqCst), if action == "import" { 3 } else { 2 }, "{action}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
