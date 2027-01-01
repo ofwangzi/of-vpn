@@ -37,7 +37,8 @@ export function HotkeysPanel() {
   const [held, setHeld] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
-  const [status, setStatus] = useState<HotkeyStatus[]>([]);
+  const [status, setStatus] = useState<HotkeyStatus[] | null>([]);
+  const statusVersion = useRef(0);
   const [errors, setErrors] = useState<Partial<Record<HotkeyAction, HotkeyPanelError>>>({});
   const recordingRequest = useRef(0);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
@@ -49,21 +50,26 @@ export function HotkeysPanel() {
     return next;
   }, []);
 
-  const showStatus = (s: HotkeyStatus[]) => { if (mounted.current) setStatus(s); };
+  const readStatus = useCallback(async (request: Promise<HotkeyStatus[]>, onError?: () => void) => {
+    // A registration update can arrive while a status read is pending.
+    const version = ++statusVersion.current;
+    const next = await request.catch(() => null);
+    if (!mounted.current || version !== statusVersion.current) return;
+    if (!next && onError) onError();
+    else setStatus(next);
+  }, []);
   const setError = (a: HotkeyAction, message?: HotkeyPanelError) => {
     if (mounted.current) setErrors(prev => ({ ...prev, [a]: message }));
   };
 
   useEffect(() => {
     mounted.current = true;
-    let alive = true;
-    const off = api.on('hotkeys-status', s => { if (alive) setStatus(s); });
-    void enqueue(() => api.getHotkeyStatus(false)).then(
-      s => { if (alive) setStatus(s); },
-      () => {},
-    );
+    const off = api.on('hotkeys-status', s => {
+      statusVersion.current++;
+      if (mounted.current) setStatus(s);
+    });
+    void readStatus(enqueue(() => api.getHotkeyStatus(false)));
     return () => {
-      alive = false;
       mounted.current = false;
       off();
       if (recordingRef.current) {
@@ -72,7 +78,7 @@ export function HotkeysPanel() {
         void enqueue(() => api.setHotkeyRecording(false)).catch(() => {});
       }
     };
-  }, [enqueue]);
+  }, [enqueue, readStatus]);
 
   const begin = (a: HotkeyAction) => {
     if (busyRef.current) return;
@@ -101,7 +107,7 @@ export function HotkeysPanel() {
     if (!change) {
       if (wasRecording) {
         setError(a);
-        void enqueue(async () => showStatus(await api.setHotkeyRecording(false))).catch(() => {
+        void readStatus(enqueue(() => api.setHotkeyRecording(false)), () => {
           if (recordingRequest.current === request) setError(a, 'hotkeys.statusFailed');
         });
       }
@@ -121,7 +127,7 @@ export function HotkeysPanel() {
         // Saving occurs while the recorder has released global shortcuts. If the same
         // combination is entered again, retry its registration.
         await api.setHotkeyRecording(false);
-        showStatus(await api.getHotkeyStatus(false));
+        await readStatus(api.getHotkeyStatus(false));
       } catch {
         setError(a, 'hotkeys.statusFailed');
       }
@@ -188,10 +194,6 @@ export function HotkeysPanel() {
     };
   }, [recording]);
 
-  const retry = () => {
-    void enqueue(async () => showStatus(await api.getHotkeyStatus(true))).catch(() => {});
-  };
-
   return (
     <Section title={tr('hotkeys.title')} hint={tr('hotkeys.hint')}>
       <div data-testid="hotkeys-panel">
@@ -199,8 +201,8 @@ export function HotkeysPanel() {
           const value = bindings[a] ?? null;
           const active = recording === a;
           const label = tr(LABELS[a]);
-          const st = status.find(s => s.action === a && s.shortcut === value);
-          const registrationError = !active && value && st?.error
+          const st = status?.find(s => s.action === a && s.shortcut === value);
+          const registrationError = active || !value ? undefined : !status ? tr('hotkeys.statusFailed') : st?.error
             ? tr(st.error === 'conflict' ? 'hotkeys.conflict' : st.error === 'unavailable' ? 'hotkeys.unavailable' : 'hotkeys.failed',
               { combo: hotkeyParts(value).join(' + ') })
             : undefined;
@@ -238,7 +240,8 @@ export function HotkeysPanel() {
                 <div id={active ? undefined : descId} className="hotkey-error" role="alert">
                   <span className="min-w-0">{message}</span>
                   {!errors[a] && registrationError && (
-                    <button type="button" className="hotkey-retry" disabled={busy} onClick={retry}>{tr('common.retry')}</button>
+                    <button type="button" className="hotkey-retry" disabled={busy}
+                      onClick={() => void readStatus(enqueue(() => api.getHotkeyStatus(true)))}>{tr('common.retry')}</button>
                   )}
                 </div>
               )}

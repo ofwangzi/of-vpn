@@ -645,6 +645,58 @@ async function onboarding() {
   check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
 }
 
+async function hotkeys() {
+  const { api } = backend();
+  const original = api.getHotkeyStatus;
+  const initial = await original(false);
+  const pending = Promise.withResolvers<void>();
+  let requested = false;
+  api.getHotkeyStatus = async () => { requested = true; await pending.promise; return initial; };
+  app().openSettings('general');
+  const alert = () => el('[data-testid="hotkeys-panel"] [role="alert"]')?.textContent;
+  const retry = () => el<HTMLButtonElement>('.hotkey-retry')?.click();
+  await until(() => requested, 'hotkey status request');
+  const update = () => api.setSettings({ hotkeys: { toggleWindow: 'Ctrl+Alt+X' } });
+  await render(update);
+  check(alert()?.includes('used by another app'), 'a new conflict is reported immediately');
+  await render(async () => { pending.resolve(); await pending.promise; });
+  check(alert()?.includes('used by another app'), 'late initial status cannot remove a newer conflict');
+
+  await render(update);
+  api.getHotkeyStatus = async () => { throw new Error('status unavailable'); };
+  await render(async () => { retry(); });
+  check(alert()?.includes(app().tr('hotkeys.statusFailed')), 'failed retries explain why the status could not be read');
+  api.getHotkeyStatus = async () => (await original(true)).map(s => ({ ...s, registered: !!s.shortcut, error: null }));
+  await render(async () => { retry(); });
+  check(!alert(), 'a successful retry clears the status error');
+
+  const afterClear = Promise.withResolvers<void>();
+  requested = false;
+  api.getHotkeyStatus = async () => { requested = true; await afterClear.promise; return initial; };
+  byId('hotkey-clear-toggleWindow')!.click();
+  await until(() => requested, 'status after clearing shortcut');
+  await render(update);
+  await render(async () => { afterClear.resolve(); await afterClear.promise; });
+  check(alert()?.includes('used by another app'), 'late post-save status cannot remove a newer conflict');
+
+  const cancel = Promise.withResolvers<void>();
+  const record = api.setHotkeyRecording;
+  requested = false;
+  api.setHotkeyRecording = async active => {
+    const snapshot = await record(active);
+    if (!active) { requested = true; await cancel.promise; }
+    return snapshot;
+  };
+  await render(() => api.setSettings({ hotkeys: { toggleWindow: null } }));
+  const recorder = byId('hotkey-toggleWindow')!;
+  await render(async () => { recorder.click(); });
+  key(recorder, 'Escape');
+  await until(() => requested, 'recording cancelled');
+  await render(update);
+  await render(async () => { cancel.resolve(); await cancel.promise; });
+  check(alert()?.includes('used by another app'), 'late cancellation cannot remove a newer conflict');
+}
+
 async function logs() {
   let service = 0, client = 0;
   const { api, visibility } = backend();
@@ -739,7 +791,8 @@ async function run() {
     await popover();
   } else {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
-    if (flow === 'logs') await logs();
+    if (flow === 'hotkeys') await hotkeys();
+    else if (flow === 'logs') await logs();
     else if (flow === 'files') await files();
     else if (flow === 'edits') await edits();
     else if (flow === 'replace') await replaceSource();
