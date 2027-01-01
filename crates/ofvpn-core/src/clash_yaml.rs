@@ -550,6 +550,12 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
             *skipped_counts.entry(rule_type).or_default() += 1;
             continue;
         }
+        // Mihomo's src modifier switches the match to the source address. Our
+        // IP rules match destinations only, so skip before deduplicating them.
+        if kind == RuleKind::IpCidr && parts[3..].iter().any(|p| p.eq_ignore_ascii_case("src")) {
+            *skipped_counts.entry(rule_type).or_default() += 1;
+            continue;
+        }
         let raw_value = parts[1];
         let raw_target = parts[2];
         let (action, target) = if raw_target.eq_ignore_ascii_case("DIRECT") {
@@ -935,6 +941,24 @@ rules:
             &r.nodes[2].kind,
             NodeKind::Hysteria2 { sni: Some(s), certificate_sha256: Some(_), obfs_password: None, insecure: false, .. } if s == "hy.test"
         ));
+    }
+
+    #[test]
+    fn source_ip_rules_do_not_become_destination_rules_or_shadow_them() {
+        let r = parse(
+            r#"proxies: []
+rules:
+  - IP-CIDR,192.0.2.0/24,REJECT,src
+  - IP-CIDR6,2001:db8::/32,REJECT,no-resolve,src
+  - IP-CIDR,192.0.2.0/24,Streaming,no-resolve
+"#,
+        )
+        .unwrap();
+        assert_eq!(r.rules.len(), 1);
+        assert_eq!(r.rules[0].value, "192.0.2.0/24");
+        assert_eq!(r.rules[0].action, RuleAction::Proxy);
+        assert_eq!(r.rules[0].target.as_deref(), Some("Streaming"));
+        assert_eq!(r.skipped_rules, [("IP-CIDR".into(), 1), ("IP-CIDR6".into(), 1)]);
     }
 
     #[test]
