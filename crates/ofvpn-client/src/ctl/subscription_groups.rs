@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 impl SourceMeta {
     /// A Clash name is already unique within its subscription. Reserve previously assigned
     /// aliases first, so a newly added literal "A (2)" cannot take a pinned node's tag.
-    pub(super) fn assign_tags(&mut self, nodes: &mut [Node], used: &mut HashSet<String>) {
+    pub(crate) fn assign_tags(&mut self, nodes: &mut [Node], used: &mut HashSet<String>) {
         let local_names: Vec<_> = nodes.iter().map(|node| node.name.clone()).collect();
         let mut pending = Vec::new();
         for node in nodes.iter_mut() {

@@ -59,7 +59,7 @@ pub const MAX_IMPORT: usize = 5 * 1024 * 1024;
 
 // Persisted on settings-only restore, cleared when the user supplies content.
 // A profile or the enable switch can turn such a placeholder back on.
-const RESTORED_WITHOUT_CONTENT: &str = "这个备份里没有它的订阅链接，重新填写后再打开";
+pub(crate) const RESTORED_WITHOUT_CONTENT: &str = "这个备份里没有它的订阅链接，重新填写后再打开";
 
 pub fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -7804,6 +7804,7 @@ mod cages;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
 mod subscription_groups;
+mod sync_ops;
 #[cfg(test)]
 mod ipc_tests {
     use super::*;

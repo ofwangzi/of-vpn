@@ -38,3 +38,17 @@ mod reconcile;
 pub use merge::{
     merge, preview_merge, Resolution, SyncApplyOptions, SyncChange, SyncConflict, SyncMerge, SyncMergePreview,
 };
+mod validate;
+pub const PROTECTED_REFERENCE: SyncError = SyncError {
+    code: "SYNC_PROTECTED_REFERENCE",
+    en: "A change would affect a protected exit or strict rule",
+    zh: "更改会影响受保护的出口或严格规则",
+};
+pub(crate) mod restore;
+
+#[derive(Debug, serde::Serialize)]
+pub struct SyncApplyReport {
+    pub preview: SyncMergePreview,
+    pub recovery_path: std::path::PathBuf,
+    pub routing_changed_while_connected: bool,
+}
