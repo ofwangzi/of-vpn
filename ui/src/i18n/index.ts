@@ -42,13 +42,20 @@ export function tr(key: DictKey, vars?: Record<string, string | number>, locale:
 /** 相对时间格式化（支持中英双语）。 */
 export function trRelTime(s: number | null | undefined, locale: Locale = currentLocale): string {
   if (!s) return tr('common.never', undefined, locale);
-  const d = Math.max(0, Date.now() / 1000 - s);
+  const now = Date.now();
+  const d = Math.max(0, now / 1000 - s);
   if (d < 60) return tr('common.justNow', undefined, locale);
   if (d < 3600) return tr('common.minutesAgo', { n: Math.floor(d / 60) }, locale);
   if (d < 86400) return tr('common.hoursAgo', { n: Math.floor(d / 3600) }, locale);
   const t = new Date(s * 1000);
-  const hm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
-  if (d < 2 * 86400) return tr('common.yesterdayAt', { hm }, locale);
+  // Elapsed hours alone cannot identify yesterday, especially across a clock change.
+  const day = new Date(now);
+  if (t.toDateString() === day.toDateString()) return tr('common.hoursAgo', { n: Math.floor(d / 3600) }, locale);
+  day.setDate(day.getDate() - 1);
+  if (t.toDateString() === day.toDateString()) {
+    const hm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+    return tr('common.yesterdayAt', { hm }, locale);
+  }
   return tr('common.monthDay', { m: t.getMonth() + 1, d: t.getDate() }, locale);
 }
 

@@ -74,6 +74,28 @@ test('resolveLocale 正确解析 system / zh-CN / en 与常见浏览器语言代
   assert.equal(resolveLocale('system', 'ja-JP'), 'en');
 });
 
+test('relative update times only say yesterday for the previous calendar date', t => {
+  t.mock.method(Date, 'now', () => new Date(2027, 0, 1, 9, 30).getTime());
+  const previous = new Date(2026, 11, 31, 8).getTime() / 1000;
+  const older = new Date(2026, 11, 30, 20).getTime() / 1000;
+  assert.equal(trRelTime(previous, 'en'), 'Yesterday 08:00');
+  assert.equal(trRelTime(older, 'en'), '12/30');
+  assert.equal(trRelTime(older, 'zh-CN'), '12月30日');
+});
+
+test('a long local day during the autumn clock change does not shift yesterday', t => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    t.mock.method(Date, 'now', () => new Date(2026, 10, 1, 23, 30).getTime());
+    assert.equal(trRelTime(new Date(2026, 10, 1, 0, 0).getTime() / 1000, 'en'), '24h ago');
+    assert.equal(trRelTime(new Date(2026, 9, 31, 0, 0).getTime() / 1000, 'zh-CN'), '昨天 00:00');
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
 test('tr 参数插值与辅助翻译函数在中英文下均输出正确', () => {
   assert.equal(tr('nodes.testedProgress', { done: 3, total: 10 }, 'zh-CN'), '已测 3/10');
   assert.equal(tr('nodes.testedProgress', { done: 3, total: 10 }, 'en'), 'Tested 3/10');
