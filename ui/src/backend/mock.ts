@@ -1217,13 +1217,15 @@ export const api: Api = {
         }),
       } };
     }
+    // Settings::patched merges these sections with the current state before validation.
     if (p.traffic) {
-      const e = validateTraffic(p.traffic);
+      const traffic = { ...state.settings.traffic, ...p.traffic };
+      const e = validateTraffic(traffic);
       if (e) throw { code: 'CANNOT_CHANGE', msg: e };
       p = {
         ...p,
         traffic: {
-          ...p.traffic,
+          ...traffic,
           corpVpnManual: p.traffic.corpVpnManual
             ? {
                 extraCidrs: [...p.traffic.corpVpnManual.extraCidrs],
@@ -1234,9 +1236,11 @@ export const api: Api = {
       };
     }
     if (p.dns) {
-      const e = validateDns(p.dns);
+      const dns = { ...state.settings.dns, ...p.dns };
+      const e = validateDns(dns);
       if (e) throw { code: 'CANNOT_CHANGE', msg: e };
-      if (mockAiConfig.enabled && p.dns.hijack === false) {
+      p = { ...p, dns };
+      if (mockAiConfig.enabled && dns.hijack === false) {
         throw { code: 'CANNOT_CHANGE', msg: '开启 AI 防泄露时需要启用 DNS 接管' };
       }
     }

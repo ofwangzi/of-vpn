@@ -540,7 +540,8 @@ function useStore() {
     try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveRouting')), tone: 'bad' }); return false; }
   }, []);
   /** P0-2: takeover mode / DNS policy; resolves true when the backend accepted it. */
-  const saveTraffic = useCallback(async (traffic: TrafficSettings) => {
+  // Patch only the intended fields. Another window can change the rest during a confirmation.
+  const saveTraffic = useCallback(async (traffic: Partial<TrafficSettings>) => {
     try { await api.setSettings({ traffic }); return true; }
     catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
   }, []);
@@ -562,14 +563,14 @@ function useStore() {
           const ok = await cur.askConfirm(proxyOnlyWarning(cur.locale), trBase('traffic.proxyOnlyConfirmBtn', undefined, cur.locale), { title: trBase('traffic.proxyOnlyConfirmTitle', undefined, cur.locale), danger: true });
           if (!ok) return;
           const latest = proxyConfirmRef.current.traffic;
-          if (latest.mode !== 'proxy') await proxyConfirmRef.current.saveTraffic({ ...latest, mode: 'proxy' });
+          if (latest.mode !== 'proxy') await proxyConfirmRef.current.saveTraffic({ mode: 'proxy' });
         } finally {
           proxyConfirmBusy.current = false;
         }
       })();
     });
   }, [view]);
-  const saveDns = useCallback(async (dns: DnsSettings) => {
+  const saveDns = useCallback(async (dns: Partial<DnsSettings>) => {
     try { await api.setSettings({ dns }); return true; }
     catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
   }, []);

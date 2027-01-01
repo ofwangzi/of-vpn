@@ -54,23 +54,23 @@ export function TrafficPanel() {
   const pick = async (mode: TrafficMode) => {
     if (mode === traffic.mode) return;
     if (mode === 'proxy' && !(await askConfirm(proxyOnlyWarning(locale), tr('traffic.proxyOnlyConfirmBtn'), { title: tr('traffic.proxyOnlyConfirmTitle'), danger: true }))) return;
-    await saveTraffic({ ...traffic, mode });
+    await saveTraffic({ mode });
   };
   const savePort = async () => {
     const r = validatePort(port);
     if ('error' in r) { setPortErr(r.error); return; }
     setPortErr(null);
-    if (r.port === traffic.proxyPort || (await saveTraffic({ ...traffic, proxyPort: r.port }))) setDraft(null);
+    if (r.port === traffic.proxyPort || (await saveTraffic({ proxyPort: r.port }))) setDraft(null);
   };
   const usesProxy = traffic.mode !== 'tun';
   const setAllowLan = async (v: boolean) => {
     if (v && !usesProxy) {
       if (!(await askConfirm(tr('traffic.allowLanSwitchConfirm'), tr('traffic.allowLanSwitchBtn')))) return;
-      await saveTraffic({ ...traffic, mode: 'both', allowLan: true });
+      await saveTraffic({ mode: 'both', allowLan: true });
       return;
     }
     if (v && !(await askConfirm(allowLanAsk(locale), tr('traffic.allowLanConfirmBtn'), { title: tr('traffic.allowLanConfirmTitle'), danger: true }))) return;
-    await saveTraffic({ ...traffic, allowLan: v });
+    await saveTraffic({ allowLan: v });
   };
   const modeHint = traffic.mode === 'tun'
     ? tr('traffic.modeTunHint')
@@ -112,10 +112,10 @@ export function TrafficPanel() {
         <Row label={<span data-testid="allow-lan"><Check label={tr('traffic.allowLan')} checked={traffic.allowLan} onChange={v => void setAllowLan(v)} /></span>}
           hint={!usesProxy ? tr('traffic.allowLanNeedProxy')
             : traffic.allowLan ? <>{tr('traffic.allowLanSetPrefix')}<span className="tnum">{tr('traffic.lanIpPlaceholder')}:{traffic.proxyPort}</span></> : tr('traffic.allowLanOffHint')} />
-        <Row label={<span data-testid="ipv6"><Check label={tr('traffic.useIpv6')} checked={traffic.ipv6} onChange={v => void saveTraffic({ ...traffic, ipv6: v })} /></span>}
+        <Row label={<span data-testid="ipv6"><Check label={tr('traffic.useIpv6')} checked={traffic.ipv6} onChange={v => void saveTraffic({ ipv6: v })} /></span>}
           hint={traffic.ipv6 ? tr('traffic.ipv6OnHint') : ipv6OffNote(locale)} />
         <Row label={<Check label={tr('traffic.preserveConnections')} checked={traffic.preserveConnections ?? false}
-          onChange={v => void saveTraffic({ ...traffic, preserveConnections: v })} />}
+          onChange={v => void saveTraffic({ preserveConnections: v })} />}
           hint={tr('traffic.preserveConnectionsHint')} />
       </details>
     </Panel>
@@ -348,7 +348,7 @@ function DnsResolver({ kind, title, hint, presets }: { kind: 'remote' | 'cn'; ti
       setEditing(true);
       return;
     }
-    if (await saveDns({ ...dns, [kind]: value })) {
+    if (await saveDns({ [kind]: value })) {
       setEditing(false); focusSelect();
       setError(null);
     }
@@ -359,7 +359,7 @@ function DnsResolver({ kind, title, hint, presets }: { kind: 'remote' | 'cn'; ti
     if ('error' in result) { setError(result.error); return; }
     setSaving(true);
     try {
-      if (await saveDns({ ...dns, [kind]: result.address })) {
+      if (await saveDns({ [kind]: result.address })) {
         setEditing(false); focusSelect();
         setError(null);
         toast({ title: tr('dns.savedToast'), description: tr('dns.savedToastDesc'), tone: 'ok' });
@@ -408,7 +408,7 @@ export function DnsPanel() {
   const saveDomains = async () => {
     setSavingDomains(true);
     try {
-      if (await saveDns({ ...dns, realIpDomains: splitLines(domains) })) setDomainsDraft(null);
+      if (await saveDns({ realIpDomains: splitLines(domains) })) setDomainsDraft(null);
     } finally {
       setSavingDomains(false);
     }
@@ -416,7 +416,7 @@ export function DnsPanel() {
   const setHijack = async (v: boolean) => {
     if (!v && hijackLockedByAiGuard) return;
     if (!v && !(await askConfirm(hijackOffAsk(locale), tr('dns.hijackOffBtn'), { title: tr('dns.hijackOffTitle') }))) return;
-    await saveDns({ ...dns, hijack: v });
+    await saveDns({ hijack: v });
   };
   return (
     <Panel title={tr('dns.title')}>
@@ -429,7 +429,7 @@ export function DnsPanel() {
           {tr('dns.advancedTitle')}
           <span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">{tr('dns.advancedSub')}</span>
         </div>
-        <Row label={<span data-testid="dns-fakeip"><Check label={tr('dns.fakeipLabel')} checked={dns.fakeip} onChange={v => void saveDns({ ...dns, fakeip: v })} /></span>}
+        <Row label={<span data-testid="dns-fakeip"><Check label={tr('dns.fakeipLabel')} checked={dns.fakeip} onChange={v => void saveDns({ fakeip: v })} /></span>}
           hint={tr('dns.fakeipHint')} />
         <form className="my-3 grid gap-2" onSubmit={e => { e.preventDefault(); void saveDomains(); }}>
           <label className="grid gap-1 text-sm font-medium">

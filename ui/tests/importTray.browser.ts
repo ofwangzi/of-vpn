@@ -462,6 +462,48 @@ async function files() {
   check(app().sources.find(s => s.name === 'my-links')!.origin === 'inline', 'local .txt saved as inline source');
 }
 
+async function trafficSettings() {
+  await app().saveTraffic({ ...app().traffic, mode: 'both', allowLan: true });
+  app().openSettings('network');
+  await until(() => byId('traffic-mode')?.dataset.mode === 'both', 'network settings');
+  const toggle = (id: string) => byId(id)!.querySelector<HTMLElement>('input, button, [role="checkbox"], [role="switch"]')!.click();
+  toggle('dns-hijack');
+  await until(() => byId('confirm-dialog'), 'DNS warning');
+  check(app().dns.hijack, 'the DNS warning precedes disabling interception');
+  await app().saveDns({ ...app().dns, fakeip: false, realIpDomains: ['example.com'] });
+  await until(() => !app().dns.fakeip, 'new DNS configuration');
+  byId('confirm-ok')!.click();
+  await until(() => !app().dns.hijack && !byId('confirm-dialog'), 'interception disabled');
+  check(!app().dns.fakeip && app().dns.realIpDomains?.[0] === 'example.com',
+    'confirming DNS interception change preserves the new address policy');
+
+  const proxy = [...byId('traffic-mode')!.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Proxy Only');
+  proxy!.click();
+  await until(() => byId('confirm-dialog'), 'Proxy Only warning');
+  check(app().traffic.mode === 'both' && byId('confirm-ok')!.textContent!.includes('Use Proxy Only Anyway'),
+    'settings require explicit confirmation before switching to Proxy Only');
+
+  // Another window disables LAN sharing and changes the listener while the dialog is open.
+  await app().saveTraffic({ ...app().traffic, allowLan: false, proxyPort: 19000 });
+  await until(() => !app().traffic.allowLan && app().traffic.proxyPort === 19000, 'LAN sharing disabled');
+  byId('confirm-ok')!.click();
+  await until(() => app().traffic.mode === 'proxy' && !byId('confirm-dialog'), 'mode change accepted');
+  check(!app().traffic.allowLan && app().traffic.proxyPort === 19000,
+    'confirming Proxy Only neither reopens LAN access nor reverts the port');
+
+  await app().saveTraffic({ ...app().traffic, allowLan: false });
+  await until(() => !app().traffic.allowLan, 'ready for LAN confirmation');
+  toggle('allow-lan');
+  await until(() => byId('confirm-dialog'), 'LAN warning');
+  check(!app().traffic.allowLan, 'LAN sharing remains off until explicitly confirmed');
+  // A tray mode change must survive the open LAN dialog.
+  await app().saveTraffic({ ...app().traffic, mode: 'both' });
+  await until(() => app().traffic.mode === 'both', 'tray mode change');
+  byId('confirm-ok')!.click();
+  await until(() => app().traffic.allowLan && !byId('confirm-dialog'), 'LAN sharing accepted');
+  check(app().traffic.mode === 'both', 'enabling LAN sharing cannot silently switch back to Proxy Only');
+}
+
 async function confirmProxyOnly() {
   // Set mode=both with allowLan=true & custom proxyPort to verify sibling settings survive confirmation.
   await app().saveTraffic({ ...app().traffic, mode: 'both', allowLan: true, proxyPort: 18999 });
@@ -569,6 +611,7 @@ async function run() {
     if (flow === 'files') await files();
     else if (flow === 'edits') await edits();
     else if (flow === 'replace') await replaceSource();
+    else if (flow === 'traffic') await trafficSettings();
     else if (flow === 'confirm') await confirmProxyOnly();
     else throw new Error('Unknown browser flow');
   }

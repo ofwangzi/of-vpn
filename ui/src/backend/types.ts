@@ -511,7 +511,10 @@ export interface Api {
   runTest(): Promise<void>;
   testNodes(id?: string): Promise<void>;
   cancelTest(): Promise<void>;
-  setSettings(patch: Partial<Settings>): Promise<void>;
+  setSettings(patch: Omit<Partial<Settings>, 'traffic' | 'dns'> & {
+    traffic?: Partial<TrafficSettings>;
+    dns?: Partial<DnsSettings>;
+  }): Promise<void>;
   getHotkeyStatus(retry?: boolean): Promise<import('../screens/hotkeysModel').HotkeyStatus[]>;
   setHotkeyRecording(recording: boolean): Promise<import('../screens/hotkeysModel').HotkeyStatus[]>;
   /** 在笼里启动浏览器：入口指向笼的 loopback 端口。只接受 Chrome / Edge。 */
