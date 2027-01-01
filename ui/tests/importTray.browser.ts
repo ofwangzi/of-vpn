@@ -128,7 +128,7 @@ async function loadFrame(src: string, width: number, height: number) {
   }, { once: true });
   frame.src = src;
   await loaded.promise;
-  await until(() => app()?.ready && app()?.nodes.length && backend()?.api, 'mock app ready');
+  await until(() => app()?.ready && (app().view === 'onboard' || app().nodes.length) && backend()?.api, 'mock app ready');
   const style = doc().createElement('style');
   style.textContent = '[data-win-frame]{position:fixed!important;inset:0;width:100vw!important;height:100vh!important;max-height:none!important;border:0!important}';
   doc().head.append(style);
@@ -602,6 +602,48 @@ async function popover() {
   check(app().selectedId === null && !selected(1), 'tray popover quick switch toggles between line and Auto');
 }
 
+async function onboarding() {
+  const { api } = backend();
+  const button = (label: string) => [...doc().querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  const step = (index: number) => doc().querySelectorAll<HTMLButtonElement>('button[data-status]')[index - 1];
+  const input = () => el<HTMLTextAreaElement>('textarea')!;
+  const pending = Promise.withResolvers<Preview>();
+  let imports = 0;
+  api.importSource = () => { imports++; return pending.promise; };
+  const url = 'https://example.invalid/subscription';
+  const valid = await api.previewImport(url, false);
+  setInputValue(input(), url);
+  await until(() => byId('onboard-preview') && !button('Next')?.disabled, 'valid preview');
+  await render(() => button('Next')!.click());
+  await render(() => button('Next')!.click());
+  await until(() => imports === 1, 'pending import');
+  check(step(1).disabled && step(2).disabled, 'headings cannot leave a pending import');
+  // A quick return to the same step must not discard the in-flight result.
+  await render(() => button('Back')!.click());
+  if (button('Next')) await render(() => button('Next')!.click());
+  await render(async () => { pending.resolve(valid); await pending.promise; });
+  check(imports === 1 && button('Get Started')?.disabled === false, 'successful import still completes exactly once');
+
+  await render(() => step(1).click());
+  await render(() => setInputValue(input(), ''));
+  check(button('Next')?.disabled && step(2).disabled && step(3).disabled, 'clearing the input blocks all forward paths');
+  await render(() => step(3).click());
+  check(step(1).getAttribute('aria-current') === 'step', 'cannot enter Finish without a preview');
+
+  await render(() => step(1).click());
+  await render(() => setInputValue(input(), url));
+  await until(() => byId('onboard-preview'), 'restored valid preview');
+  api.previewImport = async value => {
+    if (value !== url) throw new Error('preview failed');
+    return valid;
+  };
+  await render(() => setInputValue(input(), url + '/other'));
+  await until(() => el('[role="alert"]'), 'preview failure');
+  await render(() => setInputValue(input(), url));
+  await until(() => !doc().body.textContent?.includes(app().tr('subs.detecting')), 'preview settled');
+  check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
+}
+
 async function startup() {
   localStorage.setItem('ofvpn.language', 'zh-CN');
   await loadFrame('/?freeze=1&rt=1', 1100, 720);
@@ -617,7 +659,10 @@ async function startup() {
 
 async function run() {
   const flow = new URL(import.meta.url).searchParams.get('flow');
-  if (flow === 'startup') {
+  if (flow === 'onboard') {
+    await loadFrame('/?view=onboard&freeze=1&lang=en&rt=1', 1100, 820);
+    await onboarding();
+  } else if (flow === 'startup') {
     await startup();
   } else if (flow === 'popover') {
     await loadFrame('/?view=tray&freeze=1&lang=en&rt=1', 360, 560);

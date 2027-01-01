@@ -84,7 +84,12 @@ export default function Onboarding() {
     if (step !== 1) return;
     const key = `${text}|${asOwn}`;
     if (!text) { recognized.current = ''; setPv(null); setErr(null); setPreviewBusy(false); return; }
-    if (recognized.current === key) { setPreviewBusy(false); return; }
+    if (recognized.current === key) {
+      // Returning to a cached preview must also restore its own error state.
+      setErr(pv?.error ?? null);
+      setPreviewBusy(false);
+      return;
+    }
     const seq = ++previewSeqRef.current;
     let dead = false;
     setPreviewBusy(true);
@@ -97,7 +102,7 @@ export default function Onboarding() {
         .finally(() => { if (!dead && previewSeqRef.current === seq) setPreviewBusy(false); });
     }, 350);
     return () => { dead = true; clearTimeout(h); setPreviewBusy(false); };
-  }, [step, text, asOwn, previewImport]);
+  }, [step, text, asOwn, previewImport, pv]);
 
   useEffect(() => {
     if (step !== 3 || res) return;
@@ -150,7 +155,7 @@ export default function Onboarding() {
         </div>
         <Stepper initialStep={step} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
           theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rModal} frame
-          pillButtons={apple} showButtonArrows={false}
+          pillButtons={apple} backButtonProps={{ disabled: importBusy }}
           accentColor={t.accent} width={480} className="stepper-v7" backButtonText={tr('onboard.prev')} nextButtonText={tr('onboard.next')} completeButtonText={tr('onboard.finish')}
           nextButtonProps={{ disabled: nextDisabled, style: nextDisabled ? { opacity: 0.4, pointerEvents: 'none' } : undefined }}>
           <Step title={tr('onboard.step1Tab')}>

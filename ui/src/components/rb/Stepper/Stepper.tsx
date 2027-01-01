@@ -257,7 +257,8 @@ export default function Stepper({
         {steps.map((entry, idx) => {
           const num = idx + 1;
           const status = completed || num < current ? 'complete' : num === current ? 'active' : 'upcoming';
-          const canClick = num !== current && (!linear || num <= Math.min(reached, total));
+          const blocked = num < current ? backButtonProps.disabled : nextButtonProps.disabled;
+          const canClick = !blocked && num !== current && (!linear || num <= Math.min(reached, total));
           return (
             <button
               key={num}
