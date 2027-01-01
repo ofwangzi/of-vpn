@@ -5541,6 +5541,29 @@ fn manual_fixture(name: &str) -> Value {
 }
 
 #[test]
+fn manual_share_link_trims_clipboard_bom() {
+    let dir = tmp("manual-bom");
+    let (ctl, _, _) = mk(&dir);
+    let link = " \u{feff} trojan://example-password@192.0.2.1:443#Tokyo\u{feff} ";
+    assert_eq!(ctl.add_manual_node(Some(link.into()), None).unwrap(), "Tokyo");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn manual_unnamed_ipv6_nodes_use_bracketed_endpoints() {
+    let dir = tmp("manual-ipv6");
+    let (ctl, _, _) = mk(&dir);
+    let link = "trojan://example-password@[2001:db8::1]:443";
+    let tag = ctl.add_manual_node(Some(link.into()), None).unwrap();
+    assert_eq!(tag, "[2001:db8::1]:443");
+    let mut form = manual_fixture("");
+    form["server"] = json!(" [2001:db8::2] ");
+    assert_eq!(ctl.add_manual_node(None, Some(form)).unwrap(), "[2001:db8::2]:443");
+    assert_eq!(mk(&dir).0.get_manual_node(&tag).unwrap()["server"], "2001:db8::1");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn manual_node_legacy_body_loads_edits_and_reopens_without_losing_fields() {
     let dir = tmp("manual-legacy");
     let (ctl, _, _) = mk(&dir);

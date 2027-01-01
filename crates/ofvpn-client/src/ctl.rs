@@ -2686,7 +2686,7 @@ impl Ctl {
     /// Add one manual node from a share link or a structured node. Returns the assigned runtime tag.
     pub fn add_manual_node(&self, link: Option<String>, node: Option<Value>) -> Result<String, UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let mut parsed = if let Some(link) = link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parsed = if let Some(link) = link.as_deref().map(trim_import_input).filter(|s| !s.is_empty()) {
             crate::manual::parse_single_share_link(link).map_err(Self::manual_err)?
         } else if let Some(node) = node {
             serde_json::from_value::<Node>(node).map_err(|_| Self::manual_err("节点参数无效"))?
@@ -2694,7 +2694,7 @@ impl Ctl {
             return Err(Self::manual_err("请粘贴分享链接或填写节点"));
         };
         if parsed.name.trim().is_empty() && !parsed.server.trim().is_empty() && parsed.port != 0 {
-            parsed.name = format!("{}:{}", parsed.server.trim(), parsed.port);
+            parsed.name = parsed.endpoint();
         }
         let node = crate::manual::normalize_node(parsed).map_err(Self::manual_err)?;
         let list = self.manual_nodes()?;
