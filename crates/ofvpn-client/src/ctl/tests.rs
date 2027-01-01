@@ -7931,6 +7931,47 @@ fn cached_unusable_pin_is_retried_before_building_config() {
 }
 
 #[test]
+fn an_optimized_ip_copy_can_connect_without_the_original_host_pin() {
+    let dir = tmp("cf-copy-no-pin");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.set_pin_resolver(Arc::new(|_| None));
+    let body = ofvpn_core::test_fixtures::fx(
+        "proxies: [{type: vless, name: Line, server: cf.example.test, port: 443, uuid: [[fake:uuid]], tls: true, network: ws}]",
+    );
+    ctl.import(body, false, None).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.cf_mode = "all".into();
+        g.settings.cf_ips = vec![CfIp { ip: "104.16.1.1".into(), ms: 40.0, mbps: None }];
+        g.settings.node_dns_fallback = "never".into();
+    }
+    ctl.select_node(Some("Line-优选1".into())).unwrap();
+    ctl.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(ctl.ensure_pins(0), Ok(()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn skipped_nodes_do_not_mask_an_unresolved_pool_or_join_dns_fallback() {
+    let dir = tmp("skipped-node-pins");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.set_pin_resolver(Arc::new(|_| None));
+    let body = r#"proxies:
+  - {name: Ready, type: trojan, server: 192.0.2.1, port: 443, password: example-password, skip-cert-verify: true}
+  - {name: direct, type: trojan, server: skipped.example.test, port: 443, password: example-password}
+  - {name: Line, type: trojan, server: line.example.test, port: 443, password: example-password}"#;
+    ctl.import(body, false, None).unwrap();
+    ctl.set_settings(&json!({"nodeDnsFallback": "never"})).unwrap();
+    assert_eq!(ctl.ensure_pins(0), Err(nodepin::ALL_UNRESOLVED.into()));
+    assert_eq!(ctl.unpinned_hosts(), ["line.example.test"]);
+    let source = ctl.state().sources[0].id.clone();
+    ctl.set_source(&source, &json!({"allowInsecure": true})).unwrap();
+    ctl.select_node(Some("Ready".into())).unwrap();
+    assert_eq!(ctl.ensure_pins(0), Ok(()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn wireguard_extra_peer_participates_in_pin_retry_and_fallback() {
     let dir = tmp("wg-peer-pin");
     let (mut ctl, _, _) = mk(&dir);

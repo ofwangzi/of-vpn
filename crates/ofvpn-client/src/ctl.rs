@@ -1349,12 +1349,17 @@ impl Ctl {
         Self::all_nodes(&g).iter().flat_map(Self::node_hostnames).any(|h| !g.pins.contains_key(&h))
     }
 
-    /// Unpinned name hosts of enabled sources only (the fallback must not resolve names the
-    /// user disabled).
+    /// The fallback must not resolve names from disabled sources or skipped nodes.
     fn unpinned_hosts(&self) -> Vec<String> {
         let g = self.lock();
-        let mut hs: Vec<String> =
-            Self::all_nodes(&g).iter().flat_map(Self::node_hostnames).filter(|h| !g.pins.contains_key(h)).collect();
+        let core =
+            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        let mut hs: Vec<String> = Self::all_nodes(&g)
+            .iter()
+            .filter(|n| Self::node_skip_reason(&g, n, &core).is_none())
+            .flat_map(Self::node_hostnames)
+            .filter(|h| !g.pins.contains_key(h))
+            .collect();
         hs.sort();
         hs.dedup();
         hs
@@ -1383,7 +1388,17 @@ impl Ctl {
         // only a total loss — nothing usable left — needs the fallback / consent decision.
         let refused = {
             let g = self.lock();
-            Self::all_nodes(&g).iter().all(|n| Self::node_hostnames(n).any(|h| !g.pins.contains_key(&h)))
+            let core =
+                CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+            // An optimized copy has its own IP and can work even when the original cannot.
+            let nodes = Self::all_nodes(&g);
+            let ips: Vec<_> = g.settings.cf_ips.iter().filter_map(|ip| ip.ip.parse().ok()).collect();
+            let selection = g.settings.cf_selection();
+            let mut candidates = cfip::iter_expanded(&nodes, &selection, &ips);
+            candidates.all(|(n, _)| {
+                Self::node_skip_reason(&g, &n, &core).is_some()
+                    || Self::node_hostnames(&n).any(|h| !g.pins.contains_key(&h))
+            })
         };
         let policy = self.lock().settings.node_dns_fallback.clone();
         match policy.as_str() {
