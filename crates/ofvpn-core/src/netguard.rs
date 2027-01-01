@@ -7,6 +7,7 @@
 //! - 提供 CIDR 归一化与安全排除校验辅助函数。
 
 use crate::rules::Cidr;
+use crate::split_tunnel::SplitTunnelSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -30,6 +31,9 @@ pub struct AdapterInfo {
     pub alias: String,
     pub description: String,
     pub oper_up: bool,
+    /// Interface type reported by Windows, independent of the editable alias.
+    #[serde(default)]
+    pub tunnel: bool,
     pub dns_servers: Vec<IpAddr>,
     pub dns_suffixes: Vec<String>,
     pub unicast_addrs: Vec<IpAddr>,
@@ -134,19 +138,19 @@ pub fn analyze_network(
     our_proxy_port: Option<u16>,
     check_sysproxy: bool,
 ) -> NetGuardReport {
-    analyze_network_with_wintun(snapshot, our_tun_name, our_proxy_port, check_sysproxy, None, None)
+    analyze_network_with_split(snapshot, our_tun_name, our_proxy_port, check_sysproxy, None)
 }
 
-/// Wintun 是驱动名。仅在没有产品标识时用进程提示补充名称，进程本身不代表网络接管。
-/// 手动共存只放行未识别且没有代理进程佐证的分流接口，不能覆盖已识别的代理或默认路由。
-pub fn analyze_network_with_wintun(
+/// Manual exceptions must cover the actual routes. A process list cannot establish
+/// which application owns a shared driver.
+pub fn analyze_network_with_split(
     snapshot: &NetworkSnapshot,
     our_tun_name: &str,
     our_proxy_port: Option<u16>,
     check_sysproxy: bool,
-    allowed_interface: Option<&str>,
-    clash_process: Option<&str>,
+    split: Option<&SplitTunnelSettings>,
 ) -> NetGuardReport {
+    let allowed = split.and_then(|settings| settings.normalized().ok());
     let mut conflicts: Vec<(u32, u32, ConflictInfo)> = Vec::new();
     let mut corp_vpns: Vec<DetectedCorpVpn> = Vec::new();
     let physical_endpoints = detect_physical_endpoint_ips(snapshot, our_tun_name);
@@ -155,11 +159,11 @@ pub fn analyze_network_with_wintun(
         if !adapter.oper_up {
             continue;
         }
-        if is_our_tun(adapter, our_tun_name) || is_loopback_adapter(adapter) || is_ignored_virtual_switch(adapter) {
+        let product = adapter_kind(&adapter.alias, &adapter.description);
+        if is_our_tun(adapter, our_tun_name) && !matches!(product, AdapterKind::Proxy(_)) {
             continue;
         }
-        let product = adapter_kind(&adapter.alias, &adapter.description);
-        if product == AdapterKind::Unknown && !looks_virtual(adapter) {
+        if product == AdapterKind::Unknown && !adapter.tunnel && !looks_virtual(adapter) {
             continue;
         }
 
@@ -171,32 +175,32 @@ pub fn analyze_network_with_wintun(
             continue;
         }
 
-        let name = match (product, clash_process) {
-            (AdapterKind::Wintun, Some(app)) => format!("Wintun ({app})"),
-            _ => adapter_name(product, &adapter.alias, &adapter.description),
-        };
+        let name = adapter_name(product, &adapter.alias, &adapter.description);
         let is_corp_vpn = matches!(product, AdapterKind::Corporate(_));
         let iface_label = adapter_display_interface(adapter);
-
-        // Clash 可用大量具体路由代替 /0 或一对 /1。即使只接管部分目的地址，
-        // 也不能与 ofVPN 共同接管，尤其不能将这些路由或 DNS 写进自动绕过。
+        let manual = allowed.as_ref().filter(|settings| {
+            matches!(product, AdapterKind::Unknown | AdapterKind::Wintun | AdapterKind::Tap)
+                && is_allowed_split_interface(&adapter.alias, Some(&settings.interface))
+        });
         let takeover = inspect_default_route(&adapter_routes).or_else(|| {
-            let block_split = match product {
-                AdapterKind::Proxy(_) => true,
-                AdapterKind::Wintun => {
-                    !is_allowed_split_interface(&adapter.alias, allowed_interface) || clash_process.is_some()
-                }
-                _ => false,
-            };
-            if !block_split {
+            if is_corp_vpn {
                 return None;
             }
             adapter_routes
                 .iter()
-                .filter_map(|r| {
-                    let (net, prefix) = normalize_route(r.destination, r.prefix_len)?;
-                    (prefix == 1 || !should_exclude_specific_route(adapter, net, prefix))
-                        .then(|| (r.metric, format!("{net}/{prefix}")))
+                .filter_map(|route| {
+                    let (net, prefix) = normalize_route(route.destination, route.prefix_len)?;
+                    if prefix != 1 && should_exclude_specific_route(adapter, net, prefix) {
+                        return None;
+                    }
+                    if manual.is_some_and(|settings| {
+                        settings.cidrs.iter().filter_map(|s| Cidr::parse(s)).any(|scope| {
+                            scope.addr.is_ipv4() == net.is_ipv4() && scope.prefix <= prefix && scope.contains(net)
+                        })
+                    }) {
+                        return None;
+                    }
+                    Some((route.metric, format!("{net}/{prefix}")))
                 })
                 .min()
         });
@@ -248,7 +252,7 @@ pub fn analyze_network_with_wintun(
     NetGuardReport { conflict, corp_vpns }
 }
 
-/// Use identical manual interface matching in the route check and Windows adapter preflight.
+/// A manual exception names a single non-empty interface.
 pub fn is_allowed_split_interface(alias: &str, allowed_interface: Option<&str>) -> bool {
     let alias = alias.trim();
     !alias.is_empty() && allowed_interface.is_some_and(|allowed| alias.to_lowercase() == allowed.trim().to_lowercase())
@@ -260,6 +264,7 @@ pub enum AdapterKind {
     Corporate(&'static str),
     Proxy(&'static str),
     Wintun,
+    Tap,
     Unknown,
 }
 
@@ -268,97 +273,98 @@ pub fn adapter_kind(alias: &str, description: &str) -> AdapterKind {
     let description_lower = description.trim().to_ascii_lowercase();
     let combined = format!("{alias_lower} {description_lower}");
 
-    // 优先匹配精确/品牌名；更具体的代理客户端（如 Clash Verge、FlClash）置于通用 Clash 之前。
-    if combined.contains("clash party") || combined.contains("clash-party") || combined.contains("clashparty") {
+    let word = |key: &str| contains_word(&combined, key);
+    let pair = |first: &str, second: &str| {
+        [alias_lower.as_str(), description_lower.as_str()].iter().any(|field| {
+            let words = field.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty());
+            words.clone().zip(words.skip(1)).any(|(a, b)| a == first && b == second)
+        })
+    };
+    if word("clashparty") || pair("clash", "party") {
         return AdapterKind::Proxy("Clash Party");
     }
-    if combined.contains("mihomo-smart") || combined.contains("mihomo smart") {
+    if word("mihomosmart") || pair("mihomo", "smart") {
         return AdapterKind::Proxy("Mihomo Smart");
     }
-    if combined.contains("clash verge") || combined.contains("clash-verge") || combined.contains("clashverge") {
+    if word("clashverge") || pair("clash", "verge") || word("vergemihomo") {
         return AdapterKind::Proxy("Clash Verge");
     }
-    if combined.contains("flclash") {
+    if word("flclash") {
         return AdapterKind::Proxy("FlClash");
     }
-    if combined.contains("mihomo")
-        || combined.contains("clash")
-        || combined.contains("metacubex")
-        || combined.contains("meta tun")
-        || combined.contains("meta-tun")
-        || has_interface_prefix(&alias_lower, "meta")
-        || has_interface_prefix(&description_lower, "meta")
-        || contains_word(&combined, "metatun")
+    let meta = |field: &str| {
+        field == "meta"
+            || has_interface_prefix(field, "metatun")
+            || has_interface_prefix(field, "meta tunnel")
+            || has_interface_prefix(field, "meta-tun")
+            || has_interface_prefix(field, "meta tun")
+            || has_interface_prefix(field, "meta wintun")
+            || field.strip_prefix("meta").is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let numbered = |brand: &str| {
+        [alias_lower.as_str(), description_lower.as_str()].iter().any(|field| {
+            field.strip_prefix(brand).is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    };
+    if word("mihomo")
+        || word("clash")
+        || word("metacubex")
+        || word("metatun")
+        || numbered("mihomo")
+        || numbered("clash")
+        || word("clashtun")
+        || word("mihomotun")
+        || meta(&alias_lower)
+        || meta(&description_lower)
     {
         return AdapterKind::Proxy("Clash / Mihomo");
     }
-    if combined.contains("globalprotect") || combined.contains("pangp") || combined.contains("palo alto") {
-        return AdapterKind::Corporate("GlobalProtect");
-    }
-    if combined.contains("anyconnect") || combined.contains("cisco") {
-        return AdapterKind::Corporate("Cisco AnyConnect");
-    }
-    if combined.contains("forticlient") || combined.contains("fortinet") || combined.contains("fortissl") {
-        return AdapterKind::Corporate("FortiClient");
-    }
-    if combined.contains("pulse") || combined.contains("ivanti") || combined.contains("juniper") {
-        return AdapterKind::Corporate("Pulse Secure");
-    }
-    if combined.contains("easyconnect") || combined.contains("sangfor") || combined.contains("atrust") {
-        return AdapterKind::Corporate("EasyConnect");
-    }
-    if combined.contains("v2rayn") || combined.contains("v2ray") {
-        return AdapterKind::Proxy("v2rayN");
-    }
-    if combined.contains("nekoray") || combined.contains("nekobox") {
-        return AdapterKind::Proxy("Nekoray");
-    }
-    if combined.contains("hiddify") {
-        return AdapterKind::Proxy("Hiddify");
-    }
-    if combined.contains("sing-box") || combined.contains("singbox") {
-        return AdapterKind::Proxy("sing-box");
-    }
-    if combined.contains("shadowsocks") {
-        return AdapterKind::Proxy("Shadowsocks");
-    }
-    if combined.contains("wireguard") || has_interface_prefix(&alias_lower, "wg") {
-        return AdapterKind::Corporate("WireGuard");
-    }
-    if combined.contains("openvpn")
-        || combined.contains("tap-windows")
-        || combined.contains("tap-win")
-        || combined.contains("wintap")
-    {
-        return AdapterKind::Corporate("OpenVPN");
-    }
-    if combined.contains("tailscale") {
-        return AdapterKind::Corporate("Tailscale");
-    }
-    if combined.contains("zerotier") {
-        return AdapterKind::Corporate("ZeroTier");
-    }
-    if combined.contains("softether") {
-        return AdapterKind::Corporate("SoftEther VPN");
-    }
-    if combined.contains("checkpoint") || combined.contains("check point") {
-        return AdapterKind::Corporate("Check Point VPN");
-    }
-    if combined.contains("big-ip") || combined.contains("f5 networks") {
-        return AdapterKind::Corporate("F5 BIG-IP");
-    }
-    if combined.contains("sonicwall") || combined.contains("netextender") {
-        return AdapterKind::Corporate("SonicWall");
-    }
-    if combined.contains("hillstone") {
-        return AdapterKind::Corporate("Hillstone VPN");
-    }
-    if combined.contains("cloudflare warp") || combined.contains("cloudflarewarp") {
-        return AdapterKind::Proxy("Cloudflare WARP");
+    for (keys, name) in [
+        (&["v2rayn", "v2ray"][..], "v2rayN"),
+        (&["nekoray", "nekobox"], "Nekoray"),
+        (&["hiddify"], "Hiddify"),
+        (&["sing-box", "singbox"], "sing-box"),
+        (&["shadowsocks"], "Shadowsocks"),
+        (&["cloudflare warp", "cloudflarewarp"], "Cloudflare WARP"),
+        (&["karing"], "Karing"),
+    ] {
+        if keys.iter().any(|key| combined.contains(key)) {
+            return AdapterKind::Proxy(name);
+        }
     }
 
+    // A user-editable alias, generic TAP/Wintun driver or vendor alone cannot
+    // confer automatic route/DNS exceptions. Require a product-specific description.
+    for (keys, name) in [
+        (&["globalprotect", "pangp"][..], "GlobalProtect"),
+        (&["anyconnect", "cisco secure client"], "Cisco AnyConnect"),
+        (&["forticlient", "fortinet ssl vpn", "fortissl", "fortinet virtual ethernet"], "FortiClient"),
+        (&["pulse secure", "ivanti secure", "juniper networks virtual"], "Pulse Secure"),
+        (&["easyconnect", "sangfor ssl vpn", "atrust"], "EasyConnect"),
+        (&["wireguard"], "WireGuard"),
+        (&["openvpn"], "OpenVPN"),
+        (&["tailscale"], "Tailscale"),
+        (&["zerotier"], "ZeroTier"),
+        (&["softether"], "SoftEther VPN"),
+        (&["checkpoint", "check point"], "Check Point VPN"),
+        (&["big-ip", "f5 networks"], "F5 BIG-IP"),
+        (&["sonicwall", "netextender"], "SonicWall"),
+        (&["hillstone"], "Hillstone VPN"),
+    ] {
+        if keys.iter().any(|key| {
+            description_lower.match_indices(key).any(|(offset, _)| {
+                !description_lower[..offset].ends_with(|c: char| c.is_ascii_alphanumeric())
+                    && !description_lower[offset + key.len()..].starts_with(|c: char| c.is_ascii_alphabetic())
+            })
+        }) {
+            return AdapterKind::Corporate(name);
+        }
+    }
     if combined.contains("wintun") {
         return AdapterKind::Wintun;
+    }
+    if combined.contains("tap-win") || combined.contains("wintap") {
+        return AdapterKind::Tap;
     }
     AdapterKind::Unknown
 }
@@ -367,7 +373,10 @@ fn adapter_name(kind: AdapterKind, alias: &str, description: &str) -> String {
     match kind {
         AdapterKind::Corporate(name) | AdapterKind::Proxy(name) => name.into(),
         AdapterKind::Wintun => "Wintun".into(),
-        AdapterKind::Unknown => if alias.trim().is_empty() { description.trim() } else { alias.trim() }.into(),
+        AdapterKind::Tap => "TAP".into(),
+        AdapterKind::Unknown if !alias.trim().is_empty() => alias.trim().into(),
+        AdapterKind::Unknown if !description.trim().is_empty() => description.trim().into(),
+        AdapterKind::Unknown => "未知隧道".into(),
     }
 }
 
@@ -406,6 +415,7 @@ pub fn detect_physical_endpoint_ips(snapshot: &NetworkSnapshot, our_tun_name: &s
         .iter()
         .filter(|adapter| {
             adapter.oper_up
+                && !adapter.tunnel
                 && !is_our_tun(adapter, our_tun_name)
                 && !is_loopback_adapter(adapter)
                 && !is_ignored_virtual_switch(adapter)
@@ -439,15 +449,10 @@ pub fn detect_physical_endpoint_ips(snapshot: &NetworkSnapshot, our_tun_name: &s
 
 /// 判断适配器是否为 ofVPN 自身创建的 TUN 接口。
 fn is_our_tun(adapter: &AdapterInfo, our_tun_name: &str) -> bool {
-    let alias = adapter.alias.trim();
-    let custom = our_tun_name.trim();
-    if alias.eq_ignore_ascii_case(DEFAULT_OUR_TUN_NAME) {
-        return true;
-    }
-    if !custom.is_empty() && alias.eq_ignore_ascii_case(custom) {
-        return true;
-    }
-    adapter.description.to_ascii_lowercase().contains("ofvpn")
+    !our_tun_name.is_empty()
+        && adapter.alias.trim().eq_ignore_ascii_case(our_tun_name)
+        && adapter.luid != 0
+        && adapter.unicast_addrs.contains(&IpAddr::from([172, 19, 0, 1]))
 }
 
 /// 判断是否为环回适配器。
@@ -502,9 +507,23 @@ fn looks_virtual(adapter: &AdapterInfo) -> bool {
     let desc = adapter.description.trim().to_ascii_lowercase();
     let combined = format!("{alias} {desc}");
 
-    const VPN_KEYWORDS: &[&str] = &["karing", "nordlynx", "mullvad", "protonvpn", "expressvpn"];
+    const VPN_KEYWORDS: &[&str] = &[
+        "nordlynx",
+        "mullvad",
+        "protonvpn",
+        "expressvpn",
+        "openvpn",
+        "wireguard",
+        "globalprotect",
+        "anyconnect",
+        "forticlient",
+        "tailscale",
+        "zerotier",
+        "softether",
+        "easyconnect",
+    ];
 
-    if VPN_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+    if alias.eq_ignore_ascii_case(DEFAULT_OUR_TUN_NAME) || VPN_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
         return true;
     }
 
@@ -556,71 +575,64 @@ fn route_matches_adapter(route: &RouteEntry, adapter: &AdapterInfo) -> bool {
     }
 }
 
-/// 检查某适配器的路由集合是否接管了默认路由。
-///
-/// 满足以下任一条件即判定为拥有默认路由：
-/// - `0.0.0.0/0`
-/// - `::/0`
-/// - 同时拥有 `0.0.0.0/1` 和 `128.0.0.0/1`
-/// - 同时拥有 `::/1` 和 `8000::/1`
+/// Merge inclusive intervals per family. Duplicates and overlaps must not fill
+/// a hole, and the IPv6 upper bound cannot be incremented.
 fn inspect_default_route(routes: &[&RouteEntry]) -> Option<(u32, String)> {
-    let mut v4_default: Option<u32> = None;
-    let mut v6_default: Option<u32> = None;
-    let mut v4_lo_half: Option<u32> = None;
-    let mut v4_hi_half: Option<u32> = None;
-    let mut v6_lo_half: Option<u32> = None;
-    let mut v6_hi_half: Option<u32> = None;
-
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     for route in routes {
-        match (route.destination, route.prefix_len) {
-            (IpAddr::V4(_), 0) => update_min(&mut v4_default, route.metric),
-            (IpAddr::V4(v4), 1) => {
-                if (u32::from(v4) & 0x8000_0000) == 0 {
-                    update_min(&mut v4_lo_half, route.metric);
-                } else {
-                    update_min(&mut v4_hi_half, route.metric);
-                }
+        let Some((net, prefix)) = normalize_route(route.destination, route.prefix_len) else {
+            continue;
+        };
+        match net {
+            IpAddr::V4(ip) => {
+                let start = u32::from(ip);
+                let end = start | u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+                v4.push((u128::from(start), u128::from(end), route.metric));
             }
-            (IpAddr::V6(_), 0) => update_min(&mut v6_default, route.metric),
-            (IpAddr::V6(v6), 1) => {
-                if (u128::from(v6) & (1u128 << 127)) == 0 {
-                    update_min(&mut v6_lo_half, route.metric);
-                } else {
-                    update_min(&mut v6_hi_half, route.metric);
-                }
+            IpAddr::V6(ip) => {
+                let start = u128::from(ip);
+                let end = start | u128::MAX.checked_shr(prefix.into()).unwrap_or(0);
+                v6.push((start, end, route.metric));
             }
-            _ => {}
         }
     }
-
-    let mut matched_details: Vec<&'static str> = Vec::new();
-    let mut min_metric: Option<u32> = None;
-
-    if let Some(m) = v4_default {
-        matched_details.push("0.0.0.0/0");
-        update_min(&mut min_metric, m);
+    let mut defaults = Vec::new();
+    for (mut intervals, max, cidr) in [(v4, u128::from(u32::MAX), "0.0.0.0/0"), (v6, u128::MAX, "::/0")] {
+        intervals.sort_unstable();
+        let mut next = 0;
+        let mut metric = u32::MAX;
+        for (start, end, cost) in intervals {
+            if start > next {
+                break;
+            }
+            if end < next {
+                continue;
+            }
+            metric = metric.min(cost);
+            if end == max {
+                defaults.push((metric, cidr.to_owned()));
+                break;
+            }
+            next = end + 1;
+        }
     }
-    if let (Some(lo), Some(hi)) = (v4_lo_half, v4_hi_half) {
-        matched_details.push("0.0.0.0/1 + 128.0.0.0/1");
-        update_min(&mut min_metric, lo.min(hi));
-    }
-    if let Some(m) = v6_default {
-        matched_details.push("::/0");
-        update_min(&mut min_metric, m);
-    }
-    if let (Some(lo), Some(hi)) = (v6_lo_half, v6_hi_half) {
-        matched_details.push("::/1 + 8000::/1");
-        update_min(&mut min_metric, lo.min(hi));
-    }
-
-    min_metric.map(|m| (m, matched_details.join(", ")))
+    defaults.into_iter().min()
 }
 
-fn update_min(slot: &mut Option<u32>, candidate: u32) {
-    *slot = Some(match *slot {
-        Some(cur) => cur.min(candidate),
-        None => candidate,
-    });
+/// Only an intranet route may become an automatic WFP permit. Explicit endpoint
+/// host routes and user-supplied exceptions have their own validation.
+fn intranet(net: IpAddr, prefix: u8) -> bool {
+    match net {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            (prefix >= 8 && a == 10)
+                || (prefix >= 12 && a == 172 && (16..=31).contains(&b))
+                || (prefix >= 16 && a == 192 && b == 168)
+                || (prefix >= 10 && a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(ip) => prefix >= 7 && ip.is_unique_local(),
+    }
 }
 
 /// 收集适配器上的特定非默认路由（已归一化网络地址、去重、排序）。
@@ -630,7 +642,7 @@ fn collect_specific_subnets(adapter: &AdapterInfo, routes: &[&RouteEntry]) -> Ve
         let Some((net_addr, prefix)) = normalize_route(route.destination, route.prefix_len) else {
             continue;
         };
-        if should_exclude_specific_route(adapter, net_addr, prefix) {
+        if !intranet(net_addr, prefix) || should_exclude_specific_route(adapter, net_addr, prefix) {
             continue;
         }
         out.insert(format!("{net_addr}/{prefix}"));
@@ -747,7 +759,7 @@ fn collect_dns_servers(servers: &[IpAddr]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for ip in servers {
-        if ip.is_loopback() || ip.is_unspecified() {
+        if !intranet(*ip, if ip.is_ipv4() { 32 } else { 128 }) {
             continue;
         }
         let s = ip.to_string();
@@ -903,6 +915,7 @@ mod tests {
             alias: alias.to_string(),
             description: description.to_string(),
             oper_up,
+            tunnel: false,
             dns_servers: Vec::new(),
             dns_suffixes: Vec::new(),
             unicast_addrs: Vec::new(),
@@ -952,22 +965,18 @@ mod tests {
     }
 
     #[test]
-    fn ignores_our_own_tun_case_insensitively() {
-        let snap = NetworkSnapshot {
-            adapters: vec![
-                adapter(10, "ofvpn", "Wintun Userspace Tunnel", true),
-                adapter(11, "CustomTun", "Wintun Userspace Tunnel", true),
-            ],
-            routes: vec![
-                route(10, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1),
-                route(11, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1),
-            ],
-            system_proxy: None,
+    fn only_the_expected_tun_with_our_address_is_exempt() {
+        let mut snap = NetworkSnapshot {
+            adapters: vec![adapter(10, "ofvpn", "Wintun Userspace Tunnel", true)],
+            routes: vec![route(10, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1)],
+            ..Default::default()
         };
-
-        let report = analyze_network(&snap, "customtun", None, false);
-        assert!(report.conflict.is_none());
-        assert!(report.corp_vpns.is_empty());
+        assert!(analyze_network(&snap, "ofVPN", None, false).conflict.is_some());
+        snap.adapters[0].unicast_addrs.push(v4(172, 19, 0, 1));
+        assert!(analyze_network(&snap, "ofVPN", None, false).conflict.is_none());
+        assert!(analyze_network(&snap, "", None, false).conflict.is_some());
+        snap.adapters[0].description = "Mihomo Wintun".into();
+        assert!(analyze_network(&snap, "ofVPN", None, false).conflict.is_some());
     }
 
     #[test]
@@ -1064,14 +1073,14 @@ mod tests {
         assert_eq!(conflict_v6_halves.program, "FlClash");
         assert_eq!(conflict_v6_halves.message, "FlClash 正在接管网络，请先关闭");
 
-        // 仅存在单条 0.0.0.0/1 不构成默认路由接管，且 /1 路由也会从分流网段中被排除。
+        // An unknown tunnel with even a single /1 owns routed traffic.
         let snap_single_half = NetworkSnapshot {
             adapters: vec![adapter(23, "utun3", "", true)],
             routes: vec![route(23, v4(0, 0, 0, 0), 1, v4(0, 0, 0, 0), 5)],
             system_proxy: None,
         };
         let report_single = analyze_network(&snap_single_half, "ofVPN", None, true);
-        assert!(report_single.conflict.is_none());
+        assert!(report_single.conflict.is_some());
         assert!(report_single.corp_vpns.is_empty());
     }
 
@@ -1080,6 +1089,8 @@ mod tests {
         for (alias, description, program) in [
             ("Mihomo", "Wintun Userspace Tunnel", "Clash / Mihomo"),
             ("Clash", "", "Clash / Mihomo"),
+            ("Clash0", "", "Clash / Mihomo"),
+            ("Mihomo1", "WSL", "Clash / Mihomo"),
             ("Meta", "Wintun Userspace Tunnel", "Clash / Mihomo"),
             ("Ethernet 5", "Meta Tunnel", "Clash / Mihomo"),
             ("Ethernet 5", "MetaTUN #2", "Clash / Mihomo"),
@@ -1111,34 +1122,79 @@ mod tests {
     }
 
     #[test]
-    fn wintun_needs_routes_and_process_hints_never_override_a_vpn() {
+    fn manual_coexistence_is_scoped_to_the_configured_private_routes() {
+        let split = SplitTunnelSettings {
+            interface: "office".into(),
+            cidrs: vec!["10.4.0.0/16".into()],
+            dns_server: None,
+            dns_suffixes: vec![],
+        };
         let mut snap = NetworkSnapshot {
             adapters: vec![adapter(7, "Office", "Wintun Userspace Tunnel", true)],
             ..Default::default()
         };
-        let check = |s: &NetworkSnapshot, app: Option<&str>| {
-            analyze_network_with_wintun(s, "ofVPN", None, true, Some("Office"), app)
-        };
-        assert_eq!(check(&snap, Some("Clash Party")), NetGuardReport::default());
+        let check = |s: &NetworkSnapshot| analyze_network_with_split(s, "ofVPN", None, true, Some(&split));
+        assert_eq!(check(&snap), NetGuardReport::default());
         snap.routes.push(route(7, v4(224, 0, 0, 0), 4, v4(0, 0, 0, 0), 1));
-        assert_eq!(check(&snap, Some("Clash Party")), NetGuardReport::default());
+        assert_eq!(check(&snap), NetGuardReport::default());
         snap.routes.push(route(7, v4(10, 4, 0, 0), 16, v4(0, 0, 0, 0), 5));
-        let anonymous = analyze_network(&snap, "ofVPN", None, true);
-        assert!(anonymous.corp_vpns.is_empty());
-        assert_eq!(anonymous.conflict.unwrap().program, "Wintun");
-        assert_eq!(check(&snap, None), NetGuardReport::default());
-        let hinted = check(&snap, Some("Clash Party"));
-        assert!(hinted.corp_vpns.is_empty());
-        assert_eq!(hinted.conflict.unwrap().program, "Wintun (Clash Party)");
+        assert_eq!(analyze_network(&snap, "ofVPN", None, true).conflict.unwrap().program, "Wintun");
+        assert_eq!(check(&snap), NetGuardReport::default());
         snap.adapters[0].description = "Mihomo Wintun".into();
-        assert_eq!(check(&snap, None).conflict.unwrap().program, "Clash / Mihomo");
-        snap.adapters[0].description = "OpenVPN Wintun".into();
-        let corporate = check(&snap, Some("Mihomo Smart"));
-        assert!(corporate.conflict.is_none());
-        assert_eq!(corporate.corp_vpns[0].name, "OpenVPN");
-        snap.adapters[0].description = "Wintun Userspace Tunnel".into();
-        snap.routes.push(route(7, v4(0, 0, 0, 0), 0, v4(0, 0, 0, 0), 1));
-        assert!(check(&snap, None).conflict.is_some());
+        assert_eq!(check(&snap).conflict.unwrap().program, "Clash / Mihomo");
+        snap.adapters[0].description = "TAP-Windows Adapter V9".into();
+        assert_eq!(check(&snap), NetGuardReport::default());
+        snap.routes[1].prefix_len = 15;
+        assert!(check(&snap).conflict.is_some());
+        snap.routes[1].prefix_len = 0;
+        assert!(check(&snap).conflict.is_some());
+    }
+
+    #[test]
+    fn unknown_and_renamed_tunnels_never_gain_automatic_exclusions() {
+        for (alias, desc, tunnel) in [
+            ("Office", "TAP-Windows Adapter V9", false),
+            ("Office OpenVPN", "Wintun Userspace Tunnel", true),
+            ("Cisco", "sing-box Wintun", true),
+            ("Office", "Userspace Tunnel", false),
+            ("WSL", "Userspace Tunnel", false),
+            ("Karing", "", false),
+            ("Ethernet", "Adapter", true),
+            ("Mihomo", "WSL Tunnel", false),
+            ("Clash", "ofVPN Virtual Adapter", false),
+        ] {
+            let mut a = adapter(7, alias, desc, true);
+            a.tunnel = tunnel;
+            a.dns_servers.push(v4(10, 0, 0, 53));
+            let mut snap = NetworkSnapshot { adapters: vec![a], ..Default::default() };
+            for r in [route(7, v6("2001:db8::"), 48, v6("::"), 1), route(7, v4(10, 1, 0, 0), 16, v4(0, 0, 0, 0), 1)] {
+                snap.routes = vec![r];
+                let report = analyze_network(&snap, "ofVPN", None, true);
+                assert!(report.conflict.is_some() && report.corp_vpns.is_empty(), "{alias}/{desc}");
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_routes_by_family_and_detect_gaps() {
+        let mut snap =
+            NetworkSnapshot { adapters: vec![adapter(7, "Office", "Cisco AnyConnect", true)], ..Default::default() };
+        for v6_family in [false, true] {
+            let quarter = |n: u8| {
+                let addr =
+                    if v6_family { IpAddr::from((u128::from(n) << 126).to_be_bytes()) } else { v4(n * 64, 0, 0, 0) };
+                route(7, addr, 2, if v6_family { v6("::") } else { v4(0, 0, 0, 0) }, 1)
+            };
+            snap.routes = vec![quarter(0), quarter(1), quarter(1), quarter(3)];
+            let partial = analyze_network(&snap, "ofVPN", None, false);
+            assert_eq!(partial, NetGuardReport::default());
+            snap.routes.push(quarter(2));
+            let report = analyze_network(&snap, "ofVPN", None, false);
+            assert_eq!(report.conflict.unwrap().kind, ConflictKind::FullTunnelCorpVpn);
+            assert!(report.corp_vpns.is_empty());
+            snap.routes[0].prefix_len = 1;
+            assert!(analyze_network(&snap, "ofVPN", None, false).conflict.is_some());
+        }
     }
 
     #[test]
@@ -1147,8 +1203,10 @@ mod tests {
             ("Ethernet 2", "Cisco AnyConnect Secure Mobility Client", "Cisco AnyConnect"),
             ("GlobalProtect", "PANGP Virtual Ethernet Adapter", "GlobalProtect"),
             ("fortissl", "Fortinet SSL VPN Virtual Ethernet Adapter", "FortiClient"),
-            ("Office OpenVPN", "Wintun Userspace Tunnel", "OpenVPN"),
-            ("Office", "TAP-Windows Adapter V9", "OpenVPN"),
+            ("Office", "OpenVPN Wintun", "OpenVPN"),
+            ("Office", "OpenVPN Data Channel Offload", "OpenVPN"),
+            ("Meta Office", "Cisco AnyConnect", "Cisco AnyConnect"),
+            ("Clashroom", "PANGP Virtual Ethernet Adapter", "GlobalProtect"),
         ] {
             let mut vpn = adapter(8, alias, description, true);
             vpn.dns_servers.push(v4(10, 1, 0, 53));
@@ -1386,7 +1444,7 @@ mod tests {
     fn friendly_adapter_name_covers_known_products_and_fallbacks() {
         let cases = [
             ("Ethernet 2", "PANGP Virtual Ethernet Adapter", "GlobalProtect", true),
-            ("GlobalProtect", "", "GlobalProtect", true),
+            ("GlobalProtect", "", "GlobalProtect", false),
             ("Ethernet 3", "Cisco AnyConnect Secure Mobility Client", "Cisco AnyConnect", true),
             ("fortissl", "Fortinet SSL VPN Virtual Ethernet Adapter", "FortiClient", true),
             ("Pulse", "Ivanti Secure Access", "Pulse Secure", true),
@@ -1397,7 +1455,7 @@ mod tests {
             ("Clash", "Wintun Userspace Tunnel", "Clash / Mihomo", false),
             ("v2rayN", "Wintun Userspace Tunnel", "v2rayN", false),
             ("wg0", "WireGuard Tunnel", "WireGuard", true),
-            ("Ethernet 4", "TAP-Windows Adapter V9", "OpenVPN", true),
+            ("Ethernet 4", "TAP-Windows Adapter V9", "TAP", false),
             ("Tailscale", "Tailscale Tunnel", "Tailscale", true),
             ("ZeroTier One", "ZeroTier Virtual Port", "ZeroTier", true),
             ("utun5", "", "utun5", false),

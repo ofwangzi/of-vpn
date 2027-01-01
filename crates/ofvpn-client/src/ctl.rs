@@ -855,7 +855,8 @@ pub struct Ctl {
     sysproxy: Arc<SysProxy>,
     /// 测试注入的订阅拉取器；生产环境为 None，直接调用 `subscription::fetch_with_proxy`。
     sub_fetcher: Option<SubFetcher>,
-    /// 测试注入的双 TUN 虚拟网卡冲突探针；生产环境为 None，调用 `platform::detect_conflicting_tun()`。
+    /// Test hook between the initial route check and the final preflight.
+    #[cfg(test)]
     tun_conflict_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// 测试注入的网络环境快照探针；生产环境为 None，调用 `platform::capture_network_snapshot()`。
     netguard_probe: Option<Arc<dyn Fn() -> NetworkSnapshot + Send + Sync>>,
@@ -1049,7 +1050,8 @@ impl Ctl {
             cf_speedtest: None,
             sysproxy: Arc::new(SysProxy::platform(paths_cfg.join("sysproxy-backup.json"))),
             sub_fetcher: None,
-            tun_conflict_probe: if cfg!(test) { Some(Arc::new(|| None)) } else { None },
+            #[cfg(test)]
+            tun_conflict_probe: None,
             netguard_probe: if cfg!(test) { Some(Arc::new(NetworkSnapshot::default)) } else { None },
             net_resume_debounce: Duration::from_secs(3),
             update_endpoints: updater::DEFAULT_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
@@ -1225,38 +1227,19 @@ impl Ctl {
         self.locale_backend = Some(b);
     }
 
-    /// 探测除 ofVPN 自身以外的活跃 TUN 虚拟网卡。
-    fn detect_tun_conflict(&self, allowed_interface: Option<&str>) -> Option<String> {
-        match &self.tun_conflict_probe {
-            Some(f) => f(),
-            None => platform::detect_conflicting_tun(allowed_interface),
-        }
-    }
-
     /// Use identical evidence for the disconnected banner, connect preflight and live checks.
     fn network_report(&self, traffic: &TrafficSettings) -> netguard::NetGuardReport {
         let snapshot = match &self.netguard_probe {
             Some(f) => f(),
             None => platform::capture_network_snapshot(),
         };
-        let clash = if self.netguard_probe.is_none()
-            && snapshot.adapters.iter().any(|a| {
-                a.oper_up
-                    && !a.alias.eq_ignore_ascii_case("ofVPN")
-                    && netguard::adapter_kind(&a.alias, &a.description) == netguard::AdapterKind::Wintun
-            }) {
-            platform::running_clash()
-        } else {
-            None
-        };
-        let allowed = traffic.split_tunnel.as_ref().filter(|_| traffic.mode.tun()).map(|s| s.interface.trim());
-        netguard::analyze_network_with_wintun(
+        let own_tun = self.lock().applied.as_ref().is_some_and(|current| current.mode.tun());
+        netguard::analyze_network_with_split(
             &snapshot,
-            "ofVPN",
+            if own_tun { "ofVPN" } else { "" },
             traffic.mode.system_proxy().then_some(traffic.proxy_port),
             true,
-            allowed,
-            clash,
+            traffic.split_tunnel.as_ref().filter(|_| traffic.mode.tun()),
         )
     }
 
@@ -4377,10 +4360,9 @@ impl Ctl {
             let mut built = self.build_config_with_ai_guard(&listen, effective_ai_target)?;
             let traffic = &built.traffic;
             self.note_ipv6_downgrade(traffic);
-            // 连接前预检：避免与其他客户端的 TUN 网卡双开套娃，或纯 TUN 下被残留外部系统代理劫持/阻断
+            #[cfg(test)]
             if traffic.mode.tun() {
-                let allowed = traffic.split_tunnel.as_ref().map(|split| split.interface.trim());
-                if let Some(other_tun) = self.detect_tun_conflict(allowed) {
+                if let Some(other_tun) = self.tun_conflict_probe.as_ref().and_then(|probe| probe()) {
                     aiguard::on_netguard_conflict(self, &other_tun);
                     return Err(format!("conflict: tun: {other_tun}"));
                 }
@@ -4458,6 +4440,15 @@ impl Ctl {
             let guard_only = !reverify_ai_guard && ai_guard_target_state.is_some();
             if self.aborted(epoch) || (guard_only && !self.lock().settings.ai_guard.enabled) {
                 return Err("cancelled".into());
+            }
+            // The same routed-interface policy applies after DNS resolution and service setup.
+            if traffic.mode.tun() {
+                if let Some(conflict) = self.network_report(traffic).conflict {
+                    let kind = if conflict.kind == ConflictKind::SystemProxyTakeover { "sysproxy" } else { "tun" };
+                    self.lock().conflict = Some(conflict.clone());
+                    aiguard::on_netguard_conflict(self, &conflict.message);
+                    return Err(format!("conflict: {kind}: {}", conflict.message));
+                }
             }
             let protection_lost = match self.backend.call(&Request::Start {
                 config: built.config.take(),

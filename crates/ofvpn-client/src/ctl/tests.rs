@@ -6077,6 +6077,24 @@ fn mihomo_split_routes_block_before_start() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[test]
+fn generic_tap_routes_cannot_become_openvpn_exclusions() {
+    let d = tmp("netguard-generic-tap");
+    let (mut ctl, sink, svc) = mk(&d);
+    ctl.import("trojan://placeholder@198.51.100.31:443#Example", false, None).unwrap();
+    let mut snap = mihomo_split_routes_snapshot();
+    snap.adapters[1].alias = "Office".into();
+    snap.adapters[1].description = "TAP-Windows Adapter V9".into();
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.connect();
+    wait_for("generic TAP refused", || {
+        ctl.state().conn == "off" && sink.toasts.lock().unwrap().iter().any(|t| t.title.contains("TAP"))
+    });
+    assert!(svc.started.lock().unwrap().is_empty());
+    assert!(ctl.state().corp_vpns.is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
     use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
     NetworkSnapshot {
@@ -6094,6 +6112,7 @@ fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
                 luid: 15,
                 alias: "Ethernet 2".into(),
                 description: "PANGP Virtual Ethernet Adapter".into(),
+                tunnel: false,
                 oper_up: true,
                 dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 50, 0, 53))],
                 dns_suffixes: vec!["corp.example".into()],
