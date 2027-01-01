@@ -7,7 +7,7 @@ for (const [flow, name, expectedChecks] of [
   ['theme', 'Auto theme uses the current time on selection and window restore', 5],
   ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 11],
   ['connections', 'Connections keep slow polls and preserve the paused list on a late error', 8],
-  ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 7],
+  ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 11],
   ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 10],
   ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 8],
   ['files', 'Pick, drop, cancel and import local files with optional Clash rule migration', 35],

@@ -804,6 +804,29 @@ async function hotkeys() {
   await render(update);
   await render(async () => { cancel.resolve(); await cancel.promise; });
   check(alert()?.includes('used by another app'), 'late cancellation cannot remove a newer conflict');
+
+  api.setHotkeyRecording = async active => {
+    if (!active) throw new Error('recording status unavailable');
+    return record(active);
+  };
+  await render(async () => { recorder.click(); });
+  await render(async () => { key(recorder, 'Escape'); });
+  check(alert()?.includes(app().tr('hotkeys.statusFailed')), 'cancellation failure is shown until registration recovers');
+  // The shell also ends recording on blur and publishes the actual registration state.
+  await record(false);
+  await render(() => api.setSettings({ hotkeys: { toggleWindow: 'Ctrl+Alt+W' } }));
+  check(!alert(), 'a successful registration update clears the stale cancellation error');
+  await render(update);
+  check(alert()?.includes('used by another app') && el('.hotkey-retry'), 'a later conflict is actionable after a cancellation error');
+
+  api.setHotkeyRecording = record;
+  api.getHotkeyStatus = original;
+  const save = api.setSettings;
+  api.setSettings = async () => { throw new Error('save failed'); };
+  await render(async () => { byId('hotkey-clear-toggleWindow')!.click(); });
+  api.setSettings = save;
+  await render(update);
+  check(alert()?.includes(app().tr('hotkeys.saveFailed')), 'registration updates do not conceal a failed save');
 }
 
 async function logs() {

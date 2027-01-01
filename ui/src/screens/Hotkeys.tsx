@@ -50,14 +50,28 @@ export function HotkeysPanel() {
     return next;
   }, []);
 
-  const readStatus = useCallback(async (request: Promise<HotkeyStatus[]>, onError?: () => void) => {
+  const showStatus = useCallback((next: HotkeyStatus[] | null) => {
+    setStatus(next);
+    // A later registration result supersedes a failed status read, but not a
+    // save failure or an invalid combination entered by the user.
+    if (next) setErrors(prev => {
+      if (!next.some(s => prev[s.action] === 'hotkeys.statusFailed')) return prev;
+      const remaining = { ...prev };
+      for (const { action } of next) {
+        if (remaining[action] === 'hotkeys.statusFailed') delete remaining[action];
+      }
+      return remaining;
+    });
+  }, []);
+  const readStatus = useCallback((request: Promise<HotkeyStatus[]>, onError?: () => void) => {
     // A registration update can arrive while a status read is pending.
     const version = ++statusVersion.current;
-    const next = await request.catch(() => null);
-    if (!mounted.current || version !== statusVersion.current) return;
-    if (!next && onError) onError();
-    else setStatus(next);
-  }, []);
+    return request.catch(() => null).then(next => {
+      if (!mounted.current || version !== statusVersion.current) return;
+      if (!next && onError) onError();
+      else showStatus(next);
+    });
+  }, [showStatus]);
   const setError = (a: HotkeyAction, message?: HotkeyPanelError) => {
     if (mounted.current) setErrors(prev => ({ ...prev, [a]: message }));
   };
@@ -66,7 +80,7 @@ export function HotkeysPanel() {
     mounted.current = true;
     const off = api.on('hotkeys-status', s => {
       statusVersion.current++;
-      if (mounted.current) setStatus(s);
+      if (mounted.current) showStatus(s);
     });
     void readStatus(enqueue(() => api.getHotkeyStatus(false)));
     return () => {
@@ -78,7 +92,7 @@ export function HotkeysPanel() {
         void enqueue(() => api.setHotkeyRecording(false)).catch(() => {});
       }
     };
-  }, [enqueue, readStatus]);
+  }, [enqueue, readStatus, showStatus]);
 
   const begin = (a: HotkeyAction) => {
     if (busyRef.current) return;
