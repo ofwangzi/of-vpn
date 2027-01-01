@@ -34,8 +34,27 @@ async function checkCages() {
   }
 }
 
+async function checkQuickSwitch() {
+  const name = '【1.5x】中转|加拿大家宽CA';
+  const row = () => doc().querySelector<HTMLElement>(`button[title="${name}"]`);
+  for (const width of [1280, 900]) {
+    await load(width, 'page=home', row);
+    const city = row()!.querySelector<HTMLElement>('[data-testid="node-location"]')!;
+    const tail = row()!.querySelector<HTMLElement>('[data-testid="node-original-name"]')!;
+    const source = row()!.querySelector<HTMLElement>('.tag')!;
+    checks.push([width + 'px region fits', city.textContent === '加拿大' && city.clientWidth >= city.scrollWidth]);
+    checks.push([width + 'px full pinned name fits', tail.textContent === name
+      && tail.clientHeight >= tail.scrollHeight && tail.clientWidth >= tail.scrollWidth]);
+    checks.push([width + 'px compact source fits', source.textContent === 'example.invalid'
+      && source.firstElementChild!.clientWidth >= source.firstElementChild!.scrollWidth]);
+    checks.push([width + 'px full name retained in status and pinned hint',
+      doc().body.textContent!.includes('点击右侧开始保护流量 · 已固定 ' + name) && doc().body.textContent!.includes('已固定 ' + name + '，不会自动换线')]);
+  }
+}
+
 async function run() {
   await checkCages();
+  await checkQuickSwitch();
 }
 
 run().catch(error => checks.push([String(error), false]))
