@@ -23,6 +23,9 @@ impl SourceMeta {
             }
             pending.push(node);
         }
+        // Keep literal tags before generating any suffixes. Otherwise a newly conflicting
+        // "A" earlier in the feed can take the tag of an existing, pinned "A (2)".
+        pending.retain(|node| node.name.trim().is_empty() || !used.insert(node.name.clone()));
         dedupe_names_against(pending, used);
         let mut aliases = std::collections::BTreeMap::new();
         for (name, node) in local_names.into_iter().zip(nodes) {

@@ -429,3 +429,36 @@ fn migrated_clash_rule_notes_use_the_language_at_import_time() {
     assert_eq!(table.rules.iter().find(|r| r.value == "fallback.example.com").unwrap().note, "Imported from third");
     assert_eq!(table.rules.iter().find(|r| r.value == "chinese.example.com").unwrap().note, "导入自 fourth");
 }
+
+#[test]
+fn new_cross_source_collision_does_not_retarget_a_literal_numbered_pin() {
+    let dir = tmp("literal-tag-pin");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.import("trojan://example-password@192.0.2.9:443#hk-node-1", false, None).unwrap();
+    let numbered = CLASH.replace("hk-node-1", "hk-node-1 (2)");
+    serve(&mut ctl, &numbered);
+    ctl.import("https://sub.test/feed", false, None).unwrap();
+    let group = routing(&ctl).groups.remove(0);
+    let id = group.source_subscription.unwrap();
+    ctl.select_group_member(&group.id, "hk-node-1 (2)").unwrap();
+    let updated = numbered
+        .replacen(
+            "proxies:\n",
+            "proxies:\n  - {name: hk-node-1, type: trojan, server: 192.0.2.8, port: 443, password: example-password}\n",
+            1,
+        )
+        .replace("proxies: [hk-node-1 (2)", "proxies: [hk-node-1, hk-node-1 (2)");
+    serve(&mut ctl, &updated);
+    ctl.refresh(Some(id.clone())).unwrap();
+    let check_pin = |ctl: &Ctl| {
+        let group = routing(ctl).groups.remove(0);
+        let pin = group.manual_member.unwrap();
+        let g = ctl.lock();
+        let node = g.parsed[&id].iter().find(|n| n.name == pin).unwrap();
+        assert_eq!(node.server, "192.0.2.1");
+        assert_eq!(group.members, ["hk-node-1 (3)", "hk-node-1 (2)", "hk-node-2"]);
+    };
+    check_pin(&ctl);
+    check_pin(&mk(&dir).0);
+    let _ = std::fs::remove_dir_all(dir);
+}
