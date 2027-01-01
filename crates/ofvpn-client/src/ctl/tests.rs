@@ -3574,6 +3574,68 @@ fn proxy_sub_fetch_never_falls_back_to_direct_on_real_tcp_socket() {
 }
 
 #[test]
+fn subscription_refresh_reports_unreadable_and_missing_urls() {
+    let dir = tmp("refresh-read");
+    let (mut ctl, _, _) = mk(&dir);
+    let small = FaultStore::default();
+    ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(FaultStore::default()) });
+    ctl.set_sub_fetcher(Arc::new(|_, _| panic!("no readable URL")));
+    let id = "example";
+    ctl.lock().settings.upsert_source(SourceMeta { id: id.into(), origin: "url".into(), ..Default::default() });
+    small.0.lock().unwrap().fail_read = 1;
+    let err = ctl.refresh(Some(id.into())).unwrap_err();
+    assert_eq!(err.code, "SECRET_STORE");
+    assert!(!err.detail.contains("private diagnostic"));
+    assert_eq!(ctl.lock().settings.source(id).unwrap().last_error.as_deref(), Some(err.msg.as_str()));
+    ctl.lock().settings.source_mut(id).unwrap().last_error = Some(RESTORED_WITHOUT_CONTENT.into());
+    assert_eq!(ctl.refresh(Some(id.into())).unwrap_err().code, "NO_SUB_URL");
+    assert_eq!(ctl.lock().settings.source(id).unwrap().last_error.as_deref(), Some(RESTORED_WITHOUT_CONTENT));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn subscription_refresh_rolls_back_body_and_nodes_on_storage_failure() {
+    for settings_failure in [false, true] {
+        let dir = tmp("refresh-write");
+        let (mut ctl, _, _) = mk(&dir);
+        let big = FaultStore::default();
+        ctl.secrets = Arc::new(Secrets { small: Box::new(FaultStore::default()), big: Box::new(big.clone()) });
+        ctl.set_sub_fetcher(Arc::new(|_, _| {
+            Ok(subscription::Fetched {
+                body: "proxies:\n  - {name: New, type: trojan, server: example.com, port: 443, password: placeholder}".into(),
+                userinfo: None,
+            })
+        }));
+        let id = "example";
+        ctl.lock().settings.upsert_source(SourceMeta {
+            id: id.into(),
+            origin: "url".into(),
+            updated_at: Some(1),
+            ..Default::default()
+        });
+        ctl.secrets.small.set(&key_url(id), &Secret::new("https://example.com/list")).unwrap();
+        let old = "proxies:\n  - {name: Old, type: trojan, server: example.com, port: 443, password: placeholder}";
+        big.set(&key_body(id), &Secret::new(old)).unwrap();
+        ctl.lock().install_subscription(id, subscription::parse_any(old).unwrap().1);
+        ctl.save_settings();
+        if settings_failure {
+            let file = dir.join("cfg/settings.json");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(file).unwrap();
+        } else {
+            big.0.lock().unwrap().fail_write = 2;
+        }
+
+        let result = ctl.refresh(Some(id.into()));
+        assert!(big.get(&key_body(id)).unwrap().unwrap().expose() == old, "cached body must survive a failed refresh");
+        assert_eq!(ctl.lock().parsed[id][0].name, "Old");
+        assert_eq!(ctl.lock().settings.source(id).unwrap().updated_at, Some(1));
+        assert_eq!(result.unwrap_err().code, "SECRET_STORE");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn subscription_refresh_selects_due_sources_individually_and_keeps_manual_refresh_explicit() {
     let dir = tmp("subscription-schedule");
     let (mut ctl, sink, _) = mk(&dir);

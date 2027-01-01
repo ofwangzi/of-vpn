@@ -2370,7 +2370,7 @@ impl Ctl {
 
     fn refresh_inner(&self, id: Option<String>, background: bool) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let ids: Vec<(String, bool)> = {
+        let ids: Vec<String> = {
             let g = self.lock();
             let now = now_s();
             g.settings
@@ -2390,45 +2390,14 @@ impl Ctl {
                             now,
                         )
                 })
-                .map(|m| (m.id.clone(), m.is_own()))
+                .map(|m| m.id.clone())
                 .collect()
         };
         let mut errors: Vec<UserError> = Vec::new();
         let mut any_updated = false;
-        for (sid, self_hosted) in ids {
-            let url = match self.secrets.small.get(&key_url(&sid)) {
-                Ok(Some(u)) => u,
-                _ => continue,
-            };
-            let res = self.fetch_body(self_hosted, url.expose()).and_then(|f| {
-                if sid == OWN {
-                    self.reject_own_body(&f.body)?;
-                }
-                let (fmt, r) = subscription::parse_any(&f.body).map_err(|e| ue_sub(&e.to_string()))?;
-                if r.nodes.is_empty() {
-                    return Err(code("REFRESH_KEPT_OLD", "refresh produced no lines"));
-                }
-                self.secrets.big.set(&key_body(&sid), &Secret::new(f.body)).map_err(|e| ue(&e.to_string()))?;
-                Ok((fmt, r, f.userinfo))
-            });
-            match res {
-                Ok((fmt, r, ui)) => {
-                    any_updated = true;
-                    {
-                        let mut g = self.lock();
-                        if let Some(m) = g.settings.source_mut(&sid) {
-                            m.format = fmt_key(fmt).into();
-                            m.node_count = r.nodes.len();
-                            m.skipped = r.skipped.len();
-                            m.skipped_labels = uniq_labels(&r.skipped);
-                            m.updated_at = Some(now_s());
-                            m.userinfo = ui.or(m.userinfo.take());
-                            m.last_error = None;
-                        }
-                        g.install_subscription(&sid, r);
-                    }
-                    self.save_settings();
-                }
+        for sid in ids {
+            match self.refresh_one(&sid) {
+                Ok(()) => any_updated = true,
                 Err(e) => {
                     if background {
                         log::warn!("background refresh skipped for {sid}: {}", e.code);
@@ -2436,7 +2405,10 @@ impl Ctl {
                         {
                             let mut g = self.lock();
                             if let Some(m) = g.settings.source_mut(&sid) {
-                                m.last_error = Some(e.msg.clone());
+                                // Restored placeholders must remain excluded from auto refresh and export.
+                                if m.last_error.as_deref() != Some(RESTORED_WITHOUT_CONTENT) {
+                                    m.last_error = Some(e.msg.clone());
+                                }
                             }
                             errors.push(e);
                         }
@@ -2455,6 +2427,36 @@ impl Ctl {
             Some(e) => Err(e.clone()),
             None => Ok(()),
         }
+    }
+
+    // Called under data_ops. Commit the cache and its metadata together, as for a source edit.
+    fn refresh_one(&self, id: &str) -> Result<(), UserError> {
+        let url = self
+            .secrets
+            .small
+            .get(&key_url(id))
+            .map_err(|_| code("SECRET_STORE", "refresh URL read failed"))?
+            .ok_or_else(|| code("NO_SUB_URL", "refresh URL missing"))?;
+        let mut m = self.lock().settings.source(id).cloned().ok_or_else(|| code("NO_SUCH_SUB", "no source"))?;
+        let f = self.fetch_body(m.is_own(), url.expose())?;
+        if id == OWN {
+            self.reject_own_body(&f.body)?;
+        }
+        let (fmt, r) = subscription::parse_any(&f.body).map_err(|e| ue_sub(&e.to_string()))?;
+        if r.nodes.is_empty() {
+            return Err(code("REFRESH_KEPT_OLD", "refresh produced no lines"));
+        }
+        let key = key_body(id);
+        let before = self.secrets.big.get(&key).map_err(|_| code("SECRET_STORE", "refresh cache read failed"))?;
+        let change = SecretChange { key, big: true, before, after: Some(Secret::new(f.body)) };
+        m.format = fmt_key(fmt).into();
+        m.node_count = r.nodes.len();
+        m.skipped = r.skipped.len();
+        m.skipped_labels = uniq_labels(&r.skipped);
+        m.updated_at = Some(now_s());
+        m.userinfo = f.userinfo.or(m.userinfo);
+        m.last_error = None;
+        self.commit_source_edit(id, m, Some(r), &[change], None)
     }
 
     pub fn remove_source(&self, id: &str) -> Result<(), UserError> {
@@ -2743,6 +2745,23 @@ impl Ctl {
         }
         let mut changes = Vec::new();
         let report = content.map(|input| self.prepare_source_edit(&mut m, input, &mut changes)).transpose()?;
+        self.commit_source_edit(id, m, report, &changes, obj.get("url").and_then(Value::as_str))?;
+        if content.is_some() {
+            log::info!("source {id} content replaced");
+            self.repin();
+        }
+        self.after_sources_changed();
+        Ok(())
+    }
+
+    fn commit_source_edit(
+        &self,
+        id: &str,
+        m: SourceMeta,
+        report: Option<ParseReport>,
+        changes: &[SecretChange],
+        new_url: Option<&str>,
+    ) -> Result<(), UserError> {
         let rollback = |written: &[SecretChange]| {
             // A store can fail after changing its value. Include the failing write in the rollback.
             let failed = written.iter().rev().filter(|c| self.write_secret_change(c, true).is_err()).count();
@@ -2771,17 +2790,11 @@ impl Ctl {
                 g.group_current = current;
                 g.group_available = available;
             }
-            return Err(rollback(&changes));
+            return Err(rollback(changes));
         }
-        if let Some(Value::String(url)) = obj.get("url") {
+        if let Some(url) = new_url {
             g.masked.insert(id.to_owned(), mask_url(trim_import_input(url)));
         }
-        drop(g);
-        if content.is_some() {
-            log::info!("source {id} content replaced");
-            self.repin();
-        }
-        self.after_sources_changed();
         Ok(())
     }
 

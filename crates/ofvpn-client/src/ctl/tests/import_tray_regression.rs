@@ -126,7 +126,9 @@ fn local_yaml_file_preview_cancel_default_import_and_restart_persistence() {
     // Refresh (manual and background) must cleanly skip local/inline sources with zero fetches.
     ctl.refresh(Some(src.id.clone())).unwrap();
     ctl.refresh(None).unwrap();
+    ctl.lock().settings.source_mut(&src.id).unwrap().updated_at = Some(1);
     ctl.refresh_background();
+    assert_eq!(ctl.lock().settings.source(&src.id).unwrap().updated_at, Some(1));
 
     // 3. Persistence across restart: fresh Ctl reloads sources, cached nodes, and proxy groups.
     let restarted = local_client(&dir);
