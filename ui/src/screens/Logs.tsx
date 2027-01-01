@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../store';
 import { StyleSwitch } from '../ui/fluent';
 import { SegmentedControl } from '../ui/kit';
@@ -18,7 +18,8 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   const [level, setLevelState] = useState<LogLevelFilter>(getSessionLogLevelFilter);
   const setLevel = (v: LogLevelFilter) => { setSessionLogLevelFilter(v); setLevelState(v); };
   const box = useRef<HTMLDivElement | null>(null);
-  const follow = useRef<Record<'service' | 'app', boolean>>({ service: true, app: true });
+  // Both tabs share a scroll container. A null offset follows that source's tail.
+  const pausedAt = useRef<Record<'service' | 'app', number | null>>({ service: null, app: null });
 
   // 组件挂载即拉取日志，解决嵌进「设置 → 高级」后一直卡在「读取中…」的问题
   useEffect(() => {
@@ -39,14 +40,14 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
     return filterLogs(all, q, level);
   }, [cur, q, level]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = box.current;
-    if (el && follow.current[tab]) el.scrollTop = el.scrollHeight;
+    if (el) el.scrollTop = pausedAt.current[tab] ?? el.scrollHeight;
   }, [lines, tab]);
 
   const onScroll = () => {
     const el = box.current;
-    if (el) follow.current[tab] = isAtLogTail(el.scrollHeight, el.scrollTop, el.clientHeight);
+    if (el) pausedAt.current[tab] = isAtLogTail(el.scrollHeight, el.scrollTop, el.clientHeight) ? null : el.scrollTop;
   };
 
   const body = curErr ? (
