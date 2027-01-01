@@ -180,6 +180,13 @@ const EXACT_EN: Record<string, string> = {
   '这个备份文件读不了': ERROR_CODE_EN.BACKUP_INVALID,
   '备份文件超过 8 MB': 'Backup file exceeds 8 MB.',
   '加密备份文件超过 12 MB': 'Encrypted backup file exceeds 12 MB.',
+  '无法读取本机存储，未更改任何备份或设置': 'Could not read local storage. No backups or settings were changed.',
+  '本机数据缺失，未导出备份': 'Local data is missing. No backup was exported.',
+  '无法生成备份加密参数': 'Could not generate encryption parameters for the backup.',
+  '备份加密失败': 'Could not encrypt the backup.',
+  '备份没有恢复，已保留原来的设置和密钥': 'Restore failed. Your original settings and keys were preserved.',
+  '恢复失败，部分设置或密钥未能还原，请保留备份文件并重试':
+    'Restore failed. Some settings or keys could not be restored. Keep the backup file and try again.',
   '这不是一个有效的 JSON 文件': 'This is not a valid JSON file.',
   '不是 ofVPN 的备份文件': 'This is not an ofVPN backup file.',
   '检查更新失败，请检查网络或稍后重试': ERROR_CODE_EN.UPDATE_CHECK_FAILED,
@@ -355,6 +362,9 @@ export function trBackendText(text: string, locale: Locale = getLocale()): strin
   }
 
   let m: RegExpExecArray | null;
+  if ((m = /^这个备份来自更新的 ofVPN（(加密)?备份格式 v(\d+)），当前版本读不了$/.exec(s))) {
+    return `This backup requires a newer version of ofVPN (${m[1] ? 'encrypted ' : ''}backup format v${m[2]}).`;
+  }
   if ((m = /^有\s*(\d+)\s*条线路这次用不了，已略过$/.exec(s))) {
     return `Skipped ${plural(m[1], 'unusable line', 'unusable lines')}`;
   }

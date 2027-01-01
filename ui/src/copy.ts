@@ -1,4 +1,4 @@
-import { tr, trBackendText, trErrorCode } from './i18n';
+import { tr, trBackendText, trErrorCode } from './i18n/index.ts';
 
 export const downCopy = () => tr('conn.downCopy');
 /** Sentinel for the automatic-selection row. Never sent as a line id. */
@@ -15,9 +15,11 @@ function parsedErrorOf(e: unknown): { code?: string; msg?: string } | null {
 }
 
 function formatParsed(p: { code?: string; msg?: string }): string | null {
-  // Keep the format-specific size limit instead of the generic English BACKUP_INVALID message.
-  if (p.code === 'BACKUP_INVALID' && (p.msg === '备份文件超过 8 MB' || p.msg === '加密备份文件超过 12 MB')) {
-    return trBackendText(p.msg);
+  // These codes also cover export validation and restore rollback. Preserve
+  // recognized recovery guidance while keeping the code fallback for unknown errors.
+  if ((p.code === 'BACKUP_INVALID' || p.code === 'BACKUP_WRITE') && p.msg) {
+    const localized = trBackendText(p.msg);
+    if (localized !== p.msg) return localized;
   }
   if (p.code) {
     const byCode = trErrorCode(p.code);
