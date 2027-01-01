@@ -7164,11 +7164,11 @@ fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
 }
 
 #[test]
-fn in_flight_https_preview_cannot_replace_a_fresh_preview_after_invalidation() {
+fn in_flight_https_preview_cannot_replace_a_fresh_preview() {
     use std::sync::mpsc;
 
     const URL: &str = "https://example.com/preview";
-    for action in ["clear", "reset", "restore", "disable-http", "enable-http"] {
+    for action in ["overlap", "clear", "reset", "restore", "disable-http", "enable-http"] {
         let dir = tmp(&format!("inflight-https-{action}"));
         let (mut ctl, _, _) = mk(&dir);
         if action == "disable-http" {
@@ -7176,7 +7176,7 @@ fn in_flight_https_preview_cannot_replace_a_fresh_preview_after_invalidation() {
         }
 
         // Pause only the first fetch. A preview for the very same URL must still be
-        // cacheable after invalidation, even if the old request finishes last.
+        // cacheable with or without settings changes, even if the old request finishes last.
         let (started, wait_started) = mpsc::channel();
         let (release, wait_release) = mpsc::channel();
         let wait_release = Mutex::new(wait_release);
@@ -7195,6 +7195,7 @@ fn in_flight_https_preview_cannot_replace_a_fresh_preview_after_invalidation() {
         let old = std::thread::spawn(move || other.preview(URL, false));
         wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
         match action {
+            "overlap" => {}
             "clear" => ctl.clear_local_data().unwrap(),
             "reset" => ctl.reset_config().unwrap(),
             "restore" => {
@@ -7843,4 +7844,20 @@ fn clipboard_detects_supported_wireguard_and_mixed_case_links() {
     let offer = classify(&format!("\u{feff}{}", lines.join("\n"))).unwrap();
     assert_eq!(offer.hint, "3 条分享链接");
     assert!(classify("東京\nunsupported://example").is_none());
+}
+
+#[test]
+fn failed_repeat_preview_cannot_leave_an_old_body_for_import() {
+    let dir = tmp("repeat-preview");
+    let (mut ctl, _, _) = mk(&dir);
+    let url = "https://example.test/feed";
+    ctl.set_sub_fetcher(Arc::new(|_, _| {
+        Ok(subscription::Fetched { body: "trojan://example-password@192.0.2.1:443#Old".into(), userinfo: None })
+    }));
+    assert_eq!(ctl.preview(url, false).ok, 1);
+    ctl.set_sub_fetcher(Arc::new(|_, _| Err(ofvpn_core::error::Error::Http("unavailable".into()))));
+    assert_eq!(ctl.preview(url, false).ok, 0);
+    assert!(ctl.import(url, false, None).is_err());
+    assert!(ctl.state().sources.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }

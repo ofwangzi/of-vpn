@@ -2058,25 +2058,24 @@ impl Ctl {
         if t.is_empty() {
             return Preview { format: "无法识别".into(), ..Default::default() };
         }
-        let (allow_http, cache_epoch) = {
-            let g = self.lock();
-            (g.settings.allow_http_subscriptions, g.preview_cache_epoch)
-        };
-        let (is_http, is_url) = if inline_only {
-            (false, false)
-        } else {
-            let is_https = !t.contains('\n') && starts_with_scheme_ci(t, "https://");
-            let is_http = !t.contains('\n') && starts_with_scheme_ci(t, "http://");
-            if is_http && !allow_http {
-                return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
-            }
-            (is_http, is_https || (is_http && allow_http))
-        };
+        let single_line = !inline_only && !t.contains('\n');
+        let is_http = single_line && starts_with_scheme_ci(t, "http://");
+        let is_url = is_http || (single_line && starts_with_scheme_ci(t, "https://"));
         // Self sources are added as URLs; pasted content is a third-party import.
         if own && !is_url {
             return preview_err("订阅地址", code("OWN_NEEDS_URL", "self preview is not a url"));
         }
         let body = if is_url {
+            let cache_epoch = {
+                let mut g = self.lock();
+                if is_http && !g.settings.allow_http_subscriptions {
+                    return preview_err("订阅地址", code("SUB_URL_NOT_HTTPS", "http url"));
+                }
+                // Invalidate on start so neither an older completion nor a failed retry
+                // can leave a previous response available for import.
+                g.invalidate_preview_cache();
+                g.preview_cache_epoch
+            };
             match self.fetch_body(own, t) {
                 Ok(f) => {
                     let body = f.body.clone();
