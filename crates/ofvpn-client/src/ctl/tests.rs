@@ -7819,6 +7819,29 @@ fn removing_last_enabled_source_does_not_select_a_future_namesake() {
 }
 
 #[test]
+fn applying_a_profile_does_not_reselect_a_now_skipped_node() {
+    let dir = tmp("profile-skipped-selection");
+    let (ctl, _, _) = mk(&dir);
+    let body = r#"proxies:
+  - {name: Tokyo, type: trojan, server: 192.0.2.1, port: 443, password: example-password, skip-cert-verify: true}
+  - {name: Osaka, type: trojan, server: 192.0.2.2, port: 443, password: example-password}"#;
+    ctl.import(body, false, None).unwrap();
+    let id = ctl.state().sources[0].id.clone();
+    ctl.set_source(&id, &json!({"allowInsecure": true})).unwrap();
+    ctl.select_node(Some("Tokyo".into())).unwrap();
+    ctl.save_profile("Travel", None).unwrap();
+    let profile = ctl.state().profiles[0].id.clone();
+    ctl.set_source(&id, &json!({"allowInsecure": false})).unwrap();
+    assert_eq!(ctl.state().selected, None);
+    ctl.apply_profile(&profile).unwrap();
+    assert_eq!(ctl.state().selected, None);
+    let (reopened, _, _) = mk(&dir);
+    reopened.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(reopened.state().selected, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn source_edit_falls_back_when_selected_tag_becomes_skipped() {
     let dir = tmp("skipped-selection");
     let (ctl, _, _) = mk(&dir);

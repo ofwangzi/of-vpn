@@ -3271,15 +3271,8 @@ impl Ctl {
             if g.settings.ai_guard.enabled && !g.settings.dns.hijack {
                 g.settings.dns.hijack = true;
             }
-            // the saved line may live in a subscription this profile does not enable: fall back to
-            // 自动 instead of handing the generator a tag that does not exist. When nothing has been
-            // fetched yet the node list is empty, and the saved choice is kept as-is.
-            if let Some(sel) = g.settings.selected.clone() {
-                let names: Vec<String> = Self::expanded_nodes(&g).into_iter().map(|n| n.name).collect();
-                if !names.is_empty() && !names.contains(&sel) {
-                    g.settings.selected = None;
-                }
-            }
+            // A saved line can still exist but no longer be usable under the current source settings.
+            Self::clear_missing_selection(&mut g);
         }
         self.save_settings();
         {
