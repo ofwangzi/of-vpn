@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod clash_groups;
 mod e2e_060;
+mod import_tray_regression;
 
 #[derive(Default)]
 struct Sink {
