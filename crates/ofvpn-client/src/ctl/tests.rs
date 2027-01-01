@@ -7774,3 +7774,22 @@ fn removing_last_subscription_forgets_its_selected_node() {
     assert_eq!(reopened.state().selected, None);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn node_list_and_selection_skip_tags_rejected_by_sing_box() {
+    let dir = tmp("skip-tags");
+    let (ctl, _, _) = mk(&dir);
+    let body = ["direct", "cage-test", "..", "bad%0Aname", "東京"]
+        .map(|name| format!("trojan://example-password@192.0.2.1:443#{name}"))
+        .join("\n");
+    ctl.import(&body, false, None).unwrap();
+    let state = ctl.state();
+    assert_eq!(state.nodes.len(), 5);
+    for node in &state.nodes {
+        let usable = node.name == "東京";
+        assert_eq!(node.skipped, !usable, "{}", node.name);
+        assert_eq!(node.skip_reason.is_some(), !usable);
+        assert_eq!(ctl.select_node(Some(node.id.clone())).is_ok(), usable, "{}", node.name);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

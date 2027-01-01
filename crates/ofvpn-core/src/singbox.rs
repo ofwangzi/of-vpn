@@ -59,6 +59,10 @@ pub fn is_reserved_node_tag(tag: &str) -> bool {
     RESERVED.contains(&tag) || cage::is_reserved_name(tag)
 }
 
+pub fn valid_node_tag_syntax(tag: &str) -> bool {
+    !matches!(tag, "" | "." | "..") && tag.trim() == tag && !tag.contains(char::is_control)
+}
+
 pub const DNS_REMOTE: &str = "dns-remote";
 pub const DNS_CN: &str = "dns-cn";
 /// Preset-IP DoH used only to resolve a custom remote provider's hostname, inside the tunnel.
@@ -298,7 +302,7 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     for n in nodes {
         // Group members are trimmed and Clash addresses a tag as one URL path segment.
         // Never rename a node implicitly, as that could change which pin it satisfies.
-        if matches!(n.name.as_str(), "" | "." | "..") || n.name.trim() != n.name || n.name.contains(char::is_control) {
+        if !valid_node_tag_syntax(&n.name) {
             warnings.push("node with invalid name skipped".into());
             continue;
         }

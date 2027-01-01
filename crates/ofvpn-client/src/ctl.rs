@@ -25,7 +25,7 @@ use ofvpn_core::clash::ClashClient;
 use ofvpn_core::ipc::{self, CoreStatus, Request, Response};
 use ofvpn_core::netguard::{self, ConflictInfo, ConflictKind, DetectedCorpVpn, NetworkSnapshot};
 use ofvpn_core::secrets::{keys, Secret, SecretStore};
-use ofvpn_core::singbox::{generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
+use ofvpn_core::singbox::{self, generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
 use ofvpn_core::subscription::{self, Format, ParseReport, UserInfo};
 use ofvpn_core::traffic::{Mode, TrafficSettings};
 use ofvpn_core::user_error::{self, UserError};
@@ -1576,6 +1576,9 @@ impl Ctl {
     }
 
     fn node_skip_reason(g: &Inner, n: &Node, core: &CoreVersion) -> Option<String> {
+        if !singbox::valid_node_tag_syntax(&n.name) || singbox::is_reserved_node_tag(&n.name) {
+            return Some("线路名称无效或与内置线路冲突，已略过".into());
+        }
         let m = g.settings.sources.iter().find(|m| (m.is_own() && n.is_own()) || m.id == n.source)?;
         if let Some(why) = n.insecure_reason() {
             if n.is_own() || !m.allow_insecure {
