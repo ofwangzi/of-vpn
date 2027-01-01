@@ -6044,22 +6044,24 @@ fn clash_verge_takeover_snapshot() -> NetworkSnapshot {
     }
 }
 
+fn mihomo_split_routes_snapshot() -> NetworkSnapshot {
+    let mut snap = clash_verge_takeover_snapshot();
+    snap.adapters[1].alias = "Mihomo".into();
+    let mut route = snap.routes.pop().unwrap();
+    route.prefix_len = 16;
+    for n in 0..64 {
+        route.destination = [10, n, 0, 0].into();
+        snap.routes.push(route.clone());
+    }
+    snap
+}
+
 #[test]
 fn mihomo_split_routes_block_before_start() {
     let d = tmp("netguard-mihomo");
     let (mut ctl, sink, svc) = mk(&d);
     ctl.import("trojan://placeholder@198.51.100.31:443#Example", false, None).unwrap();
-    ctl.set_netguard_probe(|| {
-        let mut snap = clash_verge_takeover_snapshot();
-        snap.adapters[1].alias = "Mihomo".into();
-        let mut route = snap.routes.pop().unwrap();
-        route.prefix_len = 16;
-        for n in 0..64 {
-            route.destination = [10, n, 0, 0].into();
-            snap.routes.push(route.clone());
-        }
-        snap
-    });
+    ctl.set_netguard_probe(mihomo_split_routes_snapshot);
     ctl.refresh_netguard();
     assert!(ctl.state().corp_vpns.is_empty());
     assert_eq!(ctl.state().conflict.unwrap().program, "Clash / Mihomo");
@@ -6206,7 +6208,16 @@ fn netguard_preconnect_globalprotect_split_tunnel_succeeds_and_excludes_routes()
 
 #[test]
 fn netguard_live_takeover_disconnects_fail_closed() {
-    let d = tmp("netguard-live-takeover");
+    check_live_takeover("netguard-live-takeover", clash_verge_takeover_snapshot(), "Clash Verge");
+}
+
+#[test]
+fn netguard_live_mihomo_split_routes_disconnect_without_exclusions() {
+    check_live_takeover("netguard-live-mihomo", mihomo_split_routes_snapshot(), "Clash / Mihomo");
+}
+
+fn check_live_takeover(test_dir: &str, takeover: NetworkSnapshot, program: &str) {
+    let d = tmp(test_dir);
     let (mut ctl, sink, _) = mk(&d);
     let svc = Arc::new(RunningSvc::new(&d));
     ctl.backend = svc.clone();
@@ -6220,15 +6231,16 @@ fn netguard_live_takeover_disconnects_fail_closed() {
     wait_for("connected before live takeover", || ctl.state().conn == "on");
     assert!(ctl.state().conflict.is_none());
 
-    *snap.lock().unwrap() = clash_verge_takeover_snapshot();
+    *snap.lock().unwrap() = takeover;
     ctl.check_live_netguard();
 
     let st = ctl.state();
     assert_eq!(st.conn, "off", "live takeover must disconnect fail-closed");
     assert!(!svc.status.lock().unwrap().running, "service core should be stopped");
+    assert!(st.corp_vpns.is_empty());
     let conflict = st.conflict.expect("live takeover should set state().conflict");
     assert_eq!(conflict.kind, ConflictKind::DefaultRouteTakeover);
-    assert_eq!(conflict.program, "Clash Verge");
+    assert_eq!(conflict.program, program);
     assert!(
         sink.toasts.lock().unwrap().iter().any(|t| {
             t.title == "检测到外部接管，已自动断开保护"

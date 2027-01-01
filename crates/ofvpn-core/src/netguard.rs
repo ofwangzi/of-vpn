@@ -184,8 +184,7 @@ pub fn analyze_network_with_wintun(
             let block_split = match product {
                 AdapterKind::Proxy(_) => true,
                 AdapterKind::Wintun => {
-                    let manual = allowed_interface.is_some_and(|a| a.eq_ignore_ascii_case(adapter.alias.trim()));
-                    !manual || clash_process.is_some()
+                    !is_allowed_split_interface(&adapter.alias, allowed_interface) || clash_process.is_some()
                 }
                 _ => false,
             };
@@ -249,6 +248,12 @@ pub fn analyze_network_with_wintun(
     NetGuardReport { conflict, corp_vpns }
 }
 
+/// Use identical manual interface matching in the route check and Windows adapter preflight.
+pub fn is_allowed_split_interface(alias: &str, allowed_interface: Option<&str>) -> bool {
+    let alias = alias.trim();
+    !alias.is_empty() && allowed_interface.is_some_and(|allowed| alias.to_lowercase() == allowed.trim().to_lowercase())
+}
+
 /// Wintun 是共享驱动，产品名优先于驱动名。未知网卡不能仅凭路由获得企业 VPN 绕过权限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterKind {
@@ -260,7 +265,8 @@ pub enum AdapterKind {
 
 pub fn adapter_kind(alias: &str, description: &str) -> AdapterKind {
     let alias_lower = alias.trim().to_ascii_lowercase();
-    let combined = format!("{alias_lower} {}", description.trim().to_ascii_lowercase());
+    let description_lower = description.trim().to_ascii_lowercase();
+    let combined = format!("{alias_lower} {description_lower}");
 
     // 优先匹配精确/品牌名；更具体的代理客户端（如 Clash Verge、FlClash）置于通用 Clash 之前。
     if combined.contains("clash party") || combined.contains("clash-party") || combined.contains("clashparty") {
@@ -281,8 +287,8 @@ pub fn adapter_kind(alias: &str, description: &str) -> AdapterKind {
         || combined.contains("meta tun")
         || combined.contains("meta-tun")
         || has_interface_prefix(&alias_lower, "meta")
-        || alias_lower == "metatun"
-        || description.trim().eq_ignore_ascii_case("meta")
+        || has_interface_prefix(&description_lower, "meta")
+        || contains_word(&combined, "metatun")
     {
         return AdapterKind::Proxy("Clash / Mihomo");
     }
@@ -1076,6 +1082,8 @@ mod tests {
             ("Clash", "", "Clash / Mihomo"),
             ("Meta", "Wintun Userspace Tunnel", "Clash / Mihomo"),
             ("Ethernet 5", "Meta Tunnel", "Clash / Mihomo"),
+            ("Ethernet 5", "MetaTUN #2", "Clash / Mihomo"),
+            ("Ethernet 5", "Meta Wintun Userspace Tunnel", "Clash / Mihomo"),
             ("Meta", "", "Clash / Mihomo"),
             ("MetaCubeX", "TUN", "Clash / Mihomo"),
             ("cLaSh-pArTy", "Wintun Userspace Tunnel", "Clash Party"),
