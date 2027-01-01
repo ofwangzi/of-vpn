@@ -40,6 +40,19 @@ const REDUCED_TRANSPARENCY_QUERIES = [
   '(prefers-reduced-transparency: reduce)',
   '(prefers-contrast: more)',
 ] as const;
+const REDUCED_TRANSPARENCY_KEY = 'ofvpn.reducedTransparency';
+
+function readReducedTransparencyOverride() {
+  const fromUrl = q.get('rt');
+  if (fromUrl === '1' || fromUrl === 'true') return true;
+  if (fromUrl === '0' || fromUrl === 'false') return false;
+  try {
+    const saved = localStorage.getItem(REDUCED_TRANSPARENCY_KEY);
+    if (saved === '1') return true;
+    if (saved === '0') return false;
+  } catch { /* private mode */ }
+  return null;
+}
 
 function readSystemReducedTransparency() {
   if (typeof window === 'undefined' || !window.matchMedia) return false;
@@ -125,21 +138,21 @@ function useStore() {
   const uiStyle: UiStyle = styleOverride ?? (st?.settings.uiStyle === 'win11' ? 'win11' : 'classic');
   const win11 = uiStyle === 'win11';
   const sysReducedTrans = useSystemReducedTransparency();
-  const [reducedTransOverride, setReducedTransOverride] = useState<boolean | null>(() => {
-    const fromUrl = q.get('rt');
-    if (fromUrl === '1' || fromUrl === 'true') return true;
-    if (fromUrl === '0' || fromUrl === 'false') return false;
-    try {
-      const saved = localStorage.getItem('ofvpn.reducedTransparency');
-      if (saved === '1') return true;
-      if (saved === '0') return false;
-    } catch { /* private mode */ }
-    return null;
-  });
+  const [reducedTransOverride, setReducedTransOverride] = useState(readReducedTransparencyOverride);
+  useEffect(() => {
+    // The tray stays mounted when hidden. Storage events come from the other window.
+    const sync = (event: StorageEvent) => {
+      if (event.key === REDUCED_TRANSPARENCY_KEY || event.key === null) {
+        setReducedTransOverride(readReducedTransparencyOverride());
+      }
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
   const reducedTransparency = reducedTransOverride ?? sysReducedTrans;
   const setReducedTransparency = useCallback((next: boolean) => {
     setReducedTransOverride(next);
-    try { localStorage.setItem('ofvpn.reducedTransparency', next ? '1' : '0'); } catch { /* private mode */ }
+    try { localStorage.setItem(REDUCED_TRANSPARENCY_KEY, next ? '1' : '0'); } catch { /* private mode */ }
   }, []);
   const [langOverride, setLangOverride] = useState<LanguageMode | null>(() => {
     const fromUrl = q.get('lang');

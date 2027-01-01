@@ -14,6 +14,7 @@ for (const [flow, name, expectedChecks] of [
   ['traffic', 'Settings confirmations preserve concurrent traffic and DNS changes', 7],
   ['confirm', 'Tray Proxy Only confirmation protects the main window in English and Chinese', 13],
   ['popover', 'Tray popover toggles connection and switches between a line and Auto', 6],
+  ['transparency', 'The open tray follows Reduce Transparency changes in another window', 4],
 ] as const) {
   test(name, { timeout: 45000 }, async t => {
     const checks = await runMockBrowser(t, 'importTray.browser.ts?flow=' + flow, [{

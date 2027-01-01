@@ -645,6 +645,23 @@ async function onboarding() {
   check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
 }
 
+async function transparency() {
+  const setting = 'ofvpn.reducedTransparency';
+  localStorage.setItem(setting, '0');
+  await loadFrame('/?view=tray&freeze=1&lang=en', 360, 560);
+  check(!app().reducedTransparency, 'tray reads the saved setting on startup');
+  const change = async (value: string) => {
+    const changed = Promise.withResolvers<void>();
+    win().addEventListener('storage', () => changed.resolve(), { once: true });
+    // The parent and tray share storage, like the two desktop webviews.
+    await render(async () => { localStorage.setItem(setting, value); await changed.promise; });
+  };
+  await change('1');
+  check(app().reducedTransparency && doc().documentElement.dataset.reducedTransparency === 'true', 'tray applies Reduce Transparency without restarting');
+  await change('0');
+  check(!app().reducedTransparency, 'tray also follows turning the setting off');
+}
+
 async function hotkeys() {
   const { api } = backend();
   const original = api.getHotkeyStatus;
@@ -778,7 +795,9 @@ async function startup() {
 
 async function run() {
   const flow = new URL(import.meta.url).searchParams.get('flow');
-  if (flow === 'theme') {
+  if (flow === 'transparency') {
+    await transparency();
+  } else if (flow === 'theme') {
     await loadFrame('/?theme=light&freeze=1&rt=1', 1100, 720);
     await theme();
   } else if (flow === 'onboard') {
