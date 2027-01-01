@@ -896,6 +896,20 @@ async function logs() {
   check(app().appLogs === snapshot && !app().appLogsErr, 'a late automatic error cannot cover the paused app log');
   await render(async () => { byId('logs-refresh')!.click(); });
   check(body() === 'new service snapshot', 'manual refresh still works after discarding a late automatic response');
+
+  await render(async () => { toggle(); });
+  app().setPage('home');
+  await until(() => !byId('logs-refresh'), 'leave cached logs');
+  const reopen = Promise.withResolvers<void>();
+  api.getLogs = async () => {
+    await reopen.promise;
+    return { lines: ['replacement'], path: '', truncated: false };
+  };
+  await render(async () => { app().setPage('logs'); });
+  await until(() => body() === 'new service snapshot', 'cached logs when reopening');
+  await render(() => toggle());
+  await render(async () => { reopen.resolve(); await reopen.promise; });
+  check(body() === 'new service snapshot', 'pausing on return preserves the snapshot already on screen');
 }
 
 async function theme() {
