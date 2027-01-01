@@ -273,13 +273,23 @@ function useStore() {
   useEffect(() => {
     let alive = true;
     let latestPush: AppState | undefined;
+    const receiveState = (s: AppState) => {
+      setSt(s);
+      if (s.settings.theme === 'auto') setAutoTick(Date.now());
+      if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
+      if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
+    };
+    const visibility = (shown: boolean) => {
+      if (!alive) return;
+      setVisible(shown);
+      // WebView2 can suspend the schedule timer while the window is hidden.
+      if (shown) setAutoTick(Date.now());
+    };
     const offs = [
       api.on('state', s => {
         if (!alive) return;
         latestPush = s;
-        setSt(s);
-        if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
-        if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
+        receiveState(s);
         // 仅在后端状态已追平乐观设置时清理 override，避免测速进度等无关推送把外观瞬间回弹
         setThemeOverride(cur => (cur === null || s.settings.theme === cur ? null : cur));
         setScheduleOverride(cur => (cur === null || JSON.stringify(s.settings.themeSchedule) === JSON.stringify(cur) ? null : cur));
@@ -296,16 +306,14 @@ function useStore() {
         if (!alive || view === 'tray') return;
         void refreshAiGuardStatus();
       }),
-      api.on('visibility', v => { if (alive) setVisible(v); }),
+      api.on('visibility', visibility),
     ];
     api.getState().then(snapshot => {
       if (!alive) return;
       // A push can arrive before getState resolves. Use it for startup decisions too.
       const s = latestPush ?? snapshot;
       if (!latestPush) {
-        setSt(s);
-        if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
-        if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
+        receiveState(s);
         if (!q.get('lang') && s.settings.language) {
           setLangOverride(cur => (cur === null || s.settings.language === cur ? null : cur));
           try { localStorage.setItem('ofvpn.language', s.settings.language); } catch { /* private mode */ }
@@ -316,7 +324,7 @@ function useStore() {
       try { skipped = localStorage.getItem('ofvpn.onboard.skipped') === '1'; } catch { /* private mode */ }
       if (!q.get('view') && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
     }, e => { if (alive) setLoadErr(userMsg(e, trBase('err.loadState'))); });
-    const vis = () => setVisible(!document.hidden);
+    const vis = () => visibility(!document.hidden);
     document.addEventListener('visibilitychange', vis);
     return () => { alive = false; offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
   }, [toast, view, refreshAiGuardStatus]);
@@ -492,6 +500,7 @@ function useStore() {
   const cancelTest = useCallback(() => { call(api.cancelTest(), trBase('err.cancelTest')); }, [call]);
   const setSettings = useCallback((p: Partial<Settings>) => callVoid(api.setSettings(p), trBase('err.saveSettings')), [callVoid]);
   const setThemeMode = useCallback(async (m: ThemeMode) => {
+    if (m === 'auto') setAutoTick(Date.now());
     setThemeOverride(m);
     const ok = await setSettings({ theme: m });
     if (!ok) setThemeOverride(cur => rollbackFailedOverride(cur, m, false));

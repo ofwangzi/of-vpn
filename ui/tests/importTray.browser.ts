@@ -15,6 +15,7 @@ const backend = () => Reflect.get(win(), '__testBackend') as {
   api: Api;
   act: typeof act;
   finishStartup(): void;
+  visibility(visible: boolean): void;
   requestProxyOnly(): void;
 };
 
@@ -644,6 +645,29 @@ async function onboarding() {
   check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
 }
 
+async function theme() {
+  const synced: string[] = [];
+  backend().api.syncWindowTheme = async mode => { synced.push(mode); };
+  // The app opened at noon in fixed mode. Select Auto after the 19:00 transition.
+  win().Date.now = () => new Date(2026, 5, 21, 20).getTime();
+  const save = backend().api.setSettings;
+  const pending = Promise.withResolvers<void>();
+  backend().api.setSettings = async patch => { await pending.promise; return save(patch); };
+  let saved: Promise<boolean>;
+  await render(() => { saved = app().setThemeMode('auto'); });
+  check(app().mode === 'dark' && synced.join() === 'dark', 'Auto starts with the current evening theme before save completes');
+  await render(async () => { pending.resolve(); await saved; });
+  check(doc().documentElement.classList.contains('theme-dark') && synced.join() === 'dark', 'the shell receives only the current theme');
+  await render(() => backend().visibility(false));
+  win().Date.now = () => new Date(2026, 5, 22, 8).getTime();
+  await render(() => backend().visibility(true));
+  check(app().mode === 'light' && synced.at(-1) === 'light', 'restoring a suspended window picks up the morning transition');
+  await render(() => save({ theme: 'light' }));
+  win().Date.now = () => new Date(2026, 5, 22, 20).getTime();
+  await render(() => save({ theme: 'auto' }));
+  check(app().mode === 'dark', 'enabling Auto in another window also uses the current time');
+}
+
 async function startup() {
   localStorage.setItem('ofvpn.language', 'zh-CN');
   await loadFrame('/?freeze=1&rt=1', 1100, 720);
@@ -659,7 +683,10 @@ async function startup() {
 
 async function run() {
   const flow = new URL(import.meta.url).searchParams.get('flow');
-  if (flow === 'onboard') {
+  if (flow === 'theme') {
+    await loadFrame('/?theme=light&freeze=1&rt=1', 1100, 720);
+    await theme();
+  } else if (flow === 'onboard') {
     await loadFrame('/?view=onboard&freeze=1&lang=en&rt=1', 1100, 820);
     await onboarding();
   } else if (flow === 'startup') {
