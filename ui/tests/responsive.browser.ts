@@ -191,7 +191,8 @@ async function run() {
   // Exercise the longest supported optimized list and an unavailable base.
   const nodes = app().nodes;
   const sample = nodes.find(n => n.optimizedIndex)!;
-  nodes.find(n => n.name === sample.optimizedBase)!.skipped = true;
+  const original = nodes.find(n => n.name === sample.optimizedBase)!;
+  original.skipped = true;
   for (let i = 3; i <= 5; i++) {
     nodes.push({ ...sample, id: 'demo' + i, name: 'demo' + i, optimizedIndex: i });
   }
@@ -205,6 +206,12 @@ async function run() {
   check(menu, 'queued scroll keeps the anchored menu open');
   check(menu?.getAttribute('aria-label') && trigger.getAttribute('aria-label'), 'menu and trigger have accessible names');
   check(menu.querySelector('button')?.disabled, 'the unavailable base is disabled');
+  check(app().selectedId === sample.id && byId('node-test-group').textContent?.includes(`${sample.ms} ms`),
+    'the folded row shows the selected optimized latency');
+  check(menu.querySelector('button')?.textContent?.includes(`${original.ms} ms`),
+    'the original line keeps its own latency when an optimized copy is selected');
+  check(byId('node-copy-delta').textContent === `-${original.ms! - sample.ms!} ms`,
+    'optimized latency savings are measured against the original line');
   key(menu, 'End');
   await pause();
   check(doc.activeElement?.getAttribute('data-testid') === 'node-copy-test', 'End reaches the last latency test');
@@ -248,6 +255,31 @@ async function run() {
   // Every rendered decorative canvas must remain hidden from assistive tech and keyboard focus
   const canvases = [...doc.querySelectorAll('canvas')];
   check(canvases.every(c => c.getAttribute('aria-hidden') === 'true' && c.tabIndex === -1), 'all rendered canvases are aria-hidden and non-focusable');
+
+  // Subscription replacement uses the same whitespace rules as preview and import.
+  const remote = app().sources.find(s => s.origin === 'url' && !s.own)!;
+  app().openNodes('sources');
+  const toggle = () => el('[data-testid="source-toggle"][data-source-id="' + remote.id + '"]');
+  await until(toggle, 'subscription list');
+  toggle()!.click();
+  await until(() => byId('source-details'), 'subscription details');
+  const button = (label: string) => [...doc.querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  button(app().tr('common.edit'))!.click();
+  const save = () => button(app().tr('subs.saveAndUpdate'));
+  await until(save, 'subscription editor');
+  const urlInput = el('input[aria-label="' + app().tr('subs.newUrlAria') + '"]')!;
+  const enterUrl = (value: string) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(urlInput, value);
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  enterUrl('\u0085\uFEFF ');
+  await pause();
+  check(save()?.disabled, 'a whitespace-only subscription edit cannot be saved');
+  enterUrl('\u0085\uFEFF https://example.com/subscription\uFEFF\u0085');
+  await until(() => !save()?.disabled, 'valid subscription URL');
+  save()!.click();
+  await until(() => !save(), 'subscription edit saved');
+  check(app().sources.find(s => s.id === remote.id)?.url?.startsWith('https://example.com/'), 'a wrapped URL updates the same subscription');
   check(pageErrors.length === 0, 'zero console/page errors during E2E run' + (pageErrors.length ? ': ' + pageErrors.join(' | ') : ''));
 }
 

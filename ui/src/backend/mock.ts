@@ -438,6 +438,7 @@ const PNAME: Record<string, string> = { vmess: 'VMess', vless: 'VLESS', trojan: 
 const OK = ['vmess', 'vless', 'trojan', 'ss', 'hysteria2', 'hy2', 'tuic', 'anytls'];
 const MOCK_HTTP_DISABLED_MSG = '当前仅允许 HTTPS 订阅链接。如需使用 HTTP 订阅，请到「设置 → 高级」开启「允许未加密的 HTTP 订阅链接」';
 const MOCK_BAD_SCHEME_MSG = '不支持这种订阅链接协议，请使用有效的订阅链接';
+const MOCK_NO_LINES_MSG = '没有能用的线路。请先导入订阅，或者打开已停用的订阅';
 
 /** Mock-only approximation; the real app parses in Rust (crates/ofvpn-core). */
 function mockPreview(text: string, inlineOnly = false): Preview {
@@ -835,7 +836,7 @@ export const api: Api = {
   importSource: async (input, ownSrc, name, migrateRules, inlineOnly) => {
     const pv = mockPreview(input, inlineOnly);
     if (pv.error) throw { code: pv.errorCode ?? 'SUB_URL_NOT_HTTPS', msg: pv.error };
-    if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: '没有能用的线路。请先导入订阅，或者打开已停用的订阅' };
+    if (!pv.ok) throw { code: 'NO_USABLE_LINES', msg: MOCK_NO_LINES_MSG };
     const id = `s${Date.now()}-${++sourceSequence}`;
     const trimmed = trimImportInput(input);
     const parsedUrl = (() => {
@@ -977,21 +978,29 @@ export const api: Api = {
     const s = state.sources.find(x => x.id === id);
     if (!s) throw { code: 'NO_SUCH_SUB', msg: '没有这个订阅' };
     const { url, body, ...switches } = p;
-    Object.assign(s, switches);
-    // 编辑订阅: same id, same switches, new content — the mock only mirrors the visible shape
-    if (typeof url === 'string') {
-      const trimmed = url.trim();
-      if (/^http:\/\//i.test(trimmed)) {
-        if (!state.settings.allowHttpSubscriptions) throw { code: 'SUB_URL_NOT_HTTPS', msg: MOCK_HTTP_DISABLED_MSG };
-      } else if (!/^https:\/\//i.test(trimmed)) {
-        throw { code: 'SUB_URL_UNSUPPORTED_SCHEME', msg: MOCK_BAD_SCHEME_MSG };
+    if (('url' in p && s.origin !== 'url') || ('body' in p && s.origin !== 'inline')) {
+      throw { code: 'CANNOT_CHANGE', msg: '不能更改订阅来源类型' };
+    }
+    // Validate the replacement before applying any switches in the same edit.
+    const content = url ?? body;
+    if (typeof content === 'string') {
+      const trimmed = trimImportInput(content);
+      if (!trimmed) throw { code: 'EMPTY_INPUT', msg: '请输入订阅内容' };
+      if (s.origin === 'url') {
+        if (/^http:\/\//i.test(trimmed)) {
+          if (!state.settings.allowHttpSubscriptions) throw { code: 'SUB_URL_NOT_HTTPS', msg: MOCK_HTTP_DISABLED_MSG };
+        } else if (!/^https:\/\//i.test(trimmed)) {
+          throw { code: 'SUB_URL_UNSUPPORTED_SCHEME', msg: MOCK_BAD_SCHEME_MSG };
+        }
+        const afterHost = trimmed.indexOf('/', trimmed.indexOf('//') + 2);
+        s.masked = afterHost > 0 ? `${trimmed.slice(0, afterHost + 1)}••••••••` : trimmed;
+      } else if (!mockPreview(content, true).ok) {
+        throw { code: 'NO_USABLE_LINES', msg: MOCK_NO_LINES_MSG };
       }
-      const afterHost = trimmed.indexOf('/', trimmed.indexOf('//') + 2);
-      s.masked = afterHost > 0 ? `${trimmed.slice(0, afterHost + 1)}••••••••` : trimmed;
       s.updatedAt = now();
       s.lastError = null;
     }
-    if (typeof body === 'string' && body.trim()) s.updatedAt = now();
+    Object.assign(s, switches);
     markSkipped(); push();
   },
   revealOwn: async () => 'https://sub.example.invalid/s/demo-sub',

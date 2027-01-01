@@ -2717,7 +2717,8 @@ impl Ctl {
         self.store_manual(list, index, Some(node))
     }
 
-    /// patch keys: name, enabled, auto, allowInsecure (the last two: third-party only).
+    /// Patch keys: name, enabled, auto, allowInsecure (the last two: third-party only),
+    /// and either url or body according to the source's existing origin.
     pub fn set_source(&self, id: &str, patch: &Value) -> Result<(), UserError> {
         if id == crate::manual::MANUAL_SOURCE
             && patch.as_object().is_some_and(|o| o.contains_key("body") || o.contains_key("url"))
@@ -2725,61 +2726,96 @@ impl Ctl {
             return Err(code("CANNOT_CHANGE", "手动节点请在线路列表中编辑"));
         }
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        // Content (url / body) is fetched and parsed before anything is written; the cheap switches
-        // are applied under the lock. They are kept apart so a broken new link cannot leave the
-        // source half-edited.
-        let mut content: Option<(String, bool)> = None;
-        {
-            let mut g = self.lock();
-            let m = g.settings.source_mut(id).ok_or_else(|| code("NO_SUCH_SUB", "no source"))?;
-            let obj = patch.as_object().ok_or_else(|| code("CANNOT_CHANGE", "patch not object"))?;
-            for (k, v) in obj {
-                match (k.as_str(), v) {
-                    ("name", Value::String(s)) if !s.trim().is_empty() => m.name = s.trim().chars().take(40).collect(),
-                    ("enabled", Value::Bool(b)) => m.enabled = *b,
-                    ("auto", Value::Bool(b)) if !m.is_own() => m.in_auto = *b,
-                    ("allowInsecure", Value::Bool(b)) if !m.is_own() => m.allow_insecure = *b,
-                    // 编辑订阅: replace the link or the pasted list in place. The id (and with it the
-                    // 配置方案 references and the switches above) stays the same.
-                    ("url", Value::String(s)) if m.origin == "url" => content = Some((s.clone(), true)),
-                    ("body", Value::String(s)) if m.origin == "inline" => content = Some((s.clone(), false)),
-                    _ => return Err(code("CANNOT_CHANGE", k.clone())),
-                }
+        // Stage switches too: validation, fetching or writing the replacement can still fail.
+        let mut m = self.lock().settings.source(id).cloned().ok_or_else(|| code("NO_SUCH_SUB", "no source"))?;
+        let mut content = None;
+        let obj = patch.as_object().ok_or_else(|| code("CANNOT_CHANGE", "patch not object"))?;
+        for (k, v) in obj {
+            match (k.as_str(), v) {
+                ("name", Value::String(s)) if !s.trim().is_empty() => m.name = s.trim().chars().take(40).collect(),
+                ("enabled", Value::Bool(b)) => m.enabled = *b,
+                ("auto", Value::Bool(b)) if !m.is_own() => m.in_auto = *b,
+                ("allowInsecure", Value::Bool(b)) if !m.is_own() => m.allow_insecure = *b,
+                ("url", Value::String(s)) if m.origin == "url" => content = Some(s),
+                ("body", Value::String(s)) if m.origin == "inline" => content = Some(s),
+                _ => return Err(code("CANNOT_CHANGE", k.clone())),
             }
         }
-        if let Some((input, is_url)) = content {
-            self.replace_source_content(id, &input, is_url)?;
+        let mut changes = Vec::new();
+        let report = content.map(|input| self.prepare_source_edit(&mut m, input, &mut changes)).transpose()?;
+        let rollback = |written: &[SecretChange]| {
+            // A store can fail after changing its value. Include the failing write in the rollback.
+            let failed = written.iter().rev().filter(|c| self.write_secret_change(c, true).is_err()).count();
+            code("SECRET_STORE", format!("source edit failed; rollback failures: {failed}"))
+        };
+        let mut g = self.lock();
+        for (i, change) in changes.iter().enumerate() {
+            if self.write_secret_change(change, false).is_err() {
+                return Err(rollback(&changes[..=i]));
+            }
+        }
+        let previous = g.settings.clone();
+        g.settings.upsert_source(m);
+        let old_content = report.map(|r| {
+            let old = (g.parsed.remove(id), g.group_current.clone(), g.group_available.clone());
+            g.install_subscription(id, r);
+            old
+        });
+        if g.settings.save(&self.paths.config_dir.join("settings.json")).is_err() {
+            g.settings = previous;
+            if let Some((nodes, current, available)) = old_content {
+                g.parsed.remove(id);
+                if let Some(nodes) = nodes {
+                    g.parsed.insert(id.to_owned(), nodes);
+                }
+                g.group_current = current;
+                g.group_available = available;
+            }
+            return Err(rollback(&changes));
+        }
+        if let Some(Value::String(url)) = obj.get("url") {
+            g.masked.insert(id.to_owned(), mask_url(trim_import_input(url)));
+        }
+        drop(g);
+        if content.is_some() {
+            log::info!("source {id} content replaced");
             self.repin();
         }
-        self.save_settings();
         self.after_sources_changed();
         Ok(())
     }
 
-    /// 编辑已有订阅: fetch + parse the replacement first, then swap it in. On any error the
-    /// existing URL, body and node list are untouched — the user keeps a working subscription.
-    fn replace_source_content(&self, id: &str, input: &str, is_url: bool) -> Result<Preview, UserError> {
-        let own = id == OWN || self.lock().settings.source(id).is_some_and(|m| m.is_own());
-        let t = if is_url { trim_import_input(input) } else { input.trim() }.to_string();
-        if t.is_empty() {
+    fn prepare_source_edit(
+        &self,
+        m: &mut SourceMeta,
+        input: &str,
+        changes: &mut Vec<SecretChange>,
+    ) -> Result<ParseReport, UserError> {
+        let id = &m.id;
+        let own = id == OWN || m.is_own();
+        let is_url = m.origin == "url";
+        let trimmed = trim_import_input(input);
+        if trimmed.is_empty() {
             return Err(code("EMPTY_INPUT", "edit source"));
         }
+        // Match preview and import: normalize URLs, but keep a nonempty inline body's BOM.
+        let t = if is_url { trimmed } else { input.trim() };
         if t.len() > MAX_IMPORT {
             return Err(code("IMPORT_TOO_LARGE", format!("edit {} bytes", t.len())));
         }
         if is_url {
             let allow_http = self.lock().settings.allow_http_subscriptions;
-            subscription::validate_subscription_url(&t, allow_http).map_err(|e| ue_sub(&e.to_string()))?;
+            subscription::validate_subscription_url(t, allow_http).map_err(|e| ue_sub(&e.to_string()))?;
             // Credential Manager entries are capped; a longer "URL" is a paste of the whole body.
             if t.len() > 2560 {
                 return Err(code("SUB_URL_INCOMPLETE", "edit url too long"));
             }
         }
         let (body, userinfo) = if is_url {
-            let f = self.fetch_body(own, &t)?;
+            let f = self.fetch_body(own, t)?;
             (f.body, f.userinfo)
         } else {
-            (t.clone(), None)
+            (t.to_owned(), None)
         };
         if id == OWN {
             self.reject_own_body(&body)?;
@@ -2788,33 +2824,24 @@ impl Ctl {
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("edit skipped {}", r.skipped.len())));
         }
-        let preview = build_preview(Some(fmt), &r, is_url);
-        // commit only now
+        let mut stage = |big, key: String, value| -> Result<(), UserError> {
+            let store = if big { &self.secrets.big } else { &self.secrets.small };
+            let before = store.get(&key).map_err(|_| code("SECRET_STORE", "source edit read failed"))?;
+            changes.push(SecretChange { big, key, before, after: Some(Secret::new(value)) });
+            Ok(())
+        };
         if is_url {
-            self.secrets.small.set(&key_url(id), &Secret::new(t.clone())).map_err(|e| ue(&e.to_string()))?;
+            stage(false, key_url(id), t.to_owned())?;
         }
-        self.secrets.big.set(&key_body(id), &Secret::new(body)).map_err(|e| ue(&e.to_string()))?;
-        {
-            let mut g = self.lock();
-            let node_count = r.nodes.len();
-            let skipped = r.skipped.len();
-            let labels = uniq_labels(&r.skipped);
-            if let Some(m) = g.settings.source_mut(id) {
-                m.format = fmt_key(fmt).into();
-                m.updated_at = Some(now_s());
-                m.node_count = node_count;
-                m.skipped = skipped;
-                m.skipped_labels = labels;
-                m.userinfo = userinfo;
-                m.last_error = None;
-            }
-            g.install_subscription(id, r);
-            if is_url {
-                g.masked.insert(id.to_string(), mask_url(&t));
-            }
-        }
-        log::info!("source {id} content replaced ({})", if is_url { "url" } else { "inline" });
-        Ok(preview)
+        stage(true, key_body(id), body)?;
+        m.format = fmt_key(fmt).into();
+        m.updated_at = Some(now_s());
+        m.node_count = r.nodes.len();
+        m.skipped = r.skipped.len();
+        m.skipped_labels = uniq_labels(&r.skipped);
+        m.userinfo = userinfo;
+        m.last_error = None;
+        Ok(r)
     }
 
     /// Own subscription only: the full URL for the 显示 button.
@@ -4364,7 +4391,7 @@ impl Ctl {
                     (g.settings.ai_guard.enabled, g.clash.clone())
                 };
                 if ai_enabled && reverify_ai_guard {
-                    aiguard::clear_nrpt_block(self);
+                    aiguard::clear_nrpt_if_enforced(self, epoch);
                     if let Some(clash) = clash_opt {
                         aiguard::spawn_monitor(self, epoch, clash, true);
                     }
@@ -4386,7 +4413,10 @@ impl Ctl {
             if reload == Reload::WhenIdle && self.defer_busy_reload(epoch, &built) {
                 return Ok(());
             }
-            if self.aborted(epoch) {
+            // A disable may publish while an AI Guard transition is building its
+            // config or waiting for the service. Only the disable should reload then.
+            let guard_only = !reverify_ai_guard && ai_guard_target_state.is_some();
+            if self.aborted(epoch) || (guard_only && !self.lock().settings.ai_guard.enabled) {
                 return Err("cancelled".into());
             }
             let protection_lost = match self.backend.call(&Request::Start {
@@ -4545,7 +4575,7 @@ impl Ctl {
         };
         // CRITICAL: 仅在隧道与 fail-closed 规则确认生效之后，才清除未连接时的 NRPT 阻断规则。
         if ai_guard_enabled && reverify_ai_guard {
-            aiguard::clear_nrpt_block(self);
+            aiguard::clear_nrpt_if_enforced(self, gen);
         }
         self.save_settings();
         self.emit();
@@ -4569,7 +4599,10 @@ impl Ctl {
     ) -> Result<bool, String> {
         let clash = {
             let g = self.lock();
-            if g.gen != epoch || g.conn != "on" || g.applied_fingerprint != Some(built.fingerprint) {
+            if !g.same_connection(epoch, "on")
+                || g.applied_fingerprint != Some(built.fingerprint)
+                || (g.settings.ai_guard.enabled && (g.protection_lost || g.proxy_drift))
+            {
                 return Ok(false);
             }
             g.clash.clone()

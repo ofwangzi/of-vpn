@@ -146,13 +146,14 @@ function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
   const { editSource, toast, tr } = useApp();
   const isUrl = s.origin === 'url';
   const [text, setText] = useState('');
+  const trimmed = trimImportInput(text);
   const [busy, setBusy] = useState(false);
   const field = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
   const save = async () => {
-    if (busy || !text.trim()) return;
+    if (busy || !trimmed) return;
     setBusy(true);
     try {
-      const ok = await editSource(s.id, isUrl ? { url: text.trim() } : { body: text });
+      const ok = await editSource(s.id, isUrl ? { url: trimmed } : { body: text });
       if (ok) {
         toast({ title: tr('subs.updatedToast', { name: s.name }), description: tr('subs.updatedToastDesc'), tone: 'ok' });
         onClose();
@@ -166,7 +167,7 @@ function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
       description={isUrl ? tr('subs.editUrlDesc') : tr('subs.editBodyDesc')}
       footer={<>
         <Btn disabled={busy} onClick={onClose}>{tr('common.cancel')}</Btn>
-        <Btn primary disabled={!text.trim() || busy} onClick={() => void save()}>{busy ? tr('common.saving') : tr('subs.saveAndUpdate')}</Btn>
+        <Btn primary disabled={!trimmed || busy} onClick={() => void save()}>{busy ? tr('common.saving') : tr('subs.saveAndUpdate')}</Btn>
       </>}>
       {isUrl ? (
         <input ref={field} value={text} onChange={e => setText(e.target.value)} placeholder="https://…"

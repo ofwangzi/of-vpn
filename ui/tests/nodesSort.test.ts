@@ -38,6 +38,16 @@ test('optimized copies follow the favorite of their base line', () => {
   assert.deepEqual(ids(sortNodeRows(list, 'latency', new Set(['y']))), ['y-优选1', 'y', 'x']);
 });
 
+test('folded lines sort by the displayed copy but retain the original measurements', () => {
+  const base = { id: 'base', ms: 90, skipped: true };
+  const copy = { id: 'copy', optimizedBase: 'base', ms: 20 };
+  const other = { id: 'other', ms: 55 };
+  const sorted = sortNodeRows([other, base], 'latency', new Set(), row => row === base ? copy : row);
+  assert.deepEqual(ids(sorted), ['base', 'other']);
+  assert.equal(sorted[0], base);
+  assert.equal(sorted[0].ms, 90);
+});
+
 test('sort does not mutate its input and ignores stale favorites', () => {
   const copy = rows.map(r => ({ ...r }));
   sortNodeRows(rows, 'latency', new Set(['gone']));
