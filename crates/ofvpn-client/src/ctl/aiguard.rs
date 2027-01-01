@@ -3439,9 +3439,6 @@ mod tests {
 
     #[test]
     fn install_update_clears_nrpt_only_after_installer_launches_successfully() {
-        use ed25519_dalek::{Signer, SigningKey};
-        use sha2::{Digest, Sha256};
-
         let dir = tmp_dir("install-update-nrpt");
         let (mut ctl, _, backend) = make_ctl(&dir);
         ctl.import("trojan://dummy@198.51.100.9:443#US-LA-01", false, None).unwrap();
@@ -3459,27 +3456,16 @@ mod tests {
         .unwrap();
 
         // Build a locally signed test installer file (ephemeral test key generated in memory).
-        let sk = SigningKey::from_bytes(&[23u8; 32]);
-        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
-        let installer_path = dir.join("ofVPN_9.9.9_x64-setup.exe");
+        let filename = crate::updater::installer_filename("9.9.9");
+        let installer_path = dir.join(&filename);
         let payload = b"test installer payload for ai guard update cleanup";
         std::fs::write(&installer_path, payload).unwrap();
-        let sha = hex::encode(Sha256::digest(payload));
-        let size = payload.len() as u64;
-        let canonical = crate::updater::canonical_payload("9.9.9", &sha, size);
-        let sig = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
-
-        let manifest = crate::updater::UpdateManifest {
-            version: "9.9.9".into(),
-            pub_date: "2026-01-01T00:00:00Z".into(),
-            notes: "test release".into(),
-            url: "https://example.com/ofVPN_9.9.9_x64-setup.exe".into(),
-            mirrors: vec![],
-            sha256: sha,
-            size,
-            signature: sig,
-        };
-
+        let (manifest, pub_hex) = crate::updater::tests::test_sign(
+            [23u8; 32],
+            "9.9.9",
+            payload,
+            &format!("https://example.invalid/{filename}"),
+        );
         ctl.set_update_config(vec![], pub_hex, true);
         {
             let mut g = ctl.lock();
@@ -4710,9 +4696,6 @@ mod tests {
 
     #[test]
     fn update_exit_blocks_post_launch_ticks_and_failed_update_or_exit_restores_protection() {
-        use ed25519_dalek::{Signer, SigningKey};
-        use sha2::{Digest, Sha256};
-
         let dir = tmp_dir("update-and-failed-exit-nrpt");
         let (mut ctl, _, backend) = make_ctl(&dir);
         ctl.import("trojan://example@198.51.100.9:443#US-LA-01", false, None).unwrap();
@@ -4730,27 +4713,16 @@ mod tests {
         .unwrap();
 
         // Prepare a locally signed test installer.
-        let sk = SigningKey::from_bytes(&[29u8; 32]);
-        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
-        let installer_path = dir.join("ofVPN_9.9.9_x64-setup.exe");
+        let filename = crate::updater::installer_filename("9.9.9");
+        let installer_path = dir.join(&filename);
         let payload = b"test installer payload for update exit race";
         std::fs::write(&installer_path, payload).unwrap();
-        let sha = hex::encode(Sha256::digest(payload));
-        let size = payload.len() as u64;
-        let canonical = crate::updater::canonical_payload("9.9.9", &sha, size);
-        let sig = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
-
-        let manifest = crate::updater::UpdateManifest {
-            version: "9.9.9".into(),
-            pub_date: "2026-01-01T00:00:00Z".into(),
-            notes: "test release".into(),
-            url: "https://example.com/ofVPN_9.9.9_x64-setup.exe".into(),
-            mirrors: vec![],
-            sha256: sha,
-            size,
-            signature: sig,
-        };
-
+        let (manifest, pub_hex) = crate::updater::tests::test_sign(
+            [29u8; 32],
+            "9.9.9",
+            payload,
+            &format!("https://example.invalid/{filename}"),
+        );
         ctl.set_update_config(vec![], pub_hex, true);
         {
             let mut g = ctl.lock();
@@ -5487,8 +5459,6 @@ mod tests {
     #[test]
     fn exit_coordinator_and_ctl_prevent_overlapping_quit_update_and_late_nrpt_rearm() {
         use crate::exit_lifecycle::{ExitCoordinator, QuitStart, UpdateRecovery, UpdateStart};
-        use ed25519_dalek::{Signer, SigningKey};
-        use sha2::{Digest, Sha256};
 
         let dir = tmp_dir("exit-coordinator-ctl-integration");
         let (mut ctl, _, backend) = make_ctl(&dir);
@@ -5502,25 +5472,16 @@ mod tests {
 
         // Prepare a valid signed test installer so we can verify `Ctl::install_update` refuses to
         // launch once `exiting` is set.
-        let sk = SigningKey::from_bytes(&[31u8; 32]);
-        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
-        let installer_path = dir.join("ofVPN_9.9.9_x64-setup.exe");
+        let filename = crate::updater::installer_filename("9.9.9");
+        let installer_path = dir.join(&filename);
         let payload = b"test installer payload for coordinator check";
         std::fs::write(&installer_path, payload).unwrap();
-        let sha = hex::encode(Sha256::digest(payload));
-        let size = payload.len() as u64;
-        let canonical = crate::updater::canonical_payload("9.9.9", &sha, size);
-        let sig = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
-        let manifest = crate::updater::UpdateManifest {
-            version: "9.9.9".into(),
-            pub_date: "2026-01-01T00:00:00Z".into(),
-            notes: "test release".into(),
-            url: "https://example.com/ofVPN_9.9.9_x64-setup.exe".into(),
-            mirrors: vec![],
-            sha256: sha,
-            size,
-            signature: sig,
-        };
+        let (manifest, pub_hex) = crate::updater::tests::test_sign(
+            [31u8; 32],
+            "9.9.9",
+            payload,
+            &format!("https://example.invalid/{filename}"),
+        );
         ctl.set_update_config(vec![], pub_hex, true);
         {
             let mut g = ctl.lock();

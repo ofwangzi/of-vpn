@@ -10,6 +10,8 @@
 ;      nothing from the old folder (uninstaller, exe, DLL) is ever run by this elevated
 ;      installer; the new copy takes over the shortcuts and registry entries and the user is told
 ;      to delete the old folder (see hooks.nsh).
+;   4. the 64-bit OS check is architecture-aware: arm64 package needs native ARM64, x64 package
+;      refuses native ARM64 with a hint to download the arm64 package (issues #25/#26).
 Unicode true
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -564,11 +566,28 @@ Function .onInit
     SetErrorLevel 2
     Quit
   ${EndIf}
-  ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP|MB_OK "ofVPN 需要 64 位 Windows。" /SD IDOK
-    SetErrorLevel 2
-    Quit
-  ${EndIf}
+  ; ofVPN PATCH 4: architecture-aware check (issues #25/#26). Each installer only installs on its
+  ; own native architecture: the arm64 package requires native ARM64, the x64 package requires
+  ; native AMD64 (an x64 package on ARM64 would run the UI under emulation while the LocalSystem
+  ; service, WFP and the TUN driver cannot). 32-bit Windows keeps the old message.
+  !if "${ARCH}" == "arm64"
+    ${IfNot} ${IsNativeARM64}
+      MessageBox MB_ICONSTOP|MB_OK "此安装包适用于 ARM64 版 Windows，请下载 ofVPN 的 x64 安装包。" /SD IDOK
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  !else
+    ${If} ${IsNativeARM64}
+      MessageBox MB_ICONSTOP|MB_OK "此电脑是 ARM64 版 Windows，请下载 ofVPN 的 arm64 安装包。" /SD IDOK
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+    ${IfNot} ${RunningX64}
+      MessageBox MB_ICONSTOP|MB_OK "ofVPN 需要 64 位 Windows。" /SD IDOK
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+  !endif
   StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
   Call RestorePreviousInstallLocation
 
