@@ -1,0 +1,536 @@
+// Loaded by importTray.test.ts inside the mock Vite server.
+import type { act } from 'react';
+import type { Api, Preview } from '../src/backend/types';
+import type { useApp } from '../src/store';
+
+const checks: [string, boolean][] = [];
+const frame = document.querySelector('iframe')!;
+const pageErrors: string[] = [];
+const doc = () => frame.contentDocument!;
+const win = () => frame.contentWindow! as Window & typeof globalThis;
+const el = <T extends HTMLElement = HTMLElement>(selector: string) => doc().querySelector<T>(selector);
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => el<T>(`[data-testid="${id}"]`);
+const app = () => Reflect.get(win(), '__app') as ReturnType<typeof useApp>;
+const backend = () => Reflect.get(win(), '__testBackend') as {
+  api: Api;
+  act: typeof act;
+  requestProxyOnly(): void;
+};
+
+// Flush React updates before checking that an event left the UI unchanged.
+async function render(action: () => void | Promise<void>) {
+  const w = win();
+  Reflect.set(w, 'IS_REACT_ACT_ENVIRONMENT', true);
+  try { await backend().act(action); }
+  finally { Reflect.deleteProperty(w, 'IS_REACT_ACT_ENVIRONMENT'); }
+}
+
+function check(ok: unknown, message: string) {
+  checks.push([message, Boolean(ok)]);
+}
+
+async function until(predicate: () => unknown, message: string) {
+  const deadline = performance.now() + 10000;
+  while (!predicate()) {
+    if (performance.now() >= deadline) throw new Error('Timed out waiting for ' + message);
+    await new Promise(requestAnimationFrame);
+  }
+}
+
+function makeFile(name: string, content: string | Uint8Array, type = 'text/plain'): File {
+  const { File } = win();
+  const part: BlobPart = typeof content === 'string' ? content : new Uint8Array(content);
+  return new File([part], name, { type });
+}
+
+function makeDataTransfer(file: File): DataTransfer {
+  const { DataTransfer } = win();
+  const dt = new DataTransfer();
+  dt.items.add(file);
+  return dt;
+}
+
+function dispatchFileEvent(target: EventTarget, type: 'dragenter' | 'dragover' | 'dragleave' | 'drop', file: File): DragEvent {
+  const { DragEvent } = win();
+  const ev = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: makeDataTransfer(file) });
+  target.dispatchEvent(ev);
+  return ev;
+}
+
+function pickFile(input: HTMLInputElement, file: File) {
+  const dt = makeDataTransfer(file);
+  input.files = dt.files;
+  input.dispatchEvent(new (win().Event)('change', { bubbles: true }));
+}
+
+function setInputValue(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const WinInput = input instanceof win().HTMLTextAreaElement ? win().HTMLTextAreaElement : win().HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(WinInput.prototype, 'value')!.set!;
+  setter.call(input, value);
+  input.dispatchEvent(new (win().Event)('input', { bubbles: true }));
+}
+
+function key(target: HTMLElement, keyName: string) {
+  const { KeyboardEvent } = win();
+  target.dispatchEvent(new KeyboardEvent('keydown', { key: keyName, bubbles: true, cancelable: true }));
+}
+
+function dialogButtons(): { cancel: HTMLButtonElement; submit: HTMLButtonElement } {
+  const dlg = el('[role="dialog"][aria-modal="true"]')!;
+  const [cancel, submit] = dlg.querySelectorAll<HTMLButtonElement>('.dialog-footer button');
+  return { cancel, submit };
+}
+
+const LOCAL_YAML = [
+  'proxies:',
+  '  - { name: HK-Edge-1, type: trojan, server: 192.0.2.41, port: 443, password: example }',
+  '  - { name: SG-Edge-2, type: trojan, server: 192.0.2.42, port: 443, password: example }',
+  '  - { name: Legacy-SSR, type: ssr, server: 192.0.2.43, port: 443, password: example }',
+  'proxy-groups:',
+  '  - name: Streaming',
+  '    type: select',
+  '    proxies:',
+  '      - HK-Edge-1',
+  '      - SG-Edge-2',
+  'rules:',
+  '  - DOMAIN,video.example.com,Streaming',
+  '  - DOMAIN-SUFFIX,direct.example.com,DIRECT',
+  '  - DOMAIN-KEYWORD,ads-demo,REJECT',
+  '  - IP-CIDR,203.0.113.0/24,Streaming,no-resolve',
+  '  - PROCESS-NAME,MediaApp.exe,Streaming',
+  '  - GEOSITE,netflix,Streaming',
+  '  - GEOIP,CN,DIRECT',
+  '  - RULE-SET,ads,REJECT',
+  '  - MATCH,Streaming',
+].join('\n');
+
+const LOCAL_TXT = [
+  '\uFEFFtrojan://example@192.0.2.44:443#Example',
+  'anytls://example@192.0.2.45:443#Sample',
+  'ssr://unsupported',
+].join('\n');
+
+async function loadFrame(src: string, width: number, height: number) {
+  frame.width = String(width);
+  frame.height = String(height);
+  const loaded = Promise.withResolvers<void>();
+  frame.addEventListener('load', () => {
+    const w = win();
+    const origErr = w.console.error.bind(w.console);
+    w.console.error = (...args: unknown[]) => {
+      pageErrors.push('console.error: ' + args.map(String).join(' '));
+      origErr(...args);
+    };
+    w.addEventListener('error', e => pageErrors.push('error: ' + (e.message || String(e.error))));
+    w.addEventListener('unhandledrejection', e => pageErrors.push('unhandledrejection: ' + String(e.reason)));
+    loaded.resolve();
+  }, { once: true });
+  frame.src = src;
+  await loaded.promise;
+  await until(() => app()?.ready && app()?.nodes.length && backend()?.api, 'mock app ready');
+  const style = doc().createElement('style');
+  style.textContent = '[data-win-frame]{position:fixed!important;inset:0;width:100vw!important;height:100vh!important;max-height:none!important;border:0!important}';
+  doc().head.append(style);
+  await doc().fonts.ready;
+}
+
+async function openAddDialog() {
+  app().openNodes('sources');
+  const findAddBtn = () => [...doc().querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === 'Add Subscription');
+  await until(() => findAddBtn(), 'Add Subscription button');
+  findAddBtn()!.click();
+  await until(() => byId('sub-dropzone'), 'AddSubDialog dropzone');
+}
+
+// The demo backend has no self-hosted file or redirect failure fixtures. Supply
+// controller error codes at the API boundary and verify how the dialog handles them.
+function rejectedPreview(errorCode: string): Preview {
+  return {
+    format: '订阅地址', ok: 0, protos: [], skipped: [], insecure: 0,
+    ignored: [], error: 'Preview rejected', errorCode, suggestedName: null,
+  };
+}
+
+async function edits() {
+  const { api } = backend();
+  const { previewImport, importSource } = api;
+  const downgrade = 'https://example.com/redirect-downgrade';
+  const earlierUrl = 'https://example.com/earlier-preview';
+  const earlier = Promise.withResolvers<Preview>();
+  const previews: boolean[] = [];
+  const imports: boolean[] = [];
+  api.previewImport = (...args) => {
+    previews.push(args[2] === true);
+    if (args[0] === earlierUrl) return earlier.promise;
+    if (args[0] === downgrade && !args[2]) return Promise.resolve(rejectedPreview('SUB_URL_HTTPS_DOWNGRADE'));
+    return previewImport(...args);
+  };
+  api.importSource = (...args) => {
+    imports.push(args[4] === true);
+    return importSource(...args);
+  };
+
+  const sourceCount = app().sources.length;
+  await openAddDialog();
+  const text = byId('sub-dropzone')!.querySelector('textarea')!;
+  setInputValue(text, earlierUrl);
+  await until(() => previews.length === 1 && !previews[0], 'earlier URL preview in flight');
+  previews.length = 0;
+  pickFile(byId<HTMLInputElement>('sub-file-input')!, makeFile('edits.yml', LOCAL_YAML));
+  await until(() => byId('sub-file-chip') && !dialogButtons().submit.disabled, 'editable local YAML');
+  byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
+  setInputValue(text, LOCAL_YAML + '\n# Edited locally');
+  await until(() => !byId('sub-file-chip') && !dialogButtons().submit.disabled, 'file edit preview');
+  check(!byId<HTMLInputElement>('migrate-rules-checkbox')!.checked, 'editing hides the chip and resets migration');
+  check(previews.length >= 2 && previews.every(Boolean), 'file preview and subsequent edits stay inline-only');
+  await render(async () => {
+    earlier.resolve(await previewImport(earlierUrl, false));
+    await earlier.promise;
+  });
+  check(!dialogButtons().submit.disabled && byId('migrate-rules-checkbox'), 'a late remote preview cannot displace an edited file preview');
+
+  const beforeUrl = previews.length;
+  // Drain any debounce callbacks scheduled by this edit before checking for
+  // unexpected previews. No assumptions about the length of either debounce.
+  const w: Window = win();
+  const schedule = w.setTimeout;
+  const pending: (() => void)[] = [];
+  w.setTimeout = (callback, _delay, ...args) => {
+    if (typeof callback !== 'function') throw new Error('Unexpected string timer');
+    pending.push(() => callback(...args));
+    return -pending.length;
+  };
+  try {
+    await render(() => setInputValue(text, '\u0085\uFEFF' + downgrade + '\u0085'));
+  } finally {
+    w.setTimeout = schedule;
+  }
+  await render(() => pending.forEach(run => run()));
+  await until(() => byId('sub-file-error')?.textContent?.includes('URLs from local files'), 'edited file URL blocked');
+  check(previews.length === beforeUrl && dialogButtons().submit.disabled, 'editing a local file down to a URL never starts a remote preview');
+
+  // A whitespace-only clear releases file origin. Pasting the same URL now reaches the mock fetcher.
+  setInputValue(text, '\u0085\uFEFF');
+  await until(() => !byId('sub-file-error'), 'file origin cleared');
+  setInputValue(text, downgrade);
+  const alert = () => el('[role="dialog"] [role="alert"]')?.textContent ?? '';
+  await until(() => alert().includes('redirected from HTTPS'), 'HTTPS downgrade warning');
+  check(previews.at(-1) === false && dialogButtons().submit.disabled, 'a pasted HTTPS downgrade is previewed but cannot be imported');
+  check(alert().includes('blocked for security') && !alert().includes('Settings') && !alert().includes('example.com'),
+    'downgrade warning omits the URL and does not suggest enabling HTTP');
+
+  const plain = 'http://example.com/plain';
+  setInputValue(text, plain);
+  await until(() => alert().includes('Only HTTPS'), 'plain HTTP blocked');
+  check(dialogButtons().submit.disabled, 'plain HTTP is blocked by default');
+  await app().setSettings({ allowHttpSubscriptions: true });
+  setInputValue(text, plain + '/allowed');
+  await until(() => !dialogButtons().submit.disabled, 'HTTP allowed after opt-in');
+  check(!alert(), 'the mock HTTP opt-in permits a plain HTTP URL');
+  setInputValue(text, downgrade);
+  await until(() => alert().includes('redirected from HTTPS'), 'downgrade blocked after HTTP opt-in');
+  check(dialogButtons().submit.disabled, 'HTTP opt-in does not make a rejected downgrade importable');
+  check(!imports.length && app().sources.length === sourceCount, 'rejected previews never submit or add a source');
+  await app().setSettings({ allowHttpSubscriptions: false });
+
+  pickFile(byId<HTMLInputElement>('sub-file-input')!, makeFile('edited.txt', LOCAL_TXT));
+  await until(() => byId('sub-file-chip') && !dialogButtons().submit.disabled, 'local replacement after URL error');
+  setInputValue(text, LOCAL_TXT + '\n# Local edit');
+  await until(() => !byId('sub-file-chip') && !dialogButtons().submit.disabled, 'edited text ready for import');
+  dialogButtons().submit.click();
+  await until(() => !byId('sub-dropzone') && app().sources.length === sourceCount + 1, 'edited local import');
+  check(previews.at(-1) && imports.length === 1 && imports[0], 'edited text uses inline-only preview and import requests');
+  api.previewImport = previewImport;
+  api.importSource = importSource;
+}
+
+async function files() {
+  await openAddDialog();
+
+  // Stray file drop outside the dropzone must be prevented (no webview navigation).
+  const strayHrefBefore = win().location.href;
+  const strayFile = makeFile('stray.yaml', LOCAL_YAML);
+  const strayOver = dispatchFileEvent(doc().body, 'dragover', strayFile);
+  const strayDrop = dispatchFileEvent(doc().body, 'drop', strayFile);
+  check(strayOver.defaultPrevented && strayDrop.defaultPrevented, 'stray file dragover/drop outside dropzone is prevented');
+  check(win().location.href === strayHrefBefore, 'stray file drop does not navigate webview');
+
+  // Invalid files show alert error and keep Import disabled.
+  const dropzone = () => byId('sub-dropzone')!;
+  const fileInput = () => byId<HTMLInputElement>('sub-file-input')!;
+  let pickerOpened = false;
+  fileInput().addEventListener('click', event => {
+    event.preventDefault();
+    pickerOpened = true;
+  }, { once: true });
+  byId('sub-file-pick')!.click();
+  check(pickerOpened, 'the file picker button activates the file input');
+
+  dispatchFileEvent(dropzone(), 'drop', makeFile('archive.zip', 'zip-data'));
+  await until(() => byId('sub-file-error'), 'unsupported extension error');
+  check(byId('sub-file-error')!.textContent!.includes('.yaml'), 'unsupported extension error is shown');
+  check(dialogButtons().submit.disabled, 'Import stays disabled on unsupported extension');
+
+  pickFile(fileInput(), makeFile('empty.yaml', ''));
+  await until(() => byId('sub-file-error')?.textContent?.toLowerCase().includes('empty'), 'empty file error');
+  check(dialogButtons().submit.disabled, 'Import stays disabled on empty file');
+
+  dispatchFileEvent(dropzone(), 'drop', makeFile('binary.txt', new Uint8Array([0x70, 0x00, 0x72])));
+  await until(() => byId('sub-file-error')?.textContent?.includes('UTF-8'), 'binary file error');
+  check(dialogButtons().submit.disabled, 'Import stays disabled on binary/NUL file');
+
+  dispatchFileEvent(dropzone(), 'drop', makeFile('remote-link.txt', '\uFEFF\u0085https://example.com/file\u0085'));
+  await until(() => byId('sub-file-error')?.textContent?.includes('URLs from local files'), 'URL-only local file error');
+  check(dialogButtons().submit.disabled, 'Import stays disabled on URL-only local file');
+
+  const big = new Uint8Array(5 * 1024 * 1024 + 16);
+  big.fill(0x61);
+  dispatchFileEvent(dropzone(), 'drop', makeFile('oversized.yaml', big));
+  await until(() => byId('sub-file-error')?.textContent?.includes('5 MB'), 'oversized file error');
+  check(dialogButtons().submit.disabled, 'Import stays disabled on >5 MB file');
+
+  // Drag highlight stays active across nested child elements and clears on drop.
+  const yamlFile = makeFile('alpha-airport.yaml', LOCAL_YAML);
+  const textarea = dropzone().querySelector<HTMLTextAreaElement>('textarea')!;
+  dispatchFileEvent(dropzone(), 'dragenter', yamlFile);
+  await until(() => dropzone().textContent?.includes('Drop file to load configuration'), 'drop highlight');
+  check(dropzone().textContent!.includes('Drop file to load configuration'), 'dragenter activates drop highlight');
+  await render(() => {
+    dispatchFileEvent(textarea, 'dragenter', yamlFile);
+    dispatchFileEvent(dropzone(), 'dragleave', yamlFile);
+  });
+  check(dropzone().textContent!.includes('Drop file to load configuration'), 'nested child enter/leave keeps drop highlight active');
+
+  dispatchFileEvent(dropzone(), 'drop', yamlFile);
+  await until(() => byId('sub-file-chip') && byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'yaml drop preview ready');
+  check(!dropzone().textContent!.includes('Drop file to load configuration'), 'drop clears the drag highlight');
+  check(byId('sub-file-chip')!.textContent!.includes('alpha-airport.yaml'), 'file chip displays dropped filename');
+  check(dropzone().textContent!.includes('will not auto-refresh'), 'local file notice explains no auto-refresh');
+  const nameInput = el<HTMLInputElement>('[role="dialog"] input:not([type="file"]):not([type="checkbox"])')!;
+  check(nameInput.value === 'alpha-airport', 'filename suggestion populates subscription name');
+  check(byId('add-kind-third')!.getAttribute('aria-pressed') === 'true', 'local file defaults kind to third-party');
+  const migCheck = byId<HTMLInputElement>('migrate-rules-checkbox')!;
+  check(migCheck.checked === false, 'Clash rule migration checkbox starts unchecked by default');
+  check(byId('sub-rule-migration')!.textContent!.includes('GEOIP ×1') && byId('sub-rule-migration')!.textContent!.includes('MATCH ×1'), 'skipped unsupported Clash rule types are summarized');
+
+  // Switching kind to Self-hosted blocks local file import with OWN_NEEDS_URL, then Third-party restores it.
+  const { api } = backend();
+  const original = api.previewImport;
+  api.previewImport = (text, own, inlineOnly) => own && inlineOnly
+    ? Promise.resolve(rejectedPreview('OWN_NEEDS_URL'))
+    : original(text, own, inlineOnly);
+  byId('add-kind-self')!.click();
+  await until(() => dialogButtons().submit.disabled && el('[role="dialog"] [role="alert"]'), 'self-hosted blocks local file');
+  check(el('[role="dialog"] [role="alert"]')!.textContent!.includes('subscription URL'), 'self-hosted kind shows URL-required error for local file');
+  api.previewImport = original;
+  byId('add-kind-third')!.click();
+  await until(() => !dialogButtons().submit.disabled, 'switching back to third-party re-enables import');
+
+  // Clear chip resets file & preview; Cancel closes dialog without mutating sources/groups/rules.
+  byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
+  await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
+  check(byId<HTMLInputElement>('migrate-rules-checkbox')!.checked === true, 'migration checkbox toggles on');
+  byId('sub-file-chip')!.querySelector<HTMLButtonElement>('button')!.click();
+  await until(() => !byId('sub-file-chip') && dialogButtons().submit.disabled, 'clear button resets local file');
+  check(!byId('migrate-rules-checkbox'), 'clearing local file removes migration option');
+
+  const sourcesBefore = app().sources.length;
+  const groupsBefore = (app().routing.groups ?? []).length;
+  const rulesBefore = app().routing.rules.length;
+  const ruleSetsBefore = (app().routing.ruleSets ?? []).length;
+
+  pickFile(fileInput(), makeFile('cancel-test.yaml', LOCAL_YAML));
+  await until(() => byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'picked file ready before cancel');
+  byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
+  await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
+  dialogButtons().cancel.click();
+  await until(() => !byId('sub-dropzone'), 'dialog closed on Cancel');
+  check(
+    app().sources.length === sourcesBefore &&
+      (app().routing.groups ?? []).length === groupsBefore &&
+      app().routing.rules.length === rulesBefore &&
+      (app().routing.ruleSets ?? []).length === ruleSetsBefore,
+    'cancelling after picking file & checking migration mutates nothing',
+  );
+
+  // Default import (migration OFF): imports inline source + proxy group, leaves rules & ruleSets untouched.
+  await openAddDialog();
+  check(!byId('sub-file-chip') && !byId('sub-file-error'), 'reopened AddSubDialog starts clean');
+  dispatchFileEvent(dropzone(), 'drop', makeFile('alpha-airport.yaml', LOCAL_YAML));
+  await until(() => !dialogButtons().submit.disabled, 'alpha-airport ready');
+  dialogButtons().submit.click();
+  await until(() => !byId('sub-dropzone') && app().sources.length === sourcesBefore + 1, 'default yaml imported');
+
+  const alphaSrc = app().sources.find(s => s.name === 'alpha-airport')!;
+  check(Boolean(alphaSrc) && alphaSrc.origin === 'inline' && alphaSrc.url === null, 'default local YAML saved as inline source without URL');
+  check((app().routing.groups ?? []).some(g => g.sourceSubscription === alphaSrc.id && g.name === 'Streaming'), 'Clash proxy group imported with sourceSubscription');
+  check(app().routing.rules.length === rulesBefore && (app().routing.ruleSets ?? []).length === ruleSetsBefore, 'default import does not migrate rules or curated ruleSets');
+
+  // An inline source cannot be refreshed.
+  const alphaToggle = el<HTMLButtonElement>(`[data-testid="source-toggle"][data-source-id="${alphaSrc.id}"]`)!;
+  alphaToggle.click();
+  await until(() => el(`[data-source-id="${alphaSrc.id}"] [data-testid="source-details"]`), 'alpha source expanded');
+  const alphaDetails = el(`[data-source-id="${alphaSrc.id}"] [data-testid="source-details"]`)!;
+  check(!alphaDetails.textContent!.includes('Update Now'), 'local inline source card hides Update Now button');
+
+  // File picker import with custom name + migration ON, then repeated import dedupe.
+  await openAddDialog();
+  pickFile(fileInput(), makeFile('beta-airport.yml', LOCAL_YAML));
+  await until(() => byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'beta yaml ready');
+  const customNameInput = el<HTMLInputElement>('[role="dialog"] input:not([type="file"]):not([type="checkbox"])')!;
+  setInputValue(customNameInput, 'Custom Migrated Sub');
+  byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
+  await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
+  dialogButtons().submit.click();
+  await until(() => !byId('sub-dropzone') && app().sources.some(s => s.name === 'Custom Migrated Sub'), 'migrated yaml imported');
+
+  const betaSrc = app().sources.find(s => s.name === 'Custom Migrated Sub')!;
+  const betaGroup = (app().routing.groups ?? []).find(g => g.sourceSubscription === betaSrc.id && g.name === 'Streaming')!;
+  const videoRule = app().routing.rules.find(r => r.value === 'video.example.com');
+  const netflixSet = (app().routing.ruleSets ?? []).find(c => c.id === 'netflix');
+  check(Boolean(betaGroup), 'custom-named YAML import adds its Clash proxy group');
+  check(Boolean(videoRule) && videoRule!.group === betaGroup.id && videoRule!.note.includes('Custom Migrated Sub'), 'migrated custom rule links to imported group and carries source note');
+  check(Boolean(netflixSet) && netflixSet!.group === betaGroup.id, 'migrated curated GEOSITE ruleSet links to imported group');
+
+  const rulesAfterFirstMigration = app().routing.rules.length;
+  const setsAfterFirstMigration = (app().routing.ruleSets ?? []).length;
+
+  // Repeated import of the same YAML with migration ON must dedupe rules cleanly.
+  await openAddDialog();
+  dispatchFileEvent(dropzone(), 'drop', makeFile('beta-repeat.yaml', LOCAL_YAML));
+  await until(() => byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'repeat yaml ready');
+  byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
+  await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
+  dialogButtons().submit.click();
+  await until(() => !byId('sub-dropzone') && app().sources.some(s => s.name === 'beta-repeat'), 'repeat yaml imported');
+  check(
+    app().routing.rules.length === rulesAfterFirstMigration && (app().routing.ruleSets ?? []).length === setsAfterFirstMigration,
+    'repeated YAML import with migration dedupes existing rules and ruleSets',
+  );
+
+  // Local .txt share-link file import (with skipped protocol breakdown, no rule migration section).
+  await openAddDialog();
+  pickFile(fileInput(), makeFile('my-links.txt', LOCAL_TXT));
+  await until(() => byId('sub-file-chip') && !dialogButtons().submit.disabled, 'txt share-link preview ready');
+  const dlgText = el('[role="dialog"]')!.textContent!;
+  check(dlgText.includes('Share Links') && dlgText.includes('SSR'), 'local .txt preview identifies Share Links and skipped protocol');
+  check(!byId('sub-rule-migration'), 'local .txt share-link file does not show Clash rule migration option');
+  dialogButtons().submit.click();
+  await until(() => !byId('sub-dropzone') && app().sources.some(s => s.name === 'my-links'), 'txt source imported');
+  check(app().sources.find(s => s.name === 'my-links')!.origin === 'inline', 'local .txt saved as inline source');
+}
+
+async function confirmProxyOnly() {
+  // Set mode=both with allowLan=true & custom proxyPort to verify sibling settings survive confirmation.
+  await app().saveTraffic({ ...app().traffic, mode: 'both', allowLan: true, proxyPort: 18999 });
+  await until(() => app().traffic.mode === 'both' && app().traffic.proxyPort === 18999, 'both mode setup');
+
+  // Trigger tray-confirm-proxy-only -> opens danger ConfirmDialog with focus on Cancel.
+  await render(backend().requestProxyOnly);
+  await until(() => byId('confirm-dialog'), 'tray proxy-only confirmation dialog');
+  const confirmDlg = byId('confirm-dialog')!;
+  check(
+    confirmDlg.textContent!.includes('Incomplete Protection in Proxy Only Mode') &&
+      byId('confirm-ok')!.textContent!.includes('Use Proxy Only Anyway'),
+    'tray proxy-only dialog shows Incomplete Protection title and button (en)',
+  );
+  check(byId('confirm-ok')!.className.includes('btn-danger'), 'tray proxy-only confirm button uses danger styling');
+  await until(() => doc().activeElement === byId('confirm-cancel'), 'initial Cancel focus');
+  check(doc().activeElement === byId('confirm-cancel'), 'tray proxy-only dialog places initial focus on Cancel');
+
+  // Cancelling via Cancel button keeps mode unchanged.
+  byId('confirm-cancel')!.click();
+  await until(() => !byId('confirm-dialog'), 'dialog closed after Cancel');
+  check(app().traffic.mode === 'both', 'cancelling tray proxy-only dialog keeps current takeover mode');
+
+  // Repeated rapid events while dialog is open do not cancel or duplicate confirmation; Escape cancels cleanly.
+  await render(backend().requestProxyOnly);
+  await until(() => byId('confirm-dialog'), 'second tray proxy-only dialog');
+  const firstRequest = app().ask;
+  await render(backend().requestProxyOnly);
+  check(
+    firstRequest && app().ask === firstRequest && doc().querySelectorAll('[data-testid="confirm-dialog"]').length === 1,
+    'duplicate tray-confirm-proxy-only events keep a single dialog',
+  );
+  key(doc().activeElement as HTMLElement, 'Escape');
+  await until(() => !byId('confirm-dialog'), 'dialog closed on Escape');
+  check(app().traffic.mode === 'both', 'pressing Escape cancels tray proxy-only switch');
+
+  // Confirming switches mode to proxy while preserving allowLan and proxyPort, and shows warning banner.
+  await render(backend().requestProxyOnly);
+  await until(() => byId('confirm-dialog'), 'third tray proxy-only dialog');
+  // A settings update may arrive from another window while confirmation is open.
+  await app().saveTraffic({ ...app().traffic, proxyPort: 19000 });
+  await until(() => app().traffic.proxyPort === 19000, 'new port while confirmation is open');
+  check(app().traffic.mode === 'both' && byId('confirm-dialog'), 'mode remains unchanged until confirmation');
+  byId('confirm-ok')!.click();
+  await until(() => !byId('confirm-dialog') && app().traffic.mode === 'proxy', 'confirmed switch to proxy mode');
+  check(app().traffic.allowLan === true && app().traffic.proxyPort === 19000, 'confirmed tray proxy-only switch preserves allowLan and proxyPort');
+  app().setPage('home');
+  await until(() => byId('proxy-only-banner'), 'proxy-only banner visible on Home');
+  check(Boolean(byId('proxy-only-banner')), 'proxy-only warning banner renders after confirmed switch');
+
+  // Triggering tray-confirm-proxy-only while already in proxy mode does not open a dialog.
+  await render(backend().requestProxyOnly);
+  check(!app().ask && !byId('confirm-dialog'), 'tray-confirm-proxy-only is a no-op when already in proxy mode');
+
+  // Chinese warning and confirmation button.
+  await app().saveTraffic({ ...app().traffic, allowLan: false, mode: 'tun' });
+  await app().setLanguage('zh-CN');
+  await until(() => app().locale === 'zh-CN' && app().traffic.mode === 'tun', 'zh-CN tun mode');
+  await render(backend().requestProxyOnly);
+  await until(() => byId('confirm-dialog'), 'zh-CN tray proxy-only dialog');
+  check(
+    byId('confirm-dialog')!.textContent!.includes('保护不完整') && byId('confirm-ok')!.textContent!.includes('仍然只用系统代理'),
+    'tray proxy-only dialog localizes title and confirm button in zh-CN',
+  );
+  byId('confirm-cancel')!.click();
+  await until(() => !byId('confirm-dialog'), 'zh-CN dialog cancelled');
+  check(app().traffic.mode === 'tun', 'cancelling zh-CN tray proxy-only dialog keeps TUN mode');
+}
+
+async function popover() {
+  await until(() => byId('tray-card-content'), 'tray popover card');
+  await render(backend().requestProxyOnly);
+  check(!app().ask && !byId('confirm-dialog'), 'tray popover view ignores tray-confirm-proxy-only (main window only)');
+
+  const connSwitch = el<HTMLButtonElement>('[data-testid="tray-card-content"] [role="switch"]')!;
+  const initialConn = app().conn;
+  connSwitch.click();
+  await until(() => app().conn === 'off', 'tray popover disconnected');
+  const toggledConn = app().conn;
+  connSwitch.click();
+  await until(() => app().conn === initialConn, 'tray popover second toggle restored connection');
+  check(toggledConn !== initialConn, 'tray popover ConnSwitch toggles connection cleanly');
+
+  const options = () => doc().querySelectorAll<HTMLElement>('[data-testid="tray-quick"] [role="option"]');
+  const selected = (index: number) => options()[index]?.getAttribute('aria-selected') === 'true';
+  check(options().length >= 2, 'tray popover quick switch lists Auto and lines');
+  // The mock starts with a pinned line. Establish Auto first so a no-op click cannot pass.
+  options()[0].click();
+  await until(() => app().selectedId === null && selected(0), 'tray popover starts in Auto');
+  options()[1].click();
+  await until(() => app().selectedId !== null && selected(1), 'tray popover selected specific line');
+  check(!selected(0), 'selecting a line clears Auto');
+  options()[0].click();
+  await until(() => app().selectedId === null && selected(0), 'tray popover returned to Auto');
+  check(app().selectedId === null && !selected(1), 'tray popover quick switch toggles between line and Auto');
+}
+
+async function run() {
+  const flow = new URL(import.meta.url).searchParams.get('flow');
+  if (flow === 'popover') {
+    await loadFrame('/?view=tray&freeze=1&lang=en&rt=1', 360, 560);
+    await popover();
+  } else {
+    await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
+    if (flow === 'files') await files();
+    else if (flow === 'edits') await edits();
+    else if (flow === 'confirm') await confirmProxyOnly();
+    else throw new Error('Unknown browser flow');
+  }
+  check(pageErrors.length === 0, 'zero console/page errors during import & tray browser tests' + (pageErrors.length ? ': ' + pageErrors.join(' | ') : ''));
+}
+
+run().catch(e => { checks.push([String(e.stack ?? e), false]); })
+  .then(() => fetch('/checks', { method: 'POST', body: JSON.stringify(checks) }));

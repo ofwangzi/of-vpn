@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod clash_groups;
 mod e2e_060;
+mod import_tray_regression;
 
 #[derive(Default)]
 struct Sink {
@@ -6589,6 +6590,58 @@ fn in_flight_http_preview_cannot_repopulate_cache_after_toggle_off_or_reset() {
         }
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn in_flight_https_preview_cannot_replace_a_fresh_preview_after_invalidation() {
+    use std::sync::mpsc;
+
+    const URL: &str = "https://example.com/preview";
+    for action in ["clear", "reset", "restore", "disable-http", "enable-http"] {
+        let dir = tmp(&format!("inflight-https-{action}"));
+        let (mut ctl, _, _) = mk(&dir);
+        if action == "disable-http" {
+            ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap();
+        }
+
+        // Pause only the first fetch. A preview for the very same URL must still be
+        // cacheable after invalidation, even if the old request finishes last.
+        let (started, wait_started) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let wait_release = Mutex::new(wait_release);
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = fetches.clone();
+        ctl.set_sub_fetcher(Arc::new(move |_, _| {
+            let mut body = links();
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.send(()).unwrap();
+                wait_release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                body.truncate(body.find('\n').unwrap());
+            }
+            Ok(subscription::Fetched { body, userinfo: None })
+        }));
+        let other = ctl.clone();
+        let old = std::thread::spawn(move || other.preview(URL, false));
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        match action {
+            "clear" => ctl.clear_local_data().unwrap(),
+            "reset" => ctl.reset_config().unwrap(),
+            "restore" => {
+                let backup = std::fs::read_to_string(ctl.export_backup(false, None).unwrap().path).unwrap();
+                ctl.import_backup(&backup, None).unwrap();
+            }
+            "disable-http" => ctl.set_settings(&json!({ "allowHttpSubscriptions": false })).unwrap(),
+            "enable-http" => ctl.set_settings(&json!({ "allowHttpSubscriptions": true })).unwrap(),
+            _ => unreachable!(),
+        }
+        let fresh = ctl.preview(URL, false);
+        assert_eq!(fresh.ok, 3, "{action}");
+        release.send(()).unwrap();
+        assert_eq!(old.join().unwrap().ok, 1, "{action}");
+        assert_eq!(ctl.import(URL, false, None).unwrap().ok, fresh.ok, "{action}");
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "{action}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
