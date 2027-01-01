@@ -15,6 +15,15 @@ test('Chinese desktop layout and node states', { timeout: 45000 }, async t => {
         const pinned = ext(name, source.id, name, 'VLESS', null, [-106.3, 56.1]);
         pinned.city = '加拿大';
         state.nodes.push(pinned);
+        if (q.get('page') === 'nodes') {
+          state.nodes = ['01', '02', '03', '04'].map(id => {
+            const n = ext(id, source.id, '香港', 'Hysteria2', null, [114.2, 22.3]);
+            n.name = '[1x] HY2|香港动态家宽-' + id + 'HK';
+            if (id === '01') Object.assign(n, { skipped: true, skipReason: '这条线路不安全（无法确认对方服务器身份），已略过' });
+            if (id === '03' || id === '04') Object.assign(n, { delayTestFailed: true, delayTestReason: id === '03' ? 'line' : 'google' });
+            return n;
+          });
+        }
         state.selected = state.settings.selected = state.active = name;
       `;
     },

@@ -758,6 +758,52 @@ fn test_nodes_only_measures_the_requested_original_tag() {
     assert_eq!(svc.stops.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn hy2_policy_skip_is_not_a_failed_delay_probe() {
+    let d = tmp("hy2-policy");
+    let (ctl, sink, svc) = mk(&d);
+    let subscription = r#"proxies:
+  - name: "[1x] HY2|香港动态家宽-01HK"
+    type: hysteria2
+    server: hk.example.invalid
+    port: 443
+    password: placeholder
+    skip-cert-verify: true
+  - name: "[1x] HY2|香港动态家宽-02HK"
+    type: hysteria2
+    server: hk.example.invalid
+    port: 443
+    password: placeholder
+"#;
+    ctl.import(subscription, false, None).unwrap();
+    let before = ctl.state();
+    assert_eq!(before.conn, "off");
+    assert_eq!(before.nodes.len(), 2);
+    assert!(before.nodes.iter().all(|n| n.ms.is_none() && !n.delay_test_failed && n.delay_test_reason.is_none()));
+    let blocked = before.nodes.iter().find(|n| n.name.ends_with("01HK")).unwrap();
+    assert!(blocked.skipped);
+    assert_eq!(blocked.skip_reason.as_deref(), Some(user_error::msg("LINE_INSECURE")));
+    let eligible = before.nodes.iter().find(|n| n.name.ends_with("02HK")).unwrap();
+    assert!(!eligible.skipped);
+
+    let api = NodeTestApi::new(|request| {
+        if request.starts_with("GET /version ") {
+            (200, r#"{"version":"1.14.4"}"#.into())
+        } else {
+            (200, r#"{"delay":42}"#.into())
+        }
+    });
+    api.attach(&ctl);
+    ctl.test_nodes(None).unwrap();
+    wait_for("eligible HY2 delay result", || sink.toasts.lock().unwrap().iter().any(|t| t.title == "线路测速完成"));
+    let after = ctl.state();
+    assert_eq!(after.nodes.iter().find(|n| n.id == eligible.id).unwrap().ms, Some(42));
+    let skipped = after.nodes.iter().find(|n| n.id == blocked.id).unwrap();
+    assert!(skipped.skipped && !skipped.delay_test_failed && skipped.ms.is_none());
+    assert_eq!(api.requests.lock().unwrap().iter().filter(|r| r.contains("/delay?")).count(), 1);
+    assert!(svc.started.lock().unwrap().is_empty());
+}
+
 fn node_test_gate() -> Arc<(Mutex<bool>, Condvar)> {
     Arc::new((Mutex::new(false), Condvar::new()))
 }
