@@ -130,7 +130,7 @@ async function loadFrame(src: string, width: number, height: number) {
   }, { once: true });
   frame.src = src;
   await loaded.promise;
-  await until(() => app()?.ready && (app().view === 'onboard' || app().nodes.length) && backend()?.api, 'mock app ready');
+  await until(() => app()?.ready && backend()?.api, 'mock app ready');
   const style = doc().createElement('style');
   style.textContent = '[data-win-frame]{position:fixed!important;inset:0;width:100vw!important;height:100vh!important;max-height:none!important;border:0!important}';
   doc().head.append(style);
@@ -825,6 +825,19 @@ async function startup() {
   await render(() => backend().finishStartup());
   check(app().raw?.sources.length && app().view === 'main', 'late empty snapshot cannot open onboarding');
   check(localStorage.getItem('ofvpn.language') === 'en', 'late snapshot cannot replace the cached language');
+
+  localStorage.removeItem('ofvpn.onboard.skipped');
+  await loadFrame('/?stress=empty&freeze=1&rt=1', 1100, 720);
+  check(app().view === 'onboard', 'empty startup opens onboarding');
+  win().Storage.prototype.setItem = () => { throw new Error('storage unavailable'); };
+  const skip = [...doc().querySelectorAll('button')].find(b => b.textContent?.trim() === app().tr('onboard.skipBtn'))!;
+  await render(async () => { skip.click(); });
+  check(app().view === 'main', 'Skip works for this session even when storing the preference fails');
+
+  for (const timing of ['early', 'late']) {
+    await loadFrame('/?stress=empty&freeze=1&rt=1&pushOnly=' + timing, 1100, 720);
+    check(app().view === 'onboard' && !app().loadErr, timing + ' state push can start onboarding even when the initial read fails');
+  }
 }
 
 async function run() {

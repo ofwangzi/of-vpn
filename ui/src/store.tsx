@@ -177,6 +177,7 @@ function useStore() {
   const rModal = win11 ? 8 : 20;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
+  const checkedOnboarding = useRef(false);
   const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules', 'cages'] as const, 'home'));
   const [nodesTab, setNodesTab] = useState<NodesTab>(pick('tab', ['lines', 'sources'] as const, 'lines'));
   const openNodes = useCallback((tab: NodesTab = 'lines') => {
@@ -286,6 +287,15 @@ function useStore() {
   useEffect(() => {
     let alive = true;
     let latestPush: AppState | undefined;
+    let readFailed = false;
+    const checkOnboarding = (s: AppState) => {
+      // 首次运行且没有订阅 → 引导页；跳过过就不再弹（HIG：能跳过就跳过，跳过后不再重复）
+      if (checkedOnboarding.current) return;
+      checkedOnboarding.current = true;
+      let skipped = false;
+      try { skipped = localStorage.getItem('ofvpn.onboard.skipped') === '1'; } catch { /* private mode */ }
+      if (!q.get('view') && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
+    };
     const receiveState = (s: AppState) => {
       setSt(s);
       if (s.settings.theme === 'auto') setAutoTick(Date.now());
@@ -303,6 +313,11 @@ function useStore() {
         if (!alive) return;
         latestPush = s;
         receiveState(s);
+        if (readFailed) {
+          readFailed = false;
+          setLoadErr(null);
+          checkOnboarding(s);
+        }
         // 仅在后端状态已追平乐观设置时清理 override，避免测速进度等无关推送把外观瞬间回弹
         setThemeOverride(cur => (cur === null || s.settings.theme === cur ? null : cur));
         setScheduleOverride(cur => (cur === null || JSON.stringify(s.settings.themeSchedule) === JSON.stringify(cur) ? null : cur));
@@ -337,11 +352,15 @@ function useStore() {
           try { localStorage.setItem('ofvpn.language', s.settings.language); } catch { /* private mode */ }
         }
       }
-      // 首次运行且没有订阅 → 引导页；跳过过就不再弹（HIG：能跳过就跳过，跳过后不再重复）
-      let skipped = false;
-      try { skipped = localStorage.getItem('ofvpn.onboard.skipped') === '1'; } catch { /* private mode */ }
-      if (!q.get('view') && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
-    }, e => { if (alive) setLoadErr(userMsg(e, trBase('err.loadState'))); });
+      checkOnboarding(s);
+    }, e => {
+      if (!alive) return;
+      if (latestPush) checkOnboarding(latestPush);
+      else {
+        readFailed = true;
+        setLoadErr(userMsg(e, trBase('err.loadState')));
+      }
+    });
     document.addEventListener('visibilitychange', vis);
     return () => { alive = false; offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
   }, [toast, view, refreshAiGuardStatus]);

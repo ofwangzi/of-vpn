@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { runMockBrowser } from './mockBrowser.ts';
 
 for (const [flow, name, expectedChecks] of [
-  ['startup', 'Startup respects saved language and newer state pushes over stale data', 6],
+  ['startup', 'Startup respects saved language and newer state pushes over stale data', 10],
   ['theme', 'Auto theme uses the current time on selection and window restore', 5],
   ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 7],
   ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 7],
@@ -33,6 +33,14 @@ for (const [flow, name, expectedChecks] of [
           if (${flow === 'theme'}) Date.now = () => new Date(2026, 5, 21, 12).getTime();
           if (${flow === 'startup'}) {
             state.settings.language = 'en';
+            if (q.has('pushOnly')) {
+              api.getState = async () => {
+                const pushState = () => emit('state', structuredClone(state));
+                if (q.get('pushOnly') === 'late') setTimeout(pushState, 0);
+                else pushState();
+                throw new Error('initial read failed');
+              };
+            }
             if (q.has('pushFirst')) {
               const pending = Promise.withResolvers();
               window.__testBackend.finishStartup = pending.resolve;
