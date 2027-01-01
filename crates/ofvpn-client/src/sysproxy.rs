@@ -14,6 +14,7 @@
 //!
 //! Windows parts NEED REAL-WINDOWS TESTING. Other OSes use an in-memory backend (dev / tests).
 
+use ofvpn_core::netguard::SystemProxyInfo;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -58,6 +59,28 @@ impl ProxyState {
         self.our_port().is_some()
     }
 
+    fn external(&self, owned: Option<u16>) -> Option<SystemProxyInfo> {
+        // Auto-detect alone is a Windows default, not evidence of an active proxy.
+        // Never put PAC URLs, credentials or URL paths into logs or the UI.
+        let server = if self.flags & AUTO_PROXY_URL != 0 {
+            "PAC"
+        } else if self.flags & PROXY == 0 || (owned.is_some() && self.our_port() == owned) {
+            return None;
+        } else {
+            self.server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 256
+                        && !s.contains(['@', '?', '#', '/', '\\'])
+                        && !s.contains(char::is_control)
+                })
+                .unwrap_or("WinINet")
+        };
+        Some(SystemProxyInfo { enabled: true, server: server.into() })
+    }
+
     fn our_port(&self) -> Option<u16> {
         if self.flags & (AUTO_PROXY_URL | AUTO_DETECT) != 0
             || self.flags & PROXY == 0
@@ -87,11 +110,13 @@ pub trait ProxyBackend: Send + Sync {
 pub struct SysProxy {
     backend: Box<dyn ProxyBackend>,
     backup_path: PathBuf,
+    // Preserve a third party's settings even if it uses our bypass list on a different port.
+    applied_port: Mutex<Option<u16>>,
 }
 
 impl SysProxy {
     pub fn new(backend: Box<dyn ProxyBackend>, backup_path: PathBuf) -> SysProxy {
-        SysProxy { backend, backup_path }
+        SysProxy { backend, backup_path, applied_port: Mutex::new(None) }
     }
 
     /// Platform backend (Windows: WinINet; elsewhere in-memory).
@@ -134,8 +159,36 @@ impl SysProxy {
         self.backup_path.try_exists().unwrap_or(true)
     }
 
-    /// Points the system proxy at `127.0.0.1:port` and checks it took effect.
-    pub fn apply(&self, port: u16) -> Result<(), String> {
+    pub fn external_proxy(&self, owned: Option<u16>) -> Result<Option<SystemProxyInfo>, String> {
+        let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.backend.read()?;
+        let verified = if owned.is_some() && self.backup()?.is_some() { owned } else { None };
+        if let Some(port) = verified {
+            *self.applied_port.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+        }
+        Ok(current.external(verified))
+    }
+
+    pub fn apply_if_free(&self, port: u16, owned: Option<u16>) -> Result<(), String> {
+        self.apply_inner(port, |before, fresh| {
+            if let Some(external) = before.external(owned.filter(|_| !fresh)) {
+                return Err(format!("conflict: sysproxy: 外部代理（{}）正在接管系统代理，请先关闭", external.server));
+            }
+            Ok(())
+        })
+    }
+
+    // Tests also construct backups created by older versions over existing manual/PAC settings.
+    #[cfg(test)]
+    pub(crate) fn apply(&self, port: u16) -> Result<(), String> {
+        self.apply_inner(port, |_, _| Ok(()))
+    }
+
+    fn apply_inner(
+        &self,
+        port: u16,
+        check: impl FnOnce(&ProxyState, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
         if port == 0 {
             return Err("invalid system proxy port".into());
         }
@@ -143,6 +196,7 @@ impl SysProxy {
         let displaced_path = self.displaced_backup_path();
         let fresh = self.backup()?.is_none();
         let before = self.backend.read()?;
+        check(&before, fresh)?;
         if fresh {
             let keep = if before.is_ours() {
                 Self::read_state_file(&displaced_path)?.unwrap_or(ProxyState { flags: DIRECT, ..Default::default() })
@@ -151,6 +205,16 @@ impl SysProxy {
             };
             Self::write_state_file(&self.backup_path, &keep)?;
         }
+        // WinINet has no compare-and-set. Narrow the race across backup I/O, then verify the write.
+        let current = self.backend.read();
+        if current.as_ref() != Ok(&before) {
+            if fresh {
+                self.remove_backup()?;
+            }
+            current?;
+            return Err("conflict: sysproxy: 其他程序正在接管系统代理，请先关闭".into());
+        }
+        *self.applied_port.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
         let write = self.backend.write(&ProxyState::ours(port));
         let after = self.backend.read();
         if write.is_err() || !after.as_ref().is_ok_and(|s| s.our_port() == Some(port)) {
@@ -196,7 +260,12 @@ impl SysProxy {
 
     fn restore_saved(&self, saved: &ProxyState) -> Result<bool, String> {
         let displaced_path = self.displaced_backup_path();
-        if self.backend.read()?.is_ours() {
+        let expected = *self.applied_port.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.backend.read()?;
+        if current.our_port().is_some_and(|port| expected.is_none_or(|p| p == port)) {
+            if self.backend.read()? != current {
+                return Err("system proxy changed while restoring".into());
+            }
             self.restore_state(saved)?;
             self.remove_backup()?;
             let _ = std::fs::remove_file(&displaced_path);
@@ -235,67 +304,6 @@ impl SysProxy {
         let _ = std::fs::remove_file(displaced);
         true
     }
-
-    /// 只读检查当前系统代理是否被其他软件占用或残留了失效代理（`ofVPN` 自身代理返回 `None`）。
-    pub fn external_proxy_conflict(&self) -> Option<String> {
-        let cur = self.backend.read().ok()?;
-        if cur.is_ours() {
-            return None;
-        }
-        if cur.flags & PROXY != 0 {
-            if let Some(server) = cur.server.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(addr) = parse_loopback_proxy_addr(server) {
-                    let alive =
-                        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok();
-                    return Some(if alive {
-                        format!("active loopback proxy ({addr})")
-                    } else {
-                        format!("dead loopback proxy ({addr})")
-                    });
-                }
-                if server.contains(['@', '?', '#']) || server.contains(char::is_control) {
-                    return Some("external proxy".into());
-                }
-                return Some(format!("external proxy ({server})"));
-            }
-        }
-        if cur.flags & AUTO_PROXY_URL != 0 && cur.autoconfig_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
-            return Some("external PAC proxy".into());
-        }
-        None
-    }
-}
-
-/// 从 WinINet 代理字符串（如 `127.0.0.1:7890` 或 `ftp=corp:21;http=127.0.0.1:7890`）解析回环端点。
-fn parse_loopback_proxy_addr(raw: &str) -> Option<std::net::SocketAddr> {
-    raw.split(';').map(str::trim).find_map(|entry| {
-        let entry = if let Some((protocol, value)) = entry.split_once('=') {
-            if protocol.trim().is_empty() || !protocol.trim().bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return None;
-            }
-            value.trim()
-        } else {
-            entry
-        };
-        let host_port = if let Some((scheme, rest)) = entry.split_once("://") {
-            if !["http", "https", "socks5", "socks"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
-                return None;
-            }
-            rest.strip_suffix('/').unwrap_or(rest)
-        } else {
-            entry
-        };
-        let (host, port) = host_port.rsplit_once(':')?;
-        if !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let port = port.parse::<u16>().ok().filter(|p| *p != 0)?;
-        if host.eq_ignore_ascii_case("localhost") {
-            return Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
-        }
-        let addr = host_port.parse::<std::net::SocketAddr>().ok()?;
-        addr.ip().is_loopback().then_some(addr)
-    })
 }
 
 /// Non-Windows development / test backend.
@@ -516,49 +524,32 @@ mod tests {
     }
 
     #[test]
-    fn external_proxy_conflict_distinguishes_ours_dead_active_and_pac() {
-        let (sp_direct, _, _) = mk("ext-direct", ProxyState { flags: DIRECT, ..Default::default() });
-        assert_eq!(sp_direct.external_proxy_conflict(), None);
-
-        let (sp_ours, _, _) = mk("ext-ours", ProxyState::ours(17890));
-        assert_eq!(sp_ours.external_proxy_conflict(), None);
-
-        let dead_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let (sp_dead, _, _) = mk(
-            "ext-dead",
+    fn external_proxy_requires_a_live_owner_and_never_discloses_pac_or_credentials() {
+        let (sp, backend, _) = mk("ext", ProxyState::ours(17890));
+        assert!(sp.external_proxy(Some(17890)).unwrap().is_some(), "no backup");
+        assert!(sp.apply_if_free(17890, None).is_err());
+        backend.write(&ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() }).unwrap();
+        sp.apply_if_free(17890, None).unwrap();
+        assert!(sp.external_proxy(Some(17890)).unwrap().is_none());
+        assert!(sp.external_proxy(None).unwrap().is_some());
+        for state in [
             ProxyState {
-                flags: DIRECT | PROXY,
-                server: Some(format!("127.0.0.1:{dead_port}")),
-                bypass: Some("<local>".into()),
-                autoconfig_url: None,
+                flags: AUTO_PROXY_URL,
+                autoconfig_url: Some("https://private/pac".into()),
+                ..Default::default()
             },
-        );
-        assert!(sp_dead.external_proxy_conflict().unwrap().starts_with("dead loopback proxy"));
-
-        let live_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let live_port = live_srv.local_addr().unwrap().port();
-        let (sp_live, _, _) = mk(
-            "ext-live",
-            ProxyState {
-                flags: DIRECT | PROXY,
-                server: Some(format!("http=127.0.0.1:{live_port}")),
-                bypass: None,
-                autoconfig_url: None,
-            },
-        );
-        assert!(sp_live.external_proxy_conflict().unwrap().starts_with("active loopback proxy"));
-        drop(live_srv);
-
-        let (sp_pac, _, _) = mk(
-            "ext-pac",
-            ProxyState {
-                flags: DIRECT | AUTO_PROXY_URL,
-                server: None,
-                bypass: None,
-                autoconfig_url: Some("http://127.0.0.1:7890/pac".into()),
-            },
-        );
-        assert_eq!(sp_pac.external_proxy_conflict().as_deref(), Some("external PAC proxy"));
+            ProxyState { flags: PROXY, server: Some("user:private@host:7890".into()), ..Default::default() },
+            ProxyState { flags: PROXY, ..Default::default() },
+            ProxyState { bypass: None, ..ProxyState::ours(17890) },
+            ProxyState::ours(17891),
+        ] {
+            backend.write(&state).unwrap();
+            assert!(!sp.external_proxy(Some(17890)).unwrap().unwrap().server.contains("private"));
+            assert!(sp.apply_if_free(17890, Some(17890)).is_err());
+            assert_eq!(backend.read().unwrap(), state);
+        }
+        sp.restore().unwrap();
+        assert_eq!(backend.read().unwrap(), ProxyState::ours(17891));
     }
 
     #[test]
@@ -738,32 +729,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_loopback_proxy_addr_scans_all_entries_and_case_insensitive_localhost() {
-        for invalid in [
-            "localhost:0",
-            "localhost:+1",
-            "[::1]:0",
-            "127.0.0.1:65536",
-            "foo://localhost:80",
-            "http://localhost:80/path",
-            "=127.0.0.1:80",
-            "http://test-host/?a=localhost:80",
-        ] {
-            assert_eq!(parse_loopback_proxy_addr(invalid), None, "{invalid}");
+    fn proxy_change_during_backup_cancels_the_write() {
+        struct RacingBackend(std::sync::atomic::AtomicBool);
+        impl ProxyBackend for RacingBackend {
+            fn read(&self) -> Result<ProxyState, String> {
+                Ok(if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    ProxyState::ours(7890)
+                } else {
+                    ProxyState::default()
+                })
+            }
+            fn write(&self, _: &ProxyState) -> Result<(), String> {
+                panic!("must not overwrite concurrent change");
+            }
         }
-        assert_eq!(
-            parse_loopback_proxy_addr(" ; HTTP = localhost:0 ; HTTPS = SOCKS5://[::1]:80/ ; "),
-            Some("[::1]:80".parse().unwrap())
-        );
-        assert_eq!(
-            parse_loopback_proxy_addr("ftp=proxy.corp:21;http=127.0.0.1:7890"),
-            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 7890)))
-        );
-        assert_eq!(
-            parse_loopback_proxy_addr("LOCALHOST:10808"),
-            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 10808)))
-        );
-        assert_eq!(parse_loopback_proxy_addr("[::1]:7890"), Some("[::1]:7890".parse().unwrap()));
-        assert_eq!(parse_loopback_proxy_addr("http=10.0.0.2:8080"), None);
+        let (_, _, path) = mk("race", ProxyState::default());
+        let sp = SysProxy::new(Box::new(RacingBackend(Default::default())), path);
+        assert!(sp.apply_if_free(17890, None).unwrap_err().starts_with("conflict: sysproxy:"));
+        assert!(!sp.pending());
     }
 }

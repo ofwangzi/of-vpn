@@ -725,22 +725,53 @@ pub(super) fn restore_after_failed_exit(ctl: &Ctl) {
 ///
 /// 调用方必须持有 `connection_ops` 且未持有 `inner`。
 pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, reason: &str, is_conflict: bool) {
-    let had_tun = ctl.lock().applied.as_ref().is_some_and(|a| a.mode.tun());
-    // CRITICAL: 必须先启用未连接 NRPT DNS 阻断，再撤掉隧道。
-    apply_nrpt_block(ctl);
+    let epoch = ctl.lock().gen;
+    stop_unsafe_core(ctl, epoch, reason, is_conflict);
+}
+
+/// Caller holds connection_ops. Invalidate all running monitors before blocking on the service.
+/// A failed Stop is retried by the network scheduler, even if the original conflict disappears.
+pub(super) fn stop_unsafe_core(ctl: &Ctl, epoch: u64, reason: &str, is_conflict: bool) {
+    let (generation, retry, ai_enabled, had_tun) = {
+        let mut g = ctl.lock();
+        if g.gen != epoch || g.conn == "off" {
+            return;
+        }
+        let retry = g.pending_stop.is_some();
+        if !retry {
+            g.gen += 1;
+            g.reset_group_runtime();
+            g.pending_stop = Some((reason.to_owned(), is_conflict));
+            g.conn = "down".into();
+            g.conn_stage = "正在断开".into();
+            g.reapply_pending = None;
+            g.pending_reload = false;
+            g.deferred_reload_probe_errs = 0;
+        }
+        (g.gen, retry, g.settings.ai_guard.enabled, g.applied.as_ref().is_some_and(|a| a.mode.tun()))
+    };
+    if !retry {
+        ctl.emit();
+    }
+    if ai_enabled {
+        apply_nrpt_block(ctl);
+    }
     let stopped = super::confirmed_stopped(ctl.backend.call(&Request::Stop));
     if stopped {
         ctl.restore_system_proxy();
     }
     {
         let mut g = ctl.lock();
-        g.reapply_pending = None;
-        g.pending_reload = false;
-        g.deferred_reload_probe_errs = 0;
-        g.gen += 1;
-        g.reset_group_runtime();
-        g.conn = if stopped { "off" } else { "down" }.into();
-        g.conn_stage = String::new();
+        if g.gen != generation {
+            return;
+        }
+        if stopped {
+            g.conn = "off".into();
+            g.conn_stage.clear();
+            g.pending_stop = None;
+            g.applied = None;
+            g.applied_corp_vpns = None;
+        }
         g.since = None;
         g.active = None;
         g.exit_ip = None;
@@ -749,7 +780,6 @@ pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, reason: &str, is_conflict: bool
         ctl.ai_guard_wake.notify_all();
         g.running_profile = None;
         g.clash = None;
-        g.applied = None;
         g.applied_fingerprint = None;
         g.applied_reload_safety = None;
         g.applied_probe_port = None;
@@ -770,7 +800,18 @@ pub(super) fn fail_closed_stop_tunnel(ctl: &Ctl, reason: &str, is_conflict: bool
         };
         g.ai_guard.reason = (conflict || !stopped).then(|| reason.to_owned());
     }
-    ctl.toast("已断开连接以保持 AI 防泄露阻断", Some(reason.to_owned()), "warn");
+    if stopped {
+        ctl.save_stats();
+        if is_conflict {
+            ctl.toast("检测到外部接管，已自动断开保护", Some(reason.to_owned()), "bad");
+        } else if ai_enabled {
+            ctl.toast("已断开连接以保持 AI 防泄露阻断", Some(reason.to_owned()), "warn");
+        } else {
+            ctl.toast(reason, None, "bad");
+        }
+    } else if !retry {
+        ctl.toast("没能确认连接已断开", Some("后台服务尚未确认停止，将自动重试。".into()), "bad");
+    }
     ctl.emit();
 }
 
@@ -5194,7 +5235,12 @@ mod tests {
                 ctl.lock().applied_fingerprint = None;
                 backend.unprotected_start.store(true, Ordering::SeqCst);
             }
-            ctl.start_core(epoch).unwrap();
+            let result = ctl.start_core(epoch);
+            if reuse {
+                assert!(result.unwrap_err().starts_with("conflict: sysproxy:"));
+            } else {
+                result.unwrap();
+            }
             assert_eq!(ctl.lock().gen == epoch, reuse);
             assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
             finish_recovery(op, recovery);

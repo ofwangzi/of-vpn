@@ -834,21 +834,12 @@ fn check_system_proxy_conflict(sysproxy: &SystemProxyInfo, our_proxy_port: Optio
         return None;
     }
     let server = sysproxy.server.trim();
-    if server.is_empty() {
+    // Only a caller that has verified ownership may pass an active listener port.
+    if our_proxy_port.is_some_and(|p| p != 0 && server == format!("127.0.0.1:{p}")) {
         return None;
     }
-
+    let server = if server.is_empty() { "WinINet" } else { server };
     let endpoints = parse_proxy_endpoints(server);
-    if endpoints.is_empty() {
-        return None;
-    }
-
-    // 所有代理端点都指向本机环回且端口与 ofVPN 自身代理端口一致时，不视为冲突。
-    if let Some(our_port) = our_proxy_port {
-        if endpoints.iter().all(|(host, port)| is_loopback_host(host) && *port == Some(our_port)) {
-            return None;
-        }
-    }
 
     // 优先使用非自身端口来推断外部代理软件名称。
     let inferred_port = endpoints
@@ -1504,7 +1495,7 @@ mod tests {
         assert_eq!(c_other.program, "外部代理");
         assert_eq!(c_other.message, "外部代理（proxy.corp.com:8080）正在接管系统代理，请先关闭");
 
-        // 自身代理端口（127.0.0.1 / localhost / [::1] / 多协议格式）均不应冲突
+        // ofVPN 只设置单个 IPv4 回环端点。
         for self_server in
             ["127.0.0.1:17890", "localhost:17890", "[::1]:17890", "http=127.0.0.1:17890;https=localhost:17890"]
         {
@@ -1513,8 +1504,9 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                analyze_network(&snap_self, "ofVPN", Some(17890), true).conflict.is_none(),
-                "自身代理 {self_server} 不应触发冲突"
+                analyze_network(&snap_self, "ofVPN", Some(17890), true).conflict.is_none()
+                    == (self_server == "127.0.0.1:17890"),
+                "{self_server}"
             );
         }
 
@@ -1525,7 +1517,7 @@ mod tests {
         };
         assert!(analyze_network(&snap_non_loopback, "ofVPN", Some(17890), true).conflict.is_some());
 
-        // 未启用或 server 为空不冲突
+        // 未启用时不冲突；启用但 server 为空时仍须阻止接管。
         let snap_disabled = NetworkSnapshot {
             system_proxy: Some(SystemProxyInfo { enabled: false, server: "127.0.0.1:7890".into() }),
             ..Default::default()
@@ -1536,7 +1528,7 @@ mod tests {
             system_proxy: Some(SystemProxyInfo { enabled: true, server: "   ".into() }),
             ..Default::default()
         };
-        assert!(analyze_network(&snap_empty, "ofVPN", None, true).conflict.is_none());
+        assert!(analyze_network(&snap_empty, "ofVPN", None, true).conflict.is_some());
 
         // 默认路由冲突优先于系统代理冲突
         let snap_both = NetworkSnapshot {

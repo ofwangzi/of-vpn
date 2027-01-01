@@ -32,6 +32,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   SERVICE_INSTALL_FAILED: 'Core service installation or repair failed. Retry, or reinstall ofVPN.',
   PROXY_PORT_IN_USE: 'Local proxy port is already in use. Change the port under Traffic Takeover.',
   SYSPROXY_FAILED: 'Failed to apply Windows system proxy; connection stopped. Consider switching to TUN mode.',
+  NETWORK_CHECK_FAILED: 'Could not verify adapters, routes or the system proxy. Retry when the network is stable.',
   CONFLICT_TUN_ADAPTER: 'Another proxy client TUN adapter is active. Close or disconnect it first to avoid double-TUN conflicts.',
   CONFLICT_EXTERNAL_PROXY: 'Another system proxy is active. Close other proxy apps or clear Windows system proxy settings first.',
   SERVICE_LOCATION_UNSAFE: 'ofVPN is not installed under Program Files; service installation was refused for security. Use the official installer.',
@@ -209,6 +210,10 @@ const EXACT_EN: Record<string, string> = {
     'Foreign encrypted DNS was unreachable, so server domains were resolved via AliDNS (223.5.5.5). They will be re-resolved through the tunnel once connected.',
   '核心服务已安装好': 'Core service installed',
   '可以连接了。': 'Ready to connect.',
+  '无法确认网卡、路由或系统代理状态，请等网络稳定后重试': ERROR_CODE_EN.NETWORK_CHECK_FAILED,
+  '网络检测失败，正在重试': 'Network check failed. Retrying.',
+  '检测到外部接管，已自动断开保护': 'Another app took over the network. ofVPN disconnected.',
+  '后台服务尚未确认停止，将自动重试。': 'Waiting for the service to confirm shutdown. Retrying automatically.',
   '没能确认连接已断开': 'Could not confirm disconnect',
   '后台服务未确认停止，系统代理仍保留。请重试断开，或修复服务后再试。':
     'The background service did not confirm stop and system proxy remains active. Retry disconnecting or repair the service.',
