@@ -89,6 +89,8 @@ pub enum Action {
 
 pub fn action_for(id: &str, conn: &str) -> Option<Action> {
     Some(match id {
+        // A queued Connect click can arrive after the menu has been disabled.
+        ID_TOGGLE if conn == "connecting" => return None,
         ID_TOGGLE => {
             if is_active(conn) {
                 Action::Disconnect
@@ -275,6 +277,7 @@ mod tests {
     #[test]
     fn actions_map_menu_ids_to_backend_calls() {
         assert_eq!(action_for(ID_TOGGLE, "off"), Some(Action::Connect));
+        assert_eq!(action_for(ID_TOGGLE, "connecting"), None);
         assert_eq!(action_for(ID_TOGGLE, "down"), Some(Action::Disconnect));
         assert_eq!(action_for(ID_TOGGLE, "on"), Some(Action::Disconnect));
         assert_eq!(action_for(ID_MODE_PROXY, "off"), Some(Action::ConfirmProxyOnly));
