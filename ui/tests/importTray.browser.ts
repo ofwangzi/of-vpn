@@ -14,6 +14,7 @@ const app = () => Reflect.get(win(), '__app') as ReturnType<typeof useApp>;
 const backend = () => Reflect.get(win(), '__testBackend') as {
   api: Api;
   act: typeof act;
+  finishStartup(): void;
   requestProxyOnly(): void;
 };
 
@@ -601,9 +602,24 @@ async function popover() {
   check(app().selectedId === null && !selected(1), 'tray popover quick switch toggles between line and Auto');
 }
 
+async function startup() {
+  localStorage.setItem('ofvpn.language', 'zh-CN');
+  await loadFrame('/?freeze=1&rt=1', 1100, 720);
+  check(app().locale === 'en' && doc().documentElement.lang === 'en', 'saved language supersedes the startup cache');
+  check(localStorage.getItem('ofvpn.language') === 'en', 'saved language updates the cache');
+
+  await loadFrame('/?freeze=1&rt=1&pushFirst=1', 1100, 720);
+  check(app().raw?.sources.length && app().view === 'main', 'initial push has sources');
+  await render(() => backend().finishStartup());
+  check(app().raw?.sources.length && app().view === 'main', 'late empty snapshot cannot open onboarding');
+  check(localStorage.getItem('ofvpn.language') === 'en', 'late snapshot cannot replace the cached language');
+}
+
 async function run() {
   const flow = new URL(import.meta.url).searchParams.get('flow');
-  if (flow === 'popover') {
+  if (flow === 'startup') {
+    await startup();
+  } else if (flow === 'popover') {
     await loadFrame('/?view=tray&freeze=1&lang=en&rt=1', 360, 560);
     await popover();
   } else {

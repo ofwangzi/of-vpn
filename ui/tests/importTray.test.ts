@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { runMockBrowser } from './mockBrowser.ts';
 
 for (const [flow, name, expectedChecks] of [
+  ['startup', 'Startup respects saved language and newer state pushes over stale data', 6],
   ['files', 'Pick, drop, cancel and import local files with optional Clash rule migration', 35],
   ['edits', 'File edits stay inline-only across late previews until explicitly cleared', 12],
   ['replace', 'Editing a self-hosted subscription hides old and late URL reveals', 5],
@@ -21,6 +22,18 @@ for (const [flow, name, expectedChecks] of [
           window.__testBackend = {
             api, act, requestProxyOnly: () => emit('tray-confirm-proxy-only', null),
           };
+          if (${flow === 'startup'}) {
+            state.settings.language = 'en';
+            if (q.has('pushFirst')) {
+              const pending = Promise.withResolvers();
+              window.__testBackend.finishStartup = pending.resolve;
+              api.getState = async () => {
+                emit('state', structuredClone(state));
+                await pending.promise;
+                return { ...state, sources: [], settings: { ...state.settings, language: 'zh-CN' } };
+              };
+            }
+          }
         `;
       },
     }]);

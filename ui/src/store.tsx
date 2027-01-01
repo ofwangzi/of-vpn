@@ -144,13 +144,17 @@ function useStore() {
   const [langOverride, setLangOverride] = useState<LanguageMode | null>(() => {
     const fromUrl = q.get('lang');
     if (fromUrl === 'system' || fromUrl === 'zh-CN' || fromUrl === 'en') return fromUrl;
+    return null;
+  });
+  // The cache is a startup fallback, not a pending change to backend settings.
+  const [startupLanguage] = useState<LanguageMode>(() => {
     try {
       const saved = localStorage.getItem('ofvpn.language');
       if (saved === 'system' || saved === 'zh-CN' || saved === 'en') return saved;
     } catch { /* private mode */ }
-    return null;
+    return 'system';
   });
-  const langMode: LanguageMode = langOverride ?? (st?.settings.language ?? 'system');
+  const langMode: LanguageMode = langOverride ?? st?.settings.language ?? startupLanguage;
   const locale: Locale = resolveLocale(langMode);
   useLayoutEffect(() => { setCurrentLocale(locale); }, [locale]);
   const tr = useCallback((key: DictKey, vars?: Record<string, string | number>) => trBase(key, vars, locale), [locale]);
@@ -268,11 +272,11 @@ function useStore() {
   // ── backend subscription ──
   useEffect(() => {
     let alive = true;
-    let gotPush = false;
+    let latestPush: AppState | undefined;
     const offs = [
       api.on('state', s => {
         if (!alive) return;
-        gotPush = true;
+        latestPush = s;
         setSt(s);
         if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
         if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
@@ -294,16 +298,18 @@ function useStore() {
       }),
       api.on('visibility', v => { if (alive) setVisible(v); }),
     ];
-    api.getState().then(s => {
+    api.getState().then(snapshot => {
       if (!alive) return;
-      if (!gotPush) {
+      // A push can arrive before getState resolves. Use it for startup decisions too.
+      const s = latestPush ?? snapshot;
+      if (!latestPush) {
         setSt(s);
         if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
         if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
-      }
-      if (!q.get('lang') && s.settings.language) {
-        setLangOverride(cur => (cur === null || s.settings.language === cur ? null : cur));
-        try { localStorage.setItem('ofvpn.language', s.settings.language); } catch { /* private mode */ }
+        if (!q.get('lang') && s.settings.language) {
+          setLangOverride(cur => (cur === null || s.settings.language === cur ? null : cur));
+          try { localStorage.setItem('ofvpn.language', s.settings.language); } catch { /* private mode */ }
+        }
       }
       // 首次运行且没有订阅 → 引导页；跳过过就不再弹（HIG：能跳过就跳过，跳过后不再重复）
       let skipped = false;
