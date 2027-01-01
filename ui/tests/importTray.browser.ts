@@ -641,9 +641,26 @@ async function onboarding() {
   };
   await render(() => setInputValue(input(), url + '/other'));
   await until(() => el('[role="alert"]'), 'preview failure');
+  const denied = { code: 'SUB_TEMP_DENIED', msg: '订阅服务器暂时拒绝访问，请稍后再试' };
   await render(() => setInputValue(input(), url));
   await until(() => !doc().body.textContent?.includes(app().tr('subs.detecting')), 'preview settled');
   check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
+
+  api.previewImport = async () => { throw denied; };
+  await render(() => setInputValue(input(), url + '/denied'));
+  const alert = () => el('[role="alert"]')?.textContent;
+  await until(() => alert()?.includes('temporarily denied'), 'English preview error');
+  await render(async () => { await app().setLanguage('zh-CN'); });
+  check(alert() === denied.msg, 'a failed preview follows the onboarding language switch');
+  await render(async () => { await app().setLanguage('en'); });
+  await render(() => setInputValue(input(), url));
+  await until(() => byId('onboard-preview'), 'cached valid preview after switching language');
+  api.importSource = async () => { throw denied; };
+  await render(() => button('Next')!.click());
+  await render(async () => { button('Next')!.click(); });
+  await until(() => alert()?.includes('temporarily denied'), 'English import error');
+  await render(async () => { await app().setLanguage('zh-CN'); });
+  check(alert() === denied.msg && button(app().tr('onboard.retryImport')), 'a failed import and Retry use the same language');
 }
 
 async function notifications() {
