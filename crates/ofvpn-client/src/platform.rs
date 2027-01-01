@@ -1,5 +1,8 @@
 //! OS integration for the unprivileged client. Windows parts NEED REAL-WINDOWS TESTING.
 
+#[cfg(any(windows, test))]
+mod proxy_owner;
+
 /// String SID of the current (unelevated) user, e.g. `S-1-5-21-…-1001`.
 #[cfg(windows)]
 pub fn current_user_sid() -> Result<String, String> {
@@ -607,11 +610,11 @@ pub fn capture_network_snapshot() -> ofvpn_core::netguard::NetworkSnapshot {
 
 #[cfg(windows)]
 fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
-    use ofvpn_core::netguard::AdapterInfo;
+    use ofvpn_core::netguard::{adapter_kind, AdapterInfo, AdapterKind};
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL,
-        IP_ADAPTER_ADDRESSES_LH,
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK,
+        IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
@@ -645,10 +648,15 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
     }
 
     let mut adapters = Vec::new();
+    let mut owners = None;
     unsafe {
         let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !cur.is_null() {
             let a = &*cur;
+            if a.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                cur = a.Next.cast_const();
+                continue;
+            }
             let if_index = a.Anonymous1.Anonymous.IfIndex;
             let index = if if_index != 0 { if_index } else { a.Ipv6IfIndex };
             let luid = a.Luid.Value;
@@ -691,13 +699,27 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
                 uni_cur = node.Next;
             }
 
+            let proxy_owner =
+                if oper_up && matches!(adapter_kind(&alias, &description), AdapterKind::Wintun | AdapterKind::Tap) {
+                    // GetAdaptersAddresses owns this NUL-terminated string for the life of buf.
+                    let guid = if a.AdapterName.is_null() {
+                        ""
+                    } else {
+                        std::ffi::CStr::from_ptr(a.AdapterName.cast()).to_str().unwrap_or_default()
+                    };
+                    owners.get_or_insert_with(proxy_owner::ProxyOwners::capture).identify(guid, &unicast_addrs)
+                } else {
+                    None
+                };
             adapters.push(AdapterInfo {
                 index,
                 luid,
                 alias,
-                description,
+                proxy_owner,
                 oper_up,
-                tunnel: matches!(a.IfType, IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL),
+                tunnel: matches!(a.IfType, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL)
+                    || (a.IfType == IF_TYPE_PPP && !ofvpn_core::netguard::is_pppoe_uplink(&description)),
+                description,
                 dns_servers,
                 dns_suffixes,
                 unicast_addrs,

@@ -6112,6 +6112,7 @@ fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
                 luid: 15,
                 alias: "Ethernet 2".into(),
                 description: "PANGP Virtual Ethernet Adapter".into(),
+                proxy_owner: None,
                 tunnel: false,
                 oper_up: true,
                 dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 50, 0, 53))],
@@ -6169,6 +6170,253 @@ fn netguard_preconnect_clash_verge_conflict_refuses_connect() {
     assert_eq!(conflict.message, "Clash Verge 正在接管网络，请先关闭");
 
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn manual_office_wintun_learns_dns_and_endpoint_without_bypassing_split_policy() {
+    use ofvpn_core::split_tunnel::{SplitTunnelSettings, DNS_TAG};
+
+    let d = tmp("office-wintun");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#Office", false, None).unwrap();
+    let mut snap = globalprotect_split_tunnel_snapshot();
+    snap.adapters[1].alias = "Office".into();
+    snap.adapters[1].description = "Wintun Userspace Tunnel".into();
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.lock().settings.traffic.split_tunnel = Some(SplitTunnelSettings {
+        interface: "Office".into(),
+        cidrs: vec!["10.50.0.0/16".into(), "10.51.0.0/16".into()],
+        dns_server: None,
+        dns_suffixes: vec![],
+    });
+    ctl.refresh_netguard();
+    let state = ctl.state();
+    assert!(state.conflict.is_none());
+    let office = &state.corp_vpns[0];
+    assert_eq!(office.subnets, ["10.50.0.0/16"]);
+    assert_eq!(office.endpoint_ips, ["203.0.113.10"]);
+    assert_eq!(office.dns_servers, ["10.50.0.53"]);
+    assert_eq!(office.dns_suffixes, ["corp.example"]);
+    assert_eq!(aiguard::collect_corp_excluded_cidrs(&ctl.lock()), ["10.50.0.0/16", "10.51.0.0/16", "203.0.113.10/32"]);
+
+    let cfg = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    let tun = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+    assert_eq!(tun["route_exclude_address"], json!(["203.0.113.10/32"]));
+    assert!(tun["route_address"].as_array().unwrap().contains(&json!("10.50.0.0/16")));
+    assert!(cfg["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| { s["tag"] == DNS_TAG && s["server"] == "10.50.0.53" && s["bind_interface"] == "Office" }));
+    assert!(cfg["dns"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["server"] == DNS_TAG && r["domain_suffix"] == json!(["corp.example"])));
+    assert!(ofvpn_core::killswitch::audit(&cfg).is_empty());
+
+    {
+        let mut g = ctl.lock();
+        let split = g.settings.traffic.split_tunnel.as_mut().unwrap();
+        split.dns_server = Some("10.51.0.53".into());
+        split.dns_suffixes = vec!["manual.example".into()];
+    }
+    let configured = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    let servers = configured["dns"]["servers"].as_array().unwrap();
+    assert!(servers.iter().any(|s| s["tag"] == DNS_TAG && s["server"] == "10.51.0.53"));
+    assert!(!servers.iter().any(|s| s["server"] == "10.50.0.53"));
+
+    let mut g = ctl.lock();
+    g.settings.traffic.mode = Mode::Proxy;
+    g.corp_vpns.clear();
+    assert!(aiguard::collect_corp_excluded_cidrs(&g).is_empty());
+    drop(g);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn netguard_public_office_routes_and_dns_reach_the_audited_config() {
+    let d = tmp("public-office-routes");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#Office", false, None).unwrap();
+    let mut snap = globalprotect_split_tunnel_snapshot();
+    snap.routes[2].destination = IpAddr::from([203, 0, 114, 0]);
+    snap.routes[2].prefix_len = 24;
+    snap.adapters[1].dns_servers = vec![IpAddr::from([203, 0, 114, 53])];
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.refresh_netguard();
+    let cfg = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    let tun = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+    assert!(tun["route_exclude_address"].as_array().unwrap().contains(&json!("203.0.114.0/24")));
+    assert!(cfg["dns"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["tag"] == "dns-corp-0" && s["server"] == "203.0.114.53"));
+    assert!(ofvpn_core::killswitch::audit(&cfg).is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn netguard_start_rechecks_all_modes_and_publishes_late_conflicts_before_proxy_apply() {
+    use ofvpn_core::netguard::SystemProxyInfo;
+    for mode in [Mode::Proxy, Mode::Tun, Mode::Both] {
+        // Report 1 is preflight, 2 follows pins, 3 follows service setup, 4 precedes proxy apply.
+        for hit in 2..=if mode.system_proxy() { 4 } else { 3 } {
+            let d = tmp(&format!("late-conflict-{mode:?}-{hit}"));
+            let (mut ctl, sink, _) = mk(&d);
+            let svc = Arc::new(RunningSvc::new(&d));
+            ctl.backend = svc.clone();
+            ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+            let epoch = {
+                let mut g = ctl.lock();
+                g.settings.traffic.mode = mode;
+                g.settings.traffic.proxy_port = free_port();
+                g.conn = "connecting".into();
+                g.gen
+            };
+            let calls = AtomicUsize::new(0);
+            let states_before = Arc::new(AtomicUsize::new(0));
+            let before = states_before.clone();
+            let events = sink.clone();
+            ctl.set_netguard_probe(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) + 1 < hit {
+                    return NetworkSnapshot::default();
+                }
+                before.store(events.states.load(Ordering::SeqCst), Ordering::SeqCst);
+                NetworkSnapshot {
+                    system_proxy: Some(SystemProxyInfo { enabled: true, server: "127.0.0.1:7890".into() }),
+                    ..globalprotect_split_tunnel_snapshot()
+                }
+            });
+            let err = ctl.start_core(epoch).unwrap_err();
+            assert!(err.starts_with("conflict: sysproxy:"), "{mode:?}/{hit} {err}");
+            assert!(sink.states.load(Ordering::SeqCst) > states_before.load(Ordering::SeqCst));
+            assert_eq!(ctl.state().conflict.unwrap().detail, "127.0.0.1:7890");
+            assert_eq!(ctl.state().corp_vpns[0].name, "GlobalProtect");
+            assert_eq!(svc.started.lock().unwrap().len(), usize::from(hit == 4));
+            assert!(!svc.status.lock().unwrap().running);
+            assert!(!ctl.sysproxy.pending());
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+#[test]
+fn netguard_start_rebuilds_when_a_split_vpn_joins_or_leaves_during_setup() {
+    for (change, joins) in [(2, true), (2, false), (3, true), (3, false)] {
+        let d = tmp(&format!("late-office-{change}-{joins}"));
+        let (mut ctl, _, svc) = mk(&d);
+        ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+        let epoch = {
+            let mut g = ctl.lock();
+            g.conn = "connecting".into();
+            g.gen
+        };
+        let calls = AtomicUsize::new(0);
+        ctl.set_netguard_probe(move || {
+            if (calls.fetch_add(1, Ordering::SeqCst) + 1 >= change) == joins {
+                globalprotect_split_tunnel_snapshot()
+            } else {
+                NetworkSnapshot::default()
+            }
+        });
+        assert!(ctl.start_core(epoch).unwrap_err().contains("validated, not started"));
+        let starts = svc.started.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        let tun = starts[0]["inbounds"].as_array().unwrap().iter().find(|i| i["type"] == "tun").unwrap();
+        assert_eq!(
+            tun["route_exclude_address"].as_array().is_some_and(|routes| routes.contains(&json!("10.50.0.0/16"))),
+            joins
+        );
+        assert_eq!(starts[0]["dns"]["servers"].as_array().unwrap().iter().any(|s| s["server"] == "10.50.0.53"), joins);
+        assert_eq!(ctl.state().corp_vpns.len(), usize::from(joins));
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn netguard_cancelled_start_does_not_publish_the_late_probe_or_start() {
+    let d = tmp("netguard-cancel-at-gate");
+    let (mut ctl, _, svc) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#NetGuardNode", false, None).unwrap();
+    let epoch = {
+        let mut g = ctl.lock();
+        g.conn = "connecting".into();
+        g.gen
+    };
+    let inner = ctl.inner.clone();
+    let calls = AtomicUsize::new(0);
+    ctl.set_netguard_probe(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+            inner.lock().unwrap().gen += 1;
+            clash_verge_takeover_snapshot()
+        } else {
+            NetworkSnapshot::default()
+        }
+    });
+    assert_eq!(ctl.start_core(epoch).unwrap_err(), "cancelled");
+    assert!(ctl.state().conflict.is_none());
+    assert!(svc.started.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn netguard_scheduler_adopts_the_background_tun_before_the_first_patrol() {
+    let d = tmp("adopt-background-tun");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    ctl.backend = svc.clone();
+    ctl.lock().settings.last_listen = Some(format!("127.0.0.1:{}", free_port()));
+    let mut own = clash_verge_takeover_snapshot();
+    own.adapters[1].alias = "ofVPN".into();
+    own.adapters[1].unicast_addrs = vec![IpAddr::from([172, 19, 0, 1])];
+    let snapshot = own.clone();
+    ctl.set_netguard_probe(move || snapshot.clone());
+    let traffic = ctl.lock().settings.traffic.clone();
+    assert!(ctl.network_report(&traffic).conflict.is_some(), "an alias and address alone do not prove ownership");
+    *svc.status.lock().unwrap() = CoreStatus { wanted: true, running: true, protected: true, ..Default::default() };
+    assert!(ctl.network_report(&traffic).conflict.is_none());
+    let (sent, received) = std::sync::mpsc::channel();
+    let inner = ctl.inner.clone();
+    ctl.set_netguard_probe(move || {
+        let g = inner.lock().unwrap();
+        let _ = sent.send((g.conn.clone(), g.applied.is_some()));
+        own.clone()
+    });
+    ctl.spawn_scheduler();
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), ("on".into(), true));
+    assert!(ctl.state().conflict.is_none());
+    ctl.disconnect();
+}
+
+#[test]
+fn netguard_adoption_leaves_a_replacement_system_proxy_alone() {
+    use crate::sysproxy::{MemoryBackend, ProxyState, SysProxy, PROXY};
+    use ofvpn_core::netguard::SystemProxyInfo;
+
+    let d = tmp("adopt-external-proxy");
+    let (mut ctl, _, _) = mk(&d);
+    let svc = Arc::new(RunningSvc::new(&d));
+    *svc.status.lock().unwrap() = CoreStatus { wanted: true, running: true, ..Default::default() };
+    ctl.backend = svc;
+    {
+        let mut g = ctl.lock();
+        g.settings.traffic.mode = Mode::Proxy;
+        g.settings.last_listen = Some(format!("127.0.0.1:{}", free_port()));
+    }
+    let original = ProxyState { flags: PROXY, server: Some("127.0.0.1:7890".into()), ..Default::default() };
+    let sys = Arc::new(MemoryBackend(Mutex::new(original.clone())));
+    ctl.set_sysproxy(SysProxy::new(Box::new(sys.clone()), d.join("sysproxy-backup.json")));
+    ctl.set_netguard_probe(|| NetworkSnapshot {
+        system_proxy: Some(SystemProxyInfo { enabled: true, server: "127.0.0.1:7890".into() }),
+        ..Default::default()
+    });
+    ctl.adopt_running_core();
+    assert_eq!(sys.read().unwrap(), original);
+    assert!(ctl.check_live_netguard());
+    assert_eq!(sys.read().unwrap(), original);
+    assert_eq!(ctl.state().conn, "off");
 }
 
 #[test]

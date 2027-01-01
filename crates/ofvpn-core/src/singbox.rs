@@ -266,17 +266,38 @@ impl std::fmt::Debug for Generated {
 
 pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     validate_opts(opts)?;
-    let split = opts
+    let mut split = opts
         .split_tunnel
         .as_ref()
         .filter(|_| opts.tun)
         .map(SplitTunnelSettings::normalized)
         .transpose()
         .map_err(Error::Invalid)?;
-    if let Some(split) = &split {
+    if let Some(split) = &mut split {
         split.validate_ipv6(opts.ipv6).map_err(Error::Invalid)?;
         if split.dns_server.is_some() && !opts.dns_hijack {
             return Err(Error::Invalid("使用企业 DNS 时需要启用 DNS 接管".into()));
+        }
+        // Prefer the user-specified resolver. An in-scope interface resolver can
+        // use the same bound transport and validated suffix rules as a manual one.
+        if opts.dns_hijack && split.dns_server.is_none() {
+            if let Some(vpn) = opts
+                .corp_vpns
+                .iter()
+                .find(|v| netguard::is_allowed_split_interface(&v.interface, Some(&split.interface)))
+            {
+                if let Some(discovered) = vpn.dns_servers.iter().find_map(|server| {
+                    SplitTunnelSettings {
+                        dns_server: Some(server.clone()),
+                        dns_suffixes: vpn.dns_suffixes.clone(),
+                        ..split.clone()
+                    }
+                    .normalized()
+                    .ok()
+                }) {
+                    *split = discovered;
+                }
+            }
         }
     }
     let mut warnings = Vec::new();
@@ -614,13 +635,13 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
     } else {
         None
     };
-    let exclude_cidrs = collect_corp_exclude_cidrs(opts);
+    let exclude_cidrs = collect_corp_exclude_cidrs(opts, split.as_ref());
     let direct_exclude_cidrs: Vec<&str> = exclude_cidrs
         .iter()
         .map(String::as_str)
         .filter(|cidr| rules::check_direct_matcher("ip_cidr", cidr).is_none())
         .collect();
-    let (corp_dns_servers, corp_dns_rules) = collect_corp_dns(opts);
+    let (corp_dns_servers, corp_dns_rules) = collect_corp_dns(opts, split.as_ref());
     let primary_outbound = final_out;
     let (ai_guard_route_rules, ai_guard_dns_rules, ai_guard_dns_servers) =
         build_ai_guard_rules(opts.ai_guard.as_ref(), &tags, isp.is_some(), opts.fakeip, &opts.remote_dns, &mut warnings);
@@ -965,7 +986,7 @@ fn real_ip_matcher(domains: &[String]) -> Option<Value> {
 }
 
 /// 收集并归一化企业 VPN 安全排除网段（来自自动检测的子网、网关端点 IP 与手动补充网段）。
-fn collect_corp_exclude_cidrs(opts: &GenOptions) -> Vec<String> {
+fn collect_corp_exclude_cidrs(opts: &GenOptions, split: Option<&SplitTunnelSettings>) -> Vec<String> {
     let mut cidrs = BTreeSet::new();
     let mut push_cidr = |raw: &str| {
         let Some(normalized) = netguard::normalize_cidr(raw) else {
@@ -982,6 +1003,14 @@ fn collect_corp_exclude_cidrs(opts: &GenOptions) -> Vec<String> {
 
     for vpn in &opts.corp_vpns {
         for subnet in &vpn.subnets {
+            // Explicit split traffic must still pass through the TUN and its
+            // ordered rules. Learning the adapter must not grant a WFP bypass.
+            if split.is_some_and(|s| {
+                netguard::is_allowed_split_interface(&vpn.interface, Some(&s.interface))
+                    && rules::Cidr::parse(subnet).is_some_and(|net| s.covers(net))
+            }) {
+                continue;
+            }
             push_cidr(subnet);
         }
         for ep in &vpn.endpoint_ips {
@@ -1016,19 +1045,20 @@ fn normalize_corp_dns_suffix(raw: &str) -> Option<String> {
 }
 
 /// 为检测到的分流企业 VPN 生成内网 UDP DNS 服务器及对应的域名后缀路由规则。
-fn collect_corp_dns(opts: &GenOptions) -> (Vec<Value>, Vec<Value>) {
-    let extra_domains: Vec<String> = opts
-        .corp_vpn_manual
-        .extra_domains
-        .iter()
-        .filter_map(|d| normalize_corp_dns_suffix(d))
-        .collect();
+fn collect_corp_dns(opts: &GenOptions, split: Option<&SplitTunnelSettings>) -> (Vec<Value>, Vec<Value>) {
+    let extra_domains: Vec<String> =
+        opts.corp_vpn_manual.extra_domains.iter().filter_map(|d| normalize_corp_dns_suffix(d)).collect();
 
     let mut servers = Vec::new();
     let mut dns_rules = Vec::new();
     let mut attached_extra = false;
 
     for vpn in &opts.corp_vpns {
+        if split.is_some_and(|s| {
+            s.dns_server.is_some() && netguard::is_allowed_split_interface(&vpn.interface, Some(&s.interface))
+        }) {
+            continue;
+        }
         let Some(dns_ip) = vpn.dns_servers.iter().find_map(|raw| {
             let ip = raw.trim().parse::<IpAddr>().ok()?;
             if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {

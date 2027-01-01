@@ -102,6 +102,12 @@ impl SplitTunnelSettings {
         })
     }
 
+    pub(crate) fn covers(&self, route: Cidr) -> bool {
+        self.cidrs.iter().filter_map(|s| Cidr::parse(s)).any(|scope| {
+            scope.addr.is_ipv4() == route.addr.is_ipv4() && scope.prefix <= route.prefix && scope.contains(route.addr)
+        })
+    }
+
     pub(crate) fn validate_ipv6(&self, ipv6: bool) -> Result<(), String> {
         if !ipv6 && self.cidrs.iter().any(|cidr| cidr.contains(':')) {
             return Err("包含 IPv6 的共存配置需要启用 IPv6".into());

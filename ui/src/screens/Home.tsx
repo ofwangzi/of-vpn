@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Counter from '../components/rb/Counter/Counter';
 import { AUTO_ID, userMsg } from '../copy';
+import { trBackendText } from '../i18n';
 import { api, type IpInfo } from '../backend';
 import { WorldMap } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
@@ -416,9 +417,10 @@ export default function Home() {
         </button>
         {quick.map(n => {
           const tail = lineTail(n.city, n.name);
+          const title = n.skipped ? (n.skipReason ? trBackendText(n.skipReason, locale) : tr('nodes.skipped')) : n.name;
           const source = dupCities.has(n.city) || n.id === selectedId ? n.source : undefined;
           return (
-            <button key={n.id} type="button" disabled={n.skipped} title={n.skipped ? n.skipReason ?? tr('home.unavailable') : n.name}
+            <button key={n.id} type="button" disabled={n.skipped} title={title}
               onClick={() => setNodeId(n.id)}
               className={`list-row w-full min-w-0 shrink-0 gap-[var(--sp-1)] overflow-hidden text-left ${n.id === selectedId ? 'bg-[var(--sel)]' : ''} ${n.skipped ? 'cursor-not-allowed' : ''}`}>
               <span className="max-w-[40%] shrink-0 truncate text-[length:var(--fs-callout)] font-semibold" data-testid="node-location">{n.city}</span>
@@ -426,13 +428,13 @@ export default function Home() {
                 {tail && <span className="min-w-0 truncate text-[length:var(--fs-footnote)] text-[var(--muted)]" data-testid="node-original-name">{tail}</span>}
                 {source?.name && (
                   <span className="tag max-w-[min(80%,132px)] shrink-0" title={source.name}>
-                    <span className="truncate">{quickSourceLabel(source.name, source.url, tr(source.own ? 'subs.kindSelf' : 'subs.kindThird'))}</span>
+                    <span className="min-w-0 truncate">{quickSourceLabel(source.name, source.url, tr(source.own ? 'subs.kindSelf' : 'subs.kindThird'))}</span>
                   </span>
                 )}
               </span>
               {n.id === node.id && live && <span className="shrink-0 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.inUse')}</span>}
               <span className="ml-auto shrink-0">
-                {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('home.unavailable')}</span></span>
+                {n.skipped ? <span className="ms-pill pill-mute"><span data-cap-label>{tr('nodes.skipped')}</span></span>
                   : <MsPill ms={conn === 'down' ? null : n.ms} dim={conn === 'down'} tier={tierOf(n.ms)} />}
               </span>
             </button>

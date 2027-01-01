@@ -632,7 +632,7 @@ export default function Nodes() {
               {popCopies.map((c, ci) => {
                 const delta = c.ms !== null && popBase.ms !== null ? popBase.ms - c.ms : null;
                 const picked = selectedId === c.id;
-                const copyTesting = pendingIds.has(c.id) || (test === 'running' && !testedIds.has(c.id));
+                const copyTesting = !c.skipped && (pendingIds.has(c.id) || (test === 'running' && !testedIds.has(c.id)));
                 const canCopyTest = !c.skipped && connected && !busy;
                 return (
                   <div
