@@ -247,11 +247,13 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
         "tuic" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("tuic uuid (v5 only)".into()))?;
             validate_uuid(&uuid, &ty)?;
+            let (congestion_control, udp_relay_mode) =
+                crate::links::tuic_modes(s(p, "congestion-controller"), s(p, "udp-relay-mode"))?;
             NodeKind::Tuic {
                 uuid,
                 password: s(p, "password").ok_or_else(|| Error::Parse("tuic password".into()))?,
-                congestion_control: s(p, "congestion-controller"),
-                udp_relay_mode: s(p, "udp-relay-mode"),
+                congestion_control,
+                udp_relay_mode,
                 tls: tls(p, "sni"),
             }
         }
@@ -912,6 +914,24 @@ rules:
         let j = r#"{"proxies": [{"name": "A", "type": "trojan", "server": "a.example.com", "port": 443, "password": "p"}], "rules": ["MATCH,PROXY"]}"#;
         assert!(looks_like_clash(j));
         assert_eq!(parse(j).unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn tuic_clash_drops_unsupported_modes_and_normalizes_valid_ones() {
+        let proxy = crate::test_fixtures::fx(
+            "type: tuic, server: 192.0.2.1, port: 443, uuid: [[fake:uuid]], password: example-password",
+        );
+        let report = parse(&format!(
+            "proxies:\n  - {{{proxy}, congestion-controller: unknown}}\n  - {{{proxy}, udp-relay-mode: unknown}}\n  - {{{proxy}, congestion-controller: NEW_RENO, udp-relay-mode: Native}}"
+        ))
+        .unwrap();
+        assert_eq!(report.skipped, ["TUIC", "TUIC"]);
+        assert_eq!(report.nodes.len(), 1);
+        let NodeKind::Tuic { congestion_control, udp_relay_mode, .. } = &report.nodes[0].kind else {
+            panic!("expected TUIC");
+        };
+        assert_eq!(congestion_control.as_deref(), Some("new_reno"));
+        assert_eq!(udp_relay_mode.as_deref(), Some("native"));
     }
 
     #[test]

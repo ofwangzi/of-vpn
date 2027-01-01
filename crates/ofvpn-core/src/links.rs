@@ -90,6 +90,23 @@ pub fn parse_trojan(link: &str) -> Result<Node> {
     Ok(node(c.name, c.server, c.port, kind))
 }
 
+// Match manual node validation. An unknown congestion controller makes sing-box
+// reject the entire configuration, including otherwise usable nodes.
+pub(crate) fn tuic_modes(
+    congestion: Option<String>,
+    relay: Option<String>,
+) -> Result<(Option<String>, Option<String>)> {
+    let congestion = congestion.map(|s| s.to_ascii_lowercase());
+    let relay = relay.map(|s| s.to_ascii_lowercase());
+    if congestion.as_deref().is_some_and(|c| !matches!(c, "cubic" | "new_reno" | "bbr")) {
+        return Err(Error::Unsupported("tuic congestion control".into()));
+    }
+    if relay.as_deref().is_some_and(|m| !matches!(m, "native" | "quic")) {
+        return Err(Error::Unsupported("tuic UDP relay mode".into()));
+    }
+    Ok((congestion, relay))
+}
+
 pub fn parse_tuic(link: &str) -> Result<Node> {
     let c = common(link)?;
     let password = c
@@ -98,13 +115,9 @@ pub fn parse_tuic(link: &str) -> Result<Node> {
         .filter(|p| !p.trim().is_empty())
         .ok_or_else(|| Error::Parse("tuic requires uuid:password".into()))?;
     validate_uuid(&c.user, "tuic")?;
-    let kind = NodeKind::Tuic {
-        uuid: c.user,
-        password,
-        congestion_control: non_empty(&c.q, "congestion_control"),
-        udp_relay_mode: non_empty(&c.q, "udp_relay_mode"),
-        tls: q_tls(&c.q),
-    };
+    let (congestion_control, udp_relay_mode) =
+        tuic_modes(non_empty(&c.q, "congestion_control"), non_empty(&c.q, "udp_relay_mode"))?;
+    let kind = NodeKind::Tuic { uuid: c.user, password, congestion_control, udp_relay_mode, tls: q_tls(&c.q) };
     Ok(node(c.name, c.server, c.port, kind))
 }
 
@@ -441,6 +454,22 @@ mod tests {
         // a URL-safe payload with padding stripped must still decode
         let b64u = URL_SAFE_NO_PAD.encode(j.to_string());
         assert_eq!(parse_link(&format!("vmess://{b64u}#U")).unwrap().name, "U");
+    }
+
+    #[test]
+    fn tuic_subscription_drops_unsupported_modes_and_normalizes_valid_ones() {
+        let link = format!("tuic://{}:example-password@192.0.2.1:443", U());
+        let body = format!(
+            "{link}?congestion_control=unknown\n{link}?udp_relay_mode=unknown\n{link}?congestion_control=BBR&udp_relay_mode=Quic"
+        );
+        let report = crate::subscription::parse_subscription(&body).unwrap();
+        assert_eq!(report.skipped, ["TUIC", "TUIC"]);
+        assert_eq!(report.nodes.len(), 1);
+        let NodeKind::Tuic { congestion_control, udp_relay_mode, .. } = &report.nodes[0].kind else {
+            panic!("expected TUIC");
+        };
+        assert_eq!(congestion_control.as_deref(), Some("bbr"));
+        assert_eq!(udp_relay_mode.as_deref(), Some("quic"));
     }
 
     #[test]
