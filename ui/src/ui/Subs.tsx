@@ -242,7 +242,8 @@ export function SourceCard({ s }: { s: Source }) {
             </div>
           </div>
 
-          <SourceCredentialRow s={s} />
+          {/* Drop revealed text and pending reads across edits, even for identical URL masks. */}
+          <SourceCredentialRow key={editing ? 'editing' : s.url} s={s} />
 
           {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
           <div className="flex flex-col gap-3 border-t border-[var(--line)] pt-3">

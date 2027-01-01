@@ -151,6 +151,48 @@ function rejectedPreview(errorCode: string): Preview {
   };
 }
 
+async function replaceSource() {
+  const { api } = backend();
+  const { setSource } = api;
+  let current = 'https://example.com/first';
+  api.revealSource = async () => current;
+  api.setSource = async (id, patch) => {
+    await setSource(id, patch);
+    if (typeof patch.url === 'string') current = patch.url;
+  };
+  app().openNodes('sources');
+  const card = () => el('[data-testid="source-card"][data-source-id="own"]')!;
+  await until(card, 'self-hosted source');
+  card().querySelector<HTMLButtonElement>('[data-testid="source-toggle"]')!.click();
+  const button = (label: string) => [...card().querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  const revealed = () => card().querySelector('[data-copy]')?.getAttribute('data-copy');
+  const replace = async (next: string) => {
+    button('Edit')!.click();
+    await until(() => el('[role="dialog"] input'), 'edit source dialog');
+    setInputValue(el<HTMLInputElement>('[role="dialog"] input')!, next);
+    await until(() => !dialogButtons().submit.disabled, 'valid replacement');
+    dialogButtons().submit.click();
+    await until(() => current === next && !el('[role="dialog"]'), 'replacement saved');
+  };
+  await until(() => button('Show'), 'reveal button');
+  await render(() => button('Show')!.click());
+  check(revealed() === current, 'the original URL can be revealed');
+  await replace('https://example.com/second');
+  check(!revealed() && button('Show'), 'a saved replacement masks the old URL and removes its copy target');
+  if (button('Hide')) await render(() => button('Hide')!.click());
+  await render(() => button('Show')!.click());
+  check(revealed() === current, 'a new reveal reads the saved replacement');
+  await render(() => button('Hide')!.click());
+
+  const pending = Promise.withResolvers<string>();
+  api.revealSource = () => pending.promise;
+  const previous = current;
+  await render(() => button('Show')!.click());
+  await replace('https://example.com/third');
+  await render(() => pending.resolve(previous));
+  check(!revealed() && button('Show'), 'a reveal started before saving cannot republish the old URL');
+}
+
 async function edits() {
   const { api } = backend();
   const { previewImport, importSource } = api;
@@ -526,6 +568,7 @@ async function run() {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
     if (flow === 'files') await files();
     else if (flow === 'edits') await edits();
+    else if (flow === 'replace') await replaceSource();
     else if (flow === 'confirm') await confirmProxyOnly();
     else throw new Error('Unknown browser flow');
   }
