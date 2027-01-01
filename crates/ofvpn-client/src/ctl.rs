@@ -2182,15 +2182,11 @@ impl Ctl {
         let mut preview = build_preview(Some(fmt), &r, is_url);
         let imported_rules = if migrate_rules { std::mem::take(&mut r.rules) } else { Vec::new() };
         let imported_geosite = if migrate_rules { std::mem::take(&mut r.geosite_categories) } else { Vec::new() };
+        let mut changes = Vec::new();
         if is_url {
-            self.secrets.small.set(&key_url(&id), &Secret::new(t.clone())).map_err(|e| ue(&e.to_string()))?;
+            changes.push(self.stage_source_change(false, key_url(&id), Some(Secret::new(t.clone())))?);
         }
-        if let Err(e) = self.secrets.big.set(&key_body(&id), &Secret::new(body)) {
-            if is_url {
-                let _ = self.secrets.small.delete(&key_url(&id));
-            }
-            return Err(ue(&e.to_string()));
-        }
+        changes.push(self.stage_source_change(true, key_body(&id), Some(Secret::new(body)))?);
         let default_name = if own {
             url::Url::parse(&t).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "我的 VPS".into())
         } else if is_url {
@@ -2220,8 +2216,7 @@ impl Ctl {
             last_error: None,
         };
         let sub_name = meta.name.clone();
-        {
-            let mut g = self.lock();
+        self.commit_source_changes(&[&id], &changes, |g| {
             g.settings.upsert_source(meta);
             let full_names = g.install_subscription(&id, r);
             if migrate_rules && (!imported_rules.is_empty() || !imported_geosite.is_empty()) {
@@ -2352,8 +2347,7 @@ impl Ctl {
             if is_url {
                 g.masked.insert(id.clone(), mask_url(&t));
             }
-        }
-        self.save_settings();
+        })?;
         self.repin();
         self.after_sources_changed();
         Ok(preview)
@@ -2446,9 +2440,7 @@ impl Ctl {
         if r.nodes.is_empty() {
             return Err(code("REFRESH_KEPT_OLD", "refresh produced no lines"));
         }
-        let key = key_body(id);
-        let before = self.secrets.big.get(&key).map_err(|_| code("SECRET_STORE", "refresh cache read failed"))?;
-        let change = SecretChange { key, big: true, before, after: Some(Secret::new(f.body)) };
+        let change = self.stage_source_change(true, key_body(id), Some(Secret::new(f.body)))?;
         m.format = fmt_key(fmt).into();
         m.node_count = r.nodes.len();
         m.skipped = r.skipped.len();
@@ -2464,14 +2456,27 @@ impl Ctl {
             return Err(code("CANNOT_CHANGE", "手动节点请在线路列表中删除"));
         }
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = self.secrets.small.delete(&key_url(id));
-        let _ = self.secrets.big.delete(&key_body(id));
-        {
-            let mut g = self.lock();
-            g.forget_subscription(id);
-            g.prune_favorites();
+        self.remove_sources(&[id])
+    }
+
+    // The caller holds data_ops. Read every affected entry before the first
+    // delete so clearing several self-hosted sources is a single transaction.
+    fn remove_sources(&self, ids: &[&str]) -> Result<(), UserError> {
+        let mut changes = Vec::new();
+        for id in ids {
+            for (big, key) in [(false, key_url(id)), (true, key_body(id))] {
+                let change = self.stage_source_change(big, key, None)?;
+                if change.before.is_some() {
+                    changes.push(change);
+                }
+            }
         }
-        self.save_settings();
+        self.commit_source_changes(ids, &changes, |g| {
+            for id in ids {
+                g.forget_subscription(id);
+            }
+            g.prune_favorites();
+        })?;
         self.after_sources_changed();
         Ok(())
     }
@@ -2754,6 +2759,12 @@ impl Ctl {
         Ok(())
     }
 
+    fn stage_source_change(&self, big: bool, key: String, after: Option<Secret>) -> Result<SecretChange, UserError> {
+        let store = if big { &self.secrets.big } else { &self.secrets.small };
+        let before = store.get(&key).map_err(|_| code("SECRET_STORE", "source storage read failed"))?;
+        Ok(SecretChange { big, key, before, after })
+    }
+
     fn commit_source_edit(
         &self,
         id: &str,
@@ -2762,10 +2773,30 @@ impl Ctl {
         changes: &[SecretChange],
         new_url: Option<&str>,
     ) -> Result<(), UserError> {
+        let replaced = [id];
+        self.commit_source_changes(if report.is_some() { &replaced } else { &[] }, changes, |g| {
+            g.settings.upsert_source(m);
+            if let Some(r) = report {
+                g.install_subscription(id, r);
+            }
+            if let Some(url) = new_url {
+                g.masked.insert(id.to_owned(), mask_url(trim_import_input(url)));
+            }
+        })
+    }
+
+    // Hold inner through the settings commit. Move only the node lists being
+    // replaced or removed so rollback does not need to clone their contents.
+    fn commit_source_changes(
+        &self,
+        replaced: &[&str],
+        changes: &[SecretChange],
+        apply: impl FnOnce(&mut Inner),
+    ) -> Result<(), UserError> {
         let rollback = |written: &[SecretChange]| {
             // A store can fail after changing its value. Include the failing write in the rollback.
             let failed = written.iter().rev().filter(|c| self.write_secret_change(c, true).is_err()).count();
-            code("SECRET_STORE", format!("source edit failed; rollback failures: {failed}"))
+            code("SECRET_STORE", format!("source update failed; rollback failures: {failed}"))
         };
         let mut g = self.lock();
         for (i, change) in changes.iter().enumerate() {
@@ -2774,26 +2805,23 @@ impl Ctl {
             }
         }
         let previous = g.settings.clone();
-        g.settings.upsert_source(m);
-        let old_content = report.map(|r| {
-            let old = (g.parsed.remove(id), g.group_current.clone(), g.group_available.clone());
-            g.install_subscription(id, r);
-            old
+        let old_content = (!replaced.is_empty()).then(|| {
+            let nodes: Vec<_> = replaced.iter().filter_map(|id| g.parsed.remove_entry(*id)).collect();
+            (nodes, g.masked.clone(), g.group_current.clone(), g.group_available.clone())
         });
+        apply(&mut g);
         if g.settings.save(&self.paths.config_dir.join("settings.json")).is_err() {
             g.settings = previous;
-            if let Some((nodes, current, available)) = old_content {
-                g.parsed.remove(id);
-                if let Some(nodes) = nodes {
-                    g.parsed.insert(id.to_owned(), nodes);
+            if let Some((nodes, masked, current, available)) = old_content {
+                for id in replaced {
+                    g.parsed.remove(*id);
                 }
+                g.parsed.extend(nodes);
+                g.masked = masked;
                 g.group_current = current;
                 g.group_available = available;
             }
             return Err(rollback(changes));
-        }
-        if let Some(url) = new_url {
-            g.masked.insert(id.to_owned(), mask_url(trim_import_input(url)));
         }
         Ok(())
     }
@@ -2837,16 +2865,10 @@ impl Ctl {
         if r.nodes.is_empty() {
             return Err(code("NO_USABLE_LINES", format!("edit skipped {}", r.skipped.len())));
         }
-        let mut stage = |big, key: String, value| -> Result<(), UserError> {
-            let store = if big { &self.secrets.big } else { &self.secrets.small };
-            let before = store.get(&key).map_err(|_| code("SECRET_STORE", "source edit read failed"))?;
-            changes.push(SecretChange { big, key, before, after: Some(Secret::new(value)) });
-            Ok(())
-        };
         if is_url {
-            stage(false, key_url(id), t.to_owned())?;
+            changes.push(self.stage_source_change(false, key_url(id), Some(Secret::new(t.to_owned())))?);
         }
-        stage(true, key_body(id), body)?;
+        changes.push(self.stage_source_change(true, key_body(id), Some(Secret::new(body)))?);
         m.format = fmt_key(fmt).into();
         m.updated_at = Some(now_s());
         m.node_count = r.nodes.len();
@@ -3437,20 +3459,7 @@ impl Ctl {
         if ids.is_empty() {
             return Ok(());
         }
-        for id in &ids {
-            let _ = self.secrets.small.delete(&key_url(id));
-            let _ = self.secrets.big.delete(&key_body(id));
-        }
-        {
-            let mut g = self.lock();
-            for id in &ids {
-                g.forget_subscription(id);
-            }
-            g.prune_favorites();
-        }
-        self.save_settings();
-        self.after_sources_changed();
-        Ok(())
+        self.remove_sources(&ids.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// 重置配置: settings back to defaults, keeping sources, saved profiles and secrets.

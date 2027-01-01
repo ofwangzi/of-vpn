@@ -3077,6 +3077,99 @@ fn a_machine_without_ipv6_gets_an_ipv4_only_config() {
 }
 
 #[test]
+fn failed_subscription_import_keeps_no_partial_source_or_routing() {
+    for failure in ["settings", "url", "body"] {
+        let dir = tmp("subscription-import");
+        let (mut ctl, _, _) = mk(&dir);
+        let (small, big) = (FaultStore::default(), FaultStore::default());
+        ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(big.clone()) });
+        ctl.set_sub_fetcher(Arc::new(|_, _| {
+            Ok(subscription::Fetched { body: clash_groups::CLASH.into(), userinfo: None })
+        }));
+        let before = ctl.lock().settings.clone();
+        let file = dir.join("cfg/settings.json");
+        match failure {
+            "settings" => {
+                ctl.save_settings();
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            "url" => small.0.lock().unwrap().fail_write = 1,
+            "body" => big.0.lock().unwrap().fail_write = 1,
+            _ => unreachable!(),
+        }
+        let result = ctl.import_with_options("https://example.com/list", false, None, true);
+        assert_eq!(result.unwrap_err().code, "SECRET_STORE", "{failure}");
+        assert!(ctl.lock().settings == before);
+        assert!(ctl.lock().parsed.is_empty());
+        assert!(ctl.lock().masked.is_empty());
+        assert!(small.0.lock().unwrap().values.is_empty());
+        assert!(big.0.lock().unwrap().values.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn failed_subscription_removals_keep_data_and_routing() {
+    for failure in ["read", "delete", "batch", "settings"] {
+        let dir = tmp("subscription-removal");
+        let (mut ctl, _, _) = mk(&dir);
+        let (small, big) = (FaultStore::default(), FaultStore::default());
+        ctl.secrets = Arc::new(Secrets { small: Box::new(small.clone()), big: Box::new(big.clone()) });
+        let ids = ["first", "second"];
+        for id in ids {
+            small.set(&key_url(id), &Secret::new("https://example.com/list")).unwrap();
+            big.set(&key_body(id), &Secret::new(clash_groups::CLASH)).unwrap();
+            let mut g = ctl.lock();
+            g.settings.upsert_source(SourceMeta {
+                id: id.into(),
+                kind: "self".into(),
+                origin: "url".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            g.masked.insert(id.into(), "hidden".into());
+            g.install_subscription(id, subscription::parse_any(clash_groups::CLASH).unwrap().1);
+        }
+        let first = ctl.lock().parsed[ids[0]][0].name.clone();
+        ctl.lock().settings.favorite_nodes.push(first);
+        ctl.save_profile("Home", None).unwrap();
+        let before = ctl.lock().settings.clone();
+        let file = dir.join("cfg/settings.json");
+        match failure {
+            "read" => small.0.lock().unwrap().fail_read = 1,
+            "delete" => big.0.lock().unwrap().fail_write = 3,
+            "batch" => big.0.lock().unwrap().fail_write = 4,
+            "settings" => {
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let result = if failure == "batch" { ctl.clear_subscription() } else { ctl.remove_source(ids[0]) };
+        assert_eq!(result.unwrap_err().code, "SECRET_STORE", "{failure}");
+        assert!(ctl.lock().settings == before, "settings changed on {failure} failure");
+        for id in ids {
+            assert!(small.get(&key_url(id)).unwrap().unwrap().expose() == "https://example.com/list");
+            assert!(big.get(&key_body(id)).unwrap().unwrap().expose() == clash_groups::CLASH);
+            assert_eq!(ctl.lock().parsed[id].len(), 3);
+            assert_eq!(ctl.lock().masked[id], "hidden");
+        }
+
+        if failure == "settings" {
+            std::fs::remove_dir(file).unwrap();
+        }
+        ctl.clear_subscription().unwrap();
+        assert!(ctl.lock().settings.sources.is_empty());
+        for id in ids {
+            assert!(small.get(&key_url(id)).unwrap().is_none());
+            assert!(big.get(&key_body(id)).unwrap().is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn self_hosted_source_edits_preserve_own_identity_and_clear_all() {
     let d = tmp("multi-own-edit");
     let (ctl, _, _) = mk(&d);
@@ -3602,7 +3695,8 @@ fn subscription_refresh_rolls_back_body_and_nodes_on_storage_failure() {
         ctl.secrets = Arc::new(Secrets { small: Box::new(FaultStore::default()), big: Box::new(big.clone()) });
         ctl.set_sub_fetcher(Arc::new(|_, _| {
             Ok(subscription::Fetched {
-                body: "proxies:\n  - {name: New, type: trojan, server: example.com, port: 443, password: placeholder}".into(),
+                body: "proxies:\n  - {name: New, type: trojan, server: example.com, port: 443, password: placeholder}"
+                    .into(),
                 userinfo: None,
             })
         }));
