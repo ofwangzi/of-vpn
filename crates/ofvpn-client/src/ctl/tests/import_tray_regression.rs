@@ -6,7 +6,9 @@ use super::*;
 use base64::Engine as _;
 use ofvpn_core::rules::{self, Routing, RuleAction, RuleKind};
 use ofvpn_service::supervisor::validate_config;
-use tray_menu::{Action, TraySnapshot};
+use tray_menu::{
+    Action, TraySnapshot, ID_MODE_BOTH, ID_MODE_PROXY, ID_MODE_TUN, ID_ROUTE_CN, ID_ROUTE_GLOBAL, ID_TOGGLE,
+};
 
 const LOCAL_CLASH_YAML: &str = concat!(
     "\u{feff}proxies:\r\n",
@@ -364,4 +366,236 @@ fn tray_queued_switches_are_ignored_while_connecting() {
     assert_eq!((after.mode, after.cn_direct, would_prompt), (ready.mode, ready.cn_direct, false));
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tray_quick_switches_connect_takeover_routing_and_restart_persistence() {
+    let dir = tmp("reg-tray-switches");
+    ensure_rule_files(&dir);
+    let mut ctl = local_client(&dir);
+    let svc = Arc::new(RunningSvc::new(&dir));
+    ctl.backend = svc.clone();
+
+    // 1. Fresh state with no usable nodes: connect disabled, default TUN + cnDirect.
+    let snap0 = TraySnapshot::from_state(&ctl.state());
+    let m0 = tray_menu::model(&snap0, "zh-CN");
+    assert_eq!((m0.toggle.label, m0.toggle.enabled), ("连接", false));
+    assert_eq!(m0.modes.map(|i| i.checked), [Some(true), Some(false), Some(false)]);
+    assert_eq!(m0.routes.map(|i| i.checked), [Some(true), Some(false)]);
+    assert_eq!(tray_menu::action_for(m0.toggle.id, &snap0.conn), Some(Action::Connect));
+    // A stale Connect action with no usable lines returns to off without starting the core.
+    ctl.connect();
+    wait_for("no-usable-lines connect settles back to off", || ctl.state().conn == "off");
+
+    assert!(svc.started.lock().unwrap().is_empty());
+
+    // 2. Import local Clash YAML with groups + rules, then connect / disconnect via tray toggle.
+    ctl.import_with_locale_and_options(LOCAL_CLASH_YAML, false, Some("tray-sub".into()), true, Some("zh-CN"), true)
+        .unwrap();
+    let snap_ready = TraySnapshot::from_state(&ctl.state());
+    assert!(tray_menu::model(&snap_ready, "zh-CN").toggle.enabled);
+
+    let connect_act = tray_menu::action_for(ID_TOGGLE, &snap_ready.conn).unwrap();
+    assert_eq!(connect_act, Action::Connect);
+    ctl.connect();
+    wait_for("tray connect reaches on", || ctl.state().conn == "on");
+
+    let snap_on = TraySnapshot::from_state(&ctl.state());
+    let m_on = tray_menu::model(&snap_on, "zh-CN");
+    assert_eq!((m_on.toggle.label, m_on.toggle.enabled), ("断开", true));
+    assert_eq!(tray_menu::model(&snap_on, "en").toggle.label, "Disconnect");
+
+    // Repeated connect while already on is safe and idempotent.
+    let starts_before = svc.started.lock().unwrap().len();
+    ctl.connect();
+    assert_eq!(ctl.state().conn, "on");
+    assert_eq!(svc.started.lock().unwrap().len(), starts_before);
+
+    // 3. Takeover mode quick switch while connected: TUN -> Both, preserving custom traffic fields.
+    ctl.set_settings(&json!({
+        "traffic": { "proxyPort": 18765, "ipv6": false, "preserveConnections": true }
+    }))
+    .unwrap();
+    wait_for("custom traffic reapply finished", || !ctl.lock().reapply_worker);
+
+    let Some(Action::SetMode(mode)) = tray_menu::action_for(ID_MODE_BOTH, &ctl.state().conn) else {
+        panic!("Both must switch modes directly");
+    };
+    assert_eq!(mode, "both");
+    ctl.set_traffic_mode(mode).unwrap();
+    wait_for("tray both mode reapply finished", || {
+        !ctl.lock().reapply_worker && ctl.state().applied_mode.as_deref() == Some("both")
+    });
+
+    let st_both = ctl.state();
+    assert_eq!(st_both.settings["traffic"]["mode"], json!("both"));
+    assert_eq!(st_both.settings["traffic"]["proxyPort"], json!(18765));
+    assert_eq!(st_both.settings["traffic"]["ipv6"], json!(false));
+    assert_eq!(st_both.settings["traffic"]["preserveConnections"], json!(true));
+    let m_both = tray_menu::model(&TraySnapshot::from_state(&st_both), "zh-CN");
+    assert_eq!(m_both.modes.map(|i| i.checked), [Some(false), Some(false), Some(true)]);
+
+    // Repeated click on already-active Both is a no-op (no extra reload).
+    let starts_after_both = svc.started.lock().unwrap().len();
+    ctl.set_traffic_mode("both").unwrap();
+    assert!(!ctl.lock().reapply_worker);
+    assert_eq!(svc.started.lock().unwrap().len(), starts_after_both);
+
+    // With allowLan enabled, TUN is disabled in tray model and blocked as a no-op.
+    ctl.set_settings(&json!({ "traffic": { "allowLan": true } })).unwrap();
+    wait_for("allowLan reapply finished", || !ctl.lock().reapply_worker);
+    let snap_lan = TraySnapshot::from_state(&ctl.state());
+    let m_lan = tray_menu::model(&snap_lan, "zh-CN");
+    assert!(!m_lan.modes[0].enabled, "TUN must be disabled when allowLan is on");
+    assert!(m_lan.modes[1].enabled && m_lan.modes[2].enabled);
+    ctl.set_traffic_mode("tun").unwrap();
+    assert_eq!(ctl.state().settings["traffic"]["mode"], json!("both"));
+
+    // 4. Routing quick switches (Global <-> China Direct) preserve rules, groups, and ruleSets.
+    let routing_before = validated_routing(&ctl);
+    assert!(!routing_before.rules.is_empty());
+    assert!(!routing_before.groups.is_empty());
+    assert!(!routing_before.rule_sets.is_empty());
+    // LOCAL_CLASH_YAML had GEOSITE,cn,PROXY so cn_direct started false; switch to CN Direct then back to Global.
+    assert!(!routing_before.cn_direct);
+
+    let Some(Action::SetCnDirect(on)) = tray_menu::action_for(ID_ROUTE_CN, &ctl.state().conn) else {
+        panic!("expected routing switch");
+    };
+    ctl.set_cn_direct(on).unwrap();
+    wait_for("tray cnDirect=true reapply", || !ctl.lock().reapply_worker);
+    let r_cn = validated_routing(&ctl);
+    assert!(r_cn.cn_direct);
+    assert_eq!(r_cn.rules, routing_before.rules);
+    assert_eq!(r_cn.groups, routing_before.groups);
+    assert_eq!(r_cn.rule_sets, routing_before.rule_sets);
+    assert_eq!(
+        tray_menu::model(&TraySnapshot::from_state(&ctl.state()), "zh-CN").routes.map(|i| i.checked),
+        [Some(true), Some(false)]
+    );
+
+    // Repeated click on CN Direct is a no-op.
+    let starts_after_cn = svc.started.lock().unwrap().len();
+    ctl.set_cn_direct(true).unwrap();
+    assert!(!ctl.lock().reapply_worker);
+    assert_eq!(svc.started.lock().unwrap().len(), starts_after_cn);
+
+    // Switch back to Global Mode.
+    let Some(Action::SetCnDirect(on)) = tray_menu::action_for(ID_ROUTE_GLOBAL, &ctl.state().conn) else {
+        panic!("expected routing switch");
+    };
+    ctl.set_cn_direct(on).unwrap();
+    wait_for("tray cnDirect=false reapply", || !ctl.lock().reapply_worker);
+    let r_global = validated_routing(&ctl);
+    assert!(!r_global.cn_direct);
+    assert_eq!(r_global.rules, routing_before.rules);
+    assert_eq!(r_global.groups, routing_before.groups);
+    assert_eq!(r_global.rule_sets, routing_before.rule_sets);
+
+    // 5. Disconnect via tray toggle (including from `down` state).
+    ctl.lock().conn = "down".into();
+    let m_down = tray_menu::model(&TraySnapshot::from_state(&ctl.state()), "zh-CN");
+    assert_eq!((m_down.toggle.label, m_down.toggle.enabled), ("断开", true));
+    let disc_act = tray_menu::action_for(ID_TOGGLE, "down").unwrap();
+    assert_eq!(disc_act, Action::Disconnect);
+    ctl.disconnect();
+    assert_eq!(ctl.state().conn, "off");
+
+    ctl.set_settings(&json!({ "language": "en" })).unwrap();
+
+    // 6. Persistence across restart: mode=both, allowLan=true, proxyPort=18765, cnDirect=false,
+    // language=en, rules/groups/ruleSets all survive restart.
+    let restarted = local_client(&dir);
+    let st_re = restarted.state();
+    assert_eq!(st_re.settings["traffic"]["mode"], json!("both"));
+    assert_eq!(st_re.settings["traffic"]["allowLan"], json!(true));
+    assert_eq!(st_re.settings["traffic"]["proxyPort"], json!(18765));
+    assert_eq!(st_re.settings["language"], json!("en"));
+    assert_eq!(validated_routing(&restarted), r_global);
+    let m_re = tray_menu::model(&TraySnapshot::from_state(&st_re), "en");
+    assert_eq!(
+        m_re.modes.map(|i| (i.label, i.checked)),
+        [("TUN", Some(false)), ("Proxy Only", Some(false)), ("Both", Some(true)),]
+    );
+    assert_eq!(
+        m_re.routes.map(|i| (i.label, i.checked)),
+        [("Bypass China Mainland", Some(false)), ("Global Mode", Some(true)),]
+    );
+
+    // Turn allowLan off and switch back to TUN via tray; verify persistence across restart.
+    restarted.set_settings(&json!({ "traffic": { "allowLan": false } })).unwrap();
+    let Some(Action::SetMode(mode)) = tray_menu::action_for(ID_MODE_TUN, &st_re.conn) else {
+        panic!("TUN must switch modes directly");
+    };
+    assert_eq!(mode, "tun");
+    restarted.set_traffic_mode(mode).unwrap();
+    let restarted2 = local_client(&dir);
+    assert_eq!(restarted2.state().settings["traffic"]["mode"], json!("tun"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tray_proxy_only_confirmation_gate_cancel_confirm_repeated_and_restart() {
+    let dir = tmp("reg-tray-proxy-confirm");
+    ensure_rule_files(&dir);
+    let mut ctl = local_client(&dir);
+    ctl.backend = Arc::new(RunningSvc::new(&dir));
+    ctl.import_with_locale_and_options(LOCAL_CLASH_YAML, false, Some("demo".into()), false, None, true).unwrap();
+
+    // Configure Both + allowLan + custom proxyPort so we verify confirmation preserves sibling fields.
+    ctl.set_settings(&json!({
+        "traffic": { "mode": "both", "allowLan": true, "proxyPort": 19123 }
+    }))
+    .unwrap();
+
+    // 1. Clicking 仅系统代理 in tray ALWAYS returns ConfirmProxyOnly and NEVER switches directly.
+    let snap_before = TraySnapshot::from_state(&ctl.state());
+    assert_eq!(tray_menu::action_for(ID_MODE_PROXY, &snap_before.conn), Some(Action::ConfirmProxyOnly));
+    assert!(tray_menu::proxy_only_needs_confirm(&snap_before));
+    // No tray mode entry can produce the direct switch that would bypass the warning.
+    for item in tray_menu::model(&snap_before, "en").modes {
+        assert_ne!(tray_menu::action_for(item.id, &snap_before.conn), Some(Action::SetMode("proxy")));
+    }
+    assert_eq!(ctl.state().settings["traffic"]["mode"], json!("both"), "tray must never bypass confirmation");
+
+    // 2. User cancels the confirmation dialog: mode remains "both" before and after restart.
+    let restarted_cancel = local_client(&dir);
+    assert_eq!(restarted_cancel.state().settings["traffic"]["mode"], json!("both"));
+    assert_eq!(restarted_cancel.state().settings["traffic"]["proxyPort"], json!(19123));
+    assert_eq!(restarted_cancel.state().settings["traffic"]["allowLan"], json!(true));
+
+    // 3. Connect in "both" mode, then user confirms the 「保护不完整」 dialog in main window:
+    // main window calls saveTraffic({ ...latest, mode: "proxy" }) -> Ctl::set_settings.
+    ctl.connect();
+    wait_for("connected before proxy confirm", || ctl.state().conn == "on");
+
+    let mut confirmed_traffic = ctl.state().settings["traffic"].clone();
+    confirmed_traffic["mode"] = json!("proxy");
+    ctl.set_settings(&json!({ "traffic": confirmed_traffic })).unwrap();
+    wait_for("confirmed proxy mode applied", || {
+        !ctl.lock().reapply_worker && ctl.state().applied_mode.as_deref() == Some("proxy")
+    });
+
+    let snap_proxy = TraySnapshot::from_state(&ctl.state());
+    assert_eq!(snap_proxy.mode, "proxy");
+    assert_eq!(ctl.state().settings["traffic"]["allowLan"], json!(true));
+    assert_eq!(ctl.state().settings["traffic"]["proxyPort"], json!(19123));
+    let m_proxy = tray_menu::model(&snap_proxy, "zh-CN");
+    assert_eq!(m_proxy.modes.map(|i| i.checked), [Some(false), Some(true), Some(false)]);
+
+    // 4. Repeated click on 仅系统代理 while already in proxy mode needs NO confirmation.
+    assert_eq!(tray_menu::action_for(ID_MODE_PROXY, &snap_proxy.conn), Some(Action::ConfirmProxyOnly));
+    assert!(!tray_menu::proxy_only_needs_confirm(&snap_proxy));
+
+    // 5. Disconnect and restart: confirmed proxy-only mode and sibling fields persist across restart.
+    ctl.disconnect();
+    let restarted_ok = local_client(&dir);
+    let snap_re = TraySnapshot::from_state(&restarted_ok.state());
+    assert_eq!(snap_re.mode, "proxy");
+    assert!(snap_re.allow_lan);
+    assert_eq!(restarted_ok.state().settings["traffic"]["proxyPort"], json!(19123));
+    assert!(!tray_menu::proxy_only_needs_confirm(&snap_re));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
