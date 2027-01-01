@@ -16,7 +16,7 @@ export type View = 'main' | 'tray' | 'onboard';
 export type SettingsSection = 'general' | 'network' | 'advanced';
 export type NodesTab = 'lines' | 'sources';
 export type TestState = AppState['test'];
-export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok' }
+export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean }
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -193,7 +193,9 @@ function useStore() {
     setSettingsSection(normSection(section));
     setPage('settings');
   }, []);
-  const [toasts, setToasts] = useState<Toast[]>([]);
+  // Warnings stay open until dismissed. Retain the original backend text across language changes.
+  const [queuedToasts, setToasts] = useState<Toast[]>([]);
+  const toasts = useMemo(() => queuedToasts.map(x => x.fromBackend ? trToast(x, locale) : x), [queuedToasts, locale]);
   const [visible, setVisible] = useState(!document.hidden);
   // Mirror the shell visibility (tray close / hide) for animation loops outside React.
   useEffect(() => { setShellWindowHidden(!visible); }, [visible]);
@@ -314,7 +316,7 @@ function useStore() {
           }
         }
       }),
-      api.on('toast', x => { if (alive) toast(trToast(x)); }),
+      api.on('toast', x => { if (alive) toast({ ...x, fromBackend: true }); }),
       api.on('ai-guard-alert', () => {
         if (!alive || view === 'tray') return;
         void refreshAiGuardStatus();

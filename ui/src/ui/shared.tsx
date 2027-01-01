@@ -282,7 +282,7 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
 }
 
 export function Toasts({ width = 356, prompts = true }: { width?: number; prompts?: boolean }) {
-  const { toasts, dropToast, t, mode, win11 } = useApp();
+  const { toasts, dropToast, t, mode, win11, tr } = useApp();
   return (
     <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex max-w-[calc(100vw-32px)] flex-col justify-end" style={{ width }}>
       {toasts.map(x => (
@@ -293,7 +293,7 @@ export function Toasts({ width = 356, prompts = true }: { width?: number; prompt
             duration={x.tone === 'ok' ? 4000 : 0} fuse="bottom" slideMs={320} settleBounce={0.16} swipeDistance={40} pauseOnHover width={width} radius={win11 ? 8 : 16}
             /* Toast 外层含位移动画与合成层，WebView2 下 backdrop-filter 可能失效，需使用高不透明度浮层底色确保文字绝不与底层卡片叠字 */
             background={mode === 'dark' ? (win11 ? 'rgba(43,43,48,0.97)' : 'rgba(36,36,42,0.96)') : (win11 ? 'rgba(255,255,255,0.97)' : 'rgba(255,255,255,0.96)')} color={t.text} fuseColor={x.tone === 'bad' ? t.bad : x.tone === 'ok' ? t.ok : t.warn}
-            closeButton onClose={() => dropToast(x.id)} />
+            closeButton closeLabel={tr('common.close')} onClose={() => dropToast(x.id)} />
         </div>
       ))}
       {prompts && <><ClipPrompt /><LinkPrompt /><DnsFallbackPrompt /></>}

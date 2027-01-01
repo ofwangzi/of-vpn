@@ -1,6 +1,6 @@
 // Loaded by importTray.test.ts inside the mock Vite server.
 import type { act } from 'react';
-import type { Api, Preview } from '../src/backend/types';
+import type { Api, Preview, ToastMsg } from '../src/backend/types';
 import type { useApp } from '../src/store';
 
 const checks: [string, boolean][] = [];
@@ -16,6 +16,7 @@ const backend = () => Reflect.get(win(), '__testBackend') as {
   act: typeof act;
   finishStartup(): void;
   visibility(visible: boolean): void;
+  notify(message: ToastMsg): void;
   requestProxyOnly(): void;
 };
 
@@ -656,6 +657,15 @@ async function notifications() {
   check(timer.playState === 'running', 'showing the window starts the visible countdown');
   await render(() => visibility(false));
   check(timer.playState === 'paused', 'hiding without a document visibility change pauses the countdown');
+  await render(() => visibility(true));
+
+  const warning = { title: 'AI 已断开', description: '东京线路掉线。线路恢复前，AI 服务不会切换线路，也不会直连。', tone: 'bad' } as const;
+  await render(() => backend().notify(warning));
+  const alert = el('.glass-toast [role="alert"]')!;
+  check(alert.textContent?.includes('AI Disconnected') && alert.textContent.includes('东京 is down'), 'backend warning starts in English');
+  await render(async () => { await app().setLanguage('zh-CN'); });
+  check(alert.isConnected && alert.textContent?.includes(warning.title) && alert.textContent.includes(warning.description), 'persistent warning switches to the original Chinese');
+  check(alert.querySelector('button')?.getAttribute('aria-label') === app().tr('common.close'), 'notification dismissal follows the selected language');
 }
 
 async function transparency() {

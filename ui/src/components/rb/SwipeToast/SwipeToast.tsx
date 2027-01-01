@@ -4,7 +4,6 @@ import React, { useEffect, useRef, useState, type CSSProperties, type ReactNode 
 import { animate, motion, useMotionValue, useReducedMotion, useTransform } from 'motion/react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { Cancel01Icon } from '@hugeicons/core-free-icons';
-import { tr } from '../../../i18n';
 import { isWindowHidden, onWindowVisibilityChange } from '../../../windowVisible';
 
 export type SwipeToastCloseReason = 'timeout' | 'swipe' | 'close' | 'escape' | 'programmatic';
@@ -27,6 +26,7 @@ export interface SwipeToastProps {
   fuse?: 'bottom' | 'top' | 'none';
   pauseOnHover?: boolean;
   closeButton?: boolean;
+  closeLabel: string;
   inline?: boolean;
   role?: 'status' | 'alert';
   ariaLive?: 'polite' | 'assertive';
@@ -63,6 +63,7 @@ const SwipeToast: React.FC<SwipeToastProps> = ({
   fuse = 'bottom',
   pauseOnHover = true,
   closeButton = true,
+  closeLabel,
   role = 'status',
   ariaLive = 'polite',
   className = ''
@@ -240,7 +241,7 @@ const SwipeToast: React.FC<SwipeToastProps> = ({
               <button
                 type="button"
                 className="relative grid h-6 w-6 flex-none cursor-pointer touch-manipulation place-items-center rounded-[var(--r-toast-close)] border-0 bg-transparent text-inherit outline-none [-webkit-tap-highlight-color:transparent] [font-family:inherit] [transition:transform_160ms_cubic-bezier(0.23,1,0.32,1),background-color_160ms_ease] before:absolute before:-inset-2 before:content-[''] focus-visible:[outline:2px_solid_var(--accent)] focus-visible:outline-offset-2 active:[transform:scale(0.97)] [@media(hover:hover)_and_(pointer:fine)]:hover:[background:color-mix(in_srgb,var(--st-ink)_10%,transparent)]"
-                aria-label={tr('common.close')}
+                aria-label={closeLabel}
                 onClick={() => close('close')}
               >
                 <HugeiconsIcon icon={Cancel01Icon} size={12} strokeWidth={2.5} />
