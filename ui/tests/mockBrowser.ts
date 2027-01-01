@@ -9,7 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Plugin } from 'vite';
 
-export const chrome = process.env.CHROME_BIN ?? ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
+const chromePaths = process.platform === 'win32'
+  ? ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe']
+  : ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
+export const chrome = process.env.CHROME_BIN ?? chromePaths.find(existsSync);
 
 export async function runMockBrowser(t: TestContext, script: string, plugins: Plugin[] = []): Promise<[string, boolean][]> {
   assert.ok(chrome, 'Set CHROME_BIN to run browser regressions');
