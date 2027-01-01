@@ -24,7 +24,7 @@ impl Default for SyncExportOptions {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncSource {
     pub sync_id: String,
@@ -35,13 +35,37 @@ pub struct SyncSource {
     pub format: String,
     pub enabled: bool,
     pub in_auto: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub body: Option<String>,
     /// Input-only tripwire. A sender can never grant a certificate exception.
-    #[serde(default, alias = "allowInsecure", skip_serializing)]
+    #[serde(default, alias = "allowInsecure")]
     pub allow_insecure: bool,
+}
+
+// The wire format cannot represent a downloaded cache, even if another
+// transport constructs a source directly instead of using project_payload.
+impl Serialize for SyncSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out =
+            serializer.serialize_struct("SyncSource", 7 + usize::from(self.url.is_some() || self.body.is_some()))?;
+        out.serialize_field("sync_id", &self.sync_id)?;
+        out.serialize_field("name", &self.name)?;
+        out.serialize_field("kind", &self.kind)?;
+        out.serialize_field("origin", &self.origin)?;
+        out.serialize_field("format", &self.format)?;
+        out.serialize_field("enabled", &self.enabled)?;
+        out.serialize_field("in_auto", &self.in_auto)?;
+        match (self.origin.as_str(), &self.url, &self.body) {
+            ("url", Some(url), None) => out.serialize_field("url", url)?,
+            ("inline", None, Some(body)) => out.serialize_field("body", body)?,
+            ("url" | "inline" | "manual", None, None) => {}
+            _ => return Err(serde::ser::Error::custom("invalid sync source content")),
+        }
+        out.end()
+    }
 }
 
 impl Drop for SyncSource {
@@ -288,6 +312,8 @@ pub struct SyncPayload {
     /// Receiver-only lookup for downloaded nodes. Never sent, even with secrets enabled.
     #[serde(skip)]
     pub local_nodes: Vec<NodeRef>,
+    #[serde(skip)]
+    pub local_provider_groups: Vec<GroupRef>,
 }
 
 impl Default for SyncPayload {
@@ -303,6 +329,7 @@ impl Default for SyncPayload {
             pending_templates: PendingSyncTemplates::default(),
             tombstones: vec![],
             local_nodes: vec![],
+            local_provider_groups: vec![],
         }
     }
 }

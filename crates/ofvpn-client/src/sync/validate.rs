@@ -73,6 +73,8 @@ impl SyncPayload {
                 !matches!(s.kind.as_str(), "self" | "third")
                     || !matches!(s.format.as_str(), "links" | "clash" | "ofvpn")
                     || !matches!(s.origin.as_str(), "inline" | "url" | "manual")
+                    || (s.url.is_some() && s.origin != "url")
+                    || (s.body.is_some() && s.origin != "inline")
                     || s.name.chars().count() > 256
                     || s.name.chars().any(char::is_control)
             })
@@ -104,5 +106,42 @@ impl SyncPayload {
             return Err(INVALID_PAYLOAD);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn invalid_sources_duplicate_ids_and_device_only_fields_are_rejected() {
+        let id = new_sync_id().unwrap();
+        let mut payload = SyncPayload::default();
+        let mut source = SyncSource {
+            sync_id: id.clone(),
+            kind: "third".into(),
+            name: "test".into(),
+            origin: "url".into(),
+            format: "links".into(),
+            in_auto: false,
+            enabled: true,
+            url: Some("https://example.invalid/sub".into()),
+            body: Some("test-downloaded-only".into()),
+            allow_insecure: false,
+        };
+        assert!(serde_json::to_vec(&source).is_err());
+        source.body = None;
+        payload.sources.push(source.clone());
+        payload.validate().unwrap();
+        payload.sources.push(source);
+        assert_eq!(payload.validate(), Err(INVALID_PAYLOAD));
+        let mut raw = serde_json::to_value(SyncPayload::default()).unwrap();
+        raw["traffic"] = json!({});
+        assert!(serde_json::from_value::<SyncPayload>(raw).is_err());
+        let active = json!({"sync_id":id,"preset":"custom","egress":"isp_exit","process_bound":true,"enabled":true});
+        assert!(serde_json::from_value::<PendingIsolationTemplate>(active).is_err());
+        let ai = json!({"protected_services":[],"block_telemetry":true,"pinned_egress_ip":"192.0.2.20"});
+        assert!(serde_json::from_value::<PendingAiGuardTemplate>(ai).is_err());
     }
 }

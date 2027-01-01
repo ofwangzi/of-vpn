@@ -271,7 +271,16 @@ pub(super) fn missing(local: &SyncPayload, payload: &SyncPayload, preview: &mut 
         }
         let absent = |g: &GroupRef| match g {
             GroupRef::Custom(id) => !resolved.contains(id),
-            GroupRef::Subscription { .. } => true, // receiver must verify the provider definition
+            GroupRef::Subscription { source_sync_id, .. } => {
+                local.local_provider_groups.iter().filter(|known| *known == g).count() != 1
+                    || !payload.sources.iter().any(|s| {
+                        &s.sync_id == source_sync_id
+                            && local
+                                .sources
+                                .iter()
+                                .any(|old| old.sync_id == s.sync_id && old.url == s.url && old.body == s.body)
+                    })
+            }
         };
         for r in &table.rules {
             if r.kind == RuleKind::ProcessPath {

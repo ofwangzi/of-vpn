@@ -222,6 +222,13 @@ pub fn project_payload(
         });
     }
     out.local_nodes = view.nodes.into_values().collect();
+    out.local_provider_groups = settings
+        .routing
+        .groups
+        .iter()
+        .filter(|g| g.source_subscription.is_some())
+        .filter_map(|g| group_ref(g, settings))
+        .collect();
     Ok(out)
 }
 

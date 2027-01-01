@@ -322,6 +322,7 @@ pub fn merge(
         pending_templates: templates,
         tombstones,
         local_nodes: local.local_nodes.clone(),
+        local_provider_groups: local.local_provider_groups.clone(),
         schema_version: SCHEMA_VERSION,
     };
     reconcile::missing(local, &payload, &mut m.preview);

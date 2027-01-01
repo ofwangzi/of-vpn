@@ -72,9 +72,7 @@ fn can_export_to(path: &Path) -> bool {
 }
 
 fn read_payload(path: &Path, passphrase: &str) -> SyncResult<SyncPayload> {
-    let payload = decrypt_envelope_with_passphrase(&read_file(path)?, passphrase)?;
-    payload.validate()?;
-    Ok(payload)
+    decrypt_envelope_with_passphrase(&read_file(path)?, passphrase)
 }
 
 fn manual_body(records: &[ManualRecord]) -> SyncResult<Option<Secret>> {

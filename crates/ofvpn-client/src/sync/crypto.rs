@@ -383,7 +383,14 @@ pub fn encrypt_envelope(
         ciphertext: String::new(),
     };
     let mut plain = Plaintext(Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT_BYTES + TAG_LEN)));
-    serde_json::to_writer(&mut plain, payload).map_err(|_| PAYLOAD_TOO_LARGE)?;
+    serde_json::to_writer(&mut plain, payload).map_err(|e| {
+        if e.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+            PAYLOAD_TOO_LARGE
+        } else {
+            super::INVALID_PAYLOAD
+        }
+    })?;
+    payload.validate()?;
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
     cipher
         .encrypt_in_place(XNonce::from_slice(&nonce), &env.payload_aad(&nonce), &mut *plain.0)
@@ -405,9 +412,7 @@ pub fn decrypt_envelope_with_key(env: &SyncEnvelope, key: &VaultKey) -> SyncResu
         .decrypt_in_place(XNonce::from_slice(&nonce), &env.payload_aad(&nonce), &mut *bytes)
         .map_err(|_| CORRUPT_ENVELOPE)?;
     let payload: SyncPayload = serde_json::from_slice(&bytes).map_err(|_| CORRUPT_ENVELOPE)?;
-    if payload.schema_version != SCHEMA_VERSION {
-        return Err(UNSUPPORTED_VERSION);
-    }
+    payload.validate()?;
     Ok(payload)
 }
 
