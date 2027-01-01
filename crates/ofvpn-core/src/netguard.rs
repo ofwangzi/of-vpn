@@ -18,6 +18,13 @@ const DEFAULT_OUR_TUN_NAME: &str = "ofVPN";
 /// 不允许加入排除路由的保留网段（环回地址与 ofVPN 自身 TUN 地址段）。
 const UNSAFE_EXCLUDE_CIDRS: &[&str] = &["127.0.0.0/8", "::1/128", "172.19.0.0/30", "fdfe:dcba:9876::/126"];
 
+/// Only an active RAS connection identified by its entry GUID can prove PPPoE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PppKind {
+    Pppoe,
+    Other,
+}
+
 /// 网络适配器快照信息。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AdapterInfo {
@@ -29,6 +36,9 @@ pub struct AdapterInfo {
     /// Interface type reported by Windows, independent of the editable alias.
     #[serde(default)]
     pub tunnel: bool,
+    /// For IF_TYPE_PPP both names can be the editable phonebook entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppp: Option<PppKind>,
     /// Known proxy associated with this shared adapter, never a global process hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_owner: Option<String>,
@@ -158,13 +168,9 @@ pub fn analyze_network_with_split(
         if !adapter.oper_up {
             continue;
         }
-        let product = adapter_kind(&adapter.alias, &adapter.description);
+        let InterfaceRole::Candidate(product) = interface_role(adapter) else { continue };
         let owner = adapter.proxy_owner.as_ref().filter(|_| matches!(product, AdapterKind::Wintun | AdapterKind::Tap));
         if is_our_tun(adapter, our_tun_name) && owner.is_none() && !matches!(product, AdapterKind::Proxy(_)) {
-            continue;
-        }
-        // An editable alias must never turn a routed tunnel into a system interface.
-        if product == AdapterKind::Unknown && (is_system_interface(adapter) || is_uplink(adapter)) {
             continue;
         }
 
@@ -430,9 +436,7 @@ pub fn detect_physical_endpoint_ips(snapshot: &NetworkSnapshot, our_tun_name: &s
         .filter(|adapter| {
             adapter.oper_up
                 && !is_our_tun(adapter, our_tun_name)
-                && adapter_kind(&adapter.alias, &adapter.description) == AdapterKind::Unknown
-                && !is_system_interface(adapter)
-                && is_uplink(adapter)
+                && matches!(interface_role(adapter), InterfaceRole::Uplink)
         })
         .collect();
 
@@ -461,19 +465,33 @@ pub fn detect_physical_endpoint_ips(snapshot: &NetworkSnapshot, our_tun_name: &s
 
 /// 判断适配器是否为 ofVPN 自身创建的 TUN 接口。
 pub fn is_our_tun(adapter: &AdapterInfo, our_tun_name: &str) -> bool {
-    !our_tun_name.is_empty()
+    adapter.ppp.is_none()
+        && !our_tun_name.is_empty()
         && adapter.alias.trim().eq_ignore_ascii_case(our_tun_name)
         && adapter.luid != 0
         && adapter.unicast_addrs.contains(&IpAddr::from([172, 19, 0, 1]))
 }
 
-/// Windows reports broadband PPPoE as PPP, just like some real VPNs.
-pub fn is_pppoe_uplink(description: &str) -> bool {
-    description.trim().eq_ignore_ascii_case("WAN Miniport (PPPoE)")
+enum InterfaceRole {
+    Uplink,
+    System,
+    Candidate(AdapterKind),
 }
 
-fn is_uplink(adapter: &AdapterInfo) -> bool {
-    is_pppoe_uplink(&adapter.description) || (!adapter.tunnel && !looks_virtual(adapter))
+/// Conflict detection and endpoint discovery must agree about physical uplinks.
+fn interface_role(adapter: &AdapterInfo) -> InterfaceRole {
+    // For PPP even Description can be an editable RAS entry name, including
+    // "WAN Miniport (PPPoE)" or the name of a trusted corporate driver.
+    match adapter.ppp {
+        Some(PppKind::Pppoe) => return InterfaceRole::Uplink,
+        Some(PppKind::Other) => return InterfaceRole::Candidate(AdapterKind::Unknown),
+        None => {}
+    }
+    match adapter_kind(&adapter.alias, &adapter.description) {
+        AdapterKind::Unknown if is_system_interface(adapter) => InterfaceRole::System,
+        AdapterKind::Unknown if !adapter.tunnel && !looks_virtual(adapter) => InterfaceRole::Uplink,
+        product => InterfaceRole::Candidate(product),
+    }
 }
 
 /// Match driver descriptions only. In particular, neither an alias like "WSL"
@@ -487,7 +505,6 @@ fn is_system_interface(adapter: &AdapterInfo) -> bool {
         "microsoft km-test loopback",
         "npcap loopback",
         "hyper-v virtual ethernet",
-        "microsoft hyper-v network adapter",
         "vmware virtual ethernet",
         "virtualbox host-only",
         "microsoft teredo tunneling",
@@ -941,6 +958,7 @@ mod tests {
             description: description.to_string(),
             oper_up,
             tunnel: false,
+            ppp: None,
             proxy_owner: None,
             dns_servers: Vec::new(),
             dns_suffixes: Vec::new(),
@@ -991,9 +1009,8 @@ mod tests {
     }
 
     #[test]
-    fn windows_system_interfaces_are_not_vpns_and_pppoe_is_an_uplink() {
+    fn windows_system_interfaces_are_not_vpns_or_uplinks() {
         for (alias, desc) in [
-            ("宽带连接", "WAN Miniport (PPPoE)"),
             ("Teredo", "Microsoft Teredo Tunneling Adapter"),
             ("Teredo", "Teredo Tunneling Pseudo-Interface"),
             ("IPHTTPSInterface", "Microsoft IP-HTTPS Platform Interface"),
@@ -1017,13 +1034,45 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(analyze_network(&snap, "", None, true), NetGuardReport::default(), "{desc}");
-            let endpoints = detect_physical_endpoint_ips(&snap, "");
-            if alias == "宽带连接" {
-                assert_eq!(endpoints, ["203.0.113.9"]);
-            } else {
-                assert!(endpoints.is_empty());
-            }
+            assert!(detect_physical_endpoint_ips(&snap, "").is_empty());
         }
+    }
+
+    #[test]
+    fn ppp_identity_and_hyper_v_guest_nic_determine_uplink_and_endpoint_discovery() {
+        let mut snap = NetworkSnapshot {
+            routes: vec![
+                route(7, v4(0, 0, 0, 0), 0, v4(10, 0, 0, 1), 1),
+                route(7, v4(203, 0, 113, 9), 32, v4(10, 0, 0, 1), 1),
+            ],
+            ..Default::default()
+        };
+        for name in [
+            "宽带连接",
+            "Broadband Connection",
+            "中国电信",
+            "PPP 1",
+            "WAN Miniport (PPPoE)",
+            "Hyper-V Virtual Ethernet Adapter",
+        ] {
+            let mut a = adapter(7, name, name, true);
+            a.tunnel = true;
+            a.ppp = Some(PppKind::Pppoe);
+            snap.adapters = vec![a];
+            assert_eq!(analyze_network(&snap, "", None, true), NetGuardReport::default(), "{name}");
+            assert_eq!(detect_physical_endpoint_ips(&snap, ""), ["203.0.113.9"]);
+
+            snap.adapters[0].ppp = Some(PppKind::Other);
+            let conflict = analyze_network(&snap, "", None, true).conflict.unwrap();
+            assert_eq!(conflict.kind, ConflictKind::DefaultRouteTakeover, "{name}");
+            assert!(detect_physical_endpoint_ips(&snap, "").is_empty());
+        }
+        snap.adapters = vec![adapter(7, "Ethernet", "Microsoft Hyper-V Network Adapter", true)];
+        assert_eq!(analyze_network(&snap, "", None, true), NetGuardReport::default());
+        assert_eq!(detect_physical_endpoint_ips(&snap, ""), ["203.0.113.9"]);
+        snap.adapters[0].description = "Hyper-V Virtual Ethernet Adapter".into();
+        assert_eq!(analyze_network(&snap, "", None, true), NetGuardReport::default());
+        assert!(detect_physical_endpoint_ips(&snap, "").is_empty());
     }
 
     #[test]

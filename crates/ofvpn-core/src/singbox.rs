@@ -273,33 +273,13 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         .map(SplitTunnelSettings::normalized)
         .transpose()
         .map_err(Error::Invalid)?;
-    if let Some(split) = &mut split {
+    if let Some(split) = &split {
         split.validate_ipv6(opts.ipv6).map_err(Error::Invalid)?;
         if split.dns_server.is_some() && !opts.dns_hijack {
             return Err(Error::Invalid("使用企业 DNS 时需要启用 DNS 接管".into()));
         }
-        // Prefer the user-specified resolver. An in-scope interface resolver can
-        // use the same bound transport and validated suffix rules as a manual one.
-        if opts.dns_hijack && split.dns_server.is_none() {
-            if let Some(vpn) = opts
-                .corp_vpns
-                .iter()
-                .find(|v| netguard::is_allowed_split_interface(&v.interface, Some(&split.interface)))
-            {
-                if let Some(discovered) = vpn.dns_servers.iter().find_map(|server| {
-                    SplitTunnelSettings {
-                        dns_server: Some(server.clone()),
-                        dns_suffixes: vpn.dns_suffixes.clone(),
-                        ..split.clone()
-                    }
-                    .normalized()
-                    .ok()
-                }) {
-                    *split = discovered;
-                }
-            }
-        }
     }
+    let (corp_dns_servers, corp_dns_rules) = collect_corp_dns(opts, split.as_mut());
     let mut warnings = Vec::new();
     let mut outbounds = Vec::new();
     let mut endpoints: Vec<Value> = Vec::new();
@@ -641,7 +621,6 @@ pub fn generate(nodes: &[Node], opts: &GenOptions) -> Result<Generated> {
         .map(String::as_str)
         .filter(|cidr| rules::check_direct_matcher("ip_cidr", cidr).is_none())
         .collect();
-    let (corp_dns_servers, corp_dns_rules) = collect_corp_dns(opts, split.as_ref());
     let primary_outbound = final_out;
     let (ai_guard_route_rules, ai_guard_dns_rules, ai_guard_dns_servers) =
         build_ai_guard_rules(opts.ai_guard.as_ref(), &tags, isp.is_some(), opts.fakeip, &opts.remote_dns, &mut warnings);
@@ -1044,27 +1023,33 @@ fn normalize_corp_dns_suffix(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
-/// 为检测到的分流企业 VPN 生成内网 UDP DNS 服务器及对应的域名后缀路由规则。
-fn collect_corp_dns(opts: &GenOptions, split: Option<&SplitTunnelSettings>) -> (Vec<Value>, Vec<Value>) {
-    let extra_domains: Vec<String> =
-        opts.corp_vpn_manual.extra_domains.iter().filter_map(|d| normalize_corp_dns_suffix(d)).collect();
-
+/// The explicit split interface can only use its bound resolver. Other corporate
+/// VPNs keep their suffix-scoped direct DNS outside the captured split ranges.
+fn collect_corp_dns(opts: &GenOptions, mut split: Option<&mut SplitTunnelSettings>) -> (Vec<Value>, Vec<Value>) {
     let mut servers = Vec::new();
     let mut dns_rules = Vec::new();
-    let mut attached_extra = false;
+    if !opts.dns_hijack && opts.ai_guard.is_none() {
+        return (servers, dns_rules);
+    }
+    let mut extra_domains = opts.corp_vpn_manual.extra_domains.iter();
 
     for vpn in &opts.corp_vpns {
-        if split.is_some_and(|s| {
-            s.dns_server.is_some() && netguard::is_allowed_split_interface(&vpn.interface, Some(&s.interface))
-        }) {
+        let bound =
+            split.as_deref().is_some_and(|s| netguard::is_allowed_split_interface(&vpn.interface, Some(&s.interface)));
+        if bound && split.as_deref().is_some_and(|s| s.dns_server.is_some()) {
             continue;
         }
         let Some(dns_ip) = vpn.dns_servers.iter().find_map(|raw| {
-            let ip = raw.trim().parse::<IpAddr>().ok()?;
+            let ip = raw.trim().parse::<IpAddr>().ok()?.to_canonical();
             if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
                 return None;
             }
             if !opts.ipv6 && ip.is_ipv6() {
+                return None;
+            }
+            // A direct transport must never reach a captured DNS address,
+            // even when a different VPN also advertises that address.
+            if split.as_deref().is_some_and(|s| s.contains_ip(ip) != bound) {
                 return None;
             }
             Some(ip.to_string())
@@ -1073,21 +1058,16 @@ fn collect_corp_dns(opts: &GenOptions, split: Option<&SplitTunnelSettings>) -> (
         };
 
         let mut seen = HashSet::new();
-        let mut suffixes = Vec::new();
-        for raw in &vpn.dns_suffixes {
-            if let Some(s) = normalize_corp_dns_suffix(raw) {
-                if seen.insert(s.clone()) {
-                    suffixes.push(s);
-                }
-            }
-        }
-        if !attached_extra {
-            attached_extra = true;
-            for s in &extra_domains {
-                if seen.insert(s.clone()) {
-                    suffixes.push(s.clone());
-                }
-            }
+        let suffixes: Vec<_> = vpn
+            .dns_suffixes
+            .iter()
+            .chain(extra_domains.by_ref())
+            .filter_map(|raw| normalize_corp_dns_suffix(raw))
+            .filter(|s| seen.insert(s.clone()))
+            .collect();
+        if let Some(split) = split.as_deref_mut().filter(|_| bound) {
+            split.discover_dns(dns_ip, suffixes);
+            continue;
         }
         if suffixes.is_empty() {
             continue;
@@ -2318,6 +2298,129 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    fn office_split_options(suffixes: &[&str]) -> GenOptions {
+        let mut opts = options();
+        opts.split_tunnel = Some(SplitTunnelSettings {
+            interface: "Office".into(),
+            cidrs: vec!["10.50.0.0/16".into()],
+            dns_server: None,
+            dns_suffixes: vec![],
+        });
+        opts.corp_vpns.push(DetectedCorpVpn {
+            name: "Wintun".into(),
+            interface: "office".into(),
+            subnets: vec!["10.50.0.0/16".into()],
+            dns_servers: vec!["10.50.0.53".into()],
+            dns_suffixes: suffixes.iter().map(|s| s.to_string()).collect(),
+            endpoint_ips: vec!["203.0.113.42".into()],
+        });
+        opts
+    }
+
+    fn audited_split(opts: &GenOptions) -> Value {
+        let config = generate(&[node("demo-node")], opts).unwrap().config;
+        split_tunnel::audit(&config).unwrap();
+        let violations = crate::killswitch::audit(&config);
+        assert!(violations.is_empty(), "{violations:?}");
+        let tun = config["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
+        assert!(tun["route_address"].as_array().unwrap().contains(&json!("10.50.0.0/16")));
+        assert!(!tun["route_exclude_address"].as_array().unwrap().contains(&json!("10.50.0.0/16")));
+        config
+    }
+
+    #[test]
+    fn split_dns_discovery_keeps_independent_valid_suffixes() {
+        for (pushed, extra, expected) in [
+            (vec!["hq.corp.com", "corp.com"], vec![], json!(["corp.com"])),
+            (vec!["corp.com", "HQ.Corp.com.", "notcorp.com"], vec![], json!(["corp.com", "notcorp.com"])),
+            (vec!["corp", "corp.com", "home.arpa", "bad..example"], vec![], json!(["corp.com"])),
+            (vec![], vec!["*.Office.Example."], json!(["office.example"])),
+        ] {
+            let mut opts = office_split_options(&pushed);
+            opts.corp_vpn_manual.extra_domains = extra.into_iter().map(String::from).collect();
+            opts.corp_vpns[0].dns_servers.insert(0, "10.0.0.53".into());
+            let config = audited_split(&opts);
+            let udp: Vec<_> =
+                config["dns"]["servers"].as_array().unwrap().iter().filter(|s| s["type"] == "udp").collect();
+            assert_eq!(udp.len(), 1);
+            assert_eq!(udp[0]["tag"], split_tunnel::DNS_TAG);
+            assert_eq!(udp[0]["server"], "10.50.0.53");
+            assert_eq!(udp[0]["bind_interface"], "Office");
+            let rules = config["dns"]["rules"].as_array().unwrap();
+            assert!(rules.iter().any(|r| r["server"] == split_tunnel::DNS_TAG && r["domain_suffix"] == expected));
+        }
+    }
+
+    #[test]
+    fn split_dns_never_falls_back_to_direct() {
+        for (ip, suffix, hijack) in [
+            ("10.0.0.53", "corp.com", true),
+            ("203.0.113.53", "corp.com", true),
+            ("10.50.0.53", "corp", true),
+            ("10.50.0.53", "corp.com", false),
+        ] {
+            let mut opts = office_split_options(&[suffix]);
+            opts.corp_vpns[0].dns_servers = vec![ip.into()];
+            opts.dns_hijack = hijack;
+            let config = audited_split(&opts);
+            assert!(config["dns"]["servers"].as_array().unwrap().iter().all(|s| s["type"] != "udp"));
+        }
+    }
+
+    #[test]
+    fn split_dns_coexists_with_independent_corporate_dns() {
+        let mut opts = office_split_options(&["corp.com"]);
+        opts.corp_vpns.push(DetectedCorpVpn {
+            name: "GlobalProtect".into(),
+            interface: "Ethernet 2".into(),
+            subnets: vec!["10.60.0.0/16".into()],
+            dns_servers: vec!["10.50.0.53".into(), "10.60.0.53".into()],
+            dns_suffixes: vec!["other.example".into()],
+            endpoint_ips: vec![],
+        });
+        let config = audited_split(&opts);
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        assert!(servers.iter().any(|s| s["tag"] == split_tunnel::DNS_TAG && s["bind_interface"] == "Office"));
+        let corp = servers.iter().position(|s| s["tag"] == "dns-corp-0").unwrap();
+        assert_eq!(servers[corp]["server"], "10.60.0.53");
+        assert_eq!(servers[corp]["detour"], TAG_DIRECT);
+        assert!(config["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| { r["server"] == "dns-corp-0" && r["domain_suffix"] == json!(["other.example"]) }));
+
+        for (key, value) in [
+            ("tag", json!("other-udp")),
+            ("bind_interface", json!("Office")),
+            ("server", json!("10.50.0.53")),
+            ("server_port", json!(5353)),
+            ("detour", json!(split_tunnel::DATA_TAG)),
+            ("domain_resolver", json!(split_tunnel::DNS_TAG)),
+        ] {
+            let mut bad = config.clone();
+            bad["dns"]["servers"][corp][key] = value;
+            assert!(split_tunnel::audit(&bad).is_err(), "{key}");
+            assert!(!crate::killswitch::audit(&bad).is_empty(), "{key}");
+        }
+        opts.dns_hijack = false;
+        let config = audited_split(&opts);
+        assert!(config["dns"]["servers"].as_array().unwrap().iter().all(|s| s["type"] != "udp"));
+
+        // AI Guard forces interception. Without a separate direct address,
+        // only the bound resolver should survive.
+        opts.ai_guard = Some(AiGuardRouting {
+            protected_domains: vec!["chatgpt.com".into()],
+            telemetry_domains: vec![],
+            pinned_outbound_tag: None,
+        });
+        opts.corp_vpns[1].dns_servers.truncate(1);
+        let config = audited_split(&opts);
+        let servers = config["dns"]["servers"].as_array().unwrap();
+        assert!(servers.iter().any(|s| s["tag"] == split_tunnel::DNS_TAG));
+        assert!(servers.iter().all(|s| s["tag"] != "dns-corp-0"));
     }
 
     #[test]

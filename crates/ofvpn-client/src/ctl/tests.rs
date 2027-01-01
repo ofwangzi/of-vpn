@@ -6114,6 +6114,7 @@ fn globalprotect_split_tunnel_snapshot() -> NetworkSnapshot {
                 description: "PANGP Virtual Ethernet Adapter".into(),
                 proxy_owner: None,
                 tunnel: false,
+                ppp: None,
                 oper_up: true,
                 dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 50, 0, 53))],
                 dns_suffixes: vec!["corp.example".into()],
@@ -6231,6 +6232,57 @@ fn manual_office_wintun_learns_dns_and_endpoint_without_bypassing_split_policy()
     g.corp_vpns.clear();
     assert!(aiguard::collect_corp_excluded_cidrs(&g).is_empty());
     drop(g);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn manual_tap_and_globalprotect_keep_separate_audited_dns_paths() {
+    use ofvpn_core::netguard::{AdapterInfo, RouteEntry};
+    use ofvpn_core::split_tunnel::{SplitTunnelSettings, DNS_TAG};
+
+    let d = tmp("tap-and-globalprotect");
+    let (mut ctl, _, _) = mk(&d);
+    ctl.import("trojan://pw@198.51.100.31:443#Office", false, None).unwrap();
+    let mut snap = globalprotect_split_tunnel_snapshot();
+    snap.adapters.push(AdapterInfo {
+        index: 16,
+        luid: 16,
+        alias: "Office".into(),
+        description: "TAP-Windows Adapter V9".into(),
+        oper_up: true,
+        dns_servers: vec![IpAddr::from([10, 60, 0, 53])],
+        dns_suffixes: vec!["office".into(), "hq.office.example".into(), "office.example".into()],
+        ..Default::default()
+    });
+    snap.routes.push(RouteEntry {
+        interface_index: 16,
+        interface_luid: 16,
+        destination: IpAddr::from([10, 60, 0, 0]),
+        prefix_len: 16,
+        next_hop: IpAddr::from([10, 60, 0, 1]),
+        metric: 10,
+    });
+    ctl.set_netguard_probe(move || snap.clone());
+    ctl.lock().settings.traffic.split_tunnel = Some(SplitTunnelSettings {
+        interface: "Office".into(),
+        cidrs: vec!["10.60.0.0/16".into()],
+        dns_server: None,
+        dns_suffixes: vec![],
+    });
+    ctl.refresh_netguard();
+    let state = ctl.state();
+    assert!(state.conflict.is_none());
+    assert_eq!(state.corp_vpns.len(), 2);
+    let cfg = ctl.build_config("127.0.0.1:9090").unwrap().config;
+    ofvpn_service::supervisor::validate_config(&cfg, &d.join("install/rules"), false).unwrap();
+    let servers = cfg["dns"]["servers"].as_array().unwrap();
+    assert!(servers
+        .iter()
+        .any(|s| s["tag"] == DNS_TAG && s["server"] == "10.60.0.53" && s["bind_interface"] == "Office"));
+    assert!(servers.iter().any(|s| s["tag"] == "dns-corp-0" && s["server"] == "10.50.0.53" && s["detour"] == "direct"));
+    let rules = cfg["dns"]["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["server"] == DNS_TAG && r["domain_suffix"] == json!(["office.example"])));
+    assert!(rules.iter().any(|r| r["server"] == "dns-corp-0" && r["domain_suffix"] == json!(["corp.example"])));
     let _ = std::fs::remove_dir_all(d);
 }
 

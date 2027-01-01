@@ -2,6 +2,8 @@
 
 #[cfg(any(windows, test))]
 mod proxy_owner;
+#[cfg(any(windows, test))]
+mod ras;
 
 /// String SID of the current (unelevated) user, e.g. `S-1-5-21-…-1001`.
 #[cfg(windows)]
@@ -649,6 +651,7 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
 
     let mut adapters = Vec::new();
     let mut owners = None;
+    let mut connections = None;
     unsafe {
         let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !cur.is_null() {
@@ -699,26 +702,30 @@ fn collect_windows_adapters() -> Vec<ofvpn_core::netguard::AdapterInfo> {
                 uni_cur = node.Next;
             }
 
-            let proxy_owner =
-                if oper_up && matches!(adapter_kind(&alias, &description), AdapterKind::Wintun | AdapterKind::Tap) {
-                    // GetAdaptersAddresses owns this NUL-terminated string for the life of buf.
-                    let guid = if a.AdapterName.is_null() {
-                        ""
-                    } else {
-                        std::ffi::CStr::from_ptr(a.AdapterName.cast()).to_str().unwrap_or_default()
-                    };
-                    owners.get_or_insert_with(proxy_owner::ProxyOwners::capture).identify(guid, &unicast_addrs)
-                } else {
-                    None
-                };
+            // GetAdaptersAddresses owns this NUL-terminated string for the life of buf.
+            let guid = if a.AdapterName.is_null() {
+                ""
+            } else {
+                std::ffi::CStr::from_ptr(a.AdapterName.cast()).to_str().unwrap_or_default()
+            };
+            let ppp = (oper_up && a.IfType == IF_TYPE_PPP)
+                .then(|| connections.get_or_insert_with(ras::Connections::capture).classify(guid));
+            let proxy_owner = if oper_up
+                && ppp.is_none()
+                && matches!(adapter_kind(&alias, &description), AdapterKind::Wintun | AdapterKind::Tap)
+            {
+                owners.get_or_insert_with(proxy_owner::ProxyOwners::capture).identify(guid, &unicast_addrs)
+            } else {
+                None
+            };
             adapters.push(AdapterInfo {
                 index,
                 luid,
                 alias,
                 proxy_owner,
                 oper_up,
-                tunnel: matches!(a.IfType, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL)
-                    || (a.IfType == IF_TYPE_PPP && !ofvpn_core::netguard::is_pppoe_uplink(&description)),
+                tunnel: matches!(a.IfType, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL | IF_TYPE_PPP),
+                ppp,
                 description,
                 dns_servers,
                 dns_suffixes,
