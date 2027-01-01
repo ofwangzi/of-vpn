@@ -19,6 +19,7 @@ import { HotkeysPanel } from './Hotkeys';
 import { DnsPanel, ServicePanel, SplitTunnelPanel, TrafficPanel } from './TrafficPanels';
 import Isp from './Isp';
 import AdvancedPanel from './Advanced';
+import Cages from './Cages';
 import Logs from './Logs';
 import { GlassBtn } from '../ui/gl/NativeGlass';
 
@@ -421,6 +422,7 @@ export default function Settings() {
         </>}
 
         {settingsSection === 'advanced' && <>
+          <Cages />
           <ServicePanel />
           <Section title={tr('settings.subSecurityTitle')}>
             <Row label={tr('settings.allowHttpSubLabel')} hint={tr('settings.allowHttpSubHint')}>

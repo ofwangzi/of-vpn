@@ -10,7 +10,7 @@ import { MAP_GLOW } from '../ui/worldMapColors';
 import { useLiquidButtonPhysics } from '../ui/gl/LiquidButtonBridge';
 import { GlassCard } from '../components/liquid-glass/glass-card';
 import { LiquidNavIndicator } from '../ui/gl/LiquidNavIndicator';
-import { IGear, IHome, ICf, IGlobe, ILock, INodes, IStats, IExpand } from '../ui/icons';
+import { IGear, IHome, ICf, IGlobe, INodes, IStats, IExpand } from '../ui/icons';
 import { AddSubDialog } from '../ui/Subs';
 import { PendingReloadBanner } from '../ui/shared';
 import { VersionStatus, WinFrame } from '../ui/Win';
@@ -26,7 +26,6 @@ const Analysis = lazy(() => import('./Analysis'));
 const Isp = lazy(() => import('./Isp'));
 const Settings = lazy(() => import('./Settings'));
 const Rules = lazy(() => import('./Rules'));
-const Cages = lazy(() => import('./Cages'));
 const NetworkPage = lazy(() => import('./TrafficPanels').then(m => ({ default: m.NetworkPage })));
 
 type NavGroupId = 'connect' | 'network' | 'system';
@@ -54,7 +53,6 @@ const NAV_GROUPS: { id: Exclude<NavGroupId, 'system'>; labelKey: DictKey; items:
       { id: 'network', key: 'nav.network', group: 'network', icon: IGlobe },
       { id: 'cf', key: 'nav.cf', group: 'network', icon: ICf },
       { id: 'analysis', key: 'nav.analysis', group: 'network', icon: IStats },
-      { id: 'cages', key: 'nav.cages', group: 'network', icon: ILock },
     ],
   },
 ];
@@ -82,7 +80,7 @@ function rubberband(overshoot: number, dim = 42, c = 0.42): number {
 }
 
 export default function MainWindow() {
-  const { page, setPage, openSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, win11, visible, reducedTransparency, update, tr } = useApp();
+  const { page, setPage, settingsSection, openSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, win11, visible, reducedTransparency, update, tr } = useApp();
   const frameRef = useRef<HTMLDivElement | null>(null);
   const tier = useViewportTier(frameRef);
   const expandWindow = () => {
@@ -94,7 +92,7 @@ export default function MainWindow() {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = 0;
-  }, [page]);
+  }, [page, settingsSection]);
 
   const apple = !win11;
   const itemH = 38;
@@ -548,7 +546,6 @@ export default function MainWindow() {
                       {page === 'isp' && <Isp />}
                       {page === 'settings' && <Settings />}
                       {page === 'rules' && <Rules />}
-                      {page === 'cages' && <Cages />}
                     </PageFade>
                   </Suspense>
                 </ErrorBoundary>

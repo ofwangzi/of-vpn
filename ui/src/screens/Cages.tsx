@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   api,
   type Cage,
@@ -8,9 +8,11 @@ import {
   type UiCage,
 } from '../backend';
 import type { DictKey } from '../i18n';
+import { useViewport } from '../hooks/useViewportTier';
 import { useApp } from '../store';
 import { Copyable, StyleSwitch } from '../ui/fluent';
 import { GlassBtn } from '../ui/gl/NativeGlass';
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '../ui/kit';
 import { Panel, Row } from '../ui/Win';
 
 const PRESETS = ['claude', 'openai', 'gemini', 'cursor', 'grok', 'custom'] as const;
@@ -121,6 +123,7 @@ function CageIntelDrawer({
   onClear: () => void;
 }) {
   const { tr, toast } = useApp();
+  const mini = useViewport().tier === 'mini';
   const [filter, setFilter] = useState<HostFilter>('all');
 
   const hosts = useMemo(() => {
@@ -170,14 +173,14 @@ function CageIntelDrawer({
         </div>
         <div className="flex flex-col gap-1.5 rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] p-2.5">
           {report.diagnostics.map(d => (
-            <div key={d.check} className="grid grid-cols-[minmax(0,140px)_auto_minmax(0,1fr)] items-baseline gap-2 text-[length:var(--fs-caption)]">
-              <span className="truncate font-medium text-[var(--text)]">
+            <div key={d.check} className={`grid items-baseline gap-2 text-[length:var(--fs-caption)] ${mini ? 'grid-cols-[minmax(0,1fr)_auto]' : 'grid-cols-[minmax(0,140px)_auto_minmax(0,1fr)]'}`}>
+              <span className="break-words font-medium text-[var(--text)]">
                 {tr(DIAG_CHECK_KEYS[d.check] ?? 'cages.diag.check.exitPin')}
               </span>
               <span className="tag shrink-0" style={{ color: diagTone(d.status) }}>
                 {tr(DIAG_STATUS_KEYS[d.status] ?? 'cages.diag.status.unverified')}
               </span>
-              <span className="min-w-0 leading-relaxed text-[var(--muted)]">
+              <span className={`min-w-0 break-words leading-relaxed text-[var(--muted)] ${mini ? 'col-span-full' : ''}`}>
                 {tr(d.detailCode as DictKey, d.params)}
               </span>
             </div>
@@ -226,7 +229,7 @@ function CageIntelDrawer({
                 <div key={h.host} className="flex flex-wrap items-center justify-between gap-2 py-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="mono truncate text-[length:var(--fs-caption)] font-medium text-[var(--text)]" title={h.host}>
+                      <span className="mono min-w-0 break-all text-[length:var(--fs-caption)] font-medium text-[var(--text)]" title={h.host}>
                         {h.host}
                       </span>
                       <span className="tag" style={{ color: purposeTone(h.intel.purpose) }}>
@@ -264,7 +267,7 @@ function CageIntelDrawer({
             {report.privacyGuide.map(item => (
               <div key={item.id} className="flex flex-col gap-1 py-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mono text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{item.setting}</span>
+                  <span className="mono min-w-0 break-all text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{item.setting}</span>
                   <span className="tag" style={{ color: purposeTone(item.purpose) }}>
                     {tr(PURPOSE_KEYS[item.purpose])}
                   </span>
@@ -286,6 +289,38 @@ function CageIntelDrawer({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function CagesSection({ children }: { children: ReactNode }) {
+  const { tr, cagesRequest } = useApp();
+  const section = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (cagesRequest) section.current?.scrollIntoView({ block: 'start' });
+  }, [cagesRequest]);
+
+  return (
+    // Match the desktop content inset so the native title-bar drag region clears the trigger.
+    <div ref={section} className="scroll-mt-[46px]">
+      <Accordion key={cagesRequest} defaultExpandedKeys={cagesRequest ? ['cages'] : []}>
+        <AccordionItem id="cages" className="flex flex-col gap-4">
+          <Panel>
+            <h2 className="section-title">
+              <AccordionTrigger className="min-h-[30px]">{tr('cages.title')}</AccordionTrigger>
+            </h2>
+            <AccordionContent className="pt-[var(--sp-2)]">
+              <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('cages.intro')}</p>
+              <ul className="mt-2 list-disc space-y-1 pl-4 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+                <li>{tr('cages.honestPort')}</li>
+                <li>{tr('cages.honestWsl')}</li>
+                <li>{tr('cages.honestNoLoopback')}</li>
+              </ul>
+            </AccordionContent>
+          </Panel>
+          <AccordionContent className="flex flex-col gap-4">{children}</AccordionContent>
+        </AccordionItem>
+      </Accordion>
     </div>
   );
 }
@@ -389,16 +424,7 @@ export default function Cages() {
   };
 
   return (
-    <div className="flex flex-col gap-4">
-      <Panel title={tr('cages.title')}>
-        <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('cages.intro')}</p>
-        <ul className="mt-2 list-disc space-y-1 pl-4 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-          <li>{tr('cages.honestPort')}</li>
-          <li>{tr('cages.honestWsl')}</li>
-          <li>{tr('cages.honestNoLoopback')}</li>
-        </ul>
-      </Panel>
-
+    <CagesSection>
       <Panel title={tr('cages.addTitle')} right={
         <GlassBtn size="xs" disabled={!nextId || !canEgress || cages.length >= MAX_CAGES} onClick={() => save(
           [...cages, { id: nextId, preset, enabled: true, egress: ispOn ? 'ispExit' : { node: nodes[0]?.name ?? '' }, pinnedIp: null, processBound: true }],
@@ -517,6 +543,6 @@ export default function Cages() {
           </Panel>
         );
       })}
-    </div>
+    </CagesSection>
   );
 }

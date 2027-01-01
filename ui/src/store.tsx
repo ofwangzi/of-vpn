@@ -11,7 +11,8 @@ import { rollbackFailedOverride } from './storeModel';
 import { setShellWindowHidden } from './windowVisible';
 
 export type Conn = AppState['conn'];
-export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
+const pages = ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules'] as const;
+export type Page = typeof pages[number];
 export type View = 'main' | 'tray' | 'onboard';
 export type SettingsSection = 'general' | 'network' | 'advanced';
 export type NodesTab = 'lines' | 'sources';
@@ -23,6 +24,26 @@ const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
   const v = q.get(k) as T | null;
   return v && all.includes(v) ? v : d;
 };
+
+function settingsTarget(section?: string | null, previousRequest = 0) {
+  let settingsSection: SettingsSection = 'general';
+  if (section === 'network') settingsSection = 'network';
+  if (section === 'advanced' || section === 'reset' || section === 'diagnostics' || section === 'cages') {
+    settingsSection = 'advanced';
+  }
+  // A second link must re-open and scroll even if Advanced is already visible.
+  return { settingsSection, cagesRequest: section === 'cages' ? previousRequest + 1 : 0 };
+}
+
+function initialNavigation() {
+  const page = pick('page', [...pages, 'cages'] as const, 'home');
+  const section = q.get('section');
+  const cages = page === 'cages' || (page === 'settings' && section === 'advanced' && q.get('expand') === 'cages');
+  return {
+    page: page === 'cages' ? 'settings' as const : page,
+    ...settingsTarget(cages ? 'cages' : section),
+  };
+}
 
 function useSystemDark() {
   const [dark, setDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches);
@@ -160,22 +181,19 @@ function useStore() {
   const rModal = win11 ? 8 : 20;
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules', 'cages'] as const, 'home'));
+  const [{ page, settingsSection, cagesRequest }, navigate] = useState(initialNavigation);
+  const openSettings = useCallback((section: SettingsSection | 'about' | 'reset' | 'cages' = 'general') => {
+    navigate(prev => ({ page: 'settings', ...settingsTarget(section, prev.cagesRequest) }));
+  }, []);
+  const setPage = useCallback((next: Page | 'cages') => {
+    if (next === 'cages') return openSettings('cages');
+    navigate(prev => ({ ...prev, page: next, cagesRequest: 0 }));
+  }, [openSettings]);
   const [nodesTab, setNodesTab] = useState<NodesTab>(pick('tab', ['lines', 'sources'] as const, 'lines'));
   const openNodes = useCallback((tab: NodesTab = 'lines') => {
     setNodesTab(tab);
     setPage('nodes');
-  }, []);
-  const normSection = (s?: string | null): SettingsSection => {
-    if (s === 'network' || s === 'advanced' || s === 'general') return s;
-    if (s === 'reset' || s === 'diagnostics') return 'advanced';
-    return 'general';
-  };
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => normSection(q.get('section')));
-  const openSettings = useCallback((section: SettingsSection | 'about' | 'reset' = 'general') => {
-    setSettingsSection(normSection(section));
-    setPage('settings');
-  }, []);
+  }, [setPage]);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [visible, setVisible] = useState(!document.hidden);
   // Mirror the shell visibility (tray close / hide) for animation loops outside React.
@@ -746,7 +764,7 @@ function useStore() {
 
   return {
     ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
-    themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, rCtrl, rCard, rModal, langMode, setLanguage, locale, tr, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
+    themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, rCtrl, rCard, rModal, langMode, setLanguage, locale, tr, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, cagesRequest, conn, setConn, connect, disconnect, allDown,
     since, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,
