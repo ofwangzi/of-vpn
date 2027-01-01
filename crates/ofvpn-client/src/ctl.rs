@@ -3006,14 +3006,15 @@ impl Ctl {
     // ── settings / secrets ──
 
     pub fn set_settings(&self, patch: &Value) -> Result<(), UserError> {
-        self.apply_settings_update(|_| Ok(Some(patch.clone())))
+        self.apply_settings_update(|_, _| Ok(Some(patch.clone())))
     }
 
     /// Flips `settings.routing.cnDirect` atomically under `data_ops` against live settings,
     /// preserving any concurrent updates to rules, policy groups, and rule sets.
+    /// Ignore queued tray actions if the switches have since become disabled.
     pub fn set_cn_direct(&self, on: bool) -> Result<(), UserError> {
-        self.apply_settings_update(|cur| {
-            if cur.routing.cn_direct == on {
+        self.apply_settings_update(|cur, connecting| {
+            if connecting || cur.routing.cn_direct == on {
                 return Ok(None);
             }
             let mut routing = serde_json::to_value(&cur.routing).map_err(|e| ue(&e.to_string()))?;
@@ -3023,13 +3024,16 @@ impl Ctl {
     }
 
     /// Switches `settings.traffic.mode` atomically under `data_ops` against live settings.
-    /// No-op when the mode is unrecognized, already active, or incompatible with live `allowLan`.
+    /// No-op while connecting or when the mode is invalid, already active, or incompatible with live `allowLan`.
     pub fn set_traffic_mode(&self, mode: &str) -> Result<(), UserError> {
         let Some(target) = ofvpn_core::traffic::Mode::parse(mode) else {
             return Ok(());
         };
-        self.apply_settings_update(|cur| {
-            if cur.traffic.mode == target || (target == ofvpn_core::traffic::Mode::Tun && cur.traffic.allow_lan) {
+        self.apply_settings_update(|cur, connecting| {
+            if connecting
+                || cur.traffic.mode == target
+                || (target == ofvpn_core::traffic::Mode::Tun && cur.traffic.allow_lan)
+            {
                 return Ok(None);
             }
             Ok(Some(json!({ "traffic": { "mode": mode } })))
@@ -3038,12 +3042,12 @@ impl Ctl {
 
     fn apply_settings_update(
         &self,
-        make_patch: impl FnOnce(&Settings) -> Result<Option<Value>, UserError>,
+        make_patch: impl FnOnce(&Settings, bool) -> Result<Option<Value>, UserError>,
     ) -> Result<(), UserError> {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let (old, new) = {
             let mut g = self.lock();
-            let Some(patch) = make_patch(&g.settings)? else {
+            let Some(patch) = make_patch(&g.settings, g.conn == "connecting")? else {
                 return Ok(());
             };
             let new = g.settings.patched(&patch).map_err(|e| ue(&e))?;

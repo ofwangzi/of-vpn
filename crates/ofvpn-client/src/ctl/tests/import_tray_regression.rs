@@ -1,7 +1,12 @@
+// Exercise the shell's real, Tauri-free menu model in the default Cargo test suite.
+#[path = "../../../../../src-tauri/src/tray_menu.rs"]
+mod tray_menu;
+
 use super::*;
 use base64::Engine as _;
 use ofvpn_core::rules::{self, Routing, RuleAction, RuleKind};
 use ofvpn_service::supervisor::validate_config;
+use tray_menu::{Action, TraySnapshot};
 
 const LOCAL_CLASH_YAML: &str = concat!(
     "\u{feff}proxies:\r\n",
@@ -317,4 +322,46 @@ fn local_txt_plain_base64_import_invalid_inputs_and_restart() {
     assert!(restarted.state().nodes.iter().any(|n| n.name == "Base64Trojan"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tray_queued_switches_are_ignored_while_connecting() {
+    let dir = tmp("reg-tray-connecting");
+    ensure_rule_files(&dir);
+    let mut ctl = local_client(&dir);
+    ctl.backend = Arc::new(RunningSvc::new(&dir));
+    ctl.import_with_locale_and_options(LOCAL_CLASH_YAML, false, None, false, None, true).unwrap();
+
+    let ready = TraySnapshot::from_state(&ctl.state());
+    assert_eq!((ready.mode.as_str(), ready.cn_direct), ("tun", true));
+    let menu = tray_menu::model(&ready, "en");
+    assert_eq!(tray_menu::action_for(tray_menu::ID_TAKEOVER, &ready.conn), None);
+    assert_eq!(tray_menu::action_for(tray_menu::ID_ROUTING, &ready.conn), None);
+    assert_eq!(tray_menu::EV_CONFIRM_PROXY_ONLY, "tray-confirm-proxy-only");
+    assert!(menu.modes[2].enabled && menu.routes[1].enabled && menu.modes[1].enabled);
+    let Some(Action::SetMode(mode)) = tray_menu::action_for(menu.modes[2].id, &ready.conn) else { panic!() };
+    let Some(Action::SetCnDirect(cn)) = tray_menu::action_for(menu.routes[1].id, &ready.conn) else { panic!() };
+    assert_eq!((mode, cn), ("both", false));
+
+    // Connect publishes "connecting" synchronously. Hold its worker at the operation
+    // lock while the shell processes clicks queued when these items were enabled.
+    let pending = ctl.connection_ops.lock().unwrap();
+    ctl.connect();
+    let snap = TraySnapshot::from_state(&ctl.state());
+    let disabled = tray_menu::model(&snap, "en");
+    assert_eq!((disabled.toggle.label, disabled.toggle.enabled), ("Connecting…", false));
+    assert!(disabled.modes.iter().all(|i| !i.enabled));
+    assert!(disabled.routes.iter().all(|i| !i.enabled));
+    assert_eq!(tray_menu::action_for(menu.modes[1].id, &snap.conn), Some(Action::ConfirmProxyOnly));
+
+    ctl.set_traffic_mode(mode).unwrap();
+    ctl.set_cn_direct(cn).unwrap();
+    let after = TraySnapshot::from_state(&ctl.state());
+    let would_prompt = tray_menu::proxy_only_needs_confirm(&snap);
+    drop(pending);
+    wait_for("simulated connection finished", || ctl.state().conn == "on" && !ctl.lock().reapply_worker);
+    ctl.disconnect();
+    assert_eq!((after.mode, after.cn_direct, would_prompt), (ready.mode, ready.cn_direct, false));
+
+    let _ = std::fs::remove_dir_all(dir);
 }

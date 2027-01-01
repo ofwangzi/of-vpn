@@ -160,9 +160,9 @@ fn copy(lang: &str) -> Copy {
 pub const EV_CONFIRM_PROXY_ONLY: &str = "tray-confirm-proxy-only";
 
 /// Whether a tray request to switch to 仅系统代理 should open the confirmation: only when the
-/// switch would actually change something (not already in proxy mode).
+/// switch is enabled and would change the current mode.
 pub fn proxy_only_needs_confirm(s: &TraySnapshot) -> bool {
-    s.mode != "proxy"
+    s.conn != "connecting" && s.mode != "proxy"
 }
 
 /// `lang` is the resolved app language ("zh-CN" | "en").

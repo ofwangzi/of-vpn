@@ -14,3 +14,7 @@ pub mod stability;
 pub mod stats;
 pub mod sysproxy;
 pub mod updater;
+
+// The shell's pure tray model imports AppState through the client crate name.
+#[cfg(test)]
+extern crate self as ofvpn_client;
