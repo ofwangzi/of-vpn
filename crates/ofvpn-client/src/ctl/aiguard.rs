@@ -76,6 +76,9 @@ pub(super) struct AiGuardRuntime {
     /// 应用正在干净退出或退出以安装更新（仅内存态，绝不持久化）：
     /// 置位后阻止后台定时器、在途刷新或断连流程在退出清理后重新下发 NRPT 规则。
     pub exiting: bool,
+    // A failed or partial Set can still leave service rules behind. Only a
+    // successful Clear acknowledges their removal. Writes hold nrpt_ops.
+    nrpt_pending: bool,
 }
 
 impl AiGuardRuntime {
@@ -92,6 +95,7 @@ impl AiGuardRuntime {
             last_seen_probe_times: HashMap::new(),
             recent_direct_probes: HashMap::new(),
             exiting: false,
+            nrpt_pending: false,
         }
     }
 
@@ -423,6 +427,7 @@ fn apply_nrpt_block_locked(ctl: &Ctl, cfg: &AiGuardConfig) {
         clear_nrpt_block_locked(ctl);
         return;
     }
+    ctl.lock().ai_guard.nrpt_pending = true;
     match ctl.backend.call(&Request::SetAiDnsBlock { domains }) {
         Ok(Response::Status(_)) => {}
         Ok(Response::Error { message }) => {
@@ -439,7 +444,7 @@ fn apply_nrpt_block_locked(ctl: &Ctl, cfg: &AiGuardConfig) {
 
 fn clear_nrpt_block_locked(ctl: &Ctl) {
     match ctl.backend.call(&Request::ClearAiDnsBlock) {
-        Ok(Response::Status(_)) => {}
+        Ok(Response::Status(_)) => ctl.lock().ai_guard.nrpt_pending = false,
         Ok(Response::Error { message }) => {
             log::warn!("ai_guard: ClearAiDnsBlock rejected by service: {message}");
         }
@@ -535,9 +540,14 @@ fn guard_active(ctl: &Ctl, epoch: u64) -> bool {
 
 /// Start and config reuse can finish while failed-exit recovery is waiting for
 /// connection_ops. A successful service reply alone cannot rule out a takeover.
-pub(super) fn clear_nrpt_if_enforced(ctl: &Ctl, epoch: u64) {
+/// Normal starts also clean up rules left by a previous process. Monitor
+/// checks only retry a pending fallback after verified promotion.
+pub(super) fn clear_nrpt_if_enforced(ctl: &Ctl, epoch: u64, reverify: bool) {
     let _nrpt = ctl.nrpt_ops.lock().unwrap_or_else(|p| p.into_inner());
     let g = ctl.lock();
+    if !(reverify || g.ai_guard.nrpt_pending && g.ai_guard.state == AiGuardState::Protected) {
+        return;
+    }
     if g.gen == epoch && !g.ai_guard.exiting && g.settings.ai_guard.enabled && enforced_in_tunnel(&g) {
         drop(g);
         clear_nrpt_block_locked(ctl);
@@ -1484,6 +1494,12 @@ pub(super) fn verify_once(
             && g.settings.ai_guard.pinned_node_id.as_deref() == Some(pinned_id.as_str())
         {
             g.ai_guard.state = AiGuardState::Protected;
+            if g.ai_guard.nrpt_pending {
+                // Service protection can recover without another config reload.
+                drop(g);
+                let _op = (!holds_connection_ops).then(|| ctl.connection_ops.lock().unwrap_or_else(|p| p.into_inner()));
+                clear_nrpt_if_enforced(ctl, epoch, false);
+            }
         }
     }
     ctl.emit();
@@ -5050,6 +5066,52 @@ mod tests {
         ctl.set_tun_conflict_probe(|| None);
         ctl.exit_ip_probe = Some(Arc::new(|| Some("192.0.2.1".into())));
         (ctl, sink, backend)
+    }
+
+    #[test]
+    fn verified_recovery_releases_only_the_pending_fallback() {
+        for recover_after_promotion in [false, true] {
+            let dir = tmp_dir("degraded-recovery");
+            let (ctl, _, backend) = make_recovery_ctl(&dir);
+            // Drive the monitor synchronously. A degraded start must retain the
+            // disconnected fallback until the tunnel really provides protection.
+            let epoch = {
+                let mut g = ctl.lock();
+                g.conn = "on".into();
+                g.gen
+            };
+            backend.unprotected_start.store(true, Ordering::SeqCst);
+            reload_for_state(&ctl, epoch, AiGuardState::Checking, None, false).unwrap();
+            assert!(ctl.lock().protection_lost);
+            assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
+            backend.events.lock().unwrap().clear();
+
+            let verify = || {
+                let (epoch, clash) = {
+                    let g = ctl.lock();
+                    (g.gen, g.clash.clone().unwrap())
+                };
+                assert_eq!(verify_once(&ctl, epoch, &clash, false), AiGuardState::Protected);
+            };
+            backend.unprotected_start.store(recover_after_promotion, Ordering::SeqCst);
+            verify();
+            if recover_after_promotion {
+                assert!(backend.nrpt_state.lock().unwrap().wfp_armed);
+                assert!(!backend.events.lock().unwrap().contains(&OpEvent::ClearAiDnsBlock));
+                backend.status.lock().unwrap().protected = true;
+                ctl.probe_service();
+                verify();
+            }
+            assert!(enforced_in_tunnel(&ctl.lock()));
+            assert!(!backend.nrpt_state.lock().unwrap().wfp_armed);
+            assert!(backend.nrpt_state.lock().unwrap().keys.is_empty());
+            verify();
+            let events = backend.events.lock().unwrap().clone();
+            assert_eq!(events.iter().filter(|e| **e == OpEvent::ClearAiDnsBlock).count(), 1);
+            assert_eq!(events.last(), Some(&OpEvent::ClearAiDnsBlock));
+            ctl.disconnect();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

@@ -4394,9 +4394,9 @@ impl Ctl {
                     let g = self.lock();
                     (g.settings.ai_guard.enabled, g.clash.clone())
                 };
-                if ai_enabled && reverify_ai_guard {
-                    aiguard::clear_nrpt_if_enforced(self, epoch);
-                    if let Some(clash) = clash_opt {
+                if ai_enabled {
+                    aiguard::clear_nrpt_if_enforced(self, epoch, reverify_ai_guard);
+                    if let Some(clash) = clash_opt.filter(|_| reverify_ai_guard) {
                         aiguard::spawn_monitor(self, epoch, clash, true);
                     }
                 }
@@ -4578,8 +4578,8 @@ impl Ctl {
             (g.gen, g.settings.ai_guard.enabled)
         };
         // CRITICAL: 仅在隧道与 fail-closed 规则确认生效之后，才清除未连接时的 NRPT 阻断规则。
-        if ai_guard_enabled && reverify_ai_guard {
-            aiguard::clear_nrpt_if_enforced(self, gen);
+        if ai_guard_enabled {
+            aiguard::clear_nrpt_if_enforced(self, gen, reverify_ai_guard);
         }
         self.save_settings();
         self.emit();
