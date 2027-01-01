@@ -657,7 +657,18 @@ async function notifications() {
   check(timer.playState === 'running', 'showing the window starts the visible countdown');
   await render(() => visibility(false));
   check(timer.playState === 'paused', 'hiding without a document visibility change pauses the countdown');
+  const documentHidden = (hidden: boolean) => {
+    Object.defineProperty(doc(), 'hidden', { configurable: true, value: hidden });
+    doc().dispatchEvent(new (win().Event)('visibilitychange'));
+  };
+  await render(() => documentHidden(true));
+  await render(() => documentHidden(false));
+  check(!app().visible && timer.playState === 'paused', 'document visibility cannot reopen a window hidden to the tray');
+  await render(() => documentHidden(true));
   await render(() => visibility(true));
+  check(!app().visible && timer.playState === 'paused', 'the shell cannot resume background work while the document is hidden');
+  await render(() => documentHidden(false));
+  check(app().visible && timer.playState === 'running', 'both visibility signals must recover to resume the toast');
 
   const warning = { title: 'AI 已断开', description: '东京线路掉线。线路恢复前，AI 服务不会切换线路，也不会直连。', tone: 'bad' } as const;
   await render(() => backend().notify(warning));

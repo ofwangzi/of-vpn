@@ -8,7 +8,7 @@ import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trSkippedLabe
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
 import { rollbackFailedOverride } from './storeModel';
-import { setShellWindowHidden } from './windowVisible';
+import { isWindowHidden, setShellWindowHidden } from './windowVisible';
 
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
@@ -196,9 +196,7 @@ function useStore() {
   // Warnings stay open until dismissed. Retain the original backend text across language changes.
   const [queuedToasts, setToasts] = useState<Toast[]>([]);
   const toasts = useMemo(() => queuedToasts.map(x => x.fromBackend ? trToast(x, locale) : x), [queuedToasts, locale]);
-  const [visible, setVisible] = useState(!document.hidden);
-  // Mirror the shell visibility (tray close / hide) for animation loops outside React.
-  useEffect(() => { setShellWindowHidden(!visible); }, [visible]);
+  const [visible, setVisible] = useState(() => !isWindowHidden());
   const tid = useRef(1);
 
   const toast = useCallback((x: Omit<Toast, 'id'>) => {
@@ -294,8 +292,8 @@ function useStore() {
       if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);
       if (s.settings.aiGuard) setAiGuardConfigState(s.settings.aiGuard);
     };
-    const visibility = (shown: boolean) => {
-      if (!alive) return;
+    const vis = () => {
+      const shown = !isWindowHidden();
       setVisible(shown);
       // WebView2 can suspend the schedule timer while the window is hidden.
       if (shown) setAutoTick(Date.now());
@@ -321,7 +319,12 @@ function useStore() {
         if (!alive || view === 'tray') return;
         void refreshAiGuardStatus();
       }),
-      api.on('visibility', visibility),
+      api.on('visibility', shown => {
+        if (!alive) return;
+        // Document visibility and shell visibility can change independently.
+        setShellWindowHidden(!shown);
+        vis();
+      }),
     ];
     api.getState().then(snapshot => {
       if (!alive) return;
@@ -339,7 +342,6 @@ function useStore() {
       try { skipped = localStorage.getItem('ofvpn.onboard.skipped') === '1'; } catch { /* private mode */ }
       if (!q.get('view') && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
     }, e => { if (alive) setLoadErr(userMsg(e, trBase('err.loadState'))); });
-    const vis = () => visibility(!document.hidden);
     document.addEventListener('visibilitychange', vis);
     return () => { alive = false; offs.forEach(f => f()); document.removeEventListener('visibilitychange', vis); };
   }, [toast, view, refreshAiGuardStatus]);
