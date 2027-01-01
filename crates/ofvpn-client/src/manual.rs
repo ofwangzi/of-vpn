@@ -23,14 +23,37 @@ fn manual_entries<T: serde::de::DeserializeOwned>(body: &str) -> Result<Vec<T>, 
     Ok(nodes)
 }
 
-pub fn decode_manual(body: &str) -> Result<Vec<Node>, String> {
+/// The optional identity lives only in the editable body. Old v1 readers
+/// ignore it, and runtime nodes (including downloaded nodes) never need it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ManualRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+    #[serde(flatten)]
+    pub node: Node,
+}
+
+pub fn decode_records(body: &str) -> Result<Vec<ManualRecord>, String> {
     // Keep the editable list all-or-nothing so saving cannot silently erase a bad entry.
-    let nodes = manual_entries(body)?.into_iter().map(normalize_node).collect::<Result<Vec<_>, _>>()?;
     let mut names = std::collections::HashSet::new();
-    if nodes.iter().any(|node| !names.insert(&node.name)) {
-        return Err(bad("手动节点数据包含重名节点"));
-    }
-    Ok(nodes)
+    manual_entries::<ManualRecord>(body)?
+        .into_iter()
+        .map(|mut record| {
+            record.node = normalize_node(record.node)?;
+            if !names.insert(record.node.name.clone()) {
+                return Err(bad("手动节点数据包含重名节点"));
+            }
+            Ok(record)
+        })
+        .collect()
+}
+
+pub fn encode_records(records: &[ManualRecord]) -> String {
+    format!("{MANUAL_PREFIX}{}", serde_json::to_string(records).expect("serializable manual records"))
+}
+
+pub fn decode_manual(body: &str) -> Result<Vec<Node>, String> {
+    Ok(decode_records(body)?.into_iter().map(|r| r.node).collect())
 }
 
 pub fn encode_manual(nodes: &[Node]) -> String {

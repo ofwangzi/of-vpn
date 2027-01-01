@@ -114,6 +114,7 @@ tun:
     r.groups[hk_idx].fail_closed = true;
     r.rules = vec![
         UserRule {
+            sync_id: None,
             id: "r-strict".into(),
             kind: RuleKind::Domain,
             action: RuleAction::Proxy,
@@ -123,6 +124,7 @@ tun:
             note: String::new(),
         },
         UserRule {
+            sync_id: None,
             id: "r-manual".into(),
             kind: RuleKind::Domain,
             action: RuleAction::Proxy,
@@ -409,6 +411,7 @@ fn e2e_060_large_subscription_unicode_and_high_rule_count_stress() {
             _ => (RuleKind::Domain, format!("ads-{i:03}.blocked.test"), RuleAction::Reject, None),
         };
         r.rules.push(UserRule {
+            sync_id: None,
             id: format!("stress-rule-{i:03}"),
             kind,
             action,
@@ -465,6 +468,7 @@ proxy-groups:
     let hk_id = r.groups.iter().find(|g| g.name == "hk-fixed").unwrap().id.clone();
     r.groups.iter_mut().find(|g| g.id == hk_id).unwrap().fail_closed = true;
     r.groups.push(rules::PolicyGroup {
+        sync_id: None,
         id: "manual-flex".into(),
         name: "Manual Flex".into(),
         kind: GroupKind::Fallback,
@@ -475,6 +479,7 @@ proxy-groups:
     });
     r.rules = vec![
         UserRule {
+            sync_id: None,
             id: "site-strict".into(),
             kind: RuleKind::Domain,
             action: RuleAction::Proxy,
@@ -484,6 +489,7 @@ proxy-groups:
             note: String::new(),
         },
         UserRule {
+            sync_id: None,
             id: "site-flex".into(),
             kind: RuleKind::DomainSuffix,
             action: RuleAction::Proxy,
@@ -493,6 +499,7 @@ proxy-groups:
             note: String::new(),
         },
         UserRule {
+            sync_id: None,
             id: "direct-v4".into(),
             kind: RuleKind::IpCidr,
             action: RuleAction::Direct,
@@ -502,6 +509,7 @@ proxy-groups:
             note: String::new(),
         },
         UserRule {
+            sync_id: None,
             id: "direct-v6".into(),
             kind: RuleKind::IpCidr,
             action: RuleAction::Direct,
@@ -630,6 +638,7 @@ proxy-groups:
     r.groups.iter_mut().find(|g| g.id == soft_id).unwrap().fail_closed = false;
     r.rules = vec![
         UserRule {
+            sync_id: None,
             id: "r-strict-hk".into(),
             kind: RuleKind::Domain,
             action: RuleAction::Proxy,
@@ -639,6 +648,7 @@ proxy-groups:
             note: String::new(),
         },
         UserRule {
+            sync_id: None,
             id: "r-soft-sg".into(),
             kind: RuleKind::Domain,
             action: RuleAction::Proxy,

@@ -5515,6 +5515,7 @@ fn cage_pin_refuses_to_open_when_cage_was_concurrently_modified() {
     let gen = {
         let mut g = ctl.lock();
         g.settings.cages.push(ofvpn_core::cage::Cage {
+            sync_id: None,
             id: "work".into(),
             preset: Some("claude".into()),
             egress: cur_egress.clone(),
@@ -5908,6 +5909,7 @@ fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_ba
         g.settings.favorite_nodes.push("Manual Reality".into());
         g.settings.selected = Some("Manual Reality".into());
         g.settings.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+            sync_id: None,
             id: "grp1".into(),
             name: "G1".into(),
             kind: ofvpn_core::rules::GroupKind::Fallback,
@@ -7486,6 +7488,7 @@ fn set_cn_direct_preserves_concurrent_routing_updates_under_data_ops() {
     {
         let mut g = ctl.lock();
         g.settings.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+            sync_id: None,
             id: "g-stream".into(),
             source_subscription: None,
             name: "Streaming".into(),
@@ -7495,6 +7498,7 @@ fn set_cn_direct_preserves_concurrent_routing_updates_under_data_ops() {
             fail_closed: false,
         });
         g.settings.routing.rules.push(ofvpn_core::rules::UserRule {
+            sync_id: None,
             id: "r-example".into(),
             kind: ofvpn_core::rules::RuleKind::DomainSuffix,
             value: "example.com".into(),

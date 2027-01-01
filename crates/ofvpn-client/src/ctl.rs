@@ -259,6 +259,7 @@ struct SecretChange {
 struct ManualNodes {
     body: Option<Secret>,
     nodes: Vec<Node>,
+    sync_ids: Vec<Option<String>>,
     tags: Vec<String>,
 }
 
@@ -2203,6 +2204,7 @@ impl Ctl {
             "导入的线路".into()
         };
         let meta = SourceMeta {
+            sync_id: None,
             id: id.clone(),
             kind: kind.into(),
             name: name
@@ -2293,6 +2295,7 @@ impl Ctl {
                         }
                     };
                     let candidate = ofvpn_core::rules::UserRule {
+                        sync_id: None,
                         id: rule_id,
                         kind: ir.kind,
                         value: ir.value,
@@ -2501,10 +2504,11 @@ impl Ctl {
             .big
             .get(&key_body(crate::manual::MANUAL_SOURCE))
             .map_err(|_| Self::manual_err("无法读取手动节点，请稍后重试"))?;
-        let nodes = match &body {
-            Some(value) => crate::manual::decode_manual(value.expose()).map_err(Self::manual_err)?,
+        let records = match &body {
+            Some(value) => crate::manual::decode_records(value.expose()).map_err(Self::manual_err)?,
             None => Vec::new(),
         };
+        let (sync_ids, nodes): (Vec<_>, Vec<_>) = records.into_iter().map(|r| (r.sync_id, r.node)).unzip();
         let g = self.lock();
         let meta = g.settings.source(crate::manual::MANUAL_SOURCE);
         if nodes.is_empty()
@@ -2520,7 +2524,7 @@ impl Ctl {
         if tags.iter().collect::<HashSet<_>>().len() != tags.len() {
             return Err(Self::manual_err("手动节点名称冲突，未覆盖已有设置"));
         }
-        Ok(ManualNodes { body, nodes, tags })
+        Ok(ManualNodes { body, nodes, sync_ids, tags })
     }
 
     /// The index is in the unmodified body. Append at len, replace in place, or remove
@@ -2550,7 +2554,18 @@ impl Ctl {
         let after = if nodes.is_empty() {
             None
         } else {
-            let body = crate::manual::encode_manual(&nodes);
+            let mut ids = list.sync_ids;
+            if deleting {
+                ids.remove(index);
+            } else if index == ids.len() {
+                ids.push(None); // A copy has a new identity.
+            }
+            let records: Vec<_> = ids
+                .into_iter()
+                .zip(nodes.iter().cloned())
+                .map(|(sync_id, node)| crate::manual::ManualRecord { sync_id, node })
+                .collect();
+            let body = crate::manual::encode_records(&records);
             if body.len() > MAX_IMPORT {
                 return Err(Self::manual_err("手动节点数据超过备份大小限制"));
             }
@@ -3191,6 +3206,7 @@ impl Ctl {
         {
             let mut g = self.lock();
             let snap = Profile {
+                sync_id: None,
                 id: id.clone().unwrap_or_else(|| format!("p{}", now_ms())),
                 name,
                 created_at: now_s(),
@@ -3205,7 +3221,7 @@ impl Ctl {
                     let p = g.settings.profile_mut(&i).ok_or_else(|| code("NO_SUCH_PROFILE", "no profile"))?;
                     // 更新 keeps the original position and creation time
                     let created_at = p.created_at;
-                    *p = Profile { created_at, ..snap };
+                    *p = Profile { sync_id: p.sync_id.clone(), created_at, ..snap };
                 }
                 None => {
                     if g.settings.profiles.len() >= MAX_PROFILES {

@@ -987,6 +987,7 @@ mod tests {
     #[test]
     fn honest_diagnostics_distinguish_ok_warn_unverified_and_unknown() {
         let cage = Cage {
+            sync_id: None,
             id: "claude".into(),
             preset: Some("claude".into()),
             enabled: true,

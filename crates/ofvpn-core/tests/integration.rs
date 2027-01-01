@@ -733,6 +733,7 @@ fn urule(
     action: ofvpn_core::rules::RuleAction,
 ) -> ofvpn_core::rules::UserRule {
     ofvpn_core::rules::UserRule {
+        sync_id: None,
         id: id.into(),
         kind,
         value: value.into(),
@@ -1491,6 +1492,7 @@ fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
     let member = nodes[0].name.clone();
     let mut o = opts("1.14.4");
     o.routing.groups.push(PolicyGroup {
+        sync_id: None,
         id: "ai".into(),
         name: "AI 出口".into(),
         kind: GroupKind::Fallback,
@@ -1533,6 +1535,7 @@ fn policy_groups_generate_tunnel_outbounds_and_pass_audit() {
     let g = generate(&nodes, &o).unwrap();
     assert!(g.config["outbounds"].as_array().unwrap().iter().all(|x| x["tag"] != "group-ai"));
     o.routing.rules.push(UserRule {
+        sync_id: None,
         id: "r1".into(),
         kind: RuleKind::DomainSuffix,
         value: "anthropic.com".into(),
@@ -1554,6 +1557,7 @@ fn fail_closed_groups_reject_only_their_rules_and_recover_when_available() {
     let other = nodes[2].name.clone();
     let mut o = opts("1.14.10");
     o.routing.groups = vec![PolicyGroup {
+        sync_id: None,
         id: "work".into(),
         name: "Work".into(),
         kind: GroupKind::Fallback,
@@ -1711,6 +1715,7 @@ fn auto_policy_group_excludes_insecure_nodes_and_passes_audit() {
     o.auto_sources.insert("third1".into());
     o.insecure_sources.insert("third1".into());
     o.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+        sync_id: None,
         id: "ai".into(),
         source_subscription: None,
         name: "AI Auto".into(),
@@ -1732,6 +1737,7 @@ fn auto_policy_group_excludes_insecure_nodes_and_passes_audit() {
 fn cage_instance(id: &str, egress: ofvpn_core::cage::CageEgress, port: u16) -> ofvpn_core::cage::CageInstance {
     ofvpn_core::cage::CageInstance {
         cage: ofvpn_core::cage::Cage {
+            sync_id: None,
             id: id.into(),
             preset: Some(id.into()),
             enabled: true,
@@ -1999,6 +2005,7 @@ fn disabled_rule_does_not_require_an_available_group() {
     let nodes = [tp("trojan://sample-pw@test-host:443#demo", "")];
     let mut o = opts("1.14.4");
     o.routing.groups.push(PolicyGroup {
+        sync_id: None,
         id: "work".into(),
         source_subscription: None,
         name: "Work".into(),

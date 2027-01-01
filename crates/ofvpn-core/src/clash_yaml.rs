@@ -423,6 +423,7 @@ fn parse_groups(value: &Value, names: &[String], report: &mut ParseReport) {
             report.full_group_names.insert(id.clone(), group.name.clone());
         }
         report.groups.push(PolicyGroup {
+            sync_id: None,
             id,
             source_subscription: None,
             name,
@@ -560,6 +561,7 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
         };
 
         let candidate = UserRule {
+            sync_id: None,
             id: "probe".into(),
             kind,
             value: raw_value.to_string(),

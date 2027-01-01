@@ -1,0 +1,26 @@
+//! Transport-independent sync. Only the explicitly portable model may cross
+//! the device boundary. No sync operation changes the running connection.
+
+mod ids;
+pub use ids::{ensure_sync_ids, new_sync_id};
+
+/// Deliberately contains no parser, filesystem, URL or secret-store diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SyncError {
+    pub code: &'static str,
+    pub en: &'static str,
+    pub zh: &'static str,
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.en, self.code)
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+pub type SyncResult<T> = Result<T, SyncError>;
+
+pub const RANDOM_FAILED: SyncError =
+    SyncError { code: "SYNC_RANDOM_FAILED", en: "System randomness unavailable", zh: "无法获取系统随机数" };
