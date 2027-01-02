@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SETTINGS_SECTIONS, initialSettingsRoute, settingsForPage, settingsRoute } from '../src/screens/settingsModel.ts';
+import { SETTINGS_SECTIONS, initialSettingsLocation, settingsForPage, settingsLocation } from '../src/screens/settingsModel.ts';
 import { captionLayout } from '../src/ui/captionLayout.ts';
 import { zhCN } from '../src/i18n/zh-CN.ts';
 import { en } from '../src/i18n/en.ts';
 import { runMockBrowser } from './mockBrowser.ts';
 
-test('settings categories and legacy shortcuts resolve to a single modal route', () => {
+test('settings categories and legacy shortcuts resolve to a single modal location', () => {
   for (const [section, key] of Object.entries(SETTINGS_SECTIONS)) {
     assert.ok(zhCN[key] && en[key]);
     assert.deepEqual(settingsForPage('settings', section), { section });
@@ -22,14 +22,14 @@ test('settings categories and legacy shortcuts resolve to a single modal route',
   })) {
     assert.deepEqual(settingsForPage('settings', target), { section, panel: target });
   }
-  assert.deepEqual(settingsRoute('reset'), { section: 'advanced', panel: 'reset' });
-  assert.deepEqual(settingsRoute('diagnostics'), { section: 'advanced' });
-  assert.deepEqual(settingsRoute('aiGuard'), { section: 'network', panel: 'aiGuard' });
-  for (const unknown of [null, 'constructor', 'other']) assert.deepEqual(settingsRoute(unknown), { section: 'general' });
+  assert.deepEqual(settingsLocation('reset'), { section: 'advanced', panel: 'reset' });
+  assert.deepEqual(settingsLocation('diagnostics'), { section: 'advanced' });
+  assert.deepEqual(settingsLocation('aiGuard'), { section: 'network', panel: 'aiGuard' });
+  for (const unknown of [null, 'constructor', 'other']) assert.deepEqual(settingsLocation(unknown), { section: 'general' });
 });
 
 test('isolation links and corporate VPN shortcuts preserve their destination on first load', () => {
-  const route = (query: string) => initialSettingsRoute(new URLSearchParams(query));
+  const route = (query: string) => initialSettingsLocation(new URLSearchParams(query));
   for (const query of ['page=cages', 'section=cages', 'page=settings&section=cages', 'page=settings&section=advanced&expand=cages']) {
     assert.deepEqual(route(query), { section: 'cages' });
   }

@@ -191,7 +191,7 @@ function derive(
     : [];
 
   const weekAgo = Date.now() - 7 * 86400e3;
-  const FAILOVER: FailoverItem[] = (st?.failover ?? []).slice(0, 4).map((f, idx) => {
+  const FAILOVER: FailoverItem[] = (st?.failover ?? []).map((f, idx) => {
     const fh = Math.floor(f.at / 3600e3);
     const in24h = fh >= nowH - 23 && fh <= nowH;
     return {
@@ -348,7 +348,7 @@ function TrafficMirrorChart({
 
         {hovered && (
           <div
-            className="pointer-events-none absolute top-0 z-20 -translate-x-1/2 -translate-y-1.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--elevated)] px-2.5 py-1.5 text-[length:var(--fs-caption)] whitespace-nowrap shadow-[var(--shadow-2)] backdrop-blur-md"
+            className="pointer-events-none absolute top-0 z-20 -translate-x-1/2 -translate-y-1.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--elevated)] px-2.5 py-1.5 text-[length:var(--fs-caption)] whitespace-nowrap shadow-[var(--shadow-2)]"
             style={{ left: `${tipLeftPct}%` }}
           >
             <div className="mb-0.5 flex items-center gap-1.5 font-semibold text-[var(--text)]">
@@ -447,7 +447,7 @@ function ShareDonut({
           </div>
         </div>
 
-        <div className="grid w-full min-w-0 grid-cols-2 gap-x-2 gap-y-1 min-[1160px]:flex min-[1160px]:flex-1 min-[1160px]:flex-col min-[1160px]:justify-center min-[1160px]:gap-1 min-[1160px]:self-stretch">
+        <div className="bounded-list scroll-thin grid max-h-[min(26vh,180px)] w-full min-w-0 grid-cols-2 gap-x-2 gap-y-1 min-[1160px]:flex min-[1160px]:flex-1 min-[1160px]:flex-col min-[1160px]:justify-center min-[1160px]:gap-1 min-[1160px]:self-stretch">
           {items.map((it, i) => (
             <div
               key={`${it.name}-${i}`}
@@ -732,7 +732,7 @@ function LatencyTrendChart({
 
         {activePt && activeIdx !== null && (
           <div
-            className="pointer-events-none absolute top-0 z-20 -translate-x-1/2 -translate-y-1.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--elevated)] px-2.5 py-1.5 text-[length:var(--fs-caption)] whitespace-nowrap shadow-[var(--shadow-2)] backdrop-blur-md"
+            className="pointer-events-none absolute top-0 z-20 -translate-x-1/2 -translate-y-1.5 rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--elevated)] px-2.5 py-1.5 text-[length:var(--fs-caption)] whitespace-nowrap shadow-[var(--shadow-2)]"
             style={{ left: `${Math.max(20, Math.min(78, (activePt.x / W) * 100))}%` }}
           >
             <div className="tnum flex items-center gap-1.5 font-semibold text-[var(--text)]">
@@ -1079,7 +1079,7 @@ export default function Analysis() {
         <Section
           title={tr('analysis.failoverTitle')}
           className="flex flex-col"
-          bodyClassName="flex flex-1 flex-col"
+          bodyClassName="bounded-list scroll-thin max-h-[min(32vh,260px)]"
           actions={FAILOVER.some(f => f.in24h) ? <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('analysis.failoverSyncHint')}</span> : undefined}
         >
           <FailoverTimeline

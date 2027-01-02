@@ -5,6 +5,7 @@ import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import { LiquidSegmented } from './gl/LiquidSegmented';
 import { SolidSurface, useLiquidGlassEnabled } from './gl/runtime';
 import { DetailPage } from './DetailPage';
+import { dismissOpenMenus, useDialogHost } from './dialogPresentation';
 
 export function Check({ label, checked, onChange, ariaLabel, disabled = false }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string; disabled?: boolean }) {
   const { t, rCtrl } = useApp();
@@ -370,30 +371,8 @@ interface DialogProps {
   layout?: 'default' | 'split';
 }
 
-// Tray requests and file reads can finish while a form is already open. Defer
-// their presentation instead of stacking another dialog or dropping the request.
-const presentations: { split: boolean; show: () => void }[] = [];
-
-function presentDialogs() {
-  const [first, next] = presentations;
-  first?.show();
-  if (first?.split && next && !next.split) next.show();
-}
-
 export function Dialog(props: DialogProps) {
-  const [host, setHost] = useState<Element | null>();
-  useLayoutEffect(() => {
-    const request = {
-      split: props.layout === 'split',
-      show: () => setHost(document.querySelector('[data-win-frame]')),
-    };
-    presentations.push(request);
-    presentDialogs();
-    return () => {
-      presentations.splice(presentations.indexOf(request), 1);
-      presentDialogs();
-    };
-  }, [props.layout]);
+  const host = useDialogHost(props.layout === 'split');
   if (host === undefined) return null;
   const surface = <SolidSurface value={true}><DialogSurface {...props} /></SolidSurface>;
   return host ? createPortal(surface, host) : surface;
@@ -411,6 +390,7 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
     'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])].filter(el => el.tabIndex >= 0 && el.getClientRects().length);
   useLayoutEffect(() => {
     const current = layer.current!;
+    dismissOpenMenus();
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const previous = dialogStack.at(-1);
     const background = current.closest('[data-win-frame]')?.querySelectorAll<HTMLElement>(':scope > :not(.dialog-layer)');

@@ -385,6 +385,7 @@ struct TrayMenuItems {
     routing: Submenu<tauri::Wry>,
     routes: [CheckMenuItem<tauri::Wry>; 2],
     open: MenuItem<tauri::Wry>,
+    settings: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
     /// Last applied model, to skip redundant native updates on frequent state events.
     applied: std::sync::Mutex<Option<(tray_menu::TrayMenuModel, &'static str)>>,
@@ -460,6 +461,7 @@ fn sync_tray_menu(app: &AppHandle, snap: &tray_menu::TraySnapshot, lang: &str) {
         let _ = item.set_checked(want.checked.unwrap_or(false));
     }
     let _ = items.open.set_text(m.open.label);
+    let _ = items.settings.set_text(m.settings.label);
     let _ = items.quit.set_text(m.quit.label);
     *applied = Some((m, lang));
 }
@@ -496,6 +498,12 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
             }
             return;
         }
+        tray_menu::Action::Settings => {
+            if let Err(e) = show_settings(app) {
+                log::warn!("could not open settings: {e}");
+            }
+            return;
+        }
         tray_menu::Action::Quit => {
             request_quit(app);
             return;
@@ -529,7 +537,10 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                 tray_menu::Action::Disconnect => ctl.disconnect(),
                 tray_menu::Action::SetMode(mode) => ctl.set_traffic_mode(mode)?,
                 tray_menu::Action::SetCnDirect(on) => ctl.set_cn_direct(on)?,
-                tray_menu::Action::Open | tray_menu::Action::Quit | tray_menu::Action::ConfirmProxyOnly => {}
+                tray_menu::Action::Open
+                | tray_menu::Action::Settings
+                | tray_menu::Action::Quit
+                | tray_menu::Action::ConfirmProxyOnly => {}
             }
             Ok(())
         })
@@ -703,8 +714,16 @@ async fn cancel_test(c: State<'_, Ctl>) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.cancel_test()).await.map_err(task_err)
 }
 #[tauri::command]
-fn open_main(app: AppHandle) -> R<()> {
+fn open_main(app: AppHandle, settings: Option<bool>) -> R<()> {
+    if settings == Some(true) {
+        return show_settings(&app).map_err(task_err);
+    }
     show_main(&app).map_err(task_err)
+}
+
+fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+    show_main(app)?;
+    app.emit_to("main", tray_menu::EV_OPEN_SETTINGS, ())
 }
 
 #[tauri::command]
@@ -1260,6 +1279,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 routing.append(it)?;
             }
             let open = MenuItem::with_id(app, "open", initial.open.label, true, None::<&str>)?;
+            let settings =
+                MenuItem::with_id(app, initial.settings.id, initial.settings.label, initial.settings.enabled, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", initial.quit.label, true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
@@ -1270,10 +1291,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 routing: routing.clone(),
                 routes: routes.clone(),
                 open: open.clone(),
+                settings: settings.clone(),
                 quit: quit.clone(),
                 applied: std::sync::Mutex::new(Some((initial, resolve_tray_lang(lang)))),
             });
-            let menu = Menu::with_items(app, &[&toggle, &sep1, &takeover, &routing, &sep2, &open, &quit])?;
+            let menu =
+                Menu::with_items(app, &[&toggle, &sep1, &takeover, &routing, &sep2, &open, &settings, &quit])?;
             TrayIconBuilder::with_id("ofvpn")
                 .icon(app.default_window_icon().cloned().ok_or("no icon")?)
                 .tooltip("ofVPN")

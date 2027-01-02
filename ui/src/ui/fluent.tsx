@@ -3,7 +3,7 @@ import { api, IS_MOCK, type Chrome } from '../backend';
 import { tr } from '../i18n';
 import { useApp } from '../store';
 import { LiquidSwitch } from './gl/LiquidSwitch';
-import { LiquidGlassSurface } from './gl/LiquidGlassSurface';
+import { useDismissOnDialog } from './dialogPresentation';
 import { useLiquidGlassEnabled } from './gl/runtime';
 import { clampContextMenuPos } from './menuPos';
 
@@ -22,12 +22,15 @@ function applyChrome(c: Chrome) {
 
 /** Loads system accent + backdrop, disables the browser context menu on chrome, hosts custom copy menu. */
 export function ChromeHost() {
-  const { win11, reducedTransparency } = useApp();
   const [menu, setMenu] = useState<{ x: number; y: number; items: { label: string; action: () => void }[]; trigger: HTMLElement | null } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const restoreFocus = (target: HTMLElement | null) => {
     if (target && target.isConnected) target.focus({ preventScroll: true });
   };
+  useDismissOnDialog(menu && (() => {
+    if (menuRef.current?.contains(document.activeElement)) restoreFocus(menu.trigger);
+    setMenu(null);
+  }));
   useEffect(() => {
     applyChrome(DEFAULT_CHROME);
     api.getChrome().then(applyChrome, () => {});
@@ -66,6 +69,7 @@ export function ChromeHost() {
     if (!menu) return;
     menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
     const onKey = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.defaultPrevented) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -92,14 +96,11 @@ export function ChromeHost() {
     top: pos.top,
     transformOrigin: `${pos.flipY ? 'bottom' : 'top'} ${pos.flipX ? 'right' : 'left'}`,
   };
-  const useGlMenu = !win11 && !reducedTransparency;
   return (
-    <div ref={menuRef} className={`ctx-menu ctx-menu-in ${useGlMenu ? 'gl-popup-panel' : ''}`} role="menu" aria-label={tr('common.copy')} style={style} onClick={e => e.stopPropagation()}>
-      {useGlMenu && <LiquidGlassSurface enabled={useGlMenu} variant="popup" radius={12} engaged />}
+    <div ref={menuRef} className="ctx-menu ctx-menu-in" role="menu" aria-label={tr('common.copy')} style={style} onClick={e => e.stopPropagation()}>
       <div className="relative z-[1]">
-        {menu.items.map((it, idx) => (
-          <button key={it.label} role="menuitem" type="button" className={useGlMenu ? 'gl-menu-item' : ''}
-            style={useGlMenu ? { ['--gl-i' as string]: idx } : undefined}
+        {menu.items.map(it => (
+          <button key={it.label} role="menuitem" type="button"
             onClick={() => { const target = menu.trigger; it.action(); setMenu(null); restoreFocus(target); }}>{it.label}</button>
         ))}
       </div>

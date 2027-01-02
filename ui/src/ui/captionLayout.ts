@@ -9,6 +9,7 @@ export function captionLayout(win11: boolean) {
   const bottom = top + height;
   return {
     top, right, height, buttonWidth, buttonHeight, inset,
+    controlGap: 12,
     dragHeight: win11 ? height : 40,
     dragRight: right + buttonWidth * 3 + inset * 2 + (win11 ? 0 : 8),
     contentTop: bottom + 16,

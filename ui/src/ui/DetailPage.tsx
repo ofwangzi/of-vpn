@@ -67,7 +67,7 @@ function Page({ location, title, testid, onBack, description, footer, initialFoc
     if (!page || !parent) return;
     const trigger = document.activeElement instanceof HTMLElement && parent.contains(document.activeElement)
       ? document.activeElement : returnFocus?.current;
-    const scroll = settings ? null : page.closest<HTMLElement>('[data-scrolled]');
+    const scroll = settings ? null : page.closest<HTMLElement>('[data-scrolled], [data-detail-scroll]');
     const position = scroll?.scrollTop ?? 0;
     hideParent(true);
     if (scroll) scroll.scrollTop = 0;
@@ -75,7 +75,7 @@ function Page({ location, title, testid, onBack, description, footer, initialFoc
     // Handle Escape after the focused control, before the surrounding settings dialog.
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
-      if (page.hidden || page.closest('[inert]')) return;
+      if (page.closest('[hidden], [inert]')) return;
       event.preventDefault();
       if (!event.repeat) back.current?.click();
     };
@@ -86,17 +86,17 @@ function Page({ location, title, testid, onBack, description, footer, initialFoc
       // Restore only after React reveals the previous level. A category switch
       // or closing Settings removes that level and keeps its own focus target.
       queueMicrotask(() => {
-        if (!parent.isConnected || parent.hidden) return;
+        if (!parent.isConnected || parent.closest('[hidden], [inert]')) return;
         if (scroll) scroll.scrollTop = position;
         if (document.activeElement !== document.body) return;
-        const fallback = parent.querySelector<HTMLElement>('[data-back], button:not(:disabled)');
-        (trigger?.isConnected ? trigger : fallback)?.focus({ preventScroll: true });
+        const fallback = parent.querySelector<HTMLElement>('[data-back]:not([hidden] *), button:not(:disabled, [hidden] *)');
+        (trigger?.isConnected && !trigger.matches(':disabled') ? trigger : fallback)?.focus({ preventScroll: true });
       });
     };
   }, [page, parent, settings, returnFocus, hideParent]);
 
   useLayoutEffect(() => {
-    if (page && !page.hidden) (initialFocus?.current ?? back.current)?.focus({ preventScroll: true });
+    if (page && !page.closest('[hidden], [inert]')) (initialFocus?.current ?? back.current)?.focus({ preventScroll: true });
   }, [page, initialFocus]);
 
   return (

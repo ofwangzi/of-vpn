@@ -2,6 +2,7 @@ import { useApp } from '../store';
 import { GlassCard } from '../components/liquid-glass/glass-card';
 import type { GlassOptics } from '../components/liquid-glass/glass-layer';
 import ErrorBoundary from '../ui/ErrorBoundary';
+import { SolidSurface } from '../ui/gl/runtime';
 import { TrayCardContent } from '../ui/TrayCardContent';
 
 /** 托盘小窗专属液态玻璃光学参数：浅色清透折射壁纸并带细白折光边，深色中性烟熏通透不发灰。 */
@@ -28,6 +29,14 @@ export default function Tray() {
   const { win11, reducedTransparency } = useApp();
   const apple = !win11;
   const shellRadius = win11 ? 8 : 24;
+  const content = (
+    <SolidSurface value={true}>
+      <div className="solid-content flex min-h-0 flex-1 flex-col bg-[var(--surface)] p-1.5"
+        style={{ borderRadius: shellRadius - 6 }}>
+        <TrayCardContent variant="tray" />
+      </div>
+    </SolidSurface>
+  );
 
   return (
     <ErrorBoundary className="grid h-full max-h-[544px] w-full max-w-[344px] place-items-center">
@@ -36,16 +45,16 @@ export default function Tray() {
           tint={0.66}
           blur={6}
           optics={TRAY_CARD_OPTICS}
-          className="tray-card relative flex h-full max-h-[544px] w-full max-w-[344px] flex-col rounded-[24px] p-3 text-[var(--text)]"
+          className="tray-card relative flex h-full max-h-[544px] w-full max-w-[344px] flex-col rounded-[24px] p-1.5 text-[var(--text)]"
         >
-          <TrayCardContent variant="tray" />
+          {content}
         </GlassCard>
       ) : (
         <div
-          className={`tray-card relative flex h-full max-h-[544px] w-full max-w-[344px] flex-col overflow-hidden p-3 text-[var(--text)] ${win11 ? 'glass-surface-card' : 'tray-glass-bg'}`}
+          className={`tray-card relative flex h-full max-h-[544px] w-full max-w-[344px] flex-col overflow-hidden p-1.5 text-[var(--text)] ${win11 ? 'glass-surface-card' : 'tray-glass-bg'}`}
           style={{ borderRadius: `${shellRadius}px`, boxShadow: apple && reducedTransparency ? 'var(--glass-shadow)' : undefined }}
         >
-          <TrayCardContent variant="tray" />
+          {content}
         </div>
       )}
     </ErrorBoundary>

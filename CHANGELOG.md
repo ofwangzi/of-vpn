@@ -9,7 +9,9 @@ source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/pac
 ### Changed
 
 - Settings now opens in a two-pane dialog. Cages moved from the main navigation into Settings. Extra spacing around the main window's title bar controls prevents crowding.
+- Settings moved out of the main navigation and bottom bar. Use the gear next to Expand in compact windows or at the bottom of the sidebar in larger windows, press `Ctrl+,` (`Cmd+,` on macOS), or choose **Settings…** from the tray. Contextual links and legacy routes open the relevant settings directly.
 - Detailed settings open in the right pane with a back button and breadcrumbs. Escape dismisses a short task or confirmation, backs out one page at a time, then closes Settings. Home, optimization, source details, and onboarding also use in-page navigation to avoid stacked dialogs.
+- Adding a subscription, choosing an AI protection line from Home, and reviewing Proxy Only coverage in the main window now open in-page details. Long lists scroll independently, and confirmations and DNS fallback prompts wait their turn.
 - Liquid Glass frames the settings window and navigation. The detail pane and its controls use opaque surfaces in both Apple and Windows 11 styles, with clearer selection and focus under Reduce Transparency and Increase Contrast.
 
 ### Fixed

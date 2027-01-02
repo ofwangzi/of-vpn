@@ -1,4 +1,5 @@
 // Loaded by importTray.test.ts inside the mock Vite server.
+import { fixtureValue } from './fixtureValue.ts';
 import type { act } from 'react';
 import type { Api, AppState, IpInfo, Preview, ToastMsg, UiHealth } from '../src/backend/types';
 import type { useApp } from '../src/store';
@@ -20,6 +21,7 @@ const backend = () => Reflect.get(win(), '__testBackend') as {
   notify(message: ToastMsg): void;
   status(value: import('../src/screens/hotkeysModel').HotkeyStatus[]): void;
   requestProxyOnly(): void;
+  requestSettings(): void;
 };
 
 // Flush React updates before checking that an event left the UI unchanged.
@@ -88,9 +90,9 @@ function dialogButtons(): { cancel: HTMLButtonElement; submit: HTMLButtonElement
 
 const LOCAL_YAML = [
   'proxies:',
-  '  - { name: HK-Edge-1, type: trojan, server: 192.0.2.41, port: 443, password: example }',
-  '  - { name: SG-Edge-2, type: trojan, server: 192.0.2.42, port: 443, password: example }',
-  '  - { name: Legacy-SSR, type: ssr, server: 192.0.2.43, port: 443, password: example }',
+  `  - { name: HK-Edge-1, type: trojan, server: 192.0.2.41, port: 443, password: ${fixtureValue()} }`,
+  `  - { name: SG-Edge-2, type: trojan, server: 192.0.2.42, port: 443, password: ${fixtureValue()} }`,
+  `  - { name: Legacy-SSR, type: ssr, server: 192.0.2.43, port: 443, password: ${fixtureValue()} }`,
   'proxy-groups:',
   '  - name: Streaming',
   '    type: select',
@@ -110,9 +112,9 @@ const LOCAL_YAML = [
 ].join('\n');
 
 const LOCAL_TXT = [
-  '\uFEFFtrojan://example@192.0.2.44:443#Example',
-  'anytls://example@192.0.2.45:443#Sample',
-  'ssr://unsupported',
+  `\uFEFFtrojan://${fixtureValue()}@192.0.2.44:443#Example`,
+  `anytls://${fixtureValue()}@192.0.2.45:443#Sample`,
+  `ssr://${fixtureValue()}`,
 ].join('\n');
 
 async function loadFrame(src: string, width: number, height: number) {
@@ -139,16 +141,36 @@ async function loadFrame(src: string, width: number, height: number) {
   await doc().fonts.ready;
 }
 
-async function openAddDialog() {
+const addPage = () => byId('add-sub-page')!;
+const addNameInput = () => addPage().querySelector<HTMLInputElement>('input:not([type="file"]):not([type="checkbox"])')!;
+
+function addButtons() {
+  const buttons = [...addPage().querySelectorAll('button')];
+  const find = (key: 'common.cancel' | 'common.import') => buttons.find(b => b.textContent?.trim() === app().tr(key))!;
+  return { cancel: find('common.cancel'), submit: find('common.import') };
+}
+
+// The alert also contains separate Retry and Settings actions.
+function alertMessage(alert: HTMLElement | null) {
+  if (!alert) return '';
+  const copy = alert.cloneNode(true) as HTMLElement;
+  copy.querySelectorAll('button').forEach(button => button.remove());
+  return copy.textContent?.trim() ?? '';
+}
+
+async function openAddPage() {
   app().openNodes('sources');
-  const findAddBtn = () => [...doc().querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === 'Add Subscription');
-  await until(() => findAddBtn(), 'Add Subscription button');
-  findAddBtn()!.click();
-  await until(() => byId('sub-dropzone'), 'AddSubDialog dropzone');
+  await until(() => byId('nodes-add-sub')?.textContent?.trim() === 'Add Subscription', 'Add Subscription button');
+  const trigger = byId('nodes-add-sub')!;
+  trigger.focus();
+  trigger.click();
+  await until(() => addPage()?.querySelector('[data-testid="sub-dropzone"]'), 'Add Subscription dropzone');
+  check(trigger.closest('[hidden]') && !el('[aria-modal="true"]') && addPage().querySelector('[data-back]'),
+    'Add Subscription replaces the sources view with a non-modal detail page');
 }
 
 // The demo backend has no self-hosted file or redirect failure fixtures. Supply
-// controller error codes at the API boundary and verify how the dialog handles them.
+// controller error codes at the API boundary and verify how the import page handles them.
 function rejectedPreview(errorCode: string): Preview {
   return {
     format: '订阅地址', ok: 0, protos: [], skipped: [], insecure: 0,
@@ -223,23 +245,23 @@ async function edits() {
   };
 
   const sourceCount = app().sources.length;
-  await openAddDialog();
+  await openAddPage();
   const text = byId('sub-dropzone')!.querySelector('textarea')!;
   setInputValue(text, earlierUrl);
   await until(() => previews.length === 1 && !previews[0], 'earlier URL preview in flight');
   previews.length = 0;
   pickFile(byId<HTMLInputElement>('sub-file-input')!, makeFile('edits.yml', LOCAL_YAML));
-  await until(() => byId('sub-file-chip') && !dialogButtons().submit.disabled, 'editable local YAML');
+  await until(() => byId('sub-file-chip') && !addButtons().submit.disabled, 'editable local YAML');
   byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
   setInputValue(text, LOCAL_YAML + '\n# Edited locally');
-  await until(() => !byId('sub-file-chip') && !dialogButtons().submit.disabled, 'file edit preview');
+  await until(() => !byId('sub-file-chip') && !addButtons().submit.disabled, 'file edit preview');
   check(!byId<HTMLInputElement>('migrate-rules-checkbox')!.checked, 'editing hides the chip and resets migration');
   check(previews.length >= 2 && previews.every(Boolean), 'file preview and subsequent edits stay inline-only');
   await render(async () => {
     earlier.resolve(await previewImport(earlierUrl, false));
     await earlier.promise;
   });
-  check(!dialogButtons().submit.disabled && byId('migrate-rules-checkbox'), 'a late remote preview cannot displace an edited file preview');
+  check(!addButtons().submit.disabled && byId('migrate-rules-checkbox'), 'a late remote preview cannot displace an edited file preview');
 
   const beforeUrl = previews.length;
   // Drain any debounce callbacks scheduled by this edit before checking for
@@ -259,37 +281,44 @@ async function edits() {
   }
   await render(() => pending.forEach(run => run()));
   await until(() => byId('sub-file-error')?.textContent?.includes('URLs from local files'), 'edited file URL blocked');
-  check(previews.length === beforeUrl && dialogButtons().submit.disabled, 'editing a local file down to a URL never starts a remote preview');
+  check(previews.length === beforeUrl && addButtons().submit.disabled, 'editing a local file down to a URL never starts a remote preview');
 
   // A whitespace-only clear releases file origin. Pasting the same URL now reaches the mock fetcher.
   setInputValue(text, '\u0085\uFEFF');
   await until(() => !byId('sub-file-error'), 'file origin cleared');
   setInputValue(text, downgrade);
-  const alert = () => el('[role="dialog"] [role="alert"]')?.textContent ?? '';
+  const warning = () => addPage().querySelector<HTMLElement>('[role="alert"]');
+  const alert = () => alertMessage(warning());
   await until(() => alert().includes('redirected from HTTPS'), 'HTTPS downgrade warning');
-  check(previews.at(-1) === false && dialogButtons().submit.disabled, 'a pasted HTTPS downgrade is previewed but cannot be imported');
-  check(alert().includes('blocked for security') && !alert().includes('Settings') && !alert().includes('example.com'),
+  check(previews.at(-1) === false && addButtons().submit.disabled, 'a pasted HTTPS downgrade is previewed but cannot be imported');
+  check(alert().includes('blocked for security') && !alert().includes('Settings') && !warning()!.textContent!.includes('example.com'),
     'downgrade warning omits the URL and does not suggest enabling HTTP');
+  warning()!.querySelector<HTMLButtonElement>('[data-settings-section="data"]')!.click();
+  await until(() => byId('settings-category-data')?.getAttribute('aria-current') === 'page', 'import settings link');
+  key(byId('settings-dialog')!, 'Escape');
+  await until(() => !byId('settings-dialog'), 'return to rejected preview');
+  check(addPage().contains(text) && alert().includes('redirected from HTTPS') && addButtons().submit.disabled,
+    'opening Profiles & Data preserves the rejected preview and keeps Import disabled');
 
   const plain = 'http://example.com/plain';
   setInputValue(text, plain);
   await until(() => alert().includes('Only HTTPS'), 'plain HTTP blocked');
-  check(dialogButtons().submit.disabled, 'plain HTTP is blocked by default');
+  check(addButtons().submit.disabled, 'plain HTTP is blocked by default');
   await app().setSettings({ allowHttpSubscriptions: true });
   setInputValue(text, plain + '/allowed');
-  await until(() => !dialogButtons().submit.disabled, 'HTTP allowed after opt-in');
-  check(!alert(), 'the mock HTTP opt-in permits a plain HTTP URL');
+  await until(() => !addButtons().submit.disabled, 'HTTP allowed after opt-in');
+  check(!warning(), 'the mock HTTP opt-in permits a plain HTTP URL');
   setInputValue(text, downgrade);
   await until(() => alert().includes('redirected from HTTPS'), 'downgrade blocked after HTTP opt-in');
-  check(dialogButtons().submit.disabled, 'HTTP opt-in does not make a rejected downgrade importable');
+  check(addButtons().submit.disabled, 'HTTP opt-in does not make a rejected downgrade importable');
   check(!imports.length && app().sources.length === sourceCount, 'rejected previews never submit or add a source');
   await app().setSettings({ allowHttpSubscriptions: false });
 
   pickFile(byId<HTMLInputElement>('sub-file-input')!, makeFile('edited.txt', LOCAL_TXT));
-  await until(() => byId('sub-file-chip') && !dialogButtons().submit.disabled, 'local replacement after URL error');
+  await until(() => byId('sub-file-chip') && !addButtons().submit.disabled, 'local replacement after URL error');
   setInputValue(text, LOCAL_TXT + '\n# Local edit');
-  await until(() => !byId('sub-file-chip') && !dialogButtons().submit.disabled, 'edited text ready for import');
-  dialogButtons().submit.click();
+  await until(() => !byId('sub-file-chip') && !addButtons().submit.disabled, 'edited text ready for import');
+  addButtons().submit.click();
   await until(() => !byId('sub-dropzone') && app().sources.length === sourceCount + 1, 'edited local import');
   check(previews.at(-1) && imports.length === 1 && imports[0], 'edited text uses inline-only preview and import requests');
   api.previewImport = previewImport;
@@ -297,7 +326,7 @@ async function edits() {
 }
 
 async function files() {
-  await openAddDialog();
+  await openAddPage();
 
   // Stray file drop outside the dropzone must be prevented (no webview navigation).
   const strayHrefBefore = win().location.href;
@@ -321,25 +350,26 @@ async function files() {
   dispatchFileEvent(dropzone(), 'drop', makeFile('archive.zip', 'zip-data'));
   await until(() => byId('sub-file-error'), 'unsupported extension error');
   check(byId('sub-file-error')!.textContent!.includes('.yaml'), 'unsupported extension error is shown');
-  check(dialogButtons().submit.disabled, 'Import stays disabled on unsupported extension');
+  check(byId('sub-file-error')!.querySelector('[data-settings-section="data"]'), 'file errors link to Profiles & Data');
+  check(addButtons().submit.disabled, 'Import stays disabled on unsupported extension');
 
   pickFile(fileInput(), makeFile('empty.yaml', ''));
   await until(() => byId('sub-file-error')?.textContent?.toLowerCase().includes('empty'), 'empty file error');
-  check(dialogButtons().submit.disabled, 'Import stays disabled on empty file');
+  check(addButtons().submit.disabled, 'Import stays disabled on empty file');
 
   dispatchFileEvent(dropzone(), 'drop', makeFile('binary.txt', new Uint8Array([0x70, 0x00, 0x72])));
   await until(() => byId('sub-file-error')?.textContent?.includes('UTF-8'), 'binary file error');
-  check(dialogButtons().submit.disabled, 'Import stays disabled on binary/NUL file');
+  check(addButtons().submit.disabled, 'Import stays disabled on binary/NUL file');
 
   dispatchFileEvent(dropzone(), 'drop', makeFile('remote-link.txt', '\uFEFF\u0085https://example.com/file\u0085'));
   await until(() => byId('sub-file-error')?.textContent?.includes('URLs from local files'), 'URL-only local file error');
-  check(dialogButtons().submit.disabled, 'Import stays disabled on URL-only local file');
+  check(addButtons().submit.disabled, 'Import stays disabled on URL-only local file');
 
   const big = new Uint8Array(5 * 1024 * 1024 + 16);
   big.fill(0x61);
   dispatchFileEvent(dropzone(), 'drop', makeFile('oversized.yaml', big));
   await until(() => byId('sub-file-error')?.textContent?.includes('5 MB'), 'oversized file error');
-  check(dialogButtons().submit.disabled, 'Import stays disabled on >5 MB file');
+  check(addButtons().submit.disabled, 'Import stays disabled on >5 MB file');
 
   // Drag highlight stays active across nested child elements and clears on drop.
   const yamlFile = makeFile('alpha-airport.yaml', LOCAL_YAML);
@@ -354,11 +384,11 @@ async function files() {
   check(dropzone().textContent!.includes('Drop file to load configuration'), 'nested child enter/leave keeps drop highlight active');
 
   dispatchFileEvent(dropzone(), 'drop', yamlFile);
-  await until(() => byId('sub-file-chip') && byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'yaml drop preview ready');
+  await until(() => byId('sub-file-chip') && byId('migrate-rules-checkbox') && !addButtons().submit.disabled, 'yaml drop preview ready');
   check(!dropzone().textContent!.includes('Drop file to load configuration'), 'drop clears the drag highlight');
   check(byId('sub-file-chip')!.textContent!.includes('alpha-airport.yaml'), 'file chip displays dropped filename');
   check(dropzone().textContent!.includes('will not auto-refresh'), 'local file notice explains no auto-refresh');
-  const nameInput = el<HTMLInputElement>('[role="dialog"] input:not([type="file"]):not([type="checkbox"])')!;
+  const nameInput = addNameInput();
   check(nameInput.value === 'alpha-airport', 'filename suggestion populates subscription name');
   check(byId('add-kind-third')!.getAttribute('aria-pressed') === 'true', 'local file defaults kind to third-party');
   const migCheck = byId<HTMLInputElement>('migrate-rules-checkbox')!;
@@ -372,18 +402,18 @@ async function files() {
     ? Promise.resolve(rejectedPreview('OWN_NEEDS_URL'))
     : original(text, own, inlineOnly);
   byId('add-kind-self')!.click();
-  await until(() => dialogButtons().submit.disabled && el('[role="dialog"] [role="alert"]'), 'self-hosted blocks local file');
-  check(el('[role="dialog"] [role="alert"]')!.textContent!.includes('subscription URL'), 'self-hosted kind shows URL-required error for local file');
+  await until(() => addButtons().submit.disabled && addPage().querySelector('[role="alert"]'), 'self-hosted blocks local file');
+  check(addPage().querySelector('[role="alert"]')!.textContent!.includes('subscription URL'), 'self-hosted kind shows URL-required error for local file');
   api.previewImport = original;
   byId('add-kind-third')!.click();
-  await until(() => !dialogButtons().submit.disabled, 'switching back to third-party re-enables import');
+  await until(() => !addButtons().submit.disabled, 'switching back to third-party re-enables import');
 
-  // Clear chip resets file & preview; Cancel closes dialog without mutating sources/groups/rules.
+  // Clear chip resets file & preview; Cancel returns to sources without mutating sources/groups/rules.
   byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
   await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
   check(byId<HTMLInputElement>('migrate-rules-checkbox')!.checked === true, 'migration checkbox toggles on');
   byId('sub-file-chip')!.querySelector<HTMLButtonElement>('button')!.click();
-  await until(() => !byId('sub-file-chip') && dialogButtons().submit.disabled, 'clear button resets local file');
+  await until(() => !byId('sub-file-chip') && addButtons().submit.disabled, 'clear button resets local file');
   check(!byId('migrate-rules-checkbox'), 'clearing local file removes migration option');
 
   const sourcesBefore = app().sources.length;
@@ -392,11 +422,12 @@ async function files() {
   const ruleSetsBefore = (app().routing.ruleSets ?? []).length;
 
   pickFile(fileInput(), makeFile('cancel-test.yaml', LOCAL_YAML));
-  await until(() => byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'picked file ready before cancel');
+  await until(() => byId('migrate-rules-checkbox') && !addButtons().submit.disabled, 'picked file ready before cancel');
   byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
   await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
-  dialogButtons().cancel.click();
-  await until(() => !byId('sub-dropzone'), 'dialog closed on Cancel');
+  addButtons().cancel.click();
+  await until(() => !addPage() && !byId('sub-dropzone'), 'return to sources on Cancel');
+  check(doc().activeElement === byId('nodes-add-sub'), 'Cancel restores focus to Add Subscription');
   check(
     app().sources.length === sourcesBefore &&
       (app().routing.groups ?? []).length === groupsBefore &&
@@ -406,11 +437,11 @@ async function files() {
   );
 
   // Default import (migration OFF): imports inline source + proxy group, leaves rules & ruleSets untouched.
-  await openAddDialog();
-  check(!byId('sub-file-chip') && !byId('sub-file-error'), 'reopened AddSubDialog starts clean');
+  await openAddPage();
+  check(!byId('sub-file-chip') && !byId('sub-file-error'), 'reopened Add Subscription page starts clean');
   dispatchFileEvent(dropzone(), 'drop', makeFile('alpha-airport.yaml', LOCAL_YAML));
-  await until(() => !dialogButtons().submit.disabled, 'alpha-airport ready');
-  dialogButtons().submit.click();
+  await until(() => !addButtons().submit.disabled, 'alpha-airport ready');
+  addButtons().submit.click();
   await until(() => !byId('sub-dropzone') && app().sources.length === sourcesBefore + 1, 'default yaml imported');
 
   const alphaSrc = app().sources.find(s => s.name === 'alpha-airport')!;
@@ -429,14 +460,14 @@ async function files() {
   await until(() => !byId('source-details'), 'dismiss source details');
 
   // File picker import with custom name + migration ON, then repeated import dedupe.
-  await openAddDialog();
+  await openAddPage();
   pickFile(fileInput(), makeFile('beta-airport.yml', LOCAL_YAML));
-  await until(() => byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'beta yaml ready');
-  const customNameInput = el<HTMLInputElement>('[role="dialog"] input:not([type="file"]):not([type="checkbox"])')!;
+  await until(() => byId('migrate-rules-checkbox') && !addButtons().submit.disabled, 'beta yaml ready');
+  const customNameInput = addNameInput();
   setInputValue(customNameInput, 'Custom Migrated Sub');
   byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
   await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
-  dialogButtons().submit.click();
+  addButtons().submit.click();
   await until(() => !byId('sub-dropzone') && app().sources.some(s => s.name === 'Custom Migrated Sub'), 'migrated yaml imported');
 
   const betaSrc = app().sources.find(s => s.name === 'Custom Migrated Sub')!;
@@ -451,12 +482,12 @@ async function files() {
   const setsAfterFirstMigration = (app().routing.ruleSets ?? []).length;
 
   // Repeated import of the same YAML with migration ON must dedupe rules cleanly.
-  await openAddDialog();
+  await openAddPage();
   dispatchFileEvent(dropzone(), 'drop', makeFile('beta-repeat.yaml', LOCAL_YAML));
-  await until(() => byId('migrate-rules-checkbox') && !dialogButtons().submit.disabled, 'repeat yaml ready');
+  await until(() => byId('migrate-rules-checkbox') && !addButtons().submit.disabled, 'repeat yaml ready');
   byId<HTMLInputElement>('migrate-rules-checkbox')!.click();
   await until(() => byId<HTMLInputElement>('migrate-rules-checkbox')?.checked, 'migration selected');
-  dialogButtons().submit.click();
+  addButtons().submit.click();
   await until(() => !byId('sub-dropzone') && app().sources.some(s => s.name === 'beta-repeat'), 'repeat yaml imported');
   check(
     app().routing.rules.length === rulesAfterFirstMigration && (app().routing.ruleSets ?? []).length === setsAfterFirstMigration,
@@ -464,13 +495,13 @@ async function files() {
   );
 
   // Local .txt share-link file import (with skipped protocol breakdown, no rule migration section).
-  await openAddDialog();
+  await openAddPage();
   pickFile(fileInput(), makeFile('my-links.txt', LOCAL_TXT));
-  await until(() => byId('sub-file-chip') && !dialogButtons().submit.disabled, 'txt share-link preview ready');
-  const dlgText = el('[role="dialog"]')!.textContent!;
-  check(dlgText.includes('Share Links') && dlgText.includes('SSR'), 'local .txt preview identifies Share Links and skipped protocol');
+  await until(() => byId('sub-file-chip') && !addButtons().submit.disabled, 'txt share-link preview ready');
+  const pageText = addPage().textContent!;
+  check(pageText.includes('Share Links') && pageText.includes('SSR'), 'local .txt preview identifies Share Links and skipped protocol');
   check(!byId('sub-rule-migration'), 'local .txt share-link file does not show Clash rule migration option');
-  dialogButtons().submit.click();
+  addButtons().submit.click();
   await until(() => !byId('sub-dropzone') && app().sources.some(s => s.name === 'my-links'), 'txt source imported');
   check(app().sources.find(s => s.name === 'my-links')!.origin === 'inline', 'local .txt saved as inline source');
 }
@@ -545,11 +576,18 @@ async function confirmProxyOnly() {
   check(byId('confirm-ok')!.className.includes('btn-danger'), 'tray proxy-only confirm button uses danger styling');
   await until(() => doc().activeElement === byId('confirm-cancel'), 'initial Cancel focus');
   check(doc().activeElement === byId('confirm-cancel'), 'tray proxy-only dialog places initial focus on Cancel');
+  await render(backend().requestSettings);
+  check(!app().settings && doc().querySelectorAll('[aria-modal="true"]').length === 1,
+    'tray Settings waits for an active confirmation');
 
   // Cancelling via Cancel button keeps mode unchanged.
   byId('confirm-cancel')!.click();
   await until(() => !byId('confirm-dialog'), 'dialog closed after Cancel');
   check(app().traffic.mode === 'both', 'cancelling tray proxy-only dialog keeps current takeover mode');
+  await until(() => byId('settings-category-general'), 'deferred tray Settings');
+  check(app().settings?.section === 'general' && doc().querySelectorAll('[aria-modal="true"]').length === 1,
+    'tray Settings opens a single dialog on General');
+  await render(() => app().closeSettings());
 
   // Repeated rapid events while dialog is open do not cancel or duplicate confirmation; Escape cancels cleanly.
   await render(backend().requestProxyOnly);
@@ -682,29 +720,200 @@ async function onboarding() {
 
   api.previewImport = async () => { throw denied; };
   await render(() => setInputValue(input(), url + '/denied'));
-  const alert = () => el('[role="alert"]')?.textContent;
-  await until(() => alert()?.includes('temporarily denied'), 'English preview error');
+  const alert = () => el('[role="alert"]');
+  await until(() => alertMessage(alert()).includes('temporarily denied'), 'English preview error');
   await render(async () => { await app().setLanguage('zh-CN'); });
-  check(alert() === denied.msg, 'a failed preview follows the onboarding language switch');
+  check(alertMessage(alert()) === denied.msg && button(app().tr('common.retry')),
+    'a failed preview and Retry follow the onboarding language switch');
+  check(alert()!.querySelector('[data-settings-section="data"]')?.textContent ===
+    app().tr('nav.settings') + ' · ' + app().tr('settings.catData'), 'the preview links to Profiles & Data in the selected language');
   await render(async () => { await app().setLanguage('en'); });
   await render(() => setInputValue(input(), url));
   await until(() => byId('onboard-preview'), 'cached valid preview after switching language');
   api.importSource = async () => { throw denied; };
   await render(() => button('Next')!.click());
   await render(async () => { button('Next')!.click(); });
-  await until(() => alert()?.includes('temporarily denied'), 'English import error');
+  await until(() => alertMessage(alert()).includes('temporarily denied'), 'English import error');
   await render(async () => { await app().setLanguage('zh-CN'); });
-  check(alert() === denied.msg && button(app().tr('onboard.retryImport')), 'a failed import and Retry use the same language');
+  check(alertMessage(alert()) === denied.msg && button(app().tr('onboard.retryImport')), 'a failed import and Retry use the same language');
   api.importSource = async () => { imports++; return valid; };
   await render(async () => { button(app().tr('onboard.retryImport'))!.click(); });
   check(imports === 2 && button(app().tr('onboard.finish'))?.disabled === false && !alert(), 'retry clears the error and starts exactly one new import');
+}
+
+function solid(element: HTMLElement) {
+  const style = win().getComputedStyle(element);
+  // Chromium may serialize a color transition as oklab() instead of rgb().
+  const pixel = doc().createElement('canvas').getContext('2d')!;
+  pixel.fillStyle = style.backgroundColor;
+  pixel.fillRect(0, 0, 1, 1);
+  return pixel.getImageData(0, 0, 1, 1).data[3] === 255 && style.backdropFilter === 'none'
+    && style.backgroundImage === 'none' && !element.querySelector('canvas, .glass-surface-card');
+}
+
+async function prompts() {
+  const { api, pushState } = backend();
+  const modalCount = () => doc().querySelectorAll('[aria-modal="true"]').length;
+  const dns = () => byId('dns-fallback-prompt');
+  const buttons = () => [...dns()!.querySelectorAll<HTMLButtonElement>('.dialog-footer button')];
+  const answers: [boolean, boolean][] = [];
+  const reply = Promise.withResolvers<void>();
+  api.answerDnsFallback = async (allow, remember) => {
+    answers.push([allow, remember]);
+    await reply.promise;
+    pushState({ ...app().raw!, dnsFallbackOffer: null });
+  };
+  api.dismissLink = async () => pushState({ ...app().raw!, linkOffer: null });
+
+  const first = app().askConfirm('First');
+  await until(() => byId('confirm-dialog'), 'first confirmation');
+  let second!: Promise<boolean>;
+  await render(async () => {
+    second = app().askConfirm('Second');
+    app().showClip({ kind: 'links', hint: 'Sample' });
+    pushState({
+      ...app().raw!, dnsFallbackOffer: { hosts: 2 },
+      linkOffer: { host: 'example.invalid', masked: '…', name: 'Example', own: false },
+    });
+  });
+  check(modalCount() === 1 && byId('confirm-dialog')?.textContent?.includes('First') && !dns(),
+    'asynchronous offers wait without replacing the active confirmation');
+  check(!byId('link-prompt') && !byId('clip-prompt'), 'no interactive prompts behind a modal');
+  await render(async () => byId('confirm-ok')!.click());
+  check(await first, 'the original request gets the answer');
+  await until(dns, 'queued DNS consent');
+  check(modalCount() === 1 && dns()!.getAttribute('role') === 'alertdialog' && solid(dns()!),
+    'DNS consent has a single opaque alert dialog');
+  check(doc().activeElement === buttons()[0] && buttons()[0].textContent === app().tr('subs.dnsFallbackDeny'),
+    'the least permissive choice has initial focus');
+  check(dns()!.textContent?.includes(app().tr('subs.dnsFallbackDesc', { hosts: 2 }))
+    && dns()!.scrollWidth <= dns()!.clientWidth && buttons().every(b => b.getBoundingClientRect().bottom <= 560),
+    'full disclosure and all decisions fit the narrow window');
+  await render(async () => {
+    key(buttons()[0], 'Escape');
+    buttons()[2].click();
+  });
+  check(answers.length === 1 && !answers[0][0] && !answers[0][1], 'Escape declines without remembering');
+  await render(async () => { buttons()[2].click(); dns()!.querySelector<HTMLButtonElement>('.dialog-header button')!.click(); });
+  check(answers.length === 1 && buttons().every(b => b.disabled), 'pending consent cannot submit twice');
+  await render(async () => reply.resolve());
+  await until(() => byId('confirm-dialog'), 'second confirmation');
+  check(modalCount() === 1 && byId('confirm-dialog')?.textContent?.includes('Second')
+    && doc().activeElement === byId('confirm-cancel'), 'next confirmation gets its own safe initial focus');
+  await render(async () => byId('confirm-cancel')!.click());
+  check(!await second, 'the queued request is separately cancellable');
+  check(!modalCount() && solid(byId('link-prompt')!) && !byId('clip-prompt')
+    && [...byId('link-prompt')!.querySelectorAll('button')].every(solid),
+    'only the deep link is offered first, with solid actions');
+  await render(async () => key(doc().body, 'Escape'));
+  check(!byId('link-prompt') && solid(byId('clip-prompt')!), 'dismissing the link reveals the pending clipboard offer');
+  await render(async () => app().dismissClip());
+
+  await render(async () => {
+    await app().setLanguage('zh-CN');
+    await app().saveTraffic({ mode: 'both' });
+  });
+  await until(() => app().locale === 'zh-CN' && app().traffic.mode === 'both', 'Chinese settings');
+  app().openSettings();
+  await until(() => byId('settings-dialog'), 'settings');
+  await render(async () => {
+    backend().requestProxyOnly();
+    pushState({ ...app().raw!, dnsFallbackOffer: { hosts: 3 } });
+  });
+  check(modalCount() === 1 && !byId('confirm-dialog') && !dns(), 'window requests wait outside settings');
+  await render(async () => app().closeSettings());
+  await until(dns, 'Chinese DNS consent');
+  check(modalCount() === 1 && buttons()[1].textContent === app().tr('subs.dnsFallbackOnce'),
+    'Chinese consent also uses a single dialog');
+  await render(async () => buttons()[1].click());
+  check(answers[1][0] && !answers[1][1], 'allow once does not persist the decision');
+  await until(() => byId('confirm-dialog'), 'deferred tray request');
+  check(modalCount() === 1 && app().traffic.mode === 'both', 'tray confirmation follows without changing mode');
+  await render(async () => byId('confirm-cancel')!.click());
+  await render(async () => pushState({ ...app().raw!, dnsFallbackOffer: { hosts: 4 } }));
+  await render(async () => buttons()[2].click());
+  check(answers[2][0] && answers[2][1] && !modalCount(), 'remember is sent only for Always Allow');
+
+  await loadFrame('/?view=main&frame=client&freeze=1&lang=zh-CN&link=1&clip=1', 360, 560);
+  await until(() => byId('link-prompt') && app().clip, 'both import offers at startup');
+  check(!byId('clip-prompt') && !modalCount(), 'the initial clipboard offer waits behind a deep link');
+  backend().api.acceptLink = async () => { throw new Error('Import unavailable'); };
+  await render(async () => byId('link-prompt')!.querySelector<HTMLButtonElement>('.btn-accent')!.click());
+  const dataLink = el<HTMLButtonElement>('.toast-item [data-settings-section="data"]')!;
+  await render(() => dataLink.click());
+  check(app().settings?.section === 'data' && modalCount() === 1, 'failed deep-link imports open Profiles & Data');
+  await render(() => app().closeSettings());
+  await render(async () => key(doc().body, 'Escape'));
+  await until(() => byId('clip-prompt'), 'startup clipboard prompt');
+  await render(async () => byId('clip-prompt')!.querySelector<HTMLButtonElement>('.btn-accent')!.click());
+  check(byId('add-sub-page') && !modalCount(), 'the startup clipboard offer opens the import detail page');
+}
+
+async function menus() {
+  for (const width of [360, 680, 1100]) {
+    const windows = width === 680;
+    await loadFrame('/?view=main&page=nodes&frame=client&freeze=1&conn=on&rt=' + (width === 1100 ? 1 : 0), width, 560);
+    const state = app().raw!;
+    await render(async () => backend().pushState({
+      ...state,
+      settings: { ...state.settings, theme: windows ? 'dark' : 'light', language: windows ? 'zh-CN' : 'en', uiStyle: windows ? 'win11' : 'classic' },
+      sources: Array.from({ length: 24 }, (_, i) => ({ ...state.sources[0], id: String(i), name: 'Source ' + i })),
+    }));
+    await until(() => byId('node-copies-toggle') && el('[role=combobox]'), 'line filters');
+    const select = el('[role=combobox]')!;
+    select.focus();
+    key(select, 'ArrowDown');
+    await until(() => el('[data-gs=menu]'), 'source menu');
+    const menu = el('[data-gs=menu]')!;
+    key(select, 'End');
+    await until(() => menu.scrollTop > 0, 'end of source list');
+    const active = doc().getElementById(select.getAttribute('aria-activedescendant')!)!.getBoundingClientRect();
+    const rect = menu.getBoundingClientRect();
+    check(solid(select) && solid(menu) && rect.left >= 0 && rect.right <= width && rect.bottom <= 560,
+      width + 'px solid source menu fits the window');
+    check(active.top >= rect.top && active.bottom <= rect.bottom, width + 'px End scrolls the active option into view');
+    key(select, 'Escape');
+    await until(() => !el('[data-gs=menu]'), 'dismiss source menu');
+    key(select, 'ArrowDown');
+    await until(() => el('[data-gs=menu]'), 'reopen source menu');
+    const interrupt = app().askConfirm('Continue?');
+    await until(() => byId('confirm-cancel') && !el('[data-gs=menu]'), 'modal above the source list');
+    byId('confirm-cancel')!.click();
+    await interrupt;
+    await until(() => !byId('confirm-dialog'), 'return from source confirmation');
+    check(doc().activeElement === select, width + 'px intercepted listbox returns focus to the filter');
+
+    const trigger = byId('node-copies-toggle')!;
+    trigger.scrollIntoView({ block: 'center' });
+    trigger.focus();
+    trigger.click();
+    await until(() => byId('node-copies-popover')?.contains(doc().activeElement), 'focused copy menu');
+    check(solid(trigger) && solid(byId('node-copies-popover')!), width + 'px optimized copies use an opaque menu');
+    const decision = app().askConfirm('Continue?');
+    await until(() => byId('confirm-dialog'), 'confirmation interrupts menu');
+    check(!byId('node-copies-popover') && doc().activeElement === byId('confirm-cancel'),
+      width + 'px floating copy actions yield to a modal');
+    key(byId('confirm-cancel')!, 'Escape');
+    check(!await decision, width + 'px Escape cancels confirmation');
+    await until(() => !byId('confirm-dialog'), 'confirmation dismissed');
+    check(doc().activeElement === trigger, width + 'px focus returns to the original line');
+
+    trigger.dataset.copy = 'Sample';
+    trigger.dispatchEvent(new (win().MouseEvent)('contextmenu', { bubbles: true, cancelable: true, clientX: width - 1, clientY: 559 }));
+    await until(() => el('.ctx-menu')?.contains(doc().activeElement), 'copy menu');
+    check(solid(el('.ctx-menu')!), width + 'px context menu has no optical layer');
+    key(doc().activeElement as HTMLElement, 'Escape');
+    await until(() => !el('.ctx-menu'), 'dismiss copy menu');
+    check(doc().activeElement === trigger, width + 'px context menu returns focus');
+  }
 }
 
 async function notifications() {
   const { visibility } = backend();
   await render(() => visibility(false));
   await render(() => app().toast({ title: 'Saved', tone: 'ok' }));
-  const timer = el('.glass-toast')!.getAnimations({ subtree: true })
+  check(solid(el('.toast-item [role="status"]')!), 'toast text sits on an opaque surface');
+  const timer = el('.toast-item')!.getAnimations({ subtree: true })
     .find(animation => animation.effect?.getTiming().duration === 4000)!;
   check(timer.playState === 'paused', 'a success toast received while hidden waits until the window opens');
   await render(() => visibility(true));
@@ -726,7 +935,7 @@ async function notifications() {
 
   const warning = { title: 'AI 已断开', description: '东京线路掉线。线路恢复前，AI 服务不会切换线路，也不会直连。', tone: 'bad' } as const;
   await render(() => backend().notify(warning));
-  const alert = el('.glass-toast [role="alert"]')!;
+  const alert = el('.toast-item [role="alert"]')!;
   check(alert.textContent?.includes('AI Disconnected') && alert.textContent.includes('东京 is down'), 'backend warning starts in English');
   await render(async () => { await app().setLanguage('zh-CN'); });
   check(alert.isConnected && alert.textContent?.includes(warning.title) && alert.textContent.includes(warning.description), 'persistent warning switches to the original Chinese');
@@ -735,7 +944,7 @@ async function notifications() {
   const saveSettings = backend().api.setSettings;
   backend().api.setSettings = async () => { throw { code: 'CANNOT_CHANGE', msg: '设置无法按请求修改' }; };
   await render(async () => { await app().setSettings({}); });
-  const commandError = () => [...doc().querySelectorAll<HTMLElement>('.glass-toast [role="alert"]')].at(-1)?.textContent ?? '';
+  const commandError = () => [...doc().querySelectorAll<HTMLElement>('.toast-item [role="alert"]')].at(-1)?.textContent ?? '';
   check(commandError().includes('设置无法按请求修改'), 'a command error starts in the selected language');
   backend().api.setSettings = saveSettings;
   await render(async () => { await app().setLanguage('en'); });
@@ -747,6 +956,9 @@ async function transparency() {
   localStorage.setItem(setting, '0');
   await loadFrame('/?view=tray&freeze=1&lang=en', 360, 560);
   check(!app().reducedTransparency, 'tray reads the saved setting on startup');
+  const content = byId('tray-card-content')!;
+  check(solid(content.parentElement!) && solid(content.querySelector<HTMLElement>('[role=switch]')!),
+    'tray content and connection switch stay solid with transparency enabled');
   const change = async (value: string | null) => {
     const changed = Promise.withResolvers<void>();
     win().addEventListener('storage', () => changed.resolve(), { once: true });
@@ -1126,6 +1338,11 @@ async function run() {
   } else if (flow === 'popover') {
     await loadFrame('/?view=tray&freeze=1&lang=en&rt=1', 360, 560);
     await popover();
+  } else if (flow === 'prompts') {
+    await loadFrame('/?view=main&frame=client&freeze=1&lang=en&rt=0', 360, 560);
+    await prompts();
+  } else if (flow === 'menus') {
+    await menus();
   } else {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
     if (flow === 'notifications') await notifications();

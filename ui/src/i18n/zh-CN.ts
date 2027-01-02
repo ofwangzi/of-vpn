@@ -1211,6 +1211,7 @@ export const zhCN = {
   'onboard.step3Ready': '全部可用线路已准备就绪。',
   'onboard.step3Insecure': ' {count} 条未校验证书的线路已默认略过。',
   'onboard.retryImport': '重试导入',
+  'onboard.moreImport': '从文件添加或设置导入选项',
   'onboard.pickStyleTitle': '选择界面风格',
   'onboard.pickStyleHint': '随时可在设置中切换',
   'onboard.styleAppleDesc': '圆润通透，柔和精致',

@@ -1212,6 +1212,7 @@ export const en: Record<DictKey, string> = {
   'onboard.step3Ready': 'All available lines are ready to use.',
   'onboard.step3Insecure': ' {count} line(s) with unverified certificates were skipped by default.',
   'onboard.retryImport': 'Retry Import',
+  'onboard.moreImport': 'Import a file or choose more options',
   'onboard.pickStyleTitle': 'Choose Interface Style',
   'onboard.pickStyleHint': 'Change anytime in Settings',
   'onboard.styleAppleDesc': 'Soft, airy, and refined',

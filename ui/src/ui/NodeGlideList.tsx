@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { SolidSurface } from './gl/runtime';
+import { use, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useApp } from '../store';
 
 export interface GlideOpt { value: string; label: string; originalName?: string; tag?: string; dimTag?: boolean }
@@ -13,6 +14,7 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
 }) {
   const { tr, win11, mode } = useApp();
   const apple = !win11;
+  const solid = use(SolidSurface);
   const dark = mode === 'dark';
   const id = useId();
   const sel = options.findIndex(o => o.value === value);
@@ -65,8 +67,8 @@ export function NodeGlideList({ options, value, onChange, accentColor, highlight
         style={{
           height: row,
           borderRadius: pillRadius,
-          background: apple ? applePillBg : highlightColor,
-          boxShadow: apple ? applePillShadow : undefined,
+          background: solid ? (hovered ? 'var(--hover)' : 'var(--sel)') : apple ? applePillBg : highlightColor,
+          boxShadow: apple && !solid ? applePillShadow : undefined,
           transition: 'transform var(--dur-move) var(--ease-move), opacity var(--dur-micro) ease, background 160ms ease',
         }}
       />

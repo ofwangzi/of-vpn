@@ -13,6 +13,8 @@ pub const ID_MODE_BOTH: &str = "tray-mode-both";
 pub const ID_ROUTING: &str = "tray-routing";
 pub const ID_ROUTE_CN: &str = "tray-route-cn";
 pub const ID_ROUTE_GLOBAL: &str = "tray-route-global";
+pub const ID_SETTINGS: &str = "tray-settings";
+pub const EV_OPEN_SETTINGS: &str = "tray-open-settings";
 pub const ID_OPEN: &str = "open";
 pub const ID_QUIT: &str = "quit";
 
@@ -38,6 +40,7 @@ pub struct TrayMenuModel {
     pub routing_enabled: bool,
     pub routes: [Item; 2],
     pub open: Item,
+    pub settings: Item,
     pub quit: Item,
 }
 
@@ -84,6 +87,7 @@ pub enum Action {
     ConfirmProxyOnly,
     SetCnDirect(bool),
     Open,
+    Settings,
     Quit,
 }
 
@@ -104,6 +108,7 @@ pub fn action_for(id: &str, conn: &str) -> Option<Action> {
         ID_ROUTE_CN => Action::SetCnDirect(true),
         ID_ROUTE_GLOBAL => Action::SetCnDirect(false),
         ID_OPEN => Action::Open,
+        ID_SETTINGS => Action::Settings,
         ID_QUIT => Action::Quit,
         _ => return None,
     })
@@ -124,6 +129,7 @@ struct Copy {
     cn_direct: &'static str,
     global: &'static str,
     open: &'static str,
+    settings: &'static str,
     quit: &'static str,
 }
 
@@ -140,6 +146,7 @@ fn copy(lang: &str) -> Copy {
             cn_direct: "Bypass China Mainland",
             global: "Global Mode",
             open: "Open ofVPN",
+            settings: "Settings…",
             quit: "Quit (Disconnect)",
         }
     } else {
@@ -153,6 +160,7 @@ fn copy(lang: &str) -> Copy {
             cn_direct: "国内直连",
             global: "全局模式",
             open: "打开 ofVPN",
+            settings: "设置…",
             quit: "退出（断开连接）",
         }
     }
@@ -203,6 +211,7 @@ pub fn model(s: &TraySnapshot, lang: &str) -> TrayMenuModel {
         routing_enabled: true,
         routes,
         open: Item { id: ID_OPEN, label: c.open, enabled: true, checked: None },
+        settings: Item { id: ID_SETTINGS, label: c.settings, enabled: true, checked: None },
         quit: Item { id: ID_QUIT, label: c.quit, enabled: true, checked: None },
     }
 }
@@ -272,6 +281,17 @@ mod tests {
         let m = model(&state("off", "tun", true, false), "zh-CN");
         assert_eq!((m.open.id, m.open.label, m.open.enabled), ("open", "打开 ofVPN", true));
         assert_eq!((m.quit.id, m.quit.label, m.quit.enabled), ("quit", "退出（断开连接）", true));
+    }
+
+    #[test]
+    fn settings_is_available_in_both_languages_even_during_connect() {
+        for (lang, label) in [("zh-CN", "设置…"), ("en", "Settings…")] {
+            let m = model(&state("connecting", "tun", false, false), lang);
+            assert_eq!(m.settings.label, label);
+            assert!(m.settings.enabled);
+            assert_eq!(m.settings.checked, None);
+            assert_eq!(action_for(m.settings.id, "connecting"), Some(Action::Settings));
+        }
     }
 
     #[test]

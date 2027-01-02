@@ -9,7 +9,10 @@ import { trBackendText, trConnStage } from '../i18n';
 import { fmtElapsed, useApp } from '../store';
 import { useRef, type ReactElement, type ReactNode } from 'react';
 import { IWarn } from './icons';
-import { Dialog } from './kit';
+import { Dialog, LinkButton } from './kit';
+import { SettingsLink } from './SettingsButton';
+import { DetailPage } from './DetailPage';
+import { useDialogOpen } from './dialogPresentation';
 import { GlassBtn } from './gl/NativeGlass';
 import { ClipPrompt, DnsFallbackPrompt, LinkPrompt } from './Subs';
 
@@ -28,7 +31,7 @@ export function ConnSwitch() {
   );
 }
 
-/** 主窗口首页用的显式连接按钮：Apple 风格采用原厂 WebGL2 GlassButton（有色/透明液态折射与拖拽回弹），Fluent 2 保持原生主按钮。 */
+/** 主窗口首页的连接操作沿用内容区的实底按钮。 */
 export function ConnButton() {
   const { conn, connect, requestDisconnect, tr } = useApp();
   if (conn === 'connecting') {
@@ -111,7 +114,7 @@ export function ConnStatus({ size = 'md', mark = true }: { size?: 'lg' | 'md' | 
 }
 
 export function DownBanner({ compact = false }: { compact?: boolean }) {
-  const { conn, connect, requestDisconnect, protectionLost, appliedMode, tr } = useApp();
+  const { conn, connect, requestDisconnect, protectionLost, appliedMode, view, tr } = useApp();
   if (conn !== 'down' || protectionLost) return null;
   const protectedMode = appliedMode === 'tun' || appliedMode === 'both';
   return (
@@ -120,10 +123,26 @@ export function DownBanner({ compact = false }: { compact?: boolean }) {
       <div className="min-w-0 flex-1 leading-snug" data-selectable>
         <div className="font-semibold">{protectedMode ? tr('banner.downProtectedTitle') : tr('banner.downProxyTitle')}</div>
         <p className="mt-[4px] text-[length:var(--fs-caption)] text-[var(--text)]">{protectedMode ? tr('banner.downProtectedDesc') : tr('banner.downProxyDesc')}</p>
+        {view !== 'tray' && <SettingsLink section="network" />}
       </div>
       <div className={`flex shrink-0 gap-[8px] ${compact ? 'w-full justify-end' : ''}`}>
         <button type="button" onClick={connect} className="btn btn-sm">{compact ? tr('common.retry') : tr('banner.retryConnect')}</button>
         <button type="button" onClick={() => void requestDisconnect()} className="btn btn-sm">{compact ? tr('conn.disconnect') : tr('conn.disconnectApp')}</button>
+      </div>
+    </div>
+  );
+}
+
+export function SubscriptionErrorBanner({ compact = false }: { compact?: boolean }) {
+  const { sources, openNodes, tr } = useApp();
+  const count = sources.filter(s => s.lastError).length;
+  if (!count) return null;
+  return (
+    <div role="alert" className={`flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[var(--warn-bg)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`}>
+      <span className="font-medium text-[var(--warn)]">{tr('home.badSources', { count })}</span>
+      <div className="flex flex-wrap items-center gap-2">
+        <LinkButton onClick={() => openNodes('sources')}>{tr('home.viewSources')}</LinkButton>
+        <SettingsLink section="data" />
       </div>
     </div>
   );
@@ -134,7 +153,7 @@ export function ConfirmHost() {
   const cancel = useRef<HTMLButtonElement>(null);
   if (!ask) return null;
   return (
-    <Dialog title={ask.title ?? tr('common.confirmTitle')} onClose={() => answerAsk(false)} initialFocus={cancel} testid="confirm-dialog" width={400}
+    <Dialog key={ask.id} title={ask.title ?? tr('common.confirmTitle')} onClose={() => answerAsk(false)} initialFocus={cancel} testid="confirm-dialog" width={400}
       footer={<>
         <button type="button" ref={cancel} onClick={() => answerAsk(false)} className="btn" data-testid="confirm-cancel">{tr('common.cancel')}</button>
         <button type="button" onClick={() => answerAsk(true)} className={ask.danger ? 'btn-danger' : 'btn-accent'} data-testid="confirm-ok">{ask.confirmLabel}</button>
@@ -188,7 +207,7 @@ export function CorpVpnStatusLine({ compact = false }: { compact?: boolean }) {
 
 /** The service reports the kill switch is not armed while connected (crash, failed re-arm). */
 export function ProtectionBanner({ compact = false }: { compact?: boolean }) {
-  const { protectionLost, conn, requestDisconnect, tr } = useApp();
+  const { protectionLost, conn, requestDisconnect, view, tr } = useApp();
   if (!protectionLost || (conn !== 'on' && conn !== 'down')) return null;
   return (
     <div className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] text-[var(--bad)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
@@ -196,6 +215,7 @@ export function ProtectionBanner({ compact = false }: { compact?: boolean }) {
       <div className="min-w-0 flex-1" data-selectable>
         <div className="font-semibold">{tr('banner.protLostTitle')}</div>
         <div className="mt-0.5 text-[var(--text)] opacity-80">{tr('banner.protLostDesc')}</div>
+        {conn === 'down' && view !== 'tray' && <SettingsLink section="network" />}
       </div>
       {!compact && (
         <button type="button" onClick={requestDisconnect} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('conn.disconnect')}</button>
@@ -209,7 +229,7 @@ export function ProxyDriftBanner({ compact = false }: { compact?: boolean }) {
   const { proxyDrift, conn, restoreSystemProxy, tr } = useApp();
   if (!proxyDrift || (conn !== 'on' && conn !== 'down')) return null;
   return (
-    <div data-testid="proxy-drift" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
+    <div data-testid="proxy-drift" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[var(--warn-bg)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-body)]'}`} role="alert">
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
       <div className="min-w-0 flex-1" data-selectable>
         <div className="font-semibold text-[var(--warn)]">{tr('banner.driftTitle')}</div>
@@ -243,21 +263,28 @@ export function PendingReloadBanner() {
 
 /** P0-2: connected in 仅系统代理 mode — say plainly what is not protected. */
 export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
-  const { appliedMode, openSettings, locale, tr } = useApp();
+  const { appliedMode, view, openSettings, locale, tr } = useApp();
   const [showScope, setShowScope] = useState(false);
+  const tray = view === 'tray';
+  if (showScope && appliedMode !== 'proxy') setShowScope(false);
   if (appliedMode !== 'proxy') return null;
+  const scopeTitle = tr('banner.proxyOnlySummary');
+  const scope = <p className="row-hint">{proxyOnlyShort(locale)}</p>;
   return (
-    <div data-testid="proxy-only-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-caption)]'}`}>
+    <div data-testid="proxy-only-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[var(--warn-bg)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-caption)]'}`}>
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
       <div className="min-w-0 flex-1 leading-snug">
         <p>{tr('banner.proxyOnlyTitle')}</p>
-        <button type="button" aria-haspopup="dialog" className="tbtn text-[var(--muted)] hover:underline"
-          onClick={() => setShowScope(true)}>{tr('banner.proxyOnlySummary')}</button>
-        {showScope && (
-          <Dialog title={tr('banner.proxyOnlySummary')} onClose={() => setShowScope(false)}>
-            <p className="row-hint">{proxyOnlyShort(locale)}</p>
-          </Dialog>
-        )}
+        <button type="button" aria-haspopup={tray ? 'dialog' : undefined} className="tbtn text-left text-[var(--muted)] hover:underline"
+          onClick={() => setShowScope(true)}>{scopeTitle}</button>
+        {showScope && (tray ? (
+          <Dialog title={scopeTitle} onClose={() => setShowScope(false)}>{scope}</Dialog>
+        ) : (
+          <DetailPage title={scopeTitle} testid="proxy-only-scope" onBack={() => setShowScope(false)}
+            footer={<button type="button" className="btn" onClick={() => openSettings('network')}>{tr('banner.goSettings')}</button>}>
+            {scope}
+          </DetailPage>
+        ))}
       </div>
       {!compact && <button type="button" onClick={() => openSettings('network')} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('banner.goSettings')}</button>}
     </div>
@@ -265,21 +292,31 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
 }
 
 export function Toasts({ width = 356, prompts = true }: { width?: number; prompts?: boolean }) {
-  const { toasts, dropToast, t, mode, win11, tr } = useApp();
+  const { toasts, dropToast, t, win11, tr, linkOffer, addOpen, importPending } = useApp();
+  const dialogOpen = useDialogOpen();
+  const suspendImports = dialogOpen || addOpen !== null || importPending;
   return (
     <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex max-w-[calc(100vw-32px)] flex-col justify-end" style={{ width }}>
       {toasts.map(x => (
-        <div key={x.id} className="glass-toast pointer-events-auto">
-          <SwipeToast inline open title={x.title} description={x.description} role={x.tone === 'bad' ? 'alert' : 'status'} ariaLive={x.tone === 'bad' ? 'assertive' : 'polite'}
+        <div key={x.id} className="toast-item pointer-events-auto">
+          <SwipeToast inline open title={x.title} role={x.tone === 'bad' ? 'alert' : 'status'} ariaLive={x.tone === 'bad' ? 'assertive' : 'polite'}
+            description={prompts && x.settingsSection
+              ? <>{x.description} <SettingsLink section={x.settingsSection} /></>
+              : x.description}
             icon={x.tone === 'bad' ? <span style={{ color: t.bad }}><IWarn /></span> : x.tone === 'warn' ? <span style={{ color: t.warn }}><IWarn /></span> : undefined}
             /* 成功提示自动消失；警告与错误需要用户知道，留在原地直到手动关闭（HIG：避免自动消失的定时元素） */
             duration={x.tone === 'ok' ? 4000 : 0} fuse="bottom" slideMs={320} settleBounce={0.16} swipeDistance={40} pauseOnHover width={width} radius={win11 ? 8 : 16}
-            /* Toast 外层含位移动画与合成层，WebView2 下 backdrop-filter 可能失效，需使用高不透明度浮层底色确保文字绝不与底层卡片叠字 */
-            background={mode === 'dark' ? (win11 ? 'rgba(43,43,48,0.97)' : 'rgba(36,36,42,0.96)') : (win11 ? 'rgba(255,255,255,0.97)' : 'rgba(255,255,255,0.96)')} color={t.text} fuseColor={x.tone === 'bad' ? t.bad : x.tone === 'ok' ? t.ok : t.warn}
+            background="var(--elevated)" color={t.text} fuseColor={x.tone === 'bad' ? t.bad : x.tone === 'ok' ? t.ok : t.warn}
             closeButton closeLabel={tr('common.close')} onClose={() => dropToast(x.id)} />
         </div>
       ))}
-      {prompts && <><ClipPrompt /><LinkPrompt /><DnsFallbackPrompt /></>}
+      {prompts && (
+        <>
+          <DnsFallbackPrompt />
+          <LinkPrompt suspended={suspendImports} />
+          {!suspendImports && !linkOffer && <ClipPrompt />}
+        </>
+      )}
     </div>
   );
 }

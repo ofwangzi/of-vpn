@@ -263,7 +263,9 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
               {q.trim() ? tr('conns.emptyFiltered') : tr('conns.emptyIdle')}
             </div>
           ) : (
-            <div>{filtered.map(c => <Row key={c.id} c={c} onClose={id => void closeOne(id)} onRule={setRuleTargets} />)}</div>
+            <div className="bounded-list scroll-thin max-h-[min(48vh,430px)]" data-testid="connection-list">
+              {filtered.map(c => <Row key={c.id} c={c} onClose={id => void closeOne(id)} onRule={setRuleTargets} />)}
+            </div>
           )}
         </Section>
       )}

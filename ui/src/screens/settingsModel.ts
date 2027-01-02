@@ -31,13 +31,14 @@ const PANELS = {
 } as const satisfies Record<string, SettingsSection>;
 
 export type SettingsPanel = keyof typeof PANELS;
+export type LegacySettingsPage = 'settings' | 'cages' | 'isp' | 'logs';
 export type SettingsTarget = SettingsSection | SettingsPanel | 'diagnostics';
-export interface SettingsRoute {
+export interface SettingsLocation {
   section: SettingsSection;
   panel?: SettingsPanel;
 }
 
-export function settingsRoute(target?: string | null): SettingsRoute {
+export function settingsLocation(target?: string | null): SettingsLocation {
   if (target === 'diagnostics') return { section: 'advanced' };
   if (target && Object.hasOwn(PANELS, target)) {
     const panel = target as SettingsPanel;
@@ -47,22 +48,29 @@ export function settingsRoute(target?: string | null): SettingsRoute {
 }
 
 /** 兼容旧页面地址和 setPage 调用。打开弹窗时不改变底页。 */
-export function settingsForPage(page: string, section?: string | null): SettingsRoute | null {
-  if (page === 'settings') return settingsRoute(section);
-  if (page === 'cages' || page === 'isp' || page === 'logs') return settingsRoute(page);
+export function settingsForPage(page: string, section?: string | null): SettingsLocation | null {
+  if (page === 'settings') return settingsLocation(section);
+  if (page === 'cages' || page === 'isp' || page === 'logs') return settingsLocation(page);
   return null;
 }
 
 /** 只在首次打开窗口时消费旧链接，不改变后续普通设置入口。 */
-export function initialSettingsRoute(query: URLSearchParams): SettingsRoute | null {
+export function initialSettingsLocation(query: URLSearchParams): SettingsLocation | null {
   const page = query.get('page');
   const section = query.get('section');
   if ((!page && section === 'cages') ||
       (page === 'settings' && section === 'advanced' && query.get('expand') === 'cages')) {
-    return settingsRoute('cages');
+    return settingsLocation('cages');
   }
   if (page === 'settings' && section === 'network' && query.get('advcorp') === '1') {
-    return settingsRoute('split');
+    return settingsLocation('split');
   }
   return settingsForPage(page ?? '', section);
+}
+
+/** The platform, not the chosen visual style, determines the window shortcut. */
+export function settingsShortcut(event: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'isComposing' | 'defaultPrevented'>, mac: boolean): boolean {
+  return !event.defaultPrevented && !event.isComposing && !event.shiftKey && !event.altKey
+    && (event.key === ',' || event.code === 'Comma')
+    && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
 }

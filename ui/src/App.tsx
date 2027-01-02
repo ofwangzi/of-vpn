@@ -9,9 +9,11 @@ import { APP_MODE } from './ui/appMode';
 import { ChromeHost } from './ui/fluent';
 import { ConfirmHost, Toasts } from './ui/shared';
 import { IS_MOCK } from './backend';
+import { useSettingsRequests } from './hooks/useSettingsRequests';
 
 function Desk() {
   const { view, mode, ready, loadErr, tr } = useApp();
+  useSettingsRequests();
   const dark = mode === 'dark';
   useEffect(() => { if (APP_MODE && view === 'tray') document.body.style.background = 'transparent'; }, [view]);
   if (APP_MODE) {

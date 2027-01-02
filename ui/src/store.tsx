@@ -1,4 +1,4 @@
-import { initialSettingsRoute, settingsForPage, settingsRoute, type SettingsTarget } from './screens/settingsModel';
+import { initialSettingsLocation, settingsLocation, type SettingsSection, type SettingsTarget, type LegacySettingsPage } from './screens/settingsModel';
 import type { ManualNode } from './backend';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, demo, type AiGuardConfig, type AiGuardStatus, type AiLineCandidate, type AppState, type ClipOffer, type DetectedCorpVpn, type DnsSettings, type IspSettings, type LanguageMode, type LocalePreview, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
@@ -12,13 +12,20 @@ import { rollbackFailedOverride } from './storeModel';
 import { isWindowHidden, setShellWindowHidden } from './windowVisible';
 
 export type Conn = AppState['conn'];
-export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
+export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'analysis' | 'rules';
 export type View = 'main' | 'tray' | 'onboard';
 export type { SettingsSection } from './screens/settingsModel';
 export type NodesTab = 'lines' | 'sources';
 export type TestState = AppState['test'];
 interface ToastError { code?: string; msg?: string }
-export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean; error?: ToastError }
+export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean; error?: ToastError; settingsSection?: SettingsSection }
+interface ConfirmOptions { title?: string; danger?: boolean; waitForSettings?: boolean }
+interface Confirmation extends ConfirmOptions {
+  id: number;
+  message: string;
+  confirmLabel: string;
+  resolve: (v: boolean) => void;
+}
 
 function errorDetail(e: unknown): ToastError | undefined {
   if (e && typeof e === 'object') {
@@ -186,14 +193,28 @@ function useStore() {
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
   const checkedOnboarding = useRef(false);
   const [page, setBasePage] = useState<Page>(() => pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'analysis', 'rules'] as const, 'home'));
-  const [settings, setSettingsRoute] = useState(() => initialSettingsRoute(q));
-  const openSettings = useCallback((target: SettingsTarget = 'general') => setSettingsRoute(settingsRoute(target)), []);
-  const closeSettings = useCallback(() => setSettingsRoute(null), []);
-  const setPage = useCallback((next: Page) => {
-    const route = settingsForPage(next);
-    setSettingsRoute(route);
-    if (!route) setBasePage(next);
+  const [addOpen, setAddOpen] = useState<string | null>(() => {
+    const k = q.get('add') as 'yaml' | 'links' | 'url' | null;
+    return demo && k && k in demo.samples ? demo.samples[k] : null;
+  });
+  const [importPending, setImportPending] = useState(false);
+  const [settings, setSettingsLocation] = useState(() => initialSettingsLocation(q));
+  const openSettings = useCallback((target?: SettingsTarget) => {
+    // A repeated shortcut or tray action must keep the active panel and its draft.
+    setSettingsLocation(current => target ? settingsLocation(target) : current ?? settingsLocation('general'));
   }, []);
+  const closeSettings = useCallback(() => setSettingsLocation(null), []);
+  const setPage = useCallback((next: Page | LegacySettingsPage) => {
+    // Older callers still send page names. None of them become a base page.
+    if (next === 'settings' || next === 'cages' || next === 'logs' || next === 'isp') {
+      openSettings(next === 'settings' ? undefined : next);
+      return;
+    }
+    if (importPending) return;
+    closeSettings();
+    setAddOpen(null);
+    setBasePage(next);
+  }, [importPending, openSettings, closeSettings]);
   const [nodesTab, setNodesTab] = useState<NodesTab>(pick('tab', ['lines', 'sources'] as const, 'lines'));
   const openNodes = useCallback((tab: NodesTab = 'lines') => {
     setNodesTab(tab);
@@ -215,12 +236,15 @@ function useStore() {
   const dropToast = useCallback((id: number) => setToasts(ts => ts.filter(x => x.id !== id)), []);
   /** run a backend call; errors become a toast (never logged with payloads) */
   const toastRef = useRef(toast);
-  const call = useCallback(async function <T>(p: Promise<T>, fallback = trBase('err.short')): Promise<T | undefined> {
-    try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad' }); return undefined; }
+  const call = useCallback(async function <T>(p: Promise<T>, fallback = trBase('err.short'), settingsSection?: SettingsSection): Promise<T | undefined> {
+    try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad', settingsSection }); return undefined; }
   }, []);
   /** 执行无返回值的后端命令并显式返回布尔成功态，避免依赖 IPC 将 void 序列化为 null 的巧合。 */
-  const callVoid = useCallback(async (p: Promise<unknown>, fallback = trBase('err.short')): Promise<boolean> => {
-    try { await p; return true; } catch (e) { toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad' }); return false; }
+  const callVoid = useCallback(async (p: Promise<unknown>, fallback = trBase('err.short'), settingsSection?: SettingsSection): Promise<boolean> => {
+    try { await p; return true; } catch (e) {
+      toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad', settingsSection });
+      return false;
+    }
   }, []);
 
   // ── AI 防泄露 (AI Guard) ──
@@ -300,7 +324,7 @@ function useStore() {
       checkedOnboarding.current = true;
       let skipped = false;
       try { skipped = localStorage.getItem('ofvpn.onboard.skipped') === '1'; } catch { /* private mode */ }
-      if (!q.get('view') && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
+      if (!q.get('view') && !initialSettingsLocation(q) && s.sources.length === 0 && !skipped) setView(v => (v === 'main' ? 'onboard' : v));
     };
     const receiveState = (s: AppState) => {
       setSt(s);
@@ -458,19 +482,16 @@ function useStore() {
       api.clipboardCheck().then(o => { if (alive && clipSeqRef.current === seq && o) setClipRaw(o); }, () => {});
     };
     window.addEventListener('focus', check);
-    if (document.hasFocus() || q.get('clip') === '1') check();
+    // StrictMode replays this effect. Only the live instance may consume the one-shot offer.
+    if (document.hasFocus() || q.get('clip') === '1') queueMicrotask(() => { if (alive) check(); });
     return () => { alive = false; window.removeEventListener('focus', check); };
   }, [view]);
-  const [addOpen, setAddOpen] = useState<string | null>(() => {
-    const k = q.get('add') as 'yaml' | 'links' | 'url' | null;
-    return demo && k && k in demo.samples ? demo.samples[k] : null;
-  });
   const dismissClip = useCallback(() => { clipSeqRef.current++; setClipRaw(null); api.clipboardDismiss().catch(() => {}); }, []);
   const takeClip = useCallback(async () => {
     clipSeqRef.current++;
     setClipRaw(null);
     const text = await call(api.clipboardTake());
-    if (text) setAddOpen(text);
+    if (text) setAddOpen(current => current ?? text);
   }, [call]);
 
   // ── view models ──
@@ -510,7 +531,7 @@ function useStore() {
     call(api.selectNode(id));
   }, [call, st?.selected]);
   const selectAuto = useCallback(() => setNodeId(AUTO_ID), [setNodeId]);
-  const connect = useCallback(() => { call(api.connect()); }, [call]);
+  const connect = useCallback(() => { void callVoid(api.connect(), undefined, 'network'); }, [callVoid]);
   /** 断开不再二次确认：这是高频低风险操作，改用一条可读的 toast 说明现在的网络状态。 */
   const disconnect = useCallback(async () => {
     try {
@@ -520,21 +541,19 @@ function useStore() {
       toastRef.current({ title: userMsg(e, trBase('err.disconnect')), tone: 'bad' });
     }
   }, []);
-  const [ask, setAsk] = useState<{ message: string; confirmLabel: string; title?: string; danger?: boolean; resolve: (v: boolean) => void } | null>(null);
-  const askResolveRef = useRef<((v: boolean) => void) | null>(null);
-  const askConfirm = useCallback((message: string, confirmLabel = trBase('common.ok'), opts: { title?: string; danger?: boolean } = {}) => new Promise<boolean>(resolve => {
-    // 防止连续触发覆盖旧确认框导致前一个 Promise 永久挂起
-    const prev = askResolveRef.current;
-    askResolveRef.current = resolve;
-    if (prev) prev(false);
-    setAsk({ message, confirmLabel, ...opts, resolve });
+  const [confirmations, setConfirmations] = useState<Confirmation[]>([]);
+  const nextConfirmation = useRef(0);
+  // 托盘请求等设置关闭再显示，期间不阻塞设置内发起的确认。
+  const ask = confirmations.find(item => !item.waitForSettings || !settings) ?? null;
+  const askConfirm = useCallback((message: string, confirmLabel = trBase('common.ok'), opts: ConfirmOptions = {}) => new Promise<boolean>(resolve => {
+    const item = { id: ++nextConfirmation.current, message, confirmLabel, ...opts, resolve };
+    setConfirmations(queue => [...queue, item]);
   }), []);
   const answerAsk = useCallback((v: boolean) => {
-    const fn = askResolveRef.current;
-    askResolveRef.current = null;
-    setAsk(null);
-    fn?.(v);
-  }, []);
+    if (!ask) return;
+    setConfirmations(queue => queue.filter(item => item !== ask));
+    ask.resolve(v);
+  }, [ask]);
   const requestDisconnect = useCallback(() => { void disconnect(); }, [disconnect]);
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
   const testNodes = useCallback((id?: string) => { call(api.testNodes(id), trBase('err.testNodes')); }, [call]);
@@ -616,7 +635,9 @@ function useStore() {
       proxyConfirmBusy.current = true;
       void (async () => {
         try {
-          const ok = await cur.askConfirm(proxyOnlyWarning(cur.locale), trBase('traffic.proxyOnlyConfirmBtn', undefined, cur.locale), { title: trBase('traffic.proxyOnlyConfirmTitle', undefined, cur.locale), danger: true });
+          const ok = await cur.askConfirm(proxyOnlyWarning(cur.locale), trBase('traffic.proxyOnlyConfirmBtn', undefined, cur.locale), {
+            title: trBase('traffic.proxyOnlyConfirmTitle', undefined, cur.locale), danger: true, waitForSettings: true,
+          });
           if (!ok) return;
           const latest = proxyConfirmRef.current.traffic;
           if (latest.mode !== 'proxy') await proxyConfirmRef.current.saveTraffic({ mode: 'proxy' });
@@ -647,7 +668,7 @@ function useStore() {
   const applyPendingReload = useCallback(() => callVoid(api.applyPendingReload()), [callVoid]);
   const saveIsp = useCallback((isp: IspSettings, password?: string | null) => callVoid(api.saveIsp(isp, password)), [callVoid]);
   const setIsp = useCallback((v: boolean) => { if (st) saveIsp({ ...st.isp, enabled: v }); }, [st, saveIsp]);
-  const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p)); }, [call]);
+  const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p), undefined, 'data'); }, [call]);
   /** 编辑订阅: replace the URL or the pasted body in place. Resolves false on failure so the
    *  dialog can stay open with the text the user typed. */
   const editSource = useCallback(async (id: string, p: { url: string } | { body: string }) => {
@@ -655,13 +676,17 @@ function useStore() {
       await api.setSource(id, p);
       return true;
     } catch (e) {
-      toastRef.current({ title: userMsg(e, trBase('err.saveSource')), tone: 'bad' });
+      toastRef.current({ title: userMsg(e, trBase('err.saveSource')), tone: 'bad', settingsSection: 'data' });
       return false;
     }
   }, []);
-  const removeSource = useCallback((id: string) => callVoid(api.removeSource(id)), [callVoid]);
-  const refreshSource = useCallback((id?: string) => callVoid(api.refreshSources(id)), [callVoid]);
-  const importSource = useCallback((input: string, own: boolean, name?: string, migrateRules?: boolean, inlineOnly?: boolean) => api.importSource(input, own, name, migrateRules, inlineOnly), []);
+  const removeSource = useCallback((id: string) => callVoid(api.removeSource(id), undefined, 'data'), [callVoid]);
+  const refreshSource = useCallback((id?: string) => callVoid(api.refreshSources(id), undefined, 'data'), [callVoid]);
+  const importSource = useCallback(async (input: string, own: boolean, name?: string, migrateRules?: boolean, inlineOnly?: boolean) => {
+    setImportPending(true);
+    try { return await api.importSource(input, own, name, migrateRules, inlineOnly); }
+    finally { setImportPending(false); }
+  }, []);
   const previewImport = useCallback((input: string, own: boolean, inlineOnly?: boolean) => api.previewImport(input, own, inlineOnly), []);
   const addManualNode = useCallback((link: string | null, node: ManualNode | null) => api.addManualNode(link, node), []);
   const getManualNode = useCallback((name: string) => api.getManualNode(name), []);
@@ -776,7 +801,7 @@ function useStore() {
   // ── 深链 (clash:// / ofvpn://) ──
   // The prompt only appears when a link arrived; accepting it goes through the same import path as
   // 添加订阅, so a link can never do something the UI could not do by hand.
-  const acceptLink = useCallback(async () => await call(api.acceptLink(), trBase('err.acceptLink')), [call]);
+  const acceptLink = useCallback(async () => await call(api.acceptLink(), trBase('err.acceptLink'), 'data'), [call]);
   const dismissLink = useCallback(async () => { await call(api.dismissLink(), trBase('err.dismissLink')); }, [call]);
 
   // ── 节点解析兜底确认 ──
@@ -825,7 +850,7 @@ function useStore() {
     toasts, toast, dropToast, visible,
     sources, patchSource, editSource, removeSource, refreshSource, importSource, previewImport, revealOwn, revealSource, copySource, selectGroupMember, resumeGroupAuto, confirmGroupSwitch,
     addManualNode, getManualNode, updateManualNode, deleteManualNode, duplicateManualNode,
-    extNodes, addOpen, setAddOpen, clip, dismissClip, takeClip, showClip: setClipRaw,
+    extNodes, addOpen, setAddOpen, importPending, clip, dismissClip, takeClip, showClip: setClipRaw,
     cfIps: st?.cfIps ?? [], prevCfIps: st?.prevCfIps ?? [], cfTestedAt: st?.cfTestedAt ?? null,
     cfLines: st?.cfLines ?? [], groupStatus: st?.groupStatus ?? [],
     cfMode: st?.settings.cfMode ?? 'auto', setCfMode,

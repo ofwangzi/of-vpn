@@ -146,12 +146,19 @@ async function captions() {
         scroll.scrollTop = 100;
         check(scroll.getBoundingClientRect().top - cap.bottom >= 15.5, label + ' caption safe area survives scrolling');
         scroll.scrollTop = 0;
+        const gear = byId(width < 680 ? 'mini-nav-settings' : 'nav-settings');
+        check(!gear.closest('nav') && gear.getAttribute('aria-haspopup') === 'dialog', label + ' settings is outside page navigation');
         if (width < 680) {
           const expand = byId('mini-expand').getBoundingClientRect();
+          check(gear.closest('[role=group]')?.contains(byId('mini-expand')) && expand.left - gear.getBoundingClientRect().right === 12,
+            label + ' groups Settings and Expand with a 12px gap');
           const toggle = byId('mini-home-card').querySelector('[role=switch]')!.getBoundingClientRect();
           check(expand.top - cap.bottom >= 16 && toggle.top - cap.bottom >= 16, label + ' caption clears expand and toggle');
           check(toggle.left - expand.right >= 11.5, label + ' expand clears toggle');
         } else {
+          const sidebar = gear.closest('aside')!;
+          check(gear.getBoundingClientRect().top >= sidebar.querySelector('nav')!.getBoundingClientRect().bottom,
+            label + ' settings sits below the sidebar navigation');
           const action = el('main [role=status]')!.parentElement!.nextElementSibling!;
           check(action.getBoundingClientRect().top - cap.bottom >= 16, label + ' caption clears connection button');
         }
@@ -332,6 +339,7 @@ async function settings() {
   await dismiss('settings-dialog');
   current().setPage('cf');
   await until(() => byId('opt-sync'), 'optimization');
+  standardSurface(byId('cf-run'), 'optimization speed test');
   await drill('opt-sync');
   check(byId('upload-base') && byId('upload-base-save'), 'optimization sync settings accessible');
   const sync = byId('opt-sync-page');

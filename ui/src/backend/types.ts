@@ -398,7 +398,7 @@ export interface Stats { hours: Hour[]; groupSecs: Record<string, number>; failo
 export interface Chrome { backdrop: 'mica' | 'solid'; accentLight: string; accentDark: string }
 export interface Events {
   state: AppState; toast: ToastMsg; traffic: { up: number; down: number }; visibility: boolean;
-  chrome: Chrome; 'snap-hover': boolean; maximized: boolean; 'tray-confirm-proxy-only': null;
+  chrome: Chrome; 'snap-hover': boolean; maximized: boolean; 'tray-confirm-proxy-only': null; 'tray-open-settings': null;
   'hotkeys-status': import('../screens/hotkeysModel').HotkeyStatus[];
   'ai-guard-alert': AiGuardAlert;
 }
@@ -545,7 +545,7 @@ export interface Api {
   acceptLink(): Promise<Preview>;
   dismissLink(): Promise<void>;
   answerDnsFallback(allow: boolean, remember: boolean): Promise<void>;
-  openMain(): Promise<void>;
+  openMain(settings?: boolean): Promise<void>;
   hideWindow(): Promise<void>;
   quitApp(): Promise<void>;
   minimize(): Promise<void>;

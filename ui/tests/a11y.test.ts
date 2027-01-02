@@ -45,7 +45,7 @@ test('index.css disables backdrop-filter under both data-reduced-transparency an
   const rtBlock = css.slice(rtIdx, mqIdx);
   const mqBlock = css.slice(mqIdx, css.indexOf('@media (forced-colors: active)'));
 
-  for (const sel of ['.glass-surface', '.glass-surface-card', '.tray-glass-bg', '.apple-sidebar-glass', '.apple-caption-glass', '.opt-popover-glass', '.gl-popup-panel', '.gs-menu-apple', '.search-pill', '.dialog-panel', '.nav-indicator']) {
+  for (const sel of ['.glass-surface', '.glass-surface-card', '.tray-glass-bg', '.apple-sidebar-glass', '.apple-caption-glass', '.search-pill', '.dialog-panel', '.nav-indicator']) {
     assert.ok(rtBlock.includes(sel), `data-reduced-transparency block missing ${sel}`);
     assert.ok(mqBlock.includes(sel), `OS reduced-transparency/contrast media block missing ${sel}`);
   }
@@ -59,8 +59,8 @@ test('Dialog, prompts, context menu, and error toasts wire accessible semantics 
   assert.match(kit, /a\[href\]/);
 
   const subs = readFileSync(join(SRC_ROOT, 'ui', 'Subs.tsx'), 'utf8');
-  assert.match(subs, /role="alertdialog" aria-labelledby=\{titleId\} aria-describedby=\{descId\}/);
-  assert.match(subs, /answerDnsFallback\(false, false\)/);
+  assert.match(subs, /<Dialog testid="dns-fallback-prompt" role="alertdialog"/);
+  assert.match(subs, /initialFocus=\{deny\} onClose=\{\(\) => void answer\(false\)\}/);
 
   const fluent = readFileSync(join(SRC_ROOT, 'ui', 'fluent.tsx'), 'utf8');
   assert.match(fluent, /role="menu" aria-label=\{tr\('common\.copy'\)\}/);

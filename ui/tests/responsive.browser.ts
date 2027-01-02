@@ -1,4 +1,5 @@
 // Loaded by responsive.test.ts inside the mock Vite server.
+import { fixtureValue } from './fixtureValue.ts';
 import type { useApp } from '../src/store';
 
 const checks: [string, boolean][] = [];
@@ -47,7 +48,7 @@ async function checkSaveRace(prefix: string, edit: HTMLElement) {
 async function run() {
   const pageErrors: string[] = [];
   frame.addEventListener('load', () => {
-    const win = frame.contentWindow;
+    const win = frame.contentWindow as (Window & typeof globalThis) | null;
     if (!win) return;
     const origErr = win.console.error.bind(win.console);
     win.console.error = (...args: unknown[]) => {
@@ -66,6 +67,13 @@ async function run() {
   doc.head.append(style);
   await doc.fonts.ready;
   await resize(360, 'mini');
+
+  await until(() => byId('dns-fallback-prompt'), 'DNS fallback decision');
+  const dnsPrompt = byId('dns-fallback-prompt');
+  check(dnsPrompt.getAttribute('aria-modal') === 'true' && dnsPrompt.contains(doc.activeElement),
+    'the startup DNS decision owns focus before quick switching');
+  key(dnsPrompt, 'Escape');
+  await until(() => !byId('dns-fallback-prompt'), 'DNS fallback declined');
 
   const copy = app().nodes.find(n => n.optimizedIndex)!;
   app().setNodeId(copy.id);
@@ -241,7 +249,7 @@ async function run() {
   await until(() => byId('manual-node-page'), 'manual node add page');
   const linkBox = byId('manual-link-input') as HTMLTextAreaElement;
   const nativeTaSet = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-  nativeTaSet.call(linkBox, 'anytls://demo-pass@198.51.100.50:443?sni=edge.example#Manual%20Demo');
+  nativeTaSet.call(linkBox, `anytls://${fixtureValue()}@198.51.100.50:443?sni=edge.example#Manual%20Demo`);
   linkBox.dispatchEvent(new Event('input', { bubbles: true }));
   await pause();
   byId('manual-node-save').click();

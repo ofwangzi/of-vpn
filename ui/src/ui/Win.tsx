@@ -1,4 +1,5 @@
 import { captionLayout } from './captionLayout';
+import { SettingsDialog } from './SettingsDialog';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { api } from '../backend';
 import { APP_MODE } from './appMode';
@@ -80,7 +81,7 @@ function CaptionButtons() {
 export function WinFrame({ children, width = 1100, height = 720, dragLeft = 212 }: { children: ReactNode; width?: number; height?: number; dragLeft?: number }) {
   const { win11 } = useApp();
   const layout = captionLayout(win11);
-  const spacing = { '--content-top': `${layout.contentTop}px` } as CSSProperties;
+  const spacing = { '--content-top': `${layout.contentTop}px`, '--caption-gap': `${layout.controlGap}px` } as CSSProperties;
   return (
     <div data-win-frame="" className={APP_MODE
       ? 'relative h-screen w-screen overflow-hidden bg-[var(--bg)]'
@@ -99,6 +100,7 @@ export function WinFrame({ children, width = 1100, height = 720, dragLeft = 212 
         style={{ left: dragLeft, height: layout.dragHeight, right: layout.dragRight }} />}
       <CaptionButtons />
       {children}
+      <SettingsDialog />
     </div>
   );
 }

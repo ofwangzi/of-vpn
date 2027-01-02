@@ -8,10 +8,10 @@ import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { ConnStatus, DownBanner } from '../ui/shared';
 import { lineTail } from '../ui/lineTail';
 import { PageHeader, Tabs, Empty, SegmentedControl } from '../ui/kit';
+import { useDismissOnDialog } from '../ui/dialogPresentation';
 import { SourceCard } from '../ui/Subs';
 import { ManualNodeDialog } from '../ui/ManualNodeDialog';
 import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
-import { LiquidGlassSurface } from '../ui/gl/LiquidGlassSurface';
 import { GlassBtn, GlassSearchPill } from '../ui/gl/NativeGlass';
 import { favoriteKey, normNodeSort, sortNodeRows, toggleFavorite, type NodeSort } from './nodesSort';
 
@@ -61,12 +61,11 @@ interface PopAnchor {
 export default function Nodes() {
   const {
     nodes, extNodes, nodeId, selectedId, autoMode, setNodeId, conn, test, tested,
-    nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, win11, reducedTransparency, setSettings,
+    nodeTest, testNodes, cancelTest, raw, sources, setAddOpen, nodesTab, setNodesTab, t, rCtrl, tr, setSettings,
     deleteManualNode, duplicateManualNode, askConfirm, toast, locale,
   } = useApp();
   const { tier } = useViewport();
   const masterDetail = isMasterDetailTier(tier);
-  const useGlPopup = !win11 && !reducedTransparency;
   const connected = conn === 'on' || conn === 'down';
   const busy = test === 'running' || nodeTest !== null;
   const tab = nodesTab;
@@ -75,7 +74,7 @@ export default function Nodes() {
   const [src, setSrc] = useState<string>('all');
   const [proto, setProto] = useState('all');
   const [manualModal, setManualModal] = useState<null | { mode: 'add' } | { mode: 'edit'; name: string }>(null);
-  // 方案 1：优选 IP 锚定玻璃浮层 Popover（取代原地手风琴展开，保持主列表整齐紧凑）
+  // 副本菜单锚定原线路，打开时不改变行高。
   const [popAnchor, setPopAnchor] = useState<PopAnchor | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
   const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -131,7 +130,12 @@ export default function Nodes() {
   };
   const srcOptions = [{ id: 'all', name: tr('nodes.allSources') }, ...sources.map(s => ({ id: s.id, name: s.name }))];
 
-  // 点击外部、按 Esc/方向键或滚动窗口时管理优选玻璃浮层的完整键盘焦点流
+  useDismissOnDialog(popAnchor && (() => {
+    if (popRef.current?.contains(document.activeElement)) triggerRefs.current[popAnchor.baseName]?.focus({ preventScroll: true });
+    setPopAnchor(null);
+  }));
+
+  // 点击外部、按 Esc/方向键或滚动窗口时管理副本菜单焦点。
   useEffect(() => {
     if (!popAnchor) return;
     const baseName = popAnchor.baseName;
@@ -150,6 +154,7 @@ export default function Nodes() {
       setPopAnchor(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
       if (e.key === 'Escape' || e.key === 'Tab') {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -211,6 +216,11 @@ export default function Nodes() {
   const popBase = popAnchor ? lines.find(l => !l.optimizedBase && l.name === popAnchor.baseName) ?? null : null;
   const popCopies = popAnchor ? (copiesByBase.get(popAnchor.baseName) ?? []) : [];
 
+  const emptySources = (
+    <Empty title={tr('nodes.emptySubTitle')} text={tr('nodes.emptySubText')}
+      action={<button type="button" className="btn-accent btn-md" onClick={() => setAddOpen('')}>{tr('nodes.addSub')}</button>} />
+  );
+
   return (
     <div className="page-grid">
       <ConnStatus />
@@ -237,7 +247,7 @@ export default function Nodes() {
             </LiquidActionButton>
           </>
         ) : (
-          <GlassBtn variant="accent" size="md" onClick={() => setAddOpen('')}>{tr('nodes.addSub')}</GlassBtn>
+          <button type="button" className="btn-accent btn-md" data-testid="nodes-add-sub" onClick={() => setAddOpen('')}>{tr('nodes.addSub')}</button>
         )}
       />
       <Tabs<NodesTab> label={tr('nodes.tabsLabel')} value={tab} onChange={v => { setPopAnchor(null); setTab(v); }}
@@ -245,9 +255,7 @@ export default function Nodes() {
 
       {tab === 'sources' ? (
         <div className="flex flex-col gap-[var(--sp-3)]">
-          {sources.length === 0 ? (
-            <Empty title={tr('nodes.emptySubTitle')} text={tr('nodes.emptySubText')} action={<GlassBtn variant="accent" size="md" onClick={() => setAddOpen('')}>{tr('nodes.addSub')}</GlassBtn>} />
-          ) : sources.map(s => <SourceCard key={s.id} s={s} />)}
+          {sources.length === 0 ? emptySources : sources.map(s => <SourceCard key={s.id} s={s} />)}
           <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('nodes.sourcesFooter')}</p>
         </div>
       ) : (
@@ -326,7 +334,8 @@ export default function Nodes() {
                 {autoMode && <span className="ml-auto pr-1 text-[length:var(--fs-caption)] font-medium text-[var(--ok)]">{tr('common.current')}</span>}
               </button>
             )}
-            {baseRows.length === 0 && <Empty title={tr('nodes.emptyMatchTitle')} text={tr('nodes.emptyMatchText')} />}
+            {baseRows.length === 0 && (lines.length === 0 && sources.length === 0
+              ? emptySources : <Empty title={tr('nodes.emptyMatchTitle')} text={tr('nodes.emptyMatchText')} />)}
             {baseRows.map(n => {
               const bandwidthKey = bandwidthKeys.get(n.id);
               const copies = copiesByBase.get(n.name) ?? [];
@@ -420,7 +429,7 @@ export default function Nodes() {
                       </button>
                     ) : null}
                     <FavoriteStar name={n.city || n.name} favorite={favoriteSet.has(n.id)} onToggle={() => toggleFav(n)} size={22} />
-                    {/* 方案 1：优选锚定玻璃浮层触发器（宽度恒定不跳变，绝不撑散列表） */}
+                    {/* 优选副本菜单入口 */}
                     {copies.length > 0 && (
                       <button
                         ref={el => { triggerRefs.current[n.name] = el; }}
@@ -572,15 +581,14 @@ export default function Nodes() {
         </>
       )}
 
-      {/* 方案 1：优选 IP 锚定 WebGL2 玻璃浮层 Popover（与下拉菜单完全同源，零裁切、自动上下避让） */}
+      {/* 菜单避开列表裁切，保留方向键导航和内部滚动。 */}
       {popAnchor && popBase && popCopies.length > 0 && createPortal(
         <div
           ref={popRef}
           role="menu"
           aria-label={`${popBase.name} · ${tr('nodes.optPopoverTitle')}`}
           data-testid="node-copies-popover"
-          data-liquid-popup={useGlPopup ? 'webgl2' : undefined}
-          className={`${useGlPopup ? 'gl-popup-panel opt-popover-anim' : 'opt-popover-glass'} fixed z-50 w-[296px] rounded-[var(--r-menu)] p-2`}
+          className="opt-popover fixed z-50 w-[296px] overscroll-contain rounded-[var(--r-menu)] p-2"
           style={{
             left: popAnchor.left,
             top: popAnchor.openUp ? undefined : popAnchor.top,
@@ -590,7 +598,6 @@ export default function Nodes() {
             transformOrigin: popAnchor.openUp ? 'bottom right' : 'top right',
           }}
         >
-          {useGlPopup && <LiquidGlassSurface enabled={useGlPopup} variant="popup" radius={14} engaged />}
           <div className="relative z-[1]">
             <div className="mb-1 flex items-center justify-between border-b border-[var(--line)] px-2 pt-0.5 pb-1.5 text-[length:var(--fs-micro)] text-[var(--muted)]">
               <span className="truncate font-medium">{popBase.city} · {tr('nodes.optPopoverTitle')}</span>
@@ -605,8 +612,7 @@ export default function Nodes() {
                 disabled={popBase.skipped}
                 data-picked={selectedId === popBase.id ? 'true' : undefined}
                 onClick={() => { if (!popBase.skipped) setNodeId(popBase.id); setPopAnchor(null); triggerRefs.current[popAnchor.baseName]?.focus(); }}
-                style={useGlPopup ? { ['--gl-i' as string]: 0 } : undefined}
-                className={`${useGlPopup ? 'gl-menu-item' : ''} flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-ctrl)] px-2.5 py-2 text-left transition-colors duration-120 hover:bg-[var(--hover)] ${
+                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--r-ctrl)] px-2.5 py-2 text-left transition-colors duration-120 hover:bg-[var(--hover)] ${
                   selectedId === popBase.id ? 'bg-[var(--accent-soft)]' : ''
                 }`}
               >
@@ -620,7 +626,7 @@ export default function Nodes() {
               </button>
 
               {/* 优选 IP 列表 */}
-              {popCopies.map((c, ci) => {
+              {popCopies.map(c => {
                 const delta = c.ms !== null && popBase.ms !== null ? popBase.ms - c.ms : null;
                 const picked = selectedId === c.id;
                 const copyTesting = !c.skipped && (pendingIds.has(c.id) || (test === 'running' && !testedIds.has(c.id)));
@@ -630,8 +636,7 @@ export default function Nodes() {
                     key={c.id}
                     data-testid="node-copy"
                     data-node-id={c.id}
-                    style={useGlPopup ? { ['--gl-i' as string]: Math.min(ci + 1, 6) } : undefined}
-                    className={`${useGlPopup ? 'gl-menu-item' : ''} flex items-center justify-between gap-2 rounded-[var(--r-ctrl)] pr-1.5 transition-colors duration-120 hover:bg-[var(--hover)] ${
+                    className={`flex items-center justify-between gap-2 rounded-[var(--r-ctrl)] pr-1.5 transition-colors duration-120 hover:bg-[var(--hover)] ${
                       picked ? 'bg-[var(--accent-soft)]' : ''
                     }`}
                   >

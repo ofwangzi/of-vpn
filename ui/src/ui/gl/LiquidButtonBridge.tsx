@@ -20,7 +20,7 @@ interface BtnSim {
   gy: number;
 }
 
-const TARGET_SELECTOR = 'button.btn-accent, button.btn, button.btn-danger, a.btn-accent, a.btn, button[data-gs="trigger"], button[data-testid="node-copies-toggle"]';
+const TARGET_SELECTOR = 'button.btn-accent, button.btn, button.btn-danger, a.btn-accent, a.btn';
 
 export function useLiquidButtonPhysics(enabled: boolean): void {
   useEffect(() => {
@@ -35,7 +35,7 @@ export function useLiquidButtonPhysics(enabled: boolean): void {
     const matchButton = (target: EventTarget | null): HTMLElement | null => {
       if (!(target instanceof Element)) return null;
       const el = target.closest(TARGET_SELECTOR) as HTMLElement | null;
-      if (!el || el.closest('.dialog-panel, .page-detail') || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-glass-host')) return null;
+      if (!el || el.closest('.solid-content, .dialog-panel, .page-detail, .import-prompt') || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-glass-host')) return null;
       return el;
     };
 

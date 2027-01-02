@@ -9,15 +9,17 @@ for (const [flow, name, expectedChecks] of [
   ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 13],
   ['connections', 'Connections keep slow polls and preserve the paused list on a late error', 8],
   ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 12],
-  ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 12],
-  ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 12],
-  ['files', 'Pick, drop, cancel and import local files with optional Clash rule migration', 35],
-  ['edits', 'File edits stay inline-only across late previews until explicitly cleared', 12],
+  ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 13],
+  ['prompts', 'Window prompts wait for active dialogs and retain independent decisions', 21],
+  ['menus', 'Opaque menus stay in view and yield keyboard focus to a modal', 28],
+  ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 13],
+  ['files', 'Pick, drop, cancel and import local files with optional Clash rule migration', 42],
+  ['edits', 'File edits stay inline-only across late previews until explicitly cleared', 14],
   ['replace', 'Editing a self-hosted subscription hides old and late URL reveals', 8],
   ['traffic', 'Settings confirmations preserve concurrent traffic and DNS changes', 8],
-  ['confirm', 'Tray Proxy Only confirmation protects the main window in English and Chinese', 13],
+  ['confirm', 'Tray Proxy Only confirmation protects the main window in English and Chinese', 15],
   ['popover', 'Tray popover toggles connection and switches between a line and Auto', 6],
-  ['transparency', 'The open tray follows Reduce Transparency changes in another window', 6],
+  ['transparency', 'The open tray follows Reduce Transparency changes in another window', 7],
 ] as const) {
   test(name, { timeout: 45000 }, async t => {
     const checks = await runMockBrowser(t, 'importTray.browser.ts?flow=' + flow, [{
@@ -29,6 +31,7 @@ for (const [flow, name, expectedChecks] of [
           import { act } from 'react';
           window.__testBackend = {
             api, act, requestProxyOnly: () => emit('tray-confirm-proxy-only', null),
+            requestSettings: () => emit('tray-open-settings', null),
             visibility: value => emit('visibility', value),
             pushState: value => emit('state', value),
             notify: message => emit('toast', message),

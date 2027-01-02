@@ -3,7 +3,7 @@ import { AiGuardSettings } from './AiGuard';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
-import { SETTINGS_SECTIONS, type SettingsRoute } from './settingsModel';
+import { SETTINGS_SECTIONS, type SettingsLocation } from './settingsModel';
 import { IAppearance, IData, IGear, IGlobe, IInfo, ILock, ISliders } from '../ui/icons';
 import { DetailHost } from '../ui/DetailPage';
 import { Entry } from './SettingsEntry';
@@ -492,9 +492,9 @@ const sections = {
   about: { icon: IInfo, content: About },
 } satisfies Record<SettingsSection, { icon: () => ReactNode; content: () => ReactNode }>;
 
-export default function Settings({ route }: { route: SettingsRoute }) {
+export default function Settings({ location }: { location: SettingsLocation }) {
   const { tr, openSettings, update } = useApp();
-  const current = route.section;
+  const current = location.section;
   const Content = sections[current].content;
   const [revision, setRevision] = useState(0);
   return (
@@ -506,7 +506,7 @@ export default function Settings({ route }: { route: SettingsRoute }) {
           return (
             <button key={id} type="button" data-testid={`settings-category-${id}`} title={label} aria-label={label}
               aria-current={current === id ? 'page' : undefined} onClick={() => {
-                if (current === id && !route.panel) setRevision(v => v + 1);
+                if (current === id && !location.panel) setRevision(v => v + 1);
                 openSettings(id);
               }}>
               <Icon />

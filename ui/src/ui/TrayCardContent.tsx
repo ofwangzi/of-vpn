@@ -9,10 +9,10 @@ import { NodeGlideList } from './NodeGlideList';
 import type { GlassOptics } from '../components/liquid-glass/glass-layer';
 import { GlassBtn } from './gl/NativeGlass';
 import { AUTO_ID } from '../copy';
-import { ConflictBanner, ConnStatus, ConnSwitch, CorpVpnStatusLine, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from './shared';
+import { ConflictBanner, ConnStatus, ConnSwitch, CorpVpnStatusLine, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, SubscriptionErrorBanner } from './shared';
 import { lineTail } from './lineTail';
 import { WorldMap } from './WorldMap';
-import { IExpand } from './icons';
+import { MiniWindowControls } from './SettingsButton';
 
 /** 托盘底部主按钮克制投影，避免有色蓝影溢出托盘卡片圆角外缘。 */
 const TRAY_BTN_OPTICS: GlassOptics = {
@@ -26,6 +26,24 @@ function InfoRow({ k, children }: { k: string; children: React.ReactNode }) {
     <div className="flex h-[26px] items-center justify-between gap-3 text-[length:var(--fs-caption)]">
       <span className="shrink-0 text-[var(--muted)]">{k}</span>
       <span className="min-w-0 truncate text-right font-medium">{children}</span>
+    </div>
+  );
+}
+
+/** Keep Mini's window controls mounted above the scrolling page and its detail views. */
+export function CompactHeader({ onExpand, showConnection = true }: { onExpand?: () => void; showConnection?: boolean }) {
+  const { mode, conn, test } = useApp();
+  const spacing = !onExpand ? 'px-0.5 pb-2.5' : showConnection ? 'px-3.5 pb-2.5' : 'border-b border-[var(--line)] px-3 pb-2';
+  return (
+    <div data-testid={onExpand ? 'mini-top-bar' : undefined} className={`flex shrink-0 items-center gap-2 ${spacing}`}>
+      <div className="flex min-w-0 flex-col gap-1">
+        <Wordmark height={showConnection ? 19 : 17} mode={mode} state={orbStateOf(conn, test)} />
+        {showConnection && <ConnStatus size="sm" mark={false} />}
+      </div>
+      <div className={`ml-auto flex shrink-0 items-center ${onExpand ? 'gap-[var(--caption-gap)]' : ''}`}>
+        {onExpand && <MiniWindowControls onExpand={onExpand} />}
+        {showConnection && <ConnSwitch />}
+      </div>
     </div>
   );
 }
@@ -94,28 +112,8 @@ export function TrayCardContent({ variant, onExpand }: TrayCardContentProps) {
   };
 
   return (
-    <div className="relative z-[1] flex min-h-0 flex-1 flex-col" data-testid={variant === 'mini' ? 'mini-home-card' : 'tray-card-content'}>
-      <div className="flex shrink-0 items-center gap-2 px-0.5 pb-2.5">
-        <div className="flex min-w-0 flex-col gap-1">
-          <Wordmark height={19} mode={dark ? 'dark' : 'light'} state={os} />
-          <ConnStatus size="sm" mark={false} />
-        </div>
-        <div className={`ml-auto flex shrink-0 items-center ${variant === 'mini' ? 'gap-[var(--sp-3)]' : 'gap-1.5'}`}>
-          {variant === 'mini' && onExpand && (
-            <button
-              type="button"
-              data-testid="mini-expand"
-              aria-label={tr('tray.expandWindow')}
-              title={tr('tray.expandWindow')}
-              onClick={onExpand}
-              className="btn-ghost grid size-[30px] shrink-0 place-items-center rounded-[var(--r-ctrl)] border border-[var(--line)] p-0 text-[var(--muted)] hover:text-[var(--text)]"
-            >
-              <IExpand />
-            </button>
-          )}
-          <ConnSwitch />
-        </div>
-      </div>
+    <div className="relative z-[1] flex min-h-0 flex-1 flex-col" data-testid={variant === 'tray' ? 'tray-card-content' : undefined}>
+      {variant === 'tray' && <CompactHeader />}
 
       {/* 主体：常规态一屏完整展示无滚动条；仅在多条告警横幅同时出现时允许内部滚动保可达性 */}
       <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto border-t border-[var(--line)] pt-2">
@@ -129,6 +127,7 @@ export function TrayCardContent({ variant, onExpand }: TrayCardContentProps) {
         <ProxyDriftBanner compact />
         <ProxyOnlyBanner compact />
         {conn === 'down' && <DownBanner compact />}
+        {variant === 'mini' && <SubscriptionErrorBanner compact />}
         {variant === 'mini' && <AiGuardHome compact />}
         <CorpVpnStatusLine compact />
         {dnsFallbackOffer && (
@@ -150,7 +149,7 @@ export function TrayCardContent({ variant, onExpand }: TrayCardContentProps) {
         </div>
         <div className="flex shrink-0 flex-col border-t border-[var(--line)] pt-2 pb-1" data-testid="tray-quick">
           <div className="mb-1 shrink-0 px-1 text-[length:var(--fs-caption)] font-medium text-[var(--muted)]">{tr('tray.quickSwitch')}</div>
-          <div>
+          <div className={variant === 'mini' ? 'bounded-list scroll-thin max-h-[min(29vh,160px)]' : undefined}>
             <NodeGlideList options={opts} value={selectedId ?? AUTO_ID} onChange={setNodeId} accentColor={t.ok} row={30}
               highlightColor={dark ? 'rgba(255,255,255,0.09)' : 'rgba(22,22,24,0.06)'} textColor={t.text} radius={rCtrl} />
           </div>
