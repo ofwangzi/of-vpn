@@ -8,7 +8,7 @@ for (const [flow, name, expectedChecks] of [
   ['home', 'Home discards obsolete health results and closes the AI line picker on recovery', 9],
   ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 13],
   ['connections', 'Connections keep slow polls and preserve the paused list on a late error', 8],
-  ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 36],
+  ['hotkeys', 'Hotkey registration alerts survive stale status reads, failed retries and navigation', 45],
   ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 29],
   ['feedback', 'Dialog feedback follows the active layer and keeps the diagnostic path', 12],
   ['prompts', 'Window prompts wait for active dialogs and retain independent decisions', 21],
