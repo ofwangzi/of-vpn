@@ -116,6 +116,15 @@ scripts/           锁定资产拉取与哈希校验、配置合规测试、版�
 - **Node.js 22+** 与 npm
 - **WebView2 Runtime**（Windows 11 默认内置）
 
+### Linux 桌面预览
+
+第一阶段提供 Debian 和 AppImage 打包与桌面集成。Windows VPN 服务和防火墙功能仍仅适用于 Windows。
+
+- 请安装 `xdg-utils`，并按桌面环境选择 `wl-clipboard`（Wayland）或 `xclip` / `xsel`（X11）。
+- 请安装 libsecret 0.19 或更高版本（Debian 包名为 `libsecret-1-0`），在当前桌面会话中启动并解锁支持 Secret Service 的密钥环，例如 GNOME Keyring。正式版和调试版均通过密钥环存储凭据与订阅缓存。
+- 如果密钥环不可用，请启动或解锁后重试。重启 ofVPN 可重新加载缓存。旧开发版数据需要重新导入，原有的 `dev-secrets.json` 和 `dev-cache.json` 文件将保留。确认导入成功后，请删除这些明文文件。
+- 更新时，客户端会打开已验签的 Debian 安装包或 AppImage 所在的文件夹。请手动完成安装，更换 AppImage 前先退出 ofVPN。
+
 ### 校验与测试
 
 ```bash

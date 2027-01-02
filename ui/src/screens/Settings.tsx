@@ -95,6 +95,10 @@ function UpdateSectionRows() {
   const [installing, setInstalling] = useState(false);
   const [skipping, setSkipping] = useState(false);
   const status = update?.status ?? 'idle';
+  const appImage = update?.downloadedPath?.endsWith('.AppImage');
+  const manual = appImage || update?.downloadedPath?.endsWith('.deb');
+  const installLabel = appImage ? tr('settings.openUpdateFolder')
+    : manual ? tr('settings.openUpdatePackage') : tr('settings.installAndRestart');
   const busyCheck = checking || retrying || status === 'checking';
   const pct = update && update.totalBytes > 0
     ? Math.min(100, Math.round((update.downloadedBytes / update.totalBytes) * 100))
@@ -109,10 +113,12 @@ function UpdateSectionRows() {
   const onInstall = async () => {
     if (installing) return;
     const ver = update?.latestVersion ?? '';
-    const msg = conn === 'on' || conn === 'down' || conn === 'connecting'
-      ? tr('settings.installConfirmLive', { ver })
-      : tr('settings.installConfirmIdle', { ver });
-    if (!(await askConfirm(msg, tr('settings.installAndRestart'), { title: tr('settings.installConfirmTitle') }))) return;
+    const live = conn === 'on' || conn === 'down' || conn === 'connecting';
+    const msg = manual
+      ? tr(appImage ? 'settings.openAppImageConfirm' : 'settings.openDebConfirm', { ver })
+      : tr(live ? 'settings.installConfirmLive' : 'settings.installConfirmIdle', { ver });
+    const title = manual ? tr('settings.appUpdateLabel') : tr('settings.installConfirmTitle');
+    if (!(await askConfirm(msg, installLabel, { title }))) return;
     setInstalling(true);
     try { await installUpdate(); } finally { setInstalling(false); }
   };
@@ -124,7 +130,9 @@ function UpdateSectionRows() {
         ? tr('settings.updateDownloadingPct', { ver: update.latestVersion ?? '', done: fmtMb(update.downloadedBytes), total: fmtMb(update.totalBytes), pct })
         : tr('settings.updateDownloading', { ver: update?.latestVersion ?? '' });
     }
-    if (status === 'ready') return tr('settings.updateReady', { ver: update?.latestVersion ?? '' });
+    if (status === 'ready') {
+      return tr(manual ? 'settings.updateReadyManual' : 'settings.updateReady', { ver: update?.latestVersion ?? '' });
+    }
     if (status === 'error') return update?.error ? trBackendText(update.error, locale) : tr('settings.updateError');
     if (update?.lastCheckedAt) return tr('settings.updateLatest', { time: relTime(update.lastCheckedAt, locale) });
     return tr('settings.updateIdle');
@@ -158,7 +166,7 @@ function UpdateSectionRows() {
               })()} className="btn disabled:opacity-50">{tr('settings.skipVersion')}</button>
             )}
             <button type="button" data-testid="install-update" disabled={installing} onClick={() => void onInstall()} className="btn-accent disabled:opacity-50">
-              {installing ? tr('settings.installing') : tr('settings.installAndRestart')}
+              {installing ? tr(manual ? 'common.loading' : 'settings.installing') : installLabel}
             </button>
           </div>
         ) : status === 'error' ? (

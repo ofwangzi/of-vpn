@@ -4,6 +4,18 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.7.0] - Unreleased
+
+### Added
+
+- **Linux 第一阶段。** 新增 Debian（`.deb`）和 AppImage 打包配置、资源定位、单实例锁、桌面链接与剪贴板支持。
+- **分平台更新。** 按系统、架构和安装包格式选择签名更新，保留 Windows x64 和 ARM64 更新兼容性。Linux 可打开 Debian 安装包或 AppImage 所在文件夹，手动更新期间保持客户端和连接运行。桌面打开失败时可重试。
+
+### Security
+
+- **Linux 凭据存储。** 通过 libsecret 将凭据与订阅缓存保存在桌面密钥环中。密钥环不可用时提示用户，不回退到明文文件。旧开发版的本地数据需重新导入。
+- **更新与剪贴板。** Linux 更新只向桌面交付已验签的文件，剪贴板写入拒绝含空字符或超过 2,097,152 个 UTF-16 代码单元的文本。
+
 ## [0.6.0] - 2027-01-02
 
 ### Added

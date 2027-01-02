@@ -1865,6 +1865,7 @@ mod tests {
     use super::*;
     use crate::ctl::{AppState, CoreBackend, EventSink, Paths, Secrets, ToastMsg};
     use crate::locale_align::{BrowserProfile, LocaleBackend};
+    use crate::platform::UpdateMode;
     use crate::settings::Settings;
     use crate::sysproxy::{MemoryBackend, ProxyState, SysProxy, DIRECT};
     use ofvpn_core::aiguard::AiServiceId;
@@ -3456,16 +3457,8 @@ mod tests {
         .unwrap();
 
         // Build a locally signed test installer file (ephemeral test key generated in memory).
-        let filename = crate::updater::installer_filename("9.9.9");
-        let installer_path = dir.join(&filename);
-        let payload = b"test installer payload for ai guard update cleanup";
-        std::fs::write(&installer_path, payload).unwrap();
-        let (manifest, pub_hex) = crate::updater::tests::test_sign(
-            [23u8; 32],
-            "9.9.9",
-            payload,
-            &format!("https://example.invalid/{filename}"),
-        );
+        let (manifest, installer_path, pub_hex) =
+            crate::updater::tests::test_installer(&dir, 23, b"test installer payload for ai guard update cleanup");
         ctl.set_update_config(vec![], pub_hex, true);
         {
             let mut g = ctl.lock();
@@ -3475,17 +3468,8 @@ mod tests {
         }
 
         // Case 1: Installer launch FAILS -> NRPT must remain armed (never cleared before launch!)
-        let should_succeed = Arc::new(AtomicBool::new(false));
-        let should_succeed_flag = should_succeed.clone();
-        ctl.set_update_installer_launcher(move |_| {
-            if should_succeed_flag.load(Ordering::SeqCst) {
-                Ok(())
-            } else {
-                Err("launch failed".into())
-            }
-        });
         backend.events.lock().unwrap().clear();
-        assert!(ctl.install_update().is_err());
+        assert!(ctl.install_update_with(UpdateMode::InstallAndExit, |_, _| Err("launch failed".into())).is_err());
         assert!(
             backend.events.lock().unwrap().iter().all(|e| !matches!(e, OpEvent::ClearAiDnsBlock)),
             "failed installer launch must keep NRPT armed"
@@ -3494,9 +3478,8 @@ mod tests {
         // Case 2: Installer launch SUCCEEDS -> disconnects (arms NRPT), launches, then clears NRPT on blocking thread!
         ctl.connect();
         wait_for("Protected before update", || ctl.ai_guard_status().state == AiGuardState::Protected);
-        should_succeed.store(true, Ordering::SeqCst);
         backend.events.lock().unwrap().clear();
-        assert!(ctl.install_update().unwrap());
+        assert!(ctl.install_update_with(UpdateMode::InstallAndExit, |_, _| Ok(())).unwrap());
         let events = backend.events.lock().unwrap();
         let stop_pos = events.iter().position(|e| matches!(e, OpEvent::Stop)).unwrap();
         let clear_pos = events.iter().position(|e| matches!(e, OpEvent::ClearAiDnsBlock)).unwrap();
@@ -4713,16 +4696,8 @@ mod tests {
         .unwrap();
 
         // Prepare a locally signed test installer.
-        let filename = crate::updater::installer_filename("9.9.9");
-        let installer_path = dir.join(&filename);
-        let payload = b"test installer payload for update exit race";
-        std::fs::write(&installer_path, payload).unwrap();
-        let (manifest, pub_hex) = crate::updater::tests::test_sign(
-            [29u8; 32],
-            "9.9.9",
-            payload,
-            &format!("https://example.invalid/{filename}"),
-        );
+        let (manifest, installer_path, pub_hex) =
+            crate::updater::tests::test_installer(&dir, 29, b"test installer payload for update exit race");
         ctl.set_update_config(vec![], pub_hex, true);
         {
             let mut g = ctl.lock();
@@ -4732,17 +4707,9 @@ mod tests {
         }
 
         // 1. Failed update launch (e.g. user cancels UAC) -> app keeps running with full protection.
-        let should_succeed = Arc::new(AtomicBool::new(false));
-        let flag = should_succeed.clone();
-        ctl.set_update_installer_launcher(move |_| {
-            if flag.load(Ordering::SeqCst) {
-                Ok(())
-            } else {
-                Err("installer launch cancelled".into())
-            }
-        });
-
-        assert!(ctl.install_update().is_err());
+        assert!(ctl
+            .install_update_with(UpdateMode::InstallAndExit, |_, _| Err("installer launch cancelled".into()))
+            .is_err());
         assert!(
             backend.nrpt_state.lock().unwrap().keys.contains_key("chatgpt.com")
                 && backend.nrpt_state.lock().unwrap().wfp_armed,
@@ -4787,8 +4754,7 @@ mod tests {
         );
 
         // 3. Successful update launch: clears NRPT and suppresses subsequent background ticks.
-        should_succeed.store(true, Ordering::SeqCst);
-        assert!(ctl.install_update().unwrap());
+        assert!(ctl.install_update_with(UpdateMode::InstallAndExit, |_, _| Ok(())).unwrap());
         {
             let st = backend.nrpt_state.lock().unwrap();
             assert!(st.keys.is_empty(), "successful install_update must clear NRPT");
@@ -5472,16 +5438,8 @@ mod tests {
 
         // Prepare a valid signed test installer so we can verify `Ctl::install_update` refuses to
         // launch once `exiting` is set.
-        let filename = crate::updater::installer_filename("9.9.9");
-        let installer_path = dir.join(&filename);
-        let payload = b"test installer payload for coordinator check";
-        std::fs::write(&installer_path, payload).unwrap();
-        let (manifest, pub_hex) = crate::updater::tests::test_sign(
-            [31u8; 32],
-            "9.9.9",
-            payload,
-            &format!("https://example.invalid/{filename}"),
-        );
+        let (manifest, installer_path, pub_hex) =
+            crate::updater::tests::test_installer(&dir, 31, b"test installer payload for coordinator check");
         ctl.set_update_config(vec![], pub_hex, true);
         {
             let mut g = ctl.lock();
@@ -5489,12 +5447,6 @@ mod tests {
             g.update.status = "ready".into();
             g.update.downloaded_path = Some(installer_path.to_string_lossy().into_owned());
         }
-        let launched = Arc::new(AtomicUsize::new(0));
-        let launched_ref = launched.clone();
-        ctl.set_update_installer_launcher(move |_| {
-            launched_ref.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        });
 
         // 1. Overlapping quit and RunEvent::Exit racing against a panicked update recovery:
         //    NRPT must end up cleared with zero re-armed rules.
@@ -5516,7 +5468,8 @@ mod tests {
 
         // 2. Even if `Ctl::install_update()` is invoked directly after `prepare_exit()`, it must
         //    return `Ok(false)` without launching the installer.
-        assert!(!ctl.install_update().unwrap());
-        assert_eq!(launched.load(Ordering::SeqCst), 0, "install_update must not launch installer after exiting");
+        for mode in [UpdateMode::InstallAndExit, UpdateMode::Manual] {
+            assert!(!ctl.install_update_with(mode, |_, _| panic!("must not launch after exit")).unwrap());
+        }
     }
 }

@@ -7,7 +7,8 @@
 //! one what the user asked for.
 //!
 //! Each launch publishes one small JSON file in the config dir. The second process exits
-//! immediately, the running app polls it (2 s) and acts. A named mutex decides who is "the first".
+//! immediately, the running app polls it (2 s) and acts. A Windows named mutex or a file lock
+//! in the app config directory decides who is "the first".
 //! No new dependency, and nothing user-controlled crosses a privileged boundary — the file only
 //! carries an argument the OS already handed us.
 
@@ -134,7 +135,13 @@ pub fn claim(_: &Path) -> io::Result<Option<Claim>> {
 pub fn claim(dir: &Path) -> io::Result<Option<File>> {
     fs::create_dir_all(dir)?;
     // Leave the file in place. Removing it would allow another process to lock a new inode.
-    let file = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("instance.lock"))?;
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.create(true).truncate(false).write(true).open(dir.join("instance.lock"))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -463,5 +470,28 @@ mod tests {
         drop(guard);
         assert!(claim(&d).unwrap().is_some());
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn second_process_uses_the_same_xdg_lock() {
+        // Exercise the real config lookup without changing the other tests' environment.
+        if let Some(root) = std::env::var_os("OFVPN_TEST_INSTANCE_ROOT") {
+            let dir = config_dir().unwrap();
+            assert_eq!(dir, PathBuf::from(root).join(APP_ID));
+            assert!(claim(&dir).unwrap().is_none());
+            return;
+        }
+        let root = tmp("xdg");
+        let guard = claim(&root.join(APP_ID)).unwrap().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "instance::tests::second_process_uses_the_same_xdg_lock"])
+            .env("OFVPN_TEST_INSTANCE_ROOT", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        drop(guard);
+        fs::remove_dir_all(root).unwrap();
     }
 }

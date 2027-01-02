@@ -153,6 +153,14 @@ test('切换当前语言为 en 时纯模型校验函数自动输出英文并可�
   }
 });
 
+test('Linux keyring warnings explain how to restore access in both languages', () => {
+  const title = '无法访问 Linux 密钥环。请安装 libsecret，启动并解锁系统密钥环后重试';
+  assert.equal(trToast({ title }, 'zh-CN').title, title);
+  const english = trToast({ title }, 'en').title;
+  assert.equal(english, trErrorCode('LINUX_KEYRING', 'en'));
+  assert.match(english, /libsecret.*unlock/i);
+});
+
 test('crates/ofvpn-core/src/user_error.rs 全部稳定错误码在 ERROR_CODE_EN 中 100% 有英文映射', () => {
   const rs = fs.readFileSync(new URL('../../crates/ofvpn-core/src/user_error.rs', import.meta.url), 'utf8');
   const codes = [...rs.matchAll(/ErrorSpec\s*\{\s*code:\s*(?:"([A-Z0-9_]+)"|LINES_SKIPPED)/g)]

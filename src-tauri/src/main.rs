@@ -4,13 +4,15 @@
 //!
 //! NEEDS REAL-WINDOWS / WEBVIEW2 TESTING: tray icon + tray card positioning, transparent tray
 //! window, drag region, autostart `--tray`, clipboard, UAC service install, Mica/accent/Snap Layouts.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod chrome;
 mod hotkeys;
 mod instance;
 mod notify;
 mod placement;
+#[cfg(not(windows))]
+mod resources;
 mod schedule;
 mod tray_menu;
 use hotkeys::{get_hotkey_status, set_hotkey_recording};
@@ -845,8 +847,8 @@ async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     }
     let ctl = c.inner().clone();
     let ctl_restore = ctl.clone();
-    let ok = match tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await {
-        Ok(Ok(ok)) => ok,
+    let should_exit = match tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await {
+        Ok(Ok(should_exit)) => should_exit,
         Ok(Err(err)) => {
             if EXIT_LIFECYCLE.finish_update_without_exit() {
                 request_quit(&app);
@@ -868,7 +870,7 @@ async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
             return Err(task_err(e));
         }
     };
-    if ok {
+    if should_exit {
         EXIT_LIFECYCLE.commit_update_exit();
         hotkeys::stop_for_exit(&app).await;
         app.exit(0);
@@ -1021,6 +1023,8 @@ fn should_prevent_close(label: &str) -> bool {
 fn paths(app: &AppHandle) -> Result<Paths, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let install_dir = exe.parent().ok_or("missing executable directory")?.to_path_buf();
+    #[cfg(not(windows))]
+    let install_dir = resources::resource_or_exe_dir(app.path().resource_dir().ok(), install_dir);
     Ok(Paths { config_dir: app.path().app_config_dir()?, install_dir, app_exe: exe })
 }
 
@@ -1033,7 +1037,16 @@ fn secrets(p: &Paths) -> Secrets {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn secrets(p: &Paths) -> Secrets {
+    use ofvpn_core::secrets::SecretServiceStore;
+    Secrets {
+        small: Box::new(SecretServiceStore::new(&p.config_dir, "credentials")),
+        big: Box::new(SecretServiceStore::new(&p.config_dir, "cache")),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn secrets(p: &Paths) -> Secrets {
     // development builds only — plaintext 0600 files
     use ofvpn_core::secrets::FileStore;
@@ -1371,6 +1384,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_requires_the_keyring_for_both_stores() {
+        use ofvpn_core::{secrets::Secret, Error};
+        use std::os::unix::fs::DirBuilderExt;
+        use std::{env, fs};
+
+        // Isolate GLib's session bus from the user and from other desktop tests.
+        const NO_BUS: &str = "unix:path=/dev/null/ofvpn-test";
+        let exe = env::current_exe().unwrap();
+        if env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(NO_BUS) {
+            let status = std::process::Command::new(exe)
+                .env_clear()
+                .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let dir = env::temp_dir().join(format!("ofvpn-desktop-keyring-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let stores = secrets(&Paths { config_dir: dir.clone(), install_dir: dir.clone(), app_exe: exe });
+        for store in [stores.small, stores.big] {
+            assert!(matches!(store.get("demo"), Err(Error::KeyringUnavailable)));
+            assert!(matches!(store.set("demo", &Secret::new("dummy")), Err(Error::KeyringUnavailable)));
+        }
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn validates_ipc_identifiers_patches_and_log_bounds() {

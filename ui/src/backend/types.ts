@@ -347,6 +347,7 @@ export interface AppState {
   nodes: UiNode[]; sources: UiSource[]; test: TestState; tested: string[];
   cfIps: CfIp[]; prevCfIps: CfIp[]; cfTestedAt: number | null;
   settings: Settings; isp: IspSettings; ispHasPassword: boolean; hasUploadKey: boolean;
+  startupWarning?: string;
   service: 'ok' | 'missing' | 'unknown' | string; protectionLost: boolean; coreVersion: string; pinnedCoreVersion: string; appVersion: string;
   /** saved 配置方案, oldest first */
   profiles: Profile[];

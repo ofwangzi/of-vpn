@@ -3,6 +3,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,17 +20,40 @@ pub const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// 安装包最大字节限制（128 MiB）。
 pub const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
+// AppImages also carry the WebKitGTK runtime and its shared libraries.
+const MAX_APPIMAGE_BYTES: u64 = 256 * 1024 * 1024;
+const ARM64_PLATFORM: &str = "windows-aarch64";
+pub(crate) const MISSING_ARM64_INSTALLER: &str = "update manifest has no windows-aarch64 installer";
 
-/// Only the selected installer travels through the controller, download cache and launch checks.
-/// Its fields have the same shape as the original top-level x64 manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateManifest {
     pub version: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pub_date: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    // The signing tool treats the presence of ANY legacy field as a Windows v1 asset.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platforms: BTreeMap<String, PlatformAsset>,
+}
+
+fn is_zero(size: &u64) -> bool {
+    *size == 0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlatformAsset {
     pub url: String,
     #[serde(default)]
     pub mirrors: Vec<String>,
@@ -38,59 +62,121 @@ pub struct UpdateManifest {
     pub signature: String,
 }
 
-const ARM64_PLATFORM: &str = "windows-aarch64";
-pub(crate) const MISSING_ARM64_INSTALLER: &str = "update manifest has no windows-aarch64 installer";
+/// Keep the selected key together with the asset throughout download and installation.
+/// Only a legacy Windows signature omits the platform line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUpdate {
+    pub version: String,
+    pub pub_date: String,
+    pub notes: String,
+    pub asset: PlatformAsset,
+    target: Target,
+    legacy: bool,
+}
 
-// Deserialize only the selected fields. In particular x64 must ignore even an unfamiliar
-// platforms schema, and ARM64 must never inherit any top-level installer fields.
-fn select_manifest(bytes: &[u8], arch: &str) -> Result<UpdateManifest, String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Release {
-        version: String,
-        #[serde(default)]
-        pub_date: String,
-        #[serde(default)]
-        notes: String,
-        platforms: Option<Platforms>,
-    }
-    #[derive(Deserialize)]
-    struct Platforms {
-        #[serde(rename = "windows-aarch64")]
-        arm64: Option<Installer>,
-    }
-    #[derive(Deserialize)]
-    struct Installer {
-        url: String,
-        #[serde(default)]
-        mirrors: Vec<String>,
-        sha256: String,
-        size: u64,
-        signature: String,
+/// The manifest key and the corresponding Tauri bundle suffix must follow the
+/// selected package, even when only the alternate Linux format is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Target {
+    key: &'static str,
+    arch: &'static str,
+    suffix: &'static str,
+}
+
+impl Target {
+    fn windows(arch: &str) -> Self {
+        match arch {
+            "aarch64" => Self { key: ARM64_PLATFORM, arch: "arm64", suffix: "-setup.exe" },
+            _ => Self { key: "windows-x86_64", arch: "x64", suffix: "-setup.exe" },
+        }
     }
 
+    fn linux(arch: &str, is_appimage: bool) -> Result<(Self, Self), String> {
+        let (arch, image_key, deb_key) = match arch {
+            "x86_64" => ("amd64", "linux-x86_64-appimage", "linux-x86_64-deb"),
+            "aarch64" => ("arm64", "linux-aarch64-appimage", "linux-aarch64-deb"),
+            _ => return Err(format!("unsupported Linux update architecture: {arch}")),
+        };
+        let image = Self { key: image_key, arch, suffix: ".AppImage" };
+        let deb = Self { key: deb_key, arch, suffix: ".deb" };
+        Ok(if is_appimage { (image, deb) } else { (deb, image) })
+    }
+
+    fn select(os: &str, arch: &str, is_appimage: bool, has: impl Fn(&str) -> bool) -> Result<Self, String> {
+        match os {
+            "linux" => {
+                let (preferred, alternate) = Self::linux(arch, is_appimage)?;
+                Ok(if has(preferred.key) { preferred } else { alternate })
+            }
+            "windows" => Ok(Self::windows(arch)),
+            _ => Err(format!("unsupported update platform: {os}")),
+        }
+    }
+
+    fn filename(self, version: &str) -> String {
+        let clean = version.trim();
+        let clean = clean.strip_prefix('v').unwrap_or(clean);
+        format!("ofVPN_{clean}_{}{}", self.arch, self.suffix)
+    }
+
+    fn max_bytes(self) -> u64 {
+        if self.suffix == ".AppImage" {
+            MAX_APPIMAGE_BYTES
+        } else {
+            MAX_INSTALLER_BYTES
+        }
+    }
+}
+
+// Other platforms may use different metadata. Parse only the selected installer, and
+// never let a malformed preferred entry silently fall back to another signature.
+fn select_manifest(bytes: &[u8], os: &str, arch: &str, is_appimage: bool) -> Result<ResolvedUpdate, String> {
     let invalid = |e| format!("invalid manifest JSON: {e}");
-    if arch != "aarch64" {
-        let mut manifest: UpdateManifest = serde_json::from_slice(bytes).map_err(invalid)?;
-        // Preserve v1 normalization for existing releases.
-        manifest.sha256 = manifest.sha256.trim().to_ascii_lowercase();
-        let version = manifest.version.trim();
-        manifest.version = version.strip_prefix('v').unwrap_or(version).to_string();
-        return Ok(manifest);
+    let mut raw: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+    let release = raw.as_object_mut().ok_or("expected an update manifest")?;
+    let platforms = release.remove("platforms");
+    let entries = platforms.as_ref().and_then(serde_json::Value::as_object);
+    let target = Target::select(os, arch, is_appimage, |key| entries.is_some_and(|p| p.contains_key(key)))?;
+    if target.key != "windows-x86_64" || entries.is_some_and(|p| p.contains_key(target.key)) {
+        release.retain(|k, _| matches!(k.as_str(), "version" | "notes" | "pubDate"));
+        if let Some(asset) = entries.and_then(|p| p.get(target.key)) {
+            release.insert("platforms".into(), serde_json::json!({(target.key): asset}));
+        }
+    }
+    let manifest: UpdateManifest = serde_json::from_value(raw).map_err(invalid)?;
+    manifest.resolve_target(target)
+}
+
+impl UpdateManifest {
+    fn resolve(self) -> Result<ResolvedUpdate, String> {
+        self.resolve_for(std::env::consts::OS, std::env::consts::ARCH, std::env::var_os("APPIMAGE").is_some())
     }
 
-    let release: Release = serde_json::from_slice(bytes).map_err(invalid)?;
-    let entry = release.platforms.and_then(|p| p.arm64).ok_or(MISSING_ARM64_INSTALLER)?;
-    Ok(UpdateManifest {
-        version: release.version,
-        pub_date: release.pub_date,
-        notes: release.notes,
-        url: entry.url,
-        mirrors: entry.mirrors,
-        sha256: entry.sha256,
-        size: entry.size,
-        signature: entry.signature,
-    })
+    fn resolve_for(self, os: &str, arch: &str, is_appimage: bool) -> Result<ResolvedUpdate, String> {
+        let target = Target::select(os, arch, is_appimage, |key| self.platforms.contains_key(key))?;
+        self.resolve_target(target)
+    }
+
+    fn resolve_target(mut self, target: Target) -> Result<ResolvedUpdate, String> {
+        let selected = self.platforms.remove(target.key);
+        let legacy = selected.is_none();
+        let mut asset = match selected {
+            Some(asset) => asset,
+            None if target.key == ARM64_PLATFORM => return Err(MISSING_ARM64_INSTALLER.into()),
+            None if target.key == "windows-x86_64" => PlatformAsset {
+                url: self.url,
+                mirrors: self.mirrors,
+                sha256: self.sha256,
+                size: self.size,
+                signature: self.signature,
+            },
+            None => return Err(format!("missing Linux update for {}", target.arch)),
+        };
+        if legacy {
+            asset.sha256 = asset.sha256.trim().to_ascii_lowercase();
+        }
+        Ok(ResolvedUpdate { version: self.version, pub_date: self.pub_date, notes: self.notes, asset, target, legacy })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -163,21 +249,21 @@ pub fn canonical_payload(version: &str, sha256: &str, size: u64) -> String {
     format!("ofvpn-update-v1\nversion={version}\nsha256={sha256}\nsize={size}\n")
 }
 
-fn installer_payload(manifest: &UpdateManifest, arch: &str) -> String {
-    if arch != "aarch64" {
-        return canonical_payload(&manifest.version, &manifest.sha256.trim().to_ascii_lowercase(), manifest.size);
+fn canonical_platform_payload(version: &str, platform: &str, asset: &PlatformAsset) -> String {
+    let PlatformAsset { sha256, size, url, mirrors, .. } = asset;
+    // The existing Windows ARM64 v2 format also binds the URL and ordered mirrors.
+    if platform == ARM64_PLATFORM {
+        let mut payload = format!(
+            "ofvpn-update-v2\nversion={version}\nplatform={platform}\nsha256={sha256}\nsize={size}\nurl={url}\n"
+        );
+        for mirror in mirrors {
+            payload.push_str("mirror=");
+            payload.push_str(mirror);
+            payload.push('\n');
+        }
+        return payload;
     }
-    // Match scripts/sign-update.mjs. Validation excludes line breaks in URLs.
-    let mut payload = format!(
-        "ofvpn-update-v2\nversion={}\nplatform={ARM64_PLATFORM}\nsha256={}\nsize={}\nurl={}\n",
-        manifest.version, manifest.sha256, manifest.size, manifest.url
-    );
-    for mirror in &manifest.mirrors {
-        payload.push_str("mirror=");
-        payload.push_str(mirror);
-        payload.push('\n');
-    }
-    payload
+    format!("ofvpn-update-v1\nversion={version}\nplatform={platform}\nsha256={sha256}\nsize={size}\n")
 }
 
 /// 校验更新清单与安装包下载地址是否安全合法：生产环境仅允许 `https://`，测试允许回环 `http://`。
@@ -207,43 +293,41 @@ pub fn verify_manifest_signature(
     pubkey_hex: &str,
     allow_http_loopback: bool,
 ) -> Result<(), String> {
-    verify_manifest_for_arch(manifest, pubkey_hex, allow_http_loopback, std::env::consts::ARCH)
+    manifest.clone().resolve()?.verify(pubkey_hex, allow_http_loopback)
 }
 
-fn verify_manifest_for_arch(
-    manifest: &UpdateManifest,
-    pubkey_hex: &str,
-    allow_http_loopback: bool,
-    arch: &str,
-) -> Result<(), String> {
-    if manifest.version != manifest.version.trim() || parse_semver(&manifest.version).is_none() {
-        return Err("invalid manifest version".into());
-    }
-    if manifest.size == 0 || manifest.size > MAX_INSTALLER_BYTES {
-        return Err("manifest installer size out of range".into());
-    }
-    let sha_norm = manifest.sha256.trim().to_ascii_lowercase();
-    if sha_norm.len() != 64
-        || !sha_norm.bytes().all(|b| b.is_ascii_hexdigit())
-        || (arch == "aarch64" && manifest.sha256 != sha_norm)
-    {
-        return Err("invalid manifest sha256".into());
-    }
-    validate_download_url(&manifest.url, allow_http_loopback)?;
-    for m in &manifest.mirrors {
-        validate_download_url(m, allow_http_loopback)?;
-    }
+impl ResolvedUpdate {
+    fn verify(&self, pubkey_hex: &str, allow_http_loopback: bool) -> Result<(), String> {
+        let asset = &self.asset;
+        if self.version != self.version.trim() || parse_semver(&self.version).is_none() {
+            return Err("invalid manifest version".into());
+        }
+        if asset.size == 0 || asset.size > self.target.max_bytes() {
+            return Err("manifest installer size out of range".into());
+        }
+        if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err("invalid manifest sha256".into());
+        }
+        validate_download_url(&asset.url, allow_http_loopback)?;
+        for m in &asset.mirrors {
+            validate_download_url(m, allow_http_loopback)?;
+        }
 
-    let pub_bytes = hex::decode(pubkey_hex.trim()).map_err(|_| "invalid public key hex".to_string())?;
-    let pub_arr: [u8; 32] = pub_bytes.try_into().map_err(|_| "public key must be 32 bytes".to_string())?;
-    let vk = VerifyingKey::from_bytes(&pub_arr).map_err(|_| "malformed Ed25519 public key".to_string())?;
+        let pub_bytes = hex::decode(pubkey_hex.trim()).map_err(|_| "invalid public key hex".to_string())?;
+        let pub_arr: [u8; 32] = pub_bytes.try_into().map_err(|_| "public key must be 32 bytes".to_string())?;
+        let vk = VerifyingKey::from_bytes(&pub_arr).map_err(|_| "malformed Ed25519 public key".to_string())?;
 
-    let sig_bytes = hex::decode(manifest.signature.trim()).map_err(|_| "invalid signature hex".to_string())?;
-    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "signature must be 64 bytes".to_string())?;
-    let sig = Signature::from_bytes(&sig_arr);
+        let sig_bytes = hex::decode(asset.signature.trim()).map_err(|_| "invalid signature hex".to_string())?;
+        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "signature must be 64 bytes".to_string())?;
+        let sig = Signature::from_bytes(&sig_arr);
 
-    let payload = installer_payload(manifest, arch);
-    vk.verify_strict(payload.as_bytes(), &sig).map_err(|_| "Ed25519 signature verification failed".to_string())
+        let payload = if self.legacy {
+            canonical_payload(&self.version, &asset.sha256, asset.size)
+        } else {
+            canonical_platform_payload(&self.version, self.target.key, asset)
+        };
+        vk.verify_strict(payload.as_bytes(), &sig).map_err(|_| "Ed25519 signature verification failed".to_string())
+    }
 }
 
 /// 手动跟踪有限次数的安全重定向，禁止由 `https://` 降级跳转到 `http://` 或非回环明文地址。
@@ -281,7 +365,7 @@ pub fn fetch_manifest(
     endpoints: &[String],
     pubkey_hex: &str,
     allow_http_loopback: bool,
-) -> Result<UpdateManifest, String> {
+) -> Result<ResolvedUpdate, String> {
     if endpoints.is_empty() {
         return Err("no update endpoints configured".into());
     }
@@ -304,14 +388,25 @@ pub fn fetch_manifest(
             last_err = format!("{ep}: manifest too large");
             continue;
         }
-        let manifest = match select_manifest(&buf, std::env::consts::ARCH) {
+        let mut manifest = match select_manifest(
+            &buf,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::env::var_os("APPIMAGE").is_some(),
+        ) {
             Ok(m) => m,
             Err(e) => {
                 last_err = format!("{ep}: {e}");
                 continue;
             }
         };
-        if let Err(e) = verify_manifest_signature(&manifest, pubkey_hex, allow_http_loopback) {
+        // Older Windows feeds sometimes prefixed the original signed version with "v".
+        // Platform signatures instead cover the exact version as published.
+        if manifest.legacy {
+            let version = manifest.version.trim();
+            manifest.version = version.strip_prefix('v').unwrap_or(version).to_string();
+        }
+        if let Err(e) = manifest.verify(pubkey_hex, allow_http_loopback) {
             last_err = format!("{ep}: {e}");
             continue;
         }
@@ -322,6 +417,10 @@ pub fn fetch_manifest(
 
 /// 以只读共享锁打开本地安装包（Windows 下禁止写入、重命名与删除），消除校验后到 UAC 提权执行前的 TOCTOU 窗口。
 fn open_locked_installer(path: &Path) -> Result<std::fs::File, String> {
+    #[cfg(target_os = "linux")]
+    if !std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?.is_file() {
+        return Err("installer must be a regular file".into());
+    }
     let mut o = std::fs::OpenOptions::new();
     o.read(true);
     #[cfg(windows)]
@@ -367,65 +466,75 @@ pub fn verify_file_digest(path: &Path, expected_sha256: &str, expected_size: u64
     verify_open_file_digest(&mut f, path, expected_sha256, expected_size)
 }
 
-/// Installer asset arch suffix for this build target, matching the NSIS bundle naming
-/// (`ofVPN_<version>_<arch>-setup.exe`). Unknown arches fall back to x64 so existing
-/// x64 installs keep updating exactly as before.
-pub fn installer_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        _ => "x64",
+/// Default bundle name before a manifest is available. Once resolved, always
+/// use the actual selected package's filename, including on fallback.
+pub fn installer_filename(version: &str) -> String {
+    if cfg!(target_os = "linux") {
+        let is_appimage = std::env::var_os("APPIMAGE").is_some();
+        if let Ok((preferred, _)) = Target::linux(std::env::consts::ARCH, is_appimage) {
+            return preferred.filename(version);
+        }
+        let ext = if is_appimage { "AppImage" } else { "deb" };
+        return format!("ofVPN_{version}_{}.{ext}", installer_arch());
     }
+    Target::windows(std::env::consts::ARCH).filename(version)
 }
 
-pub fn installer_filename(version: &str) -> String {
-    let clean = version.trim();
-    let clean = clean.strip_prefix('v').unwrap_or(clean);
-    format!("ofVPN_{clean}_{}-setup.exe", installer_arch())
+pub fn installer_arch() -> &'static str {
+    if cfg!(target_os = "linux") {
+        let arch = std::env::consts::ARCH;
+        return Target::linux(arch, false).map_or(arch, |(target, _)| target.arch);
+    }
+    Target::windows(std::env::consts::ARCH).arch
+}
+
+impl ResolvedUpdate {
+    pub fn installer_filename(&self) -> String {
+        self.target.filename(&self.version)
+    }
 }
 
 /// 下载并校验安装包；若本地已存在同版本且摘要完全匹配的包则直接复用。
 pub fn download_and_verify(
     agent: &ureq::Agent,
-    manifest: &UpdateManifest,
+    manifest: &ResolvedUpdate,
     updates_dir: &Path,
     pubkey_hex: &str,
     allow_http_loopback: bool,
     cancel: &AtomicBool,
     on_progress: impl Fn(u64, u64),
 ) -> Result<PathBuf, String> {
-    verify_manifest_signature(manifest, pubkey_hex, allow_http_loopback)?;
+    manifest.verify(pubkey_hex, allow_http_loopback)?;
+    let asset = &manifest.asset;
     std::fs::create_dir_all(updates_dir).map_err(|e| format!("create updates dir: {e}"))?;
 
-    let final_name = installer_filename(&manifest.version);
+    let final_name = manifest.installer_filename();
     let final_path = updates_dir.join(&final_name);
-    if final_path.exists() && verify_file_digest(&final_path, &manifest.sha256, manifest.size).is_ok() {
-        on_progress(manifest.size, manifest.size);
+    if final_path.exists() && verify_file_digest(&final_path, &asset.sha256, asset.size).is_ok() {
+        on_progress(asset.size, asset.size);
         cleanup_old_files(updates_dir, &final_name);
         return Ok(final_path);
     }
-
-    let mut urls = Vec::with_capacity(1 + manifest.mirrors.len());
-    urls.push(manifest.url.clone());
-    urls.extend(manifest.mirrors.iter().cloned());
 
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let part_path = updates_dir.join(format!("{final_name}.part.{}.{stamp}", std::process::id()));
     let mut last_err = String::from("no installer URL succeeded");
 
-    for url in urls {
+    for url in std::iter::once(&asset.url).chain(&asset.mirrors) {
         if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(&part_path);
             return Err("cancelled".into());
         }
-        let resp = match get_checked(agent, &url, allow_http_loopback) {
+        let resp = match get_checked(agent, url, allow_http_loopback) {
             Ok(r) => r,
             Err(e) => {
                 last_err = format!("request failed: {e}");
                 continue;
             }
         };
-        let mut reader = resp.into_reader().take(MAX_INSTALLER_BYTES + 1);
-        let mut file = match std::fs::File::create(&part_path) {
+        // The signature check already bounded this size for the selected package.
+        let mut reader = resp.into_reader().take(asset.size + 1);
+        let mut file = match std::fs::File::create_new(&part_path) {
             Ok(f) => f,
             Err(e) => {
                 last_err = format!("create temp file: {e}");
@@ -436,7 +545,7 @@ pub fn download_and_verify(
         let mut buf = [0u8; 64 * 1024];
         let mut written = 0u64;
         let mut stream_err: Option<String> = None;
-        on_progress(0, manifest.size);
+        on_progress(0, asset.size);
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -447,7 +556,7 @@ pub fn download_and_verify(
                 Ok(0) => break,
                 Ok(n) => {
                     written = written.saturating_add(n as u64);
-                    if written > manifest.size || written > MAX_INSTALLER_BYTES {
+                    if written > asset.size {
                         stream_err = Some("downloaded size exceeded manifest limit".into());
                         break;
                     }
@@ -456,7 +565,7 @@ pub fn download_and_verify(
                         break;
                     }
                     hasher.update(&buf[..n]);
-                    on_progress(written, manifest.size);
+                    on_progress(written, asset.size);
                 }
                 Err(e) => {
                     stream_err = Some(format!("read stream: {e}"));
@@ -473,13 +582,13 @@ pub fn download_and_verify(
             last_err = e;
             continue;
         }
-        if written != manifest.size {
+        if written != asset.size {
             let _ = std::fs::remove_file(&part_path);
-            last_err = format!("incomplete download: got {written}, expected {}", manifest.size);
+            last_err = format!("incomplete download: got {written}, expected {}", asset.size);
             continue;
         }
         let digest = hex::encode(hasher.finalize());
-        if digest != manifest.sha256.trim().to_ascii_lowercase() {
+        if digest != asset.sha256 {
             let _ = std::fs::remove_file(&part_path);
             last_err = "downloaded installer sha256 mismatch".into();
             continue;
@@ -503,20 +612,21 @@ pub fn download_and_verify(
 /// 并返回持有的只读共享锁句柄（Windows 下在启动子进程完成前保持打开以杜绝 TOCTOU 替换）。
 pub fn verify_and_lock_installer_before_exec(
     path: &Path,
-    manifest: &UpdateManifest,
+    manifest: &ResolvedUpdate,
     pubkey_hex: &str,
     allow_http_loopback: bool,
 ) -> Result<std::fs::File, String> {
-    verify_manifest_signature(manifest, pubkey_hex, allow_http_loopback)?;
+    manifest.verify(pubkey_hex, allow_http_loopback)?;
+    let asset = &manifest.asset;
     let mut f = open_locked_installer(path)?;
-    verify_open_file_digest(&mut f, path, &manifest.sha256, manifest.size)?;
+    verify_open_file_digest(&mut f, path, &asset.sha256, asset.size)?;
     Ok(f)
 }
 
 /// 在提权拉起安装程序前的最后一道防线：同时复验清单签名与本地磁盘文件的 SHA-256。
 pub fn verify_installer_before_exec(
     path: &Path,
-    manifest: &UpdateManifest,
+    manifest: &ResolvedUpdate,
     pubkey_hex: &str,
     allow_http_loopback: bool,
 ) -> Result<(), String> {
@@ -526,6 +636,8 @@ pub fn verify_installer_before_exec(
 fn cleanup_old_files(dir: &Path, keep_name: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for ent in entries.flatten() {
+        #[cfg(target_os = "linux")]
+        crate::platform::cleanup_handoff(&ent);
         let name = ent.file_name();
         if name.to_string_lossy() != keep_name && ent.file_type().is_ok_and(|t| t.is_file()) {
             let _ = std::fs::remove_file(ent.path());
@@ -537,118 +649,267 @@ fn cleanup_old_files(dir: &Path, keep_name: &str) {
 pub(crate) mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use serde_json::json;
 
-    pub(crate) fn test_sign(seed: [u8; 32], version: &str, body: &[u8], url: &str) -> (UpdateManifest, String) {
-        sign_for_arch(seed, version, body, url, std::env::consts::ARCH)
+    fn signed_asset(sk: &SigningKey, version: &str, key: Option<&str>, body: &[u8], url: &str) -> PlatformAsset {
+        let sha256 = hex::encode(Sha256::digest(body));
+        let size = body.len() as u64;
+        let mut asset = PlatformAsset { url: url.into(), mirrors: Vec::new(), sha256, size, signature: String::new() };
+        let payload = match key {
+            Some(key) => canonical_platform_payload(version, key, &asset),
+            None => canonical_payload(version, &asset.sha256, size),
+        };
+        asset.signature = hex::encode(sk.sign(payload.as_bytes()).to_bytes());
+        asset
     }
 
-    fn sign_for_arch(seed: [u8; 32], version: &str, body: &[u8], url: &str, arch: &str) -> (UpdateManifest, String) {
-        let sk = SigningKey::from_bytes(&seed);
-        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
-        let mut manifest = UpdateManifest {
+    fn legacy_manifest(sk: &SigningKey, version: &str, body: &[u8], url: &str) -> UpdateManifest {
+        let asset = signed_asset(sk, version, None, body, url);
+        UpdateManifest {
             version: version.into(),
             pub_date: "2026-12-04T08:00:00Z".into(),
             notes: "test release".into(),
-            url: url.into(),
-            mirrors: Vec::new(),
-            sha256: hex::encode(Sha256::digest(body)),
-            size: body.len() as u64,
-            signature: String::new(),
+            url: asset.url,
+            mirrors: asset.mirrors,
+            sha256: asset.sha256,
+            size: asset.size,
+            signature: asset.signature,
+            platforms: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn test_sign(seed: [u8; 32], version: &str, body: &[u8], url: &str) -> (UpdateManifest, String) {
+        let sk = SigningKey::from_bytes(&seed);
+        let manifest = if cfg!(target_os = "linux") || cfg!(all(windows, target_arch = "aarch64")) {
+            // Deliberately different legacy metadata catches accidental use of the Windows fields.
+            let mut manifest = legacy_manifest(&sk, version, b"Windows", "https://example.invalid/setup.exe");
+            let key = Target::select(
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                std::env::var_os("APPIMAGE").is_some(),
+                |_| true,
+            )
+            .unwrap()
+            .key;
+            manifest.platforms.insert(key.into(), signed_asset(&sk, version, Some(key), body, url));
+            manifest
+        } else {
+            legacy_manifest(&sk, version, body, url)
         };
-        let sig = sk.sign(installer_payload(&manifest, arch).as_bytes());
-        manifest.signature = hex::encode(sig.to_bytes());
-        (manifest, pub_hex)
+        (manifest, hex::encode(sk.verifying_key().to_bytes()))
     }
 
-    fn multi_arch_json(x64: &UpdateManifest, arm: &UpdateManifest) -> serde_json::Value {
-        let mut release = serde_json::to_value(x64).unwrap();
-        release["platforms"] = json!({ "windows-aarch64": {
-            "url": arm.url, "mirrors": arm.mirrors, "sha256": arm.sha256,
-            "size": arm.size, "signature": arm.signature,
-        }});
-        release
-    }
-
-    // Exercise the same release format on either host. The server only serves the native URL.
-    pub(crate) fn test_release(seed: [u8; 32], version: &str, body: &[u8], base: &str) -> (Vec<u8>, String) {
-        let url = |arch| format!("{base}/ofVPN_{version}_{arch}-setup.exe");
-        let other = b"other installer".as_slice();
-        let (x64_body, arm_body) = if installer_arch() == "arm64" { (other, body) } else { (body, other) };
-        let (x64, key) = sign_for_arch(seed, version, x64_body, &url("x64"), "x86_64");
-        let (arm, _) = sign_for_arch(seed, version, arm_body, &url("arm64"), "aarch64");
-        (serde_json::to_vec(&multi_arch_json(&x64, &arm)).unwrap(), key)
+    pub(crate) fn test_installer(dir: &Path, seed: u8, payload: &[u8]) -> (ResolvedUpdate, PathBuf, String) {
+        let (manifest, public_key) = test_sign([seed; 32], "9.9.9", payload, "https://example.com/update");
+        let update = manifest.resolve().unwrap();
+        let path = dir.join(update.installer_filename());
+        std::fs::write(&path, payload).unwrap();
+        (update, path, public_key)
     }
 
     #[test]
-    fn legacy_manifest_works_only_for_x64_and_ignores_unknown_platforms() {
-        let (legacy, key) = sign_for_arch([1; 32], "1.2.3", b"x64", "https://example.invalid/x64", "x86_64");
-        let mut release = serde_json::to_value(&legacy).unwrap();
-        for platforms in [None, Some(json!({})), Some(json!({"windows-other": {}})), Some(json!(null))] {
-            if let Some(value) = platforms {
-                release["platforms"] = value;
+    fn node_signatures_cover_windows_v1_and_both_linux_formats() {
+        // Produced with scripts/sign-update.mjs genkey, sign and --merge. No private key is needed.
+        let public = "f95e3a4de7bbb9ed4f055da9d2f865712e9f76a9e335c51fdb7b3198feef4917";
+        let mut manifest: UpdateManifest = serde_json::from_str(r#"{
+            "version":"2.3.4",
+            "url":"https://example.org/setup.exe",
+            "sha256":"14dd0bd5ed39e903f65b5b13537cf16928e6c69a0394002976b41be3c855ff67",
+            "size":22,
+            "signature":"f3ed7eee0321b404b036f5a9c0e322a37184fa37bd8b96716a5000962f7892542730225fd0c0ab0a23ff898b440539fb10f3c78d2bf45b5b41fda87ab90d4a07",
+            "platforms":{
+                "linux-x86_64-deb":{
+                    "url":"https://example.org/update.deb",
+                    "sha256":"4514519a35331bf1a3c9546e5596598ba57aaa2cec612b0513dbc1c040748f5e",
+                    "size":21,
+                    "signature":"ca48450e9f7ad8900b307673591f892dec054911bdc708154f90d4606e856d70cb7d409ff2f6064685bfed410ccab8781c7db4022eceff88b4673541a212570d"
+                },
+                "linux-x86_64-appimage":{
+                    "url":"https://example.org/update.AppImage",
+                    "sha256":"ea19e954ab4e38746c37918ac0e58a212fc0ff8c037dfda1be7d8b5e3d29822e",
+                    "size":23,
+                    "signature":"ef649355b388cbeaa3f1b3de3c0456aeba3fc28e2c2aacab0c9f7acbd8a00bb25d9b5c99743578ec8f67851e225301893f056190a4253ef6de0d3af0ebf6f106"
+                }
             }
-            let bytes = serde_json::to_vec(&release).unwrap();
-            let x64 = select_manifest(&bytes, "x86_64").unwrap();
-            assert_eq!(x64, legacy);
-            verify_manifest_for_arch(&x64, &key, false, "x86_64").unwrap();
-            assert!(select_manifest(&bytes, "aarch64").unwrap_err().contains("windows-aarch64"));
+        }"#).unwrap();
+        let windows = manifest.clone().resolve_for("windows", "x86_64", false).unwrap();
+        windows.verify(public, false).unwrap();
+        assert_eq!(windows.asset.size, 22);
+        assert_eq!(windows.installer_filename(), "ofVPN_2.3.4_x64-setup.exe");
+
+        for (is_appimage, size, ext) in [(true, 23, "AppImage"), (false, 21, "deb")] {
+            let update = manifest.clone().resolve_for("linux", "x86_64", is_appimage).unwrap();
+            update.verify(public, false).unwrap();
+            assert_eq!(update.asset.size, size);
+            assert_eq!(update.asset.url, format!("https://example.org/update.{ext}"));
+            assert_eq!(update.installer_filename(), format!("ofVPN_2.3.4_amd64.{ext}"));
         }
-        // A malformed ARM release must not break x64 or be filled in from the x64 fields.
-        release["platforms"] = json!({"windows-aarch64": {"size": "bad"}});
-        let bytes = serde_json::to_vec(&release).unwrap();
-        assert_eq!(select_manifest(&bytes, "x86_64").unwrap(), legacy);
-        assert!(select_manifest(&bytes, "aarch64").is_err());
+        // A missing preferred package falls back to the actual format and its signed key.
+        manifest.platforms.remove("linux-x86_64-deb");
+        let fallback = manifest.resolve_for("linux", "x86_64", false).unwrap();
+        fallback.verify(public, false).unwrap();
+        assert_eq!(fallback.installer_filename(), "ofVPN_2.3.4_amd64.AppImage");
     }
 
     #[test]
-    fn selected_installer_is_independent_and_signatures_cannot_cross_platforms() {
-        let (x64, key) = sign_for_arch([2; 32], "1.2.3", b"x64", "https://example.invalid/x64", "x86_64");
-        let (arm, _) = sign_for_arch([2; 32], "1.2.3", b"arm64", "https://example.invalid/arm64", "aarch64");
-        let bytes = serde_json::to_vec(&multi_arch_json(&x64, &arm)).unwrap();
-        for (arch, expected) in [("x86_64", &x64), ("aarch64", &arm)] {
-            let selected = select_manifest(&bytes, arch).unwrap();
-            assert_eq!(&selected, expected);
-            verify_manifest_for_arch(&selected, &key, false, arch).unwrap();
+    fn platform_only_manifest_round_trips_without_legacy_windows_fields() {
+        let sk = SigningKey::from_bytes(&[27; 32]);
+        let key = "linux-x86_64-deb";
+        let asset = signed_asset(&sk, "1.2.3", Some(key), b"deb", "https://example.org/update.deb");
+        let raw = serde_json::json!({ "version": "1.2.3", "platforms": { (key): asset } });
+        let parsed: UpdateManifest = serde_json::from_value(raw.clone()).unwrap();
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized, raw);
+        let round_trip: UpdateManifest = serde_json::from_value(serialized).unwrap();
+        let selected = round_trip.resolve_for("linux", "x86_64", false).unwrap();
+        selected.verify(&hex::encode(sk.verifying_key().to_bytes()), false).unwrap();
+    }
+
+    #[test]
+    fn linux_accepts_platform_only_arm64_and_never_uses_windows_or_another_arch() {
+        let sk = SigningKey::from_bytes(&[41; 32]);
+        let public = hex::encode(sk.verifying_key().to_bytes());
+        let legacy = legacy_manifest(&sk, "1.2.3", b"win", "https://example.org/setup.exe");
+        let raw = serde_json::to_value(&legacy).unwrap();
+        assert!(raw.get("platforms").is_none());
+        let mut parsed: UpdateManifest = serde_json::from_value(raw).unwrap();
+        parsed.clone().resolve_for("windows", "x86_64", false).unwrap().verify(&public, false).unwrap();
+        assert!(parsed.clone().resolve_for("linux", "x86_64", false).is_err());
+        let windows = "windows-x86_64";
+        parsed.platforms.insert(windows.into(), signed_asset(&sk, "1.2.3", Some(windows), b"win", &legacy.url));
+        assert!(parsed.resolve_for("linux", "x86_64", true).is_err());
+
+        let deb = "linux-aarch64-deb";
+        let image = "linux-aarch64-appimage";
+        let asset = signed_asset(&sk, "1.2.3", Some(deb), b"deb", "https://example.org/update.deb");
+        let mut linux: UpdateManifest = serde_json::from_value(serde_json::json!({
+            "version": "1.2.3", "platforms": { (deb): asset }
+        }))
+        .unwrap();
+        for arch in ["x86_64", "unsupported"] {
+            assert!(linux.clone().resolve_for("linux", arch, true).is_err());
         }
-        // Replay the entire signed entry, including the digest and length, on the other platform.
-        let swapped = serde_json::to_vec(&multi_arch_json(&arm, &x64)).unwrap();
-        for arch in ["x86_64", "aarch64"] {
-            let selected = select_manifest(&swapped, arch).unwrap();
-            assert!(verify_manifest_for_arch(&selected, &key, false, arch).unwrap_err().contains("signature"));
+        let fallback = linux.clone().resolve_for("linux", "aarch64", true).unwrap();
+        fallback.verify(&public, false).unwrap();
+        assert_eq!(fallback.installer_filename(), "ofVPN_1.2.3_arm64.deb");
+        linux
+            .platforms
+            .insert(image.into(), signed_asset(&sk, "1.2.3", Some(image), b"app", "https://example.org/app"));
+        let selected = linux.resolve_for("linux", "aarch64", true).unwrap();
+        selected.verify(&public, false).unwrap();
+        assert_eq!(selected.installer_filename(), "ofVPN_1.2.3_arm64.AppImage");
+    }
+
+    #[test]
+    fn platform_key_and_contents_are_signed_and_invalid_entries_never_downgrade() {
+        let sk = SigningKey::from_bytes(&[81; 32]);
+        let public = hex::encode(sk.verifying_key().to_bytes());
+        let url = "https://example.org/update";
+        let mut manifest = legacy_manifest(&sk, "1.2.3", b"legacy", url);
+        for key in ["windows-x86_64", "windows-aarch64", "linux-x86_64-deb", "linux-x86_64-appimage"] {
+            manifest.platforms.insert(key.into(), signed_asset(&sk, "1.2.3", Some(key), key.as_bytes(), url));
+        }
+        for (os, arch, key, filename) in [
+            ("windows", "x86_64", "windows-x86_64", "ofVPN_1.2.3_x64-setup.exe"),
+            ("windows", "aarch64", "windows-aarch64", "ofVPN_1.2.3_arm64-setup.exe"),
+            ("linux", "x86_64", "linux-x86_64-deb", "ofVPN_1.2.3_amd64.deb"),
+        ] {
+            let selected = manifest.clone().resolve_for(os, arch, false).unwrap();
+            selected.verify(&public, false).unwrap();
+            assert_eq!(selected.asset.size, key.len() as u64);
+            assert_eq!(selected.installer_filename(), filename);
+            let mut swapped = manifest.clone();
+            swapped.platforms.insert(key.into(), manifest.platforms["linux-x86_64-appimage"].clone());
+            assert!(swapped.resolve_for(os, arch, false).unwrap().verify(&public, false).is_err());
+            let mut unsigned = manifest.clone();
+            unsigned.platforms.insert(key.into(), signed_asset(&sk, "1.2.3", None, b"legacy", url));
+            assert!(unsigned.resolve_for(os, arch, false).unwrap().verify(&public, false).is_err());
+        }
+
+        let update = manifest.resolve_for("linux", "x86_64", true).unwrap();
+        for change in [
+            |u: &mut ResolvedUpdate| u.version = "1.2.4".into(),
+            |u: &mut ResolvedUpdate| u.asset.size += 1,
+            |u: &mut ResolvedUpdate| u.asset.sha256 = "0".repeat(64),
+            |u: &mut ResolvedUpdate| u.asset.signature = "0".repeat(128),
+            |u: &mut ResolvedUpdate| u.asset.url = "http://example.org/installer".into(),
+            |u: &mut ResolvedUpdate| u.asset.mirrors.push("file:///tmp/installer".into()),
+        ] {
+            let mut bad = update.clone();
+            change(&mut bad);
+            assert!(bad.verify(&public, false).is_err());
         }
     }
 
     #[test]
-    fn arm64_binds_all_installer_fields_and_validates_urls_and_limits() {
-        let (mut arm, key) = sign_for_arch([3; 32], "1.2.3", b"arm64", "https://example.invalid/arm64", "aarch64");
+    fn only_signed_appimages_can_exceed_the_standard_installer_limit() {
+        let sk = SigningKey::from_bytes(&[90; 32]);
+        let public = hex::encode(sk.verifying_key().to_bytes());
+        let url = "https://example.org/update";
+        let mut manifest = legacy_manifest(&sk, "1.2.3", b"win", url);
+        for key in ["windows-x86_64", "linux-x86_64-deb", "linux-x86_64-appimage"] {
+            let mut asset = signed_asset(&sk, "1.2.3", Some(key), b"data", url);
+            asset.size = MAX_INSTALLER_BYTES + 1;
+            let payload = canonical_platform_payload("1.2.3", key, &asset);
+            asset.signature = hex::encode(sk.sign(payload.as_bytes()).to_bytes());
+            manifest.platforms.insert(key.into(), asset);
+        }
+        for os in ["windows", "linux"] {
+            let update = manifest.clone().resolve_for(os, "x86_64", false).unwrap();
+            assert!(update.verify(&public, false).unwrap_err().contains("size"));
+        }
+        let mut update = manifest.resolve_for("linux", "x86_64", true).unwrap();
+        update.verify(&public, false).unwrap();
+        update.asset.size = MAX_APPIMAGE_BYTES + 1;
+        assert!(update.verify(&public, false).unwrap_err().contains("size"));
+    }
+
+    #[test]
+    fn windows_selects_independent_assets_and_preserves_arm64_v2() {
+        let sk = SigningKey::from_bytes(&rand::random());
+        let public = hex::encode(sk.verifying_key().to_bytes());
+        let legacy = legacy_manifest(&sk, "1.2.3", b"x64", "https://example.invalid/x64");
+        let mut release = serde_json::to_value(&legacy).unwrap();
+        let select = |release: &serde_json::Value, arch| {
+            select_manifest(&serde_json::to_vec(release).unwrap(), "windows", arch, false)
+        };
+        for platforms in [serde_json::Value::Null, serde_json::json!({}), serde_json::json!({"windows-other": {}})] {
+            release["platforms"] = platforms;
+            select(&release, "x86_64").unwrap().verify(&public, false).unwrap();
+            assert_eq!(select(&release, "aarch64").unwrap_err(), MISSING_ARM64_INSTALLER);
+        }
+        release["platforms"][ARM64_PLATFORM] = serde_json::json!({"size":"bad"});
+        select(&release, "x86_64").unwrap().verify(&public, false).unwrap();
+        assert!(select(&release, "aarch64").is_err());
+
+        let mut arm = signed_asset(&sk, "1.2.3", Some(ARM64_PLATFORM), b"arm64", "https://example.invalid/arm64");
         arm.mirrors = vec!["https://example.invalid/a".into(), "https://example.invalid/b".into()];
         let payload = format!(
             "ofvpn-update-v2\nversion=1.2.3\nplatform=windows-aarch64\nsha256={}\nsize=5\nurl=https://example.invalid/arm64\nmirror=https://example.invalid/a\nmirror=https://example.invalid/b\n",
             arm.sha256
         );
-        arm.signature = hex::encode(SigningKey::from_bytes(&[3; 32]).sign(payload.as_bytes()).to_bytes());
-        let verify = |m: &UpdateManifest| verify_manifest_for_arch(m, &key, false, "aarch64");
-        verify(&arm).unwrap();
-        for tamper in [
-            |m: &mut UpdateManifest| m.version = "1.2.4".into(),
-            |m: &mut UpdateManifest| m.size += 1,
-            |m: &mut UpdateManifest| m.sha256 = "ab".repeat(32),
-            |m: &mut UpdateManifest| m.signature = "ab".repeat(64),
-            |m: &mut UpdateManifest| m.url.push_str("/other"),
-            |m: &mut UpdateManifest| m.mirrors.reverse(),
+        arm.signature = hex::encode(sk.sign(payload.as_bytes()).to_bytes());
+        release["platforms"][ARM64_PLATFORM] = serde_json::to_value(&arm).unwrap();
+        select(&release, "x86_64").unwrap().verify(&public, false).unwrap();
+        release["size"] = serde_json::json!("unrelated");
+        let update = select(&release, "aarch64").unwrap();
+        update.verify(&public, false).unwrap();
+        assert_eq!(update.asset, arm);
+        for change in [
+            |a: &mut PlatformAsset| a.url.push_str("/other"),
+            |a: &mut PlatformAsset| a.mirrors.reverse(),
+            |a: &mut PlatformAsset| a.size += 1,
+            |a: &mut PlatformAsset| a.sha256.make_ascii_uppercase(),
         ] {
-            let mut changed = arm.clone();
-            tamper(&mut changed);
-            assert!(verify(&changed).unwrap_err().contains("signature"));
+            let mut bad = update.clone();
+            change(&mut bad.asset);
+            assert!(bad.verify(&public, false).is_err());
         }
-        for size in [0, MAX_INSTALLER_BYTES + 1] {
-            assert!(verify(&UpdateManifest { size, ..arm.clone() }).unwrap_err().contains("size"));
+        let mut swapped = serde_json::to_value(arm).unwrap();
+        swapped["version"] = serde_json::json!("1.2.3");
+        swapped["platforms"] = serde_json::json!({(ARM64_PLATFORM): legacy});
+        for arch in ["x86_64", "aarch64"] {
+            assert!(select(&swapped, arch).unwrap().verify(&public, false).is_err());
         }
-        let insecure = "http://example.invalid/arm64".to_string();
-        assert!(verify(&UpdateManifest { url: insecure.clone(), ..arm.clone() }).unwrap_err().contains("http"));
-        assert!(verify(&UpdateManifest { mirrors: vec![insecure], ..arm.clone() }).unwrap_err().contains("http"));
-        assert!(verify(&UpdateManifest { sha256: "bad".into(), ..arm }).unwrap_err().contains("sha256"));
     }
 
     #[test]
@@ -668,7 +929,7 @@ pub(crate) mod tests {
     fn url_control_chars_padded_version_and_non_200_responses_are_rejected() {
         use std::io::{Read as _, Write as _};
         assert!(validate_download_url("https://example.com/a\r\nb", false).is_err());
-        assert_eq!(installer_filename(" v1.2.3 "), format!("ofVPN_1.2.3_{}-setup.exe", installer_arch()));
+        assert_eq!(installer_filename(" v1.2.3 "), installer_filename("1.2.3"));
 
         let body = b"installer";
         let (mut manifest, pub_hex) = test_sign([3u8; 32], "0.6.1", body, "https://example.com/setup.exe");
@@ -693,40 +954,45 @@ pub(crate) mod tests {
     #[test]
     fn signature_verification_rejects_tampered_fields_and_http() {
         let body = b"fake-nsis-installer-payload";
-        let (manifest, pub_hex) = test_sign(
-            [7u8; 32],
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pub_hex = hex::encode(sk.verifying_key().to_bytes());
+        let manifest = legacy_manifest(
+            &sk,
             "0.4.4",
             body,
             "https://github.com/ofwangzi/of-vpn/releases/download/v0.4.4/setup.exe",
         );
-        assert!(verify_manifest_signature(&manifest, &pub_hex, false).is_ok());
+        let verify_legacy = |manifest: &UpdateManifest, public_key: &str, allow_http| {
+            manifest.clone().resolve_for("windows", "x86_64", false)?.verify(public_key, allow_http)
+        };
+        assert!(verify_legacy(&manifest, &pub_hex, false).is_ok());
 
         let mut bad_ver = manifest.clone();
         bad_ver.version = "0.4.5".into();
-        assert!(verify_manifest_signature(&bad_ver, &pub_hex, false).is_err());
+        assert!(verify_legacy(&bad_ver, &pub_hex, false).is_err());
 
         let mut bad_sha = manifest.clone();
         bad_sha.sha256 = "0".repeat(64);
-        assert!(verify_manifest_signature(&bad_sha, &pub_hex, false).is_err());
+        assert!(verify_legacy(&bad_sha, &pub_hex, false).is_err());
 
         let mut bad_size = manifest.clone();
         bad_size.size += 1;
-        assert!(verify_manifest_signature(&bad_size, &pub_hex, false).is_err());
+        assert!(verify_legacy(&bad_size, &pub_hex, false).is_err());
 
         let mut bad_sig = manifest.clone();
         let mut bytes = hex::decode(&manifest.signature).unwrap();
         bytes[0] ^= 1;
         bad_sig.signature = hex::encode(&bytes);
-        assert!(verify_manifest_signature(&bad_sig, &pub_hex, false).is_err());
+        assert!(verify_legacy(&bad_sig, &pub_hex, false).is_err());
         bad_sig.signature = hex::encode(&bytes[1..]);
-        assert!(verify_manifest_signature(&bad_sig, &pub_hex, false).is_err());
+        assert!(verify_legacy(&bad_sig, &pub_hex, false).is_err());
 
         let mut bad_url = manifest.clone();
         bad_url.url = "http://evil.example/setup.exe".into();
-        assert!(verify_manifest_signature(&bad_url, &pub_hex, false).is_err());
+        assert!(verify_legacy(&bad_url, &pub_hex, false).is_err());
 
         let wrong_pub = hex::encode(SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes());
-        assert!(verify_manifest_signature(&manifest, &wrong_pub, false).is_err());
+        assert!(verify_legacy(&manifest, &wrong_pub, false).is_err());
     }
 
     #[test]
@@ -735,9 +1001,15 @@ pub(crate) mod tests {
         let payload = b"ofVPN installer binary bytes v0.4.4".to_vec();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let filename = installer_filename("0.4.4");
-        let (manifest_json, pub_hex) = test_release([42u8; 32], "0.4.4", &payload, &format!("http://{addr}"));
-        let expected_url = format!("http://{addr}/{filename}");
+        let installer_url = format!("http://{addr}/installer");
+        let (mut manifest, pub_hex) = test_sign([42u8; 32], "0.4.4", &payload, &installer_url);
+        if cfg!(target_os = "linux") {
+            // The primary URL fails. Only the selected platform's mirror serves the installer.
+            let asset = manifest.platforms.values_mut().next().unwrap();
+            asset.mirrors.push(installer_url);
+            asset.url = format!("http://{addr}/missing-installer");
+        }
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
 
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits2 = hits.clone();
@@ -761,7 +1033,7 @@ pub(crate) mod tests {
                         manifest_json.len()
                     );
                     let _ = s.write_all(&manifest_json);
-                } else if first_line.starts_with(&format!("GET /{filename} ")) {
+                } else if first_line.starts_with("GET /installer ") {
                     hits2.fetch_add(1, Ordering::Relaxed);
                     let _ = write!(
                         s,
@@ -778,19 +1050,27 @@ pub(crate) mod tests {
         let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).redirects(0).build();
         let endpoints = vec![format!("http://{addr}/missing.json"), format!("http://{addr}/latest.json")];
         let fetched = fetch_manifest(&agent, &endpoints, &pub_hex, true).expect("fallback endpoint should succeed");
-        assert_eq!(fetched.url, expected_url);
+        assert_eq!(fetched, manifest.resolve().unwrap());
 
         let dir = std::env::temp_dir().join(format!("ofvpn-upd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cancel = AtomicBool::new(false);
         let path = download_and_verify(&agent, &fetched, &dir, &pub_hex, true, &cancel, |_, _| {}).unwrap();
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(path, dir.join(installer_filename("0.4.4")));
         assert!(verify_installer_before_exec(&path, &fetched, &pub_hex, true).is_ok());
 
         // 同版本且哈希一致的文件直接复用，不再重复请求下载
         let path2 = download_and_verify(&agent, &fetched, &dir, &pub_hex, true, &cancel, |_, _| {}).unwrap();
         assert_eq!(path, path2);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        #[cfg(target_os = "linux")]
+        {
+            let link = dir.join("linked.deb");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(verify_installer_before_exec(&link, &fetched, &pub_hex, true).is_err());
+        }
 
         // 本地安装包被篡改后，执行前二次校验必须拒绝
         std::fs::write(&path, b"corrupted installer bytes!!").unwrap();
@@ -815,10 +1095,11 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("ofvpn-upd-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(installer_filename("0.5.1"));
+        let path = dir.join("ofVPN_0.5.1_x64-setup.exe");
         std::fs::write(&path, body).unwrap();
 
-        let locked = verify_and_lock_installer_before_exec(&path, &manifest, &pub_hex, false).unwrap();
+        let locked =
+            verify_and_lock_installer_before_exec(&path, &manifest.resolve().unwrap(), &pub_hex, false).unwrap();
         // 持有锁定句柄期间，其他写入或替换尝试必须被 Windows 共享锁拒绝
         assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
         drop(locked);
@@ -829,10 +1110,14 @@ pub(crate) mod tests {
     #[test]
     fn installer_filename_carries_target_arch() {
         let name = installer_filename("9.9.9");
-        assert_eq!(name, format!("ofVPN_9.9.9_{}-setup.exe", installer_arch()));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(target_os = "linux")]
+        {
+            let suffix = if std::env::var_os("APPIMAGE").is_some() { "AppImage" } else { "deb" };
+            assert_eq!(name, format!("ofVPN_9.9.9_{}.{suffix}", installer_arch()));
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
         assert_eq!(name, "ofVPN_9.9.9_x64-setup.exe");
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(windows, target_arch = "aarch64"))]
         assert_eq!(name, "ofVPN_9.9.9_arm64-setup.exe");
     }
 

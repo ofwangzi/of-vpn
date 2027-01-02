@@ -62,6 +62,83 @@ test('signing validates HTTPS URLs and rejects unsafe or incorrectly typed manif
   assert.throws(() => validateManifest({ version: '1.2.3', size: 1, sha256: 'demo', signature: 'demo-sig' }), /SHA-256/);
 });
 
+test('signing preserves legacy Windows fields and verifies all merged platform signatures', t => {
+  const root = fixture(t);
+  const script = join(scripts, 'sign-update.mjs');
+  const cli = (args, status = 0, env) => run(root, process.execPath, [script, ...args], status, env);
+  const { publicKeyHex, privateKeyHex } = JSON.parse(cli(['genkey']).stdout);
+  const env = { OFVPN_UPDATE_SIGNING_KEY: privateKeyHex };
+  const manifest = join(root, 'latest.json');
+  const sign = (name, options, status = 0, key = env) => {
+    const installer = put(root, name, 'test installer ' + name);
+    return cli(['sign', '--installer', installer, '--url', 'https://example.org/' + name,
+      '--out', manifest, ...options], status, key);
+  };
+  const verify = (options = [], status = 0) =>
+    cli(['verify', '--manifest', manifest, '--pubkey', publicKeyHex, ...options], status);
+  sign('setup.exe', ['--version', '1.2.3']);
+  verify();
+  const legacy = JSON.parse(read(manifest));
+  assert.equal(legacy.platforms, undefined);
+  const merge = ['--merge', manifest];
+  const keys = [
+    'linux-x86_64-appimage', 'linux-x86_64-deb', 'linux-aarch64-appimage', 'linux-aarch64-deb',
+    'windows-x86_64', 'windows-aarch64',
+  ];
+  for (const key of keys) {
+    sign(key, ['--platform', key, ...merge]);
+    verify(['--platform', key]);
+  }
+  const { platforms, ...retained } = JSON.parse(read(manifest));
+  assert.deepEqual(retained, legacy);
+  assert.deepEqual(Object.keys(platforms), keys);
+  verify();
+
+  const original = read(manifest);
+  sign('invalid', ['--platform', 'linux-x64', ...merge], 1);
+  sign('mismatch', ['--version', '1.2.4', '--platform', keys[1], ...merge], 1);
+  const otherKey = JSON.parse(cli(['genkey']).stdout).privateKeyHex;
+  sign('wrong-key', ['--platform', keys[2], ...merge], 1, { OFVPN_UPDATE_SIGNING_KEY: otherKey });
+  assert.equal(read(manifest), original);
+
+  const tampered = JSON.parse(original);
+  tampered.platforms[keys[0]] = platforms[keys[1]];
+  writeFileSync(manifest, JSON.stringify(tampered));
+  verify([], 1);
+  verify(['--platform', keys[3]], 1);
+  sign('bad-merge', ['--platform', keys[2], ...merge], 1);
+  assert.deepEqual(JSON.parse(read(manifest)), tampered);
+
+  // A standalone Linux release must never masquerade as a legacy Windows installer.
+  sign('linux.deb', ['--version', '1.2.3', '--platform', keys[1]]);
+  verify();
+  verify(['--platform', keys[0]], 1);
+  const linux = JSON.parse(read(manifest));
+  assert.equal(linux.url, undefined);
+  const minimal = { version: linux.version, platforms: linux.platforms };
+  validateManifest(minimal);
+  validateManifest({ ...minimal, notes: '', pubDate: '' });
+  for (const key of ['notes', 'pubDate']) {
+    for (const value of [null, 123, false, [], {}]) {
+      assert.throws(() => validateManifest({ ...linux, [key]: value }), new RegExp(key));
+    }
+    const malformed = JSON.stringify({ ...linux, [key]: 42 });
+    writeFileSync(manifest, malformed);
+    assert.match(verify([], 1).stderr, new RegExp(key));
+    assert.match(sign('bad-metadata', ['--platform', keys[0], ...merge], 1).stderr, new RegExp(key));
+    assert.equal(read(manifest), malformed);
+  }
+  writeFileSync(manifest, JSON.stringify(minimal));
+  verify();
+  linux.platforms[keys[1]].mirrors = ['http://insecure.example/'];
+  assert.throws(() => validateManifest(linux), /mirror/);
+  sign('x64.exe', ['--platform', 'windows-x86_64', ...merge]);
+  const both = JSON.parse(read(manifest));
+  assert.equal(both.sha256, both.platforms['windows-x86_64'].sha256);
+  assert.notEqual(both.signature, both.platforms['windows-x86_64'].signature);
+  verify();
+});
+
 test('signing retains the x64 v1 manifest and independently binds every ARM64 field to v2', t => {
   const root = fixture(t);
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');

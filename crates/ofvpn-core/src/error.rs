@@ -14,6 +14,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("secret store error: {0}")]
     Secret(String),
+    #[error("Linux Secret Service unavailable or locked")]
+    KeyringUnavailable,
     #[error("invalid input: {0}")]
     Invalid(String),
 }

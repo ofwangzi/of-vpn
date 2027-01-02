@@ -1,0 +1,52 @@
+{
+  "bundle": {
+    "targets": [
+      "deb",
+      "appimage"
+    ],
+    "category": "Utility",
+    "shortDescription": "Desktop VPN client powered by sing-box",
+    "longDescription": "Manage VPN profiles, subscriptions and routing rules from the desktop or system tray.",
+    "resources": {
+      "bundle-resources/sing-box.exe": null,
+      "bundle-resources/ofvpn-service.exe": null,
+      "bundle-resources/sing-box": "sing-box",
+      "bundle-resources/ofvpn-service": "ofvpn-service",
+      "bundle-resources/rules/geosite-cn.srs": "rules/geosite-cn.srs",
+      "bundle-resources/rules/geoip-cn.srs": "rules/geoip-cn.srs",
+      "bundle-resources/rules/geosite-category-ads-all.srs": "rules/geosite-category-ads-all.srs",
+      "bundle-resources/rules/geosite-netflix.srs": "rules/geosite-netflix.srs",
+      "bundle-resources/rules/geosite-youtube.srs": "rules/geosite-youtube.srs",
+      "bundle-resources/rules/geosite-disney.srs": "rules/geosite-disney.srs",
+      "bundle-resources/rules/geosite-openai.srs": "rules/geosite-openai.srs",
+      "bundle-resources/rules/geosite-anthropic.srs": "rules/geosite-anthropic.srs",
+      "bundle-resources/rules/geosite-google-gemini.srs": "rules/geosite-google-gemini.srs",
+      "bundle-resources/rules/geosite-telegram.srs": "rules/geosite-telegram.srs",
+      "bundle-resources/rules/geosite-apple.srs": "rules/geosite-apple.srs",
+      "bundle-resources/rules/geosite-microsoft.srs": "rules/geosite-microsoft.srs",
+      "bundle-resources/rules/geosite-category-games.srs": "rules/geosite-category-games.srs",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../licenses/GPL-3.0-sing-box.txt": "licenses/GPL-3.0-sing-box.txt",
+      "../licenses/GPL-3.0.txt": "licenses/GPL-3.0.txt",
+      "../licenses/OFL-1.1.txt": "licenses/OFL-1.1.txt",
+      "../licenses/REACT-BITS-LICENSE.md": "licenses/REACT-BITS-LICENSE.md"
+    },
+    "linux": {
+      "deb": {
+        "section": "net",
+        "depends": [
+          "xdg-utils",
+          "libsecret-1-0 (>= 0.19.0)"
+        ],
+        "recommends": [
+          "gnome-keyring | keepassxc",
+          "wl-clipboard",
+          "xclip | xsel"
+        ]
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

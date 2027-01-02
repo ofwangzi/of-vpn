@@ -44,6 +44,7 @@ export const ERROR_CODE_EN: Record<string, string> = {
   UPLOAD_KEY_MISSING: 'No upload key saved yet. Save it under Advanced settings first.',
   UPLOAD_FAILED: 'Upload failed.',
   UPLOAD_KEY_FORMAT: 'Invalid upload key format. Copy the complete key provided by your server.',
+  LINUX_KEYRING: 'Cannot access the Linux keyring. Install libsecret, start and unlock your desktop keyring, then try again.',
   SECRET_STORE: 'Could not securely save credentials locally. Retry or restart Windows.',
   SETTINGS_CORRUPT: 'Settings file is corrupted. Use "Reset Defaults" in Settings.',
   SETTINGS_NOT_APPLIED: 'The changes could not be applied.',
@@ -189,6 +190,7 @@ const EXACT_EN: Record<string, string> = {
   '更新安装包下载失败，请检查网络后重试': ERROR_CODE_EN.UPDATE_DOWNLOAD_FAILED,
   '安装包尚未准备就绪，请先检查并下载更新': ERROR_CODE_EN.UPDATE_NOT_READY,
   '安装更新前无法自动断开当前连接，请先手动断开再重试': ERROR_CODE_EN.UPDATE_DISCONNECT_FAILED,
+  '无法访问 Linux 密钥环。请安装 libsecret，启动并解锁系统密钥环后重试': ERROR_CODE_EN.LINUX_KEYRING,
   '没能启动安装程序，请前往发布页手动下载安装': ERROR_CODE_EN.UPDATE_INSTALL_FAILED,
 
   // 连接状态、网络与系统通知 Toast

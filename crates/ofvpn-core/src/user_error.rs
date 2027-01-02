@@ -125,6 +125,9 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "UPLOAD_FAILED", msg: "上传没成功" },
     ErrorSpec { code: "UPLOAD_KEY_FORMAT", msg: "上传密钥格式不对，请完整复制管理员给你的密钥" },
     ErrorSpec {
+        code: "LINUX_KEYRING", msg: "无法访问 Linux 密钥环。请安装 libsecret，启动并解锁系统密钥环后重试"
+    },
+    ErrorSpec {
         code: "SECRET_STORE", msg: "没能把信息安全保存到本机，请重试；还不行请重启电脑"
     },
     ErrorSpec { code: "SETTINGS_CORRUPT", msg: "设置文件损坏了，请在设置里『恢复默认设置』" },
@@ -361,6 +364,9 @@ fn pick_code(l: &str, kind: Kind) -> &'static str {
     }
     if l.contains("clipboard busy") || l.contains("globalalloc") || l.contains("clipboard not available") {
         return "CLIPBOARD_FAILED";
+    }
+    if l.contains("linux secret service unavailable") {
+        return "LINUX_KEYRING";
     }
     if l.contains("secret store error")
         || l.contains("credread")

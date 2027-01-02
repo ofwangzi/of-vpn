@@ -72,6 +72,14 @@ fn logged(u: UserError) -> UserError {
     log::warn!("{}: {}", u.code, u.detail);
     u
 }
+// Keep provider diagnostics out of logs and retain the actionable Linux keyring error.
+fn storage_code(err: &ofvpn_core::Error) -> &'static str {
+    match err {
+        ofvpn_core::Error::KeyringUnavailable => "LINUX_KEYRING",
+        _ => "SECRET_STORE",
+    }
+}
+
 fn ue_core(raw: &str) -> UserError {
     logged(user_error::classify_core(raw))
 }
@@ -570,6 +578,8 @@ pub struct AppState {
     pub isp: IspSettings,
     pub isp_has_password: bool,
     pub has_upload_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_warning: Option<&'static str>,
     pub service: String,
     /// Connected (or down) but the service's kill switch is not armed / the service is gone.
     /// Only for takeover modes with TUN (system proxy only has no kill switch by design).
@@ -761,6 +771,7 @@ struct Inner {
     repairing: bool,
     isp_has_password: bool,
     has_upload_key: bool,
+    startup_warning: Option<&'static str>,
     sources_rev: u64,
     preview_cache: Option<(String, bool, Instant, subscription::Fetched)>,
     preview_cache_epoch: u64,
@@ -769,7 +780,7 @@ struct Inner {
     net_resume_trailing: Option<String>,
     /// 应用内更新状态、已验签的远端清单以及可中止的后台下载取消标志。
     update: updater::UiUpdateState,
-    update_manifest: Option<updater::UpdateManifest>,
+    update_manifest: Option<updater::ResolvedUpdate>,
     update_cancel: Option<Arc<AtomicBool>>,
     /// 最近一次网络环境检测发现的外部接管冲突与分流模式企业 VPN 列表。
     conflict: Option<ConflictInfo>,
@@ -869,8 +880,6 @@ pub struct Ctl {
     update_pubkey_hex: String,
     /// 仅单测允许回环 HTTP 更新源，生产环境强制仅 HTTPS。
     update_allow_http_loopback: bool,
-    /// 测试注入的安装包启动器；生产环境为 None，调用 `platform::launch_installer_update`。
-    update_installer_launcher: Option<InstallerLauncher>,
     /// 测试注入的外链打开器；生产环境为 None，调用 `platform::open_external_url`。
     external_url_opener: Option<ExternalUrlOpener>,
     /// 测试注入的 AI 防泄露固定线路探测钩子；生产环境为 None，使用 Clash API + 出口探测。
@@ -882,7 +891,6 @@ pub struct Ctl {
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
 pub type SubFetcher =
     Arc<dyn Fn(&Secret, Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> + Send + Sync>;
-type InstallerLauncher = Arc<dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync>;
 type ExternalUrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 #[cfg(test)]
 type CfSpeedtest = Arc<dyn Fn(&[cfip::Cidr4], &SpeedtestOptions) -> Vec<cfip::IpResult> + Send + Sync>;
@@ -1008,8 +1016,6 @@ impl Ctl {
         let paths_cfg = paths.config_dir.clone();
         let stats = Stats::load(&paths.config_dir.join("stats.json"));
         let ai_guard_rt = aiguard::AiGuardRuntime::load(&paths.config_dir, settings.ai_guard.enabled);
-        let isp_has_password = secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
-        let has_upload_key = secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
         let last_update_check_at = settings.last_update_check_at;
         let ctl = Ctl {
             connection_ops: Arc::new(Mutex::new(())),
@@ -1028,8 +1034,6 @@ impl Ctl {
                 conn: "off".into(),
                 test: "idle".into(),
                 service: "unknown".into(),
-                isp_has_password,
-                has_upload_key,
                 update: updater::UiUpdateState { last_checked_at: last_update_check_at, ..Default::default() },
                 ai_guard: ai_guard_rt,
                 ..Default::default()
@@ -1058,7 +1062,6 @@ impl Ctl {
             update_endpoints: updater::DEFAULT_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
             update_pubkey_hex: updater::DEFAULT_PUBLIC_KEY_HEX.into(),
             update_allow_http_loopback: false,
-            update_installer_launcher: None,
             external_url_opener: None,
             ai_guard_probe: None,
             locale_backend: None,
@@ -1119,11 +1122,28 @@ impl Ctl {
 
     /// Re-parses cached bodies at startup without network access.
     fn load_cached(&self) {
+        // A locked keyring must not look like an empty cache. Avoid repeatedly
+        // prompting to unlock it for every source during the same startup.
+        let mut unavailable = false;
+        let mut read = |store: &dyn SecretStore, key: &str| {
+            if unavailable {
+                return None;
+            }
+            match store.get(key) {
+                Err(ofvpn_core::Error::KeyringUnavailable) => {
+                    unavailable = true;
+                    None
+                }
+                result => result.ok().flatten(),
+            }
+        };
+        let isp_has_password = read(&*self.secrets.small, keys::ISP_PASSWORD).is_some();
+        let has_upload_key = read(&*self.secrets.small, keys::UPLOAD_KEY).is_some();
         let mut metas = self.lock().settings.sources.clone();
         let mut parsed = BTreeMap::new();
         let mut masked = HashMap::new();
         for m in &metas {
-            if let Ok(Some(body)) = self.secrets.big.get(&key_body(&m.id)) {
+            if let Some(body) = read(&*self.secrets.big, &key_body(&m.id)) {
                 let report = if m.id == crate::manual::MANUAL_SOURCE {
                     crate::manual::manual_report(body.expose()).ok()
                 } else {
@@ -1134,21 +1154,23 @@ impl Ctl {
                 }
             }
             if m.origin == "url" {
-                if let Ok(Some(u)) = self.secrets.small.get(&key_url(&m.id)) {
+                if let Some(u) = read(&*self.secrets.small, &key_url(&m.id)) {
                     masked.insert(m.id.clone(), mask_url(u.expose()));
                 }
             }
         }
         Self::assign_cached_tags(&mut metas, &mut parsed);
-        let pins: nodepin::Pins = self
-            .secrets
-            .big
-            .get(keys::NODE_IPS)
-            .ok()
-            .flatten()
+        let pins: nodepin::Pins = read(&*self.secrets.big, keys::NODE_IPS)
             .and_then(|s| serde_json::from_str(s.expose()).ok())
             .unwrap_or_default();
         let mut g = self.lock();
+        if unavailable {
+            g.startup_warning = Some(user_error::msg("LINUX_KEYRING"));
+            return;
+        }
+        g.startup_warning = None;
+        g.isp_has_password = isp_has_password;
+        g.has_upload_key = has_upload_key;
         for meta in metas {
             if let Some(source) = g.settings.source_mut(&meta.id) {
                 source.tag_aliases = meta.tag_aliases;
@@ -1200,14 +1222,6 @@ impl Ctl {
         self.update_endpoints = endpoints;
         self.update_pubkey_hex = pubkey_hex;
         self.update_allow_http_loopback = allow_http_loopback;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_update_installer_launcher(
-        &mut self,
-        f: impl Fn(&std::path::Path) -> Result<(), String> + Send + Sync + 'static,
-    ) {
-        self.update_installer_launcher = Some(Arc::new(f));
     }
 
     #[cfg(test)]
@@ -1757,6 +1771,7 @@ impl Ctl {
             isp: g.settings.isp.clone(),
             isp_has_password,
             has_upload_key,
+            startup_warning: g.startup_warning,
             service: g.service.clone(),
             protection_lost: g.protection_lost,
             applied_mode: g.applied.as_ref().map(|t| mode_id(t.mode).to_string()),
@@ -2437,7 +2452,7 @@ impl Ctl {
             .secrets
             .small
             .get(&key_url(id))
-            .map_err(|_| code("SECRET_STORE", "refresh URL read failed"))?
+            .map_err(|e| code(storage_code(&e), "refresh URL read failed"))?
             .ok_or_else(|| code("NO_SUB_URL", "refresh URL missing"))?;
         let mut m = self.lock().settings.source(id).cloned().ok_or_else(|| code("NO_SUCH_SUB", "no source"))?;
         let f = self.fetch_body(m.is_own(), url.expose())?;
@@ -2496,11 +2511,10 @@ impl Ctl {
     }
 
     fn manual_nodes(&self) -> Result<ManualNodes, UserError> {
-        let body = self
-            .secrets
-            .big
-            .get(&key_body(crate::manual::MANUAL_SOURCE))
-            .map_err(|_| Self::manual_err("无法读取手动节点，请稍后重试"))?;
+        let body = self.secrets.big.get(&key_body(crate::manual::MANUAL_SOURCE)).map_err(|e| match e {
+            ofvpn_core::Error::KeyringUnavailable => code("LINUX_KEYRING", "manual storage read failed"),
+            _ => Self::manual_err("无法读取手动节点，请稍后重试"),
+        })?;
         let nodes = match &body {
             Some(value) => crate::manual::decode_manual(value.expose()).map_err(Self::manual_err)?,
             None => Vec::new(),
@@ -2769,7 +2783,7 @@ impl Ctl {
 
     fn stage_source_change(&self, big: bool, key: String, after: Option<Secret>) -> Result<SecretChange, UserError> {
         let store = if big { &self.secrets.big } else { &self.secrets.small };
-        let before = store.get(&key).map_err(|_| code("SECRET_STORE", "source storage read failed"))?;
+        let before = store.get(&key).map_err(|e| code(storage_code(&e), "source storage read failed"))?;
         Ok(SecretChange { big, key, before, after })
     }
 
@@ -2801,15 +2815,15 @@ impl Ctl {
         changes: &[SecretChange],
         apply: impl FnOnce(&mut Inner),
     ) -> Result<(), UserError> {
-        let rollback = |written: &[SecretChange]| {
+        let rollback = |written: &[SecretChange], error_code| {
             // A store can fail after changing its value. Include the failing write in the rollback.
             let failed = written.iter().rev().filter(|c| self.write_secret_change(c, true).is_err()).count();
-            code("SECRET_STORE", format!("source update failed; rollback failures: {failed}"))
+            code(error_code, format!("source update failed; rollback failures: {failed}"))
         };
         let mut g = self.lock();
         for (i, change) in changes.iter().enumerate() {
-            if self.write_secret_change(change, false).is_err() {
-                return Err(rollback(&changes[..=i]));
+            if let Err(e) = self.write_secret_change(change, false) {
+                return Err(rollback(&changes[..=i], storage_code(&e)));
             }
         }
         let previous = g.settings.clone();
@@ -2829,7 +2843,7 @@ impl Ctl {
                 g.group_current = current;
                 g.group_available = available;
             }
-            return Err(rollback(changes));
+            return Err(rollback(changes, "SECRET_STORE"));
         }
         Ok(())
     }
@@ -2915,9 +2929,9 @@ impl Ctl {
             .get(&key_url(id))
             .map_err(|e| ue(&e.to_string()))?
             .ok_or_else(|| code("NO_SUB_URL", "copy url"))?;
-        let text = u.expose().to_string();
-        platform::write_clipboard_text(&text).map_err(|e| ue(&e))?;
-        let h = hash_hex(&text);
+        let text = u.expose();
+        platform::write_clipboard_text(text).map_err(|e| ue(&e))?;
+        let h = hash_hex(text);
         self.lock().settings.clipboard_seen = Some(h.clone()); // don't offer to re-import our own copy
         let app_exe = self.paths.app_exe.clone();
         std::thread::spawn(move || {
@@ -3383,7 +3397,10 @@ impl Ctl {
         }
         let isp_has_password = match password {
             Some(p) if p.is_empty() => {
-                let _ = self.secrets.small.delete(keys::ISP_PASSWORD);
+                self.secrets
+                    .small
+                    .delete(keys::ISP_PASSWORD)
+                    .map_err(|e| code(storage_code(&e), "secret delete failed"))?;
                 Some(false)
             }
             Some(p) => {
@@ -3443,7 +3460,10 @@ impl Ctl {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let has_key = match key.map(|k| k.trim().to_string()) {
             None => {
-                let _ = self.secrets.small.delete(keys::UPLOAD_KEY);
+                self.secrets
+                    .small
+                    .delete(keys::UPLOAD_KEY)
+                    .map_err(|e| code(storage_code(&e), "secret delete failed"))?;
                 false
             }
             Some(k) if k.len() >= 32 && k.chars().all(|c| c.is_ascii_hexdigit()) => {
@@ -3503,10 +3523,13 @@ impl Ctl {
 
     fn read_backup_secret(&self, big: bool, key: &str) -> Result<Option<Secret>, UserError> {
         let store = if big { &self.secrets.big } else { &self.secrets.small };
-        store.get(key).map_err(|_| UserError {
-            code: "BACKUP_WRITE",
-            msg: "无法读取本机存储，未更改任何备份或设置".into(),
-            detail: "backup storage read failed".into(),
+        store.get(key).map_err(|e| match e {
+            ofvpn_core::Error::KeyringUnavailable => code("LINUX_KEYRING", "backup storage read failed"),
+            _ => UserError {
+                code: "BACKUP_WRITE",
+                msg: "无法读取本机存储，未更改任何备份或设置".into(),
+                detail: "backup storage read failed".into(),
+            },
         })
     }
 
@@ -3773,13 +3796,13 @@ impl Ctl {
         }
         let ids: Vec<String> = self.lock().settings.sources.iter().map(|m| m.id.clone()).collect();
         for id in ids {
-            let _ = self.secrets.small.delete(&key_url(&id));
-            let _ = self.secrets.big.delete(&key_body(&id));
+            self.secrets.small.delete(&key_url(&id)).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
+            self.secrets.big.delete(&key_body(&id)).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
         }
         for k in [keys::UPLOAD_KEY, keys::ISP_PASSWORD, keys::CLASH_SECRET, keys::SUBSCRIPTION_URL] {
-            let _ = self.secrets.small.delete(k);
+            self.secrets.small.delete(k).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
         }
-        let _ = self.secrets.big.delete(keys::NODE_IPS);
+        self.secrets.big.delete(keys::NODE_IPS).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
         let _ = platform::set_autostart(false);
         let had_ai_guard = {
             let mut g = self.lock();
@@ -3925,7 +3948,7 @@ impl Ctl {
                 server: i.server.clone(),
                 port: i.port,
                 username: Some(i.username.clone()).filter(|u| !u.is_empty()),
-                password: self.secrets.small.get(keys::ISP_PASSWORD).ok().flatten(),
+                password: self.secrets.small.get(keys::ISP_PASSWORD).map_err(|e| e.to_string())?,
             });
         }
         // the UI's own Cloudflare speed test must measure the real path, not the tunnel
@@ -7118,7 +7141,7 @@ impl Ctl {
             return Ok(self.lock().update.clone());
         }
 
-        let candidate_path = self.updates_dir().join(updater::installer_filename(&manifest.version));
+        let candidate_path = self.updates_dir().join(manifest.installer_filename());
         let already_verified = updater::verify_installer_before_exec(
             &candidate_path,
             &manifest,
@@ -7136,7 +7159,7 @@ impl Ctl {
             g.update.latest_version = Some(manifest.version.clone());
             g.update.notes = (!manifest.notes.trim().is_empty()).then(|| manifest.notes.clone());
             g.update.pub_date = (!manifest.pub_date.trim().is_empty()).then(|| manifest.pub_date.clone());
-            g.update.total_bytes = manifest.size;
+            g.update.total_bytes = manifest.asset.size;
             g.update.last_checked_at = Some(checked_at);
             g.update.error = None;
             g.update.has_badge = show_badge;
@@ -7144,7 +7167,7 @@ impl Ctl {
 
             if already_verified {
                 g.update.status = "ready".into();
-                g.update.downloaded_bytes = manifest.size;
+                g.update.downloaded_bytes = manifest.asset.size;
                 g.update.downloaded_path = Some(candidate_path.to_string_lossy().into_owned());
             } else if !same_downloading {
                 g.update.status = "available".into();
@@ -7168,7 +7191,7 @@ impl Ctl {
         Ok(self.lock().update.clone())
     }
 
-    fn spawn_update_download(&self, manifest: updater::UpdateManifest, manual_feedback: bool) {
+    fn spawn_update_download(&self, manifest: updater::ResolvedUpdate, manual_feedback: bool) {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut g = self.lock();
@@ -7177,7 +7200,7 @@ impl Ctl {
             }
             g.update.status = "downloading".into();
             g.update.downloaded_bytes = 0;
-            g.update.total_bytes = manifest.size;
+            g.update.total_bytes = manifest.asset.size;
             g.update.downloaded_path = None;
             g.update.error = None;
             g.update.has_badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
@@ -7231,8 +7254,8 @@ impl Ctl {
                         g.update_cancel = None;
                         let badge = g.settings.skipped_update_version.as_deref() != Some(manifest.version.as_str());
                         g.update.status = "ready".into();
-                        g.update.downloaded_bytes = manifest.size;
-                        g.update.total_bytes = manifest.size;
+                        g.update.downloaded_bytes = manifest.asset.size;
+                        g.update.total_bytes = manifest.asset.size;
                         g.update.downloaded_path = Some(path.to_string_lossy().into_owned());
                         g.update.error = None;
                         g.update.has_badge = badge;
@@ -7315,8 +7338,16 @@ impl Ctl {
         }
     }
 
-    /// 安全断开连接并确认服务放行 → 持只读共享锁复验签名与 SHA-256 → 持锁状态下提权拉起安装程序。
+    /// Returns true only when an in-place installer has launched and the app should exit.
     pub fn install_update(&self) -> Result<bool, UserError> {
+        self.install_update_with(platform::UPDATE_MODE, platform::launch_installer_update)
+    }
+
+    fn install_update_with(
+        &self,
+        mode: platform::UpdateMode,
+        launch: impl FnOnce(&std::path::Path, &std::fs::File) -> Result<(), String>,
+    ) -> Result<bool, UserError> {
         let (manifest, path) = {
             let g = self.lock();
             let manifest =
@@ -7330,68 +7361,50 @@ impl Ctl {
             (manifest, path)
         };
 
-        // 先做一次快速前置检查（避免安装器已缺失或损坏时白白断开当前连接）
-        if let Err(e) = updater::verify_installer_before_exec(
-            &path,
-            &manifest,
-            &self.update_pubkey_hex,
-            self.update_allow_http_loopback,
-        ) {
-            let mut g = self.lock();
-            g.update.status = "error".into();
-            g.update.downloaded_path = None;
-            g.update.error = Some(user_error::msg("UPDATE_SIG_INVALID").into());
-            drop(g);
-            self.emit();
-            return Err(code("UPDATE_SIG_INVALID", e));
-        }
-
-        if self.lock().ai_guard.exiting {
-            return Ok(false);
-        }
-
-        if self.lock().conn != "off" {
-            self.disconnect();
-            if self.lock().conn != "off" {
-                return Err(code("UPDATE_DISCONNECT_FAILED", "connection did not return to off before install"));
-            }
-        }
-
-        // 断开完成后立即以 FILE_SHARE_READ 锁定安装包并再次校验签名与 SHA-256，
-        // 持有该句柄直至安装器完成提权启动，消除本地 TOCTOU 替换窗口。
-        let _locked_installer = match updater::verify_and_lock_installer_before_exec(
-            &path,
-            &manifest,
-            &self.update_pubkey_hex,
-            self.update_allow_http_loopback,
-        ) {
-            Ok(f) => f,
-            Err(e) => {
+        let verify = || {
+            updater::verify_and_lock_installer_before_exec(
+                &path,
+                &manifest,
+                &self.update_pubkey_hex,
+                self.update_allow_http_loopback,
+            )
+            .map_err(|e| {
                 let mut g = self.lock();
                 g.update.status = "error".into();
                 g.update.downloaded_path = None;
                 g.update.error = Some(user_error::msg("UPDATE_SIG_INVALID").into());
                 drop(g);
                 self.emit();
-                return Err(code("UPDATE_SIG_INVALID", e));
-            }
+                code("UPDATE_SIG_INVALID", e)
+            })
         };
 
-        if self.lock().ai_guard.exiting {
-            drop(_locked_installer);
-            return Ok(false);
+        let should_exit = mode == platform::UpdateMode::InstallAndExit;
+        if should_exit {
+            // Reject a missing or corrupt installer before disconnecting. Reverify under
+            // FILE_SHARE_READ after disconnect and keep that handle through UAC.
+            drop(verify()?);
+            if self.lock().ai_guard.exiting {
+                return Ok(false);
+            }
+            if self.lock().conn != "off" {
+                self.disconnect();
+                if self.lock().conn != "off" {
+                    return Err(code("UPDATE_DISCONNECT_FAILED", "connection did not return to off before install"));
+                }
+            }
         }
 
-        let res = match &self.update_installer_launcher {
-            Some(f) => f(&path),
-            None => platform::launch_installer_update(&path),
-        };
-        drop(_locked_installer);
-        res.map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
-        // 安装器已成功启动且应用即将退出：在后台线程清理本应用创建的 NRPT 规则，
-        // 避免滞留阻断规则，也避免退出钩子在 UI 主线程做阻塞 IPC。
-        self.ai_guard_prepare_exit();
-        Ok(true)
+        let verified = verify()?;
+        if self.lock().ai_guard.exiting {
+            return Ok(false);
+        }
+        launch(&path, &verified).map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
+        drop(verified);
+        if should_exit {
+            self.ai_guard_prepare_exit();
+        }
+        Ok(should_exit)
     }
 
     /// 构造仅包含非私密运行摘要的 GitHub New Issue URL，用于帮助与反馈一键上报。
