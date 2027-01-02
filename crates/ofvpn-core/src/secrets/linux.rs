@@ -371,6 +371,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(lock.status.success());
+        assert!(store.set(key, &Secret::new("other")).is_err());
         assert!(store.delete(key).is_err());
         assert!(store.get(key).is_err());
         assert!(!root.join("dev-secrets.json").exists());

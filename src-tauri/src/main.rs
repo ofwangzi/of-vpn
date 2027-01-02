@@ -1385,6 +1385,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_requires_the_keyring_for_both_stores() {
+        use ofvpn_core::{secrets::Secret, Error};
+        use std::os::unix::fs::DirBuilderExt;
+        use std::{env, fs};
+
+        // Isolate GLib's session bus from the user and from other desktop tests.
+        const NO_BUS: &str = "unix:path=/dev/null/ofvpn-test";
+        let exe = env::current_exe().unwrap();
+        if env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(NO_BUS) {
+            let status = std::process::Command::new(exe)
+                .env_clear()
+                .env("DBUS_SESSION_BUS_ADDRESS", NO_BUS)
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let dir = env::temp_dir().join(format!("ofvpn-desktop-keyring-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let stores = secrets(&Paths { config_dir: dir.clone(), install_dir: dir.clone(), app_exe: exe });
+        for store in [stores.small, stores.big] {
+            assert!(matches!(store.get("demo"), Err(Error::KeyringUnavailable)));
+            assert!(matches!(store.set("demo", &Secret::new("dummy")), Err(Error::KeyringUnavailable)));
+        }
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn validates_ipc_identifiers_patches_and_log_bounds() {
         for id in ["", "  ", "line\nend", "test\0arg"] {
