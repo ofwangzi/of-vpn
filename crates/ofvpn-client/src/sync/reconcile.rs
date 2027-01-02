@@ -90,6 +90,15 @@ impl SyncPayload {
     }
 }
 
+pub(super) fn inline_refs(inline: &HashMap<String, Vec<Node>>) -> Vec<NodeRef> {
+    let mut refs: Vec<_> = inline
+        .iter()
+        .flat_map(|(source, nodes)| nodes.iter().map(|n| NodeRef::new(source, &n.name, n, None)))
+        .collect();
+    refs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    refs
+}
+
 fn unsafe_source(s: &SyncSource, http: bool, inline: &HashMap<String, Vec<Node>>) -> bool {
     if s.allow_insecure {
         return true;
@@ -364,6 +373,19 @@ pub(super) fn prepare(
 
 fn available_nodes(local: &SyncPayload, payload: &SyncPayload) -> HashSet<NodeRef> {
     let mut known = HashSet::new();
+    let inline = payload.inline_nodes();
+    let mut labels = super::publication::Redactions::default();
+    labels.include_payload(payload);
+    labels.include_nodes(inline.values().flatten().map(|n| &n.kind));
+    let nodes = inline_refs(&inline);
+    let slots = labels.subscription_labels(nodes.iter());
+    for (mut n, slot) in nodes.into_iter().zip(slots) {
+        if let Some(name) = slot {
+            n.name.zeroize();
+            n.name = name;
+        }
+        known.insert(n);
+    }
     for s in &payload.sources {
         match s.origin.as_str() {
             "manual" => {
@@ -373,15 +395,8 @@ fn available_nodes(local: &SyncPayload, payload: &SyncPayload) -> HashSet<NodeRe
                     }
                 }
             }
-            "inline" => {
-                if let Some((_, report)) = s.body.as_deref().and_then(|v| parse_any(v).ok()) {
-                    for n in report.nodes {
-                        known.insert(NodeRef::new(&s.sync_id, &n.name, &n, None));
-                    }
-                }
-            }
             "url" if local.sources.iter().any(|old| old.sync_id == s.sync_id && old.url == s.url) => {
-                known.extend(local.local_nodes.iter().filter(|n| n.source_sync_id == s.sync_id).cloned());
+                known.extend(payload.local_nodes.iter().filter(|n| n.source_sync_id == s.sync_id).cloned());
             }
             _ => {}
         }

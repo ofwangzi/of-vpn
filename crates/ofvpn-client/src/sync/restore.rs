@@ -280,9 +280,10 @@ impl Candidate {
     fn sources(
         &mut self,
         local: &SyncPayload,
-        merged: &SyncPayload,
+        plan: &merge::MergePlan,
         generate: &mut dyn FnMut() -> SyncResult<String>,
     ) -> SyncResult<()> {
+        let merged = &plan.merged.payload;
         let old = &self.settings;
         let mut used: HashSet<String> = self.parsed.values().flatten().map(|n| n.name.clone()).collect();
         used.extend(protected_tags(old).into_iter().cloned());
@@ -324,7 +325,7 @@ impl Candidate {
                     }
                 }
             };
-            if prior.is_none_or(|old| old.name != s.name) {
+            if !plan.local.contains(SyncKind::Source, &s.sync_id) && prior.is_none_or(|old| old.name != s.name) {
                 meta.name.clone_from(&s.name);
             }
             meta.enabled = s.enabled;
@@ -391,21 +392,56 @@ impl Candidate {
     }
 }
 
-// Optimized copies are local to this device. Look up their actual tags on
-// each side of the rename, since a literal name can occupy the usual suffix.
-fn manual_copies(settings: &Settings, parsed: &Parsed, profile: Option<&[String]>) -> HashMap<(String, u8), String> {
-    if settings.cf_ips.is_empty() || !parsed.contains_key(MANUAL_SOURCE) {
-        return HashMap::new();
+// A runtime tag can be masked or claimed by a literal on the other side
+// of a merge. Match copies privately by the original base and IP index.
+// Manual identities survive renames. Subscription references include their
+// source-local (pre-alias, pre-redaction) name and endpoint.
+#[derive(PartialEq, Eq, Hash)]
+enum CopyBase<'a> {
+    Manual(&'a str, &'a str),
+    Subscription(&'a NodeRef),
+}
+
+struct CopyIndex<'a> {
+    settings: &'a Settings,
+    parsed: &'a Parsed,
+    bases: HashMap<String, NodeRef>,
+}
+
+impl<'a> CopyIndex<'a> {
+    fn new(settings: &'a Settings, parsed: &'a Parsed, manual: &[ManualRecord]) -> Self {
+        let bases = if settings.cf_ips.is_empty() {
+            HashMap::new()
+        } else {
+            node_index(settings, parsed, manual).into_iter().collect()
+        };
+        Self { settings, parsed, bases }
     }
-    let (nodes, sources) = crate::ctl::Ctl::nodes_with_sources(settings, parsed, profile);
-    let selection = settings.cf_selection();
-    let ips: Vec<_> = settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
-    cfip::iter_expanded(&nodes, &selection, &ips)
-        .filter_map(|(node, copy)| {
-            let (index, base) = copy?;
-            (sources[base] == MANUAL_SOURCE).then(|| ((base.to_owned(), index), node.name.clone()))
-        })
-        .collect()
+
+    fn tags(&self, profile: Option<&[String]>) -> HashMap<(CopyBase<'_>, u8), String> {
+        if self.bases.is_empty() {
+            return HashMap::new();
+        }
+        let (nodes, _) = crate::ctl::Ctl::nodes_with_sources(self.settings, self.parsed, profile);
+        let selection = self.settings.cf_selection();
+        let ips: Vec<_> = self.settings.cf_ips.iter().filter_map(|c| c.ip.parse().ok()).collect();
+        cfip::iter_expanded(&nodes, &selection, &ips)
+            .filter_map(|(node, copy)| {
+                let (index, tag) = copy?;
+                let base = self.bases.get(tag)?;
+                let id = match &base.manual_sync_id {
+                    Some(id) => CopyBase::Manual(&base.source_sync_id, id),
+                    None => CopyBase::Subscription(base),
+                };
+                Some(((id, index), node.name.clone()))
+            })
+            .collect()
+    }
+
+    fn changes(&self, next: &Self, old: Option<&[String]>, new: Option<&[String]>) -> TagChanges {
+        let mut available = next.tags(new);
+        self.tags(old).into_iter().map(|(id, tag)| (tag, available.remove(&id))).collect()
+    }
 }
 
 fn update_tag(tag: &mut String, changes: &TagChanges) -> bool {
@@ -419,28 +455,11 @@ fn update_tag(tag: &mut String, changes: &TagChanges) -> bool {
     }
 }
 
-fn copy_changes(
-    before: &Settings,
-    parsed: &Parsed,
-    next: &Candidate,
-    changes: &TagChanges,
-    old_sources: Option<&[String]>,
-    new_sources: Option<&[String]>,
-) -> TagChanges {
-    let mut available = manual_copies(&next.settings, &next.parsed, new_sources);
-    let mut copies = HashMap::new();
-    for ((mut base, index), old) in manual_copies(before, parsed, old_sources) {
-        let new = if update_tag(&mut base, changes) { available.remove(&(base, index)) } else { None };
-        copies.insert(old, new);
-    }
-    copies
-}
-
 struct Bindings<'a> {
     settings: &'a Settings,
     nodes: &'a HashMap<NodeRef, Option<String>>,
     copies: TagChanges,
-    local: &'a SyncPayload,
+    plan: &'a merge::MergePlan,
 }
 
 fn retain_or_replace<T>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &str) {
@@ -452,23 +471,23 @@ fn retain_or_replace<T>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &str) {
 }
 
 impl Bindings<'_> {
-    fn resolve(&self, node: &NodeRef, previous: &[String]) -> Option<String> {
-        // An unbound name from another device cannot select a local copy.
-        if node.source_sync_id.is_empty() && previous.contains(&node.name) {
-            return self.copies.get(&node.name).cloned().flatten();
+    // Only a retained local row supplies an original tag. A wire label
+    // (possibly masked) is never authority to select a receiver-owned copy.
+    fn resolve(&self, node: &NodeRef, original: Option<&String>) -> Option<String> {
+        if let Some(next) = original.and_then(|tag| self.copies.get(tag)) {
+            return next.clone();
         }
         self.nodes.get(node).cloned().flatten()
     }
 
-    // A missing tag in the local projection can be temporarily unavailable.
-    // Preserve it. A concrete reference must still resolve to the same tag.
+    // A missing local tag can be temporarily unavailable. Preserve it
+    // unless a known endpoint or optimized copy has moved or disappeared.
     fn members_unchanged(&self, g: &SyncGroup, old: &PolicyGroup) -> bool {
         let same = |(n, tag): (&NodeRef, &String)| {
-            if n.source_sync_id.is_empty() {
-                self.copies.get(tag).is_none_or(|next| next.as_ref() == Some(tag))
-            } else {
-                self.nodes.get(n).and_then(Option::as_ref) == Some(tag)
+            if let Some(next) = self.copies.get(tag) {
+                return next.as_ref() == Some(tag);
             }
+            n.source_sync_id.is_empty() || self.nodes.get(n).and_then(Option::as_ref) == Some(tag)
         };
         g.members.iter().zip(&old.members).all(same) && g.manual_member.iter().zip(&old.manual_member).all(same)
     }
@@ -476,7 +495,7 @@ impl Bindings<'_> {
     fn routing(
         &self,
         old: &Routing,
-        local: Option<&SyncRouting>,
+        kept: impl Fn(SyncKind, &str) -> bool,
         desired: &SyncRouting,
         pending: &mut SyncRouting,
     ) -> SyncResult<Routing> {
@@ -498,16 +517,21 @@ impl Bindings<'_> {
         }
         for g in &desired.groups {
             let previous = old.groups.iter().find(|v| v.sync_id.as_ref() == Some(&g.sync_id));
-            if let Some(old_group) = previous {
-                if local.is_some_and(|l| l.groups.contains(g)) && self.members_unchanged(g, old_group) {
-                    next.groups.push(old_group.clone());
-                    continue;
-                }
+            let retained = previous.filter(|_| kept(SyncKind::Group, &g.sync_id));
+            if let Some(old_group) = retained.filter(|old| self.members_unchanged(g, old)) {
+                next.groups.push(old_group.clone());
+                continue;
             }
-            let old_members = previous.map_or(&[][..], |v| v.members.as_slice());
-            let old_pin = previous.map_or(&[][..], |v| v.manual_member.as_slice());
-            let members: Option<Vec<_>> = g.members.iter().map(|n| self.resolve(n, old_members)).collect();
-            let pin = g.manual_member.as_ref().and_then(|n| self.resolve(n, old_pin));
+            // Merging preserves member order within a chosen group. Follow
+            // the original slots even if several copy tags now look alike.
+            let members: Option<Vec<_>> = g
+                .members
+                .iter()
+                .enumerate()
+                .map(|(i, n)| self.resolve(n, retained.and_then(|v| v.members.get(i))))
+                .collect();
+            let pin =
+                g.manual_member.as_ref().and_then(|n| self.resolve(n, retained.and_then(|v| v.manual_member.as_ref())));
             let Some(members) = members.filter(|_| pin.is_some() == g.manual_member.is_some()) else {
                 retain_or_replace(&mut pending.groups, g.clone(), |v| &v.sync_id);
                 // A strict local group with a missing pin already blocks. Do
@@ -521,7 +545,7 @@ impl Bindings<'_> {
             next.groups.push(PolicyGroup {
                 sync_id: Some(g.sync_id.clone()),
                 id: previous.map_or_else(|| format!("g{}", g.sync_id), |v| v.id.clone()),
-                name: g.name.clone(),
+                name: retained.map_or(&g.name, |v| &v.name).clone(),
                 kind: g.kind,
                 source_subscription: None,
                 members,
@@ -550,7 +574,7 @@ impl Bindings<'_> {
                 continue;
             }
             if let Some(existing) = previous {
-                if local.is_some_and(|l| l.rules.contains(r))
+                if kept(SyncKind::Rule, &r.sync_id)
                     && (existing.group.is_none() && r.group.is_none()
                         || old.groups.iter().any(|g| Some(&g.id) == existing.group.as_ref() && next.groups.contains(g)))
                 {
@@ -567,6 +591,9 @@ impl Bindings<'_> {
             }
             let id = previous.map_or_else(|| format!("r{}", r.sync_id), |v| v.id.clone());
             let mut rule = r.to_rule(id, target);
+            if let Some(old) = previous.filter(|_| kept(SyncKind::Rule, &r.sync_id)) {
+                rule.note.clone_from(&old.note);
+            }
             if blocked {
                 rule.action = RuleAction::Reject;
             }
@@ -613,22 +640,20 @@ impl Bindings<'_> {
         };
         // A profile can enable a dormant source or omit a literal that
         // occupies a generated tag in the active configuration.
-        let mut refs =
-            p.selected.iter().chain(p.routing.groups.iter().flat_map(|g| g.members.iter().chain(&g.manual_member)));
-        let scoped = (previous.is_some() && refs.any(|n| n.source_sync_id.is_empty()))
-            .then(|| Self { copies: copies_for(&profile.sources, &sources), ..*self });
+        let retained = self.plan.local.contains(SyncKind::Profile, &p.sync_id);
+        let scoped = retained.then(|| Self { copies: copies_for(&profile.sources, &sources), ..*self });
         let bindings = scoped.as_ref().unwrap_or(self);
-        profile.selected = p.selected.as_ref().and_then(|n| bindings.resolve(n, profile.selected.as_slice()));
+        let original = previous.filter(|_| retained).and_then(|p| p.selected.as_ref());
+        profile.selected = p.selected.as_ref().and_then(|n| bindings.resolve(n, original));
         if profile.selected.is_none() && p.selected.is_some() {
             return Ok(None);
         }
         profile.sources = sources;
-        let local = self.local.profiles.iter().find(|v| v.sync_id == p.sync_id);
-        if local.is_none_or(|v| v.name != p.name) {
+        if !retained {
             profile.name.clone_from(&p.name);
         }
         let mut missing = SyncRouting::default();
-        profile.routing = bindings.routing(&profile.routing, local.map(|v| &v.routing), &p.routing, &mut missing)?;
+        profile.routing = bindings.routing(&profile.routing, |_, _| retained, &p.routing, &mut missing)?;
         if missing != SyncRouting::default() {
             return Ok(None);
         }
@@ -694,16 +719,19 @@ pub(crate) fn materialize(
             previous_tags.insert(identity, (tag.clone(), alias.map(|(name, _)| name)));
         }
     }
+    let before = CopyIndex::new(settings, parsed, &records);
     let manual = restore_manual(records, local, plan)?;
     let mut next =
         Candidate { settings: settings.clone(), parsed: parsed.clone(), manual, invalidated: HashSet::new() };
-    next.sources(local, p, generate)?;
+    next.sources(local, plan, generate)?;
     let mut nodes = HashMap::new();
     let mut changed_tags = HashMap::new();
     let mut labels = publication::Redactions::default();
     labels.include_payload(p);
     labels.include_nodes(next.parsed.values().flatten().map(|n| &n.kind));
-    for (tag, mut n) in node_index(&next.settings, &next.parsed, &next.manual) {
+    let index = node_index(&next.settings, &next.parsed, &next.manual);
+    let slots = labels.subscription_labels(index.iter().map(|(_, n)| n));
+    for ((tag, mut n), slot) in index.into_iter().zip(slots) {
         // Match the published reference, but bind it to the raw local tag.
         if let Some(manual) = n.manual_sync_id.as_ref().and_then(|id| p.manual_nodes.iter().find(|m| &m.sync_id == id))
         {
@@ -717,21 +745,18 @@ pub(crate) fn materialize(
             }
             n.name.zeroize();
             n.name.clone_from(&manual.name);
-        } else {
-            labels.label(&mut n.name);
+        } else if let Some(name) = slot {
+            n.name.zeroize();
+            n.name = name;
         }
         nodes.entry(n).and_modify(|v| *v = None).or_insert(Some(tag));
     }
     changed_tags.extend(previous_tags.into_values().map(|(old, _)| (old, None)));
     next.settings.cf_names.retain_mut(|tag| update_tag(tag, &changed_tags));
     next.settings.cf_lines.retain_mut(|line| update_tag(&mut line.node, &changed_tags));
-    let copies = copy_changes(settings, parsed, &next, &changed_tags, None, None);
-    for tag in [&mut next.settings.selected, &mut next.settings.last_connected_line] {
-        if let Some(new) = tag.as_ref().and_then(|s| changed_tags.get(s).or_else(|| copies.get(s))) {
-            tag.clone_from(new);
-        }
-    }
-    let bindings = Bindings { settings: &next.settings, nodes: &nodes, copies, local };
+    let after = CopyIndex::new(&next.settings, &next.parsed, &next.manual);
+    let copies = before.changes(&after, None, None);
+    let bindings = Bindings { settings: &next.settings, nodes: &nodes, copies, plan };
     let mut pending = settings.pending_sync_refs.clone();
     if !pending.favorites.is_empty() {
         // Replace a previous unresolved spelling once by identity. Deleted
@@ -746,12 +771,10 @@ pub(crate) fn materialize(
     }
     let mut favorites = Vec::new();
     for n in &p.favorites {
-        if let Some(tag) = bindings.resolve(n, &settings.favorite_nodes) {
+        let original = (n.source_sync_id.is_empty() && settings.favorite_nodes.contains(&n.name)).then_some(&n.name);
+        if let Some(tag) = bindings.resolve(n, original) {
             favorites.push(tag);
-        } else if n.source_sync_id.is_empty()
-            && settings.favorite_nodes.contains(&n.name)
-            && !bindings.copies.contains_key(&n.name)
-        {
+        } else if original.is_some() && !bindings.copies.contains_key(&n.name) {
             favorites.push(n.name.clone());
         } else {
             pending.favorites.push(n.clone());
@@ -768,14 +791,19 @@ pub(crate) fn materialize(
         }) {
         settings.routing.clone()
     } else {
-        bindings.routing(&next.settings.routing, Some(&local.routing), &p.routing, &mut pending.routing)?
+        bindings.routing(
+            &next.settings.routing,
+            |kind, id| plan.local.contains(kind, id),
+            &p.routing,
+            &mut pending.routing,
+        )?
     };
     let mut profiles = Vec::new();
     for profile in &p.profiles {
         let previous = next.settings.profiles.iter().find(|v| v.sync_id.as_ref() == Some(&profile.sync_id));
-        if let Some(restored) = bindings.profile(profile, previous, |old, new| {
-            copy_changes(settings, parsed, &next, &changed_tags, Some(old), Some(new))
-        })? {
+        if let Some(restored) =
+            bindings.profile(profile, previous, |old, new| before.changes(&after, Some(old), Some(new)))?
+        {
             profiles.push(restored);
             pending.profiles.retain(|v| v.sync_id != profile.sync_id);
         } else {
@@ -785,7 +813,13 @@ pub(crate) fn materialize(
             }
         }
     }
+    let copies = bindings.copies;
     let s = &mut next.settings;
+    for tag in [&mut s.selected, &mut s.last_connected_line] {
+        if let Some(new) = tag.as_ref().and_then(|t| copies.get(t).or_else(|| changed_tags.get(t))) {
+            tag.clone_from(new);
+        }
+    }
     s.sync_aliases.clone_from(&p.local_aliases);
     s.routing = routing;
     s.profiles = profiles;

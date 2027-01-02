@@ -4,7 +4,7 @@ use super::{model::*, SyncMergePreview};
 use ofvpn_core::node::NodeKind;
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use zeroize::Zeroize;
 
 fn credentials<'a>(kind: &'a NodeKind, values: &mut Redactions<'a>) {
@@ -61,6 +61,18 @@ fn is_manual_label(id: &str, name: &str) -> bool {
             .is_some_and(|tail| tail.is_empty() || tail.strip_prefix('-').is_some_and(|n| n.parse::<usize>().is_ok()))
 }
 
+impl NodeRef {
+    fn is_subscription_label(&self) -> bool {
+        self.manual_sync_id.is_none()
+            && !self.source_sync_id.is_empty()
+            && self
+                .name
+                .strip_prefix("Redacted [node ")
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+    }
+}
+
 impl SyncManualNode {
     pub(super) fn has_replacement_label(&self) -> bool {
         is_manual_label(&self.sync_id, &self.name)
@@ -108,6 +120,24 @@ impl<'a> Redactions<'a> {
             label.zeroize();
             label.push_str("Redacted");
         }
+    }
+
+    // Both raw indexes are sorted by source-local name before redaction.
+    // Count only equal endpoints, so provider reordering, receiver aliases
+    // and unrelated insertions leave the ranks intact. Publish only the
+    // rank, reserving the same spelling for literal collisions.
+    pub(super) fn subscription_labels<'n>(&self, nodes: impl Iterator<Item = &'n NodeRef>) -> Vec<Option<String>> {
+        let mut counts = HashMap::new();
+        nodes
+            .map(|n| {
+                if n.manual_sync_id.is_some() || n.source_sync_id.is_empty() {
+                    return None;
+                }
+                let ordinal = counts.entry((&n.source_sync_id, &n.protocol, &n.host, n.port)).or_insert(0usize);
+                *ordinal += 1;
+                (self.sensitive(&n.name) || n.is_subscription_label()).then(|| format!("Redacted [node {ordinal}]"))
+            })
+            .collect()
     }
 
     fn manual_labels<'b>(&self, names: Vec<(&'b str, &mut String)>) -> BTreeMap<&'b str, String> {
@@ -189,14 +219,18 @@ impl SyncPayload {
             secrets.include_nodes(manual.credentials.iter());
         }
         let replacements = secrets.manual_labels(names);
-        let node = |n: &mut NodeRef| {
-            if let Some(name) = n.manual_sync_id.as_deref().and_then(|id| replacements.get(id)) {
+        let slots = secrets.subscription_labels(self.local_nodes.iter());
+        let subscriptions: HashMap<_, _> =
+            self.local_nodes.iter().zip(&slots).filter_map(|(n, label)| Some((n, label.as_ref()?))).collect();
+        let redact = |n: &mut NodeRef, subscription: Option<&String>| {
+            if let Some(name) = n.manual_sync_id.as_deref().and_then(|id| replacements.get(id)).or(subscription) {
                 n.name.zeroize();
                 n.name.push_str(name);
-            } else {
+            } else if !n.is_subscription_label() {
                 secrets.label(&mut n.name);
             }
         };
+        let node = |n: &mut NodeRef| redact(n, subscriptions.get(n).copied());
         let mut tables = vec![&mut self.routing];
         for profile in &mut self.profiles {
             tables.push(&mut profile.routing);
@@ -216,13 +250,16 @@ impl SyncPayload {
                 labels.push(&mut r.note);
             }
         }
-        for n in self.favorites.iter_mut().chain(&mut self.local_nodes) {
+        for n in &mut self.favorites {
             node(n);
         }
         self.pending_templates.node_refs_mut().for_each(node);
         if let Some(preview) = preview {
             secrets.preview(preview, &replacements);
             preview.pending_templates.node_refs_mut().for_each(node);
+        }
+        for (n, slot) in self.local_nodes.iter_mut().zip(&slots) {
+            redact(n, slot.as_ref());
         }
         for label in labels {
             secrets.label(label);
@@ -249,6 +286,9 @@ impl Serialize for SyncPayload {
         let p = if self.secrets_excluded {
             safe = self.clone();
             let inline = self.inline_nodes();
+            if safe.local_nodes.is_empty() {
+                safe.local_nodes = super::reconcile::inline_refs(&inline);
+            }
             let mut labels = Redactions::default();
             labels.include_nodes(inline.values().flatten().map(|n| &n.kind));
             safe.sanitize(labels);

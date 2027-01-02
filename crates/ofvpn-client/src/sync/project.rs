@@ -9,7 +9,7 @@ use ofvpn_core::{
     rules::{PolicyGroup, Routing, RuleKind},
     singbox::TAG_ISP,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn identity(id: &Option<String>) -> SyncResult<String> {
     id.clone().ok_or(INVALID_PAYLOAD)
@@ -44,9 +44,10 @@ pub(crate) fn node_index(
     settings: &Settings,
     parsed: &BTreeMap<String, Vec<Node>>,
     manual: &[ManualRecord],
-) -> HashMap<String, NodeRef> {
-    let mut index = HashMap::new();
-    let mut ambiguous = Vec::new();
+) -> Vec<(String, NodeRef)> {
+    let mut index = Vec::new();
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
     for source in &settings.sources {
         let Some(id) = source.sync_id.as_deref() else { continue };
         let aliases: HashMap<_, _> = source.tag_aliases.iter().map(|(raw, tag)| (tag, raw)).collect();
@@ -57,25 +58,27 @@ pub(crate) fn node_index(
             } else {
                 None
             };
-            if index.insert(n.name.clone(), NodeRef::new(id, name, n, manual_id)).is_some() {
-                ambiguous.push(&n.name);
+            if !seen.insert(&n.name) {
+                ambiguous.insert(&n.name);
             }
+            index.push((n.name.clone(), NodeRef::new(id, name, n, manual_id)));
         }
     }
-    for tag in ambiguous {
-        index.remove(tag);
-    }
+    index.retain(|(tag, _)| !ambiguous.contains(tag));
+    // Rank before masking, by the source-local name, just as inline_refs does.
+    // Keep this order even when the labels themselves change during merge.
+    index.sort_unstable_by(|(_, a), (_, b)| a.name.cmp(&b.name));
     index
 }
 
 struct Projection<'a> {
     settings: &'a Settings,
-    nodes: HashMap<String, NodeRef>,
+    nodes: HashMap<&'a str, &'a NodeRef>,
 }
 
 impl Projection<'_> {
     fn node(&self, tag: &str) -> NodeRef {
-        self.nodes.get(tag).cloned().unwrap_or_else(|| NodeRef {
+        self.nodes.get(tag).copied().cloned().unwrap_or_else(|| NodeRef {
             name: tag.into(),
             source_sync_id: String::new(),
             protocol: String::new(),
@@ -139,7 +142,8 @@ pub fn project_payload(
     mut url: impl FnMut(&SourceMeta) -> SyncResult<Option<String>>,
     mut inline: impl FnMut(&SourceMeta) -> SyncResult<Option<String>>,
 ) -> SyncResult<SyncPayload> {
-    let view = Projection { settings, nodes: node_index(settings, parsed, manual) };
+    let index = node_index(settings, parsed, manual);
+    let view = Projection { settings, nodes: index.iter().map(|(tag, n)| (tag.as_str(), n)).collect() };
     let mut out = SyncPayload {
         secrets_excluded: !options.include_secrets,
         local_aliases: settings.sync_aliases.clone(),
@@ -226,7 +230,7 @@ pub fn project_payload(
             }),
         });
     }
-    out.local_nodes = view.nodes.into_values().collect();
+    out.local_nodes = index.into_iter().map(|(_, n)| n).collect();
     out.local_provider_groups = settings
         .routing
         .groups

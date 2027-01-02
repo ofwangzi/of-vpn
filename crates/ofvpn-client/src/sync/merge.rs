@@ -7,6 +7,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
 };
+use zeroize::Zeroize;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,7 +77,19 @@ pub struct SyncMerge {
     pub preview: SyncMergePreview,
 }
 
+// Keep the receiver's choices outside both the portable payload and preview.
+// Sanitizing a label after merging must not turn a local choice into an edit.
+#[derive(Default)]
+pub(super) struct LocalChoices(HashMap<SyncKind, HashSet<String>>);
+
+impl LocalChoices {
+    pub(super) fn contains(&self, kind: SyncKind, id: &str) -> bool {
+        self.0.get(&kind).is_some_and(|ids| ids.contains(id))
+    }
+}
+
 pub(crate) struct MergePlan {
+    pub(super) local: LocalChoices,
     pub merged: SyncMerge,
     // A newly imported credential may require hiding a previously public
     // local name. Remember the choice before sanitizing the combined data.
@@ -87,6 +100,7 @@ type ItemKey = (SyncKind, String);
 pub(crate) type Aliases = HashMap<ItemKey, String>;
 
 struct Merge<'a> {
+    local: LocalChoices,
     three_way: bool,
     options: &'a SyncApplyOptions,
     aliases: Aliases,
@@ -182,6 +196,11 @@ impl Merge<'_> {
                 }
             }
             if let Some(value) = chosen {
+                if left == Some(value)
+                    && matches!(kind, SyncKind::Source | SyncKind::Profile | SyncKind::Group | SyncKind::Rule)
+                {
+                    self.local.0.entry(kind).or_default().insert(pair.1.clone());
+                }
                 self.tombstones.remove(&pair);
                 output.push(value.clone());
             }
@@ -218,10 +237,12 @@ fn align_manual_refs(payload: &mut Cow<'_, SyncPayload>, source: &str, chosen: &
             changes.insert(old.reference(source), &new.name);
         }
     }
-    if changes.is_empty() {
-        return;
+    if !changes.is_empty() {
+        align_refs(payload.to_mut(), |n| changes.get(n).copied());
     }
-    let data = payload.to_mut();
+}
+
+fn align_refs<'a>(data: &mut SyncPayload, replacement: impl Fn(&NodeRef) -> Option<&'a String>) {
     let profiles = data.profiles.iter_mut().flat_map(|p| p.selected.iter_mut().chain(p.routing.node_refs_mut()));
     for n in data
         .favorites
@@ -231,8 +252,9 @@ fn align_manual_refs(payload: &mut Cow<'_, SyncPayload>, source: &str, chosen: &
         .chain(data.pending_templates.node_refs_mut())
         .chain(&mut data.local_nodes)
     {
-        if let Some(name) = changes.get(n) {
-            n.name.clone_from(name);
+        if let Some(name) = replacement(n) {
+            n.name.zeroize();
+            n.name.push_str(name);
         }
     }
 }
@@ -283,11 +305,15 @@ pub(crate) fn merge_records(
         }
         labels
     };
+    // A receiving device can know additional credentials. Rebuild the
+    // canonical order before masking a previously visible inline reference.
+    remote.local_nodes = reconcile::inline_refs(&inline);
     remote.sanitize(redactions());
     let mut preview = SyncMergePreview::default();
     let aliases = reconcile::prepare(local, &mut remote, &inline, base.is_none(), local_allow_http, &mut preview)?;
     let deleted = |p: &SyncPayload| p.tombstones.iter().map(|t| (t.kind, t.sync_id.clone())).collect();
     let mut m = Merge {
+        local: LocalChoices::default(),
         three_way: base.is_some(),
         options,
         aliases,
@@ -354,6 +380,23 @@ pub(crate) fn merge_records(
         });
     }
     let mut left = Cow::Borrowed(local);
+    // A later transfer can hide names that were visible on first contact.
+    // Compare those references under the same labels before computing
+    // favorite identities, so an existing favorite isn't added a second time.
+    {
+        let mut labels = redactions();
+        labels.include_payload(&remote);
+        let slots = labels.subscription_labels(local.local_nodes.iter());
+        let changes: HashMap<_, _> = local
+            .local_nodes
+            .iter()
+            .zip(&slots)
+            .filter_map(|(n, slot)| Some((n, slot.as_ref().filter(|s| **s != n.name)?)))
+            .collect();
+        if !changes.is_empty() {
+            align_refs(left.to_mut(), |n| changes.get(n).copied());
+        }
+    }
     let mut right = Cow::Owned(remote);
     let mut base_records = Cow::Owned(ancestor);
     if let Some(source) = sources.iter().find(|s| s.origin == "manual") {
@@ -483,7 +526,7 @@ pub(crate) fn merge_records(
     labels.include_payload(&remote);
     payload.sanitize_with_preview(labels, Some(&mut m.preview));
     payload.check_identities()?;
-    Ok(MergePlan { merged: SyncMerge { payload, preview: m.preview }, retained_manual_names })
+    Ok(MergePlan { local: m.local, merged: SyncMerge { payload, preview: m.preview }, retained_manual_names })
 }
 
 impl SyncPayload {

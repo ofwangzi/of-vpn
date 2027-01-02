@@ -301,14 +301,224 @@ fn distinct_redacted_manual_labels_export_in_both_modes() {
     assert!(matches!(duplicate.validate(), Err(INVALID_PAYLOAD)));
 }
 
+fn short_marker() -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(format!("Q{}", &new_sync_id().unwrap()[..2]))
+}
+
+fn generated_link(marker: &str, name: &str) -> String {
+    format!("trojan://{marker}@example.invalid:443#{name}")
+}
+
+#[test]
+fn redacted_subscription_favorites_keep_distinct_bindings_in_both_modes() {
+    let dir = tmp("sync-subscription-labels");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let first = format!("North-{}", marker.as_str());
+    let second = format!("South-{}", marker.as_str());
+    let links = [generated_link(&marker, &first), generated_link(&marker, &second)].join("\n");
+    sender.import(&links, false, None).unwrap();
+    {
+        let mut g = sender.lock();
+        g.settings.favorite_nodes = vec![second.clone(), first.clone()];
+        g.settings.selected = Some(first.clone());
+        g.settings.routing = ordinary_routing(&[&second, &first]);
+        g.settings.ai_guard.pinned_node_id = Some(second.clone());
+    }
+    sender.save_profile("Both", None).unwrap();
+    let mut references = Vec::new();
+    for include in [false, true] {
+        file.export(&sender, include);
+        let mut data = file.payload();
+        data.validate().unwrap();
+        assert_eq!(data.favorites.len(), 2);
+        assert!(data.favorites[0] != data.favorites[1]);
+        assert!(data.favorites.iter().all(|n| n.manual_sync_id.is_none() && !n.name.contains(marker.as_str())));
+        if include {
+            assert!(data.favorites == references);
+            let preview = preview_merge(&SyncPayload::default(), &data, None, false).unwrap();
+            assert!(preview.missing_refs.is_empty());
+            // An older producer may leave these labels visible. The receiver
+            // must assign the same identities before validating the merge.
+            // The provider can also reorder its rows between snapshots.
+            // Restore the original references against the reversed source.
+            let mut incoming = data.clone();
+            incoming.sources[0].body = Some(links.lines().rev().collect::<Vec<_>>().join("\n"));
+            write_with_pass(&file.path, &incoming, &file.pass);
+            incoming.favorites[0].name.clone_from(&second);
+            incoming.favorites[1].name.clone_from(&first);
+            let merged = merge(&SyncPayload::default(), &incoming, None, false, &Default::default()).unwrap();
+            assert!(merged.payload.favorites == references);
+            assert!(merged.preview.missing_refs.is_empty());
+        } else {
+            assert!(!serde_json::to_string(&data).unwrap().contains(marker.as_str()));
+            references.clone_from(&data.favorites);
+        }
+        assert!(data.profiles[0].selected.as_ref() == Some(&data.favorites[1]));
+        for table in [&data.routing, &data.profiles[0].routing] {
+            assert!(table.groups[0].members == data.favorites);
+            assert!(table.groups[0].manual_member.as_ref() == Some(&data.favorites[0]));
+        }
+        assert!(
+            data.pending_templates.ai_guard.as_ref().unwrap().egress
+                == Some(EgressIntent::Node(data.favorites[0].clone()))
+        );
+        data.favorites[1] = data.favorites[0].clone();
+        assert!(matches!(data.validate(), Err(INVALID_PAYLOAD)));
+    }
+
+    let receiver = dir.join("receiver");
+    let (to, _, _) = mk(&receiver);
+    add_node(&to, &first); // Force a receiver-specific alias for the first subscription node.
+    let preview = file.preview(&to);
+    assert!(preview.missing_refs.is_empty());
+    assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+    file.apply(&to, &preview);
+    drop(to);
+    let (to, _, _) = mk(&receiver);
+    {
+        let g = to.lock();
+        let source = g.settings.sources.iter().find(|s| s.id != MANUAL_SOURCE).unwrap();
+        let alias = &source.tag_aliases[&first];
+        assert!(alias != &first);
+        assert!(g.settings.favorite_nodes == [second.clone(), alias.clone()]);
+        assert!(g.settings.profiles[0].selected.as_ref() == Some(alias));
+        check_route(&g.settings.routing, &[&second, alias]);
+        check_route(&g.settings.profiles[0].routing, &[&second, alias]);
+        assert!(g.settings.pending_sync_refs.is_empty());
+    }
+    file.export(&to, false);
+    assert!(file.payload().favorites == references);
+}
+
+#[test]
+fn newly_masked_subscription_favorites_merge_with_the_previous_transfer() {
+    let dir = tmp("sync-subscription-repeat");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let names = [format!("First-{}", marker.as_str()), format!("Second-{}", marker.as_str())];
+    let links = names.each_ref().map(|name| generated_link(&new_sync_id().unwrap(), name)).join("\n");
+    sender.import(&links, false, None).unwrap();
+    sender.lock().settings.favorite_nodes = names.to_vec();
+    file.export(&sender, true);
+    file.apply(&to, &file.preview(&to));
+    sender.add_manual_node(Some(generated_link(&marker, "Incoming")), None).unwrap();
+    file.export(&sender, true);
+    let preview = file.preview(&to);
+    assert!(preview.missing_refs.is_empty() && preview.conflicts.is_empty());
+    assert_eq!(preview.unchanged.iter().filter(|c| c.kind == SyncKind::Favorite).count(), 2);
+    assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+    file.apply(&to, &preview);
+    assert!(to.lock().settings.favorite_nodes == names);
+}
+
+#[test]
+fn redaction_preserves_optimized_copies_in_each_profile_scope() {
+    let dir = tmp("sync-copy-labels");
+    let marker = short_marker();
+    let base = format!("Local-{}", marker.as_str());
+    let (sender, to, file) = rename_pair(&dir, &[&base]);
+    let old = {
+        let mut g = to.lock();
+        g.settings.cf_ips = vec![CfIp { ip: "192.0.2.1".into(), ms: 4.0, mbps: None }];
+        let copy = Ctl::expanded_nodes(&g).pop().unwrap().name;
+        g.settings.selected = Some(copy.clone());
+        g.settings.last_connected_line = Some(copy.clone());
+        g.settings.routing = ordinary_routing(&[&copy, &base]);
+        copy
+    };
+    to.save_profile("Local", None).unwrap();
+    // Only the active configuration gains this literal, so its generated
+    // tag will differ from the one in the saved profile.
+    let renamed = "South";
+    let literal = old.replacen(&base, renamed, 1);
+    rename_node(&sender, &base, renamed);
+    sender.import(&generated_link(&new_sync_id().unwrap(), &literal), false, None).unwrap();
+    sender.add_manual_node(Some(generated_link(&marker, "Incoming")), None).unwrap();
+    file.export(&sender, true);
+    let initial = file.preview(&to);
+    assert!(initial.missing_refs.is_empty());
+    assert!(!serde_json::to_string(&initial).unwrap().contains(marker.as_str()));
+    file.accept_rename(&to);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let g = to.lock();
+    let active = Ctl::expanded_nodes(&g).pop().unwrap().name;
+    assert!(active != old && active != literal);
+    assert!(g.settings.selected.as_ref() == Some(&active));
+    assert!(g.settings.last_connected_line.as_ref() == Some(&active));
+    assert!(g.settings.profiles[0].selected.as_ref() == Some(&literal));
+    check_route(&g.settings.routing, &[&active, renamed]);
+    check_route(&g.settings.profiles[0].routing, &[&literal, renamed]);
+    assert!(g.settings.pending_sync_refs.is_empty());
+}
+
+#[test]
+fn redaction_preserves_unchanged_local_names_after_reopen() {
+    let dir = tmp("sync-local-names");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    sender.add_manual_node(Some(generated_link(&marker, "Incoming")), None).unwrap();
+    file.export(&sender, true);
+    let receiver = dir.join("receiver");
+    let (to, _, _) = mk(&receiver);
+    let name = format!("Local-{}", marker.as_str());
+    add_url(&to, "local", &format!("https://example.invalid/{}", new_sync_id().unwrap()));
+    add_node(&to, &name);
+    let copy = {
+        let mut g = to.lock();
+        g.settings.source_mut("local").unwrap().name.clone_from(&name);
+        g.settings.cf_ips = vec![CfIp { ip: "192.0.2.1".into(), ms: 4.0, mbps: None }];
+        let copy = Ctl::expanded_nodes(&g).pop().unwrap().name;
+        g.settings.selected = Some(copy.clone());
+        g.settings.routing = ordinary_routing(&[&copy]);
+        g.settings.routing.groups[0].name.clone_from(&name);
+        g.settings.routing.rules[0].note.clone_from(&name);
+        copy
+    };
+    to.save_profile(&name, None).unwrap();
+    let preview = file.preview(&to);
+    assert!(preview.missing_refs.is_empty());
+    for kind in [SyncKind::Profile, SyncKind::Source, SyncKind::Group, SyncKind::Rule] {
+        assert!(preview.unchanged.iter().any(|c| c.kind == kind));
+    }
+    assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+    file.apply(&to, &preview);
+    drop(to);
+    let (to, _, _) = mk(&receiver);
+    {
+        let g = to.lock();
+        let s = &g.settings;
+        assert!(s.source("local").unwrap().name == name);
+        assert!(s.profiles[0].name == name);
+        assert!(s.profiles[0].selected.as_ref() == Some(&copy));
+        for table in [&s.routing, &s.profiles[0].routing] {
+            check_route(table, &[&copy]);
+            assert!(table.groups[0].name == name && table.rules[0].note == name);
+        }
+        assert!(s.pending_sync_refs.is_empty());
+    }
+    for include in [false, true] {
+        file.export(&to, include);
+        let data = file.payload();
+        assert!(data.sources.iter().all(|s| !s.name.contains(marker.as_str())));
+        assert!(!serde_json::to_string(&data.profiles).unwrap().contains(marker.as_str()));
+        assert!(!serde_json::to_string(&data.routing).unwrap().contains(marker.as_str()));
+    }
+}
+
 #[test]
 fn redaction_hides_embedded_short_credentials_in_both_modes() {
     let dir = tmp("sync-short-display");
     let (ctl, _, _) = mk(&dir);
     let file = Transfer::new(&dir);
-    let marker = zeroize::Zeroizing::new(format!("Q{}", &new_sync_id().unwrap()[..2]));
+    let marker = short_marker();
     let label = format!("West-{}-Edge", marker.as_str());
-    let link = format!("trojan://{}@example.invalid:443#{label}", marker.as_str());
+    let link = generated_link(&marker, &label);
     ctl.add_manual_node(Some(link), None).unwrap();
     ctl.lock().settings.favorite_nodes.push(label);
     for include in [false, true] {
