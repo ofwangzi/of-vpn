@@ -1,17 +1,19 @@
 use super::*;
 use ofvpn_core::rules::{self, GroupKind, Routing, RuleAction};
 
-pub(super) const CLASH: &str = r#"proxies:
-  - {name: hk-node-1, type: trojan, server: 192.0.2.1, port: 443, password: demo-pw}
-  - {name: hk-node-2, type: trojan, server: 192.0.2.2, port: 443, password: demo-pw}
-  - {name: sg-node, type: trojan, server: 192.0.2.3, port: 443, password: demo-pw}
+pub(super) fn clash_fixture() -> &'static str {
+    fx(r#"proxies:
+  - {name: hk-node-1, type: trojan, server: 192.0.2.1, port: 443, password: [[fake:shared]]}
+  - {name: hk-node-2, type: trojan, server: 192.0.2.2, port: 443, password: [[fake:shared]]}
+  - {name: sg-node, type: trojan, server: 192.0.2.3, port: 443, password: [[fake:shared]]}
 proxy-groups:
   - {name: choice, type: select, proxies: [hk-node-1, hk-node-2, DIRECT]}
   - {name: fastest, type: url-test, proxies: [choice, sg-node]}
 rules: [MATCH,DIRECT]
 dns: {enable: false}
 tun: {enable: false}
-"#;
+"#)
+}
 
 fn serve(ctl: &mut Ctl, body: &str) {
     let body = body.to_string();
@@ -41,14 +43,14 @@ fn refresh_keeps_only_this_sources_valid_pins_and_strict_settings() {
     let dir = tmp("group-refresh");
     let (mut ctl, _, _) = mk(&dir);
     add_manual_group(&ctl);
-    let preview = ctl.preview(CLASH, false);
+    let preview = ctl.preview(clash_fixture(), false);
     assert_eq!(preview.ignored, ["DNS", "tun", "分流规则"]);
     assert_eq!(routing(&ctl).groups.len(), 1);
-    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
     let untouched = routing(&ctl);
     assert_eq!(untouched.groups.len(), 3);
     assert!(!untouched.cn_direct && untouched.rules.is_empty());
-    serve(&mut ctl, CLASH);
+    serve(&mut ctl, clash_fixture());
     ctl.import("https://sub.test/feed", false, None).unwrap();
     let id = ctl.state().sources[1].id.clone();
     let mut before = routing(&ctl);
@@ -65,7 +67,7 @@ fn refresh_keeps_only_this_sources_valid_pins_and_strict_settings() {
     ctl.set_settings(&json!({"routing": before})).unwrap();
     ctl.select_group_member(&choice, "hk-node-2 (2)").unwrap();
 
-    let updated = CLASH
+    let updated = clash_fixture()
         .replace("fastest", "new pool")
         .replace("hk-node-1, hk-node-2, DIRECT", "sg-node, hk-node-2")
         .replace("type: select", "type: fallback");
@@ -82,7 +84,7 @@ fn refresh_keeps_only_this_sources_valid_pins_and_strict_settings() {
     assert_ne!(after.groups[4].id, before.groups[4].id);
     assert_eq!(routing(&mk(&dir).0), after);
     let persisted = std::fs::read_to_string(dir.join("cfg/settings.json")).unwrap();
-    assert!(!persisted.contains("demo-pw") && !persisted.contains("https://sub.test"));
+    assert!(!persisted.contains(fx("[[fake:shared]]")) && !persisted.contains("https://sub.test"));
 
     serve(&mut ctl, "proxies: []");
     assert!(ctl.refresh(Some(id.clone())).is_err());
@@ -105,8 +107,8 @@ fn refresh_keeps_only_this_sources_valid_pins_and_strict_settings() {
 fn duplicate_tags_survive_disable_delete_restart_and_inline_edits() {
     let dir = tmp("group-duplicate-tags");
     let (ctl, _, _) = mk(&dir);
-    ctl.import(CLASH, false, None).unwrap();
-    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
     let sources = ctl.state().sources;
     let (first, second) = (&sources[0].id, &sources[1].id);
     let kept = routing(&ctl).groups[2..].to_vec();
@@ -119,7 +121,7 @@ fn duplicate_tags_survive_disable_delete_restart_and_inline_edits() {
     assert_eq!(routing(&ctl).groups, kept);
     assert!(ctl.state().nodes.iter().all(|node| node.source_id == *second && node.id.ends_with(" (2)")));
     ctl.select_group_member(&kept[0].id, "hk-node-1 (2)").unwrap();
-    let replacement = CLASH.replace("type: select", "type: load-balance");
+    let replacement = clash_fixture().replace("type: select", "type: load-balance");
     ctl.set_source(second, &json!({"body": replacement})).unwrap();
     let updated = routing(&ctl);
     assert_eq!(updated.groups[0].kind, GroupKind::Auto);
@@ -136,9 +138,9 @@ fn clearing_self_sources_removes_only_owned_groups_and_repairs_references() {
     let dir = tmp("group-clear");
     let (mut ctl, _, _) = mk(&dir);
     add_manual_group(&ctl);
-    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
     let remaining = routing(&ctl).groups;
-    serve(&mut ctl, CLASH);
+    serve(&mut ctl, clash_fixture());
     ctl.import("https://alpha.test/feed", true, None).unwrap();
     ctl.import("https://beta.test/feed", true, None).unwrap();
     let mut table = routing(&ctl);
@@ -172,18 +174,18 @@ fn clearing_self_sources_removes_only_owned_groups_and_repairs_references() {
 fn manual_group_with_the_generated_id_is_never_overwritten() {
     let dir = tmp("group-collision");
     let (ctl, _, _) = mk(&dir);
-    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
     let id = ctl.state().sources[0].id.clone();
     let mut table = routing(&ctl);
     table.groups[0].source_subscription = None;
     table.groups[0].name = "manual".into();
     ctl.set_settings(&json!({"routing": table})).unwrap();
-    ctl.set_source(&id, &json!({"body":CLASH})).unwrap();
+    ctl.set_source(&id, &json!({"body":clash_fixture()})).unwrap();
     let merged = routing(&ctl);
     assert_eq!(merged.groups[0], table.groups[0]);
     assert_eq!(merged.groups.len(), 3);
     assert_ne!(merged.groups[0].id, merged.groups[2].id);
-    ctl.set_source(&id, &json!({"body":CLASH})).unwrap();
+    ctl.set_source(&id, &json!({"body":clash_fixture()})).unwrap();
     assert_eq!(routing(&ctl), merged);
     ctl.remove_source(&id).unwrap();
     assert_eq!(routing(&ctl).groups, [table.groups[0].clone()]);
@@ -198,12 +200,12 @@ fn legacy_cache_aliases_and_new_literal_suffixes_cannot_steal_a_pinned_tag() {
         ctl.lock().settings.upsert_source(SourceMeta { id: id.into(), origin: "inline".into(), ..Default::default() });
     }
     ctl.load_cached();
-    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
     let group = routing(&ctl).groups.remove(0);
     let owner = group.source_subscription.as_deref().unwrap();
     assert_eq!(group.members[0], "hk-node-1 (3)");
     ctl.select_group_member(&group.id, &group.members[0]).unwrap();
-    let new_body = CLASH.replacen(
+    let new_body = clash_fixture().replacen(
         "proxies:\n",
         "proxies:\n  - {name: 'hk-node-1 (3)', type: trojan, server: hk.test, port: 8443, password: demo-pw}\n",
         1,
@@ -222,7 +224,7 @@ fn legacy_cache_aliases_and_new_literal_suffixes_cannot_steal_a_pinned_tag() {
 fn backup_restore_reserves_missing_url_group_tags_until_url_replacement() {
     let dir = tmp("group-backup");
     let (mut ctl, _, _) = mk(&dir);
-    serve(&mut ctl, CLASH);
+    serve(&mut ctl, clash_fixture());
     ctl.import("https://sub.test/feed", false, None).unwrap();
     let id = ctl.state().sources[0].id.clone();
     let before = routing(&ctl);
@@ -231,9 +233,9 @@ fn backup_restore_reserves_missing_url_group_tags_until_url_replacement() {
     restored.import_backup(&std::fs::read_to_string(path).unwrap(), Some("demo-pass-1")).unwrap();
     assert_eq!(routing(&restored), before);
     assert!(restored.state().nodes.is_empty());
-    restored.import(CLASH, false, None).unwrap();
+    restored.import(clash_fixture(), false, None).unwrap();
     assert_eq!(routing(&restored).groups[2].members[0], "hk-node-1 (2)");
-    serve(&mut restored, &CLASH.replace("hk-node-1, hk-node-2, DIRECT", "sg-node"));
+    serve(&mut restored, &clash_fixture().replace("hk-node-1, hk-node-2, DIRECT", "sg-node"));
     restored.set_source(&id, &json!({"url":"https://sub.test/new"})).unwrap();
     let after = routing(&restored);
     assert_eq!(after.groups[0].id, before.groups[0].id);
@@ -253,12 +255,12 @@ fn existing_groups_keep_their_slots_when_a_subscription_fills_the_table() {
         .collect();
     ctl.set_settings(&json!({"routing":{"groups":manual}})).unwrap();
     let before = routing(&ctl);
-    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
     let table = routing(&ctl);
     assert_eq!(table.groups.len(), rules::MAX_GROUPS);
     assert_eq!(&table.groups[..manual.len()], before.groups);
     let saved = table.groups.last().unwrap();
-    let reordered = CLASH.replace("choice", "temp").replace("fastest", "choice").replace("temp", "fastest");
+    let reordered = clash_fixture().replace("choice", "temp").replace("fastest", "choice").replace("temp", "fastest");
     ctl.set_source(saved.source_subscription.as_deref().unwrap(), &json!({"body":reordered})).unwrap();
     let refreshed = routing(&ctl);
     assert_eq!(refreshed.groups.last().unwrap().id, saved.id);
@@ -269,7 +271,7 @@ fn existing_groups_keep_their_slots_when_a_subscription_fills_the_table() {
 #[test]
 fn saved_profile_manual_group_collision_is_avoided_for_subscription_groups() {
     let (ctl, _, _) = mk(&tmp("group-profile-collision"));
-    ctl.import(CLASH, false, None).unwrap();
+    ctl.import(clash_fixture(), false, None).unwrap();
     let generated_id = routing(&ctl).groups[0].id.clone();
     let sub_id = routing(&ctl).groups[0].source_subscription.clone().unwrap();
     ctl.remove_source(&sub_id).unwrap();
@@ -284,7 +286,7 @@ fn saved_profile_manual_group_collision_is_avoided_for_subscription_groups() {
 
     // Re-importing the same source ID must avoid the saved profile's manual group ID.
     let mut ctl2 = ctl;
-    serve(&mut ctl2, CLASH);
+    serve(&mut ctl2, clash_fixture());
     ctl2.import("https://sub.test/collide", false, None).unwrap();
     let imported = routing(&ctl2).groups;
     assert_eq!(imported.len(), 2);
@@ -428,4 +430,37 @@ fn migrated_clash_rule_notes_use_the_language_at_import_time() {
     let table = routing(&ctl);
     assert_eq!(table.rules.iter().find(|r| r.value == "fallback.example.com").unwrap().note, "Imported from third");
     assert_eq!(table.rules.iter().find(|r| r.value == "chinese.example.com").unwrap().note, "导入自 fourth");
+}
+
+#[test]
+fn new_cross_source_collision_does_not_retarget_a_literal_numbered_pin() {
+    let dir = tmp("literal-tag-pin");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.import(fx("trojan://[[fake:random]]@192.0.2.9:443#hk-node-1"), false, None).unwrap();
+    let numbered = clash_fixture().replace("hk-node-1", "hk-node-1 (2)");
+    serve(&mut ctl, &numbered);
+    ctl.import("https://sub.test/feed", false, None).unwrap();
+    let group = routing(&ctl).groups.remove(0);
+    let id = group.source_subscription.unwrap();
+    ctl.select_group_member(&group.id, "hk-node-1 (2)").unwrap();
+    let updated = numbered
+        .replacen(
+            "proxies:\n",
+            fx("proxies:\n  - {name: hk-node-1, type: trojan, server: 192.0.2.8, port: 443, password: [[fake:random]]}\n"),
+            1,
+        )
+        .replace("proxies: [hk-node-1 (2)", "proxies: [hk-node-1, hk-node-1 (2)");
+    serve(&mut ctl, &updated);
+    ctl.refresh(Some(id.clone())).unwrap();
+    let check_pin = |ctl: &Ctl| {
+        let group = routing(ctl).groups.remove(0);
+        let pin = group.manual_member.unwrap();
+        let g = ctl.lock();
+        let node = g.parsed[&id].iter().find(|n| n.name == pin).unwrap();
+        assert_eq!(node.server, "192.0.2.1");
+        assert_eq!(group.members, ["hk-node-1 (3)", "hk-node-1 (2)", "hk-node-2"]);
+    };
+    check_pin(&ctl);
+    check_pin(&mk(&dir).0);
+    let _ = std::fs::remove_dir_all(dir);
 }

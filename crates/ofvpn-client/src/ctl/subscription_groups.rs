@@ -23,6 +23,9 @@ impl SourceMeta {
             }
             pending.push(node);
         }
+        // Keep literal tags before generating any suffixes. Otherwise a newly conflicting
+        // "A" earlier in the feed can take the tag of an existing, pinned "A (2)".
+        pending.retain(|node| node.name.trim().is_empty() || !used.insert(node.name.clone()));
         dedupe_names_against(pending, used);
         let mut aliases = std::collections::BTreeMap::new();
         for (name, node) in local_names.into_iter().zip(nodes) {
@@ -44,6 +47,15 @@ impl Inner {
             .filter(|(other, _)| other.as_str() != id)
             .flat_map(|(_, nodes)| nodes.iter().map(|n| n.name.clone()))
             .collect();
+        // A restored URL has no cached tags yet. An earlier refresh of another source
+        // must not claim the selected tag before its owner has a chance to validate it.
+        let pending = &self.settings.pending_selection_sources;
+        if !pending.is_empty() && !pending.iter().any(|owner| owner == id) {
+            used.extend(self.settings.selected.iter().cloned());
+            if let Some(copy) = &self.settings.pending_optimized_selection {
+                used.insert(copy.base.clone());
+            }
+        }
         for group in self
             .settings
             .routing

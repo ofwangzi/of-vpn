@@ -205,10 +205,12 @@ pub(crate) fn parse_port(raw: &str) -> Result<u16> {
 
 impl Node {
     pub fn endpoint(&self) -> String {
-        if self.server.contains(':') {
-            format!("[{}]:{}", self.server, self.port)
+        // A manual form can still contain brackets before server normalization.
+        let server = self.server.trim();
+        if server.contains(':') && !server.starts_with('[') {
+            format!("[{server}]:{}", self.port)
         } else {
-            format!("{}:{}", self.server, self.port)
+            format!("{server}:{}", self.port)
         }
     }
 

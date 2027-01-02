@@ -4,6 +4,15 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.7.0]
+
+### Fixed
+
+- 修复订阅导入时带 BOM 的链接和部分 Clash 配置识别异常，以及跨订阅同名节点的选线问题。
+- 从备份恢复订阅链接后，刷新失败或重启不再丢失原先选择的线路。对应订阅首次刷新成功时，会核对并保存选线结果。不安全的线路需重新手动选择。
+- 恢复备份、编辑手动节点或关闭 Cloudflare 优选时，若已选线路不可用，自动清除选择并保存。给手动节点改名时，已选的优选副本不再误切换到同名线路。
+- 连接前仅解析已启用来源中可用节点的域名。
+
 ## [0.6.0] - 2027-01-02
 
 ### Added

@@ -264,6 +264,15 @@ fn valid_hhmm(s: &str) -> bool {
     matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(hh), Ok(mm)) if hh < 24 && mm < 60)
 }
 
+/// A generated tag can change as literal names arrive from other sources.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizedSelection {
+    pub source_id: String,
+    pub base: String,
+    pub index: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -313,6 +322,13 @@ pub struct Settings {
     pub core_version: String,
     /// Selected node tag; None = automatic (urltest).
     pub selected: Option<String>,
+    /// A URL backup omits cached nodes. Remember the owner until it refreshes.
+    /// Older backups only have a tag, so several sources may still be candidates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_selection_sources: Vec<String>,
+    /// Only needed until the selected copy can be identified in the live pool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_optimized_selection: Option<OptimizedSelection>,
     /// Own source first, then third-party sources in insertion order.
     pub sources: Vec<SourceMeta>,
     /// Set after the user dismissed / acted on a clipboard prompt for this content hash.
@@ -468,6 +484,8 @@ impl Default for Settings {
             cf_lines: Vec::new(),
             core_version: ofvpn_core::PINNED_SING_BOX_VERSION.into(),
             selected: None,
+            pending_selection_sources: Vec::new(),
+            pending_optimized_selection: None,
             sources: Vec::new(),
             clipboard_seen: None,
             routing: Routing::default(),
@@ -604,6 +622,15 @@ fn normalize_policy(routing: &mut Routing, traffic: &mut TrafficSettings, dns: &
 }
 
 impl Settings {
+    pub(crate) fn effective_selection(&self) -> Option<&String> {
+        self.selected.as_ref().filter(|_| self.pending_selection_sources.is_empty())
+    }
+
+    pub(crate) fn clear_pending_selection(&mut self) {
+        self.pending_selection_sources.clear();
+        self.pending_optimized_selection = None;
+    }
+
     pub fn load(path: &Path) -> Settings {
         Self::from_value(read_json_object(path))
     }
@@ -988,7 +1015,10 @@ impl Settings {
                 }
             }
         }
-        update(&mut self.selected);
+        // A same-named manual line or generated copy does not own a pending URL choice.
+        if self.pending_selection_sources.is_empty() {
+            update(&mut self.selected);
+        }
         update(&mut self.last_connected_line);
         update_list(&mut self.favorite_nodes);
         update_list(&mut self.cf_names);

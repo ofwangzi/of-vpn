@@ -74,7 +74,7 @@ pub struct Pin {
 pub type Pins = BTreeMap<String, Pin>;
 
 /// An answer we would never connect a node to (sinkhole / poisoning / our own fake-IP range).
-fn unusable(ip: &IpAddr) -> bool {
+pub(crate) fn unusable(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(a) => {
             let o = a.octets();

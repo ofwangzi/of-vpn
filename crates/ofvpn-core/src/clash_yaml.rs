@@ -14,9 +14,22 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 pub fn looks_like_clash(body: &str) -> bool {
-    body.lines().any(|l| l.trim_start().starts_with("proxies:"))
-        || body.trim_start().starts_with("{\"proxies\"")
-        || (body.trim_start().starts_with('{') && body.contains("\"proxies\""))
+    // A YAML mapping key can be quoted and separated from the colon by whitespace.
+    // Keep this cheap for clipboard checks, including flow mappings and JSON.
+    let proxies_key = |s: &str| {
+        s.split_once(':').is_some_and(|(key, _)| matches!(key.trim(), "proxies" | "'proxies'" | "\"proxies\""))
+    };
+    // YAML comments and directives can precede the root flow mapping. The
+    // document marker can also share a line with its opening brace.
+    let mut doc = body.trim_start();
+    loop {
+        doc = match doc.strip_prefix("---").filter(|rest| rest.starts_with(char::is_whitespace)) {
+            Some(rest) => rest.trim_start(),
+            None if doc.starts_with(['#', '%']) => doc.split_once('\n').map_or("", |(_, rest)| rest.trim_start()),
+            None => break,
+        };
+    }
+    doc.lines().any(proxies_key) || doc.strip_prefix('{').is_some_and(|flow| flow.split(',').any(proxies_key))
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -234,11 +247,13 @@ pub fn parse_proxy(p: &Value) -> Result<Node> {
         "tuic" => {
             let uuid = s(p, "uuid").ok_or_else(|| Error::Parse("tuic uuid (v5 only)".into()))?;
             validate_uuid(&uuid, &ty)?;
+            let (congestion_control, udp_relay_mode) =
+                crate::links::tuic_modes(s(p, "congestion-controller"), s(p, "udp-relay-mode"))?;
             NodeKind::Tuic {
                 uuid,
                 password: s(p, "password").ok_or_else(|| Error::Parse("tuic password".into()))?,
-                congestion_control: s(p, "congestion-controller"),
-                udp_relay_mode: s(p, "udp-relay-mode"),
+                congestion_control,
+                udp_relay_mode,
                 tls: tls(p, "sni"),
             }
         }
@@ -546,6 +561,12 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
             *skipped_counts.entry(rule_type).or_default() += 1;
             continue;
         }
+        // Mihomo's src modifier switches the match to the source address. Our
+        // IP rules match destinations only, so skip before deduplicating them.
+        if kind == RuleKind::IpCidr && parts[3..].iter().any(|p| p.eq_ignore_ascii_case("src")) {
+            *skipped_counts.entry(rule_type).or_default() += 1;
+            continue;
+        }
         let raw_value = parts[1];
         let raw_target = parts[2];
         let (action, target) = if raw_target.eq_ignore_ascii_case("DIRECT") {
@@ -600,6 +621,7 @@ fn parse_rules(value: &Value, report: &mut ParseReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::fx;
 
     fn grouped(groups: &str) -> ParseReport {
         let body = format!(
@@ -861,10 +883,57 @@ rules:
     }
 
     #[test]
+    fn detect_clash_with_quoted_keys_and_flow_mappings() {
+        use crate::subscription::{parse_any, Format};
+
+        let nodes = fx("[{type: trojan, name: 東京, server: test.example, port: 443, password: [[fake:random]]}]");
+        for body in [
+            format!("---\n'proxies': {nodes}"),
+            format!("\"proxies\" : {nodes}"),
+            format!("proxies : {nodes}"),
+            format!("{{mode: rule, proxies: {nodes}}}"),
+        ] {
+            let (format, report) = parse_any(&body).unwrap();
+            assert_eq!(format, Format::Clash);
+            assert_eq!(report.nodes[0].name, "東京");
+        }
+        assert!(!looks_like_clash(fx("trojan://[[fake:random]]@test.example:443#proxies:")));
+    }
+
+    #[test]
+    fn detect_flow_subscription_after_yaml_document_header() {
+        let flow =
+            fx("{mode: rule, proxies: [{type: trojan, server: 192.0.2.1, port: 443, password: [[fake:random]]}]}");
+        for header in ["# provider export\n", "--- ", "--- # subscription\n", "%YAML 1.2\n---\n"] {
+            let body = format!("{header}{flow}");
+            assert_eq!(parse(&body).unwrap().nodes.len(), 1);
+            assert_eq!(crate::subscription::parse_any(&body).unwrap().1.nodes.len(), 1);
+        }
+    }
+
+    #[test]
     fn json_flow_style_like_our_mihomo_output() {
         let j = r#"{"proxies": [{"name": "A", "type": "trojan", "server": "a.example.com", "port": 443, "password": "p"}], "rules": ["MATCH,PROXY"]}"#;
         assert!(looks_like_clash(j));
         assert_eq!(parse(j).unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn tuic_clash_drops_unsupported_modes_and_normalizes_valid_ones() {
+        let proxy = crate::test_fixtures::fx(
+            "type: tuic, server: 192.0.2.1, port: 443, uuid: [[fake:uuid]], password: [[fake:random]]",
+        );
+        let report = parse(&format!(
+            "proxies:\n  - {{{proxy}, congestion-controller: unknown}}\n  - {{{proxy}, udp-relay-mode: unknown}}\n  - {{{proxy}, congestion-controller: NEW_RENO, udp-relay-mode: Native}}"
+        ))
+        .unwrap();
+        assert_eq!(report.skipped, ["TUIC", "TUIC"]);
+        assert_eq!(report.nodes.len(), 1);
+        let NodeKind::Tuic { congestion_control, udp_relay_mode, .. } = &report.nodes[0].kind else {
+            panic!("expected TUIC");
+        };
+        assert_eq!(congestion_control.as_deref(), Some("new_reno"));
+        assert_eq!(udp_relay_mode.as_deref(), Some("native"));
     }
 
     #[test]
@@ -913,6 +982,24 @@ rules:
             &r.nodes[2].kind,
             NodeKind::Hysteria2 { sni: Some(s), certificate_sha256: Some(_), obfs_password: None, insecure: false, .. } if s == "hy.test"
         ));
+    }
+
+    #[test]
+    fn source_ip_rules_do_not_become_destination_rules_or_shadow_them() {
+        let r = parse(
+            r#"proxies: []
+rules:
+  - IP-CIDR,192.0.2.0/24,REJECT,src
+  - IP-CIDR6,2001:db8::/32,REJECT,no-resolve,src
+  - IP-CIDR,192.0.2.0/24,Streaming,no-resolve
+"#,
+        )
+        .unwrap();
+        assert_eq!(r.rules.len(), 1);
+        assert_eq!(r.rules[0].value, "192.0.2.0/24");
+        assert_eq!(r.rules[0].action, RuleAction::Proxy);
+        assert_eq!(r.rules[0].target.as_deref(), Some("Streaming"));
+        assert_eq!(r.skipped_rules, [("IP-CIDR".into(), 1), ("IP-CIDR6".into(), 1)]);
     }
 
     #[test]
