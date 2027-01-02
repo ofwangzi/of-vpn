@@ -445,6 +445,51 @@ fn receiver_masking_preserves_bodyless_favorites() {
 }
 
 #[test]
+fn partial_cache_does_not_redirect_a_published_slot() {
+    let dir = tmp("partial-cache-slot");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let literal = "Redacted [node 1]";
+    let second = format!("second-{}", marker.as_str());
+    let links = [literal, &second].map(|name| generated_link(&new_sync_id().unwrap(), name)).join("\n");
+    let (_, report) = ofvpn_core::subscription::parse_any(&links).unwrap();
+    let url = format!("https://example.org/{}", new_sync_id().unwrap());
+    add_url(&sender, "provider", &url);
+    add_url(&to, "provider", &url);
+    to.add_manual_node(Some(generated_link(&marker, "local")), None).unwrap();
+    // The receiver's only row has the same endpoint and its name needs
+    // masking only on this device. It must not inherit the missing row's slot.
+    sender.lock().parsed.insert("provider".into(), report.nodes.clone());
+    sender.lock().settings.favorite_nodes = vec![literal.into()];
+    file.export(&sender, true);
+    let missing = |p: &SyncMergePreview| p.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count();
+    to.lock().parsed.insert("provider".into(), report.nodes);
+    assert_eq!(missing(&file.preview(&to)), 0);
+    to.lock().parsed.get_mut("provider").unwrap().remove(0);
+    assert_eq!(missing(&file.preview(&to)), 1);
+
+    {
+        let mut g = sender.lock();
+        g.settings.favorite_nodes.push(second.clone());
+        g.settings.routing = ordinary_routing(&[literal, &second]);
+    }
+    file.export(&sender, true);
+    let preview = file.preview(&to);
+    assert_eq!(missing(&preview), 1);
+    assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+    file.apply(&to, &preview);
+    let g = to.lock();
+    assert!(g.settings.favorite_nodes == [second]);
+    let pending = &g.settings.pending_sync_refs;
+    assert_eq!(pending.favorites.len(), 1);
+    let group = &pending.routing.groups[0];
+    assert!(group.members[0] == pending.favorites[0] && group.members[0] != group.members[1]);
+    assert!(!serde_json::to_string(pending).unwrap().contains(marker.as_str()));
+}
+
+#[test]
 fn receiver_masking_keeps_literal_subscription_placeholders_distinct() {
     let dir = tmp("sync-literal-slot");
     let (sender, _, _) = mk(&dir.join("from"));
@@ -525,6 +570,89 @@ fn receiver_masking_keeps_copy_and_base_when_remote_credential_loses() {
     check_route(&g.settings.routing, &[&copy, &base]);
     check_route(&g.settings.profiles[0].routing, &[&copy, &base]);
     assert!(g.settings.pending_sync_refs.is_empty());
+}
+
+#[test]
+fn reordered_inline_keeps_copy_bindings_when_remote_credential_loses() {
+    let dir = tmp("reordered-copy-bindings");
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let base = format!("base-{}", marker.as_str());
+    let node = optimized_node();
+    let uuid = node["kind"]["uuid"].as_str().unwrap();
+    let link = format!("vless://{uuid}@example.org:443?security=tls&type=ws&path=%2F#{}", base);
+    let other = generated_link(&new_sync_id().unwrap(), "other");
+    to.import(&format!("{link}\n{other}"), false, None).unwrap();
+    to.add_manual_node(Some(generated_link(&new_sync_id().unwrap(), "local")), None).unwrap();
+    file.export(&to, true);
+    let mut incoming = file.payload();
+    let source = incoming.sources.iter_mut().find(|s| s.body.is_some()).unwrap();
+    source.body = Some(format!("{other}\n{link}"));
+    let remote = ofvpn_core::subscription::parse_link(&generated_link(&marker, "local")).unwrap();
+    incoming.manual_nodes[0].credentials = Some(remote.kind);
+    write_with_pass(&file.path, &incoming, &file.pass);
+    let copy = {
+        let mut g = to.lock();
+        g.settings.cf_ips = vec![CfIp { ip: "192.0.2.1".into(), ms: 4.0, mbps: None }];
+        let copy = Ctl::expanded_nodes(&g).pop().unwrap().name;
+        assert!(copy != base && copy.contains(&base));
+        g.settings.selected = Some(copy.clone());
+        g.settings.favorite_nodes = vec![base.clone()];
+        g.settings.routing = ordinary_routing(&[&copy, &base]);
+        copy
+    };
+    to.save_profile("local profile", None).unwrap();
+    let preview = file.preview(&to);
+    assert!(preview.conflicts.iter().any(|c| c.kind == SyncKind::ManualNode));
+    let source = preview.conflicts.iter().find(|c| c.kind == SyncKind::Source).unwrap();
+    let mut options = preview.apply_options();
+    options.resolutions.insert(source.conflict_id.clone(), Resolution::UseRemote);
+    let approved = to.preview_sync_file_with_options(&file.path, &file.pass, options).unwrap();
+    assert!(approved.missing_refs.is_empty());
+    assert!(!serde_json::to_string(&approved).unwrap().contains(marker.as_str()));
+    file.apply(&to, &approved);
+    let g = to.lock();
+    let provider = g.settings.sources.iter().find(|s| s.id != MANUAL_SOURCE).unwrap();
+    assert!(g.parsed[&provider.id][0].name == "other");
+    assert!(g.settings.favorite_nodes == [base.clone()]);
+    assert!(g.settings.selected.as_ref() == Some(&copy));
+    assert!(g.settings.profiles[0].selected.as_ref() == Some(&copy));
+    check_route(&g.settings.routing, &[&copy, &base]);
+    check_route(&g.settings.profiles[0].routing, &[&copy, &base]);
+    assert!(g.settings.pending_sync_refs.is_empty());
+}
+
+#[test]
+fn sender_only_masking_preserves_name_on_profile_edit() {
+    let dir = tmp("sender-only-profile");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let receiver = dir.join("receiver");
+    let (to, _, _) = mk(&receiver);
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let name = format!("profile-{}", marker.as_str());
+    add_url(&sender, "provider", &format!("https://example.org/{}", new_sync_id().unwrap()));
+    sender.save_profile(&name, None).unwrap();
+    file.export(&sender, true);
+    file.apply(&to, &file.preview(&to));
+    let desired = !to.lock().settings.profiles[0].routing.cn_direct;
+    {
+        let mut g = sender.lock();
+        let node = ofvpn_core::subscription::parse_link(&generated_link(&marker, "cached")).unwrap();
+        g.parsed.insert("provider".into(), vec![node]);
+        g.settings.profiles[0].routing.cn_direct = desired;
+    }
+    file.export(&sender, true);
+    assert!(file.payload().profiles[0].name == "Redacted");
+    let preview = file.preview(&to);
+    let approved = to.preview_sync_file_with_options(&file.path, &file.pass, all_remote(&preview)).unwrap();
+    file.apply(&to, &approved);
+    drop(to);
+    let (to, _, _) = mk(&receiver);
+    let g = to.lock();
+    assert_eq!(g.settings.profiles[0].routing.cn_direct, desired);
+    assert!(g.settings.profiles[0].name == name);
 }
 
 #[test]

@@ -621,7 +621,6 @@ impl Bindings<'_> {
         &self,
         p: &SyncProfile,
         previous: Option<&Profile>,
-        local: Option<&SyncProfile>,
         copies_for: impl FnOnce(&[String], &[String]) -> TagChanges,
     ) -> SyncResult<Option<Profile>> {
         let mut profile = previous.cloned().unwrap_or_else(|| Profile {
@@ -650,8 +649,9 @@ impl Bindings<'_> {
             return Ok(None);
         }
         profile.sources = sources;
-        // A remote edit to another field can leave the public name unchanged.
-        if !retained && local.is_none_or(|old| old.name != p.name) {
+        // A name masked only by the sender's cache can differ from the
+        // receiver's projection without the user having renamed the profile.
+        if !retained && (previous.is_none() || p.name != publication::REDACTED_LABEL) {
             profile.name.clone_from(&p.name);
         }
         let mut missing = SyncRouting::default();
@@ -803,9 +803,8 @@ pub(crate) fn materialize(
     let mut profiles = Vec::new();
     for profile in &p.profiles {
         let previous = next.settings.profiles.iter().find(|v| v.sync_id.as_ref() == Some(&profile.sync_id));
-        let original = local.profiles.iter().find(|v| v.sync_id == profile.sync_id);
         if let Some(restored) =
-            bindings.profile(profile, previous, original, |old, new| before.changes(&after, Some(old), Some(new)))?
+            bindings.profile(profile, previous, |old, new| before.changes(&after, Some(old), Some(new)))?
         {
             profiles.push(restored);
             pending.profiles.retain(|v| v.sync_id != profile.sync_id);

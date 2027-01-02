@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use zeroize::Zeroize;
 
+pub(super) const REDACTED_LABEL: &str = "Redacted";
+
 fn credentials<'a>(kind: &'a NodeKind, values: &mut Redactions<'a>) {
     match kind {
         NodeKind::Vless { uuid, .. } | NodeKind::Vmess { uuid, .. } => values.push(uuid),
@@ -81,10 +83,10 @@ impl NodeRef {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
 pub(super) enum ReferenceNames {
     Raw,
     Published,
+    Incoming { uncertain: HashSet<NodeRef> },
 }
 
 impl SyncManualNode {
@@ -132,8 +134,23 @@ impl<'a> Redactions<'a> {
     pub(super) fn label(&self, label: &mut String) {
         if self.sensitive(label) {
             label.zeroize();
-            label.push_str("Redacted");
+            label.push_str(REDACTED_LABEL);
         }
+    }
+
+    // A downloaded cache can be missing earlier rows at the same endpoint.
+    // An exact visible name can use its local slot, but an incoming slot
+    // cannot claim a row masked only by the receiver's credentials.
+    pub(super) fn incoming_names(&self, cached: &[NodeRef], sender: &Redactions<'_>) -> ReferenceNames {
+        let mut uncertain = HashSet::new();
+        for (node, slot) in cached.iter().zip(self.subscription_labels(cached.iter())) {
+            if let Some(name) = slot {
+                if !node.is_subscription_label() && !sender.sensitive(&node.name) {
+                    uncertain.insert(NodeRef { name, ..node.clone() });
+                }
+            }
+        }
+        ReferenceNames::Incoming { uncertain }
     }
 
     // Both raw indexes are sorted by source-local name before redaction.
@@ -283,9 +300,11 @@ impl SyncPayload {
         let mut pending = Vec::new();
         let mut reserved = HashSet::new();
         for n in refs {
-            if names == ReferenceNames::Published && n.is_subscription_label() {
+            if !matches!(names, ReferenceNames::Raw) && n.is_subscription_label() {
                 if let Some(i) = n.slot("Redacted [pending ") {
                     reserved.insert(i);
+                } else if matches!(&names, ReferenceNames::Incoming { uncertain } if uncertain.contains(n)) {
+                    pending.push(n);
                 }
                 continue;
             }

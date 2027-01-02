@@ -330,8 +330,18 @@ pub(crate) fn merge_records<'a>(
     // A receiving device can know additional credentials. Rebuild the
     // canonical order before masking a previously visible reference.
     remote.local_nodes = reconcile::inline_refs(&inline);
+    let inline_count = remote.local_nodes.len();
     reconcile::include_cached_refs(local, &mut remote, base.is_none(), cached);
-    remote.sanitize(redactions(), ReferenceNames::Published, None);
+    let labels = redactions();
+    let names = if remote.local_nodes.len() > inline_count {
+        let mut sender = Redactions::default();
+        sender.include_payload(&remote);
+        sender.include_nodes(inline.values().flatten().map(|n| &n.kind));
+        labels.incoming_names(&remote.local_nodes[inline_count..], &sender)
+    } else {
+        ReferenceNames::Published
+    };
+    remote.sanitize(labels, names, None);
     let mut preview = SyncMergePreview::default();
     let aliases = reconcile::prepare(local, &mut remote, &inline, base.is_none(), local_allow_http, &mut preview)?;
     let deleted = |p: &SyncPayload| p.tombstones.iter().map(|t| (t.kind, t.sync_id.clone())).collect();
@@ -514,14 +524,23 @@ pub(crate) fn merge_records<'a>(
     }
     let mut tombstones: Vec<_> = m.tombstones.into_values().collect();
     tombstones.sort_by_key(|t| (t.kind as u8, t.sync_id.clone()));
-    // A replacement body may reuse the same endpoint and rank for a different
-    // node. Only carry the receiver's masking decisions across unchanged content.
+    // Use the index built from the chosen body. A reordered body still
+    // needs its masks from before credential resolution, but a replacement
+    // must never inherit the old node's mask by endpoint and rank alone.
     let retained: HashSet<_> = sources
         .iter()
         .filter(|s| local.sources.iter().any(|old| old.sync_id == s.sync_id && old.url == s.url && old.body == s.body))
         .map(|s| &s.sync_id)
         .collect();
-    let local_nodes = local.local_nodes.iter().filter(|n| retained.contains(&n.source_sync_id)).cloned().collect();
+    let replaced: HashSet<_> =
+        sources.iter().filter(|s| s.body.is_some() && !retained.contains(&s.sync_id)).map(|s| &s.sync_id).collect();
+    let local_nodes = local
+        .local_nodes
+        .iter()
+        .filter(|n| retained.contains(&n.source_sync_id))
+        .cloned()
+        .chain(remote.local_nodes.drain(..inline_count).filter(|n| replaced.contains(&n.source_sync_id)))
+        .collect();
     let mut payload = SyncPayload {
         secrets_excluded: local.secrets_excluded,
         local_aliases: std::mem::take(&mut remote.local_aliases),
