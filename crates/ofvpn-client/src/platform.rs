@@ -620,9 +620,25 @@ pub fn is_conflicting_tun_adapter(alias: &str, desc: &str) -> bool {
     matches!(adapter_kind(alias, desc), AdapterKind::Proxy(_) | AdapterKind::Wintun | AdapterKind::Tap)
 }
 
+/// A partial capture can prove a conflict but cannot establish a safe network.
+#[derive(Debug, Default)]
+pub(crate) struct NetworkCapture {
+    pub snapshot: ofvpn_core::netguard::NetworkSnapshot,
+    pub incomplete: bool,
+}
+
+/// Callers that need a complete snapshot must never accept a partial capture.
+pub fn capture_network_snapshot() -> Result<ofvpn_core::netguard::NetworkSnapshot, String> {
+    let capture = capture_network()?;
+    if capture.incomplete {
+        return Err("incomplete adapter/route snapshot".into());
+    }
+    Ok(capture.snapshot)
+}
+
 /// The controller adds the same WinINet state used for ownership checks and writes.
 #[cfg(windows)]
-pub fn capture_network_snapshot() -> Result<ofvpn_core::netguard::NetworkSnapshot, String> {
+pub(crate) fn capture_network() -> Result<NetworkCapture, String> {
     let mut loopbacks = Vec::new();
     let adapters = collect_windows_adapters(&mut loopbacks)?;
     let routes = collect_windows_routes()?;
@@ -630,22 +646,27 @@ pub fn capture_network_snapshot() -> Result<ofvpn_core::netguard::NetworkSnapsho
 }
 
 #[cfg(any(windows, test))]
-fn checked_network_snapshot(
-    adapters: Vec<ofvpn_core::netguard::AdapterInfo>,
+pub(crate) fn checked_network_snapshot(
+    mut adapters: Vec<ofvpn_core::netguard::AdapterInfo>,
     mut routes: Vec<ofvpn_core::netguard::RouteEntry>,
     loopbacks: &[u64],
-) -> Result<ofvpn_core::netguard::NetworkSnapshot, String> {
+) -> Result<NetworkCapture, String> {
     // GetIpForwardTable2 includes routes for the software loopback skipped by the adapter walk.
     routes.retain(|r| r.interface_luid == 0 || !loopbacks.contains(&r.interface_luid));
-    // These calls aren't atomic. Never certify an orphaned route as a physical interface.
-    if adapters.is_empty()
-        || routes.is_empty()
-        || adapters.iter().any(|a| a.oper_up && (a.luid == 0 || a.description.is_empty()))
-        || routes.iter().any(|r| r.interface_luid == 0 || !adapters.iter().any(|a| a.luid == r.interface_luid))
-    {
+    // A physically offline machine can legitimately have no non-loopback routes.
+    if adapters.is_empty() || (routes.is_empty() && adapters.iter().any(|a| a.oper_up)) {
         return Err("incomplete adapter/route snapshot".into());
     }
-    Ok(ofvpn_core::netguard::NetworkSnapshot { adapters, routes, system_proxy: None })
+    // IP Helper calls aren't atomic. Keep the matched evidence, never count
+    // orphaned routes as physical or use this sample to authorize a start.
+    let adapter_count = adapters.len();
+    adapters.retain(|a| !a.oper_up || (a.luid != 0 && !a.description.is_empty()));
+    let route_count = routes.len();
+    routes.retain(|r| r.interface_luid != 0 && adapters.iter().any(|a| a.luid == r.interface_luid));
+    Ok(NetworkCapture {
+        incomplete: adapter_count != adapters.len() || route_count != routes.len(),
+        snapshot: ofvpn_core::netguard::NetworkSnapshot { adapters, routes, system_proxy: None },
+    })
 }
 
 #[cfg(windows)]
@@ -884,8 +905,8 @@ unsafe fn sockaddr_inet_to_ip(
 }
 
 #[cfg(not(windows))]
-pub fn capture_network_snapshot() -> Result<ofvpn_core::netguard::NetworkSnapshot, String> {
-    Ok(ofvpn_core::netguard::NetworkSnapshot::default())
+pub(crate) fn capture_network() -> Result<NetworkCapture, String> {
+    Ok(NetworkCapture::default())
 }
 
 /// 外链白名单校验：仅允许打开官方 GitHub 仓库及其 Issues / Releases 页面，防止任意 URI scheme 注入。
@@ -1018,9 +1039,17 @@ mod tests {
             metric: 1,
         };
         let check = |luid| super::checked_network_snapshot(adapters.clone(), vec![route(2), route(luid)], &[1]);
-        assert_eq!(check(1).unwrap().routes, [route(2)]);
-        assert!(check(0).is_err());
-        assert!(check(3).is_err());
+        assert_eq!(check(1).unwrap().snapshot.routes, [route(2)]);
+        assert!(!check(1).unwrap().incomplete);
+        for luid in [0, 3] {
+            let partial = check(luid).unwrap();
+            assert!(partial.incomplete);
+            assert_eq!(partial.snapshot.routes, [route(2)]);
+        }
+        assert!(super::checked_network_snapshot(adapters.clone(), vec![], &[]).is_err());
+        let offline = vec![AdapterInfo { oper_up: false, ..adapters[0].clone() }];
+        assert!(!super::checked_network_snapshot(offline, vec![], &[]).unwrap().incomplete);
+        assert!(super::checked_network_snapshot(vec![], vec![], &[]).is_err());
     }
 
     #[cfg(windows)]

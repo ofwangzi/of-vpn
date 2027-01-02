@@ -812,7 +812,9 @@ pub(super) fn stop_unsafe_core(ctl: &Ctl, epoch: u64, reason: &str, is_conflict:
     } else if !retry {
         ctl.toast("没能确认连接已断开", Some("后台服务尚未确认停止，将自动重试。".into()), "bad");
     }
-    ctl.emit();
+    if stopped || !retry {
+        ctl.emit();
+    }
 }
 
 /// 在 `reset_config` 或 `import_backup` 整份替换 `Settings` 后，同步协调 `g.ai_guard` 运行态、
@@ -2443,7 +2445,29 @@ mod tests {
         });
         let events = backend.events.lock().unwrap();
         assert!(events.iter().any(|e| matches!(e, OpEvent::SetAiDnsBlock(_))));
-        assert!(!events.iter().any(|e| matches!(e, OpEvent::ClearAiDnsBlock | OpEvent::Start { .. })));
+        assert!(!events.iter().any(|e| matches!(e, OpEvent::ClearAiDnsBlock | OpEvent::Start { .. } | OpEvent::Stop)));
+    }
+
+    #[test]
+    fn persistent_probe_failures_in_protected_pause_block_dns_before_stopping() {
+        let (mut ctl, _, backend) = make_ctl(&tmp_dir("netguard-pause-outage"));
+        {
+            let mut g = ctl.lock();
+            g.settings.ai_guard.enabled = true;
+            g.conn = "down".into();
+            g.applied = Some(g.settings.traffic.clone());
+        }
+        *backend.status.lock().unwrap() = CoreStatus { wanted: true, protected: true, ..Default::default() };
+        ctl.netguard_probe = Some(Arc::new(|| Err("IP Helper unavailable".into())));
+        for _ in 1..crate::ctl::LIVE_CHECK_FAILURE_LIMIT {
+            assert!(ctl.check_live_netguard());
+        }
+        assert!(backend.status.lock().unwrap().protected);
+        assert!(backend.events.lock().unwrap().is_empty());
+        assert!(ctl.check_live_netguard());
+        assert_eq!(ctl.state().conn, "off");
+        assert_eq!(ctl.ai_guard_status().state, AiGuardState::DisconnectedBlocked);
+        assert!(matches!(backend.events.lock().unwrap().as_slice(), [OpEvent::SetAiDnsBlock(_), OpEvent::Stop]));
     }
 
     #[test]

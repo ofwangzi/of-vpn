@@ -62,12 +62,8 @@ fn find(name: &str, table: &[(&[&str], &str, f64, f64)]) -> Option<Geo> {
 
 pub fn lookup(name: &str) -> Geo {
     let locate = |part: &str| find(part, CITIES).or_else(|| find(part, COUNTRIES));
-    // Relay names can include the entry region before the separator. Prefer a known exit region.
-    name.rsplit_once(['|', '｜']).and_then(|(_, exit)| locate(exit)).or_else(|| locate(name)).unwrap_or(Geo {
-        city: "美国".into(),
-        lon: -98.5,
-        lat: 39.8,
-    })
+    // Skip trailing multipliers and notes. The rightmost known region is the exit.
+    name.rsplit(['|', '｜']).find_map(locate).unwrap_or(Geo { city: "美国".into(), lon: -98.5, lat: 39.8 })
 }
 
 #[cfg(test)]
@@ -88,6 +84,21 @@ mod tests {
         assert_eq!(lookup("CA01中转｜日本家宽JP"), lookup("日本"));
         assert_eq!(lookup("香港|未标注").city, "香港");
         assert_eq!(lookup("local").city, "美国");
+    }
+
+    #[test]
+    fn relay_exit_before_trailing_fields() {
+        let canada = Geo { city: "加拿大".into(), lon: -106.3, lat: 56.1 };
+        for name in [
+            "HK01中转|加拿大家宽CA|1x",
+            "HK01中转｜加拿大家宽CA｜1x",
+            "HK01中转｜加拿大家宽CA｜",
+            "日本|香港｜CA|备注||",
+        ] {
+            assert_eq!(lookup(name), canada, "{name}");
+        }
+        assert_eq!(lookup("香港|CA-洛杉矶｜1x"), lookup("洛杉矶"));
+        assert_eq!(lookup("未标注|1x｜"), lookup("local"));
     }
 
     #[test]

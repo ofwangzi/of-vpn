@@ -180,6 +180,7 @@ fn failed_probe_refuses_start_but_preserves_last_good_live_routes_and_warns_once
 fn takeover_after_service_start_is_stopped_before_publishing_on() {
     let (mut ctl, _, svc, proxy) = setup("netguard-after-start");
     ctl.set_settings(&json!({"traffic":{"mode":"proxy","proxyPort":free_port()}})).unwrap();
+    ctl.backend = Arc::new(FailOnce { svc: svc.clone(), stop: AtomicBool::new(true), start: AtomicBool::new(false) });
     let status = svc.clone();
     let writer = proxy.clone();
     ctl.set_netguard_probe(move || {
@@ -189,7 +190,12 @@ fn takeover_after_service_start_is_stopped_before_publishing_on() {
         NetworkSnapshot::default()
     });
     ctl.connect();
-    wait_for("stopped", || ctl.state().conn == "off");
+    wait_for("unconfirmed stop", || ctl.state().conn == "down");
+    assert!(ctl.lock().pending_stop.is_some());
+    assert!(svc.status.lock().unwrap().running);
+    assert_eq!(proxy.read().unwrap().flags, AUTO_PROXY_URL);
+    assert!(ctl.check_live_netguard());
+    assert_eq!(ctl.state().conn, "off");
     assert_eq!(svc.started.lock().unwrap().len(), 1);
     assert!(!svc.status.lock().unwrap().running);
     assert_eq!(proxy.read().unwrap().flags, AUTO_PROXY_URL);
@@ -281,4 +287,327 @@ fn stable_change_after_start_rebuilds_before_publishing_on() {
         }
     }
     ctl.disconnect();
+}
+
+#[test]
+fn protected_pause_keeps_our_proxy_and_wfp_but_detects_a_replacement() {
+    for mode in [Mode::Proxy, Mode::Both] {
+        let (mut ctl, _, svc, proxy) = setup(&format!("paused-proxy-{mode:?}"));
+        let port = free_port();
+        ctl.sysproxy.apply_if_free(port, None).unwrap();
+        {
+            let mut g = ctl.lock();
+            g.settings.traffic.mode = mode;
+            g.settings.traffic.proxy_port = port;
+        }
+        // Cover both a pending restart and a running service whose controller
+        // is not yet available after a UI restart.
+        *svc.status.lock().unwrap() =
+            CoreStatus { wanted: true, running: mode == Mode::Both, protected: mode.tun(), ..Default::default() };
+        ctl.adopt_running_core();
+        assert_eq!(ctl.state().conn, "down");
+        assert!(ctl.lock().clash.is_none());
+        assert!(!ctl.check_live_netguard());
+        assert!(ctl.state().conflict.is_none());
+        assert!(svc.status.lock().unwrap().wanted);
+        assert_eq!(svc.status.lock().unwrap().protected, mode.tun());
+        assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+
+        // The protected retry has no clash_api handle at preflight either.
+        ctl.connect();
+        wait_for("retry with retained proxy", || ctl.state().conn == "on");
+        *svc.status.lock().unwrap() = CoreStatus { wanted: true, protected: mode.tun(), ..Default::default() };
+        ctl.backend =
+            Arc::new(FailOnce { svc: svc.clone(), stop: AtomicBool::new(false), start: AtomicBool::new(true) });
+        ctl.reapply();
+        wait_for("failed reapply", || !ctl.lock().reapply_worker);
+        assert_eq!(ctl.state().conn, "down");
+        assert!(ctl.lock().clash.is_none());
+        assert!(!ctl.check_live_netguard());
+        assert!(svc.status.lock().unwrap().wanted);
+        assert_eq!(svc.status.lock().unwrap().protected, mode.tun());
+        assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+        let replacement = ProxyState::ours(port - 1);
+        proxy.write(&replacement).unwrap();
+        assert!(ctl.check_live_netguard());
+        assert_eq!(ctl.state().conn, "off");
+        assert!(ctl.state().conflict.is_some());
+        assert_eq!(proxy.read().unwrap(), replacement);
+    }
+}
+
+struct UnavailableService {
+    svc: Arc<RunningSvc>,
+    lose_start_reply: bool,
+    stops: AtomicUsize,
+}
+
+impl CoreBackend for UnavailableService {
+    fn call(&self, req: &Request) -> Result<Response, String> {
+        match req {
+            Request::Stop => {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            }
+            Request::Start { .. } if self.lose_start_reply => {
+                self.svc.call(req)?;
+            }
+            Request::Ping if self.lose_start_reply => return self.svc.call(req),
+            _ => {}
+        }
+        Err("service unavailable".into())
+    }
+
+    fn install(&self) -> Result<(), String> {
+        self.svc.installs.fetch_add(1, Ordering::SeqCst);
+        Err("UAC cancelled".into())
+    }
+}
+
+#[test]
+fn preflight_and_install_refusals_need_no_stop_or_service_to_retry() {
+    let (mut ctl, _, svc, _) = setup("no-service-before-start");
+    let unavailable =
+        Arc::new(UnavailableService { svc: svc.clone(), lose_start_reply: false, stops: AtomicUsize::new(0) });
+    ctl.backend = unavailable.clone();
+    ctl.set_netguard_probe(clash_verge_takeover_snapshot);
+    ctl.connect();
+    wait_for("refused before install", || ctl.state().conn == "off");
+    assert!(ctl.state().conflict.unwrap().message.contains("Clash"));
+    assert_eq!(svc.installs.load(Ordering::SeqCst), 0);
+    assert!(ctl.lock().pending_stop.is_none());
+    ctl.set_netguard_probe(NetworkSnapshot::default);
+    ctl.connect();
+    wait_for("cancelled install", || ctl.state().conn == "off");
+    assert_eq!(svc.installs.load(Ordering::SeqCst), 1);
+    assert!(ctl.lock().pending_stop.is_none());
+    assert!(!ctl.check_live_netguard());
+    assert_eq!(unavailable.stops.load(Ordering::SeqCst), 0);
+    assert!(svc.started.lock().unwrap().is_empty());
+    ctl.backend = svc;
+    ctl.connect();
+    wait_for("real retry", || ctl.state().conn == "on");
+    ctl.disconnect();
+}
+
+#[test]
+fn preflight_does_not_disarm_protection_that_this_attempt_never_started() {
+    let (mut ctl, _, svc, _) = setup("preflight-existing-protection");
+    svc.status.lock().unwrap().protected = true;
+    let backend = Arc::new(FailOnce { svc, stop: AtomicBool::new(true), start: AtomicBool::new(false) });
+    ctl.backend = backend.clone();
+    ctl.set_netguard_probe(clash_verge_takeover_snapshot);
+    ctl.connect();
+    wait_for("preflight decision", || ctl.state().conn != "connecting");
+    assert!(backend.svc.started.lock().unwrap().is_empty());
+    assert!(backend.stop.load(Ordering::SeqCst), "preflight must not issue Stop");
+    assert_eq!(ctl.state().conn, "off");
+    assert!(ctl.lock().pending_stop.is_none());
+}
+
+#[test]
+fn lost_start_reply_requires_a_confirmed_stop_and_retries_quietly() {
+    let (mut ctl, sink, svc, _) = setup("lost-start-reply");
+    ctl.backend = Arc::new(UnavailableService { svc: svc.clone(), lose_start_reply: true, stops: AtomicUsize::new(0) });
+    ctl.connect();
+    wait_for("start may have happened", || ctl.state().conn == "down");
+    assert!(ctl.lock().pending_stop.is_some());
+    assert!(svc.status.lock().unwrap().running);
+    ctl.check_live_netguard();
+    let states = sink.states.load(Ordering::SeqCst);
+    ctl.connect();
+    assert!(ctl.check_live_netguard());
+    assert_eq!(sink.states.load(Ordering::SeqCst), states);
+    assert_eq!(svc.started.lock().unwrap().len(), 1);
+    assert_eq!(ctl.state().conn, "down");
+    ctl.backend = svc.clone();
+    assert!(ctl.check_live_netguard());
+    assert!(!svc.status.lock().unwrap().running);
+    assert!(ctl.lock().pending_stop.is_none());
+    assert_eq!(ctl.state().conn, "off");
+}
+
+#[test]
+fn adoption_uses_the_installed_proxy_port_instead_of_deferred_settings() {
+    let (ctl, _, svc, proxy) = setup("netguard-deferred-port");
+    let port = free_port();
+    ctl.sysproxy.apply_if_free(port, None).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.traffic.mode = Mode::Proxy;
+        g.settings.traffic.proxy_port = port - 1;
+        g.settings.last_listen = Some(format!("127.0.0.1:{}", free_port()));
+    }
+    *svc.status.lock().unwrap() = CoreStatus { wanted: true, running: true, ..Default::default() };
+    ctl.adopt_running_core();
+    assert_eq!(ctl.state().conn, "on");
+    assert_eq!(ctl.owned_proxy_port(), Some(port));
+    assert_eq!(ctl.lock().settings.traffic.proxy_port, port - 1);
+    assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+    ctl.disconnect();
+    assert_eq!(proxy.read().unwrap().flags, DIRECT);
+}
+
+#[test]
+fn preflight_rechecks_a_crash_backup_if_the_service_was_late() {
+    struct Starting(Arc<RunningSvc>, AtomicBool);
+    impl CoreBackend for Starting {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            if matches!(req, Request::Status) && self.1.swap(false, Ordering::SeqCst) {
+                return Err("starting".into());
+            }
+            self.0.call(req)
+        }
+        fn is_ready(&self, client: &ClashClient) -> bool {
+            self.0.is_ready(client)
+        }
+        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn install(&self) -> Result<(), String> {
+            panic!("service already running")
+        }
+    }
+    let (mut ctl, _, svc, proxy) = setup("late-startup");
+    ctl.backend = Arc::new(Starting(svc.clone(), AtomicBool::new(true)));
+    ctl.sysproxy.apply_if_free(17890, None).unwrap();
+    ctl.connect();
+    wait_for("late service preflight", || ctl.state().conn != "connecting");
+    assert_eq!(ctl.state().conn, "on");
+    assert_eq!(svc.started.lock().unwrap().len(), 1);
+    assert!(!ctl.sysproxy.pending());
+    assert_eq!(proxy.read().unwrap().flags, DIRECT);
+    ctl.disconnect();
+}
+
+#[test]
+fn crash_backup_is_reconciled_before_manual_and_startup_preflight() {
+    for startup in [true, false] {
+        let (ctl, _, svc, proxy) = setup(&format!("stale-before-{startup}"));
+        ctl.sysproxy.apply_if_free(17890, None).unwrap();
+        {
+            let mut g = ctl.lock();
+            g.settings.autostart = true;
+            g.settings.auto_connect_on_start = true;
+            g.settings.last_connected_line = Some("Example".into());
+        }
+        assert!(ctl.owned_proxy_port().is_none());
+        if startup {
+            ctl.auto_connect_on_startup().unwrap();
+        } else {
+            ctl.connect();
+        }
+        wait_for("connected after cleanup", || ctl.state().conn == "on");
+        assert_eq!(svc.started.lock().unwrap().len(), 1);
+        assert_eq!(proxy.read().unwrap().flags, DIRECT);
+        assert!(!ctl.sysproxy.pending());
+        ctl.disconnect();
+    }
+}
+
+#[test]
+fn service_recovery_cleans_only_verified_stopped_leftovers() {
+    for replaced in [true, false] {
+        let (mut ctl, _, svc, proxy) = setup(&format!("service-recovery-{replaced}"));
+        ctl.sysproxy.apply_if_free(17890, None).unwrap();
+        ctl.backend =
+            Arc::new(UnavailableService { svc: svc.clone(), lose_start_reply: false, stops: AtomicUsize::new(0) });
+        ctl.adopt_running_core();
+        ctl.probe_service();
+        ctl.refresh_netguard();
+        assert!(ctl.state().conflict.is_some());
+        assert!(ctl.sysproxy.pending());
+        assert_eq!(proxy.read().unwrap(), ProxyState::ours(17890));
+        if replaced {
+            proxy.write(&ProxyState::ours(7890)).unwrap();
+        }
+        ctl.backend = svc.clone();
+        svc.status.lock().unwrap().protected = true;
+        ctl.probe_service();
+        assert!(ctl.sysproxy.pending(), "protection is not stopped");
+        svc.status.lock().unwrap().protected = false;
+        ctl.probe_service();
+        assert!(!ctl.sysproxy.pending());
+        assert_eq!(ctl.state().conflict.is_some(), replaced);
+        if replaced {
+            assert_eq!(proxy.read().unwrap(), ProxyState::ours(7890));
+            assert_eq!(ctl.state().conflict.unwrap().detail, "127.0.0.1:7890");
+        } else {
+            assert_eq!(proxy.read().unwrap().flags, DIRECT);
+        }
+    }
+}
+
+#[test]
+fn live_probe_failures_are_bounded_and_success_resets_the_budget() {
+    let (mut ctl, _, svc, proxy) = setup("live-probe-budget");
+    ctl.set_settings(&json!({"traffic":{"mode":"proxy","proxyPort":free_port()}})).unwrap();
+    ctl.connect();
+    wait_for("connected", || ctl.state().conn == "on");
+    let fail: NetworkProbe = Arc::new(|| Err("IP Helper unavailable".into()));
+    ctl.netguard_probe = Some(fail.clone());
+    for _ in 1..LIVE_CHECK_FAILURE_LIMIT {
+        assert!(ctl.check_live_netguard());
+    }
+    assert!(svc.status.lock().unwrap().running);
+    ctl.set_netguard_probe(NetworkSnapshot::default);
+    ctl.check_live_netguard();
+    ctl.netguard_probe = Some(fail);
+    for _ in 1..LIVE_CHECK_FAILURE_LIMIT {
+        assert!(ctl.check_live_netguard());
+    }
+    assert_eq!(ctl.state().conn, "on");
+    ctl.backend = Arc::new(FailOnce { svc: svc.clone(), stop: AtomicBool::new(true), start: AtomicBool::new(false) });
+    assert!(ctl.check_live_netguard());
+    assert_eq!(ctl.state().conn, "down");
+    assert!(ctl.sysproxy.pending());
+    assert!(svc.status.lock().unwrap().running);
+    assert!(ctl.check_live_netguard());
+    assert_eq!(ctl.state().conn, "off");
+    assert!(!svc.status.lock().unwrap().running);
+    assert_eq!(proxy.read().unwrap().flags, DIRECT);
+}
+
+#[test]
+fn orphan_route_neither_authorizes_start_nor_hides_a_known_conflict() {
+    let (mut ctl, _, svc, _) = setup("orphan-route");
+    let partial = |conflict| -> NetworkProbe {
+        Arc::new(move || {
+            let mut snap = clash_verge_takeover_snapshot();
+            if !conflict {
+                snap.routes.pop();
+            }
+            let mut orphan = snap.routes[0].clone();
+            orphan.interface_luid = 999;
+            snap.routes.push(orphan);
+            platform::checked_network_snapshot(snap.adapters, snap.routes, &[])
+        })
+    };
+    ctl.netguard_probe = Some(partial(false));
+    ctl.connect();
+    wait_for("partial snapshot refused", || ctl.state().conn == "off");
+    assert!(svc.started.lock().unwrap().is_empty());
+    ctl.set_netguard_probe(globalprotect_split_tunnel_snapshot);
+    ctl.connect();
+    wait_for("connected", || ctl.state().conn == "on");
+    let last_good = ctl.state().corp_vpns;
+    assert_eq!(last_good.len(), 1);
+    ctl.netguard_probe = Some(partial(true));
+    assert!(ctl.check_live_netguard());
+    assert_eq!(ctl.state().conn, "off");
+    assert!(ctl.state().conflict.unwrap().message.contains("Clash"));
+    assert_eq!(ctl.state().corp_vpns, last_good);
+    assert!(!svc.status.lock().unwrap().running);
+}
+
+#[test]
+fn route_only_events_refresh_the_offline_banner_in_both_directions() {
+    let (mut ctl, _, svc, _) = setup("offline-route-event");
+    ctl.set_netguard_probe(mihomo_split_routes_snapshot);
+    ctl.on_network_or_power_resume("route");
+    assert!(ctl.state().conflict.unwrap().message.contains("Mihomo"));
+    ctl.set_netguard_probe(NetworkSnapshot::default);
+    ctl.on_network_or_power_resume("route");
+    assert!(ctl.state().conflict.is_none());
+    assert_eq!(ctl.state().conn, "off");
+    assert!(svc.started.lock().unwrap().is_empty());
 }

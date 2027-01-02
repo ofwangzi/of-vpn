@@ -23,7 +23,9 @@ use crate::updater;
 use ofvpn_core::cfip::{self, CfSelection, SpeedtestOptions};
 use ofvpn_core::clash::ClashClient;
 use ofvpn_core::ipc::{self, CoreStatus, Request, Response};
-use ofvpn_core::netguard::{self, ConflictInfo, ConflictKind, DetectedCorpVpn, NetworkSnapshot};
+#[cfg(test)]
+use ofvpn_core::netguard::NetworkSnapshot;
+use ofvpn_core::netguard::{self, ConflictInfo, ConflictKind, DetectedCorpVpn};
 use ofvpn_core::secrets::{keys, Secret, SecretStore};
 use ofvpn_core::singbox::{generate, GenOptions, IspExit, TAG_AUTO, TAG_PROXY};
 use ofvpn_core::subscription::{self, Format, ParseReport, UserInfo};
@@ -445,6 +447,14 @@ enum StartCheck {
     AfterStart,
 }
 
+/// Track cleanup responsibility across IPC failures and repeated config builds.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StartProgress {
+    Preflight,
+    Sent,
+    StopAttempted { confirmed: bool },
+}
+
 /// Configuration inputs that can change outside the settings operation lock while the user
 /// applies a pending reload. Keep the retry only if they still describe the same intent.
 #[derive(PartialEq)]
@@ -783,7 +793,7 @@ struct Inner {
     corp_vpns: Vec<DetectedCorpVpn>,
     // The last observed snapshot can differ from the config the service actually accepted.
     applied_corp_vpns: Option<Vec<DetectedCorpVpn>>,
-    network_check_failed: bool,
+    network_check_failures: u8,
     pending_stop: Option<(String, bool)>,
     /// AI 防泄露运行期状态、告警去重与 24h 线路稳定率追踪。
     ai_guard: aiguard::AiGuardRuntime,
@@ -820,7 +830,9 @@ impl Inner {
     }
 }
 
-type NetworkProbe = Arc<dyn Fn() -> Result<NetworkSnapshot, String> + Send + Sync>;
+const LIVE_CHECK_FAILURE_LIMIT: u8 = 5;
+
+type NetworkProbe = Arc<dyn Fn() -> Result<platform::NetworkCapture, String> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Ctl {
@@ -872,7 +884,7 @@ pub struct Ctl {
     /// Test hook between the initial route check and the final preflight.
     #[cfg(test)]
     tun_conflict_probe: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
-    /// 测试注入的网络环境快照探针；生产环境为 None，调用 `platform::capture_network_snapshot()`。
+    /// 测试注入的网络环境快照探针；生产环境为 None，调用 `platform::capture_network()`。
     netguard_probe: Option<NetworkProbe>,
     /// 网络/休眠恢复防抖窗口（默认 3 秒，测试可覆写）。
     net_resume_debounce: Duration,
@@ -1066,7 +1078,7 @@ impl Ctl {
             sub_fetcher: None,
             #[cfg(test)]
             tun_conflict_probe: None,
-            netguard_probe: if cfg!(test) { Some(Arc::new(|| Ok(NetworkSnapshot::default()))) } else { None },
+            netguard_probe: if cfg!(test) { Some(Arc::new(|| Ok(Default::default()))) } else { None },
             net_resume_debounce: Duration::from_secs(3),
             update_endpoints: updater::DEFAULT_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
             update_pubkey_hex: updater::DEFAULT_PUBLIC_KEY_HEX.into(),
@@ -1200,7 +1212,7 @@ impl Ctl {
 
     #[cfg(test)]
     pub(crate) fn set_netguard_probe(&mut self, f: impl Fn() -> NetworkSnapshot + Send + Sync + 'static) {
-        self.netguard_probe = Some(Arc::new(move || Ok(f())));
+        self.netguard_probe = Some(Arc::new(move || Ok(platform::NetworkCapture { snapshot: f(), incomplete: false })));
     }
 
     #[cfg(test)]
@@ -1244,7 +1256,9 @@ impl Ctl {
     fn owned_proxy_port(&self) -> Option<u16> {
         let g = self.lock();
         let current = g.applied.as_ref()?;
-        (g.clash.is_some() && current.mode.system_proxy()).then_some(current.proxy_port)
+        // A protected pause retains WinINet even when clash_api is unavailable.
+        // SysProxy still requires the active backup and a matching WinINet state.
+        (g.conn != "off" && current.mode.system_proxy()).then_some(current.proxy_port)
     }
 
     /// Use identical evidence for the disconnected banner, connect preflight and live checks.
@@ -1257,29 +1271,35 @@ impl Ctl {
         let capture = || -> Result<_, String> {
             let routes = match &self.netguard_probe {
                 Some(f) => f(),
-                None => platform::capture_network_snapshot(),
+                None => platform::capture_network(),
             };
             let proxy = self.sysproxy.external_proxy(self.owned_proxy_port());
             // Either source alone can establish a conflict. Both must succeed to allow a start.
             let error = routes.as_ref().err().or_else(|| proxy.as_ref().err()).cloned();
-            let mut snapshot = routes.unwrap_or_default();
+            let platform::NetworkCapture { mut snapshot, incomplete } = routes.unwrap_or_default();
+            let error = error.or_else(|| incomplete.then(|| "incomplete adapter/route snapshot".into()));
             snapshot.system_proxy = proxy.unwrap_or_default().or(snapshot.system_proxy);
             // A supervised TUN can predate UI adoption. Require both interface evidence
             // and service protection before treating an otherwise unknown TUN as ours.
             let own_tun = applied_tun
                 || (snapshot.adapters.iter().any(|a| netguard::is_our_tun(a, "ofVPN"))
                     && matches!(self.backend.call(&Request::Status), Ok(Response::Status(st)) if st.wanted && st.protected));
-            let report = netguard::analyze_network_with_split(
+            let mut report = netguard::analyze_network_with_split(
                 &snapshot,
                 if own_tun { "ofVPN" } else { "" },
                 None, // ownership has already been checked against WinINet, backup and applied listener
                 true,
                 traffic.split_tunnel.as_ref().filter(|_| traffic.mode.tun()),
             );
-            match error {
-                Some(e) if report.conflict.is_none() => Err(e),
-                _ => Ok(report),
+            if let Some(e) = error {
+                if report.conflict.is_none() {
+                    return Err(e);
+                }
+                // A partial capture can prove a takeover but cannot establish that
+                // any previously observed corporate routes have disappeared.
+                report.corp_vpns.clone_from(&self.lock().corp_vpns);
             }
+            Ok(report)
         };
         // A network transition may straddle the two IP Helper calls. Retry outside the state lock.
         capture().or_else(|_| {
@@ -4163,12 +4183,15 @@ impl Ctl {
     /// - 仅连回上次真实连接成功的线路（`lastConnectedLine`），绝不在历史线路失效或与链式入口冲突时擅自切换；
     /// - 仅尝试一次，失败时给出非阻塞通知，并恢复原有的选线偏好（不永久篡改 `selected`）。
     pub fn auto_connect_on_startup(&self) -> Result<(), String> {
+        // The scheduler may still be waiting for the service. Resolve any
+        // supervised session / stale WinINet backup before selecting a new line.
+        self.adopt_running_core();
         let (target, prev_selected) = {
             let mut g = self.lock();
             if !g.settings.autostart || !g.settings.auto_connect_on_start {
                 return Ok(());
             }
-            if matches!(g.conn.as_str(), "connecting" | "on") {
+            if g.pending_stop.is_some() || matches!(g.conn.as_str(), "connecting" | "on") {
                 return Ok(());
             }
             let Some(last) = g.settings.last_connected_line.clone() else {
@@ -4201,13 +4224,16 @@ impl Ctl {
     }
 
     fn connect_inner(&self, startup_attempt: bool, restore_selected_on_fail: Option<(String, Option<String>)>) {
+        if !startup_attempt && self.sysproxy.pending() {
+            self.adopt_running_core();
+        }
         let (retry, epoch) = {
             let mut g = self.lock();
             if g.pending_stop.is_some() || matches!(g.conn.as_str(), "connecting" | "on") {
                 return;
             }
-            // `down` means protection is already holding. A failed retry must not Stop the core
-            // and must not leave `down` for `off` unless the user confirmed a disconnect.
+            // A failed retry retains existing protection unless a takeover or a
+            // post-start network failure requires a confirmed shutdown.
             let retry = g.conn == "down";
             g.conn = "connecting".into();
             // A retry keeps the current generation so the running core's monitor stays up if
@@ -4215,6 +4241,7 @@ impl Ctl {
             if !retry {
                 g.gen += 1;
                 g.reset_group_runtime();
+                g.network_check_failures = 0;
             }
             if g.settings.ai_guard.enabled {
                 g.ai_guard.state = ofvpn_core::aiguard::AiGuardState::Checking;
@@ -4228,7 +4255,17 @@ impl Ctl {
         let me = self.clone();
         std::thread::spawn(move || {
             let _operation = me.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(e) = me.start_core(epoch) {
+            // The service may have become reachable since the startup probe.
+            // Only an idle service can release a previous session's proxy.
+            if !retry
+                && me.sysproxy.pending()
+                && confirmed_stopped(me.backend.call(&Request::Status))
+                && !me.aborted(epoch)
+            {
+                me.restore_system_proxy();
+            }
+            let mut progress = StartProgress::Preflight;
+            if let Err(e) = me.try_start_core(epoch, Reload::Now, true, None, &mut progress) {
                 let u = user_error::classify_core(&e);
                 log::warn!("start_core {}: {}", u.code, u.detail);
                 let mut g = me.lock();
@@ -4241,7 +4278,10 @@ impl Ctl {
                     }
                 }
                 g.conn_stage = String::new();
-                if retry && (e.starts_with("conflict:") || e.starts_with("network check: after start:")) {
+                if retry
+                    && (e.starts_with("conflict:")
+                        || (progress != StartProgress::Preflight && e.starts_with("network check:")))
+                {
                     drop(g);
                     aiguard::stop_unsafe_core(&me, epoch, &u.msg, e.starts_with("conflict:"));
                     return;
@@ -4252,10 +4292,18 @@ impl Ctl {
                 } else {
                     let ai_guard_enabled = g.settings.ai_guard.enabled;
                     drop(g);
-                    if ai_guard_enabled {
-                        aiguard::apply_nrpt_block(&me);
-                    }
-                    let stopped = confirmed_stopped(me.backend.call(&Request::Stop));
+                    // A preflight refusal or cancelled installation has nothing to stop.
+                    // A lost Start reply still requires a confirmed Stop.
+                    let stopped = match progress {
+                        StartProgress::Preflight => {
+                            if ai_guard_enabled {
+                                aiguard::apply_nrpt_block(&me);
+                            }
+                            true
+                        }
+                        StartProgress::Sent => me.stop_started_core(),
+                        StartProgress::StopAttempted { confirmed } => confirmed,
+                    };
                     let mut g = me.lock();
                     if g.gen != epoch || g.conn == "off" {
                         return;
@@ -4263,7 +4311,7 @@ impl Ctl {
                     // A failed Start may have left persistent protection installed. Do not
                     // claim disconnected until the service acknowledges successful cleanup.
                     g.conn = if stopped { "off" } else { "down" }.into();
-                    if !stopped && (e.starts_with("conflict:") || e.starts_with("network check: after start:")) {
+                    if !stopped {
                         g.pending_stop = Some((u.msg.clone(), e.starts_with("conflict:")));
                     }
                     g.clash = None;
@@ -4279,7 +4327,7 @@ impl Ctl {
                         }
                     }
                     drop(g);
-                    if stopped {
+                    if stopped && progress != StartProgress::Preflight {
                         me.restore_system_proxy();
                     }
                 }
@@ -4296,6 +4344,15 @@ impl Ctl {
     fn aborted(&self, epoch: u64) -> bool {
         let g = self.lock();
         g.gen != epoch || g.conn == "off" || g.pending_stop.is_some()
+    }
+
+    /// A cancelled Start may already have installed WFP rules. Arm the DNS
+    /// fallback here because disconnect is still waiting on connection_ops.
+    fn stop_started_core(&self) -> bool {
+        if self.lock().settings.ai_guard.enabled {
+            aiguard::apply_nrpt_block(self);
+        }
+        confirmed_stopped(self.backend.call(&Request::Stop))
     }
 
     fn set_stage(&self, s: &str) {
@@ -4367,7 +4424,7 @@ impl Ctl {
             if check != StartCheck::Initial && report.conflict.is_none() {
                 report.conflict.clone_from(&g.conflict);
             }
-            g.network_check_failed = false;
+            g.network_check_failures = 0;
             let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
             if changed {
                 g.conflict.clone_from(&report.conflict);
@@ -4393,6 +4450,17 @@ impl Ctl {
         reload: Reload,
         reverify_ai_guard: bool,
         ai_guard_target_state: Option<ofvpn_core::aiguard::AiGuardState>,
+    ) -> Result<(), String> {
+        self.try_start_core(epoch, reload, reverify_ai_guard, ai_guard_target_state, &mut StartProgress::Preflight)
+    }
+
+    fn try_start_core(
+        &self,
+        epoch: u64,
+        reload: Reload,
+        reverify_ai_guard: bool,
+        ai_guard_target_state: Option<ofvpn_core::aiguard::AiGuardState>,
+        progress: &mut StartProgress,
     ) -> Result<(), String> {
         if self.aborted(epoch) {
             return Err("cancelled".into());
@@ -4527,6 +4595,8 @@ impl Ctl {
                 return Err("cancelled".into());
             }
             previous_port = Some(port);
+            // Set before IPC and keep it across rebuilds and readiness retries.
+            *progress = StartProgress::Sent;
             let protection_lost = match self.backend.call(&Request::Start {
                 config: built.config.take(),
                 allow_lan: traffic.allow_lan,
@@ -4553,14 +4623,11 @@ impl Ctl {
             // here an early exit must stop it again: the caller's failure path returns without a
             // Stop when the user pressed 断开 during this start (`conn == "off"`), and that used to
             // leave a running core under a UI that says 未连接 — with all traffic still blocked.
-            let stop_now = || {
-                let _ = self.backend.call(&Request::Stop);
-            };
             let clash = match ClashClient::new(&listen, secret.clone()) {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
                     if self.aborted(epoch) {
-                        stop_now();
+                        self.stop_started_core();
                         return Err("cancelled".into());
                     }
                     return Err(e.to_string());
@@ -4573,13 +4640,13 @@ impl Ctl {
                     break;
                 }
                 if self.aborted(epoch) {
-                    stop_now();
+                    self.stop_started_core();
                     return Err("cancelled".into());
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
             if self.aborted(epoch) {
-                stop_now();
+                self.stop_started_core();
                 return Err("cancelled".into());
             }
             if !alive {
@@ -4599,10 +4666,8 @@ impl Ctl {
             // core before rebuilding stale routes or returning a failed network check.
             let latest = self.check_start_network(epoch, traffic, StartCheck::AfterStart);
             if latest.as_ref() != Ok(&built.corp_vpns) {
-                if self.lock().settings.ai_guard.enabled {
-                    aiguard::apply_nrpt_block(self);
-                }
-                let stopped = confirmed_stopped(self.backend.call(&Request::Stop));
+                let stopped = self.stop_started_core();
+                *progress = StartProgress::StopAttempted { confirmed: stopped };
                 latest?;
                 if !stopped {
                     return Err("network check: after start: corporate routes changed, stop unconfirmed".into());
@@ -4632,11 +4697,8 @@ impl Ctl {
                 if e.starts_with("conflict:") {
                     return Err(e);
                 }
-                if !self.lock().applied.as_ref().is_some_and(|a| a.mode.system_proxy()) {
-                    let _ = self.sysproxy.restore();
-                }
                 if self.aborted(epoch) {
-                    let _ = self.backend.call(&Request::Stop);
+                    self.stop_started_core();
                     return Err("cancelled".into());
                 }
                 return Err(format!("network check: after start: system proxy: {e}"));
@@ -4653,10 +4715,10 @@ impl Ctl {
                 // disconnected while starting: undo a system proxy this attempt just set and stop core
                 let ours = g.applied.is_some();
                 drop(g);
-                if traffic.mode.system_proxy() && !ours {
+                let stopped = self.stop_started_core();
+                if stopped && traffic.mode.system_proxy() && !ours {
                     self.restore_system_proxy();
                 }
-                let _ = self.backend.call(&Request::Stop);
                 return Err("cancelled".into());
             }
             g.clash = Some(clash.clone());
@@ -6806,6 +6868,15 @@ impl Ctl {
         if restore_nrpt {
             aiguard::sync_disconnected_nrpt(self);
         }
+        // Status can lag Ping on service startup. Retry while a backup remains.
+        if ok && state == "off" && self.sysproxy.pending() {
+            self.adopt_running_core();
+            // The preceding offline patrol may have reported the stale listener.
+            // Re-sample so a replacement proxy remains visible after displacement.
+            if !self.sysproxy.pending() && self.lock().same_connection(epoch, "off") {
+                self.refresh_netguard();
+            }
+        }
         if new_drift {
             self.toast(
                 "系统代理被其他程序改掉了",
@@ -6835,7 +6906,7 @@ impl Ctl {
             (g.gen, g.conn.clone(), g.applied.as_ref().unwrap_or(&g.settings.traffic).clone())
         };
         let Ok(report) = self.network_report(&traffic, false) else {
-            self.network_check_error(epoch, &state);
+            self.network_check_error(epoch, &state, false);
             return;
         };
         let (changed, conflict_msg) = {
@@ -6843,7 +6914,7 @@ impl Ctl {
             if !g.same_connection(epoch, &state) || g.pending_stop.is_some() {
                 return;
             }
-            g.network_check_failed = false;
+            g.network_check_failures = 0;
             let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
             let conflict_msg = report.conflict.as_ref().map(|c| c.message.clone());
             if changed {
@@ -6862,16 +6933,25 @@ impl Ctl {
         }
     }
 
-    fn network_check_error(&self, epoch: u64, state: &str) {
+    // Only serialized live patrols consume the retry budget. An offline
+    // refresh may run concurrently or belong to a different generation.
+    fn network_check_error(&self, epoch: u64, state: &str, live: bool) {
         let mut g = self.lock();
-        if !g.same_connection(epoch, state) || g.pending_stop.is_some() || g.network_check_failed {
+        if !g.same_connection(epoch, state) || g.pending_stop.is_some() {
             return;
         }
-        // Stopping an otherwise healthy core would disarm WFP on a sampling error.
-        g.network_check_failed = true;
+        if !live && (state != "off" || g.network_check_failures != 0) {
+            return;
+        }
+        g.network_check_failures = g.network_check_failures.saturating_add(1);
+        let failures = g.network_check_failures;
         drop(g);
-        log::warn!("network check failed, keeping last known snapshot");
-        self.toast("网络检测失败，正在重试", None, "warn");
+        if failures == 1 {
+            log::warn!("network check failed, keeping last known snapshot");
+            self.toast("网络检测失败，正在重试", None, "warn");
+        } else if failures >= LIVE_CHECK_FAILURE_LIMIT {
+            aiguard::stop_unsafe_core(self, epoch, user_error::msg("NETWORK_CHECK_FAILED"), false);
+        }
     }
 
     /// Serialize live decisions with Start/Stop. A pending Stop must finish even if the
@@ -6893,7 +6973,7 @@ impl Ctl {
             (g.gen, g.conn.clone(), applied)
         };
         let Ok(report) = self.network_report(&applied, false) else {
-            self.network_check_error(epoch, &state);
+            self.network_check_error(epoch, &state, true);
             return true;
         };
         let (changed, reload) = {
@@ -6901,7 +6981,7 @@ impl Ctl {
             if !g.same_connection(epoch, &state) {
                 return false;
             }
-            g.network_check_failed = false;
+            g.network_check_failures = 0;
             let changed = g.conflict != report.conflict || g.corp_vpns != report.corp_vpns;
             g.conflict = report.conflict.clone();
             g.corp_vpns = report.corp_vpns;
@@ -6925,42 +7005,64 @@ impl Ctl {
     /// A UI restart (crash, update, quit-without-disconnect) must not hide a tunnel the service
     /// still runs: the core keeps running, the kill switch stays armed and traffic keeps flowing.
     /// Showing 未连接 in that state is wrong, and the user's next click would start a second core.
-    /// Re-attaches to the clash_api of the core recorded in `settings.last_listen`.
+    /// Re-attach to the recorded clash_api, or restore a stale proxy after a confirmed stop.
     pub fn adopt_running_core(&self) {
         let epoch = {
             let g = self.lock();
-            if g.conn != "off" || g.clash.is_some() {
+            if g.conn != "off" || g.clash.is_some() || g.pending_stop.is_some() {
                 return;
             }
             g.gen
         };
+        // Startup, manual connect and the scheduler can all arrive here. Use a
+        // single status under the same lock as Start/Stop for both decisions.
+        let _op_guard = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.lock().same_connection(epoch, "off") {
+            return;
+        }
         // `running` matters: with `wanted` alone (core crashed, restart pending) `last_listen` may
         // still point at an orphaned core that the service no longer supervises — adopting it would
         // show 已连接 over a process nothing restarts.
         let st = match self.backend.call(&Request::Status) {
             Ok(Response::Status(st)) if st.wanted => st,
-            _ => return,
-        };
-        if !st.running {
-            let mut g = self.lock();
-            if g.same_connection(epoch, "off") {
-                g.conn = "down".into();
-                g.applied = Some(g.settings.traffic.clone());
-                g.protection_lost = !st.protected && g.settings.traffic.mode.tun();
+            reply => {
+                if confirmed_stopped(reply) && self.sysproxy.pending() && self.lock().same_connection(epoch, "off") {
+                    self.restore_system_proxy();
+                }
+                return;
             }
+        };
+        // The persisted settings can be ahead of a deferred or rejected port
+        // change. Attach to the port that the previous UI actually installed.
+        let mut traffic = self.lock().settings.traffic.clone();
+        if traffic.mode.system_proxy() {
+            if let Ok(Some(port)) = self.sysproxy.supervised_port() {
+                traffic.proxy_port = port;
+            }
+        }
+        let controller = || {
+            let listen = self.lock().settings.last_listen.clone()?;
+            let secret = self.secrets.small.clash_secret().ok()?;
+            let clash = ClashClient::new(&listen, secret).ok()?;
+            self.backend.is_ready(&clash).then_some((listen, Arc::new(clash)))
+        };
+        let Some((listen, clash)) = st.running.then(controller).flatten() else {
+            // The service can report running before the controller is ready.
+            // Preserve the supervised session and its proxy during this pause.
+            let mut g = self.lock();
+            if !g.same_connection(epoch, "off") {
+                return;
+            }
+            g.gen += 1;
+            g.reset_group_runtime();
+            g.conn = "down".into();
+            g.network_check_failures = 0;
+            g.protection_lost = !st.protected && traffic.mode.tun();
+            g.applied = Some(traffic);
             drop(g);
             self.emit();
             return;
-        }
-        let Some(listen) = self.lock().settings.last_listen.clone() else { return };
-        let Ok(secret) = self.secrets.small.clash_secret() else { return };
-        let Ok(clash) = ClashClient::new(&listen, secret) else { return };
-        if !self.backend.is_ready(&clash) {
-            // the service is (re)starting its core; a normal connect reuses or replaces it
-            return;
-        }
-        let clash = Arc::new(clash);
-        let _op_guard = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
+        };
         let (gen, traffic, ai_guard_enabled) = {
             let mut g = self.lock();
             if !g.same_connection(epoch, "off") || g.clash.is_some() {
@@ -6968,11 +7070,11 @@ impl Ctl {
             }
             // `protected` = the kill switch is really armed; without it the tunnel is up but the
             // "protection paused" state is the honest one (probe_service keeps checking).
-            g.protection_lost = !st.protected && g.settings.traffic.mode.tun();
+            g.protection_lost = !st.protected && traffic.mode.tun();
             g.conn = if g.protection_lost { "down" } else { "on" }.into();
             g.since = st.since.map(|s| s.saturating_mul(1000));
             g.clash = Some(clash.clone());
-            let traffic = g.settings.traffic.clone();
+            g.network_check_failures = 0;
             g.applied = Some(traffic.clone());
             g.applied_corp_vpns = None;
             g.gen += 1;
@@ -7046,31 +7148,11 @@ impl Ctl {
         });
     }
 
-    /// Finish adoption before the first disconnected probe can see our own TUN.
-    fn reconcile_background_core(&self) {
-        self.adopt_running_core();
-        if self.sysproxy.pending() {
-            let epoch = {
-                let g = self.lock();
-                if g.conn != "off" {
-                    return;
-                }
-                g.gen
-            };
-            if confirmed_stopped(self.backend.call(&Request::Status)) {
-                let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-                if self.lock().same_connection(epoch, "off") {
-                    self.restore_system_proxy();
-                }
-            }
-        }
-    }
-
     pub fn spawn_scheduler(&self) {
         self.spawn_repin_if_stale();
         let probe = self.clone();
         std::thread::spawn(move || {
-            probe.reconcile_background_core();
+            probe.adopt_running_core();
             loop {
                 let conn = probe.lock().conn.clone();
                 if matches!(conn.as_str(), "on" | "down") {
@@ -7078,14 +7160,24 @@ impl Ctl {
                 } else if conn == "off" {
                     probe.refresh_netguard();
                 }
-                probe.probe_service();
-                // Check the kill switch often while connected.
+                let stopping = probe.lock().pending_stop.is_some();
+                if !stopping {
+                    probe.probe_service();
+                }
+                // Retry unconfirmed stops without hammering an unavailable service.
                 let connected = matches!(probe.lock().conn.as_str(), "on" | "down");
+                let interval = if stopping {
+                    5
+                } else if connected {
+                    2
+                } else {
+                    30
+                };
                 // Don't delay the first live check by a whole offline polling interval.
-                for _ in 0..if connected { 2 } else { 30 } {
+                for _ in 0..interval {
                     std::thread::sleep(Duration::from_secs(1));
                     let g = probe.lock();
-                    if connected != matches!(g.conn.as_str(), "on" | "down") || g.pending_stop.is_some() {
+                    if connected != matches!(g.conn.as_str(), "on" | "down") || stopping != g.pending_stop.is_some() {
                         break;
                     }
                 }
@@ -7563,7 +7655,11 @@ impl Ctl {
     pub fn on_network_or_power_resume(&self, reason: &str) {
         if reason == "route" {
             // Changes to routes alone need no IPv6 or AI Guard restart.
-            self.check_live_netguard();
+            if self.lock().conn == "off" {
+                self.refresh_netguard();
+            } else {
+                self.check_live_netguard();
+            }
             return;
         }
         let snapshot = {

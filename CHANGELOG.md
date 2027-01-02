@@ -4,6 +4,15 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.7.0]
+
+### Fixed (PR #146)
+
+- **系统代理与 PAC。** 各接管模式均拦截外部系统代理和 PAC 冲突。保存实际接管端口，保护暂停或重启后仍能识别自身代理，避免误断开或覆盖其他程序的设置。
+- **网络冲突检测。** 连接预检失败后可直接重试。连接期间和保护暂停时持续巡检，检测失败时保留上次有效结果并重试，连续 5 次失败后安全断开。
+- **中转节点地区。** 节点名称末尾带倍率、备注或空字段时，地图仍能正确显示出口地区。
+- **冲突提示。** 补全其他程序接管系统代理时的英文提示。未连接时，仅路由发生变化也会立即刷新首页冲突横幅。
+
 ## [0.6.0] - 2027-01-02
 
 ### Added

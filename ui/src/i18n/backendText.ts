@@ -214,6 +214,7 @@ const EXACT_EN: Record<string, string> = {
   '可以连接了。': 'Ready to connect.',
   '无法确认网卡、路由或系统代理状态，请等网络稳定后重试': ERROR_CODE_EN.NETWORK_CHECK_FAILED,
   '网络检测失败，正在重试': 'Network check failed. Retrying.',
+  '其他程序正在接管系统代理，请先关闭': 'Another app is taking over the system proxy. Please close it first.',
   '检测到外部接管，已自动断开保护': 'Another app took over the network. ofVPN disconnected.',
   '后台服务尚未确认停止，将自动重试。': 'Waiting for the service to confirm shutdown. Retrying automatically.',
   '没能确认连接已断开': 'Could not confirm disconnect',
