@@ -59,7 +59,7 @@ pub const MAX_IMPORT: usize = 5 * 1024 * 1024;
 
 // Persisted on settings-only restore, cleared when the user supplies content.
 // A profile or the enable switch can turn such a placeholder back on.
-const RESTORED_WITHOUT_CONTENT: &str = "这个备份里没有它的订阅链接，重新填写后再打开";
+pub(crate) const RESTORED_WITHOUT_CONTENT: &str = "这个备份里没有它的订阅链接，重新填写后再打开";
 
 pub fn now_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -259,6 +259,7 @@ struct SecretChange {
 struct ManualNodes {
     body: Option<Secret>,
     nodes: Vec<Node>,
+    sync_ids: Vec<Option<String>>,
     tags: Vec<String>,
 }
 
@@ -762,6 +763,7 @@ struct Inner {
     isp_has_password: bool,
     has_upload_key: bool,
     sources_rev: u64,
+    sync_preview: Option<sync_ops::Approval>,
     preview_cache: Option<(String, bool, Instant, subscription::Fetched)>,
     preview_cache_epoch: u64,
     last_net_resume: Option<Instant>,
@@ -890,11 +892,9 @@ type CfSpeedtest = Arc<dyn Fn(&[cfip::Cidr4], &SpeedtestOptions) -> Vec<cfip::Ip
 fn mask_url(u: &str) -> String {
     match url::Url::parse(u) {
         Ok(p) => {
-            let first = p.path_segments().and_then(|mut s| s.next()).filter(|s| !s.is_empty());
-            match first {
-                Some(f) => format!("{}://{}/{}/••••••••", p.scheme(), p.host_str().unwrap_or(""), f),
-                None => format!("{}://{}/••••••••", p.scheme(), p.host_str().unwrap_or("")),
-            }
+            let masked = format!("{}://{}/••••••••", p.scheme(), p.host_str().unwrap_or(""));
+            drop(zeroize::Zeroizing::new(String::from(p)));
+            masked
         }
         Err(_) => "••••••••".into(),
     }
@@ -1489,11 +1489,20 @@ impl Ctl {
     // ── state ──
 
     fn all_nodes_with_source(g: &Inner) -> (Vec<Node>, HashMap<String, String>) {
-        // own first, then third-party in settings order; unique tags across sources
+        Self::nodes_with_sources(&g.settings, &g.parsed, None)
+    }
+
+    // The effective pool used by configuration generation, optionally with
+    // a saved profile's enabled-source set as it would be applied.
+    pub(crate) fn nodes_with_sources(
+        settings: &Settings,
+        parsed: &BTreeMap<String, Vec<Node>>,
+        profile: Option<&[String]>,
+    ) -> (Vec<Node>, HashMap<String, String>) {
         let mut out = Vec::new();
         let mut src_ids = Vec::new();
-        for m in g.settings.sources.iter().filter(|m| m.enabled) {
-            if let Some(ns) = g.parsed.get(&m.id) {
+        for m in settings.sources.iter().filter(|m| profile.map_or(m.enabled, |ids| ids.contains(&m.id))) {
+            if let Some(ns) = parsed.get(&m.id) {
                 for n in ns {
                     out.push(n.clone());
                     src_ids.push(m.id.clone());
@@ -2203,6 +2212,7 @@ impl Ctl {
             "导入的线路".into()
         };
         let meta = SourceMeta {
+            sync_id: None,
             id: id.clone(),
             kind: kind.into(),
             name: name
@@ -2293,6 +2303,7 @@ impl Ctl {
                         }
                     };
                     let candidate = ofvpn_core::rules::UserRule {
+                        sync_id: None,
                         id: rule_id,
                         kind: ir.kind,
                         value: ir.value,
@@ -2501,10 +2512,11 @@ impl Ctl {
             .big
             .get(&key_body(crate::manual::MANUAL_SOURCE))
             .map_err(|_| Self::manual_err("无法读取手动节点，请稍后重试"))?;
-        let nodes = match &body {
-            Some(value) => crate::manual::decode_manual(value.expose()).map_err(Self::manual_err)?,
+        let records = match &body {
+            Some(value) => crate::manual::decode_records(value.expose()).map_err(Self::manual_err)?,
             None => Vec::new(),
         };
+        let (sync_ids, nodes): (Vec<_>, Vec<_>) = records.into_iter().map(|r| (r.sync_id, r.node)).unzip();
         let g = self.lock();
         let meta = g.settings.source(crate::manual::MANUAL_SOURCE);
         if nodes.is_empty()
@@ -2520,7 +2532,7 @@ impl Ctl {
         if tags.iter().collect::<HashSet<_>>().len() != tags.len() {
             return Err(Self::manual_err("手动节点名称冲突，未覆盖已有设置"));
         }
-        Ok(ManualNodes { body, nodes, tags })
+        Ok(ManualNodes { body, nodes, sync_ids, tags })
     }
 
     /// The index is in the unmodified body. Append at len, replace in place, or remove
@@ -2550,11 +2562,22 @@ impl Ctl {
         let after = if nodes.is_empty() {
             None
         } else {
-            let body = crate::manual::encode_manual(&nodes);
-            if body.len() > MAX_IMPORT {
+            let mut ids = list.sync_ids;
+            if deleting {
+                ids.remove(index);
+            } else if index == ids.len() {
+                ids.push(None); // A copy has a new identity.
+            }
+            let records: Vec<_> = ids
+                .into_iter()
+                .zip(nodes.iter().cloned())
+                .map(|(sync_id, node)| crate::manual::ManualRecord { sync_id, node })
+                .collect();
+            let body = Secret::new(crate::manual::encode_records(&records));
+            if body.expose().len() > MAX_IMPORT {
                 return Err(Self::manual_err("手动节点数据超过备份大小限制"));
             }
-            Some(Secret::new(body))
+            Some(body)
         };
         // data_ops serializes edits to the body. Keep inner from snapshot through
         // publication as well, including while the two writes can still roll back.
@@ -3191,6 +3214,7 @@ impl Ctl {
         {
             let mut g = self.lock();
             let snap = Profile {
+                sync_id: None,
                 id: id.clone().unwrap_or_else(|| format!("p{}", now_ms())),
                 name,
                 created_at: now_s(),
@@ -3205,7 +3229,7 @@ impl Ctl {
                     let p = g.settings.profile_mut(&i).ok_or_else(|| code("NO_SUCH_PROFILE", "no profile"))?;
                     // 更新 keeps the original position and creation time
                     let created_at = p.created_at;
-                    *p = Profile { created_at, ..snap };
+                    *p = Profile { sync_id: p.sync_id.clone(), created_at, ..snap };
                 }
                 None => {
                     if g.settings.profiles.len() >= MAX_PROFILES {
@@ -3361,24 +3385,12 @@ impl Ctl {
                     return Err(code("ISP_ENTRY_GROUP_MISSING", "entry group missing"));
                 }
             }
-            match isp.scope.as_str() {
-                "own" => {
-                    if !g.settings.sources.iter().any(|m| m.enabled && m.is_own()) {
-                        return Err(code("ISP_SCOPE_NO_OWN", "no enabled own source for scope=own"));
-                    }
-                }
-                "sources" => {
-                    let valid_src =
-                        isp.entry_sources.iter().any(|id| g.settings.sources.iter().any(|m| m.enabled && m.id == *id));
-                    if !valid_src {
-                        return Err(code("ISP_SCOPE_NO_SOURCES", "no enabled entry source for scope=sources"));
-                    }
-                }
-                _ => {
-                    if !g.settings.sources.iter().any(|m| m.enabled) {
-                        return Err(code("ISP_SCOPE_NO_ENABLED", "no enabled source for scope=all"));
-                    }
-                }
+            if !g.settings.sources.iter().any(|m| isp.eligible_entry_source(m)) {
+                return Err(match isp.scope.as_str() {
+                    "own" => code("ISP_SCOPE_NO_OWN", "no enabled own source for scope=own"),
+                    "sources" => code("ISP_SCOPE_NO_SOURCES", "no enabled entry source for scope=sources"),
+                    _ => code("ISP_SCOPE_NO_ENABLED", "no enabled source for scope=all"),
+                });
             }
         }
         let isp_has_password = match password {
@@ -3558,7 +3570,7 @@ impl Ctl {
                 remaining = remaining
                     .checked_sub(value.expose().len())
                     .ok_or_else(|| export_error(backup::PLAINTEXT_TOO_LARGE.into()))?;
-                Ok(Some(value.expose().to_owned()))
+                Ok(Some(value.into_string()))
             };
             for m in &settings.sources {
                 let required = (m.enabled && m.last_error.as_deref() != Some(RESTORED_WITHOUT_CONTENT))
@@ -3680,16 +3692,17 @@ impl Ctl {
         // explicit deletes, so a settings-only restore cannot reuse old data.
         let mut changes = Vec::new();
         let mut stage = |big, key: String, value: Option<String>| -> Result<(), UserError> {
+            let after = value.map(Secret::new);
             let before = self.read_backup_secret(big, &key)?;
-            changes.push(SecretChange { big, key, before, after: value.map(Secret::new) });
+            changes.push(SecretChange { big, key, before, after });
             Ok(())
         };
         for id in ids {
             stage(false, key_url(&id), secrets.urls.remove(&id))?;
             stage(true, key_body(&id), secrets.bodies.remove(&id))?;
         }
-        stage(false, keys::UPLOAD_KEY.into(), secrets.upload_key)?;
-        stage(false, keys::ISP_PASSWORD.into(), secrets.isp_password)?;
+        stage(false, keys::UPLOAD_KEY.into(), secrets.upload_key.take())?;
+        stage(false, keys::ISP_PASSWORD.into(), secrets.isp_password.take())?;
         for (i, c) in changes.iter().enumerate() {
             if self.write_secret_change(c, false).is_err() {
                 // A failing write may already have changed its target.
@@ -7794,6 +7807,7 @@ mod cages;
 pub use cages::{CageDiagItem, CageSummary, CageTelemetryReport, Launched, UiObservedHost};
 mod reload;
 mod subscription_groups;
+mod sync_ops;
 #[cfg(test)]
 mod ipc_tests {
     use super::*;

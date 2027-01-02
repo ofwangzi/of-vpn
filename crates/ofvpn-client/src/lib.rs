@@ -12,6 +12,7 @@ pub mod platform;
 pub mod settings;
 pub mod stability;
 pub mod stats;
+pub mod sync;
 pub mod sysproxy;
 pub mod updater;
 

@@ -110,6 +110,38 @@ pub enum NodeKind {
     },
 }
 
+// Protect all owners, including parsed reports, temporary runtime copies,
+// rejected manual edits and nodes held by a transaction that rolls back.
+impl Drop for NodeKind {
+    fn drop(&mut self) {
+        use crate::secrets::wipe;
+        match self {
+            Self::Vless { uuid, .. } | Self::Vmess { uuid, .. } => wipe(uuid),
+            Self::Tuic { uuid, password, .. } => {
+                wipe(uuid);
+                wipe(password);
+            }
+            Self::Hysteria2 { password, obfs_password, .. } => {
+                wipe(password);
+                if let Some(value) = obfs_password {
+                    wipe(value);
+                }
+            }
+            Self::Trojan { password, .. } | Self::Shadowsocks { password, .. } | Self::Anytls { password, .. } => {
+                wipe(password);
+            }
+            Self::Wireguard { private_key, peers, .. } => {
+                wipe(private_key);
+                for peer in peers {
+                    if let Some(value) = &mut peer.pre_shared_key {
+                        wipe(value);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Every protocol carries credentials. Keep the variant visible in node and report
 // diagnostics without formatting the private key, passwords or other authentication data.
 impl std::fmt::Debug for NodeKind {

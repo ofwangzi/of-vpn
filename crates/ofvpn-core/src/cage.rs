@@ -47,6 +47,8 @@ pub const APP_CONTAINER_PREFIX: &str = "ofvpn.cage.";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Cage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
     pub id: String,
     pub preset: Option<String>,
     pub enabled: bool,
@@ -62,6 +64,7 @@ pub struct Cage {
 impl Default for Cage {
     fn default() -> Self {
         Cage {
+            sync_id: None,
             id: String::new(),
             preset: None,
             enabled: false,

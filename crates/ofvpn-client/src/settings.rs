@@ -32,6 +32,17 @@ pub struct IspSettings {
     pub username: String,
 }
 
+impl IspSettings {
+    pub(crate) fn eligible_entry_source(&self, source: &SourceMeta) -> bool {
+        source.enabled
+            && match self.scope.as_str() {
+                "sources" => self.entry_sources.contains(&source.id),
+                "all" => true,
+                _ => source.is_own(),
+            }
+    }
+}
+
 impl Default for IspSettings {
     fn default() -> Self {
         IspSettings {
@@ -85,6 +96,8 @@ pub struct CfLineMeas {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SourceMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
     pub id: String,
     pub name: String,
     /// "self" (own VPS) | "third". Chosen at import; drives ordering, default auto and
@@ -117,6 +130,7 @@ pub struct SourceMeta {
 impl Default for SourceMeta {
     fn default() -> Self {
         SourceMeta {
+            sync_id: None,
             id: String::new(),
             name: String::new(),
             kind: String::new(),
@@ -212,6 +226,8 @@ pub fn normalize_probe_url(raw: &str) -> Result<String, String> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
     pub id: String,
     pub name: String,
     /// Unix seconds; used only for stable ordering in the UI.
@@ -267,6 +283,13 @@ fn valid_hhmm(s: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "crate::sync::SyncAliases::is_empty")]
+    pub sync_aliases: crate::sync::SyncAliases,
+    /// Inert until separately reviewed and confirmed on this device.
+    #[serde(default, skip_serializing_if = "crate::sync::PendingSyncTemplates::is_empty")]
+    pub pending_sync_templates: crate::sync::PendingSyncTemplates,
+    #[serde(default, skip_serializing_if = "crate::sync::PendingSyncRefs::is_empty")]
+    pub pending_sync_refs: crate::sync::PendingSyncRefs,
     pub hy2_bandwidth: BTreeMap<String, Hy2Bandwidth>,
     pub theme: String,
     /// 主题自动切换计划（`theme == "auto"` 时生效）。
@@ -447,6 +470,9 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             hy2_bandwidth: BTreeMap::new(),
+            pending_sync_templates: Default::default(),
+            sync_aliases: Default::default(),
+            pending_sync_refs: Default::default(),
             theme: "system".into(),
             theme_schedule: ThemeSchedule::default(),
             ui_style: "classic".into(),
@@ -932,6 +958,17 @@ impl Settings {
         s.node_test_fallback = normalize_probe_url(&s.node_test_fallback)?;
         s.upload_base = normalize_upload_base(&s.upload_base)?;
         // whole table validated and stored normalized (lowercase domains, canonical CIDRs, ...)
+        // Older editors replace whole rows without the sync field. Only the
+        // backend assigns identities, never accept a new one from a UI patch.
+        for r in &mut s.routing.rules {
+            r.sync_id = self.routing.rules.iter().find(|old| old.id == r.id).and_then(|old| old.sync_id.clone());
+        }
+        for g in &mut s.routing.groups {
+            g.sync_id = self.routing.groups.iter().find(|old| old.id == g.id).and_then(|old| old.sync_id.clone());
+        }
+        for c in &mut s.cages {
+            c.sync_id = self.cages.iter().find(|old| old.id == c.id).and_then(|old| old.sync_id.clone());
+        }
         s.routing = ofvpn_core::rules::validate(&s.routing)?;
         ofvpn_core::traffic::validate_traffic(&s.traffic)?;
         ofvpn_core::traffic::validate_dns(&s.dns)?;

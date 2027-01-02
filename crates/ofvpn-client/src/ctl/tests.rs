@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod clash_groups;
 mod e2e_060;
 mod import_tray_regression;
+mod sync_files;
 
 #[derive(Default)]
 struct Sink {
@@ -456,7 +457,12 @@ fn backup_store_failures_and_wrong_passphrase_are_atomic_on_a_populated_client()
     let new_body = crate::manual::encode_manual(&[serde_json::from_value(manual_fixture("new")).unwrap()]);
     let doc = backup::Backup::new(
         settings.clone(),
-        backup::BackupSecrets { bodies: BTreeMap::from([("manual".into(), new_body)]), ..Default::default() },
+        backup::BackupSecrets {
+            bodies: BTreeMap::from([("manual".into(), new_body)]),
+            urls: BTreeMap::new(),
+            upload_key: None,
+            isp_password: None,
+        },
     );
     let pass = "p".repeat(backup::MIN_PASSPHRASE_LEN);
     let encrypted = doc.to_encrypted_json_with_params(&pass, 1024, 1, 1).unwrap();
@@ -555,7 +561,7 @@ fn failed_backup_write_restores_previous_secrets_and_settings() {
             urls: BTreeMap::from([(OWN.into(), "https://new.example/sub".into())]),
             bodies: BTreeMap::from([("inline".into(), "trojan://new-dummy@198.51.100.10:443#New".into())]),
             upload_key: Some("new-key".into()),
-            ..Default::default()
+            isp_password: None,
         },
     )
     .to_json();
@@ -1425,7 +1431,7 @@ fn own_source_policy_rejected_patch() {
     ctl.import(&links(), false, None).unwrap();
     let st = ctl.state();
     assert_eq!(st.sources[0].id, OWN, "own source first");
-    assert_eq!(st.sources[0].masked.as_deref(), Some("https://sub.example.invalid/sub/••••••••"));
+    assert_eq!(st.sources[0].masked.as_deref(), Some("https://sub.example.invalid/••••••••"));
     let nopin = st.nodes.iter().find(|n| n.name == "新加坡 nopin").unwrap();
     assert!(nopin.skipped, "own hy2 without pin is skipped");
     assert!(ctl.set_source(OWN, &json!({"auto": false})).is_err());
@@ -1638,7 +1644,7 @@ fn clipboard_prompt_once_and_take() {
 
 #[test]
 fn mask_and_settings_patch() {
-    assert_eq!(mask_url("https://sub.example.invalid/sub/TOKEN?fmt=x"), "https://sub.example.invalid/sub/••••••••");
+    assert_eq!(mask_url("https://sub.example.invalid/sub/TOKEN?fmt=x"), "https://sub.example.invalid/••••••••");
     assert_eq!(mask_url("https://h.example.invalid/?token=T"), "https://h.example.invalid/••••••••");
     let d = tmp("patch");
     let (ctl, _, _) = mk(&d);
@@ -5500,6 +5506,7 @@ fn cage_pin_refuses_to_open_when_cage_was_concurrently_modified() {
     let gen = {
         let mut g = ctl.lock();
         g.settings.cages.push(ofvpn_core::cage::Cage {
+            sync_id: None,
             id: "work".into(),
             preset: Some("claude".into()),
             egress: cur_egress.clone(),
@@ -5893,6 +5900,7 @@ fn manual_nodes_crud_share_link_form_rename_collision_duplicate_and_encrypted_ba
         g.settings.favorite_nodes.push("Manual Reality".into());
         g.settings.selected = Some("Manual Reality".into());
         g.settings.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+            sync_id: None,
             id: "grp1".into(),
             name: "G1".into(),
             kind: ofvpn_core::rules::GroupKind::Fallback,
@@ -7471,6 +7479,7 @@ fn set_cn_direct_preserves_concurrent_routing_updates_under_data_ops() {
     {
         let mut g = ctl.lock();
         g.settings.routing.groups.push(ofvpn_core::rules::PolicyGroup {
+            sync_id: None,
             id: "g-stream".into(),
             source_subscription: None,
             name: "Streaming".into(),
@@ -7480,6 +7489,7 @@ fn set_cn_direct_preserves_concurrent_routing_updates_under_data_ops() {
             fail_closed: false,
         });
         g.settings.routing.rules.push(ofvpn_core::rules::UserRule {
+            sync_id: None,
             id: "r-example".into(),
             kind: ofvpn_core::rules::RuleKind::DomainSuffix,
             value: "example.com".into(),

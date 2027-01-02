@@ -4,6 +4,12 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.7.0]
+
+### Added
+
+- **多设备同步核心与端到端加密（E2EE）文件导入导出。** 支持同步订阅、手动节点、收藏、分流规则与配置方案，可选择排除凭据。导入前可预览变更并解决冲突，应用前自动创建加密恢复点，保留本机安全策略。手动节点的敏感名称会分别脱敏，首次同步不会因脱敏名称相同而合并节点。接受节点改名后，本机当前选择、收藏、配置方案和普通策略组会跟随原节点。
+
 ## [0.6.0] - 2027-01-02
 
 ### Added

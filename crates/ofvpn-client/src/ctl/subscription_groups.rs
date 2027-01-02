@@ -1,6 +1,6 @@
 //! Keep subscription-local node names and group IDs stable in the shared routing table.
 
-use super::{hash_hex, Inner, Node, ParseReport, SourceMeta};
+use super::{hash_hex, Inner, Node, ParseReport, Settings, SourceMeta};
 use ofvpn_core::rules::{GroupKind, PolicyGroup, Routing, RuleAction, MAX_GROUPS, MAX_MEMBER_TAG};
 use ofvpn_core::subscription::dedupe_names_against;
 use std::collections::{HashMap, HashSet};
@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 impl SourceMeta {
     /// A Clash name is already unique within its subscription. Reserve previously assigned
     /// aliases first, so a newly added literal "A (2)" cannot take a pinned node's tag.
-    pub(super) fn assign_tags(&mut self, nodes: &mut [Node], used: &mut HashSet<String>) {
+    pub(crate) fn assign_tags(&mut self, nodes: &mut [Node], used: &mut HashSet<String>) {
         let local_names: Vec<_> = nodes.iter().map(|node| node.name.clone()).collect();
         let mut pending = Vec::new();
         for node in nodes.iter_mut() {
@@ -31,6 +31,22 @@ impl SourceMeta {
             }
         }
         self.tag_aliases = aliases;
+    }
+    pub(crate) fn assign_report_tags(&mut self, report: &mut ParseReport, used: &mut HashSet<String>) {
+        self.assign_tags(&mut report.nodes, used);
+        for group in &mut report.groups {
+            let mut seen = HashSet::with_capacity(group.members.len());
+            for tag in &mut group.members {
+                if let Some(alias) = self.tag_aliases.get(tag) {
+                    tag.clone_from(alias);
+                }
+            }
+            group.members.retain(|tag| {
+                let t = tag.trim();
+                !t.is_empty() && t.chars().count() <= MAX_MEMBER_TAG && seen.insert(t.to_owned())
+            });
+        }
+        report.groups.retain(|g| !g.members.is_empty());
     }
 }
 
@@ -66,20 +82,7 @@ impl Inner {
     pub(super) fn install_subscription(&mut self, id: &str, mut report: ParseReport) -> HashMap<String, String> {
         let mut used = self.reserved_node_tags(id);
         let Some(source) = self.settings.source_mut(id) else { return HashMap::new() };
-        source.assign_tags(&mut report.nodes, &mut used);
-        for group in &mut report.groups {
-            let mut seen = HashSet::with_capacity(group.members.len());
-            for tag in &mut group.members {
-                if let Some(alias) = source.tag_aliases.get(tag) {
-                    tag.clone_from(alias);
-                }
-            }
-            group.members.retain(|tag| {
-                let t = tag.trim();
-                !t.is_empty() && t.chars().count() <= MAX_MEMBER_TAG && seen.insert(t.to_owned())
-            });
-        }
-        report.groups.retain(|g| !g.members.is_empty());
+        source.assign_report_tags(&mut report, &mut used);
         self.parsed.insert(id.to_owned(), report.nodes);
         // ID assignment mutates groups in place. Keep names paired across collision suffixes.
         let names: Vec<_> = report.groups.iter().map(|g| report.full_group_names.remove(&g.id)).collect();
@@ -113,15 +116,36 @@ impl Inner {
     }
 
     fn replace_subscription_groups(&mut self, id: &str, groups: &mut [PolicyGroup]) {
-        let routing = &mut self.settings.routing;
+        for old in self.settings.routing.groups.iter().filter(|g| g.source_subscription.as_deref() == Some(id)) {
+            self.group_current.remove(&old.id);
+            self.group_available.remove(&old.id);
+        }
+        let removed = self.settings.install_provider_groups(&self.parsed, id, groups, false);
+        if self.settings.isp.entry_group.as_ref().is_some_and(|gid| removed.contains_key(gid)) {
+            self.settings.isp.entry_group = None;
+        }
+    }
+}
+
+impl Settings {
+    /// Pure installation shared by live subscription updates and sync candidates.
+    /// Callers own runtime cache invalidation and protection checks.
+    pub(crate) fn install_provider_groups(
+        &mut self,
+        parsed: &std::collections::BTreeMap<String, Vec<Node>>,
+        id: &str,
+        groups: &mut [PolicyGroup],
+        reject_missing: bool,
+    ) -> HashMap<String, bool> {
+        let routing = &mut self.routing;
         let mut taken: HashSet<_> = routing
             .groups
             .iter()
-            .chain(self.settings.profiles.iter().flat_map(|p| p.routing.groups.iter()))
+            .chain(self.profiles.iter().flat_map(|p| p.routing.groups.iter()))
             .filter(|g| g.source_subscription.as_deref() != Some(id))
             .map(|g| g.id.clone())
             .collect();
-        taken.extend(self.parsed.values().flatten().filter_map(|n| n.name.strip_prefix("group-").map(str::to_owned)));
+        taken.extend(parsed.values().flatten().filter_map(|n| n.name.strip_prefix("group-").map(str::to_owned)));
         // Both components are bounded and independent of display names, order and membership.
         let scope = hash_hex(id);
         for group in groups.iter_mut() {
@@ -140,26 +164,24 @@ impl Inner {
                 suffix += 1;
             }
         }
-        for old in routing.groups.iter().filter(|g| g.source_subscription.as_deref() == Some(id)) {
-            self.group_current.remove(&old.id);
-            self.group_available.remove(&old.id);
-        }
-        let removed = merge_groups(routing, id, groups);
-        if self.settings.isp.entry_group.as_ref().is_some_and(|gid| removed.contains_key(gid)) {
-            self.settings.isp.entry_group = None;
-        }
-        // A saved profile must not resurrect a deleted group or its stale member list.
-        for profile in &mut self.settings.profiles {
+        let removed = merge_groups(routing, id, groups, reject_missing);
+        for profile in &mut self.profiles {
             if profile.routing.groups.iter().any(|g| g.source_subscription.as_deref() == Some(id)) {
-                merge_groups(&mut profile.routing, id, groups);
+                merge_groups(&mut profile.routing, id, groups, reject_missing);
             }
         }
+        removed
     }
 }
 
 /// Refresh in place so a renamed or reordered list does not move the user's primary group.
 /// Return removed IDs and their strict mode for callers with additional references.
-fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> HashMap<String, bool> {
+fn merge_groups(
+    routing: &mut Routing,
+    id: &str,
+    incoming: &[PolicyGroup],
+    reject_missing: bool,
+) -> HashMap<String, bool> {
     let mut removed = HashMap::new();
     routing.groups.retain_mut(|old| {
         if old.source_subscription.as_deref() != Some(id) {
@@ -189,8 +211,9 @@ fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> Ha
     for rule in &mut routing.rules {
         if let Some(&strict) = rule.group.as_ref().and_then(|gid| removed.get(gid)) {
             rule.group = None;
-            // Ordinary proxy rules use the built-in selector. Never silently open a strict route.
-            if strict {
+            // A local refresh may fall back to the built-in selector. Sync
+            // must block unresolved routes, even in an inactive saved profile.
+            if strict || reject_missing {
                 rule.action = RuleAction::Reject;
             }
         }
@@ -198,7 +221,7 @@ fn merge_groups(routing: &mut Routing, id: &str, incoming: &[PolicyGroup]) -> Ha
     for set in &mut routing.rule_sets {
         if let Some(&strict) = set.group.as_ref().and_then(|gid| removed.get(gid)) {
             set.group = None;
-            if strict {
+            if strict || reject_missing {
                 set.action = RuleAction::Reject;
             }
         }
@@ -231,7 +254,7 @@ mod tests {
                 "ruleSets":[{"id":"ai","action":"proxy","group":"g","enabled":false}]
             }))
             .unwrap();
-            super::merge_groups(&mut routing, "s", &[]);
+            super::merge_groups(&mut routing, "s", &[], false);
             let expected = if strict { super::RuleAction::Reject } else { super::RuleAction::Proxy };
             assert_eq!(routing.rules[0].action, expected);
             assert_eq!(routing.rule_sets[0].action, expected);
@@ -280,12 +303,12 @@ rules:
         new.kind = super::GroupKind::Auto;
         new.manual_member = None;
         new.members = vec!["other".into()];
-        super::merge_groups(&mut routing, "s", &[new]);
+        super::merge_groups(&mut routing, "s", &[new], false);
         let validated = ofvpn_core::rules::validate(&routing).unwrap();
         assert_eq!(validated.groups[0].manual_member.as_deref(), Some("old"));
         assert_eq!(validated.groups[0].members, ["other"]);
         assert_eq!(validated.rule_sets[0].group.as_deref(), Some("g"));
-        super::merge_groups(&mut routing, "s", &[]);
+        super::merge_groups(&mut routing, "s", &[], false);
         let blocked = &routing.rule_sets[0];
         assert!(blocked.enabled && blocked.group.is_none() && blocked.action == super::RuleAction::Reject);
     }

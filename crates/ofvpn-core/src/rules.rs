@@ -57,6 +57,8 @@ pub enum GroupKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
     pub id: String,
     /// Subscription that may refresh this group. Absent on user-created groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +79,8 @@ pub struct PolicyGroup {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
     pub id: String,
     pub kind: RuleKind,
     pub value: String,
@@ -590,6 +594,7 @@ pub fn validate(routing: &Routing) -> Result<Routing, String> {
             }
         }
         groups.push(PolicyGroup {
+            sync_id: g.sync_id.clone(),
             id: g.id.clone(),
             source_subscription: g.source_subscription.clone(),
             name: name.to_string(),
@@ -835,7 +840,16 @@ mod tests {
     use super::*;
 
     fn rule(kind: RuleKind, value: &str, action: RuleAction) -> UserRule {
-        UserRule { id: "r1".into(), kind, value: value.into(), action, group: None, enabled: true, note: String::new() }
+        UserRule {
+            sync_id: None,
+            id: "r1".into(),
+            kind,
+            value: value.into(),
+            action,
+            group: None,
+            enabled: true,
+            note: String::new(),
+        }
     }
     fn ok(kind: RuleKind, value: &str, action: RuleAction) -> String {
         normalize(&rule(kind, value, action)).unwrap().value
@@ -1239,6 +1253,7 @@ mod tests {
     #[test]
     fn policy_groups_validate_and_route_like_proxy() {
         let group = PolicyGroup {
+            sync_id: None,
             id: "ai".into(),
             name: "AI 出口".into(),
             kind: GroupKind::Fallback,
