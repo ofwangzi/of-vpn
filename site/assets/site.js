@@ -46,23 +46,26 @@
     fetch('https://api.github.com/repos/' + REPO + '/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
       .then(r => r.ok ? r.json() : Promise.reject(r.status))
       .then(rel => {
-        const exe = (rel.assets || []).find(a => /_x64-setup\.exe$/i.test(a.name));
-        const sums = (rel.assets || []).find(a => /^SHA256SUMS\.txt$/i.test(a.name));
+        const assets = (rel.assets || []).filter(a =>
+          a.browser_download_url?.startsWith('https://github.com/' + REPO + '/releases/download/'));
+        const installers = {
+          x64: assets.find(a => /_x64-setup\.exe$/i.test(a.name)),
+          arm64: assets.find(a => /_arm64-setup\.exe$/i.test(a.name))
+        };
+        const sums = assets.find(a => /^SHA256SUMS\.txt$/i.test(a.name));
         const v = String(rel.tag_name || '').replace(/^v/, '');
         const d = rel.published_at ? rel.published_at.slice(0, 10) : '';
-        const mb = exe ? (exe.size / 1048576).toFixed(1) + ' MB' : '';
         relEls.forEach(el => {
           const k = el.dataset.release;
+          // Keep the Releases link when the requested architecture is missing.
+          const exe = installers[el.dataset.arch];
           if (k === 'version' && v) el.textContent = v;
-          else if (k === 'date' && d) el.textContent = d;
-          else if (k === 'size' && mb) el.textContent = mb;
+          else if (k === 'date' && d) el.textContent = ' · ' + d;
+          else if (k === 'size' && exe?.size) el.textContent = ' · ' + (exe.size / 1048576).toFixed(1) + ' MB';
           else if (k === 'file' && exe) el.textContent = exe.name;
-          else if (k === 'exe' && exe && /^https:\/\/github\.com\//.test(exe.browser_download_url)) el.href = exe.browser_download_url;
-          else if (k === 'sums' && sums && /^https:\/\/github\.com\//.test(sums.browser_download_url)) el.href = sums.browser_download_url;
-          else if (k === 'show' && v) el.hidden = false;
-          else if (k === 'hide' && v) el.hidden = true;
+          else if (k === 'exe' && exe) el.href = exe.browser_download_url;
+          else if (k === 'sums' && sums) el.href = sums.browser_download_url;
         });
-        document.querySelectorAll('[data-file-name]').forEach(el => { if (exe) el.textContent = exe.name; });
       })
       .catch(() => {});
   }

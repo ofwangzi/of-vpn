@@ -36,70 +36,103 @@
  <a href="./"><span class="zh">首页</span><span class="en">Home</span></a><a href="features.html"><span class="zh">特性</span><span class="en">Features</span></a><a href="docs.html" aria-current="page"><span class="zh">文档</span><span class="en">Docs</span></a><a href="download.html"><span class="zh">下载</span><span class="en">Download</span></a><a href="security.html"><span class="zh">安全</span><span class="en">Security</span></a><a href="faq.html"><span class="zh">问答</span><span class="en">FAQ</span></a><a href="changelog.html"><span class="zh">更新日志</span><span class="en">Changelog</span></a><a href="https://github.com/ofwangzi/of-vpn" rel="noopener">GitHub</a>
 </div>
 <section class="page-hero"><canvas class="light" data-forms="1" data-morph="1" aria-hidden="true"></canvas>
- <div class="in"><p class="eyebrow"><span class="zh">文档</span><span class="en">Docs</span></p><h1><span class="zh">使用指南</span><span class="en">User guide</span></h1><p class="sub"><span class="zh">从安装、导入订阅到分流规则和故障排查，按 ofVPN 0.5.1 的界面一步步写。</span><span class="en">From installing and importing a subscription to routing rules and troubleshooting, step by step for the ofVPN 0.5.1 interface.</span></p></div>
-</section><main class="body docs"><section class="sec reveal" id="d-toc"><h2><span class="k"><span class="zh">目录</span><span class="en">CONTENTS</span></span><span class="zh">在这一页</span><span class="en">On this page</span></h2><div><ul class="toc"><li><a href="#d-install"><span class="zh">安装</span><span class="en">Install</span></a></li><li><a href="#d-first-run"><span class="zh">第一次打开</span><span class="en">First launch</span></a></li><li><a href="#d-connect"><span class="zh">连接与首页</span><span class="en">Connecting and Home</span></a></li><li><a href="#d-lines"><span class="zh">线路与来源</span><span class="en">Lines and sources</span></a></li><li><a href="#d-takeover"><span class="zh">接管方式</span><span class="en">Traffic takeover</span></a></li><li><a href="#d-routing"><span class="zh">分流规则</span><span class="en">Routing rules</span></a></li><li><a href="#d-groups"><span class="zh">策略组</span><span class="en">Policy groups</span></a></li><li><a href="#d-fixed-exit"><span class="zh">固定出口</span><span class="en">Fixed exit</span></a></li><li><a href="#d-dns"><span class="zh">DNS</span><span class="en">DNS</span></a></li><li><a href="#d-optimize"><span class="zh">优选 IP</span><span class="en">Optimize IP</span></a></li><li><a href="#d-analytics"><span class="zh">分析</span><span class="en">Analytics</span></a></li><li><a href="#d-settings"><span class="zh">设置</span><span class="en">Settings</span></a></li><li><a href="#d-tray"><span class="zh">托盘与更新</span><span class="en">Tray and updates</span></a></li><li><a href="#d-uninstall"><span class="zh">卸载</span><span class="en">Uninstall</span></a></li><li><a href="#d-troubleshoot"><span class="zh">故障排查</span><span class="en">Troubleshooting</span></a></li></ul><p><span class="zh">界面里的名称以 0.5.1 为准；切换界面语言后，菜单名会变成对应语言。想先看看界面，可以<a data-demo href="demo/">在浏览器里试玩</a>，用的是示例数据。</span><span class="en">Names follow the 0.5.1 interface and change with its language setting. To see the interface first, <a data-demo href="demo/">try it in your browser</a> with sample data.</span></p></div></section><section class="sec reveal" id="d-install"><h2><span class="k">01</span><span class="zh">安装</span><span class="en">Install</span></h2><div>
+ <div class="in"><p class="eyebrow"><span class="zh">文档</span><span class="en">Docs</span></p><h1><span class="zh">使用指南</span><span class="en">User guide</span></h1><p class="sub"><span class="zh">按 ofVPN v0.6.0 的界面，逐步完成 Windows 安装、线路导入和首次连接，再设置 AI 防泄露和分流规则。</span><span class="en">Install ofVPN v0.6.0 on Windows, import lines and connect for the first time. Then set up AI Leak Guard and routing rules.</span></p></div>
+</section><main class="body docs"><section class="sec reveal" id="d-toc"><h2><span class="k"><span class="zh">目录</span><span class="en">CONTENTS</span></span><span class="zh">在这一页</span><span class="en">On this page</span></h2><div><ul class="toc">
+<li><a href="#d-install"><span class="zh">安装</span><span class="en">Install</span></a></li>
+<li><a href="#d-first-run"><span class="zh">第一次打开</span><span class="en">First launch</span></a></li>
+<li><a href="#d-connect"><span class="zh">连接与首页</span><span class="en">Connecting and Home</span></a></li>
+<li><a href="#d-lines"><span class="zh">线路与来源</span><span class="en">Lines and sources</span></a></li>
+<li><a href="#d-takeover"><span class="zh">接管方式</span><span class="en">Traffic takeover</span></a></li>
+<li><a href="#d-ai-guard"><span class="zh">AI 防泄露</span><span class="en">AI Leak Guard</span></a></li>
+<li><a href="#d-routing"><span class="zh">分流规则</span><span class="en">Routing rules</span></a></li>
+<li><a href="#d-groups"><span class="zh">策略组</span><span class="en">Policy groups</span></a></li>
+<li><a href="#d-fixed-exit"><span class="zh">固定出口</span><span class="en">Fixed exit</span></a></li>
+<li><a href="#d-dns"><span class="zh">DNS</span><span class="en">DNS</span></a></li>
+<li><a href="#d-optimize"><span class="zh">优选 IP</span><span class="en">Optimize IP</span></a></li>
+<li><a href="#d-analytics"><span class="zh">分析</span><span class="en">Analytics</span></a></li>
+<li><a href="#d-settings"><span class="zh">设置</span><span class="en">Settings</span></a></li>
+<li><a href="#d-tray"><span class="zh">托盘与更新</span><span class="en">Tray and updates</span></a></li>
+<li><a href="#d-uninstall"><span class="zh">卸载</span><span class="en">Uninstall</span></a></li>
+<li><a href="#d-troubleshoot"><span class="zh">故障排查</span><span class="en">Troubleshooting</span></a></li>
+</ul>
+<p><span class="zh">界面里的名称以 0.6.0 为准；切换界面语言后，菜单名会变成对应语言。想先看看界面，可以<a data-demo href="demo/">在浏览器里试玩</a>，用的是示例数据。</span><span class="en">Names follow the 0.6.0 interface and change with its language setting. To see the interface first, <a data-demo href="demo/">try it in your browser</a> with sample data.</span></p></div></section>
+<section class="sec reveal" id="d-install"><h2><span class="k">01</span><span class="zh">安装</span><span class="en">Install</span></h2><div>
 <div class="zh"><ol class="steps">
-<li>从<a href="download.html">下载页</a>或 GitHub Releases 下载 <code>ofVPN_&lt;版本&gt;_x64-setup.exe</code>。想先校验，见<a href="download.html#verify">校验安装包</a>。</li>
+<li>在 Windows「设置 → 系统」中打开「系统信息」或「关于」，查看「系统类型」。从<a href="download.html#get">下载页</a>获取对应的安装包。x64 处理器选 <code>ofVPN_0.6.0_x64-setup.exe</code>，ARM 处理器选 <code>ofVPN_0.6.0_arm64-setup.exe</code>。x64 安装包在 ARM64 设备上会拒绝安装，提示改用 ARM64 包。</li>
+<li>先<a href="download.html#verify">校验安装包</a>。安装包还没有商业 Authenticode 证书，Windows SmartScreen 可能会提示。</li>
 <li>运行安装程序，按 Windows 的提示授予管理员权限。ofVPN 固定安装到 <code>Program Files\ofVPN</code>，并注册 <code>ofvpn-service</code> 系统服务。</li>
-<li>如果 SmartScreen 提示，那是因为安装包还没有商业 Authenticode 证书。确认来源是 ofwangzi/of-vpn 的 Releases 后再继续。</li>
 <li>如果系统里没有 WebView2，安装程序会联网下载它（Windows 11 自带）。</li>
 </ol>
-<p>系统要求：Windows 10 / 11 x64，建议 Windows 10 21H2 或更新。最小窗口 980 × 640。</p></div><div class="en"><ol class="steps">
-<li>Download <code>ofVPN_&lt;version&gt;_x64-setup.exe</code> from the <a href="download.html">download page</a> or GitHub Releases. To verify it first, see <a href="download.html#verify">Verify the installer</a>.</li>
+<p>支持 Windows 10 / 11，建议 Windows 10 21H2 或更新版本。窗口最小可缩至 360 × 560。离线安装前请先装好 WebView2。</p></div><div class="en"><ol class="steps">
+<li>Check <b>System type</b> in Windows Settings → System → About. On the <a href="download.html#get">download page</a>, choose <code>ofVPN_0.6.0_x64-setup.exe</code> for an x64-based processor or <code>ofVPN_0.6.0_arm64-setup.exe</code> for an ARM-based processor. The x64 installer refuses to install on ARM64 devices and directs you to the ARM64 installer.</li>
+<li><a href="download.html#verify">Verify the installer</a> before running it. Windows SmartScreen may warn because the installer has no commercial Authenticode certificate yet.</li>
 <li>Run the installer and allow administrator rights when Windows asks. ofVPN always installs into <code>Program Files\ofVPN</code> and registers the <code>ofvpn-service</code> system service.</li>
-<li>If SmartScreen warns, that is because the installer has no commercial Authenticode certificate yet. Continue once you have confirmed it came from the ofwangzi/of-vpn releases.</li>
 <li>If WebView2 is missing, the installer downloads it (Windows 11 already has it).</li>
 </ol>
-<p>Requirements: Windows 10 / 11 x64; Windows 10 21H2 or newer is recommended. Minimum window size 980 × 640.</p></div>
+<p>ofVPN supports Windows 10 / 11. Windows 10 21H2 or later is recommended. The window resizes down to 360 × 560. For offline installation, install WebView2 first.</p></div>
 </div></section><section class="sec reveal" id="d-first-run"><h2><span class="k">02</span><span class="zh">第一次打开</span><span class="en">First launch</span></h2><div>
-<div class="zh"><p>第一次打开时，ofVPN 会用三步引导你导入线路：</p>
+<div class="zh"><p>第一次打开时，按三步导入线路。</p>
 <ol class="steps">
-<li><b>粘贴订阅</b>：粘贴订阅地址、线路分享链接（常见协议，支持 Base64）或 Clash 配置文件。如果你自己搭建了服务器，可以勾选「标记为自建订阅」。剪贴板里有链接时，ofVPN 会先问你，不会自动导入。</li>
-<li><b>核对订阅</b>：确认识别结果和将导入的线路数。订阅链接只保存在本机，用来更新线路。</li>
-<li><b>完成导入</b>：导入完成后选择界面风格（Apple 风格或 Windows 11，之后可随时切换）。</li>
+<li>在<b>粘贴订阅</b>中粘贴 HTTPS 订阅地址、分享链接列表（纯文本或 Base64）或 Clash 配置内容。自己搭建的服务器可勾选「标记为自建订阅」。从剪贴板导入前会先征求确认。</li>
+<li>在<b>核对订阅</b>中查看识别结果、可导入的线路数和略过的协议。订阅链接只保存在本机，用于刷新线路。</li>
+<li><b>完成导入</b>后选择「Apple 风格」或「Windows 11」，点「开始使用」。首次连接后会自动测速。</li>
 </ol>
-<p>有备份文件的话，可以点「有备份文件？恢复备份」直接恢复；也可以先「暂不导入，进入主界面」，稍后在「线路 → 来源」添加。</p>
-<div class="note"><b>导入只取线路。</b>原配置里的分流规则和脚本会被忽略；未校验证书的线路默认略过，第三方订阅默认不参与自动选线。</div></div><div class="en"><p>On first launch, ofVPN walks you through three steps to import lines:</p>
+<p>已有备份可点「有备份文件？恢复备份」。要从本地文件导入或选择迁移 Clash 规则，请点「暂不导入，进入主界面」，再到<a href="#d-lines">线路 → 来源 → 添加订阅</a>。</p>
+<div class="note">默认导入线路和 Clash 策略组，忽略分流规则和脚本。未校验证书的线路默认略过，第三方订阅默认不参与自动选线。</div></div><div class="en"><p>On first launch, follow the three import steps.</p>
 <ol class="steps">
-<li><b>Paste</b>: paste a subscription URL, share links (common protocols, Base64 supported) or a Clash config. If you run your own servers, tick “Mark as self-hosted subscription”. When a link is on the clipboard, ofVPN asks first and never imports on its own.</li>
-<li><b>Review</b>: check what was detected and how many lines will be imported. The subscription URL stays on this PC and is only used to refresh lines.</li>
-<li><b>Finish</b>: once imported, pick an interface style (Apple or Windows 11; you can switch any time).</li>
+<li>In <b>Paste</b>, enter an HTTPS subscription URL, a list of share links (plain text or Base64) or the contents of a Clash config. For your own servers, select “Mark as self-hosted subscription”. ofVPN asks before importing from the clipboard.</li>
+<li>In <b>Review</b>, check the detected format, the number of available lines and any skipped protocols. The subscription URL stays on this PC for refreshes.</li>
+<li>In <b>Finish</b>, choose “Apple Style” or “Windows 11” and click “Get Started”. ofVPN tests latency after you first connect.</li>
 </ol>
-<p>With a backup file, choose “Have a backup file? Restore now”. You can also choose “Skip for now” and add subscriptions later under Lines → Sources.</p>
-<div class="note"><b>Only lines are imported.</b> Routing rules and scripts in the original config are ignored; lines with unverified certificates are skipped by default, and third-party subscriptions stay out of automatic selection by default.</div></div>
+<p>To restore a backup, select “Have a backup file? Restore now”. To load a file or migrate Clash rules, select “Skip for now” and open <a href="#d-lines">Lines → Sources → Add Subscription</a>.</p>
+<div class="note">By default, ofVPN imports lines and Clash policy groups and ignores routing rules and scripts. It skips lines with unverified certificates and excludes third-party subscriptions from Auto by default.</div></div>
 </div></section><section class="sec reveal" id="d-connect"><h2><span class="k">03</span><span class="zh">连接与首页</span><span class="en">Connecting and Home</span></h2><div>
-<div class="zh"><p>「首页」右侧的按钮用来连接和断开。连接时依次经过：解析线路地址、启动内核、接管流量。</p>
+<div class="zh"><p>在「首页」点「连接」。ofVPN 会先解析线路地址，再启动内核、接管流量。使用完毕后点「断开」。</p>
 <ul class="list">
 <li><b>自动选择</b>：默认模式，线路异常时自动切换到可用线路。在「快速切线」里点一条线路即可固定使用它，固定后不会自动换线；点「恢复自动」回到自动选择。</li>
 <li><b>指标</b>：延迟、出口 IP、上传、下载实时显示。</li>
-<li><b>连接体检</b>：测试几个常用目标的延迟，可点「重新检测」。「查询归属地」会把当前出口 IP 发给第三方地址库，只查这一次，不会自动刷新。</li>
+<li>在<b>连接体检</b>中点「重新检测」可复测常用目标的延迟。选择「查看出口归属地」并确认「查询归属地」后，ofVPN 会向第三方地址库发送一次当前出口 IP，不会自动刷新。</li>
 <li><b>网络概览</b>：显示接管方式和生效的自定义规则数、优选 IP 的测速结果和本周用量，每项都能直接跳到对应页面。</li>
 </ul>
-<p>顶部横幅会在需要时出现：「断线保护中」表示线路断开但流量被拦住了，可以「重试连接」，或断开 ofVPN 改用本地网络；「部分应用可能未经过 ofVPN」表示系统代理被别的程序改过，可以一键「恢复代理」。</p></div><div class="en"><p>The button on the right of Home connects and disconnects. Connecting goes through three stages: resolving line addresses, starting the core and taking over traffic.</p>
+<p>顶部横幅会在需要时出现：「断线保护中」表示线路断开但流量被拦住了，可以「重试连接」，或断开 ofVPN 改用本地网络；「部分应用可能未经过 ofVPN」表示系统代理被别的程序改过，可以一键「恢复代理」。</p></div><div class="en"><p>Click “Connect” on Home. ofVPN resolves line addresses, starts the core and takes over traffic. Choose “Disconnect” when you are done.</p>
 <ul class="list">
 <li><b>Automatic</b>: the default, which switches to a working line when the current one fails. Tap a line under Quick Switch to pin it; a pinned line is never switched automatically. “Use Auto” returns to automatic selection.</li>
 <li><b>Metrics</b>: latency, exit IP, upload and download update live.</li>
-<li><b>Connection Check</b>: measures latency to a few common targets; you can retest. “Look Up” sends your current exit IP to a third-party IP database, once, with no automatic refresh.</li>
+<li>In <b>Connection Check</b>, click “Retest” to measure latency again. Selecting “Check Exit Location” and confirming with “Look Up” sends the current exit IP to a third-party database once. It does not refresh automatically.</li>
 <li><b>Network Overview</b>: shows the takeover mode and active custom rules, the latest Optimize IP result and this week’s usage, each with a shortcut to its page.</li>
 </ul>
 <p>Banners appear when needed. “Kill Switch Active” means the line dropped but traffic is held back: reconnect, or disconnect ofVPN to use your local network. “Some apps may bypass ofVPN” means another program changed the system proxy; “Restore Proxy” puts it back.</p></div>
 </div></section><section class="sec reveal" id="d-lines"><h2><span class="k">04</span><span class="zh">线路与来源</span><span class="en">Lines and sources</span></h2><div>
-<div class="zh"><p>「线路」页有两个标签。</p>
-<p><b>线路</b>：按地区、名称或协议搜索，按来源和协议筛选。「测试全部延迟」一次测完，也可以测整组或单条。测速默认用 Google 常用目标，失败时用复核目标再测一次，以区分「目标受限」（主目标没响应）和「线路不通」（两个目标都没响应）。支持优选的线路旁会显示优选地址，点一下即可切换，选「默认原线路」则不用优选地址。</p>
-<p><b>来源</b>：管理订阅。</p>
+<div class="zh"><p>在「线路」页的<b>线路</b>标签按地区、名称或协议搜索，按来源和协议筛选。选「排序方式 → 按延迟」查看低延迟线路，点「收藏」把常用线路置顶。</p>
+<p>连接后点「测试全部延迟」，也可以测整组或单条。主目标没响应时会用复核目标再测一次。支持优选的线路旁会显示优选地址，点一下即可切换，选「默认原线路」则恢复原地址。</p>
+<p>点「添加节点」手动填写节点信息，或在线路上选「复制为手动」。在本机的「手动节点」分组中可以编辑、删除节点，刷新订阅不会覆盖它们。</p>
+<p>要添加订阅或配置文件，请打开<b>来源 → 添加订阅</b>。</p>
+<ol class="steps">
+<li>粘贴订阅链接、线路分享链接或 Clash / mihomo 配置。也可以点「选择本地文件」或拖入 UTF-8 文本文件（<code>.yaml</code>、<code>.yml</code>、<code>.txt</code>，最大 5 MB）。文件中的订阅地址不会被访问，需要刷新时请直接粘贴地址。</li>
+<li>核对预览中可导入的线路和略过的协议。Clash 策略组会自动导入到<a href="#d-groups">分流 → 策略组</a>。如需迁移规则，在预览中勾选迁移选项，支持的域名、IP 网段和进程规则会去重后加入自定义规则。默认不迁移，也不执行脚本。</li>
+<li>选择「自建订阅」或「第三方」，核对名称后点「导入」。线路支持 VLESS、Hysteria2、VMess、Trojan、Shadowsocks、TUIC、AnyTLS 和 WireGuard。HTTPUpgrade 是传输方式，详见<a href="features.html#protocols">协议与订阅</a>。</li>
+</ol>
 <ul class="list">
 <li><b>自建订阅</b>可以添加多个，默认参与自动选择，可以查看和复制链接；<b>第三方订阅</b>默认不参与自动选择，链接自动隐藏敏感部分。每个来源都可以单独开关「参与自动选择」。</li>
-<li>「立即更新」重新拉取线路；编辑时粘贴新的链接或内容会整段替换，为保护隐私不回显原内容，原有开关和配置方案引用不变。</li>
+<li>在「设置 → 网络 → 订阅 → 订阅自动刷新」选择每 3、6、12 或 24 小时刷新，也可关闭。只有带订阅地址的来源能自动刷新，也可以点「立即更新」。本地文件和粘贴的配置内容不会自动刷新。</li>
+<li>编辑时粘贴新的地址或内容，点「保存并更新」整段替换。原内容不回显，开关和配置方案引用保留。HTTP 链接默认禁用，详见<a href="#d-settings">订阅安全</a>。</li>
 <li>「允许未校验证书的线路」会启用这类线路，但它们只能手动选择，不参与自动选线。</li>
-<li>删除订阅只删除这个来源的线路和本地链接，按住约 1.5 秒确认。</li>
-</ul></div><div class="en"><p>Lines has two tabs.</p>
-<p><b>Lines</b>: search by region, name or protocol and filter by source and protocol. “Test All” measures every line; you can also test a group or a single line. Tests use common Google targets and retry against a fallback probe on failure, to tell “Restricted” (the main target did not answer) from “Unreachable” (neither answered). Lines with optimized addresses show them inline; tap one to switch, or choose the default original route.</p>
-<p><b>Sources</b>: manage subscriptions.</p>
+<li>按住「删除订阅」约 1.5 秒可移除该来源的线路、导入的策略组和本地链接，不影响其他订阅。</li>
+</ul></div><div class="en"><p>On the <b>Lines</b> tab, search by region, name or protocol and filter by source or protocol. Choose “Sort by → Latency” to find low-latency lines. Select “Favorite” to keep a line at the top.</p>
+<p>Once connected, use “Test All” or test a group or a single line. If the main probe fails, ofVPN retries with a fallback target. On eligible lines, select an optimized address or switch back to the original route.</p>
+<p>Use “Add Node” to enter a node or choose “Duplicate to Manual” on an existing line. You can edit and delete nodes in the local “Manual” group. Subscription refreshes leave them intact.</p>
+<p>To add a subscription or config file, open <b>Sources → Add Subscription</b>.</p>
+<ol class="steps">
+<li>Paste a subscription URL, share links or a Clash / mihomo config. You can also click “Choose local file” or drop a UTF-8 <code>.yaml</code>, <code>.yml</code> or <code>.txt</code> file up to 5 MB. ofVPN ignores subscription URLs inside files. Paste the URL directly to enable refreshes.</li>
+<li>Review the line count and skipped protocols. Clash policy groups appear automatically in <a href="#d-groups">Routing → Groups</a>. To migrate supported domain, IP CIDR and process rules, tick the migration box in the preview. ofVPN adds them to your custom rules and removes duplicates. Migration is off by default. Scripts are ignored.</li>
+<li>Select “Self-hosted” or “Third-party”, check the name and click “Import”. Supported protocols include VLESS, Hysteria2, VMess, Trojan, Shadowsocks, TUIC, AnyTLS and WireGuard. For HTTPUpgrade transport support, see <a href="features.html#protocols">Protocols and subscriptions</a>.</li>
+</ol>
 <ul class="list">
 <li>You can add several <b>self-hosted</b> subscriptions; they join automatic selection by default and their URLs can be viewed and copied. <b>Third-party</b> subscriptions stay out of automatic selection by default and their URLs are partly hidden. Each source has its own “Include in Auto” switch.</li>
-<li>“Update Now” refetches lines. Editing replaces the whole URL or content (the old value is never shown, for privacy) while keeping switches and profile references.</li>
+<li>In Settings → Network → Subscriptions → Auto-refresh subscriptions, choose 3, 6, 12 or 24 hours, or Off. You can also use “Update Now” for URL subscriptions. Local files and pasted configs never refresh automatically.</li>
+<li>When editing, paste the full replacement URL or content and click “Save &amp; Update”. The old value stays hidden and your switches and profile references are preserved. HTTP links are off by default. See <a href="#d-settings">Subscription Security</a>.</li>
 <li>“Allow unverified certificates” enables such lines, but only for manual selection, never automatic.</li>
-<li>Deleting a subscription removes only that source’s lines and local URL; hold about 1.5 seconds to confirm.</li>
+<li>Hold “Delete” for about 1.5 seconds to remove the source’s lines, imported policy groups and local URL. Other subscriptions are unaffected.</li>
 </ul></div>
 </div></section><section class="sec reveal" id="d-takeover"><h2><span class="k">05</span><span class="zh">接管方式</span><span class="en">Traffic takeover</span></h2><div>
 <div class="zh"><p>在「设置 → 网络 → 流量接管」选择，修改后会自动重连。</p>
@@ -108,15 +141,34 @@
 <tr><th>仅系统代理</th><td>只接管遵循系统代理的应用，<b>不提供断线保护</b>，其他应用可能直接联网。</td></tr>
 <tr><th>两者都开</th><td>同时开启虚拟网卡和本机代理端口，适合需要手动配置代理的应用。</td></tr>
 </tbody></table>
-<p>「更多接管选项」里可以改本机代理端口、允许局域网连接（只在信任的局域网里开，需要「两者都开」或「仅系统代理」）、开关 IPv6（推荐保持开启）。连接前 ofVPN 会检查其他虚拟网卡和外部系统代理有没有冲突。</p></div><div class="en"><p>Choose under Settings → Network → Traffic Takeover; ofVPN reconnects after a change.</p>
+<p>「更多接管选项」里可以改本机代理端口、允许局域网连接（只在信任的局域网里开，需要「两者都开」或「仅系统代理」）、开关 IPv6（推荐保持开启）。</p>
+<p>连接前，ofVPN 会检查 Clash、Mihomo 等其他代理或 VPN 是否正在争用虚拟网卡或系统代理。出现「网络接管冲突」时，ofVPN 会拒绝连接，不会结束其他程序。请先在对方应用中关闭冲突的接管方式，再回到 ofVPN 连接。</p>
+<p>企业 VPN 使用分流时可以自动共存。如需指定内网流量走哪张网卡，在「设置 → 网络 → 网卡共存」中点「配置共存」，填写 Windows 网卡名称和该网卡可达的内网网段。此设置在虚拟网卡接管时生效。</p></div><div class="en"><p>Choose under Settings → Network → Traffic Takeover; ofVPN reconnects after a change.</p>
 <table class="t"><tbody>
 <tr><th>TUN</th><td>Takes over all apps and UDP traffic, with the kill switch. Recommended.</td></tr>
 <tr><th>Proxy Only</th><td>Covers only apps that follow the system proxy, <b>without the kill switch</b>; other apps may connect directly.</td></tr>
 <tr><th>Both</th><td>TUN plus a local proxy port, for apps you configure by hand.</td></tr>
 </tbody></table>
-<p>“More takeover options” sets the local proxy port, allows LAN connections (only on networks you trust; needs Both or Proxy Only) and switches IPv6 (best left on). Before connecting, ofVPN checks for other TUN adapters and outside system proxies that would conflict.</p></div>
-</div></section><section class="sec reveal" id="d-routing"><h2><span class="k">06</span><span class="zh">分流规则</span><span class="en">Routing rules</span></h2><div>
-<div class="zh"><p>「分流 → 规则」管理你自己的规则，最多 500 条，按从上到下的顺序匹配，先命中先生效。第三方订阅自带的规则已自动忽略。</p>
+<p>Use “More takeover options” to set the local proxy port, allow LAN connections on a trusted network (Both or Proxy Only) or adjust IPv6. Leave IPv6 on unless you need to change it.</p>
+<p>Before connecting, ofVPN checks whether another proxy or VPN, such as Clash or Mihomo, conflicts with TUN or the system proxy. If you see “Network takeover conflict”, ofVPN refuses the connection and leaves the other program running. Turn off the conflicting mode in that app, then connect again in ofVPN.</p>
+<p>Corporate VPNs using split tunneling can coexist automatically. To send specific private traffic to an adapter, open Settings → Network → Network adapter coexistence, select “Configure coexistence” and enter the Windows adapter name and the private networks it can reach. This setting applies with TUN active.</p></div>
+</div></section><section class="sec reveal" id="d-ai-guard"><h2><span class="k">06</span><span class="zh">AI 防泄露</span><span class="en">AI Leak Guard</span></h2><div>
+<div class="zh"><ol class="steps">
+<li>在「设置 → 网络 → AI 防泄露」打开「启用 AI 防泄露」。如果还没有可用线路，请先<a href="#d-lines">添加订阅或手动节点</a>。</li>
+<li>选择一条固定线路，点「开启防泄露」。推荐线路根据过去 24 小时的稳定性选出，数据不足时采用当前检测结果。</li>
+<li>在「保护的服务」中选择要保护的服务。v0.6.0 可选 Gemini、ChatGPT、Cursor 和 Grok。回到首页查看固定线路和保护状态。</li>
+</ol>
+<p>受保护的 AI 流量只用 IPv4。固定线路掉线时，相关服务会暂停访问，不会换线或直连。可在首页点「重试原线路」或「更换线路」。如果出口 IP 发生变化，请核对后点「确认新 IP」，或更换线路。</p>
+<div class="note">未连接时，受保护的 AI 域名无法解析。网络冲突期间也会保持阻断。Google 等通用登录域名不在固定线路的保护范围内。</div></div>
+<div class="en"><ol class="steps">
+<li>Open Settings → Network → AI Leak Guard and turn on “Enable AI Leak Guard”. If there are no lines, <a href="#d-lines">add a subscription or a manual node</a> first.</li>
+<li>Choose a fixed line and click “Enable Guard”. The recommendation uses stability over the last 24 hours or a current probe if there is too little history.</li>
+<li>Under “Protected Services”, select the services you use. In v0.6.0 you can choose Gemini, ChatGPT, Cursor and Grok. Check the fixed line and protection status on Home.</li>
+</ol>
+<p>Protected AI traffic uses IPv4 only. If the fixed line drops, ofVPN blocks this traffic without switching lines or going direct. On Home, choose “Retry Line” or “Change Line”. If the exit IP changes, review it and select “Confirm New IP” or choose another line.</p>
+<div class="note">Protected AI domains cannot resolve while disconnected. Access also stays blocked during network conflicts. The fixed line does not cover general sign-in domains such as Google’s.</div></div>
+</div></section><section class="sec reveal" id="d-routing"><h2><span class="k">07</span><span class="zh">分流规则</span><span class="en">Routing rules</span></h2><div>
+<div class="zh"><p>在「分流 → 规则」管理最多 2,000 条自定义规则。按从上到下的顺序匹配，先命中先生效。订阅里的规则只有在<a href="#d-lines">导入时勾选迁移</a>后才会加入。</p>
 <table class="t"><thead><tr><th>类型</th><th>例子</th></tr></thead><tbody>
 <tr><td>域名</td><td>精确匹配 <code>www.example.com</code></td></tr>
 <tr><td>域名后缀</td><td><code>example.com</code> 及其所有子域名</td></tr>
@@ -127,11 +179,12 @@
 </tbody></table>
 <p>处理方式可以选直连、走代理、拦截，也可以交给某个策略组或固定出口。</p>
 <ul class="list">
+<li><b>分类规则</b>使用内置 GEOSITE 数据，可按类别分流，比如拦截广告与追踪域名。在自定义规则之后、国内直连之前生效。</li>
 <li><b>国内直连</b>：默认开启，国内网站和国内 IP 直接访问；关闭即全局模式。</li>
 <li><b>其余所有流量</b>：所有线路断开时阻断连接，不会回落直连。</li>
 <li><b>系统防泄漏规则</b>：4 条始终优先、不可修改：DNS 查询由 ofVPN 接管；局域网和本机地址直连；ofVPN 优选测速只用于 Cloudflare 官方地址段；1.1.1.1、8.8.8.8、阿里 DNS 等公共加密 DNS 走代理，防止应用绕过系统 DNS。</li>
 </ul>
-<p>「分流 → 应用连接」在连接后每 2 秒刷新各应用的连接。点某条连接旁的「分流」，会把规则加到自定义规则首位并立即生效；也可以断开单条或全部连接，ofVPN 通道本身保持连接。</p></div><div class="en"><p>Routing → Rules holds your own rules, up to 500. They match top to bottom and the first match wins. Rules bundled in third-party subscriptions are ignored.</p>
+<p>「分流 → 应用连接」在连接后每 2 秒刷新各应用的连接。点某条连接旁的「分流」，会把规则加到自定义规则首位并立即生效；也可以断开单条或全部连接，ofVPN 通道本身保持连接。</p></div><div class="en"><p>Manage up to 2,000 custom rules in Routing → Rules. ofVPN checks them from top to bottom and uses the first match. To add rules from a Clash config, <a href="#d-lines">opt into migration during import</a>.</p>
 <table class="t"><thead><tr><th>Kind</th><th>Example</th></tr></thead><tbody>
 <tr><td>Domain</td><td>exactly <code>www.example.com</code></td></tr>
 <tr><td>Domain Suffix</td><td><code>example.com</code> and all subdomains</td></tr>
@@ -142,24 +195,29 @@
 </tbody></table>
 <p>The action is Direct, Proxy or Block, or a policy group or the fixed exit.</p>
 <ul class="list">
+<li>Use <b>Categories</b> to route domains with bundled GEOSITE data. For example, you can block ads and trackers. Categories apply after custom rules and before Bypass China Mainland.</li>
 <li><b>Bypass China Mainland</b>: on by default, sending mainland sites and IPs direct; turning it off makes routing global.</li>
 <li><b>All Other Traffic</b>: blocked when every line is down, never falling back to direct.</li>
 <li><b>System leak-protection rules</b>: four rules that always come first and cannot be changed: DNS is handled by ofVPN; LAN and local addresses go direct; ofVPN’s speed test only reaches Cloudflare’s official ranges; public encrypted DNS such as 1.1.1.1, 8.8.8.8 and AliDNS goes through the proxy, so apps cannot sidestep system DNS.</li>
 </ul>
 <p>Routing → Connections refreshes every app’s connections every 2 seconds while connected. “Route” on a connection adds a rule at the top of your list and applies it at once; you can also close one or all connections while the ofVPN tunnel stays up.</p></div>
-</div></section><section class="sec reveal" id="d-groups"><h2><span class="k">07</span><span class="zh">策略组</span><span class="en">Policy groups</span></h2><div>
+</div></section><section class="sec reveal" id="d-groups"><h2><span class="k">08</span><span class="zh">策略组</span><span class="en">Policy groups</span></h2><div>
 <div class="zh"><p>「分流 → 策略组」把多条线路编成一组，供分流规则调用。</p>
 <ul class="list">
 <li><b>顺序回退</b>：按你排的顺序使用；当前线路连续异常时切到下一条。如果下一条的出口 IP 不同，会先显示「待确认切换」，由你选「确认切换」或「保持当前」。手动固定某条线路后暂停自动切换。</li>
 <li><b>自动选最快</b>：按延迟选组内最快的线路，适合日常浏览；需要固定出口时用顺序回退。</li>
+<li>对需要固定出口的应用或网站，可将分流规则指向这个组并固定一条线路。开启「出口失效时阻断」后，固定线路或整组不可用时，匹配的流量会被阻断，不会回退到主线路。</li>
 </ul>
+<p>从 Clash 导入的策略组随订阅一起刷新，保留阻断设置和仍然有效的固定线路。</p>
 <p>正在被规则使用的策略组不能删除，先改掉关联规则。</p></div><div class="en"><p>Routing → Groups bundles lines for your rules to use.</p>
 <ul class="list">
 <li><b>Failover</b>: uses lines in your order and moves to the next when the current one keeps failing. If the next line has a different exit IP, ofVPN shows a pending switch and you choose “Confirm” or “Keep Current”. Pinning a line pauses automatic switching.</li>
 <li><b>Fastest</b>: picks the lowest-latency line in the group, good for everyday browsing; use Failover when you need a fixed exit.</li>
+<li>To keep an app or site on one exit, point its rule at the group and pin a line. Turn on “Block when unavailable” to block matching traffic if the pinned line or the whole group becomes unavailable. It will not fall back to the main line.</li>
 </ul>
+<p>Imported Clash groups refresh with their subscription. They keep the blocking setting and any pinned line that is still valid.</p>
 <p>A group used by a rule cannot be deleted until you change that rule.</p></div>
-</div></section><section class="sec reveal" id="d-fixed-exit"><h2><span class="k">08</span><span class="zh">固定出口</span><span class="en">Fixed exit</span></h2><div>
+</div></section><section class="sec reveal" id="d-fixed-exit"><h2><span class="k">09</span><span class="zh">固定出口</span><span class="en">Fixed exit</span></h2><div>
 <div class="zh"><p>「设置 → 网络 → 固定出口」让所有代理流量先经过入口线路，再从你指定的出口出去，适合需要稳定出口 IP 的场景。启用后断线时同样不会回落直连。</p>
 <ol class="steps">
 <li>选<b>适用线路范围</b>：仅自建订阅、指定订阅或全部可用线路。可选一个入口策略组；留空则沿用当前所选线路。</li>
@@ -173,7 +231,7 @@
 <li>Choose “Save &amp; Apply”; the exit IP is retested afterwards. The panel shows the path, entry → exit.</li>
 </ol>
 <p>The exit line is removed from the entry scope automatically to prevent loops. Credentials are encrypted by the system and never written to configs or logs.</p></div>
-</div></section><section class="sec reveal" id="d-dns"><h2><span class="k">09</span><span class="zh">DNS</span><span class="en">DNS</span></h2><div>
+</div></section><section class="sec reveal" id="d-dns"><h2><span class="k">10</span><span class="zh">DNS</span><span class="en">DNS</span></h2><div>
 <div class="zh"><p>「设置 → 网络 → DNS 设置」分开配置两类解析，没有特殊需要保持默认即可，保存后下次连接生效。</p>
 <ul class="list">
 <li><b>代理网站 DNS</b>：经加密通道发送；<b>直连网站 DNS</b>：经本地网络发送，可选阿里 DNS、腾讯 DNSPod 或自定义 HTTPS 加密 DNS 地址。改 DNS 不会改变分流方向。</li>
@@ -189,7 +247,7 @@
 <li><b>Fallback Server Lookup</b>: when a line’s domain cannot be resolved over overseas encrypted DNS, ask each time, allow domestic DNS, or never fall back. The fallback only locates line servers, never the sites you visit.</li>
 </ul>
 <p>In Proxy Only mode, apps outside the proxy use system DNS and are not covered here.</p></div>
-</div></section><section class="sec reveal" id="d-optimize"><h2><span class="k">10</span><span class="zh">优选 IP</span><span class="en">Optimize IP</span></h2><div>
+</div></section><section class="sec reveal" id="d-optimize"><h2><span class="k">11</span><span class="zh">优选 IP</span><span class="en">Optimize IP</span></h2><div>
 <div class="zh"><p>「优选」页在 Cloudflare 官方地址段里测速，选出最快的 5 个地址，并为支持的自建线路在本地生成优选副本，原始线路始终保留。</p>
 <ul class="list">
 <li>点「立即测速」：依次测线路延迟、地址段握手和下载排名。开着虚拟网卡又在大流量下载时，建议先断开再测。</li>
@@ -205,47 +263,61 @@
 <li><b>Scheduled Test</b>: off, daily or weekly.</li>
 <li><b>Sync Optimized IPs</b>: with a sync endpoint and a saved sync key, a successful test sends the top five IPs to your own subscription service without touching local subscriptions.</li>
 </ul></div>
-</div></section><section class="sec reveal" id="d-analytics"><h2><span class="k">11</span><span class="zh">分析</span><span class="en">Analytics</span></h2><div>
+</div></section><section class="sec reveal" id="d-analytics"><h2><span class="k">12</span><span class="zh">分析</span><span class="en">Analytics</span></h2><div>
 <div class="zh"><p>「分析」页的数据只保存在本机，不会上传：今日 / 本周的连接时长和 7 天切换次数、近 24 小时或 7 天的上下行流量、本周各线路使用占比、24 小时延迟趋势、自动换线记录（含原因，如超时、丢包、握手失败）以及测速记录前 5。</p></div><div class="en"><p>Analytics stays on this PC and is never uploaded: connected time and seven-day switch count for today or this week, upload and download over 24 hours or 7 days, this week’s share per line, the 24-hour latency trend, automatic switch history with reasons such as timeouts, packet loss or failed handshakes, and the top five test results.</p></div>
-</div></section><section class="sec reveal" id="d-settings"><h2><span class="k">12</span><span class="zh">设置</span><span class="en">Settings</span></h2><div>
+</div></section><section class="sec reveal" id="d-settings"><h2><span class="k">13</span><span class="zh">设置</span><span class="en">Settings</span></h2><div>
 <div class="zh"><p>「设置」分三类。</p>
 <p><b>常规</b></p>
 <ul class="list">
 <li><b>配置方案</b>：把启用的订阅、所选线路、分流规则、接管方式和 DNS 保存成方案（如「办公」「流媒体」），切换时连接会短暂中断后自动恢复。</li>
 <li><b>外观与语言</b>：界面语言（跟随系统 / 简体中文 / English）、界面风格（Apple 风格 / Windows 11）、降低透明度、主题（浅色 / 深色 / 跟随系统 / 自动；自动可按定时段或日出日落，本地计算，不获取位置）。</li>
 <li><b>启动</b>：开机启动后 ofVPN 在托盘静默运行；「开机自动连回上次线路」需先开启开机启动，默认关闭，只在开机时试一次，失败不重试，也不换线。</li>
-<li><b>备份</b>：导出订阅、线路、规则、DNS、接管方式和配置方案。勾选「包含订阅链接与密码」时，这些内容在备份里<b>未加密</b>，请妥善保管；恢复会覆盖当前设置。</li>
+<li>在<b>全局快捷键</b>中为连接 / 断开、显示 / 隐藏主窗口和切换分流模式设置组合键。默认关闭。</li>
+<li>在<b>备份</b>中导出订阅、线路、规则、DNS、接管方式与配置方案。勾选「包含订阅链接与密码（口令加密）」后，设置至少 8 个字符的备份口令，点「加密并导出」。恢复时需要同一口令，遗忘后无法找回。未勾选时，恢复后要重新填写订阅链接。恢复会覆盖当前设置。</li>
 <li><b>关于与帮助</b>：版本、自动检查更新、应用更新、发行说明和反馈问题。</li>
 </ul>
-<p><b>网络</b>：流量接管、固定出口、DNS、测速失败时的复核目标（留空关闭复核），以及 Hysteria2 线路的上传 / 下载带宽（1–65535 Mbps，建议从实测速度的 80% 开始，宁小勿大）。</p>
-<p><b>高级</b>：核心服务状态与「安装 / 修复核心服务」（需要管理员授权）、服务日志和客户端日志、导出诊断报告（自动隐藏敏感信息）、隐私说明，以及恢复与清理：「恢复默认设置」保留订阅、方案和密钥；「清除应用数据与密钥」会删掉全部本地数据，之后需重新导入订阅。两者都要按住约 1.5 秒确认。</p></div><div class="en"><p>Settings has three categories.</p>
+<p><b>网络</b>包括<a href="#d-ai-guard">AI 防泄露</a>、流量接管、网卡共存、<a href="#d-lines">订阅自动刷新</a>、固定出口、DNS、测速失败时的复核目标（留空关闭复核），以及 Hysteria2 线路的上传 / 下载带宽（1–65535 Mbps，建议从实测速度的 80% 开始，宁小勿大）。</p>
+<p><b>高级</b></p>
+<ul class="list">
+<li>「订阅安全」中的「允许未加密的 HTTP 订阅链接」默认关闭，此时只接受 HTTPS 订阅地址。HTTP 链接中的凭据会以明文传输，内容也可能被篡改。重新关闭后，已保存的 HTTP 订阅仍会保留，但无法刷新。</li>
+<li>「核心服务」中可查看状态，点「安装/修复核心服务」需要管理员授权。「运行日志」可按级别筛选服务日志和客户端日志。「导出诊断报告」会自动隐藏敏感信息。</li>
+<li>「恢复与清理」中的「恢复默认设置」保留订阅、方案和密钥。「清除应用数据与密钥」会删除全部本地数据，之后需重新导入订阅。两者都要按住约 1.5 秒确认。</li>
+</ul></div><div class="en"><p>Settings has three categories.</p>
 <p><b>General</b></p>
 <ul class="list">
 <li><b>Profiles</b>: save enabled subscriptions, selected line, rules, takeover mode and DNS as a profile (say “Work” or “Streaming”); switching briefly interrupts the connection and then restores it.</li>
-<li><b>Appearance &amp; Language</b>: language (system / Simplified Chinese / English), interface style (Apple / Windows 11), reduce transparency, and theme (light / dark / system / auto, where auto follows custom hours or local sunrise and sunset without location access).</li>
+<li><b>Appearance &amp; Language</b>: language (system / Simplified Chinese / English), interface style (Apple Style / Windows 11), reduce transparency, and theme (light / dark / system / auto, where auto follows custom hours or local sunrise and sunset without location access).</li>
 <li><b>Startup</b>: Launch at Startup runs ofVPN quietly in the tray. “Auto-Reconnect Last Line” needs Launch at Startup, is off by default, tries once at startup, never retries and never switches lines.</li>
-<li><b>Backup</b>: export subscriptions, lines, rules, DNS, takeover mode and profiles. With “Include subscription URLs &amp; passwords” ticked, those are stored <b>unencrypted</b>, so keep the file safe; restoring overwrites current settings.</li>
+<li>Use <b>Global shortcuts</b> to assign key combinations to connect or disconnect, show or hide the main window, and switch routing modes. These are off by default.</li>
+<li>Use <b>Backup</b> to export subscriptions, lines, rules, DNS, traffic mode and profiles. If you select “Include subscription URLs &amp; passwords (Encrypted)”, set a passphrase of at least 8 characters and choose “Encrypt &amp; Export”. You need the same passphrase to restore, and it cannot be recovered. Otherwise, re-enter subscription URLs after restoring. Restoring overwrites your current settings.</li>
 <li><b>About &amp; Help</b>: version, automatic updates, app update, release notes and Report Issue.</li>
 </ul>
-<p><b>Network</b>: traffic takeover, fixed exit, DNS, the fallback probe URL for failed tests (empty turns it off), and upload / download bandwidth for Hysteria2 lines (1–65535 Mbps; start at about 80% of your measured speed and err low).</p>
-<p><b>Advanced</b>: core service status and “Install / Repair Service” (needs administrator approval), service and client logs, Export Diagnostic Report (sensitive details hidden), privacy notes, and Reset &amp; Cleanup: “Reset to Defaults” keeps subscriptions, profiles and keys; “Clear App Data &amp; Keys” erases all local data and you will need to import subscriptions again. Both need a 1.5-second hold.</p></div>
-</div></section><section class="sec reveal" id="d-tray"><h2><span class="k">13</span><span class="zh">托盘与更新</span><span class="en">Tray and updates</span></h2><div>
-<div class="zh"><p>关闭主窗口时 ofVPN 留在托盘。托盘卡片显示当前线路，可以快速切换（默认推荐自动选择）、打开主窗口或退出。</p>
-<p>自动更新开启时，ofVPN 在启动 15 秒后和之后每 24 小时检查一次，发现新版本后在后台下载并校验 Ed25519 签名和 SHA-256，只在侧栏「设置」上显示红点，不打断连接。安装前会先断开连接，再自动重启应用。不想要某个版本可以「跳过此版本」，之后仍能在「应用更新」里安装。</p></div><div class="en"><p>Closing the main window keeps ofVPN in the tray. The tray card shows the current line and offers Quick Switch (“Auto (Recommended)”), Open ofVPN and Quit.</p>
-<p>With automatic updates on, ofVPN checks 15 seconds after launch and every 24 hours, downloads new versions in the background and verifies the Ed25519 signature and SHA-256, showing only a dot on Settings in the sidebar without interrupting your connection. Installing disconnects first, then restarts the app. “Skip Version” hides a release, which you can still install later from App Update.</p></div>
-</div></section><section class="sec reveal" id="d-uninstall"><h2><span class="k">14</span><span class="zh">卸载</span><span class="en">Uninstall</span></h2><div>
+<p><b>Network</b> includes <a href="#d-ai-guard">AI Leak Guard</a>, traffic takeover, network adapter coexistence, <a href="#d-lines">subscription refresh intervals</a>, fixed exit, DNS, the fallback probe URL for failed tests (empty turns it off), and upload / download bandwidth for Hysteria2 lines (1–65535 Mbps; start at about 80% of your measured speed and err low).</p>
+<p><b>Advanced</b></p>
+<ul class="list">
+<li>In “Subscription Security”, “Allow unencrypted HTTP subscription URLs” is off by default. Only HTTPS URLs are accepted until you enable it. HTTP exposes credentials in the URL and allows content to be altered in transit. Turning it off again keeps saved HTTP subscriptions but blocks their refreshes.</li>
+<li>Check “Core Service” for status. “Install / Repair Service” needs administrator approval. Under “Runtime Logs”, filter Service Logs or App Logs by level. “Export Diagnostic Report” hides sensitive details.</li>
+<li>Under “Reset &amp; Cleanup”, “Reset to Defaults” keeps subscriptions, profiles and keys. “Clear App Data &amp; Keys” erases all local data and you will need to import subscriptions again. Hold either action for about 1.5 seconds to confirm.</li>
+</ul></div>
+</div></section><section class="sec reveal" id="d-tray"><h2><span class="k">14</span><span class="zh">托盘与更新</span><span class="en">Tray and updates</span></h2><div>
+<div class="zh"><p>关闭主窗口后 ofVPN 留在托盘。托盘卡片显示当前线路，可快速切换线路、打开主窗口或退出。托盘菜单还可以连接或断开、切换接管方式，以及在「国内直连」与「全局模式」之间切换。</p>
+<p>开启「自动检查更新」后，ofVPN 在启动 15 秒后和之后每 24 小时检查一次，发现新版本后按系统架构选择安装包，在后台下载并校验 Ed25519 签名和 SHA-256，只在侧栏「设置」上显示红点，不打断连接。安装前会先断开连接，再自动重启应用。不想要某个版本可以「跳过此版本」，之后仍能在「应用更新」里安装。</p></div><div class="en"><p>Closing the main window keeps ofVPN in the tray. The tray card shows the current line and offers Quick Switch, Open ofVPN and Quit. Use the tray menu to connect or disconnect, switch takeover modes, or switch between Bypass China Mainland and Global Mode.</p>
+<p>With “Automatic Updates” on, ofVPN checks 15 seconds after launch and every 24 hours, downloads the installer for your architecture in the background and verifies the Ed25519 signature and SHA-256, showing only a dot on Settings in the sidebar without interrupting your connection. Installing disconnects first, then restarts the app. “Skip Version” hides a release, which you can still install later from App Update.</p></div>
+</div></section><section class="sec reveal" id="d-uninstall"><h2><span class="k">15</span><span class="zh">卸载</span><span class="en">Uninstall</span></h2><div>
 <div class="zh"><p>在 Windows 的「设置 → 应用」里卸载 ofVPN。卸载会移除 <code>ofvpn-service</code> 服务，并清理安装用户的开机自启项和 ofVPN 留下的系统代理设置。想保留配置，卸载前先在「设置 → 常规 → 备份」导出一份。</p></div><div class="en"><p>Uninstall ofVPN from Windows Settings → Apps. Uninstalling removes the <code>ofvpn-service</code> service and cleans up the installing user’s startup entry and any system proxy settings left by ofVPN. To keep your setup, export a backup under Settings → General → Backup first.</p></div>
-</div></section><section class="sec reveal" id="d-troubleshoot"><h2><span class="k">15</span><span class="zh">故障排查</span><span class="en">Troubleshooting</span></h2><div>
+</div></section><section class="sec reveal" id="d-troubleshoot"><h2><span class="k">16</span><span class="zh">故障排查</span><span class="en">Troubleshooting</span></h2><div>
 <div class="zh"><ul class="list">
+<li>看到<b>「网络接管冲突」</b>时，先检查 Clash、Mihomo 等程序是否已接管虚拟网卡或系统代理。按<a href="#d-takeover">接管方式</a>一节排除冲突后重连。若首页显示「AI 已断开」，请查看<a href="#d-ai-guard">固定线路状态</a>。</li>
 <li><b>连不上，或显示「连接中断」</b>：先在首页横幅点「重试连接」；仍不行，到「设置 → 高级」修复核心服务，并查看运行日志。</li>
-<li><b>提示核心服务未运行</b>：到「设置 → 高级 → 核心服务」点「安装 / 修复核心服务」，按提示授予管理员权限。</li>
+<li><b>提示核心服务未运行</b>：到「设置 → 高级 → 核心服务」点「安装/修复核心服务」，按提示授予管理员权限。</li>
 <li><b>部分应用没有经过 ofVPN</b>：把接管方式设为「虚拟网卡」或「两者都开」。</li>
 <li><b>线路显示「目标受限」</b>：主测速目标没响应，但复核目标通了，线路本身可能可用；「线路不通」表示两个目标都没响应，建议换线后手动验证。</li>
 <li><b>某个订阅更新失败</b>：首页会提示失败数量，点「查看来源」看具体原因，必要时编辑链接后「立即更新」。</li>
 <li><b>需要反馈问题</b>：「设置 → 常规 → 关于与帮助 → 反馈问题」会附带精简环境信息（不含订阅地址、线路和密码）并打开 GitHub；复杂问题可附上「导出诊断报告」的文件。安全问题请走<a href="security.html#report">私密报告</a>。</li>
 </ul></div><div class="en"><ul class="list">
+<li>If you see <b>“Network takeover conflict”</b>, check whether Clash, Mihomo or another app controls TUN or the system proxy. <a href="#d-takeover">Resolve the conflict</a> and reconnect. If Home shows “AI Disconnected”, check the <a href="#d-ai-guard">fixed line status</a>.</li>
 <li><b>Cannot connect, or “Interrupted”</b>: tap Reconnect on the Home banner first; if it persists, repair the core service in Settings → Advanced and check the runtime logs.</li>
-<li><b>“Core service not running”</b>: in Settings → Advanced → Core Service, choose “Install / Repair Service” and approve the administrator prompt.</li>
+<li>If <b>Core Service</b> shows “Stopped”, open Settings → Advanced → Core Service, choose “Install / Repair Service” and approve the administrator prompt.</li>
 <li><b>Some apps bypass ofVPN</b>: set the takeover mode to TUN or Both.</li>
 <li><b>A line shows “Restricted”</b>: the main test target did not answer but the fallback did, so the line may still work; “Unreachable” means neither answered, so switch and check by hand.</li>
 <li><b>A subscription failed to update</b>: Home shows how many failed; “View Sources” shows why. Edit the URL if needed and update again.</li>

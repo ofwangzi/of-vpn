@@ -2,7 +2,13 @@
 <html lang="zh-Hans">
 <head>
 <meta charset="utf-8">
-<base href="/of-vpn/">
+<!-- Keep the base on this origin and let the browser resolve it before preloading assets. -->
+<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">
+<base href="./">
+<script>
+// GitHub Pages serves this page at the missing URL, including nested paths.
+if (location.pathname.startsWith('/of-vpn/')) document.querySelector('base').href = '/of-vpn/';
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>页面不存在 · ofVPN</title>
 <meta name="title-zh" content="页面不存在 · ofVPN">

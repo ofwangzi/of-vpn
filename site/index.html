@@ -41,9 +41,9 @@
  <div class="t">
   <h1>ofVPN</h1>
   <p class="lede"><span class="zh">安全优先的 Windows 代理客户端</span><span class="en">A security-first proxy client for Windows</span></p>
-  <p class="n"><span class="zh">界面和系统服务分开运行，内核用官方原版 sing-box，断线时由 Windows 防火墙拦住流量。订阅和凭据只留在你的电脑上。</span><span class="en">The app and the system service run apart, the core is the official sing-box, and when the line drops the Windows firewall holds traffic back. Subscriptions and credentials stay on your PC.</span></p>
+  <p class="n"><span class="zh">界面和系统服务分开运行，内核使用官方原版 sing-box。虚拟网卡模式下，断线时由 Windows 防火墙拦住流量。订阅和凭据留在本机。</span><span class="en">The app and system service run separately with the official sing-box core. In TUN mode the Windows firewall blocks traffic if the line drops. Subscriptions and credentials stay on your PC.</span></p>
   <div class="btns"><a class="btn solid" href="download.html"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="zh">下载 Windows 版</span><span class="en">Download for Windows</span></a><a class="btn line" data-demo href="demo/"><span class="zh">在浏览器里试试界面</span><span class="en">Try the UI in your browser</span></a></div>
-  <ul class="facts"><li>Windows 10 / 11 · x64</li><li><span class="zh">开源 · MIT</span><span class="en">Open source · MIT</span></li><li>sing-box 1.14.7</li></ul>
+  <ul class="facts"><li>Windows 10 / 11 · x64 / ARM64</li><li><span class="zh">开源 · MIT</span><span class="en">Open source · MIT</span></li><li>sing-box 1.14.10</li></ul>
   <p class="n" style="font-size:14px;color:var(--faint)"><span class="zh">往下滑，这团光会变成它守护的东西。手指划过会拨开光，轻点会泛起涟漪。</span><span class="en">Scroll on and the light becomes what it guards. Drag to part it, tap for a ripple.</span></p>
  </div>
 </section>
@@ -58,23 +58,23 @@
 <section class="chap core" data-m="2" id="core">
  <div class="t">
   <div class="v zh"><h2>原版</h2><p class="q">官方内核，一字不改，每次都校验</p></div><div class="v en"><h2>Untouched</h2><p class="q">The official core, unmodified, checked every time.</p></div>
-  <p class="n"><span class="zh">内置官方 SagerNet/sing-box 1.14.7，不做修改。版本和 SHA-256 锁在 <code>scripts/assets.lock</code>，构建时和每次启动内核前都会重新校验，哈希对不上就拒绝运行。</span><span class="en">ofVPN bundles the official SagerNet/sing-box 1.14.7, unmodified. Its version and SHA-256 are locked in <code>scripts/assets.lock</code> and checked again at build time and before every launch; a binary whose hash does not match is refused.</span></p>
-  <ul class="tag"><li>sing-box 1.14.7</li><li>SHA-256</li><li>assets.lock</li></ul>
+  <p class="n"><span class="zh">内置官方 SagerNet/sing-box 1.14.10，不做修改。版本和 SHA-256 锁在 <code>scripts/assets.lock</code>，构建时和每次启动内核前都会重新校验，哈希对不上就拒绝运行。</span><span class="en">ofVPN bundles the official SagerNet/sing-box 1.14.10, unmodified. Its version and SHA-256 are locked in <code>scripts/assets.lock</code> and checked again at build time and before every launch; a binary whose hash does not match is refused.</span></p>
+  <ul class="tag"><li>sing-box 1.14.10</li><li>SHA-256</li><li>assets.lock</li></ul>
   <a class="more" href="security.html#core"><span class="zh">内核如何被锁定</span><span class="en">How the core is pinned</span></a>
  </div>
 </section>
 <section class="chap guard" data-m="3" id="guard">
  <div class="t">
   <div class="v zh"><h2>守护</h2><p class="q">断线的时候，由防火墙拦住流量</p></div><div class="v en"><h2>Held</h2><p class="q">When the line drops, the firewall holds traffic back.</p></div>
-  <p class="n"><span class="zh">断线保护用的是 Windows 筛选平台（WFP）的防火墙规则，连接前还会检查其他虚拟网卡和系统代理有没有冲突。订阅、令牌和代理凭据只存在 Windows 凭据管理器 / DPAPI 里，导出诊断时自动脱敏。</span><span class="en">The kill switch is a set of Windows Filtering Platform (WFP) firewall rules, and before connecting ofVPN checks for other TUN adapters or system proxies that would conflict. Subscriptions, tokens and proxy credentials live only in Windows Credential Manager / DPAPI, and diagnostic exports are redacted automatically.</span></p>
+  <p class="n"><span class="zh">连接前会检查 Clash、Mihomo 等代理或 VPN 是否与 ofVPN 冲突。虚拟网卡模式下，WFP 防火墙提供断线保护。开启「AI 防泄露」后，所选服务只走固定线路，掉线时暂停访问。</span><span class="en">Before connecting, ofVPN checks for conflicts with other proxies and VPNs, including Clash and Mihomo. In TUN mode the WFP firewall acts as a kill switch. AI Leak Guard keeps selected services on one line and blocks their traffic if that line drops.</span></p>
   <ul class="tag"><li><span class="zh">WFP 断线保护</span><span class="en">WFP kill switch</span></li><li>DPAPI</li><li><span class="zh">凭据管理器</span><span class="en">Credential Manager</span></li></ul>
   <a class="more" href="security.html#guard"><span class="zh">断线保护与凭据</span><span class="en">Kill switch and secrets</span></a>
  </div>
 </section>
 <section class="chap route" data-m="4" id="route">
  <div class="t">
-  <div class="v zh"><h2>通路</h2><p class="q">线路坏了，换线之前先确认</p></div><div class="v en"><h2>Routes</h2><p class="q">When a line fails, the switch is confirmed first.</p></div>
-  <p class="n"><span class="zh">支持 VLESS、Hysteria2、VMess、Trojan、Shadowsocks、TUIC，可以导入分享链接或 Clash / mihomo 订阅。用虚拟网卡、系统代理或两者一起接管；策略组按顺序回退并跨 IP 确认，开机只重连上次成功的线路，不会悄悄换线。</span><span class="en">VLESS, Hysteria2, VMess, Trojan, Shadowsocks and TUIC, from share links or Clash / mihomo subscriptions. Take over traffic with TUN, the system proxy, or both; policy groups fail over in order with a cross-IP check, and startup reconnects only to the last line that worked, never switching silently.</span></p>
+  <div class="v zh"><h2>通路</h2><p class="q">按延迟选线，或按顺序回退</p></div><div class="v en"><h2>Routes</h2><p class="q">Choose the fastest line or set a failover order.</p></div>
+  <p class="n"><span class="zh">从分享链接、Clash / mihomo 订阅或本地文件导入线路，支持 VLESS、Hysteria2、VMess、Trojan、Shadowsocks、TUIC、AnyTLS 和 WireGuard。策略组可按延迟选线，也可按顺序回退，跨 IP 切换前先确认。</span><span class="en">Import VLESS, Hysteria2, VMess, Trojan, Shadowsocks, TUIC, AnyTLS and WireGuard lines from share links, Clash / mihomo subscriptions or local files. Policy groups can pick the fastest line or fail over in order, asking for confirmation when the exit IP changes.</span></p>
   <ul class="tag"><li>TUN</li><li><span class="zh">系统代理</span><span class="en">System proxy</span></li><li><span class="zh">策略组</span><span class="en">Policy groups</span></li><li><span class="zh">Cloudflare 优选 IP</span><span class="en">Cloudflare IPs</span></li></ul>
   <a class="more" href="features.html"><span class="zh">全部特性</span><span class="en">All features</span></a>
  </div>
@@ -82,10 +82,11 @@
 <section class="chap begin last" data-m="5" id="begin">
  <div class="t">
   <div class="v zh"><h2>开始</h2><p class="q">下载，导入你的订阅，连接</p></div><div class="v en"><h2>Begin</h2><p class="q">Download, import your subscription, connect.</p></div>
-  <p class="n"><span class="zh">ofVPN 是客户端，不附带线路；你需要自己的订阅链接或节点分享链接。</span><span class="en">ofVPN is a client and does not come with servers; you bring your own subscription or share links.</span></p>
-  <div class="btns"><a class="btn solid" data-release="exe" href="https://github.com/ofwangzi/of-vpn/releases/latest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="zh">下载安装包</span><span class="en">Download installer</span></a><a class="btn line" href="download.html"><span class="zh">安装说明与校验</span><span class="en">Install and verify</span></a></div>
-  <a class="more" href="docs.html"><span class="zh">读使用文档：从导入订阅到分流规则</span><span class="en">Read the user guide: from importing a subscription to routing rules</span></a>
-  <p class="ver"><span data-release="show" hidden>v<span data-release="version"></span> · <span data-release="date"></span> · </span>Windows 10 / 11 x64</p>
+  <p class="n"><span class="zh">ofVPN 不附带服务器。请准备自己的订阅、分享链接或节点信息。Windows on ARM 请下载 ARM64 版，x64 包会拒绝安装。</span><span class="en">Bring your own subscription, share links or node details. If your PC uses an ARM processor, choose ARM64. The x64 installer will refuse to install.</span></p>
+  <div class="btns"><a class="btn solid" data-release="exe" data-arch="x64" href="https://github.com/ofwangzi/of-vpn/releases/latest"><span class="zh">下载 x64</span><span class="en">Download x64</span></a><a class="btn line" data-release="exe" data-arch="arm64" href="https://github.com/ofwangzi/of-vpn/releases/latest"><span class="zh">下载 ARM64</span><span class="en">Download ARM64</span></a></div>
+  <a class="more" href="download.html"><span class="zh">选择安装包、安装与校验</span><span class="en">Choose an installer and verify it</span></a>
+  <a class="more" href="docs.html"><span class="zh">查看 v0.6.0 使用指南</span><span class="en">Read the v0.6.0 user guide</span></a>
+  <p class="ver">v<span data-release="version">0.6.0</span><span data-release="date"></span> · Windows 10 / 11 · x64 / ARM64</p>
  </div>
 </section>
 </main>
