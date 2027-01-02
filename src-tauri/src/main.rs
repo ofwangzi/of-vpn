@@ -1037,7 +1037,16 @@ fn secrets(p: &Paths) -> Secrets {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn secrets(p: &Paths) -> Secrets {
+    use ofvpn_core::secrets::SecretServiceStore;
+    Secrets {
+        small: Box::new(SecretServiceStore::new(&p.config_dir, "credentials")),
+        big: Box::new(SecretServiceStore::new(&p.config_dir, "cache")),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn secrets(p: &Paths) -> Secrets {
     // development builds only — plaintext 0600 files
     use ofvpn_core::secrets::FileStore;

@@ -266,6 +266,7 @@ function useStore() {
   }, [call, loadAiGuardLocalePreview]);
 
   // ── backend subscription ──
+  const startupWarningShown = useRef(false);
   useEffect(() => {
     let alive = true;
     let gotPush = false;
@@ -296,6 +297,10 @@ function useStore() {
     ];
     api.getState().then(s => {
       if (!alive) return;
+      if (s.startupWarning && view !== 'tray' && !startupWarningShown.current) {
+        startupWarningShown.current = true;
+        toast(trToast({ title: s.startupWarning, tone: 'warn' as const }));
+      }
       if (!gotPush) {
         setSt(s);
         if (s.aiGuard) setAiGuardStatusOverride(s.aiGuard);

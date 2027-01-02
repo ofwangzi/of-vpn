@@ -4,6 +4,7 @@
 //! `Debug`/`Display` are redacted so secrets cannot end up in logs by accident.
 //! [`SecretStore`] abstracts persistent storage:
 //! * [`FileStore`] — plaintext JSON, **tests / dev only**.
+//! * `SecretServiceStore` (Linux) — libsecret, for credentials and cached subscriptions.
 //! * `CredManStore` (Windows) — Windows Credential Manager, for small secrets.
 //! * `DpapiStore` (Windows) — each value encrypted with `CryptProtectData` (current user scope)
 //!   and stored in one JSON file of base64 blobs under `%APPDATA%\ofVPN`.
@@ -49,9 +50,9 @@ pub mod keys {
     pub const UPLOAD_KEY: &str = "upload_key";
     pub const CLASH_SECRET: &str = "clash_secret";
     pub const ISP_PASSWORD: &str = "isp_password";
-    /// DPAPI file store only: cached raw subscription body (contains node credentials).
+    /// Large secret store: cached raw subscription body (contains node credentials).
     pub const SUBSCRIPTION_CACHE: &str = "subscription_cache";
-    /// DPAPI file store only: node server name → pinned IP (client `nodepin`; node information).
+    /// Large secret store: node server name → pinned IP (client `nodepin`; node information).
     pub const NODE_IPS: &str = "node_ips";
 }
 
@@ -203,6 +204,11 @@ impl SecretStore for FileStore {
         write_map(&self.path, &m)
     }
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::SecretServiceStore;
 
 #[cfg(windows)]
 pub use credman::CredManStore;

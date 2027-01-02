@@ -72,6 +72,14 @@ fn logged(u: UserError) -> UserError {
     log::warn!("{}: {}", u.code, u.detail);
     u
 }
+// Keep provider diagnostics out of logs and retain the actionable Linux keyring error.
+fn storage_code(err: &ofvpn_core::Error) -> &'static str {
+    match err {
+        ofvpn_core::Error::KeyringUnavailable => "LINUX_KEYRING",
+        _ => "SECRET_STORE",
+    }
+}
+
 fn ue_core(raw: &str) -> UserError {
     logged(user_error::classify_core(raw))
 }
@@ -570,6 +578,8 @@ pub struct AppState {
     pub isp: IspSettings,
     pub isp_has_password: bool,
     pub has_upload_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_warning: Option<&'static str>,
     pub service: String,
     /// Connected (or down) but the service's kill switch is not armed / the service is gone.
     /// Only for takeover modes with TUN (system proxy only has no kill switch by design).
@@ -761,6 +771,7 @@ struct Inner {
     repairing: bool,
     isp_has_password: bool,
     has_upload_key: bool,
+    startup_warning: Option<&'static str>,
     sources_rev: u64,
     preview_cache: Option<(String, bool, Instant, subscription::Fetched)>,
     preview_cache_epoch: u64,
@@ -1005,8 +1016,6 @@ impl Ctl {
         let paths_cfg = paths.config_dir.clone();
         let stats = Stats::load(&paths.config_dir.join("stats.json"));
         let ai_guard_rt = aiguard::AiGuardRuntime::load(&paths.config_dir, settings.ai_guard.enabled);
-        let isp_has_password = secrets.small.get(keys::ISP_PASSWORD).ok().flatten().is_some();
-        let has_upload_key = secrets.small.get(keys::UPLOAD_KEY).ok().flatten().is_some();
         let last_update_check_at = settings.last_update_check_at;
         let ctl = Ctl {
             connection_ops: Arc::new(Mutex::new(())),
@@ -1025,8 +1034,6 @@ impl Ctl {
                 conn: "off".into(),
                 test: "idle".into(),
                 service: "unknown".into(),
-                isp_has_password,
-                has_upload_key,
                 update: updater::UiUpdateState { last_checked_at: last_update_check_at, ..Default::default() },
                 ai_guard: ai_guard_rt,
                 ..Default::default()
@@ -1115,11 +1122,28 @@ impl Ctl {
 
     /// Re-parses cached bodies at startup without network access.
     fn load_cached(&self) {
+        // A locked keyring must not look like an empty cache. Avoid repeatedly
+        // prompting to unlock it for every source during the same startup.
+        let mut unavailable = false;
+        let mut read = |store: &dyn SecretStore, key: &str| {
+            if unavailable {
+                return None;
+            }
+            match store.get(key) {
+                Err(ofvpn_core::Error::KeyringUnavailable) => {
+                    unavailable = true;
+                    None
+                }
+                result => result.ok().flatten(),
+            }
+        };
+        let isp_has_password = read(&*self.secrets.small, keys::ISP_PASSWORD).is_some();
+        let has_upload_key = read(&*self.secrets.small, keys::UPLOAD_KEY).is_some();
         let mut metas = self.lock().settings.sources.clone();
         let mut parsed = BTreeMap::new();
         let mut masked = HashMap::new();
         for m in &metas {
-            if let Ok(Some(body)) = self.secrets.big.get(&key_body(&m.id)) {
+            if let Some(body) = read(&*self.secrets.big, &key_body(&m.id)) {
                 let report = if m.id == crate::manual::MANUAL_SOURCE {
                     crate::manual::manual_report(body.expose()).ok()
                 } else {
@@ -1130,21 +1154,23 @@ impl Ctl {
                 }
             }
             if m.origin == "url" {
-                if let Ok(Some(u)) = self.secrets.small.get(&key_url(&m.id)) {
+                if let Some(u) = read(&*self.secrets.small, &key_url(&m.id)) {
                     masked.insert(m.id.clone(), mask_url(u.expose()));
                 }
             }
         }
         Self::assign_cached_tags(&mut metas, &mut parsed);
-        let pins: nodepin::Pins = self
-            .secrets
-            .big
-            .get(keys::NODE_IPS)
-            .ok()
-            .flatten()
+        let pins: nodepin::Pins = read(&*self.secrets.big, keys::NODE_IPS)
             .and_then(|s| serde_json::from_str(s.expose()).ok())
             .unwrap_or_default();
         let mut g = self.lock();
+        if unavailable {
+            g.startup_warning = Some(user_error::msg("LINUX_KEYRING"));
+            return;
+        }
+        g.startup_warning = None;
+        g.isp_has_password = isp_has_password;
+        g.has_upload_key = has_upload_key;
         for meta in metas {
             if let Some(source) = g.settings.source_mut(&meta.id) {
                 source.tag_aliases = meta.tag_aliases;
@@ -1745,6 +1771,7 @@ impl Ctl {
             isp: g.settings.isp.clone(),
             isp_has_password,
             has_upload_key,
+            startup_warning: g.startup_warning,
             service: g.service.clone(),
             protection_lost: g.protection_lost,
             applied_mode: g.applied.as_ref().map(|t| mode_id(t.mode).to_string()),
@@ -2425,7 +2452,7 @@ impl Ctl {
             .secrets
             .small
             .get(&key_url(id))
-            .map_err(|_| code("SECRET_STORE", "refresh URL read failed"))?
+            .map_err(|e| code(storage_code(&e), "refresh URL read failed"))?
             .ok_or_else(|| code("NO_SUB_URL", "refresh URL missing"))?;
         let mut m = self.lock().settings.source(id).cloned().ok_or_else(|| code("NO_SUCH_SUB", "no source"))?;
         let f = self.fetch_body(m.is_own(), url.expose())?;
@@ -2484,11 +2511,10 @@ impl Ctl {
     }
 
     fn manual_nodes(&self) -> Result<ManualNodes, UserError> {
-        let body = self
-            .secrets
-            .big
-            .get(&key_body(crate::manual::MANUAL_SOURCE))
-            .map_err(|_| Self::manual_err("无法读取手动节点，请稍后重试"))?;
+        let body = self.secrets.big.get(&key_body(crate::manual::MANUAL_SOURCE)).map_err(|e| match e {
+            ofvpn_core::Error::KeyringUnavailable => code("LINUX_KEYRING", "manual storage read failed"),
+            _ => Self::manual_err("无法读取手动节点，请稍后重试"),
+        })?;
         let nodes = match &body {
             Some(value) => crate::manual::decode_manual(value.expose()).map_err(Self::manual_err)?,
             None => Vec::new(),
@@ -2757,7 +2783,7 @@ impl Ctl {
 
     fn stage_source_change(&self, big: bool, key: String, after: Option<Secret>) -> Result<SecretChange, UserError> {
         let store = if big { &self.secrets.big } else { &self.secrets.small };
-        let before = store.get(&key).map_err(|_| code("SECRET_STORE", "source storage read failed"))?;
+        let before = store.get(&key).map_err(|e| code(storage_code(&e), "source storage read failed"))?;
         Ok(SecretChange { big, key, before, after })
     }
 
@@ -2789,15 +2815,15 @@ impl Ctl {
         changes: &[SecretChange],
         apply: impl FnOnce(&mut Inner),
     ) -> Result<(), UserError> {
-        let rollback = |written: &[SecretChange]| {
+        let rollback = |written: &[SecretChange], error_code| {
             // A store can fail after changing its value. Include the failing write in the rollback.
             let failed = written.iter().rev().filter(|c| self.write_secret_change(c, true).is_err()).count();
-            code("SECRET_STORE", format!("source update failed; rollback failures: {failed}"))
+            code(error_code, format!("source update failed; rollback failures: {failed}"))
         };
         let mut g = self.lock();
         for (i, change) in changes.iter().enumerate() {
-            if self.write_secret_change(change, false).is_err() {
-                return Err(rollback(&changes[..=i]));
+            if let Err(e) = self.write_secret_change(change, false) {
+                return Err(rollback(&changes[..=i], storage_code(&e)));
             }
         }
         let previous = g.settings.clone();
@@ -2817,7 +2843,7 @@ impl Ctl {
                 g.group_current = current;
                 g.group_available = available;
             }
-            return Err(rollback(changes));
+            return Err(rollback(changes, "SECRET_STORE"));
         }
         Ok(())
     }
@@ -3371,7 +3397,10 @@ impl Ctl {
         }
         let isp_has_password = match password {
             Some(p) if p.is_empty() => {
-                let _ = self.secrets.small.delete(keys::ISP_PASSWORD);
+                self.secrets
+                    .small
+                    .delete(keys::ISP_PASSWORD)
+                    .map_err(|e| code(storage_code(&e), "secret delete failed"))?;
                 Some(false)
             }
             Some(p) => {
@@ -3431,7 +3460,10 @@ impl Ctl {
         let _data = self.data_ops.lock().unwrap_or_else(|p| p.into_inner());
         let has_key = match key.map(|k| k.trim().to_string()) {
             None => {
-                let _ = self.secrets.small.delete(keys::UPLOAD_KEY);
+                self.secrets
+                    .small
+                    .delete(keys::UPLOAD_KEY)
+                    .map_err(|e| code(storage_code(&e), "secret delete failed"))?;
                 false
             }
             Some(k) if k.len() >= 32 && k.chars().all(|c| c.is_ascii_hexdigit()) => {
@@ -3491,10 +3523,13 @@ impl Ctl {
 
     fn read_backup_secret(&self, big: bool, key: &str) -> Result<Option<Secret>, UserError> {
         let store = if big { &self.secrets.big } else { &self.secrets.small };
-        store.get(key).map_err(|_| UserError {
-            code: "BACKUP_WRITE",
-            msg: "无法读取本机存储，未更改任何备份或设置".into(),
-            detail: "backup storage read failed".into(),
+        store.get(key).map_err(|e| match e {
+            ofvpn_core::Error::KeyringUnavailable => code("LINUX_KEYRING", "backup storage read failed"),
+            _ => UserError {
+                code: "BACKUP_WRITE",
+                msg: "无法读取本机存储，未更改任何备份或设置".into(),
+                detail: "backup storage read failed".into(),
+            },
         })
     }
 
@@ -3761,13 +3796,13 @@ impl Ctl {
         }
         let ids: Vec<String> = self.lock().settings.sources.iter().map(|m| m.id.clone()).collect();
         for id in ids {
-            let _ = self.secrets.small.delete(&key_url(&id));
-            let _ = self.secrets.big.delete(&key_body(&id));
+            self.secrets.small.delete(&key_url(&id)).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
+            self.secrets.big.delete(&key_body(&id)).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
         }
         for k in [keys::UPLOAD_KEY, keys::ISP_PASSWORD, keys::CLASH_SECRET, keys::SUBSCRIPTION_URL] {
-            let _ = self.secrets.small.delete(k);
+            self.secrets.small.delete(k).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
         }
-        let _ = self.secrets.big.delete(keys::NODE_IPS);
+        self.secrets.big.delete(keys::NODE_IPS).map_err(|e| code(storage_code(&e), "secret delete failed"))?;
         let _ = platform::set_autostart(false);
         let had_ai_guard = {
             let mut g = self.lock();
@@ -3913,7 +3948,7 @@ impl Ctl {
                 server: i.server.clone(),
                 port: i.port,
                 username: Some(i.username.clone()).filter(|u| !u.is_empty()),
-                password: self.secrets.small.get(keys::ISP_PASSWORD).ok().flatten(),
+                password: self.secrets.small.get(keys::ISP_PASSWORD).map_err(|e| e.to_string())?,
             });
         }
         // the UI's own Cloudflare speed test must measure the real path, not the tunnel

@@ -381,6 +381,47 @@ fn backup_export_refuses_unrestorable_files_and_preserves_settings_only_placehol
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn locked_keyring_does_not_report_changes_as_saved_or_deleted() {
+    use ofvpn_core::Error::KeyringUnavailable;
+    struct Locked;
+    impl SecretStore for Locked {
+        fn get(&self, _: &str) -> ofvpn_core::Result<Option<Secret>> {
+            Err(KeyringUnavailable)
+        }
+        fn set(&self, _: &str, _: &Secret) -> ofvpn_core::Result<()> {
+            Err(KeyringUnavailable)
+        }
+        fn delete(&self, _: &str) -> ofvpn_core::Result<()> {
+            Err(KeyringUnavailable)
+        }
+    }
+
+    let dir = tmp("locked-keyring");
+    let (mut ctl, _, _) = mk(&dir);
+    assert!(ctl.state().startup_warning.is_none());
+    ctl.secrets = Arc::new(Secrets { small: Box::new(Locked), big: Box::new(Locked) });
+    ctl.load_cached();
+    assert_eq!(ctl.state().startup_warning, Some(user_error::msg("LINUX_KEYRING")));
+    ctl.lock().isp_has_password = true;
+    ctl.lock().has_upload_key = true;
+    let before = ctl.lock().settings.clone();
+    for err in [
+        ctl.save_isp(IspSettings::default(), Some(String::new())).unwrap_err(),
+        ctl.save_upload_key(None).unwrap_err(),
+        ctl.import(clash_groups::CLASH, false, None).unwrap_err(),
+        ctl.clear_local_data().unwrap_err(),
+    ] {
+        assert_eq!(err.code, "LINUX_KEYRING");
+        assert!(err.msg.contains("libsecret"));
+    }
+    let g = ctl.lock();
+    assert!(g.has_upload_key && g.isp_has_password);
+    assert_eq!(g.settings, before);
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // Fail a numbered operation. Mutations deliberately return an error *after*
 // changing the value, as can happen on a storage flush failure.
 #[derive(Default)]
