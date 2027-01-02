@@ -578,6 +578,16 @@ async function settingsEntries() {
     await render(() => add()!.click());
     await until(() => !byId('settings-dialog'), 'leaving the empty picker');
   };
+  const addLineWithTrayRequest = async (draft: HTMLTextAreaElement) => {
+    draft.focus();
+    await render(shortcut);
+    await render(() => backend().requestProxyOnly());
+    await addLine();
+    await until(() => byId('confirm-dialog'), 'queued proxy confirmation after Add Line');
+    check(doc().activeElement === byId('confirm-cancel'), 'Add Line leaves focus on Cancel while the tray confirmation is open');
+    await render(() => key(doc().activeElement as HTMLElement, 'Escape'));
+    check(doc().activeElement === draft, 'canceling the queued confirmation restores focus to the draft');
+  };
   await loadFrame('/?frame=client&view=main&freeze=1&lang=en&rt=1&stress=empty&conn=on', 900, 650);
   await render(async () => { app().openSettings('hotkeys'); });
   await until(() => byId('hotkey-toggleConnection'), 'global hotkey recorder');
@@ -602,9 +612,15 @@ async function settingsEntries() {
   await addLine();
   check(editor.isConnected && editor.value === 'unfinished draft' && app().page === 'home', 'Add Line preserves a mounted draft');
   check(doc().activeElement === editor, 'Add Line restores focus to the draft');
+  await addLineWithTrayRequest(editor);
   await render(() => addButtons().cancel.click());
+  const homeButton = byId('home-standard')!.querySelector<HTMLButtonElement>('button:not(:disabled)')!;
+  homeButton.focus();
   await addLine();
+  await until(() => byId('nodes-add-sub'), 'Sources page');
   check(app().page === 'nodes' && app().nodesTab === 'sources', 'without a draft the main window reaches Sources');
+  check(!homeButton.isConnected && doc().activeElement === byId('nav-settings'),
+    'Add Line uses the Settings fallback when the Home trigger is gone');
 
   await loadFrame('/?frame=client&view=onboard&freeze=1&lang=en&rt=1', 360, 560);
   await addLine();
@@ -613,6 +629,7 @@ async function settingsEntries() {
   await render(() => setInputValue(field, 'onboarding draft'));
   await addLine();
   check(field.isConnected && field.value === 'onboarding draft', 'onboarding also keeps an existing import draft');
+  await addLineWithTrayRequest(field);
 }
 
 async function confirmProxyOnly() {

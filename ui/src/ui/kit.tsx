@@ -395,7 +395,7 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
     const background = current.closest('[data-dialog-host]')?.querySelectorAll<HTMLElement>(':scope > :not(.dialog-layer)');
     if (previous) previous.inert = true;
     else background?.forEach(el => { el.inert = true; });
-    const unmount = mountDialog(current);
+    const unmount = mountDialog(current, { trigger: prevFocus, fallback: fallbackFocus });
     (initialFocus?.current ?? focusables()[0] ?? box.current)?.focus({ preventScroll: true });
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (activeDialog() !== current || e.defaultPrevented || e.isComposing) return;
@@ -422,24 +422,17 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      const top = activeDialog() === current;
-      unmount();
+      const restore = unmount();
       current.inert = false;
-      if (!top) {
-        // Add Line closes both layers in one commit. The child releases the
-        // background after this cleanup, but only the outer layer knows its trigger.
-        queueMicrotask(() => {
-          if (!activeDialog() && document.activeElement === document.body && prevFocus?.isConnected) {
-            prevFocus.focus({ preventScroll: true });
-          }
-        });
-        return;
-      }
+      if (!restore) return;
       const parent = activeDialog();
       if (parent) parent.inert = false;
       else background?.forEach(el => { el.inert = false; });
-      const target = prevFocus?.isConnected && prevFocus !== document.body ? prevFocus : fallbackFocus?.();
+      const target = restore.trigger?.isConnected && restore.trigger !== document.body ? restore.trigger : null;
       if (target && (!parent || parent.contains(target))) target.focus({ preventScroll: true });
+      if (!parent && (!target || document.activeElement !== target)) {
+        restore.fallback?.()?.focus({ preventScroll: true });
+      }
       if (parent && !parent.contains(document.activeElement)) {
         parent.querySelector<HTMLElement>('.dialog-panel')?.focus({ preventScroll: true });
       }

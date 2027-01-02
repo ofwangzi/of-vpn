@@ -6,7 +6,7 @@ for (const [flow, name, expectedChecks] of [
   ['startup', 'Startup respects saved language and newer state pushes over stale data', 10],
   ['theme', 'Auto theme uses the current time on selection and window restore', 5],
   ['home', 'Home discards obsolete health results and closes the AI line picker on recovery', 9],
-  ['entries', 'Settings shortcut and AI Guard Add Line preserve the current task', 9],
+  ['entries', 'Settings shortcut and AI Guard Add Line preserve the current task', 14],
   ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 13],
   ['connections', 'Connections keep slow polls and preserve the paused list on a late error', 8],
   ['hotkeys', 'Hotkey registration alerts survive stale status reads, failed retries and navigation', 54],

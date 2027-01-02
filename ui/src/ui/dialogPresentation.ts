@@ -26,17 +26,30 @@ function notifyDialogs() {
   dialogListeners.forEach(notify => notify());
 }
 
+interface ReturnFocus {
+  trigger: HTMLElement | null;
+  fallback?: () => HTMLElement | null;
+}
+
 // Only mounted layers participate in focus handling and receive feedback.
 // The presentation queue can also contain requests waiting for their turn.
-const layers: HTMLElement[] = [];
-export const activeDialog = () => layers.at(-1);
+const layers: { layer: HTMLElement; returnFocus: ReturnFocus }[] = [];
+export const activeDialog = () => layers.at(-1)?.layer;
 
-export function mountDialog(layer: HTMLElement) {
-  layers.push(layer);
+export function mountDialog(layer: HTMLElement, returnFocus: ReturnFocus) {
+  const entry = { layer, returnFocus };
+  layers.push(entry);
   notifyDialogs();
   return () => {
-    layers.splice(layers.indexOf(layer), 1);
+    const index = layers.indexOf(entry);
+    layers.splice(index, 1);
+    // Add Line can remove Settings before its picker. The last layer to
+    // release the background must restore the outer trigger, even if another
+    // confirmation is about to open and capture that focus.
+    const child = layers[index];
+    if (child) child.returnFocus = entry.returnFocus;
     notifyDialogs();
+    return child ? null : entry.returnFocus;
   };
 }
 
