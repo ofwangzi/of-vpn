@@ -450,6 +450,81 @@ fn same_endpoint_rows(marker: &str) -> Vec<Node> {
     ofvpn_core::subscription::parse_any(&links).unwrap().1.nodes
 }
 
+fn masked_cache_row() -> Node {
+    let marker = short_marker();
+    let name = format!("cached-{}", marker.as_str());
+    ofvpn_core::subscription::parse_link(&generated_link(&marker, &name)).unwrap()
+}
+
+fn masked_url_favorite() -> (SyncPayload, SyncPayload) {
+    let row = masked_cache_row();
+    let mut settings = Settings::default();
+    settings.upsert_source(SourceMeta { id: "feed".into(), kind: "third".into(), ..Default::default() });
+    settings.favorite_nodes = vec![row.name.clone()];
+    ensure_sync_ids(&mut settings, &mut []).unwrap();
+    let local = project_payload(
+        &settings,
+        &BTreeMap::from([("feed".into(), vec![row])]),
+        &[],
+        Default::default(),
+        |_| Ok(Some("https://example.org/feed".into())),
+        |_| unreachable!(),
+    )
+    .unwrap();
+    assert!(local.favorites[0].name != settings.favorite_nodes[0]);
+    assert!(local.local_nodes == local.favorites);
+    let wire = serde_json::from_slice(&serde_json::to_vec(&local).unwrap()).unwrap();
+    (local, wire)
+}
+
+#[test]
+fn unchanged_masked_url_favorite_survives_two_and_three_way_merge() {
+    let (local, remote) = masked_url_favorite();
+    for base in [None, Some(&remote)] {
+        let preview = preview_merge(&local, &remote, base, false).unwrap();
+        let merged = merge(&local, &remote, base, false, &Default::default()).unwrap();
+        assert!(merged.preview == preview);
+        assert!(merged.payload.favorites == local.favorites);
+        assert!(preview.missing_refs.is_empty() && preview.added.is_empty() && preview.deleted.is_empty());
+        assert_eq!(preview.unchanged.iter().filter(|c| c.kind == SyncKind::Favorite).count(), 1);
+    }
+}
+
+#[test]
+fn locally_deleted_masked_url_favorite_stays_deleted() {
+    let (mut local, remote) = masked_url_favorite();
+    local.favorites.clear();
+    // Before publication the omission is recorded only by the common base.
+    let unpublished = merge(&local, &remote, Some(&remote), false, &Default::default()).unwrap();
+    assert!(unpublished.payload.favorites.is_empty() && unpublished.preview.missing_refs.is_empty());
+
+    local.record_deletions(&remote, now_s(), 2, "receiver");
+    for base in [None, Some(&remote)] {
+        let merged = merge(&local, &remote, base, false, &Default::default()).unwrap();
+        assert!(merged.payload.favorites.is_empty());
+        assert!(merged.payload.tombstones == local.tombstones);
+        assert!(merged.preview.added.is_empty() && merged.preview.missing_refs.is_empty());
+    }
+}
+
+#[test]
+fn unchanged_masked_url_favorite_does_not_queue_a_duplicate_on_file_apply() {
+    let dir = tmp("masked-url-favorite");
+    let (to, _, _) = mk(&dir);
+    let file = Transfer::new(&dir);
+    let row = masked_cache_row();
+    add_url(&to, "feed", "https://example.org/feed");
+    to.lock().settings.favorite_nodes = vec![row.name.clone()];
+    to.lock().parsed.insert("feed".into(), vec![row.clone()]);
+    file.export(&to, true);
+    let preview = file.preview(&to);
+    assert!(preview.missing_refs.is_empty());
+    file.apply(&to, &preview);
+    let g = to.lock();
+    assert!(g.settings.favorite_nodes == [row.name]);
+    assert!(g.settings.pending_sync_refs.favorites.is_empty());
+}
+
 #[test]
 fn partial_cache_does_not_redirect_a_published_slot() {
     let dir = tmp("partial-cache-slot");

@@ -86,7 +86,7 @@ impl NodeRef {
 pub(super) enum ReferenceNames {
     Raw,
     Published,
-    Incoming { inline_count: usize },
+    Incoming { inline_count: usize, known_favorites: HashSet<String> },
 }
 
 fn name_digest(name: &str) -> [u8; 32] {
@@ -259,7 +259,7 @@ impl SyncPayload {
         // credentials, and only trust a literal that already spells its slot.
         let mut uncertain = HashSet::new();
         let mut projected = HashMap::new();
-        if let ReferenceNames::Incoming { inline_count } = names {
+        if let ReferenceNames::Incoming { inline_count, .. } = names {
             for (n, slot) in self.local_nodes.iter().zip(&slots).skip(inline_count) {
                 let (Some(slot), Some(endpoint)) = (slot, n.subscription_endpoint()) else { continue };
                 if let Some(digest) = self.local_cached_names.by_slot.get(n) {
@@ -270,6 +270,8 @@ impl SyncPayload {
                 uncertain.insert((endpoint, slot.as_str()));
             }
         }
+        let uncertain_slot =
+            |n: &NodeRef| n.subscription_endpoint().is_some_and(|ep| uncertain.contains(&(ep, n.name.as_str())));
         let redact = |n: &mut NodeRef, subscription: Option<&String>| {
             if let Some(name) = n.manual_sync_id.as_deref().and_then(|id| replacements.get(id)).or(subscription) {
                 n.name.zeroize();
@@ -294,7 +296,19 @@ impl SyncPayload {
                 labels.push(&mut r.note);
             }
         }
-        refs.extend(&mut self.favorites);
+        // Preserve a previously published favorite's identity for comparison
+        // with the local record, common ancestor or deletion. This evidence
+        // applies only to favorites, never to unrelated routing decisions.
+        let mut retained = HashMap::new();
+        for n in &mut self.favorites {
+            if let ReferenceNames::Incoming { known_favorites, .. } = &names {
+                if uncertain_slot(n) && known_favorites.contains(&super::merge::favorite_id(n)) {
+                    retained.insert(n.clone(), n);
+                    continue;
+                }
+            }
+            refs.push(n);
+        }
         refs.extend(self.pending_templates.node_refs_mut());
         if let Some(preview) = preview {
             secrets.preview(preview, &replacements);
@@ -308,7 +322,7 @@ impl SyncPayload {
             if !matches!(names, ReferenceNames::Raw) && n.is_subscription_label() {
                 if let Some(i) = n.slot("Redacted [pending ") {
                     reserved.insert(i);
-                } else if n.subscription_endpoint().is_some_and(|ep| uncertain.contains(&(ep, n.name.as_str()))) {
+                } else if uncertain_slot(n) {
                     pending.push(n);
                 }
                 continue;
@@ -325,6 +339,11 @@ impl SyncPayload {
                 }
             } else {
                 redact(n, slot);
+                // An exact visible name takes precedence over the old rank
+                // when a partial cache has shifted a different row into it.
+                if let Some(previous) = retained.remove(n) {
+                    pending.push(previous);
+                }
             }
         }
         // Without the full source, a rank among just the visible references

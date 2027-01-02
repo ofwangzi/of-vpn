@@ -230,6 +230,24 @@ pub(super) fn favorite_id(node: &NodeRef) -> String {
     }
 }
 
+// Check identities before applying this transfer's URL aliases or masks.
+// Either could make a different cached row look like an existing favorite.
+fn known_favorites(local: &SyncPayload, base: Option<&SyncPayload>) -> HashSet<String> {
+    let mut ids: HashSet<_> = local
+        .favorites
+        .iter()
+        .chain(base.into_iter().flat_map(|p| &p.favorites))
+        .map(favorite_id)
+        .chain(local.tombstones.iter().filter(|t| t.kind == SyncKind::Favorite).map(|t| t.sync_id.clone()))
+        .collect();
+    for (incoming, target) in &local.local_aliases.favorites {
+        if ids.contains(target) {
+            ids.insert(incoming.clone());
+        }
+    }
+    ids
+}
+
 // Compare dependent records after resolving the manual-node choices. Only
 // rewrite an exact reference to a surviving row with the same endpoint.
 // Looking up the original reference once also handles swaps and name reuse.
@@ -335,7 +353,12 @@ pub(crate) fn merge_records<'a>(
     remote.local_cached_names = CachedNames::default();
     let inline_count = remote.local_nodes.len();
     reconcile::include_cached_refs(local, &mut remote, base.is_none(), cached);
-    remote.sanitize(redactions(), ReferenceNames::Incoming { inline_count }, None);
+    let known_favorites = if remote.local_nodes.len() > inline_count && !remote.favorites.is_empty() {
+        known_favorites(local, base)
+    } else {
+        HashSet::new()
+    };
+    remote.sanitize(redactions(), ReferenceNames::Incoming { inline_count, known_favorites }, None);
     let mut preview = SyncMergePreview::default();
     let aliases = reconcile::prepare(local, &mut remote, &inline, base.is_none(), local_allow_http, &mut preview)?;
     let deleted = |p: &SyncPayload| p.tombstones.iter().map(|t| (t.kind, t.sync_id.clone())).collect();
