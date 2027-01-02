@@ -436,7 +436,8 @@ pub(crate) fn merge_records<'a>(
     {
         let mut labels = redactions();
         labels.include_payload(&remote);
-        let slots = labels.subscription_labels(local.local_nodes.iter());
+        let url_sources = local.sources.iter().filter(|s| s.origin == "url").map(|s| s.sync_id.as_str()).collect();
+        let slots = labels.subscription_labels(&local.local_nodes, &url_sources, &local.local_cached_names);
         let changes: HashMap<_, _> = local
             .local_nodes
             .iter()

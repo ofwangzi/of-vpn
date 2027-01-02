@@ -526,6 +526,117 @@ fn unchanged_masked_url_favorite_does_not_queue_a_duplicate_on_file_apply() {
 }
 
 #[test]
+fn partial_cache_does_not_merge_a_missing_favorite_with_an_already_masked_row() {
+    let dir = tmp("partial-same-source");
+    let (to, _, _) = mk(&dir);
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let rows = same_endpoint_rows(&marker);
+    add_url(&to, "provider", "https://example.com/sub");
+    to.lock().parsed.insert("provider".into(), rows.clone());
+    to.lock().settings.favorite_nodes = vec![rows[0].name.clone()];
+    file.export(&to, true);
+
+    // Reimport on the same device, so even the source IDs match. B has
+    // taken A's rank and is already masked before the transfer starts.
+    to.add_manual_node(Some(generated_link(&marker, "local")), None).unwrap();
+    to.lock().parsed.get_mut("provider").unwrap().remove(0);
+    to.lock().settings.favorite_nodes = vec![rows[1].name.clone()];
+    let preview = file.preview(&to);
+    assert_eq!(preview.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count(), 1);
+    file.apply(&to, &preview);
+    let g = to.lock();
+    assert!(g.settings.favorite_nodes == [rows[1].name.clone()]);
+    assert_eq!(g.settings.pending_sync_refs.favorites.len(), 1);
+    assert!(!serde_json::to_string(&g.settings.pending_sync_refs).unwrap().contains(marker.as_str()));
+}
+
+fn cache_favorites(missing: usize, mask_first: bool) -> (SyncPayload, SyncPayload, SyncPayload) {
+    let marker = short_marker();
+    let mut rows = same_endpoint_rows(&marker);
+    if mask_first {
+        // Both A and B can be genuine masks, even without a literal collision.
+        let first = new_sync_id().unwrap();
+        rows[0] = ofvpn_core::subscription::parse_link(&generated_link(&first, &format!("A-{first}"))).unwrap();
+    }
+    assert!(rows[0].name < rows[1].name);
+    let mut settings = Settings::default();
+    settings.upsert_source(SourceMeta { id: "provider".into(), kind: "third".into(), ..Default::default() });
+    let mut records = Vec::new();
+    ensure_sync_ids(&mut settings, &mut records).unwrap();
+    let project = |s: &Settings, cached: &[Node], records: &[crate::manual::ManualRecord]| {
+        project_payload(
+            s,
+            &BTreeMap::from([("provider".into(), cached.to_vec())]),
+            records,
+            Default::default(),
+            |_| Ok(Some("https://example.com/sub".into())),
+            |_| unreachable!(),
+        )
+        .unwrap()
+    };
+    let wire = |s: &Settings| -> SyncPayload {
+        serde_json::from_slice(&serde_json::to_vec(&project(s, &rows, &[])).unwrap()).unwrap()
+    };
+    settings.favorite_nodes = vec![rows[0].name.clone()];
+    let a = wire(&settings);
+    assert_eq!(a.favorites[0].name != rows[0].name, mask_first);
+    settings.favorite_nodes.push(rows[1].name.clone());
+    let both = wire(&settings);
+
+    settings.upsert_source(SourceMeta { id: MANUAL_SOURCE.into(), kind: "third".into(), ..Default::default() });
+    let node = ofvpn_core::subscription::parse_link(&generated_link(&marker, "local")).unwrap();
+    records.push(crate::manual::ManualRecord { sync_id: None, node });
+    ensure_sync_ids(&mut settings, &mut records).unwrap();
+    settings.favorite_nodes = vec![rows[1].name.clone()];
+    let local = project(&settings, &rows[missing..], &records);
+    assert!(local.favorites[0].name != rows[1].name && both.favorites[1].name == rows[1].name);
+    (local, a, both)
+}
+
+#[test]
+fn partial_cache_keeps_distinct_favorites_at_the_same_rank() {
+    for (missing, mask_first) in [(0, false), (1, false), (1, true)] {
+        let (local, a, _) = cache_favorites(missing, mask_first);
+        let mut empty = a.clone();
+        empty.favorites.clear();
+        for base in [None, Some(&empty)] {
+            let preview = preview_merge(&local, &a, base, false).unwrap();
+            let merged = merge(&local, &a, base, false, &Default::default()).unwrap();
+            assert!(merged.preview == preview);
+            assert_eq!(merged.payload.favorites.len(), 2);
+            assert!(merged.payload.favorites.contains(&local.favorites[0]));
+            assert_eq!(preview.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count(), missing);
+            let again = merge(&merged.payload, &a, base, false, &Default::default()).unwrap();
+            assert!(again.payload.favorites == merged.payload.favorites);
+            assert!(again.preview.missing_refs == preview.missing_refs);
+        }
+    }
+}
+
+#[test]
+fn partial_cache_tombstone_only_suppresses_the_deleted_favorite() {
+    for (missing, mask_first) in [(0, false), (1, false), (1, true)] {
+        let (mut local, a, both) = cache_favorites(missing, mask_first);
+        // A was deleted locally. The sender kept A and added B by its
+        // visible name. Only B should survive, bound to the cached row.
+        let b = std::mem::take(&mut local.favorites);
+        let unpublished = merge(&local, &both, Some(&a), false, &Default::default()).unwrap();
+        assert!(unpublished.payload.favorites == b && unpublished.preview.missing_refs.is_empty());
+        local.record_deletions(&a, now_s(), 2, "receiver");
+        for base in [None, Some(&a)] {
+            let preview = preview_merge(&local, &both, base, false).unwrap();
+            let merged = merge(&local, &both, base, false, &Default::default()).unwrap();
+            assert!(merged.preview == preview);
+            assert!(merged.payload.favorites == b);
+            assert!(merged.payload.tombstones == local.tombstones);
+            assert!(preview.missing_refs.is_empty());
+            assert!(!serde_json::to_string(&merged.payload).unwrap().contains(&both.favorites[1].name));
+        }
+    }
+}
+
+#[test]
 fn partial_cache_does_not_redirect_a_published_slot() {
     let dir = tmp("partial-cache-slot");
     let (sender, _, _) = mk(&dir.join("sender"));

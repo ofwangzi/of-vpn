@@ -63,6 +63,30 @@ fn is_manual_label(id: &str, name: &str) -> bool {
             .is_some_and(|tail| tail.is_empty() || tail.strip_prefix('-').is_some_and(|n| n.parse::<usize>().is_ok()))
 }
 
+#[derive(Clone, Copy)]
+enum SubscriptionMask {
+    Node,
+    Cache,
+}
+
+impl SubscriptionMask {
+    fn parse(label: &str) -> Option<(usize, Self)> {
+        if let Some(rank) = label.strip_prefix("Redacted [node ") {
+            return Some((rank.strip_suffix(']')?.parse().ok()?, Self::Node));
+        }
+        let (rank, count) = label.strip_prefix("Redacted [cache ")?.strip_suffix(']')?.split_once('/')?;
+        let rank = rank.parse().ok()?;
+        (rank > 0 && rank <= count.parse::<usize>().ok()?).then_some((rank, Self::Cache))
+    }
+
+    fn label(self, rank: usize, size: usize) -> String {
+        match self {
+            Self::Node => format!("Redacted [node {rank}]"),
+            Self::Cache => format!("Redacted [cache {rank}/{size}]"),
+        }
+    }
+}
+
 impl NodeRef {
     fn subscription_endpoint(&self) -> Option<(&str, &str, &str, u16)> {
         (self.manual_sync_id.is_none() && !self.source_sync_id.is_empty()).then_some((
@@ -73,13 +97,13 @@ impl NodeRef {
         ))
     }
 
-    fn slot(&self, prefix: &str) -> Option<usize> {
-        self.name.strip_prefix(prefix)?.strip_suffix(']')?.parse().ok()
+    fn pending_slot(&self) -> Option<usize> {
+        self.name.strip_prefix("Redacted [pending ")?.strip_suffix(']')?.parse().ok()
     }
 
     fn is_subscription_label(&self) -> bool {
         self.subscription_endpoint().is_some()
-            && (self.slot("Redacted [node ").is_some() || self.slot("Redacted [pending ").is_some())
+            && (SubscriptionMask::parse(&self.name).is_some() || self.pending_slot().is_some())
     }
 }
 
@@ -144,31 +168,72 @@ impl<'a> Redactions<'a> {
 
     // Both raw indexes are sorted by source-local name before redaction.
     // Count only equal endpoints, so provider reordering, receiver aliases
-    // and unrelated insertions leave the ranks intact. Publish only the
-    // rank, reserving the same spelling for literal collisions.
-    pub(super) fn subscription_labels<'n>(&self, nodes: impl Iterator<Item = &'n NodeRef>) -> Vec<Option<String>> {
-        self.binding_labels(nodes, &[])
+    // and unrelated insertions leave the ranks intact.
+    fn ranked_labels<'n>(
+        nodes: impl Iterator<Item = &'n NodeRef> + Clone,
+        mask: impl Fn(&'n NodeRef, usize) -> Option<SubscriptionMask>,
+    ) -> Vec<Option<String>> {
+        let mut counts = HashMap::new();
+        for endpoint in nodes.clone().filter_map(NodeRef::subscription_endpoint) {
+            counts.entry(endpoint).or_insert((0usize, 0usize)).1 += 1;
+        }
+        nodes
+            .map(|n| {
+                let (rank, size) = counts.get_mut(&n.subscription_endpoint()?)?;
+                *rank += 1;
+                Some(mask(n, *rank)?.label(*rank, *size))
+            })
+            .collect()
+    }
+
+    // A URL cache can be incomplete. Scope its masks to the size of that
+    // endpoint's row set so a shifted rank cannot inherit another row's
+    // favorite or tombstone. Never publish a digest of the hidden name.
+    pub(super) fn subscription_labels(
+        &self,
+        nodes: &[NodeRef],
+        url_sources: &HashSet<&str>,
+        cached: &CachedNames,
+    ) -> Vec<Option<String>> {
+        Self::ranked_labels(nodes.iter(), |n, _| {
+            let placeholder = n.is_subscription_label();
+            if !placeholder && !self.sensitive(&n.name) {
+                return None;
+            }
+            // Keep literal placeholders in the original namespace, including
+            // a provider name that happens to spell a cache mask. Only a
+            // previously projected cache mask has local evidence of its origin.
+            let projected = matches!(SubscriptionMask::parse(&n.name), Some((_, SubscriptionMask::Cache)))
+                && cached.by_slot.contains_key(n);
+            if url_sources.contains(n.source_sync_id.as_str()) && (!placeholder || projected) {
+                Some(SubscriptionMask::Cache)
+            } else {
+                Some(SubscriptionMask::Node)
+            }
+        })
     }
 
     // A losing credential can still have masked a retained local reference.
-    // Carry the merge's decision by endpoint and rank, without keeping that credential.
+    // Carry only the kind of mask. Recalculate its size from the rows
+    // actually available for binding, just as we do during projection.
     pub(super) fn binding_labels<'n>(
         &self,
-        nodes: impl Iterator<Item = &'n NodeRef>,
+        nodes: impl Iterator<Item = &'n NodeRef> + Clone,
         published: &[NodeRef],
     ) -> Vec<Option<String>> {
-        let masked: HashSet<_> =
-            published.iter().filter_map(|n| Some((n.subscription_endpoint()?, n.slot("Redacted [node ")?))).collect();
-        let mut counts = HashMap::new();
-        nodes
-            .map(|n| {
-                let endpoint = n.subscription_endpoint()?;
-                let ordinal = counts.entry(endpoint).or_insert(0usize);
-                *ordinal += 1;
-                (self.sensitive(&n.name) || n.is_subscription_label() || masked.contains(&(endpoint, *ordinal)))
-                    .then(|| format!("Redacted [node {ordinal}]"))
+        let masked: HashMap<_, _> = published
+            .iter()
+            .filter_map(|n| {
+                let (rank, mask) = SubscriptionMask::parse(&n.name)?;
+                Some(((n.subscription_endpoint()?, rank), mask))
             })
-            .collect()
+            .collect();
+        Self::ranked_labels(nodes, |n, rank| {
+            if let Some(mask) = masked.get(&(n.subscription_endpoint()?, rank)) {
+                return Some(*mask);
+            }
+            (self.sensitive(&n.name) || n.is_subscription_label()).then_some(SubscriptionMask::Node)
+        })
     }
 
     fn manual_labels<'b>(&self, names: Vec<(&'b str, &mut String)>) -> BTreeMap<&'b str, String> {
@@ -241,7 +306,11 @@ impl SyncPayload {
     ) {
         let mut secrets = Redactions(extra.0);
         let mut labels = Vec::new();
+        let mut url_sources = HashSet::new();
         for source in &mut self.sources {
+            if source.origin == "url" {
+                url_sources.insert(source.sync_id.as_str());
+            }
             labels.push(&mut source.name);
             secrets.include_source(source.url.as_deref(), source.body.as_deref());
         }
@@ -251,7 +320,7 @@ impl SyncPayload {
             secrets.include_nodes(manual.credentials.iter());
         }
         let replacements = secrets.manual_labels(manual_names);
-        let slots = secrets.subscription_labels(self.local_nodes.iter());
+        let slots = secrets.subscription_labels(&self.local_nodes, &url_sources, &self.local_cached_names);
         let subscriptions: HashMap<_, _> =
             self.local_nodes.iter().zip(&slots).filter_map(|(n, label)| Some((n, label.as_ref()?))).collect();
         // A partial cache can assign a missing row's rank to a different
@@ -267,11 +336,18 @@ impl SyncPayload {
                 } else if n.name == *slot {
                     continue;
                 }
-                uncertain.insert((endpoint, slot.as_str()));
+                // A bare rank from an older writer or a different cache size
+                // is just as ambiguous as an unknown current cache mask.
+                if let Some((rank, _)) = SubscriptionMask::parse(slot) {
+                    uncertain.insert((endpoint, rank));
+                }
             }
         }
-        let uncertain_slot =
-            |n: &NodeRef| n.subscription_endpoint().is_some_and(|ep| uncertain.contains(&(ep, n.name.as_str())));
+        let uncertain_slot = |n: &NodeRef| {
+            n.subscription_endpoint()
+                .zip(SubscriptionMask::parse(&n.name))
+                .is_some_and(|(endpoint, (rank, _))| uncertain.contains(&(endpoint, rank)))
+        };
         let redact = |n: &mut NodeRef, subscription: Option<&String>| {
             if let Some(name) = n.manual_sync_id.as_deref().and_then(|id| replacements.get(id)).or(subscription) {
                 n.name.zeroize();
@@ -320,7 +396,7 @@ impl SyncPayload {
         let mut reserved = HashSet::new();
         for n in refs {
             if !matches!(names, ReferenceNames::Raw) && n.is_subscription_label() {
-                if let Some(i) = n.slot("Redacted [pending ") {
+                if let Some(i) = n.pending_slot() {
                     reserved.insert(i);
                 } else if uncertain_slot(n) {
                     pending.push(n);
