@@ -152,11 +152,16 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
   // 组件挂载即拉取与轮询，无论独立打开还是嵌在「分流 → 应用连接」页签内都能实时更新
   useEffect(() => {
     if (!visible || !live || paused) return;
-    let stop = false;
-    const tick = () => { if (!stop) void loadConns(); };
+    // Starting another read invalidates the last one, even when it is still pending.
+    let pending = false;
+    const tick = () => {
+      if (pending) return;
+      pending = true;
+      void loadConns().finally(() => { pending = false; });
+    };
     tick();
     const h = window.setInterval(tick, 2000);
-    return () => { stop = true; clearInterval(h); };
+    return () => clearInterval(h);
   }, [visible, live, paused, loadConns]);
 
   const list = useMemo(() => (paused && frozen ? frozen : (conns ?? [])), [paused, frozen, conns]);
@@ -188,7 +193,6 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
       setFrozenSnap({ session: since, list: conns ?? [] });
     } else {
       setFrozenSnap(null);
-      void loadConns();
     }
   };
   const closeOne = async (id: string) => {
@@ -224,7 +228,7 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
                 elevation="inset"
                 className="w-48"
               />
-              <GlassBtn variant="clear" size="sm" elevation="inset" onClick={togglePause} data-testid="conns-pause">
+              <GlassBtn variant="clear" size="sm" elevation="inset" disabled={loading || (!paused && !!connsErr)} onClick={togglePause} data-testid="conns-pause">
                 {paused ? tr('conns.resume') : tr('conns.pause')}
               </GlassBtn>
               {list.length > 0 && (
@@ -248,7 +252,7 @@ export default function Connections({ embedded = false }: { embedded?: boolean }
               ))}
             </div>
           )}
-          {connsErr ? (
+          {!paused && connsErr ? (
             <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--bad)]" data-testid="conns-error">{connsErr}</div>
           ) : loading ? (
             <div className="py-8 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" role="status" data-testid="conns-loading">

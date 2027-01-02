@@ -38,3 +38,28 @@ test('resolveAutoTheme 按 custom 与 sun 模式返回正确明暗外观', () =>
   assert.equal(resolveAutoTheme(nyc, new Date(2026, 5, 21, 12, 0), -4).mode, 'light');
   assert.equal(resolveAutoTheme(nyc, new Date(2026, 5, 21, 23, 0), -4).mode, 'dark');
 });
+
+test('sun schedule uses the local calendar day across DST and leap years, like the shell', () => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    const nyc = { mode: 'sun' as const, darkStart: '19:00', darkEnd: '07:00', lat: 40.71, lon: -74.01, city: '纽约' };
+    // Midnight on April 1 is an hour closer to January 1 after the spring clock change.
+    assert.deepEqual(resolveAutoTheme(nyc, new Date(2026, 3, 1, 6, 41), -4),
+      { mode: 'light', sunrise: '06:41', sunset: '19:19' });
+    assert.deepEqual(resolveAutoTheme(nyc, new Date(2024, 11, 1, 7), -5),
+      { mode: 'light', sunrise: '07:00', sunset: '16:30' });
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test('sun schedule distinguishes polar night from midnight sun', () => {
+  const north = { mode: 'sun' as const, darkStart: '19:00', darkEnd: '07:00', lat: 78, lon: 0, city: null };
+  const winter = new Date(2026, 11, 21, 12);
+  const summer = new Date(2026, 5, 21, 0);
+  assert.equal(resolveAutoTheme(north, winter, 0).mode, 'dark');
+  assert.equal(resolveAutoTheme(north, summer, 0).mode, 'light');
+  assert.equal(resolveAutoTheme({ ...north, lat: -78 }, summer, 0).mode, 'dark');
+});

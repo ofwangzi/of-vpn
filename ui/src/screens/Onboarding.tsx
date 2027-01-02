@@ -71,9 +71,13 @@ export default function Onboarding() {
   const asOwn = own && isUrl;
   const [pv, setPv] = useState<Preview | null>(null);
   const [res, setRes] = useState<Preview | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const [failure, setFailure] = useState<{ reason: unknown } | null>(null);
+  const err = failure ? userMsg(failure.reason, undefined, locale)
+    : step === 1 && pv?.error ? trErrorCode(pv.errorCode, locale) || trBackendText(pv.error, locale) : null;
   const [previewBusy, setPreviewBusy] = useState(false);
   const [importBusy, setImportBusy] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const busy = importBusy || restoring;
   const [nonce, setNonce] = useState(0);
   const [showBackup, setShowBackup] = useState(false);
   const recognized = useRef('');
@@ -83,16 +87,21 @@ export default function Onboarding() {
   useEffect(() => {
     if (step !== 1) return;
     const key = `${text}|${asOwn}`;
-    if (!text) { recognized.current = ''; setPv(null); setErr(null); setPreviewBusy(false); return; }
-    if (recognized.current === key) { setPreviewBusy(false); return; }
+    if (!text) { recognized.current = ''; setPv(null); setFailure(null); setPreviewBusy(false); return; }
+    if (recognized.current === key) {
+      // Returning to a cached preview must also restore its own error state.
+      setFailure(null);
+      setPreviewBusy(false);
+      return;
+    }
     const seq = ++previewSeqRef.current;
     let dead = false;
     setPreviewBusy(true);
     const h = setTimeout(() => {
       previewImport(text, asOwn)
         .then(
-          p => { if (!dead && previewSeqRef.current === seq) { recognized.current = key; setPv(p); setErr(p.error ?? null); } },
-          e => { if (!dead && previewSeqRef.current === seq) setErr(userMsg(e)); },
+          p => { if (!dead && previewSeqRef.current === seq) { recognized.current = key; setPv(p); setFailure(null); } },
+          e => { if (!dead && previewSeqRef.current === seq) setFailure({ reason: e }); },
         )
         .finally(() => { if (!dead && previewSeqRef.current === seq) setPreviewBusy(false); });
     }, 350);
@@ -105,12 +114,12 @@ export default function Onboarding() {
     if (!text || inFlightImportKeyRef.current === importKey) return;
     inFlightImportKeyRef.current = importKey;
     let dead = false;
-    setErr(null);
+    setFailure(null);
     setImportBusy(true);
     importSource(text, asOwn)
       .then(
         r => { if (!dead) setRes(r); },
-        e => { if (!dead) setErr(userMsg(e)); },
+        e => { if (!dead) setFailure({ reason: e }); },
       )
       .finally(() => {
         if (inFlightImportKeyRef.current === importKey) inFlightImportKeyRef.current = null;
@@ -121,7 +130,7 @@ export default function Onboarding() {
   }, [step, nonce]);
 
   const masked = (() => { try { const u = new URL(text); return `${u.protocol}//${u.host}/••••••••`; } catch { return text ? tr('onboard.pastedContent') : ''; } })();
-  const nextDisabled = (step === 1 && (!text || previewBusy || !!err || !pv || pv.ok === 0)) || (step === 3 && (importBusy || !res));
+  const nextDisabled = restoring || (step === 1 && (!text || previewBusy || !!err || !pv || pv.ok === 0)) || (step === 3 && (importBusy || !res));
 
   return (
     <WinFrame>
@@ -148,20 +157,23 @@ export default function Onboarding() {
             />
           </div>
         </div>
-        <Stepper initialStep={step} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
+        <Stepper initialStep={step} resetKey={`${text}|${asOwn}`} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
           theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rModal} frame
-          pillButtons={apple} showButtonArrows={false}
+          pillButtons={apple} backButtonProps={{ disabled: busy }}
           accentColor={t.accent} width={480} className="stepper-v7" backButtonText={tr('onboard.prev')} nextButtonText={tr('onboard.next')} completeButtonText={tr('onboard.finish')}
           nextButtonProps={{ disabled: nextDisabled, style: nextDisabled ? { opacity: 0.4, pointerEvents: 'none' } : undefined }}>
           <Step title={tr('onboard.step1Tab')}>
             <div className="flex flex-col gap-[var(--sp-2)] pb-1">
               <h2 className="page-title">{tr('onboard.step1Title')}</h2>
               <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('onboard.step1Desc')}</div>
-              <textarea aria-label={tr('subs.inputAria')} value={input} onChange={e => { setInput(e.target.value); setRes(null); }} spellCheck={false} rows={2} placeholder={tr('subs.inputPlaceholder')}
+              <textarea aria-label={tr('subs.inputAria')} value={input} onChange={e => {
+                setInput(e.target.value);
+                if (trimImportInput(e.target.value) !== text) setRes(null);
+              }} spellCheck={false} rows={2} placeholder={tr('subs.inputPlaceholder')}
                 className="fld mono scroll-thin min-h-9 resize-none bg-[var(--surface)] px-[var(--sp-3)] py-[var(--sp-2)] text-[length:var(--fs-body)] text-[var(--text)] outline-none" />
               {isUrl && <Check label={tr('onboard.ownCheck')} checked={own} onChange={v => { setOwn(v); setRes(null); }} />}
               {previewBusy ? <div className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.detecting')}</div>
-                : err ? <div role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">{(pv?.error === err && trErrorCode(pv.errorCode, locale)) || trBackendText(err, locale)}</div>
+                : err ? <div role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">{err}</div>
                 : pv ? (
                   <div className="flex items-baseline justify-between gap-[var(--sp-2)] text-[length:var(--fs-caption)]" data-testid="onboard-preview">
                     <span className="text-[var(--muted)]">{tr('subs.detectedAs')} <span className="font-medium text-[var(--text)]">{trPreviewFormat(pv.format, locale)}</span></span>
@@ -203,8 +215,8 @@ export default function Onboarding() {
                   {res.insecure > 0 && tr('onboard.step3Insecure', { count: res.insecure })}
                 </div>}
                 {err && <div role="alert" className="mt-1 text-[length:var(--fs-caption)] text-[var(--bad)]">{err}</div>}
-                {err && !importBusy && !res && <button type="button" className="btn btn-sm mt-2 self-start"
-                  onClick={() => { setErr(null); setRes(null); setNonce(n => n + 1); }}>{tr('onboard.retryImport')}</button>}
+                {err && !importBusy && !res && <button type="button" disabled={restoring} className="btn btn-sm mt-2 self-start"
+                  onClick={() => { setFailure(null); setRes(null); setNonce(n => n + 1); }}>{tr('onboard.retryImport')}</button>}
               </div>
 
               {/* 零阻塞实时外观选择：默认 Apple 风格，点击即刻看到整个窗口切换 */}
@@ -225,10 +237,10 @@ export default function Onboarding() {
         </Stepper>
         <div className="flex w-[480px] max-w-full flex-col items-center gap-[var(--sp-1)]">
           {showBackup
-            ? <BackupPanel importOnly onDone={() => { setPage('home'); setView('main'); }} />
-            : <button type="button" onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">{tr('onboard.hasBackup')}</button>}
+            ? <BackupPanel importOnly disabled={importBusy} onRestoringChange={setRestoring} onDone={() => { setPage('home'); setView('main'); }} />
+            : <button type="button" disabled={importBusy} onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">{tr('onboard.hasBackup')}</button>}
           <button type="button" onClick={() => { skip(); setPage('home'); setView('main'); }}
-            className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
+            disabled={busy} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
             {tr('onboard.skipBtn')}
           </button>
         </div>

@@ -187,6 +187,17 @@ async function run() {
   check(advScroll.scrollWidth <= advScroll.clientWidth, 'advanced settings and logs fit at 360px without horizontal scrolling');
   const logsBody = byId('logs-body');
   check(logsBody?.getAttribute('role') === 'region' && logsBody?.getAttribute('aria-live') === 'polite', 'logs region exposes polite live updates');
+  const logTab = (label: string) => [...doc.querySelectorAll<HTMLElement>('[role="radio"]')].find(b => b.textContent?.trim() === label)!;
+  await until(() => logsBody.scrollTop > 100 && app().appLogs, 'service log tail');
+  logsBody.scrollTop = 50;
+  await new Promise<void>(resolve => logsBody.addEventListener('scroll', () => resolve(), { once: true }));
+  logTab('App Logs').click();
+  await until(() => byId('logs-body').textContent?.includes('ofvpn_client::ctl'), 'app log tab');
+  await new Promise(requestAnimationFrame);
+  logTab('Service Logs').click();
+  await until(() => byId('logs-body').textContent?.includes('ofvpn_service::core'), 'service log tab');
+  await new Promise(requestAnimationFrame);
+  check(byId('logs-body').scrollTop === 50, 'switching log sources preserves the paused service log position');
 
   // Exercise the longest supported optimized list and an unavailable base.
   const nodes = app().nodes;

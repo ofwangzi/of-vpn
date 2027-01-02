@@ -62,10 +62,12 @@ export function computeSunTimes(
   lat: number,
   lon: number,
   tzHours = -date.getTimezoneOffset() / 60,
-): { sunriseMin: number; sunsetMin: number } {
-  const startOfYear = new Date(date.getFullYear(), 0, 1);
-  const doy = Math.floor((new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime() - startOfYear.getTime()) / 86400000) + 1;
-  const gamma = (2 * Math.PI / 365) * (doy - 1);
+): { sunriseMin: number; sunsetMin: number; allDay?: Mode } {
+  // Compare calendar dates, independent of any DST changes since January 1.
+  const year = date.getFullYear();
+  const start = Date.UTC(year, 0, 1);
+  const today = Date.UTC(year, date.getMonth(), date.getDate());
+  const gamma = 2 * Math.PI * (today - start) / (Date.UTC(year + 1, 0, 1) - start);
   const eqtime = 229.18 * (
     0.000075
     + 0.001868 * Math.cos(gamma)
@@ -88,6 +90,9 @@ export function computeSunTimes(
   const mod1440 = (x: number) => ((Math.round(x) % 1440) + 1440) % 1440;
   const sunriseMin = mod1440(720 - 4 * (lon + haDeg) - eqtime + tzHours * 60);
   const sunsetMin = mod1440(720 - 4 * (lon - haDeg) - eqtime + tzHours * 60);
+  // Like the shell, distinguish polar night from continuous daylight even
+  // when rounding both transitions to the same minute.
+  if (sunriseMin === sunsetMin) return { sunriseMin, sunsetMin, allDay: haDeg < 90 ? 'dark' : 'light' };
   return { sunriseMin, sunsetMin };
 }
 
@@ -99,10 +104,11 @@ export function resolveAutoTheme(
   const s = schedule ?? DEFAULT_THEME_SCHEDULE;
   const lat = typeof s.lat === 'number' && Number.isFinite(s.lat) ? s.lat : 31.23;
   const lon = typeof s.lon === 'number' && Number.isFinite(s.lon) ? s.lon : tzHours * 15;
-  const { sunriseMin, sunsetMin } = computeSunTimes(now, lat, lon, tzHours);
+  const { sunriseMin, sunsetMin, allDay } = computeSunTimes(now, lat, lon, tzHours);
   const nowMin = now.getHours() * 60 + now.getMinutes();
 
   if (s.mode === 'sun') {
+    if (allDay) return { mode: allDay, sunrise: '—', sunset: '—' };
     const dark = isInDarkRange(nowMin, sunsetMin, sunriseMin);
     return { mode: dark ? 'dark' : 'light', sunrise: fmtMinutes(sunriseMin), sunset: fmtMinutes(sunsetMin) };
   }

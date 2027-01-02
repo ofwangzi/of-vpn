@@ -1,4 +1,4 @@
-import { tr, trBackendText, trErrorCode } from './i18n';
+import { tr, trBackendText, trErrorCode, type Locale } from './i18n/index.ts';
 
 export const downCopy = () => tr('conn.downCopy');
 /** Sentinel for the automatic-selection row. Never sent as a line id. */
@@ -14,23 +14,25 @@ function parsedErrorOf(e: unknown): { code?: string; msg?: string } | null {
   return code || msg ? { code, msg } : null;
 }
 
-function formatParsed(p: { code?: string; msg?: string }): string | null {
-  // Keep the format-specific size limit instead of the generic English BACKUP_INVALID message.
-  if (p.code === 'BACKUP_INVALID' && (p.msg === '备份文件超过 8 MB' || p.msg === '加密备份文件超过 12 MB')) {
-    return trBackendText(p.msg);
+function formatParsed(p: { code?: string; msg?: string }, locale?: Locale): string | null {
+  // These codes also cover export validation and restore rollback. Preserve
+  // recognized recovery guidance while keeping the code fallback for unknown errors.
+  if ((p.code === 'BACKUP_INVALID' || p.code === 'BACKUP_WRITE') && p.msg) {
+    const localized = trBackendText(p.msg, locale);
+    if (localized !== p.msg) return localized;
   }
   if (p.code) {
-    const byCode = trErrorCode(p.code);
+    const byCode = trErrorCode(p.code, locale);
     if (byCode) return byCode;
   }
-  return p.msg ? trBackendText(p.msg) : null;
+  return p.msg ? trBackendText(p.msg, locale) : null;
 }
 
 /** Toast / inline error text. The fallback always says what to do next in the active locale. */
-export function userMsg(e: unknown, fallback = tr('err.default')): string {
+export function userMsg(e: unknown, fallback?: string, locale?: Locale): string {
   const direct = parsedErrorOf(e);
   if (direct) {
-    const out = formatParsed(direct);
+    const out = formatParsed(direct, locale);
     if (out) return out;
   }
   if (typeof e === 'string') {
@@ -39,13 +41,13 @@ export function userMsg(e: unknown, fallback = tr('err.default')): string {
       try {
         const parsed = parsedErrorOf(JSON.parse(m) as unknown);
         if (parsed) {
-          const out = formatParsed(parsed);
+          const out = formatParsed(parsed, locale);
           if (out) return out;
         }
       } catch { /* not json */ }
     }
     // Tauri may surface `Display`, which is the Chinese sentence. Never pass a technical string through.
-    if (m && !TECH.test(m)) return trBackendText(m);
+    if (m && !TECH.test(m)) return trBackendText(m, locale);
   }
-  return fallback;
+  return fallback ?? tr('err.default', undefined, locale);
 }

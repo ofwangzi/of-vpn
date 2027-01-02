@@ -1,6 +1,6 @@
 // Loaded by importTray.test.ts inside the mock Vite server.
 import type { act } from 'react';
-import type { Api, Preview } from '../src/backend/types';
+import type { Api, Preview, ToastMsg } from '../src/backend/types';
 import type { useApp } from '../src/store';
 
 const checks: [string, boolean][] = [];
@@ -14,6 +14,10 @@ const app = () => Reflect.get(win(), '__app') as ReturnType<typeof useApp>;
 const backend = () => Reflect.get(win(), '__testBackend') as {
   api: Api;
   act: typeof act;
+  finishStartup(): void;
+  visibility(visible: boolean): void;
+  notify(message: ToastMsg): void;
+  status(value: import('../src/screens/hotkeysModel').HotkeyStatus[]): void;
   requestProxyOnly(): void;
 };
 
@@ -127,7 +131,7 @@ async function loadFrame(src: string, width: number, height: number) {
   }, { once: true });
   frame.src = src;
   await loaded.promise;
-  await until(() => app()?.ready && app()?.nodes.length && backend()?.api, 'mock app ready');
+  await until(() => app()?.ready && backend()?.api, 'mock app ready');
   const style = doc().createElement('style');
   style.textContent = '[data-win-frame]{position:fixed!important;inset:0;width:100vw!important;height:100vh!important;max-height:none!important;border:0!important}';
   doc().head.append(style);
@@ -601,14 +605,776 @@ async function popover() {
   check(app().selectedId === null && !selected(1), 'tray popover quick switch toggles between line and Auto');
 }
 
+async function onboarding() {
+  const { api } = backend();
+  const button = (label: string) => [...doc().querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  const step = (index: number) => doc().querySelectorAll<HTMLButtonElement>('button[data-status]')[index - 1];
+  const input = () => el<HTMLTextAreaElement>('textarea')!;
+  const pending = Promise.withResolvers<Preview>();
+  let imports = 0;
+  api.importSource = () => { imports++; return pending.promise; };
+  const url = 'https://example.invalid/subscription';
+  const valid = await api.previewImport(url, false);
+  setInputValue(input(), url);
+  await until(() => byId('onboard-preview') && !button('Next')?.disabled, 'valid preview');
+  await render(() => button(app().tr('onboard.hasBackup'))!.click());
+  const restore = () => byId<HTMLButtonElement>('backup-import')!;
+  const file = () => byId<HTMLInputElement>('backup-file')!;
+  const skip = () => button(app().tr('onboard.skipBtn'))!;
+  const pendingFile = Promise.withResolvers<string>();
+  const backup = makeFile('backup.json', '{}');
+  let reads = 0;
+  backup.text = () => { reads++; return pendingFile.promise; };
+  await render(() => pickFile(file(), backup));
+  await render(() => button('Next')!.click());
+  await render(() => button('Next')!.click());
+  await until(() => imports === 1, 'pending import');
+  check(step(1).disabled && step(2).disabled && restore().disabled && file().disabled && skip().disabled,
+    'expanded backup panel and navigation stay disabled during a pending import');
+  await render(() => pickFile(file(), backup));
+  await render(async () => { pendingFile.resolve('{}'); });
+  check(reads === 1 && !app().ask, 'neither a late file read nor a new file selection can start a restore during import');
+  // A quick return to the same step must not discard the in-flight result.
+  await render(() => button('Back')!.click());
+  if (button('Next')) await render(() => button('Next')!.click());
+  await render(async () => { pending.resolve(valid); await pending.promise; });
+  check(imports === 1 && button('Get Started')?.disabled === false, 'successful import still completes exactly once');
+
+  await render(() => step(1).click());
+  await render(() => setInputValue(input(), ' ' + url + ' '));
+  await render(() => step(3).click());
+  check(imports === 1 && button('Get Started')?.disabled === false, 'whitespace-only edits preserve the successful import');
+
+  await render(() => step(1).click());
+  await render(() => setInputValue(input(), ''));
+  check(button('Next')?.disabled && step(2).disabled && step(3).disabled, 'clearing the input blocks all forward paths');
+  await render(() => step(3).click());
+  check(step(1).getAttribute('aria-current') === 'step', 'cannot enter Finish without a preview');
+
+  await render(() => step(1).click());
+  await render(() => setInputValue(input(), url));
+  await until(() => byId('onboard-preview'), 'restored valid preview');
+  api.previewImport = async value => {
+    if (value !== url) throw new Error('preview failed');
+    return valid;
+  };
+  await render(() => setInputValue(input(), url + '/other'));
+  await until(() => el('[role="alert"]'), 'preview failure');
+  const denied = { code: 'SUB_TEMP_DENIED', msg: '订阅服务器暂时拒绝访问，请稍后再试' };
+  await render(() => setInputValue(input(), url));
+  await until(() => !doc().body.textContent?.includes(app().tr('subs.detecting')), 'preview settled');
+  check(byId('onboard-preview') && !button('Next')?.disabled, 'restoring valid input clears the failed preview');
+
+  api.previewImport = async () => { throw denied; };
+  await render(() => setInputValue(input(), url + '/denied'));
+  const alert = () => el('[role="alert"]')?.textContent;
+  await until(() => alert()?.includes('temporarily denied'), 'English preview error');
+  await render(async () => { await app().setLanguage('zh-CN'); });
+  check(alert() === denied.msg, 'a failed preview follows the onboarding language switch');
+  await render(async () => { await app().setLanguage('en'); });
+  await render(() => setInputValue(input(), url));
+  await until(() => byId('onboard-preview'), 'cached valid preview after switching language');
+  const secondImport = Promise.withResolvers<Preview>();
+  const restoring = Promise.withResolvers<never>();
+  let restores = 0;
+  api.importSource = () => secondImport.promise;
+  api.importBackup = () => { restores++; return restoring.promise; };
+  await render(() => button('Next')!.click());
+  await render(async () => { pickFile(file(), backup); });
+  await until(() => byId('confirm-ok'), 'restore confirmation');
+  await render(() => button('Next')!.click());
+  await render(async () => { byId('confirm-ok')!.click(); });
+  check(restores === 0 && restore().disabled && skip().disabled, 'a late confirmation cannot restore over an import');
+  await render(async () => { secondImport.reject(denied); });
+  await until(() => alert()?.includes('temporarily denied'), 'English import error');
+  check(!restore().disabled && !file().disabled && !skip().disabled && !step(1).disabled && !step(2).disabled,
+    'failed import restores backup and navigation controls');
+  await render(async () => { await app().setLanguage('zh-CN'); });
+  const retry = () => button(app().tr('onboard.retryImport'))!;
+  check(alert() === denied.msg && retry(), 'a failed import and Retry use the same language');
+  await render(async () => { pickFile(file(), backup); });
+  await render(async () => { byId('confirm-ok')!.click(); });
+  check(restores === 1 && retry().disabled && skip().disabled && step(1).disabled,
+    'a confirmed restore prevents overlapping imports and navigation');
+  await render(async () => { restoring.reject(new Error('restore unavailable')); });
+  check(!restore().disabled && !skip().disabled && !retry().disabled, 'failed restore releases onboarding controls');
+}
+
+async function notifications() {
+  const { visibility } = backend();
+  await render(() => visibility(false));
+  await render(() => app().toast({ title: 'Saved', tone: 'ok' }));
+  const timer = el('.glass-toast')!.getAnimations({ subtree: true })
+    .find(animation => animation.effect?.getTiming().duration === 4000)!;
+  check(timer.playState === 'paused', 'a success toast received while hidden waits until the window opens');
+  await render(() => visibility(true));
+  check(timer.playState === 'running', 'showing the window starts the visible countdown');
+  await render(() => visibility(false));
+  check(timer.playState === 'paused', 'hiding without a document visibility change pauses the countdown');
+  const documentHidden = (hidden: boolean) => {
+    Object.defineProperty(doc(), 'hidden', { configurable: true, value: hidden });
+    doc().dispatchEvent(new (win().Event)('visibilitychange'));
+  };
+  await render(() => documentHidden(true));
+  await render(() => documentHidden(false));
+  check(!app().visible && timer.playState === 'paused', 'document visibility cannot reopen a window hidden to the tray');
+  await render(() => documentHidden(true));
+  await render(() => visibility(true));
+  check(!app().visible && timer.playState === 'paused', 'the shell cannot resume background work while the document is hidden');
+  await render(() => documentHidden(false));
+  check(app().visible && timer.playState === 'running', 'both visibility signals must recover to resume the toast');
+
+  const warning = { title: 'AI 已断开', description: '东京线路掉线。线路恢复前，AI 服务不会切换线路，也不会直连。', tone: 'bad' } as const;
+  await render(() => backend().notify(warning));
+  const alert = el('.glass-toast [role="alert"]')!;
+  check(alert.textContent?.includes('AI Disconnected') && alert.textContent.includes('东京 is down'), 'backend warning starts in English');
+  await render(async () => { await app().setLanguage('zh-CN'); });
+  check(alert.isConnected && alert.textContent?.includes(warning.title) && alert.textContent.includes(warning.description), 'persistent warning switches to the original Chinese');
+  check(alert.querySelector('button')?.getAttribute('aria-label') === app().tr('common.close'), 'notification dismissal follows the selected language');
+
+  const saveSettings = backend().api.setSettings;
+  backend().api.setSettings = async () => { throw { code: 'CANNOT_CHANGE', msg: '设置无法按请求修改' }; };
+  await render(async () => { await app().setSettings({}); });
+  const commandError = () => [...doc().querySelectorAll<HTMLElement>('.glass-toast [role="alert"]')].at(-1)?.textContent ?? '';
+  check(commandError().includes('设置无法按请求修改'), 'a command error starts in the selected language');
+  backend().api.setSettings = saveSettings;
+  await render(async () => { await app().setLanguage('en'); });
+  check(commandError().includes('This setting cannot be changed as requested.'), 'a persistent command error follows a language switch');
+
+  const verifyCommandError = async (name: string, invoke: () => Promise<boolean>, generic = false) => {
+    backend().api.setSettings = async () => {
+      if (generic) throw new Error('command unavailable');
+      throw { code: 'CANNOT_CHANGE', msg: '设置无法按请求修改' };
+    };
+    await render(async () => { await invoke(); });
+    backend().api.setSettings = saveSettings;
+    const id = app().toasts.at(-1)!.id;
+    const message = [...doc().querySelectorAll<HTMLElement>('.glass-toast [role="alert"]')].at(-1)!;
+    const english = generic ? 'Failed to save rules' : 'This setting cannot be changed as requested.';
+    const chinese = generic ? '规则保存失败' : '设置无法按请求修改';
+    check(message.textContent?.includes(english), name + ' starts in English');
+    await render(async () => { await app().setLanguage('zh-CN'); });
+    check(message.isConnected && message.textContent?.includes(chinese) && app().toasts.at(-1)?.id === id,
+      name + ' retranslates to Chinese without replacing the toast');
+    await render(async () => { await app().setLanguage('en'); });
+    check(message.isConnected && message.textContent?.includes(english) && app().toasts.at(-1)?.id === id,
+      name + ' retranslates back to English without replacing the toast');
+    message.querySelector('button')!.click();
+    await until(() => !message.isConnected, name + ' dismissal');
+    check(!app().toasts.some(t => t.id === id), name + ' dismisses the original toast');
+  };
+  await verifyCommandError('routing', () => app().saveRouting(app().routing));
+  await verifyCommandError('traffic', () => app().saveTraffic(app().traffic));
+  await verifyCommandError('DNS', () => app().saveDns(app().dns));
+  await verifyCommandError('generic routing failure', () => app().saveRouting(app().routing), true);
+}
+
+async function transparency() {
+  const setting = 'ofvpn.reducedTransparency';
+  localStorage.setItem(setting, '0');
+  await loadFrame('/?view=tray&freeze=1&lang=en', 360, 560);
+  check(!app().reducedTransparency, 'tray reads the saved setting on startup');
+  const change = async (value: string) => {
+    const changed = Promise.withResolvers<void>();
+    win().addEventListener('storage', () => changed.resolve(), { once: true });
+    // The parent and tray share storage, like the two desktop webviews.
+    await render(async () => { localStorage.setItem(setting, value); await changed.promise; });
+  };
+  await change('1');
+  check(app().reducedTransparency && doc().documentElement.dataset.reducedTransparency === 'true', 'tray applies Reduce Transparency without restarting');
+  await change('0');
+  check(!app().reducedTransparency, 'tray also follows turning the setting off');
+}
+
+async function connections() {
+  const { api } = backend();
+  const rows = await api.getConnections();
+  const initial = Promise.withResolvers<void>();
+  api.getConnections = async () => { await initial.promise; return rows; };
+  app().setPage('network');
+  await until(() => byId('conns-loading'), 'first connection read');
+  const pause = () => byId('conns-pause')!.click();
+  check(byId<HTMLButtonElement>('conns-pause')!.disabled, 'a pending first read cannot be frozen as an empty snapshot');
+  await render(async () => { initial.resolve(); await initial.promise; });
+  await until(() => byId('close-all-conns'), 'live connection list');
+  await render(() => pause());
+
+  let reads = 0;
+  const slow = Promise.withResolvers<void>();
+  const subsequent = Promise.withResolvers<void>();
+  api.getConnections = async () => {
+    await (++reads === 1 ? slow.promise : subsequent.promise);
+    return rows.slice(0, 1);
+  };
+  await render(() => pause());
+  check(reads === 1, 'resuming starts just one immediate read');
+  await new Promise(resolve => setTimeout(resolve, 2200));
+  check(reads === 1, 'the two-second poll does not supersede a slow connection read');
+  await render(async () => { slow.resolve(); await slow.promise; });
+  check(app().conns?.length === 1, 'the delayed list reaches the screen');
+  await render(async () => { subsequent.resolve(); await subsequent.promise; });
+
+  const failed = Promise.withResolvers<void>();
+  api.getConnections = async () => { await failed.promise; throw new Error('unavailable'); };
+  await render(() => pause());
+  await render(() => pause());
+  await render(() => pause());
+  await render(async () => { failed.resolve(); await failed.promise; });
+  check(!byId('conns-error') && byId('close-all-conns'), 'a late polling error cannot hide the frozen list');
+  await render(async () => { pause(); });
+  check(byId('conns-error'), 'resuming still reports a live read failure');
+  await render(() => pause());
+  check(byId('conns-error') && byId('conns-pause')?.textContent === app().tr('conns.pause'), 'a failed read cannot be frozen as an empty snapshot');
+}
+
+async function hotkeys() {
+  const { api } = backend();
+  const original = api.getHotkeyStatus;
+  const initial = await original(false);
+  const pending = Promise.withResolvers<void>();
+  let requested = false;
+  api.getHotkeyStatus = async () => { requested = true; await pending.promise; return initial; };
+  app().openSettings('general');
+  const alert = () => el('[data-testid="hotkeys-panel"] [role="alert"]')?.textContent;
+  const retry = () => el<HTMLButtonElement>('.hotkey-retry')?.click();
+  await until(() => requested, 'hotkey status request');
+  const update = () => api.setSettings({ hotkeys: { toggleWindow: 'Ctrl+Alt+X' } });
+  await render(update);
+  check(alert()?.includes('used by another app'), 'a new conflict is reported immediately');
+  await render(async () => { pending.resolve(); await pending.promise; });
+  check(alert()?.includes('used by another app'), 'late initial status cannot remove a newer conflict');
+
+  await render(update);
+  api.getHotkeyStatus = async () => { throw new Error('status unavailable'); };
+  await render(async () => { retry(); });
+  check(alert()?.includes(app().tr('hotkeys.statusFailed')), 'failed retries explain why the status could not be read');
+  api.getHotkeyStatus = async () => (await original(true)).map(s => ({ ...s, registered: !!s.shortcut, error: null }));
+  await render(async () => { retry(); });
+  check(!alert(), 'a successful retry clears the status error');
+
+  const afterClear = Promise.withResolvers<void>();
+  requested = false;
+  api.getHotkeyStatus = async () => { requested = true; await afterClear.promise; return initial; };
+  byId('hotkey-clear-toggleWindow')!.click();
+  await until(() => requested, 'status after clearing shortcut');
+  await render(update);
+  await render(async () => { afterClear.resolve(); await afterClear.promise; });
+  check(alert()?.includes('used by another app'), 'late post-save status cannot remove a newer conflict');
+
+  const cancel = Promise.withResolvers<void>();
+  const record = api.setHotkeyRecording;
+  requested = false;
+  api.setHotkeyRecording = async active => {
+    const snapshot = await record(active);
+    if (!active) { requested = true; await cancel.promise; }
+    return snapshot;
+  };
+  await render(() => api.setSettings({ hotkeys: { toggleWindow: null } }));
+  const recorder = byId('hotkey-toggleWindow')!;
+  await render(async () => { recorder.click(); });
+  key(recorder, 'Escape');
+  await until(() => requested, 'recording cancelled');
+  await render(update);
+  await render(async () => { cancel.resolve(); await cancel.promise; });
+  check(alert()?.includes('used by another app'), 'late cancellation cannot remove a newer conflict');
+
+  api.getHotkeyStatus = original;
+  const windowShortcut = 'Ctrl+Alt+W';
+  const configure = () => api.setSettings({ hotkeys: { toggleWindow: windowShortcut } });
+  const windowStatus = (registered: boolean, shortcut = windowShortcut) =>
+    backend().status([{ action: 'toggleWindow', shortcut, registered, error: null }]);
+  const warning = () => alert()?.includes(app().tr('hotkeys.statusFailed'));
+  const canRetry = () => el<HTMLButtonElement>('.hotkey-retry')?.disabled === false;
+  const leaveGeneral = async () => {
+    await render(async () => { app().openSettings('network'); });
+    await until(() => !byId('hotkeys-panel'), 'hotkeys panel unmounted');
+  };
+  const returnToGeneral = async () => {
+    await render(async () => { app().openSettings('general'); });
+    await until(() => byId('hotkeys-panel'), 'hotkeys panel remounted');
+  };
+  const cancelRecording = async () => {
+    await render(async () => { recorder.click(); });
+    await render(async () => { key(recorder, 'Escape'); });
+  };
+
+  // Leave a matching, registered snapshot in the panel before recording.
+  // No suspension push is needed to reproduce stale recovery on a settings update.
+  await render(configure);
+  api.setHotkeyRecording = async active => {
+    if (!active) throw new Error('recording stop unavailable');
+    return record(true);
+  };
+  await cancelRecording();
+  check(warning() && canRetry(), 'cancellation failure exposes recovery controls');
+  await render(() => api.setSettings({ language: 'en' }));
+  check(warning() && canRetry(), 'unrelated settings cannot reuse pre-recording registration evidence');
+  await render(() => windowStatus(false));
+  check(warning() && canRetry(), 'a matching suspended status after cancellation keeps the warning');
+  await render(() => windowStatus(true, 'Ctrl+Alt+Y'));
+  check(warning() && canRetry(), 'registration of another binding cannot clear the current warning');
+
+  const calls: string[] = [];
+  api.getHotkeyStatus = async force => {
+    calls.push(force ? 'retry' : 'read');
+    return original(force);
+  };
+  await render(async () => { retry(); });
+  check(!calls.length && warning() && canRetry(), 'a rejected stop preserves Retry without querying a suspended registry');
+
+  const resume = Promise.withResolvers<void>();
+  api.setHotkeyRecording = async active => {
+    calls.push(active ? 'start' : 'stop');
+    await resume.promise;
+    return record(active);
+  };
+  const read = Promise.withResolvers<void>();
+  api.getHotkeyStatus = async force => {
+    calls.push(force ? 'retry' : 'read');
+    await read.promise;
+    return original(force);
+  };
+  await render(async () => { retry(); });
+  check(calls.join() === 'stop' && warning() && !canRetry(), 'Retry waits for recording to end before checking registration');
+  await render(async () => { resume.resolve(); });
+  await render(() => windowStatus(true));
+  check(calls.join() === 'stop,retry' && warning(), 'a stop and its status push cannot clear the warning before Retry finishes');
+  await render(async () => { read.resolve(); });
+  check(!alert() && (await original(false)).some(s => s.shortcut === windowShortcut && s.registered),
+    'Retry actually resumes the suspended registry and confirms registration');
+
+  const rejectStop = Promise.withResolvers<void>();
+  api.setHotkeyRecording = async active => {
+    if (active) return record(true);
+    await rejectStop.promise;
+    throw new Error('late recording failure');
+  };
+  await cancelRecording();
+  await render(() => windowStatus(false));
+  await render(async () => { rejectStop.resolve(); });
+  check(warning() && canRetry(), 'an inconclusive push before rejection cannot hide a failed cancellation');
+
+  api.setHotkeyRecording = record;
+  api.getHotkeyStatus = async () => {
+    windowStatus(true);
+    throw new Error('registration check unavailable');
+  };
+  await render(async () => { retry(); });
+  check(warning() && canRetry(), 'a rejected registration check leaves recovery available');
+  api.getHotkeyStatus = async () => (await original(false)).map(s => ({ ...s, registered: false, error: null }));
+  await render(async () => { retry(); });
+  check(warning() && canRetry(), 'continued suspension after Retry keeps the warning');
+  await render(() => windowStatus(true));
+  check(!alert(), 'a fresh registration event confirms recovery');
+
+  const late = Promise.withResolvers<void>();
+  api.setHotkeyRecording = async active => {
+    const snapshot = await record(active);
+    if (!active) { await late.promise; throw new Error('late cancellation failure'); }
+    return snapshot;
+  };
+  await cancelRecording();
+  await render(() => windowStatus(true));
+  await render(async () => { late.resolve(); });
+  check(!alert(), 'a late cancellation rejection cannot recreate a resolved warning');
+
+  // Hold the save follow-up read so the intermediate stop response is observable.
+  const stopSave = Promise.withResolvers<void>();
+  const readSave = Promise.withResolvers<void>();
+  let stopping = false;
+  let reading = false;
+  api.setHotkeyRecording = async active => {
+    const snapshot = await record(active);
+    if (!active) { stopping = true; await stopSave.promise; }
+    return snapshot;
+  };
+  api.getHotkeyStatus = async () => { reading = true; await readSave.promise; return original(false); };
+  await render(async () => { recorder.click(); });
+  await render(async () => { key(recorder, 'Backspace'); });
+  await until(() => stopping, 'pending recording stop during save');
+  await render(update);
+  await render(async () => { stopSave.resolve(); });
+  await until(() => reading, 'post-save registration read');
+  check(alert()?.includes('used by another app'), 'a delayed recording stop cannot overwrite a newer conflict');
+  await render(update);
+  await render(async () => { readSave.reject(new Error('late read failure')); });
+  check(alert()?.includes('used by another app'), 'a stale post-save failure cannot obscure a newer conflict');
+
+  api.setHotkeyRecording = record;
+  api.getHotkeyStatus = original;
+  const save = api.setSettings;
+  api.setSettings = async () => { throw new Error('save failed'); };
+  await render(async () => { byId('hotkey-clear-toggleWindow')!.click(); });
+  api.setSettings = save;
+  await render(update);
+  check(alert()?.includes(app().tr('hotkeys.saveFailed')), 'registration updates do not conceal a failed save');
+  await render(async () => { recorder.click(); });
+  await render(() => key(recorder, 'a'));
+  await render(() => windowStatus(true, 'Ctrl+Alt+X'));
+  check(alert()?.includes(app().tr('hotkeys.invalid')), 'registration updates do not conceal a validation error');
+  await render(async () => { key(recorder, 'Escape'); });
+  check(alert()?.includes('used by another app') && canRetry(), 'a later conflict remains actionable');
+
+  await render(configure);
+  api.setSettings = async () => { throw new Error('save unavailable'); };
+  api.setHotkeyRecording = async active => {
+    if (!active) throw new Error('recording stop unavailable');
+    return record(true);
+  };
+  await render(async () => { recorder.click(); });
+  await render(async () => { key(recorder, 'Backspace'); });
+  check(alert()?.includes(app().tr('hotkeys.saveFailed')) && warning() && canRetry(),
+    'simultaneous save and stop failures keep both messages and recovery available');
+  api.setSettings = save;
+  api.setHotkeyRecording = record;
+  await render(async () => { retry(); });
+  check(alert()?.includes(app().tr('hotkeys.saveFailed')) && !warning() && !canRetry(),
+    'successful registration recovery leaves an independent save error intact');
+
+  await render(() => api.setSettings({ hotkeys: { toggleConnection: 'Ctrl+Alt+C', toggleWindow: windowShortcut } }));
+  api.setHotkeyRecording = async active => {
+    if (!active) throw new Error('recording stop unavailable');
+    return record(true);
+  };
+  await render(async () => { recorder.click(); });
+  await render(async () => { key(recorder, 'Backspace'); });
+  const suspended = await original(false);
+  check(!app().raw?.settings.hotkeys?.toggleWindow && suspended.some(s => s.shortcut === 'Ctrl+Alt+C' && !s.registered)
+    && warning() && canRetry(), 'clearing one of two shortcuts and failing to stop exposes Retry');
+  await render(() => backend().status(suspended));
+  check(warning() && canRetry(), 'an empty shortcut row does not prove the other shortcut resumed');
+  await leaveGeneral();
+  await returnToGeneral();
+  check(warning() && canRetry(), 'a failed stop after clearing stays actionable when General reopens');
+  api.setHotkeyRecording = async () => suspended;
+  await render(async () => { retry(); });
+  check(warning() && canRetry(), 'Retry after clearing needs confirmation for the remaining shortcut');
+  api.setHotkeyRecording = record;
+  await render(async () => { retry(); });
+  check(!alert() && (await original(false)).some(s => s.shortcut === 'Ctrl+Alt+C' && s.registered),
+    'Retry restores the remaining shortcut after clearing');
+
+  await render(update);
+  const other = byId('hotkey-toggleConnection')!;
+  await render(async () => { other.click(); });
+  await render(async () => { retry(); });
+  check(other.getAttribute('aria-pressed') === 'true' && !canRetry() && !(await original(false)).some(s => s.registered),
+    'Retry cannot interrupt a newer recording on another row');
+  await render(async () => { key(other, 'Escape'); });
+  await render(configure);
+
+  await leaveGeneral();
+  api.getHotkeyStatus = async () => { throw new Error('initial status unavailable'); };
+  await returnToGeneral();
+  await until(warning, 'initial status failure');
+  check(warning() && canRetry(), 'an initial status-read failure exposes Retry');
+  api.getHotkeyStatus = original;
+  await render(async () => { retry(); });
+  check(!alert(), 'Retry recovers from an initially failed status read');
+
+  await render(() => api.setSettings({ hotkeys: { toggleWindow: null } }));
+  api.setHotkeyRecording = async active => {
+    if (!active) throw new Error('recording stop unavailable');
+    return record(true);
+  };
+  const last = byId('hotkey-toggleConnection')!;
+  await render(async () => { last.click(); });
+  await render(async () => { key(last, 'Backspace'); });
+  check(warning() && canRetry(), 'a failed stop remains actionable with no shortcuts left');
+  await leaveGeneral();
+  await returnToGeneral();
+  check(warning() && canRetry(), 'reopening an empty registry cannot confirm that recording stopped');
+  api.setHotkeyRecording = record;
+  await render(async () => { retry(); });
+  check(!alert(), 'an explicit successful stop and read recover an empty registry');
+
+  const windowButton = () => byId<HTMLButtonElement>('hotkey-toggleWindow')!;
+  const connectionButton = () => byId<HTMLButtonElement>('hotkey-toggleConnection')!;
+  await render(() => save({ hotkeys: { toggleConnection: 'Ctrl+Alt+C', toggleWindow: windowShortcut } }));
+  const delayedStop = Promise.withResolvers<void>();
+  api.setHotkeyRecording = async active => {
+    if (active) return record(true);
+    await delayedStop.promise;
+    throw new Error('stop failed away from General');
+  };
+  await render(async () => { windowButton().click(); });
+  await render(async () => { key(windowButton(), 'Escape'); });
+  await leaveGeneral();
+  await render(async () => { delayedStop.resolve(); });
+  await returnToGeneral();
+  check(warning() && canRetry() && !(await original(false)).some(s => s.registered),
+    'a cancellation rejected while away still offers Retry on return');
+  api.setHotkeyRecording = record;
+  await render(async () => { retry(); });
+  check(!alert() && (await original(false)).filter(s => s.registered).length === 2,
+    'Retry after navigation restores both shortcuts');
+
+  api.setHotkeyRecording = async active => {
+    if (!active) throw new Error('stop failed on unmount');
+    return record(true);
+  };
+  await render(async () => { windowButton().click(); });
+  await leaveGeneral();
+  await returnToGeneral();
+  check(warning() && canRetry(), 'leaving during recording also preserves a failed cleanup stop');
+  api.setHotkeyRecording = record;
+  await render(async () => { retry(); });
+
+  // The first start has suspended the registry, but its reply still blocks
+  // the unmount cancellation when the next panel starts recording.
+  const bothRegistered = async () => (await original(false)).filter(s => s.registered).length === 2;
+  for (const failStop of [false, true]) {
+    const firstStart = Promise.withResolvers<void>();
+    let starts = 0;
+    api.setHotkeyRecording = async active => {
+      if (!active) {
+        if (failStop) throw new Error('cleanup stop failed');
+        return record(false);
+      }
+      if (++starts === 2) throw new Error('second start failed');
+      const suspended = await record(true);
+      await firstStart.promise;
+      return suspended;
+    };
+    await render(async () => { windowButton().click(); });
+    await leaveGeneral();
+    await returnToGeneral();
+    await render(async () => { connectionButton().click(); });
+    check(starts === 1 && connectionButton().getAttribute('aria-pressed') === 'true'
+      && !(await original(false)).some(s => s.registered), 'the second start queues while shortcuts are suspended');
+    await render(async () => { firstStart.resolve(); });
+    check(starts === 2 && connectionButton().getAttribute('aria-pressed') === 'false'
+      && alert()?.includes(app().tr('hotkeys.saveFailed')), 'the rejected second start ends recording and reports the error');
+    check(failStop ? warning() && canRetry() : await bothRegistered(),
+      'the rejected start immediately restores both shortcuts or offers Retry');
+    api.setHotkeyRecording = record;
+    await leaveGeneral();
+    await returnToGeneral();
+    if (failStop) {
+      check(warning() && canRetry() && !(await original(false)).some(s => s.registered),
+        'a failed cleanup after the rejected start still offers Retry on return');
+      await render(async () => { retry(); });
+    }
+    check(!alert() && await bothRegistered(),
+      'both shortcuts resume after the rejected start' + (failStop ? ' and Retry' : ' without Retry'));
+  }
+
+  // A save started by the previous panel still owns the suspended registry.
+  const delayedSave = Promise.withResolvers<void>();
+  api.setSettings = async patch => { await delayedSave.promise; return save(patch); };
+  const transitions: string[] = [];
+  api.setHotkeyRecording = async active => {
+    transitions.push(active ? 'start' : 'stop');
+    return record(active);
+  };
+  await render(async () => { windowButton().click(); });
+  await render(async () => { key(windowButton(), 'Backspace'); });
+  await leaveGeneral();
+  await returnToGeneral();
+  check(connectionButton().disabled && byId<HTMLButtonElement>('hotkey-clear-toggleConnection')!.disabled,
+    'returning during a pending save keeps recording and clearing disabled');
+  await render(async () => { connectionButton().click(); });
+  check(connectionButton().getAttribute('aria-pressed') === 'false' && transitions.join() === 'start',
+    'the remounted panel cannot start recording before the previous save finishes');
+  await render(async () => { delayedSave.resolve(); });
+  api.setSettings = save;
+  await render(async () => { connectionButton().click(); });
+  check(connectionButton().getAttribute('aria-pressed') === 'true' && transitions.join() === 'start,stop,start'
+    && !app().raw?.settings.hotkeys?.toggleWindow && !(await original(false)).some(s => s.registered),
+    'the previous save stops once before a new recording suspends the registry');
+  await render(async () => { key(connectionButton(), 'Escape'); });
+  check(!alert() && (await original(false)).some(s => s.shortcut === 'Ctrl+Alt+C' && s.registered),
+    'ending the new recording restores the remaining shortcut');
+}
+
+async function logs() {
+  let service = 0, client = 0;
+  const { api, visibility } = backend();
+  const initialReads: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
+  const initialAppReads: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
+  api.getLogs = async () => {
+    const n = ++service;
+    const read = Promise.withResolvers<void>();
+    initialReads.push(read);
+    await read.promise;
+    return { lines: ['service ' + n], path: '', truncated: false };
+  };
+  api.getAppLogs = async () => {
+    const n = ++client;
+    const read = Promise.withResolvers<void>();
+    initialAppReads.push(read);
+    await read.promise;
+    return { lines: ['app ' + n], path: '', truncated: false };
+  };
+  app().setPage('logs');
+  const body = () => byId('logs-body')?.textContent;
+  const toggle = () => el<HTMLButtonElement>('[role="switch"][aria-label="Auto-refresh"]')!.click();
+  await until(() => initialReads.length >= 1 && initialAppReads.length >= 1, 'first log reads');
+  const baselineReads = initialReads.length;
+  await render(() => visibility(false));
+  await render(() => visibility(true));
+  await until(() => initialReads.length > baselineReads && initialAppReads.length > baselineReads, 'replacement log reads');
+  const replacementReads = initialReads.length;
+  await render(async () => {
+    initialReads.slice(0, baselineReads).forEach(read => read.resolve());
+    initialAppReads.slice(0, baselineReads).forEach(read => read.resolve());
+  });
+  await render(() => visibility(false));
+  await render(() => visibility(true));
+  await until(() => initialReads.length > replacementReads && initialAppReads.length > replacementReads, 'second replacement log reads');
+  await render(() => toggle());
+  await render(async () => {
+    initialReads.slice(baselineReads).forEach(read => read.resolve());
+    initialAppReads.slice(baselineReads).forEach(read => read.resolve());
+  });
+  const latestService = 'service ' + service;
+  const latestApp = 'app ' + client;
+  await until(() => body() === latestService, 'latest service snapshot after overlapping reads');
+  check(!app().logsAuto && body() === latestService && !byId('logs-error'), 'obsolete service reads never mark a paused source as loaded');
+  const appTab = () => [...doc().querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(b => b.textContent?.trim() === app().tr('logs.appTab'))!;
+  await render(() => appTab().click());
+  await until(() => body() === latestApp, 'latest app snapshot after overlapping reads');
+  check(body() === latestApp && !byId('logs-error'), 'obsolete application reads never mark a paused source as loaded');
+  await render(() => [...doc().querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(b => b.textContent?.trim() === app().tr('logs.serviceTab'))!.click());
+  api.getLogs = async () => ({ lines: ['service ' + ++service], path: '', truncated: false });
+  api.getAppLogs = async () => ({ lines: ['app ' + ++client], path: '', truncated: false });
+  await render(async () => { toggle(); });
+  await until(() => body() && app().appLogs, 'both log snapshots');
+  const before = body(), calls = client;
+  await render(async () => { toggle(); });
+  check(!app().logsAuto && body() === before && client === calls, 'switching off does not refresh either log');
+  await render(() => visibility(false));
+  await render(async () => { visibility(true); });
+  check(body() === before && client === calls, 'restoring the window leaves paused logs alone');
+  await render(async () => { byId('logs-refresh')!.click(); });
+  check(body() !== before && client === calls, 'manual refresh still updates only the active source');
+  const refreshed = body();
+  await render(async () => { toggle(); });
+  check(app().logsAuto && body() !== refreshed && client === calls + 1, 'resuming refreshes both sources');
+  await render(async () => { toggle(); });
+  app().setPage('home');
+  await until(() => !byId('logs-refresh'), 'logs unmounted');
+  const last = service;
+  await render(async () => { app().setPage('logs'); });
+  await until(() => byId('logs-refresh'), 'logs remounted');
+  check(!app().logsAuto && service > last, 'a newly opened page still reads logs with auto-refresh off');
+
+  // A delayed service response must still reach the screen after the next app log poll.
+  const slow = Promise.withResolvers<void>();
+  const previous = client;
+  let reads = 0;
+  api.getLogs = async () => {
+    const n = ++reads;
+    await slow.promise;
+    return { lines: ['delayed ' + n], path: '', truncated: false };
+  };
+  await render(async () => { toggle(); });
+  await until(() => client >= previous + 2, 'app logs continue while service is slow');
+  await render(async () => { slow.resolve(); await slow.promise; });
+  check(body() === 'delayed 1', 'a slow service response is not superseded by its own timer');
+
+  await render(() => toggle());
+  const snapshot = app().appLogs;
+  const inFlight = Promise.withResolvers<void>();
+  api.getLogs = async () => {
+    await inFlight.promise;
+    return { lines: ['new service snapshot'], path: '', truncated: false };
+  };
+  api.getAppLogs = async () => { await inFlight.promise; throw new Error('read failed'); };
+  await render(() => toggle());
+  await render(() => toggle());
+  await render(async () => { inFlight.resolve(); await inFlight.promise; });
+  check(!app().logsAuto && body() === 'delayed 1', 'a late automatic response cannot replace paused log lines');
+  check(app().appLogs === snapshot && !app().appLogsErr, 'a late automatic error cannot cover the paused app log');
+  await render(async () => { byId('logs-refresh')!.click(); });
+  check(body() === 'new service snapshot', 'manual refresh still works after discarding a late automatic response');
+
+  await render(async () => { toggle(); });
+  app().setPage('home');
+  await until(() => !byId('logs-refresh'), 'leave cached logs');
+  const reopen = Promise.withResolvers<void>();
+  api.getLogs = async () => {
+    await reopen.promise;
+    return { lines: ['replacement'], path: '', truncated: false };
+  };
+  await render(async () => { app().setPage('logs'); });
+  await until(() => body() === 'new service snapshot', 'cached logs when reopening');
+  await render(() => toggle());
+  await render(async () => { reopen.resolve(); await reopen.promise; });
+  check(body() === 'new service snapshot', 'pausing on return preserves the snapshot already on screen');
+}
+
+async function theme() {
+  const synced: string[] = [];
+  backend().api.syncWindowTheme = async mode => { synced.push(mode); };
+  // The app opened at noon in fixed mode. Select Auto after the 19:00 transition.
+  win().Date.now = () => new Date(2026, 5, 21, 20).getTime();
+  const save = backend().api.setSettings;
+  const pending = Promise.withResolvers<void>();
+  backend().api.setSettings = async patch => { await pending.promise; return save(patch); };
+  let saved: Promise<boolean>;
+  await render(() => { saved = app().setThemeMode('auto'); });
+  check(app().mode === 'dark' && synced.join() === 'dark', 'Auto starts with the current evening theme before save completes');
+  await render(async () => { pending.resolve(); await saved; });
+  check(doc().documentElement.classList.contains('theme-dark') && synced.join() === 'dark', 'the shell receives only the current theme');
+  await render(() => backend().visibility(false));
+  win().Date.now = () => new Date(2026, 5, 22, 8).getTime();
+  await render(() => backend().visibility(true));
+  check(app().mode === 'light' && synced.at(-1) === 'light', 'restoring a suspended window picks up the morning transition');
+  await render(() => save({ theme: 'light' }));
+  win().Date.now = () => new Date(2026, 5, 22, 20).getTime();
+  await render(() => save({ theme: 'auto' }));
+  check(app().mode === 'dark', 'enabling Auto in another window also uses the current time');
+}
+
+async function startup() {
+  localStorage.setItem('ofvpn.language', 'zh-CN');
+  await loadFrame('/?freeze=1&rt=1', 1100, 720);
+  check(app().locale === 'en' && doc().documentElement.lang === 'en', 'saved language supersedes the startup cache');
+  check(localStorage.getItem('ofvpn.language') === 'en', 'saved language updates the cache');
+
+  await loadFrame('/?freeze=1&rt=1&pushFirst=1', 1100, 720);
+  check(app().raw?.sources.length && app().view === 'main', 'initial push has sources');
+  await render(() => backend().finishStartup());
+  check(app().raw?.sources.length && app().view === 'main', 'late empty snapshot cannot open onboarding');
+  check(localStorage.getItem('ofvpn.language') === 'en', 'late snapshot cannot replace the cached language');
+
+  localStorage.removeItem('ofvpn.onboard.skipped');
+  await loadFrame('/?stress=empty&freeze=1&rt=1', 1100, 720);
+  check(app().view === 'onboard', 'empty startup opens onboarding');
+  win().Storage.prototype.setItem = () => { throw new Error('storage unavailable'); };
+  const skip = [...doc().querySelectorAll('button')].find(b => b.textContent?.trim() === app().tr('onboard.skipBtn'))!;
+  await render(async () => { skip.click(); });
+  check(app().view === 'main', 'Skip works for this session even when storing the preference fails');
+
+  for (const timing of ['early', 'late']) {
+    await loadFrame('/?stress=empty&freeze=1&rt=1&pushOnly=' + timing, 1100, 720);
+    check(app().view === 'onboard' && !app().loadErr, timing + ' state push can start onboarding even when the initial read fails');
+  }
+}
+
 async function run() {
   const flow = new URL(import.meta.url).searchParams.get('flow');
-  if (flow === 'popover') {
+  if (flow === 'transparency') {
+    await transparency();
+  } else if (flow === 'theme') {
+    await loadFrame('/?theme=light&freeze=1&rt=1', 1100, 720);
+    await theme();
+  } else if (flow === 'onboard') {
+    await loadFrame('/?view=onboard&freeze=1&lang=en&rt=1', 1100, 820);
+    await onboarding();
+  } else if (flow === 'startup') {
+    await startup();
+  } else if (flow === 'popover') {
     await loadFrame('/?view=tray&freeze=1&lang=en&rt=1', 360, 560);
     await popover();
   } else {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
-    if (flow === 'files') await files();
+    if (flow === 'notifications') await notifications();
+    else if (flow === 'connections') await connections();
+    else if (flow === 'hotkeys') await hotkeys();
+    else if (flow === 'logs') await logs();
+    else if (flow === 'files') await files();
     else if (flow === 'edits') await edits();
     else if (flow === 'replace') await replaceSource();
     else if (flow === 'traffic') await trafficSettings();
