@@ -8,6 +8,7 @@ import { resolveLocale, setCurrentLocale, tr as trBase, trRelTime, trSkippedLabe
 import { TOK, tokensFor, type Mode, type Tok } from './theme';
 import { DEFAULT_THEME_SCHEDULE, resolveAutoTheme } from './themeSchedule';
 import { rollbackFailedOverride } from './storeModel';
+import { useHotkeyRecording } from './hooks/useHotkeyRecording';
 import { isWindowHidden, setShellWindowHidden } from './windowVisible';
 
 export type Conn = AppState['conn'];
@@ -137,6 +138,7 @@ const DEFAULT_AI_GUARD_CONFIG: AiGuardConfig = {
 
 function useStore() {
   const [st, setSt] = useState<AppState | null>(null);
+  const hotkeyRecording = useHotkeyRecording(st?.settings.hotkeys);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [themeOverride, setThemeOverride] = useState<ThemeMode | null>(null);
   const themeMode: ThemeMode = themeOverride ?? ((st?.settings.theme as ThemeMode | undefined) ?? 'system');
@@ -796,7 +798,7 @@ function useStore() {
   const ispFail = useCallback(() => demo?.ispFail(), []);
 
   return {
-    ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
+    ready: st !== null, loadErr, raw: st, hotkeyRecording, ask, answerAsk, askConfirm, requestDisconnect,
     themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, rCtrl, rCard, rModal, langMode, setLanguage, locale, tr, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
     since, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,

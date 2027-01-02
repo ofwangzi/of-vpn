@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api } from '../backend';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { DictKey } from '../i18n';
 import { useApp } from '../store';
 import { Section } from '../ui/kit';
 import {
   findHotkeyConflict, HOTKEY_ACTIONS, hotkeyErrorText, hotkeyParts, modifiersOf, recordHotkey,
-  type HotkeyAction, type HotkeyPanelError, type Hotkeys, type HotkeyStatus,
+  type HotkeyAction, type HotkeyPanelError,
 } from './hotkeysModel';
 
 const LABELS: Record<HotkeyAction, DictKey> = {
@@ -19,21 +18,6 @@ const HINTS: Record<HotkeyAction, DictKey> = {
   toggleRouting: 'hotkeys.toggleRoutingHint',
 };
 
-const EMPTY: Hotkeys = {};
-
-// Recording suspends the entire registry. Keep its recovery separate from
-// validation and save errors, even if the edited shortcut has been removed.
-type Recovery = { action: HotkeyAction; after: number; state: 'pending' | 'failed' | 'stopped' };
-
-function recovered(items: HotkeyStatus[], bindings: Hotkeys, { action, state }: Recovery) {
-  // A cleared row is identical while suspended and while running. Look at
-  // the remaining shortcuts instead. An empty registry needs an explicit stop.
-  const targets = bindings[action] ? [action] : HOTKEY_ACTIONS.filter(a => bindings[a]);
-  if (!targets.length) return state === 'stopped';
-  return targets.every(a =>
-    items.some(s => s.action === a && s.shortcut === bindings[a] && (s.registered || !!s.error)));
-}
-
 function Keys({ combo }: { combo: string }) {
   return (
     <span className="flex flex-wrap items-center justify-center gap-1">
@@ -43,164 +27,27 @@ function Keys({ combo }: { combo: string }) {
 }
 
 export function HotkeysPanel() {
-  const { raw, tr } = useApp();
-  const bindings: Hotkeys = raw?.settings.hotkeys ?? EMPTY;
-  const [recording, setRecording] = useState<HotkeyAction | null>(null);
-  const recordingRef = useRef<HotkeyAction | null>(null);
-  const [held, setHeld] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const busyRef = useRef(false);
-  const [status, setStatus] = useState<{ items: HotkeyStatus[]; version: number }>({ items: [], version: 0 });
-  const statusVersion = useRef(0);
-  const [recovery, setRecovery] = useState<Recovery | null>(null);
-  const [errors, setErrors] = useState<Partial<Record<HotkeyAction, HotkeyPanelError>>>({});
-  const recordingRequest = useRef(0);
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
-  const mounted = useRef(true);
+  const { tr, hotkeyRecording } = useApp();
+  const { bindings, recording, isRecording, busy, status, failedAction, mountPanel, retry } = hotkeyRecording;
   const bindingsRef = useRef(bindings);
-
-  const enqueue = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
-    const next = queue.current.then(fn, fn);
-    queue.current = next.catch(() => {});
-    return next;
-  }, []);
-
-  const showStatus = useCallback((items: HotkeyStatus[]) => {
-    if (mounted.current) setStatus({ items, version: ++statusVersion.current });
-  }, []);
-
-  // Settings and registration can arrive in either order. Reconcile them
-  // together before committing an alert, including a cancellation still in flight.
-  if (!busy && !recording && recovery && status.version > recovery.after &&
-      recovered(status.items, bindings, recovery)) {
-    setRecovery(null);
-  }
-
+  const [held, setHeld] = useState<string[]>([]);
+  const [errors, setErrors] = useState<Partial<Record<HotkeyAction, HotkeyPanelError>>>({});
   const setError = (a: HotkeyAction, message?: HotkeyPanelError) => {
-    if (mounted.current) setErrors(prev => ({ ...prev, [a]: message }));
+    setErrors(prev => ({ ...prev, [a]: message }));
   };
 
-  useEffect(() => {
-    mounted.current = true;
-    const off = api.on('hotkeys-status', showStatus);
-    const version = ++statusVersion.current;
-    void enqueue(() => api.getHotkeyStatus(false)).then(items => {
-      if (mounted.current && version === statusVersion.current) showStatus(items);
-    }, () => {
-      if (!mounted.current || version !== statusVersion.current) return;
-      const action = HOTKEY_ACTIONS.find(a => bindingsRef.current[a]) ?? HOTKEY_ACTIONS[0];
-      setRecovery({ action, after: version, state: 'failed' });
-    });
-    return () => {
-      mounted.current = false;
-      recordingRequest.current++;
-      off();
-      if (recordingRef.current) {
-        recordingRef.current = null;
-        void enqueue(() => api.setHotkeyRecording(false)).catch(() => {});
-      }
-    };
-  }, [enqueue, showStatus]);
+  useEffect(mountPanel, [mountPanel]);
 
   const begin = (a: HotkeyAction) => {
-    if (busyRef.current) return;
-    const request = ++recordingRequest.current;
-    // Neither an earlier snapshot nor an outstanding read can confirm this stop.
-    const version = ++statusVersion.current;
-    setRecovery(prev => prev && prev.state !== 'pending' ? { ...prev, after: version } : null);
-    recordingRef.current = a;
-    setRecording(a);
     setHeld([]);
     setError(a);
-    void enqueue(() => api.setHotkeyRecording(true)).catch(() => {
-      // An earlier IPC request may reject after blur or after a new recording began.
-      if (recordingRequest.current !== request) return;
-      recordingRef.current = null;
-      if (mounted.current) {
-        setRecording(null);
-        setError(a, 'hotkeys.saveFailed');
-      }
-    });
-  };
-
-  const isCurrent = (request: number) => mounted.current && recordingRequest.current === request;
-
-  const cancel = (a: HotkeyAction, request: number) => {
-    void enqueue(async () => {
-      // Ignore evidence from earlier operations still ahead of us in the queue.
-      const stop: Recovery = {
-        action: a, after: ++statusVersion.current, state: recovery ? 'failed' : 'pending',
-      };
-      if (isCurrent(request)) setRecovery(stop);
-      try {
-        const next = await api.setHotkeyRecording(false);
-        if (!isCurrent(request)) return;
-        if (stop.after === statusVersion.current) showStatus(next);
-        setRecovery(prev => prev === stop ? { ...stop, state: 'stopped' } : prev);
-      } catch {
-        // A definitive event may already have resolved this cancellation.
-        if (isCurrent(request)) setRecovery(prev => prev === stop ? { ...stop, state: 'failed' } : prev);
-      }
-    });
-  };
-
-  // Saves and retries share the same queue as recording. A retry must resume
-  // the registry before asking it to register shortcuts again.
-  const stopAndRead = async (a: HotkeyAction, request: number, retry: boolean) => {
-    let version = ++statusVersion.current;
-    try {
-      const stopped = await api.setHotkeyRecording(false);
-      if (!isCurrent(request)) return;
-      if (!retry && version === statusVersion.current) showStatus(stopped);
-      version = ++statusVersion.current;
-      const next = await api.getHotkeyStatus(retry);
-      if (!isCurrent(request)) return;
-      if (version === statusVersion.current) showStatus(next);
-      setRecovery({ action: a, after: version, state: 'stopped' });
-    } catch {
-      if (!isCurrent(request)) return;
-      // A newer event can supersede a stale save response. A failed Retry
-      // must keep its warning even if resuming emitted an intermediate status.
-      setRecovery({ action: a, after: retry ? statusVersion.current : version, state: 'failed' });
-    }
-  };
-
-  const runBusy = (task: () => Promise<void>) => {
-    busyRef.current = true;
-    setBusy(true);
-    void enqueue(task).finally(() => {
-      busyRef.current = false;
-      if (mounted.current) setBusy(false);
-    });
-  };
-
-  const retry = (a: HotkeyAction) => {
-    if (busyRef.current || recordingRef.current) return;
-    const request = ++recordingRequest.current;
-    runBusy(async () => {
-      if (isCurrent(request)) await stopAndRead(recovery?.action ?? a, request, true);
-    });
+    hotkeyRecording.begin(a, () => setError(a, 'hotkeys.saveFailed'));
   };
 
   const finish = (a: HotkeyAction, change?: { value: string | null }) => {
-    if (busyRef.current || (!change && recordingRef.current !== a)) return;
-    const request = ++recordingRequest.current;
-    recordingRef.current = null;
-    setRecording(null);
     setHeld([]);
     setError(a);
-    if (!change) {
-      cancel(a, request);
-      return;
-    }
-    runBusy(async () => {
-      try {
-        await api.setSettings({ hotkeys: { [a]: change.value } });
-      } catch {
-        setError(a, 'hotkeys.saveFailed');
-      }
-      await stopAndRead(a, request, false);
-    });
+    hotkeyRecording.finish(a, change, () => setError(a, 'hotkeys.saveFailed'));
   };
   const finishRef = useRef(finish);
   useLayoutEffect(() => {
@@ -212,7 +59,7 @@ export function HotkeysPanel() {
     if (!recording) return;
     const a = recording;
     const onDown = (e: KeyboardEvent) => {
-      if (recordingRef.current !== a) return;
+      if (!isRecording(a)) return;
       const result = recordHotkey(e);
       if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         finishRef.current(a);
@@ -246,7 +93,7 @@ export function HotkeysPanel() {
       }
     };
     const onUp = (e: KeyboardEvent) => setHeld(modifiersOf(e));
-    const cancel = () => { if (recordingRef.current === a) finishRef.current(a); };
+    const cancel = () => { if (isRecording(a)) finishRef.current(a); };
     window.addEventListener('keydown', onDown, true);
     window.addEventListener('keyup', onUp, true);
     window.addEventListener('blur', cancel);
@@ -255,7 +102,7 @@ export function HotkeysPanel() {
       window.removeEventListener('keyup', onUp, true);
       window.removeEventListener('blur', cancel);
     };
-  }, [recording]);
+  }, [recording, isRecording]);
 
   return (
     <Section title={tr('hotkeys.title')} hint={tr('hotkeys.hint')}>
@@ -264,8 +111,8 @@ export function HotkeysPanel() {
           const value = bindings[a] ?? null;
           const active = recording === a;
           const label = tr(LABELS[a]);
-          const st = status.items.find(s => s.action === a && s.shortcut === value);
-          const failed = recovery?.action === a && recovery.state !== 'pending';
+          const st = status.find(s => s.action === a && s.shortcut === value);
+          const failed = failedAction === a;
           const registrationError = failed ? tr('hotkeys.statusFailed')
             : active || !value ? undefined : st?.error
             ? tr(st.error === 'conflict' ? 'hotkeys.conflict' : st.error === 'unavailable' ? 'hotkeys.unavailable' : 'hotkeys.failed',
@@ -289,7 +136,7 @@ export function HotkeysPanel() {
                   aria-describedby={active || message ? descId : undefined}
                   disabled={busy && !active}
                   onClick={() => { if (active) finish(a); else begin(a); }}
-                  onBlur={() => { if (recordingRef.current === a) finish(a); }}>
+                  onBlur={() => { if (isRecording(a)) finish(a); }}>
                   {active
                     ? (held.length ? <span className="flex flex-wrap items-center gap-1">{held.map(m => <kbd key={m} className="hotkey-key">{m === 'Super' ? 'Win' : m}</kbd>)}<span aria-hidden="true">…</span></span> : <span>{tr('hotkeys.recording')}</span>)
                     : value ? <Keys combo={value} /> : <span>{tr('hotkeys.off')}</span>}

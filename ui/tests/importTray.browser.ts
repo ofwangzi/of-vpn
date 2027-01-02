@@ -885,6 +885,14 @@ async function hotkeys() {
     backend().status([{ action: 'toggleWindow', shortcut, registered, error: null }]);
   const warning = () => alert()?.includes(app().tr('hotkeys.statusFailed'));
   const canRetry = () => el<HTMLButtonElement>('.hotkey-retry')?.disabled === false;
+  const leaveGeneral = async () => {
+    await render(async () => { app().openSettings('network'); });
+    await until(() => !byId('hotkeys-panel'), 'hotkeys panel unmounted');
+  };
+  const returnToGeneral = async () => {
+    await render(async () => { app().openSettings('general'); });
+    await until(() => byId('hotkeys-panel'), 'hotkeys panel remounted');
+  };
   const cancelRecording = async () => {
     await render(async () => { recorder.click(); });
     await render(async () => { key(recorder, 'Escape'); });
@@ -1035,6 +1043,9 @@ async function hotkeys() {
     && warning() && canRetry(), 'clearing one of two shortcuts and failing to stop exposes Retry');
   await render(() => backend().status(suspended));
   check(warning() && canRetry(), 'an empty shortcut row does not prove the other shortcut resumed');
+  await leaveGeneral();
+  await returnToGeneral();
+  check(warning() && canRetry(), 'a failed stop after clearing stays actionable when General reopens');
   api.setHotkeyRecording = async () => suspended;
   await render(async () => { retry(); });
   check(warning() && canRetry(), 'Retry after clearing needs confirmation for the remaining shortcut');
@@ -1052,10 +1063,9 @@ async function hotkeys() {
   await render(async () => { key(other, 'Escape'); });
   await render(configure);
 
-  app().openSettings('network');
-  await until(() => !byId('hotkeys-panel'), 'hotkeys panel unmounted');
+  await leaveGeneral();
   api.getHotkeyStatus = async () => { throw new Error('initial status unavailable'); };
-  app().openSettings('general');
+  await returnToGeneral();
   await until(warning, 'initial status failure');
   check(warning() && canRetry(), 'an initial status-read failure exposes Retry');
   api.getHotkeyStatus = original;
@@ -1071,9 +1081,71 @@ async function hotkeys() {
   await render(async () => { last.click(); });
   await render(async () => { key(last, 'Backspace'); });
   check(warning() && canRetry(), 'a failed stop remains actionable with no shortcuts left');
+  await leaveGeneral();
+  await returnToGeneral();
+  check(warning() && canRetry(), 'reopening an empty registry cannot confirm that recording stopped');
   api.setHotkeyRecording = record;
   await render(async () => { retry(); });
   check(!alert(), 'an explicit successful stop and read recover an empty registry');
+
+  const windowButton = () => byId<HTMLButtonElement>('hotkey-toggleWindow')!;
+  const connectionButton = () => byId<HTMLButtonElement>('hotkey-toggleConnection')!;
+  await render(() => save({ hotkeys: { toggleConnection: 'Ctrl+Alt+C', toggleWindow: windowShortcut } }));
+  const delayedStop = Promise.withResolvers<void>();
+  api.setHotkeyRecording = async active => {
+    if (active) return record(true);
+    await delayedStop.promise;
+    throw new Error('stop failed away from General');
+  };
+  await render(async () => { windowButton().click(); });
+  await render(async () => { key(windowButton(), 'Escape'); });
+  await leaveGeneral();
+  await render(async () => { delayedStop.resolve(); });
+  await returnToGeneral();
+  check(warning() && canRetry() && !(await original(false)).some(s => s.registered),
+    'a cancellation rejected while away still offers Retry on return');
+  api.setHotkeyRecording = record;
+  await render(async () => { retry(); });
+  check(!alert() && (await original(false)).filter(s => s.registered).length === 2,
+    'Retry after navigation restores both shortcuts');
+
+  api.setHotkeyRecording = async active => {
+    if (!active) throw new Error('stop failed on unmount');
+    return record(true);
+  };
+  await render(async () => { windowButton().click(); });
+  await leaveGeneral();
+  await returnToGeneral();
+  check(warning() && canRetry(), 'leaving during recording also preserves a failed cleanup stop');
+  api.setHotkeyRecording = record;
+  await render(async () => { retry(); });
+
+  // A save started by the previous panel still owns the suspended registry.
+  const delayedSave = Promise.withResolvers<void>();
+  api.setSettings = async patch => { await delayedSave.promise; return save(patch); };
+  const transitions: string[] = [];
+  api.setHotkeyRecording = async active => {
+    transitions.push(active ? 'start' : 'stop');
+    return record(active);
+  };
+  await render(async () => { windowButton().click(); });
+  await render(async () => { key(windowButton(), 'Backspace'); });
+  await leaveGeneral();
+  await returnToGeneral();
+  check(connectionButton().disabled && byId<HTMLButtonElement>('hotkey-clear-toggleConnection')!.disabled,
+    'returning during a pending save keeps recording and clearing disabled');
+  await render(async () => { connectionButton().click(); });
+  check(connectionButton().getAttribute('aria-pressed') === 'false' && transitions.join() === 'start',
+    'the remounted panel cannot start recording before the previous save finishes');
+  await render(async () => { delayedSave.resolve(); });
+  api.setSettings = save;
+  await render(async () => { connectionButton().click(); });
+  check(connectionButton().getAttribute('aria-pressed') === 'true' && transitions.join() === 'start,stop,start'
+    && !app().raw?.settings.hotkeys?.toggleWindow && !(await original(false)).some(s => s.registered),
+    'the previous save stops once before a new recording suspends the registry');
+  await render(async () => { key(connectionButton(), 'Escape'); });
+  check(!alert() && (await original(false)).some(s => s.shortcut === 'Ctrl+Alt+C' && s.registered),
+    'ending the new recording restores the remaining shortcut');
 }
 
 async function logs() {
