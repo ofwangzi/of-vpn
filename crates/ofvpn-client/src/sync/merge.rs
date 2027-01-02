@@ -254,7 +254,9 @@ fn align_refs<'a>(data: &mut SyncPayload, replacement: impl Fn(&NodeRef) -> Opti
         .chain(data.routing.node_refs_mut())
         .chain(profiles)
         .chain(data.pending_templates.node_refs_mut())
-        .chain(&mut data.local_nodes)
+        // Leave subscription names intact until sanitize records their
+        // correspondence to slots. Manual renames still update the index.
+        .chain(data.local_nodes.iter_mut().filter(|n| n.manual_sync_id.is_some()))
     {
         if let Some(name) = replacement(n) {
             n.name.zeroize();
@@ -330,18 +332,10 @@ pub(crate) fn merge_records<'a>(
     // A receiving device can know additional credentials. Rebuild the
     // canonical order before masking a previously visible reference.
     remote.local_nodes = reconcile::inline_refs(&inline);
+    remote.local_cached_names = CachedNames::default();
     let inline_count = remote.local_nodes.len();
     reconcile::include_cached_refs(local, &mut remote, base.is_none(), cached);
-    let labels = redactions();
-    let names = if remote.local_nodes.len() > inline_count {
-        let mut sender = Redactions::default();
-        sender.include_payload(&remote);
-        sender.include_nodes(inline.values().flatten().map(|n| &n.kind));
-        labels.incoming_names(&remote.local_nodes[inline_count..], &sender)
-    } else {
-        ReferenceNames::Published
-    };
-    remote.sanitize(labels, names, None);
+    remote.sanitize(redactions(), ReferenceNames::Incoming { inline_count }, None);
     let mut preview = SyncMergePreview::default();
     let aliases = reconcile::prepare(local, &mut remote, &inline, base.is_none(), local_allow_http, &mut preview)?;
     let deleted = |p: &SyncPayload| p.tombstones.iter().map(|t| (t.kind, t.sync_id.clone())).collect();
@@ -534,6 +528,8 @@ pub(crate) fn merge_records<'a>(
         .collect();
     let replaced: HashSet<_> =
         sources.iter().filter(|s| s.body.is_some() && !retained.contains(&s.sync_id)).map(|s| &s.sync_id).collect();
+    let mut local_cached_names = local.local_cached_names.clone();
+    local_cached_names.by_slot.retain(|n, _| retained.contains(&n.source_sync_id));
     let local_nodes = local
         .local_nodes
         .iter()
@@ -553,6 +549,7 @@ pub(crate) fn merge_records<'a>(
         pending_templates: templates,
         tombstones,
         local_nodes,
+        local_cached_names,
         local_provider_groups: local.local_provider_groups.clone(),
         schema_version: SCHEMA_VERSION,
     };

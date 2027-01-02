@@ -325,6 +325,13 @@ impl SyncAliases {
     }
 }
 
+/// Receiver-only evidence for matching a visible name to a projected cache
+/// row. Opaque to callers and excluded from both the wire and diagnostics.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CachedNames {
+    pub(super) by_slot: std::collections::HashMap<NodeRef, [u8; 32]>,
+}
+
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncPayload {
@@ -346,6 +353,8 @@ pub struct SyncPayload {
     #[serde(skip)]
     pub local_nodes: Vec<NodeRef>,
     #[serde(skip)]
+    pub local_cached_names: CachedNames,
+    #[serde(skip)]
     pub local_provider_groups: Vec<GroupRef>,
     #[serde(skip)]
     pub local_aliases: SyncAliases,
@@ -365,6 +374,7 @@ impl Default for SyncPayload {
             pending_templates: PendingSyncTemplates::default(),
             tombstones: vec![],
             local_nodes: vec![],
+            local_cached_names: CachedNames::default(),
             local_provider_groups: vec![],
             local_aliases: SyncAliases::default(),
         }

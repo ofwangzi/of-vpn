@@ -444,6 +444,12 @@ fn receiver_masking_preserves_bodyless_favorites() {
     }
 }
 
+fn same_endpoint_rows(marker: &str) -> Vec<Node> {
+    let second = format!("second-{marker}");
+    let links = ["Redacted [node 1]", &second].map(|name| generated_link(&new_sync_id().unwrap(), name)).join("\n");
+    ofvpn_core::subscription::parse_any(&links).unwrap().1.nodes
+}
+
 #[test]
 fn partial_cache_does_not_redirect_a_published_slot() {
     let dir = tmp("partial-cache-slot");
@@ -451,21 +457,20 @@ fn partial_cache_does_not_redirect_a_published_slot() {
     let (to, _, _) = mk(&dir.join("receiver"));
     let file = Transfer::new(&dir);
     let marker = short_marker();
-    let literal = "Redacted [node 1]";
-    let second = format!("second-{}", marker.as_str());
-    let links = [literal, &second].map(|name| generated_link(&new_sync_id().unwrap(), name)).join("\n");
-    let (_, report) = ofvpn_core::subscription::parse_any(&links).unwrap();
+    let rows = same_endpoint_rows(&marker);
+    let literal = rows[0].name.as_str();
+    let second = rows[1].name.clone();
     let url = format!("https://example.org/{}", new_sync_id().unwrap());
     add_url(&sender, "provider", &url);
     add_url(&to, "provider", &url);
     to.add_manual_node(Some(generated_link(&marker, "local")), None).unwrap();
     // The receiver's only row has the same endpoint and its name needs
     // masking only on this device. It must not inherit the missing row's slot.
-    sender.lock().parsed.insert("provider".into(), report.nodes.clone());
+    sender.lock().parsed.insert("provider".into(), rows.clone());
     sender.lock().settings.favorite_nodes = vec![literal.into()];
     file.export(&sender, true);
     let missing = |p: &SyncMergePreview| p.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count();
-    to.lock().parsed.insert("provider".into(), report.nodes);
+    to.lock().parsed.insert("provider".into(), rows.clone());
     assert_eq!(missing(&file.preview(&to)), 0);
     to.lock().parsed.get_mut("provider").unwrap().remove(0);
     assert_eq!(missing(&file.preview(&to)), 1);
@@ -487,6 +492,87 @@ fn partial_cache_does_not_redirect_a_published_slot() {
     let group = &pending.routing.groups[0];
     assert!(group.members[0] == pending.favorites[0] && group.members[0] != group.members[1]);
     assert!(!serde_json::to_string(pending).unwrap().contains(marker.as_str()));
+}
+
+#[test]
+fn partial_cache_cannot_bind_a_slot_using_an_incoming_credential() {
+    let dir = tmp("partial-cache-incoming");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let rows = same_endpoint_rows(&marker);
+    let url = format!("https://example.invalid/{}", new_sync_id().unwrap());
+    add_url(&sender, "provider", &url);
+    add_url(&to, "provider", &url);
+    sender.add_manual_node(Some(generated_link(&marker, "incoming")), None).unwrap();
+    sender.lock().settings.favorite_nodes = vec![rows[0].name.clone()];
+    sender.lock().parsed.insert("provider".into(), rows.clone());
+    file.export(&sender, true);
+
+    let missing = |p: &SyncMergePreview| p.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count();
+    to.lock().parsed.insert("provider".into(), rows.clone());
+    assert_eq!(missing(&file.preview(&to)), 0);
+    to.lock().parsed.get_mut("provider").unwrap().remove(0);
+    assert_eq!(missing(&file.preview(&to)), 1);
+    // An existing local favorite must not coalesce with the missing literal.
+    to.lock().settings.favorite_nodes = vec![rows[1].name.clone()];
+    let preview = file.preview(&to);
+    assert_eq!(missing(&preview), 1);
+    assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+    file.apply(&to, &preview);
+    let g = to.lock();
+    assert!(g.settings.favorite_nodes == [rows[1].name.clone()]);
+    let pending = &g.settings.pending_sync_refs.favorites;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].name != rows[0].name && !pending[0].name.contains(marker.as_str()));
+}
+
+#[test]
+fn projected_cache_matches_visible_names_before_published_slots() {
+    let marker = short_marker();
+    let rows = same_endpoint_rows(&marker);
+    let project = |cached: &[Node], receiver: bool| {
+        let mut settings = Settings::default();
+        settings.upsert_source(SourceMeta { id: "provider".into(), kind: "third".into(), ..Default::default() });
+        let mut records = Vec::new();
+        if receiver {
+            settings.upsert_source(SourceMeta { id: MANUAL_SOURCE.into(), kind: "third".into(), ..Default::default() });
+            let node = ofvpn_core::subscription::parse_link(&generated_link(&marker, "local")).unwrap();
+            records.push(crate::manual::ManualRecord { sync_id: None, node });
+        } else {
+            settings.favorite_nodes = rows.iter().map(|n| n.name.clone()).collect();
+            settings.routing = ordinary_routing(&[&rows[0].name, &rows[1].name]);
+        }
+        ensure_sync_ids(&mut settings, &mut records).unwrap();
+        project_payload(
+            &settings,
+            &BTreeMap::from([("provider".into(), cached.to_vec())]),
+            &records,
+            Default::default(),
+            |_| Ok(Some("https://example.invalid/list".into())),
+            |_| unreachable!(),
+        )
+        .unwrap()
+    };
+    let remote: SyncPayload = serde_json::from_slice(&serde_json::to_vec(&project(&rows, false)).unwrap()).unwrap();
+    for missing in [0, 1] {
+        let local = project(&rows[missing..], true);
+        assert!(local.local_nodes.iter().all(|n| !n.name.contains(marker.as_str())));
+        let preview = preview_merge(&local, &remote, None, false).unwrap();
+        let merged = merge(&local, &remote, None, false, &Default::default()).unwrap();
+        assert!(merged.preview == preview);
+        assert_eq!(preview.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count(), missing);
+        let favorites = &merged.payload.favorites;
+        assert_eq!(favorites.len(), 2);
+        assert_eq!(local.local_nodes.contains(&favorites[0]), missing == 0);
+        assert!(local.local_nodes.contains(&favorites[1]));
+        assert!(merged.payload.routing.groups[0].members == *favorites);
+        assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+        let again = merge(&merged.payload, &remote, None, false, &Default::default()).unwrap();
+        assert!(again.payload.favorites == *favorites);
+        assert!(again.preview.missing_refs == preview.missing_refs);
+    }
 }
 
 #[test]

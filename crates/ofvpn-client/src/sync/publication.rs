@@ -86,7 +86,11 @@ impl NodeRef {
 pub(super) enum ReferenceNames {
     Raw,
     Published,
-    Incoming { uncertain: HashSet<NodeRef> },
+    Incoming { inline_count: usize },
+}
+
+fn name_digest(name: &str) -> [u8; 32] {
+    Sha256::digest(name.as_bytes()).into()
 }
 
 impl SyncManualNode {
@@ -136,21 +140,6 @@ impl<'a> Redactions<'a> {
             label.zeroize();
             label.push_str(REDACTED_LABEL);
         }
-    }
-
-    // A downloaded cache can be missing earlier rows at the same endpoint.
-    // An exact visible name can use its local slot, but an incoming slot
-    // cannot claim a row masked only by the receiver's credentials.
-    pub(super) fn incoming_names(&self, cached: &[NodeRef], sender: &Redactions<'_>) -> ReferenceNames {
-        let mut uncertain = HashSet::new();
-        for (node, slot) in cached.iter().zip(self.subscription_labels(cached.iter())) {
-            if let Some(name) = slot {
-                if !node.is_subscription_label() && !sender.sensitive(&node.name) {
-                    uncertain.insert(NodeRef { name, ..node.clone() });
-                }
-            }
-        }
-        ReferenceNames::Incoming { uncertain }
     }
 
     // Both raw indexes are sorted by source-local name before redaction.
@@ -265,6 +254,22 @@ impl SyncPayload {
         let slots = secrets.subscription_labels(self.local_nodes.iter());
         let subscriptions: HashMap<_, _> =
             self.local_nodes.iter().zip(&slots).filter_map(|(n, label)| Some((n, label.as_ref()?))).collect();
+        // A partial cache can assign a missing row's rank to a different
+        // name. Use the same masks as publication, including incoming
+        // credentials, and only trust a literal that already spells its slot.
+        let mut uncertain = HashSet::new();
+        let mut projected = HashMap::new();
+        if let ReferenceNames::Incoming { inline_count } = names {
+            for (n, slot) in self.local_nodes.iter().zip(&slots).skip(inline_count) {
+                let (Some(slot), Some(endpoint)) = (slot, n.subscription_endpoint()) else { continue };
+                if let Some(digest) = self.local_cached_names.by_slot.get(n) {
+                    projected.insert((endpoint, *digest), slot);
+                } else if n.name == *slot {
+                    continue;
+                }
+                uncertain.insert((endpoint, slot.as_str()));
+            }
+        }
         let redact = |n: &mut NodeRef, subscription: Option<&String>| {
             if let Some(name) = n.manual_sync_id.as_deref().and_then(|id| replacements.get(id)).or(subscription) {
                 n.name.zeroize();
@@ -303,12 +308,17 @@ impl SyncPayload {
             if !matches!(names, ReferenceNames::Raw) && n.is_subscription_label() {
                 if let Some(i) = n.slot("Redacted [pending ") {
                     reserved.insert(i);
-                } else if matches!(&names, ReferenceNames::Incoming { uncertain } if uncertain.contains(n)) {
+                } else if n.subscription_endpoint().is_some_and(|ep| uncertain.contains(&(ep, n.name.as_str()))) {
                     pending.push(n);
                 }
                 continue;
             }
-            let slot = subscriptions.get(n).copied();
+            let slot = subscriptions.get(n).copied().or_else(|| {
+                if projected.is_empty() {
+                    return None;
+                }
+                projected.get(&(n.subscription_endpoint()?, name_digest(&n.name))).copied()
+            });
             if slot.is_none() && n.subscription_endpoint().is_some() {
                 if secrets.sensitive(&n.name) {
                     pending.push(n);
@@ -334,7 +344,15 @@ impl SyncPayload {
             }
         }
         for (n, slot) in self.local_nodes.iter_mut().zip(&slots) {
+            // Keep only a local equality check for a masked name. Public
+            // merge has no raw cache to consult after projection.
+            let remember =
+                !matches!(names, ReferenceNames::Incoming { .. }) && slot.as_ref().is_some_and(|s| *s != n.name);
+            let original = remember.then(|| name_digest(&n.name));
             redact(n, slot.as_ref());
+            if let Some(digest) = original {
+                self.local_cached_names.by_slot.insert(n.clone(), digest);
+            }
         }
         for label in labels {
             secrets.label(label);

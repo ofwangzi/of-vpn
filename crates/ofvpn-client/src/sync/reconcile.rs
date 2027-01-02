@@ -100,7 +100,7 @@ pub(super) fn inline_refs(inline: &HashMap<String, Vec<Node>>) -> Vec<NodeRef> {
 }
 
 // The wire never carries a downloaded cache. Rank a bodyless source against
-// its complete receiver-side index when the source can already be identified.
+// its available receiver-side index when the source can already be identified.
 // Use the incoming ID until prepare applies the durable aliases.
 pub(super) fn include_cached_refs(
     local: &SyncPayload,
@@ -124,7 +124,11 @@ pub(super) fn include_cached_refs(
     if !sources.is_empty() {
         for mut n in cached() {
             if let Some(id) = sources.get(&n.source_sync_id) {
+                let original = local.local_cached_names.by_slot.get(&n);
                 n.source_sync_id.clone_from(id);
+                if let Some(digest) = original {
+                    remote.local_cached_names.by_slot.insert(n.clone(), *digest);
+                }
                 remote.local_nodes.push(n);
             }
         }
