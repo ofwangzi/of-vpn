@@ -1,0 +1,85 @@
+name: Android CI
+
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'crates/ofvpn-mobile/**'
+      - 'crates/ofvpn-core/**'
+      - 'scripts/build-android-*.sh'
+      - '.github/workflows/android-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'crates/ofvpn-mobile/**'
+      - 'scripts/build-android-*.sh'
+
+jobs:
+  android-debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Android NDK 27 & cargo-ndk
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: Cache sing-box 1.14.10 libbox.aar
+        id: cache-libbox
+        uses: actions/cache@v4
+        with:
+          path: android/app/libs/libbox.aar
+          key: sing-box-libbox-1.14.10-arm64-v1
+
+      - name: Build sing-box 1.14.10 libbox.aar
+        if: steps.cache-libbox.outputs.cache-hit != 'true'
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          chmod +x scripts/build-android-libbox.sh
+          ./scripts/build-android-libbox.sh
+
+      - name: Build libofvpn_mobile.so (arm64-v8a)
+        run: |
+          chmod +x scripts/build-android-native.sh
+          ./scripts/build-android-native.sh
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Build Debug APK & Run Unit Tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+
+      - name: Verify native libraries in Debug APK
+        run: |
+          unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -q "lib/arm64-v8a/libofvpn_mobile.so"
+          unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -q "lib/arm64-v8a/libbox.so"
+          ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ofvpn-android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14

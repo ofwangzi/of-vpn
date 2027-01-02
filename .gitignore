@@ -34,3 +34,4 @@ secrets.json
 *.p12
 *.pfx
 node_modules/
+android/local.properties
