@@ -1,15 +1,19 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { AiGuardSettings } from './AiGuard';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
-import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
+import { SETTINGS_SECTIONS, type SettingsLocation } from './settingsModel';
+import { IAppearance, IData, IGear, IGlobe, IInfo, ILock, ISliders } from '../ui/icons';
+import { DetailHost } from '../ui/DetailPage';
+import { Entry } from './SettingsEntry';
+import Cages from './Cages';
 import type { LanguageMode, ThemeMode } from '../backend';
 import { normalizeSubRefreshInterval, SUB_REFRESH_LABEL, SUB_REFRESH_OPTIONS, type SubRefreshInterval } from './subRefreshModel';
 import { trBackendText, trCityLabel } from '../i18n';
 import { SUN_CITY_PRESETS } from '../themeSchedule';
-import { StyleSwitch } from '../ui/fluent';
-import { PageHeader, Section, Row, SegmentedControl, Tabs, Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '../ui/kit';
+import { Copyable, StyleSwitch } from '../ui/fluent';
+import { DetailRow, HelpList, Section, Row, SegmentedControl } from '../ui/kit';
 import { VersionStatus } from '../ui/Win';
 import { ReleaseNotes } from '../ui/ReleaseNotes';
 import { DEFAULT_NODE_TEST_FALLBACK, validateProbeUrl } from './trafficModel';
@@ -34,8 +38,9 @@ function DiagExportButton() {
     } finally { setBusy(false); }
   };
   return (
-    <GlassBtn variant="clear" size="sm" elevation="inset" data-testid="export-diagnostics" disabled={busy} onClick={() => void run()}>
-      {busy ? tr('settings.diagExporting') : tr('settings.diagLabel')}
+    <GlassBtn variant="clear" size="sm" elevation="inset" data-testid="export-diagnostics"
+      aria-label={tr(busy ? 'settings.diagExporting' : 'settings.diagLabel')} disabled={busy} onClick={() => void run()}>
+      {tr(busy ? 'settings.diagExporting' : 'common.export')}
     </GlassBtn>
   );
 }
@@ -183,40 +188,206 @@ function UpdateSectionRows() {
         )}
       </Row>
       {status === 'ready' && update?.notes && (
-        <details className="group border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
-          <summary className="flex min-h-[28px] cursor-pointer items-center gap-1.5 text-[var(--muted)] hover:text-[var(--text)]">
-            <svg aria-hidden="true" className="shrink-0 transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
-              <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            {tr('settings.viewNotes', { ver: update.latestVersion ?? '' })}
-          </summary>
+        <DetailRow title={tr('settings.viewNotes', { ver: update.latestVersion ?? '' })} testid="update-notes">
           <ReleaseNotes notes={update.notes} locale={locale} />
-        </details>
+        </DetailRow>
       )}
-      <Row label={tr('settings.feedbackLabel')} hint={tr('settings.feedbackHint')}>
+      <DetailRow title={tr('settings.feedbackLabel')} testid="help-feedback">
+        <p className="row-hint mb-4">{tr('settings.feedbackHint')}</p>
         <div className="flex flex-wrap items-center justify-end gap-[var(--sp-2)]">
           <button type="button" data-testid="open-release" onClick={() => void openReleasePage()} className="btn">{tr('settings.releaseNotesBtn')}</button>
           <button type="button" data-testid="open-feedback" onClick={() => void openFeedbackIssue('bug', '')} className="btn">{tr('settings.feedbackBtn')}</button>
         </div>
-      </Row>
+      </DetailRow>
     </>
   );
 }
 
-export default function Settings() {
+function General() {
+  const { tr, langMode, setLanguage, autostart, setAutostart, autoConnectOnStart, setAutoConnectOnStart, lastConnectedLine } = useApp();
+  return (
+    <>
+      <Section>
+        <Row label={tr('settings.languageLabel')} hint={tr('settings.languageHint')}>
+          <span data-testid="language-selector">
+            <SegmentedControl<LanguageMode> label={tr('settings.languageLabel')} value={langMode} onChange={setLanguage}
+              items={[
+                { value: 'system', label: tr('settings.langSystem') },
+                { value: 'zh-CN', label: tr('settings.langZh') },
+                { value: 'en', label: tr('settings.langEn') },
+              ]} />
+          </span>
+        </Row>
+        <Entry panel="hotkeys" title={tr('hotkeys.title')} hint={tr('settings.hotkeysHint')}>
+          <HotkeysPanel />
+        </Entry>
+      </Section>
+      <Section>
+        <Row
+          label={tr('settings.autostartLabel')}
+          hint={autostart && autoConnectOnStart ? tr('settings.autostartOnAuto') : tr('settings.autostartOnOnly')}
+        >
+          <StyleSwitch checked={autostart} onChange={setAutostart} label={tr('settings.autostartLabel')} />
+        </Row>
+        <Row
+          label={tr('settings.autoConnLabel')}
+          hint={
+            !autostart
+              ? tr('settings.autoConnNeedStart')
+              : lastConnectedLine
+                ? tr('settings.autoConnLast', { line: lastConnectedLine })
+                : tr('settings.autoConnNone')
+          }
+        >
+          <StyleSwitch
+            checked={autostart && autoConnectOnStart}
+            disabled={!autostart}
+            onChange={setAutoConnectOnStart}
+            label={tr('settings.autoConnLabel')}
+          />
+        </Row>
+      </Section>
+    </>
+  );
+}
+
+function Appearance() {
   const {
-    raw, setSettings,
-    t, themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes,
-    uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, langMode, setLanguage, locale, tr, rCtrl, autostart, setAutostart, autoConnectOnStart, setAutoConnectOnStart, lastConnectedLine, toast,
-    resetConfig, clearLocalData, appVersion, coreVersion, service, settingsSection, openSettings,
+    tr, t, locale, rCtrl, settings, themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes,
+    uiStyle, setUiStyle, reducedTransparency, setReducedTransparency,
   } = useApp();
+  const themeHint = themeMode === 'auto'
+    ? (themeSchedule.mode === 'sun'
+      ? tr('settings.themeHintSun', { sunrise: autoSunTimes.sunrise, sunset: autoSunTimes.sunset })
+      : tr('settings.themeHintCustom', { start: themeSchedule.darkStart, end: themeSchedule.darkEnd }))
+    : tr('settings.themeHintDefault');
+  return (
+    <Section>
+      <Row label={tr('settings.uiStyleLabel')} hint={tr('settings.uiStyleHint')}>
+        <SegmentedControl<'classic' | 'win11'> label={tr('settings.uiStyleLabel')} value={uiStyle} onChange={setUiStyle}
+          items={[{ value: 'classic', label: tr('settings.styleApple') }, { value: 'win11', label: tr('settings.styleWin11') }]} />
+      </Row>
+      <Row label={tr('settings.themeLabel')} hint={themeHint}>
+        <SegmentedControl<ThemeMode> label={tr('settings.themeLabel')} value={themeMode} onChange={setThemeMode}
+          items={[
+            { value: 'light', label: tr('settings.themeLight') },
+            { value: 'dark', label: tr('settings.themeDark') },
+            { value: 'system', label: tr('settings.themeSystem') },
+            { value: 'auto', label: tr('settings.themeAuto') },
+          ]} />
+      </Row>
+      {(themeMode === 'auto' || settings?.panel === 'schedule') && (
+        <Entry panel="schedule" title={tr('settings.autoModeLabel')} value={tr(themeSchedule.mode === 'sun' ? 'settings.autoModeSun' : 'settings.autoModeCustom')}>
+          <div className="mt-[var(--sp-1)] flex flex-col gap-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-[var(--sp-3)] py-[var(--sp-2)]" data-testid="theme-auto-panel">
+            <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)]">
+              <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('settings.autoModeLabel')}</span>
+              <SegmentedControl<'custom' | 'sun'> label={tr('settings.autoModeLabel')} value={themeSchedule.mode}
+                onChange={mode => setThemeSchedule({ ...themeSchedule, mode })}
+                items={[{ value: 'custom', label: tr('settings.autoModeCustom') }, { value: 'sun', label: tr('settings.autoModeSun') }]} />
+            </div>
+            {themeSchedule.mode === 'custom' ? (
+              <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                <span className="text-[var(--muted)]">{tr('settings.darkRange')}</span>
+                <div className="flex items-center gap-[var(--sp-2)]">
+                  <input type="time" aria-label={tr('settings.darkStartAria')} value={themeSchedule.darkStart}
+                    onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkStart: e.target.value }); }}
+                    className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
+                  <span className="text-[var(--muted)]">{tr('settings.to')}</span>
+                  <input type="time" aria-label={tr('settings.darkEndAria')} value={themeSchedule.darkEnd}
+                    onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkEnd: e.target.value }); }}
+                    className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
+                <span className="text-[var(--muted)]">
+                  {tr('settings.sunTodayPrefix')}<b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunrise}</b>{tr('settings.sunSunrise')}<b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunset}</b>{tr('settings.sunSunsetSuffix')}
+                </span>
+                <GlideSelect
+                  value={themeSchedule.city ?? 'auto'}
+                  onChange={v => {
+                    const preset = SUN_CITY_PRESETS.find(p => p.id === v) ?? SUN_CITY_PRESETS[0];
+                    setThemeSchedule({ ...themeSchedule, city: preset.id === 'auto' ? null : preset.id, lat: preset.lat, lon: preset.lon });
+                  }}
+                  options={SUN_CITY_PRESETS.map(p => ({ value: p.id, label: trCityLabel(p.id, locale) }))}
+                  size="md" radius={rCtrl} glideDuration={180} popDuration={160} rememberPosition align="right" menuWidth={180}
+                  accentColor={t.accent} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel={tr('settings.sunCityAria')}
+                />
+              </div>
+            )}
+          </div>
+        </Entry>
+      )}
+      <Row label={tr('settings.reduceTransLabel')} hint={tr('settings.reduceTransHint')}>
+        <span data-testid="reduce-transparency">
+          <StyleSwitch checked={reducedTransparency} onChange={setReducedTransparency} label={tr('settings.reduceTransLabel')} />
+        </span>
+      </Row>
+    </Section>
+  );
+}
+
+function Network() {
+  const { tr, aiGuardConfig, isp, traffic } = useApp();
+  const state = (on: boolean) => tr(on ? 'common.enabled' : 'common.disabled');
+  return (
+    <>
+      <TrafficPanel />
+      <Section>
+        <Entry panel="aiGuard" title={tr('aiGuard.title')} value={state(aiGuardConfig.enabled)}>
+          <AiGuardSettings />
+        </Entry>
+        <Entry panel="isp" title={tr('isp.title')} value={state(isp)}>
+          <Isp embedded />
+        </Entry>
+        <Entry panel="split" title={tr('traffic.splitTitle')} value={traffic.splitTunnel?.interface}>
+          <SplitTunnelPanel />
+        </Entry>
+        <Entry panel="dns" title={tr('dns.title')}>
+          <DnsPanel />
+        </Entry>
+        <Entry panel="bandwidth" title={tr('adv.title')}>
+          <AdvancedPanel>
+            <div className="pb-[var(--sp-2)]">
+              <div className="pb-[var(--sp-2)] text-[length:var(--fs-body)] font-medium">{tr('settings.probeTitle')}</div>
+              <ProbeFallbackField />
+            </div>
+          </AdvancedPanel>
+        </Entry>
+      </Section>
+    </>
+  );
+}
+
+function DataSettings() {
+  const { tr, raw, setSettings, profiles, activeProfile } = useApp();
   const subRefresh = normalizeSubRefreshInterval(raw?.settings.subRefreshInterval);
-  const allowHttpSubscriptions = raw?.settings.allowHttpSubscriptions === true;
-  const categories: { id: SettingsSection; label: string; hint: string }[] = [
-    { id: 'general', label: tr('settings.catGeneral'), hint: tr('settings.catGeneralHint') },
-    { id: 'network', label: tr('settings.catNetwork'), hint: tr('settings.catNetworkHint') },
-    { id: 'advanced', label: tr('settings.catAdvanced'), hint: tr('settings.catAdvancedHint') },
-  ];
+  return (
+    <>
+      <Section>
+        <Entry panel="profiles" title={tr('profiles.title')} hint={tr('settings.profilesHint')}
+          value={profiles.find(p => p.id === activeProfile)?.name}>
+          <ProfilesPanel />
+        </Entry>
+        <Entry panel="backup" title={tr('settings.backupTitle')} hint={tr('backup.exportDesc')}>
+          <BackupPanel />
+        </Entry>
+      </Section>
+      <Section>
+        <Row label={tr('settings.subRefreshLabel')} hint={subRefresh === 'off' ? tr('settings.subRefreshOffHint') : tr('settings.subRefreshHint')}>
+          <span data-testid="sub-refresh-interval" className="flex max-w-full flex-wrap justify-end">
+            <SegmentedControl<SubRefreshInterval> label={tr('settings.subRefreshAria')} value={subRefresh} size="sm"
+              onChange={v => { if (v !== subRefresh) void setSettings({ subRefreshInterval: v }); }}
+              items={SUB_REFRESH_OPTIONS.map(v => ({ value: v, label: tr(SUB_REFRESH_LABEL[v]) }))} />
+          </span>
+        </Row>
+      </Section>
+    </>
+  );
+}
+
+function ResetActions() {
+  const { tr, win11, rCtrl, t, resetConfig, clearLocalData, toast } = useApp();
   const hb = {
     holdTime: 1400, releaseTime: 180, pressScale: 0.98, wave: false, glow: false, size: 'sm' as const,
     radius: win11 ? rCtrl : 9999,
@@ -225,251 +396,135 @@ export default function Settings() {
     className: '',
     fillColor: t.bad, textColor: t.text, fillTextColor: t.bg,
   };
-  const { tier } = useViewport();
-  const masterDetail = isMasterDetailTier(tier);
-  const current = categories.find(c => c.id === settingsSection) ?? categories[0];
-  const themeHint = themeMode === 'auto'
-    ? (themeSchedule.mode === 'sun'
-      ? tr('settings.themeHintSun', { sunrise: autoSunTimes.sunrise, sunset: autoSunTimes.sunset })
-      : tr('settings.themeHintCustom', { start: themeSchedule.darkStart, end: themeSchedule.darkEnd }))
-    : tr('settings.themeHintDefault');
-
   return (
-    <div className="page-grid">
-      {/* 页面主标题固定为「设置」，副标题随当前分类更新，避免标题漂移 */}
-      <PageHeader title={tr('settings.title')} subtitle={current.hint} />
-      {!masterDetail && (
-        <Tabs label={tr('settings.tabsLabel')} value={current.id} onChange={openSettings}
-          items={categories.map(c => ({ value: c.id, label: c.label }))} />
-      )}
-      <div className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[200px_minmax(0,1fr)]' : 'flex flex-col gap-[var(--grid-gutter)]'}>
-        {masterDetail && (
-          <nav aria-label={tr('settings.tabsLabel')} data-testid="settings-master-nav" className="card sticky top-0 flex flex-col gap-1 p-2">
-            {categories.map(c => {
-              const active = current.id === c.id;
-              return (
-                <button
-                  key={c.id}
-                  type="button"
-                  aria-current={active ? 'page' : undefined}
-                  onClick={() => openSettings(c.id)}
-                  className={`flex w-full cursor-pointer flex-col gap-0.5 rounded-[var(--r-ctrl)] px-3 py-2 text-left transition-colors ${active ? 'bg-[var(--sel)] text-[var(--accent)]' : 'text-[var(--text)] hover:bg-[var(--hover)]'}`}
-                >
-                  <span className="text-[length:var(--fs-callout)] font-semibold">{c.label}</span>
-                  <span className="line-clamp-2 text-[length:var(--fs-caption)] leading-snug text-[var(--muted)]">{c.hint}</span>
-                </button>
-              );
-            })}
-          </nav>
+    <Section hint={tr('settings.resetHint')}>
+      <Row label={tr('settings.resetConfigLabel')} hint={tr('settings.resetConfigHint')}>
+        <HoldButton {...hb} doneLabel={tr('settings.resetConfigDone')} ariaLabel={tr('settings.resetConfigLabel')} holdHint={tr('settings.resetConfigHoldHint')}
+          onHold={async () => { if (await resetConfig()) toast({ title: tr('settings.resetConfigToast'), description: tr('settings.resetConfigToastDesc'), tone: 'warn' }); }}>{tr('settings.resetConfigLabel')}</HoldButton>
+      </Row>
+      <Row label={tr('settings.clearDataLabel')} hint={<span className="text-[var(--bad)]">{tr('settings.clearDataHint')}</span>}>
+        <HoldButton {...hb} doneLabel={tr('settings.clearDataDone')} ariaLabel={tr('settings.clearDataLabel')} holdHint={tr('settings.clearDataHoldHint')}
+          onHold={async () => { if (await clearLocalData()) toast({ title: tr('settings.clearDataToast'), description: tr('settings.clearDataToastDesc'), tone: 'warn' }); }}>{tr('settings.clearDataBtn')}</HoldButton>
+      </Row>
+    </Section>
+  );
+}
+
+function Advanced() {
+  const { tr, raw, setSettings, diagnosticPath } = useApp();
+  const allowHttpSubscriptions = raw?.settings.allowHttpSubscriptions === true;
+  return (
+    <>
+      <ServicePanel />
+      <Section>
+        <Entry panel="logs" title={tr('settings.logsTitle')}>
+          <p className="row-hint mb-2">{tr('settings.logsHint')}</p>
+          <Logs embedded />
+        </Entry>
+        <Row label={tr('settings.diagTitle')} hint={<>
+          {tr('settings.diagHint')}
+          {diagnosticPath && <Copyable text={diagnosticPath} label={tr('backup.copyPath')}
+            className="mono mt-1 block [overflow-wrap:anywhere] text-[var(--text)]">{diagnosticPath}</Copyable>}
+        </>}>
+          <DiagExportButton />
+        </Row>
+      </Section>
+      <Section>
+        <Row label={tr('settings.allowHttpSubLabel')} hint={tr('settings.allowHttpSubHint')}>
+          <span data-testid="allow-http-subscriptions">
+            <StyleSwitch
+              checked={allowHttpSubscriptions}
+              onChange={v => { void setSettings({ allowHttpSubscriptions: v }); }}
+              label={tr('settings.allowHttpSubLabel')}
+            />
+          </span>
+        </Row>
+        {allowHttpSubscriptions && (
+          <div
+            role="note"
+            data-testid="allow-http-subscriptions-risk"
+            className="mt-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--warn)_35%,transparent)] bg-[var(--warn-bg)] px-3 py-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--warn)]"
+          >
+            {tr('settings.allowHttpSubRisk')}
+          </div>
         )}
-        <div className="flex min-w-0 flex-col gap-[var(--grid-gutter)]">
-        {settingsSection === 'general' && <>
-          <ProfilesPanel />
-          <Section title={tr('settings.appearance')}>
-            <Row label={tr('settings.languageLabel')} hint={tr('settings.languageHint')}>
-              <span data-testid="language-selector">
-                <SegmentedControl<LanguageMode> label={tr('settings.languageLabel')} value={langMode} onChange={setLanguage}
-                  items={[
-                    { value: 'system', label: tr('settings.langSystem') },
-                    { value: 'zh-CN', label: tr('settings.langZh') },
-                    { value: 'en', label: tr('settings.langEn') },
-                  ]} />
-              </span>
-            </Row>
-            <Row label={tr('settings.uiStyleLabel')} hint={tr('settings.uiStyleHint')}>
-              <SegmentedControl<'classic' | 'win11'> label={tr('settings.uiStyleLabel')} value={uiStyle} onChange={setUiStyle}
-                items={[{ value: 'classic', label: tr('settings.styleApple') }, { value: 'win11', label: tr('settings.styleWin11') }]} />
-            </Row>
-            <Row label={tr('settings.themeLabel')} hint={themeHint}>
-              <SegmentedControl<ThemeMode> label={tr('settings.themeLabel')} value={themeMode} onChange={setThemeMode}
-                items={[
-                  { value: 'light', label: tr('settings.themeLight') },
-                  { value: 'dark', label: tr('settings.themeDark') },
-                  { value: 'system', label: tr('settings.themeSystem') },
-                  { value: 'auto', label: tr('settings.themeAuto') },
-                ]} />
-            </Row>
-            {themeMode === 'auto' && (
-              <div className="mt-[var(--sp-1)] flex flex-col gap-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-[var(--sp-3)] py-[var(--sp-2)]" data-testid="theme-auto-panel">
-                <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)]">
-                  <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('settings.autoModeLabel')}</span>
-                  <SegmentedControl<'custom' | 'sun'> label={tr('settings.autoModeLabel')} value={themeSchedule.mode}
-                    onChange={mode => setThemeSchedule({ ...themeSchedule, mode })}
-                    items={[{ value: 'custom', label: tr('settings.autoModeCustom') }, { value: 'sun', label: tr('settings.autoModeSun') }]} />
-                </div>
-                {themeSchedule.mode === 'custom' ? (
-                  <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
-                    <span className="text-[var(--muted)]">{tr('settings.darkRange')}</span>
-                    <div className="flex items-center gap-[var(--sp-2)]">
-                      <input type="time" aria-label={tr('settings.darkStartAria')} value={themeSchedule.darkStart}
-                        onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkStart: e.target.value }); }}
-                        className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
-                      <span className="text-[var(--muted)]">{tr('settings.to')}</span>
-                      <input type="time" aria-label={tr('settings.darkEndAria')} value={themeSchedule.darkEnd}
-                        onChange={e => { if (e.target.value) setThemeSchedule({ ...themeSchedule, darkEnd: e.target.value }); }}
-                        className="fld tnum h-[28px] px-2 text-[length:var(--fs-caption)]" />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)] border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
-                    <span className="text-[var(--muted)]">
-                      {tr('settings.sunTodayPrefix')}<b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunrise}</b>{tr('settings.sunSunrise')}<b className="tnum font-medium text-[var(--text)]">{autoSunTimes.sunset}</b>{tr('settings.sunSunsetSuffix')}
-                    </span>
-                    <GlideSelect
-                      value={themeSchedule.city ?? 'auto'}
-                      onChange={v => {
-                        const preset = SUN_CITY_PRESETS.find(p => p.id === v) ?? SUN_CITY_PRESETS[0];
-                        setThemeSchedule({ ...themeSchedule, city: preset.id === 'auto' ? null : preset.id, lat: preset.lat, lon: preset.lon });
-                      }}
-                      options={SUN_CITY_PRESETS.map(p => ({ value: p.id, label: trCityLabel(p.id, locale) }))}
-                      size="md" radius={rCtrl} glideDuration={180} popDuration={160} rememberPosition align="right" menuWidth={180}
-                      accentColor={t.accent} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel={tr('settings.sunCityAria')}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-            <Row label={tr('settings.reduceTransLabel')} hint={tr('settings.reduceTransHint')}>
-              <span data-testid="reduce-transparency">
-                <StyleSwitch checked={reducedTransparency} onChange={setReducedTransparency} label={tr('settings.reduceTransLabel')} />
-              </span>
-            </Row>
-          </Section>
+        <Entry panel="reset" title={tr('settings.resetTitle')}>
+          <ResetActions />
+        </Entry>
+      </Section>
+    </>
+  );
+}
 
-          <Section title={tr('settings.startup')}>
-            <Row
-              label={tr('settings.autostartLabel')}
-              hint={autostart && autoConnectOnStart ? tr('settings.autostartOnAuto') : tr('settings.autostartOnOnly')}
-            >
-              <StyleSwitch checked={autostart} onChange={setAutostart} label={tr('settings.autostartLabel')} />
-            </Row>
-            <Row
-              label={tr('settings.autoConnLabel')}
-              hint={
-                !autostart
-                  ? tr('settings.autoConnNeedStart')
-                  : lastConnectedLine
-                    ? tr('settings.autoConnLast', { line: lastConnectedLine })
-                    : tr('settings.autoConnNone')
-              }
-            >
-              <StyleSwitch
-                checked={autostart && autoConnectOnStart}
-                disabled={!autostart}
-                onChange={setAutoConnectOnStart}
-                label={tr('settings.autoConnLabel')}
-              />
-            </Row>
-          </Section>
+function About() {
+  const { tr, appVersion, coreVersion, service } = useApp();
+  return (
+    <>
+      <Section>
+        <Row label={tr('settings.versionLabel')}>
+          <span className="text-[length:var(--fs-body)]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span>
+        </Row>
+        <UpdateSectionRows />
+      </Section>
+      <Section>
+        <Entry panel="faq" title={tr('settings.faqTitle')}>
+          <HelpList items={[
+            [tr('settings.faq1Q'), tr('settings.faq1A')],
+            [tr('settings.faq2Q'), tr('settings.faq2A')],
+            [tr('settings.faq3Q'), tr('settings.faq3A')],
+          ]} />
+        </Entry>
+        <Entry panel="privacy" title={tr('settings.privacyTitle')}>
+          <div className="flex flex-col gap-[var(--sp-2)] py-[var(--sp-1)] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+            <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy1Head')}</span>{tr('settings.privacy1Body')}</p>
+            <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy2Head')}</span>{tr('settings.privacy2Body')}</p>
+            <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy3Head')}</span>{tr('settings.privacy3Body')}</p>
+          </div>
+        </Entry>
+      </Section>
+    </>
+  );
+}
 
-          <HotkeysPanel />
+const sections = {
+  general: { icon: IGear, content: General },
+  appearance: { icon: IAppearance, content: Appearance },
+  network: { icon: IGlobe, content: Network },
+  cages: { icon: ILock, content: Cages },
+  data: { icon: IData, content: DataSettings },
+  advanced: { icon: ISliders, content: Advanced },
+  about: { icon: IInfo, content: About },
+} satisfies Record<SettingsSection, { icon: () => ReactNode; content: () => ReactNode }>;
 
-          <BackupPanel />
-
-          <Section title={tr('settings.about')}>
-            <Row label={tr('settings.versionLabel')}>
-              <span className="text-[length:var(--fs-body)]"><VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} /></span>
-            </Row>
-            <UpdateSectionRows />
-            <div className="border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]">
-              <div className="mb-[2px] text-[length:var(--fs-body)] font-medium">{tr('settings.faqTitle')}</div>
-              <Accordion>
-                <AccordionItem id="faq-connect">
-                  <AccordionTrigger className="min-h-[30px] text-[length:var(--fs-body)]">{tr('settings.faq1Q')}</AccordionTrigger>
-                  <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
-                    {tr('settings.faq1A')}
-                  </AccordionContent>
-                </AccordionItem>
-                <AccordionItem id="faq-bypass">
-                  <AccordionTrigger className="min-h-[30px] text-[length:var(--fs-body)]">{tr('settings.faq2Q')}</AccordionTrigger>
-                  <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
-                    {tr('settings.faq2A')}
-                  </AccordionContent>
-                </AccordionItem>
-                <AccordionItem id="faq-upload">
-                  <AccordionTrigger className="min-h-[30px] text-[length:var(--fs-body)]">{tr('settings.faq3Q')}</AccordionTrigger>
-                  <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
-                    {tr('settings.faq3A')}
-                  </AccordionContent>
-                </AccordionItem>
-              </Accordion>
-            </div>
-          </Section>
-        </>}
-
-        {settingsSection === 'network' && <>
-          <AiGuardSettings />
-          <TrafficPanel />
-          <SplitTunnelPanel />
-          <Isp embedded />
-          <DnsPanel />
-          <Section title={tr('settings.subRefreshTitle')}>
-            <Row label={tr('settings.subRefreshLabel')} hint={subRefresh === 'off' ? tr('settings.subRefreshOffHint') : tr('settings.subRefreshHint')}>
-              <span data-testid="sub-refresh-interval" className="flex max-w-full flex-wrap justify-end">
-                <SegmentedControl<SubRefreshInterval> label={tr('settings.subRefreshAria')} value={subRefresh} size="sm"
-                  onChange={v => { if (v !== subRefresh) void setSettings({ subRefreshInterval: v }); }}
-                  items={SUB_REFRESH_OPTIONS.map(v => ({ value: v, label: tr(SUB_REFRESH_LABEL[v]) }))} />
-              </span>
-            </Row>
-          </Section>
-          <AdvancedPanel>
-            <div className="pb-[var(--sp-2)]">
-              <div className="pb-[var(--sp-2)] text-[length:var(--fs-body)] font-medium">{tr('settings.probeTitle')}</div>
-              <ProbeFallbackField />
-            </div>
-          </AdvancedPanel>
-        </>}
-
-        {settingsSection === 'advanced' && <>
-          <ServicePanel />
-          <Section title={tr('settings.subSecurityTitle')}>
-            <Row label={tr('settings.allowHttpSubLabel')} hint={tr('settings.allowHttpSubHint')}>
-              <span data-testid="allow-http-subscriptions">
-                <StyleSwitch
-                  checked={allowHttpSubscriptions}
-                  onChange={v => { void setSettings({ allowHttpSubscriptions: v }); }}
-                  label={tr('settings.allowHttpSubLabel')}
-                />
-              </span>
-            </Row>
-            {allowHttpSubscriptions && (
-              <div
-                role="note"
-                data-testid="allow-http-subscriptions-risk"
-                className="mt-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--warn)_35%,transparent)] bg-[var(--warn-bg)] px-3 py-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--warn)]"
-              >
-                {tr('settings.allowHttpSubRisk')}
-              </div>
-            )}
-          </Section>
-          <Section title={tr('settings.logsTitle')} hint={tr('settings.logsHint')}>
-            <Logs embedded />
-          </Section>
-          <Section title={tr('settings.diagTitle')}>
-            <Row label={tr('settings.diagLabel')} hint={tr('settings.diagHint')}>
-              <DiagExportButton />
-            </Row>
-          </Section>
-          <Section title={tr('settings.privacyTitle')}>
-            <div className="flex flex-col gap-[var(--sp-2)] py-[var(--sp-1)] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-              <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy1Head')}</span>{tr('settings.privacy1Body')}</p>
-              <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy2Head')}</span>{tr('settings.privacy2Body')}</p>
-              <p><span className="font-medium text-[var(--text)]">{tr('settings.privacy3Head')}</span>{tr('settings.privacy3Body')}</p>
-            </div>
-          </Section>
-          <Section title={tr('settings.resetTitle')} hint={tr('settings.resetHint')}>
-            <Row label={tr('settings.resetConfigLabel')} hint={tr('settings.resetConfigHint')}>
-              <HoldButton {...hb} doneLabel={tr('settings.resetConfigDone')} ariaLabel={tr('settings.resetConfigLabel')} holdHint={tr('settings.resetConfigHoldHint')}
-                onHold={async () => { if (await resetConfig()) toast({ title: tr('settings.resetConfigToast'), description: tr('settings.resetConfigToastDesc'), tone: 'warn' }); }}>{tr('settings.resetConfigLabel')}</HoldButton>
-            </Row>
-            <Row label={tr('settings.clearDataLabel')} hint={<span className="text-[var(--bad)]">{tr('settings.clearDataHint')}</span>}>
-              <HoldButton {...hb} doneLabel={tr('settings.clearDataDone')} ariaLabel={tr('settings.clearDataLabel')} holdHint={tr('settings.clearDataHoldHint')}
-                onHold={async () => { if (await clearLocalData()) toast({ title: tr('settings.clearDataToast'), description: tr('settings.clearDataToastDesc'), tone: 'warn' }); }}>{tr('settings.clearDataBtn')}</HoldButton>
-            </Row>
-          </Section>
-        </>}
-        </div>
-      </div>
+export default function Settings({ location }: { location: SettingsLocation }) {
+  const { tr, openSettings, update } = useApp();
+  const current = location.section;
+  const Content = sections[current].content;
+  const [revision, setRevision] = useState(0);
+  return (
+    <div className="settings-layout">
+      <nav aria-label={tr('settings.tabsLabel')} data-testid="settings-master-nav" className="settings-nav scroll-thin">
+        {(Object.keys(SETTINGS_SECTIONS) as SettingsSection[]).map(id => {
+          const Icon = sections[id].icon;
+          const label = tr(SETTINGS_SECTIONS[id]);
+          return (
+            <button key={id} type="button" data-testid={`settings-category-${id}`} title={label} aria-label={label}
+              aria-current={current === id ? 'page' : undefined} onClick={() => {
+                if (current === id && !location.panel) setRevision(v => v + 1);
+                openSettings(id);
+              }}>
+              <Icon />
+              <span>{label}</span>
+              {id === 'about' && update?.hasBadge && (
+                <i aria-label={tr('nav.updateAvailable')} className="size-1.5 shrink-0 rounded-full bg-[var(--bad)]" />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+      <DetailHost settings title={tr(SETTINGS_SECTIONS[current])} key={`${current}-${revision}`}>
+        <Content />
+      </DetailHost>
     </div>
   );
 }

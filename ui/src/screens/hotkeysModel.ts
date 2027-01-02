@@ -1,3 +1,5 @@
+import { macSettingsShortcut, settingsShortcut } from './settingsModel.ts';
+
 export const HOTKEY_ACTIONS = ['toggleConnection', 'toggleWindow', 'toggleRouting'] as const;
 export type HotkeyAction = typeof HOTKEY_ACTIONS[number];
 export type Hotkeys = Partial<Record<HotkeyAction, string | null>>;
@@ -65,7 +67,7 @@ export function normalizeHotkey(combo: unknown): { value: string } | { error: Ho
   const key = canonicalKey(keyPart);
   if (!key) return { error: 'invalid' };
   const value = [...['Ctrl', 'Alt', 'Shift', 'Super'].filter(m => found.has(m)), key].join('+');
-  if (['Alt+F4', 'Ctrl+Alt+Delete', 'Super+L'].includes(value)) return { error: 'reserved' };
+  if (['Alt+F4', 'Ctrl+Alt+Delete', 'Super+L', macSettingsShortcut ? 'Super+Comma' : 'Ctrl+Comma'].includes(value)) return { error: 'reserved' };
   return { value };
 }
 
@@ -90,6 +92,8 @@ export function modifiersOf(e: KeyInput): string[] {
 }
 
 export function recordHotkey(e: KeyInput): RecordedKey {
+  // A translated comma can come from a different physical key on some layouts.
+  if (settingsShortcut(e)) return { kind: 'error', error: 'reserved' };
   if (/^(Control|Alt|Shift|Meta|OS)(Left|Right)?$/.test(e.code) || ['Control', 'Alt', 'Shift', 'Meta', 'AltGraph', 'OS'].includes(e.key)) {
     return { kind: 'ignore' };
   }

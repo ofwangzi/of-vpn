@@ -6,11 +6,10 @@ import { useApp } from '../store';
 import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { StyleSwitch } from '../ui/fluent';
 import { IDown, ILock, IUp } from '../ui/icons';
-import { Dialog } from '../ui/kit';
+import { Check, Dialog } from '../ui/kit';
 import { GlassBtn } from '../ui/gl/NativeGlass';
 import { SubPageHeader } from '../ui/shared';
 import { Panel, Row } from '../ui/Win';
-import { Check } from './Nodes';
 import { fixedExitLabel } from './fixedExitEntry';
 import { ACTIONS, KINDS, MAX_RULES, localizedActionLabel, localizedKindHint, localizedKindLabel, move, newId, normalizeValue, remove, upsert, validateRouting } from './rulesModel';
 
@@ -95,7 +94,7 @@ function FixedExitEntry({ enabled, exit, onOpen }: { enabled: boolean; exit: str
   const { tr } = useApp();
   const state = enabled ? tr('rules.fixedExitOn') : tr('rules.fixedExitOff');
   return (
-    <button type="button" data-testid="rules-fixed-exit" data-enabled={enabled} onClick={onOpen}
+    <button type="button" data-testid="rules-fixed-exit" data-enabled={enabled} onClick={onOpen} aria-haspopup="dialog"
       aria-label={tr('rules.fixedExitAria', { state })}
       className="card flex w-full min-w-0 cursor-pointer items-center gap-3 px-[var(--sp-4)] py-[var(--sp-3)] text-left transition-colors hover:bg-[var(--hover)]">
       <span aria-hidden="true" className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${enabled ? 'bg-[var(--sel)] text-[var(--accent)]' : 'bg-[var(--hover)] text-[var(--muted)]'}`}><ILock /></span>
@@ -144,7 +143,7 @@ function CuratedPanel({ routing, commit, saving }: { routing: Routing; commit: (
   };
   return (
     <Panel title={tr('rules.curatedTitle')}>
-      <div className="flex flex-col" data-testid="curated-rules">
+      <div className="bounded-list scroll-thin max-h-[min(36vh,320px)]" data-testid="curated-rules">
         <p className="pb-1 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('rules.curatedHint')}</p>
         {CURATED.map(def => {
           const cur = stored.find(c => c.id === def.id);
@@ -176,7 +175,7 @@ function CuratedPanel({ routing, commit, saving }: { routing: Routing; commit: (
 }
 
 export default function Rules({ embedded = false }: { embedded?: boolean } = {}) {
-  const { routing, saveRouting, setPage, isp, ispCfg, askConfirm, toast, locale, tr } = useApp();
+  const { routing, saveRouting, setPage, openSettings, isp, ispCfg, askConfirm, toast, locale, tr } = useApp();
   const { tier } = useViewport();
   const masterDetail = isMasterDetailTier(tier);
   const kindLabel = localizedKindLabel(locale);
@@ -221,7 +220,7 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
       {!embedded && <SubPageHeader title={tr('rules.title')} backLabel={tr('nav.network')} onBack={() => setPage('network')} />}
 
       {/* P1-6：全局固定出口的显眼入口；只展示状态并打开既有的固定出口页面，不复制其设置逻辑 */}
-      <FixedExitEntry enabled={isp} exit={fixedExitLabel(ispCfg, tr('rules.fixedExitNoTarget'))} onOpen={() => setPage('isp')} />
+      <FixedExitEntry enabled={isp} exit={fixedExitLabel(ispCfg, tr('rules.fixedExitNoTarget'))} onOpen={() => openSettings('isp')} />
 
       {/* 用户规则前置到首屏，宽屏右侧内联编辑/检视，窄屏使用 Dialog */}
       <div inert={saving} className={masterDetail ? 'grid items-start gap-[var(--sp-4)] grid-cols-[minmax(0,1.25fr)_minmax(300px,0.9fr)]' : 'flex flex-col gap-[var(--sp-3)]'}>
@@ -236,7 +235,7 @@ export default function Rules({ embedded = false }: { embedded?: boolean } = {})
                 {tr('rules.intro')}
               </p>
               {rules.length === 0 && <div className="py-4 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('rules.empty')}</div>}
-              <ol className="flex flex-col" data-testid="rule-list">
+              <ol className="bounded-list scroll-thin max-h-[min(42vh,380px)]" data-testid="rule-list">
                 {rules.map((r, i) => (
                   <li key={r.id} data-testid="rule-row" data-rule-value={r.value} className={`border-t border-[var(--line)] py-2 first:border-t-0 ${masterDetail && draft?.id === r.id ? 'rounded-[var(--r-ctrl)] bg-[var(--sel)] px-2' : ''}`}>
                     <div className="flex flex-wrap items-center gap-2">

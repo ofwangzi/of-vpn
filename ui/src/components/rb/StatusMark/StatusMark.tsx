@@ -53,7 +53,6 @@ const StatusMark: React.FC<StatusMarkProps> = ({
   const travel = useMotionValue(0);
   const ringRef = useRef<SVGCircleElement>(null);
   const geo = useRef({ C, P });
-  geo.current = { C, P };
   const gen = useRef(0);
 
   const writeDash = () => {
@@ -66,6 +65,7 @@ const StatusMark: React.FC<StatusMarkProps> = ({
   };
 
   useLayoutEffect(() => {
+    geo.current = { C, P };
     writeDash();
     ringRef.current?.setAttribute('stroke-dashoffset', String(travel.get()));
     // eslint-disable-next-line react-hooks/exhaustive-deps

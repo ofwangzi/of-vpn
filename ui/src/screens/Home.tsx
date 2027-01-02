@@ -2,12 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Counter from '../components/rb/Counter/Counter';
 import { AUTO_ID, userMsg } from '../copy';
 import { trBackendText } from '../i18n';
-import { api, type IpInfo } from '../backend';
+import { api, type IpInfo, type UiProbe } from '../backend';
 import { WorldMap } from '../ui/WorldMap';
-import { Glass } from '../ui/Glass';
 import { computeCapsuleMetrics } from '../ui/capsuleOptics';
 import { useApp, useSpeed } from '../store';
-import { ConflictBanner, ConnButton, ConnStatus, CorpVpnStatusLine, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner } from '../ui/shared';
+import { ConflictBanner, ConnButton, ConnStatus, CorpVpnStatusLine, DownBanner, ProtectionBanner, ProxyDriftBanner, ProxyOnlyBanner, SubscriptionErrorBanner } from '../ui/shared';
 import { lineTail, quickSourceLabel } from '../ui/lineTail';
 import { OrbBubble, OrbLive } from '../ui/OfOrb';
 import { StyleSwitch } from '../ui/fluent';
@@ -17,7 +16,7 @@ import { useViewport } from '../hooks/useViewportTier';
 import { normalizePolicyGroup } from './rulesModel';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
 import { MsPill } from '../ui/Win';
-import { LinkButton, Metric, Section } from '../ui/kit';
+import { DetailRow, LinkButton, Metric, Section } from '../ui/kit';
 
 const HERO_H = 188;
 const MAP_TOP = 6;
@@ -63,108 +62,72 @@ function Hero({ subtitle, height = HERO_H }: { subtitle: string; height?: number
         </div>
       )}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[106px]" style={{ background: 'var(--hero-scrim)' }} />
-      <div className="absolute left-4 z-10 max-w-[360px]" style={{ bottom: CAPSULE_BOTTOM + CAPSULE_H + 8 }}><OrbBubble msg={speech} glass /></div>
+      <div className="absolute left-4 z-10 max-w-[360px]" style={{ bottom: CAPSULE_BOTTOM + CAPSULE_H + 8 }}><OrbBubble msg={speech} /></div>
       {w > 0 && (
-        <div className="absolute right-3 bottom-3 left-3 z-10">
-          <Glass w={w - 24} h={CAPSULE_H} r={heroRadius} tint="clear" style={{ padding: 0 }}>
-            <div
-              className="flex w-full items-center gap-[var(--sp-3)]"
-              style={{ paddingInlineStart: heroOptics.padStart, paddingInlineEnd: heroOptics.padEnd }}
-            >
-              <OrbLive state={os} size={50} bg={t.surface} />
-              <div className="flex min-w-0 flex-1 flex-col gap-[2px]">
-                <ConnStatus mark={false} size={w < 470 ? 'sm' : 'lg'} />
-                <span className="truncate text-[length:var(--fs-caption)] text-[var(--muted)]">{subtitle}</span>
-              </div>
-              <ConnButton />
-            </div>
-          </Glass>
+        <div
+          className="absolute right-3 bottom-3 left-3 z-10 flex items-center gap-[var(--sp-3)] border border-[var(--line)] bg-[var(--elevated)] shadow-[var(--card-shadow)]"
+          style={{ height: CAPSULE_H, borderRadius: heroRadius, paddingInlineStart: heroOptics.padStart, paddingInlineEnd: heroOptics.padEnd }}
+        >
+          <OrbLive state={os} size={50} bg={t.elevated} />
+          <div className="flex min-w-0 flex-1 flex-col gap-[2px]">
+            <ConnStatus mark={false} size={w < 470 ? 'sm' : 'lg'} />
+            <span className="truncate text-[length:var(--fs-caption)] text-[var(--muted)]">{subtitle}</span>
+          </div>
+          <ConnButton />
         </div>
       )}
     </div>
   );
 }
 
-/** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。默认直接展开不折叠。 */
+/** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。保留自动探测，在详情页查看结果和操作。 */
 function Health() {
-  const { conn, node, toast, askConfirm, tr } = useApp();
-  const [probes, setProbes] = useState<{ name: string; ms: number | null }[] | null>(null);
-  const [probeErr, setProbeErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [info, setInfo] = useState<IpInfo | null>(null);
-  const [locating, setLocating] = useState(false);
-  const probeSeqRef = useRef(0);
-  const ipSeqRef = useRef(0);
-  const aliveRef = useRef(true);
+  const { node, toast, askConfirm, tr } = useApp();
+  const [probes, setProbes] = useState<UiProbe[] | null>(null);
+  const [failure, setFailure] = useState<{ reason: unknown } | null>(null);
+  const probeErr = failure && userMsg(failure.reason, tr('home.healthErr'));
+  const [busy, setBusy] = useState(true);
+  const [lookup, setLookup] = useState<{ ip: string; info?: IpInfo } | null>(null);
+  const request = useRef<object | null>(null);
+  if (lookup && lookup.ip !== node.exit) setLookup(null);
+  const info = lookup?.info;
 
+  // Mount only for the active line. Retests keep the previous timings visible.
   useEffect(() => {
-    aliveRef.current = true;
-    return () => { aliveRef.current = false; };
-  }, []);
+    if (!busy) return;
+    let active = true;
+    api.probeHealth().then(
+      result => { if (active) setProbes(result.targets); },
+      reason => { if (active) { setProbes(null); setFailure({ reason }); } },
+    ).finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [busy]);
 
-  const run = async () => {
-    if (busy) return;
-    const seq = ++probeSeqRef.current;
-    setBusy(true); setProbeErr(null);
-    try {
-      const r = await api.probeHealth();
-      if (aliveRef.current && probeSeqRef.current === seq) setProbes(r.targets);
-    } catch (e) {
-      if (aliveRef.current && probeSeqRef.current === seq) {
-        setProbes(null);
-        setProbeErr(userMsg(e, tr('home.healthErr')));
-      }
-    } finally {
-      if (aliveRef.current && probeSeqRef.current === seq) setBusy(false);
-    }
-  };
-  useEffect(() => {
-    probeSeqRef.current++;
-    ipSeqRef.current++;
-    setProbes(null); setInfo(null); setProbeErr(null); setBusy(false); setLocating(false);
-    if (conn === 'on') {
-      const seq = ++probeSeqRef.current;
-      setBusy(true);
-      api.probeHealth().then(
-        r => { if (aliveRef.current && probeSeqRef.current === seq) setProbes(r.targets); },
-        e => { if (aliveRef.current && probeSeqRef.current === seq) { setProbes(null); setProbeErr(userMsg(e, tr('home.healthErr'))); } },
-      ).finally(() => { if (aliveRef.current && probeSeqRef.current === seq) setBusy(false); });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn, node.id]);
-  useEffect(() => {
-    ipSeqRef.current++;
-    setInfo(null);
-    setLocating(false);
-  }, [node.exit]);
-
+  // An exit can change while confirmation or the lookup itself is pending.
+  useLayoutEffect(() => () => { request.current = null; }, [node.exit]);
   const locate = async () => {
-    if (locating || !node.exit || node.exit === '—') return;
-    const targetIp = node.exit;
-    const seq = ++ipSeqRef.current;
+    if (lookup || !node.exit || node.exit === '—') return;
+    const ip = node.exit;
+    const pending = {};
+    request.current = pending;
     if (!(await askConfirm(tr('home.ipLookupConfirm'), tr('home.ipLookupOk')))) return;
-    if (!aliveRef.current || ipSeqRef.current !== seq) return;
-    setLocating(true);
+    if (request.current !== pending) return;
+    setLookup({ ip });
     try {
-      const res = await api.lookupIpInfo(targetIp);
-      if (aliveRef.current && ipSeqRef.current === seq) setInfo(res);
+      const result = await api.lookupIpInfo(ip);
+      if (request.current === pending) setLookup({ ip, info: result });
     } catch (e) {
-      if (aliveRef.current && ipSeqRef.current === seq) toast({ title: userMsg(e, tr('home.ipLookupFail')), tone: 'bad' });
-    } finally {
-      if (aliveRef.current && ipSeqRef.current === seq) setLocating(false);
+      if (request.current !== pending) return;
+      setLookup(null);
+      toast({ title: userMsg(e, tr('home.ipLookupFail')), tone: 'bad' });
     }
   };
-  if (conn !== 'on') return null;
   const rows = probes ?? [{ name: 'Google', ms: null }, { name: 'Cloudflare', ms: null }, { name: 'GitHub', ms: null }];
   return (
-    <div className="card shrink-0" data-testid="health-card">
-      <div className="flex min-h-[44px] items-center justify-between gap-[var(--sp-3)] px-[var(--card-pad-x)] pt-[var(--sp-3)] pb-[var(--sp-2)]">
-        <span className="section-title shrink-0 whitespace-nowrap">{tr('home.healthTitle')}</span>
-        <span className="tnum shrink-0 whitespace-nowrap text-[length:var(--fs-footnote)] text-[var(--muted)]">
-          {rows.map(r => (r.ms === null ? '—' : `${r.ms}`)).join(' / ')} ms
-        </span>
-      </div>
-      <div className="border-t border-[var(--line)] px-[var(--card-pad-x)] pt-[var(--sp-3)] pb-[var(--sp-3)]">
+    <div className="card shrink-0 px-[var(--card-pad-x)]" data-testid="health-card">
+      <DetailRow title={tr('home.healthTitle')} testid="health-details"
+        value={probeErr ? <span className="text-[var(--bad)]">{tr('home.healthErr')}</span>
+          : busy ? tr('home.healthChecking') : `${rows.map(r => r.ms ?? '—').join(' / ')} ms`}>
         <div className="grid grid-cols-3 divide-x divide-[var(--line)]">
           {rows.map((p, i) => (
             <div key={p.name} className={`flex min-w-0 flex-col gap-[4px] ${i === 0 ? 'pr-2.5' : i === 2 ? 'pl-2.5' : 'px-2.5'}`}>
@@ -180,11 +143,11 @@ function Health() {
           {info ? (
             <span className="min-w-0 truncate" data-testid="ip-info">{[info.country, info.city, info.asn ? `AS${info.asn}` : null, info.organization].filter(Boolean).join(' · ')}</span>
           ) : (
-            <LinkButton onClick={() => void locate()} tone="muted">{locating ? tr('home.ipLookupLoading') : tr('home.ipLookupAction')}</LinkButton>
+            <LinkButton onClick={() => void locate()} tone="muted">{lookup ? tr('home.ipLookupLoading') : tr('home.ipLookupAction')}</LinkButton>
           )}
-          <span className="ml-auto"><LinkButton onClick={() => void run()}>{busy ? tr('home.healthCheckingEllipsis') : tr('home.healthRetest')}</LinkButton></span>
+          <span className="ml-auto"><LinkButton onClick={() => { setFailure(null); setBusy(true); }}>{busy ? tr('home.healthCheckingEllipsis') : tr('home.healthRetest')}</LinkButton></span>
         </div>
-      </div>
+      </DetailRow>
     </div>
   );
 }
@@ -217,31 +180,33 @@ function PolicyGroupsSummaryCard() {
         <p className="py-2 text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('home.groupsEmpty')}</p>
       ) : (
         <div className="flex flex-col">
-          {groups.slice(0, 3).map(g => {
-            const st = runtimeById.get(g.id);
-            const blocked = st?.state === 'blocked';
-            const dead = st?.state === 'dead';
-            const statusText = blocked
-              ? tr('groups.statusBlocked')
-              : dead
-                ? tr('groups.statusDead')
-                : st?.state === 'manual'
-                  ? tr('groups.statusManual', { cur: st.current ?? g.manualMember ?? '—' })
-                  : g.type === 'auto'
-                    ? (st?.current ? tr('groups.statusAuto', { cur: st.current }) : tr('groups.statusAutoIdle'))
-                    : tr('groups.statusCurrent', { cur: st?.current ?? g.members[0] ?? '—' });
-            return (
-              <div key={g.id} className="row">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
-                  {g.failClosed && <span className="tag shrink-0">{tr('groups.tagStrict')}</span>}
+          <div className="bounded-list scroll-thin max-h-[min(22vh,144px)]" data-testid="home-group-list">
+            {groups.map(g => {
+              const st = runtimeById.get(g.id);
+              const blocked = st?.state === 'blocked';
+              const dead = st?.state === 'dead';
+              const statusText = blocked
+                ? tr('groups.statusBlocked')
+                : dead
+                  ? tr('groups.statusDead')
+                  : st?.state === 'manual'
+                    ? tr('groups.statusManual', { cur: st.current ?? g.manualMember ?? '—' })
+                    : g.type === 'auto'
+                      ? (st?.current ? tr('groups.statusAuto', { cur: st.current }) : tr('groups.statusAutoIdle'))
+                      : tr('groups.statusCurrent', { cur: st?.current ?? g.members[0] ?? '—' });
+              return (
+                <div key={g.id} className="row">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[length:var(--fs-body)] font-semibold">{g.name}</span>
+                    {g.failClosed && <span className="tag shrink-0">{tr('groups.tagStrict')}</span>}
+                  </div>
+                  <span className={`min-w-0 truncate text-[length:var(--fs-caption)] ${blocked || dead ? 'font-medium text-[var(--bad)]' : 'text-[var(--muted)]'}`}>
+                    {statusText}
+                  </span>
                 </div>
-                <span className={`min-w-0 truncate text-[length:var(--fs-caption)] ${blocked || dead ? 'font-medium text-[var(--bad)]' : 'text-[var(--muted)]'}`}>
-                  {statusText}
-                </span>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
           {primary && (
             <div className="mt-2 flex items-center justify-between gap-3 rounded-[var(--r-ctrl)] bg-[var(--sel)] px-3 py-2.5">
               <div className="min-w-0 flex-1">
@@ -264,7 +229,7 @@ function PolicyGroupsSummaryCard() {
 
 export default function Home() {
   const {
-    conn, node, nodes, extNodes, selectedId, autoMode, setNodeId, setPage, openNodes, openSettings,
+    conn, node, nodes, extNodes, selectedId, autoMode, setNodeId, setPage, openSettings,
     t, sources, traffic, routing, cfIps, cfLines, cfTestedAt, stats, loadStats, service, locale, tr,
   } = useApp();
   const speed = useSpeed();
@@ -339,7 +304,6 @@ export default function Home() {
     }
     return best;
   }, [cfLines, nodes, extNodes]);
-  const badSources = sources.filter(s => s.lastError).length;
   const modeLabel = traffic.mode === 'tun' ? tr('traffic.modeTun') : traffic.mode === 'proxy' ? tr('traffic.modeProxy') : tr('traffic.modeBoth');
   const ruleCount = routing.rules.filter(r => r.enabled).length;
 
@@ -359,12 +323,7 @@ export default function Home() {
       <ProxyDriftBanner />
       <ProxyOnlyBanner />
       <DownBanner />
-      {badSources > 0 && (
-        <div role="alert" className="flex shrink-0 items-center justify-between gap-[var(--sp-3)] rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[var(--warn-bg)] px-[var(--sp-4)] py-[var(--sp-3)]">
-          <span className="text-[length:var(--fs-body)] font-medium text-[var(--warn)]">{tr('home.badSources', { count: badSources })}</span>
-          <LinkButton onClick={() => openNodes('sources')}>{tr('home.viewSources')}</LinkButton>
-        </div>
-      )}
+      <SubscriptionErrorBanner />
       {service !== 'ok' && (
         <div role="alert" className="flex shrink-0 items-center justify-between gap-[var(--sp-3)] rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[var(--warn-bg)] px-[var(--sp-4)] py-[var(--sp-3)]">
           <span className="text-[length:var(--fs-body)] font-medium text-[var(--warn)]">{tr('home.serviceDown')}</span>
@@ -375,7 +334,7 @@ export default function Home() {
   );
 
   const metricsCard = (
-    <div className={`card grid shrink-0 grid-cols-2 divide-x divide-[var(--line)] transition-opacity duration-200 sm:grid-cols-4 ${live ? 'opacity-100' : 'opacity-65'}`}>
+    <div className="card grid shrink-0 grid-cols-2 divide-x divide-[var(--line)] sm:grid-cols-4">
       <Metric label={tr('home.metricLatency')}>{live && node.ms != null && node.ms > 0
         ? <span className="inline-flex items-baseline gap-[4px]" style={{ color: t.ok }}>
             <Counter value={node.ms} minDigits={2} {...counterProps} />
@@ -408,7 +367,7 @@ export default function Home() {
   const quickSwitchCard = (
     <Section title={tr('home.quickSwitch')} actions={<LinkButton onClick={() => setPage('nodes')}>{tr('home.manageAllLines')}</LinkButton>}
       className="flex min-h-0 flex-1 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
-      <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
+      <div className="quick-list bounded-list scroll-thin flex min-h-0 max-h-[min(42vh,300px)] flex-1 flex-col gap-[2px] pb-1">
         <button type="button" data-testid="quick-auto" onClick={() => setNodeId(AUTO_ID)}
           className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
           <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
@@ -457,7 +416,7 @@ export default function Home() {
           <div className="row-label">{tr('home.takeoverMode')}</div>
           <div className="row-hint">{tr('home.takeoverHint', { mode: modeLabel, count: ruleCount })}</div>
         </div>
-        <LinkButton onClick={() => setPage('network')}>{tr('home.change')}</LinkButton>
+        <LinkButton onClick={() => openSettings('network')}>{tr('home.change')}</LinkButton>
       </div>
       <div className="row">
         <div className="min-w-0">
@@ -493,7 +452,7 @@ export default function Home() {
             <AiGuardHome />
             <CorpVpnStatusLine />
             {metricsCard}
-            <Health />
+            {live && <Health key={node.id} />}
             {overviewCard}
           </div>
           <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
@@ -514,11 +473,16 @@ export default function Home() {
       <AiGuardHome />
       <CorpVpnStatusLine />
       {metricsCard}
-      <div className="grid-2-sym flex-auto">
+      <div className="home-tools grid-2-sym flex-auto">
         {quickSwitchCard}
         <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
-          <Health />
-          {overviewCard}
+          {live && <Health key={node.id} />}
+          <div className="card px-[var(--card-pad-x)] min-[860px]:hidden">
+            <DetailRow title={tr('home.overviewTitle')} value={modeLabel} testid="home-overview">
+              {overviewCard}
+            </DetailRow>
+          </div>
+          <div className="hidden min-[860px]:contents">{overviewCard}</div>
         </div>
       </div>
     </div>

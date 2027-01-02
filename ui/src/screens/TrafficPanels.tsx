@@ -2,12 +2,13 @@ import { useRef, useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
 import type { SplitTunnelSettings, TrafficMode } from '../backend';
-import { Check } from './Nodes';
-import { ConnStatus, formatCorpVpnSummary } from '../ui/shared';
-import { PageHeader, SegmentedControl, Tabs, Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '../ui/kit';
+import { ConnStatus } from '../ui/shared';
+import { Check, PageHeader, SegmentedControl, Tabs, Dialog, DetailRow, NavigationRow, HelpList } from '../ui/kit';
 import { IWarn } from '../ui/icons';
 import { Panel, Row } from '../ui/Win';
-import { allowLanAsk, hijackOffAsk, ipv6OffNote, localizedCnDns, localizedModes, localizedRemoteDns, proxyOnlyWarning, repairAsk, validateCustomDns, validatePort, type DnsPreset } from './trafficModel';
+import { allowLanAsk, formatCorpVpnSummary, hijackOffAsk, ipv6OffNote, localizedCnDns, localizedModes, localizedRemoteDns, proxyOnlyWarning, repairAsk, validateCustomDns, validatePort, type DnsPreset } from './trafficModel';
+import { DetailPage } from '../ui/DetailPage';
+import { Entry } from './SettingsEntry';
 import GroupsPanel from './Groups';
 import Rules from './Rules';
 import Connections from './Connections';
@@ -16,7 +17,7 @@ function Warn({ children, tone = 'warn', testid }: { children: React.ReactNode; 
   const c = tone === 'bad' ? 'var(--bad)' : 'var(--warn)';
   return (
     <div data-testid={testid} role="note" className="mt-2 mb-1 flex items-start gap-2 rounded-[var(--r-ctrl)] border px-3 py-2 text-[length:var(--fs-caption)] leading-relaxed"
-      style={{ borderColor: `color-mix(in srgb, ${c} 38%, transparent)`, background: `color-mix(in srgb, ${c} 10%, transparent)` }}>
+      style={{ borderColor: `color-mix(in srgb, ${c} 38%, transparent)`, background: `color-mix(in srgb, ${c} 10%, var(--surface))` }}>
       <span className="mt-[2px] shrink-0" style={{ color: c }}><IWarn /></span>
       <span className="text-[var(--text)]">{children}</span>
     </div>
@@ -79,8 +80,8 @@ export function TrafficPanel() {
       : tr('traffic.modeBothHint');
 
   return (
-    <Panel title={tr('traffic.title')} right={live ? <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('traffic.reapplyHint')}</span> : undefined}>
-      <Row label={tr('traffic.modeLabel')} hint={modeHint}>
+    <Panel>
+      <Row label={tr('traffic.modeLabel')} hint={live ? <>{modeHint} · {tr('traffic.reapplyHint')}</> : modeHint}>
         <span data-testid="traffic-mode" data-mode={traffic.mode}>
           <SegmentedControl<TrafficMode> label={tr('traffic.modeLabel')} value={traffic.mode} onChange={v => void pick(v)}
             items={modes.map(m => ({ value: m.value, label: m.label }))} />
@@ -88,18 +89,11 @@ export function TrafficPanel() {
       </Row>
       {traffic.mode === 'proxy' && <Warn tone="bad" testid="proxy-only-warning"><div>
         <p>{tr('traffic.proxyOnlyBannerDesc')}</p>
-        <details className="mt-[8px]">
-          <summary className="cursor-pointer text-[var(--muted)]">{tr('traffic.proxyOnlyScopeSummary')}</summary>
-          <p className="mt-[4px]">{proxyOnlyWarning(locale)}</p>
-        </details>
+        <DetailRow title={tr('traffic.proxyOnlyScopeSummary')} testid="proxy-only-scope">
+          <p className="row-hint">{proxyOnlyWarning(locale)}</p>
+        </DetailRow>
       </div></Warn>}
-      <details open className="group border-t border-[var(--line)] pt-[var(--sp-2)]">
-        <summary className="flex cursor-pointer items-center gap-1.5 py-[var(--sp-1)] text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
-          <svg aria-hidden="true" className="shrink-0 transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          {tr('traffic.moreOptions')}
-        </summary>
+      <Entry panel="ports" title={tr('traffic.moreOptions')} testid="traffic-options">
         {usesProxy && (
           <Row label={tr('traffic.localPort')}
             hint={portErr ? <span className="text-[var(--bad)]" data-testid="proxy-port-error">{portErr}</span> : traffic.allowLan ? <>{tr('traffic.lanOnHintPrefix')}<span className="tnum">{tr('traffic.lanIpPlaceholder')}:{traffic.proxyPort}</span></> : <>{tr('traffic.lanOffHintPrefix')}<span className="tnum">127.0.0.1:{traffic.proxyPort}</span>{tr('traffic.lanOffHintSuffix')}</>}>
@@ -117,7 +111,7 @@ export function TrafficPanel() {
         <Row label={<Check label={tr('traffic.preserveConnections')} checked={traffic.preserveConnections ?? false}
           onChange={v => void saveTraffic({ preserveConnections: v })} />}
           hint={tr('traffic.preserveConnectionsHint')} />
-      </details>
+      </Entry>
     </Panel>
   );
 }
@@ -151,7 +145,7 @@ export function SplitTunnelPanel() {
   const save = async (splitTunnel: SplitTunnelSettings | null) => {
     setSaving(true);
     try {
-      if (await saveTraffic({ ...traffic, splitTunnel })) setDraft(null);
+      if (await saveTraffic({ splitTunnel })) setDraft(null);
     } finally {
       setSaving(false);
     }
@@ -161,7 +155,6 @@ export function SplitTunnelPanel() {
     setSavingManual(true);
     try {
       const ok = await saveTraffic({
-        ...traffic,
         corpVpnManual: {
           extraCidrs: splitLines(extraCidrsText),
           extraDomains: splitLines(extraDomainsText),
@@ -170,13 +163,14 @@ export function SplitTunnelPanel() {
       if (ok) {
         setExtraCidrsDraft(null);
         setExtraDomainsDraft(null);
+        setAdvOpen(false);
       }
     } finally {
       setSavingManual(false);
     }
   };
   return (
-    <Panel title={tr('traffic.splitTitle')}>
+    <Panel>
       {corpVpns.length > 0 && (
         <div data-testid="settings-corp-vpn-detected" className="mb-2 flex flex-col gap-1.5">
           {corpVpns.map(vpn => (
@@ -190,7 +184,7 @@ export function SplitTunnelPanel() {
                 style={{ background: 'var(--info)' }}
               />
               <div className="min-w-0 flex-1 break-words" data-selectable>
-                <div className="font-medium">{formatCorpVpnSummary(vpn, tr, locale)}</div>
+                <div className="font-medium">{formatCorpVpnSummary(vpn, locale)}</div>
                 {vpn.subnets.length > 0 && (
                   <div className="mt-0.5 break-all font-mono text-[length:var(--fs-micro)] text-[var(--muted)]">
                     {vpn.subnets.join(', ')}
@@ -207,73 +201,64 @@ export function SplitTunnelPanel() {
         {traffic.mode === 'proxy' && <span className="mt-1 block">{tr('traffic.splitInactive')}</span>}
         {split && <span className="mt-1 block break-words font-mono">{split.cidrs.join(', ')}</span>}
       </>}>
-        {!draft && <button type="button" data-testid="split-tunnel-edit" onClick={() => setDraft(splitTunnelDraft(split))}
-          disabled={saving} className="btn disabled:opacity-50">{tr(split ? 'common.edit' : 'traffic.splitAdd')}</button>}
+        <button type="button" data-testid="split-tunnel-edit" onClick={() => setDraft(splitTunnelDraft(split))}
+          disabled={saving} className="btn disabled:opacity-50">{tr(split ? 'common.edit' : 'traffic.splitAdd')}</button>
       </Row>
-      {draft && <form data-testid="split-tunnel-form" className="mt-2 grid gap-3"
-        onSubmit={event => {
-          event.preventDefault();
-          void save({
-            interface: draft.adapter.trim(),
-            cidrs: splitLines(draft.ranges),
-            dnsServer: draft.dnsServer.trim() || null,
-            dnsSuffixes: splitLines(draft.suffixes),
-          });
+      {draft && (
+        <DetailPage title={tr(split ? 'common.edit' : 'traffic.splitAdd')} onBack={() => { if (!saving) setDraft(null); }} testid="split-tunnel-page">
+          <form data-testid="split-tunnel-form" className="mt-2 grid gap-3"
+            onSubmit={event => {
+              event.preventDefault();
+              void save({
+                interface: draft.adapter.trim(),
+                cidrs: splitLines(draft.ranges),
+                dnsServer: draft.dnsServer.trim() || null,
+                dnsSuffixes: splitLines(draft.suffixes),
+              });
+            }}>
+            <fieldset className="grid min-w-0 gap-3" disabled={saving}>
+              <label className="grid gap-1 text-sm font-medium">
+                {tr('traffic.splitInterface')}
+                <input className="fld w-full px-2 py-2 font-mono text-sm" value={draft.adapter} required
+                  onChange={e => setDraft({ ...draft, adapter: e.target.value })} autoComplete="off" spellCheck={false} />
+                <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitInterfaceHint')}</span>
+              </label>
+              <label className="grid gap-1 text-sm font-medium">
+                {tr('traffic.splitCidrs')}
+                <textarea className="fld w-full px-2 py-2 font-mono text-sm" rows={2} value={draft.ranges} required
+                  placeholder="10.20.0.0/16" onChange={e => setDraft({ ...draft, ranges: e.target.value })} spellCheck={false} />
+                <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitCidrsHint')}</span>
+              </label>
+              <label className="grid gap-1 text-sm font-medium">
+                {tr('traffic.splitDns')}
+                <input className="fld w-full px-2 py-2 font-mono text-sm" value={draft.dnsServer}
+                  onChange={e => setDraft({ ...draft, dnsServer: e.target.value })} autoComplete="off" spellCheck={false} />
+                <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitDnsHint')}</span>
+              </label>
+              <label className="grid gap-1 text-sm font-medium">
+                {tr('traffic.splitSuffixes')}
+                <textarea className="fld w-full px-2 py-2 font-mono text-sm" rows={2} value={draft.suffixes}
+                  required={Boolean(draft.dnsServer.trim())} onChange={e => setDraft({ ...draft, suffixes: e.target.value })} spellCheck={false} />
+                <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitSuffixesHint')}</span>
+              </label>
+            </fieldset>
+            <div className="flex flex-wrap gap-2">
+              <button type="submit" disabled={saving} className="btn-accent disabled:opacity-50">{tr(saving ? 'common.saving' : 'common.save')}</button>
+              <button type="button" disabled={saving} onClick={() => setDraft(null)} className="btn disabled:opacity-50">{tr('common.cancel')}</button>
+              {split && <button type="button" disabled={saving} onClick={() => void save(null)}
+                className="btn disabled:opacity-50">{tr('traffic.splitRemove')}</button>}
+            </div>
+          </form>
+        </DetailPage>
+      )}
+      <NavigationRow testid="corp-vpn-advanced-toggle" title={tr('corpVpn.advancedToggle')} onOpen={() => setAdvOpen(true)} />
+      {advOpen && (
+        <DetailPage title={tr('corpVpn.advancedToggle')} testid="corp-vpn-advanced" onBack={() => {
+          if (savingManual) return;
+          setExtraCidrsDraft(null);
+          setExtraDomainsDraft(null);
+          setAdvOpen(false);
         }}>
-        <fieldset className="grid min-w-0 gap-3" disabled={saving}>
-          <label className="grid gap-1 text-sm font-medium">
-            {tr('traffic.splitInterface')}
-            <input className="fld w-full px-2 py-2 font-mono text-sm" value={draft.adapter} required
-              onChange={e => setDraft({ ...draft, adapter: e.target.value })} autoComplete="off" spellCheck={false} />
-            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitInterfaceHint')}</span>
-          </label>
-          <label className="grid gap-1 text-sm font-medium">
-            {tr('traffic.splitCidrs')}
-            <textarea className="fld w-full px-2 py-2 font-mono text-sm" rows={2} value={draft.ranges} required
-              placeholder="10.20.0.0/16" onChange={e => setDraft({ ...draft, ranges: e.target.value })} spellCheck={false} />
-            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitCidrsHint')}</span>
-          </label>
-          <label className="grid gap-1 text-sm font-medium">
-            {tr('traffic.splitDns')}
-            <input className="fld w-full px-2 py-2 font-mono text-sm" value={draft.dnsServer}
-              onChange={e => setDraft({ ...draft, dnsServer: e.target.value })} autoComplete="off" spellCheck={false} />
-            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitDnsHint')}</span>
-          </label>
-          <label className="grid gap-1 text-sm font-medium">
-            {tr('traffic.splitSuffixes')}
-            <textarea className="fld w-full px-2 py-2 font-mono text-sm" rows={2} value={draft.suffixes}
-              required={Boolean(draft.dnsServer.trim())} onChange={e => setDraft({ ...draft, suffixes: e.target.value })} spellCheck={false} />
-            <span className="text-xs font-normal text-[var(--muted)]">{tr('traffic.splitSuffixesHint')}</span>
-          </label>
-        </fieldset>
-        <div className="flex flex-wrap gap-2">
-          <button type="submit" disabled={saving} className="btn-accent disabled:opacity-50">{tr(saving ? 'common.saving' : 'common.save')}</button>
-          <button type="button" disabled={saving} onClick={() => setDraft(null)} className="btn disabled:opacity-50">{tr('common.cancel')}</button>
-          {split && <button type="button" disabled={saving} onClick={() => void save(null)}
-            className="btn disabled:opacity-50">{tr('traffic.splitRemove')}</button>}
-        </div>
-      </form>}
-      <div className="mt-2 border-t border-[var(--line)] pt-2">
-        <button
-          type="button"
-          data-testid="corp-vpn-advanced-toggle"
-          aria-expanded={advOpen}
-          onClick={() => setAdvOpen(v => !v)}
-          className="flex w-full min-w-0 items-center gap-1.5 py-1 text-left text-[length:var(--fs-caption)] text-[var(--muted)] transition-colors hover:text-[var(--text)]"
-        >
-          <svg
-            aria-hidden="true"
-            className={`shrink-0 transition-transform duration-150 ${advOpen ? 'rotate-90' : ''}`}
-            width="12"
-            height="12"
-            viewBox="0 0 16 16"
-            fill="none"
-          >
-            <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-          <span className="min-w-0 break-words">{tr('corpVpn.advancedToggle')}</span>
-        </button>
-        {advOpen && (
           <form
             data-testid="corp-vpn-manual-form"
             className="mt-2 grid min-w-0 gap-3"
@@ -325,8 +310,8 @@ export function SplitTunnelPanel() {
               </button>
             </div>
           </form>
-        )}
-      </div>
+        </DetailPage>
+      )}
     </Panel>
   );
 }
@@ -340,6 +325,7 @@ function DnsResolver({ kind, title, hint, presets }: { kind: 'remote' | 'cn'; ti
   const custom = dns[kind].startsWith('https://') ? dns[kind] : null;
   const selector = useRef<HTMLSpanElement>(null);
   const focusSelect = () => selector.current?.querySelector('button')?.focus();
+  const addressRef = useRef<HTMLInputElement>(null);
   const inputId = `dns-${kind}-address`;
   const pick = async (value: string) => {
     if (value === 'custom') {
@@ -379,21 +365,26 @@ function DnsResolver({ kind, title, hint, presets }: { kind: 'remote' | 'cn'; ti
             accentColor={t.accent} surfaceColor={t.elevated} highlightColor={t.track} textColor={t.text} ariaLabel={title} />
         </span>
       </Row>
-      {editing && <form onSubmit={e => { e.preventDefault(); void save(); }} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); setEditing(false); focusSelect(); } }}
-        className="mb-[12px] rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] p-[12px]" data-testid={`dns-${kind}-editor`}>
-        <label htmlFor={inputId} className="mb-[8px] block text-[length:var(--fs-caption)] font-medium">{tr('dns.httpsLabel')}</label>
-        <div className="flex items-start gap-[8px]">
-          <input id={inputId} autoFocus type="text" inputMode="url" autoComplete="off" spellCheck={false} value={draft}
-            onChange={e => { setDraft(e.target.value); setError(null); }} aria-label={tr('dns.customAria', { title })} aria-invalid={Boolean(error)}
-            aria-describedby={error ? `${inputId}-error` : `${inputId}-help`}
-            placeholder="https://1.1.1.1/dns-query"
-            className="fld mono h-[32px] min-w-0 flex-1 bg-[var(--surface)] px-[8px] text-[length:var(--fs-caption)] outline-none" />
-          <button type="submit" disabled={saving} className="btn-accent shrink-0 disabled:opacity-50">{saving ? tr('common.saving') : tr('common.save')}</button>
-          <button type="button" disabled={saving} onClick={() => { setEditing(false); focusSelect(); }} className="btn shrink-0 disabled:opacity-50">{tr('common.cancel')}</button>
-        </div>
-        {error && <p id={`${inputId}-error`} role="alert" className="mt-[8px] text-[length:var(--fs-caption)] text-[var(--bad)]">{error}</p>}
-        <p id={`${inputId}-help`} className="mt-[8px] text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('dns.httpsHelp')}</p>
-      </form>}
+      {editing && (
+        <Dialog title={tr('dns.editAria', { title })} onClose={() => { if (!saving) setEditing(false); }}
+          initialFocus={addressRef} testid={`dns-${kind}-dialog`}>
+          <form onSubmit={e => { e.preventDefault(); void save(); }}
+            className="mb-[12px] rounded-[var(--r-ctrl)] border border-[var(--line2)] bg-[var(--bg)] p-[12px]" data-testid={`dns-${kind}-editor`}>
+            <label htmlFor={inputId} className="mb-[8px] block text-[length:var(--fs-caption)] font-medium">{tr('dns.httpsLabel')}</label>
+            <div className="flex flex-wrap items-start gap-[8px]">
+              <input id={inputId} ref={addressRef} type="text" inputMode="url" autoComplete="off" spellCheck={false} value={draft}
+                onChange={e => { setDraft(e.target.value); setError(null); }} aria-label={tr('dns.customAria', { title })} aria-invalid={Boolean(error)}
+                aria-describedby={error ? `${inputId}-error` : `${inputId}-help`}
+                placeholder="https://1.1.1.1/dns-query"
+                className="fld mono h-[32px] min-w-[120px] flex-1 bg-[var(--surface)] px-[8px] text-[length:var(--fs-caption)] outline-none" />
+              <button type="submit" disabled={saving} className="btn-accent shrink-0 disabled:opacity-50">{saving ? tr('common.saving') : tr('common.save')}</button>
+              <button type="button" disabled={saving} onClick={() => { setEditing(false); focusSelect(); }} className="btn shrink-0 disabled:opacity-50">{tr('common.cancel')}</button>
+            </div>
+            {error && <p id={`${inputId}-error`} role="alert" className="mt-[8px] text-[length:var(--fs-caption)] text-[var(--bad)]">{error}</p>}
+            <p id={`${inputId}-help`} className="mt-[8px] text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('dns.httpsHelp')}</p>
+          </form>
+        </Dialog>
+      )}
     </div>
   );
 }
@@ -419,16 +410,12 @@ export function DnsPanel() {
     await saveDns({ hijack: v });
   };
   return (
-    <Panel title={tr('dns.title')}>
+    <Panel>
       <DnsResolver kind="remote" title={tr('dns.remoteTitle')} hint={tr('dns.remoteHint')} presets={localizedRemoteDns(locale)} />
       <DnsResolver kind="cn" title={tr('dns.cnTitle')} hint={tr('dns.cnHint')} presets={localizedCnDns(locale)} />
       {traffic.mode === 'proxy' && <Warn testid="dns-proxy-warning">{tr('dns.proxyWarning')}</Warn>}
 
-      <div className="border-t border-[var(--line)] pt-[var(--sp-2)]">
-        <div className="mb-[2px] flex items-center gap-[8px] text-[length:var(--fs-body)] font-medium">
-          {tr('dns.advancedTitle')}
-          <span className="text-[length:var(--fs-caption)] font-normal text-[var(--muted)]">{tr('dns.advancedSub')}</span>
-        </div>
+      <DetailRow title={tr('dns.advancedTitle')} hint={tr('dns.advancedSub')} testid="dns-advanced">
         <Row label={<span data-testid="dns-fakeip"><Check label={tr('dns.fakeipLabel')} checked={dns.fakeip} onChange={v => void saveDns({ fakeip: v })} /></span>}
           hint={tr('dns.fakeipHint')} />
         <form className="my-3 grid gap-2" onSubmit={e => { e.preventDefault(); void saveDomains(); }}>
@@ -457,31 +444,14 @@ export function DnsPanel() {
           </span>
         </Row>
         <p className="border-t border-[var(--line)] pt-[8px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]" data-testid="dns-note">{tr('dns.fallbackNote')}</p>
-      </div>
-
-      <div className="border-t border-[var(--line)] pt-[var(--sp-2)] text-[length:var(--fs-caption)]" data-testid="dns-help">
-        <div className="mb-[2px] text-[length:var(--fs-body)] font-medium">{tr('dns.helpTitle')}</div>
-        <Accordion>
-          <AccordionItem id="dns-what">
-            <AccordionTrigger className="min-h-[28px]">{tr('dns.helpWhatQ')}</AccordionTrigger>
-            <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
-              {tr('dns.helpWhatA')}
-            </AccordionContent>
-          </AccordionItem>
-          <AccordionItem id="dns-two">
-            <AccordionTrigger className="min-h-[28px]">{tr('dns.helpTwoQ')}</AccordionTrigger>
-            <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
-              {tr('dns.helpTwoA')}
-            </AccordionContent>
-          </AccordionItem>
-          <AccordionItem id="dns-custom">
-            <AccordionTrigger className="min-h-[28px]">{tr('dns.helpCustomQ')}</AccordionTrigger>
-            <AccordionContent className="pb-[var(--sp-2)] pl-4 leading-relaxed text-[var(--muted)]">
-              {tr('dns.helpCustomA')}
-            </AccordionContent>
-          </AccordionItem>
-        </Accordion>
-      </div>
+      </DetailRow>
+      <DetailRow title={tr('dns.helpTitle')} testid="dns-help">
+        <HelpList items={[
+          [tr('dns.helpWhatQ'), tr('dns.helpWhatA')],
+          [tr('dns.helpTwoQ'), tr('dns.helpTwoA')],
+          [tr('dns.helpCustomQ'), tr('dns.helpCustomA')],
+        ]} />
+      </DetailRow>
     </Panel>
   );
 }
@@ -495,8 +465,8 @@ export function ServicePanel() {
     await repairService();
   };
   return (
-    <Panel title={tr('service.title')}>
-      <Row label={tr('service.statusLabel')}
+    <Panel>
+      <Row label={tr('service.title')}
         hint={<span data-testid="service-status" className={ok ? '' : 'text-[var(--bad)]'}>{running ? tr('service.waitingUac') : ok ? tr('service.okHint') : tr('service.downHint')}</span>}>
         <button type="button" data-testid="repair-service" onClick={() => void go()} disabled={running}
           className={`${ok ? 'btn' : 'btn-accent'} disabled:opacity-60`}>{running ? tr('service.waitingBtn') : tr('service.repairBtn')}</button>

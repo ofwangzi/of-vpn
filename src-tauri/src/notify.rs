@@ -118,10 +118,46 @@ fn localize_alert_body(body: &str) -> String {
     s.to_string()
 }
 
+#[cfg(any(windows, test))]
+mod queue {
+    use std::sync::mpsc::Sender;
+
+    pub(super) enum Cmd {
+        Show { title: String, body: String },
+        Clear,
+        Quit,
+    }
+
+    pub(super) struct WarningQueue {
+        tx: Sender<Cmd>,
+        needs_clear: bool,
+    }
+
+    impl WarningQueue {
+        pub fn new(tx: Sender<Cmd>) -> Self {
+            Self { tx, needs_clear: false }
+        }
+
+        pub fn send(&mut self, cmd: Cmd) -> bool {
+            // The worker may not have displayed a queued warning yet. Coalesce
+            // healthy state pushes against the last command, not the visible icon.
+            if matches!(cmd, Cmd::Clear) && !self.needs_clear {
+                return false;
+            }
+            let show = matches!(cmd, Cmd::Show { .. });
+            if self.tx.send(cmd).is_err() {
+                return false;
+            }
+            self.needs_clear = show;
+            true
+        }
+    }
+}
+
 #[cfg(windows)]
 mod platform {
+    use super::queue::{Cmd, WarningQueue};
     use super::{encode_utf16_fixed, MAX_BODY_UTF16, MAX_TITLE_UTF16};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Mutex, OnceLock};
     use std::thread::JoinHandle;
@@ -146,14 +182,8 @@ mod platform {
     const WM_APP_CLEAR: u32 = WM_APP + 4;
     const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 
-    enum Cmd {
-        Show { title: String, body: String },
-        Clear,
-        Quit,
-    }
-
     struct Worker {
-        tx: Sender<Cmd>,
+        queue: WarningQueue,
         hwnd: isize,
         done_rx: Receiver<()>,
         join_handle: JoinHandle<()>,
@@ -161,7 +191,6 @@ mod platform {
 
     static WORKER: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
     static APP: OnceLock<AppHandle> = OnceLock::new();
-    static HAS_ACTIVE_ICON: AtomicBool = AtomicBool::new(false);
 
     struct WindowState {
         icon_added: bool,
@@ -178,9 +207,9 @@ mod platform {
 
     pub fn show_warning(title: String, body: String) {
         let cell = WORKER.get_or_init(|| Mutex::new(spawn_worker()));
-        if let Ok(guard) = cell.lock() {
-            if let Some(w) = guard.as_ref() {
-                if w.tx.send(Cmd::Show { title, body }).is_ok() {
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(w) = guard.as_mut() {
+                if w.queue.send(Cmd::Show { title, body }) {
                     unsafe {
                         let _ = PostMessageW(w.hwnd as HWND, WM_APP_SHOW, 0, 0);
                     }
@@ -190,13 +219,10 @@ mod platform {
     }
 
     pub fn clear_warning() {
-        if !HAS_ACTIVE_ICON.load(Ordering::Acquire) {
-            return;
-        }
         let Some(cell) = WORKER.get() else { return };
-        if let Ok(guard) = cell.lock() {
-            if let Some(w) = guard.as_ref() {
-                if w.tx.send(Cmd::Clear).is_ok() {
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(w) = guard.as_mut() {
+                if w.queue.send(Cmd::Clear) {
                     unsafe {
                         let _ = PostMessageW(w.hwnd as HWND, WM_APP_CLEAR, 0, 0);
                     }
@@ -208,8 +234,8 @@ mod platform {
     pub fn shutdown() {
         let Some(cell) = WORKER.get() else { return };
         let worker = cell.lock().ok().and_then(|mut guard| guard.take());
-        let Some(w) = worker else { return };
-        let _ = w.tx.send(Cmd::Quit);
+        let Some(mut w) = worker else { return };
+        let _ = w.queue.send(Cmd::Quit);
         unsafe {
             let _ = PostMessageW(w.hwnd as HWND, WM_APP_QUIT, 0, 0);
         }
@@ -285,7 +311,7 @@ mod platform {
             let _ = join_handle.join();
             return None;
         };
-        Some(Worker { tx, hwnd, done_rx, join_handle })
+        Some(Worker { queue: WarningQueue::new(tx), hwnd, done_rx, join_handle })
     }
 
     unsafe fn create_message_window() -> HWND {
@@ -335,12 +361,8 @@ mod platform {
 
         let already_added = STATE.with(|s| s.borrow().icon_added);
         let msg = if already_added { NIM_MODIFY } else { NIM_ADD };
-        if Shell_NotifyIconW(msg, &nid) != 0 {
+        if Shell_NotifyIconW(msg, &nid) != 0 || (already_added && Shell_NotifyIconW(NIM_ADD, &nid) != 0) {
             STATE.with(|s| s.borrow_mut().icon_added = true);
-            HAS_ACTIVE_ICON.store(true, Ordering::Release);
-        } else if already_added && Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-            STATE.with(|s| s.borrow_mut().icon_added = true);
-            HAS_ACTIVE_ICON.store(true, Ordering::Release);
         } else {
             log::warn!("ai_guard: Shell_NotifyIconW failed to present system notification");
         }
@@ -353,7 +375,6 @@ mod platform {
             st.icon_added = false;
             was
         });
-        HAS_ACTIVE_ICON.store(false, Ordering::Release);
         if !should_delete {
             return;
         }
@@ -425,6 +446,23 @@ pub fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_clears_a_warning_that_the_worker_has_not_displayed_yet() {
+        use super::queue::{Cmd, WarningQueue};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut queue = WarningQueue::new(tx);
+        assert!(!queue.send(Cmd::Clear));
+        assert!(queue.send(Cmd::Show { title: "Disconnected".into(), body: "Line down".into() }));
+        // Recovery and repeated healthy state pushes arrive before the worker wakes up.
+        assert!(queue.send(Cmd::Clear), "recovery must follow the pending warning");
+        assert!(!queue.send(Cmd::Clear));
+        assert!(queue.send(Cmd::Quit));
+        let Cmd::Show { title, body } = rx.try_recv().unwrap() else { panic!("expected a warning") };
+        assert_eq!((title.as_str(), body.as_str()), ("Disconnected", "Line down"));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Clear)));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Quit)));
+    }
 
     fn decode_z(buf: &[u16]) -> String {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());

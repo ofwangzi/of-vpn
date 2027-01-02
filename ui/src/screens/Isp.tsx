@@ -6,7 +6,7 @@ import { StyleSwitch } from '../ui/fluent';
 import { useApp } from '../store';
 import { ILock } from '../ui/icons';
 import { DownBanner, SubPageHeader } from '../ui/shared';
-import { SegmentedControl } from '../ui/kit';
+import { DetailRow, SegmentedControl } from '../ui/kit';
 import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
 import { Panel, Row } from '../ui/Win';
 import { decideIspToggle, ispFormValid, ispFromForm, type IspForm } from './ispForm';
@@ -182,72 +182,74 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
           <StyleSwitch checked={isp} onChange={toggle} label={tr('isp.enableLabel')} />
         </Row>
 
-        <Row
-          label={tr('isp.scopeLabel')}
-          hint={
-            scope === 'own'
-              ? tr('isp.scopeOwnHint')
-              : scope === 'sources'
-                ? tr('isp.scopeSourcesHint')
-                : tr('isp.scopeAllHint')
-          }
-        >
-          <SegmentedControl<IspScope>
-            label={tr('isp.scopeAria')}
-            value={scope}
-            onChange={handleScopeChange}
-            items={[
-              { value: 'own', label: tr('isp.scopeOwn') },
-              { value: 'sources', label: tr('isp.scopeSources') },
-              { value: 'all', label: tr('isp.scopeAll') },
-            ]}
-          />
-        </Row>
-
-        {scope === 'sources' && (
-          <div className="flex flex-wrap items-center gap-1.5 rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
-            <span className="mr-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('isp.entrySourcesLabel')}</span>
-            {enabledSources.length === 0 ? (
-              <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('isp.noEnabledSources')}</span>
-            ) : (
-              enabledSources.map(s => {
-                const active = entrySources.includes(s.id);
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => toggleEntrySource(s.id)}
-                    aria-pressed={active}
-                    data-on={active || undefined}
-                    className="chip"
-                  >
-                    <span data-cap-label>{s.name}{s.own ? ` · ${tr('subs.tagSelf')}` : ''}</span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {policyGroups.length > 0 && (
-          <Row label={tr('isp.entryGroupLabel')} hint={tr('isp.entryGroupHint')}>
-            <GlideSelect
-              {...sel}
-              value={entryGroup || '__default__'}
-              onChange={v => setEntryGroup(v === '__default__' ? '' : v)}
-              align="right"
-              menuWidth={220}
-              ariaLabel={tr('isp.entryGroupAria')}
-              options={[
-                { value: '__default__', label: tr('isp.entryGroupDefault') },
-                ...policyGroups.map(g => ({ value: g.id, label: g.name })),
+        <DetailRow title={tr('isp.entryTitle')} testid="isp-entry" value={entryLabel}>
+          <Row
+            label={tr('isp.scopeLabel')}
+            hint={
+              scope === 'own'
+                ? tr('isp.scopeOwnHint')
+                : scope === 'sources'
+                  ? tr('isp.scopeSourcesHint')
+                  : tr('isp.scopeAllHint')
+            }
+          >
+            <SegmentedControl<IspScope>
+              label={tr('isp.scopeAria')}
+              value={scope}
+              onChange={handleScopeChange}
+              items={[
+                { value: 'own', label: tr('isp.scopeOwn') },
+                { value: 'sources', label: tr('isp.scopeSources') },
+                { value: 'all', label: tr('isp.scopeAll') },
               ]}
             />
           </Row>
-        )}
+
+          {scope === 'sources' && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+              <span className="mr-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('isp.entrySourcesLabel')}</span>
+              {enabledSources.length === 0 ? (
+                <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('isp.noEnabledSources')}</span>
+              ) : (
+                enabledSources.map(s => {
+                  const active = entrySources.includes(s.id);
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => toggleEntrySource(s.id)}
+                      aria-pressed={active}
+                      data-on={active || undefined}
+                      className="chip"
+                    >
+                      <span data-cap-label>{s.name}{s.own ? ` · ${tr('subs.tagSelf')}` : ''}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {policyGroups.length > 0 && (
+            <Row label={tr('isp.entryGroupLabel')} hint={tr('isp.entryGroupHint')}>
+              <GlideSelect
+                {...sel}
+                value={entryGroup || '__default__'}
+                onChange={v => setEntryGroup(v === '__default__' ? '' : v)}
+                align="right"
+                menuWidth={220}
+                ariaLabel={tr('isp.entryGroupAria')}
+                options={[
+                  { value: '__default__', label: tr('isp.entryGroupDefault') },
+                  ...policyGroups.map(g => ({ value: g.id, label: g.name })),
+                ]}
+              />
+            </Row>
+          )}
+        </DetailRow>
 
         <form className="border-t border-[var(--line)] pt-[var(--sp-3)]" onSubmit={e => { e.preventDefault(); if (valid && !saving) void save(); }}>
-          <div className="mb-3 flex items-center justify-between gap-3">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <span className="text-[length:var(--fs-body)] font-medium">{tr('isp.exitKindLabel')}</span>
             <SegmentedControl<IspExitKind>
               label={tr('isp.exitKindAria')}
@@ -262,7 +264,7 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
 
           {exitKind === 'server' ? (
             <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <span className="text-[length:var(--fs-body)] font-medium">{tr('isp.protoLabel')}</span>
                 <SegmentedControl<'SOCKS5' | 'HTTP'>
                   label={tr('isp.protoAria')}
@@ -271,11 +273,11 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
                   items={[{ value: 'SOCKS5', label: 'SOCKS5' }, { value: 'HTTP', label: 'HTTP' }]}
                 />
               </div>
-              <div className="grid grid-cols-[1fr_120px] gap-3">
+              <div className="grid grid-cols-[minmax(0,1fr)_90px] gap-3">
                 <Field label={tr('isp.serverLabel')} value={server} onChange={setServer} placeholder={tr('isp.serverPlaceholder')} tnum />
                 <Field label={tr('isp.portLabel')} value={port} onChange={v => setPort(v.replace(/\D/g, '').slice(0, 5))} inputMode="numeric" tnum />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="isp-fields grid grid-cols-2 gap-3">
                 <Field label={tr('isp.userLabel')} value={user} onChange={setUser} />
                 <Field label={tr('isp.pwLabel')} type="password" value={pw} onChange={setPw} placeholder={ispHasPassword ? tr('isp.pwSavedPlaceholder') : ''} />
               </div>
@@ -286,7 +288,7 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
             </div>
           ) : (
             <div className="flex flex-col gap-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="isp-fields grid grid-cols-2 gap-3">
                 <div className="flex flex-col gap-1.5">
                   <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('isp.filterBySource')}</span>
                   <GlideSelect
@@ -316,7 +318,7 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
                     value={exitNode}
                     onChange={setExitNode}
                     placeholder={tr('isp.pickLinePlaceholder')}
-                    menuWidth={280}
+                    align="right" menuWidth={280}
                     ariaLabel={tr('isp.targetExitLine')}
                     options={filteredExitNodes.map(n => ({
                       value: n.id,
@@ -339,7 +341,7 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
             <span className="font-medium text-[var(--accent)]">{tr('isp.pathExit', { label: exitLabel })}</span>
           </div>
 
-          <div className="mt-3 flex items-center gap-2.5 pt-1">
+          <div className="mt-3 flex flex-wrap items-center gap-2.5 pt-1">
             <LiquidActionButton
               state={saving ? 'pending' : 'idle'}
               onAction={() => save()}

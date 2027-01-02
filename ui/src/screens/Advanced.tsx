@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { api, type Hy2Bandwidth } from '../backend';
 import { useApp } from '../store';
 import { userMsg } from '../copy';
+import { DetailRow, Dialog } from '../ui/kit';
 import { Panel } from '../ui/Win';
 
 function valid(v: string) {
@@ -56,10 +57,10 @@ export default function AdvancedPanel({ children }: { children?: ReactNode } = {
   const set = hy2.filter(n => n.hy2BandwidthKey && overrides[n.hy2BandwidthKey]).length;
   return (
     <div className="flex flex-col gap-[var(--grid-gutter)]" data-testid="advanced-page">
-      <Panel title={tr('adv.title')} right={<span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{hy2.length ? tr('adv.setCount', { set, total: hy2.length }) : tr('adv.noHy2')}</span>}>
+      <Panel right={<span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{hy2.length ? tr('adv.setCount', { set, total: hy2.length }) : tr('adv.noHy2')}</span>}>
         {children}
         {hy2.length ? (
-          <div className="flex flex-col">
+          <div className="scroll-thin flex max-h-60 flex-col overflow-y-auto">
             {hy2.map((n, i) => {
               const key = n.hy2BandwidthKey!;
               const bw = overrides[key];
@@ -73,10 +74,14 @@ export default function AdvancedPanel({ children }: { children?: ReactNode } = {
                         {bw ? tr('adv.customVal', { up: bw.upMbps, down: bw.downMbps }) : tr('adv.autoVal')}
                       </div>
                     </div>
-                    <button type="button" className="btn btn-sm shrink-0 text-[length:var(--fs-caption)]" onClick={() => setEditing(open ? null : n.id)}
-                      aria-expanded={open} data-testid={`hy2-edit-${n.id}`}>{open ? tr('common.collapse') : bw ? tr('common.modify') : tr('common.configure')}</button>
+                    <button type="button" className="btn btn-sm shrink-0 text-[length:var(--fs-caption)]" onClick={() => setEditing(n.id)}
+                      aria-haspopup="dialog" data-testid={`hy2-edit-${n.id}`}>{bw ? tr('common.modify') : tr('common.configure')}</button>
                   </div>
-                  {open && <BandwidthForm nodeKey={key} initial={bw} onDone={() => setEditing(null)} />}
+                  {open && (
+                    <Dialog title={n.name} description={tr('adv.title')} onClose={() => setEditing(null)} testid="hy2-bandwidth-dialog">
+                      <BandwidthForm nodeKey={key} initial={bw} onDone={() => setEditing(null)} />
+                    </Dialog>
+                  )}
                 </div>
               );
             })}
@@ -84,15 +89,14 @@ export default function AdvancedPanel({ children }: { children?: ReactNode } = {
         ) : (
           <p className="py-[12px] text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('adv.noHy2Note')}</p>
         )}
-        <details className="mt-[10px] border-t border-[var(--line)] pt-[10px] text-[length:var(--fs-caption)]" data-testid="hy2-help">
-          <summary className="cursor-pointer text-[var(--muted)]">{tr('adv.helpSummary')}</summary>
+        <DetailRow title={tr('adv.helpSummary')} testid="hy2-help">
           <div className="mt-[8px] space-y-[8px] leading-relaxed text-[var(--muted)]">
             <p><b className="font-medium text-[var(--text)]">{tr('adv.help1Head')}</b>{tr('adv.help1Body')}</p>
             <p><b className="font-medium text-[var(--text)]">{tr('adv.help2Head')}</b>{tr('adv.help2BodyPre')}<strong className="font-semibold text-[var(--text)]">{tr('adv.help2BodyStrong')}</strong>{tr('adv.help2BodyPost')}</p>
             <p><b className="font-medium text-[var(--text)]">{tr('adv.help3Head')}</b>{tr('adv.help3Body')}</p>
             <p><b className="font-medium text-[var(--text)]">{tr('adv.help4Head')}</b>{tr('adv.help4Body')}</p>
           </div>
-        </details>
+        </DetailRow>
       </Panel>
     </div>
   );

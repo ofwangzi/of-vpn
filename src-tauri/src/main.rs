@@ -71,11 +71,7 @@ impl EventSink for Sink {
         let _ = self.0.emit("ai-guard-alert", alert);
         let _ = self.0.emit(
             "toast",
-            ToastMsg {
-                title: alert.title.clone(),
-                description: Some(alert.body.clone()),
-                tone: "bad".into(),
-            },
+            ToastMsg { title: alert.title.clone(), description: Some(alert.body.clone()), tone: "bad".into() },
         );
         notify::show_warning(&alert.title, &alert.body, UI_LANG_EN.load(Ordering::Acquire));
     }
@@ -93,7 +89,9 @@ fn ai_guard_err(msg: String) -> UserError {
     log::warn!("ai_guard: {msg}");
     let code = match msg.as_str() {
         "请选择一条固定的 AI 线路" => "AI_GUARD_NO_LINE",
-        "AI 防泄露只能选择具体单节点或固定 ISP 出口，不能选择自动选择或策略组" => "AI_GUARD_INVALID_LINE",
+        "AI 防泄露只能选择具体单节点或固定 ISP 出口，不能选择自动选择或策略组" => {
+            "AI_GUARD_INVALID_LINE"
+        }
         "AI 防泄露未开启" => "AI_GUARD_NOT_ENABLED",
         "当前没有待确认的出口 IP 变更" => "AI_GUARD_NO_PENDING_IP",
         "未检测到新的出口 IP" => "AI_GUARD_NO_OBSERVED_IP",
@@ -385,6 +383,7 @@ struct TrayMenuItems {
     routing: Submenu<tauri::Wry>,
     routes: [CheckMenuItem<tauri::Wry>; 2],
     open: MenuItem<tauri::Wry>,
+    settings: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
     /// Last applied model, to skip redundant native updates on frequent state events.
     applied: std::sync::Mutex<Option<(tray_menu::TrayMenuModel, &'static str)>>,
@@ -460,6 +459,7 @@ fn sync_tray_menu(app: &AppHandle, snap: &tray_menu::TraySnapshot, lang: &str) {
         let _ = item.set_checked(want.checked.unwrap_or(false));
     }
     let _ = items.open.set_text(m.open.label);
+    let _ = items.settings.set_text(m.settings.label);
     let _ = items.quit.set_text(m.quit.label);
     *applied = Some((m, lang));
 }
@@ -496,6 +496,12 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
             }
             return;
         }
+        tray_menu::Action::Settings => {
+            if let Err(e) = show_settings(app) {
+                log::warn!("could not open settings: {e}");
+            }
+            return;
+        }
         tray_menu::Action::Quit => {
             request_quit(app);
             return;
@@ -529,7 +535,10 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
                 tray_menu::Action::Disconnect => ctl.disconnect(),
                 tray_menu::Action::SetMode(mode) => ctl.set_traffic_mode(mode)?,
                 tray_menu::Action::SetCnDirect(on) => ctl.set_cn_direct(on)?,
-                tray_menu::Action::Open | tray_menu::Action::Quit | tray_menu::Action::ConfirmProxyOnly => {}
+                tray_menu::Action::Open
+                | tray_menu::Action::Settings
+                | tray_menu::Action::Quit
+                | tray_menu::Action::ConfirmProxyOnly => {}
             }
             Ok(())
         })
@@ -703,8 +712,16 @@ async fn cancel_test(c: State<'_, Ctl>) -> R<()> {
     tauri::async_runtime::spawn_blocking(move || c.cancel_test()).await.map_err(task_err)
 }
 #[tauri::command]
-fn open_main(app: AppHandle) -> R<()> {
+fn open_main(app: AppHandle, settings: Option<bool>) -> R<()> {
+    if settings == Some(true) {
+        return show_settings(&app).map_err(task_err);
+    }
     show_main(&app).map_err(task_err)
+}
+
+fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+    show_main(app)?;
+    app.emit_to("main", tray_menu::EV_OPEN_SETTINGS, ())
 }
 
 #[tauri::command]
@@ -788,9 +805,7 @@ async fn ai_guard_candidates(c: State<'_, Ctl>) -> R<Vec<AiLineCandidate>> {
 #[tauri::command]
 async fn ai_guard_retry(c: State<'_, Ctl>) -> R<AiGuardStatus> {
     let c = c.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || c.ai_guard_retry().map_err(ai_guard_err))
-        .await
-        .map_err(task_err)?
+    tauri::async_runtime::spawn_blocking(move || c.ai_guard_retry().map_err(ai_guard_err)).await.map_err(task_err)?
 }
 #[tauri::command]
 async fn ai_guard_confirm_ip(c: State<'_, Ctl>) -> R<AiGuardStatus> {
@@ -915,10 +930,12 @@ fn show(w: &WebviewWindow) -> tauri::Result<()> {
     if w.label() == "main" {
         keep_main_visible(w);
     }
-    // The window is visible even if the OS denies foreground focus.
-    let focus = w.set_focus();
-    w.emit_to(w.label(), "visibility", true)?;
-    focus
+    // Foreground activation is best effort. A visible window can still
+    // receive requests such as opening Settings when focus is denied.
+    if let Err(e) = w.set_focus() {
+        log::warn!("could not focus {} window: {e}", w.label());
+    }
+    w.emit_to(w.label(), "visibility", true)
 }
 
 fn show_main(app: &AppHandle) -> tauri::Result<()> {
@@ -1260,6 +1277,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 routing.append(it)?;
             }
             let open = MenuItem::with_id(app, "open", initial.open.label, true, None::<&str>)?;
+            let settings = MenuItem::with_id(
+                app,
+                initial.settings.id,
+                initial.settings.label,
+                initial.settings.enabled,
+                None::<&str>,
+            )?;
             let quit = MenuItem::with_id(app, "quit", initial.quit.label, true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
@@ -1270,10 +1294,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 routing: routing.clone(),
                 routes: routes.clone(),
                 open: open.clone(),
+                settings: settings.clone(),
                 quit: quit.clone(),
                 applied: std::sync::Mutex::new(Some((initial, resolve_tray_lang(lang)))),
             });
-            let menu = Menu::with_items(app, &[&toggle, &sep1, &takeover, &routing, &sep2, &open, &quit])?;
+            let menu = Menu::with_items(app, &[&toggle, &sep1, &takeover, &routing, &sep2, &open, &settings, &quit])?;
             TrayIconBuilder::with_id("ofvpn")
                 .icon(app.default_window_icon().cloned().ok_or("no icon")?)
                 .tooltip("ofVPN")
@@ -1400,9 +1425,6 @@ mod tests {
         assert_eq!(ai_guard_err("请选择一条固定的 AI 线路".into()).code, "AI_GUARD_NO_LINE");
         assert_eq!(ai_guard_err("未知地区不允许对齐".into()).code, "AI_GUARD_UNKNOWN_REGION");
         assert_eq!(ai_guard_err("AI 防泄露未开启".into()).code, "AI_GUARD_NOT_ENABLED");
-        assert_eq!(
-            ai_guard_err("当前没有可还原的时区和地区原始快照".into()).code,
-            "AI_GUARD_NO_LOCALE_SNAPSHOT"
-        );
+        assert_eq!(ai_guard_err("当前没有可还原的时区和地区原始快照".into()).code, "AI_GUARD_NO_LOCALE_SNAPSHOT");
     }
 }

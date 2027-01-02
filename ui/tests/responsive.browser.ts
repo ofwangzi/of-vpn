@@ -1,4 +1,5 @@
 // Loaded by responsive.test.ts inside the mock Vite server.
+import { fixtureValue } from './fixtureValue.ts';
 import type { useApp } from '../src/store';
 
 const checks: [string, boolean][] = [];
@@ -47,7 +48,7 @@ async function checkSaveRace(prefix: string, edit: HTMLElement) {
 async function run() {
   const pageErrors: string[] = [];
   frame.addEventListener('load', () => {
-    const win = frame.contentWindow;
+    const win = frame.contentWindow as (Window & typeof globalThis) | null;
     if (!win) return;
     const origErr = win.console.error.bind(win.console);
     win.console.error = (...args: unknown[]) => {
@@ -66,6 +67,13 @@ async function run() {
   doc.head.append(style);
   await doc.fonts.ready;
   await resize(360, 'mini');
+
+  await until(() => byId('dns-fallback-prompt'), 'DNS fallback decision');
+  const dnsPrompt = byId('dns-fallback-prompt');
+  check(dnsPrompt.getAttribute('aria-modal') === 'true' && dnsPrompt.contains(doc.activeElement),
+    'the startup DNS decision owns focus before quick switching');
+  key(dnsPrompt, 'Escape');
+  await until(() => !byId('dns-fallback-prompt'), 'DNS fallback declined');
 
   const copy = app().nodes.find(n => n.optimizedIndex)!;
   app().setNodeId(copy.id);
@@ -178,15 +186,28 @@ async function run() {
   await resize(360, 'mini');
   app().openSettings('network');
   await until(() => byId('traffic-mode'), 'settings');
-  const scroll = el('main [data-scrolled]')!;
+  const scroll = byId('settings-content');
   check(scroll.scrollWidth <= scroll.clientWidth, 'network settings fit without horizontal scrolling');
 
   app().openSettings('advanced');
-  await until(() => byId('logs-body'), 'embedded logs in advanced settings');
-  const advScroll = el('main [data-scrolled]')!;
+  await until(() => byId('settings-open-logs'), 'advanced settings');
+  byId('settings-open-logs').click();
+  await until(() => byId('logs-body'), 'runtime logs page');
+  const advScroll = byId('settings-panel-logs').querySelector('.settings-scroll')!;
   check(advScroll.scrollWidth <= advScroll.clientWidth, 'advanced settings and logs fit at 360px without horizontal scrolling');
   const logsBody = byId('logs-body');
   check(logsBody?.getAttribute('role') === 'region' && logsBody?.getAttribute('aria-live') === 'polite', 'logs region exposes polite live updates');
+  const logTab = (label: string) => [...doc.querySelectorAll<HTMLElement>('[role="radio"]')].find(b => b.textContent?.trim() === label)!;
+  await until(() => logsBody.scrollTop > 100 && app().appLogs, 'service log tail');
+  logsBody.scrollTop = 50;
+  await new Promise<void>(resolve => logsBody.addEventListener('scroll', () => resolve(), { once: true }));
+  logTab('App Logs').click();
+  await until(() => byId('logs-body').textContent?.includes('ofvpn_client::ctl'), 'app log tab');
+  await new Promise(requestAnimationFrame);
+  logTab('Service Logs').click();
+  await until(() => byId('logs-body').textContent?.includes('ofvpn_service::core'), 'service log tab');
+  await new Promise(requestAnimationFrame);
+  check(byId('logs-body').scrollTop === 50, 'switching log sources preserves the paused service log position');
 
   // Exercise the longest supported optimized list and an unavailable base.
   const nodes = app().nodes;
@@ -225,14 +246,14 @@ async function run() {
   // Manual node add / edit (masked secret + reveal toggle) / duplicate in Mini (360px) and Wide (1040px)
   await resize(360, 'mini');
   byId('nodes-add-manual').click();
-  await until(() => byId('manual-node-dialog'), 'manual node add dialog');
+  await until(() => byId('manual-node-page'), 'manual node add page');
   const linkBox = byId('manual-link-input') as HTMLTextAreaElement;
   const nativeTaSet = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-  nativeTaSet.call(linkBox, 'anytls://demo-pass@198.51.100.50:443?sni=edge.example#Manual%20Demo');
+  nativeTaSet.call(linkBox, `anytls://${fixtureValue()}@198.51.100.50:443?sni=edge.example#Manual%20Demo`);
   linkBox.dispatchEvent(new Event('input', { bubbles: true }));
   await pause();
   byId('manual-node-save').click();
-  await until(() => !byId('manual-node-dialog'), 'manual node saved');
+  await until(() => !byId('manual-node-page'), 'manual node saved');
   await until(() => byId('node-edit-manual'), 'manual node edit button rendered');
   const nodesScroll360 = el('main [data-scrolled]')!;
   check(nodesScroll360.scrollWidth <= nodesScroll360.clientWidth, 'Nodes with manual node fits 360px without horizontal overflow');
@@ -245,7 +266,7 @@ async function run() {
   await pause();
   check((byId('manual-field-password') as HTMLInputElement).type === 'text', 'reveal toggle unmasks saved manual node password');
   key(doc.activeElement as HTMLElement, 'Escape');
-  await until(() => !byId('manual-node-dialog'), 'manual edit dialog closes on Escape');
+  await until(() => !byId('manual-node-page'), 'manual edit page closes on Escape');
 
   await resize(1040, 'wide');
   await until(() => byId('node-inspector'), 'wide node inspector');

@@ -66,7 +66,7 @@ export const api: Api = {
   acceptLink: () => invoke('accept_link'),
   dismissLink: () => invoke('dismiss_link'),
   answerDnsFallback: (allow, remember) => invoke('answer_dns_fallback', { allow, remember }),
-  openMain: () => invoke('open_main'),
+  openMain: (settings = false) => invoke('open_main', { settings }),
   hideWindow: () => invoke('hide_window'),
   quitApp: () => invoke('quit_app'),
   minimize: () => win().minimize(),

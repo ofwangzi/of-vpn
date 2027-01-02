@@ -4,10 +4,9 @@ import type { GroupKind, PolicyGroup } from '../backend';
 import { useApp } from '../store';
 import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { StyleSwitch } from '../ui/fluent';
-import { Dialog, SegmentedControl } from '../ui/kit';
+import { Check, Dialog, SegmentedControl } from '../ui/kit';
 import { GlassBtn } from '../ui/gl/NativeGlass';
 import { Panel, Row } from '../ui/Win';
-import { Check } from './Nodes';
 import { normalizePolicyGroup, validateRouting } from './rulesModel';
 
 interface Draft { name: string; kind: GroupKind; members: string[]; failClosed: boolean }
@@ -163,7 +162,7 @@ export default function GroupsPanel() {
       }>
         <p className="mb-2 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('groups.intro')}</p>
         {groups.length ? (
-          <div className="flex flex-col">
+          <div className="bounded-list scroll-thin max-h-[min(50vh,450px)]" data-testid="group-list">
             {groups.map(g => {
               const st = groupStatus.find(x => x.id === g.id);
               const pending = st?.state === 'pending';

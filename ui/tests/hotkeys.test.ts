@@ -6,6 +6,7 @@ import {
 } from '../src/screens/hotkeysModel.ts';
 import { zhCN } from '../src/i18n/zh-CN.ts';
 import { en } from '../src/i18n/en.ts';
+import { settingsShortcut } from '../src/screens/settingsModel.ts';
 
 const key = (code: string, mods: Partial<KeyInput> = {}, k = code): KeyInput => ({
   code, key: k, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods,
@@ -30,6 +31,22 @@ test('supports cancel, clear and rejects unsafe shortcuts', () => {
   for (const bad of [null, 1, '', 'Ctrl', 'Ctrl+Ctrl+A', 'Ctrl+A+B', 'A', 'Ctrl+中']) {
     assert.ok('error' in normalizeHotkey(bad), String(bad));
   }
+});
+
+test('the platform Settings shortcut cannot be recorded or assigned to a global action', () => {
+  const mac = /Mac/.test(navigator.platform);
+  const mods = mac ? { metaKey: true } : { ctrlKey: true };
+  const alias = mac ? 'meta + comma' : 'control + comma';
+  assert.equal(settingsShortcut(key('Comma', { ctrlKey: true }), false), true);
+  assert.equal(settingsShortcut(key('Comma', { metaKey: true }), true), true);
+  assert.deepEqual(normalizeHotkey(alias), { error: 'reserved' });
+  for (const code of ['Comma', 'KeyM', 'Unidentified']) {
+    assert.deepEqual(recordHotkey(key(code, mods, ',')), { kind: 'error', error: 'reserved' });
+  }
+  for (const action of HOTKEY_ACTIONS) {
+    assert.throws(() => mergeHotkeys({}, { [action]: alias }));
+  }
+  assert.equal(recordHotkey(key('Comma', { ...mods, shiftKey: true })).kind, 'combo');
 });
 
 test('merges, clears and detects duplicate bindings', () => {

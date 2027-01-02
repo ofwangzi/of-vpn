@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { IS_MOCK, type AiGuardConfig, type AiLineCandidate, type AiServiceId } from '../backend';
 import { useApp } from '../store';
-import { Dialog, LinkButton, Row, Section, Tag } from '../ui/kit';
+import { Check, DetailRow, Dialog, LinkButton, Row, Section, Tag } from '../ui/kit';
+import { DetailPage } from '../ui/DetailPage';
 import { StyleSwitch } from '../ui/fluent';
 import { IWarn } from '../ui/icons';
-import { Check } from './Nodes';
 import { trBackendText } from '../i18n';
 import {
   AI_SERVICES,
@@ -28,7 +28,8 @@ import {
 
 const mockAiQuery = IS_MOCK ? new URLSearchParams(location.search).get('ai') : null;
 
-interface LinePickerDialogProps {
+interface LinePickerProps {
+  page?: boolean;
   mode: 'enable' | 'change';
   candidates: AiLineCandidate[];
   loading: boolean;
@@ -39,7 +40,8 @@ interface LinePickerDialogProps {
   onAddLine: () => void;
 }
 
-export function AiGuardLinePickerDialog({
+function AiGuardLinePicker({
+  page = false,
   mode,
   candidates,
   loading,
@@ -48,16 +50,14 @@ export function AiGuardLinePickerDialog({
   onClose,
   onConfirm,
   onAddLine,
-}: LinePickerDialogProps) {
+}: LinePickerProps) {
   const { locale, tr } = useApp();
+  const groupName = useId();
   const [selected, setSelected] = useState<string | null>(() => pickDefaultCandidateId(candidates, currentPinnedId));
 
-  useEffect(() => {
-    setSelected(cur => {
-      if (cur && candidates.some(c => c.id === cur)) return cur;
-      return pickDefaultCandidateId(candidates, currentPinnedId);
-    });
-  }, [candidates, currentPinnedId]);
+  if (selected === null ? candidates.length > 0 : !candidates.some(c => c.id === selected)) {
+    setSelected(pickDefaultCandidateId(candidates, currentPinnedId));
+  }
 
   const topCandidate = candidates[0] ?? null;
   const description = topCandidate?.insufficientData
@@ -65,34 +65,32 @@ export function AiGuardLinePickerDialog({
     : tr('aiGuard.pickerDesc');
   const confirmLabel = mode === 'enable' ? tr('aiGuard.pickerConfirmEnable') : tr('aiGuard.pickerConfirmChange');
 
-  return (
-    <Dialog
-      title={tr('aiGuard.pickerTitle')}
-      description={candidates.length > 0 ? description : undefined}
-      onClose={onClose}
-      testid="ai-guard-picker"
-      width={460}
-      footer={
-        candidates.length === 0 && !loading ? (
-          <>
-            <button type="button" className="btn" onClick={onClose}>{tr('common.cancel')}</button>
-            <button type="button" className="btn-accent" onClick={onAddLine}>{tr('aiGuard.pickerAddLine')}</button>
-          </>
-        ) : (
-          <>
-            <button type="button" className="btn" disabled={busy} onClick={onClose}>{tr('common.cancel')}</button>
-            <button
-              type="button"
-              className="btn-accent disabled:opacity-50"
-              disabled={busy || loading || !selected}
-              onClick={() => { if (selected) void onConfirm(selected); }}
-            >
-              {busy ? tr('common.saving') : confirmLabel}
-            </button>
-          </>
-        )
-      }
-    >
+  const close = () => { if (!busy) onClose(); };
+  const frame = {
+    title: tr('aiGuard.pickerTitle'),
+    description: candidates.length > 0 ? description : undefined,
+    testid: 'ai-guard-picker',
+    footer: candidates.length === 0 && !loading ? (
+      <>
+        <button type="button" className="btn" onClick={onClose}>{tr('common.cancel')}</button>
+        <button type="button" className="btn-accent" onClick={onAddLine}>{tr('aiGuard.pickerAddLine')}</button>
+      </>
+    ) : (
+      <>
+        <button type="button" className="btn" disabled={busy} onClick={onClose}>{tr('common.cancel')}</button>
+        <button
+          type="button"
+          className="btn-accent disabled:opacity-50"
+          disabled={busy || loading || !selected}
+          onClick={() => { if (selected) void onConfirm(selected); }}
+        >
+          {busy ? tr('common.saving') : confirmLabel}
+        </button>
+      </>
+    ),
+  };
+  const content = (
+    <>
       {loading && candidates.length === 0 ? (
         <p className="py-4 text-center text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('common.loading')}</p>
       ) : candidates.length === 0 ? (
@@ -102,7 +100,7 @@ export function AiGuardLinePickerDialog({
         </div>
       ) : (
         <>
-          <div role="radiogroup" aria-label={tr('aiGuard.pickerGroupAria')} className="flex flex-col gap-1">
+          <div role="radiogroup" aria-label={tr('aiGuard.pickerGroupAria')} className="bounded-list scroll-thin flex max-h-[min(42vh,360px)] flex-col gap-1">
             {candidates.map(c => {
               const rate = formatUptime24h(c.uptime24hPct, c.insufficientData);
               const lineTypeLabel = formatLineType(c.lineType, locale);
@@ -110,11 +108,12 @@ export function AiGuardLinePickerDialog({
                 <label
                   key={c.id}
                   data-selected={selected === c.id || undefined}
-                  className="list-row w-full gap-3 py-2"
+                  className="list-row w-full shrink-0 gap-3 py-2"
                 >
                   <input
                     type="radio"
-                    name="ai-line"
+                    name={groupName}
+                    disabled={busy || loading}
                     checked={selected === c.id}
                     onChange={() => setSelected(c.id)}
                     className="size-4 shrink-0 accent-[var(--accent)]"
@@ -164,8 +163,11 @@ export function AiGuardLinePickerDialog({
           </p>
         </>
       )}
-    </Dialog>
+    </>
   );
+  return page
+    ? <DetailPage {...frame} onBack={close}>{content}</DetailPage>
+    : <Dialog {...frame} onClose={close} width={460}>{content}</Dialog>;
 }
 
 export function AiGuardSettings() {
@@ -180,6 +182,10 @@ export function AiGuardSettings() {
     alignAiGuardLocale,
     restoreAiGuardLocale,
     askConfirm,
+    view,
+    addOpen,
+    setAddOpen,
+    closeSettings,
     openNodes,
     toast,
     locale,
@@ -312,7 +318,7 @@ export function AiGuardSettings() {
 
   return (
     <div data-testid="ai-guard-settings">
-      <Section title={tr('aiGuard.title')}>
+      <Section>
         <Row label={tr('aiGuard.enableLabel')} hint={tr('aiGuard.enableHint')}>
           <StyleSwitch
             checked={enabled}
@@ -346,8 +352,7 @@ export function AiGuardSettings() {
               }
               hint={tr('aiGuard.blockTelemetryHint')}
             />
-            <div className="border-t border-[var(--line)] pt-2">
-              <div className="row-label">{tr('aiGuard.protectedServices')}</div>
+            <DetailRow title={tr('aiGuard.protectedServices')} testid="ai-guard-services">
               <div className="grid grid-cols-1 gap-x-5 sm:grid-cols-2">
                 {AI_SERVICES.map(svc => {
                   const on = svc.availableInV1 && !!aiGuardConfig.services?.[svc.id];
@@ -367,9 +372,8 @@ export function AiGuardSettings() {
                   );
                 })}
               </div>
-            </div>
-            <div className="border-t border-[var(--line)] pt-3">
-              <div className="row-label">{tr('aiGuard.localeTitle')}</div>
+            </DetailRow>
+            <DetailRow title={tr('aiGuard.localeTitle')} testid="ai-guard-locale">
               {aiGuardLocale && (
                 <div className="row-hint flex flex-col gap-0.5">
                   <span>{formatLocaleCurrentSummary(aiGuardLocale, locale)}</span>
@@ -404,7 +408,7 @@ export function AiGuardSettings() {
                   {localeBusy === 'restore' ? tr('aiGuard.restoringLocaleBtn') : tr('aiGuard.restoreLocaleBtn')}
                 </button>
               </div>
-            </div>
+            </DetailRow>
             <p className="mt-3 text-[length:var(--fs-footnote)] leading-relaxed text-[var(--muted)]">
               {tr('aiGuard.footnote')}
             </p>
@@ -444,7 +448,7 @@ export function AiGuardSettings() {
       </Section>
 
       {pickerMode && (
-        <AiGuardLinePickerDialog
+        <AiGuardLinePicker
           mode={pickerMode}
           candidates={aiGuardCandidates}
           loading={candidatesLoading}
@@ -454,7 +458,13 @@ export function AiGuardSettings() {
           onConfirm={onConfirmLine}
           onAddLine={() => {
             setPickerMode(null);
-            openNodes('sources');
+            // The import page owns the live draft. Navigating away would unmount it.
+            if (addOpen !== null || view === 'onboard') {
+              closeSettings();
+              setAddOpen(current => current ?? '');
+            } else {
+              openNodes('sources');
+            }
           }}
         />
       )}
@@ -517,7 +527,8 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
     retryAiGuard,
     confirmAiGuardIp,
     openSettings,
-    openNodes,
+    addOpen,
+    setAddOpen,
     locale,
     tr,
   } = useApp();
@@ -528,23 +539,24 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
   const [candidatesLoading, setCandidatesLoading] = useState(false);
   const [pickerBusy, setPickerBusy] = useState(false);
 
-  // Reset the Home line-picker modal state if the monitor transitions out of a picker-eligible fault state.
+  // Returning from an import refreshes the empty picker without selecting or saving a line.
   useEffect(() => {
-    if (!shouldKeepHomeLinePickerOpen(aiGuardStatus.state)) {
-      setPicking(false);
-    }
-  }, [aiGuardStatus.state]);
+    if (!picking || addOpen !== null) return;
+    let active = true;
+    void loadAiGuardCandidates().finally(() => { if (active) setCandidatesLoading(false); });
+    return () => { active = false; };
+  }, [picking, addOpen, loadAiGuardCandidates]);
+
+  // Close before rendering a recovered state so a later fault cannot reopen the picker.
+  if (picking && !shouldKeepHomeLinePickerOpen(aiGuardStatus.state)) {
+    setPicking(false);
+  }
 
   if (aiGuardStatus.state === 'off') return null;
 
-  const openChangePicker = async () => {
-    setPicking(true);
+  const openChangePicker = () => {
     setCandidatesLoading(true);
-    try {
-      await loadAiGuardCandidates();
-    } finally {
-      setCandidatesLoading(false);
-    }
+    setPicking(true);
   };
 
   const onConfirmLine = async (nodeId: string) => {
@@ -582,8 +594,8 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
   const lineTypeLabel = formatLineType(aiGuardStatus.pinned_line_type, locale);
   const servicesLabel = formatEnabledServices(aiGuardStatus.enabled_services, locale);
 
-  const pickerDialog = picking ? (
-    <AiGuardLinePickerDialog
+  const pickerPage = picking ? (
+    <AiGuardLinePicker page
       mode="change"
       candidates={aiGuardCandidates}
       loading={candidatesLoading}
@@ -591,10 +603,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
       busy={pickerBusy}
       onClose={() => setPicking(false)}
       onConfirm={onConfirmLine}
-      onAddLine={() => {
-        setPicking(false);
-        openNodes('sources');
-      }}
+      onAddLine={() => setAddOpen('')}
     />
   ) : null;
 
@@ -609,7 +618,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
       >
         <span aria-hidden="true" className="size-[6px] shrink-0 animate-pulse rounded-full bg-[var(--info)]" />
         <span className="min-w-0 flex-1 truncate font-medium">{tr('aiGuard.home.checking')}</span>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
     );
   }
@@ -636,12 +645,12 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
             <button type="button" className="btn btn-sm disabled:opacity-50" disabled={retrying} onClick={() => { void onRetry(); }}>
               {retrying ? tr('aiGuard.home.retryingBtn') : tr('aiGuard.home.retryBtn')}
             </button>
-            <button type="button" className="btn btn-sm" onClick={() => { void openChangePicker(); }}>
+            <button type="button" className="btn btn-sm" onClick={openChangePicker}>
               {tr('aiGuard.home.changeBtn')}
             </button>
           </div>
         </div>
-        {pickerDialog}
+        {pickerPage}
       </>
     );
   }
@@ -670,12 +679,12 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
             <button type="button" className="btn-accent btn-sm disabled:opacity-50" disabled={confirmingIp} onClick={() => { void onConfirmIp(); }}>
               {confirmingIp ? tr('aiGuard.home.confirmingIpBtn') : tr('aiGuard.home.confirmIpBtn')}
             </button>
-            <button type="button" className="btn btn-sm" onClick={() => { void openChangePicker(); }}>
+            <button type="button" className="btn btn-sm" onClick={openChangePicker}>
               {tr('aiGuard.home.changeBtn')}
             </button>
           </div>
         </div>
-        {pickerDialog}
+        {pickerPage}
       </>
     );
   }
@@ -691,7 +700,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
       >
         <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-[var(--muted)]" />
         <span className="min-w-0 flex-1 truncate font-medium">{tr('aiGuard.home.disconnectedBlocked')}</span>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
     );
   }
@@ -708,7 +717,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
         >
           <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-[var(--bad)]" />
           <span className="min-w-0 flex-1 truncate font-medium">{tr('aiGuard.home.conflictBlockedShort')}</span>
-          <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+          <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
         </div>
       );
     }
@@ -728,7 +737,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
           <div className="font-semibold">{tr('aiGuard.home.conflictTitle')}</div>
           <p className="mt-[4px] text-[length:var(--fs-caption)] text-[var(--text)]">{detail}</p>
         </div>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
     );
   }
@@ -756,10 +765,10 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
             </>
           )}
         </div>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
 
-      <Section title={tr('aiGuard.home.diagramTitle')} className="shrink-0">
+      <DetailRow title={tr('aiGuard.home.diagramTitle')} testid="ai-guard-diagram">
         <div className="flex items-center gap-3 py-1 text-[length:var(--fs-caption)]">
           <div className="min-w-0">
             <div className="font-medium">{tr('aiGuard.home.diagramLeftTitle')}</div>
@@ -775,7 +784,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
             <div className="text-[var(--muted)]">{tr('aiGuard.home.diagramRightSub')}</div>
           </div>
         </div>
-      </Section>
+      </DetailRow>
     </div>
   );
 }

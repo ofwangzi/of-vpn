@@ -1,5 +1,5 @@
 // Presets mirror the native policy; custom addresses stay in UI preview state.
-import type { DnsSettings, TrafficMode, TrafficSettings } from '../backend/types';
+import type { DetectedCorpVpn, DnsSettings, TrafficMode, TrafficSettings } from '../backend/types';
 import { getLocale, tr, type Locale } from '../i18n/index.ts';
 
 export const DEFAULT_PROXY_PORT = 17890;
@@ -46,6 +46,14 @@ export function localizedCnDns(locale: Locale = getLocale()): DnsPreset[] {
     ...p,
     label: tr(p.id === 'alidns' ? 'dns.presetAlidns' : 'dns.presetDnspod', undefined, locale),
   }));
+}
+
+export function formatCorpVpnSummary(vpn: DetectedCorpVpn, locale: Locale = getLocale()): string {
+  const values = { name: vpn.name, count: vpn.subnets.length };
+  const suffixes = vpn.dnsSuffixes.filter(Boolean).join(locale === 'zh-CN' ? '、' : ', ');
+  return suffixes
+    ? tr('corpVpn.detected', { ...values, suffixes }, locale)
+    : tr('corpVpn.detectedNoSuffix', values, locale);
 }
 
 export function proxyOnlyWarning(locale: Locale = getLocale()): string {

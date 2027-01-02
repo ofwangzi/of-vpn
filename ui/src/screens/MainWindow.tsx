@@ -10,9 +10,12 @@ import { MAP_GLOW } from '../ui/worldMapColors';
 import { useLiquidButtonPhysics } from '../ui/gl/LiquidButtonBridge';
 import { GlassCard } from '../components/liquid-glass/glass-card';
 import { LiquidNavIndicator } from '../ui/gl/LiquidNavIndicator';
-import { IGear, IHome, ICf, IGlobe, ILock, INodes, IStats, IExpand } from '../ui/icons';
-import { AddSubDialog } from '../ui/Subs';
+import { IHome, ICf, IGlobe, INodes, IStats } from '../ui/icons';
+import { ImportHost } from '../ui/Subs';
 import { PendingReloadBanner } from '../ui/shared';
+import { SolidSurface } from '../ui/gl/runtime';
+import { SettingsButton } from '../ui/SettingsButton';
+import { CompactHeader } from '../ui/TrayCardContent';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { api, IS_MOCK } from '../backend';
 import { DEFAULT_EXPANDED_SIZE, sidebarWidthForTier, useViewportTier, ViewportProvider } from '../hooks/useViewportTier';
@@ -21,15 +24,11 @@ import Home from './Home';
 const Nodes = lazy(() => import('./Nodes'));
 const Connections = lazy(() => import('./Connections'));
 const Optimize = lazy(() => import('./Optimize'));
-const Logs = lazy(() => import('./Logs'));
 const Analysis = lazy(() => import('./Analysis'));
-const Isp = lazy(() => import('./Isp'));
-const Settings = lazy(() => import('./Settings'));
 const Rules = lazy(() => import('./Rules'));
-const Cages = lazy(() => import('./Cages'));
 const NetworkPage = lazy(() => import('./TrafficPanels').then(m => ({ default: m.NetworkPage })));
 
-type NavGroupId = 'connect' | 'network' | 'system';
+type NavGroupId = 'connect' | 'network';
 
 interface NavItemDef {
   id: Page;
@@ -38,7 +37,7 @@ interface NavItemDef {
   icon: () => React.ReactElement;
 }
 
-const NAV_GROUPS: { id: Exclude<NavGroupId, 'system'>; labelKey: DictKey; items: NavItemDef[] }[] = [
+const NAV_GROUPS: { id: NavGroupId; labelKey: DictKey; items: NavItemDef[] }[] = [
   {
     id: 'connect',
     labelKey: 'nav.groupConnect',
@@ -54,25 +53,20 @@ const NAV_GROUPS: { id: Exclude<NavGroupId, 'system'>; labelKey: DictKey; items:
       { id: 'network', key: 'nav.network', group: 'network', icon: IGlobe },
       { id: 'cf', key: 'nav.cf', group: 'network', icon: ICf },
       { id: 'analysis', key: 'nav.analysis', group: 'network', icon: IStats },
-      { id: 'cages', key: 'nav.cages', group: 'network', icon: ILock },
     ],
   },
 ];
 
-const NAV_BOTTOM: NavItemDef[] = [
-  { id: 'settings', key: 'nav.settings', group: 'system', icon: IGear },
-];
+const PAGE_LABELS = new Map(NAV_GROUPS.flatMap(group => group.items.map(item => [item.id, item.key] as const)));
 
 const MINI_NAV: NavItemDef[] = [
   { id: 'home', key: 'nav.home', group: 'connect', icon: IHome },
   { id: 'nodes', key: 'nav.nodes', group: 'connect', icon: INodes },
   { id: 'network', key: 'nav.network', group: 'network', icon: IGlobe },
-  { id: 'settings', key: 'nav.settings', group: 'system', icon: IGear },
 ];
 
 function groupOfPage(p: Page): NavGroupId {
   if (p === 'home' || p === 'nodes') return 'connect';
-  if (p === 'settings' || p === 'logs') return 'system';
   return 'network';
 }
 
@@ -82,7 +76,7 @@ function rubberband(overshoot: number, dim = 42, c = 0.42): number {
 }
 
 export default function MainWindow() {
-  const { page, setPage, openSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, win11, visible, reducedTransparency, update, tr } = useApp();
+  const { page, setPage, mode, conn, test, appVersion, coreVersion, service, uiStyle, win11, visible, reducedTransparency, tr } = useApp();
   const frameRef = useRef<HTMLDivElement | null>(null);
   const tier = useViewportTier(frameRef);
   const expandWindow = () => {
@@ -98,7 +92,7 @@ export default function MainWindow() {
 
   const apple = !win11;
   const itemH = 38;
-  const navPage: Page = page === 'isp' || page === 'rules' || page === 'connections' ? 'network' : page === 'logs' ? 'settings' : page;
+  const navPage: Page = page === 'rules' || page === 'connections' ? 'network' : page;
 
   const asideRef = useRef<HTMLElement | null>(null);
   const navItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -257,8 +251,7 @@ export default function MainWindow() {
         suppressClickRef.current = true;
         window.setTimeout(() => { suppressClickRef.current = false; }, 80);
         if (commit && hoverId !== originId) {
-          if (hoverId === 'settings') openSettings();
-          else setPage(hoverId);
+          setPage(hoverId);
         }
         flashLens(180);
       } else {
@@ -298,10 +291,10 @@ export default function MainWindow() {
     if (!aside) return;
     const asideTop = aside.getBoundingClientRect().top;
     const groupDef = NAV_GROUPS.find(g => g.id === n.group);
-    const groupItems = groupDef ? groupDef.items : NAV_BOTTOM;
+    if (!groupDef) return;
 
     const items: { id: Page; y: number }[] = [];
-    for (const it of groupItems) {
+    for (const it of groupDef.items) {
       const el = navItemRefs.current[it.id];
       if (el) items.push({ id: it.id, y: Math.round(el.getBoundingClientRect().top - asideTop) });
     }
@@ -326,7 +319,6 @@ export default function MainWindow() {
   const renderItem = (n: NavItemDef) => {
     const activeTarget = dragging && dragHoverId ? dragHoverId : navPage;
     const on = activeTarget === n.id;
-    const showBadge = n.id === 'settings' && Boolean(update?.hasBadge);
     return (
       <button
         key={n.id}
@@ -336,8 +328,7 @@ export default function MainWindow() {
         onPointerDown={e => handleNavPointerDown(n, e)}
         onClick={() => {
           if (suppressClickRef.current) return;
-          if (n.id === 'settings') openSettings();
-          else setPage(n.id);
+          setPage(n.id);
         }}
         aria-current={navPage === n.id ? 'page' : undefined}
         style={{ height: itemH }}
@@ -347,19 +338,13 @@ export default function MainWindow() {
       >
         <span className={on ? 'text-[var(--accent)]' : ''}><n.icon /></span>
         <span>{tr(n.key)}</span>
-        {showBadge && <span aria-label={tr('nav.updateAvailable')} data-testid="nav-update-badge" className="ml-auto h-2 w-2 shrink-0 rounded-full bg-[var(--bad)]" />}
       </button>
     );
   };
 
   const activeY = dragY !== null ? dragY : hl.y;
   const railItems = NAV_GROUPS.flatMap(g => g.items);
-  const miniNavActive: Page = navPage === 'home' || navPage === 'nodes' || navPage === 'settings' ? navPage : 'network';
-
-  const handleNavClick = (id: Page) => {
-    if (id === 'settings') openSettings('general');
-    else setPage(id);
-  };
+  const miniNavActive: Page = navPage === 'home' || navPage === 'nodes' ? navPage : 'network';
 
   return (
     <ViewportProvider tier={tier} expandWindow={expandWindow}>
@@ -445,12 +430,12 @@ export default function MainWindow() {
                   </nav>
 
                   <div className="relative mt-auto shrink-0 pt-[var(--sp-4)]">
-                    <nav className="flex flex-col gap-[2px] border-t border-[var(--line)] pt-[var(--sp-3)]">
-                      {NAV_BOTTOM.map(renderItem)}
-                    </nav>
-                    <div className="mt-[var(--sp-3)] px-[var(--sp-2)] text-[length:var(--fs-caption)] text-[var(--muted)]">
-                      <VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} stacked />
-                      {IS_MOCK && <div className="mt-0.5 text-[var(--muted)]">{tr('common.previewMode')}</div>}
+                    <div className="flex items-center gap-2 border-t border-[var(--line)] pt-[var(--sp-3)]">
+                      <SettingsButton />
+                      <div className="min-w-0 text-[length:var(--fs-caption)] text-[var(--muted)]">
+                        <VersionStatus appVersion={appVersion} coreVersion={coreVersion} service={service} stacked />
+                        {IS_MOCK && <div className="mt-0.5">{tr('common.previewMode')}</div>}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -474,7 +459,7 @@ export default function MainWindow() {
                       type="button"
                       data-testid={`nav-${item.id}`}
                       aria-current={active ? 'page' : undefined}
-                      onClick={() => handleNavClick(item.id)}
+                      onClick={() => setPage(item.id)}
                       className={`flex w-[58px] cursor-pointer flex-col items-center gap-0.5 rounded-[12px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
                     >
                       <Icon />
@@ -484,74 +469,43 @@ export default function MainWindow() {
                 })}
               </nav>
               <div className="mt-auto flex w-full flex-col items-center border-t border-[var(--line)] pt-2">
-                {NAV_BOTTOM.map(item => {
-                  const Icon = item.icon;
-                  const active = navPage === item.id;
-                  const hasUpdate = item.id === 'settings' && Boolean(update?.hasBadge);
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      data-testid={`nav-${item.id}`}
-                      aria-current={active ? 'page' : undefined}
-                      onClick={() => handleNavClick(item.id)}
-                      className={`relative flex w-[58px] cursor-pointer flex-col items-center gap-0.5 rounded-[12px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
-                    >
-                      <Icon />
-                      <span className="truncate">{tr(item.key)}</span>
-                      {hasUpdate && <span aria-label={tr('nav.updateAvailable')} className="absolute top-1.5 right-2 size-[6px] rounded-full bg-[var(--accent)]" />}
-                    </button>
-                  );
-                })}
+                <SettingsButton />
               </div>
             </aside>
           )}
 
           {/* 右侧内容区：宽屏与标准沿用悬浮滚动条；Mini 模式内置底部悬浮胶囊导航 */}
-          <main className={`relative z-[5] flex min-w-0 flex-1 flex-col overflow-hidden ${tier === 'mini' ? 'px-0' : 'px-[var(--safe-x)]'}`}>
-            {tier === 'mini' && page !== 'home' && (
-              <div data-testid="mini-top-bar" className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] px-3 pt-[38px] pb-2">
-                <Wordmark height={17} mode={mode} state={os} />
-                <button
-                  type="button"
-                  data-testid="mini-expand"
-                  aria-label={tr('tray.expandWindow')}
-                  title={tr('tray.expandWindow')}
-                  onClick={expandWindow}
-                  className="btn-ghost grid size-[28px] shrink-0 place-items-center rounded-[var(--r-ctrl)] border border-[var(--line)] p-0 text-[var(--muted)] hover:text-[var(--text)]"
-                >
-                  <IExpand />
-                </button>
-              </div>
-            )}
+          <main data-testid={tier === 'mini' && page === 'home' ? 'mini-home-card' : undefined}
+            className={`relative z-[5] flex min-w-0 flex-1 flex-col overflow-hidden pt-[var(--content-top)] ${tier === 'mini' ? 'px-0' : 'px-[var(--safe-x)]'}`}>
+            {tier === 'mini' && <CompactHeader onExpand={expandWindow} showConnection={page === 'home'} />}
 
-            <div className="min-h-0 flex-1 overflow-hidden">
+            <div className="solid-content min-h-0 flex-1 overflow-hidden">
               <OverlayScrollArea
                 enabled
                 scrollRef={scrollRef}
                 resetKey={page}
                 className={tier === 'mini'
-                  ? (page === 'home' ? 'h-full px-3 pt-[38px] pb-2' : 'px-3 pt-3 pb-3')
-                  : 'px-[var(--sp-4)] pt-[46px] pb-[28px] min-[640px]:px-[var(--sp-6)]'}
+                  ? (page === 'home' ? 'h-full px-3 pb-2' : 'px-3 pt-3 pb-3')
+                  : 'px-[var(--sp-4)] pb-[28px] min-[640px]:px-[var(--sp-6)]'}
               >
-                <ErrorBoundary className="h-full">
-                  <PendingReloadBanner />
-                  <Suspense fallback={<div className="py-12 text-center text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('common.loading')}</div>}>
-                    <PageFade key={page}>
-                      {page === 'home' && <Home />}
-                      {page === 'nodes' && <Nodes />}
-                      {page === 'network' && <NetworkPage />}
-                      {page === 'connections' && <Connections />}
-                      {page === 'cf' && <Optimize />}
-                      {page === 'logs' && <Logs />}
-                      {page === 'analysis' && <Analysis />}
-                      {page === 'isp' && <Isp />}
-                      {page === 'settings' && <Settings />}
-                      {page === 'rules' && <Rules />}
-                      {page === 'cages' && <Cages />}
-                    </PageFade>
-                  </Suspense>
-                </ErrorBoundary>
+                <SolidSurface value={true}>
+                  <ErrorBoundary className="h-full">
+                    <PendingReloadBanner />
+                    <Suspense fallback={<div className="py-12 text-center text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('common.loading')}</div>}>
+                      <PageFade key={page}>
+                        <ImportHost title={tr(PAGE_LABELS.get(navPage) ?? 'nav.home')}>
+                          {page === 'home' && <Home />}
+                          {page === 'nodes' && <Nodes />}
+                          {page === 'network' && <NetworkPage />}
+                          {page === 'connections' && <Connections />}
+                          {page === 'cf' && <Optimize />}
+                          {page === 'analysis' && <Analysis />}
+                          {page === 'rules' && <Rules />}
+                        </ImportHost>
+                      </PageFade>
+                    </Suspense>
+                  </ErrorBoundary>
+                </SolidSurface>
               </OverlayScrollArea>
             </div>
 
@@ -565,19 +519,17 @@ export default function MainWindow() {
                   {MINI_NAV.map(item => {
                     const Icon = item.icon;
                     const active = miniNavActive === item.id;
-                    const hasUpdate = item.id === 'settings' && Boolean(update?.hasBadge);
                     return (
                       <button
                         key={item.id}
                         type="button"
                         data-testid={`mini-nav-${item.id}`}
                         aria-current={active ? 'page' : undefined}
-                        onClick={() => handleNavClick(item.id)}
+                        onClick={() => setPage(item.id)}
                         className={`relative flex min-w-0 flex-1 cursor-pointer flex-col items-center gap-0.5 rounded-[14px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
                       >
                         <Icon />
                         <span className="truncate">{tr(item.key)}</span>
-                        {hasUpdate && <span aria-label={tr('nav.updateAvailable')} className="absolute top-1.5 right-3 size-[6px] rounded-full bg-[var(--accent)]" />}
                       </button>
                     );
                   })}
@@ -586,7 +538,6 @@ export default function MainWindow() {
             )}
           </main>
         </div>
-        <AddSubDialog />
       </WinFrame>
     </ViewportProvider>
   );

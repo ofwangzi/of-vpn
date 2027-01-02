@@ -72,10 +72,47 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
   const step = S.row + GAP;
   const popOut = Math.round((popDuration * 2) / 3);
 
+  if (disabled && phase !== 'closed') {
+    setPhase('closed');
+    setActive(null);
+  }
+
   useLayoutEffect(() => {
     if (phase !== 'open' || !menuRef.current || !rootRef.current) return;
-    const r = rootRef.current.getBoundingClientRect(), need = menuRef.current.offsetHeight + MENU_GAP;
-    setSide(placement === 'bottom' && r.bottom + need > window.innerHeight ? 'top' : placement === 'top' && r.top - need < 0 ? 'bottom' : placement);
+    const root = rootRef.current;
+    const menu = menuRef.current;
+    const body = root.closest('.settings-scroll, .dialog-body, [data-scrolled]');
+    // Scrollable pages and dialogs clip absolutely positioned lists. A manual popover
+    // keeps the list in the same focus tree but paints it above the scroller.
+    const floating = body && typeof menu.showPopover === 'function';
+    const position = () => {
+      const r = root.getBoundingClientRect();
+      if (!floating) {
+        const need = menu.offsetHeight + MENU_GAP;
+        setSide(placement === 'bottom' && r.bottom + need > window.innerHeight ? 'top' : placement === 'top' && r.top - need < 0 ? 'bottom' : placement);
+        return;
+      }
+      const bounds = root.closest('[data-win-frame]')?.getBoundingClientRect();
+      const left = (bounds?.left ?? 0) + 8;
+      const right = (bounds?.right ?? window.innerWidth) - 8;
+      const above = r.top - (bounds?.top ?? 0) - MENU_GAP - 8;
+      const below = (bounds?.bottom ?? window.innerHeight) - r.bottom - MENU_GAP - 8;
+      const need = Math.min(menu.scrollHeight, 210);
+      const up = placement === 'top' ? above >= need || above > below : below < need && above > below;
+      setSide(up ? 'top' : 'bottom');
+      menu.style.maxHeight = Math.max(0, Math.min(up ? above : below, 210)) + 'px';
+      menu.style.minWidth = r.width + 'px';
+      menu.style.maxWidth = right - left + 'px';
+      menu.style.left = Math.max(left, Math.min(right - menu.offsetWidth, align === 'right' ? r.right - menu.offsetWidth : r.left)) + 'px';
+      menu.style.top = (up ? r.top - MENU_GAP - menu.offsetHeight : r.bottom + MENU_GAP) + 'px';
+    };
+    if (floating) {
+      menu.popover = 'manual';
+      if (!menu.matches(':popover-open')) menu.showPopover();
+      body.addEventListener('scroll', position);
+      window.addEventListener('resize', position);
+    }
+    position();
     const p = pillRef.current;
     if (p) {
       p.style.transition = 'none';
@@ -83,6 +120,10 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
       p.style.opacity = '0';
       requestAnimationFrame(() => { if (p) p.style.transition = ''; });
     }
+    return () => {
+      body?.removeEventListener('scroll', position);
+      window.removeEventListener('resize', position);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
 
@@ -90,6 +131,12 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
     const p = pillRef.current;
     if (!p || phase !== 'open') return;
     if (active === null) { p.style.opacity = '0'; return; }
+    const menu = menuRef.current;
+    if (menu && instant.current) {
+      const top = active * step;
+      if (top < menu.scrollTop) menu.scrollTop = top;
+      else if (top + step + 12 > menu.scrollTop + menu.clientHeight) menu.scrollTop = top + step + 12 - menu.clientHeight;
+    }
     p.style.transitionDuration = instant.current || p.style.opacity !== '1' ? '0ms, 120ms' : '';
     p.style.transform = `translate3d(0, ${active * step}px, 0)`;
     p.style.opacity = '1';
@@ -125,6 +172,7 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
   };
 
   const onTriggerKey = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.nativeEvent.isComposing) return;
     const k = e.key, n = items.length, cur = active ?? Math.max(0, selected);
     if (phase !== 'open') {
       if (k === 'Enter' || k === ' ' || k === 'ArrowDown' || k === 'ArrowUp') { e.preventDefault(); open(true); }
@@ -139,16 +187,23 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
   };
 
   useEffect(() => {
-    if (phase === 'closed') return;
+    if (phase === 'closed') {
+      clearTimeout(closeTimer.current);
+      scrub.current = null;
+      return;
+    }
     const onDown = (e: PointerEvent) => { if (rootRef.current && !rootRef.current.contains(e.target as Node)) close('pop'); };
+    const onFocus = (e: FocusEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) close('instant');
+    };
     document.addEventListener('pointerdown', onDown, true);
-    return () => document.removeEventListener('pointerdown', onDown, true);
+    document.addEventListener('focusin', onFocus);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('focusin', onFocus);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
-  useEffect(() => {
-    if (disabled && phase !== 'closed') close('instant');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [disabled]);
   useEffect(() => () => clearTimeout(closeTimer.current), []);
 
   const rowAt = (y: number) => {
@@ -181,7 +236,6 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
     if (row) { const i = Number(row.dataset.index); if (i !== active) setActive(i); }
   };
 
-  const isApple = typeof document !== 'undefined' && document.documentElement.dataset.style !== 'win11';
   return (
     <div
       ref={rootRef}
@@ -214,7 +268,7 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
       {phase !== 'closed' ? (
         <div
           ref={menuRef} data-gs="menu" data-state={phase === 'closing' ? 'closed' : 'open'} data-side={side} data-align={align}
-          className={`absolute z-20 min-w-full p-1.5 [width:var(--gs-menu-w)] [border-radius:var(--gs-radius)] ${isApple ? 'gs-menu-apple' : '[background:var(--gs-surface)] [box-shadow:0_4px_16px_color-mix(in_srgb,#000_22%,transparent)]'} [transform-origin:var(--gs-origin)] data-[state=open]:animate-[gs-menu-in_140ms_cubic-bezier(0.22,1,0.36,1)_both] data-[state=closed]:pointer-events-none data-[state=closed]:opacity-0 data-[state=closed]:transition-opacity data-[state=closed]:duration-100 data-[side=bottom]:top-[calc(100%+4px)] data-[side=top]:bottom-[calc(100%+4px)] data-[align=left]:left-0 data-[align=right]:right-0 motion-reduce:animate-none!`}
+          className="absolute z-20 min-w-full p-1.5 [width:var(--gs-menu-w)] [border-radius:var(--gs-radius)] [transform-origin:var(--gs-origin)] data-[state=open]:animate-[gs-menu-in_140ms_cubic-bezier(0.22,1,0.36,1)_both] data-[state=closed]:pointer-events-none data-[state=closed]:opacity-0 data-[state=closed]:transition-opacity data-[state=closed]:duration-100 data-[side=bottom]:top-[calc(100%+4px)] data-[side=top]:bottom-[calc(100%+4px)] data-[align=left]:left-0 data-[align=right]:right-0 motion-reduce:animate-none!"
         >
           <div
             id={`${id}-list`} role="listbox" aria-label={ariaLabel} className="group/list relative z-[1] grid touch-none gap-px"
@@ -224,12 +278,12 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
           >
             <span
               ref={pillRef} data-gs="pill" aria-hidden="true"
-              className={`pointer-events-none absolute top-0 right-0 left-0 opacity-0 [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] ${isApple ? '[background:color-mix(in_srgb,var(--text)_8%,transparent)]' : '[background:var(--gs-highlight)]'} [transition:transform_var(--gs-glide)_cubic-bezier(0.22,1.08,0.36,1),opacity_120ms_ease] motion-reduce:[transition:opacity_120ms_ease]`}
+              className="pointer-events-none absolute top-0 right-0 left-0 opacity-0 [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] [background:color-mix(in_srgb,var(--text)_8%,var(--elevated))] [transition:transform_var(--gs-glide)_cubic-bezier(0.22,1.08,0.36,1),opacity_120ms_ease] motion-reduce:[transition:opacity_120ms_ease]"
             />
             {items.map((it, i) => (
               <div
                 key={it.value} id={`${id}-${i}`} data-gs="item" role="option" aria-selected={i === selected} data-index={i}
-                className="relative z-[1] flex cursor-pointer items-center gap-2 pr-2 pl-2.5 select-none [-webkit-tap-highlight-color:transparent] [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] [color:var(--gs-text)] [font-size:var(--gs-font)] [transition:background-color_120ms_ease] aria-selected:[background:color-mix(in_srgb,var(--gs-highlight)_60%,transparent)] group-data-[live]/list:aria-selected:bg-transparent"
+                className="relative z-[1] flex cursor-pointer items-center gap-2 pr-2 pl-2.5 select-none [-webkit-tap-highlight-color:transparent] [height:var(--gs-row)] [border-radius:var(--gs-inner-radius)] [color:var(--gs-text)] [font-size:var(--gs-font)] [transition:background-color_120ms_ease] aria-selected:[background:color-mix(in_srgb,var(--gs-highlight)_60%,var(--elevated))] group-data-[live]/list:aria-selected:bg-transparent"
               >
                 <span className="min-w-0 flex-1 truncate font-medium">{it.label}</span>
                 {showTags && it.tag ? <span className="shrink-0 [color:color-mix(in_srgb,var(--gs-text)_55%,transparent)] [font-size:calc(var(--gs-font)_-_2px)]">{it.tag}</span> : null}

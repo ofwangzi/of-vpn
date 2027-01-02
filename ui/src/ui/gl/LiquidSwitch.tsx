@@ -17,6 +17,7 @@ const MARGIN = { x: 46, top: 36, bottom: 72 };
 const FLICK = { speed: 0.11, window: 80 };
 
 export function LiquidSwitch({
+  glass = true,
   checked,
   onChange,
   disabled,
@@ -24,6 +25,7 @@ export function LiquidSwitch({
   size = 'sm',
   onFallback,
 }: {
+  glass?: boolean;
   checked: boolean;
   onChange: (v: boolean) => void;
   disabled?: boolean;
@@ -65,7 +67,8 @@ export function LiquidSwitch({
   } | null>(null);
   const skipNextClickRef = useRef(false);
   const skipClickTimerRef = useRef<number | null>(null);
-  const [glFailed, setGlFailed] = useState(() => getGlassRuntime() === null);
+  const [glFailed, setGlFailed] = useState(false);
+  const runtime = glass && !glFailed ? getGlassRuntime() : null;
 
   useEffect(() => () => {
     if (skipClickTimerRef.current !== null) window.clearTimeout(skipClickTimerRef.current);
@@ -78,21 +81,21 @@ export function LiquidSwitch({
   }, [checked]);
 
   useEffect(() => {
-    if (glFailed) {
-      onFallback?.();
+    if (!runtime) {
+      if (glass) onFallback?.();
       return;
     }
     const cv = canvasRef.current;
     if (!cv) return;
-    const rt = getGlassRuntime();
-    if (!rt) return;
-    const handle = rt.createView(cv, () => ({
+    const s = simRef.current;
+    s.pos = { x: checkedRef.current ? 1 : 0, v: 0 };
+    s.press = { x: 0, v: 0 };
+    const handle = runtime.createView(cv, () => ({
       width: (TRACK.w + MARGIN.x * 2) * unit,
       height: (TRACK.h + MARGIN.top + MARGIN.bottom) * unit,
       unit,
       cursorLight: true,
       step(dt, reduced) {
-        const s = simRef.current;
         const target = s.dragPos ?? (checkedRef.current ? 1 : 0);
         if (reduced) {
           s.pos.x = target;
@@ -109,7 +112,6 @@ export function LiquidSwitch({
         return a || b;
       },
       draw(bg, _fg, tokens) {
-        const s = simRef.current;
         drawTrack(bg, {
           x: MARGIN.x * unit,
           y: (MARGIN.top + TRACK.h / 2) * unit,
@@ -137,36 +139,18 @@ export function LiquidSwitch({
     }));
 
     if (!handle) {
-      queueMicrotask(() => {
-        setGlFailed(true);
-        onFallback?.();
-      });
+      queueMicrotask(() => setGlFailed(true));
       return;
     }
     handleRef.current = handle;
     return () => {
       handle.dispose();
       handleRef.current = null;
+      dragRef.current = null;
+      s.pressed = false;
+      s.dragPos = null;
     };
-  }, [glFailed, unit, travel, onFallback]);
-
-  if (glFailed) {
-    return (
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={label}
-        disabled={disabled}
-        data-on={checked || undefined}
-        data-size={size === 'lg' ? 'lg' : undefined}
-        className="app-switch"
-        onClick={() => onChange(!checked)}
-      >
-        <span className="app-switch-thumb" />
-      </button>
-    );
-  }
+  }, [runtime, glass, unit, travel, onFallback]);
 
   const localX = (e: PointerEvent<HTMLButtonElement>) => e.clientX - e.currentTarget.getBoundingClientRect().left;
 
@@ -231,11 +215,12 @@ export function LiquidSwitch({
       aria-label={label}
       disabled={disabled}
       data-on={checked || undefined}
-      data-liquid-switch="webgl2"
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
-      onPointerCancel={onPointerUp}
+      data-size={!runtime && size === 'lg' ? 'lg' : undefined}
+      data-liquid-switch={runtime ? 'webgl2' : undefined}
+      onPointerDown={runtime ? onPointerDown : undefined}
+      onPointerMove={runtime ? onPointerMove : undefined}
+      onPointerUp={runtime ? onPointerUp : undefined}
+      onPointerCancel={runtime ? onPointerUp : undefined}
       onClick={() => {
         // 键盘 Space/Enter 或无障碍点击由此触发；指针点击已在 pointerup 完成翻转
         if (skipNextClickRef.current) {
@@ -244,21 +229,25 @@ export function LiquidSwitch({
         }
         onChange(!checked);
       }}
-      className="relative block shrink-0 cursor-pointer touch-none rounded-full border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-40"
-      style={{ width: w, height: h }}
+      className={runtime
+        ? 'relative block shrink-0 cursor-pointer touch-none rounded-full border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-40'
+        : 'app-switch'}
+      style={runtime ? { width: w, height: h } : undefined}
     >
-      <canvas
-        ref={canvasRef}
-        aria-hidden="true"
-        tabIndex={-1}
-        className="pointer-events-none absolute"
-        style={{
-          left: -MARGIN.x * unit,
-          top: -MARGIN.top * unit,
-          width: (TRACK.w + MARGIN.x * 2) * unit,
-          height: (TRACK.h + MARGIN.top + MARGIN.bottom) * unit,
-        }}
-      />
+      {runtime ? (
+        <canvas
+          ref={canvasRef}
+          aria-hidden="true"
+          tabIndex={-1}
+          className="pointer-events-none absolute"
+          style={{
+            left: -MARGIN.x * unit,
+            top: -MARGIN.top * unit,
+            width: (TRACK.w + MARGIN.x * 2) * unit,
+            height: (TRACK.h + MARGIN.top + MARGIN.bottom) * unit,
+          }}
+        />
+      ) : <span className="app-switch-thumb" />}
     </button>
   );
 }

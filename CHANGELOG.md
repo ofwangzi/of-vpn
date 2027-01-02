@@ -4,6 +4,23 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.7.0]
+
+### Changed
+
+- Settings now opens in a two-pane dialog. Cages moved from the main navigation into Settings. Extra spacing around the main window's title bar controls prevents crowding.
+- Settings moved out of the main navigation and bottom bar. Use the gear next to Expand in compact windows or at the bottom of the sidebar in larger windows, press `Ctrl+,` (`Cmd+,` on macOS), or choose **Settings…** from the tray. Contextual links and legacy routes open the relevant settings directly.
+- Detailed settings open in the right pane with a back button and breadcrumbs. Escape dismisses a short task or confirmation, backs out one page at a time, then closes Settings. Home, optimization, source details, and onboarding also use in-page navigation to avoid stacked dialogs.
+- Adding a subscription, choosing an AI protection line from Home, and reviewing Proxy Only coverage in the main window now open in-page details. Long lists scroll independently, and confirmations and DNS fallback prompts wait their turn.
+- Liquid Glass frames the settings window and navigation. The detail pane and its controls use opaque surfaces in both Apple and Windows 11 styles, with clearer selection and focus under Reduce Transparency and Increase Contrast.
+
+### Fixed
+
+- Fixed paused log refreshes and overlapping status reads.
+- Shortcut warnings now stay visible when recording fails to stop, even after clearing a shortcut. Retry resumes global shortcuts and checks their registration.
+- Onboarding requires review when subscription details change, avoids duplicate imports after whitespace-only edits, and prevents backup restores and subscription imports from overlapping.
+- Backend warnings and command errors, including fallback messages, now update in place when you change languages.
+
 ## [0.6.0] - 2027-01-02
 
 ### Added
