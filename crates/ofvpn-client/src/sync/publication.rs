@@ -3,6 +3,7 @@
 use super::{model::*, SyncMergePreview};
 use ofvpn_core::node::NodeKind;
 use serde::{ser::SerializeStruct, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use zeroize::Zeroize;
 
@@ -46,6 +47,26 @@ pub(super) fn looks_sensitive(text: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Redactions<'a>(BTreeMap<usize, HashSet<&'a [u8]>>);
 
+// Use only the random, already public record ID. Never derive even a short
+// fingerprint from the hidden name or the endpoint. A receiver can recognize
+// the placeholder after reopening without adding a field to the v1 format.
+pub(super) fn manual_label(id: &str) -> String {
+    format!("Redacted #{}", hex::encode(&Sha256::digest(id.as_bytes())[..6]))
+}
+
+fn is_manual_label(id: &str, name: &str) -> bool {
+    name.starts_with("Redacted #")
+        && name
+            .strip_prefix(&manual_label(id))
+            .is_some_and(|tail| tail.is_empty() || tail.strip_prefix('-').is_some_and(|n| n.parse::<usize>().is_ok()))
+}
+
+impl SyncManualNode {
+    pub(super) fn has_replacement_label(&self) -> bool {
+        is_manual_label(&self.sync_id, &self.name)
+    }
+}
+
 impl<'a> Redactions<'a> {
     // Index by length so a large subscription doesn't compare every node
     // name with every other node's credentials.
@@ -74,31 +95,51 @@ impl<'a> Redactions<'a> {
         self.include_nodes(payload.manual_nodes.iter().filter_map(|n| n.credentials.as_ref()));
     }
 
+    fn sensitive(&self, label: &str) -> bool {
+        looks_sensitive(label)
+            || self
+                .0
+                .range(..=label.len())
+                .any(|(&len, values)| label.as_bytes().windows(len).any(|s| values.contains(s)))
+    }
+
     pub(super) fn label(&self, label: &mut String) {
-        if looks_sensitive(label)
-            || self.0.range(..=label.len()).any(|(&len, values)| {
-                (len == label.len() || len >= 4) && label.as_bytes().windows(len).any(|s| values.contains(s))
-            })
-        {
+        if self.sensitive(label) {
             label.zeroize();
             label.push_str("Redacted");
         }
     }
 
-    fn templates(&self, templates: &mut PendingSyncTemplates) {
-        for egress in templates
-            .isolation
-            .iter_mut()
-            .map(|c| &mut c.egress)
-            .chain(templates.ai_guard.iter_mut().filter_map(|a| a.egress.as_mut()))
-        {
-            if let EgressIntent::Node(n) = egress {
-                self.label(&mut n.name);
+    fn manual_labels<'b>(&self, names: Vec<(&'b str, &mut String)>) -> BTreeMap<&'b str, String> {
+        // Reserve literals first, then allocate in ID order so even a shared
+        // prefix or a user-entered copy of a placeholder is unambiguous.
+        let mut used = HashSet::new();
+        let mut hidden = Vec::new();
+        for (id, name) in names {
+            if self.sensitive(name) || is_manual_label(id, name) {
+                hidden.push((id, name));
+            } else {
+                used.insert(name.trim().to_owned());
             }
         }
+        hidden.sort_by_key(|(id, _)| *id);
+        let mut labels = BTreeMap::new();
+        for (id, name) in hidden {
+            let base = manual_label(id);
+            let mut candidate = base.clone();
+            let mut suffix = 1;
+            while !used.insert(candidate.clone()) {
+                suffix += 1;
+                candidate = format!("{base}-{suffix}");
+            }
+            name.zeroize();
+            name.push_str(&candidate);
+            labels.insert(id, candidate);
+        }
+        labels
     }
 
-    pub(super) fn preview(&self, preview: &mut SyncMergePreview) {
+    fn preview(&self, preview: &mut SyncMergePreview, replacements: &BTreeMap<&str, String>) {
         for changes in [
             &mut preview.added,
             &mut preview.updated,
@@ -108,7 +149,16 @@ impl<'a> Redactions<'a> {
             &mut preview.skipped_unsafe,
         ] {
             for change in changes {
-                self.label(&mut change.label);
+                if let Some(name) =
+                    replacements.get(change.sync_id.as_str()).filter(|_| change.kind == SyncKind::ManualNode)
+                {
+                    // The merge may have introduced a literal collision that
+                    // wasn't present when this change was first described.
+                    change.label.zeroize();
+                    change.label.clone_from(name);
+                } else {
+                    self.label(&mut change.label);
+                }
             }
         }
         for conflict in &mut preview.conflicts {
@@ -116,7 +166,6 @@ impl<'a> Redactions<'a> {
             self.label(&mut conflict.local_summary);
             self.label(&mut conflict.remote_summary);
         }
-        self.templates(&mut preview.pending_templates);
     }
 }
 
@@ -124,29 +173,43 @@ impl SyncPayload {
     // Inspect display strings separately from their backing fields. In
     // particular the UI permits a paste of the URL as the subscription name.
     pub(super) fn sanitize(&mut self, extra: Redactions<'_>) {
+        self.sanitize_with_preview(extra, None);
+    }
+
+    pub(super) fn sanitize_with_preview(&mut self, extra: Redactions<'_>, preview: Option<&mut SyncMergePreview>) {
         let mut secrets = Redactions(extra.0);
         let mut labels = Vec::new();
         for source in &mut self.sources {
             labels.push(&mut source.name);
             secrets.include_source(source.url.as_deref(), source.body.as_deref());
         }
+        let mut names = Vec::new();
         for manual in &mut self.manual_nodes {
-            labels.push(&mut manual.name);
+            names.push((manual.sync_id.as_str(), &mut manual.name));
             secrets.include_nodes(manual.credentials.iter());
         }
+        let replacements = secrets.manual_labels(names);
+        let node = |n: &mut NodeRef| {
+            if let Some(name) = n.manual_sync_id.as_deref().and_then(|id| replacements.get(id)) {
+                n.name.zeroize();
+                n.name.push_str(name);
+            } else {
+                secrets.label(&mut n.name);
+            }
+        };
         let mut tables = vec![&mut self.routing];
         for profile in &mut self.profiles {
             tables.push(&mut profile.routing);
             labels.push(&mut profile.name);
             if let Some(n) = &mut profile.selected {
-                labels.push(&mut n.name);
+                node(n);
             }
         }
         for table in tables {
             for g in &mut table.groups {
                 labels.push(&mut g.name);
                 for n in g.members.iter_mut().chain(&mut g.manual_member) {
-                    labels.push(&mut n.name);
+                    node(n);
                 }
             }
             for r in &mut table.rules {
@@ -154,9 +217,13 @@ impl SyncPayload {
             }
         }
         for n in self.favorites.iter_mut().chain(&mut self.local_nodes) {
-            labels.push(&mut n.name);
+            node(n);
         }
-        secrets.templates(&mut self.pending_templates);
+        self.pending_templates.node_refs_mut().for_each(node);
+        if let Some(preview) = preview {
+            secrets.preview(preview, &replacements);
+            preview.pending_templates.node_refs_mut().for_each(node);
+        }
         for label in labels {
             secrets.label(label);
         }

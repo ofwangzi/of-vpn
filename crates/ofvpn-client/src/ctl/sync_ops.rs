@@ -416,16 +416,17 @@ impl Ctl {
         if prior.as_ref().is_some_and(|p| fingerprint != p.fingerprint) {
             return Err(STALE);
         }
-        let mut merged =
+        let plan =
             merge::merge_records(&local.payload, remote, None, local.settings.allow_http_subscriptions, options)?;
         let next = materialize(
             &local.settings,
             &local.parsed,
             std::mem::take(&mut local.manual),
             &local.payload,
-            &merged,
+            &plan,
             &mut generate,
         )?;
+        let mut merged = plan.merged;
         let mut resolutions = options.resolutions.clone();
         // Confirmation alone doesn't change the candidate.
         resolutions.remove("mass_delete");
@@ -526,6 +527,7 @@ impl Ctl {
             if sources_changed {
                 g.delays.clear();
                 g.node_delays.clear();
+                g.node_exit_ips.clear();
             }
         }
         // The running tunnel and its protection state belong to this device.

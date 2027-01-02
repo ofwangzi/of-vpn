@@ -125,6 +125,19 @@ pub struct NodeRef {
     pub manual_sync_id: Option<String>,
 }
 
+impl SyncManualNode {
+    pub(super) fn reference(&self, source: &str) -> NodeRef {
+        NodeRef {
+            source_sync_id: source.into(),
+            manual_sync_id: Some(self.sync_id.clone()),
+            name: self.name.clone(),
+            host: self.host.clone(),
+            protocol: self.protocol.clone(),
+            port: self.port,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncGroup {
@@ -176,6 +189,12 @@ pub struct SyncRouting {
     pub groups: Vec<SyncGroup>,
     pub rules: Vec<SyncRule>,
     pub rule_sets: Vec<SyncRuleSet>,
+}
+
+impl SyncRouting {
+    pub(super) fn node_refs_mut(&mut self) -> impl Iterator<Item = &mut NodeRef> {
+        self.groups.iter_mut().flat_map(|g| g.members.iter_mut().chain(&mut g.manual_member))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +250,17 @@ pub struct PendingSyncTemplates {
 }
 
 impl PendingSyncTemplates {
+    pub(super) fn node_refs_mut(&mut self) -> impl Iterator<Item = &mut NodeRef> {
+        self.isolation
+            .iter_mut()
+            .map(|c| &mut c.egress)
+            .chain(self.ai_guard.iter_mut().filter_map(|a| a.egress.as_mut()))
+            .filter_map(|e| match e {
+                EgressIntent::Node(n) => Some(n),
+                EgressIntent::IspExit => None,
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.isolation.is_empty() && self.ai_guard.is_none()
     }

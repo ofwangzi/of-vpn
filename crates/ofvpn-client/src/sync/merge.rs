@@ -3,7 +3,10 @@
 use super::{model::*, publication::Redactions, reconcile, SyncResult, INVALID_PAYLOAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +74,13 @@ impl SyncMergePreview {
 pub struct SyncMerge {
     pub payload: SyncPayload,
     pub preview: SyncMergePreview,
+}
+
+pub(crate) struct MergePlan {
+    pub merged: SyncMerge,
+    // A newly imported credential may require hiding a previously public
+    // local name. Remember the choice before sanitizing the combined data.
+    pub(super) retained_manual_names: HashSet<String>,
 }
 
 type ItemKey = (SyncKind, String);
@@ -180,9 +190,51 @@ impl Merge<'_> {
     }
 }
 
-pub(super) fn favorite_id(node: &NodeRef) -> String {
-    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(node).expect("node reference"));
+fn favorite_digest(value: &impl Serialize) -> String {
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(value).expect("node reference"));
     hex::encode(Sha256::digest(&*bytes))
+}
+
+pub(super) fn manual_favorite_id(source: &str, manual: &str) -> String {
+    favorite_digest(&(source, manual))
+}
+
+pub(super) fn favorite_id(node: &NodeRef) -> String {
+    // Manual favorites and their tombstones follow the durable record.
+    match &node.manual_sync_id {
+        Some(id) => manual_favorite_id(&node.source_sync_id, id),
+        None => favorite_digest(node),
+    }
+}
+
+// Compare dependent records after resolving the manual-node choices. Only
+// rewrite an exact reference to a surviving row with the same endpoint.
+// Looking up the original reference once also handles swaps and name reuse.
+fn align_manual_refs(payload: &mut Cow<'_, SyncPayload>, source: &str, chosen: &HashMap<&str, &SyncManualNode>) {
+    let mut changes = HashMap::new();
+    for old in &payload.manual_nodes {
+        let Some(new) = chosen.get(old.sync_id.as_str()) else { continue };
+        if old.name != new.name && old.host == new.host && old.protocol == new.protocol && old.port == new.port {
+            changes.insert(old.reference(source), &new.name);
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
+    let data = payload.to_mut();
+    let profiles = data.profiles.iter_mut().flat_map(|p| p.selected.iter_mut().chain(p.routing.node_refs_mut()));
+    for n in data
+        .favorites
+        .iter_mut()
+        .chain(data.routing.node_refs_mut())
+        .chain(profiles)
+        .chain(data.pending_templates.node_refs_mut())
+        .chain(&mut data.local_nodes)
+    {
+        if let Some(name) = changes.get(n) {
+            n.name.clone_from(name);
+        }
+    }
 }
 
 fn order_by<T>(values: &mut [T], preferred: &[T], id: impl Fn(&T) -> &str) {
@@ -206,7 +258,7 @@ pub fn merge(
     local_allow_http: bool,
     options: &SyncApplyOptions,
 ) -> SyncResult<SyncMerge> {
-    let mut result = merge_records(local, remote.clone(), base, local_allow_http, options)?;
+    let mut result = merge_records(local, remote.clone(), base, local_allow_http, options)?.merged;
     reconcile::missing(local, &result.payload, &mut result.preview);
     Ok(result)
 }
@@ -217,7 +269,7 @@ pub(crate) fn merge_records(
     base: Option<&SyncPayload>,
     local_allow_http: bool,
     options: &SyncApplyOptions,
-) -> SyncResult<SyncMerge> {
+) -> SyncResult<MergePlan> {
     for data in [Some(local), Some(&remote), base].into_iter().flatten() {
         data.check_identities()?;
     }
@@ -252,7 +304,7 @@ pub(crate) fn merge_records(
     }
     let mut ancestor = base.cloned().unwrap_or_default();
     if base.is_some() {
-        reconcile::remap(&mut ancestor, &mut remote.local_aliases)?;
+        reconcile::remap(&mut ancestor, &mut remote.local_aliases, local)?;
     }
     let b = &ancestor;
     let mut sources = m.table(
@@ -280,7 +332,9 @@ pub(crate) fn merge_records(
     let mut names = HashSet::new();
     let mut manual_nodes = Vec::with_capacity(nodes.len());
     for node in nodes {
-        if names.insert(node.name.trim().to_owned()) {
+        // Publication allocates replacement labels against the final union
+        // of literal names. Only literal duplicates block the merge here.
+        if node.has_replacement_label() || names.insert(node.name.trim().to_owned()) {
             manual_nodes.push(node);
             continue;
         }
@@ -299,6 +353,16 @@ pub(crate) fn merge_records(
             label: "Name still in use by another manual node".into(),
         });
     }
+    let mut left = Cow::Borrowed(local);
+    let mut right = Cow::Owned(remote);
+    let mut base_records = Cow::Owned(ancestor);
+    if let Some(source) = sources.iter().find(|s| s.origin == "manual") {
+        let chosen = manual_nodes.iter().map(|n| (n.sync_id.as_str(), n)).collect();
+        for data in [&mut left, &mut right, &mut base_records] {
+            align_manual_refs(data, &source.sync_id, &chosen);
+        }
+    }
+    let (local, mut remote, b) = (&*left, right.into_owned(), &*base_records);
     let favorites =
         m.table(SyncKind::Favorite, &local.favorites, &remote.favorites, &b.favorites, favorite_id, |n| n.name.clone());
     let (l, r, old) = (&local.routing, &remote.routing, &b.routing);
@@ -370,13 +434,10 @@ pub(crate) fn merge_records(
         .pop()
     };
     m.preview.pending_templates = remote.pending_templates.clone();
-    let mut labels = redactions();
-    labels.include_payload(&remote);
-    labels.preview(&mut m.preview);
     // Pending offers are independent of the receiver's active policies.
     // Keep both sets of offers for a subsequent upload without offering
     // the local device its own templates for confirmation.
-    let mut templates = remote.pending_templates;
+    let mut templates = std::mem::take(&mut remote.pending_templates);
     for template in &local.pending_templates.isolation {
         if !templates.isolation.iter().any(|t| t.sync_id == template.sync_id) {
             templates.isolation.push(template.clone());
@@ -389,7 +450,7 @@ pub(crate) fn merge_records(
     tombstones.sort_by_key(|t| (t.kind as u8, t.sync_id.clone()));
     let mut payload = SyncPayload {
         secrets_excluded: local.secrets_excluded,
-        local_aliases: remote.local_aliases,
+        local_aliases: std::mem::take(&mut remote.local_aliases),
         sources,
         manual_nodes,
         favorites,
@@ -409,9 +470,20 @@ pub(crate) fn merge_records(
         m.preview.resolutions.insert(id.clone(), *choice);
     }
     m.preview.update_delete_warning();
-    payload.sanitize(redactions());
+    let retained_manual_names = local
+        .manual_nodes
+        .iter()
+        .filter(|old| {
+            !old.has_replacement_label()
+                && payload.manual_nodes.iter().any(|n| old.sync_id == n.sync_id && old.name == n.name)
+        })
+        .map(|n| n.sync_id.clone())
+        .collect();
+    let mut labels = redactions();
+    labels.include_payload(&remote);
+    payload.sanitize_with_preview(labels, Some(&mut m.preview));
     payload.check_identities()?;
-    Ok(SyncMerge { payload, preview: m.preview })
+    Ok(MergePlan { merged: SyncMerge { payload, preview: m.preview }, retained_manual_names })
 }
 
 impl SyncPayload {

@@ -5,9 +5,13 @@ use crate::{
 };
 
 fn write_payload(path: &Path, data: &SyncPayload) {
+    write_with_pass(path, data, PASS);
+}
+
+fn write_with_pass(path: &Path, data: &SyncPayload, pass: &str) {
     let state = SyncLocalState::new().unwrap();
     let key = create_vault_key().unwrap();
-    let wrapped = wrap_vault_key(&key, PASS, &state.vault_id, 1).unwrap();
+    let wrapped = wrap_vault_key(&key, pass, &state.vault_id, 1).unwrap();
     let bytes = encrypt_envelope(data, &key, wrapped, &state).unwrap().to_bytes().unwrap();
     std::fs::write(path, bytes).unwrap();
 }
@@ -18,12 +22,16 @@ fn apply(ctl: &Ctl, path: &Path) -> SyncApplyReport {
 }
 
 fn protected(ctl: &Ctl, path: &Path) {
+    check_protected(ctl, path, PASS);
+}
+
+fn check_protected(ctl: &Ctl, path: &Path, pass: &str) {
     let before = ctl.lock().settings.clone();
-    let initial = ctl.preview_sync_file(path, PASS).unwrap();
+    let initial = ctl.preview_sync_file(path, pass).unwrap();
     let options = all_remote(&initial);
     assert!(!options.resolutions.is_empty());
-    assert_eq!(ctl.preview_sync_file_with_options(path, PASS, options.clone()).unwrap_err(), PROTECTED_REFERENCE);
-    assert_eq!(ctl.apply_sync_file(path, PASS, options).unwrap_err(), PROTECTED_REFERENCE);
+    assert!(matches!(ctl.preview_sync_file_with_options(path, pass, options.clone()), Err(PROTECTED_REFERENCE)));
+    assert!(matches!(ctl.apply_sync_file(path, pass, options), Err(PROTECTED_REFERENCE)));
     assert!(before == ctl.lock().settings);
     assert!(!ctl.paths.config_dir.join("backups").exists());
 }
@@ -205,6 +213,688 @@ fn redaction_does_not_rename_local_nodes_or_detach_their_bindings() {
     assert!(g.settings.favorite_nodes == [name]);
     assert_eq!(g.settings.routing.rules[0].group.as_deref(), Some("g"));
     assert_eq!(g.settings.routing.rules[0].action, RuleAction::Proxy);
+}
+
+struct Transfer {
+    path: PathBuf,
+    pass: zeroize::Zeroizing<String>,
+}
+
+impl Transfer {
+    fn new(dir: &Path) -> Self {
+        Self { path: dir.join("transfer"), pass: zeroize::Zeroizing::new(new_sync_id().unwrap()) }
+    }
+
+    fn export(&self, ctl: &Ctl, include_secrets: bool) {
+        let options = SyncExportOptions { include_secrets, ..Default::default() };
+        ctl.export_sync_file(&self.path, &self.pass, options).unwrap();
+    }
+
+    fn payload(&self) -> SyncPayload {
+        let envelope = SyncEnvelope::parse(&std::fs::read(&self.path).unwrap()).unwrap();
+        decrypt_envelope_with_passphrase(&envelope, &self.pass).unwrap()
+    }
+
+    fn preview(&self, ctl: &Ctl) -> SyncMergePreview {
+        ctl.preview_sync_file(&self.path, &self.pass).unwrap()
+    }
+
+    fn apply(&self, ctl: &Ctl, preview: &SyncMergePreview) {
+        let report = ctl.apply_sync_file(&self.path, &self.pass, preview.apply_options()).unwrap();
+        assert!(report.preview == *preview);
+    }
+
+    fn accept_rename(&self, ctl: &Ctl) {
+        let initial = self.preview(ctl);
+        assert!(initial.conflicts.iter().any(|c| c.kind == SyncKind::ManualNode));
+        let approved = ctl.preview_sync_file_with_options(&self.path, &self.pass, all_remote(&initial)).unwrap();
+        assert!(approved.missing_refs.is_empty());
+        self.apply(ctl, &approved);
+    }
+}
+
+fn add_node(ctl: &Ctl, name: &str) {
+    let mut node = optimized_node();
+    node["name"] = json!(name);
+    ctl.add_manual_node(None, Some(node)).unwrap();
+}
+
+fn ordinary_routing(names: &[&str]) -> Routing {
+    serde_json::from_value(json!({
+        "groups":[{"id":"route","name":"Route","type":"fallback","members":names,"manualMember":names[0]}],
+        "rules":[{"id":"site","kind":"domain","value":"site.invalid","action":"proxy","group":"route"}]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn distinct_redacted_manual_labels_export_in_both_modes() {
+    let dir = tmp("sync-redacted-modes");
+    let (ctl, _, _) = mk(&dir);
+    let file = Transfer::new(&dir);
+    add_node(&ctl, "// North");
+    let marker = zeroize::Zeroizing::new(new_sync_id().unwrap());
+    let link = format!("trojan://{0}@edge.invalid:443#{0}", marker.as_str());
+    ctl.add_manual_node(Some(link), None).unwrap();
+    file.export(&ctl, true);
+    let full = file.payload();
+    assert_eq!(full.manual_nodes.len(), 2);
+    assert!(full.manual_nodes[0].name != full.manual_nodes[1].name);
+    assert!(full.manual_nodes.iter().all(|n| n.credentials.is_some() && !n.name.contains("//")));
+    assert!(full.manual_nodes.iter().all(|n| !n.name.contains(marker.as_str())));
+    file.export(&ctl, false);
+    let excluded = file.payload();
+    assert!(excluded.secrets_excluded);
+    assert_eq!(excluded.manual_nodes.len(), 2);
+    for (a, b) in full.manual_nodes.iter().zip(&excluded.manual_nodes) {
+        assert!(a.sync_id == b.sync_id && a.name == b.name && b.credentials.is_none());
+    }
+    let mut merged = merge(&excluded, &full, None, false, &Default::default()).unwrap().payload;
+    assert!(merged.manual_nodes.iter().all(|n| n.credentials.is_none()));
+    merged.manual_nodes = full.manual_nodes;
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&merged).unwrap());
+    assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    let published: SyncPayload = serde_json::from_slice(&bytes).unwrap();
+    assert!(published.manual_nodes == excluded.manual_nodes);
+    let mut duplicate = published;
+    duplicate.manual_nodes[1].sync_id = duplicate.manual_nodes[0].sync_id.clone();
+    assert!(matches!(duplicate.validate(), Err(INVALID_PAYLOAD)));
+}
+
+#[test]
+fn redaction_hides_embedded_short_credentials_in_both_modes() {
+    let dir = tmp("sync-short-display");
+    let (ctl, _, _) = mk(&dir);
+    let file = Transfer::new(&dir);
+    let marker = zeroize::Zeroizing::new(format!("Q{}", &new_sync_id().unwrap()[..2]));
+    let label = format!("West-{}-Edge", marker.as_str());
+    let link = format!("trojan://{}@example.invalid:443#{label}", marker.as_str());
+    ctl.add_manual_node(Some(link), None).unwrap();
+    ctl.lock().settings.favorite_nodes.push(label);
+    for include in [false, true] {
+        file.export(&ctl, include);
+        let data = file.payload();
+        let name = &data.manual_nodes[0].name;
+        assert!(name.starts_with("Redacted #"));
+        assert!(!name.contains(marker.as_str()) && !name.contains("West") && !name.contains("Edge"));
+        assert!(data.favorites[0].name == *name);
+    }
+    // Learning a new value to redact on import must not rename a local
+    // record whose otherwise ordinary label happens to contain it.
+    let receiver = dir.join("receiver");
+    let (to, _, _) = mk(&receiver);
+    let original = format!("Local-{}", marker.as_str());
+    add_node(&to, &original);
+    to.select_node(Some(original.clone())).unwrap();
+    let preview = file.preview(&to);
+    assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+    file.apply(&to, &preview);
+    drop(to);
+    let (to, _, _) = mk(&receiver);
+    assert!(to.lock().settings.selected.as_ref() == Some(&original));
+    assert!(to.get_manual_node(&original).is_ok());
+    file.export(&to, false);
+    let data = file.payload();
+    assert!(data.manual_nodes.iter().all(|n| !n.name.contains(marker.as_str())));
+}
+
+#[test]
+fn redacted_manual_label_does_not_collide_with_literal_redacted_name() {
+    let dir = tmp("sync-redacted-literal");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let file = Transfer::new(&dir);
+    add_node(&sender, "// North");
+    add_node(&sender, "Redacted");
+    sender.lock().settings.favorite_nodes.push("// North".into());
+    sender.lock().settings.routing = ordinary_routing(&["// North"]);
+    sender.lock().settings.ai_guard.pinned_node_id = Some("// North".into());
+    file.export(&sender, true);
+    let data = file.payload();
+    let replacement = &data.manual_nodes[0].name;
+    assert!(replacement != "Redacted" && data.manual_nodes[1].name == "Redacted");
+    // Even a literal copy of the generated label must not reserve its identity.
+    let (to, _, _) = mk(&dir.join("receiver"));
+    add_node(&to, replacement);
+    let preview = file.preview(&to);
+    assert!(preview.conflicts.is_empty() && preview.missing_refs.is_empty());
+    file.apply(&to, &preview);
+    let records = to.manual_nodes().unwrap();
+    assert_eq!(records.nodes.len(), 3);
+    assert!(records.nodes[0].name == *replacement && records.nodes[1].name != *replacement);
+    assert!(to.lock().settings.favorite_nodes == [records.tags[1].clone()]);
+    assert!(preview.added.iter().any(|c| c.kind == SyncKind::ManualNode && c.label == records.tags[1]));
+    assert!(
+        matches!(preview.pending_templates.ai_guard.unwrap().egress, Some(EgressIntent::Node(n)) if n.name == records.tags[1])
+    );
+    assert!(file.preview(&to).conflicts.is_empty());
+    file.export(&to, true);
+    let reverse = file.preview(&sender);
+    assert!(reverse.conflicts.is_empty() && reverse.missing_refs.is_empty());
+    file.apply(&sender, &reverse);
+    assert!(sender.get_manual_node("// North").is_ok());
+    assert_eq!(sender.lock().settings.favorite_nodes, ["// North"]);
+    check_route(&sender.lock().settings.routing, &["// North"]);
+}
+
+#[test]
+fn redacted_manual_names_do_not_create_first_contact_aliases() {
+    let dir = tmp("sync-redacted-aliases");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let file = Transfer::new(&dir);
+    add_node(&sender, "// North");
+    let mut other = sender.get_manual_node("// North").unwrap();
+    other["name"] = json!("// South");
+    to.add_manual_node(None, Some(other)).unwrap();
+    file.export(&to, true);
+    let local = to.manual_nodes().unwrap().sync_ids;
+    file.export(&sender, true);
+    let incoming = sender.manual_nodes().unwrap().sync_ids;
+    let preview = file.preview(&to);
+    assert!(preview.conflicts.is_empty());
+    assert_eq!(preview.added.iter().filter(|c| c.kind == SyncKind::ManualNode).count(), 1);
+    file.apply(&to, &preview);
+    assert!(to.lock().settings.sync_aliases.manual.is_empty());
+    assert!(to.manual_nodes().unwrap().sync_ids == [local, incoming].concat());
+}
+
+#[test]
+fn redacted_manual_labels_survive_repeated_transfer_and_reopen() {
+    let dir = tmp("sync-redacted-repeat");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let file = Transfer::new(&dir);
+    add_node(&sender, "// North");
+    add_node(&sender, "// South");
+    let mut expected = None;
+    for first in [true, false] {
+        file.export(&sender, true);
+        let labels = |data: &SyncPayload| {
+            data.manual_nodes.iter().map(|n| (n.sync_id.clone(), n.name.clone())).collect::<Vec<_>>()
+        };
+        let published = labels(&file.payload());
+        assert!(published
+            .iter()
+            .all(|(_, name)| { name.starts_with("Redacted #") && !name.contains("North") && !name.contains("South") }));
+        let original = expected.get_or_insert(published.clone());
+        assert!(published == *original);
+        let (to, _, _) = mk(&dir.join("receiver"));
+        let preview = file.preview(&to);
+        assert!(preview.conflicts.is_empty() && preview.missing_refs.is_empty());
+        assert_eq!(preview.added.is_empty(), !first);
+        file.apply(&to, &preview);
+        assert!(to.manual_nodes().unwrap().sync_ids == sender.manual_nodes().unwrap().sync_ids);
+        file.export(&to, true);
+        assert!(labels(&file.payload()) == *original);
+        let reverse = file.preview(&sender);
+        assert!(reverse.added.is_empty() && reverse.conflicts.is_empty());
+        file.apply(&sender, &reverse);
+        assert!(sender.get_manual_node("// North").is_ok() && sender.get_manual_node("// South").is_ok());
+    }
+}
+
+#[test]
+fn redacted_manual_labels_preserve_nested_reference_identity() {
+    let dir = tmp("sync-redacted-bindings");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let file = Transfer::new(&dir);
+    add_node(&sender, "// North");
+    add_node(&sender, "// South");
+    {
+        let mut g = sender.lock();
+        g.settings.favorite_nodes = vec!["// South".into(), "// North".into()];
+        g.settings.selected = Some("// North".into());
+        g.settings.routing = ordinary_routing(&["// South", "// North"]);
+        g.settings.ai_guard.pinned_node_id = Some("// South".into());
+    }
+    sender.save_profile("Both", None).unwrap();
+    for include in [false, true] {
+        file.export(&sender, include);
+        let data = file.payload();
+        for (reference, node) in data.favorites.iter().zip(data.manual_nodes.iter().rev()) {
+            assert!(reference.manual_sync_id.as_ref() == Some(&node.sync_id) && reference.name == node.name);
+        }
+        assert!(data.profiles[0].selected.as_ref() == Some(&data.favorites[1]));
+        for table in [&data.routing, &data.profiles[0].routing] {
+            assert!(table.groups[0].members == data.favorites);
+            assert!(table.groups[0].manual_member.as_ref() == Some(&data.favorites[0]));
+        }
+        assert!(data.pending_templates.ai_guard.unwrap().egress == Some(EgressIntent::Node(data.favorites[0].clone())));
+    }
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let preview = file.preview(&to);
+    assert!(preview.missing_refs.is_empty());
+    file.apply(&to, &preview);
+    let tags = to.manual_nodes().unwrap().tags;
+    let g = to.lock();
+    assert!(g.settings.pending_sync_refs.is_empty());
+    assert!(g.settings.favorite_nodes.iter().eq(tags.iter().rev()));
+    assert!(g.settings.routing.groups[0].members == g.settings.favorite_nodes);
+    assert!(g.settings.profiles[0].selected.as_ref() == Some(&tags[0]));
+}
+
+fn rename_node(ctl: &Ctl, old: &str, new: &str) {
+    let mut node = ctl.get_manual_node(old).unwrap();
+    node["name"] = json!(new);
+    ctl.update_manual_node(old, node).unwrap();
+}
+
+fn rename_pair(dir: &Path, names: &[&str]) -> (Ctl, Ctl, Transfer) {
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let file = Transfer::new(dir);
+    for name in names {
+        add_node(&sender, name);
+    }
+    file.export(&sender, true);
+    file.apply(&to, &file.preview(&to));
+    to.select_node(Some(names[0].into())).unwrap();
+    to.lock().settings.favorite_nodes = names.iter().map(|s| (*s).into()).collect();
+    (sender, to, file)
+}
+
+fn check_preferences(ctl: &Ctl, names: &[&str]) {
+    let g = ctl.lock();
+    assert_eq!(g.settings.selected.as_deref(), Some(names[0]));
+    assert_eq!(g.settings.favorite_nodes, names);
+    assert_eq!(g.settings.profiles[0].selected.as_deref(), Some(names[0]));
+    assert!(g.settings.pending_sync_refs.is_empty());
+}
+
+fn check_route(routing: &Routing, names: &[&str]) {
+    assert_eq!(routing.groups[0].members, names);
+    assert_eq!(routing.groups[0].manual_member.as_deref(), Some(names[0]));
+    assert_eq!(routing.rules[0].action, RuleAction::Proxy);
+    assert_eq!(routing.rules[0].group.as_ref(), Some(&routing.groups[0].id));
+}
+
+#[test]
+fn accepted_rename_preserves_receiver_only_favorite_and_profile_after_reopen() {
+    let dir = tmp("sync-rename-profile");
+    let (sender, to, file) = rename_pair(&dir, &["North"]);
+    to.save_profile("Local", None).unwrap();
+    rename_node(&sender, "North", "South");
+    file.export(&sender, true);
+    file.accept_rename(&to);
+    check_preferences(&to, &["South"]);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    check_preferences(&to, &["South"]);
+    let again = file.preview(&to);
+    assert!(again.conflicts.is_empty() && again.missing_refs.is_empty());
+}
+
+#[test]
+fn accepted_rename_with_name_reuse_follows_the_original_manual_id() {
+    let dir = tmp("sync-rename-reuse");
+    let (sender, to, file) = rename_pair(&dir, &["North"]);
+    to.save_profile("Local", None).unwrap();
+    let original = to.manual_nodes().unwrap().sync_ids.remove(0).unwrap();
+    to.lock().node_exit_ips.insert("North".into(), "192.0.2.1".into());
+    rename_node(&sender, "North", "South");
+    add_node(&sender, "North");
+    file.export(&sender, true);
+    file.accept_rename(&to);
+    assert!(!to.lock().node_exit_ips.contains_key("North"));
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    check_preferences(&to, &["South"]);
+    let records = to.manual_nodes().unwrap();
+    assert_eq!(records.tags.len(), 2);
+    for (id, tag) in records.sync_ids.iter().zip(records.tags) {
+        assert_eq!(id.as_ref() == Some(&original), tag == "South");
+    }
+}
+
+#[test]
+fn accepted_rename_preserves_receiver_only_group_and_rule() {
+    let dir = tmp("sync-rename-group");
+    let (sender, to, file) = rename_pair(&dir, &["North"]);
+    to.lock().settings.routing = ordinary_routing(&["North"]);
+    to.save_profile("Local", None).unwrap();
+    file.export(&to, true);
+    let local = file.payload();
+    // Previously pending copies must be retired under the same identities.
+    to.lock().settings.pending_sync_refs = PendingSyncRefs {
+        favorites: local.favorites.clone(),
+        routing: local.routing.clone(),
+        profiles: local.profiles.clone(),
+    };
+    rename_node(&sender, "North", "South");
+    file.export(&sender, true);
+    let remote = file.payload();
+    let choices = all_remote(&preview_merge(&local, &remote, None, false).unwrap());
+    let merged = merge(&local, &remote, None, false, &choices).unwrap();
+    assert!(merged.preview.missing_refs.is_empty());
+    assert_eq!(merged.payload.favorites[0].name, "South");
+    assert!(merged.payload.routing.groups[0].members == merged.payload.favorites);
+    assert!(merged.payload.profiles[0].selected.as_ref() == Some(&merged.payload.favorites[0]));
+    file.accept_rename(&to);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    check_preferences(&to, &["South"]);
+    let g = to.lock();
+    check_route(&g.settings.routing, &["South"]);
+    check_route(&g.settings.profiles[0].routing, &["South"]);
+}
+
+#[test]
+fn accepted_rename_uses_the_final_tag_after_subscription_collision() {
+    let dir = tmp("sync-rename-collision");
+    let (sender, to, file) = rename_pair(&dir, &["North"]);
+    let link = zeroize::Zeroizing::new(format!("trojan://{}@edge.invalid:443#South", new_sync_id().unwrap()));
+    to.import(&link, false, None).unwrap();
+    to.lock().settings.routing = ordinary_routing(&["North"]);
+    to.save_profile("Local", None).unwrap();
+    rename_node(&sender, "North", "South");
+    file.export(&sender, true);
+    file.accept_rename(&to);
+    let tag = to.manual_nodes().unwrap().tags.remove(0);
+    assert_ne!(tag, "South");
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    check_preferences(&to, &[&tag]);
+    let g = to.lock();
+    check_route(&g.settings.routing, &[&tag]);
+    check_route(&g.settings.profiles[0].routing, &[&tag]);
+    assert_eq!(g.parsed[MANUAL_SOURCE][0].name, tag);
+}
+
+#[test]
+fn accepted_rename_preserves_receiver_optimized_copy_bindings() {
+    let dir = tmp("sync-rename-optimized");
+    let (sender, to, file) = rename_pair(&dir, &["North"]);
+    let old_copy = {
+        let mut g = to.lock();
+        g.settings.cf_mode = "only".into();
+        g.settings.cf_names = vec!["North".into()];
+        g.settings.cf_ips = vec![CfIp { ip: "192.0.2.1".into(), ms: 4.0, mbps: None }];
+        let copy = Ctl::expanded_nodes(&g).pop().unwrap().name;
+        assert_ne!(copy, "North");
+        g.settings.selected = Some(copy.clone());
+        // Favorites use the base node, even when the selected line is a copy.
+        g.settings.favorite_nodes = vec!["North".into()];
+        g.settings.last_connected_line = Some(copy.clone());
+        g.settings.routing = ordinary_routing(&[&copy, "North"]);
+        copy
+    };
+    to.save_profile("Local", None).unwrap();
+    rename_node(&sender, "North", "South");
+    add_node(&sender, "North");
+    // A literal tag can occupy the usual generated name on the receiver.
+    let literal = old_copy.replacen("North", "South", 1);
+    add_node(&sender, &literal);
+    file.export(&sender, true);
+    file.accept_rename(&to);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let g = to.lock();
+    assert_eq!(g.settings.cf_names, ["South"]);
+    let copy = Ctl::expanded_nodes(&g).pop().unwrap().name;
+    assert_ne!(copy, literal);
+    assert_ne!(copy, old_copy);
+    assert_eq!(g.settings.selected.as_ref(), Some(&copy));
+    assert_eq!(g.settings.last_connected_line.as_ref(), Some(&copy));
+    assert_eq!(g.settings.profiles[0].selected.as_ref(), Some(&copy));
+    assert_eq!(g.settings.favorite_nodes, ["South"]);
+    check_route(&g.settings.routing, &[&copy, "South"]);
+    check_route(&g.settings.profiles[0].routing, &[&copy, "South"]);
+    assert!(g.settings.pending_sync_refs.is_empty());
+}
+
+#[test]
+fn accepted_rename_uses_saved_profile_sources_for_optimized_copies() {
+    let dir = tmp("sync-rename-profile-copy");
+    let (sender, to, file) = rename_pair(&dir, &["North"]);
+    {
+        let mut g = to.lock();
+        g.settings.cf_ips = vec![CfIp { ip: "192.0.2.1".into(), ms: 4.0, mbps: None }];
+        let copy = Ctl::expanded_nodes(&g).pop().unwrap().name;
+        assert_ne!(copy, "North");
+        g.settings.selected = Some(copy.clone());
+        g.settings.routing = ordinary_routing(&[&copy]);
+    }
+    to.save_profile("Local", None).unwrap();
+    {
+        let mut g = to.lock();
+        g.settings.source_mut(MANUAL_SOURCE).unwrap().enabled = false;
+        g.settings.selected = None;
+        g.settings.routing = Routing::default();
+    }
+    rename_node(&sender, "North", "South");
+    sender.lock().settings.source_mut(MANUAL_SOURCE).unwrap().enabled = false;
+    file.export(&sender, true);
+    file.accept_rename(&to);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let g = to.lock();
+    assert!(!g.settings.source(MANUAL_SOURCE).unwrap().enabled);
+    assert!(g.settings.pending_sync_refs.is_empty());
+    let profile = &g.settings.profiles[0];
+    assert_eq!(profile.selected.as_deref(), Some("South-优选1"));
+    check_route(&profile.routing, &["South-优选1"]);
+}
+
+#[test]
+fn keeping_local_rename_preserves_receiver_only_bindings() {
+    let dir = tmp("sync-rename-keep");
+    let (sender, to, file) = rename_pair(&dir, &["North"]);
+    to.lock().settings.routing = ordinary_routing(&["North"]);
+    to.save_profile("Local", None).unwrap();
+    rename_node(&sender, "North", "South");
+    file.export(&sender, true);
+    let keep = file.preview(&to);
+    assert!(keep.conflicts.iter().any(|c| c.kind == SyncKind::ManualNode));
+    assert!(keep.missing_refs.is_empty());
+    file.apply(&to, &keep);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    check_preferences(&to, &["North"]);
+    check_route(&to.lock().settings.routing, &["North"]);
+}
+
+#[test]
+fn simultaneous_manual_renames_preserve_receiver_reference_identity() {
+    let dir = tmp("sync-rename-swap");
+    let (sender, to, file) = rename_pair(&dir, &["North", "South"]);
+    let ids = to.manual_nodes().unwrap().sync_ids;
+    to.lock().settings.routing = ordinary_routing(&["North", "South"]);
+    to.save_profile("Local", None).unwrap();
+    rename_node(&sender, "North", "Temporary");
+    rename_node(&sender, "South", "North");
+    rename_node(&sender, "Temporary", "South");
+    file.export(&sender, true);
+    file.accept_rename(&to);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let records = to.manual_nodes().unwrap();
+    assert!(records.sync_ids == ids);
+    assert_eq!(records.tags, ["South", "North"]);
+    check_preferences(&to, &["South", "North"]);
+    let g = to.lock();
+    check_route(&g.settings.routing, &["South", "North"]);
+    check_route(&g.settings.profiles[0].routing, &["South", "North"]);
+}
+
+#[test]
+fn renamed_manual_favorite_tombstone_removes_the_intended_reference() {
+    let dir = tmp("sync-rename-tombstone");
+    let file = Transfer::new(&dir);
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let (to, _, _) = mk(&dir.join("receiver"));
+    add_node(&sender, "North");
+    // Create independent IDs to exercise both manual and favorite aliases.
+    to.add_manual_node(None, Some(sender.get_manual_node("North").unwrap())).unwrap();
+    sender.lock().settings.favorite_nodes.push("North".into());
+    file.export(&sender, true);
+    let original = file.payload();
+    file.apply(&to, &file.preview(&to));
+    rename_node(&sender, "North", "South");
+    add_node(&sender, "North");
+    file.export(&sender, true);
+    let mut renamed = file.payload();
+    renamed.record_deletions(&original, now_s(), 2, "sender");
+    assert!(!renamed.tombstones.iter().any(|t| t.kind == SyncKind::Favorite));
+    file.accept_rename(&to);
+    assert_eq!(to.lock().settings.favorite_nodes, ["South"]);
+    to.lock().settings.favorite_nodes.push("North".into());
+    let mut deleted = renamed.clone();
+    deleted.favorites.clear();
+    deleted.record_deletions(&renamed, now_s(), 3, "sender");
+    write_with_pass(&file.path, &deleted, &file.pass);
+    let preview = file.preview(&to);
+    assert!(preview.deleted.iter().any(|c| c.kind == SyncKind::Favorite));
+    file.apply(&to, &preview);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    assert_eq!(to.lock().settings.favorite_nodes, ["North"]);
+    assert!(to.lock().settings.pending_sync_refs.is_empty());
+}
+
+#[test]
+fn renamed_favorite_tombstone_does_not_require_an_intermediate_transfer() {
+    let dir = tmp("sync-rename-offline-favorite");
+    let (sender, _, _) = mk(&dir.join("sender"));
+    let (to, _, _) = mk(&dir.join("receiver"));
+    let file = Transfer::new(&dir);
+    add_node(&sender, "North");
+    to.add_manual_node(None, Some(sender.get_manual_node("North").unwrap())).unwrap();
+    file.export(&sender, true);
+    file.apply(&to, &file.preview(&to));
+    // Both devices favorite the same logical node while offline. Only the
+    // source and manual aliases have been established on the receiver.
+    to.lock().settings.favorite_nodes.push("North".into());
+    sender.lock().settings.favorite_nodes.push("North".into());
+    file.export(&sender, true);
+    let old = file.payload();
+    rename_node(&sender, "North", "South");
+    add_node(&sender, "North");
+    sender.lock().settings.favorite_nodes = vec!["North".into()];
+    file.export(&sender, true);
+    let mut deleted = file.payload();
+    deleted.record_deletions(&old, now_s(), 2, "sender");
+    write_with_pass(&file.path, &deleted, &file.pass);
+    file.accept_rename(&to);
+    drop(to);
+    let (to, _, _) = mk(&dir.join("receiver"));
+    assert_eq!(to.lock().settings.favorite_nodes, ["North"]);
+    assert!(to.lock().settings.pending_sync_refs.is_empty());
+}
+
+fn protected_rename(dir: &Path, reuse: bool) -> (Ctl, Transfer) {
+    let (ctl, _, _) = mk(dir);
+    add_node(&ctl, "North");
+    let file = Transfer::new(dir);
+    file.export(&ctl, true);
+    let mut incoming = file.payload();
+    if reuse {
+        let mut copy = incoming.manual_nodes[0].clone();
+        copy.sync_id = new_sync_id().unwrap();
+        incoming.manual_nodes.push(copy);
+    }
+    incoming.manual_nodes[0].name = "South".into();
+    write_with_pass(&file.path, &incoming, &file.pass);
+    (ctl, file)
+}
+
+#[test]
+fn manual_rename_preserves_existing_protection_invariants() {
+    let dir = tmp("sync-rename-protected");
+    let (ctl, file) = protected_rename(&dir, false);
+    let original = ctl.lock().settings.clone();
+    for binding in ["strict", "cage", "guard", "optimized", "exit", "entry"] {
+        {
+            let mut g = ctl.lock();
+            g.settings = original.clone();
+            match binding {
+                "strict" => {
+                    g.settings.routing = ordinary_routing(&["North"]);
+                    g.settings.routing.groups[0].fail_closed = true;
+                }
+                "cage" => g.settings.cages.push(Cage {
+                    id: "local".into(),
+                    enabled: true,
+                    egress: CageEgress::Node("North".into()),
+                    ..Default::default()
+                }),
+                "guard" | "optimized" => {
+                    let tag = if binding == "optimized" {
+                        g.settings.cf_ips = vec![CfIp { ip: "192.0.2.1".into(), ms: 4.0, mbps: None }];
+                        let copy = Ctl::expanded_nodes(&g).pop().unwrap();
+                        assert_ne!(copy.name, "North");
+                        copy.name
+                    } else {
+                        "North".into()
+                    };
+                    g.settings.ai_guard.enabled = true;
+                    g.settings.ai_guard.pinned_node_id = Some(tag);
+                }
+                "exit" => g.settings.isp.exit_node = Some("North".into()),
+                "entry" => {
+                    g.settings.routing = ordinary_routing(&["North"]);
+                    g.settings.isp.enabled = true;
+                    g.settings.isp.scope = "sources".into();
+                    g.settings.isp.entry_sources = vec![MANUAL_SOURCE.into()];
+                    g.settings.isp.entry_group = Some("route".into());
+                }
+                _ => unreachable!(),
+            }
+        }
+        check_protected(&ctl, &file.path, &file.pass);
+    }
+}
+
+#[test]
+fn protected_manual_rename_to_its_current_runtime_alias_is_rejected() {
+    let dir = tmp("sync-rename-protected-alias");
+    let (ctl, _, _) = mk(&dir);
+    let link = zeroize::Zeroizing::new(format!("trojan://{}@example.invalid:443#North", new_sync_id().unwrap()));
+    ctl.import(&link, false, None).unwrap();
+    add_node(&ctl, "North");
+    let alias = ctl.manual_nodes().unwrap().tags.remove(0);
+    assert_ne!(alias, "North");
+    ctl.lock().settings.ai_guard.pinned_node_id = Some(alias.clone());
+    let file = Transfer::new(&dir);
+    file.export(&ctl, true);
+    let mut renamed = file.payload();
+    renamed.manual_nodes[0].name = alias;
+    write_with_pass(&file.path, &renamed, &file.pass);
+    check_protected(&ctl, &file.path, &file.pass);
+}
+
+#[test]
+fn manual_rename_preserves_saved_profile_strict_bindings() {
+    let dir = tmp("sync-rename-saved-pin");
+    let (ctl, file) = protected_rename(&dir, false);
+    {
+        let mut g = ctl.lock();
+        g.settings.routing = ordinary_routing(&["North"]);
+        g.settings.routing.groups[0].fail_closed = true;
+    }
+    ctl.save_profile("Strict", None).unwrap();
+    ctl.lock().settings.routing = Routing::default();
+    check_protected(&ctl, &file.path, &file.pass);
+}
+
+#[test]
+fn manual_rename_rejection_leaves_local_state_unchanged() {
+    let dir = tmp("sync-rename-rejection");
+    let (ctl, file) = protected_rename(&dir, true);
+    {
+        let mut g = ctl.lock();
+        g.settings.ai_guard.enabled = true;
+        g.settings.ai_guard.pinned_node_id = Some("North".into());
+        g.settings.selected = Some("North".into());
+        g.settings.favorite_nodes.push("North".into());
+    }
+    ctl.save_profile("Local", None).unwrap();
+    let before = ctl.lock().settings.clone();
+    let records = ctl.manual_nodes().unwrap();
+    check_protected(&ctl, &file.path, &file.pass);
+    drop(ctl);
+    let (ctl, _, _) = mk(&dir);
+    let after = ctl.manual_nodes().unwrap();
+    assert!(records.sync_ids == after.sync_ids && records.nodes == after.nodes);
+    assert!(before == ctl.lock().settings);
 }
 
 #[test]

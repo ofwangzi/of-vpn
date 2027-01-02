@@ -1,7 +1,7 @@
 //! Normalize only decrypted values. Identity remapping must cover nested
 //! profiles and security intents as well as top-level favorites and pins.
 use super::{
-    merge::{Aliases, SyncChange, SyncMergePreview},
+    merge::{favorite_id, manual_favorite_id, Aliases, SyncChange, SyncMergePreview},
     model::*,
     SyncResult, INVALID_PAYLOAD,
 };
@@ -115,39 +115,71 @@ fn unsafe_source(s: &SyncSource, http: bool, inline: &HashMap<String, Vec<Node>>
     }
 }
 
-pub(super) fn remap(payload: &mut SyncPayload, ids: &mut SyncAliases) -> SyncResult<()> {
+pub(super) fn remap(payload: &mut SyncPayload, ids: &mut SyncAliases, local: &SyncPayload) -> SyncResult<()> {
     let SyncAliases { sources, manual, rules, favorites } = ids;
+    let mut alias_favorite = |incoming: String, target: String| {
+        if incoming != target {
+            if favorites.get(&incoming).is_some_and(|id| id != &target) {
+                return Err(INVALID_PAYLOAD);
+            }
+            favorites.insert(incoming, target);
+        }
+        Ok(())
+    };
+    // A receiver can miss every revision in which a favorite was live.
+    // Establish its alias together with the node, before rewriting either ID.
+    if let Some(container) = payload.sources.iter().find(|s| s.origin == "manual") {
+        let source = &container.sync_id;
+        let mapped_source = sources.get(source).unwrap_or(source);
+        for node in &payload.manual_nodes {
+            let id = &node.sync_id;
+            let mapped_id = manual.get(id).unwrap_or(id);
+            if source != mapped_source || id != mapped_id {
+                alias_favorite(manual_favorite_id(source, id), manual_favorite_id(mapped_source, mapped_id))?;
+            }
+        }
+    }
     let source = |id: &mut String| {
         if let Some(local) = sources.get(id) {
             id.clone_from(local)
         }
     };
+    for s in &mut payload.sources {
+        source(&mut s.sync_id);
+    }
+    // Aliasing changes the ID used to generate a label, and the receiver
+    // may already need a collision suffix. Compare all references using
+    // the same spelling, including those in the common ancestor.
+    let mut labels = HashMap::new();
+    for n in &mut payload.manual_nodes {
+        let hidden = n.has_replacement_label();
+        if let Some(id) = manual.get(&n.sync_id) {
+            n.sync_id.clone_from(id);
+        }
+        let legacy_collision =
+            n.name == "Redacted" && local.manual_nodes.iter().any(|old| old.name == n.name && old.sync_id != n.sync_id);
+        if hidden || legacy_collision {
+            let existing =
+                local.manual_nodes.iter().find(|old| old.sync_id == n.sync_id && old.has_replacement_label());
+            n.name = existing.map_or_else(|| super::publication::manual_label(&n.sync_id), |old| old.name.clone());
+            labels.insert(&n.sync_id, &n.name);
+        }
+    }
     let node = |n: &mut NodeRef| {
         source(&mut n.source_sync_id);
         if let Some(id) = &mut n.manual_sync_id {
             if let Some(local) = manual.get(id) {
                 id.clone_from(local);
             }
+            if let Some(label) = labels.get(id) {
+                n.name.clone_from(label);
+            }
         }
     };
-    for s in &mut payload.sources {
-        source(&mut s.sync_id);
-    }
-    for n in &mut payload.manual_nodes {
-        if let Some(id) = manual.get(&n.sync_id) {
-            n.sync_id.clone_from(id);
-        }
-    }
     for n in &mut payload.favorites {
-        let incoming = super::merge::favorite_id(n);
+        let incoming = favorite_id(n);
         node(n);
-        let local = super::merge::favorite_id(n);
-        if incoming != local {
-            if favorites.get(&incoming).is_some_and(|id| id != &local) {
-                return Err(INVALID_PAYLOAD);
-            }
-            favorites.insert(incoming, local);
-        }
+        alias_favorite(incoming, favorite_id(n))?;
     }
     for p in &mut payload.profiles {
         for id in &mut p.sources {
@@ -164,11 +196,7 @@ pub(super) fn remap(payload: &mut SyncPayload, ids: &mut SyncAliases) -> SyncRes
             }
             r.os_specific = r.kind == RuleKind::ProcessPath;
         }
-        for g in &mut routing.groups {
-            for n in g.members.iter_mut().chain(g.manual_member.iter_mut()) {
-                node(n);
-            }
-        }
+        routing.node_refs_mut().for_each(node);
         for target in
             routing.rules.iter_mut().map(|r| &mut r.group).chain(routing.rule_sets.iter_mut().map(|r| &mut r.group))
         {
@@ -177,17 +205,7 @@ pub(super) fn remap(payload: &mut SyncPayload, ids: &mut SyncAliases) -> SyncRes
             }
         }
     }
-    let templates = &mut payload.pending_templates;
-    for target in templates
-        .isolation
-        .iter_mut()
-        .map(|c| &mut c.egress)
-        .chain(templates.ai_guard.iter_mut().filter_map(|a| a.egress.as_mut()))
-    {
-        if let EgressIntent::Node(n) = target {
-            node(n);
-        }
-    }
+    payload.pending_templates.node_refs_mut().for_each(node);
     for deletion in &mut payload.tombstones {
         let map = match deletion.kind {
             SyncKind::ManualNode => &*manual,
@@ -276,7 +294,16 @@ pub(super) fn prepare(
             .map(|(i, n)| (n.sync_id.as_str(), Some(i)))
             .chain(tombstones(SyncKind::ManualNode)),
         &mut ids.manual,
-        |i, j| first && local.manual_nodes[i].name == remote.manual_nodes[j].name,
+        |i, j| {
+            let (a, b) = (&local.manual_nodes[i], &remote.manual_nodes[j]);
+            // Earlier v1 writers used a bare "Redacted". It, too, is
+            // insufficient evidence for a durable first-contact alias.
+            first
+                && a.name == b.name
+                && a.name != "Redacted"
+                && !a.has_replacement_label()
+                && !b.has_replacement_label()
+        },
     )?;
     match_ids(
         local.routing.rules.iter().enumerate().map(|(i, r)| (r.sync_id.as_str(), i)),
@@ -305,7 +332,7 @@ pub(super) fn prepare(
             }
         }
     }
-    remap(remote, &mut ids)?;
+    remap(remote, &mut ids, local)?;
     for s in &mut remote.sources {
         let existing = local.sources.iter().find(|old| old.sync_id == s.sync_id);
         if let Some(old) = existing {
@@ -342,14 +369,7 @@ fn available_nodes(local: &SyncPayload, payload: &SyncPayload) -> HashSet<NodeRe
             "manual" => {
                 for n in &payload.manual_nodes {
                     if n.credentials.is_some() {
-                        known.insert(NodeRef {
-                            source_sync_id: s.sync_id.clone(),
-                            name: n.name.clone(),
-                            protocol: n.protocol.clone(),
-                            host: n.host.clone(),
-                            port: n.port,
-                            manual_sync_id: Some(n.sync_id.clone()),
-                        });
+                        known.insert(n.reference(&s.sync_id));
                     }
                 }
             }
