@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Downloads pinned assets from scripts/assets.lock and verifies sha256. Fails closed on mismatch.
-# Usage: scripts/fetch-assets.sh [linux|windows|rules|all]   (default: all)
+# Usage: scripts/fetch-assets.sh [linux|windows|windows-arm64|rules|all]   (default: all)
+# Both Windows targets install bin/sing-box.exe. "windows" and "all" always select amd64.
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 want="${1-all}"
-usage() { echo "usage: scripts/fetch-assets.sh [linux|windows|rules|all]" >&2; exit 2; }
+usage() { echo "usage: scripts/fetch-assets.sh [linux|windows|windows-arm64|rules|all]" >&2; exit 2; }
 die() { echo "fetch-assets: $*" >&2; exit 1; }
 (( $# <= 1 )) || usage
-case "$want" in linux|windows|rules|all) ;; *) usage ;; esac
+case "$want" in linux|windows|windows-arm64|rules|all) ;; *) usage ;; esac
 
 # Parse first. A missing archive or binary pin, duplicate entry or partial rule set must
 # fail before any download. The order of archive and extracted binary records is immaterial.
@@ -22,6 +23,7 @@ while read -r name url sha extra || [[ -n $name ]]; do
   case "$name" in
     sing-box-linux-amd64|sing-box-linux-bin) [[ $want == all || $want == linux ]] || continue ;;
     sing-box-windows-amd64|sing-box.exe) [[ $want == all || $want == windows ]] || continue ;;
+    sing-box-windows-arm64|sing-box-windows-arm64-exe) [[ $want == windows-arm64 ]] || continue ;;
     *.srs)
       [[ $want == all || $want == rules ]] || continue
       [[ $name =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.srs$ ]] || die "invalid rule filename" ;;
@@ -35,6 +37,9 @@ while read -r name url sha extra || [[ -n $name ]]; do
   case "$name" in
     sing-box-linux-bin) linux_pin=$sha ;;
     sing-box.exe) windows_pin=$sha ;;
+    sing-box-windows-arm64-exe)
+      [[ $url == - ]] || die "expected an extracted binary pin for $name"
+      windows_pin=$sha ;;
     *)
       [[ $url == https://?* ]] || die "invalid download URL for $name"
       names+=("$name"); urls+=("$url"); digests+=("$sha") ;;
@@ -49,6 +54,9 @@ fi
 if [[ $want == windows || $want == all ]]; then
   require_entry sing-box-windows-amd64
   require_entry sing-box.exe
+elif [[ $want == windows-arm64 ]]; then
+  require_entry sing-box-windows-arm64
+  require_entry sing-box-windows-arm64-exe
 fi
 if [[ $want == rules || $want == all ]]; then
   require_entry geosite-cn.srs
@@ -81,10 +89,13 @@ require_sha256() {
 unpack_windows() {
   local python
   if command -v python3 >/dev/null 2>&1; then python=python3; else python=python; fi
-  "$python" - "$1" "$2" <<'PY'
+  "$python" - "$1" "$2" "$want" <<'PY'
 import shutil, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
     entries = [x for x in z.infolist() if x.filename.replace("\\", "/").endswith("/sing-box.exe")]
+    if sys.argv[3] == "windows-arm64":
+        # Count root-level copies too, without changing the legacy amd64 layout check.
+        entries.extend(x for x in z.infolist() if x.filename == "sing-box.exe")
     if len(entries) != 1:
         sys.exit("expected exactly one sing-box.exe")
     with z.open(entries[0]) as src, open(sys.argv[2], "xb") as out:
@@ -117,7 +128,7 @@ for i in "${!names[@]}"; do
   name=${names[i]}
   case "$name" in
     sing-box-linux-amd64) file="$bin_stage/sing-box-linux.tar.gz" ;;
-    sing-box-windows-amd64) file="$bin_stage/sing-box-windows.zip" ;;
+    sing-box-windows-amd64|sing-box-windows-arm64) file="$bin_stage/sing-box-windows.zip" ;;
     *.srs) file="$rules_stage/$name" ;;
   esac
   curl -fsSL --proto '=https' --retry 4 --retry-delay 2 --retry-all-errors -o "$file" -- "${urls[i]}" ||
@@ -131,7 +142,7 @@ for i in "${!names[@]}"; do
       require_sha256 sing-box "$linux_pin" "$bin_stage/sing-box"
       chmod +x "$bin_stage/sing-box"
       staged+=("$bin_stage/sing-box") ;;
-    sing-box-windows-amd64)
+    sing-box-windows-amd64|sing-box-windows-arm64)
       unpack_windows "$file" "$bin_stage/sing-box.exe"
       require_sha256 sing-box.exe "$windows_pin" "$bin_stage/sing-box.exe"
       staged+=("$bin_stage/sing-box.exe") ;;

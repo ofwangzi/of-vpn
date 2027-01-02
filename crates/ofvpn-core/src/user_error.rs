@@ -177,6 +177,7 @@ const ERRORS: &[ErrorSpec] = &[
     ErrorSpec { code: "IMPORT_TOO_LARGE", msg: "这个订阅太大了（超过 4 MB），请用订阅链接而不是整份内容" },
     ErrorSpec { code: "BACKUP_WRITE", msg: "备份没能写到磁盘，请检查磁盘空间" },
     ErrorSpec { code: "UPDATE_CHECK_FAILED", msg: "检查更新失败，请检查网络或稍后重试" },
+    ErrorSpec { code: "UPDATE_ARM64_UNAVAILABLE", msg: "此版本未提供 Windows ARM64 安装包，无法更新" },
     ErrorSpec { code: "UPDATE_SIG_INVALID", msg: "安装包安全校验未通过，为保护安全已拒绝更新" },
     ErrorSpec { code: "UPDATE_DOWNLOAD_FAILED", msg: "更新安装包下载失败，请检查网络后重试" },
     ErrorSpec { code: "UPDATE_NOT_READY", msg: "安装包尚未准备就绪，请先检查并下载更新" },
