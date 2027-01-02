@@ -238,6 +238,99 @@ fn conflicting_reapply_stops_even_without_ai_guard() {
     assert!(!svc.status.lock().unwrap().running);
 }
 
+/// Either acknowledge Stop and go offline, or lose the first Stop and recover.
+struct StopService {
+    svc: Arc<RunningSvc>,
+    stops: AtomicUsize,
+    confirm_first: bool,
+}
+
+impl CoreBackend for StopService {
+    fn call(&self, req: &Request) -> Result<Response, String> {
+        if matches!(req, Request::Stop) {
+            let first = self.stops.fetch_add(1, Ordering::SeqCst) == 0;
+            if first != self.confirm_first {
+                return Err("service offline".into());
+            }
+        } else if self.confirm_first && self.stops.load(Ordering::SeqCst) > 0 {
+            return Err("service offline".into());
+        }
+        self.svc.call(req)
+    }
+    fn is_ready(&self, client: &ClashClient) -> bool {
+        self.svc.is_ready(client)
+    }
+    fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn install(&self) -> Result<(), String> {
+        panic!("service already installed")
+    }
+}
+
+fn assert_stop_retained(retry: bool, confirm_first: bool) {
+    let (mut ctl, _, svc, proxy) = setup(&format!("stop-result-{retry}-{confirm_first}"));
+    let port = free_port();
+    ctl.set_settings(&json!({"traffic":{"mode":"both","proxyPort":port}})).unwrap();
+    let backend = Arc::new(StopService { svc: svc.clone(), stops: AtomicUsize::new(0), confirm_first });
+    ctl.backend = backend.clone();
+    ctl.connect();
+    wait_for("initial start", || ctl.state().conn == "on");
+    let service = svc.clone();
+    ctl.set_netguard_probe(move || {
+        if service.started.lock().unwrap().len() == 2 {
+            mihomo_split_routes_snapshot()
+        } else {
+            NetworkSnapshot::default()
+        }
+    });
+    if retry {
+        ctl.lock().conn = "down".into();
+        ctl.connect();
+        wait_for("retry cleanup", || ctl.state().conn != "connecting");
+    } else {
+        ctl.lock().applied_fingerprint = None;
+        ctl.reapply();
+        wait_for("reload cleanup", || !ctl.lock().reapply_worker);
+    }
+    // Wait for the caller to finish reconciling the service reply.
+    drop(ctl.connection_ops.lock().unwrap());
+    assert_eq!(svc.started.lock().unwrap().len(), 2);
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+    if !confirm_first {
+        assert_eq!(ctl.state().conn, "down");
+        assert!(ctl.lock().pending_stop.is_some());
+        assert!(svc.status.lock().unwrap().wanted);
+        assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+        ctl.set_netguard_probe(NetworkSnapshot::default);
+        assert!(ctl.check_live_netguard());
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 2);
+    }
+    assert!(!svc.status.lock().unwrap().wanted);
+    assert_eq!(ctl.state().conn, "off");
+    assert!(ctl.lock().pending_stop.is_none());
+    assert!(ctl.lock().applied.is_none());
+    assert!(!ctl.sysproxy.pending());
+    assert_eq!(proxy.read().unwrap().flags, DIRECT);
+}
+
+#[test]
+fn retry_does_not_repeat_confirmed_stop() {
+    assert_stop_retained(true, true);
+}
+
+#[test]
+fn reapply_retains_stop_confirmation_across_ipc_failure() {
+    assert_stop_retained(false, true);
+}
+
+#[test]
+fn retry_and_reapply_leave_unconfirmed_stop_for_the_scheduler() {
+    for retry in [true, false] {
+        assert_stop_retained(retry, false);
+    }
+}
+
 #[test]
 fn route_change_while_building_cannot_install_stale_exclusions() {
     let (mut ctl, _, svc, _) = setup("netguard-stale-build");
@@ -290,6 +383,144 @@ fn stable_change_after_start_rebuilds_before_publishing_on() {
 }
 
 #[test]
+fn corporate_route_rebuild_preserves_wfp_continuously() {
+    use ofvpn_service::fwplan;
+    use std::net::TcpListener;
+
+    // Record every change to the simulated firewall, including a transient
+    // disarm that would be invisible in the final service status.
+    struct ProtectedService {
+        svc: Arc<RunningSvc>,
+        protection: Mutex<Vec<bool>>,
+        listener: Mutex<Option<TcpListener>>,
+    }
+
+    impl CoreBackend for ProtectedService {
+        fn call(&self, req: &Request) -> Result<Response, String> {
+            let mut reply = self.svc.call(req)?;
+            match (req, &mut reply) {
+                (Request::Start { config, .. }, Response::Status(st)) => {
+                    let exe = self.svc.rules.with_file_name("sing-box.exe");
+                    st.protected = fwplan::has_tun(config) && fwplan::plan_for(config, &exe).is_kill_switch();
+                    self.svc.status.lock().unwrap().protected = st.protected;
+                    self.protection.lock().unwrap().push(st.protected);
+                    // Keep the real mixed port occupied until the service swaps cores.
+                    let mut listener = self.listener.lock().unwrap();
+                    *listener = None;
+                    if let Some(port) = fwplan::proxy_ports(config).first() {
+                        *listener = Some(TcpListener::bind(("127.0.0.1", *port)).unwrap());
+                    }
+                }
+                (Request::Stop, _) => {
+                    self.protection.lock().unwrap().push(false);
+                    *self.listener.lock().unwrap() = None;
+                }
+                _ => {}
+            }
+            Ok(reply)
+        }
+        fn is_ready(&self, client: &ClashClient) -> bool {
+            self.svc.is_ready(client)
+        }
+        fn select_primary_if_needed(&self, _: &ClashClient, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn install(&self) -> Result<(), String> {
+            panic!("service already installed")
+        }
+    }
+
+    for mode in [Mode::Tun, Mode::Both] {
+        let (mut ctl, _, svc, proxy) = setup(&format!("protected-rebuild-{mode:?}"));
+        let port = free_port();
+        ctl.set_settings(&json!({"traffic":{"mode":mode,"proxyPort":port}})).unwrap();
+        let service =
+            Arc::new(ProtectedService { svc: svc.clone(), protection: Mutex::default(), listener: Mutex::default() });
+        ctl.backend = service.clone();
+        let observed = svc.clone();
+        ctl.set_netguard_probe(move || {
+            if observed.started.lock().unwrap().is_empty() {
+                NetworkSnapshot::default()
+            } else {
+                globalprotect_split_tunnel_snapshot()
+            }
+        });
+        ctl.connect();
+        wait_for("corporate route replacement", || ctl.state().conn != "connecting");
+        assert_eq!(*service.protection.lock().unwrap(), [true, true]);
+        assert_eq!(ctl.state().conn, "on");
+        assert!(svc.status.lock().unwrap().protected);
+        assert_eq!(ctl.state().corp_vpns.len(), 1);
+        assert_eq!(ctl.lock().applied_corp_vpns.as_ref().unwrap().len(), 1);
+        if mode.system_proxy() {
+            assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+        }
+        ctl.disconnect();
+        assert_eq!(*service.protection.lock().unwrap(), [true, true, false]);
+        assert_eq!(proxy.read().unwrap().flags, DIRECT);
+    }
+}
+
+#[test]
+fn failed_route_replacement_keeps_cleanup_pending_until_stop_is_confirmed() {
+    let (mut ctl, _, svc, proxy) = setup("failed-route-replacement");
+    let port = free_port();
+    ctl.set_settings(&json!({"traffic":{"mode":"both","proxyPort":port}})).unwrap();
+    let backend = Arc::new(FailOnce { svc: svc.clone(), start: AtomicBool::new(false), stop: AtomicBool::new(true) });
+    ctl.backend = backend.clone();
+    ctl.connect();
+    wait_for("initial connection", || ctl.state().conn == "on");
+
+    // The VPN joins, then leaves just as the first reload starts. Lose the
+    // replacement Start and the first cleanup reply with the interim core live.
+    let service = backend.clone();
+    ctl.set_netguard_probe(move || {
+        if service.svc.started.lock().unwrap().len() < 2 {
+            globalprotect_split_tunnel_snapshot()
+        } else {
+            service.start.store(true, Ordering::SeqCst);
+            NetworkSnapshot::default()
+        }
+    });
+    assert!(ctl.check_live_netguard());
+    wait_for("failed replacement", || !ctl.lock().reapply_worker);
+    assert_eq!(svc.started.lock().unwrap().len(), 2);
+    assert!(!backend.start.load(Ordering::SeqCst), "replacement was never attempted");
+    assert_eq!(ctl.state().conn, "down");
+    assert!(ctl.lock().pending_stop.is_some());
+    assert!(svc.status.lock().unwrap().running);
+    assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+
+    ctl.set_netguard_probe(NetworkSnapshot::default);
+    assert!(ctl.check_live_netguard());
+    assert_eq!(ctl.state().conn, "off");
+    assert!(ctl.lock().pending_stop.is_none());
+    assert!(!svc.status.lock().unwrap().wanted);
+    assert_eq!(proxy.read().unwrap().flags, DIRECT);
+}
+
+#[test]
+fn repeated_post_start_route_changes_stop_only_after_the_rebuild_limit() {
+    let (mut ctl, _, svc, _) = setup("route-rebuild-limit");
+    let backend = Arc::new(StopService { svc: svc.clone(), stops: AtomicUsize::new(0), confirm_first: true });
+    ctl.backend = backend.clone();
+    let observed = svc.clone();
+    ctl.set_netguard_probe(move || {
+        if observed.started.lock().unwrap().len() % 2 == 1 {
+            globalprotect_split_tunnel_snapshot()
+        } else {
+            NetworkSnapshot::default()
+        }
+    });
+    ctl.connect();
+    wait_for("bounded route rebuilds", || ctl.state().conn == "off");
+    assert_eq!(svc.started.lock().unwrap().len(), 4);
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+    assert!(!svc.status.lock().unwrap().wanted);
+    assert!(ctl.lock().pending_stop.is_none());
+}
+
+#[test]
 fn protected_pause_keeps_our_proxy_and_wfp_but_detects_a_replacement() {
     for mode in [Mode::Proxy, Mode::Both] {
         let (mut ctl, _, svc, proxy) = setup(&format!("paused-proxy-{mode:?}"));
@@ -332,6 +563,86 @@ fn protected_pause_keeps_our_proxy_and_wfp_but_detects_a_replacement() {
         assert!(ctl.check_live_netguard());
         assert_eq!(ctl.state().conn, "off");
         assert!(ctl.state().conflict.is_some());
+        assert_eq!(proxy.read().unwrap(), replacement);
+    }
+}
+
+fn restart_with_proxy(ctl: &Ctl, svc: Arc<RunningSvc>, proxy: Arc<MemoryBackend>) -> Ctl {
+    // Invalidate the old UI's monitors without disconnecting the supervised service.
+    ctl.lock().gen += 1;
+    let dir = ctl.paths.config_dir.parent().unwrap();
+    let (mut restarted, _, _) = mk(dir);
+    restarted.backend = svc;
+    restarted.set_sysproxy(SysProxy::new(Box::new(proxy), dir.join("cfg/sysproxy-backup.json")));
+    restarted.adopt_running_core();
+    restarted
+}
+
+#[test]
+fn adoption_recovers_applied_mode_after_rejected_mode_change() {
+    for (installed, requested) in [(Mode::Both, Mode::Tun), (Mode::Proxy, Mode::Both), (Mode::Tun, Mode::Proxy)] {
+        let (mut ctl, _, svc, proxy) = setup(&format!("rejected-mode-{installed:?}"));
+        let port = free_port();
+        ctl.set_settings(&json!({"traffic":{"mode":installed,"proxyPort":port}})).unwrap();
+        ctl.connect();
+        wait_for("connected", || ctl.state().conn == "on");
+        svc.status.lock().unwrap().protected = installed.tun();
+        let backend =
+            Arc::new(FailOnce { svc: svc.clone(), stop: AtomicBool::new(false), start: AtomicBool::new(true) });
+        ctl.backend = backend.clone();
+        ctl.set_settings(&json!({"traffic":{"mode":requested,"proxyPort":port - 1}})).unwrap();
+        wait_for("rejected mode switch", || !ctl.lock().reapply_worker);
+        assert!(!backend.start.load(Ordering::SeqCst));
+        assert_eq!(ctl.state().conn, "on");
+
+        let restarted = restart_with_proxy(&ctl, svc.clone(), proxy.clone());
+        assert_eq!(restarted.state().conn, "on");
+        assert_eq!(restarted.lock().applied.as_ref().unwrap().mode, installed);
+        assert_eq!(restarted.owned_proxy_port(), installed.system_proxy().then_some(port));
+        assert_eq!(restarted.lock().settings.traffic.mode, requested);
+        assert_eq!(restarted.lock().settings.traffic.proxy_port, port - 1);
+        assert!(restarted.state().conflict.is_none());
+        assert!(svc.status.lock().unwrap().wanted);
+        if installed.system_proxy() {
+            assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+        } else {
+            assert_eq!(proxy.read().unwrap().flags, DIRECT);
+            assert!(!restarted.sysproxy.pending());
+        }
+        restarted.disconnect();
+        assert_eq!(proxy.read().unwrap().flags, DIRECT);
+    }
+}
+
+#[test]
+fn protected_pause_preserves_proxy_after_interrupted_mode_change() {
+    for protected in [true, false] {
+        let (ctl, _, svc, proxy) = setup(&format!("interrupted-mode-{protected}"));
+        let port = free_port();
+        ctl.set_settings(&json!({"traffic":{"mode":"both","proxyPort":port}})).unwrap();
+        ctl.connect();
+        wait_for("connected", || ctl.state().conn == "on");
+        // Simulate a crash after saving the requested mode but before dispatching its reload.
+        ctl.lock().settings.traffic.mode = Mode::Tun;
+        ctl.save_settings();
+        *svc.status.lock().unwrap() = CoreStatus { wanted: true, protected, ..Default::default() };
+        let restarted = restart_with_proxy(&ctl, svc.clone(), proxy.clone());
+        assert_eq!(restarted.state().conn, "down");
+        assert!(restarted.lock().clash.is_none());
+        assert_eq!(restarted.lock().settings.traffic.mode, Mode::Tun);
+        assert_eq!(restarted.lock().applied.as_ref().unwrap().mode, Mode::Both);
+        assert_eq!(restarted.lock().protection_lost, !protected);
+        assert_eq!(restarted.owned_proxy_port(), Some(port));
+        assert!(!restarted.check_live_netguard());
+        assert!(restarted.state().conflict.is_none());
+        assert!(svc.status.lock().unwrap().wanted);
+        assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+
+        // A replacement still has to fail ownership verification, even at the saved port.
+        let replacement = ProxyState { bypass: None, ..ProxyState::ours(port) };
+        proxy.write(&replacement).unwrap();
+        assert!(restarted.check_live_netguard());
+        assert_eq!(restarted.state().conn, "off");
         assert_eq!(proxy.read().unwrap(), replacement);
     }
 }

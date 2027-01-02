@@ -15,6 +15,7 @@
 //! Windows parts NEED REAL-WINDOWS TESTING. Other OSes use an in-memory backend (dev / tests).
 
 use ofvpn_core::netguard::SystemProxyInfo;
+use ofvpn_core::traffic::Mode;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -112,9 +113,13 @@ struct ProxyBackup {
     #[serde(flatten)]
     saved: ProxyState,
     applied_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_mode: Option<Mode>,
     // A crash can occur on either side of the WinINet write during a port change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_mode: Option<Mode>,
 }
 
 impl ProxyBackup {
@@ -125,6 +130,16 @@ impl ProxyBackup {
 
     fn verified_port(&self, current: &ProxyState) -> Option<u16> {
         current.our_port().filter(|&port| self.matches_port(port))
+    }
+
+    fn mode_for(&self, port: u16) -> Option<Mode> {
+        // A same-port change (Proxy <-> Both) reaches WinINet only after the
+        // new core is ready. In that case the pending mode is the newer one.
+        if self.pending_port == Some(port) {
+            self.pending_mode
+        } else {
+            self.applied_mode
+        }
     }
 }
 
@@ -181,14 +196,15 @@ impl SysProxy {
 
     /// Recover the supervised listener even if WinINet is temporarily disabled.
     /// Ownership of the current proxy is checked separately on every probe and write.
-    pub(crate) fn supervised_port(&self) -> Result<Option<u16>, String> {
+    pub(crate) fn supervised_proxy(&self) -> Result<Option<(u16, Option<Mode>)>, String> {
         let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(backup) = self.backup()? else { return Ok(None) };
-        if let (Some(port), None) = (backup.applied_port, backup.pending_port) {
-            return Ok(Some(port));
-        }
-        // Legacy or interrupted write: only the live fingerprint can resolve it.
-        Ok(backup.verified_port(&self.backend.read()?))
+        let port = match (backup.applied_port, backup.pending_port) {
+            (Some(port), None) => Some(port),
+            // Legacy or interrupted write: only the live fingerprint can resolve it.
+            _ => backup.verified_port(&self.backend.read()?),
+        };
+        Ok(port.map(|port| (port, backup.mode_for(port))))
     }
 
     pub fn external_proxy(&self, owned: Option<u16>) -> Result<Option<SystemProxyInfo>, String> {
@@ -205,7 +221,16 @@ impl SysProxy {
     }
 
     pub fn apply_if_free(&self, port: u16, owned: Option<u16>) -> Result<(), String> {
-        self.apply_inner(port, |before, verified| {
+        self.apply_if_free_with_mode(port, None, owned)
+    }
+
+    pub(crate) fn apply_if_free_with_mode(
+        &self,
+        port: u16,
+        mode: Option<Mode>,
+        owned: Option<u16>,
+    ) -> Result<(), String> {
+        self.apply_inner(port, mode, |before, verified| {
             if owned.is_some() && owned == verified {
                 return Ok(());
             }
@@ -219,12 +244,13 @@ impl SysProxy {
     // Tests also construct backups created by older versions over existing manual/PAC settings.
     #[cfg(test)]
     pub(crate) fn apply(&self, port: u16) -> Result<(), String> {
-        self.apply_inner(port, |_, _| Ok(()))
+        self.apply_inner(port, None, |_, _| Ok(()))
     }
 
     fn apply_inner(
         &self,
         port: u16,
+        mode: Option<Mode>,
         check: impl FnOnce(&ProxyState, Option<u16>) -> Result<(), String>,
     ) -> Result<(), String> {
         if port == 0 {
@@ -244,7 +270,13 @@ impl SysProxy {
                 .unwrap_or(ProxyState { flags: DIRECT, ..Default::default() }),
             None => before.clone(),
         };
-        let mut backup = ProxyBackup { saved, applied_port: verified, pending_port: Some(port) };
+        let mut backup = ProxyBackup {
+            saved,
+            applied_port: verified,
+            applied_mode: verified.and_then(|p| previous.as_ref()?.mode_for(p)),
+            pending_port: Some(port),
+            pending_mode: mode,
+        };
         Self::write_state_file(&self.backup_path, &backup)?;
         let rollback = || match &previous {
             Some(b) => Self::write_state_file(&self.backup_path, b),
@@ -265,6 +297,7 @@ impl SysProxy {
         }
         if after.as_ref().is_ok_and(|s| s.our_port() == Some(port)) {
             backup.applied_port = Some(port);
+            backup.applied_mode = backup.pending_mode.take();
             backup.pending_port = None;
             Self::write_state_file(&self.backup_path, &backup)?;
         } else {
@@ -616,7 +649,7 @@ mod tests {
             let restarted = SysProxy::new(Box::new(backend.clone()), path);
             assert!(restarted.external_proxy(Some(8080)).unwrap().is_some());
             assert!(restarted.apply_if_free(8080, Some(8080)).is_err());
-            assert_eq!(restarted.supervised_port().unwrap(), Some(17890));
+            assert_eq!(restarted.supervised_proxy().unwrap(), Some((17890, None)));
             assert!(restarted.external_proxy(Some(17890)).unwrap().is_none());
             assert!(restarted.restore().unwrap());
             assert_eq!(backend.read().unwrap(), original);
@@ -626,12 +659,19 @@ mod tests {
     #[test]
     fn interrupted_port_change_accepts_only_the_two_possible_listeners() {
         let saved = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
-        let in_flight = ProxyBackup { saved: saved.clone(), applied_port: Some(17890), pending_port: Some(8080) };
+        let in_flight = ProxyBackup {
+            saved: saved.clone(),
+            applied_port: Some(17890),
+            applied_mode: Some(Mode::Both),
+            pending_port: Some(8080),
+            pending_mode: Some(Mode::Proxy),
+        };
         for port in [17890, 8080, 7890] {
             let (sp, backend, path) = mk("pending-port", ProxyState::ours(port));
             SysProxy::write_state_file(&path, &in_flight).unwrap();
             let ours = port != 7890;
-            assert_eq!(sp.supervised_port().unwrap(), ours.then_some(port));
+            let mode = if port == 17890 { Mode::Both } else { Mode::Proxy };
+            assert_eq!(sp.supervised_proxy().unwrap(), ours.then_some((port, Some(mode))));
             assert_eq!(sp.external_proxy(Some(port)).unwrap().is_none(), ours);
             assert!(sp.restore().unwrap());
             assert_eq!(backend.read().unwrap(), if ours { saved.clone() } else { ProxyState::ours(port) });
@@ -648,6 +688,25 @@ mod tests {
         assert!(restarted.restore().unwrap());
         assert!(!restarted.restore_any_leftover());
         assert_eq!(backend.read().unwrap(), ProxyState::ours(17890));
+    }
+
+    #[test]
+    fn same_port_mode_change_recovers_the_ready_core_and_keeps_the_original_settings() {
+        let original = ProxyState { flags: DIRECT | AUTO_DETECT, ..Default::default() };
+        let (sp, backend, path) = mk("same-port-mode", original.clone());
+        sp.apply_if_free_with_mode(17890, Some(Mode::Proxy), None).unwrap();
+        let mut backup = sp.backup().unwrap().unwrap();
+        assert_eq!(backup.applied_mode, Some(Mode::Proxy));
+        backup.pending_port = Some(17890);
+        backup.pending_mode = Some(Mode::Both);
+        SysProxy::write_state_file(&path, &backup).unwrap();
+
+        let restarted = SysProxy::new(Box::new(backend.clone()), path);
+        assert_eq!(restarted.supervised_proxy().unwrap(), Some((17890, Some(Mode::Both))));
+        restarted.apply_if_free_with_mode(17890, Some(Mode::Both), Some(17890)).unwrap();
+        assert_eq!(restarted.supervised_proxy().unwrap(), Some((17890, Some(Mode::Both))));
+        assert!(restarted.restore().unwrap());
+        assert_eq!(backend.read().unwrap(), original);
     }
 
     #[test]

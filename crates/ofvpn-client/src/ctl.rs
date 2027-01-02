@@ -452,7 +452,39 @@ enum StartCheck {
 enum StartProgress {
     Preflight,
     Sent,
-    StopAttempted { confirmed: bool },
+    /// The service is holding a ready core with stale routes until the next
+    /// Start replaces it. Its mixed listener may already occupy the port.
+    RebuildingRoutes {
+        proxy_port: Option<u16>,
+    },
+    StopAttempted {
+        confirmed: bool,
+    },
+}
+
+impl StartProgress {
+    fn stop(&mut self, ctl: &Ctl) -> bool {
+        let confirmed = ctl.stop_core_with_dns_block();
+        *self = Self::StopAttempted { confirmed };
+        confirmed
+    }
+
+    fn stop_outcome(self) -> Option<bool> {
+        match self {
+            Self::StopAttempted { confirmed } => Some(confirmed),
+            Self::Preflight | Self::Sent | Self::RebuildingRoutes { .. } => None,
+        }
+    }
+
+    /// A rejected replacement can leave the interim core running with stale
+    /// routes. Any terminal failure then requires confirmed cleanup.
+    fn needs_cleanup(self, reason: &str) -> bool {
+        match self {
+            Self::Preflight => false,
+            Self::Sent => reason.starts_with("conflict:") || reason.starts_with("network check:"),
+            Self::RebuildingRoutes { .. } | Self::StopAttempted { .. } => true,
+        }
+    }
 }
 
 /// Configuration inputs that can change outside the settings operation lock while the user
@@ -4278,12 +4310,10 @@ impl Ctl {
                     }
                 }
                 g.conn_stage = String::new();
-                if retry
-                    && (e.starts_with("conflict:")
-                        || (progress != StartProgress::Preflight && e.starts_with("network check:")))
-                {
+                let is_conflict = e.starts_with("conflict:");
+                if retry && (is_conflict || progress.needs_cleanup(&e)) {
                     drop(g);
-                    aiguard::stop_unsafe_core(&me, epoch, &u.msg, e.starts_with("conflict:"));
+                    aiguard::resolve_unsafe_stop(&me, epoch, &u.msg, is_conflict, progress.stop_outcome());
                     return;
                 }
                 if retry {
@@ -4301,7 +4331,7 @@ impl Ctl {
                             }
                             true
                         }
-                        StartProgress::Sent => me.stop_started_core(),
+                        StartProgress::Sent | StartProgress::RebuildingRoutes { .. } => me.stop_core_with_dns_block(),
                         StartProgress::StopAttempted { confirmed } => confirmed,
                     };
                     let mut g = me.lock();
@@ -4312,7 +4342,7 @@ impl Ctl {
                     // claim disconnected until the service acknowledges successful cleanup.
                     g.conn = if stopped { "off" } else { "down" }.into();
                     if !stopped {
-                        g.pending_stop = Some((u.msg.clone(), e.starts_with("conflict:")));
+                        g.pending_stop = Some((u.msg.clone(), is_conflict));
                     }
                     g.clash = None;
                     if stopped {
@@ -4346,9 +4376,9 @@ impl Ctl {
         g.gen != epoch || g.conn == "off" || g.pending_stop.is_some()
     }
 
-    /// A cancelled Start may already have installed WFP rules. Arm the DNS
-    /// fallback here because disconnect is still waiting on connection_ops.
-    fn stop_started_core(&self) -> bool {
+    /// Even a cancelled Start may already have installed WFP rules. Arm the DNS
+    /// fallback before Stop while holding connection_ops.
+    fn stop_core_with_dns_block(&self) -> bool {
         if self.lock().settings.ai_guard.enabled {
             aiguard::apply_nrpt_block(self);
         }
@@ -4451,7 +4481,27 @@ impl Ctl {
         reverify_ai_guard: bool,
         ai_guard_target_state: Option<ofvpn_core::aiguard::AiGuardState>,
     ) -> Result<(), String> {
-        self.try_start_core(epoch, reload, reverify_ai_guard, ai_guard_target_state, &mut StartProgress::Preflight)
+        let mut progress = StartProgress::Preflight;
+        let result = self.try_start_core(epoch, reload, reverify_ai_guard, ai_guard_target_state, &mut progress);
+        if let Err(reason) = &result {
+            // All reloads (including AI Guard transitions) must account for a
+            // Stop before attempting to keep the previous core. Resolving it
+            // retires this epoch so callers cannot issue another Stop or
+            // overwrite a pending cleanup with a routing-state change.
+            // A lost promotion reply may have installed routes that allow AI traffic.
+            let promotion = ai_guard_target_state == Some(ofvpn_core::aiguard::AiGuardState::Protected);
+            if progress.needs_cleanup(reason) || (promotion && progress == StartProgress::Sent) {
+                let u = user_error::classify_core(reason);
+                aiguard::resolve_unsafe_stop(
+                    self,
+                    epoch,
+                    &u.msg,
+                    reason.starts_with("conflict:"),
+                    progress.stop_outcome(),
+                );
+            }
+        }
+        result
     }
 
     fn try_start_core(
@@ -4517,15 +4567,16 @@ impl Ctl {
                     return Err(format!("conflict: tun: {other_tun}"));
                 }
             }
-            // The loopback proxy port must be free — unless it is held by our own running core with
-            // the same port (reapply while connected).
+            // A newly started core can own the listener before we publish it
+            // to the UI or install WinINet. Only exempt that exact port.
             if traffic.mode.system_proxy() {
-                let ours = self
-                    .lock()
-                    .applied
-                    .as_ref()
-                    .is_some_and(|a| a.mode.system_proxy() && a.proxy_port == traffic.proxy_port);
-                if !ours && std::net::TcpListener::bind(("127.0.0.1", traffic.proxy_port)).is_err() {
+                let owned = match *progress {
+                    StartProgress::RebuildingRoutes { proxy_port } => proxy_port,
+                    _ => self.owned_proxy_port(),
+                };
+                if owned != Some(traffic.proxy_port)
+                    && std::net::TcpListener::bind(("127.0.0.1", traffic.proxy_port)).is_err()
+                {
                     return Err(format!("proxy port in use: {}", traffic.proxy_port));
                 }
             }
@@ -4595,8 +4646,11 @@ impl Ctl {
                 return Err("cancelled".into());
             }
             previous_port = Some(port);
-            // Set before IPC and keep it across rebuilds and readiness retries.
-            *progress = StartProgress::Sent;
+            // Keep responsibility for the interim core through replacement IPC
+            // failures and readiness retries.
+            if *progress == StartProgress::Preflight {
+                *progress = StartProgress::Sent;
+            }
             let protection_lost = match self.backend.call(&Request::Start {
                 config: built.config.take(),
                 allow_lan: traffic.allow_lan,
@@ -4627,7 +4681,7 @@ impl Ctl {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
                     if self.aborted(epoch) {
-                        self.stop_started_core();
+                        progress.stop(self);
                         return Err("cancelled".into());
                     }
                     return Err(e.to_string());
@@ -4640,13 +4694,13 @@ impl Ctl {
                     break;
                 }
                 if self.aborted(epoch) {
-                    self.stop_started_core();
+                    progress.stop(self);
                     return Err("cancelled".into());
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
             if self.aborted(epoch) {
-                self.stop_started_core();
+                progress.stop(self);
                 return Err("cancelled".into());
             }
             if !alive {
@@ -4662,16 +4716,16 @@ impl Ctl {
                 self.toast(user_error::msg("SWITCH_FAILED"), None, "warn");
             }
             self.set_stage("接管流量");
-            // Listener readiness is another wait. In every mode, stop the just-started
-            // core before rebuilding stale routes or returning a failed network check.
-            let latest = self.check_start_network(epoch, traffic, StartCheck::AfterStart);
-            if latest.as_ref() != Ok(&built.corp_vpns) {
-                let stopped = self.stop_started_core();
-                *progress = StartProgress::StopAttempted { confirmed: stopped };
-                latest?;
-                if !stopped {
-                    return Err("network check: after start: corporate routes changed, stop unconfirmed".into());
-                }
+            // A failed inspection still requires immediate cleanup. A valid
+            // route change uses the service's protected Start-to-Start swap:
+            // Stop would disarm WFP while the replacement is built.
+            let latest = self.check_start_network(epoch, traffic, StartCheck::AfterStart).inspect_err(|_| {
+                progress.stop(self);
+            })?;
+            if latest != built.corp_vpns {
+                *progress = StartProgress::RebuildingRoutes {
+                    proxy_port: traffic.mode.system_proxy().then_some(traffic.proxy_port),
+                };
                 rebuilds += 1;
                 previous_port = None;
                 continue;
@@ -4693,12 +4747,14 @@ impl Ctl {
             ..
         } = built;
         if traffic.mode.system_proxy() {
-            if let Err(e) = self.sysproxy.apply_if_free(traffic.proxy_port, self.owned_proxy_port()) {
+            if let Err(e) =
+                self.sysproxy.apply_if_free_with_mode(traffic.proxy_port, Some(traffic.mode), self.owned_proxy_port())
+            {
                 if e.starts_with("conflict:") {
                     return Err(e);
                 }
                 if self.aborted(epoch) {
-                    self.stop_started_core();
+                    progress.stop(self);
                     return Err("cancelled".into());
                 }
                 return Err(format!("network check: after start: system proxy: {e}"));
@@ -4715,7 +4771,7 @@ impl Ctl {
                 // disconnected while starting: undo a system proxy this attempt just set and stop core
                 let ours = g.applied.is_some();
                 drop(g);
-                let stopped = self.stop_started_core();
+                let stopped = progress.stop(self);
                 if stopped && traffic.mode.system_proxy() && !ours {
                     self.restore_system_proxy();
                 }
@@ -5105,8 +5161,7 @@ impl Ctl {
                 (g.clash.clone(), g.applied.clone(), g.settings.ai_guard.enabled, needs)
             };
             let is_conflict = reason.starts_with("conflict:");
-            if is_conflict || reason.starts_with("network check: after start:") || (ai_enabled && ai_needs_fail_closed)
-            {
+            if is_conflict || (ai_enabled && ai_needs_fail_closed) {
                 let u = user_error::classify_core(&reason);
                 log::warn!("unsafe reapply ({}): {}; stopping tunnel", u.code, u.detail);
                 aiguard::stop_unsafe_core(self, epoch, &u.msg, is_conflict);
@@ -5249,15 +5304,17 @@ impl Ctl {
     /// back at ofVPN (the user's original settings stay saved for disconnect).
     pub fn reassert_system_proxy(&self) -> Result<(), UserError> {
         let _operation = self.connection_ops.lock().unwrap_or_else(|p| p.into_inner());
-        let port = {
+        let (port, mode) = {
             let g = self.lock();
             match &g.applied {
-                Some(a) if a.mode.system_proxy() && g.conn == "on" && g.pending_stop.is_none() => a.proxy_port,
+                Some(a) if a.mode.system_proxy() && g.conn == "on" && g.pending_stop.is_none() => {
+                    (a.proxy_port, a.mode)
+                }
                 _ => return Err(code("CANNOT_CHANGE", "system proxy not in use")),
             }
         };
         self.sysproxy
-            .apply_if_free(port, self.owned_proxy_port())
+            .apply_if_free_with_mode(port, Some(mode), self.owned_proxy_port())
             .map_err(|e| ue_core(&format!("system proxy: {e}")))?;
         self.lock().proxy_drift = false;
         self.emit();
@@ -7032,13 +7089,21 @@ impl Ctl {
                 return;
             }
         };
-        // The persisted settings can be ahead of a deferred or rejected port
-        // change. Attach to the port that the previous UI actually installed.
+        // Settings are saved before reload. Recover the installed listener even
+        // when the requested mode has already switched to TUN-only. Do this
+        // before the controller check so protected pauses retain ownership too.
         let mut traffic = self.lock().settings.traffic.clone();
-        if traffic.mode.system_proxy() {
-            if let Ok(Some(port)) = self.sysproxy.supervised_port() {
+        match self.sysproxy.supervised_proxy() {
+            Ok(Some((port, mode))) => {
                 traffic.proxy_port = port;
+                // Older backups don't distinguish Proxy from Both.
+                traffic.mode =
+                    mode.unwrap_or(if st.protected || traffic.mode == Mode::Both { Mode::Both } else { Mode::Proxy });
             }
+            // WFP is armed but no proxy was installed. A saved switch away
+            // from TUN must not point WinINet at a merely requested listener.
+            Ok(None) if st.protected => traffic.mode = Mode::Tun,
+            _ => {}
         }
         let controller = || {
             let listen = self.lock().settings.last_listen.clone()?;
@@ -7116,7 +7181,11 @@ impl Ctl {
                 return Err("cancelled".into());
             }
             if traffic.mode.system_proxy() && !self.sysproxy.is_applied(traffic.proxy_port) {
-                self.sysproxy.apply_if_free(traffic.proxy_port, self.owned_proxy_port())?;
+                self.sysproxy.apply_if_free_with_mode(
+                    traffic.proxy_port,
+                    Some(traffic.mode),
+                    self.owned_proxy_port(),
+                )?;
             }
             Ok(())
         });
