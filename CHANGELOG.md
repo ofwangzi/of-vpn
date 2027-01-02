@@ -8,7 +8,10 @@ source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/pac
 
 ### Fixed
 
-- Stabilized UI/i18n behavior, including paused log refreshes, overlapping reads, hotkey recovery warnings, onboarding progress, and notification language updates.
+- Fixed paused log refreshes and overlapping status reads.
+- Shortcut warnings now stay visible when recording fails to stop, even after clearing a shortcut. Retry resumes global shortcuts and checks their registration.
+- Onboarding requires review when subscription details change, avoids duplicate imports after whitespace-only edits, and prevents backup restores and subscription imports from overlapping.
+- Backend warnings and command errors, including fallback messages, now update in place when you change languages.
 
 ## [0.6.0] - 2027-01-02
 
