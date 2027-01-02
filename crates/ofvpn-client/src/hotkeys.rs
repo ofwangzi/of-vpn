@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub const ACTIONS: [&str; 3] = ["toggleConnection", "toggleWindow", "toggleRouting"];
+// The focused window handles Settings. Never give this combination to the OS registrar.
+const SETTINGS_SHORTCUT: &str = if cfg!(target_os = "macos") { "Super+Comma" } else { "Ctrl+Comma" };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -110,8 +112,8 @@ pub fn normalize(combo: &str) -> Result<String, String> {
     }
     out.push(&key);
     let result = out.join("+");
-    if matches!(result.as_str(), "Alt+F4" | "Ctrl+Alt+Delete" | "Super+L") {
-        return Err("该组合键由系统保留，请换一个快捷键".into());
+    if matches!(result.as_str(), "Alt+F4" | "Ctrl+Alt+Delete" | "Super+L" | SETTINGS_SHORTCUT) {
+        return Err("该组合键已保留，请换一个快捷键".into());
     }
     Ok(result)
 }
@@ -480,6 +482,18 @@ mod tests {
         cleared.save(&path).unwrap();
         assert_eq!(Settings::load(&path).hotkeys, h(None, Some("Ctrl+Alt+W"), None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_shortcut_cannot_override_window_navigation() {
+        let alias = if cfg!(target_os = "macos") { "meta + comma" } else { "control + comma" };
+        assert!(normalize(alias).is_err());
+        assert!(normalize("Ctrl+Shift+Comma").is_ok());
+        let raw = json!({"hotkeys": {"toggleConnection": SETTINGS_SHORTCUT, "toggleWindow": "Alt+W"}});
+        assert!(Settings::default().patched(&raw).is_err());
+        let recovered = Settings::from_value(raw.clone()).hotkeys;
+        assert_eq!(recovered, h(None, Some("Alt+W"), None));
+        assert_eq!(Hotkeys::from_settings(&raw), recovered);
     }
 
     #[test]

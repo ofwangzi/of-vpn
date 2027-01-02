@@ -970,7 +970,7 @@ export const en: Record<DictKey, string> = {
   'hotkeys.recording': "Press a key combination…",
   'hotkeys.recordHint': "Include Ctrl, Alt or Win; Esc cancels, Backspace clears",
   'hotkeys.invalid': "Use Ctrl, Alt or Win with a letter, number, function key or another supported key",
-  'hotkeys.reserved': "This combination is reserved by the system. Choose another shortcut.",
+  'hotkeys.reserved': "This combination is reserved. Choose another shortcut.",
   'hotkeys.duplicate': "This shortcut is already used for “{action}”. Choose another combination.",
   'hotkeys.conflict': "{combo} is used by another app. Choose another shortcut or retry.",
   'hotkeys.failed': "Could not register {combo}. Choose another shortcut or retry.",

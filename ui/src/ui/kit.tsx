@@ -392,7 +392,7 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
     dismissOpenMenus();
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const previous = activeDialog();
-    const background = current.closest('[data-win-frame]')?.querySelectorAll<HTMLElement>(':scope > :not(.dialog-layer)');
+    const background = current.closest('[data-dialog-host]')?.querySelectorAll<HTMLElement>(':scope > :not(.dialog-layer)');
     if (previous) previous.inert = true;
     else background?.forEach(el => { el.inert = true; });
     const unmount = mountDialog(current);
@@ -425,7 +425,16 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
       const top = activeDialog() === current;
       unmount();
       current.inert = false;
-      if (!top) return;
+      if (!top) {
+        // Add Line closes both layers in one commit. The child releases the
+        // background after this cleanup, but only the outer layer knows its trigger.
+        queueMicrotask(() => {
+          if (!activeDialog() && document.activeElement === document.body && prevFocus?.isConnected) {
+            prevFocus.focus({ preventScroll: true });
+          }
+        });
+        return;
+      }
       const parent = activeDialog();
       if (parent) parent.inert = false;
       else background?.forEach(el => { el.inert = false; });

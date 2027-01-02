@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { api, IS_MOCK, type Chrome } from '../backend';
 import { tr } from '../i18n';
 import { useApp } from '../store';
@@ -22,6 +22,17 @@ function applyChrome(c: Chrome) {
 
 /** Loads system accent + backdrop, disables the browser context menu on chrome, hosts custom copy menu. */
 export function ChromeHost() {
+  const { settings } = useApp();
+  useEffect(() => {
+    applyChrome(DEFAULT_CHROME);
+    api.getChrome().then(applyChrome, () => {});
+    return api.on('chrome', applyChrome);
+  }, []);
+  // Drop the menu and its keyboard handler even when navigation happens without a click.
+  return <CopyMenu key={settings?.panel ?? settings?.section} />;
+}
+
+function CopyMenu() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: { label: string; action: () => void }[]; trigger: HTMLElement | null } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const restoreFocus = (target: HTMLElement | null) => {
@@ -32,9 +43,6 @@ export function ChromeHost() {
     setMenu(null);
   }));
   useEffect(() => {
-    applyChrome(DEFAULT_CHROME);
-    api.getChrome().then(applyChrome, () => {});
-    const off = api.on('chrome', applyChrome);
     const onCtx = (e: MouseEvent) => {
       const t = e.target as HTMLElement | null;
       if (!t) return;
@@ -56,18 +64,19 @@ export function ChromeHost() {
     };
     const close = () => setMenu(null);
     document.addEventListener('contextmenu', onCtx);
-    document.addEventListener('click', close);
     window.addEventListener('blur', close);
     return () => {
-      off();
       document.removeEventListener('contextmenu', onCtx);
-      document.removeEventListener('click', close);
       window.removeEventListener('blur', close);
     };
   }, []);
-  useEffect(() => {
-    if (!menu) return;
-    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  useLayoutEffect(() => {
+    const panel = menuRef.current;
+    if (!menu || !panel) return;
+    panel.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+    const closeOutside = (ev: Event) => {
+      if (!panel.contains(ev.target as Node)) setMenu(null);
+    };
     const onKey = (ev: KeyboardEvent) => {
       if (ev.isComposing || ev.defaultPrevented) return;
       if (ev.key === 'Escape') {
@@ -78,7 +87,7 @@ export function ChromeHost() {
         restoreFocus(target);
         return;
       }
-      const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
+      const items = [...panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
       if (!items.length) return;
       const idx = items.indexOf(document.activeElement as HTMLButtonElement);
       if (ev.key === 'ArrowDown') { ev.preventDefault(); items[(idx + 1) % items.length].focus(); }
@@ -86,8 +95,17 @@ export function ChromeHost() {
       else if (ev.key === 'Home') { ev.preventDefault(); items[0].focus(); }
       else if (ev.key === 'End') { ev.preventDefault(); items[items.length - 1].focus(); }
     };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    // Dialogs stop bubbling clicks. Capture outside interactions before they do.
+    document.addEventListener('click', closeOutside, true);
+    document.addEventListener('focusin', closeOutside, true);
+    panel.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('click', closeOutside, true);
+      document.removeEventListener('focusin', closeOutside, true);
+      panel.removeEventListener('keydown', onKey);
+      // Opening Settings can unmount a focused menu before the dialog records its trigger.
+      if (panel.contains(document.activeElement)) restoreFocus(menu.trigger);
+    };
   }, [menu]);
   if (!menu) return null;
   const pos = clampContextMenuPos(menu.x, menu.y, window.innerWidth, window.innerHeight);

@@ -69,7 +69,12 @@ export function initialSettingsLocation(query: URLSearchParams): SettingsLocatio
 }
 
 /** The platform, not the chosen visual style, determines the window shortcut. */
-export function settingsShortcut(event: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'isComposing' | 'defaultPrevented'>, mac: boolean): boolean {
+export const macSettingsShortcut = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform);
+
+type ShortcutEvent = Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>
+  & Partial<Pick<KeyboardEvent, 'isComposing' | 'defaultPrevented'>>;
+
+export function settingsShortcut(event: ShortcutEvent, mac = macSettingsShortcut): boolean {
   return !event.defaultPrevented && !event.isComposing && !event.shiftKey && !event.altKey
     && (event.key === ',' || event.code === 'Comma')
     && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);

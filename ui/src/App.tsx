@@ -21,7 +21,7 @@ function Desk() {
     // tray window is transparent: only the card; main window: the frame fills the webview.
     // Toasts 挂在每个视图外层：托盘/引导也要看得见失败反馈（窄版、不带浮层 prompts）
     // ConfirmHost 放进各自的 relative 根节点里：Dialog 用 absolute inset-0，遮罩只盖窗口，不盖整块桌面
-    if (view === 'tray') return <div className="relative flex h-screen w-screen items-end justify-center overflow-hidden p-2"><Tray /><Toasts width={328} prompts={false} /><ConfirmHost /></div>;
+    if (view === 'tray') return <div data-dialog-host="" className="relative flex h-screen w-screen items-end justify-center overflow-hidden p-2"><Tray /><Toasts width={328} prompts={false} /><ConfirmHost /></div>;
     return <div className="relative h-screen w-screen overflow-hidden">{view === 'onboard' ? <Onboarding /> : <MainWindow />}<Toasts /><ConfirmHost /></div>;
   }
   return (
@@ -34,7 +34,7 @@ function Desk() {
           : 'var(--desk)',
       }}>
       {view === 'main' && <MainWindow />}
-      {view === 'tray' && <div className="flex h-full max-h-[544px] w-full max-w-[344px] flex-col items-center gap-3 sm:h-auto sm:max-h-none"><Tray /><span className="hidden text-[length:var(--fs-caption)] text-[var(--muted)] sm:inline">{tr('common.trayCardLabel', { theme: dark ? tr('common.themeDark') : tr('common.themeLight') })}</span></div>}
+      {view === 'tray' && <div data-dialog-host="" className="relative flex h-full max-h-[544px] w-full max-w-[344px] flex-col items-center gap-3 sm:h-auto sm:max-h-none"><Tray /><span className="hidden text-[length:var(--fs-caption)] text-[var(--muted)] sm:inline">{tr('common.trayCardLabel', { theme: dark ? tr('common.themeDark') : tr('common.themeLight') })}</span></div>}
       {view === 'onboard' && <Onboarding />}
       <Toasts width={view === 'tray' ? 328 : 356} prompts={view !== 'tray'} />
       {IS_MOCK && <DemoPanel />}

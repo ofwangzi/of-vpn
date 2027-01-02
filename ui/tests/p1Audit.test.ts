@@ -24,7 +24,7 @@ test('keyword + level filter keeps the level of continuation lines whose entry h
 test('tray 仅系统代理 asks the main window to confirm before switching', () => {
   const store = fs.readFileSync(new URL('../src/store.tsx', import.meta.url), 'utf8');
   assert.match(store, /api\.on\('tray-confirm-proxy-only'/);
-  assert.match(store, /askConfirm\(proxyOnlyWarning\(/);
+  assert.match(store, /askConfirm\(proxyOnlyWarning,/);
   const rust = fs.readFileSync(new URL('../../src-tauri/src/main.rs', import.meta.url), 'utf8');
   assert.match(rust, /Action::ConfirmProxyOnly/);
   assert.match(rust, /emit_to\("main", tray_menu::EV_CONFIRM_PROXY_ONLY/);

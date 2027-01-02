@@ -1,10 +1,9 @@
 import { useEffect, useEffectEvent, useRef } from 'react';
 import { api, IS_MOCK } from '../backend';
-import { settingsShortcut } from '../screens/settingsModel';
+import { macSettingsShortcut as mac, settingsShortcut } from '../screens/settingsModel';
 import { useApp } from '../store';
 import { useDialogOpen } from '../ui/dialogPresentation';
 
-const mac = /Mac/.test(navigator.platform);
 export const settingsKeys = mac ? 'Meta+,' : 'Control+,';
 export const settingsShortcutLabel = mac ? '⌘,' : 'Ctrl+,';
 
@@ -16,7 +15,7 @@ export function useSettingsRequests() {
   const pendingTrayRequest = useRef(false);
 
   const onKey = useEffectEvent((event: KeyboardEvent) => {
-    if (!settingsShortcut(event, mac)) return;
+    if (!settingsShortcut(event)) return;
     event.preventDefault();
     if (event.repeat || dialogOpen) return;
     if (tray) {

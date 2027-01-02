@@ -182,6 +182,10 @@ export function AiGuardSettings() {
     alignAiGuardLocale,
     restoreAiGuardLocale,
     askConfirm,
+    view,
+    addOpen,
+    setAddOpen,
+    closeSettings,
     openNodes,
     toast,
     locale,
@@ -454,7 +458,13 @@ export function AiGuardSettings() {
           onConfirm={onConfirmLine}
           onAddLine={() => {
             setPickerMode(null);
-            openNodes('sources');
+            // The import page owns the live draft. Navigating away would unmount it.
+            if (addOpen !== null || view === 'onboard') {
+              closeSettings();
+              setAddOpen(current => current ?? '');
+            } else {
+              openNodes('sources');
+            }
           }}
         />
       )}

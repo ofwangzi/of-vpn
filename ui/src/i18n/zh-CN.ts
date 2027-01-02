@@ -969,7 +969,7 @@ export const zhCN = {
   'hotkeys.recording': "请按下组合键…",
   'hotkeys.recordHint': "需包含 Ctrl、Alt 或 Win；Esc 取消，Backspace 清除",
   'hotkeys.invalid': "请使用 Ctrl、Alt 或 Win 搭配字母、数字、功能键或其他支持的按键",
-  'hotkeys.reserved': "该组合键由系统保留，请换一个快捷键",
+  'hotkeys.reserved': "该组合键已保留，请换一个快捷键",
   'hotkeys.duplicate': "该快捷键已用于「{action}」，请换一个组合键",
   'hotkeys.conflict': "{combo} 已被其他应用占用",
   'hotkeys.failed': "无法注册 {combo}，请换一个快捷键或重试",

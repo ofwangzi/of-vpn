@@ -83,7 +83,7 @@ export function WinFrame({ children, width = 1100, height = 720, dragLeft = 212 
   const layout = captionLayout(win11);
   const spacing = { '--content-top': `${layout.contentTop}px`, '--caption-gap': `${layout.controlGap}px` } as CSSProperties;
   return (
-    <div data-win-frame="" className={APP_MODE
+    <div data-win-frame="" data-dialog-host="" className={APP_MODE
       ? 'relative h-screen w-screen overflow-hidden bg-[var(--bg)]'
       : 'relative overflow-hidden border border-[var(--line2)] bg-[var(--bg)]'}
       style={APP_MODE ? spacing : {

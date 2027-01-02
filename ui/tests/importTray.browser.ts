@@ -559,6 +559,62 @@ async function trafficSettings() {
   check(app().traffic.mode === 'both', 'enabling LAN sharing cannot silently switch back to Proxy Only');
 }
 
+async function settingsEntries() {
+  const shortcut = () => {
+    const mac = /Mac/.test(win().navigator.platform);
+    doc().activeElement!.dispatchEvent(new (win().KeyboardEvent)('keydown', {
+      key: ',', code: 'Comma', ctrlKey: !mac, metaKey: mac, cancelable: true, bubbles: true,
+    }));
+  };
+  const addLine = async () => {
+    await render(async () => { app().openSettings('aiGuard'); });
+    await until(() => byId('ai-guard-settings'), 'AI Guard settings');
+    await render(async () => {
+      el<HTMLButtonElement>('[data-testid="ai-guard-settings"] [role="switch"]')!.click();
+    });
+    const add = () => [...doc().querySelectorAll<HTMLButtonElement>('[data-testid="ai-guard-picker"] button')]
+      .find(button => button.textContent === app().tr('aiGuard.pickerAddLine'));
+    await until(add, 'empty AI line picker');
+    await render(() => add()!.click());
+    await until(() => !byId('settings-dialog'), 'leaving the empty picker');
+  };
+  await loadFrame('/?frame=client&view=main&freeze=1&lang=en&rt=1&stress=empty&conn=on', 900, 650);
+  await render(async () => { app().openSettings('hotkeys'); });
+  await until(() => byId('hotkey-toggleConnection'), 'global hotkey recorder');
+  const record = byId('hotkey-toggleConnection')!;
+  record.focus();
+  await render(async () => { record.click(); });
+  await render(shortcut);
+  check(byId('hotkeys-panel')!.textContent!.includes(app().tr('hotkeys.reserved')) &&
+    !app().raw?.settings.hotkeys?.toggleConnection, 'recording rejects the Settings shortcut');
+  await render(async () => { key(record, 'Escape'); });
+  await render(() => key(record, 'Escape'));
+  await render(() => key(doc().activeElement as HTMLElement, 'Escape'));
+  check(!app().settings && app().conn === 'on', 'the recorder closes with the VPN still connected');
+  await render(shortcut);
+  check(app().settings?.section === 'general' && app().conn === 'on', 'shortcut opens General without disconnecting');
+  await render(() => app().closeSettings());
+
+  await render(() => app().setAddOpen(''));
+  const editor = addPage().querySelector('textarea')!;
+  editor.focus();
+  await render(() => setInputValue(editor, 'unfinished draft'));
+  await addLine();
+  check(editor.isConnected && editor.value === 'unfinished draft' && app().page === 'home', 'Add Line preserves a mounted draft');
+  check(doc().activeElement === editor, 'Add Line restores focus to the draft');
+  await render(() => addButtons().cancel.click());
+  await addLine();
+  check(app().page === 'nodes' && app().nodesTab === 'sources', 'without a draft the main window reaches Sources');
+
+  await loadFrame('/?frame=client&view=onboard&freeze=1&lang=en&rt=1', 360, 560);
+  await addLine();
+  check(app().view === 'onboard' && addPage()?.contains(doc().activeElement), 'onboarding opens the import page');
+  const field = addPage().querySelector('textarea')!;
+  await render(() => setInputValue(field, 'onboarding draft'));
+  await addLine();
+  check(field.isConnected && field.value === 'onboarding draft', 'onboarding also keeps an existing import draft');
+}
+
 async function confirmProxyOnly() {
   // Set mode=both with allowLan=true & custom proxyPort to verify sibling settings survive confirmation.
   await app().saveTraffic({ ...app().traffic, mode: 'both', allowLan: true, proxyPort: 18999 });
@@ -620,12 +676,18 @@ async function confirmProxyOnly() {
   await render(backend().requestProxyOnly);
   check(!app().ask && !byId('confirm-dialog'), 'tray-confirm-proxy-only is a no-op when already in proxy mode');
 
-  // Chinese warning and confirmation button.
+  // Queue in English, then change language before the warning is shown.
   await app().saveTraffic({ ...app().traffic, allowLan: false, mode: 'tun' });
+  await until(() => app().traffic.mode === 'tun', 'TUN mode');
+  await render(() => app().openSettings());
+  await render(backend().requestProxyOnly);
+  check(!byId('confirm-dialog') && app().locale === 'en', 'English tray warning waits for Settings');
   await app().setLanguage('zh-CN');
   await until(() => app().locale === 'zh-CN' && app().traffic.mode === 'tun', 'zh-CN tun mode');
-  await render(backend().requestProxyOnly);
+  await render(() => app().closeSettings());
   await until(() => byId('confirm-dialog'), 'zh-CN tray proxy-only dialog');
+  check(byId('confirm-dialog')!.textContent!.includes('该模式不提供断网保护') &&
+    byId('confirm-cancel')!.textContent === app().tr('common.cancel'), 'queued warning body and Cancel use the new language');
   check(
     byId('confirm-dialog')!.textContent!.includes('保护不完整') && byId('confirm-ok')!.textContent!.includes('仍然只用系统代理'),
     'tray proxy-only dialog localizes title and confirm button in zh-CN',
@@ -661,6 +723,20 @@ async function popover() {
   options()[0].click();
   await until(() => app().selectedId === null && selected(0), 'tray popover returned to Auto');
   check(app().selectedId === null && !selected(1), 'tray popover quick switch toggles between line and Auto');
+
+  await app().saveTraffic({ mode: 'proxy' });
+  await until(() => byId('proxy-only-banner'), 'tray proxy-only limits');
+  const limits = byId('proxy-only-banner')!.querySelector('button')!;
+  limits.focus();
+  await render(() => limits.click());
+  const dialog = el('[aria-modal="true"]')!;
+  check(dialog && !dialog.closest('[inert]') && connSwitch.closest('[inert]') && options()[0].closest('[inert]'),
+    'the tray dialog isolates the switch and quick lines');
+  connSwitch.focus();
+  check(dialog.contains(doc().activeElement), 'the underlying connection switch cannot take focus');
+  await render(() => key(doc().activeElement as HTMLElement, 'Escape'));
+  check(!el('[aria-modal="true"]') && !connSwitch.closest('[inert]') && doc().activeElement === limits,
+    'Escape restores the proxy limits trigger and tray controls');
 }
 
 async function onboarding() {
@@ -960,7 +1036,7 @@ async function dialogFeedback() {
   api.exportDiagnostics = async () => path;
   app().openSettings('advanced');
   await until(() => byId('export-diagnostics'), 'diagnostic export');
-  const settings = byId('settings-dialog')!;
+  let settings = byId('settings-dialog')!;
   const destination = () => settings.querySelector<HTMLElement>('[data-copy="' + path + '"]');
   const visible = (item: HTMLElement) => {
     const rect = item.getBoundingClientRect();
@@ -988,6 +1064,28 @@ async function dialogFeedback() {
     'leaving the Settings backup detail invalidates a pending file read even without another import');
   await render(() => app().openSettings('advanced'));
   check(destination()?.textContent === path, 'returning to Advanced retains the last successful export');
+
+  const copyMenu = async () => {
+    destination()!.dispatchEvent(new (win().MouseEvent)('contextmenu', { bubbles: true, cancelable: true }));
+    await until(() => el('.ctx-menu')?.contains(doc().activeElement), 'diagnostic copy menu focus');
+  };
+  await copyMenu();
+  await render(() => byId('settings-category-general')!.click());
+  check(!el('.ctx-menu'), 'changing category dismisses the diagnostic copy menu');
+  await render(() => byId('settings-category-advanced')!.click());
+  await copyMenu();
+  await render(() => app().openSettings('general'));
+  check(!el('.ctx-menu'), 'navigation without a click also dismisses the diagnostic copy menu');
+  await render(() => app().openSettings('advanced'));
+  await copyMenu();
+  await render(() => settings.querySelector<HTMLButtonElement>('.dialog-header button')!.click());
+  check(!el('.ctx-menu') && !app().settings, 'closing Settings also dismisses the copy menu');
+  const trigger = byId('mini-nav-settings')!;
+  trigger.focus();
+  key(trigger, 'ArrowDown');
+  check(doc().activeElement === trigger, 'a dismissed menu cannot capture arrow keys');
+  await render(() => app().openSettings('advanced'));
+  settings = byId('settings-dialog')!;
 
   api.exportDiagnostics = async () => { throw new Error('export failed'); };
   await render(async () => { byId('export-diagnostics')!.click(); });
@@ -1755,8 +1853,10 @@ async function run() {
   } else if (flow === 'startup') {
     await startup();
   } else if (flow === 'popover') {
-    await loadFrame('/?view=tray&freeze=1&lang=en&rt=1', 360, 560);
+    await loadFrame('/?view=tray&frame=client&freeze=1&lang=en&rt=1', 360, 560);
     await popover();
+  } else if (flow === 'entries') {
+    await settingsEntries();
   } else if (flow === 'feedback') {
     await loadFrame('/?view=main&frame=client&freeze=1&lang=en&rt=1', 360, 560);
     await dialogFeedback();

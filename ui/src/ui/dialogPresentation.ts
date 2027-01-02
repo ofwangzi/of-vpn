@@ -63,5 +63,5 @@ export function useDialogHost(split: boolean) {
     const [first, next] = presentations;
     return first === request || (first?.split === true && !split && next === request);
   });
-  return visible ? document.querySelector('[data-win-frame]') : undefined;
+  return visible ? document.querySelector('[data-dialog-host]') : undefined;
 }

@@ -7,7 +7,7 @@ import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
 import { formatCorpVpnSummary, proxyOnlyShort } from '../screens/trafficModel';
 import { trBackendText, trConnStage } from '../i18n';
-import { fmtElapsed, useApp } from '../store';
+import { fmtElapsed, useApp, type ConfirmText } from '../store';
 import { useRef, type ReactElement, type ReactNode } from 'react';
 import { IWarn } from './icons';
 import { Dialog, LinkButton } from './kit';
@@ -150,16 +150,17 @@ export function SubscriptionErrorBanner({ compact = false }: { compact?: boolean
 }
 
 export function ConfirmHost() {
-  const { ask, answerAsk, tr } = useApp();
+  const { ask, answerAsk, tr, locale } = useApp();
   const cancel = useRef<HTMLButtonElement>(null);
   if (!ask) return null;
+  const text = (value: ConfirmText) => typeof value === 'function' ? value(locale) : value;
   return (
-    <Dialog key={ask.id} title={ask.title ?? tr('common.confirmTitle')} onClose={() => answerAsk(false)} initialFocus={cancel} testid="confirm-dialog" width={400}
+    <Dialog key={ask.id} title={text(ask.title ?? tr('common.confirmTitle'))} onClose={() => answerAsk(false)} initialFocus={cancel} testid="confirm-dialog" width={400}
       footer={<>
         <button type="button" ref={cancel} onClick={() => answerAsk(false)} className="btn" data-testid="confirm-cancel">{tr('common.cancel')}</button>
-        <button type="button" onClick={() => answerAsk(true)} className={ask.danger ? 'btn-danger' : 'btn-accent'} data-testid="confirm-ok">{ask.confirmLabel}</button>
+        <button type="button" onClick={() => answerAsk(true)} className={ask.danger ? 'btn-danger' : 'btn-accent'} data-testid="confirm-ok">{text(ask.confirmLabel)}</button>
       </>}>
-      <p className={`text-[length:var(--fs-body)] leading-relaxed text-[var(--text)] ${ask.danger ? 'rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] px-[var(--sp-3)] py-[var(--sp-2)]' : ''}`}>{ask.message}</p>
+      <p className={`text-[length:var(--fs-body)] leading-relaxed text-[var(--text)] ${ask.danger ? 'rounded-[var(--r-ctrl)] border border-[color-mix(in_srgb,var(--bad)_35%,transparent)] bg-[var(--bad-bg)] px-[var(--sp-3)] py-[var(--sp-2)]' : ''}`}>{text(ask.message)}</p>
     </Dialog>
   );
 }

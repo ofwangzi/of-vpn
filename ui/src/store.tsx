@@ -21,11 +21,13 @@ export type TestState = AppState['test'];
 interface ToastError { code?: string; msg?: string }
 export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean; settingsSection?: SettingsSection }
 type ToastInput = Omit<Toast, 'id'> | { fallback: DictKey; error?: ToastError; settingsSection?: SettingsSection };
-interface ConfirmOptions { title?: string; danger?: boolean; waitForSettings?: boolean }
+// Deferred prompts may be displayed in a different language than when requested.
+export type ConfirmText = string | ((locale: Locale) => string);
+interface ConfirmOptions { title?: ConfirmText; danger?: boolean; waitForSettings?: boolean }
 interface Confirmation extends ConfirmOptions {
   id: number;
-  message: string;
-  confirmLabel: string;
+  message: ConfirmText;
+  confirmLabel: ConfirmText;
   resolve: (v: boolean) => void;
 }
 
@@ -561,7 +563,7 @@ function useStore() {
   const nextConfirmation = useRef(0);
   // 托盘请求等设置关闭再显示，期间不阻塞设置内发起的确认。
   const ask = confirmations.find(item => !item.waitForSettings || !settings) ?? null;
-  const askConfirm = useCallback((message: string, confirmLabel = trBase('common.ok'), opts: ConfirmOptions = {}) => new Promise<boolean>(resolve => {
+  const askConfirm = useCallback((message: ConfirmText, confirmLabel: ConfirmText = trBase('common.ok'), opts: ConfirmOptions = {}) => new Promise<boolean>(resolve => {
     const item = { id: ++nextConfirmation.current, message, confirmLabel, ...opts, resolve };
     setConfirmations(queue => [...queue, item]);
   }), []);
@@ -631,9 +633,9 @@ function useStore() {
   const saveTraffic = useCallback((traffic: Partial<TrafficSettings>) => callVoid(api.setSettings({ traffic }), 'err.saveSettings'), [callVoid]);
   // Tray → 仅系统代理: the tray menu never switches directly; it shows the main window and asks
   // this window to run the same 「保护不完整」 confirmation as 设置 → 网络 → 接管方式.
-  const proxyConfirmRef = useRef({ traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, locale, view, saveTraffic, askConfirm });
+  const proxyConfirmRef = useRef({ traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, view, saveTraffic, askConfirm });
   useEffect(() => {
-    proxyConfirmRef.current = { traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, locale, view, saveTraffic, askConfirm };
+    proxyConfirmRef.current = { traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, view, saveTraffic, askConfirm };
   });
   const proxyConfirmBusy = useRef(false);
   useEffect(() => {
@@ -644,8 +646,8 @@ function useStore() {
       proxyConfirmBusy.current = true;
       void (async () => {
         try {
-          const ok = await cur.askConfirm(proxyOnlyWarning(cur.locale), trBase('traffic.proxyOnlyConfirmBtn', undefined, cur.locale), {
-            title: trBase('traffic.proxyOnlyConfirmTitle', undefined, cur.locale), danger: true, waitForSettings: true,
+          const ok = await cur.askConfirm(proxyOnlyWarning, lang => trBase('traffic.proxyOnlyConfirmBtn', undefined, lang), {
+            title: lang => trBase('traffic.proxyOnlyConfirmTitle', undefined, lang), danger: true, waitForSettings: true,
           });
           if (!ok) return;
           const latest = proxyConfirmRef.current.traffic;
