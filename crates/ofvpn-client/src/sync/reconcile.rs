@@ -99,6 +99,38 @@ pub(super) fn inline_refs(inline: &HashMap<String, Vec<Node>>) -> Vec<NodeRef> {
     refs
 }
 
+// The wire never carries a downloaded cache. Rank a bodyless source against
+// its complete receiver-side index when the source can already be identified.
+// Use the incoming ID until prepare applies the durable aliases.
+pub(super) fn include_cached_refs(
+    local: &SyncPayload,
+    remote: &mut SyncPayload,
+    first: bool,
+    cached: impl FnOnce() -> Vec<NodeRef>,
+) {
+    let mut sources = HashMap::new();
+    for s in remote.sources.iter().filter(|s| s.origin != "manual" && s.body.is_none()) {
+        let id = local.local_aliases.sources.get(&s.sync_id).unwrap_or(&s.sync_id);
+        let matching = |old: &&SyncSource| old.origin == s.origin && old.kind == s.kind;
+        let mut candidates = local.sources.iter().filter(matching);
+        let existing = candidates.clone().find(|old| &old.sync_id == id).or_else(|| {
+            let url = endpoint(s).filter(|_| first)?;
+            candidates.find(|old| endpoint(old).as_ref() == Some(&url))
+        });
+        if let Some(old) = existing {
+            sources.insert(&old.sync_id, &s.sync_id);
+        }
+    }
+    if !sources.is_empty() {
+        for mut n in cached() {
+            if let Some(id) = sources.get(&n.source_sync_id) {
+                n.source_sync_id.clone_from(id);
+                remote.local_nodes.push(n);
+            }
+        }
+    }
+}
+
 fn unsafe_source(s: &SyncSource, http: bool, inline: &HashMap<String, Vec<Node>>) -> bool {
     if s.allow_insecure {
         return true;
@@ -378,7 +410,7 @@ fn available_nodes(local: &SyncPayload, payload: &SyncPayload) -> HashSet<NodeRe
     labels.include_payload(payload);
     labels.include_nodes(inline.values().flatten().map(|n| &n.kind));
     let nodes = inline_refs(&inline);
-    let slots = labels.subscription_labels(nodes.iter());
+    let slots = labels.binding_labels(nodes.iter(), &payload.local_nodes);
     for (mut n, slot) in nodes.into_iter().zip(slots) {
         if let Some(name) = slot {
             n.name.zeroize();

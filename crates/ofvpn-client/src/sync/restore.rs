@@ -621,6 +621,7 @@ impl Bindings<'_> {
         &self,
         p: &SyncProfile,
         previous: Option<&Profile>,
+        local: Option<&SyncProfile>,
         copies_for: impl FnOnce(&[String], &[String]) -> TagChanges,
     ) -> SyncResult<Option<Profile>> {
         let mut profile = previous.cloned().unwrap_or_else(|| Profile {
@@ -649,7 +650,8 @@ impl Bindings<'_> {
             return Ok(None);
         }
         profile.sources = sources;
-        if !retained {
+        // A remote edit to another field can leave the public name unchanged.
+        if !retained && local.is_none_or(|old| old.name != p.name) {
             profile.name.clone_from(&p.name);
         }
         let mut missing = SyncRouting::default();
@@ -730,7 +732,7 @@ pub(crate) fn materialize(
     labels.include_payload(p);
     labels.include_nodes(next.parsed.values().flatten().map(|n| &n.kind));
     let index = node_index(&next.settings, &next.parsed, &next.manual);
-    let slots = labels.subscription_labels(index.iter().map(|(_, n)| n));
+    let slots = labels.binding_labels(index.iter().map(|(_, n)| n), &p.local_nodes);
     for ((tag, mut n), slot) in index.into_iter().zip(slots) {
         // Match the published reference, but bind it to the raw local tag.
         if let Some(manual) = n.manual_sync_id.as_ref().and_then(|id| p.manual_nodes.iter().find(|m| &m.sync_id == id))
@@ -801,8 +803,9 @@ pub(crate) fn materialize(
     let mut profiles = Vec::new();
     for profile in &p.profiles {
         let previous = next.settings.profiles.iter().find(|v| v.sync_id.as_ref() == Some(&profile.sync_id));
+        let original = local.profiles.iter().find(|v| v.sync_id == profile.sync_id);
         if let Some(restored) =
-            bindings.profile(profile, previous, |old, new| before.changes(&after, Some(old), Some(new)))?
+            bindings.profile(profile, previous, original, |old, new| before.changes(&after, Some(old), Some(new)))?
         {
             profiles.push(restored);
             pending.profiles.retain(|v| v.sync_id != profile.sync_id);

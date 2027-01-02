@@ -1,6 +1,10 @@
 //! Pure, deterministic merge. Both preview and apply run this code, and only
 //! the redacted decision record (never the merged payload) is UI-facing.
-use super::{model::*, publication::Redactions, reconcile, SyncResult, INVALID_PAYLOAD};
+use super::{
+    model::*,
+    publication::{Redactions, ReferenceNames},
+    reconcile, SyncResult, INVALID_PAYLOAD,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -280,17 +284,34 @@ pub fn merge(
     local_allow_http: bool,
     options: &SyncApplyOptions,
 ) -> SyncResult<SyncMerge> {
-    let mut result = merge_records(local, remote.clone(), base, local_allow_http, options)?.merged;
+    let inline = local.inline_nodes();
+    let cached = || {
+        let mut nodes = reconcile::inline_refs(&inline);
+        nodes.extend(local.local_nodes.iter().filter(|n| !inline.contains_key(&n.source_sync_id)).cloned());
+        nodes
+    };
+    let mut result = merge_records(
+        local,
+        remote.clone(),
+        base,
+        local_allow_http,
+        options,
+        cached,
+        inline.values().flatten().map(|n| &n.kind),
+    )?
+    .merged;
     reconcile::missing(local, &result.payload, &mut result.preview);
     Ok(result)
 }
 
-pub(crate) fn merge_records(
+pub(crate) fn merge_records<'a>(
     local: &SyncPayload,
     mut remote: SyncPayload,
     base: Option<&SyncPayload>,
     local_allow_http: bool,
     options: &SyncApplyOptions,
+    cached: impl FnOnce() -> Vec<NodeRef>,
+    local_kinds: impl Iterator<Item = &'a ofvpn_core::node::NodeKind> + Clone,
 ) -> SyncResult<MergePlan> {
     for data in [Some(local), Some(&remote), base].into_iter().flatten() {
         data.check_identities()?;
@@ -299,6 +320,7 @@ pub(crate) fn merge_records(
     let redactions = || {
         let mut labels = Redactions::default();
         labels.include_nodes(inline.values().flatten().map(|n| &n.kind));
+        labels.include_nodes(local_kinds.clone());
         labels.include_payload(local);
         if let Some(base) = base {
             labels.include_payload(base);
@@ -306,9 +328,10 @@ pub(crate) fn merge_records(
         labels
     };
     // A receiving device can know additional credentials. Rebuild the
-    // canonical order before masking a previously visible inline reference.
+    // canonical order before masking a previously visible reference.
     remote.local_nodes = reconcile::inline_refs(&inline);
-    remote.sanitize(redactions());
+    reconcile::include_cached_refs(local, &mut remote, base.is_none(), cached);
+    remote.sanitize(redactions(), ReferenceNames::Published, None);
     let mut preview = SyncMergePreview::default();
     let aliases = reconcile::prepare(local, &mut remote, &inline, base.is_none(), local_allow_http, &mut preview)?;
     let deleted = |p: &SyncPayload| p.tombstones.iter().map(|t| (t.kind, t.sync_id.clone())).collect();
@@ -491,6 +514,14 @@ pub(crate) fn merge_records(
     }
     let mut tombstones: Vec<_> = m.tombstones.into_values().collect();
     tombstones.sort_by_key(|t| (t.kind as u8, t.sync_id.clone()));
+    // A replacement body may reuse the same endpoint and rank for a different
+    // node. Only carry the receiver's masking decisions across unchanged content.
+    let retained: HashSet<_> = sources
+        .iter()
+        .filter(|s| local.sources.iter().any(|old| old.sync_id == s.sync_id && old.url == s.url && old.body == s.body))
+        .map(|s| &s.sync_id)
+        .collect();
+    let local_nodes = local.local_nodes.iter().filter(|n| retained.contains(&n.source_sync_id)).cloned().collect();
     let mut payload = SyncPayload {
         secrets_excluded: local.secrets_excluded,
         local_aliases: std::mem::take(&mut remote.local_aliases),
@@ -502,7 +533,7 @@ pub(crate) fn merge_records(
         ui_prefs,
         pending_templates: templates,
         tombstones,
-        local_nodes: local.local_nodes.clone(),
+        local_nodes,
         local_provider_groups: local.local_provider_groups.clone(),
         schema_version: SCHEMA_VERSION,
     };
@@ -524,7 +555,7 @@ pub(crate) fn merge_records(
         .collect();
     let mut labels = redactions();
     labels.include_payload(&remote);
-    payload.sanitize_with_preview(labels, Some(&mut m.preview));
+    payload.sanitize(labels, ReferenceNames::Published, Some(&mut m.preview));
     payload.check_identities()?;
     Ok(MergePlan { local: m.local, merged: SyncMerge { payload, preview: m.preview }, retained_manual_names })
 }

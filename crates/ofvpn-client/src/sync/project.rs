@@ -1,4 +1,8 @@
-use super::{model::*, publication::Redactions, SyncResult, INVALID_PAYLOAD};
+use super::{
+    model::*,
+    publication::{Redactions, ReferenceNames},
+    SyncResult, INVALID_PAYLOAD,
+};
 use crate::{
     manual::{ManualRecord, MANUAL_SOURCE},
     settings::{Settings, SourceMeta},
@@ -243,7 +247,7 @@ pub fn project_payload(
     let mut labels = Redactions::default();
     labels.include_nodes(parsed.values().flatten().map(|n| &n.kind));
     labels.include_nodes(manual.iter().map(|r| &r.node.kind));
-    out.sanitize(labels);
+    out.sanitize(labels, ReferenceNames::Raw, None);
     Ok(out)
 }
 

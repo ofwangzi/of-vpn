@@ -393,6 +393,168 @@ fn redacted_subscription_favorites_keep_distinct_bindings_in_both_modes() {
 }
 
 #[test]
+fn receiver_masking_preserves_bodyless_favorites() {
+    let dir = tmp("sync-bodyless-favorites");
+    let (sender, _, _) = mk(&dir.join("from"));
+    let (uncached, _, _) = mk(&dir.join("uncached"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let names = [format!("Z-{}", marker.as_str()), format!("B-{}", marker.as_str())];
+    let links = ["A", &names[0], &names[1]].map(|name| generated_link(&new_sync_id().unwrap(), name)).join("\n");
+    let (_, report) = ofvpn_core::subscription::parse_any(&links).unwrap();
+    let url = format!("https://example.invalid/{}", new_sync_id().unwrap());
+    add_url(&sender, "feed", &url);
+    {
+        let mut g = sender.lock();
+        g.parsed.insert("feed".into(), report.nodes.clone());
+        g.settings.favorite_nodes = names.to_vec();
+        g.settings.routing = ordinary_routing(&[&names[0], &names[1]]);
+    }
+    uncached.add_manual_node(Some(generated_link(&marker, "Local")), None).unwrap();
+    file.export(&sender, true);
+    // A cold receiver must keep both references pending without exposing either name.
+    let cold = file.preview(&uncached);
+    assert_eq!(cold.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count(), 2);
+    assert!(!serde_json::to_string(&cold).unwrap().contains(marker.as_str()));
+    file.apply(&uncached, &cold);
+    {
+        let g = uncached.lock();
+        let pending = &g.settings.pending_sync_refs;
+        assert!(pending.favorites.len() == 2 && pending.favorites[0] != pending.favorites[1]);
+        assert!(pending.routing.groups[0].members == pending.favorites);
+        assert!(!serde_json::to_string(pending).unwrap().contains(marker.as_str()));
+    }
+
+    // The warm receiver has a different ID and order, and an unfavorited
+    // row sorts first. Ranking just the favorites would select the wrong row.
+    let (to, _, _) = mk(&dir.join("to"));
+    to.add_manual_node(Some(generated_link(&marker, "Local")), None).unwrap();
+    add_url(&to, "feed", &url);
+    to.lock().parsed.insert("feed".into(), report.nodes.into_iter().rev().collect());
+    for include in [true, false] {
+        file.export(&sender, include);
+        let preview = file.preview(&to);
+        assert!(preview.missing_refs.is_empty() && preview.conflicts.is_empty());
+        assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+        file.apply(&to, &preview);
+        let g = to.lock();
+        assert!(g.settings.favorite_nodes == names);
+        check_route(&g.settings.routing, &[&names[0], &names[1]]);
+        assert!(g.settings.pending_sync_refs.is_empty());
+    }
+}
+
+#[test]
+fn receiver_masking_keeps_literal_subscription_placeholders_distinct() {
+    let dir = tmp("sync-literal-slot");
+    let (sender, _, _) = mk(&dir.join("from"));
+    let (to, _, _) = mk(&dir.join("to"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let names = [format!("A-{}", marker.as_str()), "Redacted [node 1]".to_owned()];
+    let links = names.each_ref().map(|name| generated_link(&marker, name)).join("\n");
+    sender.import(&links, false, None).unwrap();
+    {
+        let mut g = sender.lock();
+        g.settings.favorite_nodes = names.to_vec();
+        g.settings.routing = ordinary_routing(&[&names[0], &names[1]]);
+    }
+    file.export(&sender, true);
+    let mut data = file.payload();
+    assert!(data.favorites[0] != data.favorites[1]);
+    data.sources[0].body = Some(links.lines().rev().collect::<Vec<_>>().join("\n"));
+    write_with_pass(&file.path, &data, &file.pass);
+    let preview = file.preview(&to);
+    assert!(preview.missing_refs.is_empty());
+    file.apply(&to, &preview);
+    {
+        let g = to.lock();
+        assert!(g.settings.favorite_nodes == names);
+        check_route(&g.settings.routing, &[&names[0], &names[1]]);
+    }
+    file.export(&to, false);
+    assert!(file.payload().favorites == data.favorites);
+
+    // Reusing the endpoint in a replacement body must not make its new
+    // first row inherit the receiver's previous redacted slot.
+    data.sources[0].body = Some(generated_link(&new_sync_id().unwrap(), "Replacement"));
+    data.favorites.clear();
+    data.routing = SyncRouting::default();
+    write_with_pass(&file.path, &data, &file.pass);
+    let preview = file.preview(&to);
+    let remote = to.preview_sync_file_with_options(&file.path, &file.pass, all_remote(&preview)).unwrap();
+    assert_eq!(remote.missing_refs.iter().filter(|c| c.kind == SyncKind::Favorite).count(), 2);
+}
+
+#[test]
+fn receiver_masking_keeps_copy_and_base_when_remote_credential_loses() {
+    let dir = tmp("sync-rejected-mask");
+    let (sender, _, _) = mk(&dir.join("from"));
+    let (to, _, _) = mk(&dir.join("to"));
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let base = format!("Base-{}", marker.as_str());
+    sender.add_manual_node(Some(generated_link(&marker, "Shared")), None).unwrap();
+    to.add_manual_node(Some(generated_link(&new_sync_id().unwrap(), "Shared")), None).unwrap();
+    add_url(&to, "feed", &format!("https://example.invalid/{}", new_sync_id().unwrap()));
+    let copy = {
+        let mut node: Node = serde_json::from_value(optimized_node()).unwrap();
+        node.name.clone_from(&base);
+        node.source = "feed".into();
+        let mut g = to.lock();
+        g.parsed.insert("feed".into(), vec![node]);
+        g.settings.cf_ips = vec![CfIp { ip: "192.0.2.1".into(), ms: 4.0, mbps: None }];
+        let copy = Ctl::expanded_nodes(&g).pop().unwrap().name;
+        assert!(copy != base && copy.contains(&base));
+        g.settings.selected = Some(copy.clone());
+        g.settings.favorite_nodes = vec![base.clone()];
+        g.settings.routing = ordinary_routing(&[&copy, &base]);
+        copy
+    };
+    to.save_profile("Saved", None).unwrap();
+    file.export(&sender, true);
+    let preview = file.preview(&to);
+    assert!(preview.conflicts.iter().any(|c| c.kind == SyncKind::ManualNode));
+    assert!(!serde_json::to_string(&preview).unwrap().contains(marker.as_str()));
+    assert!(preview.missing_refs.is_empty());
+    file.apply(&to, &preview);
+    let g = to.lock();
+    assert!(g.settings.favorite_nodes == [base.clone()]);
+    assert!(g.settings.selected.as_ref() == Some(&copy));
+    assert!(g.settings.profiles[0].selected.as_ref() == Some(&copy));
+    check_route(&g.settings.routing, &[&copy, &base]);
+    check_route(&g.settings.profiles[0].routing, &[&copy, &base]);
+    assert!(g.settings.pending_sync_refs.is_empty());
+}
+
+#[test]
+fn receiver_masking_preserves_private_name_on_remote_profile_edit() {
+    let dir = tmp("sync-private-profile");
+    let receiver = dir.join("to");
+    let (to, _, _) = mk(&receiver);
+    let file = Transfer::new(&dir);
+    let marker = short_marker();
+    let name = format!("Profile-{}", marker.as_str());
+    to.add_manual_node(Some(generated_link(&marker, "Local")), None).unwrap();
+    to.save_profile(&name, None).unwrap();
+    file.export(&to, true);
+    let mut data = file.payload();
+    assert!(!data.profiles[0].name.contains(marker.as_str()));
+    let desired = !data.profiles[0].cn_direct;
+    data.profiles[0].cn_direct = desired;
+    write_with_pass(&file.path, &data, &file.pass);
+    let preview = file.preview(&to);
+    assert!(preview.conflicts.iter().any(|c| c.kind == SyncKind::Profile));
+    let approved = to.preview_sync_file_with_options(&file.path, &file.pass, all_remote(&preview)).unwrap();
+    file.apply(&to, &approved);
+    drop(to);
+    let (to, _, _) = mk(&receiver);
+    let g = to.lock();
+    assert_eq!(g.settings.profiles[0].routing.cn_direct, desired);
+    assert!(g.settings.profiles[0].name == name);
+}
+
+#[test]
 fn newly_masked_subscription_favorites_merge_with_the_previous_transfer() {
     let dir = tmp("sync-subscription-repeat");
     let (sender, _, _) = mk(&dir.join("sender"));

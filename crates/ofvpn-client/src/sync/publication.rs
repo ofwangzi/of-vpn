@@ -62,15 +62,29 @@ fn is_manual_label(id: &str, name: &str) -> bool {
 }
 
 impl NodeRef {
-    fn is_subscription_label(&self) -> bool {
-        self.manual_sync_id.is_none()
-            && !self.source_sync_id.is_empty()
-            && self
-                .name
-                .strip_prefix("Redacted [node ")
-                .and_then(|s| s.strip_suffix(']'))
-                .is_some_and(|n| n.parse::<usize>().is_ok())
+    fn subscription_endpoint(&self) -> Option<(&str, &str, &str, u16)> {
+        (self.manual_sync_id.is_none() && !self.source_sync_id.is_empty()).then_some((
+            &self.source_sync_id,
+            &self.protocol,
+            &self.host,
+            self.port,
+        ))
     }
+
+    fn slot(&self, prefix: &str) -> Option<usize> {
+        self.name.strip_prefix(prefix)?.strip_suffix(']')?.parse().ok()
+    }
+
+    fn is_subscription_label(&self) -> bool {
+        self.subscription_endpoint().is_some()
+            && (self.slot("Redacted [node ").is_some() || self.slot("Redacted [pending ").is_some())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ReferenceNames {
+    Raw,
+    Published,
 }
 
 impl SyncManualNode {
@@ -94,7 +108,7 @@ impl<'a> Redactions<'a> {
         }
     }
 
-    pub(super) fn include_nodes(&mut self, kinds: impl Iterator<Item = &'a NodeKind>) {
+    pub(super) fn include_nodes<'n: 'a>(&mut self, kinds: impl Iterator<Item = &'n NodeKind>) {
         for kind in kinds {
             credentials(kind, self);
         }
@@ -127,15 +141,26 @@ impl<'a> Redactions<'a> {
     // and unrelated insertions leave the ranks intact. Publish only the
     // rank, reserving the same spelling for literal collisions.
     pub(super) fn subscription_labels<'n>(&self, nodes: impl Iterator<Item = &'n NodeRef>) -> Vec<Option<String>> {
+        self.binding_labels(nodes, &[])
+    }
+
+    // A losing credential can still have masked a retained local reference.
+    // Carry the merge's decision by endpoint and rank, without keeping that credential.
+    pub(super) fn binding_labels<'n>(
+        &self,
+        nodes: impl Iterator<Item = &'n NodeRef>,
+        published: &[NodeRef],
+    ) -> Vec<Option<String>> {
+        let masked: HashSet<_> =
+            published.iter().filter_map(|n| Some((n.subscription_endpoint()?, n.slot("Redacted [node ")?))).collect();
         let mut counts = HashMap::new();
         nodes
             .map(|n| {
-                if n.manual_sync_id.is_some() || n.source_sync_id.is_empty() {
-                    return None;
-                }
-                let ordinal = counts.entry((&n.source_sync_id, &n.protocol, &n.host, n.port)).or_insert(0usize);
+                let endpoint = n.subscription_endpoint()?;
+                let ordinal = counts.entry(endpoint).or_insert(0usize);
                 *ordinal += 1;
-                (self.sensitive(&n.name) || n.is_subscription_label()).then(|| format!("Redacted [node {ordinal}]"))
+                (self.sensitive(&n.name) || n.is_subscription_label() || masked.contains(&(endpoint, *ordinal)))
+                    .then(|| format!("Redacted [node {ordinal}]"))
             })
             .collect()
     }
@@ -202,23 +227,24 @@ impl<'a> Redactions<'a> {
 impl SyncPayload {
     // Inspect display strings separately from their backing fields. In
     // particular the UI permits a paste of the URL as the subscription name.
-    pub(super) fn sanitize(&mut self, extra: Redactions<'_>) {
-        self.sanitize_with_preview(extra, None);
-    }
-
-    pub(super) fn sanitize_with_preview(&mut self, extra: Redactions<'_>, preview: Option<&mut SyncMergePreview>) {
+    pub(super) fn sanitize(
+        &mut self,
+        extra: Redactions<'_>,
+        names: ReferenceNames,
+        preview: Option<&mut SyncMergePreview>,
+    ) {
         let mut secrets = Redactions(extra.0);
         let mut labels = Vec::new();
         for source in &mut self.sources {
             labels.push(&mut source.name);
             secrets.include_source(source.url.as_deref(), source.body.as_deref());
         }
-        let mut names = Vec::new();
+        let mut manual_names = Vec::new();
         for manual in &mut self.manual_nodes {
-            names.push((manual.sync_id.as_str(), &mut manual.name));
+            manual_names.push((manual.sync_id.as_str(), &mut manual.name));
             secrets.include_nodes(manual.credentials.iter());
         }
-        let replacements = secrets.manual_labels(names);
+        let replacements = secrets.manual_labels(manual_names);
         let slots = secrets.subscription_labels(self.local_nodes.iter());
         let subscriptions: HashMap<_, _> =
             self.local_nodes.iter().zip(&slots).filter_map(|(n, label)| Some((n, label.as_ref()?))).collect();
@@ -230,33 +256,63 @@ impl SyncPayload {
                 secrets.label(&mut n.name);
             }
         };
-        let node = |n: &mut NodeRef| redact(n, subscriptions.get(n).copied());
+        let mut refs = Vec::new();
         let mut tables = vec![&mut self.routing];
         for profile in &mut self.profiles {
             tables.push(&mut profile.routing);
             labels.push(&mut profile.name);
-            if let Some(n) = &mut profile.selected {
-                node(n);
-            }
+            refs.extend(&mut profile.selected);
         }
         for table in tables {
             for g in &mut table.groups {
                 labels.push(&mut g.name);
-                for n in g.members.iter_mut().chain(&mut g.manual_member) {
-                    node(n);
-                }
+                refs.extend(g.members.iter_mut().chain(&mut g.manual_member));
             }
             for r in &mut table.rules {
                 labels.push(&mut r.note);
             }
         }
-        for n in &mut self.favorites {
-            node(n);
-        }
-        self.pending_templates.node_refs_mut().for_each(node);
+        refs.extend(&mut self.favorites);
+        refs.extend(self.pending_templates.node_refs_mut());
         if let Some(preview) = preview {
             secrets.preview(preview, &replacements);
-            preview.pending_templates.node_refs_mut().for_each(node);
+            refs.extend(preview.pending_templates.node_refs_mut());
+        }
+        // A wire slot is already canonical. Looking it up as a raw provider
+        // name can redirect it to a literal that happens to spell that slot.
+        let mut pending = Vec::new();
+        let mut reserved = HashSet::new();
+        for n in refs {
+            if names == ReferenceNames::Published && n.is_subscription_label() {
+                if let Some(i) = n.slot("Redacted [pending ") {
+                    reserved.insert(i);
+                }
+                continue;
+            }
+            let slot = subscriptions.get(n).copied();
+            if slot.is_none() && n.subscription_endpoint().is_some() {
+                if secrets.sensitive(&n.name) {
+                    pending.push(n);
+                }
+            } else {
+                redact(n, slot);
+            }
+        }
+        // Without the full source, a rank among just the visible references
+        // cannot safely select a node. Give equal references the same pending
+        // label across favorites, profiles, groups and templates.
+        pending.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        let mut i = 0;
+        for group in pending.chunk_by_mut(|a, b| a.name == b.name) {
+            i += 1;
+            while reserved.contains(&i) {
+                i += 1;
+            }
+            let label = format!("Redacted [pending {i}]");
+            for n in group {
+                n.name.zeroize();
+                n.name.push_str(&label);
+            }
         }
         for (n, slot) in self.local_nodes.iter_mut().zip(&slots) {
             redact(n, slot.as_ref());
@@ -291,7 +347,7 @@ impl Serialize for SyncPayload {
             }
             let mut labels = Redactions::default();
             labels.include_nodes(inline.values().flatten().map(|n| &n.kind));
-            safe.sanitize(labels);
+            safe.sanitize(labels, ReferenceNames::Published, None);
             &safe
         } else {
             self

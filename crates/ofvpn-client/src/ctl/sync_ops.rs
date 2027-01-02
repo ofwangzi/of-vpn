@@ -416,8 +416,15 @@ impl Ctl {
         if prior.as_ref().is_some_and(|p| fingerprint != p.fingerprint) {
             return Err(STALE);
         }
-        let plan =
-            merge::merge_records(&local.payload, remote, None, local.settings.allow_http_subscriptions, options)?;
+        let plan = merge::merge_records(
+            &local.payload,
+            remote,
+            None,
+            local.settings.allow_http_subscriptions,
+            options,
+            || project::node_index(&local.settings, &local.parsed, &local.manual).into_iter().map(|(_, n)| n).collect(),
+            local.parsed.values().flatten().map(|n| &n.kind),
+        )?;
         let next = materialize(
             &local.settings,
             &local.parsed,
