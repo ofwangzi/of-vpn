@@ -3036,18 +3036,24 @@ impl Ctl {
         Self::normalize_selection(&mut g.settings, |id| g.parsed.get(id));
     }
 
-    // Backups predating source tracking only carry a tag. Do not infer a URL owner for a
-    // tag already accounted for by an inline source, even if it is disabled or skipped.
     fn infer_pending_selection(settings: &mut Settings, parsed: &BTreeMap<String, Vec<Node>>) {
-        if settings.selected.is_none() || !settings.pending_selection_sources.is_empty() {
+        let Some(tag) = &settings.selected else { return };
+        if !settings.pending_selection_sources.is_empty() {
             return;
         }
-        let pending: Vec<_> = settings
-            .sources
-            .iter()
-            .filter(|s| Self::is_refreshable_url(s) && !parsed.contains_key(&s.id))
+        let uncached = settings.sources.iter().filter(|s| s.origin == "url" && !parsed.contains_key(&s.id));
+
+        // A legacy backup can identify a renamed line by its saved alias. Include disabled
+        // owners so normalization clears their stale choice instead of giving it to another URL.
+        let mut pending: Vec<_> = uncached
+            .clone()
+            .filter(|s| s.tag_aliases.values().any(|alias| alias == tag))
             .map(|s| s.id.clone())
             .collect();
+        if pending.is_empty() {
+            pending.extend(uncached.filter(|s| Self::is_refreshable_url(s)).map(|s| s.id.clone()));
+        }
+        // A cached line already accounts for the tag, even if it is disabled or skipped.
         if !pending.is_empty() && Self::selection_source(settings, |id| parsed.get(id)).is_none() {
             settings.pending_selection_sources = pending;
         }

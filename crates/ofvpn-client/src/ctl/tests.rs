@@ -8092,6 +8092,59 @@ fn backup_restore_legacy_mixed_sources_only_defer_unresolved_tags() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn legacy_alias_backup() -> String {
+    // Older backups omit pendingSelectionSources but still record collision aliases.
+    json!({
+        "format": "ofvpn-backup", "version": 1, "app": "0.6.0",
+        "settings": {"selected": "Line (2)", "sources": [
+            {"id": "a", "origin": "url"},
+            {"id": "b", "origin": "url", "tagAliases": {"Line": "Line (2)"}}
+        ]},
+        "secrets": {"urls": {"a": "https://a.example.org/sub", "b": "https://b.example.org/sub"}}
+    })
+    .to_string()
+}
+
+#[test]
+fn backup_restore_legacy_alias_waits_for_its_owner() {
+    let dir = tmp("pending-legacy-alias");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.import_backup(&legacy_alias_backup(), None).unwrap();
+    assert_pending_sources(&ctl, &["b"]);
+
+    // A new literal tag in the first subscription must not claim the saved alias.
+    serve_selection(&mut ctl, selection_link("Line (2)", false));
+    ctl.refresh(Some("a".into())).unwrap();
+    assert_pending_sources(&ctl, &["b"]);
+    assert!(ctl.state().nodes.iter().all(|n| n.id != "Line (2)"));
+
+    let (mut reopened, _, _) = mk(&dir);
+    assert_pending_sources(&reopened, &["b"]);
+    serve_selection(&mut reopened, selection_link("Line", false));
+    reopened.refresh(Some("b".into())).unwrap();
+    assert_pending_sources(&reopened, &[]);
+    assert_persisted_selection(&reopened, Some("Line (2)"));
+    assert!(reopened.state().nodes.iter().any(|n| n.id == "Line (2)" && n.source_id == "b"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_legacy_alias_does_not_override_a_new_choice_on_restart() {
+    let dir = tmp("pending-alias-replaced");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.import_backup(&legacy_alias_backup(), None).unwrap();
+    ctl.select_node(None).unwrap();
+    serve_selection(&mut ctl, selection_link("Line (2)", false));
+    ctl.refresh(Some("a".into())).unwrap();
+    ctl.select_node(Some("Line (2)".into())).unwrap();
+
+    let (reopened, _, _) = mk(&dir);
+    assert_pending_sources(&reopened, &[]);
+    assert_persisted_selection(&reopened, Some("Line (2)"));
+    assert!(reopened.state().nodes.iter().any(|n| n.id == "Line (2)" && n.source_id == "a"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn backup_restore_legacy_pending_choice_does_not_block_connect_or_override_a_new_choice() {
     let dir = tmp("pending-legacy-connect");
