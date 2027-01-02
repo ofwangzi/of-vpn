@@ -326,6 +326,7 @@ jobs:
           set -euo pipefail
           bash scripts/fetch-assets.sh linux
           bash scripts/fetch-assets.sh rules
+          cargo fetch --locked
           node scripts/check-configs.mjs
 
       - name: Install UI dependencies
