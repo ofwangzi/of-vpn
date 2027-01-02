@@ -1,6 +1,7 @@
 // Run with node --test scripts/regression.test.mjs. All generated files live in isolated fixtures.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync, verify } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -59,6 +60,107 @@ test('signing validates HTTPS URLs and rejects unsafe or incorrectly typed manif
     assert.throws(() => validateManifest({ version: '1.2.3', size }), /size/);
   }
   assert.throws(() => validateManifest({ version: '1.2.3', size: 1, sha256: 'demo', signature: 'demo-sig' }), /SHA-256/);
+});
+
+test('signing retains the x64 v1 manifest and independently binds every ARM64 field to v2', t => {
+  const root = fixture(t);
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const seed = privateKey.export({ type: 'pkcs8', format: 'der' }).subarray(-32).toString('hex');
+  const pub = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex');
+  const cli = (args, status = 0) => run(root, process.execPath, [join(scripts, 'sign-update.mjs'), ...args], status,
+    { OFVPN_UPDATE_SIGNING_KEY: seed });
+  const x64File = put(root, 'demo x64.exe', 'x64');
+  const armFile = put(root, 'demo arm64.exe', 'arm64');
+  const url = 'https://example.invalid/x64';
+  const armUrl = 'https://example.invalid/arm64';
+  const out = join(root, 'latest.json');
+  const sign = ['sign', '--version', '1.2.3', '--installer', x64File, '--url', url];
+  const arm = ['--arm64-installer', armFile, '--arm64-url', armUrl];
+  const check = ['verify', '--manifest', out, '--pubkey', pub];
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  cli(sign);
+  cli(check);
+  const legacy = JSON.parse(read(out));
+  assert.deepEqual(Object.keys(legacy), ['version', 'pubDate', 'notes', 'url', 'mirrors', 'sha256', 'size', 'signature']);
+  const v1 = `ofvpn-update-v1\nversion=1.2.3\nsha256=${hash('x64')}\nsize=3\n`;
+  assert.ok(verify(null, Buffer.from(v1), publicKey, Buffer.from(legacy.signature, 'hex')));
+
+  cli([...sign, ...arm]);
+  cli(check);
+  const multi = JSON.parse(read(out));
+  const { platforms, ...top } = multi;
+  assert.deepEqual(top, { ...legacy, pubDate: multi.pubDate });
+  const entry = platforms['windows-aarch64'];
+  const v2 = `ofvpn-update-v2\nversion=1.2.3\nplatform=windows-aarch64\nsha256=${hash('arm64')}\nsize=5\nurl=${armUrl}\n`;
+  assert.ok(verify(null, Buffer.from(v2), publicKey, Buffer.from(entry.signature, 'hex')));
+  const reject = manifest => {
+    writeFileSync(out, JSON.stringify(manifest));
+    cli(check, 1);
+  };
+  for (const change of [
+    { sha256: legacy.sha256 }, { size: entry.size + 1 }, { signature: legacy.signature },
+    { url }, { mirrors: [url] }, { url: 'http://example.invalid' }, { mirrors: ['http://example.invalid'] },
+    { size: 128 * 1024 * 1024 + 1 }, { mirrors: url },
+  ]) {
+    reject({ ...multi, platforms: { 'windows-aarch64': { ...entry, ...change } } });
+  }
+  reject({ ...multi, platforms: { 'windows-aarch64': legacy } });
+  reject({ ...multi, ...entry });
+  reject({ ...multi, platforms: { ...platforms, 'windows-other': entry } });
+  for (const malformed of [null, [], {}, { 'windows-aarch64': null }]) reject({ ...multi, platforms: malformed });
+
+  const previous = read(out);
+  for (const extra of [
+    arm.slice(0, 2), arm.slice(2), [...arm, ...arm], ['--arm64-installer', armFile, '--arm64-url', 'http://example.invalid'],
+    ['--arm64-installer', root, '--arm64-url', armUrl], [...arm, '--out', armFile],
+  ]) cli([...sign, ...extra], 1);
+  assert.equal(read(armFile), 'arm64');
+  assert.equal(read(out), previous);
+});
+
+posix('Windows fetch selects the requested pins and never replaces a verified core on failure', t => {
+  const root = fixture(t);
+  const script = put(root, 'scripts/fetch-assets.sh',
+    read(join(scripts, 'fetch-assets.sh')).replace('done < scripts/assets.lock', 'done < fixture.txt'));
+  const env = { PATH: `${root}:${process.env.PATH}` };
+  put(root, 'curl', [
+    '#!/bin/bash', 'set -eu', 'while [[ $1 != -o ]]; do shift; done',
+    'cp -- "${4##*/}" "$2"', 'touch downloaded',
+  ].join('\n'));
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const archive = (name, copies = 1) => {
+    run(root, 'python3', ['-c', [
+      'import sys, zipfile', 'name = sys.argv[1]',
+      'with zipfile.ZipFile(name, "w") as z:',
+      '    for i in range(int(sys.argv[2])): z.writestr(f"{i}/sing-box.exe", name)',
+    ].join('\n'), name, String(copies)], 0);
+    return `https://example.invalid/${name} ${hash(readFileSync(join(root, name)))}`;
+  };
+  const x64 = [`sing-box-windows-amd64 ${archive('x64')}`, `sing-box.exe - ${hash('x64')}`];
+  const armZip = `sing-box-windows-arm64 ${archive('arm64')}`;
+  const pin = name => `sing-box-windows-arm64-exe - ${hash(name)}`;
+  const armPin = pin('arm64');
+  const core = join(root, 'bin/sing-box.exe');
+  const invoke = (target, pins, status) => {
+    put(root, 'fixture.txt', [...x64, ...pins].join('\r\n'));
+    rmSync(join(root, 'downloaded'), { force: true });
+    run(root, 'bash', [script, target], status, env);
+    assert.deepEqual(readdirSync(join(root, 'bin')), ['sing-box.exe']);
+    return existsSync(join(root, 'downloaded'));
+  };
+  invoke('windows', [armPin, armZip], 0);
+  assert.equal(read(core), 'x64');
+  for (const pins of [[armZip], [armPin], [armPin, armPin, armZip], [armPin, armZip, armZip]]) {
+    assert.equal(invoke('windows-arm64', pins, 1), false);
+  }
+  const badZip = `sing-box-windows-arm64 https://example.invalid/arm64 ${hash('wrong')}`;
+  const duplicate = `sing-box-windows-arm64 ${archive('twice', 2)}`;
+  for (const pins of [[armPin, badZip], [pin('wrong'), armZip], [pin('twice'), duplicate]]) {
+    assert.equal(invoke('windows-arm64', pins, 1), true);
+    assert.equal(read(core), 'x64');
+  }
+  invoke('windows-arm64', [armPin, armZip], 0);
+  assert.equal(read(core), 'arm64');
 });
 
 test('changelog selects exact versions, stops at headings and does not split Unicode', t => {

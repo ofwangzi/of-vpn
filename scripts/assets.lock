@@ -5,6 +5,7 @@
 # prerelease=false), verified and matching the downloaded files.
 sing-box-linux-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-amd64.tar.gz 735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef
 sing-box-windows-amd64 https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-windows-amd64.zip d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77
+sing-box-windows-arm64 https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-windows-arm64.zip d222b986517aaf285e3ded7caa957dadf6f2a5b589ccad853b02fcf33025e2b4
 # sha256 of the extracted executables (verified by fetch-assets.sh and, at runtime, by
 # ofvpn-service before every launch — compiled in via crates/ofvpn-service/build.rs).
 sing-box.exe - 60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663
@@ -13,6 +14,7 @@ sing-box-linux-bin - ad30edb02d7341fdadc7ec9d84e4a31206a001c6a6f99347bac3c3d1a18
 # via CARGO_CFG_TARGET_OS/ARCH. The two legacy keys above stay for release.yml / check-configs.mjs /
 # fetch-assets.sh; keep hashes in sync. New targets (e.g. windows-arm64) only add a line here.
 sing-box-windows-amd64-exe - 60b7336156e510111d69ebe58a82d3cef4f96450ee1c4aa65927bd2c4bf4f663
+sing-box-windows-arm64-exe - a21271d5df17fc4337d0a3beb2fb5cf30386c9d0b5bdef76f88349813bd3d20b
 sing-box-linux-amd64-exe - ad30edb02d7341fdadc7ec9d84e4a31206a001c6a6f99347bac3c3d1a18de39a
 # Rule sets: SagerNet/sing-geosite and SagerNet/sing-geoip, branch rule-set, pinned commits.
 geosite-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/26c0cb522fec8baeb3cd48497ebec30866512ad2/geosite-cn.srs 54066c73eb8ecd1e02ff317d330832be641963a954daf4c936272cc8dde9f561
