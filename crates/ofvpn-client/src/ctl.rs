@@ -1281,15 +1281,28 @@ impl Ctl {
             .map(str::to_ascii_lowercase)
     }
 
-    /// Node server names (all sources, also disabled ones), lower case, without IP literals.
+    /// Use the same eligibility rules for foreign DoH, retry checks and the domestic fallback.
+    fn pinnable_hosts(g: &Inner) -> impl Iterator<Item = String> + '_ {
+        let core =
+            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        g.settings
+            .sources
+            .iter()
+            .filter(|s| s.enabled)
+            .filter_map(|s| g.parsed.get(&s.id))
+            .flatten()
+            .filter(move |n| Self::node_skip_reason(g, n, &core).is_none())
+            .flat_map(Self::node_hostnames)
+    }
+
     fn node_hosts(g: &Inner) -> Vec<String> {
-        let mut hs: Vec<String> = g.parsed.values().flatten().flat_map(Self::node_hostnames).collect();
+        let mut hs: Vec<String> = Self::pinnable_hosts(g).collect();
         hs.sort();
         hs.dedup();
         hs
     }
 
-    /// Re-resolves every node name through foreign DoH and stores the pins. Returns whether the
+    /// Re-resolves eligible node names through foreign DoH and stores the pins. Returns whether the
     /// usable pins changed (caller reapplies a running connection).
     fn repin(&self) -> bool {
         let _run = self.repin_ops.lock().unwrap_or_else(|p| p.into_inner());
@@ -1311,7 +1324,7 @@ impl Ctl {
                 nodepin::resolve_all(&hosts, &|h: &str| doh.resolve(h))
             }
         };
-        self.store_pins(&hosts, &fresh, nodepin::PinVia::Foreign);
+        self.store_pins(&fresh, nodepin::PinVia::Foreign);
         nodepin::usable(&self.lock().pins) != before
     }
 
@@ -1332,10 +1345,12 @@ impl Ctl {
         via_proxy.and_then(|p| nodepin::DohResolver::proxied(&format!("http://127.0.0.1:{p}")).ok()).unwrap_or_default()
     }
 
-    fn store_pins(&self, hosts: &[String], fresh: &BTreeMap<String, std::net::IpAddr>, via: nodepin::PinVia) {
+    fn store_pins(&self, fresh: &BTreeMap<String, std::net::IpAddr>, via: nodepin::PinVia) {
         let pins = {
             let mut g = self.lock();
-            g.pins = nodepin::merge(&g.pins, hosts, fresh, now_s(), via);
+            // Retain existing pins for disabled or skipped nodes without querying their names.
+            let hosts: Vec<_> = g.parsed.values().flatten().flat_map(Self::node_hostnames).collect();
+            g.pins = nodepin::merge(&g.pins, &hosts, fresh, now_s(), via);
             g.pins.clone()
         };
         let body = serde_json::to_string(&pins).unwrap_or_default();
@@ -1346,26 +1361,20 @@ impl Ctl {
 
     fn has_unpinned(&self) -> bool {
         let g = self.lock();
-        Self::all_nodes(&g).iter().flat_map(Self::node_hostnames).any(|h| !g.pins.contains_key(&h))
+        let mut hosts = Self::pinnable_hosts(&g);
+        hosts.any(|h| !g.pins.contains_key(&h))
     }
 
     /// The fallback must not resolve names from disabled sources or skipped nodes.
     fn unpinned_hosts(&self) -> Vec<String> {
         let g = self.lock();
-        let core =
-            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
-        let mut hs: Vec<String> = Self::all_nodes(&g)
-            .iter()
-            .filter(|n| Self::node_skip_reason(&g, n, &core).is_none())
-            .flat_map(Self::node_hostnames)
-            .filter(|h| !g.pins.contains_key(h))
-            .collect();
+        let mut hs: Vec<String> = Self::pinnable_hosts(&g).filter(|h| !g.pins.contains_key(h)).collect();
         hs.sort();
         hs.dedup();
         hs
     }
 
-    /// Before connecting: every node name needs a pin. Waits for an in-flight pin run (the
+    /// Before connecting: each eligible node hostname needs a pin. Waits for an in-flight pin run (the
     /// start-up background re-pin) instead of racing a second full DoH round, then resolves
     /// what is still missing through foreign DoH. If names remain unpinned, the disclosed
     /// domestic fallback applies per the user's policy — "ask" offers a one-time consent when
@@ -1481,11 +1490,7 @@ impl Ctl {
         if fresh.is_empty() {
             return;
         }
-        let hosts = {
-            let g = self.lock();
-            Self::node_hosts(&g)
-        };
-        self.store_pins(&hosts, &fresh, nodepin::PinVia::Domestic);
+        self.store_pins(&fresh, nodepin::PinVia::Domestic);
         self.toast(
             "节点地址经国内加密 DNS 解析",
             Some("境外加密 DNS 不可达，本次节点域名由阿里 DNS（223.5.5.5 / 223.6.6.6）解析，国内 DNS 服务商可见节点域名。连接建立后会自动经隧道重新解析替换。".into()),
@@ -1602,10 +1607,14 @@ impl Ctl {
     }
 
     fn node_skip_reason(g: &Inner, n: &Node, core: &CoreVersion) -> Option<String> {
+        Self::node_skip_reason_for(&g.settings, n, core)
+    }
+
+    fn node_skip_reason_for(settings: &Settings, n: &Node, core: &CoreVersion) -> Option<String> {
         if !singbox::valid_node_tag_syntax(&n.name) || singbox::is_reserved_node_tag(&n.name) {
             return Some("线路名称无效或与内置线路冲突，已略过".into());
         }
-        let m = g.settings.sources.iter().find(|m| (m.is_own() && n.is_own()) || m.id == n.source)?;
+        let m = settings.sources.iter().find(|m| (m.is_own() && n.is_own()) || m.id == n.source)?;
         if let Some(why) = n.insecure_reason() {
             if n.is_own() || !m.allow_insecure {
                 return Some(match why {
@@ -2671,15 +2680,11 @@ impl Ctl {
             }
             settings.update_node_refs(&changes).map_err(Self::manual_err)?;
         }
-        // A manual edit can keep its tag but make the selected node unusable.
-        // Persist the fallback with the edited body, before publishing either.
-        if !deleting && settings.selected.as_ref() == Some(&nodes[index].name) {
-            let core =
-                CoreVersion::parse(&settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
-            if Self::node_skip_reason(&g, &nodes[index], &core).is_some() {
-                settings.selected = None;
-            }
-        }
+        // An edit can invalidate a selected CF copy even when the base tag is unchanged.
+        Self::normalize_selection(&mut settings, |id| match id {
+            MANUAL_SOURCE => Some(&nodes),
+            _ => g.parsed.get(id),
+        });
         let change = SecretChange { key: key_body(MANUAL_SOURCE), big: true, before: list.body, after };
         if self.write_secret_change(&change, false).is_err()
             || settings.save(&self.paths.config_dir.join("settings.json")).is_err()
@@ -2975,24 +2980,41 @@ impl Ctl {
     }
 
     fn clear_missing_selection(g: &mut Inner) {
-        let Some(selected) = &g.settings.selected else { return };
-        let core =
-            CoreVersion::parse(&g.settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
-        let selectable = |n: &Node| &n.name == selected && Self::node_skip_reason(g, n, &core).is_none();
-        let mut enabled = g.settings.sources.iter().filter(|s| s.enabled).filter_map(|s| g.parsed.get(&s.id)).flatten();
-        if enabled.any(selectable) {
+        if g.settings.selected.is_none() {
             return;
         }
-        // A selected tag can also refer to a locally generated CF copy.
-        let available = Self::expanded_nodes(g);
-        // An empty list can mean a restored source hasn't loaded yet, or just that
-        // the last enabled source was removed. Only the former needs the saved tag.
-        if available.is_empty() && g.settings.sources.iter().any(|s| s.enabled && !g.parsed.contains_key(&s.id)) {
+        // A live source may still be waiting for its first refresh.
+        let mut enabled = g.settings.sources.iter().filter(|s| s.enabled);
+        if enabled.clone().any(|s| !g.parsed.contains_key(&s.id))
+            && enabled.all(|s| g.parsed.get(&s.id).is_none_or(Vec::is_empty))
+        {
             return;
         }
-        if !available.iter().any(selectable) {
-            g.settings.selected = None;
+        Self::normalize_selection(&mut g.settings, |id| g.parsed.get(id));
+    }
+
+    /// Validate the settings and node lists that will be committed together.
+    fn normalize_selection<'a>(settings: &mut Settings, nodes_for: impl Fn(&str) -> Option<&'a Vec<Node>>) {
+        let Some(selected) = &settings.selected else { return };
+        let core = CoreVersion::parse(&settings.core_version).unwrap_or(CoreVersion { major: 1, minor: 14, patch: 4 });
+        let selectable = |n: &Node| Self::node_skip_reason_for(settings, n, &core).is_none();
+        let enabled = settings.sources.iter().filter(|s| s.enabled).filter_map(|s| nodes_for(&s.id)).flatten();
+        // Literal tags take precedence. Only a generated name needs the full set of originals.
+        if let Some(node) = enabled.clone().find(|n| &n.name == selected) {
+            if selectable(node) {
+                return;
+            }
+        } else if !settings.cf_ips.is_empty() {
+            let mut nodes: Vec<_> = enabled.cloned().collect();
+            subscription::dedupe_names(&mut nodes);
+            let ips: Vec<_> = settings.cf_ips.iter().filter_map(|ip| ip.ip.parse().ok()).collect();
+            if cfip::iter_expanded(&nodes, &settings.cf_selection(), &ips)
+                .any(|(n, _)| &n.name == selected && selectable(&n))
+            {
+                return;
+            }
         }
+        settings.selected = None;
     }
 
     fn prepare_sources_changed(&self) {
@@ -3725,6 +3747,7 @@ impl Ctl {
             }
         }
         Self::assign_cached_tags(&mut s.sources, &mut parsed);
+        Self::normalize_selection(&mut s, |id| parsed.get(id));
 
         // Snapshot every value before touching either store. Missing entries are
         // explicit deletes, so a settings-only restore cannot reuse old data.

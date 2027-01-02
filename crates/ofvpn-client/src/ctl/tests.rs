@@ -5541,6 +5541,30 @@ fn manual_fixture(name: &str) -> Value {
 }
 
 #[test]
+fn manual_edit_persists_fallback_for_a_skipped_optimized_copy() {
+    let dir = tmp("manual-optimized-selection");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(&selection_test_links(), false, None).unwrap();
+    ctl.lock().settings.cf_ips.push(CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None });
+    ctl.select_node(Some("Line-优选1".into())).unwrap();
+
+    let link = format!("vless://{}@manual.example:443?security=tls&type=ws#Manual", U());
+    ctl.add_manual_node(Some(link), None).unwrap();
+    assert_persisted_selection(&ctl, Some("Line-优选1"));
+
+    ctl.select_node(Some("Manual-优选1".into())).unwrap();
+    let mut line = ctl.get_manual_node("Manual").unwrap();
+    line["port"] = json!(8443);
+    ctl.update_manual_node("Manual", line.clone()).unwrap();
+    assert_persisted_selection(&ctl, Some("Manual-优选1"));
+
+    line["kind"]["security"]["insecure"] = json!(true);
+    ctl.update_manual_node("Manual", line).unwrap();
+    assert_persisted_selection(&ctl, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn manual_edit_persists_fallback_when_the_selected_node_becomes_skipped() {
     let dir = tmp("manual-skipped-selection");
     let (ctl, _, _) = mk(&dir);
@@ -7837,6 +7861,58 @@ fn removing_last_enabled_source_does_not_select_a_future_namesake() {
 }
 
 #[test]
+fn backup_restore_persists_only_selectable_nodes() {
+    let dir = tmp("restore-selection");
+    let (ctl, _, _) = mk(&dir);
+    let mut secrets = backup::BackupSecrets::default();
+    secrets.bodies.insert("sub".into(), selection_test_links());
+    for (selected, enabled, allow_insecure, expected) in [
+        ("Line-优选1", true, false, Some("Line-优选1")),
+        ("Missing", true, false, None),
+        ("Line", false, false, None),
+        (TAG_AUTO, true, false, None),
+        ("..", true, false, None),
+        ("Skipped", true, true, Some("Skipped")),
+        ("Skipped", true, false, None),
+    ] {
+        let settings = Settings {
+            selected: Some(selected.into()),
+            sources: vec![SourceMeta {
+                id: "sub".into(),
+                origin: "inline".into(),
+                enabled,
+                allow_insecure,
+                ..Default::default()
+            }],
+            cf_ips: vec![CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None }],
+            ..Default::default()
+        };
+        let text = backup::Backup::new(settings, secrets.clone()).to_json();
+        ctl.import_backup(&text, None).unwrap();
+        assert_persisted_selection(&ctl, expected);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[track_caller]
+fn assert_persisted_selection(ctl: &Ctl, expected: Option<&str>) {
+    assert_eq!(ctl.lock().settings.selected.as_deref(), expected);
+    let bytes = std::fs::read(ctl.paths.config_dir.join("settings.json")).unwrap();
+    let saved: Settings = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved.selected.as_deref(), expected);
+}
+
+fn selection_test_links() -> String {
+    format!(
+        "vless://{id}@line.example:443?security=tls&type=ws#Line\n\
+         vless://{id}@reserved.example:443?security=tls#{TAG_AUTO}\n\
+         vless://{id}@invalid.example:443?security=tls#..\n\
+         vless://{id}@skipped.example:443#Skipped",
+        id = U()
+    )
+}
+
+#[test]
 fn disabled_backup_placeholder_does_not_preserve_an_unrelated_selection() {
     let dir = tmp("placeholder-selection");
     let (ctl, _, _) = mk(&dir);
@@ -7948,6 +8024,30 @@ fn an_optimized_ip_copy_can_connect_without_the_original_host_pin() {
     ctl.select_node(Some("Line-优选1".into())).unwrap();
     ctl.build_config("127.0.0.1:9090").unwrap();
     assert_eq!(ctl.ensure_pins(0), Ok(()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pre_connect_repin_only_resolves_usable_nodes() {
+    let dir = tmp("pre-connect-repin");
+    let (mut ctl, _, _) = mk(&dir);
+    let disabled = format!("vless://{}@disabled.example:443?security=tls#Disabled", U());
+    ctl.import(&disabled, false, None).unwrap();
+    let id = ctl.lock().settings.sources[0].id.clone();
+    ctl.set_source(&id, &json!({"enabled": false})).unwrap();
+    ctl.import(&selection_test_links(), false, None).unwrap();
+    assert_eq!(Ctl::all_nodes(&ctl.lock()).len(), 4);
+    ctl.lock().pins.retain(|host, _| host == "disabled.example");
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let seen = queries.clone();
+    ctl.set_pin_resolver(Arc::new(move |host| {
+        seen.lock().unwrap().push(host.to_owned());
+        (host == "line.example").then_some(IpAddr::from([192, 0, 2, 1]))
+    }));
+    ctl.ensure_pins(0).unwrap();
+    assert_eq!(*queries.lock().unwrap(), ["line.example"]);
+    assert!(!ctl.has_unpinned());
+    assert!(ctl.lock().pins.contains_key("disabled.example"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
