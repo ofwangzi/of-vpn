@@ -775,6 +775,7 @@ pub(super) fn resolve_unsafe_stop(ctl: &Ctl, epoch: u64, reason: &str, is_confli
             g.conn_stage.clear();
             g.pending_stop = None;
             g.applied = None;
+            g.proxy_recovery = super::ProxyRecovery::None;
             g.applied_corp_vpns = None;
         }
         g.since = None;

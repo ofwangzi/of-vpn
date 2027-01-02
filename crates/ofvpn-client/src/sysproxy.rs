@@ -199,12 +199,40 @@ impl SysProxy {
     pub(crate) fn supervised_proxy(&self) -> Result<Option<(u16, Option<Mode>)>, String> {
         let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(backup) = self.backup()? else { return Ok(None) };
+        // A temporarily unreadable WinINet state must defer adoption too.
+        // Disabled settings still retain the recorded listener for drift checks.
+        let current = self.backend.read()?;
         let port = match (backup.applied_port, backup.pending_port) {
             (Some(port), None) => Some(port),
             // Legacy or interrupted write: only the live fingerprint can resolve it.
-            _ => backup.verified_port(&self.backend.read()?),
+            _ => backup.verified_port(&current),
         };
         Ok(port.map(|port| (port, backup.mode_for(port))))
+    }
+
+    /// During adoption we cannot trust a requested port. During a restore
+    /// only the retained port is a candidate. PAC and changed fingerprints
+    /// remain conclusive even when ownership metadata is unavailable.
+    pub(crate) fn external_during_recovery(&self, retained: Option<u16>) -> Result<Option<SystemProxyInfo>, String> {
+        let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.backend.read()?;
+        if let Some(port) = retained {
+            if current.our_port() != Some(port) {
+                return Ok(current.external());
+            }
+            if self.backup()?.is_some_and(|b| b.matches_port(port)) {
+                return Ok(None);
+            }
+        } else if let Some(port) = current.our_port() {
+            // The backup may be readable again before service Status is.
+            // It can rule out a changed port even while adoption must wait.
+            if self.backup()?.is_some_and(|b| !b.matches_port(port)) {
+                return Ok(current.external());
+            }
+        } else if let Some(external) = current.external() {
+            return Ok(Some(external));
+        }
+        Err("system proxy ownership not yet verified".into())
     }
 
     pub fn external_proxy(&self, owned: Option<u16>) -> Result<Option<SystemProxyInfo>, String> {
@@ -339,13 +367,25 @@ impl SysProxy {
     pub fn restore(&self) -> Result<bool, String> {
         let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(saved) = self.backup()? else { return Ok(false) };
-        self.restore_saved(&saved)
+        self.restore_saved(&saved, None)
     }
 
-    fn restore_saved(&self, backup: &ProxyBackup) -> Result<bool, String> {
+    /// Retrying a mode switch must never restore a different session's listener.
+    /// A missing backup alone cannot prove that WinINet was restored.
+    pub(crate) fn restore_listener(&self, port: u16) -> Result<(), String> {
+        let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved) = self.backup()?.filter(|b| b.matches_port(port)) {
+            self.restore_saved(&saved, Some(port))?;
+        } else if self.backend.read()?.our_port() == Some(port) {
+            return Err("system proxy backup unavailable".into());
+        }
+        Ok(())
+    }
+
+    fn restore_saved(&self, backup: &ProxyBackup, retained: Option<u16>) -> Result<bool, String> {
         let displaced_path = self.displaced_backup_path();
         let current = self.backend.read()?;
-        if backup.verified_port(&current).is_some() {
+        if backup.verified_port(&current).is_some_and(|port| retained.is_none_or(|p| p == port)) {
             if self.backend.read()? != current {
                 return Err("system proxy changed while restoring".into());
             }
@@ -371,7 +411,7 @@ impl SysProxy {
     pub fn restore_any_leftover(&self) -> bool {
         let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
         match self.backup() {
-            Ok(Some(saved)) => return self.restore_saved(&saved).unwrap_or(false),
+            Ok(Some(saved)) => return self.restore_saved(&saved, None).unwrap_or(false),
             Err(_) => return false,
             Ok(None) => {}
         }
