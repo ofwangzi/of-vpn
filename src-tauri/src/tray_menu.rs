@@ -285,6 +285,7 @@ mod tests {
 
     #[test]
     fn settings_is_available_in_both_languages_even_during_connect() {
+        assert_eq!(EV_OPEN_SETTINGS, "tray-open-settings");
         for (lang, label) in [("zh-CN", "设置…"), ("en", "Settings…")] {
             let m = model(&state("connecting", "tun", false, false), lang);
             assert_eq!(m.settings.label, label);
