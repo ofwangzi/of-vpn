@@ -5,7 +5,7 @@ import MainWindow from './screens/MainWindow';
 import Tray from './screens/Tray';
 import Onboarding from './screens/Onboarding';
 import { DemoPanel } from './ui/DemoPanel';
-import { APP_MODE } from './ui/Win';
+import { APP_MODE } from './ui/appMode';
 import { ChromeHost } from './ui/fluent';
 import { ConfirmHost, Toasts } from './ui/shared';
 import { IS_MOCK } from './backend';

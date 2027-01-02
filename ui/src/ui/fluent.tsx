@@ -4,7 +4,7 @@ import { tr } from '../i18n';
 import { useApp } from '../store';
 import { LiquidSwitch } from './gl/LiquidSwitch';
 import { LiquidGlassSurface } from './gl/LiquidGlassSurface';
-import { isForcedColorsActive } from './gl/runtime';
+import { useLiquidGlassEnabled } from './gl/runtime';
 import { clampContextMenuPos } from './menuPos';
 
 const DEFAULT_CHROME: Chrome = {
@@ -107,20 +107,6 @@ export function ChromeHost() {
   );
 }
 
-function FluentSwitch({
-  checked, onChange, disabled, label, size = 'sm',
-}: {
-  checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string; size?: 'sm' | 'lg';
-}) {
-  return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} disabled={disabled}
-      data-on={checked || undefined} data-size={size === 'lg' ? 'lg' : undefined}
-      className="app-switch" onClick={() => onChange(!checked)}>
-      <span className="app-switch-thumb" />
-    </button>
-  );
-}
-
 export function Copyable({ text, label, children, className }: { text: string; label?: string; children: ReactNode; className?: string }) {
   return <span data-copy={text} data-copy-label={label} data-selectable className={className}>{children}</span>;
 }
@@ -132,18 +118,7 @@ export function StyleSwitch({
   checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string; size?: 'sm' | 'lg';
 }) {
   const { win11, reducedTransparency } = useApp();
-  const [forced, setForced] = useState(isForcedColorsActive);
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(forced-colors: active)');
-    const sync = () => setForced(mq.matches);
-    sync();
-    mq.addEventListener?.('change', sync);
-    return () => mq.removeEventListener?.('change', sync);
-  }, []);
-
-  if (!win11 && !reducedTransparency && !forced) {
-    return <LiquidSwitch checked={checked} onChange={onChange} disabled={disabled} label={label} size={size} />;
-  }
-  return <FluentSwitch checked={checked} onChange={onChange} disabled={disabled} label={label} size={size} />;
+  const glass = useLiquidGlassEnabled(!win11, reducedTransparency);
+  // Keep the same button focused when changing the switch itself changes the material.
+  return <LiquidSwitch glass={glass} checked={checked} onChange={onChange} disabled={disabled} label={label} size={size} />;
 }

@@ -4,9 +4,8 @@ import { useEffect, useState } from 'react';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
-import { proxyOnlyShort } from '../screens/trafficModel';
-import type { DetectedCorpVpn } from '../backend';
-import { trBackendText, trConnStage, type DictKey, type Locale } from '../i18n';
+import { formatCorpVpnSummary, proxyOnlyShort } from '../screens/trafficModel';
+import { trBackendText, trConnStage } from '../i18n';
 import { fmtElapsed, useApp } from '../store';
 import { useRef, type ReactElement, type ReactNode } from 'react';
 import { IWarn } from './icons';
@@ -145,26 +144,6 @@ export function ConfirmHost() {
   );
 }
 
-/** 格式化单个已检测分流企业 VPN 的状态摘要文案。 */
-export function formatCorpVpnSummary(
-  vpn: DetectedCorpVpn,
-  tr: (key: DictKey, vars?: Record<string, string | number>) => string,
-  locale: Locale,
-): string {
-  const suffixes = vpn.dnsSuffixes.filter(Boolean);
-  if (suffixes.length > 0) {
-    return tr('corpVpn.detected', {
-      name: vpn.name,
-      count: vpn.subnets.length,
-      suffixes: suffixes.join(locale === 'zh-CN' ? '、' : ', '),
-    });
-  }
-  return tr('corpVpn.detectedNoSuffix', {
-    name: vpn.name,
-    count: vpn.subnets.length,
-  });
-}
-
 /** 网络接管冲突告警横幅：当检测到其他代理或全隧道企业 VPN 抢占网络时显示。 */
 export function ConflictBanner({ compact = false }: { compact?: boolean }) {
   const { conflict, locale, tr } = useApp();
@@ -186,7 +165,7 @@ export function ConflictBanner({ compact = false }: { compact?: boolean }) {
 
 /** 自动检测到的分流企业 VPN 状态摘要条。 */
 export function CorpVpnStatusLine({ compact = false }: { compact?: boolean }) {
-  const { corpVpns, locale, tr } = useApp();
+  const { corpVpns, locale } = useApp();
   if (!corpVpns.length) return null;
   return (
     <div
@@ -200,7 +179,7 @@ export function CorpVpnStatusLine({ compact = false }: { compact?: boolean }) {
       />
       <div className="min-w-0 flex-1 space-y-0.5 break-words leading-snug" data-selectable>
         {corpVpns.map(vpn => (
-          <div key={`${vpn.name}:${vpn.interface}`}>{formatCorpVpnSummary(vpn, tr, locale)}</div>
+          <div key={`${vpn.name}:${vpn.interface}`}>{formatCorpVpnSummary(vpn, locale)}</div>
         ))}
       </div>
     </div>
@@ -264,19 +243,23 @@ export function PendingReloadBanner() {
 
 /** P0-2: connected in 仅系统代理 mode — say plainly what is not protected. */
 export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
-  const { appliedMode, setPage, locale, tr } = useApp();
+  const { appliedMode, openSettings, locale, tr } = useApp();
+  const [showScope, setShowScope] = useState(false);
   if (appliedMode !== 'proxy') return null;
   return (
     <div data-testid="proxy-only-banner" className={`flex shrink-0 items-start gap-2.5 rounded-[var(--r-card)] border border-[color-mix(in_srgb,var(--warn)_40%,transparent)] bg-[color-mix(in_srgb,var(--warn)_12%,transparent)] ${compact ? 'px-3 py-2 text-[length:var(--fs-caption)]' : 'px-4 py-3 text-[length:var(--fs-caption)]'}`}>
       <span className="mt-[1px] shrink-0 text-[var(--warn)]"><IWarn /></span>
       <div className="min-w-0 flex-1 leading-snug">
         <p>{tr('banner.proxyOnlyTitle')}</p>
-        <details className="mt-[8px] text-[length:var(--fs-caption)]">
-          <summary className="cursor-pointer text-[var(--muted)]">{tr('banner.proxyOnlySummary')}</summary>
-          <p className="mt-[4px]">{proxyOnlyShort(locale)}</p>
-        </details>
+        <button type="button" aria-haspopup="dialog" className="tbtn text-[var(--muted)] hover:underline"
+          onClick={() => setShowScope(true)}>{tr('banner.proxyOnlySummary')}</button>
+        {showScope && (
+          <Dialog title={tr('banner.proxyOnlySummary')} onClose={() => setShowScope(false)}>
+            <p className="row-hint">{proxyOnlyShort(locale)}</p>
+          </Dialog>
+        )}
       </div>
-      {!compact && <button type="button" onClick={() => setPage('network')} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('banner.goSettings')}</button>}
+      {!compact && <button type="button" onClick={() => openSettings('network')} className="btn shrink-0 h-7 text-[length:var(--fs-caption)]">{tr('banner.goSettings')}</button>}
     </div>
   );
 }

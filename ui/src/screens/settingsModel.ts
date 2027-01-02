@@ -1,0 +1,66 @@
+import type { DictKey } from '../i18n';
+
+export const SETTINGS_SECTIONS = {
+  general: 'settings.catGeneral',
+  appearance: 'settings.catAppearance',
+  network: 'settings.catNetwork',
+  cages: 'nav.cages',
+  data: 'settings.catData',
+  advanced: 'settings.catAdvanced',
+  about: 'settings.about',
+} as const satisfies Record<string, DictKey>;
+
+export type SettingsSection = keyof typeof SETTINGS_SECTIONS;
+
+const PANELS = {
+  hotkeys: 'general',
+  schedule: 'appearance',
+  aiGuard: 'network',
+  split: 'network',
+  isp: 'network',
+  dns: 'network',
+  bandwidth: 'network',
+  profiles: 'data',
+  backup: 'data',
+  logs: 'advanced',
+  reset: 'advanced',
+  privacy: 'about',
+  faq: 'about',
+} as const satisfies Record<string, SettingsSection>;
+
+export type SettingsPanel = keyof typeof PANELS;
+export type SettingsTarget = SettingsSection | SettingsPanel | 'diagnostics';
+export interface SettingsRoute {
+  section: SettingsSection;
+  panel?: SettingsPanel;
+}
+
+export function settingsRoute(target?: string | null): SettingsRoute {
+  if (target === 'diagnostics') return { section: 'advanced' };
+  if (target && Object.hasOwn(PANELS, target)) {
+    const panel = target as SettingsPanel;
+    return { section: PANELS[panel], panel };
+  }
+  return { section: target && Object.hasOwn(SETTINGS_SECTIONS, target) ? target as SettingsSection : 'general' };
+}
+
+/** 兼容旧页面地址和 setPage 调用。打开弹窗时不改变底页。 */
+export function settingsForPage(page: string, section?: string | null): SettingsRoute | null {
+  if (page === 'settings') return settingsRoute(section);
+  if (page === 'cages' || page === 'isp' || page === 'logs') return settingsRoute(page);
+  return null;
+}
+
+/** 只在首次打开窗口时消费旧链接，不改变后续普通设置入口。 */
+export function initialSettingsRoute(query: URLSearchParams): SettingsRoute | null {
+  const page = query.get('page');
+  const section = query.get('section');
+  if ((!page && section === 'cages') ||
+      (page === 'settings' && section === 'advanced' && query.get('expand') === 'cages')) {
+    return settingsRoute('cages');
+  }
+  if (page === 'settings' && section === 'network' && query.get('advcorp') === '1') {
+    return settingsRoute('split');
+  }
+  return settingsForPage(page ?? '', section);
+}

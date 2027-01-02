@@ -10,3 +10,7 @@ export const ILock = () => <svg viewBox="0 0 24 24" width="14" height="14" {...P
 export const IUp = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 19V5M6 11l6-6 6 6" /></svg>;
 export const IDown = () => <svg viewBox="0 0 24 24" width="13" height="13" {...P}><path d="M12 5v14M6 13l6 6 6-6" /></svg>;
 export const IExpand = () => <svg viewBox="0 0 24 24" width="15" height="15" {...P}><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7" /></svg>;
+export const IAppearance = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><circle cx="12" cy="12" r="9" /><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" /></svg>;
+export const IData = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><ellipse cx="12" cy="6" rx="8" ry="3" /><path d="M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0" /></svg>;
+export const ISliders = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><path d="M4 7h4m5 0h7M4 17h8m5 0h3" /><circle cx="10.5" cy="7" r="2.5" /><circle cx="14.5" cy="17" r="2.5" /></svg>;
+export const IInfo = () => <svg viewBox="0 0 24 24" width="17" height="17" {...P}><circle cx="12" cy="12" r="9" /><path d="M12 11v5m0-9v.5" /></svg>;

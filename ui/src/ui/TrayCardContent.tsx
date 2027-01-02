@@ -100,7 +100,7 @@ export function TrayCardContent({ variant, onExpand }: TrayCardContentProps) {
           <Wordmark height={19} mode={dark ? 'dark' : 'light'} state={os} />
           <ConnStatus size="sm" mark={false} />
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        <div className={`ml-auto flex shrink-0 items-center ${variant === 'mini' ? 'gap-[var(--sp-3)]' : 'gap-1.5'}`}>
           {variant === 'mini' && onExpand && (
             <button
               type="button"

@@ -5,6 +5,7 @@ import {
   filterLogsByLevel, getSessionLogLevelFilter, logLineLevel, normalizeLogLevelFilter,
   setSessionLogLevelFilter,
 } from '../src/screens/logsModel.ts';
+import { settingsForPage } from '../src/screens/settingsModel.ts';
 import { fixedExitLabel } from '../src/screens/fixedExitEntry.ts';
 import { normalizeSubRefreshInterval, SUB_REFRESH_OPTIONS } from '../src/screens/subRefreshModel.ts';
 
@@ -61,13 +62,14 @@ test('fixed exit entry summarizes the configured exit without exposing credentia
   assert.equal(fixedExitLabel({ exitKind: 'node', exitNode: '  ' }, 'x'), 'x');
 });
 
-test('rules page shows the fixed exit entry and opens the existing fixed exit screen', () => {
+test('rules page shows the fixed exit entry and opens the fixed exit dialog', () => {
   const src = fs.readFileSync(new URL('../src/screens/Rules.tsx', import.meta.url), 'utf8');
   assert.match(src, /<FixedExitEntry /);
   assert.match(src, /onOpen=\{\(\) => setPage\('isp'\)\}/);
   assert.match(src, /data-testid="rules-fixed-exit"/);
-  const main = fs.readFileSync(new URL('../src/screens/MainWindow.tsx', import.meta.url), 'utf8');
-  assert.match(main, /page === 'isp' && <Isp \/>/);
+  assert.deepEqual(settingsForPage('isp'), { section: 'network', panel: 'isp' });
+  const settings = fs.readFileSync(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');
+  assert.match(settings, /<Entry panel="isp"[\s\S]*?<Isp embedded \/>/);
 });
 
 test('subscription refresh interval presets normalize unknown values to 12h', () => {

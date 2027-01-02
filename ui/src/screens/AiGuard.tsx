@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react';
 import { IS_MOCK, type AiGuardConfig, type AiLineCandidate, type AiServiceId } from '../backend';
 import { useApp } from '../store';
-import { Dialog, LinkButton, Row, Section, Tag } from '../ui/kit';
+import { Check, DetailRow, Dialog, LinkButton, Row, Section, Tag } from '../ui/kit';
 import { StyleSwitch } from '../ui/fluent';
 import { IWarn } from '../ui/icons';
-import { Check } from './Nodes';
 import { trBackendText } from '../i18n';
 import {
   AI_SERVICES,
@@ -52,12 +51,9 @@ export function AiGuardLinePickerDialog({
   const { locale, tr } = useApp();
   const [selected, setSelected] = useState<string | null>(() => pickDefaultCandidateId(candidates, currentPinnedId));
 
-  useEffect(() => {
-    setSelected(cur => {
-      if (cur && candidates.some(c => c.id === cur)) return cur;
-      return pickDefaultCandidateId(candidates, currentPinnedId);
-    });
-  }, [candidates, currentPinnedId]);
+  if (selected === null ? candidates.length > 0 : !candidates.some(c => c.id === selected)) {
+    setSelected(pickDefaultCandidateId(candidates, currentPinnedId));
+  }
 
   const topCandidate = candidates[0] ?? null;
   const description = topCandidate?.insufficientData
@@ -312,7 +308,7 @@ export function AiGuardSettings() {
 
   return (
     <div data-testid="ai-guard-settings">
-      <Section title={tr('aiGuard.title')}>
+      <Section>
         <Row label={tr('aiGuard.enableLabel')} hint={tr('aiGuard.enableHint')}>
           <StyleSwitch
             checked={enabled}
@@ -346,8 +342,7 @@ export function AiGuardSettings() {
               }
               hint={tr('aiGuard.blockTelemetryHint')}
             />
-            <div className="border-t border-[var(--line)] pt-2">
-              <div className="row-label">{tr('aiGuard.protectedServices')}</div>
+            <DetailRow title={tr('aiGuard.protectedServices')} testid="ai-guard-services" width={560}>
               <div className="grid grid-cols-1 gap-x-5 sm:grid-cols-2">
                 {AI_SERVICES.map(svc => {
                   const on = svc.availableInV1 && !!aiGuardConfig.services?.[svc.id];
@@ -367,9 +362,8 @@ export function AiGuardSettings() {
                   );
                 })}
               </div>
-            </div>
-            <div className="border-t border-[var(--line)] pt-3">
-              <div className="row-label">{tr('aiGuard.localeTitle')}</div>
+            </DetailRow>
+            <DetailRow title={tr('aiGuard.localeTitle')} testid="ai-guard-locale" width={560}>
               {aiGuardLocale && (
                 <div className="row-hint flex flex-col gap-0.5">
                   <span>{formatLocaleCurrentSummary(aiGuardLocale, locale)}</span>
@@ -404,7 +398,7 @@ export function AiGuardSettings() {
                   {localeBusy === 'restore' ? tr('aiGuard.restoringLocaleBtn') : tr('aiGuard.restoreLocaleBtn')}
                 </button>
               </div>
-            </div>
+            </DetailRow>
             <p className="mt-3 text-[length:var(--fs-footnote)] leading-relaxed text-[var(--muted)]">
               {tr('aiGuard.footnote')}
             </p>
@@ -528,12 +522,10 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
   const [candidatesLoading, setCandidatesLoading] = useState(false);
   const [pickerBusy, setPickerBusy] = useState(false);
 
-  // Reset the Home line-picker modal state if the monitor transitions out of a picker-eligible fault state.
-  useEffect(() => {
-    if (!shouldKeepHomeLinePickerOpen(aiGuardStatus.state)) {
-      setPicking(false);
-    }
-  }, [aiGuardStatus.state]);
+  // Close before rendering a recovered state so a later fault cannot reopen the picker.
+  if (picking && !shouldKeepHomeLinePickerOpen(aiGuardStatus.state)) {
+    setPicking(false);
+  }
 
   if (aiGuardStatus.state === 'off') return null;
 
@@ -609,7 +601,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
       >
         <span aria-hidden="true" className="size-[6px] shrink-0 animate-pulse rounded-full bg-[var(--info)]" />
         <span className="min-w-0 flex-1 truncate font-medium">{tr('aiGuard.home.checking')}</span>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
     );
   }
@@ -691,7 +683,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
       >
         <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-[var(--muted)]" />
         <span className="min-w-0 flex-1 truncate font-medium">{tr('aiGuard.home.disconnectedBlocked')}</span>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
     );
   }
@@ -708,7 +700,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
         >
           <span aria-hidden="true" className="size-[6px] shrink-0 rounded-full bg-[var(--bad)]" />
           <span className="min-w-0 flex-1 truncate font-medium">{tr('aiGuard.home.conflictBlockedShort')}</span>
-          <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+          <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
         </div>
       );
     }
@@ -728,7 +720,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
           <div className="font-semibold">{tr('aiGuard.home.conflictTitle')}</div>
           <p className="mt-[4px] text-[length:var(--fs-caption)] text-[var(--text)]">{detail}</p>
         </div>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
     );
   }
@@ -756,10 +748,10 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
             </>
           )}
         </div>
-        <LinkButton onClick={() => openSettings('network')}>{tr('aiGuard.home.settings')}</LinkButton>
+        <LinkButton onClick={() => openSettings('aiGuard')}>{tr('aiGuard.home.settings')}</LinkButton>
       </div>
 
-      <Section title={tr('aiGuard.home.diagramTitle')} className="shrink-0">
+      <DetailRow title={tr('aiGuard.home.diagramTitle')} testid="ai-guard-diagram">
         <div className="flex items-center gap-3 py-1 text-[length:var(--fs-caption)]">
           <div className="min-w-0">
             <div className="font-medium">{tr('aiGuard.home.diagramLeftTitle')}</div>
@@ -775,7 +767,7 @@ export function AiGuardHome({ compact = false }: { compact?: boolean }) {
             <div className="text-[var(--muted)]">{tr('aiGuard.home.diagramRightSub')}</div>
           </div>
         </div>
-      </Section>
+      </DetailRow>
     </div>
   );
 }

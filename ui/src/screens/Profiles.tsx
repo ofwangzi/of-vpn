@@ -12,6 +12,7 @@ import { useApp } from '../store';
 import type { Profile } from '../backend';
 import type { DictKey } from '../i18n';
 import { Tip } from '../ui/shared';
+import { Dialog } from '../ui/kit';
 import { Panel } from '../ui/Win';
 
 /** One line of "what this profile actually switches". */
@@ -33,6 +34,7 @@ function describe(p: Profile, sourceCount: number, tr: (k: DictKey, v?: Record<s
 export function ProfilesPanel() {
   const { profiles, activeProfile, sources, conn, saveProfile, applyProfile, renameProfile, deleteProfile, askConfirm, toast, tr } = useApp();
   const [name, setName] = useState('');
+  const renameField = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [applying, setApplying] = useState<string | null>(null);
@@ -115,7 +117,7 @@ export function ProfilesPanel() {
   const current = profiles.find(p => p.id === activeProfile);
 
   return (
-    <Panel title={tr('profiles.title')} right={
+    <Panel right={
       profiles.length
         ? <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="profile-current">
             {current ? tr('profiles.currentNamed', { name: current.name }) : tr('profiles.currentModified')}
@@ -123,46 +125,42 @@ export function ProfilesPanel() {
         : undefined
     }>
       {profiles.length > 0 && (
-        <div className="mb-1">
+        <div className="scroll-thin mb-1 max-h-72 overflow-y-auto">
           {profiles.map(p => {
             const on = p.id === activeProfile;
             return (
-              <div key={p.id} className="flex items-center gap-3 border-t border-[var(--line)] py-2 first:border-t-0" data-testid="profile-row" data-name={p.name}>
-                <div className="min-w-0 flex-1">
+              <div key={p.id} className="flex flex-wrap items-center gap-3 border-t border-[var(--line)] py-2 first:border-t-0" data-testid="profile-row" data-name={p.name}>
+                <div className="min-w-0 flex-[1_1_180px]">
                   <div className="flex items-center gap-1.5">
-                    {editing === p.id ? (
-                      <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} aria-label={tr('profiles.nameAria')}
-                        onKeyDown={e => { if (e.key === 'Enter') void rename(p); if (e.key === 'Escape') setEditing(null); }}
-                        className="fld h-7 w-40 px-2 text-[length:var(--fs-caption)] text-[var(--text)] outline-none" />
-                    ) : (
-                      <span className="truncate text-[length:var(--fs-body)]" title={p.name}>{p.name}</span>
-                    )}
+                    <span className="truncate text-[length:var(--fs-body)]" title={p.name}>{p.name}</span>
                     {on && <span className="shrink-0 rounded-[var(--r-tag)] border border-[var(--line2)] px-1 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('common.current')}</span>}
                   </div>
                   <div className="mt-0.5 truncate text-[length:var(--fs-caption)] text-[var(--muted)]">{describe(p, sources.length, tr)}</div>
                 </div>
-                <div className="flex shrink-0 items-center gap-2.5">
-                  {editing === p.id ? (
-                    <>
-                      <button type="button" disabled={locked} onClick={() => void rename(p)} className="btn btn-sm disabled:opacity-50">{tr('common.save')}</button>
-                      <button type="button" disabled={locked} onClick={() => setEditing(null)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-40">{tr('common.cancel')}</button>
-                    </>
-                  ) : (
-                    <>
-                      {!on && (
-                        <Tip content={tr('profiles.applyTip')}>
-                          <button type="button" onClick={() => void apply(p)} disabled={locked}
-                            className="btn-accent btn-sm disabled:opacity-60">{applying === p.id ? tr('profiles.switchingBtn') : tr('profiles.switchBtn')}</button>
-                        </Tip>
-                      )}
-                      <Tip content={tr('profiles.updateTip')}>
-                        <button type="button" disabled={locked} onClick={() => void overwrite(p)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-40">{tr('common.update')}</button>
-                      </Tip>
-                      <button type="button" disabled={locked} onClick={() => { setEditing(p.id); setDraft(p.name); }} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-40">{tr('common.rename')}</button>
-                      <button type="button" disabled={locked} onClick={() => void remove(p)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--bad)] disabled:opacity-40">{tr('common.delete')}</button>
-                    </>
+                <div className="flex max-w-full flex-wrap items-center gap-2.5">
+                  {!on && (
+                    <Tip content={tr('profiles.applyTip')}>
+                      <button type="button" onClick={() => void apply(p)} disabled={locked}
+                        className="btn-accent btn-sm disabled:opacity-60">{applying === p.id ? tr('profiles.switchingBtn') : tr('profiles.switchBtn')}</button>
+                    </Tip>
                   )}
+                  <Tip content={tr('profiles.updateTip')}>
+                    <button type="button" disabled={locked} onClick={() => void overwrite(p)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-40">{tr('common.update')}</button>
+                  </Tip>
+                  <button type="button" disabled={locked} aria-haspopup="dialog" onClick={() => { setEditing(p.id); setDraft(p.name); }} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-40">{tr('common.rename')}</button>
+                  <button type="button" disabled={locked} onClick={() => void remove(p)} className="text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--bad)] disabled:opacity-40">{tr('common.delete')}</button>
                 </div>
+                {editing === p.id && (
+                  <Dialog title={tr('common.rename')} testid="profile-rename" initialFocus={renameField}
+                    onClose={() => { if (!locked) setEditing(null); }}>
+                    <form className="flex items-center gap-2" onSubmit={e => { e.preventDefault(); void rename(p); }}>
+                      <input ref={renameField} value={draft} onChange={e => setDraft(e.target.value)} aria-label={tr('profiles.nameAria')}
+                        maxLength={40} className="fld h-8 min-w-0 flex-1 px-2 text-[length:var(--fs-body)]" />
+                      <button type="submit" disabled={locked} className="btn btn-sm disabled:opacity-50">{tr('common.save')}</button>
+                      <button type="button" disabled={locked} onClick={() => setEditing(null)} className="btn btn-sm">{tr('common.cancel')}</button>
+                    </form>
+                  </Dialog>
+                )}
               </div>
             );
           })}

@@ -173,7 +173,8 @@ test('AiGuard Home diagram has no optional-preview badge and Settings/Home/TrayC
   assert.match(aiGuardSrc, /aiGuard\.restoreAndDisable/);
 
   const settingsSrc = fs.readFileSync(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');
-  assert.match(settingsSrc, /settingsSection === 'network'[\s\S]*?<AiGuardSettings \/>/);
+  assert.match(settingsSrc, /function Network\(\)[\s\S]*?<Entry panel="aiGuard"[\s\S]*?<AiGuardSettings \/>/);
+  assert.match(aiGuardSrc, /openSettings\('aiGuard'\)/);
 
   const homeSrc = fs.readFileSync(new URL('../src/screens/Home.tsx', import.meta.url), 'utf8');
   assert.match(homeSrc, /<AiGuardHome \/>/);
@@ -245,7 +246,7 @@ test('Finding 9: Home line picker resets when state leaves picker-eligible fault
   assert.equal(shouldKeepHomeLinePickerOpen('off'), false);
 
   const aiGuardSrc = fs.readFileSync(new URL('../src/screens/AiGuard.tsx', import.meta.url), 'utf8');
-  assert.match(aiGuardSrc, /if \(!shouldKeepHomeLinePickerOpen\(aiGuardStatus\.state\)\) \{\s*setPicking\(false\);/);
+  assert.match(aiGuardSrc, /if \(picking && !shouldKeepHomeLinePickerOpen\(aiGuardStatus\.state\)\) \{\s*setPicking\(false\);/);
 });
 
 test('Finding 10: Home deduplicates global conflict banner and translates backend AI Guard strings in en locale', () => {

@@ -6,9 +6,8 @@ import { trBackendText, trErrorCode, trPreviewFormat, trSkippedLabel } from '../
 import { formatSkippedBreakdown, trimImportInput } from '../ui/subsModel';
 import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
-import { SegmentedControl } from '../ui/kit';
+import { Check, Dialog, SegmentedControl } from '../ui/kit';
 import { WinFrame } from '../ui/Win';
-import { Check } from './Nodes';
 import { BackupPanel } from './Backup';
 import { firstConnectNote } from './trafficModel';
 
@@ -69,70 +68,53 @@ export default function Onboarding() {
   const isUrl = (allowHttpSubs ? /^https?:\/\/\S+$/i : /^https:\/\/\S+$/i).test(text);
   const [own, setOwn] = useState(false);
   const asOwn = own && isUrl;
-  const [pv, setPv] = useState<Preview | null>(null);
+  const inputKey = `${text}|${asOwn}`;
+  const [preview, setPreview] = useState<{ key: string; value: Preview } | null>(null);
+  const pv = preview?.key === inputKey ? preview.value : null;
   const [res, setRes] = useState<Preview | null>(null);
   const [failure, setFailure] = useState<{ reason: unknown } | null>(null);
   const err = failure ? userMsg(failure.reason, undefined, locale)
     : step === 1 && pv?.error ? trErrorCode(pv.errorCode, locale) || trBackendText(pv.error, locale) : null;
-  const [previewBusy, setPreviewBusy] = useState(false);
-  const [importBusy, setImportBusy] = useState(false);
-  const [nonce, setNonce] = useState(0);
+  const previewBusy = step === 1 && !!text && !pv && !failure;
+  const importBusy = step === 3 && !!text && !res && !failure;
   const [showBackup, setShowBackup] = useState(false);
-  const recognized = useRef('');
-  const previewSeqRef = useRef(0);
-  const inFlightImportKeyRef = useRef<string | null>(null);
+  const pendingImport = useRef<{ key: string; result: Promise<Preview> } | null>(null);
 
   useEffect(() => {
-    if (step !== 1) return;
-    const key = `${text}|${asOwn}`;
-    if (!text) { recognized.current = ''; setPv(null); setFailure(null); setPreviewBusy(false); return; }
-    if (recognized.current === key) {
-      // Returning to a cached preview must also restore its own error state.
-      setFailure(null);
-      setPreviewBusy(false);
-      return;
-    }
-    const seq = ++previewSeqRef.current;
-    let dead = false;
-    setPreviewBusy(true);
-    const h = setTimeout(() => {
-      previewImport(text, asOwn)
-        .then(
-          p => { if (!dead && previewSeqRef.current === seq) { recognized.current = key; setPv(p); setFailure(null); } },
-          e => { if (!dead && previewSeqRef.current === seq) setFailure({ reason: e }); },
-        )
-        .finally(() => { if (!dead && previewSeqRef.current === seq) setPreviewBusy(false); });
+    if (!previewBusy) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      previewImport(text, asOwn).then(
+        value => { if (active) setPreview({ key: inputKey, value }); },
+        reason => { if (active) setFailure({ reason }); },
+      );
     }, 350);
-    return () => { dead = true; clearTimeout(h); setPreviewBusy(false); };
-  }, [step, text, asOwn, previewImport]);
+    return () => { active = false; clearTimeout(timer); };
+  }, [previewBusy, inputKey, text, asOwn, previewImport]);
 
   useEffect(() => {
-    if (step !== 3 || res) return;
-    const importKey = `${text}|${asOwn}|${nonce}`;
-    if (!text || inFlightImportKeyRef.current === importKey) return;
-    inFlightImportKeyRef.current = importKey;
-    let dead = false;
-    setFailure(null);
-    setImportBusy(true);
-    importSource(text, asOwn)
-      .then(
-        r => { if (!dead) setRes(r); },
-        e => { if (!dead) setFailure({ reason: e }); },
-      )
-      .finally(() => {
-        if (inFlightImportKeyRef.current === importKey) inFlightImportKeyRef.current = null;
-        setImportBusy(false);
-      });
-    return () => { dead = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, nonce]);
+    if (!importBusy) return;
+    // Reattach to the same write if React replays the effect while it is pending.
+    if (pendingImport.current?.key !== inputKey) {
+      pendingImport.current = { key: inputKey, result: importSource(text, asOwn) };
+    }
+    const request = pendingImport.current;
+    let active = true;
+    request.result.then(
+      value => { if (active) setRes(value); },
+      reason => { if (active) setFailure({ reason }); },
+    ).finally(() => {
+      if (pendingImport.current === request) pendingImport.current = null;
+    });
+    return () => { active = false; };
+  }, [importBusy, inputKey, text, asOwn, importSource]);
 
   const masked = (() => { try { const u = new URL(text); return `${u.protocol}//${u.host}/••••••••`; } catch { return text ? tr('onboard.pastedContent') : ''; } })();
   const nextDisabled = (step === 1 && (!text || previewBusy || !!err || !pv || pv.ok === 0)) || (step === 3 && (importBusy || !res));
 
   return (
-    <WinFrame>
-      <div className="scroll-thin relative flex h-full flex-col overflow-x-hidden overflow-y-auto bg-[var(--bg)] px-4 py-[var(--sp-3)]">
+    <WinFrame dragLeft={0}>
+      <div className="scroll-thin relative mt-[var(--content-top)] flex h-[calc(100%-var(--content-top))] flex-col overflow-x-hidden overflow-y-auto bg-[var(--bg)] px-4 pb-[var(--sp-3)]">
         {/* Apple 风格底层柔和环境光：供引导页玻璃卡片与分段控件折射透色 */}
         {apple && !reducedTransparency && (
           <div aria-hidden="true" className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
@@ -155,7 +137,7 @@ export default function Onboarding() {
             />
           </div>
         </div>
-        <Stepper initialStep={step} resetKey={`${text}|${asOwn}`} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
+        <Stepper initialStep={step} resetKey={inputKey} onStepChange={next => { setFailure(null); setStep(next); }} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
           theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rModal} frame
           pillButtons={apple} backButtonProps={{ disabled: importBusy }}
           accentColor={t.accent} width={480} className="stepper-v7" backButtonText={tr('onboard.prev')} nextButtonText={tr('onboard.next')} completeButtonText={tr('onboard.finish')}
@@ -164,7 +146,7 @@ export default function Onboarding() {
             <div className="flex flex-col gap-[var(--sp-2)] pb-1">
               <h2 className="page-title">{tr('onboard.step1Title')}</h2>
               <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('onboard.step1Desc')}</div>
-              <textarea aria-label={tr('subs.inputAria')} value={input} onChange={e => { setInput(e.target.value); setRes(null); }} spellCheck={false} rows={2} placeholder={tr('subs.inputPlaceholder')}
+              <textarea aria-label={tr('subs.inputAria')} value={input} onChange={e => { setInput(e.target.value); setRes(null); if (!trimImportInput(e.target.value)) setPreview(null); }} spellCheck={false} rows={2} placeholder={tr('subs.inputPlaceholder')}
                 className="fld mono scroll-thin min-h-9 resize-none bg-[var(--surface)] px-[var(--sp-3)] py-[var(--sp-2)] text-[length:var(--fs-body)] text-[var(--text)] outline-none" />
               {isUrl && <Check label={tr('onboard.ownCheck')} checked={own} onChange={v => { setOwn(v); setRes(null); }} />}
               {previewBusy ? <div className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.detecting')}</div>
@@ -211,7 +193,7 @@ export default function Onboarding() {
                 </div>}
                 {err && <div role="alert" className="mt-1 text-[length:var(--fs-caption)] text-[var(--bad)]">{err}</div>}
                 {err && !importBusy && !res && <button type="button" className="btn btn-sm mt-2 self-start"
-                  onClick={() => { setFailure(null); setRes(null); setNonce(n => n + 1); }}>{tr('onboard.retryImport')}</button>}
+                  onClick={() => setFailure(null)}>{tr('onboard.retryImport')}</button>}
               </div>
 
               {/* 零阻塞实时外观选择：默认 Apple 风格，点击即刻看到整个窗口切换 */}
@@ -231,9 +213,15 @@ export default function Onboarding() {
           </Step>
         </Stepper>
         <div className="flex w-[480px] max-w-full flex-col items-center gap-[var(--sp-1)]">
-          {showBackup
-            ? <BackupPanel importOnly onDone={() => { setPage('home'); setView('main'); }} />
-            : <button type="button" disabled={importBusy} onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">{tr('onboard.hasBackup')}</button>}
+          <button type="button" data-testid="onboard-restore" aria-haspopup="dialog" disabled={importBusy}
+            onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
+            {tr('onboard.hasBackup')}
+          </button>
+          {showBackup && (
+            <Dialog title={tr('backup.restoreTitle')} testid="onboard-restore-dialog" onClose={() => setShowBackup(false)}>
+              <BackupPanel importOnly onDone={() => { setPage('home'); setView('main'); }} />
+            </Dialog>
+          )}
           <button type="button" onClick={() => { skip(); setPage('home'); setView('main'); }}
             disabled={importBusy} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
             {tr('onboard.skipBtn')}

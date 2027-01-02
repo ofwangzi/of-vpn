@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { userMsg } from '../copy';
 import { useApp } from '../store';
-import { Check } from '../screens/Nodes';
-import { Dialog, SegmentedControl } from './kit';
+import { Check, Dialog, SegmentedControl } from './kit';
 import { GlassBtn } from './gl/NativeGlass';
 import {
   emptyManualForm,

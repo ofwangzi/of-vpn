@@ -6,6 +6,10 @@ source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/pac
 
 ## [0.7.0]
 
+### Changed
+
+- Settings now opens in a two-pane dialog with separate dialogs for secondary options. Cages moved from the main navigation into Settings. Extra spacing around the main window's title bar controls prevents crowding.
+
 ### Fixed
 
 - Stabilized UI/i18n behavior, including paused log refreshes, overlapping reads, hotkey recovery warnings, onboarding progress, and notification language updates.

@@ -1,6 +1,6 @@
 // Loaded by importTray.test.ts inside the mock Vite server.
 import type { act } from 'react';
-import type { Api, Preview, ToastMsg } from '../src/backend/types';
+import type { Api, AppState, IpInfo, Preview, ToastMsg, UiHealth } from '../src/backend/types';
 import type { useApp } from '../src/store';
 
 const checks: [string, boolean][] = [];
@@ -16,6 +16,7 @@ const backend = () => Reflect.get(win(), '__testBackend') as {
   act: typeof act;
   finishStartup(): void;
   visibility(visible: boolean): void;
+  pushState(value: AppState): void;
   notify(message: ToastMsg): void;
   status(value: import('../src/screens/hotkeysModel').HotkeyStatus[]): void;
   requestProxyOnly(): void;
@@ -80,7 +81,7 @@ function key(target: HTMLElement, keyName: string) {
 }
 
 function dialogButtons(): { cancel: HTMLButtonElement; submit: HTMLButtonElement } {
-  const dlg = el('[role="dialog"][aria-modal="true"]')!;
+  const dlg = el('.dialog-layer:not([inert]) [role="dialog"][aria-modal="true"]')!;
   const [cancel, submit] = dlg.querySelectorAll<HTMLButtonElement>('.dialog-footer button');
   return { cancel, submit };
 }
@@ -168,15 +169,18 @@ async function replaceSource() {
   const card = () => el('[data-testid="source-card"][data-source-id="own"]')!;
   await until(card, 'self-hosted source');
   card().querySelector<HTMLButtonElement>('[data-testid="source-toggle"]')!.click();
-  const button = (label: string) => [...card().querySelectorAll('button')].find(b => b.textContent?.trim() === label);
-  const revealed = () => card().querySelector('[data-copy]')?.getAttribute('data-copy');
+  const details = () => byId('source-details')!;
+  await until(details, 'self-hosted source details');
+  check(details().getAttribute('role') === 'dialog' && card().closest('[inert]'), 'source details are modal');
+  const button = (label: string) => [...details().querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  const revealed = () => details().querySelector('[data-copy]')?.getAttribute('data-copy');
   const replace = async (next: string) => {
     button('Edit')!.click();
     await until(() => el('[role="dialog"] input'), 'edit source dialog');
     setInputValue(el<HTMLInputElement>('[role="dialog"] input')!, next);
     await until(() => !dialogButtons().submit.disabled, 'valid replacement');
     dialogButtons().submit.click();
-    await until(() => current === next && !el('[role="dialog"]'), 'replacement saved');
+    await until(() => current === next && !byId('source-edit') && !details().closest('[inert]'), 'replacement saved');
   };
   await until(() => button('Show'), 'reveal button');
   await render(() => button('Show')!.click());
@@ -415,9 +419,12 @@ async function files() {
   // An inline source cannot be refreshed.
   const alphaToggle = el<HTMLButtonElement>(`[data-testid="source-toggle"][data-source-id="${alphaSrc.id}"]`)!;
   alphaToggle.click();
-  await until(() => el(`[data-source-id="${alphaSrc.id}"] [data-testid="source-details"]`), 'alpha source expanded');
-  const alphaDetails = el(`[data-source-id="${alphaSrc.id}"] [data-testid="source-details"]`)!;
+  await until(() => byId('source-details'), 'alpha source details');
+  const alphaDetails = byId('source-details')!;
   check(!alphaDetails.textContent!.includes('Update Now'), 'local inline source card hides Update Now button');
+
+  key(alphaDetails, 'Escape');
+  await until(() => !byId('source-details'), 'dismiss source details');
 
   // File picker import with custom name + migration ON, then repeated import dedupe.
   await openAddDialog();
@@ -471,6 +478,10 @@ async function trafficSettings() {
   app().openSettings('network');
   await until(() => byId('traffic-mode')?.dataset.mode === 'both', 'network settings');
   const toggle = (id: string) => byId(id)!.querySelector<HTMLElement>('input, button, [role="checkbox"], [role="switch"]')!.click();
+  byId('settings-open-dns')!.click();
+  await until(() => byId('dns-advanced'), 'DNS panel');
+  byId('dns-advanced')!.click();
+  await until(() => byId('dns-hijack'), 'advanced DNS');
   toggle('dns-hijack');
   await until(() => byId('confirm-dialog'), 'DNS warning');
   check(app().dns.hijack, 'the DNS warning precedes disabling interception');
@@ -481,6 +492,10 @@ async function trafficSettings() {
   check(!app().dns.fakeip && app().dns.realIpDomains?.[0] === 'example.com',
     'confirming DNS interception change preserves the new address policy');
 
+  key(byId('dns-advanced-dialog')!, 'Escape');
+  await until(() => !byId('dns-advanced-dialog'), 'close advanced DNS');
+  key(byId('settings-panel-dns')!, 'Escape');
+  await until(() => !byId('settings-panel-dns'), 'close DNS');
   const proxy = [...byId('traffic-mode')!.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Proxy Only');
   proxy!.click();
   await until(() => byId('confirm-dialog'), 'Proxy Only warning');
@@ -497,6 +512,8 @@ async function trafficSettings() {
 
   await app().saveTraffic({ ...app().traffic, allowLan: false });
   await until(() => !app().traffic.allowLan, 'ready for LAN confirmation');
+  byId('traffic-options')!.click();
+  await until(() => byId('allow-lan'), 'traffic options');
   toggle('allow-lan');
   await until(() => byId('confirm-dialog'), 'LAN warning');
   check(!app().traffic.allowLan, 'LAN sharing remains off until explicitly confirmed');
@@ -617,6 +634,14 @@ async function onboarding() {
   const valid = await api.previewImport(url, false);
   setInputValue(input(), url);
   await until(() => byId('onboard-preview') && !button('Next')?.disabled, 'valid preview');
+  const restore = byId('onboard-restore')!;
+  restore.focus();
+  restore.click();
+  await until(() => byId('onboard-restore-dialog') && byId('backup-import'), 'restore dialog');
+  check(restore.closest('[inert]') && !byId('backup-export'), 'restore is a separate import-only dialog');
+  key(byId('onboard-restore-dialog')!, 'Escape');
+  await until(() => !byId('onboard-restore-dialog'), 'dismiss restore');
+  check(doc().activeElement === restore && input().value === url && byId('onboard-preview'), 'restore returns to the pending import');
   await render(() => button('Next')!.click());
   await render(() => button('Next')!.click());
   await until(() => imports === 1, 'pending import');
@@ -662,6 +687,9 @@ async function onboarding() {
   await until(() => alert()?.includes('temporarily denied'), 'English import error');
   await render(async () => { await app().setLanguage('zh-CN'); });
   check(alert() === denied.msg && button(app().tr('onboard.retryImport')), 'a failed import and Retry use the same language');
+  api.importSource = async () => { imports++; return valid; };
+  await render(async () => { button(app().tr('onboard.retryImport'))!.click(); });
+  check(imports === 2 && button(app().tr('onboard.finish'))?.disabled === false && !alert(), 'retry clears the error and starts exactly one new import');
 }
 
 async function notifications() {
@@ -711,16 +739,66 @@ async function transparency() {
   localStorage.setItem(setting, '0');
   await loadFrame('/?view=tray&freeze=1&lang=en', 360, 560);
   check(!app().reducedTransparency, 'tray reads the saved setting on startup');
-  const change = async (value: string) => {
+  const change = async (value: string | null) => {
     const changed = Promise.withResolvers<void>();
     win().addEventListener('storage', () => changed.resolve(), { once: true });
     // The parent and tray share storage, like the two desktop webviews.
-    await render(async () => { localStorage.setItem(setting, value); await changed.promise; });
+    await render(async () => {
+      if (value === null) localStorage.removeItem(setting);
+      else localStorage.setItem(setting, value);
+      await changed.promise;
+    });
   };
   await change('1');
   check(app().reducedTransparency && doc().documentElement.dataset.reducedTransparency === 'true', 'tray applies Reduce Transparency without restarting');
   await change('0');
   check(!app().reducedTransparency, 'tray also follows turning the setting off');
+  await change('1');
+  await change(null);
+  const system = win().matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more)').matches;
+  check(app().reducedTransparency === system, 'removing the saved value restores system preferences in the tray');
+  await loadFrame('/?view=tray&freeze=1&lang=en&rt=0', 360, 560);
+  await change('1');
+  check(!app().reducedTransparency, 'an explicit tray preview overrides a storage update');
+}
+
+async function home() {
+  const { api, pushState } = backend();
+  const push = (patch: Partial<AppState>) => render(async () => { pushState({ ...app().raw!, ...patch }); });
+  const [first, second] = app().nodes;
+  const probe = Promise.withResolvers<UiHealth>();
+  const result = (ms: number) => ({ line: 'test', targets: [{ name: 'Google', ms }] });
+  api.probeHealth = () => probe.promise;
+  await push({ conn: 'off' });
+  await push({ conn: 'on', active: first.id });
+  check(byId('health-details')?.textContent?.includes(app().tr('home.healthChecking')), 'a new connection starts a health check');
+  api.probeHealth = async () => result(23);
+  await push({ active: second.id, exitIp: '192.0.2.1' });
+  await render(async () => { probe.resolve(result(99)); await probe.promise; });
+  check(byId('health-details')?.textContent?.includes('23 ms'), 'a late response for the previous line cannot replace new timings');
+
+  const lookup = Promise.withResolvers<IpInfo>();
+  api.lookupIpInfo = () => lookup.promise;
+  await render(() => byId('health-details')!.click());
+  const action = () => [...byId('health-details-dialog')!.querySelectorAll('button')]
+    .find(b => b.textContent === app().tr('home.ipLookupAction'));
+  await render(() => action()!.click());
+  await render(async () => { byId('confirm-ok')!.click(); });
+  await push({ exitIp: '192.0.2.2' });
+  await render(async () => { lookup.resolve({ ip: '192.0.2.1', city: 'Old' }); await lookup.promise; });
+  check(!byId('ip-info') && action(), 'an exit change discards the previous location and makes lookup available again');
+  await render(() => key(byId('health-details-dialog')!, 'Escape'));
+
+  const fault = { ...app().aiGuardStatus, enabled: true, state: 'line_dropped' as const };
+  await push({ aiGuard: fault });
+  const changeLine = () => [...byId('ai-guard-home')!.querySelectorAll('button')]
+    .find(b => b.textContent === app().tr('aiGuard.home.changeBtn'));
+  await render(async () => { changeLine()!.click(); });
+  check(byId('ai-guard-picker'), 'the user can open the picker during a fault');
+  await push({ aiGuard: { ...fault, state: 'protected' } });
+  check(!byId('ai-guard-picker'), 'recovery dismisses the picker');
+  await push({ aiGuard: fault });
+  check(changeLine() && !byId('ai-guard-picker'), 'new faults require a fresh user action to reopen the picker');
 }
 
 async function connections() {
@@ -772,6 +850,8 @@ async function hotkeys() {
   let requested = false;
   api.getHotkeyStatus = async () => { requested = true; await pending.promise; return initial; };
   app().openSettings('general');
+  await until(() => byId('settings-open-hotkeys'), 'general settings');
+  byId('settings-open-hotkeys')!.click();
   const alert = () => el('[data-testid="hotkeys-panel"] [role="alert"]')?.textContent;
   const retry = () => el<HTMLButtonElement>('.hotkey-retry')?.click();
   await until(() => requested, 'hotkey status request');
@@ -1039,6 +1119,7 @@ async function run() {
   } else {
     await loadFrame('/?view=main&freeze=1&lang=en&rt=1', 1100, 720);
     if (flow === 'notifications') await notifications();
+    else if (flow === 'home') await home();
     else if (flow === 'connections') await connections();
     else if (flow === 'hotkeys') await hotkeys();
     else if (flow === 'logs') await logs();

@@ -49,11 +49,15 @@ async function checkMap() {
 }
 
 async function checkCages() {
-  const label = () => Array.from(doc().querySelectorAll<HTMLElement>('.row-label'))
-    .find(el => el.textContent?.includes('命令行应用'));
   for (const [width, bound] of [[1280, 1], [816, 1], [816, 0]] as const) {
-    await load(width, 'page=cages&cagebound=' + bound, label);
-    const title = label()!;
+    const byId = (id: string) => doc().querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    await load(width, 'page=cages&cagebound=' + bound, () => byId('cage-manage'));
+    byId('cage-manage')!.click();
+    for (let i = 0; i < 80 && !byId('cage-cli'); i++) await pause();
+    byId('cage-cli')!.click();
+    for (let i = 0; i < 80 && !byId('cage-cli-dialog'); i++) await pause();
+    await pause();
+    const title = byId('cage-cli-dialog')!.querySelector<HTMLElement>('.row-label')!;
     const card = title.closest<HTMLElement>('.card')!;
     const bottom = bound
       ? Array.from(card.querySelectorAll('p')).find(p => p.textContent?.includes('手动启动'))!

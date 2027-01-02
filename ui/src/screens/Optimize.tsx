@@ -6,7 +6,7 @@ import { useApp } from '../store';
 import type { UiCfLine } from '../backend';
 import { MiniSwitch, UploadKeyField } from '../ui/Subs';
 import { ConnStatus } from '../ui/shared';
-import { PageHeader, SegmentedControl } from '../ui/kit';
+import { DetailRow, PageHeader, SegmentedControl } from '../ui/kit';
 import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
 import { Panel, Row as SettingRow } from '../ui/Win';
 
@@ -26,7 +26,7 @@ function IpList() {
   const { cfIps, prevCfIps, t, tr } = useApp();
   const max = Math.max(50, ...cfIps.map(x => x.ms));
   return (
-    <div className="flex flex-col gap-[8px]" data-testid="cf-ips">
+    <div className="scroll-thin flex max-h-48 flex-col gap-[8px] overflow-y-auto" data-testid="cf-ips">
       <div className="grid grid-cols-[18px_116px_1fr_60px_68px_48px] items-center gap-2 border-b border-[var(--line)] pb-1.5 text-[length:var(--fs-caption)] text-[var(--muted)]" aria-hidden="true">
         <span>#</span><span>{tr('opt.colAddr')}</span><span>{tr('opt.colRel')}</span><span className="text-right">{tr('opt.colLatency')}</span><span className="text-right">{tr('opt.colBw')}</span><span className="text-right">{tr('opt.colDelta')}</span>
       </div>
@@ -158,7 +158,7 @@ export default function Optimize() {
   const schedLabel = schedule === 'daily' ? tr('opt.schedDaily') : schedule === 'weekly' ? tr('opt.schedWeekly') : tr('opt.schedOff');
 
   return (
-    <div className="page-grid">
+    <div className="page-grid optimize-page">
       <ConnStatus />
       <PageHeader
         title={tr('opt.title')}
@@ -203,41 +203,36 @@ export default function Optimize() {
             </div>
           )}
         </div>
-      </Panel>
-
-      <Panel title={tr('opt.gainTitle')} right={
-        <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-summary">
-          {tr('opt.activeSummary', { count: active.length })}
-          {avgPct !== null ? avgPct === 0 ? tr('opt.avgFlat') : avgPct > 0 ? tr('opt.avgReduced', { pct: Math.abs(avgPct) }) : tr('opt.avgIncreased', { pct: Math.abs(avgPct) }) : ''}
-        </span>
-      }>
-        {cfLines.length ? (
-          <div>
-            {cfLines.filter(r => r.capable).map((r, i) => <Row key={`${r.node}-${i}`} r={r} max={max} />)}
-            {unsupportedGroups.length > 0 && (
-              <details className="group mt-1 border-t border-[var(--line)] pt-2" data-testid="cf-unsupported">
-                <summary className="flex min-h-[28px] cursor-pointer items-center gap-1.5 text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
-                  <svg aria-hidden="true" className="shrink-0 transition-transform duration-150 group-open:rotate-90" width="12" height="12" viewBox="0 0 16 16" fill="none">
-                    <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  {tr('opt.unsupportedMore', { count: cfLines.filter(r => !r.capable).length })}
-                </summary>
-                <div className="mt-1.5 flex flex-col gap-2 pb-1">
-                  {unsupportedGroups.map(([reason, names]) => (
-                    <div key={reason} className="flex flex-col gap-0.5 text-[length:var(--fs-caption)] leading-snug">
-                      <span className="text-[var(--muted)]">{reason}</span>
-                      <span className="text-[var(--text)] opacity-85">{names.join(', ')}</span>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
-          </div>
-        ) : (
-          <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-nolines">
-            {tr('opt.noLines')}
-          </div>
-        )}
+        <DetailRow title={tr('opt.gainTitle')} width={760} testid="cf-gains" value={
+          <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-summary">
+            {tr('opt.activeSummary', { count: active.length })}
+            {avgPct !== null ? avgPct === 0 ? tr('opt.avgFlat') : avgPct > 0 ? tr('opt.avgReduced', { pct: Math.abs(avgPct) }) : tr('opt.avgIncreased', { pct: Math.abs(avgPct) }) : ''}
+          </span>
+        }>
+          {cfLines.length ? (
+            <div>
+              <div className="scroll-thin max-h-[45vh] overflow-y-auto">
+                {cfLines.filter(r => r.capable).map((r, i) => <Row key={`${r.node}-${i}`} r={r} max={max} />)}
+              </div>
+              {unsupportedGroups.length > 0 && (
+                <DetailRow testid="cf-unsupported" title={tr('opt.unsupportedMore', { count: cfLines.filter(r => !r.capable).length })}>
+                  <div className="mt-1.5 flex flex-col gap-2 pb-1">
+                    {unsupportedGroups.map(([reason, names]) => (
+                      <div key={reason} className="flex flex-col gap-0.5 text-[length:var(--fs-caption)] leading-snug">
+                        <span className="text-[var(--muted)]">{reason}</span>
+                        <span className="text-[var(--text)] opacity-85">{names.join(', ')}</span>
+                      </div>
+                    ))}
+                  </div>
+                </DetailRow>
+              )}
+            </div>
+          ) : (
+            <div className="py-6 text-center text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-nolines">
+              {tr('opt.noLines')}
+            </div>
+          )}
+        </DetailRow>
       </Panel>
 
       <Panel title={tr('opt.scopeTitle')}>
@@ -245,17 +240,8 @@ export default function Optimize() {
           <SegmentedControl<'auto' | 'none'> label={tr('opt.scopeAria')} value={cfMode === 'none' ? 'none' : 'auto'} onChange={setCfMode}
             items={[{ value: 'auto', label: tr('opt.modeAuto') }, { value: 'none', label: tr('opt.modeOff') }]} />
         </SettingRow>
-      </Panel>
-
-      {/* 低频的定时测速与结果同步单独成卡，保持页面紧凑 */}
-      <div className="card">
-        <div className="flex items-center justify-between gap-3 px-[var(--sp-4)] py-[var(--sp-3)]">
-          <span className="flex items-center gap-2 text-[length:var(--fs-body)] font-medium">
-            {tr('opt.syncTitle')}
-          </span>
-          <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{schedLabel} · {syncSub ? tr('opt.syncOn') : tr('opt.syncOff')}</span>
-        </div>
-        <div className="border-t border-[var(--line)] px-[var(--sp-4)] pb-[var(--sp-4)]">
+        <DetailRow title={tr('opt.syncTitle')} testid="opt-sync" width={560}
+          value={`${schedLabel} · ${syncSub ? tr('opt.syncOn') : tr('opt.syncOff')}`}>
           <SettingRow label={tr('opt.schedLabel')} hint={tr('opt.schedHint')}>
             <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={rCtrl} glideDuration={180} popDuration={160} rememberPosition align="right" menuWidth={140}
               options={[{ value: 'off', label: tr('opt.optOff') }, { value: 'daily', label: tr('opt.optDaily') }, { value: 'weekly', label: tr('opt.optWeekly') }]}
@@ -286,8 +272,8 @@ export default function Optimize() {
             <span className="mb-1.5 block text-[length:var(--fs-body)] font-medium">{tr('opt.syncKeyLabel')}</span>
             <UploadKeyField />
           </div>
-        </div>
-      </div>
+        </DetailRow>
+      </Panel>
     </div>
   );
 }

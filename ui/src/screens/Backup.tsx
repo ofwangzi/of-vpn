@@ -17,9 +17,8 @@ import { useApp } from '../store';
 import type { ImportReport } from '../backend';
 import { userMsg } from '../copy';
 import { Copyable } from '../ui/fluent';
-import { Dialog } from '../ui/kit';
+import { Check, Dialog } from '../ui/kit';
 import { Panel } from '../ui/Win';
-import { Check } from './Nodes';
 import {
   isEncryptedBackupText,
   MAX_BACKUP_FILE_BYTES,
@@ -189,7 +188,7 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
   };
 
   return (
-    <Panel title={importOnly ? tr('backup.restoreTitle') : tr('backup.title')}>
+    <Panel>
       {/* ── 导出 ── */}
       {!importOnly && (<>
       <div className="flex items-start justify-between gap-4 py-1">
@@ -220,7 +219,7 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
       </>)}
 
       {/* ── 恢复 ── */}
-      <div className={`flex items-start justify-between gap-4 border-t border-[var(--line)] pt-2 ${importOnly ? '' : 'mt-3'}`}>
+      <div className={`flex items-start justify-between gap-4 ${importOnly ? '' : 'mt-3 border-t border-[var(--line)] pt-2'}`}>
         <div className="min-w-0">
           <div className="text-[length:var(--fs-body)]">{tr('backup.restoreHeading')}</div>
           <div className="mt-0.5 text-[length:var(--fs-caption)] leading-snug text-[var(--muted)]">

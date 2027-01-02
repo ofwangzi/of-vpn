@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Counter from '../components/rb/Counter/Counter';
 import { AUTO_ID, userMsg } from '../copy';
 import { trBackendText } from '../i18n';
-import { api, type IpInfo } from '../backend';
+import { api, type IpInfo, type UiProbe } from '../backend';
 import { WorldMap } from '../ui/WorldMap';
 import { Glass } from '../ui/Glass';
 import { computeCapsuleMetrics } from '../ui/capsuleOptics';
@@ -17,7 +17,7 @@ import { useViewport } from '../hooks/useViewportTier';
 import { normalizePolicyGroup } from './rulesModel';
 import { orbStateOf, useOrbSpeech } from '../ui/orbState';
 import { MsPill } from '../ui/Win';
-import { LinkButton, Metric, Section } from '../ui/kit';
+import { DetailRow, LinkButton, Metric, Section } from '../ui/kit';
 
 const HERO_H = 188;
 const MAP_TOP = 6;
@@ -85,86 +85,54 @@ function Hero({ subtitle, height = HERO_H }: { subtitle: string; height?: number
   );
 }
 
-/** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。默认直接展开不折叠。 */
+/** 连接体检：三个固定目标 + 一次性出口 IP 归属查询。保留自动探测，仅将详细结果和操作放入弹窗。 */
 function Health() {
-  const { conn, node, toast, askConfirm, tr } = useApp();
-  const [probes, setProbes] = useState<{ name: string; ms: number | null }[] | null>(null);
-  const [probeErr, setProbeErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [info, setInfo] = useState<IpInfo | null>(null);
-  const [locating, setLocating] = useState(false);
-  const probeSeqRef = useRef(0);
-  const ipSeqRef = useRef(0);
-  const aliveRef = useRef(true);
+  const { node, toast, askConfirm, tr } = useApp();
+  const [probes, setProbes] = useState<UiProbe[] | null>(null);
+  const [failure, setFailure] = useState<{ reason: unknown } | null>(null);
+  const probeErr = failure && userMsg(failure.reason, tr('home.healthErr'));
+  const [busy, setBusy] = useState(true);
+  const [lookup, setLookup] = useState<{ ip: string; info?: IpInfo } | null>(null);
+  const request = useRef<object | null>(null);
+  if (lookup && lookup.ip !== node.exit) setLookup(null);
+  const info = lookup?.info;
 
+  // Mount only for the active line. Retests keep the previous timings visible.
   useEffect(() => {
-    aliveRef.current = true;
-    return () => { aliveRef.current = false; };
-  }, []);
+    if (!busy) return;
+    let active = true;
+    api.probeHealth().then(
+      result => { if (active) setProbes(result.targets); },
+      reason => { if (active) { setProbes(null); setFailure({ reason }); } },
+    ).finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [busy]);
 
-  const run = async () => {
-    if (busy) return;
-    const seq = ++probeSeqRef.current;
-    setBusy(true); setProbeErr(null);
-    try {
-      const r = await api.probeHealth();
-      if (aliveRef.current && probeSeqRef.current === seq) setProbes(r.targets);
-    } catch (e) {
-      if (aliveRef.current && probeSeqRef.current === seq) {
-        setProbes(null);
-        setProbeErr(userMsg(e, tr('home.healthErr')));
-      }
-    } finally {
-      if (aliveRef.current && probeSeqRef.current === seq) setBusy(false);
-    }
-  };
-  useEffect(() => {
-    probeSeqRef.current++;
-    ipSeqRef.current++;
-    setProbes(null); setInfo(null); setProbeErr(null); setBusy(false); setLocating(false);
-    if (conn === 'on') {
-      const seq = ++probeSeqRef.current;
-      setBusy(true);
-      api.probeHealth().then(
-        r => { if (aliveRef.current && probeSeqRef.current === seq) setProbes(r.targets); },
-        e => { if (aliveRef.current && probeSeqRef.current === seq) { setProbes(null); setProbeErr(userMsg(e, tr('home.healthErr'))); } },
-      ).finally(() => { if (aliveRef.current && probeSeqRef.current === seq) setBusy(false); });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn, node.id]);
-  useEffect(() => {
-    ipSeqRef.current++;
-    setInfo(null);
-    setLocating(false);
-  }, [node.exit]);
-
+  // An exit can change while confirmation or the lookup itself is pending.
+  useLayoutEffect(() => () => { request.current = null; }, [node.exit]);
   const locate = async () => {
-    if (locating || !node.exit || node.exit === '—') return;
-    const targetIp = node.exit;
-    const seq = ++ipSeqRef.current;
+    if (lookup || !node.exit || node.exit === '—') return;
+    const ip = node.exit;
+    const pending = {};
+    request.current = pending;
     if (!(await askConfirm(tr('home.ipLookupConfirm'), tr('home.ipLookupOk')))) return;
-    if (!aliveRef.current || ipSeqRef.current !== seq) return;
-    setLocating(true);
+    if (request.current !== pending) return;
+    setLookup({ ip });
     try {
-      const res = await api.lookupIpInfo(targetIp);
-      if (aliveRef.current && ipSeqRef.current === seq) setInfo(res);
+      const result = await api.lookupIpInfo(ip);
+      if (request.current === pending) setLookup({ ip, info: result });
     } catch (e) {
-      if (aliveRef.current && ipSeqRef.current === seq) toast({ title: userMsg(e, tr('home.ipLookupFail')), tone: 'bad' });
-    } finally {
-      if (aliveRef.current && ipSeqRef.current === seq) setLocating(false);
+      if (request.current !== pending) return;
+      setLookup(null);
+      toast({ title: userMsg(e, tr('home.ipLookupFail')), tone: 'bad' });
     }
   };
-  if (conn !== 'on') return null;
   const rows = probes ?? [{ name: 'Google', ms: null }, { name: 'Cloudflare', ms: null }, { name: 'GitHub', ms: null }];
   return (
-    <div className="card shrink-0" data-testid="health-card">
-      <div className="flex min-h-[44px] items-center justify-between gap-[var(--sp-3)] px-[var(--card-pad-x)] pt-[var(--sp-3)] pb-[var(--sp-2)]">
-        <span className="section-title shrink-0 whitespace-nowrap">{tr('home.healthTitle')}</span>
-        <span className="tnum shrink-0 whitespace-nowrap text-[length:var(--fs-footnote)] text-[var(--muted)]">
-          {rows.map(r => (r.ms === null ? '—' : `${r.ms}`)).join(' / ')} ms
-        </span>
-      </div>
-      <div className="border-t border-[var(--line)] px-[var(--card-pad-x)] pt-[var(--sp-3)] pb-[var(--sp-3)]">
+    <div className="card shrink-0 px-[var(--card-pad-x)]" data-testid="health-card">
+      <DetailRow title={tr('home.healthTitle')} testid="health-details"
+        value={probeErr ? <span className="text-[var(--bad)]">{tr('home.healthErr')}</span>
+          : busy ? tr('home.healthChecking') : `${rows.map(r => r.ms ?? '—').join(' / ')} ms`}>
         <div className="grid grid-cols-3 divide-x divide-[var(--line)]">
           {rows.map((p, i) => (
             <div key={p.name} className={`flex min-w-0 flex-col gap-[4px] ${i === 0 ? 'pr-2.5' : i === 2 ? 'pl-2.5' : 'px-2.5'}`}>
@@ -180,11 +148,11 @@ function Health() {
           {info ? (
             <span className="min-w-0 truncate" data-testid="ip-info">{[info.country, info.city, info.asn ? `AS${info.asn}` : null, info.organization].filter(Boolean).join(' · ')}</span>
           ) : (
-            <LinkButton onClick={() => void locate()} tone="muted">{locating ? tr('home.ipLookupLoading') : tr('home.ipLookupAction')}</LinkButton>
+            <LinkButton onClick={() => void locate()} tone="muted">{lookup ? tr('home.ipLookupLoading') : tr('home.ipLookupAction')}</LinkButton>
           )}
-          <span className="ml-auto"><LinkButton onClick={() => void run()}>{busy ? tr('home.healthCheckingEllipsis') : tr('home.healthRetest')}</LinkButton></span>
+          <span className="ml-auto"><LinkButton onClick={() => { setFailure(null); setBusy(true); }}>{busy ? tr('home.healthCheckingEllipsis') : tr('home.healthRetest')}</LinkButton></span>
         </div>
-      </div>
+      </DetailRow>
     </div>
   );
 }
@@ -408,7 +376,7 @@ export default function Home() {
   const quickSwitchCard = (
     <Section title={tr('home.quickSwitch')} actions={<LinkButton onClick={() => setPage('nodes')}>{tr('home.manageAllLines')}</LinkButton>}
       className="flex min-h-0 flex-1 flex-col" bodyClassName="flex min-h-0 flex-1 flex-col">
-      <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
+      <div className="quick-list scroll-thin flex min-h-0 flex-1 flex-col gap-[2px] overflow-x-hidden overflow-y-auto pb-1">
         <button type="button" data-testid="quick-auto" onClick={() => setNodeId(AUTO_ID)}
           className={`list-row w-full min-w-0 shrink-0 overflow-hidden text-left ${autoMode ? 'bg-[var(--sel)]' : ''}`}>
           <span className="shrink-0 text-[length:var(--fs-callout)] font-semibold">{tr('home.autoTitle')}</span>
@@ -457,7 +425,7 @@ export default function Home() {
           <div className="row-label">{tr('home.takeoverMode')}</div>
           <div className="row-hint">{tr('home.takeoverHint', { mode: modeLabel, count: ruleCount })}</div>
         </div>
-        <LinkButton onClick={() => setPage('network')}>{tr('home.change')}</LinkButton>
+        <LinkButton onClick={() => openSettings('network')}>{tr('home.change')}</LinkButton>
       </div>
       <div className="row">
         <div className="min-w-0">
@@ -493,7 +461,7 @@ export default function Home() {
             <AiGuardHome />
             <CorpVpnStatusLine />
             {metricsCard}
-            <Health />
+            {live && <Health key={node.id} />}
             {overviewCard}
           </div>
           <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
@@ -514,11 +482,16 @@ export default function Home() {
       <AiGuardHome />
       <CorpVpnStatusLine />
       {metricsCard}
-      <div className="grid-2-sym flex-auto">
+      <div className="home-tools grid-2-sym flex-auto">
         {quickSwitchCard}
         <div className="flex min-h-0 flex-col gap-[var(--sp-4)]">
-          <Health />
-          {overviewCard}
+          {live && <Health key={node.id} />}
+          <div className="card px-[var(--card-pad-x)] min-[860px]:hidden">
+            <DetailRow title={tr('home.overviewTitle')} value={modeLabel} testid="home-overview">
+              {overviewCard}
+            </DetailRow>
+          </div>
+          <div className="hidden min-[860px]:contents">{overviewCard}</div>
         </div>
       </div>
     </div>

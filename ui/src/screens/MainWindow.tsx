@@ -10,9 +10,10 @@ import { MAP_GLOW } from '../ui/worldMapColors';
 import { useLiquidButtonPhysics } from '../ui/gl/LiquidButtonBridge';
 import { GlassCard } from '../components/liquid-glass/glass-card';
 import { LiquidNavIndicator } from '../ui/gl/LiquidNavIndicator';
-import { IGear, IHome, ICf, IGlobe, ILock, INodes, IStats, IExpand } from '../ui/icons';
+import { IGear, IHome, ICf, IGlobe, INodes, IStats, IExpand } from '../ui/icons';
 import { AddSubDialog } from '../ui/Subs';
 import { PendingReloadBanner } from '../ui/shared';
+import { Dialog } from '../ui/kit';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { api, IS_MOCK } from '../backend';
 import { DEFAULT_EXPANDED_SIZE, sidebarWidthForTier, useViewportTier, ViewportProvider } from '../hooks/useViewportTier';
@@ -21,12 +22,9 @@ import Home from './Home';
 const Nodes = lazy(() => import('./Nodes'));
 const Connections = lazy(() => import('./Connections'));
 const Optimize = lazy(() => import('./Optimize'));
-const Logs = lazy(() => import('./Logs'));
 const Analysis = lazy(() => import('./Analysis'));
-const Isp = lazy(() => import('./Isp'));
 const Settings = lazy(() => import('./Settings'));
 const Rules = lazy(() => import('./Rules'));
-const Cages = lazy(() => import('./Cages'));
 const NetworkPage = lazy(() => import('./TrafficPanels').then(m => ({ default: m.NetworkPage })));
 
 type NavGroupId = 'connect' | 'network' | 'system';
@@ -54,7 +52,6 @@ const NAV_GROUPS: { id: Exclude<NavGroupId, 'system'>; labelKey: DictKey; items:
       { id: 'network', key: 'nav.network', group: 'network', icon: IGlobe },
       { id: 'cf', key: 'nav.cf', group: 'network', icon: ICf },
       { id: 'analysis', key: 'nav.analysis', group: 'network', icon: IStats },
-      { id: 'cages', key: 'nav.cages', group: 'network', icon: ILock },
     ],
   },
 ];
@@ -82,7 +79,7 @@ function rubberband(overshoot: number, dim = 42, c = 0.42): number {
 }
 
 export default function MainWindow() {
-  const { page, setPage, openSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, win11, visible, reducedTransparency, update, tr } = useApp();
+  const { page, setPage, settings, closeSettings, mode, conn, test, appVersion, coreVersion, service, uiStyle, win11, visible, reducedTransparency, update, tr } = useApp();
   const frameRef = useRef<HTMLDivElement | null>(null);
   const tier = useViewportTier(frameRef);
   const expandWindow = () => {
@@ -98,7 +95,7 @@ export default function MainWindow() {
 
   const apple = !win11;
   const itemH = 38;
-  const navPage: Page = page === 'isp' || page === 'rules' || page === 'connections' ? 'network' : page === 'logs' ? 'settings' : page;
+  const navPage: Page = page === 'rules' || page === 'connections' ? 'network' : page;
 
   const asideRef = useRef<HTMLElement | null>(null);
   const navItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -257,8 +254,7 @@ export default function MainWindow() {
         suppressClickRef.current = true;
         window.setTimeout(() => { suppressClickRef.current = false; }, 80);
         if (commit && hoverId !== originId) {
-          if (hoverId === 'settings') openSettings();
-          else setPage(hoverId);
+          setPage(hoverId);
         }
         flashLens(180);
       } else {
@@ -333,11 +329,11 @@ export default function MainWindow() {
         ref={el => { navItemRefs.current[n.id] = el; }}
         data-testid={`nav-${n.id}`}
         data-nav-group={n.group}
+        aria-haspopup={n.id === 'settings' ? 'dialog' : undefined}
         onPointerDown={e => handleNavPointerDown(n, e)}
         onClick={() => {
           if (suppressClickRef.current) return;
-          if (n.id === 'settings') openSettings();
-          else setPage(n.id);
+          setPage(n.id);
         }}
         aria-current={navPage === n.id ? 'page' : undefined}
         style={{ height: itemH }}
@@ -356,10 +352,6 @@ export default function MainWindow() {
   const railItems = NAV_GROUPS.flatMap(g => g.items);
   const miniNavActive: Page = navPage === 'home' || navPage === 'nodes' || navPage === 'settings' ? navPage : 'network';
 
-  const handleNavClick = (id: Page) => {
-    if (id === 'settings') openSettings('general');
-    else setPage(id);
-  };
 
   return (
     <ViewportProvider tier={tier} expandWindow={expandWindow}>
@@ -474,7 +466,7 @@ export default function MainWindow() {
                       type="button"
                       data-testid={`nav-${item.id}`}
                       aria-current={active ? 'page' : undefined}
-                      onClick={() => handleNavClick(item.id)}
+                      onClick={() => setPage(item.id)}
                       className={`flex w-[58px] cursor-pointer flex-col items-center gap-0.5 rounded-[12px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
                     >
                       <Icon />
@@ -493,8 +485,9 @@ export default function MainWindow() {
                       key={item.id}
                       type="button"
                       data-testid={`nav-${item.id}`}
+                      aria-haspopup={item.id === 'settings' ? 'dialog' : undefined}
                       aria-current={active ? 'page' : undefined}
-                      onClick={() => handleNavClick(item.id)}
+                      onClick={() => setPage(item.id)}
                       className={`relative flex w-[58px] cursor-pointer flex-col items-center gap-0.5 rounded-[12px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
                     >
                       <Icon />
@@ -508,9 +501,9 @@ export default function MainWindow() {
           )}
 
           {/* 右侧内容区：宽屏与标准沿用悬浮滚动条；Mini 模式内置底部悬浮胶囊导航 */}
-          <main className={`relative z-[5] flex min-w-0 flex-1 flex-col overflow-hidden ${tier === 'mini' ? 'px-0' : 'px-[var(--safe-x)]'}`}>
+          <main className={`relative z-[5] flex min-w-0 flex-1 flex-col overflow-hidden pt-[var(--content-top)] ${tier === 'mini' ? 'px-0' : 'px-[var(--safe-x)]'}`}>
             {tier === 'mini' && page !== 'home' && (
-              <div data-testid="mini-top-bar" className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] px-3 pt-[38px] pb-2">
+              <div data-testid="mini-top-bar" className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] px-3 pb-2">
                 <Wordmark height={17} mode={mode} state={os} />
                 <button
                   type="button"
@@ -531,8 +524,8 @@ export default function MainWindow() {
                 scrollRef={scrollRef}
                 resetKey={page}
                 className={tier === 'mini'
-                  ? (page === 'home' ? 'h-full px-3 pt-[38px] pb-2' : 'px-3 pt-3 pb-3')
-                  : 'px-[var(--sp-4)] pt-[46px] pb-[28px] min-[640px]:px-[var(--sp-6)]'}
+                  ? (page === 'home' ? 'h-full px-3 pb-2' : 'px-3 pt-3 pb-3')
+                  : 'px-[var(--sp-4)] pb-[28px] min-[640px]:px-[var(--sp-6)]'}
               >
                 <ErrorBoundary className="h-full">
                   <PendingReloadBanner />
@@ -543,12 +536,8 @@ export default function MainWindow() {
                       {page === 'network' && <NetworkPage />}
                       {page === 'connections' && <Connections />}
                       {page === 'cf' && <Optimize />}
-                      {page === 'logs' && <Logs />}
                       {page === 'analysis' && <Analysis />}
-                      {page === 'isp' && <Isp />}
-                      {page === 'settings' && <Settings />}
                       {page === 'rules' && <Rules />}
-                      {page === 'cages' && <Cages />}
                     </PageFade>
                   </Suspense>
                 </ErrorBoundary>
@@ -571,8 +560,9 @@ export default function MainWindow() {
                         key={item.id}
                         type="button"
                         data-testid={`mini-nav-${item.id}`}
+                        aria-haspopup={item.id === 'settings' ? 'dialog' : undefined}
                         aria-current={active ? 'page' : undefined}
-                        onClick={() => handleNavClick(item.id)}
+                        onClick={() => setPage(item.id)}
                         className={`relative flex min-w-0 flex-1 cursor-pointer flex-col items-center gap-0.5 rounded-[14px] py-1.5 text-[11px] transition-colors ${active ? 'bg-[var(--sel)] font-semibold text-[var(--accent)]' : 'text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]'}`}
                       >
                         <Icon />
@@ -586,6 +576,15 @@ export default function MainWindow() {
             )}
           </main>
         </div>
+        {settings && (
+          <Dialog title={tr('settings.title')} testid="settings-dialog" onClose={closeSettings} width={864} layout="split">
+            <ErrorBoundary className="h-full min-h-0">
+              <Suspense fallback={<p role="status" className="p-5 text-sm text-[var(--muted)]">{tr('common.loading')}</p>}>
+                <Settings route={settings} />
+              </Suspense>
+            </ErrorBoundary>
+          </Dialog>
+        )}
         <AddSubDialog />
       </WinFrame>
     </ViewportProvider>

@@ -6,11 +6,10 @@ import { useApp } from '../store';
 import { isMasterDetailTier, useViewport } from '../hooks/useViewportTier';
 import { StyleSwitch } from '../ui/fluent';
 import { IDown, ILock, IUp } from '../ui/icons';
-import { Dialog } from '../ui/kit';
+import { Check, Dialog } from '../ui/kit';
 import { GlassBtn } from '../ui/gl/NativeGlass';
 import { SubPageHeader } from '../ui/shared';
 import { Panel, Row } from '../ui/Win';
-import { Check } from './Nodes';
 import { fixedExitLabel } from './fixedExitEntry';
 import { ACTIONS, KINDS, MAX_RULES, localizedActionLabel, localizedKindHint, localizedKindLabel, move, newId, normalizeValue, remove, upsert, validateRouting } from './rulesModel';
 
@@ -95,7 +94,7 @@ function FixedExitEntry({ enabled, exit, onOpen }: { enabled: boolean; exit: str
   const { tr } = useApp();
   const state = enabled ? tr('rules.fixedExitOn') : tr('rules.fixedExitOff');
   return (
-    <button type="button" data-testid="rules-fixed-exit" data-enabled={enabled} onClick={onOpen}
+    <button type="button" data-testid="rules-fixed-exit" data-enabled={enabled} onClick={onOpen} aria-haspopup="dialog"
       aria-label={tr('rules.fixedExitAria', { state })}
       className="card flex w-full min-w-0 cursor-pointer items-center gap-3 px-[var(--sp-4)] py-[var(--sp-3)] text-left transition-colors hover:bg-[var(--hover)]">
       <span aria-hidden="true" className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${enabled ? 'bg-[var(--sel)] text-[var(--accent)]' : 'bg-[var(--hover)] text-[var(--muted)]'}`}><ILock /></span>

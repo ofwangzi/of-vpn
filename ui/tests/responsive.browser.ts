@@ -178,12 +178,14 @@ async function run() {
   await resize(360, 'mini');
   app().openSettings('network');
   await until(() => byId('traffic-mode'), 'settings');
-  const scroll = el('main [data-scrolled]')!;
+  const scroll = byId('settings-content');
   check(scroll.scrollWidth <= scroll.clientWidth, 'network settings fit without horizontal scrolling');
 
   app().openSettings('advanced');
-  await until(() => byId('logs-body'), 'embedded logs in advanced settings');
-  const advScroll = el('main [data-scrolled]')!;
+  await until(() => byId('settings-open-logs'), 'advanced settings');
+  byId('settings-open-logs').click();
+  await until(() => byId('logs-body'), 'runtime logs dialog');
+  const advScroll = byId('settings-panel-logs').querySelector('.dialog-body')!;
   check(advScroll.scrollWidth <= advScroll.clientWidth, 'advanced settings and logs fit at 360px without horizontal scrolling');
   const logsBody = byId('logs-body');
   check(logsBody?.getAttribute('role') === 'region' && logsBody?.getAttribute('aria-live') === 'polite', 'logs region exposes polite live updates');

@@ -1,5 +1,6 @@
+import { initialSettingsRoute, settingsForPage, settingsRoute, type SettingsTarget } from './screens/settingsModel';
 import type { ManualNode } from './backend';
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, demo, type AiGuardConfig, type AiGuardStatus, type AiLineCandidate, type AppState, type ClipOffer, type DetectedCorpVpn, type DnsSettings, type IspSettings, type LanguageMode, type LocalePreview, type Routing, type Settings, type Stats, type ThemeMode, type ThemeSchedule, type TrafficSettings, type UiConn, type UiLog, type UiSource, type UiStyle } from './backend';
 import { DEFAULT_DNS, DEFAULT_NODE_TEST_FALLBACK, DEFAULT_TRAFFIC, proxyOnlyWarning } from './screens/trafficModel';
 import { AUTO_ID, userMsg } from './copy';
@@ -13,7 +14,7 @@ import { isWindowHidden, setShellWindowHidden } from './windowVisible';
 export type Conn = AppState['conn'];
 export type Page = 'home' | 'nodes' | 'connections' | 'network' | 'cf' | 'logs' | 'analysis' | 'isp' | 'settings' | 'rules' | 'cages';
 export type View = 'main' | 'tray' | 'onboard';
-export type SettingsSection = 'general' | 'network' | 'advanced';
+export type { SettingsSection } from './screens/settingsModel';
 export type NodesTab = 'lines' | 'sources';
 export type TestState = AppState['test'];
 interface ToastError { code?: string; msg?: string }
@@ -50,10 +51,7 @@ function useSystemDark() {
 }
 
 // Either system preference requests the same fallback. An explicit app setting still wins.
-const REDUCED_TRANSPARENCY_QUERIES = [
-  '(prefers-reduced-transparency: reduce)',
-  '(prefers-contrast: more)',
-] as const;
+const reducedTransparencyMedia = window.matchMedia?.('(prefers-reduced-transparency: reduce), (prefers-contrast: more)');
 const REDUCED_TRANSPARENCY_KEY = 'ofvpn.reducedTransparency';
 
 function readReducedTransparencyOverride() {
@@ -68,22 +66,13 @@ function readReducedTransparencyOverride() {
   return null;
 }
 
-function readSystemReducedTransparency() {
-  if (typeof window === 'undefined' || !window.matchMedia) return false;
-  return REDUCED_TRANSPARENCY_QUERIES.some(query => window.matchMedia(query).matches);
+function subscribeReducedTransparency(onChange: () => void) {
+  reducedTransparencyMedia?.addEventListener('change', onChange);
+  return () => reducedTransparencyMedia?.removeEventListener('change', onChange);
 }
 
-function useSystemReducedTransparency() {
-  const [reduced, setReduced] = useState(readSystemReducedTransparency);
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const lists = REDUCED_TRANSPARENCY_QUERIES.map(query => window.matchMedia(query));
-    const sync = () => setReduced(lists.some(m => m.matches));
-    sync();
-    for (const m of lists) m.addEventListener('change', sync);
-    return () => { for (const m of lists) m.removeEventListener('change', sync); };
-  }, []);
-  return reduced;
+function readSystemReducedTransparency() {
+  return reducedTransparencyMedia?.matches ?? false;
 }
 
 const GB = 1024 ** 3;
@@ -151,7 +140,7 @@ function useStore() {
   const [styleOverride, setStyleOverride] = useState<UiStyle | null>(null);
   const uiStyle: UiStyle = styleOverride ?? (st?.settings.uiStyle === 'win11' ? 'win11' : 'classic');
   const win11 = uiStyle === 'win11';
-  const sysReducedTrans = useSystemReducedTransparency();
+  const sysReducedTrans = useSyncExternalStore(subscribeReducedTransparency, readSystemReducedTransparency);
   const [reducedTransOverride, setReducedTransOverride] = useState(readReducedTransparencyOverride);
   useEffect(() => {
     // The tray stays mounted when hidden. Storage events come from the other window.
@@ -164,6 +153,10 @@ function useStore() {
     return () => window.removeEventListener('storage', sync);
   }, []);
   const reducedTransparency = reducedTransOverride ?? sysReducedTrans;
+  // Keep this independent of deferred theme transitions, which can finish after a media change.
+  useLayoutEffect(() => {
+    document.documentElement.dataset.reducedTransparency = String(reducedTransparency);
+  }, [reducedTransparency]);
   const setReducedTransparency = useCallback((next: boolean) => {
     setReducedTransOverride(next);
     try { localStorage.setItem(REDUCED_TRANSPARENCY_KEY, next ? '1' : '0'); } catch { /* private mode */ }
@@ -192,22 +185,20 @@ function useStore() {
 
   const [view, setView] = useState<View>(pick('view', ['main', 'tray', 'onboard'] as const, 'main'));
   const checkedOnboarding = useRef(false);
-  const [page, setPage] = useState<Page>(pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'logs', 'analysis', 'isp', 'settings', 'rules', 'cages'] as const, 'home'));
+  const [page, setBasePage] = useState<Page>(() => pick('page', ['home', 'nodes', 'connections', 'network', 'cf', 'analysis', 'rules'] as const, 'home'));
+  const [settings, setSettingsRoute] = useState(() => initialSettingsRoute(q));
+  const openSettings = useCallback((target: SettingsTarget = 'general') => setSettingsRoute(settingsRoute(target)), []);
+  const closeSettings = useCallback(() => setSettingsRoute(null), []);
+  const setPage = useCallback((next: Page) => {
+    const route = settingsForPage(next);
+    setSettingsRoute(route);
+    if (!route) setBasePage(next);
+  }, []);
   const [nodesTab, setNodesTab] = useState<NodesTab>(pick('tab', ['lines', 'sources'] as const, 'lines'));
   const openNodes = useCallback((tab: NodesTab = 'lines') => {
     setNodesTab(tab);
     setPage('nodes');
-  }, []);
-  const normSection = (s?: string | null): SettingsSection => {
-    if (s === 'network' || s === 'advanced' || s === 'general') return s;
-    if (s === 'reset' || s === 'diagnostics') return 'advanced';
-    return 'general';
-  };
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>(() => normSection(q.get('section')));
-  const openSettings = useCallback((section: SettingsSection | 'about' | 'reset' = 'general') => {
-    setSettingsSection(normSection(section));
-    setPage('settings');
-  }, []);
+  }, [setPage]);
   // Warnings stay open until dismissed. Retain the original backend text across language changes.
   const [queuedToasts, setToasts] = useState<Toast[]>([]);
   const toasts = useMemo(() => queuedToasts.map(x => {
@@ -238,20 +229,18 @@ function useStore() {
   const [aiGuardCandidates, setAiGuardCandidates] = useState<AiLineCandidate[]>([]);
   const [aiGuardLocale, setAiGuardLocale] = useState<LocalePreview | null>(null);
   const aiGuardSeqRef = useRef(0);
-  const refreshAiGuardStatus = useCallback(async () => {
+  const refreshAiGuardStatus = useCallback(() => {
     const seq = ++aiGuardSeqRef.current;
-    try {
-      const next = await api.aiGuardStatus();
+    return api.aiGuardStatus().then(next => {
       if (aiGuardSeqRef.current === seq) setAiGuardStatusOverride(next);
       return next;
-    } catch { return undefined; }
+    }, () => undefined);
   }, []);
-  const refreshAiGuardConfig = useCallback(async () => {
-    try {
-      const next = await api.aiGuardConfig();
+  const refreshAiGuardConfig = useCallback(() => {
+    return api.aiGuardConfig().then(next => {
       setAiGuardConfigState(next);
       return next;
-    } catch { return undefined; }
+    }, () => undefined);
   }, []);
   const loadAiGuardCandidates = useCallback(async () => {
     try {
@@ -392,7 +381,6 @@ function useStore() {
       el.classList.add(`theme-${mode}`);
       el.lang = locale;
       el.dataset.style = uiStyle === 'win11' ? 'win11' : 'apple';
-      el.dataset.reducedTransparency = reducedTransparency ? 'true' : 'false';
       if (uiStyle !== 'win11') el.dataset.backdrop = 'solid';
       else if (el.dataset.backdrop === 'solid') el.dataset.backdrop = 'mica';
       document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t.bg);
@@ -438,7 +426,7 @@ function useStore() {
     }
 
     apply();
-  }, [mode, uiStyle, reducedTransparency, t.bg, locale]);
+  }, [mode, uiStyle, t.bg, locale]);
 
   // 自动主题模式下，仅由主窗口同步原生窗口底色与标题栏明暗（托盘窗口无需重复调用，不随无关 state 推送重复触发）
   const ready = st !== null;
@@ -816,7 +804,7 @@ function useStore() {
 
   return {
     ready: st !== null, loadErr, raw: st, ask, answerAsk, askConfirm, requestDisconnect,
-    themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, rCtrl, rCard, rModal, langMode, setLanguage, locale, tr, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settingsSection, openSettings, conn, setConn, connect, disconnect, allDown,
+    themeMode, setThemeMode, themeSchedule, setThemeSchedule, autoSunTimes: { sunrise: autoResolved.sunrise, sunset: autoResolved.sunset }, mode, t, uiStyle, setUiStyle, win11, reducedTransparency, setReducedTransparency, rCtrl, rCard, rModal, langMode, setLanguage, locale, tr, view, setView, page, setPage, nodesTab, setNodesTab, openNodes, settings, openSettings, closeSettings, conn, setConn, connect, disconnect, allDown,
     since, node, nodeId, selectedId, autoMode, manualName, selectAuto, setNodeId, nodes, test: (st?.test ?? 'idle') as TestState, runTest, cancelTest, tested: st?.tested ?? [],
     syncSub: st?.settings.syncSub ?? false, setSyncSub, weekly: st?.settings.schedule === 'weekly', setWeekly,
     schedule: st?.settings.schedule ?? 'off', setSchedule,

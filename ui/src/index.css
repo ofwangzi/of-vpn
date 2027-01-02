@@ -737,7 +737,6 @@ html.theme-switching * {
   @media (min-width: 860px) { .grid-2-sym { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
   /* Surfaces & Rows */
-  summary { min-height: 24px; }
   .card {
     border-radius: var(--r-card);
     border: 1px solid var(--line);
@@ -1033,14 +1032,6 @@ html.theme-switching * {
   .traffic-bar-enter {
     animation: trafficBarGrow 280ms cubic-bezier(0.22, 1.08, 0.36, 1) calc(var(--bar-i, 0) * 10ms) both;
   }
-  @keyframes glAccIn {
-    0% { opacity: 0; transform: translateY(-4px); filter: blur(3px); }
-    100% { opacity: 1; transform: translateY(0); filter: blur(0px); }
-  }
-  .gl-acc-in {
-    animation: glAccIn 240ms cubic-bezier(0.22, 1.06, 0.36, 1) both;
-  }
-
   .tag {
     display: inline-flex; height: 20px; align-items: center;
     border-radius: var(--r-tag); border: 1px solid var(--line);
@@ -1200,7 +1191,7 @@ html[data-style="win11"] .dialog-panel { animation-name: dialog-in-win11; }
 .map-ping { transform-box: fill-box; transform-origin: center; animation: map-ping 1.2s ease-out infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .map-arc-draw, .map-arc-flow, .map-ping, .ctx-menu-in, .gl-menu-item, .gl-acc-in, .opt-popover-anim, .traffic-bar-enter, .gl-action-check { animation: none !important; }
+  .map-arc-draw, .map-arc-flow, .map-ping, .ctx-menu-in, .gl-menu-item, .opt-popover-anim, .traffic-bar-enter, .gl-action-check { animation: none !important; }
   .dialog-panel { animation: scrim-in 160ms ease both; }
   .pg-anim { animation: none !important; transition-property: opacity, background-color, color !important; transition-duration: 160ms !important; }
   .btn:active, .btn-accent:active, .btn-danger:active, .btn-ghost:active, .chip:active, .search-pill:focus-within { transform: none !important; }
@@ -1254,4 +1245,146 @@ html[data-reduced-transparency="true"] :is(.gs-menu-apple, .gl-popup-panel, .gla
     border: 1px solid CanvasText !important; box-shadow: none; filter: none;
   }
   :is(.nav-indicator, [data-testid="node-row"].bg-\[var\(--sel\)\]) { border: 2px solid Highlight !important; }
+}
+
+/* Dialog portals sit directly under WinFrame, outside the page's viewport tier. */
+.dialog-layer { padding: 24px; }
+[data-win-frame] > .dialog-layer {
+  padding: var(--content-top) clamp(8px, 2vw, 24px) 24px;
+}
+.dialog-layer[inert] { pointer-events: none; }
+.dialog-layer[inert] ~ .dialog-layer .dialog-scrim { background: rgb(8 12 20 / 24%); }
+.dialog-panel { container: dialog / inline-size; overflow-wrap: anywhere; }
+/* WebGL canvases include a transparent shadow margin. Keep the lens visible
+   without adding that offscreen buffer to the dialog's scrollable width. */
+.dialog-panel :is([data-liquid-segmented], [data-liquid-switch]) {
+  overflow: clip;
+  overflow-clip-margin: 10px;
+}
+.dialog-header h2 { line-height: 28px; }
+.dialog-footer { flex-wrap: wrap; }
+.dialog-row {
+  display: flex; width: 100%; min-height: 44px; align-items: center; gap: 10px;
+  border-top: 1px solid var(--line); padding: 10px 0; text-align: left;
+  background: transparent; color: var(--text); cursor: pointer;
+}
+.dialog-row:first-child { border-top: 0; }
+.dialog-row:hover :is(.row-label, svg), .dialog-row:focus-visible .row-label { color: var(--accent); }
+
+.dialog-panel[data-layout="split"] { height: 600px; container-type: size; overflow: hidden; }
+.dialog-panel[data-layout="split"] > .dialog-header {
+  align-items: center; padding: 12px 16px 12px 22px; border-bottom: 1px solid var(--line);
+}
+.dialog-panel[data-layout="split"] > .dialog-header h2 { font-size: 17px; }
+.dialog-panel[data-layout="split"] > .dialog-body { padding: 0; }
+.settings-layout {
+  display: grid; grid-template-columns: 188px minmax(0, 1fr); height: 100%; min-height: 0;
+}
+.settings-nav {
+  display: flex; flex-direction: column; min-height: 0; gap: 4px;
+  padding: 16px 12px; overflow-y: auto; overscroll-behavior: contain;
+  border-right: 1px solid var(--line); background: var(--sidebar);
+}
+html[data-style="apple"]:not([data-reduced-transparency="true"]) .settings-nav {
+  background: linear-gradient(155deg, var(--accent-soft), transparent 80%), var(--sidebar);
+}
+.settings-nav button {
+  display: flex; align-items: center; gap: 10px; cursor: pointer; position: relative;
+  min-height: 38px; flex-shrink: 0; padding: 6px 10px; text-align: left;
+  font-size: var(--fs-body); font-weight: 500; color: var(--muted); border-radius: var(--r-ctrl);
+}
+.settings-nav button svg { flex-shrink: 0; width: 17px; height: 17px; }
+.settings-nav button:hover { color: var(--text); background: var(--hover); }
+.settings-nav button[aria-current] {
+  background: var(--sel); color: var(--accent); font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.settings-nav button:last-child { margin-top: auto; }
+.settings-detail {
+  --gutter: 24px; display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+}
+.settings-detail > h3 { padding: 18px var(--gutter) 12px; font-size: 17px; }
+.settings-scroll {
+  min-height: 0; display: flex; flex-direction: column; gap: 14px;
+  overflow-y: auto; overscroll-behavior: contain; padding: 2px var(--gutter) 20px;
+  container: settings / inline-size;
+}
+.settings-scroll > * { flex-shrink: 0; min-width: 0; }
+.settings-scroll .card > :last-child { padding-block: 6px; }
+.settings-scroll .row { padding-block: 10px; }
+.settings-scroll .row-hint { margin-top: 3px; }
+.settings-scroll .dialog-row { min-height: 48px; }
+.dialog-body .row > :nth-child(2) { max-width: 100%; flex-wrap: wrap; }
+.dialog-body .row select, .dialog-body [data-size]:has(> [data-gs]), .dialog-body [data-gs="trigger"] { max-width: 100%; }
+.dialog-body [data-gs="trigger"] > :first-child { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.dialog-body [data-gs="menu"][popover] {
+  position: fixed; margin: 0; inset: auto; color: var(--text); overflow-x: hidden;
+}
+.dialog-body [data-gs="menu"] { max-height: 210px; overflow-y: auto; overscroll-behavior: contain; }
+@container dialog (max-width: 700px) {
+  .settings-layout { grid-template-columns: 152px minmax(0, 1fr); }
+  .settings-nav { padding: 12px 8px; }
+  .settings-nav button { font-size: 13px; gap: 8px; padding-inline: 8px; }
+  .settings-detail { --gutter: 14px; }
+}
+@container dialog (max-width: 560px) {
+  .dialog-body, .dialog-header, .dialog-footer { padding-inline: 12px; --card-pad-x: 10px; }
+  .dialog-body .row { flex-wrap: wrap; gap: 8px; padding-block: 9px; }
+  .dialog-body .row > :nth-child(2) { margin-left: auto; }
+  .dialog-body .hotkey-row { grid-template-columns: minmax(0, 1fr); gap: 4px; padding-block: 6px; }
+  .dialog-body .hotkey-recorder { flex: 1; min-width: 0; }
+  .dialog-body [role="radiogroup"] > button { padding-inline: 6px; font-size: var(--fs-caption); }
+  .dialog-body [data-gs="menu"] { max-width: calc(100cqw - 46px); }
+  .settings-layout { grid-template-columns: 54px minmax(0, 1fr); }
+  .settings-nav { padding: 10px 6px; }
+  .settings-nav button { justify-content: center; }
+  .settings-nav button > span { display: none; }
+  .settings-nav button > i { position: absolute; top: 4px; right: 4px; }
+  .settings-detail { --gutter: 10px; }
+  .settings-detail > h3 { font-size: var(--fs-callout); padding-block: 12px 8px; }
+  .settings-scroll { gap: 10px; }
+  .settings-scroll .dialog-row { min-height: 42px; padding-block: 8px; }
+}
+@container settings (max-width: 500px) {
+  .row { flex-wrap: wrap; gap: 8px; }
+  .row > :nth-child(2) { margin-left: auto; }
+  .row:has([role="switch"]) > :first-child { flex: 1; }
+}
+@container settings (max-width: 340px) {
+  .card { --card-pad-x: 10px; }
+  .dialog-row { gap: 6px; }
+  .row [role="radiogroup"] > button { padding-inline: 5px; font-size: 12px; }
+}
+/* On short windows reclaim padding before introducing vertical scrolling. */
+@container dialog (max-height: 560px) {
+  .dialog-panel[data-layout="split"] > .dialog-header { padding-block: 8px; }
+  .settings-detail > h3 { padding-block: 8px 6px; }
+  .settings-scroll { gap: 8px; padding-bottom: 8px; }
+  .settings-scroll .card > :last-child { padding-block: 2px; }
+  .settings-scroll .row { padding-block: 7px; gap: 6px; }
+  .settings-scroll .dialog-row { min-height: 38px; padding-block: 6px; }
+  .settings-scroll .row > :first-child { flex: 1 1 160px; }
+  .settings-scroll .row:has([role="switch"]) > :first-child { flex: 1; }
+}
+@media (forced-colors: active) {
+  .settings-nav [aria-current] { outline: 2px solid Highlight; outline-offset: -2px; }
+}
+.cage-check { grid-template-columns: minmax(0, 140px) auto minmax(0, 1fr); }
+@container dialog (max-width: 480px) {
+  .cage-check { grid-template-columns: minmax(0, 1fr) auto; }
+  .cage-check > :last-child { grid-column: 1 / -1; }
+  .dialog-body .isp-fields { grid-template-columns: minmax(0, 1fr); }
+  .dialog-body [role="tab"] { font-size: var(--fs-caption); padding-inline: 8px; }
+}
+.optimize-page { container: optimize / inline-size; }
+@container optimize (max-width: 490px) {
+  [data-testid="cf-ips"] { overflow-x: auto; }
+  [data-testid="cf-ips"] > div { min-width: 390px; }
+  [data-testid="cf-line"] { grid-template-columns: minmax(0, 1fr) 104px; }
+  [data-testid="cf-line"] > span:last-child { grid-column: 1 / -1; }
+  [data-testid="cf-line"] > div:first-child > div:first-child { flex-wrap: wrap; }
+}
+@media (max-width: 859px) {
+  .home-tools .quick-list { max-height: clamp(140px, 28vh, 216px); }
 }

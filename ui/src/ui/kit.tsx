@@ -1,51 +1,68 @@
-import { useId, createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { useId, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { tr } from '../i18n';
 import { useApp } from '../store';
+import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import { LiquidSegmented } from './gl/LiquidSegmented';
 import { isForcedColorsActive } from './gl/runtime';
 
-/** 手风琴：多项各自展开，默认全收起。语义对齐 defaultExpandedKeys / AccordionItem id。 */
-const AccCtx = createContext<{ open: string[]; toggle: (id: string) => void }>({ open: [], toggle: () => {} });
-const ItemCtx = createContext<{ id: string; expanded: boolean }>({ id: '', expanded: false });
-
-export function Accordion({ defaultExpandedKeys = [], className = '', children }: {
-  defaultExpandedKeys?: string[]; className?: string; children: ReactNode;
-}) {
-  const [open, setOpen] = useState(defaultExpandedKeys);
-  const toggle = useCallback((id: string) => setOpen(c => (c.includes(id) ? c.filter(x => x !== id) : [...c, id])), []);
-  return <AccCtx.Provider value={{ open, toggle }}><div className={className}>{children}</div></AccCtx.Provider>;
-}
-
-export function AccordionItem({ id, children, className = '' }: { id: string; children: ReactNode; className?: string }) {
-  const { open } = useContext(AccCtx);
-  const expanded = open.includes(id);
+export function Check({ label, checked, onChange, ariaLabel, disabled = false }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string; disabled?: boolean }) {
+  const { t, rCtrl } = useApp();
   return (
-    <ItemCtx.Provider value={{ id, expanded }}>
-      <div data-accordion-item={id} data-expanded={expanded} className={className}>{children}</div>
-    </ItemCtx.Provider>
+    <SpringCheck label={label} ariaLabel={ariaLabel ?? (label || undefined)} checked={checked} onChange={onChange} disabled={disabled} strike="none" doneOpacity={1}
+      boxSize={18} boxRadius={Math.min(5, Math.max(4, rCtrl - 2))} fontSize={14} bounce={0.12} color={t.text} fillColor="var(--accent)" checkColor={t.accentInk} />
   );
 }
 
-export function AccordionTrigger({ children, className = '' }: { children: ReactNode; className?: string }) {
-  const { id, expanded } = useContext(ItemCtx);
-  const { toggle } = useContext(AccCtx);
+interface DialogRowProps {
+  title: string;
+  hint?: ReactNode;
+  value?: ReactNode;
+  testid?: string;
+}
+
+/** 整行作为入口，右侧只放简短状态。 */
+export function DialogRow({ title, hint, value, testid, onOpen }: DialogRowProps & { onOpen: () => void }) {
   return (
-    <button type="button" aria-expanded={expanded} onClick={() => toggle(id)}
-      className={`flex w-full cursor-pointer items-center gap-1.5 text-left ${className}`}>
-      <svg aria-hidden="true" className={`shrink-0 text-[var(--muted)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
-        width="12" height="12" viewBox="0 0 16 16" fill="none">
+    <button type="button" aria-haspopup="dialog" data-testid={testid} className="dialog-row" onClick={onOpen}>
+      <span className="min-w-0 flex-1">
+        <span className="row-label block">{title}</span>
+        {hint && <span className="row-hint block">{hint}</span>}
+      </span>
+      {value && <span title={typeof value === 'string' ? value : undefined}
+        className={`max-w-[42%] text-right text-[length:var(--fs-caption)] text-[var(--muted)] ${typeof value === 'string' ? 'truncate' : ''}`}>{value}</span>}
+      <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="15" height="15" viewBox="0 0 16 16" fill="none">
         <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
-      {children}
     </button>
   );
 }
 
-export function AccordionContent({ children, className = '' }: { children: ReactNode; className?: string }) {
-  const { expanded } = useContext(ItemCtx);
-  if (!expanded) return null;
-  return <div className={`gl-acc-in ${className}`}>{children}</div>;
+/** 用于不需要外部跳转的局部详情。 */
+export function DetailRow({ children, width, ...row }: DialogRowProps & { children: ReactNode; width?: number }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <DialogRow {...row} onOpen={() => setOpen(true)} />
+      {open && (
+        <Dialog title={row.title} width={width} testid={row.testid && `${row.testid}-dialog`} onClose={() => setOpen(false)}>
+          {children}
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+export function HelpList({ items }: { items: [string, string][] }) {
+  return (
+    <dl className="space-y-4">
+      {items.map(([question, answer]) => (
+        <div key={question}>
+          <dt className="row-label">{question}</dt>
+          <dd className="row-hint mt-1">{answer}</dd>
+        </div>
+      ))}
+    </dl>
+  );
 }
 
 /** 页面标题区：无衬线清晰标题 + 一句说明 + 右侧主操作。 */
@@ -344,35 +361,53 @@ export function LinkButton({ children, onClick, tone = 'accent' }: { children: R
   );
 }
 
-const dialogStack: symbol[] = [];
+const dialogStack: HTMLElement[] = [];
 
-/** 统一模态弹窗：圆角、阴影、进场动效、栈顶 Esc 响应与焦点陷阱全应用一致。 */
-export function Dialog({ title, description, onClose, children, footer, width = 480, initialFocus, testid, role = 'dialog', scrimClose = true, scroll = true }: {
+interface DialogProps {
   title: ReactNode; description?: ReactNode; onClose: () => void; children?: ReactNode; footer?: ReactNode;
   width?: number; initialFocus?: RefObject<HTMLElement | null>; testid?: string;
   role?: 'dialog' | 'alertdialog'; scrimClose?: boolean;
   /** false when the body is short: an overflow container would clip absolutely positioned menus. */
   scroll?: boolean;
-}) {
-  const { win11, mode } = useApp();
+  layout?: 'default' | 'split';
+}
+
+/** Wait for the frame to commit. A deep link can mount a parent and a child in the same render.
+ * Mounting each portal after its parent keeps the DOM, focus and Esc order identical. */
+export function Dialog(props: DialogProps) {
+  const [host, setHost] = useState<Element | null>();
+  if (host === undefined) {
+    return <span hidden ref={node => {
+      if (node) setHost(document.querySelector('[data-win-frame]'));
+    }} />;
+  }
+  return host ? createPortal(<DialogSurface {...props} />, host) : <DialogSurface {...props} />;
+}
+
+function DialogSurface({ title, description, onClose, children, footer, width = 480, initialFocus, testid, role = 'dialog', scrimClose = true, scroll = true, layout = 'default' }: DialogProps) {
+  const { win11, mode, tr } = useApp();
+  const layer = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const descId = useId();
   const box = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useLayoutEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   const focusables = () => [...(box.current?.querySelectorAll<HTMLElement>(
-    'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])];
-  useEffect(() => {
-    const token = Symbol('dialog');
-    dialogStack.push(token);
+    'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])].filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+  useLayoutEffect(() => {
+    const current = layer.current!;
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    (initialFocus?.current ?? focusables()[0] ?? box.current)?.focus();
-    const onKey = (e: KeyboardEvent | globalThis.KeyboardEvent) => {
-      if (dialogStack[dialogStack.length - 1] !== token) return;
+    const previous = dialogStack.at(-1);
+    const background = current.closest('[data-win-frame]')?.querySelectorAll<HTMLElement>(':scope > :not(.dialog-layer)');
+    if (previous) previous.inert = true;
+    else background?.forEach(el => { el.inert = true; });
+    dialogStack.push(current);
+    (initialFocus?.current ?? focusables()[0] ?? box.current)?.focus({ preventScroll: true });
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (dialogStack.at(-1) !== current || e.defaultPrevented || e.isComposing) return;
       if (e.key === 'Escape') {
-        if (e.defaultPrevented) return;
         e.preventDefault();
-        onCloseRef.current();
+        if (!e.repeat) onCloseRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
@@ -380,7 +415,7 @@ export function Dialog({ title, description, onClose, children, footer, width = 
       if (!list.length) return;
       const first = list[0], last = list[list.length - 1];
       const activeEl = document.activeElement;
-      if (!activeEl || !box.current?.contains(activeEl)) {
+      if (!activeEl || activeEl === box.current || !box.current?.contains(activeEl)) {
         e.preventDefault();
         (e.shiftKey ? last : first).focus();
         return;
@@ -390,10 +425,18 @@ export function Dialog({ title, description, onClose, children, footer, width = 
     };
     document.addEventListener('keydown', onKey);
     return () => {
-      const idx = dialogStack.lastIndexOf(token);
-      if (idx >= 0) dialogStack.splice(idx, 1);
       document.removeEventListener('keydown', onKey);
-      if (prevFocus && prevFocus.isConnected) prevFocus.focus({ preventScroll: true });
+      const top = dialogStack.at(-1) === current;
+      dialogStack.splice(dialogStack.indexOf(current), 1);
+      current.inert = false;
+      if (!top) return;
+      const parent = dialogStack.at(-1);
+      if (parent) parent.inert = false;
+      else background?.forEach(el => { el.inert = false; });
+      if (prevFocus?.isConnected && (!parent || parent.contains(prevFocus))) prevFocus.focus({ preventScroll: true });
+      if (parent && !parent.contains(document.activeElement)) {
+        parent.querySelector<HTMLElement>('.dialog-panel')?.focus({ preventScroll: true });
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -402,14 +445,17 @@ export function Dialog({ title, description, onClose, children, footer, width = 
     : mode === 'dark'
       ? 'bg-[rgba(4,6,10,0.56)]'
       : 'bg-[rgba(15,23,42,0.28)]';
-  const content = (
-    <div className="absolute inset-0 z-50 flex items-center justify-center p-6">
-      <div aria-hidden="true" className={`dialog-scrim absolute inset-0 ${scrimBg}`} onClick={scrimClose ? onClose : undefined} />
-      <div ref={box} tabIndex={-1} role={role} aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descId : undefined} data-testid={testid}
+  return (
+    <div ref={layer} className="dialog-layer absolute inset-0 z-50 flex items-center justify-center">
+      <div aria-hidden="true" className={`dialog-scrim absolute inset-0 ${scrimBg}`} onClick={e => {
+        e.stopPropagation();
+        if (scrimClose && dialogStack.at(-1) === layer.current) onClose();
+      }} />
+      <div ref={box} tabIndex={-1} role={role} aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descId : undefined} data-testid={testid} data-layout={layout}
         onClick={e => e.stopPropagation()}
         className="dialog-panel relative z-[1] flex max-h-full w-full min-w-0 flex-col rounded-[var(--r-modal)] border border-[var(--line2)] bg-[var(--elevated)] outline-none"
         style={{ maxWidth: width, boxShadow: 'var(--shadow)' }}>
-        <div className="relative z-[1] flex shrink-0 items-start justify-between gap-[var(--sp-3)] px-[var(--sp-5)] pt-[var(--sp-4)]">
+        <div className="dialog-header relative z-[1] flex shrink-0 items-start justify-between gap-[var(--sp-3)] px-[var(--sp-5)] pt-[var(--sp-4)]">
           <div className="min-w-0">
             <h2 id={titleId} className="text-[length:var(--fs-callout)] font-semibold">{title}</h2>
             {description && <p id={descId} className="mt-[2px] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{description}</p>}
@@ -417,11 +463,9 @@ export function Dialog({ title, description, onClose, children, footer, width = 
           <button type="button" onClick={onClose} aria-label={tr('common.close')}
             className={`grid h-7 w-7 shrink-0 cursor-pointer place-items-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${win11 ? 'rounded-[var(--r-ctrl-inner)]' : 'rounded-full'}`}>✕</button>
         </div>
-        {children && <div className={`scroll-thin overscroll-contain relative z-[1] min-h-0 flex-1 px-[var(--sp-5)] py-[var(--sp-3)] ${scroll ? 'overflow-y-auto' : 'overflow-visible'}`}>{children}</div>}
+        {children && <div className={`dialog-body scroll-thin overscroll-contain relative z-[1] min-h-0 flex-1 px-[var(--sp-5)] py-[var(--sp-3)] ${layout === 'split' ? 'overflow-hidden' : scroll ? 'overflow-y-auto' : 'overflow-visible'}`}>{children}</div>}
         {footer && <div className="dialog-footer relative z-[1] flex shrink-0 items-center justify-end gap-[var(--sp-2)] px-[var(--sp-5)] pb-[var(--sp-4)]">{footer}</div>}
       </div>
     </div>
   );
-  const host = typeof document !== 'undefined' ? document.querySelector('[data-win-frame]') : null;
-  return host ? createPortal(content, host) : content;
 }

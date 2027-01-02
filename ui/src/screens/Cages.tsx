@@ -11,6 +11,7 @@ import type { DictKey } from '../i18n';
 import { useApp } from '../store';
 import { Copyable, StyleSwitch } from '../ui/fluent';
 import { GlassBtn } from '../ui/gl/NativeGlass';
+import { DetailRow, Dialog, DialogRow, Tabs } from '../ui/kit';
 import { Panel, Row } from '../ui/Win';
 
 const PRESETS = ['claude', 'openai', 'gemini', 'cursor', 'grok', 'custom'] as const;
@@ -105,7 +106,7 @@ function basisKey(code: string): DictKey {
   return key;
 }
 
-function CageIntelDrawer({
+function CageIntel({
   cageId,
   report,
   loading,
@@ -121,6 +122,7 @@ function CageIntelDrawer({
   onClear: () => void;
 }) {
   const { tr, toast } = useApp();
+  const [tab, setTab] = useState<'diagnostics' | 'hosts' | 'privacy'>('diagnostics');
   const [filter, setFilter] = useState<HostFilter>('all');
 
   const hosts = useMemo(() => {
@@ -149,118 +151,126 @@ function CageIntelDrawer({
       </div>
     );
   }
-  if (!report) return null;
+  if (!report) return (
+    <div role="alert" className="flex items-center justify-between gap-2">
+      {tr('cages.intelLoadFailed')}
+      <GlassBtn size="xs" onClick={onRefresh}>{tr('common.retry')}</GlassBtn>
+    </div>
+  );
 
   const s = report.summary;
   const telemetryCount = s.telemetry + s.errorReporting;
+  const active = tab === 'privacy' && !report.privacyGuide.length ? 'diagnostics' : tab;
 
   return (
-    <div className="mt-3 flex flex-col gap-3 border-t border-[var(--line)] pt-3" data-testid={`cage-intel-${cageId}`}>
-      {/* 1. 诚实保护诊断 */}
-      <div className="flex flex-col gap-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('cages.diagTitle')}</span>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <GlassBtn size="xs" disabled={loading} onClick={onRefresh}>{tr('cages.intelRefresh')}</GlassBtn>
-            <GlassBtn size="xs" onClick={() => void copyReport()}>{tr('cages.intelCopyReport')}</GlassBtn>
-            {s.total > 0 && (
-              <GlassBtn size="xs" variant="clear" onClick={onClear}>{tr('cages.intelClear')}</GlassBtn>
-            )}
-          </div>
-        </div>
-        <div className="flex flex-col gap-1.5 rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] p-2.5">
-          {report.diagnostics.map(d => (
-            <div key={d.check} className="grid grid-cols-[minmax(0,140px)_auto_minmax(0,1fr)] items-baseline gap-2 text-[length:var(--fs-caption)]">
-              <span className="truncate font-medium text-[var(--text)]">
-                {tr(DIAG_CHECK_KEYS[d.check] ?? 'cages.diag.check.exitPin')}
-              </span>
-              <span className="tag shrink-0" style={{ color: diagTone(d.status) }}>
-                {tr(DIAG_STATUS_KEYS[d.status] ?? 'cages.diag.status.unverified')}
-              </span>
-              <span className="min-w-0 leading-relaxed text-[var(--muted)]">
-                {tr(d.detailCode as DictKey, d.params)}
-              </span>
-            </div>
-          ))}
-        </div>
+    <div className="flex flex-col gap-3" data-testid={`cage-intel-${cageId}`}>
+      <Tabs label={tr('cages.intelToggle')} value={active} onChange={setTab} items={[
+        { value: 'diagnostics', label: tr('cages.tabDiagnostics') },
+        { value: 'hosts', label: tr('cages.tabHosts') },
+        ...(report.privacyGuide.length ? [{ value: 'privacy' as const, label: tr('cages.tabPrivacy') }] : []),
+      ]} />
+      <div className="flex flex-wrap items-center gap-2">
+        <GlassBtn size="xs" disabled={loading} onClick={onRefresh}>{tr('cages.intelRefresh')}</GlassBtn>
+        <GlassBtn size="xs" onClick={() => void copyReport()}>{tr('cages.intelCopyReport')}</GlassBtn>
+        {s.total > 0 && (
+          <GlassBtn size="xs" disabled={loading} variant="clear" onClick={onClear}>{tr('cages.intelClear')}</GlassBtn>
+        )}
       </div>
-
-      {/* 2. 本次会话连接观察与未知连接发现 */}
-      <div className="flex flex-col gap-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('cages.hostsTitle')}</span>
-          <div className="flex flex-wrap items-center gap-1">
-            {([
-              ['all', tr('cages.filter.all', { n: s.total })],
-              ['core', tr('cages.filter.core', { n: s.core })],
-              ['telemetry', tr('cages.filter.telemetry', { n: telemetryCount })],
-              ['infrastructure', tr('cages.filter.infrastructure', { n: s.infrastructure })],
-              ['unknown', tr('cages.filter.unknown', { n: s.unknown })],
-            ] as const).map(([key, label]) => (
-              <GlassBtn
-                key={key}
-                size="xs"
-                variant={filter === key ? 'accent' : 'clear'}
-                aria-pressed={filter === key}
-                onClick={() => setFilter(key)}
-              >
-                {label}
-              </GlassBtn>
+      {active === 'diagnostics' && (
+        <div className="flex flex-col gap-2">
+          <span className="row-label">{tr('cages.diagTitle')}</span>
+          <div className="flex flex-col gap-1.5 rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] p-2.5">
+            {report.diagnostics.map(d => (
+              <div key={d.check} className="cage-check grid items-baseline gap-2 text-[length:var(--fs-caption)]">
+                <span className="truncate font-medium text-[var(--text)]">
+                  {tr(DIAG_CHECK_KEYS[d.check] ?? 'cages.diag.check.exitPin')}
+                </span>
+                <span className="tag shrink-0" style={{ color: diagTone(d.status) }}>
+                  {tr(DIAG_STATUS_KEYS[d.status] ?? 'cages.diag.status.unverified')}
+                </span>
+                <span className="min-w-0 leading-relaxed text-[var(--muted)]">
+                  {tr(d.detailCode as DictKey, d.params)}
+                </span>
+              </div>
             ))}
           </div>
         </div>
-
-        {s.total === 0 ? (
-          <p className="rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-[length:var(--fs-caption)] text-[var(--muted)]">
-            {tr('cages.hostsEmpty')}
-          </p>
-        ) : hosts.length === 0 ? (
-          <p className="rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-[length:var(--fs-caption)] text-[var(--muted)]">
-            {tr('cages.hostsEmptyFiltered')}
-          </p>
-        ) : (
-          <div className="flex flex-col divide-y divide-[var(--line)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3">
-            {hosts.map(h => {
-              const isUnackedUnknown = h.intel.purpose === 'unknown' && !h.acknowledged;
-              return (
-                <div key={h.host} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="mono truncate text-[length:var(--fs-caption)] font-medium text-[var(--text)]" title={h.host}>
-                        {h.host}
-                      </span>
-                      <span className="tag" style={{ color: purposeTone(h.intel.purpose) }}>
-                        {tr(PURPOSE_KEYS[h.intel.purpose])}
-                      </span>
-                      <span className="tag text-[var(--muted)]">
-                        {tr(CONFIDENCE_KEYS[h.intel.confidence])}
-                      </span>
-                      {h.intel.mixedUse && <span className="tag text-[var(--muted)]">{tr('intel.mixedUse')}</span>}
-                      {h.intel.vendor && <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{h.intel.vendor}</span>}
-                    </div>
-                    <p className="mt-0.5 text-[length:var(--fs-caption)] leading-snug text-[var(--muted)]">
-                      {tr(basisKey(h.intel.basisCode))}
-                      {h.processes.length > 0 ? ` · ${h.processes.join(', ')}` : ''}
-                      {` · ${tr('cages.hits', { n: h.hits })} · ↑ ${fmtBytes(h.upload)} ↓ ${fmtBytes(h.download)}`}
-                    </p>
-                  </div>
-                  {isUnackedUnknown ? (
-                    <GlassBtn size="xs" onClick={() => onAck(h.host)}>{tr('cages.ackBtn')}</GlassBtn>
-                  ) : h.intel.purpose === 'unknown' && h.acknowledged ? (
-                    <span className="tag text-[var(--muted)]">{tr('cages.acked')}</span>
-                  ) : null}
-                </div>
-              );
-            })}
+      )}
+      {active === 'hosts' && (
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('cages.hostsTitle')}</span>
+            <div className="flex flex-wrap items-center gap-1">
+              {([
+                ['all', tr('cages.filter.all', { n: s.total })],
+                ['core', tr('cages.filter.core', { n: s.core })],
+                ['telemetry', tr('cages.filter.telemetry', { n: telemetryCount })],
+                ['infrastructure', tr('cages.filter.infrastructure', { n: s.infrastructure })],
+                ['unknown', tr('cages.filter.unknown', { n: s.unknown })],
+              ] as const).map(([key, label]) => (
+                <GlassBtn
+                  key={key}
+                  size="xs"
+                  variant={filter === key ? 'accent' : 'clear'}
+                  aria-pressed={filter === key}
+                  onClick={() => setFilter(key)}
+                >
+                  {label}
+                </GlassBtn>
+              ))}
+            </div>
           </div>
-        )}
-      </div>
 
-      {/* 3. 官方隐私与遥测参考（只读） */}
-      {report.privacyGuide.length > 0 && (
+          {s.total === 0 ? (
+            <p className="rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-[length:var(--fs-caption)] text-[var(--muted)]">
+              {tr('cages.hostsEmpty')}
+            </p>
+          ) : hosts.length === 0 ? (
+            <p className="rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5 text-[length:var(--fs-caption)] text-[var(--muted)]">
+              {tr('cages.hostsEmptyFiltered')}
+            </p>
+          ) : (
+            <div className="scroll-thin flex max-h-[42vh] flex-col divide-y divide-[var(--line)] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3">
+              {hosts.map(h => {
+                const isUnackedUnknown = h.intel.purpose === 'unknown' && !h.acknowledged;
+                return (
+                  <div key={h.host} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="mono truncate text-[length:var(--fs-caption)] font-medium text-[var(--text)]" title={h.host}>
+                          {h.host}
+                        </span>
+                        <span className="tag" style={{ color: purposeTone(h.intel.purpose) }}>
+                          {tr(PURPOSE_KEYS[h.intel.purpose])}
+                        </span>
+                        <span className="tag text-[var(--muted)]">
+                          {tr(CONFIDENCE_KEYS[h.intel.confidence])}
+                        </span>
+                        {h.intel.mixedUse && <span className="tag text-[var(--muted)]">{tr('intel.mixedUse')}</span>}
+                        {h.intel.vendor && <span className="text-[length:var(--fs-caption)] text-[var(--muted)]">{h.intel.vendor}</span>}
+                      </div>
+                      <p className="mt-0.5 text-[length:var(--fs-caption)] leading-snug text-[var(--muted)]">
+                        {tr(basisKey(h.intel.basisCode))}
+                        {h.processes.length > 0 ? ` · ${h.processes.join(', ')}` : ''}
+                        {` · ${tr('cages.hits', { n: h.hits })} · ↑ ${fmtBytes(h.upload)} ↓ ${fmtBytes(h.download)}`}
+                      </p>
+                    </div>
+                    {isUnackedUnknown ? (
+                      <GlassBtn size="xs" onClick={() => onAck(h.host)}>{tr('cages.ackBtn')}</GlassBtn>
+                    ) : h.intel.purpose === 'unknown' && h.acknowledged ? (
+                      <span className="tag text-[var(--muted)]">{tr('cages.acked')}</span>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      {active === 'privacy' && (
         <div className="flex flex-col gap-1.5">
           <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('cages.privacyTitle')}</span>
-          <div className="flex flex-col divide-y divide-[var(--line)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3">
+          <div className="scroll-thin flex max-h-[42vh] flex-col divide-y divide-[var(--line)] overflow-y-auto rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-3">
             {report.privacyGuide.map(item => (
               <div key={item.id} className="flex flex-col gap-1 py-2">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -291,7 +301,7 @@ function CageIntelDrawer({
 }
 
 export default function Cages() {
-  const { raw, tr, toast } = useApp();
+  const { raw, tr, toast, askConfirm } = useApp();
   const savedCages = raw?.settings.cages;
   const cages: Cage[] = useMemo(() => savedCages ?? [], [savedCages]);
   const runtime: UiCage[] = raw?.cages ?? [];
@@ -302,7 +312,10 @@ export default function Cages() {
   const [preset, setPreset] = useState<string>('claude');
   const [cli, setCli] = useState('claude');
   const [busy, setBusy] = useState<string | null>(null);
-  const [openIntel, setOpenIntel] = useState<Record<string, boolean>>({});
+  const [adding, setAdding] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [openIntel, setOpenIntel] = useState(false);
   const [reports, setReports] = useState<Record<string, CageTelemetryReport>>({});
   const [intelBusy, setIntelBusy] = useState<Record<string, boolean>>({});
 
@@ -329,12 +342,6 @@ export default function Cages() {
     }
   }, [toast, tr]);
 
-  const toggleIntel = (id: string) => {
-    const next = !openIntel[id];
-    setOpenIntel(prev => ({ ...prev, [id]: next }));
-    if (next) void loadTelemetry(id);
-  };
-
   const ackHost = async (id: string, host: string) => {
     try {
       await api.ackCageHost(id, host);
@@ -353,11 +360,33 @@ export default function Cages() {
     }
   };
 
-  const save = async (next: Cage[], why: string) => {
+  const save = async (next: Cage[]) => {
+    if (saving) return false;
+    setSaving(true);
     try {
       await api.setSettings({ cages: next });
+      return true;
     } catch (e) {
-      toast({ title: why, description: (e as { msg?: string })?.msg ?? String(e), tone: 'bad' });
+      toast({ title: tr('cages.saveFailed'), description: (e as { msg?: string })?.msg ?? String(e), tone: 'bad' });
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const add = async () => {
+    if (!nextId || !canEgress || cages.length >= MAX_CAGES) return;
+    if (await save([...cages, {
+      id: nextId, preset, enabled: true, egress: ispOn ? 'ispExit' : { node: nodes[0]?.name ?? '' },
+      pinnedIp: null, processBound: true,
+    }])) setAdding(false);
+  };
+
+  const remove = async (id: string) => {
+    if (!(await askConfirm(tr('cages.removeConfirm', { id }), tr('cages.remove'), { danger: true }))) return;
+    if (await save(cages.filter(c => c.id !== id))) {
+      setSelected(null);
+      setReports(prev => { const next = { ...prev }; delete next[id]; return next; });
     }
   };
 
@@ -389,134 +418,173 @@ export default function Cages() {
   };
 
   return (
-    <div className="flex flex-col gap-4">
-      <Panel title={tr('cages.title')}>
-        <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('cages.intro')}</p>
-        <ul className="mt-2 list-disc space-y-1 pl-4 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-          <li>{tr('cages.honestPort')}</li>
-          <li>{tr('cages.honestWsl')}</li>
-          <li>{tr('cages.honestNoLoopback')}</li>
-        </ul>
-      </Panel>
-
-      <Panel title={tr('cages.addTitle')} right={
-        <GlassBtn size="xs" disabled={!nextId || !canEgress || cages.length >= MAX_CAGES} onClick={() => save(
-          [...cages, { id: nextId, preset, enabled: true, egress: ispOn ? 'ispExit' : { node: nodes[0]?.name ?? '' }, pinnedIp: null, processBound: true }],
-          tr('cages.saveFailed'),
-        )}>{tr('cages.add')}</GlassBtn>
+    <>
+      <Panel title={tr('cages.title')} right={
+        <GlassBtn size="sm" variant="accent" data-testid="cage-add" aria-haspopup="dialog"
+          disabled={cages.length >= MAX_CAGES} onClick={() => setAdding(true)}>
+          {tr('cages.add')}
+        </GlassBtn>
       }>
-        <div className="flex flex-wrap items-center gap-2">
-          {PRESETS.map(p => (
-            <GlassBtn key={p} size="xs" variant={preset === p ? 'accent' : 'clear'} aria-pressed={preset === p} onClick={() => setPreset(p)}>{p}</GlassBtn>
-          ))}
-        </div>
-        <p className="mt-2 text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('cages.idHint', { id: nextId || '—' })}</p>
-        {!canEgress && <p className="mt-1 text-[length:var(--fs-caption)] text-[var(--bad)]">{tr('cages.noEgressHint')}</p>}
+        <p className="row-hint pb-2">{tr('cages.intro')}</p>
+        {cages.length >= MAX_CAGES && <p className="row-hint">{tr('cages.limit', { count: MAX_CAGES })}</p>}
+        <DetailRow title={tr('cages.scope')} testid="cage-scope">
+          <ul className="row-hint list-disc space-y-2 pl-4">
+            <li>{tr('cages.honestPort')}</li>
+            <li>{tr('cages.honestWsl')}</li>
+            <li>{tr('cages.honestNoLoopback')}</li>
+          </ul>
+        </DetailRow>
       </Panel>
 
-      {cages.length === 0 && (
+      {adding && (
+        <Dialog title={tr('cages.addTitle')} testid="cage-add-dialog" onClose={() => { if (!saving) setAdding(false); }}
+          footer={<GlassBtn variant="accent" disabled={!nextId || !canEgress || saving} onClick={() => void add()} data-testid="cage-create">
+            {tr('cages.add')}
+          </GlassBtn>}>
+          <div className="flex flex-wrap items-center gap-2">
+            {PRESETS.map(p => (
+              <GlassBtn key={p} size="xs" disabled={saving} variant={preset === p ? 'accent' : 'clear'}
+                aria-pressed={preset === p} onClick={() => setPreset(p)}>{p === 'custom' ? tr('cages.custom') : p}</GlassBtn>
+            ))}
+          </div>
+          <p className="row-hint mt-3">{tr('cages.idHint', { id: nextId || '—' })}</p>
+          {!canEgress && <p className="mt-1 text-[length:var(--fs-caption)] text-[var(--bad)]">{tr('cages.noEgressHint')}</p>}
+        </Dialog>
+      )}
+
+      {cages.length === 0 ? (
         <Panel title={tr('cages.emptyTitle')}>
-          <p className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('cages.emptyHint')}</p>
+          <p className="row-hint">{tr('cages.emptyHint')}</p>
+        </Panel>
+      ) : (
+        <Panel>
+          <div className="scroll-thin max-h-64 overflow-y-auto" data-testid="cage-list">
+            {cages.map(cage => {
+              const rt = runtime.find(r => r.id === cage.id);
+              const state = rt?.state ?? 'blocked';
+              const observed = rt?.observedHosts ?? 0;
+              const unknownCount = rt?.unknownHosts ?? 0;
+              return (
+                <DialogRow key={cage.id} testid="cage-manage" title={cage.id} onOpen={() => {
+                  setOpenIntel(false);
+                  setSelected(cage.id);
+                }} hint={
+                  <span className="flex flex-wrap gap-x-2">
+                    {cage.preset && <span>{cage.preset === 'custom' ? tr('cages.custom') : cage.preset}</span>}
+                    {observed > 0 && <span>{tr('cages.intelBadge', { total: observed })}</span>}
+                    {unknownCount > 0 && <span className="text-[var(--bad)]">{tr('cages.intelUnknownBadge', { n: unknownCount })}</span>}
+                    {cage.enabled && rt?.reasonCode && (state === 'tripped' || state === 'unavailable') && (
+                      <span className="basis-full text-[var(--bad)]">{reasonText(rt)}</span>
+                    )}
+                  </span>
+                } value={
+                  <span style={{ color: cage.enabled ? stateTone(state) : 'var(--muted)' }}>
+                    {cage.enabled ? tr(STATE_KEYS[state] ?? 'cages.state.blocked') : tr('common.disabled')}
+                  </span>
+                } />
+              );
+            })}
+          </div>
         </Panel>
       )}
 
-      {cages.map(cage => {
+      {cages.filter(c => c.id === selected).map(cage => {
         const rt = runtime.find(r => r.id === cage.id);
         const state = rt?.state ?? 'blocked';
         const url = PRESET_URL[cage.preset ?? ''];
         const cmds = cliCommands(rt?.port);
-        const observed = rt?.observedHosts ?? 0;
-        const unknownCount = rt?.unknownHosts ?? 0;
-        const expanded = !!openIntel[cage.id];
         return (
-          <Panel key={cage.id} title={`${cage.id}${cage.preset ? ` · ${cage.preset}` : ''}`} right={
-            <div className="flex flex-wrap items-center gap-1.5">
-              {observed > 0 && (
-                <span className="tag text-[var(--muted)]">{tr('cages.intelBadge', { total: observed })}</span>
-              )}
-              {unknownCount > 0 && (
-                <span className="tag text-[var(--bad)]">{tr('cages.intelUnknownBadge', { n: unknownCount })}</span>
-              )}
-              <GlassBtn size="xs" variant={expanded ? 'accent' : 'clear'} onClick={() => toggleIntel(cage.id)}>
-                {expanded ? tr('cages.intelHide') : tr('cages.intelToggle')}
-              </GlassBtn>
-              <GlassBtn size="xs" onClick={() => save(cages.map(c => c.id === cage.id ? { ...c, enabled: !c.enabled } : c), tr('cages.saveFailed'))}>
-                {cage.enabled ? tr('cages.disable') : tr('cages.enable')}
-              </GlassBtn>
-              <GlassBtn size="xs" variant="danger" onClick={() => save(cages.filter(c => c.id !== cage.id), tr('cages.saveFailed'))}>
-                {tr('cages.remove')}
-              </GlassBtn>
-            </div>
-          }>
-            <Row label={tr('cages.state')} hint={reasonText(rt)}>
-              <span style={{ color: stateTone(state) }}>{tr(STATE_KEYS[state] ?? 'cages.state.blocked')}</span>
-            </Row>
-            <Row label={tr('cages.port')} hint={tr('cages.portHint')}>
-              <span className="tnum">{rt?.port ?? '—'}</span>
-            </Row>
-            <Row label={tr('cages.pinned')} hint={tr('cages.pinnedHint')}>
-              <span className="tnum">{rt?.pinnedIp ?? cage.pinnedIp ?? tr('cages.notPinned')}</span>
-              {cage.pinnedIp && (
-                <GlassBtn size="xs" onClick={() => save(cages.map(c => c.id === cage.id ? { ...c, pinnedIp: null } : c), tr('cages.saveFailed'))}>
-                  {tr('cages.repin')}
+          <Dialog key={cage.id} title={`${tr('cages.manage')} · ${cage.id}`} testid="cage-dialog"
+            width={660} onClose={() => setSelected(null)}>
+            <Panel>
+              <div className="flex flex-wrap justify-end gap-2 pb-2">
+                <GlassBtn size="xs" disabled={saving} data-testid="cage-toggle"
+                  onClick={() => void save(cages.map(c => c.id === cage.id ? { ...c, enabled: !c.enabled } : c))}>
+                  {cage.enabled ? tr('cages.disable') : tr('cages.enable')}
                 </GlassBtn>
-              )}
-            </Row>
-            <Row label={tr('cages.egress')}>
-              <select
-                className="fld h-[34px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
-                value={egressLabel(cage.egress)}
-                onChange={e => {
-                  const v = e.target.value;
-                  save(cages.map(c => c.id === cage.id ? { ...c, egress: v === 'ispExit' ? 'ispExit' : { node: v }, pinnedIp: null } : c), tr('cages.saveFailed'));
-                }}
-              >
-                <option value="ispExit" disabled={!ispOn}>{tr('cages.egressIsp')}</option>
-                {nodes.map(n => <option key={n.id} value={n.name}>{n.name}</option>)}
-              </select>
-            </Row>
-            <Row label={tr('cages.bound')} hint={tr('cages.boundHint')}>
-              <StyleSwitch
-                checked={cage.processBound}
-                onChange={v => save(cages.map(c => c.id === cage.id ? { ...c, processBound: v } : c), tr('cages.saveFailed'))}
-                label={tr('cages.bound')}
-              />
-            </Row>
-            <Row label={tr('cages.launch')} hint={connected ? tr('cages.launchHint') : tr('cages.notConnected')}>
-              <div className="flex flex-wrap items-center gap-2">
-                <GlassBtn size="xs" disabled={busy === cage.id || !cage.enabled || !connected} onClick={() => launch(cage.id, 'chrome', url)}>Chrome</GlassBtn>
-                <GlassBtn size="xs" disabled={busy === cage.id || !cage.enabled || !connected} onClick={() => launch(cage.id, 'edge', url)}>Edge</GlassBtn>
+                <GlassBtn size="xs" disabled={saving} variant="danger" data-testid="cage-remove" onClick={() => void remove(cage.id)}>
+                  {tr('cages.remove')}
+                </GlassBtn>
               </div>
-            </Row>
-            {/* Row's trailing slot is for compact controls. Long instructions need the full panel width. */}
-            <Row label={tr('cages.cli')} hint={tr('cages.cliHint')} />
-            {cage.processBound ? (
-              <p className="min-w-0 text-[length:var(--fs-caption)] leading-relaxed text-[var(--bad)]">{tr('cages.cliBound')}</p>
-            ) : (
-              <div className="flex min-w-0 flex-col gap-2">
-                <input
-                  className="fld h-[34px] w-[140px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
-                  value={cli}
-                  onChange={e => setCli(e.target.value)}
-                  aria-label={tr('cages.cliLabel')}
+              <Row label={tr('cages.state')} hint={reasonText(rt)}>
+                <span style={{ color: stateTone(state) }}>{tr(STATE_KEYS[state] ?? 'cages.state.blocked')}</span>
+              </Row>
+              <Row label={tr('cages.port')} hint={tr('cages.portHint')}>
+                <span className="tnum">{rt?.port ?? '—'}</span>
+              </Row>
+              <Row label={tr('cages.pinned')} hint={tr('cages.pinnedHint')}>
+                <span className="tnum">{rt?.pinnedIp ?? cage.pinnedIp ?? tr('cages.notPinned')}</span>
+                {cage.pinnedIp && (
+                  <GlassBtn size="xs" disabled={saving} onClick={() => save(cages.map(c => c.id === cage.id ? { ...c, pinnedIp: null } : c))}>
+                    {tr('cages.repin')}
+                  </GlassBtn>
+                )}
+              </Row>
+              <Row label={tr('cages.egress')}>
+                <select aria-label={tr('cages.egress')} disabled={saving}
+                  className="fld h-[34px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
+                  value={egressLabel(cage.egress)}
+                  onChange={e => {
+                    const v = e.target.value;
+                    save(cages.map(c => c.id === cage.id ? { ...c, egress: v === 'ispExit' ? 'ispExit' : { node: v }, pinnedIp: null } : c));
+                  }}
+                >
+                  <option value="ispExit" disabled={!ispOn}>{tr('cages.egressIsp')}</option>
+                  {nodes.map(n => <option key={n.id} value={n.name}>{n.name}</option>)}
+                </select>
+              </Row>
+              <Row label={tr('cages.bound')} hint={tr('cages.boundHint')}>
+                <StyleSwitch disabled={saving}
+                  checked={cage.processBound}
+                  onChange={v => save(cages.map(c => c.id === cage.id ? { ...c, processBound: v } : c))}
+                  label={tr('cages.bound')}
                 />
-                <Copyable text={cmds.ps} label={tr('cages.cliPowerShell')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.ps}</Copyable>
-                <Copyable text={cmds.cmd} label={tr('cages.cliCmd')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.cmd}</Copyable>
-              </div>
-            )}
-            {expanded && (
-              <CageIntelDrawer
-                cageId={cage.id}
-                report={reports[cage.id]}
-                loading={!!intelBusy[cage.id]}
-                onRefresh={() => void loadTelemetry(cage.id)}
-                onAck={host => void ackHost(cage.id, host)}
-                onClear={() => void clearTelemetry(cage.id)}
-              />
-            )}
-          </Panel>
+              </Row>
+              <Row label={tr('cages.launch')} hint={connected ? tr('cages.launchHint') : tr('cages.notConnected')}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <GlassBtn size="xs" disabled={busy === cage.id || !cage.enabled || !connected} onClick={() => launch(cage.id, 'chrome', url)}>Chrome</GlassBtn>
+                  <GlassBtn size="xs" disabled={busy === cage.id || !cage.enabled || !connected} onClick={() => launch(cage.id, 'edge', url)}>Edge</GlassBtn>
+                </div>
+              </Row>
+              <DetailRow title={tr('cages.cli')} testid="cage-cli" width={560}>
+                <Panel>
+                  <Row label={tr('cages.cli')} hint={tr('cages.cliHint')} />
+                  {cage.processBound ? (
+                    <p className="min-w-0 text-[length:var(--fs-caption)] leading-relaxed text-[var(--bad)]">{tr('cages.cliBound')}</p>
+                  ) : (
+                    <div className="flex min-w-0 flex-col gap-2">
+                      <input
+                        className="fld h-[34px] w-[140px] bg-[var(--surface)] px-2 text-[length:var(--fs-body)] text-[var(--text)]"
+                        value={cli}
+                        onChange={e => setCli(e.target.value)}
+                        aria-label={tr('cages.cliLabel')}
+                      />
+                      <Copyable text={cmds.ps} label={tr('cages.cliPowerShell')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.ps}</Copyable>
+                      <Copyable text={cmds.cmd} label={tr('cages.cliCmd')} className="mono block min-w-0 break-all text-[length:var(--fs-caption)] text-[var(--muted)]">{cmds.cmd}</Copyable>
+                    </div>
+                  )}
+                </Panel>
+              </DetailRow>
+              <DialogRow title={tr('cages.intelToggle')} testid="cage-intel-open" onOpen={() => {
+                setOpenIntel(true);
+                void loadTelemetry(cage.id);
+              }} />
+              {openIntel && (
+                <Dialog title={`${tr('cages.intelToggle')} · ${cage.id}`} testid="cage-intel-dialog" width={760} onClose={() => setOpenIntel(false)}>
+                  <CageIntel
+                    cageId={cage.id}
+                    report={reports[cage.id]}
+                    loading={!!intelBusy[cage.id]}
+                    onRefresh={() => void loadTelemetry(cage.id)}
+                    onAck={host => void ackHost(cage.id, host)}
+                    onClear={() => void clearTelemetry(cage.id)}
+                  />
+                </Dialog>
+              )}
+            </Panel>
+          </Dialog>
         );
       })}
-    </div>
+    </>
   );
 }

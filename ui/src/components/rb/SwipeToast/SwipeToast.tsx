@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { animate, motion, useMotionValue, useReducedMotion, useTransform } from 'motion/react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { Cancel01Icon } from '@hugeicons/core-free-icons';
@@ -82,9 +82,11 @@ const SwipeToast: React.FC<SwipeToastProps> = ({
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const leaving = useRef(false);
   const phaseRef = useRef(phase);
-  phaseRef.current = phase;
   const latest = useRef({ onClose, slideMs });
-  latest.current = { onClose, slideMs };
+  useLayoutEffect(() => {
+    phaseRef.current = phase;
+    latest.current = { onClose, slideMs };
+  }, [phase, onClose, slideMs]);
 
   const y = useMotionValue(0);
   const fade = useMotionValue(1);

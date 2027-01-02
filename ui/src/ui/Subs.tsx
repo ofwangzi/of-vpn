@@ -7,9 +7,8 @@ import { downCopy, userMsg } from '../copy';
 import { trBackendText, trClipHint, trErrorCode, trIgnoredPart, trPreviewFormat, trSkippedLabel } from '../i18n';
 import { useApp } from '../store';
 import type { Tok } from '../theme';
-import { Check } from '../screens/Nodes';
 import { Glass } from './Glass';
-import { Dialog } from './kit';
+import { Check, Dialog } from './kit';
 import { ILock } from './icons';
 import {
   createImportFileReader,
@@ -163,7 +162,7 @@ function EditSourceDialog({ s, onClose }: { s: Source; onClose: () => void }) {
     }
   };
   return (
-    <Dialog title={tr('subs.editTitle', { name: s.name })} onClose={() => { if (!busy) onClose(); }} width={540} initialFocus={field}
+    <Dialog testid="source-edit" title={tr('subs.editTitle', { name: s.name })} onClose={() => { if (!busy) onClose(); }} width={540} initialFocus={field}
       description={isUrl ? tr('subs.editUrlDesc') : tr('subs.editBodyDesc')}
       footer={<>
         <Btn disabled={busy} onClick={onClose}>{tr('common.cancel')}</Btn>
@@ -189,8 +188,7 @@ export function SourceCard({ s }: { s: Source }) {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [editing, setEditing] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const detailsId = `source-details-${s.id}`;
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const hb = {
     holdTime: 1400, releaseTime: 180, pressScale: 0.98, wave: false, glow: false,
     size: 'sm' as const, radius: win11 ? rCtrl : 9999, fillDirection: 'right' as const, resetAfter: 1200,
@@ -200,10 +198,10 @@ export function SourceCard({ s }: { s: Source }) {
   return (
     <div className="card" data-testid="source-card" data-source-id={s.id}>
       <div className="flex items-center gap-3 px-4">
-        <button type="button" aria-expanded={expanded} aria-controls={detailsId} data-testid="source-toggle" data-source-id={s.id}
-          onClick={() => { setExpanded(!expanded); setEditing(false); }}
+        <button type="button" aria-haspopup="dialog" data-testid="source-toggle" data-source-id={s.id}
+          onClick={() => setDetailsOpen(true)}
           className="flex min-h-[64px] min-w-0 flex-1 cursor-pointer items-center gap-[12px] rounded-[var(--r-ctrl)] py-[12px] text-left focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)]">
-          <svg aria-hidden="true" className={`shrink-0 text-[var(--muted)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`} width="16" height="16" viewBox="0 0 16 16" fill="none">
+          <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="16" height="16" viewBox="0 0 16 16" fill="none">
             <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
           <span className="flex min-w-0 flex-1 flex-col gap-1">
@@ -223,60 +221,63 @@ export function SourceCard({ s }: { s: Source }) {
           <MiniSwitch checked={s.enabled} onChange={v => patchSource(s.id, { enabled: v })} label={tr('subs.enableAria', { name: s.name })} />
         </div>
       </div>
-      {expanded && (
-        <div id={detailsId} data-testid="source-details" className="flex flex-col gap-3 border-t border-[var(--line)] p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[length:var(--fs-caption)] text-[var(--muted)]">
-              {s.expire && <span className="tnum">{tr('subs.expireAt', { date: s.expire })}</span>}
-              {s.skipped && <span>{s.skipped}</span>}
-              {s.traffic && <Traffic s={s} />}
-            </div>
-            <div className="ml-auto flex items-center gap-2">
-              {s.origin === 'url' && (
-                <button type="button" disabled={busy} className="btn btn-sm"
-                  onClick={async () => { if (busyRef.current) return; busyRef.current = true; setBusy(true); try { const ok = await refreshSource(s.id); if (ok) toast({ title: tr('subs.updatedToast', { name: s.name }), tone: 'ok' }); } finally { busyRef.current = false; setBusy(false); } }}>
-                  {busy ? tr('subs.updating') : tr('subs.updateNow')}
-                </button>
-              )}
-              {s.id !== 'manual' && <button type="button" className="btn btn-sm" onClick={() => setEditing(true)}>{tr('common.edit')}</button>}
-            </div>
-          </div>
-
-          {/* Drop revealed text and pending reads across edits, even for identical URL masks. */}
-          <SourceCredentialRow key={editing ? 'editing' : s.url} s={s} />
-
-          {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
-          <div className="flex flex-col gap-3 border-t border-[var(--line)] pt-3">
-            {s.own ? (
-              <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('subs.selfNote')}</p>
-            ) : (
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-                <Check label={tr('subs.joinAuto')} checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} />
-                <Check label={tr('subs.allowInsecure')} checked={s.allowInsecure} onChange={async v => {
-                  if (!v) { patchSource(s.id, { allowInsecure: false }); return; }
-                  const ok = await askConfirm(tr('subs.allowInsecureConfirm', { count: s.insecureCount }), tr('subs.stillEnable'), { danger: true });
-                  if (ok) patchSource(s.id, { allowInsecure: true });
-                }} />
+      {detailsOpen && (
+        <Dialog title={tr('subs.detailsTitle', { name: s.name })} width={560} testid="source-details"
+          onClose={() => setDetailsOpen(false)}>
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[length:var(--fs-caption)] text-[var(--muted)]">
+                {s.expire && <span className="tnum">{tr('subs.expireAt', { date: s.expire })}</span>}
+                {s.skipped && <span>{s.skipped}</span>}
+                {s.traffic && <Traffic s={s} />}
               </div>
-            )}
-            {s.id === 'manual' ? (
-              <p className="border-t border-[var(--line)] pt-3 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-                {tr('subs.manualNote')}
-              </p>
-            ) : (
-              <div className="flex items-center justify-between gap-3 border-t border-[var(--line)] pt-3">
-                <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
-                  {tr('subs.deleteHint', { name: s.name })}
+              <div className="ml-auto flex items-center gap-2">
+                {s.origin === 'url' && (
+                  <button type="button" disabled={busy} className="btn btn-sm"
+                    onClick={async () => { if (busyRef.current) return; busyRef.current = true; setBusy(true); try { const ok = await refreshSource(s.id); if (ok) toast({ title: tr('subs.updatedToast', { name: s.name }), tone: 'ok' }); } finally { busyRef.current = false; setBusy(false); } }}>
+                    {busy ? tr('subs.updating') : tr('subs.updateNow')}
+                  </button>
+                )}
+                {s.id !== 'manual' && <button type="button" className="btn btn-sm" aria-haspopup="dialog" onClick={() => setEditing(true)}>{tr('common.edit')}</button>}
+              </div>
+            </div>
+
+            {/* Drop revealed text and pending reads across edits, even for identical URL masks. */}
+            <SourceCredentialRow key={editing ? 'editing' : s.url} s={s} />
+
+            {editing && <EditSourceDialog s={s} onClose={() => setEditing(false)} />}
+            <div className="flex flex-col gap-3 border-t border-[var(--line)] pt-3">
+              {s.own ? (
+                <p className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('subs.selfNote')}</p>
+              ) : (
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                  <Check label={tr('subs.joinAuto')} checked={s.auto} onChange={v => patchSource(s.id, { auto: v })} />
+                  <Check label={tr('subs.allowInsecure')} checked={s.allowInsecure} onChange={async v => {
+                    if (!v) { patchSource(s.id, { allowInsecure: false }); return; }
+                    const ok = await askConfirm(tr('subs.allowInsecureConfirm', { count: s.insecureCount }), tr('subs.stillEnable'), { danger: true });
+                    if (ok) patchSource(s.id, { allowInsecure: true });
+                  }} />
                 </div>
-                <span className="shrink-0">
-                  <HoldButton {...hb} doneLabel={tr('common.deleted')} ariaLabel={tr('subs.deleteAria', { name: s.name })} holdHint={tr('subs.deleteHoldHint')} onHold={async () => {
-                    if (await removeSource(s.id)) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
-                  }}>{tr('subs.deleteBtn')}</HoldButton>
-                </span>
-              </div>
-            )}
+              )}
+              {s.id === 'manual' ? (
+                <p className="border-t border-[var(--line)] pt-3 text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+                  {tr('subs.manualNote')}
+                </p>
+              ) : (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--line)] pt-3">
+                  <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
+                    {tr('subs.deleteHint', { name: s.name })}
+                  </div>
+                  <span className="shrink-0">
+                    <HoldButton {...hb} doneLabel={tr('common.deleted')} ariaLabel={tr('subs.deleteAria', { name: s.name })} holdHint={tr('subs.deleteHoldHint')} onHold={async () => {
+                      if (await removeSource(s.id)) toast({ title: tr('subs.deletedToast', { name: s.name }), description: tr('subs.deletedToastDesc'), tone: 'warn' });
+                    }}>{tr('subs.deleteBtn')}</HoldButton>
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

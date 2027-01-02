@@ -5,18 +5,19 @@ import { runMockBrowser } from './mockBrowser.ts';
 for (const [flow, name, expectedChecks] of [
   ['startup', 'Startup respects saved language and newer state pushes over stale data', 10],
   ['theme', 'Auto theme uses the current time on selection and window restore', 5],
+  ['home', 'Home discards obsolete health results and closes the AI line picker on recovery', 7],
   ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 13],
   ['connections', 'Connections keep slow polls and preserve the paused list on a late error', 8],
   ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 12],
   ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 12],
-  ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 8],
+  ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 11],
   ['files', 'Pick, drop, cancel and import local files with optional Clash rule migration', 35],
   ['edits', 'File edits stay inline-only across late previews until explicitly cleared', 12],
-  ['replace', 'Editing a self-hosted subscription hides old and late URL reveals', 5],
+  ['replace', 'Editing a self-hosted subscription hides old and late URL reveals', 6],
   ['traffic', 'Settings confirmations preserve concurrent traffic and DNS changes', 7],
   ['confirm', 'Tray Proxy Only confirmation protects the main window in English and Chinese', 13],
   ['popover', 'Tray popover toggles connection and switches between a line and Auto', 6],
-  ['transparency', 'The open tray follows Reduce Transparency changes in another window', 4],
+  ['transparency', 'The open tray follows Reduce Transparency changes in another window', 6],
 ] as const) {
   test(name, { timeout: 45000 }, async t => {
     const checks = await runMockBrowser(t, 'importTray.browser.ts?flow=' + flow, [{
@@ -29,6 +30,7 @@ for (const [flow, name, expectedChecks] of [
           window.__testBackend = {
             api, act, requestProxyOnly: () => emit('tray-confirm-proxy-only', null),
             visibility: value => emit('visibility', value),
+            pushState: value => emit('state', value),
             notify: message => emit('toast', message),
             status: value => emit('hotkeys-status', value),
           };

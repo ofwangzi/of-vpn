@@ -1,4 +1,3 @@
-import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { AUTO_ID } from '../copy';
 import { trBackendText } from '../i18n';
@@ -15,14 +14,6 @@ import { LiquidActionButton } from '../ui/gl/LiquidActionButton';
 import { LiquidGlassSurface } from '../ui/gl/LiquidGlassSurface';
 import { GlassBtn, GlassSearchPill } from '../ui/gl/NativeGlass';
 import { favoriteKey, normNodeSort, sortNodeRows, toggleFavorite, type NodeSort } from './nodesSort';
-
-export function Check({ label, checked, onChange, ariaLabel, disabled = false }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string; disabled?: boolean }) {
-  const { t, rCtrl } = useApp();
-  return (
-    <SpringCheck label={label} ariaLabel={ariaLabel ?? (label || undefined)} checked={checked} onChange={onChange} disabled={disabled} strike="none" doneOpacity={1}
-      boxSize={18} boxRadius={Math.min(5, Math.max(4, rCtrl - 2))} fontSize={14} bounce={0.12} color={t.text} fillColor="var(--accent)" checkColor={t.accentInk} />
-  );
-}
 
 /** 收藏星标：aria-pressed 切换按钮，收藏后以品牌强调色实心显示。 */
 export function FavoriteStar({ name, favorite, onToggle, size = 28 }: { name: string; favorite: boolean; onToggle: () => void; size?: number }) {

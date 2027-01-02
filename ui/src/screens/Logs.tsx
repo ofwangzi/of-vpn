@@ -22,8 +22,10 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   const pausedAt = useRef<Record<'service' | 'app', number | null>>({ service: null, app: null });
   const requestedInitialLogs = useRef(false);
   const snapshotRef = useRef({ service: logs !== null, app: appLogs !== null });
-  if (logs !== null) snapshotRef.current.service = true;
-  if (appLogs !== null) snapshotRef.current.app = true;
+  useLayoutEffect(() => {
+    if (logs !== null) snapshotRef.current.service = true;
+    if (appLogs !== null) snapshotRef.current.app = true;
+  }, [logs, appLogs]);
   // A manual refresh must be allowed to finish even when auto-refresh is paused.
   // Keep this separate from the per-effect polling guard so a visibility change
   // can replace an obsolete automatic read without replacing a manual one.
@@ -39,10 +41,11 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
     // Only committed store values count as snapshots. A request settling after
     // its sequence was superseded must never make a source look loaded.
     const hasSnapshot = snapshotRef.current;
+    const manual = manualPending.current;
     const poll = (source: 'service' | 'app', load: typeof loadLogs) => {
       let pending = false;
       return () => {
-        if (pending || manualPending.current[source]) return;
+        if (pending || manual[source]) return;
         pending = true;
         // Pause freezes an existing snapshot, but must let the first read finish.
         void load(undefined, hasSnapshot[source] ? stop.signal : undefined)
