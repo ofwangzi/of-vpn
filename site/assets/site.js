@@ -7,8 +7,9 @@
   function setLang(l, save) {
     root.classList.toggle('en', l === 'en');
     root.lang = l === 'en' ? 'en' : 'zh-Hans';
-    const t = document.querySelector('meta[name="title-' + (l === 'en' ? 'en' : 'zh') + '"]');
-    if (t) document.title = t.content;
+    const v = document.querySelector('[data-view]:not([hidden])');
+    const t = v ? v.getAttribute('data-title-' + (l === 'en' ? 'en' : 'zh')) : (document.querySelector('meta[name="title-' + (l === 'en' ? 'en' : 'zh') + '"]') || {}).content;
+    if (t) document.title = t;
     if (save) try { localStorage.setItem('ofvpn-lang', l); } catch (e) {}
   }
   let lang;
@@ -130,14 +131,17 @@
     document.querySelectorAll('.reveal').forEach(el => io.observe(el));
   } else document.querySelectorAll('.reveal').forEach(el => el.classList.add('on'));
 
-  /* the light */
-  const cv = document.querySelector('canvas.light');
-  if (cv && window.runLight) {
+  /* the light: one canvas per page, or one per view in the single-page preview */
+  function startLight(cv) {
+    if (!cv || cv.dataset.started || !window.runLight) return;
+    cv.dataset.started = '1';
     const forms = (cv.dataset.forms || '0,1,2,3,4').split(',').map(Number);
-    if (document.body.classList.contains('home')) {
-      const secs = [...document.querySelectorAll('.chap[data-m]')];
+    if (cv.dataset.place !== 'side' && !cv.hasAttribute('data-morph')) {
+      const scope = cv.closest('[data-view]') || document;
+      const secs = [...scope.querySelectorAll('.chap[data-m]')];
       let target = 0;
       const read = () => {
+        if (!secs.length || !secs[0].getClientRects().length) return;
         const mid = scrollY + innerHeight * .5;
         const c = secs.map(s => { const r = s.getBoundingClientRect(); return scrollY + r.top + r.height * .5; });
         let m = 0;
@@ -159,4 +163,24 @@
       runLight({ canvas: cv, place: 'side', forms, morph: () => m });
     }
   }
+
+  if (document.body.hasAttribute('data-spa')) {
+    /* single-file preview: every page is a view, chosen by #name */
+    const views = [...document.querySelectorAll('[data-view]')];
+    const navLinks = [...document.querySelectorAll('.top nav a, .sheet a')];
+    function route() {
+      const h = decodeURIComponent(location.hash.slice(1)) || 'home';
+      let view = views.find(v => v.dataset.view === h), target = null;
+      if (!view) { target = document.getElementById(h); view = (target && target.closest('[data-view]')) || views[0]; }
+      views.forEach(v => { v.hidden = v !== view; });
+      document.body.classList.toggle('home', view.dataset.view === 'home');
+      navLinks.forEach(a => { if (a.getAttribute('href') === '#' + view.dataset.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+      setLang(lang);
+      startLight(view.querySelector('canvas.light'));
+      if (target) target.scrollIntoView(); else scrollTo(0, 0);
+      solid();
+    }
+    addEventListener('hashchange', route);
+    route();
+  } else startLight(document.querySelector('canvas.light'));
 })();
