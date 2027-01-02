@@ -19,7 +19,7 @@ jobs:
       contents: read
 
   windows:
-    needs: checks
+    needs: [checks, windows-arm64]
     runs-on: windows-latest
     timeout-minutes: 120
     permissions:
@@ -188,6 +188,34 @@ jobs:
           print((dist / "SHA256SUMS.txt").read_text())
           PY
 
+      - name: Download ARM64 installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ofvpn-windows-arm64-installer
+          path: dist-arm64
+
+      - name: Add ARM64 installer and refresh checksums
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_TAG#v}"
+          arm="dist-arm64/ofVPN_${VER}_arm64-setup.exe"
+          test -s "$arm" || { echo "ARM64 installer missing: $arm" >&2; ls -la dist-arm64 >&2; exit 1; }
+          test -s "dist/ofVPN_${VER}_x64-setup.exe"
+          cp -f "$arm" dist/
+          python - << 'PY'
+          import hashlib, pathlib
+          dist = pathlib.Path("dist")
+          installers = sorted(p for p in dist.iterdir() if p.is_file() and p.name.lower().endswith("-setup.exe"))
+          if len(installers) != 2:
+              raise SystemExit(f"expected x64 and arm64 installers in dist, found {[p.name for p in installers]}")
+          lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in installers]
+          (dist / "SHA256SUMS.txt").write_text("\n".join(lines) + "\n", newline="\n")
+          print((dist / "SHA256SUMS.txt").read_text())
+          PY
+
       - name: Attest installer build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -205,6 +233,8 @@ jobs:
             --version "$VER" \
             --installer "dist/ofVPN_${VER}_x64-setup.exe" \
             --url "https://github.com/ofwangzi/of-vpn/releases/download/${RELEASE_TAG}/ofVPN_${VER}_x64-setup.exe" \
+            --arm64-installer "dist/ofVPN_${VER}_arm64-setup.exe" \
+            --arm64-url "https://github.com/ofwangzi/of-vpn/releases/download/${RELEASE_TAG}/ofVPN_${VER}_arm64-setup.exe" \
             --changelog CHANGELOG.md \
             --out dist/latest.json
 
@@ -224,58 +254,36 @@ jobs:
           core=$(bash scripts/version.sh show | awk '$1 == "core" { print $2 }')
           title="ofVPN ${VER}"
           notes="ofVPN ${VER} (core sing-box ${core})"
+          # Every tagged build is published as a prerelease. GitHub's releases/latest (which the
+          # in-app updater reads latest.json from) ignores prereleases, so existing users are not
+          # auto-updated until the owner promotes it after real-machine testing:
+          #   gh release edit "$TAG" --prerelease=false --latest
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --title "$title" --prerelease=false
+            gh release edit "$TAG" --title "$title"
           else
             gh release create "$TAG" dist/* \
               --target "$GITHUB_SHA" \
               --title "$title" \
-              --notes "$notes"
+              --notes "$notes" \
+              --prerelease
           fi
 
-  linux:
-    needs: [checks, windows]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+  # Native Windows ARM64 (issue #25). Builds ofVPN_<ver>_arm64-setup.exe with the pinned
+  # sing-box windows-arm64 core (which embeds the official arm64 Wintun DLL).
+  windows-arm64:
+    needs: checks
+    runs-on: windows-11-arm
+    timeout-minutes: 120
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Resolve and verify release version
-        id: version
+      - name: Versions agree
         shell: bash
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          bash scripts/version.sh check
-          version=$(bash scripts/version.sh show | awk '$1 == "app" { print $2 }')
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid application version" >&2; exit 1; }
-          tag="v$version"
-          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" != "$tag" ]]; then
-            echo "release tag $REF_NAME does not match application version $tag" >&2
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-      - name: Install Linux Tauri dependencies
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libgtk-3-dev \
-            libssl-dev \
-            file
+        run: bash scripts/version.sh check
 
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -288,14 +296,27 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-10-16
         with:
           toolchain: stable
+          targets: aarch64-pc-windows-msvc
+          components: clippy
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Fetch pinned Linux assets
+      - name: Fetch pinned ARM64 assets
+        shell: bash
         run: |
           set -euo pipefail
-          bash scripts/fetch-assets.sh linux
+          if ! command -v python3 >/dev/null 2>&1; then
+            bindir="${RUNNER_TEMP}/bin"
+            mkdir -p "$bindir"
+            printf '%s\n' '#!/bin/sh' 'exec python "$@"' > "$bindir/python3"
+            chmod +x "$bindir/python3"
+            export PATH="$bindir:$PATH"
+          fi
+          command -v sha256sum
+          command -v curl
+          command -v python3
+          bash scripts/fetch-assets.sh windows-arm64
           bash scripts/fetch-assets.sh rules
 
       - name: Install UI dependencies
@@ -303,73 +324,78 @@ jobs:
         run: npm ci
 
       - name: Build ofvpn-service
-        run: cargo build --release --locked -p ofvpn-service
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ofvpn-service --target aarch64-pc-windows-msvc
 
-      - name: Stage Linux bundle resources
+      - name: Stage bundle resources
+        shell: bash
         run: |
           set -euo pipefail
           dest="src-tauri/bundle-resources"
           mkdir -p "$dest/rules"
-          cp -f bin/sing-box "$dest/sing-box"
-          cp -f target/release/ofvpn-service "$dest/ofvpn-service"
-          chmod 0755 "$dest/sing-box" "$dest/ofvpn-service"
+          cp -f bin/sing-box.exe "$dest/sing-box.exe"
+          cp -f target/aarch64-pc-windows-msvc/release/ofvpn-service.exe "$dest/ofvpn-service.exe"
           cp -f assets/rules/*.srs "$dest/rules/"
-          want=$(awk '$1=="sing-box-linux-amd64-exe" {print $3}' scripts/assets.lock | tr -d '[:space:]')
-          got=$(sha256sum "$dest/sing-box" | awk 'NR==1 {print $1}' | tr -d '[:space:]')
-          if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ || "${got,,}" != "${want,,}" ]]; then
-            echo "SHA256 MISMATCH sing-box before bundle (expected $want, got $got)" >&2
+          test -s "$dest/sing-box.exe"
+          test -s "$dest/ofvpn-service.exe"
+          for r in geosite-cn geoip-cn geosite-category-ads-all geosite-netflix geosite-youtube geosite-disney geosite-openai geosite-anthropic geosite-google-gemini geosite-telegram geosite-apple geosite-microsoft geosite-category-games; do
+            test -s "$dest/rules/$r.srs"
+          done
+          # Re-check the pinned ARM64 executable hash immediately before bundling.
+          want=$(awk '$1=="sing-box-windows-arm64-exe" {print $3}' scripts/assets.lock | tr -d '[:space:]')
+          got=$(sha256sum "$dest/sing-box.exe" | awk 'NR==1 { gsub(/\\/, "", $1); print $1 }' | tr -d '[:space:]')
+          want="${want,,}"
+          got="${got,,}"
+          if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ || "$got" != "$want" ]]; then
+            echo "SHA256 MISMATCH sing-box.exe (arm64) before bundle" >&2
+            echo "expected $want" >&2
+            echo "actual   $got" >&2
             exit 1
           fi
+          python scripts/pe-machine.py AA64 "$dest/sing-box.exe" "$dest/ofvpn-service.exe"
 
-      - name: Build Linux Tauri packages
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-          NO_STRIP: "1"
-        run: node ui/node_modules/@tauri-apps/cli/tauri.js build --config src-tauri/tauri.linux.conf.json
+      - name: Verify staged service runtime dependencies
+        shell: pwsh
+        run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
 
-      - name: Collect Linux packages
+      - name: Build Tauri app
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist-linux
-          find target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -exec cp -f {} dist-linux/ \;
-          find target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' -exec cp -f {} dist-linux/ \;
-          ls -lh dist-linux/
-          compgen -G 'dist-linux/*.deb' >/dev/null || { echo "missing .deb package" >&2; exit 1; }
-          compgen -G 'dist-linux/*.AppImage' >/dev/null || { echo "missing .AppImage package" >&2; exit 1; }
-          (cd dist-linux && sha256sum *.deb *.AppImage > SHA256SUMS-linux-x64.txt)
-          cat dist-linux/SHA256SUMS-linux-x64.txt
+          node ui/node_modules/@tauri-apps/cli/tauri.js build --target aarch64-pc-windows-msvc
 
-      - name: Attest Linux package build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: Collect ARM64 installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="target/aarch64-pc-windows-msvc/release/bundle"
+          mkdir -p dist
+          find "$bundle" -type f -name '*-setup.exe' -print
+          find "$bundle" -type f -name '*-setup.exe' -exec cp -f {} dist/ \;
+          python - << 'PY'
+          import hashlib, pathlib, sys
+          dist = pathlib.Path("dist")
+          installers = sorted(p for p in dist.iterdir() if p.is_file() and p.name.lower().endswith("-setup.exe"))
+          if len(installers) != 1:
+              sys.exit(f"expected exactly one NSIS installer in dist, found {len(installers)}")
+          inst = installers[0]
+          if not inst.name.endswith("_arm64-setup.exe"):
+              sys.exit(f"unexpected ARM64 installer name: {inst.name}")
+          size = inst.stat().st_size
+          if size < 15 * 1024 * 1024:
+              sys.exit(f"{inst.name} is suspiciously small ({size} bytes): bundle resources missing?")
+          print(f"installer  {inst.name}  {size}")
+          (dist / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(inst.read_bytes()).hexdigest()}  {inst.name}\n", newline="\n")
+          PY
+          python scripts/pe-machine.py AA64 target/aarch64-pc-windows-msvc/release/ofvpn.exe
+
+      - name: Upload ARM64 installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          subject-path: "dist-linux/*.deb,dist-linux/*.AppImage"
-
-      - name: Merge Linux entries into update manifest and upload to Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OFVPN_UPDATE_SIGNING_KEY: ${{ secrets.OFVPN_UPDATE_SIGNING_KEY }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          set -euo pipefail
-          TAG="$RELEASE_TAG"
-          VER="${TAG#v}"
-          deb=$(ls dist-linux/*.deb | head -n 1)
-          appimage=$(ls dist-linux/*.AppImage | head -n 1)
-          deb_name=$(basename "$deb")
-          appimage_name=$(basename "$appimage")
-          gh release download "$TAG" -p latest.json -D dist-linux
-          node scripts/sign-update.mjs sign \
-            --version "$VER" \
-            --platform linux-x86_64-deb \
-            --installer "$deb" \
-            --url "https://github.com/ofwangzi/of-vpn/releases/download/${TAG}/${deb_name}" \
-            --merge dist-linux/latest.json \
-            --out dist-linux/latest.json
-          node scripts/sign-update.mjs sign \
-            --version "$VER" \
-            --platform linux-x86_64-appimage \
-            --installer "$appimage" \
-            --url "https://github.com/ofwangzi/of-vpn/releases/download/${TAG}/${appimage_name}" \
-            --merge dist-linux/latest.json \
-            --out dist-linux/latest.json
-          gh release upload "$TAG" dist-linux/* --clobber
+          name: ofvpn-windows-arm64-installer
+          path: |
+            dist/*-setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14

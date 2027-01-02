@@ -6,6 +6,7 @@
 //   node scripts/sign-update.mjs sign --version 0.4.4 --installer dist/ofVPN_0.4.4_x64-setup.exe \
 //     --url https://github.com/ofwangzi/of-vpn/releases/download/v0.4.4/ofVPN_0.4.4_x64-setup.exe \
 //     --changelog CHANGELOG.md --out dist/latest.json
+//   Add --arm64-installer <file> --arm64-url <url> to sign both Windows architectures together.
 //   node scripts/sign-update.mjs sign --version 0.4.4 --platform linux-x86_64-deb \
 //     --installer dist/ofVPN_0.4.4_amd64.deb --url https://example.org/ofVPN_0.4.4_amd64.deb \
 //     --merge dist/latest.json --out dist/latest.json
@@ -51,8 +52,9 @@ export function validUrl(value) {
   }
 }
 
+const ARM64_PLATFORM = "windows-aarch64";
 const PLATFORMS = new Set([
-  "windows-x86_64", "windows-aarch64",
+  "windows-x86_64", ARM64_PLATFORM,
   "linux-x86_64-appimage", "linux-x86_64-deb",
   "linux-aarch64-appimage", "linux-aarch64-deb",
 ]);
@@ -88,14 +90,21 @@ export function validateManifest(manifest) {
   }
   const { platforms = {} } = manifest;
   if (!platforms || typeof platforms !== "object" || Array.isArray(platforms)) fail("invalid platforms");
-  if (hasLegacyAsset(manifest) || !Object.keys(platforms).length) validateAsset(manifest);
+  if (manifest.platforms !== undefined && !Object.keys(platforms).length) fail("empty platforms");
+  if (hasLegacyAsset(manifest) || manifest.platforms === undefined) validateAsset(manifest);
   for (const [key, asset] of Object.entries(platforms)) {
     validatePlatform(key);
     validateAsset(asset, key);
   }
 }
 
-function canonicalPayload(version, { sha256, size }, platform) {
+function canonicalPayload(version, { sha256, size, url, mirrors = [] }, platform) {
+  // Windows ARM64 uses the v2 format shipped on main, including the ordered download URLs.
+  if (platform === ARM64_PLATFORM) {
+    const payload = `ofvpn-update-v2\nversion=${version}\nplatform=${platform}\nsha256=${sha256}\nsize=${size}\nurl=${url}\n`
+      + mirrors.map(mirror => `mirror=${mirror}\n`).join("");
+    return Buffer.from(payload, "utf8");
+  }
   const target = platform ? `platform=${platform}\n` : "";
   return Buffer.from(`ofvpn-update-v1\nversion=${version}\n${target}sha256=${sha256}\nsize=${size}\n`, "utf8");
 }
@@ -181,6 +190,27 @@ function cmdGenkey() {
   console.log(JSON.stringify({ publicKeyHex, privateKeyHex }, null, 2));
 }
 
+async function readInstaller(installer, url, platform) {
+  if (!installer || !fs.existsSync(installer)) {
+    fail(`installer not found: ${installer}`);
+  }
+  if (!validUrl(url)) fail("--url must be a valid HTTPS URL");
+  const stat = fs.statSync(installer);
+  if (!stat.isFile()) fail("installer must be a file");
+  validateSize(stat.size, platform);
+  // Hash large AppImages incrementally, counting the same bytes that enter the digest.
+  const hash = crypto.createHash("sha256");
+  let size = 0;
+  for await (const chunk of fs.createReadStream(installer)) {
+    size += chunk.length;
+    validateSize(size, platform);
+    hash.update(chunk);
+  }
+  if (size !== stat.size) fail("installer size changed during signing");
+  const sha256 = hash.digest("hex");
+  return { url, mirrors: [], sha256, size };
+}
+
 async function cmdSign(args) {
   const { platform } = args;
   if (platform) validatePlatform(platform);
@@ -193,16 +223,13 @@ async function cmdSign(args) {
   if (!validVersion(version)) {
     fail(`invalid --version: ${version}`);
   }
-  if (!installer || !fs.existsSync(installer)) {
-    fail(`installer not found: ${installer}`);
-  }
-  if (!validUrl(url)) fail("--url must be a valid HTTPS URL");
-  const stat = fs.statSync(installer);
-  if (!stat.isFile()) fail("installer must be a file");
-  validateSize(stat.size, platform);
+  const armInstaller = args["arm64-installer"];
+  const armUrl = args["arm64-url"];
+  if (Boolean(armInstaller) !== Boolean(armUrl)) fail("--arm64-installer and --arm64-url must be provided together");
+  if (armInstaller && platform) fail("use either --platform or --arm64-installer");
   if (fs.existsSync(out)) {
     const dest = fs.statSync(out);
-    for (const source of [installer, changelog].filter(Boolean)) {
+    for (const source of [installer, armInstaller, changelog].filter(Boolean)) {
       const input = fs.statSync(source);
       if (input.dev === dest.dev && input.ino === dest.ino) fail("--out would overwrite an input file");
     }
@@ -210,43 +237,33 @@ async function cmdSign(args) {
 
   const privKey = privateKeyFromSeedHex(process.env.OFVPN_UPDATE_SIGNING_KEY);
   const pubKey = crypto.createPublicKey(privKey);
-  const pubHex = pubKey
-    .export({ type: "spki", format: "der" })
-    .subarray(-32)
-    .toString("hex");
-
   if (args.merge) {
     if (existing?.version !== version) fail("cannot merge different versions");
     // Never carry forward an unverified entry or silently mix signing keys.
     verifyManifest(existing, pubKey);
   }
-  // Hash large AppImages incrementally, counting the same bytes that enter the digest.
-  const hash = crypto.createHash("sha256");
-  let size = 0;
-  for await (const chunk of fs.createReadStream(installer)) {
-    size += chunk.length;
-    validateSize(size, platform);
-    hash.update(chunk);
-  }
-  if (size !== stat.size) fail("installer size changed during signing");
-  const sha256 = hash.digest("hex");
+  const entry = await readInstaller(installer, url, platform);
   const manifest = existing ?? {
     version,
     pubDate: new Date().toISOString(),
     notes: extractChangelogNotes(changelog, version),
   };
-  const sign = key => {
-    const payload = canonicalPayload(version, { sha256, size }, key);
+  const sign = (asset, key) => {
+    const payload = canonicalPayload(version, asset, key);
     const signature = crypto.sign(null, payload, privKey).toString("hex");
-    return { url, mirrors: [], sha256, size, signature };
+    return { ...asset, signature };
   };
   if (platform) {
     manifest.platforms ??= {};
-    manifest.platforms[platform] = sign(platform);
+    manifest.platforms[platform] = sign(entry, platform);
   }
   // Old clients only understand the original payload without a platform line.
   if (!platform || (platform === "windows-x86_64" && !hasLegacyAsset(manifest))) {
-    Object.assign(manifest, sign());
+    Object.assign(manifest, sign(entry));
+  }
+  if (armInstaller) {
+    manifest.platforms ??= {};
+    manifest.platforms[ARM64_PLATFORM] = sign(await readInstaller(armInstaller, armUrl, ARM64_PLATFORM), ARM64_PLATFORM);
   }
   verifyManifest(manifest, pubKey, platform);
   const dir = path.dirname(path.resolve(out));
@@ -259,7 +276,7 @@ async function cmdSign(args) {
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
-  console.log(`signed ${version} (${size} bytes, sha256=${sha256.slice(0, 12)}..., pubkey=${pubHex.slice(0, 12)}...) -> ${out}`);
+  console.log(`signed ${version} (${entry.size} bytes) -> ${out}`);
 }
 
 function cmdVerify(args) {
@@ -279,7 +296,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     if (cmd === "genkey" && rest.length === 0) {
       cmdGenkey();
     } else if (cmd === "sign") {
-      await cmdSign(parseArgs(rest, ["version", "installer", "url", "changelog", "out", "platform", "merge"]));
+      await cmdSign(parseArgs(rest, ["version", "installer", "url", "arm64-installer", "arm64-url", "changelog", "out", "platform", "merge"]));
     } else if (cmd === "verify") {
       cmdVerify(parseArgs(rest, ["manifest", "pubkey", "platform"]));
     } else {
