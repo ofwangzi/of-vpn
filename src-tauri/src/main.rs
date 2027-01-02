@@ -11,6 +11,8 @@ mod hotkeys;
 mod instance;
 mod notify;
 mod placement;
+#[cfg(not(windows))]
+mod resources;
 mod schedule;
 mod tray_menu;
 use hotkeys::{get_hotkey_status, set_hotkey_recording};
@@ -845,8 +847,8 @@ async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
     }
     let ctl = c.inner().clone();
     let ctl_restore = ctl.clone();
-    let ok = match tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await {
-        Ok(Ok(ok)) => ok,
+    let should_exit = match tauri::async_runtime::spawn_blocking(move || ctl.install_update()).await {
+        Ok(Ok(should_exit)) => should_exit,
         Ok(Err(err)) => {
             if EXIT_LIFECYCLE.finish_update_without_exit() {
                 request_quit(&app);
@@ -868,7 +870,7 @@ async fn install_update(app: AppHandle, c: State<'_, Ctl>) -> R<()> {
             return Err(task_err(e));
         }
     };
-    if ok {
+    if should_exit {
         EXIT_LIFECYCLE.commit_update_exit();
         hotkeys::stop_for_exit(&app).await;
         app.exit(0);
@@ -1018,17 +1020,11 @@ fn should_prevent_close(label: &str) -> bool {
     matches!(label, "main" | "tray")
 }
 
-#[cfg(not(windows))]
-fn resource_or_exe_dir(resources: Option<std::path::PathBuf>, exe_dir: std::path::PathBuf) -> std::path::PathBuf {
-    // Debian and AppImage put resources under usr/lib, separately from the usr/bin executable.
-    resources.filter(|dir| dir.join("ofvpn-service").is_file() || dir.join("rules").is_dir()).unwrap_or(exe_dir)
-}
-
 fn paths(app: &AppHandle) -> Result<Paths, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?;
     let install_dir = exe.parent().ok_or("missing executable directory")?.to_path_buf();
     #[cfg(not(windows))]
-    let install_dir = resource_or_exe_dir(app.path().resource_dir().ok(), install_dir);
+    let install_dir = resources::resource_or_exe_dir(app.path().resource_dir().ok(), install_dir);
     Ok(Paths { config_dir: app.path().app_config_dir()?, install_dir, app_exe: exe })
 }
 
@@ -1379,23 +1375,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(not(windows))]
-    #[test]
-    fn bundled_resources_take_precedence_over_executable_directory() {
-        let root = std::env::temp_dir().join(format!("ofvpn-paths-{}", std::process::id()));
-        let bin = root.join("usr/bin");
-        let lib = root.join("usr/lib/ofVPN");
-        std::fs::create_dir_all(&lib).unwrap();
-        assert_eq!(resource_or_exe_dir(None, bin.clone()), bin);
-        assert_eq!(resource_or_exe_dir(Some(lib.clone()), bin.clone()), bin);
-        std::fs::create_dir(lib.join("rules")).unwrap();
-        assert_eq!(resource_or_exe_dir(Some(lib.clone()), bin.clone()), lib);
-        std::fs::remove_dir(lib.join("rules")).unwrap();
-        std::fs::write(lib.join("ofvpn-service"), b"").unwrap();
-        assert_eq!(resource_or_exe_dir(Some(lib.clone()), bin), lib);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn validates_ipc_identifiers_patches_and_log_bounds() {

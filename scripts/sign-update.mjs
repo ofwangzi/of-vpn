@@ -83,6 +83,9 @@ function validateAsset(asset, platform) {
 
 export function validateManifest(manifest) {
   if (!validVersion(manifest?.version)) fail("invalid manifest version");
+  for (const key of ["notes", "pubDate"]) {
+    if (Object.hasOwn(manifest, key) && typeof manifest[key] !== "string") fail(`invalid manifest ${key}`);
+  }
   const { platforms = {} } = manifest;
   if (!platforms || typeof platforms !== "object" || Array.isArray(platforms)) fail("invalid platforms");
   if (hasLegacyAsset(manifest) || !Object.keys(platforms).length) validateAsset(manifest);

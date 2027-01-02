@@ -114,6 +114,21 @@ test('signing preserves legacy Windows fields and verifies all merged platform s
   verify(['--platform', keys[0]], 1);
   const linux = JSON.parse(read(manifest));
   assert.equal(linux.url, undefined);
+  const minimal = { version: linux.version, platforms: linux.platforms };
+  validateManifest(minimal);
+  validateManifest({ ...minimal, notes: '', pubDate: '' });
+  for (const key of ['notes', 'pubDate']) {
+    for (const value of [null, 123, false, [], {}]) {
+      assert.throws(() => validateManifest({ ...linux, [key]: value }), new RegExp(key));
+    }
+    const malformed = JSON.stringify({ ...linux, [key]: 42 });
+    writeFileSync(manifest, malformed);
+    assert.match(verify([], 1).stderr, new RegExp(key));
+    assert.match(sign('bad-metadata', ['--platform', keys[0], ...merge], 1).stderr, new RegExp(key));
+    assert.equal(read(manifest), malformed);
+  }
+  writeFileSync(manifest, JSON.stringify(minimal));
+  verify();
   linux.platforms[keys[1]].mirrors = ['http://insecure.example/'];
   assert.throws(() => validateManifest(linux), /mirror/);
   sign('x64.exe', ['--platform', 'windows-x86_64', ...merge]);

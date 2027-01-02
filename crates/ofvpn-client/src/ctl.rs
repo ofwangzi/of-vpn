@@ -869,8 +869,6 @@ pub struct Ctl {
     update_pubkey_hex: String,
     /// 仅单测允许回环 HTTP 更新源，生产环境强制仅 HTTPS。
     update_allow_http_loopback: bool,
-    /// 测试注入的安装包启动器；生产环境为 None，调用 `platform::launch_installer_update`。
-    update_installer_launcher: Option<InstallerLauncher>,
     /// 测试注入的外链打开器；生产环境为 None，调用 `platform::open_external_url`。
     external_url_opener: Option<ExternalUrlOpener>,
     /// 测试注入的 AI 防泄露固定线路探测钩子；生产环境为 None，使用 Clash API + 出口探测。
@@ -882,7 +880,6 @@ pub struct Ctl {
 pub type PinResolver = Arc<dyn Fn(&str) -> Option<std::net::IpAddr> + Send + Sync>;
 pub type SubFetcher =
     Arc<dyn Fn(&Secret, Option<&str>) -> ofvpn_core::error::Result<subscription::Fetched> + Send + Sync>;
-type InstallerLauncher = Arc<dyn Fn(&std::path::Path) -> Result<(), String> + Send + Sync>;
 type ExternalUrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 #[cfg(test)]
 type CfSpeedtest = Arc<dyn Fn(&[cfip::Cidr4], &SpeedtestOptions) -> Vec<cfip::IpResult> + Send + Sync>;
@@ -1058,7 +1055,6 @@ impl Ctl {
             update_endpoints: updater::DEFAULT_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
             update_pubkey_hex: updater::DEFAULT_PUBLIC_KEY_HEX.into(),
             update_allow_http_loopback: false,
-            update_installer_launcher: None,
             external_url_opener: None,
             ai_guard_probe: None,
             locale_backend: None,
@@ -1200,14 +1196,6 @@ impl Ctl {
         self.update_endpoints = endpoints;
         self.update_pubkey_hex = pubkey_hex;
         self.update_allow_http_loopback = allow_http_loopback;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_update_installer_launcher(
-        &mut self,
-        f: impl Fn(&std::path::Path) -> Result<(), String> + Send + Sync + 'static,
-    ) {
-        self.update_installer_launcher = Some(Arc::new(f));
     }
 
     #[cfg(test)]
@@ -2915,9 +2903,9 @@ impl Ctl {
             .get(&key_url(id))
             .map_err(|e| ue(&e.to_string()))?
             .ok_or_else(|| code("NO_SUB_URL", "copy url"))?;
-        let text = u.expose().to_string();
-        platform::write_clipboard_text(&text).map_err(|e| ue(&e))?;
-        let h = hash_hex(&text);
+        let text = u.expose();
+        platform::write_clipboard_text(text).map_err(|e| ue(&e))?;
+        let h = hash_hex(text);
         self.lock().settings.clipboard_seen = Some(h.clone()); // don't offer to re-import our own copy
         let app_exe = self.paths.app_exe.clone();
         std::thread::spawn(move || {
@@ -7309,8 +7297,16 @@ impl Ctl {
         }
     }
 
-    /// 安全断开连接并确认服务放行 → 持只读共享锁复验签名与 SHA-256 → 持锁状态下提权拉起安装程序。
+    /// Returns true only when an in-place installer has launched and the app should exit.
     pub fn install_update(&self) -> Result<bool, UserError> {
+        self.install_update_with(platform::UPDATE_MODE, platform::launch_installer_update)
+    }
+
+    fn install_update_with(
+        &self,
+        mode: platform::UpdateMode,
+        launch: impl FnOnce(&std::path::Path, &std::fs::File) -> Result<(), String>,
+    ) -> Result<bool, UserError> {
         let (manifest, path) = {
             let g = self.lock();
             let manifest =
@@ -7324,68 +7320,50 @@ impl Ctl {
             (manifest, path)
         };
 
-        // 先做一次快速前置检查（避免安装器已缺失或损坏时白白断开当前连接）
-        if let Err(e) = updater::verify_installer_before_exec(
-            &path,
-            &manifest,
-            &self.update_pubkey_hex,
-            self.update_allow_http_loopback,
-        ) {
-            let mut g = self.lock();
-            g.update.status = "error".into();
-            g.update.downloaded_path = None;
-            g.update.error = Some(user_error::msg("UPDATE_SIG_INVALID").into());
-            drop(g);
-            self.emit();
-            return Err(code("UPDATE_SIG_INVALID", e));
-        }
-
-        if self.lock().ai_guard.exiting {
-            return Ok(false);
-        }
-
-        if self.lock().conn != "off" {
-            self.disconnect();
-            if self.lock().conn != "off" {
-                return Err(code("UPDATE_DISCONNECT_FAILED", "connection did not return to off before install"));
-            }
-        }
-
-        // 断开完成后立即以 FILE_SHARE_READ 锁定安装包并再次校验签名与 SHA-256，
-        // 持有该句柄直至安装器完成提权启动，消除本地 TOCTOU 替换窗口。
-        let _locked_installer = match updater::verify_and_lock_installer_before_exec(
-            &path,
-            &manifest,
-            &self.update_pubkey_hex,
-            self.update_allow_http_loopback,
-        ) {
-            Ok(f) => f,
-            Err(e) => {
+        let verify = || {
+            updater::verify_and_lock_installer_before_exec(
+                &path,
+                &manifest,
+                &self.update_pubkey_hex,
+                self.update_allow_http_loopback,
+            )
+            .map_err(|e| {
                 let mut g = self.lock();
                 g.update.status = "error".into();
                 g.update.downloaded_path = None;
                 g.update.error = Some(user_error::msg("UPDATE_SIG_INVALID").into());
                 drop(g);
                 self.emit();
-                return Err(code("UPDATE_SIG_INVALID", e));
-            }
+                code("UPDATE_SIG_INVALID", e)
+            })
         };
 
-        if self.lock().ai_guard.exiting {
-            drop(_locked_installer);
-            return Ok(false);
+        let should_exit = mode == platform::UpdateMode::InstallAndExit;
+        if should_exit {
+            // Reject a missing or corrupt installer before disconnecting. Reverify under
+            // FILE_SHARE_READ after disconnect and keep that handle through UAC.
+            drop(verify()?);
+            if self.lock().ai_guard.exiting {
+                return Ok(false);
+            }
+            if self.lock().conn != "off" {
+                self.disconnect();
+                if self.lock().conn != "off" {
+                    return Err(code("UPDATE_DISCONNECT_FAILED", "connection did not return to off before install"));
+                }
+            }
         }
 
-        let res = match &self.update_installer_launcher {
-            Some(f) => f(&path),
-            None => platform::launch_installer_update(&path),
-        };
-        drop(_locked_installer);
-        res.map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
-        // 安装器已成功启动且应用即将退出：在后台线程清理本应用创建的 NRPT 规则，
-        // 避免滞留阻断规则，也避免退出钩子在 UI 主线程做阻塞 IPC。
-        self.ai_guard_prepare_exit();
-        Ok(true)
+        let verified = verify()?;
+        if self.lock().ai_guard.exiting {
+            return Ok(false);
+        }
+        launch(&path, &verified).map_err(|e| code("UPDATE_INSTALL_FAILED", e))?;
+        drop(verified);
+        if should_exit {
+            self.ai_guard_prepare_exit();
+        }
+        Ok(should_exit)
     }
 
     /// 构造仅包含非私密运行摘要的 GitHub New Issue URL，用于帮助与反馈一键上报。

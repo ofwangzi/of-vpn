@@ -27,23 +27,27 @@ const MAX_APPIMAGE_BYTES: u64 = 256 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 pub struct UpdateManifest {
     pub version: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pub_date: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    // Legacy Windows v1 fields may be absent from platform-only manifests.
-    #[serde(default)]
+    // The signing tool treats the presence of ANY legacy field as a Windows v1 asset.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub size: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub signature: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub platforms: BTreeMap<String, PlatformAsset>,
+}
+
+fn is_zero(size: &u64) -> bool {
+    *size == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -594,6 +598,8 @@ pub fn verify_installer_before_exec(
 fn cleanup_old_files(dir: &Path, keep_name: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for ent in entries.flatten() {
+        #[cfg(target_os = "linux")]
+        crate::platform::cleanup_handoff(&ent);
         let name = ent.file_name();
         if name.to_string_lossy() != keep_name && ent.file_type().is_ok_and(|t| t.is_file()) {
             let _ = std::fs::remove_file(ent.path());
@@ -701,6 +707,20 @@ pub(crate) mod tests {
         let fallback = manifest.resolve_for("linux", "x86_64", false).unwrap();
         fallback.verify(public, false).unwrap();
         assert_eq!(fallback.installer_filename(), "ofVPN_2.3.4_amd64.AppImage");
+    }
+
+    #[test]
+    fn platform_only_manifest_round_trips_without_legacy_windows_fields() {
+        let sk = SigningKey::from_bytes(&[27; 32]);
+        let key = "linux-x86_64-deb";
+        let asset = signed_asset(&sk, "1.2.3", Some(key), b"deb", "https://example.org/update.deb");
+        let raw = serde_json::json!({ "version": "1.2.3", "platforms": { (key): asset } });
+        let parsed: UpdateManifest = serde_json::from_value(raw.clone()).unwrap();
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized, raw);
+        let round_trip: UpdateManifest = serde_json::from_value(serialized).unwrap();
+        let selected = round_trip.resolve_for("linux", "x86_64", false).unwrap();
+        selected.verify(&hex::encode(sk.verifying_key().to_bytes()), false).unwrap();
     }
 
     #[test]

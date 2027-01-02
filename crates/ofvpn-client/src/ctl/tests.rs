@@ -1614,6 +1614,24 @@ fn connect_builds_service_valid_config() {
 
 static CLIPBOARD_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_clipboard_rejects_invalid_text_before_writing_the_dev_file() {
+    let _clip_guard = CLIPBOARD_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let d = tmp("clip-write");
+    let f = d.join("clip.txt");
+    std::env::set_var("OFVPN_DEV_CLIPBOARD_FILE", &f);
+    let valid = platform::write_clipboard_text("unchanged");
+    let nul = platform::write_clipboard_text("before\0after");
+    let oversized = platform::write_clipboard_text(&"🚀".repeat(1_048_577));
+    std::env::remove_var("OFVPN_DEV_CLIPBOARD_FILE");
+    valid.unwrap();
+    assert!(nul.is_err());
+    assert!(oversized.is_err());
+    assert_eq!(std::fs::read_to_string(f).unwrap(), "unchanged");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn clipboard_prompt_once_and_take() {
     let _clip_guard = CLIPBOARD_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -4204,6 +4222,80 @@ fn on_network_or_power_resume_runs_trailing_check_after_debounce_window() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_manual_update_keeps_vpn_on_success_and_failure() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Give only the child test a fake desktop. Never change PATH or APPIMAGE for other tests.
+    let Some(d) = std::env::var_os("OFVPN_TEST_UPDATE_DIR").map(PathBuf::from) else {
+        for appimage in [false, true] {
+            let dir = tmp("manual update");
+            let opener = dir.join("xdg-open");
+            fs::write(
+                &opener,
+                r#"#!/bin/sh
+[ "$#" = 1 ] || exit 1
+printf %s "$1" > "$OFVPN_TEST_UPDATE_DIR/target"
+[ -f "$OFVPN_TEST_UPDATE_DIR/accept" ] || exit 4
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(opener, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "ctl::tests::linux_manual_update_keeps_vpn_on_success_and_failure"])
+                .env("OFVPN_TEST_UPDATE_DIR", &dir)
+                .env("PATH", &dir)
+                .env_remove("APPIMAGE");
+            if appimage {
+                command.env("APPIMAGE", dir.join("ofVPN.AppImage"));
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(dir.join("target").is_file());
+            fs::remove_dir_all(dir).unwrap();
+        }
+        return;
+    };
+
+    assert_eq!(std::env::var_os("PATH").as_deref(), Some(d.as_os_str()));
+    let (mut ctl, _, svc) = mk(&d);
+    let (manifest, path, key) = updater::tests::test_installer(&d, 16, b"manual update");
+    ctl.set_update_config(vec![], key, false);
+    {
+        let mut g = ctl.lock();
+        g.conn = "on".into();
+        g.applied = Some(TrafficSettings::default());
+        g.update_manifest = Some(manifest);
+        g.update.status = "ready".into();
+        g.update.downloaded_path = Some(path.to_string_lossy().into_owned());
+    }
+    let err = ctl.install_update().unwrap_err();
+    assert_eq!(err.code, "UPDATE_INSTALL_FAILED");
+    assert!(err.detail.contains("xdg-open"));
+    assert_eq!(ctl.state().conn, "on");
+    assert!(!ctl.lock().ai_guard.exiting);
+    assert_eq!(ctl.state().update.status, "ready");
+
+    fs::remove_file(d.join("target")).unwrap();
+    fs::write(d.join("accept"), b"").unwrap();
+    assert!(!ctl.install_update().unwrap());
+    let target = PathBuf::from(fs::read_to_string(d.join("target")).unwrap());
+    let shown = if std::env::var_os("APPIMAGE").is_some() {
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
+        target.join(path.file_name().unwrap())
+    } else {
+        target
+    };
+    assert_ne!(shown, path);
+    assert_eq!(fs::read(shown).unwrap(), b"manual update");
+    assert_eq!(ctl.state().conn, "on");
+    assert_eq!(svc.stops.load(Ordering::SeqCst), 0);
+    assert!(!ctl.lock().ai_guard.exiting);
+}
+
 #[test]
 fn update_checks_downloads_badges_and_disconnects_before_install() {
     use std::io::{Read as _, Write as _};
@@ -4255,12 +4347,6 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
         pub_hex.clone(),
         true,
     );
-    let launched: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-    let launched2 = launched.clone();
-    ctl.set_update_installer_launcher(move |p| {
-        launched2.lock().unwrap().push(p.to_path_buf());
-        Ok(())
-    });
 
     // 1. 静默检查发现新版本并亮起红点，同时自动后台下载完成至 ready
     let st = ctl.check_update(false).unwrap();
@@ -4287,16 +4373,26 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
         g.conn = "on".into();
         g.applied = Some(TrafficSettings::default());
     }
-    assert!(ctl.install_update().unwrap());
-    assert_eq!(ctl.state().conn, "off");
-    assert_eq!(svc.stops.load(Ordering::SeqCst), 1);
-    assert_eq!(launched.lock().unwrap().as_slice(), std::slice::from_ref(&installer_path));
+    let mode = platform::UpdateMode::InstallAndExit;
+    #[cfg(windows)]
+    assert!(platform::UPDATE_MODE == mode);
+    let mut launched = false;
+    assert!(ctl
+        .install_update_with(mode, |path, _| {
+            assert_eq!(path, installer_path);
+            assert_eq!(ctl.state().conn, "off");
+            assert_eq!(svc.stops.load(Ordering::SeqCst), 1);
+            launched = true;
+            Ok(())
+        })
+        .unwrap());
+    assert!(launched);
+    assert!(ctl.lock().ai_guard.exiting);
 
     // 4. 若本地安装包在落盘后被篡改，执行前二次校验必须拒绝安装
     std::fs::write(&installer_path, b"tampered-installer-payload").unwrap();
-    let err = ctl.install_update().unwrap_err();
+    let err = ctl.install_update_with(mode, |_, _| panic!("tampered installer")).unwrap_err();
     assert_eq!(err.code, "UPDATE_SIG_INVALID");
-    assert_eq!(launched.lock().unwrap().len(), 1);
 
     // 5. 若断开连接时服务未确认停止导致 conn != "off"，拒绝启动安装程序
     struct StubbornSvc;
@@ -4328,12 +4424,6 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
         sink2,
     );
     ctl2.set_update_config(vec![format!("http://{addr}/latest.json")], pub_hex, true);
-    let launched_never = Arc::new(AtomicBool::new(false));
-    let launched_never2 = launched_never.clone();
-    ctl2.set_update_installer_launcher(move |_| {
-        launched_never2.store(true, Ordering::SeqCst);
-        Ok(())
-    });
     ctl2.check_update(false).unwrap();
     wait_for("ctl2 ready", || ctl2.state().update.status == "ready");
     {
@@ -4341,9 +4431,8 @@ fn update_checks_downloads_badges_and_disconnects_before_install() {
         g.conn = "on".into();
         g.applied = Some(TrafficSettings::default());
     }
-    let err2 = ctl2.install_update().unwrap_err();
+    let err2 = ctl2.install_update_with(mode, |_, _| panic!("still connected")).unwrap_err();
     assert_eq!(err2.code, "UPDATE_DISCONNECT_FAILED");
-    assert!(!launched_never.load(Ordering::SeqCst));
 
     stop_srv.store(true, Ordering::Relaxed);
     let _ = std::net::TcpStream::connect(addr);

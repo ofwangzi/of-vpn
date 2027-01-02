@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::cleanup_handoff;
 #[cfg(any(windows, test))]
 mod proxy_owner;
 #[cfg(any(windows, test))]
@@ -228,6 +230,9 @@ pub fn set_autostart(_enable: bool) -> Result<(), String> {
 pub const CLIPBOARD_READER_ARG: &str = "--read-clipboard";
 #[cfg(any(windows, target_os = "linux", test))]
 const MAX_CLIPBOARD_UTF16: usize = 2 * 1024 * 1024;
+// A single UTF-16 unit can take up to three bytes in UTF-8.
+#[cfg(any(windows, target_os = "linux", test))]
+const MAX_CLIPBOARD_BYTES: usize = 3 * MAX_CLIPBOARD_UTF16;
 
 #[cfg(windows)]
 pub fn read_clipboard_text(app_exe: &std::path::Path) -> Option<String> {
@@ -299,10 +304,9 @@ fn collect_clipboard_reader(command: &mut std::process::Command, timeout_ms: u32
 #[cfg(any(windows, target_os = "linux", test))]
 fn read_clipboard_reply(stdout: impl std::io::Read) -> std::io::Result<String> {
     use std::io::{self, Read};
-    const MAX_BYTES: u64 = (3 * MAX_CLIPBOARD_UTF16) as u64;
     let mut text = String::new();
-    let size = stdout.take(MAX_BYTES + 1).read_to_string(&mut text)?;
-    if size as u64 > MAX_BYTES || text.encode_utf16().count() > MAX_CLIPBOARD_UTF16 {
+    stdout.take((MAX_CLIPBOARD_BYTES + 1) as u64).read_to_string(&mut text)?;
+    if clipboard_too_large(&text) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard text is too large"));
     }
     Ok(text)
@@ -367,6 +371,7 @@ fn clipboard_string(units: &[u16]) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 pub fn read_clipboard_text(_app_exe: &std::path::Path) -> Option<String> {
+    #[cfg(any(test, debug_assertions))]
     if let Some(path) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
         return read_clipboard_reply(std::fs::File::open(path).ok()?).ok();
     }
@@ -382,7 +387,24 @@ pub fn read_clipboard_text(_app_exe: &std::path::Path) -> Option<String> {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn read_clipboard_text(_app_exe: &std::path::Path) -> Option<String> {
-    std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE").and_then(|p| std::fs::read_to_string(p).ok())
+    #[cfg(any(test, debug_assertions))]
+    if let Some(path) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        return std::fs::read_to_string(path).ok();
+    }
+    None
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn clipboard_too_large(text: &str) -> bool {
+    text.len() > MAX_CLIPBOARD_BYTES || text.encode_utf16().count() > MAX_CLIPBOARD_UTF16
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn validate_clipboard_write(text: &str) -> Result<(), String> {
+    if clipboard_too_large(text) || text.contains('\0') {
+        return Err("invalid or oversized clipboard text".into());
+    }
+    Ok(())
 }
 
 /// Puts text on the clipboard, excluded from Windows clipboard history / cloud sync
@@ -424,9 +446,7 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
 
     const CF_UNICODETEXT: u32 = 13;
-    if text.contains('\0') || text.encode_utf16().count() > MAX_CLIPBOARD_UTF16 {
-        return Err("invalid or oversized clipboard text".into());
-    }
+    validate_clipboard_write(text)?;
     let w = wide(text);
     let data = Block::allocate(w.len() * 2)?;
     let marker = Block::allocate(4)?;
@@ -484,6 +504,8 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    validate_clipboard_write(text)?;
+    #[cfg(any(test, debug_assertions))]
     if let Some(path) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
         return std::fs::write(path, text).map_err(|e| e.to_string());
     }
@@ -500,11 +522,12 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn write_clipboard_text(text: &str) -> Result<(), String> {
-    match std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
-        Some(p) => std::fs::write(p, text).map_err(|e| e.to_string()),
-        None => Err("clipboard not available on this platform build".into()),
+pub fn write_clipboard_text(_text: &str) -> Result<(), String> {
+    #[cfg(any(test, debug_assertions))]
+    if let Some(path) = std::env::var_os("OFVPN_DEV_CLIPBOARD_FILE") {
+        return std::fs::write(path, _text).map_err(|e| e.to_string());
     }
+    Err("clipboard not available on this platform build".into())
 }
 
 /// Can this machine send IPv6 traffic to the internet at all?
@@ -1015,11 +1038,20 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     Err("opening external URLs is unavailable on this platform".into())
 }
 
+/// Decide before launch whether the installer needs exclusive access to the running app.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateMode {
+    InstallAndExit,
+    Manual,
+}
+
+pub(crate) const UPDATE_MODE: UpdateMode = if cfg!(windows) { UpdateMode::InstallAndExit } else { UpdateMode::Manual };
+
 /// 提权启动本地已验签的 NSIS 更新安装程序（传入 `/UPDATE`）。
 /// 调用方应先通过 `updater::verify_and_lock_installer_before_exec` 持有 `FILE_SHARE_READ` 句柄，
 /// 在 `ShellExecuteExW` 完成提权与进程创建前阻止同权限进程替换安装包文件。
 #[cfg(windows)]
-pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
+pub fn launch_installer_update(path: &std::path::Path, _verified: &std::fs::File) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -1057,13 +1089,12 @@ pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
-    let target = linux::prepare_installer(path).map_err(|e| format!("prepare update: {e}"))?;
-    linux::xdg_open(target)
+pub fn launch_installer_update(path: &std::path::Path, verified: &std::fs::File) -> Result<(), String> {
+    linux::open_installer(path, verified, |target| linux::xdg_open(target))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn launch_installer_update(path: &std::path::Path) -> Result<(), String> {
+pub fn launch_installer_update(path: &std::path::Path, _verified: &std::fs::File) -> Result<(), String> {
     if !path.is_file() {
         return Err("installer file missing".into());
     }
@@ -1107,6 +1138,18 @@ mod tests {
         for data in [vec![0xff], vec![b'x'; super::MAX_CLIPBOARD_UTF16 + 1]] {
             let error = super::read_clipboard_reply(data.as_slice()).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn clipboard_writes_count_utf16_units_and_reject_embedded_nul() {
+        use super::{validate_clipboard_write, MAX_CLIPBOARD_UTF16};
+        assert!(validate_clipboard_write("").is_ok());
+        assert!(validate_clipboard_write("before\0after").is_err());
+        for mut text in ["x".repeat(MAX_CLIPBOARD_UTF16), "🚀".repeat(MAX_CLIPBOARD_UTF16 / 2)] {
+            assert!(validate_clipboard_write(&text).is_ok());
+            text.push('x');
+            assert!(validate_clipboard_write(&text).is_err());
         }
     }
 
