@@ -12,7 +12,7 @@
 //
 // The backend writes the file itself (no file-dialog plugin, by design) and returns the path, which
 // is shown here with a right-click → 复制.
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useApp } from '../store';
 import type { ImportReport } from '../backend';
 import { userMsg } from '../copy';
@@ -27,13 +27,24 @@ import {
 
 const size = (n: number) => (n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
 
-export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boolean; onDone?: () => void } = {}) {
-  const { exportBackup, importBackup, askConfirm, toast, tr } = useApp();
+type BackupPanelProps = {
+  importOnly?: boolean;
+  onDone?: () => void;
+  disabled?: boolean;
+};
+
+export function BackupPanel({ importOnly = false, onDone, disabled = false }: BackupPanelProps = {}) {
+  const { exportBackup, importBackup, importPending, askConfirm, toast, tr } = useApp();
   const [withSecrets, setWithSecrets] = useState(false);
   const [busy, setBusy] = useState<'export' | 'import' | null>(null);
   const [saved, setSaved] = useState<{ path: string; bytes: number; withSecrets: boolean; encrypted?: boolean } | null>(null);
   const [restored, setRestored] = useState<ImportReport | null>(null);
   const file = useRef<HTMLInputElement>(null);
+  const restoreBlocked = disabled || importPending || busy !== null;
+  const selection = useRef(0);
+  // Invalidate pending reads and confirmations if another import takes over,
+  // even if it finishes before the file or dialog resolves.
+  useLayoutEffect(() => () => { selection.current++; }, [restoreBlocked]);
 
   // Export passphrase dialog state (only when exporting with secrets)
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
@@ -132,7 +143,8 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
   const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     e.target.value = ''; // picking the same file twice must still fire
-    if (!f || busy !== null) return;
+    if (!f || restoreBlocked) return;
+    const request = ++selection.current;
     if (f.size > MAX_BACKUP_FILE_BYTES) {
       toast({ title: tr('backup.tooLargeTitle'), description: tr('backup.tooLargeDesc'), tone: 'bad' });
       return;
@@ -141,9 +153,11 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
     try {
       text = await f.text();
     } catch {
+      if (request !== selection.current) return;
       toast({ title: tr('err.importBackup'), tone: 'bad' });
       return;
     }
+    if (request !== selection.current) return;
     if (isEncryptedBackupText(text)) {
       setPendingEncryptedText(text);
       setImportPass('');
@@ -152,6 +166,7 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
       return;
     }
     if (!(await askConfirm(tr('backup.restoreConfirm'), tr('backup.restoreConfirmBtn'), { danger: true }))) return;
+    if (request !== selection.current) return;
     setBusy('import');
     try {
       const r = await importBackup(text);
@@ -165,7 +180,7 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
   };
 
   const submitDecryptImport = async () => {
-    if (!pendingEncryptedText || busy !== null) return;
+    if (!pendingEncryptedText || restoreBlocked) return;
     if (!importPass) {
       setImportErr(tr('backup.passphraseErrEmpty'));
       return;
@@ -226,8 +241,8 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
             {tr('backup.restoreDesc')}
           </div>
         </div>
-        <input ref={file} type="file" accept=".json,application/json" className="hidden" onChange={e => void onFile(e)} data-testid="backup-file" />
-        <button type="button" onClick={() => file.current?.click()} disabled={busy !== null} data-testid="backup-import"
+        <input ref={file} disabled={restoreBlocked} type="file" accept=".json,application/json" className="hidden" onChange={e => void onFile(e)} data-testid="backup-file" />
+        <button type="button" onClick={() => file.current?.click()} disabled={restoreBlocked} data-testid="backup-import"
           className="btn shrink-0 disabled:opacity-50">
           {busy === 'import' ? tr('backup.restoring') : tr('backup.pickFile')}
         </button>
@@ -344,7 +359,7 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
               <button
                 type="button"
                 className="btn-accent disabled:opacity-50"
-                disabled={busy === 'import' || !importPass}
+                disabled={restoreBlocked || !importPass}
                 onClick={() => void submitDecryptImport()}
                 data-testid="backup-import-passphrase-submit"
               >

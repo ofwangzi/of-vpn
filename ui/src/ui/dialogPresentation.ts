@@ -26,6 +26,24 @@ function notifyDialogs() {
   dialogListeners.forEach(notify => notify());
 }
 
+// Only mounted layers participate in focus handling and receive feedback.
+// The presentation queue can also contain requests waiting for their turn.
+const layers: HTMLElement[] = [];
+export const activeDialog = () => layers.at(-1);
+
+export function mountDialog(layer: HTMLElement) {
+  layers.push(layer);
+  notifyDialogs();
+  return () => {
+    layers.splice(layers.indexOf(layer), 1);
+    notifyDialogs();
+  };
+}
+
+export function useActiveDialog() {
+  return useSyncExternalStore(subscribeDialogs, activeDialog);
+}
+
 export function useDialogOpen() {
   return useSyncExternalStore(subscribeDialogs, () => presentations.length > 0);
 }

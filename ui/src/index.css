@@ -1209,6 +1209,13 @@ html[data-reduced-transparency="true"] :is(.apple-caption-glass, .search-pill) {
 .dialog-layer[inert] { pointer-events: none; }
 .dialog-layer[inert] ~ .dialog-layer .dialog-scrim { background: rgb(8 12 20 / 24%); }
 .dialog-panel { container: dialog / inline-size; overflow-wrap: anywhere; }
+.dialog-feedback {
+  flex: none; max-height: min(30vh, 176px); overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none;
+}
+.dialog-feedback:has(.toast-item) {
+  padding: 0 12px 10px; border-top: 1px solid var(--line); background: var(--surface);
+}
+.dialog-feedback .toast-item > div { width: 100%; }
 :is(.solid-content, .dialog-panel, .page-detail, .import-prompt, .ctx-menu, .opt-popover) {
   --hover: color-mix(in srgb, var(--text) 6%, var(--surface));
   --sel: color-mix(in srgb, var(--accent) 14%, var(--surface));

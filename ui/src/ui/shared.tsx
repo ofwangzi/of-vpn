@@ -1,6 +1,7 @@
 import { StyleSwitch } from './fluent';
 import StatusMark from '../components/rb/StatusMark/StatusMark';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import ShinyText from '../components/rb/ShinyText/ShinyText';
 import SwipeToast from '../components/rb/SwipeToast/SwipeToast';
 import WarmTooltip from '../components/rb/WarmTooltip/WarmTooltip';
@@ -12,7 +13,7 @@ import { IWarn } from './icons';
 import { Dialog, LinkButton } from './kit';
 import { SettingsLink } from './SettingsButton';
 import { DetailPage } from './DetailPage';
-import { useDialogOpen } from './dialogPresentation';
+import { useActiveDialog, useDialogOpen } from './dialogPresentation';
 import { GlassBtn } from './gl/NativeGlass';
 import { ClipPrompt, DnsFallbackPrompt, LinkPrompt } from './Subs';
 
@@ -294,13 +295,28 @@ export function ProxyOnlyBanner({ compact = false }: { compact?: boolean }) {
 export function Toasts({ width = 356, prompts = true }: { width?: number; prompts?: boolean }) {
   const { toasts, dropToast, t, win11, tr, linkOffer, addOpen, importPending } = useApp();
   const dialogOpen = useDialogOpen();
+  const layer = useActiveDialog();
+  const home = useRef<HTMLDivElement>(null);
+  // Move one portal between layers so timers, dismissals and live regions survive
+  // a confirmation opening or closing above Settings.
+  const [stack] = useState(() => document.createElement('div'));
+  useLayoutEffect(() => {
+    const host = layer?.querySelector('.dialog-feedback') ?? home.current!;
+    host.appendChild(stack);
+    return () => stack.remove();
+  }, [layer, stack]);
+  const newest = toasts.at(-1)?.id;
+  useLayoutEffect(() => {
+    if (layer) stack.parentElement?.scrollTo(0, 0);
+  }, [layer, stack, newest]);
   const suspendImports = dialogOpen || addOpen !== null || importPending;
   return (
     <div className="pointer-events-none absolute right-4 bottom-4 z-40 flex max-w-[calc(100vw-32px)] flex-col justify-end" style={{ width }}>
-      {toasts.map(x => (
+      <div ref={home} />
+      {createPortal((layer ? toasts.toReversed() : toasts).map(x => (
         <div key={x.id} className="toast-item pointer-events-auto">
           <SwipeToast inline open title={x.title} role={x.tone === 'bad' ? 'alert' : 'status'} ariaLive={x.tone === 'bad' ? 'assertive' : 'polite'}
-            description={prompts && x.settingsSection
+            description={prompts && !layer && x.settingsSection
               ? <>{x.description} <SettingsLink section={x.settingsSection} /></>
               : x.description}
             icon={x.tone === 'bad' ? <span style={{ color: t.bad }}><IWarn /></span> : x.tone === 'warn' ? <span style={{ color: t.warn }}><IWarn /></span> : undefined}
@@ -309,7 +325,7 @@ export function Toasts({ width = 356, prompts = true }: { width?: number; prompt
             background="var(--elevated)" color={t.text} fuseColor={x.tone === 'bad' ? t.bad : x.tone === 'ok' ? t.ok : t.warn}
             closeButton closeLabel={tr('common.close')} onClose={() => dropToast(x.id)} />
         </div>
-      ))}
+      )), stack)}
       {prompts && (
         <>
           <DnsFallbackPrompt />

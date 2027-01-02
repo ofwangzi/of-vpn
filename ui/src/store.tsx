@@ -18,7 +18,8 @@ export type { SettingsSection } from './screens/settingsModel';
 export type NodesTab = 'lines' | 'sources';
 export type TestState = AppState['test'];
 interface ToastError { code?: string; msg?: string }
-export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean; error?: ToastError; settingsSection?: SettingsSection }
+export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean; settingsSection?: SettingsSection }
+type ToastInput = Omit<Toast, 'id'> | { fallback: DictKey; error?: ToastError; settingsSection?: SettingsSection };
 interface ConfirmOptions { title?: string; danger?: boolean; waitForSettings?: boolean }
 interface Confirmation extends ConfirmOptions {
   id: number;
@@ -35,8 +36,10 @@ function errorDetail(e: unknown): ToastError | undefined {
     if (code || msg) return { code, msg };
   }
   if (typeof e === 'string' && e.trim().startsWith('{')) {
-    try { return errorDetail(JSON.parse(e) as unknown); } catch { /* keep the rendered fallback */ }
+    try { return errorDetail(JSON.parse(e) as unknown); } catch { return undefined; }
   }
+  // Keep only displayable backend text, never a raw exception or technical payload.
+  if (typeof e === 'string' && userMsg(e, '')) return { msg: e.trim() };
   return undefined;
 }
 
@@ -198,6 +201,19 @@ function useStore() {
     return demo && k && k in demo.samples ? demo.samples[k] : null;
   });
   const [importPending, setImportPending] = useState(false);
+  // A restore can outlive its detail page. Keep the lock with the writes,
+  // including the interval before React commits the disabled controls.
+  const importing = useRef(false);
+  const runImport = useCallback(async <T,>(write: () => Promise<T>) => {
+    if (importing.current) throw new Error('Import already in progress');
+    importing.current = true;
+    setImportPending(true);
+    try { return await write(); }
+    finally {
+      importing.current = false;
+      setImportPending(false);
+    }
+  }, []);
   const [settings, setSettingsLocation] = useState(() => initialSettingsLocation(q));
   const openSettings = useCallback((target?: SettingsTarget) => {
     // A repeated shortcut or tray action must keep the active panel and its draft.
@@ -221,31 +237,32 @@ function useStore() {
     setPage('nodes');
   }, [setPage]);
   // Warnings stay open until dismissed. Retain the original backend text across language changes.
-  const [queuedToasts, setToasts] = useState<Toast[]>([]);
-  const toasts = useMemo(() => queuedToasts.map(x => {
-    if (x.error) return { ...x, title: userMsg(x.error, x.title, locale) };
+  const [queuedToasts, setToasts] = useState<(ToastInput & { id: number })[]>([]);
+  const toasts = useMemo(() => queuedToasts.map((x): Toast => {
+    if ('fallback' in x) {
+      return { id: x.id, title: userMsg(x.error, trBase(x.fallback, undefined, locale), locale), tone: 'bad', settingsSection: x.settingsSection };
+    }
     return x.fromBackend ? trToast(x, locale) : x;
   }), [queuedToasts, locale]);
   const [visible, setVisible] = useState(() => !isWindowHidden());
   const tid = useRef(1);
 
-  const toast = useCallback((x: Omit<Toast, 'id'>) => {
+  const toast = useCallback((x: ToastInput) => {
     const id = tid.current++;
     setToasts(ts => [...ts.slice(-2), { ...x, id }]);
   }, []);
   const dropToast = useCallback((id: number) => setToasts(ts => ts.filter(x => x.id !== id)), []);
   /** run a backend call; errors become a toast (never logged with payloads) */
-  const toastRef = useRef(toast);
-  const call = useCallback(async function <T>(p: Promise<T>, fallback = trBase('err.short'), settingsSection?: SettingsSection): Promise<T | undefined> {
-    try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad', settingsSection }); return undefined; }
-  }, []);
+  const commandError = useCallback((e: unknown, fallback: DictKey, settingsSection?: SettingsSection) => {
+    toast({ error: errorDetail(e), fallback, settingsSection });
+  }, [toast]);
+  const call = useCallback(async function <T>(p: Promise<T>, fallback: DictKey = 'err.short', settingsSection?: SettingsSection): Promise<T | undefined> {
+    try { return await p; } catch (e) { commandError(e, fallback, settingsSection); return undefined; }
+  }, [commandError]);
   /** 执行无返回值的后端命令并显式返回布尔成功态，避免依赖 IPC 将 void 序列化为 null 的巧合。 */
-  const callVoid = useCallback(async (p: Promise<unknown>, fallback = trBase('err.short'), settingsSection?: SettingsSection): Promise<boolean> => {
-    try { await p; return true; } catch (e) {
-      toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad', settingsSection });
-      return false;
-    }
-  }, []);
+  const callVoid = useCallback(async (p: Promise<unknown>, fallback: DictKey = 'err.short', settingsSection?: SettingsSection): Promise<boolean> => {
+    try { await p; return true; } catch (e) { commandError(e, fallback, settingsSection); return false; }
+  }, [commandError]);
 
   // ── AI 防泄露 (AI Guard) ──
   const [aiGuardStatusOverride, setAiGuardStatusOverride] = useState<AiGuardStatus | null>(null);
@@ -281,7 +298,7 @@ function useStore() {
     } catch { return undefined; }
   }, []);
   const setAiGuardConfig = useCallback(async (next: AiGuardConfig) => {
-    const res = await call(api.aiGuardSetConfig(next), trBase('aiGuard.err.setConfig'));
+    const res = await call(api.aiGuardSetConfig(next), 'aiGuard.err.setConfig');
     if (res) {
       setAiGuardStatusOverride(res);
       void refreshAiGuardConfig();
@@ -290,12 +307,12 @@ function useStore() {
     return res;
   }, [call, refreshAiGuardConfig, loadAiGuardLocalePreview]);
   const retryAiGuard = useCallback(async () => {
-    const res = await call(api.aiGuardRetry(), trBase('aiGuard.err.retry'));
+    const res = await call(api.aiGuardRetry(), 'aiGuard.err.retry');
     if (res) setAiGuardStatusOverride(res);
     return res;
   }, [call]);
   const confirmAiGuardIp = useCallback(async () => {
-    const res = await call(api.aiGuardConfirmIp(), trBase('aiGuard.err.confirmIp'));
+    const res = await call(api.aiGuardConfirmIp(), 'aiGuard.err.confirmIp');
     if (res) {
       setAiGuardStatusOverride(res);
       void refreshAiGuardConfig();
@@ -303,12 +320,12 @@ function useStore() {
     return res;
   }, [call, refreshAiGuardConfig]);
   const alignAiGuardLocale = useCallback(async () => {
-    const res = await call(api.aiGuardAlignLocale(), trBase('aiGuard.err.alignLocale'));
+    const res = await call(api.aiGuardAlignLocale(), 'aiGuard.err.alignLocale');
     if (res) void loadAiGuardLocalePreview();
     return res;
   }, [call, loadAiGuardLocalePreview]);
   const restoreAiGuardLocale = useCallback(async () => {
-    const res = await call(api.aiGuardRestoreLocale(), trBase('aiGuard.err.restoreLocale'));
+    const res = await call(api.aiGuardRestoreLocale(), 'aiGuard.err.restoreLocale');
     if (res) void loadAiGuardLocalePreview();
     return res;
   }, [call, loadAiGuardLocalePreview]);
@@ -534,13 +551,10 @@ function useStore() {
   const connect = useCallback(() => { void callVoid(api.connect(), undefined, 'network'); }, [callVoid]);
   /** 断开不再二次确认：这是高频低风险操作，改用一条可读的 toast 说明现在的网络状态。 */
   const disconnect = useCallback(async () => {
-    try {
-      await api.disconnect();
-      toastRef.current({ title: trBase('conn.disconnectedToast'), description: trBase('conn.disconnectedToastDesc') });
-    } catch (e) {
-      toastRef.current({ title: userMsg(e, trBase('err.disconnect')), tone: 'bad' });
+    if (await callVoid(api.disconnect(), 'err.disconnect')) {
+      toast({ title: trBase('conn.disconnectedToast'), description: trBase('conn.disconnectedToastDesc') });
     }
-  }, []);
+  }, [callVoid, toast]);
   const [confirmations, setConfirmations] = useState<Confirmation[]>([]);
   const nextConfirmation = useRef(0);
   // 托盘请求等设置关闭再显示，期间不阻塞设置内发起的确认。
@@ -556,9 +570,9 @@ function useStore() {
   }, [ask]);
   const requestDisconnect = useCallback(() => { void disconnect(); }, [disconnect]);
   const runTest = useCallback(() => { call(api.runTest()); }, [call]);
-  const testNodes = useCallback((id?: string) => { call(api.testNodes(id), trBase('err.testNodes')); }, [call]);
-  const cancelTest = useCallback(() => { call(api.cancelTest(), trBase('err.cancelTest')); }, [call]);
-  const setSettings = useCallback((p: Partial<Settings>) => callVoid(api.setSettings(p), trBase('err.saveSettings')), [callVoid]);
+  const testNodes = useCallback((id?: string) => { call(api.testNodes(id), 'err.testNodes'); }, [call]);
+  const cancelTest = useCallback(() => { call(api.cancelTest(), 'err.cancelTest'); }, [call]);
+  const setSettings = useCallback((p: Partial<Settings>) => callVoid(api.setSettings(p), 'err.saveSettings'), [callVoid]);
   const setThemeMode = useCallback(async (m: ThemeMode) => {
     if (m === 'auto') setAutoTick(Date.now());
     setThemeOverride(m);
@@ -610,16 +624,9 @@ function useStore() {
   /** 优选 IP 模式: 自动 = 所有符合条件的内核线路，关闭 = 一条都不换 */
   const setCfMode = useCallback((m: 'auto' | 'none') => setSettings({ cfMode: m }), [setSettings]);
   /** Saves the whole routing table; the backend validates again (errors become a toast). */
-  const saveRouting = useCallback(async (routing: Routing) => {
-    // setSettings resolves to void/null, so success is "did not throw"
-    try { await api.setSettings({ routing }); return true; } catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveRouting')), tone: 'bad' }); return false; }
-  }, []);
-  /** P0-2: takeover mode / DNS policy; resolves true when the backend accepted it. */
+  const saveRouting = useCallback((routing: Routing) => callVoid(api.setSettings({ routing }), 'err.saveRouting'), [callVoid]);
   // Patch only the intended fields. Another window can change the rest during a confirmation.
-  const saveTraffic = useCallback(async (traffic: Partial<TrafficSettings>) => {
-    try { await api.setSettings({ traffic }); return true; }
-    catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
-  }, []);
+  const saveTraffic = useCallback((traffic: Partial<TrafficSettings>) => callVoid(api.setSettings({ traffic }), 'err.saveSettings'), [callVoid]);
   // Tray → 仅系统代理: the tray menu never switches directly; it shows the main window and asks
   // this window to run the same 「保护不完整」 confirmation as 设置 → 网络 → 接管方式.
   const proxyConfirmRef = useRef({ traffic: st?.settings.traffic ?? DEFAULT_TRAFFIC, locale, view, saveTraffic, askConfirm });
@@ -647,23 +654,20 @@ function useStore() {
       })();
     });
   }, [view]);
-  const saveDns = useCallback(async (dns: Partial<DnsSettings>) => {
-    try { await api.setSettings({ dns }); return true; }
-    catch (e) { toastRef.current({ title: userMsg(e, trBase('err.saveSettings')), tone: 'bad' }); return false; }
-  }, []);
-  const saveNodeDnsFallback = useCallback((v: 'ask' | 'allow' | 'never') => callVoid(api.setSettings({ nodeDnsFallback: v }), trBase('err.saveSettings')), [callVoid]);
-  const saveNodeTestFallback = useCallback((v: string) => callVoid(api.setSettings({ nodeTestFallback: v }), trBase('err.saveSettings')), [callVoid]);
-  const saveUploadBase = useCallback((v: string) => callVoid(api.setSettings({ uploadBase: v }), trBase('err.saveSettings')), [callVoid]);
+  const saveDns = useCallback((dns: Partial<DnsSettings>) => callVoid(api.setSettings({ dns }), 'err.saveSettings'), [callVoid]);
+  const saveNodeDnsFallback = useCallback((v: 'ask' | 'allow' | 'never') => callVoid(api.setSettings({ nodeDnsFallback: v }), 'err.saveSettings'), [callVoid]);
+  const saveNodeTestFallback = useCallback((v: string) => callVoid(api.setSettings({ nodeTestFallback: v }), 'err.saveSettings'), [callVoid]);
+  const saveUploadBase = useCallback((v: string) => callVoid(api.setSettings({ uploadBase: v }), 'err.saveSettings'), [callVoid]);
   const setAutoCheckUpdate = useCallback((v: boolean) => setSettings({ autoCheckUpdate: v }), [setSettings]);
   const skipUpdateVersion = useCallback((v: string | null) => setSettings({ skippedUpdateVersion: v }), [setSettings]);
-  const checkUpdate = useCallback(async () => await call(api.checkUpdate(), trBase('err.checkUpdate')), [call]);
-  const downloadUpdate = useCallback(() => callVoid(api.downloadUpdate(), trBase('err.downloadUpdate')), [callVoid]);
-  const cancelUpdateDownload = useCallback(() => call(api.cancelUpdateDownload(), trBase('err.cancelDownload')), [call]);
-  const installUpdate = useCallback(() => callVoid(api.installUpdate(), trBase('err.installUpdate')), [callVoid]);
-  const openFeedbackIssue = useCallback(async (category?: string, summary?: string) => await call(api.openFeedbackIssue(category, summary), trBase('err.openFeedback')), [call]);
-  const openReleasePage = useCallback(async () => await call(api.openReleasePage(), trBase('err.openRelease')), [call]);
+  const checkUpdate = useCallback(async () => await call(api.checkUpdate(), 'err.checkUpdate'), [call]);
+  const downloadUpdate = useCallback(() => callVoid(api.downloadUpdate(), 'err.downloadUpdate'), [callVoid]);
+  const cancelUpdateDownload = useCallback(() => call(api.cancelUpdateDownload(), 'err.cancelDownload'), [call]);
+  const installUpdate = useCallback(() => callVoid(api.installUpdate(), 'err.installUpdate'), [callVoid]);
+  const openFeedbackIssue = useCallback(async (category?: string, summary?: string) => await call(api.openFeedbackIssue(category, summary), 'err.openFeedback'), [call]);
+  const openReleasePage = useCallback(async () => await call(api.openReleasePage(), 'err.openRelease'), [call]);
   /** 安装/修复核心服务: errors (UAC denied / failed) become a red toast with the exact reason. */
-  const repairService = useCallback(() => callVoid(api.repairService(), trBase('err.repairService')), [callVoid]);
+  const repairService = useCallback(() => callVoid(api.repairService(), 'err.repairService'), [callVoid]);
   const restoreSystemProxy = useCallback(() => callVoid(api.restoreSystemProxy()), [callVoid]);
   const applyPendingReload = useCallback(() => callVoid(api.applyPendingReload()), [callVoid]);
   const saveIsp = useCallback((isp: IspSettings, password?: string | null) => callVoid(api.saveIsp(isp, password)), [callVoid]);
@@ -671,40 +675,24 @@ function useStore() {
   const patchSource = useCallback((id: string, p: Partial<Pick<Source, 'name' | 'enabled' | 'auto' | 'allowInsecure'>>) => { call(api.setSource(id, p), undefined, 'data'); }, [call]);
   /** 编辑订阅: replace the URL or the pasted body in place. Resolves false on failure so the
    *  dialog can stay open with the text the user typed. */
-  const editSource = useCallback(async (id: string, p: { url: string } | { body: string }) => {
-    try {
-      await api.setSource(id, p);
-      return true;
-    } catch (e) {
-      toastRef.current({ title: userMsg(e, trBase('err.saveSource')), tone: 'bad', settingsSection: 'data' });
-      return false;
-    }
-  }, []);
+  const editSource = useCallback((id: string, p: { url: string } | { body: string }) =>
+    callVoid(api.setSource(id, p), 'err.saveSource', 'data'), [callVoid]);
   const removeSource = useCallback((id: string) => callVoid(api.removeSource(id), undefined, 'data'), [callVoid]);
   const refreshSource = useCallback((id?: string) => callVoid(api.refreshSources(id), undefined, 'data'), [callVoid]);
-  const importSource = useCallback(async (input: string, own: boolean, name?: string, migrateRules?: boolean, inlineOnly?: boolean) => {
-    setImportPending(true);
-    try { return await api.importSource(input, own, name, migrateRules, inlineOnly); }
-    finally { setImportPending(false); }
-  }, []);
+  const importSource = useCallback((input: string, own: boolean, name?: string, migrateRules?: boolean, inlineOnly?: boolean) =>
+    runImport(() => api.importSource(input, own, name, migrateRules, inlineOnly)), [runImport]);
   const previewImport = useCallback((input: string, own: boolean, inlineOnly?: boolean) => api.previewImport(input, own, inlineOnly), []);
   const addManualNode = useCallback((link: string | null, node: ManualNode | null) => api.addManualNode(link, node), []);
   const getManualNode = useCallback((name: string) => api.getManualNode(name), []);
   const updateManualNode = useCallback((name: string, node: ManualNode) => api.updateManualNode(name, node), []);
   const deleteManualNode = useCallback((name: string) => callVoid(api.deleteManualNode(name)), [callVoid]);
-  const duplicateManualNode = useCallback(async (name: string) => {
-    try {
-      return await api.duplicateManualNode(name);
-    } catch (e) {
-      toastRef.current({ title: userMsg(e, trBase('err.actionFailed')), tone: 'bad' });
-      return null;
-    }
-  }, []);
+  const duplicateManualNode = useCallback(async (name: string) =>
+    (await call(api.duplicateManualNode(name), 'err.actionFailed')) ?? null, [call]);
   const revealOwn = useCallback(() => api.revealOwn(), []);
   const revealSource = useCallback((id: string) => api.revealSource(id), []);
-  const selectGroupMember = useCallback((id: string, member: string) => callVoid(api.selectGroupMember(id, member), trBase('err.switchGroup')), [callVoid]);
-  const resumeGroupAuto = useCallback((id: string) => callVoid(api.resumeGroupAuto(id), trBase('err.resumeGroup')), [callVoid]);
-  const confirmGroupSwitch = useCallback((id: string, accept: boolean) => callVoid(api.confirmGroupSwitch(id, accept), trBase('err.actionFailed')), [callVoid]);
+  const selectGroupMember = useCallback((id: string, member: string) => callVoid(api.selectGroupMember(id, member), 'err.switchGroup'), [callVoid]);
+  const resumeGroupAuto = useCallback((id: string) => callVoid(api.resumeGroupAuto(id), 'err.resumeGroup'), [callVoid]);
+  const confirmGroupSwitch = useCallback((id: string, accept: boolean) => callVoid(api.confirmGroupSwitch(id, accept), 'err.actionFailed'), [callVoid]);
   const copySource = useCallback((id: string) => callVoid(api.copySourceUrl(id)), [callVoid]);
   const saveUploadKey = useCallback((k: string | null) => callVoid(api.saveUploadKey(k)), [callVoid]);
   const clearSubscription = useCallback(() => callVoid(api.clearSubscription()), [callVoid]);
@@ -744,12 +732,12 @@ function useStore() {
   // Resolve whether the backend accepted the close, so a paused snapshot only drops rows
   // that were really closed (a failed close used to make the row vanish until refresh resumed).
   const closeConn = useCallback(async (id: string) => {
-    const ok = await callVoid(api.closeConnection(id), trBase('err.closeConn'));
+    const ok = await callVoid(api.closeConnection(id), 'err.closeConn');
     await loadConns();
     return ok;
   }, [callVoid, loadConns]);
   const closeAllConns = useCallback(async () => {
-    const ok = await callVoid(api.closeAllConnections(), trBase('err.closeAllConns'));
+    const ok = await callVoid(api.closeAllConnections(), 'err.closeAllConns');
     await loadConns();
     return ok;
   }, [callVoid, loadConns]);
@@ -783,44 +771,48 @@ function useStore() {
     }
     return false;
   }, []);
-  const exportDiagnostics = useCallback(async () =>
-    await call(api.exportDiagnostics(), trBase('err.exportDiag')), [call]);
+  // Keep the last successful destination available after the toast expires,
+  // even when the user switches categories while the export is running.
+  const [diagnosticPath, setDiagnosticPath] = useState('');
+  const exportDiagnostics = useCallback(async () => {
+    const path = await call(api.exportDiagnostics(), 'err.exportDiag');
+    if (path) setDiagnosticPath(path);
+    return path;
+  }, [call]);
 
   // ── 配置方案 (profiles) ──
   // Which one is 当前 is derived by the backend (a stored flag would go stale on the first edit),
   // so nothing here caches it: the UI reads `activeProfile` off the state it already gets.
   const saveProfile = useCallback((name: string, id?: string | null) =>
-    callVoid(api.saveProfile(name, id ?? null), trBase('err.saveProfile')), [callVoid]);
+    callVoid(api.saveProfile(name, id ?? null), 'err.saveProfile'), [callVoid]);
   const applyProfile = useCallback((id: string) =>
-    callVoid(api.applyProfile(id), trBase('err.applyProfile')), [callVoid]);
+    callVoid(api.applyProfile(id), 'err.applyProfile'), [callVoid]);
   const renameProfile = useCallback((id: string, name: string) =>
-    callVoid(api.renameProfile(id, name), trBase('err.renameProfile')), [callVoid]);
+    callVoid(api.renameProfile(id, name), 'err.renameProfile'), [callVoid]);
   const deleteProfile = useCallback((id: string) =>
-    callVoid(api.deleteProfile(id), trBase('err.deleteProfile')), [callVoid]);
+    callVoid(api.deleteProfile(id), 'err.deleteProfile'), [callVoid]);
 
   // ── 深链 (clash:// / ofvpn://) ──
   // The prompt only appears when a link arrived; accepting it goes through the same import path as
   // 添加订阅, so a link can never do something the UI could not do by hand.
-  const acceptLink = useCallback(async () => await call(api.acceptLink(), trBase('err.acceptLink'), 'data'), [call]);
-  const dismissLink = useCallback(async () => { await call(api.dismissLink(), trBase('err.dismissLink')); }, [call]);
+  const acceptLink = useCallback(() => call(runImport(() => api.acceptLink()), 'err.acceptLink', 'data'), [call, runImport]);
+  const dismissLink = useCallback(async () => { await call(api.dismissLink(), 'err.dismissLink'); }, [call]);
 
   // ── 节点解析兜底确认 ──
   // 境外 DoH 全不可达且无钉扎时的一次性同意；remember 把选择写进设置，弹窗不再重复。
   const answerDnsFallback = useCallback(async (allow: boolean, remember: boolean) => {
-    await call(api.answerDnsFallback(allow, remember), trBase('err.submit'));
+    await call(api.answerDnsFallback(allow, remember), 'err.submit');
   }, [call]);
 
   // ── 备份 / 恢复 ──
   // The file is written by the backend (there is no file dialog plugin), so the UI shows the path
   // it got back. A restore returns what it could not bring back instead of a bare "成功".
   const exportBackup = useCallback(async (withSecrets: boolean, passphrase?: string | null) =>
-    await call(api.exportBackup(withSecrets, passphrase ?? null), trBase('err.exportBackup')), [call]);
+    await call(api.exportBackup(withSecrets, passphrase ?? null), 'err.exportBackup'), [call]);
   const importBackup = useCallback(async (json: string, passphrase?: string | null, opts?: { throwOnError?: boolean }) => {
-    if (opts?.throwOnError) {
-      return await api.importBackup(json, passphrase ?? null);
-    }
-    return await call(api.importBackup(json, passphrase ?? null), trBase('err.importBackup'));
-  }, [call]);
+    const request = runImport(() => api.importBackup(json, passphrase ?? null));
+    return opts?.throwOnError ? request : call(request, 'err.importBackup');
+  }, [call, runImport]);
 
   // mock-only demo controls (DemoPanel, screenshot automation). `demo` is null in production.
   const setConn = useCallback((c: Conn) => demo?.setConn(c), []);
@@ -863,7 +855,7 @@ function useStore() {
     uploadBase: st?.settings.uploadBase ?? '', saveUploadBase,
     hasUploadKey: st?.hasUploadKey ?? false, saveUploadKey, clearSubscription, resetConfig, clearLocalData,
     stats, statsErr, loadStats, conns: !liveConn ? [] : connsSession === since ? conns : null, connsErr: liveConn && connsSession === since ? connsErr : null, loadConns, closeConn, closeAllConns,
-    logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, exportDiagnostics, logsAuto, setLogsAuto,
+    logs, logsErr, loadLogs, appLogs, appLogsErr, loadAppLogs, exportDiagnostics, diagnosticPath, logsAuto, setLogsAuto,
     profiles: st?.profiles ?? [], activeProfile: st?.activeProfile ?? null,
     saveProfile, applyProfile, renameProfile, deleteProfile, exportBackup, importBackup, service: st?.service ?? 'unknown', protectionLost: st?.protectionLost ?? false, coreVersion: st?.coreVersion ?? '', pinnedCoreVersion: st?.pinnedCoreVersion ?? '',
     appVersion: st?.appVersion ?? '', groups: GROUPS,

@@ -5,7 +5,7 @@ import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import { LiquidSegmented } from './gl/LiquidSegmented';
 import { SolidSurface, useLiquidGlassEnabled } from './gl/runtime';
 import { DetailPage } from './DetailPage';
-import { dismissOpenMenus, useDialogHost } from './dialogPresentation';
+import { activeDialog, dismissOpenMenus, mountDialog, useDialogHost } from './dialogPresentation';
 
 export function Check({ label, checked, onChange, ariaLabel, disabled = false }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string; disabled?: boolean }) {
   const { t, rCtrl } = useApp();
@@ -359,8 +359,6 @@ export function LinkButton({ children, onClick, tone = 'accent' }: { children: R
   );
 }
 
-const dialogStack: HTMLElement[] = [];
-
 interface DialogProps {
   title: ReactNode; description?: ReactNode; onClose: () => void; children?: ReactNode; footer?: ReactNode;
   width?: number; initialFocus?: RefObject<HTMLElement | null>; testid?: string;
@@ -387,19 +385,20 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
   const onCloseRef = useRef(onClose);
   useLayoutEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   const focusables = () => [...(box.current?.querySelectorAll<HTMLElement>(
-    'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])].filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+    'a[href], button, input, textarea, select, [tabindex]') ?? [])].filter(el =>
+      el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
   useLayoutEffect(() => {
     const current = layer.current!;
     dismissOpenMenus();
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const previous = dialogStack.at(-1);
+    const previous = activeDialog();
     const background = current.closest('[data-win-frame]')?.querySelectorAll<HTMLElement>(':scope > :not(.dialog-layer)');
     if (previous) previous.inert = true;
     else background?.forEach(el => { el.inert = true; });
-    dialogStack.push(current);
+    const unmount = mountDialog(current);
     (initialFocus?.current ?? focusables()[0] ?? box.current)?.focus({ preventScroll: true });
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (dialogStack.at(-1) !== current || e.defaultPrevented || e.isComposing) return;
+      if (activeDialog() !== current || e.defaultPrevented || e.isComposing) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         if (!e.repeat) onCloseRef.current();
@@ -423,11 +422,11 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      const top = dialogStack.at(-1) === current;
-      dialogStack.splice(dialogStack.indexOf(current), 1);
+      const top = activeDialog() === current;
+      unmount();
       current.inert = false;
       if (!top) return;
-      const parent = dialogStack.at(-1);
+      const parent = activeDialog();
       if (parent) parent.inert = false;
       else background?.forEach(el => { el.inert = false; });
       const target = prevFocus?.isConnected && prevFocus !== document.body ? prevFocus : fallbackFocus?.();
@@ -447,7 +446,7 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
     <div ref={layer} className="dialog-layer absolute inset-0 z-50 flex items-center justify-center">
       <div aria-hidden="true" className={`dialog-scrim absolute inset-0 ${scrimBg}`} onClick={e => {
         e.stopPropagation();
-        if (scrimClose && dialogStack.at(-1) === layer.current) onClose();
+        if (scrimClose && activeDialog() === layer.current) onClose();
       }} />
       <div ref={box} tabIndex={-1} role={role} aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descId : undefined} data-testid={testid} data-layout={layout}
         onClick={e => e.stopPropagation()}
@@ -462,6 +461,7 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
             className={`grid h-7 w-7 shrink-0 cursor-pointer place-items-center text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] ${win11 ? 'rounded-[var(--r-ctrl-inner)]' : 'rounded-full'}`}>✕</button>
         </div>
         {children && <div className={`dialog-body scroll-thin overscroll-contain relative z-[1] min-h-0 flex-1 px-[var(--sp-5)] py-[var(--sp-3)] ${layout === 'split' ? 'overflow-hidden' : scroll ? 'overflow-y-auto' : 'overflow-visible'}`}>{children}</div>}
+        <div className="dialog-feedback scroll-thin" />
         {footer && <div className="dialog-footer relative z-[1] flex shrink-0 items-center justify-end gap-[var(--sp-2)] px-[var(--sp-5)] pb-[var(--sp-4)]">{footer}</div>}
       </div>
     </div>

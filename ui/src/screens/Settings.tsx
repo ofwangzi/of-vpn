@@ -12,7 +12,7 @@ import type { LanguageMode, ThemeMode } from '../backend';
 import { normalizeSubRefreshInterval, SUB_REFRESH_LABEL, SUB_REFRESH_OPTIONS, type SubRefreshInterval } from './subRefreshModel';
 import { trBackendText, trCityLabel } from '../i18n';
 import { SUN_CITY_PRESETS } from '../themeSchedule';
-import { StyleSwitch } from '../ui/fluent';
+import { Copyable, StyleSwitch } from '../ui/fluent';
 import { DetailRow, HelpList, Section, Row, SegmentedControl } from '../ui/kit';
 import { VersionStatus } from '../ui/Win';
 import { ReleaseNotes } from '../ui/ReleaseNotes';
@@ -411,7 +411,7 @@ function ResetActions() {
 }
 
 function Advanced() {
-  const { tr, raw, setSettings } = useApp();
+  const { tr, raw, setSettings, diagnosticPath } = useApp();
   const allowHttpSubscriptions = raw?.settings.allowHttpSubscriptions === true;
   return (
     <>
@@ -421,7 +421,11 @@ function Advanced() {
           <p className="row-hint mb-2">{tr('settings.logsHint')}</p>
           <Logs embedded />
         </Entry>
-        <Row label={tr('settings.diagTitle')} hint={tr('settings.diagHint')}>
+        <Row label={tr('settings.diagTitle')} hint={<>
+          {tr('settings.diagHint')}
+          {diagnosticPath && <Copyable text={diagnosticPath} label={tr('backup.copyPath')}
+            className="mono mt-1 block [overflow-wrap:anywhere] text-[var(--text)]">{diagnosticPath}</Copyable>}
+        </>}>
           <DiagExportButton />
         </Row>
       </Section>

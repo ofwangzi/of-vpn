@@ -60,7 +60,7 @@ function StyleChoiceCard({ value, active, title, desc, selectedLabel, onPick }: 
 }
 
 export default function Onboarding() {
-  const { raw, mode, t, setView, setPage, addOpen, setAddOpen, previewImport, importSource, rModal, uiStyle, setUiStyle, win11, locale, setLanguage, tr } = useApp();
+  const { raw, mode, t, setView, setPage, settings, addOpen, setAddOpen, previewImport, importSource, importPending, rModal, uiStyle, setUiStyle, win11, locale, setLanguage, tr } = useApp();
   const apple = !win11;
   const q = new URLSearchParams(location.search);
   const rawStep = Number(q.get('step'));
@@ -82,6 +82,7 @@ export default function Onboarding() {
     : step === 1 && pv?.error ? trErrorCode(pv.errorCode, locale) || trBackendText(pv.error, locale) : null;
   const previewBusy = addOpen === null && step === 1 && !!text && !pv && !failure;
   const importBusy = step === 3 && !!text && !res && !failure;
+  const busy = importBusy || importPending;
   const [showBackup, setShowBackup] = useState(false);
   const pendingImport = useRef<{ key: string; result: Promise<Preview> } | null>(null);
   const changeStep = (next: number) => {
@@ -124,7 +125,7 @@ export default function Onboarding() {
   }, [importBusy, inputKey, text, asOwn, importSource]);
 
   const masked = (() => { try { const u = new URL(text); return `${u.protocol}//${u.host}/••••••••`; } catch { return text ? tr('onboard.pastedContent') : ''; } })();
-  const nextDisabled = (step === 1 && (!text || previewBusy || !!err || !pv || pv.ok === 0)) || (step === 3 && (importBusy || !res));
+  const nextDisabled = busy || (step === 1 && (!text || previewBusy || !!err || !pv || pv.ok === 0)) || (step === 3 && !res);
 
   const connectNote = (
     <div data-testid="first-connect-note" className="flex flex-col gap-[var(--sp-1)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-[var(--sp-3)] py-[var(--sp-2)] text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">
@@ -163,17 +164,22 @@ export default function Onboarding() {
           }}>
         <Stepper key={importedFromPage ? 'imported' : 'draft'} initialStep={step} resetKey={inputKey} onStepChange={changeStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
           theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rModal} frame
-          pillButtons={apple} backButtonProps={{ disabled: importBusy }}
+          pillButtons={apple} backButtonProps={{ disabled: busy }}
           accentColor={t.accent} width={480} className="stepper-v7" backButtonText={tr('onboard.prev')} nextButtonText={tr('onboard.next')} completeButtonText={tr('onboard.finish')}
           nextButtonProps={{ disabled: nextDisabled, style: nextDisabled ? { opacity: 0.4, pointerEvents: 'none' } : undefined }}>
           <Step title={tr('onboard.step1Tab')}>
             <div className="flex flex-col gap-[var(--sp-2)] pb-1">
               <h2 className="page-title">{tr('onboard.step1Title')}</h2>
               <div className="text-[length:var(--fs-caption)] leading-relaxed text-[var(--muted)]">{tr('onboard.step1Desc')}</div>
-              <textarea aria-label={tr('subs.inputAria')} value={input} onChange={e => { setInput(e.target.value); setRes(null); if (!trimImportInput(e.target.value)) setPreview(null); }} spellCheck={false} rows={2} placeholder={tr('subs.inputPlaceholder')}
+              <textarea aria-label={tr('subs.inputAria')} value={input} onChange={e => {
+                const next = trimImportInput(e.target.value);
+                setInput(e.target.value);
+                if (next !== text) setRes(null);
+                if (!next) setPreview(null);
+              }} spellCheck={false} rows={2} placeholder={tr('subs.inputPlaceholder')}
                 className="fld mono scroll-thin min-h-9 resize-none bg-[var(--surface)] px-[var(--sp-3)] py-[var(--sp-2)] text-[length:var(--fs-body)] text-[var(--text)] outline-none" />
               {isUrl && <Check label={tr('onboard.ownCheck')} checked={own} onChange={v => { setOwn(v); setRes(null); }} />}
-              <button type="button" className="btn btn-sm self-start" data-testid="onboard-add-sub"
+              <button type="button" className="btn btn-sm self-start" data-testid="onboard-add-sub" disabled={busy}
                 onClick={() => setAddOpen(input)}>{tr('onboard.moreImport')}</button>
               {previewBusy ? <div className="text-[length:var(--fs-caption)] text-[var(--muted)]">{tr('subs.detecting')}</div>
                 : err ? <div role="alert" className="text-[length:var(--fs-caption)] text-[var(--bad)]">
@@ -219,7 +225,7 @@ export default function Onboarding() {
                   {res.insecure > 0 && tr('onboard.step3Insecure', { count: res.insecure })}
                 </div>}
                 {err && <div role="alert" className="mt-1 text-[length:var(--fs-caption)] text-[var(--bad)]">{err} <SettingsLink section="data" /></div>}
-                {err && !importBusy && !res && <button type="button" className="btn btn-sm mt-2 self-start"
+                {err && !importBusy && !res && <button type="button" disabled={busy} className="btn btn-sm mt-2 self-start"
                   onClick={() => setFailure(null)}>{tr('onboard.retryImport')}</button>}
               </div>
 
@@ -241,17 +247,18 @@ export default function Onboarding() {
           </Step>
         </Stepper>
         <div className="flex w-[480px] max-w-full flex-col items-center gap-[var(--sp-1)]">
-          <button type="button" data-testid="onboard-restore" disabled={importBusy}
+          <button type="button" data-testid="onboard-restore" disabled={busy}
             onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
             {tr('onboard.hasBackup')}
           </button>
           {showBackup && (
             <DetailPage title={tr('backup.restoreTitle')} testid="onboard-restore-page" onBack={() => setShowBackup(false)}>
-              <BackupPanel importOnly onDone={() => { setPage('home'); setView('main'); }} />
+              <BackupPanel importOnly disabled={importBusy || addOpen !== null || !!settings}
+                onDone={() => { setPage('home'); setView('main'); }} />
             </DetailPage>
           )}
           <button type="button" onClick={() => { skip(); setPage('home'); setView('main'); }}
-            disabled={importBusy} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
+            disabled={busy} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
             {tr('onboard.skipBtn')}
           </button>
         </div>
