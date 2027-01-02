@@ -16,7 +16,21 @@ export type View = 'main' | 'tray' | 'onboard';
 export type SettingsSection = 'general' | 'network' | 'advanced';
 export type NodesTab = 'lines' | 'sources';
 export type TestState = AppState['test'];
-export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean }
+interface ToastError { code?: string; msg?: string }
+export interface Toast { id: number; title: string; description?: string; tone?: 'warn' | 'bad' | 'ok'; fromBackend?: boolean; error?: ToastError }
+
+function errorDetail(e: unknown): ToastError | undefined {
+  if (e && typeof e === 'object') {
+    const o = e as { code?: unknown; msg?: unknown };
+    const code = typeof o.code === 'string' && o.code.trim() ? o.code.trim() : undefined;
+    const msg = typeof o.msg === 'string' && o.msg.trim() ? o.msg.trim() : undefined;
+    if (code || msg) return { code, msg };
+  }
+  if (typeof e === 'string' && e.trim().startsWith('{')) {
+    try { return errorDetail(JSON.parse(e) as unknown); } catch { /* keep the rendered fallback */ }
+  }
+  return undefined;
+}
 
 const q = new URLSearchParams(location.search);
 const pick = <T extends string>(k: string, all: readonly T[], d: T): T => {
@@ -196,7 +210,10 @@ function useStore() {
   }, []);
   // Warnings stay open until dismissed. Retain the original backend text across language changes.
   const [queuedToasts, setToasts] = useState<Toast[]>([]);
-  const toasts = useMemo(() => queuedToasts.map(x => x.fromBackend ? trToast(x, locale) : x), [queuedToasts, locale]);
+  const toasts = useMemo(() => queuedToasts.map(x => {
+    if (x.error) return { ...x, title: userMsg(x.error, x.title, locale) };
+    return x.fromBackend ? trToast(x, locale) : x;
+  }), [queuedToasts, locale]);
   const [visible, setVisible] = useState(() => !isWindowHidden());
   const tid = useRef(1);
 
@@ -208,11 +225,11 @@ function useStore() {
   /** run a backend call; errors become a toast (never logged with payloads) */
   const toastRef = useRef(toast);
   const call = useCallback(async function <T>(p: Promise<T>, fallback = trBase('err.short')): Promise<T | undefined> {
-    try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return undefined; }
+    try { return await p; } catch (e) { toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad' }); return undefined; }
   }, []);
   /** 执行无返回值的后端命令并显式返回布尔成功态，避免依赖 IPC 将 void 序列化为 null 的巧合。 */
   const callVoid = useCallback(async (p: Promise<unknown>, fallback = trBase('err.short')): Promise<boolean> => {
-    try { await p; return true; } catch (e) { toastRef.current({ title: userMsg(e, fallback), tone: 'bad' }); return false; }
+    try { await p; return true; } catch (e) { toastRef.current({ title: userMsg(e, fallback), error: errorDetail(e), tone: 'bad' }); return false; }
   }, []);
 
   // ── AI 防泄露 (AI Guard) ──
@@ -737,19 +754,21 @@ function useStore() {
     const seq = ++logsSeqRef.current;
     try {
       const next = await api.getLogs(n);
-      if (logsSeqRef.current === seq && !signal?.aborted) { setLogs(next); setLogsErr(null); }
+      if (logsSeqRef.current === seq && !signal?.aborted) { setLogs(next); setLogsErr(null); return true; }
     } catch (e) {
       if (logsSeqRef.current === seq && !signal?.aborted) setLogsErr(userMsg(e, trBase('err.readLogs')));
     }
+    return false;
   }, []);
   const loadAppLogs = useCallback(async (n = 500, signal?: AbortSignal) => {
     const seq = ++appLogsSeqRef.current;
     try {
       const next = await api.getAppLogs(n);
-      if (appLogsSeqRef.current === seq && !signal?.aborted) { setAppLogs(next); setAppLogsErr(null); }
+      if (appLogsSeqRef.current === seq && !signal?.aborted) { setAppLogs(next); setAppLogsErr(null); return true; }
     } catch (e) {
       if (appLogsSeqRef.current === seq && !signal?.aborted) setAppLogsErr(userMsg(e, trBase('err.readAppLogs')));
     }
+    return false;
   }, []);
   const exportDiagnostics = useCallback(async () =>
     await call(api.exportDiagnostics(), trBase('err.exportDiag')), [call]);

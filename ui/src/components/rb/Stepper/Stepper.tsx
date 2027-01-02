@@ -28,6 +28,8 @@ export interface StepProps {
 interface StepperProps extends Omit<HTMLAttributes<HTMLDivElement>, 'children' | 'className' | 'style'> {
   children?: ReactNode;
   initialStep?: number;
+  /** Reset progress when the identity of the item being stepped through changes. */
+  resetKey?: string | number;
   onStepChange?: (step: number) => void;
   onFinalStepCompleted?: () => void;
   indicator?: 'numbers' | 'dots' | 'bars';
@@ -134,6 +136,7 @@ export function Step({ children }: StepProps) {
 export default function Stepper({
   children,
   initialStep = 1,
+  resetKey,
   onStepChange = () => {},
   onFinalStepCompleted = () => {},
   linear = false,
@@ -161,6 +164,14 @@ export default function Stepper({
 
   const [reached, setReached] = useState(current);
   if (current > reached) setReached(current);
+  const resetKeyRef = useRef(resetKey);
+  useEffect(() => {
+    if (resetKeyRef.current === resetKey) return;
+    resetKeyRef.current = resetKey;
+    setInternal(1);
+    setReached(1);
+    onStepChange(1);
+  }, [onStepChange, resetKey]);
 
   const [view, setView] = useState<{ step: number; previous: number | null; id: number }>({ step: current, previous: null, id: 0 });
   if (view.step !== current) setView({ step: current, previous: view.step, id: view.id + 1 });

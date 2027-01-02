@@ -5,10 +5,10 @@ import { runMockBrowser } from './mockBrowser.ts';
 for (const [flow, name, expectedChecks] of [
   ['startup', 'Startup respects saved language and newer state pushes over stale data', 10],
   ['theme', 'Auto theme uses the current time on selection and window restore', 5],
-  ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 12],
+  ['logs', 'Log auto-refresh respects pauses and slow reads from each source', 13],
   ['connections', 'Connections keep slow polls and preserve the paused list on a late error', 8],
-  ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 11],
-  ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 10],
+  ['hotkeys', 'Hotkey registration alerts survive stale status reads and failed retries', 12],
+  ['notifications', 'Toasts respect desktop visibility and keep backend warnings in the selected language', 12],
   ['onboard', 'Onboarding keeps import results and prevents skipping a required preview', 8],
   ['files', 'Pick, drop, cancel and import local files with optional Clash rule migration', 35],
   ['edits', 'File edits stay inline-only across late previews until explicitly cleared', 12],
@@ -30,6 +30,7 @@ for (const [flow, name, expectedChecks] of [
             api, act, requestProxyOnly: () => emit('tray-confirm-proxy-only', null),
             visibility: value => emit('visibility', value),
             notify: message => emit('toast', message),
+            status: value => emit('hotkeys-status', value),
           };
           if (${flow === 'theme'}) Date.now = () => new Date(2026, 5, 21, 12).getTime();
           if (${flow === 'startup'}) {

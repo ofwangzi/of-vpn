@@ -21,7 +21,13 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
   // Both tabs share a scroll container. A null offset follows that source's tail.
   const pausedAt = useRef<Record<'service' | 'app', number | null>>({ service: null, app: null });
   const requestedInitialLogs = useRef(false);
-  const loaded = useRef({ service: !!logs, app: !!appLogs });
+  const snapshotRef = useRef({ service: logs !== null, app: appLogs !== null });
+  if (logs !== null) snapshotRef.current.service = true;
+  if (appLogs !== null) snapshotRef.current.app = true;
+  // A manual refresh must be allowed to finish even when auto-refresh is paused.
+  // Keep this separate from the per-effect polling guard so a visibility change
+  // can replace an obsolete automatic read without replacing a manual one.
+  const manualPending = useRef<Record<'service' | 'app', object | null>>({ service: null, app: null });
 
   // 组件挂载即拉取日志，解决嵌进「设置 → 高级」后一直卡在「读取中…」的问题
   useEffect(() => {
@@ -30,17 +36,18 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
     // Another request invalidates the previous response. A slow service read
     // must be able to finish without holding up the app log.
     const stop = new AbortController();
-    const hasSnapshot = loaded.current;
+    // Only committed store values count as snapshots. A request settling after
+    // its sequence was superseded must never make a source look loaded.
+    const hasSnapshot = snapshotRef.current;
     const poll = (source: 'service' | 'app', load: typeof loadLogs) => {
       let pending = false;
       return () => {
-        if (pending) return;
+        if (pending || manualPending.current[source]) return;
         pending = true;
         // Pause freezes an existing snapshot, but must let the first read finish.
-        void load(undefined, hasSnapshot[source] ? stop.signal : undefined).finally(() => {
-          hasSnapshot[source] = true;
-          pending = false;
-        });
+        void load(undefined, hasSnapshot[source] ? stop.signal : undefined)
+          .then(committed => { if (committed) hasSnapshot[source] = true; })
+          .finally(() => { pending = false; });
       };
     };
     const service = poll('service', loadLogs);
@@ -54,7 +61,18 @@ export default function Logs({ embedded = false }: { embedded?: boolean } = {}) 
 
   const cur = tab === 'service' ? logs : appLogs;
   const curErr = tab === 'service' ? logsErr : appLogsErr;
-  const refresh = () => { void (tab === 'service' ? loadLogs() : loadAppLogs()); };
+  const refresh = () => {
+    const source = tab;
+    if (manualPending.current[source]) return;
+    const token = {};
+    manualPending.current[source] = token;
+    const load = source === 'service' ? loadLogs : loadAppLogs;
+    void load()
+      .then(committed => { if (committed) snapshotRef.current[source] = true; })
+      .finally(() => {
+        if (manualPending.current[source] === token) manualPending.current[source] = null;
+      });
+  };
 
   const lines = useMemo(() => {
     const all = cur?.lines ?? [];

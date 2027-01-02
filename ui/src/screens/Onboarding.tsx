@@ -155,7 +155,7 @@ export default function Onboarding() {
             />
           </div>
         </div>
-        <Stepper initialStep={step} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
+        <Stepper initialStep={step} resetKey={`${text}|${asOwn}`} onStepChange={setStep} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
           theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rModal} frame
           pillButtons={apple} backButtonProps={{ disabled: importBusy }}
           accentColor={t.accent} width={480} className="stepper-v7" backButtonText={tr('onboard.prev')} nextButtonText={tr('onboard.next')} completeButtonText={tr('onboard.finish')}
@@ -233,9 +233,9 @@ export default function Onboarding() {
         <div className="flex w-[480px] max-w-full flex-col items-center gap-[var(--sp-1)]">
           {showBackup
             ? <BackupPanel importOnly onDone={() => { setPage('home'); setView('main'); }} />
-            : <button type="button" onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">{tr('onboard.hasBackup')}</button>}
+            : <button type="button" disabled={importBusy} onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">{tr('onboard.hasBackup')}</button>}
           <button type="button" onClick={() => { skip(); setPage('home'); setView('main'); }}
-            className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
+            disabled={importBusy} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
             {tr('onboard.skipBtn')}
           </button>
         </div>

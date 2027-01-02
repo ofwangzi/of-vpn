@@ -17,6 +17,7 @@ const backend = () => Reflect.get(win(), '__testBackend') as {
   finishStartup(): void;
   visibility(visible: boolean): void;
   notify(message: ToastMsg): void;
+  status(value: import('../src/screens/hotkeysModel').HotkeyStatus[]): void;
   requestProxyOnly(): void;
 };
 
@@ -694,6 +695,15 @@ async function notifications() {
   await render(async () => { await app().setLanguage('zh-CN'); });
   check(alert.isConnected && alert.textContent?.includes(warning.title) && alert.textContent.includes(warning.description), 'persistent warning switches to the original Chinese');
   check(alert.querySelector('button')?.getAttribute('aria-label') === app().tr('common.close'), 'notification dismissal follows the selected language');
+
+  const saveSettings = backend().api.setSettings;
+  backend().api.setSettings = async () => { throw { code: 'CANNOT_CHANGE', msg: '设置无法按请求修改' }; };
+  await render(async () => { await app().setSettings({}); });
+  const commandError = () => [...doc().querySelectorAll<HTMLElement>('.glass-toast [role="alert"]')].at(-1)?.textContent ?? '';
+  check(commandError().includes('设置无法按请求修改'), 'a command error starts in the selected language');
+  backend().api.setSettings = saveSettings;
+  await render(async () => { await app().setLanguage('en'); });
+  check(commandError().includes('This setting cannot be changed as requested.'), 'a persistent command error follows a language switch');
 }
 
 async function transparency() {
@@ -806,12 +816,28 @@ async function hotkeys() {
   check(alert()?.includes('used by another app'), 'late cancellation cannot remove a newer conflict');
 
   api.setHotkeyRecording = async active => {
-    if (!active) throw new Error('recording status unavailable');
+    if (!active) {
+      requested = true;
+      backend().status([{
+        action: 'toggleWindow', shortcut: 'Ctrl+Alt+W', registered: false, error: null,
+      }]);
+      await suspendedBefore.promise;
+      throw new Error('recording status unavailable');
+    }
     return record(active);
   };
+  const suspendedBefore = Promise.withResolvers<void>();
+  requested = false;
   await render(async () => { recorder.click(); });
   await render(async () => { key(recorder, 'Escape'); });
+  await until(() => requested, 'suspended cancellation');
+  await render(async () => { suspendedBefore.resolve(); });
+  await until(() => alert()?.includes(app().tr('hotkeys.statusFailed')), 'cancellation failure');
   check(alert()?.includes(app().tr('hotkeys.statusFailed')), 'cancellation failure is shown until registration recovers');
+  await render(() => backend().status([{
+    action: 'toggleWindow', shortcut: 'Ctrl+Alt+W', registered: false, error: null,
+  }]));
+  check(alert()?.includes(app().tr('hotkeys.statusFailed')), 'a suspended status after cancellation keeps the warning');
   // The shell also ends recording on blur and publishes the actual registration state.
   await record(false);
   await render(() => api.setSettings({ hotkeys: { toggleWindow: 'Ctrl+Alt+W' } }));
@@ -832,20 +858,54 @@ async function hotkeys() {
 async function logs() {
   let service = 0, client = 0;
   const { api, visibility } = backend();
-  const first = Promise.withResolvers<void>();
+  const initialReads: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
+  const initialAppReads: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
   api.getLogs = async () => {
     const n = ++service;
-    await first.promise;
+    const read = Promise.withResolvers<void>();
+    initialReads.push(read);
+    await read.promise;
     return { lines: ['service ' + n], path: '', truncated: false };
   };
-  api.getAppLogs = async () => ({ lines: ['app ' + ++client], path: '', truncated: false });
+  api.getAppLogs = async () => {
+    const n = ++client;
+    const read = Promise.withResolvers<void>();
+    initialAppReads.push(read);
+    await read.promise;
+    return { lines: ['app ' + n], path: '', truncated: false };
+  };
   app().setPage('logs');
   const body = () => byId('logs-body')?.textContent;
   const toggle = () => el<HTMLButtonElement>('[role="switch"][aria-label="Auto-refresh"]')!.click();
-  await until(() => service && app().appLogs, 'first app log snapshot');
+  await until(() => initialReads.length >= 1 && initialAppReads.length >= 1, 'first log reads');
+  const baselineReads = initialReads.length;
+  await render(() => visibility(false));
+  await render(() => visibility(true));
+  await until(() => initialReads.length > baselineReads && initialAppReads.length > baselineReads, 'replacement log reads');
+  const replacementReads = initialReads.length;
+  await render(async () => {
+    initialReads.slice(0, baselineReads).forEach(read => read.resolve());
+    initialAppReads.slice(0, baselineReads).forEach(read => read.resolve());
+  });
+  await render(() => visibility(false));
+  await render(() => visibility(true));
+  await until(() => initialReads.length > replacementReads && initialAppReads.length > replacementReads, 'second replacement log reads');
   await render(() => toggle());
-  await render(async () => { first.resolve(); await first.promise; });
-  check(!app().logsAuto && body()?.startsWith('service '), 'pausing while the first service read is pending still loads it');
+  await render(async () => {
+    initialReads.slice(baselineReads).forEach(read => read.resolve());
+    initialAppReads.slice(baselineReads).forEach(read => read.resolve());
+  });
+  const latestService = 'service ' + service;
+  const latestApp = 'app ' + client;
+  await until(() => body() === latestService, 'latest service snapshot after overlapping reads');
+  check(!app().logsAuto && body() === latestService && !byId('logs-error'), 'obsolete service reads never mark a paused source as loaded');
+  const appTab = () => [...doc().querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(b => b.textContent?.trim() === app().tr('logs.appTab'))!;
+  await render(() => appTab().click());
+  await until(() => body() === latestApp, 'latest app snapshot after overlapping reads');
+  check(body() === latestApp && !byId('logs-error'), 'obsolete application reads never mark a paused source as loaded');
+  await render(() => [...doc().querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(b => b.textContent?.trim() === app().tr('logs.serviceTab'))!.click());
+  api.getLogs = async () => ({ lines: ['service ' + ++service], path: '', truncated: false });
+  api.getAppLogs = async () => ({ lines: ['app ' + ++client], path: '', truncated: false });
   await render(async () => { toggle(); });
   await until(() => body() && app().appLogs, 'both log snapshots');
   const before = body(), calls = client;

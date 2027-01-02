@@ -4,6 +4,12 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.7.0]
+
+### Fixed
+
+- Stabilized UI/i18n behavior, including paused log refreshes, overlapping reads, hotkey recovery warnings, onboarding progress, and notification language updates.
+
 ## [0.6.0] - 2027-01-02
 
 ### Added
