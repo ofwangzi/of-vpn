@@ -11,7 +11,9 @@ import type { DictKey } from '../i18n';
 import { useApp } from '../store';
 import { Copyable, StyleSwitch } from '../ui/fluent';
 import { GlassBtn } from '../ui/gl/NativeGlass';
-import { DetailRow, Dialog, DialogRow, Tabs } from '../ui/kit';
+import { DetailRow, Dialog, NavigationRow, Tabs } from '../ui/kit';
+import { DetailPage } from '../ui/DetailPage';
+import { Entry } from './SettingsEntry';
 import { Panel, Row } from '../ui/Win';
 
 const PRESETS = ['claude', 'openai', 'gemini', 'cursor', 'grok', 'custom'] as const;
@@ -427,13 +429,13 @@ export default function Cages() {
       }>
         <p className="row-hint pb-2">{tr('cages.intro')}</p>
         {cages.length >= MAX_CAGES && <p className="row-hint">{tr('cages.limit', { count: MAX_CAGES })}</p>}
-        <DetailRow title={tr('cages.scope')} testid="cage-scope">
+        <Entry panel="scope" title={tr('cages.scope')} testid="cage-scope">
           <ul className="row-hint list-disc space-y-2 pl-4">
             <li>{tr('cages.honestPort')}</li>
             <li>{tr('cages.honestWsl')}</li>
             <li>{tr('cages.honestNoLoopback')}</li>
           </ul>
-        </DetailRow>
+        </Entry>
       </Panel>
 
       {adding && (
@@ -465,7 +467,7 @@ export default function Cages() {
               const observed = rt?.observedHosts ?? 0;
               const unknownCount = rt?.unknownHosts ?? 0;
               return (
-                <DialogRow key={cage.id} testid="cage-manage" title={cage.id} onOpen={() => {
+                <NavigationRow key={cage.id} testid="cage-manage" title={cage.id} onOpen={() => {
                   setOpenIntel(false);
                   setSelected(cage.id);
                 }} hint={
@@ -494,8 +496,8 @@ export default function Cages() {
         const url = PRESET_URL[cage.preset ?? ''];
         const cmds = cliCommands(rt?.port);
         return (
-          <Dialog key={cage.id} title={`${tr('cages.manage')} · ${cage.id}`} testid="cage-dialog"
-            width={660} onClose={() => setSelected(null)}>
+          <DetailPage key={cage.id} title={`${tr('cages.manage')} · ${cage.id}`} testid="cage-page"
+            onBack={() => setSelected(null)}>
             <Panel>
               <div className="flex flex-wrap justify-end gap-2 pb-2">
                 <GlassBtn size="xs" disabled={saving} data-testid="cage-toggle"
@@ -546,7 +548,7 @@ export default function Cages() {
                   <GlassBtn size="xs" disabled={busy === cage.id || !cage.enabled || !connected} onClick={() => launch(cage.id, 'edge', url)}>Edge</GlassBtn>
                 </div>
               </Row>
-              <DetailRow title={tr('cages.cli')} testid="cage-cli" width={560}>
+              <DetailRow title={tr('cages.cli')} testid="cage-cli">
                 <Panel>
                   <Row label={tr('cages.cli')} hint={tr('cages.cliHint')} />
                   {cage.processBound ? (
@@ -565,12 +567,12 @@ export default function Cages() {
                   )}
                 </Panel>
               </DetailRow>
-              <DialogRow title={tr('cages.intelToggle')} testid="cage-intel-open" onOpen={() => {
+              <NavigationRow title={tr('cages.intelToggle')} testid="cage-intel-open" onOpen={() => {
                 setOpenIntel(true);
                 void loadTelemetry(cage.id);
               }} />
               {openIntel && (
-                <Dialog title={`${tr('cages.intelToggle')} · ${cage.id}`} testid="cage-intel-dialog" width={760} onClose={() => setOpenIntel(false)}>
+                <DetailPage title={tr('cages.intelToggle')} testid="cage-intel-page" onBack={() => setOpenIntel(false)}>
                   <CageIntel
                     cageId={cage.id}
                     report={reports[cage.id]}
@@ -579,10 +581,10 @@ export default function Cages() {
                     onAck={host => void ackHost(cage.id, host)}
                     onClear={() => void clearTelemetry(cage.id)}
                   />
-                </Dialog>
+                </DetailPage>
               )}
             </Panel>
-          </Dialog>
+          </DetailPage>
         );
       })}
     </>

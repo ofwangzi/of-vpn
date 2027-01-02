@@ -182,7 +182,7 @@ export default function Isp({ embedded = false }: { embedded?: boolean } = {}) {
           <StyleSwitch checked={isp} onChange={toggle} label={tr('isp.enableLabel')} />
         </Row>
 
-        <DetailRow title={tr('isp.entryTitle')} testid="isp-entry" value={entryLabel} width={560}>
+        <DetailRow title={tr('isp.entryTitle')} testid="isp-entry" value={entryLabel}>
           <Row
             label={tr('isp.scopeLabel')}
             hint={

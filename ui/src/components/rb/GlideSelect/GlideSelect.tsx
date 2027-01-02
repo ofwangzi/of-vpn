@@ -81,7 +81,7 @@ const GlideSelect: React.FC<GlideSelectProps> = ({
     if (phase !== 'open' || !menuRef.current || !rootRef.current) return;
     const root = rootRef.current;
     const menu = menuRef.current;
-    const body = root.closest('.dialog-body');
+    const body = root.closest('.settings-scroll, .dialog-body');
     // A scrollable dialog clips absolutely positioned lists. A manual popover
     // keeps the list in the same focus tree but paints it above the scroller.
     const floating = body && typeof menu.showPopover === 'function';

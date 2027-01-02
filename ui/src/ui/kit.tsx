@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { useApp } from '../store';
 import SpringCheck from '../components/rb/SpringCheck/SpringCheck';
 import { LiquidSegmented } from './gl/LiquidSegmented';
-import { isForcedColorsActive } from './gl/runtime';
+import { SolidSurface, useLiquidGlassEnabled } from './gl/runtime';
+import { DetailPage } from './DetailPage';
 
 export function Check({ label, checked, onChange, ariaLabel, disabled = false }: { label: string; checked: boolean; onChange: (v: boolean) => void; ariaLabel?: string; disabled?: boolean }) {
   const { t, rCtrl } = useApp();
@@ -13,7 +14,7 @@ export function Check({ label, checked, onChange, ariaLabel, disabled = false }:
   );
 }
 
-interface DialogRowProps {
+interface NavigationRowProps {
   title: string;
   hint?: ReactNode;
   value?: ReactNode;
@@ -21,9 +22,11 @@ interface DialogRowProps {
 }
 
 /** 整行作为入口，右侧只放简短状态。 */
-export function DialogRow({ title, hint, value, testid, onOpen }: DialogRowProps & { onOpen: () => void }) {
+export function NavigationRow({ title, hint, value, testid, onOpen, dialog, ref }: NavigationRowProps & {
+  dialog?: boolean; onOpen: () => void; ref?: RefObject<HTMLButtonElement | null>;
+}) {
   return (
-    <button type="button" aria-haspopup="dialog" data-testid={testid} className="dialog-row" onClick={onOpen}>
+    <button ref={ref} type="button" aria-haspopup={dialog ? 'dialog' : undefined} data-testid={testid} className="navigation-row" onClick={onOpen}>
       <span className="min-w-0 flex-1">
         <span className="row-label block">{title}</span>
         {hint && <span className="row-hint block">{hint}</span>}
@@ -31,22 +34,24 @@ export function DialogRow({ title, hint, value, testid, onOpen }: DialogRowProps
       {value && <span title={typeof value === 'string' ? value : undefined}
         className={`max-w-[42%] text-right text-[length:var(--fs-caption)] text-[var(--muted)] ${typeof value === 'string' ? 'truncate' : ''}`}>{value}</span>}
       <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="15" height="15" viewBox="0 0 16 16" fill="none">
-        <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        {dialog
+          ? <path d="M3 8h.1M8 8h.1M13 8h.1" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+          : <path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />}
       </svg>
     </button>
   );
 }
 
 /** 用于不需要外部跳转的局部详情。 */
-export function DetailRow({ children, width, ...row }: DialogRowProps & { children: ReactNode; width?: number }) {
+export function DetailRow({ children, ...row }: NavigationRowProps & { children: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <DialogRow {...row} onOpen={() => setOpen(true)} />
+      <NavigationRow {...row} onOpen={() => setOpen(true)} />
       {open && (
-        <Dialog title={row.title} width={width} testid={row.testid && `${row.testid}-dialog`} onClose={() => setOpen(false)}>
+        <DetailPage title={row.title} testid={row.testid && `${row.testid}-page`} onBack={() => setOpen(false)}>
           {children}
-        </Dialog>
+        </DetailPage>
       )}
     </>
   );
@@ -148,20 +153,12 @@ export function SegmentedControl<T extends string>(props: {
 }) {
   const { win11, reducedTransparency } = useApp();
   const [glFallback, setGlFallback] = useState(false);
-  const [forced, setForced] = useState(isForcedColorsActive);
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(forced-colors: active)');
-    const sync = () => setForced(mq.matches);
-    sync();
-    mq.addEventListener?.('change', sync);
-    return () => mq.removeEventListener?.('change', sync);
-  }, []);
+  const glass = useLiquidGlassEnabled(!win11, reducedTransparency);
   const onFallback = useCallback(() => setGlFallback(true), []);
 
   // 仅纯文本选项在 Apple 风格且非降透明/高对比模式下启用 WebGL2 透镜，含复杂节点/Win11 自动回退经典实现
   const textOnly = props.items.every(i => typeof i.label === 'string' || typeof i.label === 'number');
-  if (!win11 && !reducedTransparency && !forced && !glFallback && textOnly) {
+  if (glass && !glFallback && textOnly) {
     return <LiquidSegmented {...props} onFallback={onFallback} />;
   }
   return <SegmentedControlFallback {...props} />;
@@ -367,24 +364,42 @@ interface DialogProps {
   title: ReactNode; description?: ReactNode; onClose: () => void; children?: ReactNode; footer?: ReactNode;
   width?: number; initialFocus?: RefObject<HTMLElement | null>; testid?: string;
   role?: 'dialog' | 'alertdialog'; scrimClose?: boolean;
+  fallbackFocus?: () => HTMLElement | null;
   /** false when the body is short: an overflow container would clip absolutely positioned menus. */
   scroll?: boolean;
   layout?: 'default' | 'split';
 }
 
-/** Wait for the frame to commit. A deep link can mount a parent and a child in the same render.
- * Mounting each portal after its parent keeps the DOM, focus and Esc order identical. */
-export function Dialog(props: DialogProps) {
-  const [host, setHost] = useState<Element | null>();
-  if (host === undefined) {
-    return <span hidden ref={node => {
-      if (node) setHost(document.querySelector('[data-win-frame]'));
-    }} />;
-  }
-  return host ? createPortal(<DialogSurface {...props} />, host) : <DialogSurface {...props} />;
+// Tray requests and file reads can finish while a form is already open. Defer
+// their presentation instead of stacking another dialog or dropping the request.
+const presentations: { split: boolean; show: () => void }[] = [];
+
+function presentDialogs() {
+  const [first, next] = presentations;
+  first?.show();
+  if (first?.split && next && !next.split) next.show();
 }
 
-function DialogSurface({ title, description, onClose, children, footer, width = 480, initialFocus, testid, role = 'dialog', scrimClose = true, scroll = true, layout = 'default' }: DialogProps) {
+export function Dialog(props: DialogProps) {
+  const [host, setHost] = useState<Element | null>();
+  useLayoutEffect(() => {
+    const request = {
+      split: props.layout === 'split',
+      show: () => setHost(document.querySelector('[data-win-frame]')),
+    };
+    presentations.push(request);
+    presentDialogs();
+    return () => {
+      presentations.splice(presentations.indexOf(request), 1);
+      presentDialogs();
+    };
+  }, [props.layout]);
+  if (host === undefined) return null;
+  const surface = <SolidSurface value={true}><DialogSurface {...props} /></SolidSurface>;
+  return host ? createPortal(surface, host) : surface;
+}
+
+function DialogSurface({ title, description, onClose, children, footer, width = 480, initialFocus, fallbackFocus, testid, role = 'dialog', scrimClose = true, scroll = true, layout = 'default' }: DialogProps) {
   const { win11, mode, tr } = useApp();
   const layer = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -423,9 +438,11 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
       if (e.shiftKey && activeEl === first) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && activeEl === last) { e.preventDefault(); first.focus(); }
     };
-    document.addEventListener('keydown', onKey);
+    // Bubble after page navigation and focused controls, including when a
+    // disabled or removed input has left keyboard focus on the document.
+    window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey);
       const top = dialogStack.at(-1) === current;
       dialogStack.splice(dialogStack.indexOf(current), 1);
       current.inert = false;
@@ -433,7 +450,8 @@ function DialogSurface({ title, description, onClose, children, footer, width = 
       const parent = dialogStack.at(-1);
       if (parent) parent.inert = false;
       else background?.forEach(el => { el.inert = false; });
-      if (prevFocus?.isConnected && (!parent || parent.contains(prevFocus))) prevFocus.focus({ preventScroll: true });
+      const target = prevFocus?.isConnected && prevFocus !== document.body ? prevFocus : fallbackFocus?.();
+      if (target && (!parent || parent.contains(target))) target.focus({ preventScroll: true });
       if (parent && !parent.contains(document.activeElement)) {
         parent.querySelector<HTMLElement>('.dialog-panel')?.focus({ preventScroll: true });
       }

@@ -265,7 +265,7 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
               </button>
               <button
                 type="button"
-                className="btn-primary disabled:opacity-50"
+                className="btn-accent disabled:opacity-50"
                 disabled={busy === 'export' || exportPassErr !== null}
                 onClick={submitExportPassphrase}
                 data-testid="backup-export-passphrase-submit"
@@ -343,7 +343,7 @@ export function BackupPanel({ importOnly = false, onDone }: { importOnly?: boole
               </button>
               <button
                 type="button"
-                className="btn-primary disabled:opacity-50"
+                className="btn-accent disabled:opacity-50"
                 disabled={busy === 'import' || !importPass}
                 onClick={() => void submitDecryptImport()}
                 data-testid="backup-import-passphrase-submit"

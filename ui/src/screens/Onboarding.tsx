@@ -6,7 +6,8 @@ import { trBackendText, trErrorCode, trPreviewFormat, trSkippedLabel } from '../
 import { formatSkippedBreakdown, trimImportInput } from '../ui/subsModel';
 import { useApp } from '../store';
 import { OrbStatic } from '../ui/OfOrb';
-import { Check, Dialog, SegmentedControl } from '../ui/kit';
+import { DetailHost, DetailPage } from '../ui/DetailPage';
+import { Check, SegmentedControl } from '../ui/kit';
 import { WinFrame } from '../ui/Win';
 import { BackupPanel } from './Backup';
 import { firstConnectNote } from './trafficModel';
@@ -137,6 +138,8 @@ export default function Onboarding() {
             />
           </div>
         </div>
+        <div className="w-[480px] max-w-full">
+        <DetailHost title={tr(step === 1 ? 'onboard.step1Tab' : step === 2 ? 'onboard.step2Tab' : 'onboard.step3Tab')}>
         <Stepper initialStep={step} resetKey={inputKey} onStepChange={next => { setFailure(null); setStep(next); }} onFinalStepCompleted={() => { setPage('home'); setView('main'); }}
           theme={mode} indicator="numbers" orientation="horizontal" transition="fade" linear showFooter radius={rModal} frame
           pillButtons={apple} backButtonProps={{ disabled: importBusy }}
@@ -213,19 +216,21 @@ export default function Onboarding() {
           </Step>
         </Stepper>
         <div className="flex w-[480px] max-w-full flex-col items-center gap-[var(--sp-1)]">
-          <button type="button" data-testid="onboard-restore" aria-haspopup="dialog" disabled={importBusy}
+          <button type="button" data-testid="onboard-restore" disabled={importBusy}
             onClick={() => setShowBackup(true)} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
             {tr('onboard.hasBackup')}
           </button>
           {showBackup && (
-            <Dialog title={tr('backup.restoreTitle')} testid="onboard-restore-dialog" onClose={() => setShowBackup(false)}>
+            <DetailPage title={tr('backup.restoreTitle')} testid="onboard-restore-page" onBack={() => setShowBackup(false)}>
               <BackupPanel importOnly onDone={() => { setPage('home'); setView('main'); }} />
-            </Dialog>
+            </DetailPage>
           )}
           <button type="button" onClick={() => { skip(); setPage('home'); setView('main'); }}
             disabled={importBusy} className="tbtn text-[length:var(--fs-caption)] text-[var(--muted)] hover:text-[var(--text)]">
             {tr('onboard.skipBtn')}
           </button>
+        </div>
+        </DetailHost>
         </div>
         </div>
       </div>

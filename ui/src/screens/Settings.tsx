@@ -3,15 +3,17 @@ import { AiGuardSettings } from './AiGuard';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
 import { relTime, useApp, type SettingsSection } from '../store';
-import { SETTINGS_SECTIONS, type SettingsPanel, type SettingsRoute } from './settingsModel';
+import { SETTINGS_SECTIONS, type SettingsRoute } from './settingsModel';
 import { IAppearance, IData, IGear, IGlobe, IInfo, ILock, ISliders } from '../ui/icons';
+import { DetailHost } from '../ui/DetailPage';
+import { Entry } from './SettingsEntry';
 import Cages from './Cages';
 import type { LanguageMode, ThemeMode } from '../backend';
 import { normalizeSubRefreshInterval, SUB_REFRESH_LABEL, SUB_REFRESH_OPTIONS, type SubRefreshInterval } from './subRefreshModel';
 import { trBackendText, trCityLabel } from '../i18n';
 import { SUN_CITY_PRESETS } from '../themeSchedule';
 import { StyleSwitch } from '../ui/fluent';
-import { DetailRow, Dialog, DialogRow, HelpList, Section, Row, SegmentedControl } from '../ui/kit';
+import { DetailRow, HelpList, Section, Row, SegmentedControl } from '../ui/kit';
 import { VersionStatus } from '../ui/Win';
 import { ReleaseNotes } from '../ui/ReleaseNotes';
 import { DEFAULT_NODE_TEST_FALLBACK, validateProbeUrl } from './trafficModel';
@@ -186,7 +188,7 @@ function UpdateSectionRows() {
         )}
       </Row>
       {status === 'ready' && update?.notes && (
-        <DetailRow title={tr('settings.viewNotes', { ver: update.latestVersion ?? '' })} testid="update-notes" width={620}>
+        <DetailRow title={tr('settings.viewNotes', { ver: update.latestVersion ?? '' })} testid="update-notes">
           <ReleaseNotes notes={update.notes} locale={locale} />
         </DetailRow>
       )}
@@ -197,22 +199,6 @@ function UpdateSectionRows() {
           <button type="button" data-testid="open-feedback" onClick={() => void openFeedbackIssue('bug', '')} className="btn">{tr('settings.feedbackBtn')}</button>
         </div>
       </DetailRow>
-    </>
-  );
-}
-
-function Entry({ panel, title, hint, value, children, width = 600 }: {
-  panel: SettingsPanel; title: string; hint?: string; value?: string; children: ReactNode; width?: number;
-}) {
-  const { settings, openSettings } = useApp();
-  return (
-    <>
-      <DialogRow title={title} hint={hint} value={value} testid={`settings-open-${panel}`} onOpen={() => openSettings(panel)} />
-      {settings?.panel === panel && (
-        <Dialog title={title} testid={`settings-panel-${panel}`} onClose={() => openSettings(settings.section)} width={width}>
-          {children}
-        </Dialog>
-      )}
     </>
   );
 }
@@ -291,7 +277,7 @@ function Appearance() {
           ]} />
       </Row>
       {(themeMode === 'auto' || settings?.panel === 'schedule') && (
-        <Entry panel="schedule" title={tr('settings.autoModeLabel')} value={tr(themeSchedule.mode === 'sun' ? 'settings.autoModeSun' : 'settings.autoModeCustom')} width={520}>
+        <Entry panel="schedule" title={tr('settings.autoModeLabel')} value={tr(themeSchedule.mode === 'sun' ? 'settings.autoModeSun' : 'settings.autoModeCustom')}>
           <div className="mt-[var(--sp-1)] flex flex-col gap-[var(--sp-2)] rounded-[var(--r-ctrl)] border border-[var(--line)] bg-[var(--bg)] px-[var(--sp-3)] py-[var(--sp-2)]" data-testid="theme-auto-panel">
             <div className="flex flex-wrap items-center justify-between gap-[var(--sp-2)]">
               <span className="text-[length:var(--fs-caption)] font-medium text-[var(--text)]">{tr('settings.autoModeLabel')}</span>
@@ -351,7 +337,7 @@ function Network() {
         <Entry panel="aiGuard" title={tr('aiGuard.title')} value={state(aiGuardConfig.enabled)}>
           <AiGuardSettings />
         </Entry>
-        <Entry panel="isp" title={tr('isp.title')} value={state(isp)} width={680}>
+        <Entry panel="isp" title={tr('isp.title')} value={state(isp)}>
           <Isp embedded />
         </Entry>
         <Entry panel="split" title={tr('traffic.splitTitle')} value={traffic.splitTunnel?.interface}>
@@ -380,7 +366,7 @@ function DataSettings() {
     <>
       <Section>
         <Entry panel="profiles" title={tr('profiles.title')} hint={tr('settings.profilesHint')}
-          value={profiles.find(p => p.id === activeProfile)?.name} width={680}>
+          value={profiles.find(p => p.id === activeProfile)?.name}>
           <ProfilesPanel />
         </Entry>
         <Entry panel="backup" title={tr('settings.backupTitle')} hint={tr('backup.exportDesc')}>
@@ -431,7 +417,7 @@ function Advanced() {
     <>
       <ServicePanel />
       <Section>
-        <Entry panel="logs" title={tr('settings.logsTitle')} width={780}>
+        <Entry panel="logs" title={tr('settings.logsTitle')}>
           <p className="row-hint mb-2">{tr('settings.logsHint')}</p>
           <Logs embedded />
         </Entry>
@@ -510,6 +496,7 @@ export default function Settings({ route }: { route: SettingsRoute }) {
   const { tr, openSettings, update } = useApp();
   const current = route.section;
   const Content = sections[current].content;
+  const [revision, setRevision] = useState(0);
   return (
     <div className="settings-layout">
       <nav aria-label={tr('settings.tabsLabel')} data-testid="settings-master-nav" className="settings-nav scroll-thin">
@@ -518,7 +505,10 @@ export default function Settings({ route }: { route: SettingsRoute }) {
           const label = tr(SETTINGS_SECTIONS[id]);
           return (
             <button key={id} type="button" data-testid={`settings-category-${id}`} title={label} aria-label={label}
-              aria-current={current === id ? 'page' : undefined} onClick={() => openSettings(id)}>
+              aria-current={current === id ? 'page' : undefined} onClick={() => {
+                if (current === id && !route.panel) setRevision(v => v + 1);
+                openSettings(id);
+              }}>
               <Icon />
               <span>{label}</span>
               {id === 'about' && update?.hasBadge && (
@@ -528,12 +518,9 @@ export default function Settings({ route }: { route: SettingsRoute }) {
           );
         })}
       </nav>
-      <section aria-labelledby="settings-heading" className="settings-detail">
-        <h3 id="settings-heading" className="section-title">{tr(SETTINGS_SECTIONS[current])}</h3>
-        <div key={current} className="settings-scroll scroll-thin" data-testid="settings-content">
-          <Content />
-        </div>
-      </section>
+      <DetailHost settings title={tr(SETTINGS_SECTIONS[current])} key={`${current}-${revision}`}>
+        <Content />
+      </DetailHost>
     </div>
   );
 }

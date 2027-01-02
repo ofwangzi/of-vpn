@@ -13,6 +13,7 @@ import { LiquidNavIndicator } from '../ui/gl/LiquidNavIndicator';
 import { IGear, IHome, ICf, IGlobe, INodes, IStats, IExpand } from '../ui/icons';
 import { AddSubDialog } from '../ui/Subs';
 import { PendingReloadBanner } from '../ui/shared';
+import { DetailHost } from '../ui/DetailPage';
 import { Dialog } from '../ui/kit';
 import { VersionStatus, WinFrame } from '../ui/Win';
 import { api, IS_MOCK } from '../backend';
@@ -59,6 +60,8 @@ const NAV_GROUPS: { id: Exclude<NavGroupId, 'system'>; labelKey: DictKey; items:
 const NAV_BOTTOM: NavItemDef[] = [
   { id: 'settings', key: 'nav.settings', group: 'system', icon: IGear },
 ];
+
+const PAGE_LABELS = new Map(NAV_GROUPS.flatMap(group => group.items.map(item => [item.id, item.key] as const)));
 
 const MINI_NAV: NavItemDef[] = [
   { id: 'home', key: 'nav.home', group: 'connect', icon: IHome },
@@ -485,6 +488,7 @@ export default function MainWindow() {
                       key={item.id}
                       type="button"
                       data-testid={`nav-${item.id}`}
+                      ref={el => { navItemRefs.current[item.id] = el; }}
                       aria-haspopup={item.id === 'settings' ? 'dialog' : undefined}
                       aria-current={active ? 'page' : undefined}
                       onClick={() => setPage(item.id)}
@@ -531,13 +535,15 @@ export default function MainWindow() {
                   <PendingReloadBanner />
                   <Suspense fallback={<div className="py-12 text-center text-[length:var(--fs-footnote)] text-[var(--muted)]">{tr('common.loading')}</div>}>
                     <PageFade key={page}>
-                      {page === 'home' && <Home />}
-                      {page === 'nodes' && <Nodes />}
-                      {page === 'network' && <NetworkPage />}
-                      {page === 'connections' && <Connections />}
-                      {page === 'cf' && <Optimize />}
-                      {page === 'analysis' && <Analysis />}
-                      {page === 'rules' && <Rules />}
+                      <DetailHost title={tr(PAGE_LABELS.get(navPage) ?? 'nav.home')}>
+                        {page === 'home' && <Home />}
+                        {page === 'nodes' && <Nodes />}
+                        {page === 'network' && <NetworkPage />}
+                        {page === 'connections' && <Connections />}
+                        {page === 'cf' && <Optimize />}
+                        {page === 'analysis' && <Analysis />}
+                        {page === 'rules' && <Rules />}
+                      </DetailHost>
                     </PageFade>
                   </Suspense>
                 </ErrorBoundary>
@@ -560,6 +566,7 @@ export default function MainWindow() {
                         key={item.id}
                         type="button"
                         data-testid={`mini-nav-${item.id}`}
+                        ref={el => { navItemRefs.current[item.id] = el; }}
                         aria-haspopup={item.id === 'settings' ? 'dialog' : undefined}
                         aria-current={active ? 'page' : undefined}
                         onClick={() => setPage(item.id)}
@@ -577,7 +584,8 @@ export default function MainWindow() {
           </main>
         </div>
         {settings && (
-          <Dialog title={tr('settings.title')} testid="settings-dialog" onClose={closeSettings} width={864} layout="split">
+          <Dialog title={tr('settings.title')} testid="settings-dialog" onClose={closeSettings}
+            fallbackFocus={() => navItemRefs.current.settings} width={864} layout="split">
             <ErrorBoundary className="h-full min-h-0">
               <Suspense fallback={<p role="status" className="p-5 text-sm text-[var(--muted)]">{tr('common.loading')}</p>}>
                 <Settings route={settings} />

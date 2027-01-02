@@ -171,12 +171,14 @@ async function replaceSource() {
   card().querySelector<HTMLButtonElement>('[data-testid="source-toggle"]')!.click();
   const details = () => byId('source-details')!;
   await until(details, 'self-hosted source details');
-  check(details().getAttribute('role') === 'dialog' && card().closest('[inert]'), 'source details are modal');
+  check(!el('[aria-modal="true"]') && card().closest('[hidden]') && details().querySelector('[data-back]'),
+    'source details replace the list inside the page');
   const button = (label: string) => [...details().querySelectorAll('button')].find(b => b.textContent?.trim() === label);
   const revealed = () => details().querySelector('[data-copy]')?.getAttribute('data-copy');
   const replace = async (next: string) => {
     button('Edit')!.click();
     await until(() => el('[role="dialog"] input'), 'edit source dialog');
+    check(doc().querySelectorAll('[aria-modal="true"]').length === 1, 'editing a source uses a single dialog');
     setInputValue(el<HTMLInputElement>('[role="dialog"] input')!, next);
     await until(() => !dialogButtons().submit.disabled, 'valid replacement');
     dialogButtons().submit.click();
@@ -484,6 +486,7 @@ async function trafficSettings() {
   await until(() => byId('dns-hijack'), 'advanced DNS');
   toggle('dns-hijack');
   await until(() => byId('confirm-dialog'), 'DNS warning');
+  check(doc().querySelectorAll('[aria-modal="true"]').length === 2, 'DNS warning is the only modal above settings');
   check(app().dns.hijack, 'the DNS warning precedes disabling interception');
   await app().saveDns({ ...app().dns, fakeip: false, realIpDomains: ['example.com'] });
   await until(() => !app().dns.fakeip, 'new DNS configuration');
@@ -492,8 +495,8 @@ async function trafficSettings() {
   check(!app().dns.fakeip && app().dns.realIpDomains?.[0] === 'example.com',
     'confirming DNS interception change preserves the new address policy');
 
-  key(byId('dns-advanced-dialog')!, 'Escape');
-  await until(() => !byId('dns-advanced-dialog'), 'close advanced DNS');
+  key(byId('dns-advanced-page')!, 'Escape');
+  await until(() => !byId('dns-advanced-page'), 'close advanced DNS');
   key(byId('settings-panel-dns')!, 'Escape');
   await until(() => !byId('settings-panel-dns'), 'close DNS');
   const proxy = [...byId('traffic-mode')!.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Proxy Only');
@@ -637,10 +640,15 @@ async function onboarding() {
   const restore = byId('onboard-restore')!;
   restore.focus();
   restore.click();
-  await until(() => byId('onboard-restore-dialog') && byId('backup-import'), 'restore dialog');
-  check(restore.closest('[inert]') && !byId('backup-export'), 'restore is a separate import-only dialog');
-  key(byId('onboard-restore-dialog')!, 'Escape');
-  await until(() => !byId('onboard-restore-dialog'), 'dismiss restore');
+  await until(() => byId('onboard-restore-page') && byId('backup-import'), 'restore page');
+  check(restore.closest('[hidden]') && !el('[aria-modal]') && !byId('backup-export'), 'restore replaces the onboarding form in place');
+  pickFile(byId<HTMLInputElement>('backup-file')!, makeFile('backup.json', '{}', 'application/json'));
+  await until(() => byId('confirm-dialog'), 'onboarding restore confirmation');
+  check(doc().querySelectorAll('[aria-modal=true]').length === 1, 'a restore confirmation is the only onboarding dialog');
+  key(byId('confirm-cancel')!, 'Escape');
+  await until(() => !byId('confirm-dialog') && byId('backup-import'), 'return to restore');
+  key(byId('onboard-restore-page')!, 'Escape');
+  await until(() => !byId('onboard-restore-page'), 'dismiss restore');
   check(doc().activeElement === restore && input().value === url && byId('onboard-preview'), 'restore returns to the pending import');
   await render(() => button('Next')!.click());
   await render(() => button('Next')!.click());
@@ -780,14 +788,16 @@ async function home() {
   const lookup = Promise.withResolvers<IpInfo>();
   api.lookupIpInfo = () => lookup.promise;
   await render(() => byId('health-details')!.click());
-  const action = () => [...byId('health-details-dialog')!.querySelectorAll('button')]
+  const action = () => [...byId('health-details-page')!.querySelectorAll('button')]
     .find(b => b.textContent === app().tr('home.ipLookupAction'));
+  check(!el('[aria-modal]'), 'connection health replaces the home content');
   await render(() => action()!.click());
+  check(doc().querySelectorAll('[aria-modal=true]').length === 1, 'the lookup warning is the only dialog');
   await render(async () => { byId('confirm-ok')!.click(); });
   await push({ exitIp: '192.0.2.2' });
   await render(async () => { lookup.resolve({ ip: '192.0.2.1', city: 'Old' }); await lookup.promise; });
   check(!byId('ip-info') && action(), 'an exit change discards the previous location and makes lookup available again');
-  await render(() => key(byId('health-details-dialog')!, 'Escape'));
+  await render(() => key(byId('health-details-page')!, 'Escape'));
 
   const fault = { ...app().aiGuardStatus, enabled: true, state: 'line_dropped' as const };
   await push({ aiGuard: fault });

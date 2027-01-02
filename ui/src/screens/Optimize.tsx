@@ -203,7 +203,7 @@ export default function Optimize() {
             </div>
           )}
         </div>
-        <DetailRow title={tr('opt.gainTitle')} width={760} testid="cf-gains" value={
+        <DetailRow title={tr('opt.gainTitle')} testid="cf-gains" value={
           <span className="text-[length:var(--fs-caption)] text-[var(--muted)]" data-testid="cf-summary">
             {tr('opt.activeSummary', { count: active.length })}
             {avgPct !== null ? avgPct === 0 ? tr('opt.avgFlat') : avgPct > 0 ? tr('opt.avgReduced', { pct: Math.abs(avgPct) }) : tr('opt.avgIncreased', { pct: Math.abs(avgPct) }) : ''}
@@ -240,7 +240,7 @@ export default function Optimize() {
           <SegmentedControl<'auto' | 'none'> label={tr('opt.scopeAria')} value={cfMode === 'none' ? 'none' : 'auto'} onChange={setCfMode}
             items={[{ value: 'auto', label: tr('opt.modeAuto') }, { value: 'none', label: tr('opt.modeOff') }]} />
         </SettingRow>
-        <DetailRow title={tr('opt.syncTitle')} testid="opt-sync" width={560}
+        <DetailRow title={tr('opt.syncTitle')} testid="opt-sync"
           value={`${schedLabel} · ${syncSub ? tr('opt.syncOn') : tr('opt.syncOff')}`}>
           <SettingRow label={tr('opt.schedLabel')} hint={tr('opt.schedHint')}>
             <GlideSelect value={schedule} onChange={setSchedule} size="sm" radius={rCtrl} glideDuration={180} popDuration={160} rememberPosition align="right" menuWidth={140}

@@ -3,10 +3,12 @@ import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { useApp } from '../store';
 import type { SplitTunnelSettings, TrafficMode } from '../backend';
 import { ConnStatus } from '../ui/shared';
-import { Check, PageHeader, SegmentedControl, Tabs, Dialog, DetailRow, DialogRow, HelpList } from '../ui/kit';
+import { Check, PageHeader, SegmentedControl, Tabs, Dialog, DetailRow, NavigationRow, HelpList } from '../ui/kit';
 import { IWarn } from '../ui/icons';
 import { Panel, Row } from '../ui/Win';
 import { allowLanAsk, formatCorpVpnSummary, hijackOffAsk, ipv6OffNote, localizedCnDns, localizedModes, localizedRemoteDns, proxyOnlyWarning, repairAsk, validateCustomDns, validatePort, type DnsPreset } from './trafficModel';
+import { DetailPage } from '../ui/DetailPage';
+import { Entry } from './SettingsEntry';
 import GroupsPanel from './Groups';
 import Rules from './Rules';
 import Connections from './Connections';
@@ -15,7 +17,7 @@ function Warn({ children, tone = 'warn', testid }: { children: React.ReactNode; 
   const c = tone === 'bad' ? 'var(--bad)' : 'var(--warn)';
   return (
     <div data-testid={testid} role="note" className="mt-2 mb-1 flex items-start gap-2 rounded-[var(--r-ctrl)] border px-3 py-2 text-[length:var(--fs-caption)] leading-relaxed"
-      style={{ borderColor: `color-mix(in srgb, ${c} 38%, transparent)`, background: `color-mix(in srgb, ${c} 10%, transparent)` }}>
+      style={{ borderColor: `color-mix(in srgb, ${c} 38%, transparent)`, background: `color-mix(in srgb, ${c} 10%, var(--surface))` }}>
       <span className="mt-[2px] shrink-0" style={{ color: c }}><IWarn /></span>
       <span className="text-[var(--text)]">{children}</span>
     </div>
@@ -91,7 +93,7 @@ export function TrafficPanel() {
           <p className="row-hint">{proxyOnlyWarning(locale)}</p>
         </DetailRow>
       </div></Warn>}
-      <DetailRow title={tr('traffic.moreOptions')} testid="traffic-options" width={560}>
+      <Entry panel="ports" title={tr('traffic.moreOptions')} testid="traffic-options">
         {usesProxy && (
           <Row label={tr('traffic.localPort')}
             hint={portErr ? <span className="text-[var(--bad)]" data-testid="proxy-port-error">{portErr}</span> : traffic.allowLan ? <>{tr('traffic.lanOnHintPrefix')}<span className="tnum">{tr('traffic.lanIpPlaceholder')}:{traffic.proxyPort}</span></> : <>{tr('traffic.lanOffHintPrefix')}<span className="tnum">127.0.0.1:{traffic.proxyPort}</span>{tr('traffic.lanOffHintSuffix')}</>}>
@@ -109,7 +111,7 @@ export function TrafficPanel() {
         <Row label={<Check label={tr('traffic.preserveConnections')} checked={traffic.preserveConnections ?? false}
           onChange={v => void saveTraffic({ preserveConnections: v })} />}
           hint={tr('traffic.preserveConnectionsHint')} />
-      </DetailRow>
+      </Entry>
     </Panel>
   );
 }
@@ -199,11 +201,11 @@ export function SplitTunnelPanel() {
         {traffic.mode === 'proxy' && <span className="mt-1 block">{tr('traffic.splitInactive')}</span>}
         {split && <span className="mt-1 block break-words font-mono">{split.cidrs.join(', ')}</span>}
       </>}>
-        <button type="button" aria-haspopup="dialog" data-testid="split-tunnel-edit" onClick={() => setDraft(splitTunnelDraft(split))}
+        <button type="button" data-testid="split-tunnel-edit" onClick={() => setDraft(splitTunnelDraft(split))}
           disabled={saving} className="btn disabled:opacity-50">{tr(split ? 'common.edit' : 'traffic.splitAdd')}</button>
       </Row>
       {draft && (
-        <Dialog title={tr('traffic.splitTitle')} onClose={() => { if (!saving) setDraft(null); }} testid="split-tunnel-dialog" width={540}>
+        <DetailPage title={tr(split ? 'common.edit' : 'traffic.splitAdd')} onBack={() => { if (!saving) setDraft(null); }} testid="split-tunnel-page">
           <form data-testid="split-tunnel-form" className="mt-2 grid gap-3"
             onSubmit={event => {
               event.preventDefault();
@@ -247,11 +249,11 @@ export function SplitTunnelPanel() {
                 className="btn disabled:opacity-50">{tr('traffic.splitRemove')}</button>}
             </div>
           </form>
-        </Dialog>
+        </DetailPage>
       )}
-      <DialogRow testid="corp-vpn-advanced-toggle" title={tr('corpVpn.advancedToggle')} onOpen={() => setAdvOpen(true)} />
+      <NavigationRow testid="corp-vpn-advanced-toggle" title={tr('corpVpn.advancedToggle')} onOpen={() => setAdvOpen(true)} />
       {advOpen && (
-        <Dialog title={tr('corpVpn.advancedToggle')} testid="corp-vpn-advanced" onClose={() => {
+        <DetailPage title={tr('corpVpn.advancedToggle')} testid="corp-vpn-advanced" onBack={() => {
           if (savingManual) return;
           setExtraCidrsDraft(null);
           setExtraDomainsDraft(null);
@@ -308,7 +310,7 @@ export function SplitTunnelPanel() {
               </button>
             </div>
           </form>
-        </Dialog>
+        </DetailPage>
       )}
     </Panel>
   );
@@ -413,7 +415,7 @@ export function DnsPanel() {
       <DnsResolver kind="cn" title={tr('dns.cnTitle')} hint={tr('dns.cnHint')} presets={localizedCnDns(locale)} />
       {traffic.mode === 'proxy' && <Warn testid="dns-proxy-warning">{tr('dns.proxyWarning')}</Warn>}
 
-      <DetailRow title={tr('dns.advancedTitle')} hint={tr('dns.advancedSub')} testid="dns-advanced" width={600}>
+      <DetailRow title={tr('dns.advancedTitle')} hint={tr('dns.advancedSub')} testid="dns-advanced">
         <Row label={<span data-testid="dns-fakeip"><Check label={tr('dns.fakeipLabel')} checked={dns.fakeip} onChange={v => void saveDns({ fakeip: v })} /></span>}
           hint={tr('dns.fakeipHint')} />
         <form className="my-3 grid gap-2" onSubmit={e => { e.preventDefault(); void saveDomains(); }}>

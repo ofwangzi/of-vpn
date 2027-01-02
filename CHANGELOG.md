@@ -8,7 +8,9 @@ source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/pac
 
 ### Changed
 
-- Settings now opens in a two-pane dialog with separate dialogs for secondary options. Cages moved from the main navigation into Settings. Extra spacing around the main window's title bar controls prevents crowding.
+- Settings now opens in a two-pane dialog. Cages moved from the main navigation into Settings. Extra spacing around the main window's title bar controls prevents crowding.
+- Detailed settings open in the right pane with a back button and breadcrumbs. Escape dismisses a short task or confirmation, backs out one page at a time, then closes Settings. Home, optimization, source details, and onboarding also use in-page navigation to avoid stacked dialogs.
+- Liquid Glass frames the settings window and navigation. The detail pane and its controls use opaque surfaces in both Apple and Windows 11 styles, with clearer selection and focus under Reduce Transparency and Increase Contrast.
 
 ### Fixed
 

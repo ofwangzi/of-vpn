@@ -142,6 +142,16 @@ test('WebGL canvases aria-hidden and OS prefers-reduced-transparency / prefers-c
       return sidebar && getComputedStyle(sidebar).backdropFilter;
     })()`);
     assert.equal(sidebarFilter, expected ? 'none' : null, reason + ' (wide sidebar fallback)');
+    const material = await evalJs<{ frame: boolean; solid: boolean; plain: boolean }>(`(() => {
+      const detail = document.querySelector('.settings-detail');
+      const frame = detail.closest('.dialog-panel');
+      const solid = [detail, ...detail.querySelectorAll('.card, [role=switch], [role=radiogroup]')].every(node => {
+        const style = getComputedStyle(node);
+        return !style.backgroundColor.includes('rgba') && !style.backgroundColor.includes('/') && style.backdropFilter === 'none' && style.backgroundImage === 'none';
+      });
+      return { frame: getComputedStyle(frame).backdropFilter !== 'none', solid, plain: !detail.querySelector('canvas') };
+    })()`);
+    assert.deepEqual(material, { frame: !expected, solid: true, plain: true }, reason + ' (settings material layers)');
   };
   const checkCanvases = async () => {
     const canvases = await evalJs<{ count: number; bad: number }>(`(() => {
@@ -166,6 +176,17 @@ test('WebGL canvases aria-hidden and OS prefers-reduced-transparency / prefers-c
   await checkTransparency(false, 'clearing reduced transparency restores glass');
   await media(false, true);
   await checkTransparency(true, 'prefers-contrast: more activates the fallback');
+  await evalJs("document.querySelector('.settings-nav button').focus()");
+  for (const type of ['keyDown', 'keyUp']) {
+    await cdp('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+  }
+  await until(`(() => {
+    const active = document.querySelector('.settings-nav [aria-current]');
+    const selected = getComputedStyle(active);
+    const normal = getComputedStyle(document.querySelector('.settings-nav button:not([aria-current])'));
+    return active === document.activeElement && selected.backgroundColor !== normal.backgroundColor
+      && selected.fontWeight !== normal.fontWeight && selected.outlineStyle === 'solid' && parseFloat(selected.outlineWidth) >= 2;
+  })()`, 'Increase Contrast keeps focus and selection distinct');
   await media(true, true);
   await checkTransparency(true, 'both system preferences activate the fallback');
   await media(true, false);
@@ -199,7 +220,7 @@ test('WebGL canvases aria-hidden and OS prefers-reduced-transparency / prefers-c
     await cdp('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
   }
   await checkTransparency(true, 'manual on enables the fallback');
-  assert.ok(await evalJs(`document.activeElement === ${toggle}`), 'clicking the glass switch keeps focus after fallback');
+  assert.ok(await evalJs(`document.activeElement === ${toggle}`), 'clicking the solid switch keeps focus after fallback');
   assert.equal(await evalJs(saved), '1');
   await open(appearance + '&rt=0');
   await checkTransparency(false, 'rt=0 overrides saved on and system reduce');

@@ -35,7 +35,7 @@ export function useLiquidButtonPhysics(enabled: boolean): void {
     const matchButton = (target: EventTarget | null): HTMLElement | null => {
       if (!(target instanceof Element)) return null;
       const el = target.closest(TARGET_SELECTOR) as HTMLElement | null;
-      if (!el || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-glass-host')) return null;
+      if (!el || el.closest('.dialog-panel, .page-detail') || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-glass-host')) return null;
       return el;
     };
 

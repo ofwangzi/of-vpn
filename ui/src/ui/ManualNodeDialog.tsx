@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import GlideSelect from '../components/rb/GlideSelect/GlideSelect';
 import { userMsg } from '../copy';
 import { useApp } from '../store';
-import { Check, Dialog, SegmentedControl } from './kit';
+import { DetailPage } from './DetailPage';
+import { Check, SegmentedControl } from './kit';
 import { GlassBtn } from './gl/NativeGlass';
 import {
   emptyManualForm,
@@ -192,13 +193,12 @@ export function ManualNodeDialog({
   };
 
   return (
-    <Dialog
+    <DetailPage
       title={isEdit ? tr('manual.editTitle') : tr('manual.addTitle')}
       description={isEdit ? tr('manual.editDesc') : tr('manual.addDesc')}
-      onClose={close}
-      width={500}
+      onBack={close}
       initialFocus={mode === 'link' ? linkRef : nameRef}
-      testid="manual-node-dialog"
+      testid="manual-node-page"
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <div>
@@ -753,6 +753,6 @@ export function ManualNodeDialog({
           </div>
         )}
       </div>
-    </Dialog>
+    </DetailPage>
   );
 }

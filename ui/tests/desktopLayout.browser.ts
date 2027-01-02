@@ -55,9 +55,9 @@ async function checkCages() {
     byId('cage-manage')!.click();
     for (let i = 0; i < 80 && !byId('cage-cli'); i++) await pause();
     byId('cage-cli')!.click();
-    for (let i = 0; i < 80 && !byId('cage-cli-dialog'); i++) await pause();
+    for (let i = 0; i < 80 && !byId('cage-cli-page'); i++) await pause();
     await pause();
-    const title = byId('cage-cli-dialog')!.querySelector<HTMLElement>('.row-label')!;
+    const title = byId('cage-cli-page')!.querySelector<HTMLElement>('.row-label')!;
     const card = title.closest<HTMLElement>('.card')!;
     const bottom = bound
       ? Array.from(card.querySelectorAll('p')).find(p => p.textContent?.includes('手动启动'))!

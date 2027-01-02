@@ -21,7 +21,7 @@ async function until(predicate: () => unknown, name: string) {
 
 function click(name: string) {
   const button = byId(name);
-  if (!button || button.closest('[inert]')) throw new Error('Inaccessible ' + name);
+  if (!button || button.closest('[inert], [hidden]')) throw new Error('Inaccessible ' + name);
   button.focus();
   button.click();
 }
@@ -50,6 +50,7 @@ async function category(section: SettingsSection) {
   check(nav.getBoundingClientRect().right <= detail.getBoundingClientRect().left + 1, section + ' has a fixed left column');
   check(nav.querySelectorAll('[aria-current]').length === 1, section + ' is the only active category');
   fits(detail, section);
+  standardSurface(detail.closest<HTMLElement>('.settings-detail')!, section);
   check(detail.scrollTop === 0, section + ' starts at the top');
 }
 
@@ -59,7 +60,54 @@ async function open(id: string, target = id + '-dialog') {
   const panel = byId(target);
   check(panel.contains(doc().activeElement), target + ' has focus');
   check(doc().querySelectorAll('.dialog-layer:not([inert])').length === 1, target + ' is the only interactive layer');
+  check(doc().querySelectorAll('[aria-modal="true"]').length === (target === 'settings-dialog' ? 1 : 2), target + ' respects the modal limit');
   fits(panel.querySelector('.dialog-body')!, target);
+}
+
+function standardSurface(node: HTMLElement, label: string) {
+  const style = (child: Element) => frame.contentWindow!.getComputedStyle(child);
+  const solid = (child: Element) => {
+    const css = style(child);
+    return css.backdropFilter === 'none' && css.backgroundImage === 'none'
+      && !css.backgroundColor.includes('rgba') && !css.backgroundColor.includes('/');
+  };
+  check(solid(node), label + ' has a solid background');
+  check(!node.querySelector('canvas, [data-liquid-switch], [data-liquid-segmented], [data-glass-host]'), label + ' avoids glass views');
+  const controls = node.querySelectorAll('.card, .fld, .btn, .btn-accent, .navigation-row, .app-switch, [role=radiogroup], [data-gs=trigger]');
+  const failure = [...controls].find(child => !solid(child));
+  const detail = failure ? [failure.tagName, failure.classList[0], style(failure).backgroundColor, style(failure).backgroundImage.slice(0, 20), style(failure).backdropFilter].join(' ') : '';
+  check(!failure, label + ' cards and controls are solid ' + detail);
+}
+
+async function drill(id: string, target = id + '-page') {
+  const entry = byId(id);
+  const modal = top();
+  click(id);
+  await until(() => byId(target)?.getBoundingClientRect().width, target);
+  const page = byId(target);
+  const inSettings = !!page.closest('.settings-detail');
+  const back = page.querySelector('[data-back]');
+  const crumb = page.querySelector('.detail-breadcrumb')!;
+  check(!entry.hasAttribute('aria-haspopup') && entry.closest('[hidden]'), target + ' replaces its parent in place');
+  check(doc().activeElement === back && back?.getAttribute('aria-label'), target + ' focuses the labeled back button');
+  check(crumb?.textContent?.includes('›') && crumb.querySelector('[aria-current=page]'), target + ' includes a breadcrumb');
+  check(top() === modal && doc().querySelectorAll('[aria-modal=true]').length === (inSettings ? 1 : 0), target + ' adds no modal');
+  if (inSettings) {
+    check(byId('settings-master-nav').getBoundingClientRect().width > 0 &&
+      crumb.textContent?.startsWith(el('.settings-nav [aria-current]')!.getAttribute('aria-label')!), target + ' retains the active category');
+    const scroll = page.querySelector<HTMLElement>('.settings-scroll')!;
+    fits(scroll, target);
+    standardSurface(scroll, target);
+  }
+  fits(page, target + ' page');
+}
+
+async function backFrom(target: string, id: string) {
+  const back = byId(target).querySelector<HTMLButtonElement>('[data-back]')!;
+  back.focus();
+  back.click();
+  await until(() => !byId(target), 'back from ' + target);
+  check(doc().activeElement === byId(id), target + ' returns focus to its entry');
 }
 
 async function resize(width: number) {
@@ -138,13 +186,25 @@ async function settings() {
   press('Escape', { repeat: true });
   await pause();
   check(top() === byId('settings-panel-hotkeys'), 'holding Escape cannot dismiss another layer');
+  click('hotkey-toggleConnection');
+  await until(() => byId('hotkey-toggleConnection').getAttribute('aria-pressed') === 'true', 'recording');
+  const pending = current().askConfirm('Confirm');
+  await pause();
+  check(!byId('confirm-dialog') && doc().querySelectorAll('[aria-modal=true]').length === 2, 'a concurrent request cannot add a third modal');
+  press('Escape');
+  await until(() => byId('hotkey-toggleConnection')?.getAttribute('aria-pressed') === 'false', 'recording cancelled');
+  check(top() === byId('settings-panel-hotkeys'), 'recording consumes Escape before the shortcut dialog');
   await dismiss('settings-panel-hotkeys');
+  await until(() => top() === byId('confirm-dialog') && byId('confirm-dialog'), 'pending confirmation');
+  check(doc().querySelectorAll('[aria-modal=true]').length === 2, 'pending confirmation uses the released slot');
+  await dismiss('confirm-dialog');
+  check(!(await pending), 'deferred confirmation is cancellable');
   check(top() === byId('settings-dialog') && doc().activeElement === byId('settings-open-hotkeys'), 'Escape returns focus to the settings row');
   await category('appearance');
   await current().setThemeMode('auto');
   await until(() => byId('settings-open-schedule'), 'schedule entry');
-  await open('settings-open-schedule', 'settings-panel-schedule');
-  top()!.querySelectorAll<HTMLButtonElement>('[role=radio]')[1].click();
+  await drill('settings-open-schedule', 'settings-panel-schedule');
+  byId('theme-auto-panel').querySelectorAll<HTMLButtonElement>('[role=radio]')[1].click();
   await until(() => top()?.querySelector('[role=combobox]'), 'city choices');
   await pause(320);
   top()!.querySelector<HTMLElement>('[role=combobox]')!.focus();
@@ -160,56 +220,70 @@ async function settings() {
   check(menu.scrollHeight <= menu.clientHeight || menu.scrollTop > 0, 'last city scrolls into view');
   press('Escape');
   await until(() => !el('[data-gs=menu]'), 'close city choices');
-  check(top() === byId('settings-panel-schedule'), 'first Escape closes the active combobox');
-  await dismiss('settings-panel-schedule', true);
-  check(!byId('theme-auto-panel') && top() === byId('settings-dialog'), 'scrim only dismisses schedule');
+  check(byId('settings-panel-schedule') && top() === byId('settings-dialog'), 'first Escape closes the active combobox');
+  await backFrom('settings-panel-schedule', 'settings-open-schedule');
+  check(!byId('theme-auto-panel') && top() === byId('settings-dialog'), 'back only dismisses schedule');
   await category('data');
-  await open('settings-open-profiles', 'settings-panel-profiles');
+  await drill('settings-open-profiles', 'settings-panel-profiles');
   await dismiss('settings-panel-profiles');
-  await open('settings-open-backup', 'settings-panel-backup');
+  await drill('settings-open-backup', 'settings-panel-backup');
   check(byId('backup-export') && byId('backup-import'), 'backup actions are available');
+  byId('backup-import').focus();
+  const win = frame.contentWindow! as Window & typeof globalThis;
+  const dt = new win.DataTransfer();
+  dt.items.add(new win.File(['{}'], 'backup.json', { type: 'application/json' }));
+  const input = byId('backup-file') as HTMLInputElement;
+  input.files = dt.files;
+  input.dispatchEvent(new win.Event('change', { bubbles: true }));
+  await until(() => byId('confirm-dialog'), 'backup overwrite confirmation');
+  check(doc().querySelectorAll('[aria-modal=true]').length === 2 && doc().activeElement === byId('confirm-cancel'),
+    'restore confirmation is the only child and defaults to cancel');
+  await dismiss('confirm-dialog');
+  check(doc().activeElement === byId('backup-import') && top() === byId('settings-dialog'), 'first Escape only cancels restore');
   await dismiss('settings-panel-backup');
+  check(doc().activeElement === byId('settings-open-backup'), 'next Escape returns to the Backup row');
   await category('advanced');
   await open('settings-open-reset', 'settings-panel-reset');
+  check(top()?.querySelectorAll('.hb-root').length === 2, 'destructive actions still require a hold');
   await dismiss('settings-panel-reset');
   await category('about');
-  await open('settings-open-faq', 'settings-panel-faq');
+  await drill('settings-open-faq', 'settings-panel-faq');
   check(top()!.querySelectorAll('dt').length === 3, 'FAQ answers are accessible');
   await dismiss('settings-panel-faq');
-  await open('settings-open-privacy', 'settings-panel-privacy');
-  await dismiss('settings-panel-privacy', true);
-  await open('help-feedback');
+  await drill('settings-open-privacy', 'settings-panel-privacy');
+  await backFrom('settings-panel-privacy', 'settings-open-privacy');
+  await drill('help-feedback');
   check(byId('open-release') && byId('open-feedback'), 'release and feedback actions available');
-  await dismiss('help-feedback-dialog');
+  await dismiss('help-feedback-page');
   await category('network');
   for (const id of ['isp', 'split', 'aiGuard', 'bandwidth', 'dns']) {
-    await open('settings-open-' + id, 'settings-panel-' + id);
+    await drill('settings-open-' + id, 'settings-panel-' + id);
     if (id === 'isp') {
-      await open('isp-entry');
-      await dismiss('isp-entry-dialog');
+      await drill('isp-entry');
+      await dismiss('isp-entry-page');
     }
     if (id === 'split') {
-      await open('corp-vpn-advanced-toggle', 'corp-vpn-advanced');
+      await drill('corp-vpn-advanced-toggle', 'corp-vpn-advanced');
       await dismiss('corp-vpn-advanced');
-      await open('split-tunnel-edit', 'split-tunnel-dialog');
-      await dismiss('split-tunnel-dialog');
+      await drill('split-tunnel-edit', 'split-tunnel-page');
+      await dismiss('split-tunnel-page');
       check(doc().activeElement === byId('split-tunnel-edit'), 'adapter editor restores its trigger');
     }
     if (id === 'dns') {
-      await open('dns-advanced');
-      await dismiss('dns-advanced-dialog');
-      check(top() === byId('settings-panel-dns'), 'Escape leaves the DNS parent open');
-      await open('dns-help');
-      await dismiss('dns-help-dialog');
+      await drill('dns-advanced');
+      await dismiss('dns-advanced-page');
+      check(doc().activeElement === byId('dns-advanced'), 'Escape leaves the DNS parent open');
+      await drill('dns-help');
+      await dismiss('dns-help-page');
     }
     if (id === 'bandwidth') {
-      await open('hy2-help');
-      await dismiss('hy2-help-dialog');
+      await drill('hy2-help');
+      await dismiss('hy2-help-page');
     }
     await dismiss('settings-panel-' + id);
   }
-  await open('traffic-options');
-  await dismiss('traffic-options-dialog', true);
+  await drill('traffic-options', 'settings-panel-ports');
+  await backFrom('settings-panel-ports', 'traffic-options');
   await category('cages');
   await open('cage-add', 'cage-add-dialog');
   check(top()!.querySelectorAll('[aria-pressed]').length === 6, 'all six presets');
@@ -217,24 +291,28 @@ async function settings() {
   click('cage-create');
   await until(() => !byId('cage-add-dialog'), 'cage creation');
   check(current().raw!.settings.cages!.length === cages + 1, 'creating a cage updates backend state');
-  await open('cage-manage', 'cage-dialog');
+  await drill('cage-manage', 'cage-page');
   const enabled = current().raw!.settings.cages![0].enabled;
   click('cage-toggle');
   await until(() => current().raw!.settings.cages![0].enabled !== enabled, 'cage toggle');
   check(byId('cage-toggle').textContent?.includes(current().tr(enabled ? 'cages.enable' : 'cages.disable')), 'cage toggle follows backend state');
-  await open('cage-intel-open', 'cage-intel-dialog');
+  const management = byId('settings-content');
+  management.scrollTop = management.scrollHeight;
+  const position = management.scrollTop;
+  await drill('cage-intel-open', 'cage-intel-page');
   await until(() => top()?.querySelector('[role=tab]'), 'diagnostics');
   for (const tab of top()!.querySelectorAll<HTMLButtonElement>('[role=tab]')) {
     tab.click();
     await pause();
     fits(top()!.querySelector('.dialog-body')!, 'telemetry tab');
   }
-  await dismiss('cage-intel-dialog');
-  check(top() === byId('cage-dialog'), 'telemetry closes independently');
+  await dismiss('cage-intel-page');
+  check(doc().activeElement === byId('cage-intel-open'), 'telemetry closes independently');
+  check(position > 0 && management.scrollTop === position, 'returning to the cage preserves its scroll position');
   await open('cage-remove', 'confirm-dialog');
   await dismiss('confirm-dialog', true);
-  check(byId('cage-manage') && top() === byId('cage-dialog'), 'cancel deletion preserves the cage');
-  await dismiss('cage-dialog');
+  check(byId('cage-page') && doc().activeElement === byId('cage-remove'), 'cancel deletion preserves the cage');
+  await dismiss('cage-page');
   await dismiss('settings-dialog', true);
   check(doc().activeElement === trigger && !page.closest('[inert]') && page.isConnected, 'scrim restores the page and keyboard focus');
   await resize(1040);
@@ -254,11 +332,23 @@ async function settings() {
   await dismiss('settings-dialog');
   current().setPage('cf');
   await until(() => byId('opt-sync'), 'optimization');
-  await open('opt-sync');
+  await drill('opt-sync');
   check(byId('upload-base') && byId('upload-base-save'), 'optimization sync settings accessible');
-  await dismiss('opt-sync-dialog');
-  await open('cf-gains');
-  await dismiss('cf-gains-dialog');
+  const sync = byId('opt-sync-page');
+  await open('nav-settings', 'settings-dialog');
+  await category('network');
+  await drill('settings-open-dns', 'settings-panel-dns');
+  top()!.querySelector<HTMLElement>('.dialog-header button')!.click();
+  await until(() => !top(), 'close directly from a drill-down');
+  check(sync.isConnected && sync.clientWidth > 0 && doc().activeElement === byId('nav-settings'),
+    'closing settings leaves the underlying optimization page and its focus intact');
+  await dismiss('opt-sync-page');
+  await drill('cf-gains');
+  if (byId('cf-unsupported')) {
+    await drill('cf-unsupported');
+    await backFrom('cf-unsupported-page', 'cf-unsupported');
+  }
+  await dismiss('cf-gains-page');
 }
 
 async function glassAndIsolation() {
@@ -267,11 +357,11 @@ async function glassAndIsolation() {
   check(!byId('mini-nav-cages') && current().settings?.section === 'cages', 'legacy isolation link selects Cages');
   check(byId('cage-manage').textContent?.includes(current().tr('cages.state.tripped'))
     && byId('cage-manage').textContent?.includes('Exit IP drifted'), 'trip and reason are visible before opening the cage');
-  await open('cage-scope');
+  await drill('cage-scope', 'settings-panel-scope');
   check(top()!.textContent?.includes('WSL2'), 'cage limitations are available');
-  await dismiss('cage-scope-dialog');
-  await open('cage-manage', 'cage-dialog');
-  const exit = top()!.querySelector('select')!;
+  await dismiss('settings-panel-scope');
+  await drill('cage-manage', 'cage-page');
+  const exit = byId('cage-page').querySelector('select')!;
   const other = [...exit.options].find(o => !o.disabled && o.value !== exit.value && o.value !== 'ispExit')!;
   exit.value = other.value;
   exit.dispatchEvent(new Event('change', { bubbles: true }));
@@ -280,14 +370,14 @@ async function glassAndIsolation() {
     return typeof egress === 'object' && egress.node === other.value && !exit.disabled;
   }, 'cage exit saved');
   check(!current().raw!.settings.cages![0].pinnedIp, 'switching exit clears the previous pin');
-  top()!.querySelector<HTMLElement>('[role=switch]')!.click();
+  byId('cage-page').querySelector<HTMLElement>('[role=switch]')!.click();
   await until(() => current().raw!.settings.cages![0].processBound === false, 'process binding changed');
-  await open('cage-cli');
+  await drill('cage-cli');
   check(top()!.querySelectorAll('[data-copy]').length >= 2, 'both command formats can be copied');
-  await dismiss('cage-cli-dialog');
+  await dismiss('cage-cli-page');
   await open('cage-remove', 'confirm-dialog');
   click('confirm-ok');
-  await until(() => !byId('cage-dialog') && !byId('cage-list'), 'last cage removed');
+  await until(() => !byId('cage-page') && !byId('cage-list'), 'last cage removed');
   check(top()!.textContent?.includes(current().tr('cages.emptyTitle')), 'empty state remains in Settings');
   await current().setUiStyle('classic');
   await current().setThemeMode('dark');
@@ -308,17 +398,98 @@ async function glassAndIsolation() {
   }
 }
 
+async function directLinksAndMaterials() {
+  await load('settings&section=dns', false);
+  await until(() => byId('settings-panel-dns'), 'DNS direct link');
+  const display = (node: Element) => frame.contentWindow!.getComputedStyle(node);
+  const dns = byId('settings-panel-dns');
+  check(top() === byId('settings-dialog') && doc().querySelectorAll('[aria-modal=true]').length === 1, 'DNS link opens one dialog');
+  check(byId('settings-breadcrumb').textContent === 'Network › DNS Settings', 'English DNS breadcrumb');
+  await current().setLanguage('zh-CN');
+  await until(() => byId('settings-breadcrumb').textContent === '网络 › DNS 设置', 'Chinese DNS breadcrumb');
+  check(byId('settings-back').getAttribute('aria-label') === '返回网络', 'localized back button announces its destination');
+  for (const style of ['classic', 'win11'] as const) {
+    await current().setUiStyle(style);
+    for (const reduced of [false, true]) {
+      current().setReducedTransparency(reduced);
+      await until(() => doc().documentElement.dataset.reducedTransparency === String(reduced), 'reduced transparency');
+      await pause(300);
+      const glass = !reduced && style === 'classic';
+      const label = style + ' rt=' + reduced;
+      check((display(top()!).backdropFilter !== 'none') === glass, label + ' dialog backing');
+      check((display(byId('caption-buttons')).backdropFilter !== 'none') === glass, label + ' caption material');
+      check(!!el('.settings-nav [aria-current=page]') && display(el('.settings-nav [aria-current]')!).fontWeight === '600',
+        label + ' selected category has a non-color cue');
+      if (reduced) standardSurface(byId('settings-master-nav'), label + ' navigation');
+      standardSurface(el('.settings-detail')!, label + ' DNS content');
+      check(dns.getBoundingClientRect().width > 0, label + ' retains the drill-down');
+    }
+  }
+  press('Escape', { repeat: true });
+  press('Escape', { isComposing: true });
+  await pause();
+  check(dns.isConnected, 'repeated and composing Escape cannot navigate');
+  await drill('dns-advanced');
+  const advanced = byId('settings-content');
+  advanced.scrollTop = advanced.scrollHeight;
+  const combo = advanced.querySelector<HTMLElement>('[role=combobox]')!;
+  combo.focus({ preventScroll: true });
+  press('Enter');
+  await until(() => el('[data-gs=menu]'), 'DNS fallback menu');
+  await pause(220);
+  const menu = el('[data-gs=menu]')!;
+  // The menu may flip from below to above the control at the window edge.
+  const gap = () => {
+    const trigger = combo.getBoundingClientRect(), popup = menu.getBoundingClientRect();
+    return Math.max(trigger.top - popup.bottom, popup.top - trigger.bottom);
+  };
+  const previousGap = gap();
+  const previousTop = advanced.scrollTop;
+  advanced.scrollTop -= 12;
+  await pause(200);
+  check(previousTop > advanced.scrollTop && previousGap > 0 && Math.abs(gap() - previousGap) < 1.5, 'DNS menu follows the right pane when it scrolls');
+  standardSurface(menu, 'DNS popup');
+  press('Escape');
+  await until(() => !el('[data-gs=menu]'), 'close DNS fallback menu');
+  const toggle = byId('dns-hijack').querySelector<HTMLButtonElement>('[role=checkbox]')!;
+  toggle.focus();
+  toggle.click();
+  await until(() => byId('confirm-dialog'), 'DNS confirm');
+  check(doc().querySelectorAll('[aria-modal=true]').length === 2 && top() === byId('confirm-dialog'), 'only one dialog over nested DNS');
+  await dismiss('confirm-dialog');
+  check(doc().activeElement === toggle && current().dns.hijack, 'Escape restores the DNS control without changing it');
+  toggle.blur();
+  await dismiss('dns-advanced-page');
+  check(doc().activeElement === byId('dns-advanced'), 'Escape returns from a page after the focused control loses focus');
+  await dismiss('settings-panel-dns');
+  check(doc().activeElement === byId('settings-open-dns'), 'even a direct link returns to its matching row');
+  check(!byId('settings-breadcrumb') && el('#settings-heading')?.textContent === '网络', 'Escape returns to the category');
+  await dismiss('settings-dialog');
+  check(current().page === 'home' && !top() && doc().activeElement === byId('mini-nav-settings'),
+    'final Escape closes settings and focuses the available navigation entry');
+
+  await load('settings&section=network&advcorp=1');
+  await until(() => byId('corp-vpn-advanced'), 'legacy corporate VPN form');
+  check(byId('corp-vpn-advanced').clientWidth > 0 && byId('settings-panel-split').hidden, 'legacy nested link lands on the innermost page');
+  await dismiss('corp-vpn-advanced');
+  check(byId('settings-panel-split').clientWidth > 0, 'back from legacy link returns to coexistence');
+  await category('about');
+  check(!byId('settings-panel-split'), 'category switch clears the drill-down');
+  await dismiss('settings-dialog');
+}
+
 async function run() {
   await load('home');
   await captions();
   await settings();
   await load('settings&section=logs');
-  await until(() => byId('settings-panel-logs'), 'initial nested route');
+  await until(() => byId('settings-panel-logs'), 'initial log route');
   await dismiss('settings-panel-logs');
-  check(top() === byId('settings-dialog'), 'a direct nested link mounts parent below child');
+  check(top() === byId('settings-dialog'), 'a direct log link returns to the Advanced category');
   await dismiss('settings-dialog');
   check(byId('mini-home-card') && !top(), 'deep link closes to Home');
   await glassAndIsolation();
+  await directLinksAndMaterials();
 }
 
 run().catch(error => checks.push([String(error), false]))

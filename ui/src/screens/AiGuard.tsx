@@ -342,7 +342,7 @@ export function AiGuardSettings() {
               }
               hint={tr('aiGuard.blockTelemetryHint')}
             />
-            <DetailRow title={tr('aiGuard.protectedServices')} testid="ai-guard-services" width={560}>
+            <DetailRow title={tr('aiGuard.protectedServices')} testid="ai-guard-services">
               <div className="grid grid-cols-1 gap-x-5 sm:grid-cols-2">
                 {AI_SERVICES.map(svc => {
                   const on = svc.availableInV1 && !!aiGuardConfig.services?.[svc.id];
@@ -363,7 +363,7 @@ export function AiGuardSettings() {
                 })}
               </div>
             </DetailRow>
-            <DetailRow title={tr('aiGuard.localeTitle')} testid="ai-guard-locale" width={560}>
+            <DetailRow title={tr('aiGuard.localeTitle')} testid="ai-guard-locale">
               {aiGuardLocale && (
                 <div className="row-hint flex flex-col gap-0.5">
                   <span>{formatLocaleCurrentSummary(aiGuardLocale, locale)}</span>

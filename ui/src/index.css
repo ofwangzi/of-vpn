@@ -362,19 +362,13 @@ html[data-style="win11"].theme-dark {
 
 /* ── mica backdrop (Windows 11 real host) ────────────────── */
 html[data-style="win11"][data-backdrop="mica"] body { background: transparent; }
-html[data-style="win11"][data-backdrop="mica"].theme-dark {
+html[data-style="win11"][data-backdrop="mica"]:not([data-reduced-transparency="true"]) {
   --desk: transparent;
-  --bg: color-mix(in srgb, #202020 82%, transparent);
-  --sidebar: color-mix(in srgb, #1C1C1C 72%, transparent);
-  --surface: color-mix(in srgb, #2B2B2B 92%, transparent);
-  --elevated: color-mix(in srgb, #323232 96%, transparent);
+  --sidebar: color-mix(in srgb, var(--bg) 74%, transparent);
 }
-html[data-style="win11"][data-backdrop="mica"].theme-light {
-  --desk: transparent;
-  --bg: color-mix(in srgb, #F3F3F3 84%, transparent);
-  --sidebar: color-mix(in srgb, #EEEEEE 76%, transparent);
-  --surface: color-mix(in srgb, #FFFFFF 94%, transparent);
-  --elevated: color-mix(in srgb, #FFFFFF 97%, transparent);
+/* Mica colors the window behind the content. Cards and fields keep their solid theme colors. */
+html[data-style="win11"][data-backdrop="mica"]:not([data-reduced-transparency="true"]) [data-win-frame] {
+  background-color: color-mix(in srgb, var(--bg) 84%, transparent);
 }
 
 html, body, #root { margin: 0; height: 100%; }
@@ -1200,8 +1194,8 @@ html[data-style="win11"] .dialog-panel { animation-name: dialog-in-win11; }
 
 /* 无障碍降级：降低透明度（系统偏好或应用内设置开关） */
 html[data-reduced-transparency="true"] {
-  --glass-bg: color-mix(in srgb, var(--surface) 96%, transparent);
-  --glass-bg-card: color-mix(in srgb, var(--surface) 97%, transparent);
+  --glass-bg: var(--surface);
+  --glass-bg-card: var(--surface);
   --glass-bg-tray: color-mix(in srgb, var(--surface) 97%, transparent);
   --glass-bg-modal: var(--elevated);
   --glass-bg-lens: var(--nav-pill-bg);
@@ -1217,8 +1211,8 @@ html[data-reduced-transparency="true"] :is(.gs-menu-apple, .gl-popup-panel, .gla
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   html:not([data-reduced-transparency="false"]) {
-    --glass-bg: color-mix(in srgb, var(--surface) 96%, transparent);
-    --glass-bg-card: color-mix(in srgb, var(--surface) 97%, transparent);
+    --glass-bg: var(--surface);
+    --glass-bg-card: var(--surface);
     --glass-bg-tray: color-mix(in srgb, var(--surface) 97%, transparent);
     --glass-bg-modal: var(--elevated);
     --glass-bg-lens: var(--nav-pill-bg);
@@ -1255,21 +1249,51 @@ html[data-reduced-transparency="true"] :is(.gs-menu-apple, .gl-popup-panel, .gla
 .dialog-layer[inert] { pointer-events: none; }
 .dialog-layer[inert] ~ .dialog-layer .dialog-scrim { background: rgb(8 12 20 / 24%); }
 .dialog-panel { container: dialog / inline-size; overflow-wrap: anywhere; }
-/* WebGL canvases include a transparent shadow margin. Keep the lens visible
-   without adding that offscreen buffer to the dialog's scrollable width. */
-.dialog-panel :is([data-liquid-segmented], [data-liquid-switch]) {
-  overflow: clip;
-  overflow-clip-margin: 10px;
+:is(.dialog-panel, .page-detail) {
+  --hover: color-mix(in srgb, var(--text) 6%, var(--surface));
+  --sel: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  --accent-soft: var(--sel);
+  --seg-track-bg: color-mix(in srgb, var(--text) 10%, var(--surface));
+  --seg-thumb-bg: var(--elevated);
+  --seg-thumb-shadow: 0 1px 3px var(--line2);
+  --ok-bg: color-mix(in srgb, var(--ok) 10%, var(--surface));
+  --bad-bg: color-mix(in srgb, var(--bad) 10%, var(--surface));
+  --info-bg: color-mix(in srgb, var(--info) 10%, var(--surface));
+  --warn-bg: color-mix(in srgb, var(--warn) 10%, var(--surface));
+}
+:is(.dialog-panel, .page-detail) :is(.btn, [data-gs="trigger"], .hb-root) {
+  background: var(--surface) !important;
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+  box-shadow: none !important;
+  border: 1px solid var(--line2);
+}
+:is(.dialog-panel, .page-detail) :is(.btn, [data-gs="trigger"], .hb-root):hover:not(:disabled) {
+  background: var(--hover) !important;
+}
+:is(.dialog-panel, .page-detail) :is(.btn, .btn-accent, .btn-danger, [data-gs="trigger"])::after { content: none; }
+:is(.dialog-panel, .page-detail) .btn-accent { background: var(--accent); color: var(--accent-ink); box-shadow: none; }
+:is(.dialog-panel, .page-detail) .btn-accent:hover:not(:disabled) { background: var(--accent-hover); }
+:is(.dialog-panel, .page-detail) .btn-danger { background: var(--bad); color: var(--bg); box-shadow: none; }
+:is(.dialog-panel, .page-detail) .chip { background-image: none; box-shadow: none; }
+:is(.dialog-panel, .page-detail) [data-gs="menu"] {
+  background: var(--elevated); backdrop-filter: none; -webkit-backdrop-filter: none;
+  box-shadow: var(--shadow); border: 1px solid var(--line2);
+}
+:is(.dialog-panel, .page-detail) .app-switch:active .app-switch-thumb {
+  background: var(--thumb-off); backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+:is(.dialog-panel, .page-detail) :is(button, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent) !important; outline-offset: 2px;
 }
 .dialog-header h2 { line-height: 28px; }
 .dialog-footer { flex-wrap: wrap; }
-.dialog-row {
+.navigation-row {
   display: flex; width: 100%; min-height: 44px; align-items: center; gap: 10px;
   border-top: 1px solid var(--line); padding: 10px 0; text-align: left;
   background: transparent; color: var(--text); cursor: pointer;
 }
-.dialog-row:first-child { border-top: 0; }
-.dialog-row:hover :is(.row-label, svg), .dialog-row:focus-visible .row-label { color: var(--accent); }
+.navigation-row:first-child { border-top: 0; }
+.navigation-row:hover :is(.row-label, svg), .navigation-row:focus-visible .row-label { color: var(--accent); }
 
 .dialog-panel[data-layout="split"] { height: 600px; container-type: size; overflow: hidden; }
 .dialog-panel[data-layout="split"] > .dialog-header {
@@ -1285,8 +1309,17 @@ html[data-reduced-transparency="true"] :is(.gs-menu-apple, .gl-popup-panel, .gla
   padding: 16px 12px; overflow-y: auto; overscroll-behavior: contain;
   border-right: 1px solid var(--line); background: var(--sidebar);
 }
+/* Only the frame, header and navigation share the frosted backing. */
+html[data-style="apple"]:not([data-reduced-transparency="true"]) .dialog-panel[data-layout="split"] {
+  background: var(--glass-bg-modal); border-color: var(--glass-border);
+  backdrop-filter: blur(24px) saturate(1.45); -webkit-backdrop-filter: blur(24px) saturate(1.45);
+}
 html[data-style="apple"]:not([data-reduced-transparency="true"]) .settings-nav {
-  background: linear-gradient(155deg, var(--accent-soft), transparent 80%), var(--sidebar);
+  background: color-mix(in srgb, var(--sidebar) 58%, transparent);
+}
+html[data-style="win11"] .settings-nav button[aria-current]::before {
+  content: ""; position: absolute; left: 0; width: 3px; height: 18px;
+  border-radius: 2px; background: var(--accent);
 }
 .settings-nav button {
   display: flex; align-items: center; gap: 10px; cursor: pointer; position: relative;
@@ -1302,11 +1335,28 @@ html[data-style="apple"]:not([data-reduced-transparency="true"]) .settings-nav {
 .settings-nav button:last-child { margin-top: auto; }
 .settings-detail {
   --gutter: 24px; display: flex; flex-direction: column; min-height: 0; min-width: 0;
-  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  background: var(--bg);
 }
-.settings-detail > h3 { padding: 18px var(--gutter) 12px; font-size: 17px; }
+.detail-host > [hidden] { display: none; }
+.settings-page { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; background: var(--bg); }
+.page-detail { max-width: 780px; margin-inline: auto; overflow-wrap: anywhere; }
+.page-detail > .card:has(> .card:only-child) { padding: 0; border: 0; box-shadow: none; }
+.detail-header {
+  display: flex; flex: none; align-items: center; gap: 10px;
+  padding: 12px var(--gutter, 0px); color: var(--text);
+}
+.detail-header [data-back] {
+  display: grid; place-items: center; flex: none; width: 32px; height: 32px; cursor: pointer;
+  border: 1px solid var(--line2); background: var(--surface); border-radius: var(--r-ctrl);
+}
+html[data-style="apple"] .detail-header [data-back] { border-radius: 50%; }
+.detail-header [data-back]:hover { background: var(--hover); }
+.detail-breadcrumb { display: flex; flex-wrap: wrap; min-width: 0; align-items: center; gap: 2px 6px; font-size: 17px; }
+.detail-ancestor { display: inline-flex; min-width: 0; max-width: 100%; gap: 6px; font-weight: 500; color: var(--muted); }
+.detail-breadcrumb [aria-current] { min-width: 0; overflow-wrap: anywhere; }
+.settings-page > h3 { padding: 18px var(--gutter) 12px; font-size: 17px; }
 .settings-scroll {
-  min-height: 0; display: flex; flex-direction: column; gap: 14px;
+  background: var(--bg); min-height: 0; display: flex; flex-direction: column; gap: 14px;
   overflow-y: auto; overscroll-behavior: contain; padding: 2px var(--gutter) 20px;
   container: settings / inline-size;
 }
@@ -1314,7 +1364,9 @@ html[data-style="apple"]:not([data-reduced-transparency="true"]) .settings-nav {
 .settings-scroll .card > :last-child { padding-block: 6px; }
 .settings-scroll .row { padding-block: 10px; }
 .settings-scroll .row-hint { margin-top: 3px; }
-.settings-scroll .dialog-row { min-height: 48px; }
+.settings-scroll .navigation-row { min-height: 48px; background: var(--surface); }
+.settings-scroll .navigation-row:hover { background: var(--hover); }
+.settings-scroll .navigation-row:focus-visible { outline-offset: -2px; }
 .dialog-body .row > :nth-child(2) { max-width: 100%; flex-wrap: wrap; }
 .dialog-body .row select, .dialog-body [data-size]:has(> [data-gs]), .dialog-body [data-gs="trigger"] { max-width: 100%; }
 .dialog-body [data-gs="trigger"] > :first-child { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
@@ -1339,12 +1391,15 @@ html[data-style="apple"]:not([data-reduced-transparency="true"]) .settings-nav {
   .settings-layout { grid-template-columns: 54px minmax(0, 1fr); }
   .settings-nav { padding: 10px 6px; }
   .settings-nav button { justify-content: center; }
+  .settings-nav button[aria-current] { box-shadow: inset 0 0 0 1px var(--accent); }
   .settings-nav button > span { display: none; }
   .settings-nav button > i { position: absolute; top: 4px; right: 4px; }
   .settings-detail { --gutter: 10px; }
-  .settings-detail > h3 { font-size: var(--fs-callout); padding-block: 12px 8px; }
+  .detail-header { gap: 6px; padding-block: 8px; }
+  .detail-breadcrumb { font-size: var(--fs-body); }
+  .settings-page > h3 { font-size: var(--fs-callout); padding-block: 12px 8px; }
   .settings-scroll { gap: 10px; }
-  .settings-scroll .dialog-row { min-height: 42px; padding-block: 8px; }
+  .settings-scroll .navigation-row { min-height: 42px; padding-block: 8px; }
 }
 @container settings (max-width: 500px) {
   .row { flex-wrap: wrap; gap: 8px; }
@@ -1353,21 +1408,34 @@ html[data-style="apple"]:not([data-reduced-transparency="true"]) .settings-nav {
 }
 @container settings (max-width: 340px) {
   .card { --card-pad-x: 10px; }
-  .dialog-row { gap: 6px; }
+  .navigation-row { gap: 6px; }
   .row [role="radiogroup"] > button { padding-inline: 5px; font-size: 12px; }
 }
 /* On short windows reclaim padding before introducing vertical scrolling. */
 @container dialog (max-height: 560px) {
   .dialog-panel[data-layout="split"] > .dialog-header { padding-block: 8px; }
-  .settings-detail > h3 { padding-block: 8px 6px; }
+  .settings-page > h3 { padding-block: 8px 6px; }
   .settings-scroll { gap: 8px; padding-bottom: 8px; }
   .settings-scroll .card > :last-child { padding-block: 2px; }
   .settings-scroll .row { padding-block: 7px; gap: 6px; }
-  .settings-scroll .dialog-row { min-height: 38px; padding-block: 6px; }
+  .settings-scroll .navigation-row { min-height: 38px; padding-block: 6px; }
   .settings-scroll .row > :first-child { flex: 1 1 160px; }
   .settings-scroll .row:has([role="switch"]) > :first-child { flex: 1; }
 }
+@media (prefers-contrast: more) {
+  .dialog-panel, .page-detail {
+    --muted: var(--text); --faint: var(--text);
+    --line: color-mix(in srgb, var(--text) 48%, var(--surface)); --line2: var(--text);
+  }
+  .settings-nav button[aria-current], .dialog-panel :is([role="radio"][aria-checked="true"], [aria-pressed="true"]) {
+    background: var(--accent); color: var(--accent-ink); box-shadow: inset 0 0 0 1px var(--text);
+  }
+  .dialog-panel :focus-visible { outline-width: 3px !important; }
+  .dialog-panel :disabled { opacity: 0.75; }
+}
 @media (forced-colors: active) {
+  .settings-nav { background: Canvas !important; }
+  .dialog-panel :is([aria-checked="true"], [aria-pressed="true"]),
   .settings-nav [aria-current] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 .cage-check { grid-template-columns: minmax(0, 140px) auto minmax(0, 1fr); }

@@ -3,7 +3,7 @@
  * 全局仅维护 1 个离屏 WebGL2 Context，静止时停止 rAF，离屏自动暂停，不支持或高对比度时安全降级回 CSS。
  */
 import { isWindowHidden, onWindowVisibilityChange } from '../../windowVisible';
-import { useEffect, useState } from 'react';
+import { createContext, use, useEffect, useState } from 'react';
 import type { LensState } from './physics';
 
 type GlassThemeName = 'light' | 'dark';
@@ -433,6 +433,9 @@ export function isForcedColorsActive(): boolean {
   return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(forced-colors: active)').matches);
 }
 
+/** 内容层使用标准控件，避免为不可见的玻璃特效创建 WebGL 视图。 */
+export const SolidSurface = createContext(false);
+
 /** 响应式判定当前环境是否允许启用 WebGL2 液态玻璃。 */
 export function useLiquidGlassEnabled(apple: boolean, reducedTransparency: boolean): boolean {
   const [forced, setForced] = useState(isForcedColorsActive);
@@ -444,5 +447,6 @@ export function useLiquidGlassEnabled(apple: boolean, reducedTransparency: boole
     mq.addEventListener?.('change', sync);
     return () => mq.removeEventListener?.('change', sync);
   }, []);
-  return apple && !reducedTransparency && !forced;
+  const solid = use(SolidSurface);
+  return apple && !solid && !reducedTransparency && !forced;
 }

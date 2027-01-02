@@ -16,6 +16,12 @@ test('settings categories and legacy shortcuts resolve to a single modal route',
   }
   assert.deepEqual(settingsForPage('cages'), { section: 'cages' });
   assert.deepEqual(settingsForPage('logs'), { section: 'advanced', panel: 'logs' });
+  for (const [target, section] of Object.entries({
+    hotkeys: 'general', schedule: 'appearance', dns: 'network', ports: 'network', bandwidth: 'network',
+    split: 'network', isp: 'network', scope: 'cages', profiles: 'data', backup: 'data', faq: 'about', privacy: 'about',
+  })) {
+    assert.deepEqual(settingsForPage('settings', target), { section, panel: target });
+  }
   assert.deepEqual(settingsRoute('reset'), { section: 'advanced', panel: 'reset' });
   assert.deepEqual(settingsRoute('diagnostics'), { section: 'advanced' });
   assert.deepEqual(settingsRoute('aiGuard'), { section: 'network', panel: 'aiGuard' });
@@ -46,6 +52,6 @@ test('settings layers, navigation and caption spacing in the rendered app', { ti
   const checks = await runMockBrowser(t, 'settingsModal.browser.ts');
   const failed = checks.filter(([, ok]) => !ok).map(([label]) => label);
   assert.deepEqual(failed, []);
-  assert.ok(checks.length >= 390, 'incomplete modal and layout checks');
+  assert.ok(checks.length >= 700, 'incomplete modal and layout checks');
   t.diagnostic(checks.length + ' browser assertions');
 });

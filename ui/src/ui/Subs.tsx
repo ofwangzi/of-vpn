@@ -1,3 +1,4 @@
+import { DetailPage } from './DetailPage';
 import { useId, useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
 import { StyleSwitch } from './fluent';
 import HoldButton from '../components/rb/HoldButton/HoldButton';
@@ -198,7 +199,7 @@ export function SourceCard({ s }: { s: Source }) {
   return (
     <div className="card" data-testid="source-card" data-source-id={s.id}>
       <div className="flex items-center gap-3 px-4">
-        <button type="button" aria-haspopup="dialog" data-testid="source-toggle" data-source-id={s.id}
+        <button type="button" data-testid="source-toggle" data-source-id={s.id}
           onClick={() => setDetailsOpen(true)}
           className="flex min-h-[64px] min-w-0 flex-1 cursor-pointer items-center gap-[12px] rounded-[var(--r-ctrl)] py-[12px] text-left focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--accent)]">
           <svg aria-hidden="true" className="shrink-0 text-[var(--muted)]" width="16" height="16" viewBox="0 0 16 16" fill="none">
@@ -222,8 +223,8 @@ export function SourceCard({ s }: { s: Source }) {
         </div>
       </div>
       {detailsOpen && (
-        <Dialog title={tr('subs.detailsTitle', { name: s.name })} width={560} testid="source-details"
-          onClose={() => setDetailsOpen(false)}>
+        <DetailPage title={tr('subs.detailsTitle', { name: s.name })} testid="source-details"
+          onBack={() => setDetailsOpen(false)}>
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[length:var(--fs-caption)] text-[var(--muted)]">
@@ -277,7 +278,7 @@ export function SourceCard({ s }: { s: Source }) {
               )}
             </div>
           </div>
-        </Dialog>
+        </DetailPage>
       )}
     </div>
   );
@@ -286,8 +287,8 @@ export function SourceCard({ s }: { s: Source }) {
 const EMPTY_PV: Preview = { format: '无法识别', ok: 0, protos: [], skipped: [], insecure: 0, ignored: [], error: null, suggestedName: null };
 
 export function AddSubDialog() {
-  const { addOpen } = useApp();
-  if (addOpen === null) return null;
+  const { addOpen, settings } = useApp();
+  if (settings || addOpen === null) return null;
   return <AddSubDialogInner key={addOpen} initial={addOpen} />;
 }
 

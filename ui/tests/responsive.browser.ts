@@ -184,8 +184,8 @@ async function run() {
   app().openSettings('advanced');
   await until(() => byId('settings-open-logs'), 'advanced settings');
   byId('settings-open-logs').click();
-  await until(() => byId('logs-body'), 'runtime logs dialog');
-  const advScroll = byId('settings-panel-logs').querySelector('.dialog-body')!;
+  await until(() => byId('logs-body'), 'runtime logs page');
+  const advScroll = byId('settings-panel-logs').querySelector('.settings-scroll')!;
   check(advScroll.scrollWidth <= advScroll.clientWidth, 'advanced settings and logs fit at 360px without horizontal scrolling');
   const logsBody = byId('logs-body');
   check(logsBody?.getAttribute('role') === 'region' && logsBody?.getAttribute('aria-live') === 'polite', 'logs region exposes polite live updates');
@@ -238,14 +238,14 @@ async function run() {
   // Manual node add / edit (masked secret + reveal toggle) / duplicate in Mini (360px) and Wide (1040px)
   await resize(360, 'mini');
   byId('nodes-add-manual').click();
-  await until(() => byId('manual-node-dialog'), 'manual node add dialog');
+  await until(() => byId('manual-node-page'), 'manual node add page');
   const linkBox = byId('manual-link-input') as HTMLTextAreaElement;
   const nativeTaSet = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
   nativeTaSet.call(linkBox, 'anytls://demo-pass@198.51.100.50:443?sni=edge.example#Manual%20Demo');
   linkBox.dispatchEvent(new Event('input', { bubbles: true }));
   await pause();
   byId('manual-node-save').click();
-  await until(() => !byId('manual-node-dialog'), 'manual node saved');
+  await until(() => !byId('manual-node-page'), 'manual node saved');
   await until(() => byId('node-edit-manual'), 'manual node edit button rendered');
   const nodesScroll360 = el('main [data-scrolled]')!;
   check(nodesScroll360.scrollWidth <= nodesScroll360.clientWidth, 'Nodes with manual node fits 360px without horizontal overflow');
@@ -258,7 +258,7 @@ async function run() {
   await pause();
   check((byId('manual-field-password') as HTMLInputElement).type === 'text', 'reveal toggle unmasks saved manual node password');
   key(doc.activeElement as HTMLElement, 'Escape');
-  await until(() => !byId('manual-node-dialog'), 'manual edit dialog closes on Escape');
+  await until(() => !byId('manual-node-page'), 'manual edit page closes on Escape');
 
   await resize(1040, 'wide');
   await until(() => byId('node-inspector'), 'wide node inspector');
