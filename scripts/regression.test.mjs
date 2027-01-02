@@ -7,12 +7,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { parsePins, validateConfigs } from './check-configs.mjs';
+import { configTarget, parsePins, pinnedCore, validateConfigs } from './check-configs.mjs';
 import { extractChangelogNotes, parseArgs, validateManifest, validUrl } from './sign-update.mjs';
 
 const scripts = dirname(fileURLToPath(import.meta.url));
 const posix = process.platform === 'win32' ? test.skip : test;
 const read = path => readFileSync(path, 'utf8');
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'script test '));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -77,7 +78,6 @@ test('signing retains the x64 v1 manifest and independently binds every ARM64 fi
   const sign = ['sign', '--version', '1.2.3', '--installer', x64File, '--url', url];
   const arm = ['--arm64-installer', armFile, '--arm64-url', armUrl];
   const check = ['verify', '--manifest', out, '--pubkey', pub];
-  const hash = data => createHash('sha256').update(data).digest('hex');
   cli(sign);
   cli(check);
   const legacy = JSON.parse(read(out));
@@ -127,7 +127,6 @@ posix('Windows fetch selects the requested pins and never replaces a verified co
     '#!/bin/bash', 'set -eu', 'while [[ $1 != -o ]]; do shift; done',
     'cp -- "${4##*/}" "$2"', 'touch downloaded',
   ].join('\n'));
-  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
   const archive = (name, copies = 1) => {
     run(root, 'python3', ['-c', [
       'import sys, zipfile', 'name = sys.argv[1]',
@@ -225,10 +224,51 @@ posix('version rejects invalid arguments, detects root lock drift and rolls back
   invoke(['check']);
 });
 
+const amd64Pins = [
+  `sing-box.exe - ${hash('x64')}`,
+  `sing-box-windows-amd64-exe - ${hash('x64')}`,
+  `sing-box-linux-bin - ${hash('linux')}`,
+  `sing-box-linux-amd64-exe - ${hash('linux')}`,
+].join('\r\n');
+const arm64Pin = `sing-box-windows-arm64-exe - ${hash('arm64')}`;
+
 test('config checker ignores whitespace and rejects missing, malformed or duplicate pins', () => {
   assert.throws(() => parsePins('  # note\r\n \t\r\n  # note\r\n'), /lacks a valid/);
   assert.throws(() => parsePins('sing-box.exe - demo\r\nsing-box.exe - demo'), /duplicate/);
   assert.throws(() => parsePins('sing-box.exe - demo extra'), /Unexpected fields/);
+  const pins = arm => parsePins(`${amd64Pins}\r\n${arm}`);
+  const archive = `sing-box-windows-arm64 https://example.invalid/arm64 ${hash('archive')}`;
+  assert.throws(() => pins(archive), /lacks a valid sha256 for sing-box-windows-arm64-exe/);
+  assert.throws(() => pins('sing-box-windows-arm64-exe - demo'), /lacks a valid/);
+  assert.throws(() => pins(`${arm64Pin}\n${arm64Pin}`), /duplicate/);
+  assert.throws(() => parsePins(`${amd64Pins.replace(hash('x64'), hash('arm64'))}\n${arm64Pin}`), /hash mismatch/);
+});
+
+test('config checker verifies the selected Windows executable and keeps the x64 and Linux defaults', t => {
+  const root = fixture(t);
+  const pins = parsePins(`  ${arm64Pin}  # extracted\r\n${amd64Pins}\r\n`);
+  const windows = configTarget([], 'win32');
+  const arm64 = configTarget(['windows-arm64'], 'win32');
+  assert.throws(() => pinnedCore(root, arm64, pins), /missing/);
+  const exe = put(root, 'bin/sing-box.exe', 'x64');
+  assert.equal(pinnedCore(root, windows, pins), exe);
+  assert.equal(pinnedCore(root, configTarget(['windows']), pins), exe);
+  assert.throws(() => pinnedCore(root, arm64, pins), /sing-box-windows-arm64-exe/);
+  writeFileSync(exe, 'arm64');
+  assert.equal(pinnedCore(root, arm64, pins), exe);
+  assert.throws(() => pinnedCore(root, windows, pins), /sing-box-windows-amd64-exe/);
+
+  const linux = put(root, 'bin/sing-box', 'linux');
+  assert.equal(pinnedCore(root, configTarget([], 'linux'), pins), linux);
+  assert.equal(pinnedCore(root, configTarget(['linux']), pins), linux);
+});
+
+test('config checker rejects invalid or extra targets before reading pins', t => {
+  const root = fixture(t);
+  const checker = put(root, 'scripts/check-configs.mjs', read(join(scripts, 'check-configs.mjs')));
+  for (const args of [['all'], [''], ['unknown'], ['windows', 'windows-arm64']]) {
+    assert.match(run(root, process.execPath, [checker, ...args], 2).stderr, /usage: .*windows-arm64/);
+  }
 });
 
 const sample = JSON.stringify({

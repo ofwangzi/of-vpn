@@ -11,7 +11,7 @@
 [![在线体验](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/demo/)
 [![官网](https://img.shields.io/badge/%E5%AE%98%E7%BD%91-ofwangzi.github.io%2Fof--vpn-1150F0.svg)](https://ofwangzi.github.io/of-vpn/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#安装使用)
+[![平台：Windows 10/11 x64 和 ARM64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64%20%2F%20ARM64-0078D6.svg)](#安装使用)
 
 **[点击直接在浏览器体验交互式 UI 演示](https://ofwangzi.github.io/of-vpn/demo/)** *（内置示例数据，无需安装 — 支持实时切换 Apple Liquid Glass / Windows 11 Fluent 2 双外观、浅/深色主题、中/英双语及主窗/托盘/引导页视图）*
 
@@ -80,18 +80,22 @@
 
 ## 安装使用
 
-1. 前往 [GitHub Releases](https://github.com/ofwangzi/of-vpn/releases/latest) 下载最新的 Windows x64 安装包（`ofVPN_<version>_x64-setup.exe`）。
+1. 在 Windows 的「设置 → 系统 → 关于 → 系统类型」中查看处理器架构，然后前往 [GitHub Releases](https://github.com/ofwangzi/of-vpn/releases/latest) 下载对应的安装包。
+   - **基于 x64 的处理器（Intel 或 AMD）** — `ofVPN_<version>_x64-setup.exe`
+   - **ARM64（Windows on ARM）** — `ofVPN_<version>_arm64-setup.exe`
 2. 运行 NSIS 安装程序（将安装至 `Program Files\ofVPN` 并自动注册 `ofvpn-service` 服务）。
 3. 启动 **ofVPN**，导入你的订阅链接或节点分享链接，点击连接即可使用。
 
-> **提示：** 应用内自动更新受 Ed25519 签名保护且每个 Release 均附带 GitHub 构建出处证明（Build Provenance Attestation），但安装包本身目前尚未购买商业 Authenticode 代码签名证书，首次安装时 Windows SmartScreen 可能会弹出提示。安装前可对照 `SHA256SUMS.txt` 或运行 `gh attestation verify ofVPN_<version>_x64-setup.exe -R ofwangzi/of-vpn` 核验安装包真实性。
+> **Windows on ARM** 请下载 **ARM64 安装包**。x64 安装包会拒绝在 ARM64 设备上安装。如果你正在通过模拟运行 x64 版客户端，请手动安装 ARM64 版。应用内更新只会下载与当前客户端架构相同的版本。
+
+> **提示：** 应用内自动更新受 Ed25519 签名保护且每个 Release 均附带 GitHub 构建出处证明（Build Provenance Attestation），但安装包本身目前尚未购买商业 Authenticode 代码签名证书，首次安装时 Windows SmartScreen 可能会弹出提示。两种安装包均可对照 `SHA256SUMS.txt` 核验，也可将 `<installer.exe>` 替换为下载的文件名后运行 `gh attestation verify <installer.exe> -R ofwangzi/of-vpn`。
 
 ### 系统要求与兼容性说明
 
-- **系统 / 架构：** 目前仅支持 **Windows 10/11 x64**（安装包会拒绝 32 位系统；Windows on ARM 进展见 issue #25）。安装包未对旧版 Windows 10 做硬拦截，但 **Windows 10 21H2** 之前的版本尚未做完整 AppContainer/WFP 真机实测，建议使用 21H2 或更新版本。
+- **系统 / 架构：** 支持 **Windows 10/11 x64 和 ARM64**。两种安装包均拒绝 32 位 Windows。安装包未对旧版 Windows 10 做硬拦截，但 **Windows 10 21H2** 之前的版本尚未做完整 AppContainer/WFP 真机实测，建议使用 21H2 或更新版本。
 - **Windows 10 降级行为：** 原生 Mica 材质与 DWM 圆角仅在 Windows 11（build ≥ 22000）启用；在 Windows 10（build < 22000）下，Fluent 2 风格会自动回退为纯色不透明背景（`backdrop: "solid"`），避免窗口透出桌面，默认的 Apple Liquid Glass 外观正常渲染。
 - **管理员权限与 `perMachine` 限制：** NSIS 安装包固定为每台机器安装（`perMachine` / `RequestExecutionLevel admin`），仅允许安装到 `Program Files\ofVPN`，显式拒绝 `/D=` 自定义目录（返回退出码 2），以确保 `LocalSystem` 系统服务运行在仅管理员可写的目录中。无管理员权限的机器（部分公司/学校电脑）无法安装或升级；安装完成后日常启动与使用均以普通用户权限运行，不弹 UAC。
-- **WebView2 与离线安装：** 安装包采用 `downloadBootstrapper` 模式。若系统已存在 WebView2 运行时（Windows 11 默认内置，多数 Windows 10 已随 Edge 安装）或执行应用内更新（`/UPDATE`），会跳过下载并可离线完成；若全新机器缺少 WebView2，安装程序会联网从微软下载 `MicrosoftEdgeWebview2Setup.exe`，在离线或受限网络下可能卡住。完全离线环境请先手动预装微软官方 WebView2 Evergreen Standalone Installer (x64) 再运行 ofVPN 安装包。
+- **WebView2 与离线安装：** 安装包采用 `downloadBootstrapper` 模式。若系统已存在 WebView2 运行时（Windows 11 默认内置，多数 Windows 10 已随 Edge 安装）或执行应用内更新（`/UPDATE`），会跳过下载并可离线完成；若全新机器缺少 WebView2，安装程序会联网从微软下载 `MicrosoftEdgeWebview2Setup.exe`，在离线或受限网络下可能卡住。完全离线环境请先手动预装与系统架构匹配的微软官方 WebView2 Evergreen Standalone Installer（x64 或 ARM64），再运行 ofVPN 安装包。
 - **窗口尺寸：** 默认窗口 `1100×720`，最小窗口已适配为响应式 `360×560`，小屏笔记本与 150% 显示缩放下可完整显示不溢出。桌面界面按窗口宽度采用三档响应式布局：mini（小于 680 px，不显示侧栏）、standard（680–1039 px，紧凑侧栏）和 wide（1040 px 及以上，完整侧栏与主从视图）。
 
 ## 目录结构
@@ -111,7 +115,7 @@ scripts/           锁定资产拉取与哈希校验、配置合规测试、版�
 
 ### 环境要求
 
-- **Windows 10/11 x64**（完整构建桌面端与系统服务；`ofvpn-core` 与 `ofvpn-client` 亦支持在 Linux 下编译与测试）
+- **Windows 10/11 x64 或 ARM64**（完整构建桌面端与系统服务；`ofvpn-core` 与 `ofvpn-client` 亦支持在 Linux 下编译与测试）
 - **Rust**（Stable 工具链，含 `clippy`）
 - **Node.js 22+** 与 npm
 - **WebView2 Runtime**（Windows 11 默认内置）
@@ -126,10 +130,8 @@ bash scripts/version.sh check
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 拉取锁定版本的 sing-box 与规则集（SHA-256 校验）并验证全部示例配置
-bash scripts/fetch-assets.sh windows
-bash scripts/fetch-assets.sh rules
-node scripts/check-configs.mjs
+# 运行脚本回归测试
+node --test scripts/regression.test.mjs
 
 # 前端代码检查、单元测试、类型检查与生产构建
 cd ui
@@ -137,7 +139,19 @@ npm ci
 npm run lint
 npm test
 npm run build
+cd ..
 ```
+
+### 校验生成的配置
+
+先运行 `bash scripts/fetch-assets.sh rules` 下载规则集，再按处理器架构依次执行同一行的两条命令。
+
+| 平台 | 下载锁定版本的内核 | 校验生成的配置 |
+| --- | --- | --- |
+| Windows x64 | `bash scripts/fetch-assets.sh windows` | `node scripts/check-configs.mjs windows` |
+| Windows ARM64 | `bash scripts/fetch-assets.sh windows-arm64` | `node scripts/check-configs.mjs windows-arm64` |
+
+两种内核都会写入 `bin/sing-box.exe`。在 Windows 上，两个脚本省略目标参数时均默认选择 x64。`fetch-assets.sh all` 也会下载 x64 版 Windows 内核。
 
 ### 浏览器原型预览与 GitHub Pages 在线演示（Mock 后端）
 
@@ -152,16 +166,22 @@ VITE_BACKEND=mock npm run dev
 
 ### 打包 Windows 安装包
 
+在仓库根目录下，将 `$target` 设为与上面下载的内核匹配的编译目标。x64 使用 `x86_64-pc-windows-msvc`，ARM64 使用 `aarch64-pc-windows-msvc`。
+
 ```powershell
-# 1. 拉取锁定版 sing-box.exe 与规则集并放入 src-tauri/bundle-resources/
-# 2. 仅为 x64 服务静态链接 CRT，检查即将打包的服务程序。
-cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+$target = 'x86_64-pc-windows-msvc'
+# 1. 将已校验的内核与规则集放入打包目录
+New-Item -ItemType Directory -Force src-tauri/bundle-resources/rules | Out-Null
+Copy-Item bin/sing-box.exe src-tauri/bundle-resources/ -ErrorAction Stop
+Copy-Item assets/rules/*.srs src-tauri/bundle-resources/rules/ -ErrorAction Stop
+# 2. 为服务静态链接 CRT，检查即将打包的服务程序
+cargo build --release --locked -p ofvpn-service --target $target --config "target.$target.rustflags=['-C','target-feature=+crt-static']"
 if ($LASTEXITCODE) { throw '服务编译失败' }
-Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe src-tauri/bundle-resources/ -ErrorAction Stop
+Copy-Item "target/$target/release/ofvpn-service.exe" src-tauri/bundle-resources/ -ErrorAction Stop
 ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
-# 3. 构建前端并生成 NSIS 安装包
-cd ui; npm run build
-cd ..\src-tauri; npx tauri build --bundles nsis
+# 3. 构建前端并为同一目标生成 NSIS 安装包
+cd src-tauri
+..\ui\node_modules\.bin\tauri.cmd build --target $target --bundles nsis
 ```
 
 ## 安全说明
