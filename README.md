@@ -116,6 +116,15 @@ scripts/           Pinned asset fetcher (SHA-256 verified), config validator, ve
 - **Node.js 22+** and npm
 - **WebView2 Runtime** (pre-installed on Windows 11)
 
+### Linux desktop preview
+
+Phase 1 adds Debian and AppImage packaging and desktop integration. The Windows VPN service and firewall features are still Windows-only.
+
+- Install `xdg-utils` and either `wl-clipboard` for Wayland or `xclip`/`xsel` for X11.
+- Use libsecret 0.19 or newer (`libsecret-1-0` on Debian) and unlock a Secret Service provider such as GNOME Keyring in the same desktop session. The app needs the keyring for credentials and cached subscriptions, including in debug builds.
+- If the keyring is unavailable, unlock or start it and retry. Restart ofVPN to reload cached data. Re-import data from earlier development builds. Existing `dev-secrets.json` and `dev-cache.json` files remain untouched. Remove those plaintext files after checking the import.
+- The updater opens a verified Debian package or the folder containing the verified AppImage. Finish installation manually. Quit ofVPN before replacing an AppImage.
+
 ### Verify & Test
 
 ```bash
