@@ -198,10 +198,18 @@ impl SysProxy {
     /// Ownership of the current proxy is checked separately on every probe and write.
     pub(crate) fn supervised_proxy(&self) -> Result<Option<(u16, Option<Mode>)>, String> {
         let _guard = PROXY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(backup) = self.backup()? else { return Ok(None) };
+        let backup = self.backup()?;
         // A temporarily unreadable WinINet state must defer adoption too.
-        // Disabled settings still retain the recorded listener for drift checks.
         let current = self.backend.read()?;
+        let Some(backup) = backup else {
+            // A live ofVPN fingerprint without its backup could be a supervised
+            // listener. Defer adoption until the patrol can verify ownership.
+            if current.is_ours() {
+                return Err("system proxy backup unavailable".into());
+            }
+            return Ok(None);
+        };
+        // Disabled settings still retain the recorded listener for drift checks.
         let port = match (backup.applied_port, backup.pending_port) {
             (Some(port), None) => Some(port),
             // Legacy or interrupted write: only the live fingerprint can resolve it.

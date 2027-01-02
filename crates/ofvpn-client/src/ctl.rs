@@ -5426,7 +5426,7 @@ impl Ctl {
         let result = match port {
             Some(port) => self.sysproxy.restore_listener(port),
             None => match self.sysproxy.restore() {
-                // A missing backup cannot resolve a previously unreadable one.
+                // A missing backup cannot confirm restoration during recovery.
                 Ok(false) if recovery == ProxyRecovery::Adopting || stop.restore_pending() => {
                     Err("system proxy backup unavailable".into())
                 }
@@ -7329,9 +7329,8 @@ impl Ctl {
                 traffic.mode =
                     mode.unwrap_or(if st.protected || traffic.mode == Mode::Both { Mode::Both } else { Mode::Proxy });
             }
-            // During a retry the backup was previously unreadable. Its absence
-            // cannot resolve ownership. The live patrol still checks for a
-            // takeover and charges this attempt to the same failure budget.
+            // Once adoption is unresolved, a missing backup cannot prove TUN-only.
+            // The live patrol still checks for a takeover and counts each retry.
             Ok(None) if state == "down" => return,
             // WFP is armed but no proxy was installed. A saved switch away
             // from TUN must not point WinINet at a merely requested listener.

@@ -838,8 +838,15 @@ fn original_proxy() -> ProxyState {
     }
 }
 
-fn unverified_adoption(label: &str, running: bool) -> (Ctl, Arc<RunningSvc>, Arc<MemoryBackend>, u16) {
+fn supervised_session(label: &str, running: bool) -> (Ctl, Arc<RunningSvc>, Arc<MemoryBackend>) {
     let (ctl, _, svc, proxy) = setup(label);
+    ctl.lock().settings.last_listen = Some(format!("127.0.0.1:{}", free_port()));
+    *svc.status.lock().unwrap() = CoreStatus { wanted: true, protected: true, running, ..Default::default() };
+    (ctl, svc, proxy)
+}
+
+fn hide_supervised_backup(label: &str, running: bool) -> (Ctl, Arc<RunningSvc>, Arc<MemoryBackend>, u16) {
+    let (ctl, svc, proxy) = supervised_session(label, running);
     proxy.write(&original_proxy()).unwrap();
     let port = free_port();
     ctl.sysproxy.apply_if_free_with_mode(port, Some(Mode::Both), None).unwrap();
@@ -847,12 +854,16 @@ fn unverified_adoption(label: &str, running: bool) -> (Ctl, Arc<RunningSvc>, Arc
         let mut g = ctl.lock();
         g.settings.traffic.mode = Mode::Tun;
         g.settings.traffic.proxy_port = port - 1;
-        g.settings.last_listen = Some(format!("127.0.0.1:{}", free_port()));
     }
-    *svc.status.lock().unwrap() = CoreStatus { wanted: true, protected: true, running, ..Default::default() };
-    // Leave the real snapshot intact, but make its path unreadable as a file.
     let path = ctl.paths.config_dir.join("sysproxy-backup.json");
     std::fs::rename(&path, path.with_extension("saved")).unwrap();
+    (ctl, svc, proxy, port)
+}
+
+fn unverified_adoption(label: &str, running: bool) -> (Ctl, Arc<RunningSvc>, Arc<MemoryBackend>, u16) {
+    let (ctl, svc, proxy, port) = hide_supervised_backup(label, running);
+    // Leave the real snapshot intact, but make its path unreadable as a file.
+    let path = ctl.paths.config_dir.join("sysproxy-backup.json");
     std::fs::create_dir(path).unwrap();
     assert!(ctl.sysproxy.supervised_proxy().is_err());
     ctl.adopt_running_core();
@@ -861,8 +872,108 @@ fn unverified_adoption(label: &str, running: bool) -> (Ctl, Arc<RunningSvc>, Arc
 
 fn make_backup_readable(ctl: &Ctl) {
     let path = ctl.paths.config_dir.join("sysproxy-backup.json");
-    std::fs::remove_dir(&path).unwrap();
+    if path.is_dir() {
+        std::fs::remove_dir(&path).unwrap();
+    }
     std::fs::rename(path.with_extension("saved"), path).unwrap();
+}
+
+fn check_initially_absent_backup(running: bool) {
+    let (ctl, svc, proxy, port) = hide_supervised_backup(&format!("initially-absent-{running}"), running);
+    assert!(!ctl.sysproxy.pending());
+    ctl.adopt_running_core();
+    assert_eq!(ctl.state().conn, "down");
+    let initial_mode = ctl.lock().applied.as_ref().map(|t| t.mode);
+    assert_eq!(ctl.owned_proxy_port(), None);
+    assert!(ctl.state().conflict.is_none());
+    assert!(svc.status.lock().unwrap().protected);
+    assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+
+    // The backup returns before the first patrol, with a different mode and port than requested.
+    make_backup_readable(&ctl);
+    ctl.check_live_netguard();
+    assert_eq!(ctl.state().conn, if running { "on" } else { "down" });
+    assert_eq!(initial_mode, None);
+    assert_eq!(ctl.lock().applied.as_ref().unwrap().mode, Mode::Both);
+    assert_eq!(ctl.lock().settings.traffic.mode, Mode::Tun);
+    assert_eq!(ctl.owned_proxy_port(), Some(port));
+    assert_eq!(ctl.lock().network_check_failures, 0);
+    assert!(ctl.state().conflict.is_none());
+    assert!(svc.status.lock().unwrap().protected);
+    assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+    ctl.disconnect();
+    assert_eq!(proxy.read().unwrap(), original_proxy());
+}
+
+#[test]
+fn initially_absent_backup_recovers_running_controller() {
+    check_initially_absent_backup(true);
+}
+
+#[test]
+fn initially_absent_backup_recovers_protected_pause() {
+    check_initially_absent_backup(false);
+}
+
+#[test]
+fn initially_absent_backup_stops_on_fifth_live_patrol() {
+    let (ctl, svc, proxy, port) = hide_supervised_backup("initially-absent-limit", true);
+    ctl.adopt_running_core();
+    for failures in 1..5 {
+        ctl.refresh_netguard();
+        assert!(ctl.check_live_netguard());
+        assert_eq!(ctl.lock().network_check_failures, failures);
+        assert!(ctl.lock().applied.is_none());
+        assert!(svc.status.lock().unwrap().protected);
+        assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+    }
+    assert!(ctl.check_live_netguard());
+    assert_eq!(ctl.state().conn, "off");
+    assert!(!svc.status.lock().unwrap().wanted);
+    assert!(ctl.state().conflict.is_none());
+    assert!(ctl.lock().cleanup_pending());
+    assert_eq!(proxy.read().unwrap(), ProxyState::ours(port));
+    make_backup_readable(&ctl);
+    ctl.probe_service();
+    assert_eq!(proxy.read().unwrap(), original_proxy());
+    assert!(!ctl.lock().cleanup_pending());
+}
+
+#[test]
+fn adoption_without_backup_accepts_tun_only_and_rejects_takeovers() {
+    let (ctl, svc, proxy) = supervised_session("no-backup-tun", true);
+    ctl.lock().settings.traffic.mode = Mode::Both;
+    proxy.write(&original_proxy()).unwrap();
+    ctl.adopt_running_core();
+    assert_eq!(ctl.state().conn, "on");
+    assert_eq!(ctl.lock().applied.as_ref().unwrap().mode, Mode::Tun);
+    assert_eq!(ctl.owned_proxy_port(), None);
+    assert!(svc.status.lock().unwrap().protected);
+    assert_eq!(proxy.read().unwrap(), original_proxy());
+    assert!(!ctl.sysproxy.pending());
+    ctl.disconnect();
+
+    let (ctl, svc, proxy) = supervised_session("no-backup-pac", true);
+    let mut pac = ProxyState::ours(free_port());
+    pac.flags |= AUTO_PROXY_URL;
+    pac.autoconfig_url = Some("http://example.invalid/test.pac".into());
+    proxy.write(&pac).unwrap();
+    ctl.adopt_running_core();
+    assert_eq!(ctl.state().conn, "off");
+    assert_eq!(ctl.state().conflict.unwrap().detail, "PAC");
+    assert!(!svc.status.lock().unwrap().wanted);
+    assert_eq!(proxy.read().unwrap(), pac);
+
+    // A changed bypass list is conclusive even at the same port during recovery.
+    let (ctl, svc, proxy, port) = hide_supervised_backup("no-backup-takeover", false);
+    ctl.adopt_running_core();
+    let replacement = ProxyState { bypass: None, ..ProxyState::ours(port) };
+    proxy.write(&replacement).unwrap();
+    assert!(ctl.check_live_netguard());
+    assert_eq!(ctl.state().conn, "off");
+    assert_eq!(ctl.state().conflict.unwrap().kind, ConflictKind::SystemProxyTakeover);
+    assert!(!svc.status.lock().unwrap().wanted);
+    assert_eq!(proxy.read().unwrap(), replacement);
 }
 
 #[test]
