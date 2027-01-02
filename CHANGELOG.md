@@ -4,6 +4,13 @@ All notable changes to ofVPN. The version in `Cargo.toml` (`[workspace.package]`
 source of truth; `scripts/version.sh` keeps `src-tauri/tauri.conf.json`, `ui/package.json` and
 `ui/package-lock.json` in sync and `scripts/version.sh check` fails the build when they drift.
 
+## [0.7.0] - Unreleased
+
+### Fixed
+
+- 更新中英文安装指南，列出 Windows x64 和 ARM64 安装包，并说明如何从模拟运行的 x64 版手动切换到 ARM64 版。
+- 修复 `scripts/check-configs.mjs` 误用 x64 哈希校验 Windows ARM64 内核的问题。使用 `windows-arm64` 即可校验 ARM64 内核及生成的配置。
+
 ## [0.6.0] - 2027-01-02
 
 ### Added

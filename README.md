@@ -11,7 +11,7 @@ English | [简体中文](README.zh-CN.md)
 [![Live UI Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0F766E.svg)](https://ofwangzi.github.io/of-vpn/demo/)
 [![Website](https://img.shields.io/badge/Website-ofwangzi.github.io%2Fof--vpn-1150F0.svg)](https://ofwangzi.github.io/of-vpn/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
+[![Platform: Windows 10/11 x64 and ARM64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64%20%2F%20ARM64-0078D6.svg)](#installation)
 
 **[Try the interactive UI demo in your browser](https://ofwangzi.github.io/of-vpn/demo/)** *(mock data, no installation required — switch Apple Liquid Glass / Windows 11 Fluent 2, Light / Dark themes, English / Chinese, and Main / Tray / Onboarding views live)*
 
@@ -80,18 +80,22 @@ English | [简体中文](README.zh-CN.md)
 
 ## Installation
 
-1. Download the latest Windows x64 installer (`ofVPN_<version>_x64-setup.exe`) from [GitHub Releases](https://github.com/ofwangzi/of-vpn/releases/latest).
+1. Check **Settings → System → About → System type** and download the matching installer from [GitHub Releases](https://github.com/ofwangzi/of-vpn/releases/latest).
+   - **x64-based processor (Intel or AMD)** — `ofVPN_<version>_x64-setup.exe`
+   - **ARM64 (Windows on ARM)** — `ofVPN_<version>_arm64-setup.exe`
 2. Run the NSIS installer (installs per-machine into `Program Files\ofVPN` and registers `ofvpn-service`).
 3. Launch **ofVPN**, import your subscription URL or share links, and connect.
 
-> **Note:** Releases are signed for in-app auto-updates via Ed25519 and include GitHub Build Provenance Attestations, while the Windows `.exe` installer does not yet carry a commercial Authenticode certificate — Windows SmartScreen may show a warning on first install. You can verify any release installer with `SHA256SUMS.txt` or `gh attestation verify ofVPN_<version>_x64-setup.exe -R ofwangzi/of-vpn`.
+> **Windows on ARM** — Download the **ARM64 installer**. The x64 installer refuses to install on ARM64 devices. If you already run the x64 client under emulation, install the ARM64 build manually. In-app updates follow the architecture of the installed client.
+
+> **Note:** Releases are signed for in-app auto-updates via Ed25519 and include GitHub Build Provenance Attestations, while the Windows `.exe` installer does not yet carry a commercial Authenticode certificate — Windows SmartScreen may show a warning on first install. You can verify either installer with `SHA256SUMS.txt` or run `gh attestation verify <installer.exe> -R ofwangzi/of-vpn` with the downloaded filename.
 
 ### System Requirements & Compatibility Notes
 
-- **OS / arch:** Windows 10/11, **x64 only** (32-bit is rejected by the installer; Windows on ARM is tracked in issue #25). The installer does not hard-block older Windows 10 builds, but builds earlier than **Windows 10 21H2** have not been formally tested for AppContainer/WFP edge cases and 21H2 or newer is recommended.
+- **OS / arch:** Windows 10/11 **x64 or ARM64**. Both installers reject 32-bit Windows. The installer does not hard-block older Windows 10 builds, but builds earlier than **Windows 10 21H2** have not been formally tested for AppContainer/WFP edge cases and 21H2 or newer is recommended.
 - **Windows 10 visual degradation:** native Mica backdrop and DWM rounded corners are applied only on Windows 11 (build ≥ 22000). On Windows 10 (build < 22000), the Windows 11 Fluent 2 style automatically falls back to a solid opaque window backdrop (`backdrop: "solid"`) so the UI never turns translucent over the desktop, while the default Apple Liquid Glass appearance renders normally.
 - **Administrator rights & `perMachine` constraints:** the NSIS installer runs per-machine (`RequestExecutionLevel admin`) and installs exclusively into `Program Files\ofVPN`. Custom install directories via `/D=` are explicitly rejected (exit code 2) because the `LocalSystem` service must run from a directory writable only by administrators. Machines without admin rights (such as locked-down corporate or school PCs) cannot install or upgrade ofVPN; once installed, day-to-day usage runs as a standard user with no UAC prompt.
-- **WebView2 & offline installs:** the installer uses `downloadBootstrapper`. If WebView2 Runtime is already installed (pre-installed on Windows 11 and present on most Windows 10 installs via Edge) or during in-app upgrades (`/UPDATE`), the download is skipped and installation completes offline. On a fresh machine without WebView2, the installer fetches `MicrosoftEdgeWebview2Setup.exe` from Microsoft, which requires network access and may stall in offline or restricted networks — for fully offline machines, pre-install Microsoft's WebView2 Evergreen Standalone Installer (x64) before running the ofVPN installer.
+- **WebView2 & offline installs:** the installer uses `downloadBootstrapper`. If WebView2 Runtime is already installed (pre-installed on Windows 11 and present on most Windows 10 installs via Edge) or during in-app upgrades (`/UPDATE`), the download is skipped and installation completes offline. On a fresh machine without WebView2, the installer fetches `MicrosoftEdgeWebview2Setup.exe` from Microsoft, which requires network access and may stall in offline or restricted networks — for fully offline machines, pre-install Microsoft's WebView2 Evergreen Standalone Installer for your architecture (x64 or ARM64) before running the ofVPN installer.
 - **Window size:** default window is `1100×720` with a responsive minimum size of `360×560`, so small laptop screens and 150% display scaling fit cleanly without overflow. The desktop UI uses a 3-tier responsive layout by window width: mini (under 680 px, no sidebar), standard (680–1039 px, compact sidebar) and wide (1040 px and up, full sidebar with master-detail views).
 
 ## Repository Layout
@@ -111,7 +115,7 @@ scripts/           Pinned asset fetcher (SHA-256 verified), config validator, ve
 
 ### Prerequisites
 
-- **Windows 10/11 x64** (full desktop app & service build; `ofvpn-core` and `ofvpn-client` also build and test on Linux)
+- **Windows 10/11 x64 or ARM64** (full desktop app & service build; `ofvpn-core` and `ofvpn-client` also build and test on Linux)
 - **Rust** (stable toolchain with `clippy`)
 - **Node.js 22+** and npm
 - **WebView2 Runtime** (pre-installed on Windows 11)
@@ -126,10 +130,8 @@ bash scripts/version.sh check
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Download pinned sing-box + rule sets (SHA-256 verified) and validate generated configs
-bash scripts/fetch-assets.sh windows
-bash scripts/fetch-assets.sh rules
-node scripts/check-configs.mjs
+# Run the script regression tests
+node --test scripts/regression.test.mjs
 
 # Lint, test, type-check, and build the frontend
 cd ui
@@ -137,7 +139,19 @@ npm ci
 npm run lint
 npm test
 npm run build
+cd ..
 ```
+
+### Validate Generated Configurations
+
+Run `bash scripts/fetch-assets.sh rules`, then run both commands in the row for your processor.
+
+| Platform | Fetch the pinned core | Check generated configurations |
+| --- | --- | --- |
+| Windows x64 | `bash scripts/fetch-assets.sh windows` | `node scripts/check-configs.mjs windows` |
+| Windows ARM64 | `bash scripts/fetch-assets.sh windows-arm64` | `node scripts/check-configs.mjs windows-arm64` |
+
+Both targets write to `bin/sing-box.exe`. On Windows, both scripts default to x64 if you omit the target. `fetch-assets.sh all` also selects x64.
 
 ### UI Preview Mode & GitHub Pages Demo (Mock Backend)
 
@@ -152,16 +166,22 @@ Supported preview query parameters include `?style=classic|win11`, `?theme=light
 
 ### Build Windows Installer
 
+From the repository root, set `$target` to match the core you fetched above. Use `x86_64-pc-windows-msvc` for x64 or `aarch64-pc-windows-msvc` for ARM64.
+
 ```powershell
-# 1. Fetch pinned sing-box.exe and rule-sets, then stage into src-tauri/bundle-resources/
-# 2. Build just the x64 service with a static CRT; verify the staged executable.
-cargo build --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc --config "target.x86_64-pc-windows-msvc.rustflags=['-C','target-feature=+crt-static']"
+$target = 'x86_64-pc-windows-msvc'
+# 1. Stage the verified core and rule sets
+New-Item -ItemType Directory -Force src-tauri/bundle-resources/rules | Out-Null
+Copy-Item bin/sing-box.exe src-tauri/bundle-resources/ -ErrorAction Stop
+Copy-Item assets/rules/*.srs src-tauri/bundle-resources/rules/ -ErrorAction Stop
+# 2. Build the service with a static CRT and verify the staged executable
+cargo build --release --locked -p ofvpn-service --target $target --config "target.$target.rustflags=['-C','target-feature=+crt-static']"
 if ($LASTEXITCODE) { throw 'Service build failed' }
-Copy-Item target/x86_64-pc-windows-msvc/release/ofvpn-service.exe src-tauri/bundle-resources/ -ErrorAction Stop
+Copy-Item "target/$target/release/ofvpn-service.exe" src-tauri/bundle-resources/ -ErrorAction Stop
 ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
-# 3. Build frontend and NSIS installer
-cd ui; npm run build
-cd ..\src-tauri; npx tauri build --bundles nsis
+# 3. Build the frontend and NSIS installer for the same target
+cd src-tauri
+..\ui\node_modules\.bin\tauri.cmd build --target $target --bundles nsis
 ```
 
 ## Security
