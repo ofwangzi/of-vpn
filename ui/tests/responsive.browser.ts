@@ -181,6 +181,32 @@ async function run() {
   const scroll = el('main [data-scrolled]')!;
   check(scroll.scrollWidth <= scroll.clientWidth, 'network settings fit without horizontal scrolling');
 
+  // Verify the install action and its confirmation agree on the downloaded format.
+  const previousUpdate = app().raw!.update;
+  for (const [extension, action, detail] of [
+    ['deb', 'Open Package', 'Debian package'],
+    ['AppImage', 'Open Folder', 'AppImage'],
+    ['exe', 'Install & Restart', 'ofVPN'],
+  ]) {
+    app().raw!.update = {
+      status: 'ready', hasBadge: true, currentVersion: '1.0.0', latestVersion: '1.0.1',
+      downloadedPath: '/updates/ofVPN.' + extension, downloadedBytes: 1, totalBytes: 1,
+      notes: null, pubDate: null, lastCheckedAt: null, error: null, releaseUrl: '',
+    };
+    app().openSettings('general');
+    await until(() => byId('install-update'), extension + ' action');
+    check(byId('install-update').textContent === action, extension + ' action label');
+    byId('install-update').click();
+    await until(() => app().ask, extension + ' confirmation');
+    const ask = app().ask!;
+    check(ask.confirmLabel === action && ask.message.includes(detail), extension + ' confirmation');
+    if (extension !== 'exe') check(!ask.message.includes('disconnect'), extension + ' preserves the connection');
+    app().answerAsk(false);
+    app().openSettings('network');
+    await until(() => !app().ask && !byId('install-update'), 'dismiss ' + extension + ' confirmation');
+  }
+  app().raw!.update = previousUpdate;
+
   app().openSettings('advanced');
   await until(() => byId('logs-body'), 'embedded logs in advanced settings');
   const advScroll = el('main [data-scrolled]')!;
