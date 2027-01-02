@@ -313,6 +313,10 @@ pub struct Settings {
     pub core_version: String,
     /// Selected node tag; None = automatic (urltest).
     pub selected: Option<String>,
+    /// A URL backup omits cached nodes. Remember the owner until it refreshes.
+    /// Older backups only have a tag, so several sources may still be candidates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_selection_sources: Vec<String>,
     /// Own source first, then third-party sources in insertion order.
     pub sources: Vec<SourceMeta>,
     /// Set after the user dismissed / acted on a clipboard prompt for this content hash.
@@ -468,6 +472,7 @@ impl Default for Settings {
             cf_lines: Vec::new(),
             core_version: ofvpn_core::PINNED_SING_BOX_VERSION.into(),
             selected: None,
+            pending_selection_sources: Vec::new(),
             sources: Vec::new(),
             clipboard_seen: None,
             routing: Routing::default(),
@@ -604,6 +609,10 @@ fn normalize_policy(routing: &mut Routing, traffic: &mut TrafficSettings, dns: &
 }
 
 impl Settings {
+    pub(crate) fn effective_selection(&self) -> Option<&String> {
+        self.selected.as_ref().filter(|_| self.pending_selection_sources.is_empty())
+    }
+
     pub fn load(path: &Path) -> Settings {
         Self::from_value(read_json_object(path))
     }
@@ -988,7 +997,10 @@ impl Settings {
                 }
             }
         }
-        update(&mut self.selected);
+        // A same-named manual line or generated copy does not own a pending URL choice.
+        if self.pending_selection_sources.is_empty() {
+            update(&mut self.selected);
+        }
         update(&mut self.last_connected_line);
         update_list(&mut self.favorite_nodes);
         update_list(&mut self.cf_names);

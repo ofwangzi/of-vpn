@@ -3552,6 +3552,27 @@ fn on_network_or_power_resume_debounces_and_reapplies_on_ipv6_change() {
 }
 
 #[test]
+fn http_import_checks_opt_in_before_consuming_a_matching_preview() {
+    let dir = tmp("preview-http-opt-in");
+    let (mut ctl, _, _) = mk(&dir);
+    ctl.set_sub_fetcher(Arc::new(|_, _| panic!("disabled HTTP must not fetch")));
+    let url = "http://feed.example.org/sub";
+    let epoch = {
+        let mut g = ctl.lock();
+        let fetched = subscription::Fetched { body: selection_link("Line", false), userinfo: None };
+        g.preview_cache = Some((url.into(), false, Instant::now(), fetched));
+        g.preview_cache_epoch
+    };
+    assert_eq!(ctl.import(url, false, None).unwrap_err().code, "SUB_URL_NOT_HTTPS");
+    assert!(ctl.lock().preview_cache.is_some());
+    assert_eq!(ctl.lock().preview_cache_epoch, epoch);
+    ctl.set_settings(&json!({"allowHttpSubscriptions": true})).unwrap();
+    assert!(ctl.lock().preview_cache.is_none());
+    assert_ne!(ctl.lock().preview_cache_epoch, epoch);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn preview_cache_is_reused_by_matching_import() {
     let d = tmp("preview-cache");
     let (ctl, _, _) = mk(&d);
@@ -5538,6 +5559,60 @@ fn redact_diagnostic_text_hides_basic_auth_api_keys_and_extra_tunnel_uris() {
 fn manual_fixture(name: &str) -> Value {
     json!({"name": name, "server": "192.0.2.4", "port":443,
            "kind":{"protocol":"shadowsocks","method":"aes-256-gcm","password":"x".repeat(8)}})
+}
+
+#[test]
+fn disabling_cf_optimization_persists_the_selection_fallback() {
+    let dir = tmp("disable-cf-selection");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(&selection_link("Line", false), false, None).unwrap();
+    ctl.lock().settings.cf_ips.push(CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None });
+    ctl.select_node(Some("Line-优选1".into())).unwrap();
+    ctl.set_settings(&json!({"cfMode": "only", "cfNames": ["Line"]})).unwrap();
+    assert_persisted_selection(&ctl, Some("Line-优选1"));
+    ctl.set_settings(&json!({"cfNames": []})).unwrap();
+    assert_persisted_selection(&ctl, None);
+    ctl.set_settings(&json!({"cfMode": "auto"})).unwrap();
+    ctl.select_node(Some("Line-优选1".into())).unwrap();
+    ctl.set_settings(&json!({"cfMode": "none"})).unwrap();
+    assert_persisted_selection(&ctl, None);
+    let (reopened, _, _) = mk(&dir);
+    assert_eq!(reopened.state().selected, None);
+    check_offline_config(&reopened, &dir);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn manual_rename_follows_the_optimized_copy_across_literal_tag_collisions() {
+    let dir = tmp("manual-copy-collision");
+    let (ctl, _, _) = mk(&dir);
+    ctl.import(&selection_link("New-优选2", false), false, None).unwrap();
+    ctl.add_manual_node(Some(selection_link("Old", false)), None).unwrap();
+    ctl.lock().settings.cf_ips =
+        ["192.0.2.1", "192.0.2.2"].into_iter().map(|ip| CfIp { ip: ip.into(), ms: 1.0, mbps: None }).collect();
+    ctl.set_settings(&json!({"cfMode": "only", "cfNames": ["Old"]})).unwrap();
+    ctl.select_node(Some("Old-优选2".into())).unwrap();
+    ctl.lock().settings.routing = serde_json::from_value(json!({"groups":[{
+        "id":"g", "name":"group", "type":"fallback", "members":["Old-优选2", "New-优选2"]
+    }]}))
+    .unwrap();
+    ctl.save_profile("Travel", None).unwrap();
+    for (from, to, expected) in [("Old", "New", "New-优选2 (2)"), ("New", "Next", "Next-优选2")] {
+        let mut line = ctl.get_manual_node(from).unwrap();
+        line["name"] = json!(to);
+        ctl.update_manual_node(from, line).unwrap();
+        assert_persisted_selection(&ctl, Some(expected));
+        assert_eq!(ctl.lock().settings.profiles[0].selected.as_deref(), Some(expected));
+        assert_eq!(ctl.lock().settings.routing.groups[0].members, [expected, "New-优选2"]);
+        let state = ctl.state();
+        let selected = state.nodes.iter().find(|n| n.id == expected).unwrap();
+        assert_eq!(selected.optimized_base.as_deref(), Some(to));
+        assert_eq!(selected.optimized_index, Some(2));
+        assert!(state.nodes.iter().any(|n| n.id == "New-优选2" && n.optimized_base.is_none()));
+    }
+    let (reopened, _, _) = mk(&dir);
+    assert_eq!(reopened.state().selected.as_deref(), Some("Next-优选2"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -7858,6 +7933,499 @@ fn removing_last_enabled_source_does_not_select_a_future_namesake() {
     reopened.import("trojan://example-password@192.0.2.3:443#Tokyo", false, None).unwrap();
     assert_eq!(reopened.state().selected, None);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn selection_link(name: &str, insecure: bool) -> String {
+    let mut id = hex::encode(rand::random::<[u8; 16]>());
+    for pos in [20, 16, 12, 8] {
+        id.insert(pos, '-');
+    }
+    format!("vless://{id}@edge.example.org:443?security=tls&type=ws&allowInsecure={insecure}#{name}")
+}
+
+fn serve_selection(ctl: &mut Ctl, body: String) {
+    ctl.set_sub_fetcher(Arc::new(move |_, _| Ok(subscription::Fetched { body: body.clone(), userinfo: None })));
+}
+
+#[track_caller]
+fn assert_pending_sources(ctl: &Ctl, expected: &[&str]) {
+    assert_eq!(ctl.lock().settings.pending_selection_sources, expected);
+    let saved = Settings::load(&ctl.paths.config_dir.join("settings.json"));
+    assert_eq!(saved.pending_selection_sources, expected);
+}
+
+// A URL backup carries its settings and URL, never the previously fetched nodes.
+#[track_caller]
+fn restore_url_selection(dir: &std::path::Path, selected: &str, allow_insecure: bool) -> Ctl {
+    let (ctl, _, _) = mk(dir);
+    let settings = Settings {
+        selected: Some(selected.into()),
+        sources: vec![SourceMeta { id: "feed".into(), allow_insecure, ..Default::default() }],
+        cf_ips: vec![CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None }],
+        ..Default::default()
+    };
+    let mut secrets = backup::BackupSecrets::default();
+    secrets.urls.insert("feed".into(), "https://feed.example.org/sub".into());
+    let text = backup::Backup::new(settings, secrets).to_json();
+    assert_eq!(ctl.import_backup(&text, None).unwrap().missing_urls, 0);
+    assert!(ctl.lock().parsed.is_empty());
+    assert!(ctl.state().settings.get("pendingSelectionSources").is_none());
+    assert_persisted_selection(&ctl, Some(selected));
+    assert_pending_sources(&ctl, &["feed"]);
+    ctl
+}
+
+#[test]
+fn backup_restore_url_only_preserves_selection_after_refresh() {
+    let dir = tmp("restore-url-selection");
+    let (mut source, _, _) = mk(&dir.join("source"));
+    let body = selection_link("Line", false);
+    serve_selection(&mut source, body.clone());
+    source.import("https://feed.example.org/sub", false, None).unwrap();
+    source.select_node(Some("Line".into())).unwrap();
+    let pass = hex::encode(rand::random::<[u8; 16]>());
+    let export = source.export_backup(true, Some(&pass)).unwrap();
+    let text = std::fs::read_to_string(export.path).unwrap();
+
+    let (mut restored, _, _) = mk(&dir.join("restored"));
+    restored.import_backup(&text, Some(&pass)).unwrap();
+    assert!(restored.state().nodes.is_empty());
+    assert_persisted_selection(&restored, Some("Line"));
+    serve_selection(&mut restored, body);
+    restored.refresh(None).unwrap();
+    assert_persisted_selection(&restored, Some("Line"));
+    assert_pending_sources(&restored, &[]);
+    assert_eq!(restored.state().nodes[0].id, "Line");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_waits_for_the_selected_url_source_only() {
+    let dir = tmp("restore-selected-source");
+    let (mut source, _, _) = mk(&dir.join("source"));
+    serve_selection(&mut source, selection_link("Other", false));
+    source.import("https://other.example.org/sub", false, None).unwrap();
+    let other = source.state().sources[0].id.clone();
+    serve_selection(&mut source, selection_link("Line", false));
+    source.import("https://feed.example.org/sub", false, None).unwrap();
+    let feed = source.state().sources[1].id.clone();
+    source.lock().settings.cf_ips.push(CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None });
+    source.select_node(Some("Line-优选1".into())).unwrap();
+    let pass = hex::encode(rand::random::<[u8; 16]>());
+    let export = source.export_backup(true, Some(&pass)).unwrap();
+    let text = std::fs::read_to_string(export.path).unwrap();
+    let path = dir.join("restored");
+    let (mut ctl, _, _) = mk(&path);
+    ctl.import_backup(&text, Some(&pass)).unwrap();
+    // A new literal name in the other subscription must not take the pending copy's tag.
+    serve_selection(&mut ctl, selection_link("Line-优选1", false));
+    ctl.refresh(Some(other)).unwrap();
+    assert_persisted_selection(&ctl, Some("Line-优选1"));
+    assert_pending_sources(&ctl, &[&feed]);
+    assert_eq!(ctl.state().nodes[0].id, "Line-优选1 (2)");
+    let (mut reopened, _, _) = mk(&path);
+    serve_selection(&mut reopened, selection_link("Line", false));
+    reopened.refresh(Some(feed.clone())).unwrap();
+    assert_persisted_selection(&reopened, Some("Line-优选1"));
+    let selected = reopened.state().nodes.into_iter().find(|n| n.id == "Line-优选1").unwrap();
+    assert_eq!(selected.optimized_base.as_deref(), Some("Line"));
+    assert_eq!(selected.source_id, feed);
+    assert!(Settings::load(&path.join("cfg/settings.json")).pending_selection_sources.is_empty());
+
+    reopened.import_backup(&text, Some(&pass)).unwrap();
+    reopened.set_source(&feed, &json!({"enabled": false})).unwrap();
+    assert_persisted_selection(&reopened, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_pending_literal_survives_another_sources_optimized_copy() {
+    let dir = tmp("pending-literal");
+    let tag = "Line-优选1";
+    let ctl = restore_url_selection(&dir, tag, false);
+    // Until the URL supplies the literal tag, the manual line generates a copy with that name.
+    ctl.add_manual_node(Some(selection_link("Line", false)), None).unwrap();
+    assert!(ctl.state().nodes.iter().any(|n| n.id == tag && n.optimized_base.as_deref() == Some("Line")));
+    assert_persisted_selection(&ctl, Some(tag));
+    let (mut ctl, _, _) = mk(&dir);
+    assert_eq!(ctl.build_config("127.0.0.1:9090").unwrap().selected, None);
+    let mut line = ctl.get_manual_node("Line").unwrap();
+    line["name"] = json!("Renamed");
+    ctl.update_manual_node("Line", line).unwrap();
+    assert_persisted_selection(&ctl, Some(tag));
+    assert_eq!(ctl.lock().settings.pending_selection_sources, ["feed"]);
+    serve_selection(&mut ctl, selection_link(tag, false));
+    ctl.refresh(Some("feed".into())).unwrap();
+    assert_eq!(ctl.build_config("127.0.0.1:9090").unwrap().selected.as_deref(), Some(tag));
+    assert!(ctl.state().nodes.iter().any(|n| n.id == tag && n.source_id == "feed" && n.optimized_base.is_none()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_legacy_mixed_sources_only_defer_unresolved_tags() {
+    let dir = tmp("restore-mixed-sources");
+    let (ctl, _, _) = mk(&dir);
+    let mut secrets = backup::BackupSecrets::default();
+    secrets.urls.insert("feed".into(), "https://feed.example.org/sub".into());
+    secrets.bodies.insert("inline".into(), selection_link("Known", true));
+    for (tag, enabled, expected) in [
+        ("Pending", true, Some("Pending")),
+        ("Known", true, None),
+        ("Known", false, None),
+        ("Known-优选1", false, None),
+        ("..", true, None),
+        (TAG_AUTO, true, None),
+    ] {
+        let settings = Settings {
+            selected: Some(tag.into()),
+            sources: vec![
+                SourceMeta { id: "feed".into(), ..Default::default() },
+                SourceMeta { id: "inline".into(), origin: "inline".into(), enabled, ..Default::default() },
+            ],
+            cf_ips: vec![CfIp { ip: "192.0.2.1".into(), ms: 1.0, mbps: None }],
+            ..Default::default()
+        };
+        let text = backup::Backup::new(settings, secrets.clone()).to_json();
+        ctl.import_backup(&text, None).unwrap();
+        assert_persisted_selection(&ctl, expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_legacy_pending_choice_does_not_block_connect_or_override_a_new_choice() {
+    let dir = tmp("pending-legacy-connect");
+    let (mut ctl, _, _) = mk(&dir);
+    // Version 1 backups from main and earlier subscription builds contain only the selected tag.
+    let text = json!({
+        "format": "ofvpn-backup", "version": 1,
+        "settings": {"selected": "Pending", "sources": [
+            {"id": "a", "origin": "url"}, {"id": "b", "origin": "url"}
+        ]},
+        "secrets": {"urls": {"a": "https://a.example.org/sub", "b": "https://b.example.org/sub"}}
+    })
+    .to_string();
+    ctl.import_backup(&text, None).unwrap();
+    assert_eq!(ctl.lock().settings.pending_selection_sources, ["a", "b"]);
+    serve_selection(&mut ctl, selection_link("Available", false));
+    ctl.refresh(Some("a".into())).unwrap();
+    ctl.set_sub_fetcher(Arc::new(|_, _| Err(ofvpn_core::error::Error::Http("offline".into()))));
+    assert!(ctl.refresh(Some("b".into())).is_err());
+    assert_persisted_selection(&ctl, Some("Pending"));
+    let (mut ctl, _, _) = mk(&dir);
+    assert_eq!(ctl.lock().settings.pending_selection_sources, ["b"]);
+    let built = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(built.selected, None);
+    assert_eq!(built.config["outbounds"][built.primary_selector]["default"], TAG_AUTO);
+    ctl.backend = Arc::new(RunningSvc::new(&dir));
+    ctl.connect();
+    wait_for("connected with an unresolved selection", || ctl.lock().conn == "on");
+    ctl.disconnect();
+    assert_persisted_selection(&ctl, Some("Pending"));
+    ctl.select_node(Some("Available".into())).unwrap();
+    assert_persisted_selection(&ctl, Some("Available"));
+    assert_pending_sources(&ctl, &[]);
+    let (mut ctl, _, _) = mk(&dir);
+    assert_persisted_selection(&ctl, Some("Available"));
+    assert_pending_sources(&ctl, &[]);
+    serve_selection(&mut ctl, selection_link("Pending", false));
+    ctl.refresh(Some("b".into())).unwrap();
+    assert_persisted_selection(&ctl, Some("Available"));
+    assert!(ctl.lock().settings.pending_selection_sources.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_pending_choice_ends_when_source_is_removed_disabled_or_exhausted() {
+    for action in ["remove", "disable", "missing", "skipped", "insecure"] {
+        let dir = tmp("pending-source-terminal");
+        let mut ctl = restore_url_selection(&dir, "Line", action == "insecure");
+        ctl.import(&selection_link("Available", false), false, None).unwrap();
+        assert_persisted_selection(&ctl, Some("Line"));
+        match action {
+            "remove" => ctl.remove_source("feed").unwrap(),
+            "disable" => ctl.set_source("feed", &json!({"enabled": false})).unwrap(),
+            _ => {
+                let body =
+                    if action == "missing" { selection_link("Other", false) } else { selection_link("Line", true) };
+                serve_selection(&mut ctl, body);
+                ctl.refresh(Some("feed".into())).unwrap();
+            }
+        }
+        assert_persisted_selection(&ctl, None);
+        assert_pending_sources(&ctl, &[]);
+        let (mut reopened, _, _) = mk(&dir);
+        assert_persisted_selection(&reopened, None);
+        assert_pending_sources(&reopened, &[]);
+        check_offline_config(&reopened, &dir);
+        if action == "remove" {
+            reopened.import(&selection_link("Line", false), false, None).unwrap();
+        } else {
+            reopened.set_source("feed", &json!({"enabled": true})).unwrap();
+            serve_selection(&mut reopened, selection_link("Line", false));
+            reopened.refresh(Some("feed".into())).unwrap();
+        }
+        assert_persisted_selection(&reopened, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn backup_restore_keeps_pending_choice_while_refresh_is_off() {
+    let dir = tmp("pending-refresh-off");
+    let mut ctl = restore_url_selection(&dir, "Line", false);
+    ctl.set_settings(&json!({"subRefreshInterval":"off"})).unwrap();
+    ctl.set_sub_fetcher(Arc::new(|_, _| Err(ofvpn_core::error::Error::Http("offline".into()))));
+    assert!(ctl.refresh(None).is_err());
+    let (mut reopened, _, _) = mk(&dir);
+    reopened.set_sub_fetcher(Arc::new(|_, _| panic!("refresh is off")));
+    reopened.refresh_background();
+    assert_persisted_selection(&reopened, Some("Line"));
+    let saved = Settings::load(&dir.join("cfg/settings.json"));
+    assert_eq!(saved.pending_selection_sources, ["feed"]);
+    serve_selection(&mut reopened, selection_link("Line", false));
+    reopened.refresh(None).unwrap();
+    assert_persisted_selection(&reopened, Some("Line"));
+    assert!(reopened.lock().settings.pending_selection_sources.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_can_select_automatic_before_any_nodes_load() {
+    let dir = tmp("pending-select-auto");
+    let ctl = restore_url_selection(&dir, "Line", false);
+    assert!(ctl.state().nodes.is_empty());
+    ctl.select_node(None).unwrap();
+    assert_persisted_selection(&ctl, None);
+    assert_pending_sources(&ctl, &[]);
+
+    let (mut reopened, _, _) = mk(&dir);
+    assert_persisted_selection(&reopened, None);
+    assert_pending_sources(&reopened, &[]);
+    serve_selection(&mut reopened, selection_link("Line", false));
+    reopened.refresh(None).unwrap();
+    assert_persisted_selection(&reopened, None);
+    let built = reopened.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(built.config["outbounds"][built.primary_selector]["default"], TAG_AUTO);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_pending_choice_does_not_override_startup_reconnect() {
+    let dir = tmp("pending-reconnect");
+    let ctl = restore_url_selection(&dir, "Pending", false);
+    ctl.import(&selection_link("Last", false), false, None).unwrap();
+    {
+        let mut g = ctl.lock();
+        g.settings.autostart = true;
+        g.settings.auto_connect_on_start = true;
+        g.settings.last_connected_line = Some("Last".into());
+    }
+    ctl.save_settings();
+
+    let (mut ctl, sink, failing) = mk(&dir);
+    let check_start = |started: &Mutex<Vec<Value>>| {
+        let started = started.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        let proxy = started[0]["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "proxy").unwrap();
+        assert_eq!(proxy["default"], "Last");
+    };
+    ctl.auto_connect_on_startup().unwrap();
+    wait_for("startup failure", || sink.toasts.lock().unwrap().iter().any(|toast| toast.title == "开机自动连接失败"));
+    check_start(&failing.started);
+    assert_persisted_selection(&ctl, Some("Pending"));
+    assert_eq!(ctl.lock().settings.pending_selection_sources, ["feed"]);
+
+    let running = Arc::new(RunningSvc::new(&dir));
+    ctl.backend = running.clone();
+    ctl.auto_connect_on_startup().unwrap();
+    wait_for("startup reconnect", || ctl.lock().conn == "on");
+    ctl.disconnect();
+    check_start(&running.started);
+    assert_persisted_selection(&ctl, Some("Pending"));
+    assert_eq!(Settings::load(&dir.join("cfg/settings.json")).pending_selection_sources, ["feed"]);
+
+    // Resolve the pending tag after startup has picked Last but before it builds the config.
+    // The first Start still targets Last, and a failed attempt must not undo the refresh.
+    let (mut ctl, sink, failing) = mk(&dir);
+    serve_selection(&mut ctl, selection_link("Pending", false));
+    let operation = ctl.connection_ops.lock().unwrap();
+    ctl.auto_connect_on_startup().unwrap();
+    ctl.refresh(Some("feed".into())).unwrap();
+    drop(operation);
+    wait_for("startup failure", || sink.toasts.lock().unwrap().iter().any(|toast| toast.title == "开机自动连接失败"));
+    check_start(&failing.started);
+    assert_persisted_selection(&ctl, Some("Pending"));
+    let built = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(built.selected.as_deref(), Some("Pending"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_startup_only_prunes_invalid_tags_and_removed_or_disabled_sources() {
+    for reason in ["deleted", "disabled", "missing-url", "invalid-tag", "reserved"] {
+        let dir = tmp("pending-stale-on-disk");
+        let ctl = restore_url_selection(&dir, "Line", false);
+        match reason {
+            "deleted" => ctl.lock().settings.sources.clear(),
+            "disabled" => ctl.lock().settings.sources[0].enabled = false,
+            "missing-url" => ctl.secrets.small.delete(&key_url("feed")).unwrap(),
+            "invalid-tag" => ctl.lock().settings.selected = Some("..".into()),
+            _ => ctl.lock().settings.selected = Some(TAG_AUTO.into()),
+        }
+        ctl.save_settings();
+        let (reopened, _, _) = mk(&dir);
+        if reason == "missing-url" {
+            assert_persisted_selection(&reopened, Some("Line"));
+            assert_pending_sources(&reopened, &["feed"]);
+        } else {
+            assert_persisted_selection(&reopened, None);
+            assert_pending_sources(&reopened, &[]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn backup_restore_failed_url_lookup_keeps_the_enabled_sources_pending_choice() {
+    let dir = tmp("pending-lost-url");
+    let mut ctl = restore_url_selection(&dir, "Line-优选1", false);
+    // A failed URL lookup must not activate this unrelated optimized copy.
+    ctl.add_manual_node(Some(selection_link("Line", false)), None).unwrap();
+    let small = FaultStore::default();
+    small.0.lock().unwrap().fail_read = 1;
+    ctl.secrets = Arc::new(Secrets { small: Box::new(small), big: Box::new(FaultStore::default()) });
+    assert_eq!(ctl.refresh(None).unwrap_err().code, "SECRET_STORE");
+    assert_persisted_selection(&ctl, Some("Line-优选1"));
+    assert_eq!(ctl.refresh(None).unwrap_err().code, "NO_SUB_URL");
+    ctl.refresh_background();
+    assert_persisted_selection(&ctl, Some("Line-优选1"));
+    assert_pending_sources(&ctl, &["feed"]);
+    assert_eq!(ctl.build_config("127.0.0.1:9090").unwrap().selected, None);
+    let (mut reopened, _, _) = mk(&dir);
+    assert_pending_sources(&reopened, &["feed"]);
+    serve_selection(&mut reopened, selection_link("Line-优选1", false));
+    reopened.refresh(None).unwrap();
+    assert_persisted_selection(&reopened, Some("Line-优选1"));
+    assert_pending_sources(&reopened, &[]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_pending_selection_survives_restart() {
+    let dir = tmp("restore-url-restart");
+    drop(restore_url_selection(&dir, "Line-优选1", false));
+    let (mut ctl, _, _) = mk(&dir);
+    assert_persisted_selection(&ctl, Some("Line-优选1"));
+    assert_eq!(ctl.lock().settings.pending_selection_sources, ["feed"]);
+    serve_selection(&mut ctl, selection_link("Line", false));
+    ctl.refresh(Some("feed".into())).unwrap();
+    assert_persisted_selection(&ctl, Some("Line-优选1"));
+    let (reopened, _, _) = mk(&dir);
+    assert_eq!(reopened.state().selected.as_deref(), Some("Line-优选1"));
+    check_offline_config(&reopened, &dir);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_insecure_line_requires_an_explicit_choice_even_when_allowed() {
+    let dir = tmp("restore-url-manual-only");
+    let mut ctl = restore_url_selection(&dir, "Manual", true);
+    serve_selection(&mut ctl, selection_link("Manual", true));
+    ctl.refresh(None).unwrap();
+    assert_persisted_selection(&ctl, None);
+    assert_pending_sources(&ctl, &[]);
+    let (ctl, _, _) = mk(&dir);
+    assert_persisted_selection(&ctl, None);
+    ctl.select_node(Some("Manual".into())).unwrap();
+    assert_persisted_selection(&ctl, Some("Manual"));
+    let built = ctl.build_config("127.0.0.1:9090").unwrap();
+    assert_eq!(built.selected.as_deref(), Some("Manual"));
+    assert!(!built.config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == TAG_AUTO));
+    ofvpn_service::supervisor::validate_config(&built.config, &dir.join("install/rules"), false).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_failed_refresh_preserves_pending_selection() {
+    let dir = tmp("restore-url-failure");
+    let mut ctl = restore_url_selection(&dir, "Line", false);
+    assert_eq!(ctl.select_node(Some("Unknown".into())).unwrap_err().code, "NO_SUCH_LINE");
+    assert_pending_sources(&ctl, &["feed"]);
+    ctl.set_sub_fetcher(Arc::new(|_, _| Err(ofvpn_core::error::Error::Http("offline".into()))));
+    assert!(ctl.refresh(None).is_err());
+    assert_persisted_selection(&ctl, Some("Line"));
+    assert_pending_sources(&ctl, &["feed"]);
+    serve_selection(&mut ctl, String::new());
+    assert!(ctl.refresh(None).is_err());
+    assert!(ctl.lock().parsed.is_empty());
+    assert_persisted_selection(&ctl, Some("Line"));
+    assert_pending_sources(&ctl, &["feed"]);
+    let (mut reopened, _, _) = mk(&dir);
+    assert_pending_sources(&reopened, &["feed"]);
+    serve_selection(&mut reopened, selection_link("Line", false));
+    reopened.refresh_background();
+    assert!(reopened.lock().parsed.contains_key("feed"));
+    assert_persisted_selection(&reopened, Some("Line"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn backup_restore_background_refresh_clears_missing_skipped_or_insecure_selection() {
+    for (selected, body, allow_insecure) in [
+        ("Line", selection_link("Replacement", false), false),
+        ("Line", selection_link("Line", true), false),
+        ("Line-优选1", selection_link("Line", true), false),
+        ("Line-优选1", selection_link("Line", true), true),
+    ] {
+        let dir = tmp("restore-url-invalid");
+        let mut ctl = restore_url_selection(&dir, selected, allow_insecure);
+        serve_selection(&mut ctl, body);
+        ctl.refresh_background();
+        assert!(ctl.lock().settings.source("feed").unwrap().updated_at.is_some());
+        assert_persisted_selection(&ctl, None);
+        assert_pending_sources(&ctl, &[]);
+        let (reopened, _, _) = mk(&dir);
+        assert_eq!(reopened.state().selected, None);
+        assert_pending_sources(&reopened, &[]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn backup_restore_refresh_rollback_preserves_pending_selection() {
+    let dir = tmp("restore-url-rollback");
+    let mut ctl = restore_url_selection(&dir, "Line", false);
+    serve_selection(&mut ctl, selection_link("Replacement", false));
+    // The store can report failure after modifying the body.
+    let big = FaultStore::default();
+    big.0.lock().unwrap().fail_write = 1;
+    ctl.secrets =
+        Arc::new(Secrets { small: Box::new(FileStore::new(dir.join("small.json"))), big: Box::new(big.clone()) });
+    assert_eq!(ctl.refresh(None).unwrap_err().code, "SECRET_STORE");
+    assert!(big.get(&key_body("feed")).unwrap().is_none());
+    assert_persisted_selection(&ctl, Some("Line"));
+    assert!(ctl.lock().parsed.is_empty());
+
+    // Fail the settings commit after the new body was written and the candidate selection cleared.
+    let path = ctl.paths.config_dir.join("settings.json");
+    let saved = dir.join("saved.json");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(ctl.refresh(None).unwrap_err().code, "SECRET_STORE");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(saved, &path).unwrap();
+    assert_persisted_selection(&ctl, Some("Line"));
+    assert!(ctl.lock().parsed.is_empty());
+    assert_eq!(ctl.lock().settings.pending_selection_sources, ["feed"]);
+    assert!(ctl.secrets.big.get(&key_body("feed")).unwrap().is_none());
+    assert_eq!(ctl.lock().settings.source("feed").unwrap().updated_at, None);
+    let (mut reopened, _, _) = mk(&dir);
+    assert_persisted_selection(&reopened, Some("Line"));
+    serve_selection(&mut reopened, selection_link("Replacement", false));
+    reopened.refresh(None).unwrap();
+    assert_persisted_selection(&reopened, None);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

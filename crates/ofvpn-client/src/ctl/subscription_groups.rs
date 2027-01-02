@@ -47,6 +47,12 @@ impl Inner {
             .filter(|(other, _)| other.as_str() != id)
             .flat_map(|(_, nodes)| nodes.iter().map(|n| n.name.clone()))
             .collect();
+        // A restored URL has no cached tags yet. An earlier refresh of another source
+        // must not claim the selected tag before its owner has a chance to validate it.
+        let pending = &self.settings.pending_selection_sources;
+        if !pending.is_empty() && !pending.iter().any(|owner| owner == id) {
+            used.extend(self.settings.selected.iter().cloned());
+        }
         for group in self
             .settings
             .routing
