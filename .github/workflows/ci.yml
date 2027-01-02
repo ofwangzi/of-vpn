@@ -100,6 +100,165 @@ jobs:
           cargo check --release --locked -p ofvpn-app --features tauri/custom-protocol --target x86_64-pc-windows-msvc
           cargo check --release --locked -p ofvpn-service --target x86_64-pc-windows-msvc
 
+
+  # Native Windows ARM64 (issue #25). Builds ofVPN_<ver>_arm64-setup.exe with the pinned
+  # sing-box windows-arm64 core (which embeds the official arm64 Wintun DLL).
+  windows-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Versions agree
+        shell: bash
+        run: bash scripts/version.sh check
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-10-16
+        with:
+          toolchain: stable
+          targets: aarch64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # tauri-build refuses to compile if bundle.resources paths are missing.
+      # These stubs are empty and are not packaged; the release job replaces
+      # them with sha256-verified sing-box, ofvpn-service, and rule-sets.
+      - name: Stub bundle resources for compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src-tauri/bundle-resources/rules
+          : > src-tauri/bundle-resources/sing-box.exe
+          : > src-tauri/bundle-resources/ofvpn-service.exe
+          : > src-tauri/bundle-resources/rules/geosite-cn.srs
+          : > src-tauri/bundle-resources/rules/geoip-cn.srs
+          : > src-tauri/bundle-resources/rules/geosite-category-ads-all.srs
+          : > src-tauri/bundle-resources/rules/geosite-netflix.srs
+          : > src-tauri/bundle-resources/rules/geosite-youtube.srs
+          : > src-tauri/bundle-resources/rules/geosite-disney.srs
+          : > src-tauri/bundle-resources/rules/geosite-openai.srs
+          : > src-tauri/bundle-resources/rules/geosite-anthropic.srs
+          : > src-tauri/bundle-resources/rules/geosite-google-gemini.srs
+          : > src-tauri/bundle-resources/rules/geosite-telegram.srs
+          : > src-tauri/bundle-resources/rules/geosite-apple.srs
+          : > src-tauri/bundle-resources/rules/geosite-microsoft.srs
+          : > src-tauri/bundle-resources/rules/geosite-category-games.srs
+
+      - name: cargo test
+        run: cargo test --workspace --all-targets
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Fetch pinned ARM64 assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            bindir="${RUNNER_TEMP}/bin"
+            mkdir -p "$bindir"
+            printf '%s\n' '#!/bin/sh' 'exec python "$@"' > "$bindir/python3"
+            chmod +x "$bindir/python3"
+            export PATH="$bindir:$PATH"
+          fi
+          command -v sha256sum
+          command -v curl
+          command -v python3
+          bash scripts/fetch-assets.sh windows-arm64
+          bash scripts/fetch-assets.sh rules
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build ofvpn-service
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked -p ofvpn-service --target aarch64-pc-windows-msvc
+
+      - name: Stage bundle resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="src-tauri/bundle-resources"
+          mkdir -p "$dest/rules"
+          cp -f bin/sing-box.exe "$dest/sing-box.exe"
+          cp -f target/aarch64-pc-windows-msvc/release/ofvpn-service.exe "$dest/ofvpn-service.exe"
+          cp -f assets/rules/*.srs "$dest/rules/"
+          test -s "$dest/sing-box.exe"
+          test -s "$dest/ofvpn-service.exe"
+          for r in geosite-cn geoip-cn geosite-category-ads-all geosite-netflix geosite-youtube geosite-disney geosite-openai geosite-anthropic geosite-google-gemini geosite-telegram geosite-apple geosite-microsoft geosite-category-games; do
+            test -s "$dest/rules/$r.srs"
+          done
+          # Re-check the pinned ARM64 executable hash immediately before bundling.
+          want=$(awk '$1=="sing-box-windows-arm64-exe" {print $3}' scripts/assets.lock | tr -d '[:space:]')
+          got=$(sha256sum "$dest/sing-box.exe" | awk 'NR==1 { gsub(/\\/, "", $1); print $1 }' | tr -d '[:space:]')
+          want="${want,,}"
+          got="${got,,}"
+          if [[ ! "$want" =~ ^[0-9a-fA-F]{64}$ || "$got" != "$want" ]]; then
+            echo "SHA256 MISMATCH sing-box.exe (arm64) before bundle" >&2
+            echo "expected $want" >&2
+            echo "actual   $got" >&2
+            exit 1
+          fi
+          python scripts/pe-machine.py AA64 "$dest/sing-box.exe" "$dest/ofvpn-service.exe"
+
+      - name: Verify staged service runtime dependencies
+        shell: pwsh
+        run: ./scripts/check-service-runtime.ps1 ./src-tauri/bundle-resources/ofvpn-service.exe
+
+      - name: Build Tauri app
+        shell: bash
+        run: |
+          set -euo pipefail
+          node ui/node_modules/@tauri-apps/cli/tauri.js build --target aarch64-pc-windows-msvc
+
+      - name: Collect ARM64 installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="target/aarch64-pc-windows-msvc/release/bundle"
+          mkdir -p dist
+          find "$bundle" -type f -name '*-setup.exe' -print
+          find "$bundle" -type f -name '*-setup.exe' -exec cp -f {} dist/ \;
+          python - << 'PY'
+          import hashlib, pathlib, sys
+          dist = pathlib.Path("dist")
+          installers = sorted(p for p in dist.iterdir() if p.is_file() and p.name.lower().endswith("-setup.exe"))
+          if len(installers) != 1:
+              sys.exit(f"expected exactly one NSIS installer in dist, found {len(installers)}")
+          inst = installers[0]
+          if not inst.name.endswith("_arm64-setup.exe"):
+              sys.exit(f"unexpected ARM64 installer name: {inst.name}")
+          size = inst.stat().st_size
+          if size < 15 * 1024 * 1024:
+              sys.exit(f"{inst.name} is suspiciously small ({size} bytes): bundle resources missing?")
+          print(f"installer  {inst.name}  {size}")
+          (dist / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(inst.read_bytes()).hexdigest()}  {inst.name}\n", newline="\n")
+          PY
+          python scripts/pe-machine.py AA64 target/aarch64-pc-windows-msvc/release/ofvpn.exe
+
+      - name: Upload ARM64 installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ofvpn-windows-arm64-test-installer
+          path: |
+            dist/*-setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
   ubuntu:
     runs-on: ubuntu-latest
     timeout-minutes: 45

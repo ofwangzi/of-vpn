@@ -7080,7 +7080,13 @@ impl Ctl {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("update check failed: {e}");
-                let code_str = if e.contains("signature") { "UPDATE_SIG_INVALID" } else { "UPDATE_CHECK_FAILED" };
+                let code_str = if e.ends_with(updater::MISSING_ARM64_INSTALLER) {
+                    "UPDATE_ARM64_UNAVAILABLE"
+                } else if e.contains("signature") {
+                    "UPDATE_SIG_INVALID"
+                } else {
+                    "UPDATE_CHECK_FAILED"
+                };
                 let u = code(code_str, e);
                 let mut g = self.lock();
                 if g.update.latest_version.is_some() && g.update.downloaded_path.is_some() {

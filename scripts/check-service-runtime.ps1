@@ -10,12 +10,28 @@ if (-not $programFiles) { $programFiles = $env:ProgramFiles }
 if (-not $programFiles) { throw 'Program Files directory not found.' }
 $vswhere = Join-Path $programFiles 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'vswhere.exe not found.' }
-# Read to completion before checking the exit code. Select-Object -First can stop the producer.
-$candidates = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-    -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe')
-if ($LASTEXITCODE -ne 0) { throw "vswhere failed (exit $LASTEXITCODE)." }
-$dumpbin = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-if (-not $dumpbin) { throw 'MSVC x64 dumpbin.exe not found; cannot verify service dependencies.' }
+$arm64 = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'
+$toolPaths = @('Hostx64\x64')
+$toolset = 'MSVC x64'
+if ($arm64) {
+    # An ARM64 toolset need not have the x86.x64 component. Prefer native tools across
+    # installed VS versions. The target subdirectory doesn't limit which PEs dumpbin reads.
+    $toolPaths = @('Hostarm64\*', 'Hostx64\*', 'Hostx86\*')
+    $toolset = 'MSVC'
+}
+foreach ($toolPath in $toolPaths) {
+    # Read to completion before checking the exit code. Select-Object -First can stop the producer.
+    $pattern = "VC\Tools\MSVC\*\bin\$toolPath\dumpbin.exe"
+    if ($arm64) {
+        $candidates = @(& $vswhere -products '*' -find $pattern)
+    } else {
+        $candidates = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find $pattern)
+    }
+    if ($LASTEXITCODE -ne 0) { throw "vswhere failed (exit $LASTEXITCODE)." }
+    $dumpbin = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if ($dumpbin) { break }
+}
+if (-not $dumpbin) { throw "$toolset dumpbin.exe not found; cannot verify service dependencies." }
 
 $report = & $dumpbin /nologo /dependents $service.FullName
 if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $Path (exit $LASTEXITCODE)." }
