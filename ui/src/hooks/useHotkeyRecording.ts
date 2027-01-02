@@ -107,8 +107,9 @@ export function useHotkeyRecording(bindings: Hotkeys = EMPTY) {
     void enqueue(() => api.setHotkeyRecording(true)).catch(() => {
       // An earlier IPC request may reject after blur or after a new recording began.
       if (recordingRequest.current !== request) return;
-      recordingRef.current = null;
-      setRecording(null);
+      // This start may have superseded a queued stop while shortcuts were
+      // already suspended. Resume them or keep Retry available if that fails.
+      cancel(a);
       onFailure();
     });
   };

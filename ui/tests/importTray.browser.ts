@@ -1509,6 +1509,45 @@ async function hotkeys() {
   api.setHotkeyRecording = record;
   await render(async () => { retry(); });
 
+  // The first start has suspended the registry, but its reply still blocks
+  // the unmount cancellation when the next panel starts recording.
+  const bothRegistered = async () => (await original(false)).filter(s => s.registered).length === 2;
+  for (const failStop of [false, true]) {
+    const firstStart = Promise.withResolvers<void>();
+    let starts = 0;
+    api.setHotkeyRecording = async active => {
+      if (!active) {
+        if (failStop) throw new Error('cleanup stop failed');
+        return record(false);
+      }
+      if (++starts === 2) throw new Error('second start failed');
+      const suspended = await record(true);
+      await firstStart.promise;
+      return suspended;
+    };
+    await render(async () => { windowButton().click(); });
+    await leaveHotkeys();
+    await returnToHotkeys();
+    await render(async () => { connectionButton().click(); });
+    check(starts === 1 && connectionButton().getAttribute('aria-pressed') === 'true'
+      && !(await original(false)).some(s => s.registered), 'the second start queues while shortcuts are suspended');
+    await render(async () => { firstStart.resolve(); });
+    check(starts === 2 && connectionButton().getAttribute('aria-pressed') === 'false'
+      && alert()?.includes(app().tr('hotkeys.saveFailed')), 'the rejected second start ends recording and reports the error');
+    check(failStop ? warning() && canRetry() : await bothRegistered(),
+      'the rejected start immediately restores both shortcuts or offers Retry');
+    api.setHotkeyRecording = record;
+    await leaveHotkeys();
+    await returnToHotkeys();
+    if (failStop) {
+      check(warning() && canRetry() && !(await original(false)).some(s => s.registered),
+        'a failed cleanup after the rejected start still offers Retry on return');
+      await render(async () => { retry(); });
+    }
+    check(!alert() && await bothRegistered(),
+      'both shortcuts resume after the rejected start' + (failStop ? ' and Retry' : ' without Retry'));
+  }
+
   // A save started by the previous panel still owns the suspended registry.
   const delayedSave = Promise.withResolvers<void>();
   api.setSettings = async patch => { await delayedSave.promise; return save(patch); };
