@@ -254,14 +254,19 @@ jobs:
           core=$(bash scripts/version.sh show | awk '$1 == "core" { print $2 }')
           title="ofVPN ${VER}"
           notes="ofVPN ${VER} (core sing-box ${core})"
+          # Every tagged build is published as a prerelease. GitHub's releases/latest (which the
+          # in-app updater reads latest.json from) ignores prereleases, so existing users are not
+          # auto-updated until the owner promotes it after real-machine testing:
+          #   gh release edit "$TAG" --prerelease=false --latest
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --title "$title" --prerelease=false
+            gh release edit "$TAG" --title "$title"
           else
             gh release create "$TAG" dist/* \
               --target "$GITHUB_SHA" \
               --title "$title" \
-              --notes "$notes"
+              --notes "$notes" \
+              --prerelease
           fi
 
   # Native Windows ARM64 (issue #25). Builds ofVPN_<ver>_arm64-setup.exe with the pinned
